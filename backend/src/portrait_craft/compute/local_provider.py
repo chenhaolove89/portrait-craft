@@ -23,6 +23,8 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.retouch.engine import LocalRetouchEngine
 from portrait_craft.retouch.face import FaceAnalyzer
+from portrait_craft.retouch.look import apply_vivid_grade
+from portrait_craft.retouch.subject import MediaPipeSubjectMasker
 
 
 @dataclass(slots=True)
@@ -67,6 +69,7 @@ class LocalComputeProvider(ComputeProvider):
     ) -> None:
         self.model_hooks = model_hooks or LocalModelHooks.from_env()
         self.engine = LocalRetouchEngine(face_analyzer=face_analyzer)
+        self.subject_masker = MediaPipeSubjectMasker()
 
     async def healthcheck(self) -> dict[str, Any]:
         module_root = Path(mp.__file__).resolve().parent
@@ -74,6 +77,11 @@ class LocalComputeProvider(ComputeProvider):
             module_root / "modules/face_landmark/face_landmark_front_cpu.binarypb",
             module_root / "modules/face_landmark/face_landmark.tflite",
             module_root / "modules/face_detection/face_detection_short_range.tflite",
+        )
+        subject_root = module_root / "modules/selfie_segmentation"
+        subject_segmentation = (
+            (subject_root / "selfie_segmentation_cpu.binarypb").is_file()
+            and (subject_root / "selfie_segmentation.tflite").is_file()
         )
         models_ready = all(path.is_file() for path in model_paths)
         guided_filter = hasattr(cv2.ximgproc, "guidedFilter")
@@ -87,6 +95,7 @@ class LocalComputeProvider(ComputeProvider):
             "opencv_version": cv2.__version__,
             "guided_filter": guided_filter,
             "face_landmarks": 468,
+            "subject_segmentation": subject_segmentation,
             "models_dir": str(self.model_hooks.models_dir)
             if self.model_hooks.models_dir
             else None,
@@ -113,6 +122,10 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
     ) -> Image.Image:
         rgb = image.convert("RGB")
+        if preset.look == "vivid":
+            pixels = np.asarray(rgb, dtype=np.uint8)
+            return Image.fromarray(apply_vivid_grade(pixels, self.subject_masker.matte(pixels)))
+
         arr = np.asarray(rgb, dtype=np.float32) / 255.0
         strengths = preset.strengths
 

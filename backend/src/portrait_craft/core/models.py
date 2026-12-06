@@ -39,6 +39,7 @@ class PresetConfig(BaseModel):
     display_name: str
     description: str
     strengths: RetouchStrengths
+    look: Literal["natural", "vivid"] = "natural"
     child_safe: bool = True
     export_format: Literal["jpg", "png"] = "jpg"
     export_quality: int = Field(default=95, ge=1, le=100)

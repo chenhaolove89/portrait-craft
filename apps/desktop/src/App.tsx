@@ -22,6 +22,30 @@ import type {
 
 const FALLBACK_PRESETS: PresetConfig[] = [
   {
+    name: "vivid_portrait",
+    display_name: "Vivid Portrait",
+    description: "Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
+    strengths: {
+      skin_smoothing: 0.33,
+      blemish_removal: 0.62,
+      under_eye_cleanup: 0.24,
+      dodge_burn: 0.58,
+      warmth_shift: 0.16,
+      highlight_recovery: 0.25,
+      shadow_lift: 0.28,
+      preserve_texture: 0.96,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    look: "vivid",
+    child_safe: true,
+    export_format: "jpg",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
+  {
     name: "natural_family",
     display_name: "Natural Family",
     description:
@@ -123,7 +147,12 @@ export function App() {
     void refreshHealth();
     void fetchPresets()
       .then((loaded) => {
-        if (loaded.length > 0) setPresets(loaded);
+        if (loaded.length > 0) {
+          setPresets(loaded);
+          setSelectedPreset((current) =>
+            loaded.some((preset) => preset.name === current) ? current : loaded[0].name,
+          );
+        }
       })
       .catch(() => {
         // retain fallback preset metadata while offline

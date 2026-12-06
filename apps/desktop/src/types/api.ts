@@ -18,6 +18,7 @@ export interface PresetConfig {
   display_name: string;
   description: string;
   strengths: RetouchStrengths;
+  look?: "natural" | "vivid";
   child_safe: boolean;
   export_format: "jpg" | "png";
   export_quality: number;

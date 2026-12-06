@@ -7,6 +7,22 @@ from portrait_craft.core.models import ComputeMode, PresetConfig, RetouchStrengt
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
 
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
+    "vivid_portrait": PresetConfig(
+        name="vivid_portrait",
+        display_name="Vivid Portrait",
+        description="Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
+        strengths=RetouchStrengths(
+            skin_smoothing=0.33,
+            blemish_removal=0.62,
+            under_eye_cleanup=0.24,
+            dodge_burn=0.58,
+            warmth_shift=0.16,
+            highlight_recovery=0.25,
+            shadow_lift=0.28,
+            preserve_texture=0.96,
+        ),
+        look="vivid",
+    ),
     "natural_family": PresetConfig(
         name="natural_family",
         display_name="Natural Family",

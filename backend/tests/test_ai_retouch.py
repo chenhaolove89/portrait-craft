@@ -16,8 +16,10 @@ from PIL import Image
 
 from portrait_craft.core.models import FaceDetectionSummary
 from portrait_craft.core.pipeline import build_facial_detail_proof
+from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.face import FACE_OVAL, LandmarkSkinMaskBuilder, MediaPipeFaceAnalyzer
 from portrait_craft.retouch.lighting import apply_local_lighting
+from portrait_craft.retouch.look import apply_vivid_face_light, apply_vivid_grade, vivid_skin_mask
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
 
 
@@ -196,3 +198,34 @@ def test_under_eye_lift_stays_inside_skin_mask() -> None:
 
     np.testing.assert_array_equal(result[skin_mask == 0], image[skin_mask == 0])
     assert np.any(result[skin_mask > 0] > image[skin_mask > 0])
+
+
+def test_vivid_grade_deepens_cool_background_without_tinting_the_foreground() -> None:
+    image = np.full((96, 128, 3), (170, 223, 249), dtype=np.uint8)
+    subject = np.zeros(image.shape[:2], dtype=np.float32)
+    subject[:, :64] = 1.0
+
+    graded = apply_vivid_grade(image, subject)
+
+    np.testing.assert_allclose(graded[:, :64], image[:, :64], atol=1)
+    assert float(graded[:, 64:].mean()) < float(image[:, 64:].mean()) - 25.0
+    r, _, b = graded[48, 96].astype(int)
+    assert b - r > int(image[48, 96, 2]) - int(image[48, 96, 0])
+
+
+def test_vivid_face_light_lifts_a_darker_face_more() -> None:
+    landmarks = _synthetic_landmarks()
+    mask = _skin_mask()
+    strengths = get_preset("vivid_portrait").strengths
+    selection = mask > 230
+    lifts = []
+    for color in ((153, 114, 94), (220, 181, 158)):
+        source = np.full((240, 240, 3), color, dtype=np.uint8)
+        guarded = vivid_skin_mask(source, mask, landmarks)
+        edited = apply_vivid_face_light(source, landmarks, guarded, strengths)
+        before_luma = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        after_luma = cv2.cvtColor(edited, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        lifts.append(float(np.median((after_luma - before_luma)[selection])))
+        np.testing.assert_array_equal(edited[116, 88], source[116, 88])
+
+    assert lifts[0] > lifts[1] + 3.0

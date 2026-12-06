@@ -5,15 +5,19 @@ from __future__ import annotations
 import contextlib
 import json
 import mimetypes
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from PIL import Image
+from pillow_heif import is_supported as is_heif
 from pydantic import BaseModel
 
 from portrait_craft import __version__
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.models import (
     BatchJobStatus,
@@ -141,7 +145,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @api.get("/files/preview")
-    async def preview_file(path: str = Query(...)) -> FileResponse:
+    def preview_file(path: str = Query(...)) -> Response:
         try:
             resolved = deps.path_guard.resolve_safe(path)
             if deps.path_guard.read_roots or deps.path_guard.write_roots:
@@ -150,6 +154,15 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                     raise PathSecurityError(f"Preview path '{resolved}' outside allowed roots.")
             if not resolved.is_file():
                 raise FileNotFoundError(f"File not found: {resolved}")
+            if is_heif(resolved):
+                try:
+                    image = read_srgb(resolved)
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(status_code=422, detail="Unable to decode the HEIF preview.") from exc
+                image.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+                buffer = BytesIO()
+                image.save(buffer, format="JPEG", quality=92, icc_profile=SRGB_ICC)
+                return Response(buffer.getvalue(), media_type="image/jpeg")
             media_type, _ = mimetypes.guess_type(str(resolved))
             return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")
         except PathSecurityError as exc:

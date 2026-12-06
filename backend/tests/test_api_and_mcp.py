@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from PIL import Image
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.agent.runner import AgentRunner
 from portrait_craft.api.app import create_app
+from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.mcp_server.server import create_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -26,7 +28,8 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
     in_dir = tmp_path / "originals"
     out_dir = tmp_path / "outputs"
     in_dir.mkdir()
-    _seed_photo(in_dir / "family_01.jpg")
+    heif_path = in_dir / "family_01.jpg"
+    Image.new("RGB", (96, 64), (210, 160, 130)).save(heif_path, format="HEIF")
 
     launched: list[list[str]] = []
     fake_gui = tmp_path / "photocraft.exe"
@@ -52,11 +55,18 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
 
         presets = client.get("/presets")
         assert presets.status_code == 200
-        assert presets.json()["count"] == 3
+        assert presets.json()["count"] == 4
+        assert presets.json()["presets"][0]["name"] == "vivid_portrait"
 
         inspect_resp = client.post("/inspect", json={"folder": str(in_dir)})
         assert inspect_resp.status_code == 200
         assert inspect_resp.json()["supported_images"] == 1
+        original_preview = client.get("/files/preview", params={"path": str(heif_path)})
+        assert original_preview.status_code == 200
+        assert original_preview.headers["content-type"] == "image/jpeg"
+        with Image.open(BytesIO(original_preview.content)) as preview_image:
+            assert preview_image.size == (96, 64)
+            assert preview_image.info["icc_profile"] == SRGB_ICC
 
         # In-place overwrite must return 403
         blocked = client.post(
@@ -71,7 +81,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
             json={
                 "input_dir": str(in_dir),
                 "output_dir": str(out_dir),
-                "preset": "natural_family",
+                "preset": "vivid_portrait",
                 "compute_mode": "local",
             },
         )
@@ -89,7 +99,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
                 if frame.get("status") in {"completed", "partial_failed", "failed", "cancelled"}:
                     break
 
-        assert ws_frames[-1]["status"] == "completed"
+        assert ws_frames[-1]["status"] == "completed", ws_frames[-1]
         export_path = ws_frames[-1]["results"][0]["output_export_path"]
         assert Path(export_path).exists()
 

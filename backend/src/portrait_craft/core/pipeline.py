@@ -25,7 +25,7 @@ SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
     {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
 )
 SUPPORTED_RASTER_EXTENSIONS: frozenset[str] = frozenset(
-    {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+    {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
 )
 SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = (
     SUPPORTED_RAW_EXTENSIONS | SUPPORTED_RASTER_EXTENSIONS

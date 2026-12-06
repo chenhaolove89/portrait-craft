@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ExternalLink, Eye, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
+import { ExternalLink, Eye, Focus, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
 import type { BatchJobStatus, ImageTaskResult } from "../types/api";
 
@@ -18,17 +18,20 @@ export function CenterViewport({
   onSelectResult,
   onOpenInPhotoCraft,
 }: CenterViewportProps) {
-  const [viewMode, setViewMode] = useState<"proof" | "after" | "before">("proof");
+  const [viewMode, setViewMode] = useState<"proof" | "face" | "after" | "before">("proof");
 
   const editorTarget =
     selectedResult?.output_psd_path || selectedResult?.output_export_path || null;
+  const faceProof = selectedResult?.output_detail_proof_path;
+  const activeView = viewMode === "face" && !faceProof ? "proof" : viewMode;
 
   const previewPath = (() => {
     if (!selectedResult) return null;
-    if (viewMode === "proof" && selectedResult.output_proof_path) {
+    if (activeView === "face") return faceProof;
+    if (activeView === "proof" && selectedResult.output_proof_path) {
       return selectedResult.output_proof_path;
     }
-    if (viewMode === "before") {
+    if (activeView === "before") {
       return selectedResult.source_path;
     }
     return selectedResult.output_export_path || selectedResult.output_proof_path;
@@ -40,24 +43,33 @@ export function CenterViewport({
         <div className="toolbar-group">
           <button
             type="button"
-            className={`tab-btn ${viewMode === "proof" ? "active" : ""}`}
+            className={`tab-btn ${activeView === "proof" ? "active" : ""}`}
             onClick={() => setViewMode("proof")}
           >
-            <Eye size={14} /> Before / After Proof
+            <Eye size={14} /> Before / After
           </button>
+          {faceProof && (
+            <button
+              type="button"
+              className={`tab-btn ${activeView === "face" ? "active" : ""}`}
+              onClick={() => setViewMode("face")}
+            >
+              <Focus size={14} /> Face Detail
+            </button>
+          )}
           <button
             type="button"
-            className={`tab-btn ${viewMode === "after" ? "active" : ""}`}
+            className={`tab-btn ${activeView === "after" ? "active" : ""}`}
             onClick={() => setViewMode("after")}
           >
-            <Sparkles size={14} /> Retouched Export
+            <Sparkles size={14} /> Retouched
           </button>
           <button
             type="button"
-            className={`tab-btn ${viewMode === "before" ? "active" : ""}`}
+            className={`tab-btn ${activeView === "before" ? "active" : ""}`}
             onClick={() => setViewMode("before")}
           >
-            <ImageIcon size={14} /> Original Source
+            <ImageIcon size={14} /> Original
           </button>
         </div>
 

@@ -139,9 +139,10 @@ class AgentRunner:
         """Deterministic offline parser for testing and no-API-key desktop operation."""
         lower = prompt.lower()
         paths = _WINDOWS_OR_UNIX_PATH_RE.findall(prompt)
+        batch_request = ("retouch" in lower or "batch" in lower) and len(paths) >= 2
 
         preset = "natural_family"
-        for candidate in ("child_safe", "backlit_warm", "natural_family"):
+        for candidate in ("child_safe", "backlit_warm", "vivid_portrait", "natural_family"):
             if candidate in lower:
                 preset = candidate
                 break
@@ -152,7 +153,7 @@ class AgentRunner:
         elif "hybrid" in lower:
             compute_mode = "hybrid"
 
-        if "preset" in lower:
+        if "preset" in lower and not batch_request:
             result, events = await self._execute_tool_and_emit("list_presets", {}, session_id)
             for ev in events:
                 yield ev
@@ -236,7 +237,7 @@ class AgentRunner:
             yield AgentEvent(event_type="done", content="done", session_id=session_id)
             return
 
-        if ("retouch" in lower or "batch" in lower) and len(paths) >= 2:
+        if batch_request:
             result, events = await self._execute_tool_and_emit(
                 "retouch_batch",
                 {

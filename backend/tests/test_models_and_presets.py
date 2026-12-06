@@ -17,7 +17,9 @@ from portrait_craft.core.presets import get_preset, list_presets, resolve_preset
 def test_builtin_presets_enforce_child_safe_defaults() -> None:
     presets = list_presets()
     names = [p.name for p in presets]
-    assert names == ["natural_family", "child_safe", "backlit_warm"]
+    assert names == ["vivid_portrait", "natural_family", "child_safe", "backlit_warm"]
+    assert get_preset("vivid_portrait").look == "vivid"
+    assert get_preset("natural_family").look == "natural"
 
     for preset in presets:
         assert preset.child_safe is True
