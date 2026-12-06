@@ -5,11 +5,25 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from PIL import Image
+import numpy as np
+from PIL import ExifTags, Image
 
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.models import BatchRequest, ComputeMode
+from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.runtime import create_container
+
+
+class _BatchSyntheticFaceAnalyzer(FaceAnalyzer):
+    name = "batch-synthetic-face-analyzer"
+
+    def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+        mask = np.zeros(image.shape[:2], dtype=np.uint8)
+        mask[20:100, 45:115] = 255
+        landmarks = np.tile(np.array([80.0, 60.0], dtype=np.float32), (468, 1))
+        return [AnalyzedFace(landmarks=landmarks, skin_mask=mask, bounds=(45, 20, 115, 100))]
 
 
 def _sha256(path: Path) -> str:
@@ -48,6 +62,7 @@ async def test_end_to_end_synthetic_batch_and_fault_isolation(tmp_path: Path) ->
         read_roots=[input_dir],
         write_roots=[output_dir],
         photocraft=PhotoCraftAdapter(cli_path=tmp_path / "missing-photocraft.exe"),
+        local_compute=LocalComputeProvider(face_analyzer=_BatchSyntheticFaceAnalyzer()),
     )
 
     job = await container.job_manager.submit_batch(
@@ -85,8 +100,29 @@ async def test_end_to_end_synthetic_batch_and_fault_isolation(tmp_path: Path) ->
         assert Path(item.output_export_path).exists()
         assert item.output_proof_path is not None
         assert Path(item.output_proof_path).exists()
+        assert item.output_detail_proof_path is not None
+        assert Path(item.output_detail_proof_path).exists()
         assert len(item.layers) >= 4
+        for path in (item.output_export_path, item.output_proof_path, item.output_detail_proof_path):
+            with Image.open(path) as output:
+                assert output.info["icc_profile"] == SRGB_ICC
 
     # Originals must remain byte-for-byte untouched
     for original, expected_hash in before_hashes.items():
         assert _sha256(original) == expected_hash
+
+
+def test_read_srgb_converts_dcf_adobe_rgb_and_applies_exif_orientation(tmp_path: Path) -> None:
+    source = tmp_path / "adobe_rgb.jpg"
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = 8
+    exif[ExifTags.IFD.Exif] = {
+        0xA001: 65535,
+        ExifTags.IFD.Interop: {1: "R03"},
+    }
+    Image.new("RGB", (16, 8), (180, 120, 70)).save(source, quality=100, exif=exif)
+
+    image = read_srgb(source)
+
+    assert image.size == (8, 16)
+    np.testing.assert_allclose(image.getpixel((4, 8)), (199, 121, 65), atol=1)

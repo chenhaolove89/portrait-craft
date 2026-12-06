@@ -54,6 +54,7 @@ export interface ImageTaskResult {
   output_export_path: string | null;
   output_psd_path: string | null;
   output_proof_path: string | null;
+  output_detail_proof_path: string | null;
   intermediate_tiff_path: string | null;
   compute_provider: string | null;
   layers: LayerPlan[];

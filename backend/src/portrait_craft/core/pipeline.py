@@ -5,11 +5,12 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.compute.base import ComputeProvider, ComputeRegistry
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.models import (
     ComputeMode,
     FaceDetectionSummary,
@@ -120,6 +121,39 @@ def build_before_after_proof(before: Image.Image, after: Image.Image) -> Image.I
     return canvas
 
 
+def build_facial_detail_proof(
+    before: Image.Image,
+    after: Image.Image,
+    face_summary: FaceDetectionSummary,
+) -> Image.Image | None:
+    """Make one row per detected face, with both sides at native resolution."""
+    boxes = []
+    for region in face_summary.subject_regions:
+        width = max(1, region.get("width", 1))
+        height = max(1, region.get("height", 1))
+        x, y = region.get("x", 0), region.get("y", 0)
+        padding = max(8, round(max(width, height) * 0.12))
+        left, top = max(0, x - padding), max(0, y - padding)
+        right = min(before.width, x + width + padding)
+        bottom = min(before.height, y + height + padding)
+        if right > left and bottom > top:
+            boxes.append((left, top, right, bottom))
+    if not boxes:
+        return None
+
+    divider = 4
+    column_width = max(right - left for left, _, right, _ in boxes)
+    total_height = sum(bottom - top for _, top, _, bottom in boxes)
+    total_height += divider * (len(boxes) - 1)
+    canvas = Image.new("RGB", (column_width * 2 + divider, total_height), (24, 26, 30))
+    row_y = 0
+    for box in boxes:
+        canvas.paste(before.crop(box), (0, row_y))
+        canvas.paste(after.crop(box), (column_width + divider, row_y))
+        row_y += box[3] - box[1] + divider
+    return canvas
+
+
 class RetouchPipeline:
     """Executes non-destructive staged retouching from RAW/raster through PSD/export."""
 
@@ -160,10 +194,11 @@ class RetouchPipeline:
 
         # Stage 2: Face & subject inspection
         face_summary = await self._stage_face_inspect(provider, working_path)
+        if face_summary.faces_detected == 0:
+            warnings.append("No face detected; skin, blemish, and local lighting stages skipped")
 
         # Stage 3 & 4: Retouch + Color Grade via selected ComputeProvider
-        with Image.open(working_path) as opened:
-            base_image = ImageOps.exif_transpose(opened).convert("RGB")
+        base_image = read_srgb(working_path)
 
         retouched_image, layers = await provider.retouch_portrait(
             base_image,
@@ -180,11 +215,17 @@ class RetouchPipeline:
             [source_path],
         )
         if ext == "png":
-            graded_image.save(export_path, format="PNG")
+            graded_image.save(export_path, format="PNG", icc_profile=SRGB_ICC)
         else:
-            graded_image.save(export_path, format="JPEG", quality=preset.export_quality)
+            graded_image.save(
+                export_path,
+                format="JPEG",
+                quality=preset.export_quality,
+                icc_profile=SRGB_ICC,
+            )
 
         proof_path: Path | None = None
+        detail_proof_path: Path | None = None
         if preset.create_proof:
             proofs_dir.mkdir(parents=True, exist_ok=True)
             proof_path = self.path_guard.assert_target_not_source(
@@ -192,7 +233,17 @@ class RetouchPipeline:
                 [source_path],
             )
             proof_img = build_before_after_proof(base_image, graded_image)
-            proof_img.save(proof_path, format="JPEG", quality=92)
+            proof_img.save(proof_path, format="JPEG", quality=92, icc_profile=SRGB_ICC)
+
+            detail_proof = build_facial_detail_proof(base_image, graded_image, face_summary)
+            if detail_proof is not None:
+                detail_proof_path = self.path_guard.assert_target_not_source(
+                    proofs_dir / f"{stem}_face_100.jpg",
+                    [source_path],
+                )
+                detail_proof.save(detail_proof_path, format="JPEG", quality=95, icc_profile=SRGB_ICC)
+            else:
+                warnings.append("No detected face region; skipped 100% facial comparison")
 
         psd_path: Path | None = None
         if preset.create_psd:
@@ -204,8 +255,8 @@ class RetouchPipeline:
             if self.photocraft.discover_cli() is not None:
                 base_png = work_dir / f"{stem}_base.png"
                 retouch_png = work_dir / f"{stem}_retouch.png"
-                base_image.save(base_png, format="PNG")
-                graded_image.save(retouch_png, format="PNG")
+                base_image.save(base_png, format="PNG", icc_profile=SRGB_ICC)
+                graded_image.save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
                 await self.photocraft.assemble_layered_psd(
                     base_image_path=base_png,
                     retouched_image_path=retouch_png,
@@ -223,6 +274,7 @@ class RetouchPipeline:
             output_export_path=str(export_path),
             output_psd_path=str(psd_path) if psd_path else None,
             output_proof_path=str(proof_path) if proof_path else None,
+            output_detail_proof_path=str(detail_proof_path) if detail_proof_path else None,
             intermediate_tiff_path=str(intermediate_tiff) if intermediate_tiff else None,
             compute_provider=provider.name,
             layers=layers,

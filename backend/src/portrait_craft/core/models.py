@@ -126,6 +126,7 @@ class FaceDetectionSummary(BaseModel):
     subject_regions: list[dict[str, int]] = Field(default_factory=list)
     provider: str = "local"
     notes: str = ""
+    landmark_points: list[list[list[float]]] = Field(default_factory=list, exclude=True)
 
 
 class ImageTaskResult(BaseModel):
@@ -136,6 +137,7 @@ class ImageTaskResult(BaseModel):
     output_export_path: str | None = None
     output_psd_path: str | None = None
     output_proof_path: str | None = None
+    output_detail_proof_path: str | None = None
     intermediate_tiff_path: str | None = None
     compute_provider: str | None = None
     layers: list[LayerPlan] = Field(default_factory=list)

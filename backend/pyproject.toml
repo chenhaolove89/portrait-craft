@@ -3,12 +3,14 @@ name = "portrait-craft"
 version = "0.1.0"
 description = "Non-destructive AI-assisted batch portrait retouching studio built around PhotoCraft and darktable"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115.0",
     "httpx>=0.27.2",
     "mcp>=1.2.0,<2.0.0",
-    "numpy>=2.1.0",
+    "mediapipe==0.10.21",
+    "numpy>=1.26,<2",
+    "opencv-contrib-python>=4.10,<4.11",
     "pillow>=11.0.0",
     "pydantic>=2.9.0",
     "typer>=0.12.5",
