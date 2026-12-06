@@ -75,6 +75,18 @@ On large images, a second pass over overlapping crops helps recover small or sid
 
 The pipeline reads HEIC/HEIF, including HEIC files named `.jpg`. Embedded ICC profiles and DCF Adobe RGB camera JPEGs are converted to sRGB. Exports and proofs include an sRGB ICC profile.
 
+### Editing workbench
+
+Select a photo from the inspected folder and click **Preview** to check an adjustment before running the batch. The workbench includes portrait strengths, exposure and levels, a five-point tone curve, white balance and HSL, sharpening, noise reduction, grain, crop, rotation, and export dimensions. Light and Color can target the whole image, the person matte, or the background. The edited preview includes a luminance histogram.
+
+**Cool Glow Portrait** (`cool_glow_portrait`) combines the Vivid look with restrained facial shadow and blue-gray background adjustments. Save a recipe in **My presets** to apply the same settings to another batch. Recipe JSON can be imported in the desktop or passed to the CLI.
+
+```powershell
+uv run portrait-craft batch D:/Photos/Shoot D:/Exports/Shoot --recipe ./cool-glow.json
+```
+
+JPEG and PNG follow the selected framing and output size. The PSD master retains the full canvas for later edits.
+
 ## Quickstart
 
 ### Backend Setup & Verification

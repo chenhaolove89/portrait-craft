@@ -57,8 +57,10 @@ class JobManager:
         preset = resolve_preset(
             request.preset,
             request.strength_overrides,
+            adjustments=request.adjustments,
             export_format=request.export_format,
             export_quality=request.export_quality,
+            export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
         )
@@ -85,8 +87,10 @@ class JobManager:
         preset = resolve_preset(
             request.preset,
             request.strength_overrides,
+            adjustments=request.adjustments,
             export_format=request.export_format,
             export_quality=request.export_quality,
+            export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
         )

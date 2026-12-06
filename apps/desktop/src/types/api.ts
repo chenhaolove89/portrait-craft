@@ -13,15 +13,83 @@ export interface RetouchStrengths {
   allow_face_reshape: boolean;
 }
 
+export type Hue = "red" | "orange" | "yellow" | "green" | "aqua" | "blue" | "purple" | "magenta";
+export type ToneCurve = [number, number, number, number, number];
+export interface HueBand {
+  hue: number;
+  saturation: number;
+  lightness: number;
+  saturation_limit: number;
+}
+
+export interface ColorAdjustments {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  temperature: number;
+  tint: number;
+  vibrance: number;
+  saturation: number;
+  black_point: number;
+  white_point: number;
+  gamma: number;
+  curve: ToneCurve;
+  hsl: Partial<Record<Hue, HueBand>>;
+}
+
+export interface DetailAdjustments {
+  clarity: number;
+  sharpening: number;
+  noise_reduction: number;
+  grain: number;
+}
+
+export interface Framing {
+  rotation: 0 | 90 | 180 | 270;
+  flip_horizontal: boolean;
+  aspect_ratio: "original" | "1:1" | "3:2" | "2:3" | "4:3" | "3:4" | "4:5" | "16:9";
+}
+
+export interface EditSettings {
+  color: ColorAdjustments;
+  subject: ColorAdjustments;
+  background: ColorAdjustments;
+  detail: DetailAdjustments;
+  framing: Framing;
+}
+
+export interface WorkbenchRecipe {
+  preset: string;
+  strength_overrides: RetouchStrengths;
+  adjustments: EditSettings;
+  export_format: "jpg" | "png";
+  export_quality: number;
+  export_max_edge: number | null;
+  create_psd: boolean;
+  create_proof: boolean;
+}
+
+export interface EditPreview {
+  before: string;
+  after: string;
+  histogram: number[];
+  faces: number;
+}
+
 export interface PresetConfig {
   name: string;
   display_name: string;
   description: string;
   strengths: RetouchStrengths;
   look?: "natural" | "vivid";
+  adjustments?: EditSettings;
   child_safe: boolean;
   export_format: "jpg" | "png";
   export_quality: number;
+  export_max_edge?: number | null;
   create_psd: boolean;
   create_proof: boolean;
   recommended_compute: ComputeMode;
@@ -99,6 +167,7 @@ export interface FolderInspection {
   supported_images: number;
   raw_count: number;
   raster_count: number;
+  images: Array<{ filename: string; path: string; is_raw: boolean }>;
   warnings: string[];
 }
 

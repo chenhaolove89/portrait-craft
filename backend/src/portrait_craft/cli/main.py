@@ -11,7 +11,7 @@ import typer
 import uvicorn
 
 from portrait_craft.api.app import create_app
-from portrait_craft.core.models import BatchRequest, ComputeMode
+from portrait_craft.core.models import BatchRequest, ComputeMode, ExportRecipe
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -59,20 +59,20 @@ def inspect(
 def batch(
     input_dir: Annotated[Path, typer.Argument(help="Source portrait folder (read-only)")],
     output_dir: Annotated[Path, typer.Argument(help="Separate destination output folder")],
-    preset: Annotated[str, typer.Option("--preset", help="Preset name")] = "natural_family",
+    preset: Annotated[str | None, typer.Option("--preset", help="Preset name")] = None,
     compute: Annotated[
         ComputeMode,
         typer.Option("--compute", help="Compute provider mode"),
     ] = ComputeMode.LOCAL,
     export_format: Annotated[
-        str,
+        str | None,
         typer.Option("--format", help="Output format: jpg or png"),
-    ] = "jpg",
-    psd: Annotated[bool, typer.Option("--psd/--no-psd", help="Assemble PSD via PhotoCraft")] = True,
+    ] = None,
+    psd: Annotated[bool | None, typer.Option("--psd/--no-psd", help="Assemble PSD via PhotoCraft")] = None,
     proof: Annotated[
-        bool,
+        bool | None,
         typer.Option("--proof/--no-proof", help="Generate Before/After comparison proof"),
-    ] = True,
+    ] = None,
     recursive: Annotated[bool, typer.Option("--recursive", help="Scan subfolders")] = False,
     read_root: Annotated[
         list[Path] | None,
@@ -82,19 +82,31 @@ def batch(
         list[Path] | None,
         typer.Option("--write-root", help="Optional allowed write root(s)"),
     ] = None,
+    recipe: Annotated[Path | None, typer.Option("--recipe", help="Saved workbench recipe JSON")] = None,
+    quality: Annotated[int | None, typer.Option("--quality", min=1, max=100)] = None,
+    max_edge: Annotated[int | None, typer.Option("--max-edge", min=160, max=12000)] = None,
 ) -> None:
     """Run a non-destructive batch retouching job from the terminal."""
+
+    try:
+        saved = ExportRecipe.model_validate_json(recipe.read_text(encoding="utf-8-sig")) if recipe else ExportRecipe()
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc), param_hint="--recipe") from exc
 
     async def _run() -> int:
         container = create_container(read_roots=read_root, write_roots=write_root)
         req = BatchRequest(
             input_dir=str(input_dir),
             output_dir=str(output_dir),
-            preset=preset,
+            preset=preset or saved.preset,
+            strength_overrides=saved.strength_overrides,
+            adjustments=saved.adjustments,
             compute_mode=compute,
-            export_format="png" if export_format.lower() == "png" else "jpg",
-            create_psd=psd,
-            create_proof=proof,
+            export_format=("png" if export_format.lower() == "png" else "jpg") if export_format else saved.export_format,
+            export_quality=quality if quality is not None else saved.export_quality,
+            export_max_edge=max_edge if max_edge is not None else saved.export_max_edge,
+            create_psd=psd if psd is not None else saved.create_psd,
+            create_proof=proof if proof is not None else saved.create_proof,
             recursive=recursive,
         )
         job = await container.job_manager.submit_batch(req)

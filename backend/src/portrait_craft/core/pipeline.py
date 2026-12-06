@@ -4,22 +4,27 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from PIL import Image, ImageDraw
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.compute.base import ComputeProvider, ComputeRegistry
+from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.framing import Frame
 from portrait_craft.core.models import (
     ComputeMode,
     FaceDetectionSummary,
     FolderInspection,
     ImageFileInfo,
     ImageTaskResult,
+    LayerPlan,
     PresetConfig,
 )
 from portrait_craft.core.security import PathGuard
+from portrait_craft.retouch.adjustments import apply_adjustments
 
 SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
     {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
@@ -169,6 +174,46 @@ class RetouchPipeline:
         self.photocraft = photocraft
         self.darktable = darktable
         self.path_guard = path_guard
+        local = compute_registry.local_provider
+        self.local_compute = local if isinstance(local, LocalComputeProvider) else LocalComputeProvider()
+
+    async def render_preview(
+        self,
+        path: str,
+        preset: PresetConfig,
+    ) -> tuple[Image.Image, Image.Image, int]:
+        source = self.path_guard.validate_read_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        with TemporaryDirectory(prefix="portrait-craft-preview-") as directory:
+            working_path, _ = await self._stage_raw_decode(source, Path(directory))
+            before = read_srgb(working_path)
+        before.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+        faces = self.local_compute.inspect_image(before)
+        edited, _ = await self._render(self.local_compute, before, preset, faces)
+        frame = Frame.create(before.size, preset.adjustments.framing)
+        return frame.apply(before), frame.apply(edited), faces.faces_detected
+
+    async def _render(
+        self,
+        provider: ComputeProvider,
+        base: Image.Image,
+        preset: PresetConfig,
+        faces: FaceDetectionSummary,
+    ) -> tuple[Image.Image, list[LayerPlan]]:
+        retouched, layers = await provider.retouch_portrait(base, preset, faces)
+        graded = await provider.color_grade(retouched, preset)
+        adjusted = apply_adjustments(graded, preset.adjustments, self.local_compute.subject_masker.matte)
+        if adjusted is not graded:
+            layers = [
+                *layers,
+                LayerPlan(
+                    name="Tone, Color & Detail",
+                    kind="color_grade",
+                    notes="Global and masked color adjustments with image detail controls",
+                ),
+            ]
+        return adjusted, layers
 
     async def process_image(
         self,
@@ -200,12 +245,13 @@ class RetouchPipeline:
         # Stage 3 & 4: Retouch + Color Grade via selected ComputeProvider
         base_image = read_srgb(working_path)
 
-        retouched_image, layers = await provider.retouch_portrait(
-            base_image,
-            preset,
-            face_summary,
-        )
-        graded_image = await provider.color_grade(retouched_image, preset)
+        graded_image, layers = await self._render(provider, base_image, preset, face_summary)
+        frame = Frame.create(base_image.size, preset.adjustments.framing)
+        framed_export = frame.apply(graded_image)
+        export_image = framed_export
+        if preset.export_max_edge and max(export_image.size) > preset.export_max_edge:
+            export_image = export_image.copy()
+            export_image.thumbnail((preset.export_max_edge, preset.export_max_edge), Image.Resampling.LANCZOS)
 
         # Stage 5: Export, Before/After Proof, and PhotoCraft Layered PSD assembly
         stem = source_path.stem
@@ -215,9 +261,9 @@ class RetouchPipeline:
             [source_path],
         )
         if ext == "png":
-            graded_image.save(export_path, format="PNG", icc_profile=SRGB_ICC)
+            export_image.save(export_path, format="PNG", icc_profile=SRGB_ICC)
         else:
-            graded_image.save(
+            export_image.save(
                 export_path,
                 format="JPEG",
                 quality=preset.export_quality,
@@ -232,10 +278,14 @@ class RetouchPipeline:
                 proofs_dir / f"{stem}_proof.jpg",
                 [source_path],
             )
-            proof_img = build_before_after_proof(base_image, graded_image)
+            framed_before = frame.apply(base_image)
+            proof_img = build_before_after_proof(framed_before, framed_export)
             proof_img.save(proof_path, format="JPEG", quality=92, icc_profile=SRGB_ICC)
 
-            detail_proof = build_facial_detail_proof(base_image, graded_image, face_summary)
+            proof_summary = face_summary.model_copy(
+                update={"subject_regions": frame.regions(face_summary.subject_regions)},
+            )
+            detail_proof = build_facial_detail_proof(framed_before, framed_export, proof_summary)
             if detail_proof is not None:
                 detail_proof_path = self.path_guard.assert_target_not_source(
                     proofs_dir / f"{stem}_face_100.jpg",
@@ -243,7 +293,7 @@ class RetouchPipeline:
                 )
                 detail_proof.save(detail_proof_path, format="JPEG", quality=95, icc_profile=SRGB_ICC)
             else:
-                warnings.append("No detected face region; skipped 100% facial comparison")
+                warnings.append("No detected face inside the export framing; skipped 100% facial comparison")
 
         psd_path: Path | None = None
         if preset.create_psd:

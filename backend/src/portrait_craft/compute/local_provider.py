@@ -103,7 +103,10 @@ class LocalComputeProvider(ComputeProvider):
         }
 
     async def inspect_faces(self, image_path: Path) -> FaceDetectionSummary:
-        array = np.asarray(read_srgb(image_path), dtype=np.uint8)
+        return self.inspect_image(read_srgb(image_path))
+
+    def inspect_image(self, image: Image.Image) -> FaceDetectionSummary:
+        array = np.asarray(image, dtype=np.uint8)
         faces = self.engine.analyze(array)
         return self.engine.summarize(faces, array.shape, provider=self.name)
 

@@ -2,9 +2,11 @@ import type {
   AgentEvent,
   BatchJobStatus,
   ComputeMode,
+  EditPreview,
   FolderInspection,
   HealthReport,
   PresetConfig,
+  WorkbenchRecipe,
 } from "../types/api";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
@@ -35,9 +37,11 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
     try {
-      const payload = (await response.json()) as { detail?: string };
-      if (payload.detail) {
+      const payload = (await response.json()) as { detail?: string | Array<{ msg?: string }> };
+      if (typeof payload.detail === "string" && payload.detail) {
         detail = payload.detail;
+      } else if (Array.isArray(payload.detail)) {
+        detail = payload.detail.map((entry) => entry.msg).filter(Boolean).join(" ") || detail;
       }
     } catch {
       // ignore non-JSON body
@@ -63,15 +67,28 @@ export function inspectFolder(folder: string, recursive = false): Promise<Folder
   });
 }
 
-export function submitBatchJob(params: {
+export function submitBatchJob(params: WorkbenchRecipe & {
   input_dir: string;
   output_dir: string;
-  preset: string;
   compute_mode: ComputeMode;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/jobs", {
     method: "POST",
     body: JSON.stringify(params),
+  });
+}
+
+export function previewEdits(inputPath: string, recipe: WorkbenchRecipe): Promise<EditPreview> {
+  return requestJson<EditPreview>("/edit/preview", {
+    method: "POST",
+    body: JSON.stringify({ ...recipe, input_path: inputPath }),
+  });
+}
+
+export function validateRecipe(value: unknown): Promise<WorkbenchRecipe> {
+  return requestJson<WorkbenchRecipe>("/edit/recipe", {
+    method: "POST",
+    body: JSON.stringify(value),
   });
 }
 
