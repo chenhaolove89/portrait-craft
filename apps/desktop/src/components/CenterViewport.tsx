@@ -1,0 +1,169 @@
+import { useState } from "react";
+import { ExternalLink, Eye, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
+import { getPreviewUrl } from "../services/client";
+import type { BatchJobStatus, ImageTaskResult } from "../types/api";
+
+interface CenterViewportProps {
+  activeJob: BatchJobStatus | null;
+  selectedResult: ImageTaskResult | null;
+  editorFeedback: string | null;
+  onSelectResult: (result: ImageTaskResult) => void;
+  onOpenInPhotoCraft: (targetPath: string) => void;
+}
+
+export function CenterViewport({
+  activeJob,
+  selectedResult,
+  editorFeedback,
+  onSelectResult,
+  onOpenInPhotoCraft,
+}: CenterViewportProps) {
+  const [viewMode, setViewMode] = useState<"proof" | "after" | "before">("proof");
+
+  const editorTarget =
+    selectedResult?.output_psd_path || selectedResult?.output_export_path || null;
+
+  const previewPath = (() => {
+    if (!selectedResult) return null;
+    if (viewMode === "proof" && selectedResult.output_proof_path) {
+      return selectedResult.output_proof_path;
+    }
+    if (viewMode === "before") {
+      return selectedResult.source_path;
+    }
+    return selectedResult.output_export_path || selectedResult.output_proof_path;
+  })();
+
+  return (
+    <main className="panel panel-center">
+      <header className="viewport-toolbar">
+        <div className="toolbar-group">
+          <button
+            type="button"
+            className={`tab-btn ${viewMode === "proof" ? "active" : ""}`}
+            onClick={() => setViewMode("proof")}
+          >
+            <Eye size={14} /> Before / After Proof
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${viewMode === "after" ? "active" : ""}`}
+            onClick={() => setViewMode("after")}
+          >
+            <Sparkles size={14} /> Retouched Export
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${viewMode === "before" ? "active" : ""}`}
+            onClick={() => setViewMode("before")}
+          >
+            <ImageIcon size={14} /> Original Source
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="btn btn-accent"
+          disabled={!editorTarget}
+          onClick={() => editorTarget && onOpenInPhotoCraft(editorTarget)}
+        >
+          <ExternalLink size={15} />
+          <span>Open in PhotoCraft</span>
+        </button>
+      </header>
+
+      {editorFeedback && <div className="feedback-banner">{editorFeedback}</div>}
+
+      <div className="comparison-stage">
+        {previewPath ? (
+          <div className="preview-frame">
+            <img
+              src={getPreviewUrl(previewPath)}
+              alt="Portrait comparison preview"
+              className="preview-image"
+            />
+            <div className="preview-caption mono">{previewPath}</div>
+          </div>
+        ) : (
+          <div className="placeholder-stage">
+            <div className="placeholder-box">
+              <ImageIcon size={36} className="muted-icon" />
+              <h2>Before / After Portrait Workspace</h2>
+              <p>
+                Select a completed portrait or run a non-destructive batch job to inspect
+                skin texture preservation, side-by-side proofs, and layered PSD structure.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="viewport-bottom-grid">
+        <section className="detail-card">
+          <div className="section-label">
+            <Layers size={13} /> PSD Layer Plan & Export Summary
+          </div>
+          {selectedResult ? (
+            <div className="layer-summary">
+              <div className="artifact-paths">
+                <div>
+                  <span className="key">Provider:</span>{" "}
+                  <span className="mono">{selectedResult.compute_provider || "-"}</span>
+                </div>
+                <div>
+                  <span className="key">PSD:</span>{" "}
+                  <span className="mono">
+                    {selectedResult.output_psd_path || "Not generated (CLI unavailable)"}
+                  </span>
+                </div>
+                <div>
+                  <span className="key">Export:</span>{" "}
+                  <span className="mono">{selectedResult.output_export_path || "-"}</span>
+                </div>
+              </div>
+              <ul className="layer-list">
+                {selectedResult.layers.map((layer) => (
+                  <li key={layer.name} className="layer-row">
+                    <span className="layer-name">{layer.name}</span>
+                    <span className="layer-meta">
+                      {layer.blend_mode} · {Math.round(layer.opacity * 100)}%
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : (
+            <div className="empty-muted">No portrait frame selected.</div>
+          )}
+        </section>
+
+        <section className="detail-card">
+          <div className="section-label">
+            Batch Frames {activeJob ? `(${activeJob.results.length})` : ""}
+          </div>
+          {activeJob && activeJob.results.length > 0 ? (
+            <div className="frame-strip">
+              {activeJob.results.map((item) => {
+                const name = item.source_path.split(/[\\/]/).pop() || item.source_path;
+                const isSelected = selectedResult?.source_path === item.source_path;
+                return (
+                  <button
+                    key={item.source_path}
+                    type="button"
+                    className={`frame-pill ${isSelected ? "active" : ""}`}
+                    onClick={() => onSelectResult(item)}
+                  >
+                    <span className="frame-name">{name}</span>
+                    <span className={`status-dot dot-${item.status}`} />
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="empty-muted">Run a job to inspect individual frame outputs.</div>
+          )}
+        </section>
+      </div>
+    </main>
+  );
+}

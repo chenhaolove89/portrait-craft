@@ -1,0 +1,262 @@
+"""Non-destructive portrait retouching pipeline and folder inspection."""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageOps
+
+from portrait_craft.adapters.darktable import DarktableAdapter
+from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.compute.base import ComputeProvider, ComputeRegistry
+from portrait_craft.core.models import (
+    ComputeMode,
+    FaceDetectionSummary,
+    FolderInspection,
+    ImageFileInfo,
+    ImageTaskResult,
+    PresetConfig,
+)
+from portrait_craft.core.security import PathGuard
+
+SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
+    {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
+)
+SUPPORTED_RASTER_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp"}
+)
+SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = (
+    SUPPORTED_RAW_EXTENSIONS | SUPPORTED_RASTER_EXTENSIONS
+)
+
+
+def inspect_directory(folder: Path, *, recursive: bool = False) -> FolderInspection:
+    """Scan a directory read-only and classify RAW vs raster portrait assets."""
+    if not folder.exists():
+        return FolderInspection(
+            folder=str(folder),
+            exists=False,
+            warnings=[f"Folder does not exist: {folder}"],
+        )
+    if not folder.is_dir():
+        return FolderInspection(
+            folder=str(folder),
+            exists=False,
+            warnings=[f"Path is not a directory: {folder}"],
+        )
+
+    iterator = folder.rglob("*") if recursive else folder.iterdir()
+    files = sorted((p for p in iterator if p.is_file()), key=lambda p: p.name.lower())
+
+    raw_stems = {
+        (p.parent, p.stem.lower())
+        for p in files
+        if p.suffix.lower() in SUPPORTED_RAW_EXTENSIONS
+    }
+
+    images: list[ImageFileInfo] = []
+    raw_count = 0
+    raster_count = 0
+
+    for item in files:
+        ext = item.suffix.lower()
+        if ext not in SUPPORTED_IMAGE_EXTENSIONS:
+            continue
+        is_raw = ext in SUPPORTED_RAW_EXTENSIONS
+        if is_raw:
+            raw_count += 1
+        else:
+            raster_count += 1
+        images.append(
+            ImageFileInfo(
+                filename=item.name,
+                path=str(item),
+                extension=ext,
+                size_bytes=item.stat().st_size,
+                is_raw=is_raw,
+                has_companion_raw=(not is_raw) and ((item.parent, item.stem.lower()) in raw_stems),
+            )
+        )
+
+    warnings: list[str] = []
+    if not images:
+        warnings.append("No supported RAW or raster portrait files found.")
+
+    return FolderInspection(
+        folder=str(folder),
+        exists=True,
+        total_files=len(files),
+        supported_images=len(images),
+        raw_count=raw_count,
+        raster_count=raster_count,
+        images=images,
+        warnings=warnings,
+    )
+
+
+def build_before_after_proof(before: Image.Image, after: Image.Image) -> Image.Image:
+    """Compose a side-by-side Before | After comparison image."""
+    before_rgb = before.convert("RGB")
+    after_rgb = after.convert("RGB")
+
+    max_side = 1200
+    target_h = min(before_rgb.height, max_side)
+    if target_h <= 0:
+        target_h = 1
+    scale = target_h / max(1, before_rgb.height)
+    target_w = max(1, int(round(before_rgb.width * scale)))
+
+    left = before_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    right = after_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+    divider = 4
+    canvas = Image.new("RGB", (target_w * 2 + divider, target_h), (24, 26, 30))
+    canvas.paste(left, (0, 0))
+    canvas.paste(right, (target_w + divider, 0))
+
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle([target_w, 0, target_w + divider - 1, target_h], fill=(220, 224, 230))
+    return canvas
+
+
+class RetouchPipeline:
+    """Executes non-destructive staged retouching from RAW/raster through PSD/export."""
+
+    def __init__(
+        self,
+        *,
+        compute_registry: ComputeRegistry,
+        photocraft: PhotoCraftAdapter,
+        darktable: DarktableAdapter,
+        path_guard: PathGuard,
+    ) -> None:
+        self.compute_registry = compute_registry
+        self.photocraft = photocraft
+        self.darktable = darktable
+        self.path_guard = path_guard
+
+    async def process_image(
+        self,
+        source_path: Path,
+        output_dir: Path,
+        preset: PresetConfig,
+        compute_mode: ComputeMode,
+    ) -> ImageTaskResult:
+        """Process one portrait image safely without altering the original file."""
+        started = time.perf_counter()
+        provider = self.compute_registry.get(compute_mode)
+        warnings: list[str] = []
+
+        work_dir = output_dir / "_work"
+        exports_dir = output_dir / "exports"
+        psd_dir = output_dir / "psd"
+        proofs_dir = output_dir / "proofs"
+        for directory in (work_dir, exports_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        # Stage 1: RAW decode (when applicable)
+        working_path, intermediate_tiff = await self._stage_raw_decode(source_path, work_dir)
+
+        # Stage 2: Face & subject inspection
+        face_summary = await self._stage_face_inspect(provider, working_path)
+
+        # Stage 3 & 4: Retouch + Color Grade via selected ComputeProvider
+        with Image.open(working_path) as opened:
+            base_image = ImageOps.exif_transpose(opened).convert("RGB")
+
+        retouched_image, layers = await provider.retouch_portrait(
+            base_image,
+            preset,
+            face_summary,
+        )
+        graded_image = await provider.color_grade(retouched_image, preset)
+
+        # Stage 5: Export, Before/After Proof, and PhotoCraft Layered PSD assembly
+        stem = source_path.stem
+        ext = preset.export_format.lower()
+        export_path = self.path_guard.assert_target_not_source(
+            exports_dir / f"{stem}.{ext}",
+            [source_path],
+        )
+        if ext == "png":
+            graded_image.save(export_path, format="PNG")
+        else:
+            graded_image.save(export_path, format="JPEG", quality=preset.export_quality)
+
+        proof_path: Path | None = None
+        if preset.create_proof:
+            proofs_dir.mkdir(parents=True, exist_ok=True)
+            proof_path = self.path_guard.assert_target_not_source(
+                proofs_dir / f"{stem}_proof.jpg",
+                [source_path],
+            )
+            proof_img = build_before_after_proof(base_image, graded_image)
+            proof_img.save(proof_path, format="JPEG", quality=92)
+
+        psd_path: Path | None = None
+        if preset.create_psd:
+            psd_dir.mkdir(parents=True, exist_ok=True)
+            candidate_psd = self.path_guard.assert_target_not_source(
+                psd_dir / f"{stem}.psd",
+                [source_path],
+            )
+            if self.photocraft.discover_cli() is not None:
+                base_png = work_dir / f"{stem}_base.png"
+                retouch_png = work_dir / f"{stem}_retouch.png"
+                base_image.save(base_png, format="PNG")
+                graded_image.save(retouch_png, format="PNG")
+                await self.photocraft.assemble_layered_psd(
+                    base_image_path=base_png,
+                    retouched_image_path=retouch_png,
+                    output_psd_path=candidate_psd,
+                    layer_plans=layers,
+                )
+                psd_path = candidate_psd
+            else:
+                warnings.append("photocraft-cli not found; skipped layered PSD assembly")
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return ImageTaskResult(
+            source_path=str(source_path),
+            status="succeeded",
+            output_export_path=str(export_path),
+            output_psd_path=str(psd_path) if psd_path else None,
+            output_proof_path=str(proof_path) if proof_path else None,
+            intermediate_tiff_path=str(intermediate_tiff) if intermediate_tiff else None,
+            compute_provider=provider.name,
+            layers=layers,
+            face_summary=face_summary,
+            warnings=warnings,
+            duration_ms=elapsed_ms,
+        )
+
+    async def _stage_raw_decode(
+        self,
+        source_path: Path,
+        work_dir: Path,
+    ) -> tuple[Path, Path | None]:
+        if source_path.suffix.lower() not in SUPPORTED_RAW_EXTENSIONS:
+            return source_path, None
+
+        xmp_candidate = source_path.with_suffix(f"{source_path.suffix}.xmp")
+        if not xmp_candidate.exists():
+            alt_xmp = source_path.with_suffix(".xmp")
+            xmp_candidate = alt_xmp if alt_xmp.exists() else None
+        else:
+            xmp_candidate = xmp_candidate
+
+        target_tiff = work_dir / f"{source_path.stem}_raw.tif"
+        developed = await self.darktable.develop_to_tiff(
+            source_path,
+            target_tiff,
+            xmp_path=xmp_candidate,
+        )
+        return developed, developed
+
+    async def _stage_face_inspect(
+        self,
+        provider: ComputeProvider,
+        working_path: Path,
+    ) -> FaceDetectionSummary:
+        return await provider.inspect_faces(working_path)

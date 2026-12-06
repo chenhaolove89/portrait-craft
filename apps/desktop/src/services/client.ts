@@ -1,0 +1,138 @@
+import type {
+  AgentEvent,
+  BatchJobStatus,
+  ComputeMode,
+  FolderInspection,
+  HealthReport,
+  PresetConfig,
+} from "../types/api";
+
+const DEFAULT_API_BASE = "http://127.0.0.1:8765";
+
+export function getApiBaseUrl(): string {
+  const configured = import.meta.env.VITE_API_BASE_URL as string | undefined;
+  return (configured || DEFAULT_API_BASE).replace(/\/$/, "");
+}
+
+function toWsBaseUrl(httpBase: string): string {
+  if (httpBase.startsWith("https://")) {
+    return `wss://${httpBase.slice("https://".length)}`;
+  }
+  if (httpBase.startsWith("http://")) {
+    return `ws://${httpBase.slice("http://".length)}`;
+  }
+  return httpBase;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`${getApiBaseUrl()}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const payload = (await response.json()) as { detail?: string };
+      if (payload.detail) {
+        detail = payload.detail;
+      }
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new Error(detail);
+  }
+  return (await response.json()) as T;
+}
+
+export function fetchHealth(): Promise<HealthReport> {
+  return requestJson<HealthReport>("/health");
+}
+
+export async function fetchPresets(): Promise<PresetConfig[]> {
+  const res = await requestJson<{ presets: PresetConfig[] }>("/presets");
+  return res.presets;
+}
+
+export function inspectFolder(folder: string, recursive = false): Promise<FolderInspection> {
+  return requestJson<FolderInspection>("/inspect", {
+    method: "POST",
+    body: JSON.stringify({ folder, recursive }),
+  });
+}
+
+export function submitBatchJob(params: {
+  input_dir: string;
+  output_dir: string;
+  preset: string;
+  compute_mode: ComputeMode;
+}): Promise<BatchJobStatus> {
+  return requestJson<BatchJobStatus>("/jobs", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export function listJobs(): Promise<BatchJobStatus[]> {
+  return requestJson<BatchJobStatus[]>("/jobs");
+}
+
+export function openInPhotoCraft(
+  path: string
+): Promise<{ launched: boolean; message: string; target_path: string }> {
+  return requestJson("/editor/open", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export function getPreviewUrl(filePath: string): string {
+  return `${getApiBaseUrl()}/files/preview?path=${encodeURIComponent(filePath)}`;
+}
+
+export function connectJobWebSocket(
+  jobId: string,
+  onUpdate: (job: BatchJobStatus) => void,
+  onClose?: () => void
+): WebSocket {
+  const wsUrl = `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`;
+  const ws = new WebSocket(wsUrl);
+  ws.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data as string) as BatchJobStatus & { error?: string };
+      if (data && data.job_id) {
+        onUpdate(data);
+      }
+    } catch {
+      // ignore malformed frames
+    }
+  };
+  ws.onclose = () => {
+    onClose?.();
+  };
+  return ws;
+}
+
+export function connectAgentWebSocket(handlers: {
+  onOpen?: () => void;
+  onEvent: (event: AgentEvent) => void;
+  onClose?: () => void;
+  onError?: () => void;
+}): WebSocket {
+  const wsUrl = `${toWsBaseUrl(getApiBaseUrl())}/ws/agent`;
+  const ws = new WebSocket(wsUrl);
+  ws.onopen = () => handlers.onOpen?.();
+  ws.onmessage = (msg) => {
+    try {
+      const parsed = JSON.parse(msg.data as string) as AgentEvent;
+      handlers.onEvent(parsed);
+    } catch {
+      // ignore malformed frames
+    }
+  };
+  ws.onerror = () => handlers.onError?.();
+  ws.onclose = () => handlers.onClose?.();
+  return ws;
+}

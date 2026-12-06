@@ -1,0 +1,114 @@
+"""Filesystem security guardrails preventing traversal and in-place overwrites."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from pathlib import Path
+
+
+class PathSecurityError(PermissionError):
+    """Raised when a path violates root allowlists or non-destructive output rules."""
+
+
+def _normalize_roots(roots: Iterable[str | Path] | None) -> list[Path]:
+    if not roots:
+        return []
+    return [Path(root).expanduser().resolve(strict=False) for root in roots]
+
+
+def _is_within_any(candidate: Path, roots: list[Path]) -> bool:
+    return any(candidate == root or candidate.is_relative_to(root) for root in roots)
+
+
+class PathGuard:
+    """Enforces read/write root allowlists, symlink checks, and non-destructive output rules."""
+
+    def __init__(
+        self,
+        read_roots: Iterable[str | Path] | None = None,
+        write_roots: Iterable[str | Path] | None = None,
+    ) -> None:
+        self.read_roots: list[Path] = _normalize_roots(read_roots)
+        self.write_roots: list[Path] = _normalize_roots(write_roots)
+
+    def resolve_safe(self, raw_path: str | Path) -> Path:
+        """Expand and resolve a path including symlinks and relative segments."""
+        if not str(raw_path).strip():
+            raise PathSecurityError("Path must not be empty.")
+        return Path(raw_path).expanduser().resolve(strict=False)
+
+    def validate_read_path(
+        self,
+        raw_path: str | Path,
+        *,
+        must_exist: bool = False,
+        expect_dir: bool | None = None,
+    ) -> Path:
+        """Validate a read path against read_roots and optional existence checks."""
+        resolved = self.resolve_safe(raw_path)
+        if self.read_roots and not _is_within_any(resolved, self.read_roots):
+            raise PathSecurityError(
+                f"Read path '{resolved}' is outside allowed read_roots: {self.read_roots}"
+            )
+        if must_exist and not resolved.exists():
+            raise FileNotFoundError(f"Input path does not exist: {resolved}")
+        if expect_dir is True and resolved.exists() and not resolved.is_dir():
+            raise NotADirectoryError(f"Expected directory but got file: {resolved}")
+        if expect_dir is False and resolved.exists() and not resolved.is_file():
+            raise IsADirectoryError(f"Expected file but got directory: {resolved}")
+        return resolved
+
+    def validate_write_path(self, raw_path: str | Path) -> Path:
+        """Validate a write path against configured write_roots."""
+        resolved = self.resolve_safe(raw_path)
+        if self.write_roots and not _is_within_any(resolved, self.write_roots):
+            raise PathSecurityError(
+                f"Write path '{resolved}' is outside allowed write_roots: {self.write_roots}"
+            )
+        return resolved
+
+    def ensure_non_destructive_batch(
+        self,
+        input_dir: str | Path,
+        output_dir: str | Path,
+    ) -> tuple[Path, Path]:
+        """Validate batch input/output directories and refuse in-place overwrites."""
+        src = self.validate_read_path(input_dir, must_exist=True, expect_dir=True)
+        dst = self.validate_write_path(output_dir)
+
+        if dst == src or dst.is_relative_to(src):
+            raise PathSecurityError(
+                f"Refusing in-place overwrite: output_dir '{dst}' cannot equal or reside inside "
+                f"input_dir '{src}'."
+            )
+        return src, dst
+
+    def ensure_non_destructive_file(
+        self,
+        input_file: str | Path,
+        output_dir: str | Path,
+    ) -> tuple[Path, Path]:
+        """Validate single-image input file and output directory without in-place writes."""
+        src = self.validate_read_path(input_file, must_exist=True, expect_dir=False)
+        dst = self.validate_write_path(output_dir)
+
+        if dst == src.parent or dst.is_relative_to(src.parent):
+            raise PathSecurityError(
+                f"Refusing in-place overwrite: output_dir '{dst}' cannot equal or reside inside "
+                f"source directory '{src.parent}'."
+            )
+        return src, dst
+
+    def assert_target_not_source(
+        self,
+        target_path: str | Path,
+        source_paths: Iterable[str | Path],
+    ) -> Path:
+        """Ensure an exact target file never overwrites any known source original."""
+        target = self.validate_write_path(target_path)
+        resolved_sources = {self.resolve_safe(src) for src in source_paths}
+        if target in resolved_sources:
+            raise PathSecurityError(
+                f"Refusing to overwrite original source image: '{target}'"
+            )
+        return target

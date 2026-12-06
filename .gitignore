@@ -1,0 +1,32 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Node / Desktop
+node_modules/
+dist/
+target/
+
+# Secrets & local config
+.env
+.env.*
+
+# Models & heavy imaging artifacts
+models/
+*.psd
+*.psb
+*.pcraft
+*.arw
+*.ARW
+*.tif
+*.tiff
+*.cr2
+*.nef
+*.dng
+
+# OS
+.DS_Store
+Thumbs.db

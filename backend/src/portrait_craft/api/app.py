@@ -1,0 +1,216 @@
+"""FastAPI REST and WebSocket server for Portrait Craft Desktop & automation."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import mimetypes
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from portrait_craft import __version__
+from portrait_craft.core.jobs import JobNotFoundError
+from portrait_craft.core.models import (
+    BatchJobStatus,
+    BatchRequest,
+    SingleRetouchRequest,
+)
+from portrait_craft.core.security import PathSecurityError
+from portrait_craft.runtime import AppContainer, create_container
+
+
+class InspectRequest(BaseModel):
+    folder: str
+    recursive: bool = False
+
+
+class OpenEditorRequest(BaseModel):
+    path: str
+
+
+def create_app(container: AppContainer | None = None) -> FastAPI:
+    """Create a FastAPI application wired to an AppContainer."""
+    deps = container or create_container()
+    api = FastAPI(
+        title="Portrait Craft API",
+        version=__version__,
+        description="Non-destructive AI-assisted portrait retouching studio API",
+    )
+
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:1420",
+            "http://127.0.0.1:1420",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "tauri://localhost",
+            "http://tauri.localhost",
+        ],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    api.state.container = deps
+
+    @api.get("/health")
+    async def health() -> dict[str, Any]:
+        photocraft_info = await deps.photocraft.doctor()
+        darktable_info = await deps.darktable.doctor()
+        lightcraft_info = await deps.lightcraft.doctor()
+        local_compute = await deps.local_compute.healthcheck()
+        cloud_compute = await deps.cloud_compute.healthcheck()
+        return {
+            "status": "ok",
+            "version": __version__,
+            "tools": {
+                "photocraft": photocraft_info,
+                "darktable": darktable_info,
+                "lightcraft": lightcraft_info,
+            },
+            "compute": {
+                "local": local_compute,
+                "cloud": cloud_compute,
+            },
+            "mcp": {
+                "server_name": "portrait-craft",
+                "transports": ["stdio", "streamable-http"],
+                "tool_count": len(deps.tools.openai_tool_schemas()),
+            },
+        }
+
+    @api.get("/presets")
+    async def get_presets() -> dict[str, Any]:
+        return await deps.tools.list_presets()
+
+    @api.post("/inspect")
+    async def post_inspect(payload: InspectRequest) -> dict[str, Any]:
+        try:
+            return await deps.tools.inspect_folder(
+                folder=payload.folder,
+                recursive=payload.recursive,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @api.get("/inspect")
+    async def get_inspect(
+        folder: str = Query(...),
+        recursive: bool = Query(False),
+    ) -> dict[str, Any]:
+        try:
+            return await deps.tools.inspect_folder(folder=folder, recursive=recursive)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @api.post("/jobs", response_model=BatchJobStatus, status_code=202)
+    async def submit_job(payload: BatchRequest | SingleRetouchRequest) -> BatchJobStatus:
+        try:
+            if isinstance(payload, SingleRetouchRequest):
+                return await deps.job_manager.submit_single(payload)
+            return await deps.job_manager.submit_batch(payload)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, NotADirectoryError, IsADirectoryError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/jobs", response_model=list[BatchJobStatus])
+    async def list_jobs() -> list[BatchJobStatus]:
+        return deps.job_manager.list_jobs()
+
+    @api.get("/jobs/{job_id}", response_model=BatchJobStatus)
+    async def get_job(job_id: str) -> BatchJobStatus:
+        try:
+            return deps.job_manager.get_job(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.post("/jobs/{job_id}/cancel", response_model=BatchJobStatus)
+    async def cancel_job(job_id: str) -> BatchJobStatus:
+        try:
+            return await deps.job_manager.cancel_job(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.get("/files/preview")
+    async def preview_file(path: str = Query(...)) -> FileResponse:
+        try:
+            resolved = deps.path_guard.resolve_safe(path)
+            if deps.path_guard.read_roots or deps.path_guard.write_roots:
+                allowed = [*deps.path_guard.read_roots, *deps.path_guard.write_roots]
+                if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
+                    raise PathSecurityError(f"Preview path '{resolved}' outside allowed roots.")
+            if not resolved.is_file():
+                raise FileNotFoundError(f"File not found: {resolved}")
+            media_type, _ = mimetypes.guess_type(str(resolved))
+            return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.post("/editor/open")
+    async def open_editor(payload: OpenEditorRequest) -> dict[str, Any]:
+        try:
+            return await deps.tools.open_in_editor(payload.path)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.websocket("/ws/jobs/{job_id}")
+    async def ws_job_updates(websocket: WebSocket, job_id: str) -> None:
+        await websocket.accept()
+        try:
+            async for snapshot in deps.job_manager.subscribe(job_id):
+                await websocket.send_json(snapshot.model_dump(mode="json"))
+        except JobNotFoundError:
+            await websocket.send_json({"error": f"Unknown job_id: {job_id}"})
+        except WebSocketDisconnect:
+            return
+        finally:
+            with contextlib.suppress(RuntimeError):
+                await websocket.close()
+
+    @api.websocket("/ws/agent")
+    async def ws_agent(websocket: WebSocket) -> None:
+        await websocket.accept()
+        try:
+            while True:
+                raw_text = await websocket.receive_text()
+                try:
+                    parsed = json.loads(raw_text)
+                    if isinstance(parsed, dict):
+                        message = str(parsed.get("message", ""))
+                        history = parsed.get("history")
+                        session_id = parsed.get("session_id")
+                    else:
+                        message = str(parsed)
+                        history = None
+                        session_id = None
+                except json.JSONDecodeError:
+                    message = raw_text
+                    history = None
+                    session_id = None
+
+                async for event in deps.agent_runner.run(
+                    message,
+                    history=history,
+                    session_id=session_id,
+                ):
+                    await websocket.send_json(event.model_dump(mode="json"))
+        except WebSocketDisconnect:
+            return
+
+    return api
+
+
+app = create_app()

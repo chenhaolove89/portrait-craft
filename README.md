@@ -1,0 +1,142 @@
+# Portrait Craft
+
+Non-destructive, AI-assisted batch portrait retouching studio built around **PhotoCraft** (layered PSD composition) and **darktable** (RAW development), featuring a Python 3.12 FastAPI + FastMCP backend, pluggable local/cloud compute providers, a unified tool registry shared between external MCP clients and an in-app AI agent, and a Tauri 2 + React 18 desktop studio UI.
+
+## Core Principles
+
+- **Non-destructive by default**: Original RAW/JPEG files are never overwritten. `PathGuard` strictly refuses in-place writes (`output_dir == input_dir` or writing back to source files) and enforces optional `read_roots` / `write_roots` allowlists.
+- **Identity & child safety**: Built-in presets (`natural_family`, `child_safe`, `backlit_warm`) protect natural facial structure (`allow_liquify=False`, `allow_face_reshape=False`) and keep skin texture realistic.
+- **Layered handoff**: Pipelines assemble layered `.psd` documents alongside sRGB `.jpg`/`.png` exports and side-by-side before/after comparison proofs, ready to open directly in PhotoCraft.
+- **Unified Agent & MCP tools**: External MCP clients (Claude Desktop, Cursor, Antigravity, etc.) and the desktop app's native AI agent call the exact same `PortraitTools` service.
+
+## Architecture
+
+```
++------------------------------------------------------------------------------+
+|                         Tauri 2 + React 18 Desktop UI                        |
+|   Left: Batch Input, Presets, Compute Mode & Live Job Queue                  |
+|   Center: Before/After Proof Viewport & "Open in PhotoCraft"                 |
+|   Right: Native Agent Chat Drawer (/ws/agent), Health & MCP Status           |
++-----------------------------+--------------------------+---------------------+
+                              | REST + WebSocket         | External MCP Clients
+                              v (/jobs, /ws/jobs,        | (stdio / streamable-http)
+                     +--------+--------+                 v
+                     |   FastAPI App   |        +--------+--------+
+                     |  & Agent Runner |        | FastMCP Server  |
+                     +--------+--------+        +--------+--------+
+                              |                          |
+                              +------------+-------------+
+                                           |
+                                           v
+                     +---------------------+---------------------+
+                     |       Unified Tool Registry (PortraitTools)|
+                     | inspect_folder, list_presets, retouch_batch|
+                     | get_job_status, retouch_single, open_in_editor
+                     +---------------------+---------------------+
+                                           |
+                                           v
+                     +---------------------+---------------------+
+                     |         Backend Core & JobManager         |
+                     |  PathGuard | Presets | Pipeline | Jobs    |
+                     +-----------+--------------------+----------+
+                                 |                    |
+               +-----------------+--+              +--+------------------+
+               |  ComputeProvider   |              |    Tool Adapters    |
+               | - LocalCompute     |              | - PhotoCraftAdapter |
+               | - CloudCompute     |              | - DarktableAdapter  |
+               +--------------------+              | - LightCraftAdapter |
+                                                   +---------------------+
+```
+
+## Prerequisites
+
+### 1. Local Imaging Tools
+- **PhotoCraft** (layered PSD engine & editor):
+  - Default CLI path checked on Windows: `C:\Users\陈浩\AppData\Local\Programs\PhotoCraft\photocraft-cli.exe`
+  - Override with `PHOTOCRAFT_CLI=/path/to/photocraft-cli`
+- **darktable** (RAW 16-bit TIFF development):
+  - Default CLI path checked on Windows: `%LOCALAPPDATA%\Programs\darktable\bin\darktable-cli.exe`
+  - Override with `DARKTABLE_CLI=/path/to/darktable-cli`
+
+### 2. Runtimes
+- Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/)
+- Node.js `>= 20` and `npm`
+- Rust toolchain (`cargo`) for Tauri 2 native desktop compilation
+
+## Quickstart
+
+### Backend Setup & Verification
+
+```powershell
+cd backend
+uv sync --dev
+uv run pytest
+uv run portrait-craft doctor
+```
+
+### CLI Commands
+
+```powershell
+# Check local PhotoCraft, darktable, and compute provider readiness
+uv run portrait-craft doctor
+
+# Inspect a source folder without modifying anything
+uv run portrait-craft inspect D:\Photos\SampleShoot
+
+# Run a batch retouch job to a separate output directory
+uv run portrait-craft batch D:\Photos\SampleShoot D:\Exports\SampleShoot --preset child_safe --compute local
+
+# Start the FastAPI + WebSocket backend server (default 127.0.0.1:8765)
+uv run portrait-craft serve --host 127.0.0.1 --port 8765
+
+# Start the FastMCP server over stdio (with optional path guardrails)
+uv run portrait-craft mcp --read-root D:\Photos --write-root D:\Exports
+```
+
+### Desktop UI (`apps/desktop`)
+
+```powershell
+cd apps/desktop
+npm install
+npm run typecheck
+npm run build
+npm run tauri dev
+```
+
+## External MCP Client Configuration
+
+Example `mcpServers` configuration for stdio clients (Claude Desktop / Cursor / Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "portrait-craft": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "D:/portrait-craft/backend",
+        "run",
+        "portrait-craft",
+        "mcp",
+        "--read-root",
+        "D:/Photos",
+        "--write-root",
+        "D:/Exports"
+      ]
+    }
+  }
+}
+```
+
+## Cloud Compute Configuration (Optional)
+
+To route `compute_mode="cloud"` or `hybrid` stages to a remote inference service, configure environment variables (never hardcode tokens):
+
+- `PORTRAIT_CRAFT_CLOUD_URL`: Base URL of the remote inference endpoint
+- `PORTRAIT_CRAFT_CLOUD_TOKEN`: Bearer authentication token
+- `PORTRAIT_CRAFT_AGENT_BASE_URL` / `PORTRAIT_CRAFT_AGENT_API_KEY` / `PORTRAIT_CRAFT_AGENT_MODEL`: Optional OpenAI-compatible LLM endpoint for the native in-app agent (falls back to a deterministic offline tool-routing parser when unset).
+
+## License & Model Weight Separation
+
+- All source code in this repository is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
+- **No non-commercial AI model weights or proprietary binaries are bundled or committed** into this repository. Local ML backends (such as face landmarking, inpainting, color LUTs, or matting models) are decoupled behind the `ComputeProvider` interface and external runtime manifests/registries (`models/` is git-ignored). Users are responsible for reviewing and complying with the individual licenses of any third-party weights or external tools (`PhotoCraft`, `darktable`) they choose to install locally.

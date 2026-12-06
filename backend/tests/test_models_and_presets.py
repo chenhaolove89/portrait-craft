@@ -1,0 +1,69 @@
+"""Tests for Pydantic domain models and child-safe preset resolution."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from portrait_craft.core.models import (
+    AgentEvent,
+    BatchRequest,
+    ComputeMode,
+    RetouchStrengths,
+)
+from portrait_craft.core.presets import get_preset, list_presets, resolve_preset
+
+
+def test_builtin_presets_enforce_child_safe_defaults() -> None:
+    presets = list_presets()
+    names = [p.name for p in presets]
+    assert names == ["natural_family", "child_safe", "backlit_warm"]
+
+    for preset in presets:
+        assert preset.child_safe is True
+        assert preset.strengths.allow_liquify is False
+        assert preset.strengths.allow_face_reshape is False
+        assert preset.strengths.skin_smoothing <= 0.35
+
+    child_safe = get_preset("child_safe")
+    assert child_safe.strengths.skin_smoothing < get_preset("natural_family").strengths.skin_smoothing
+    assert child_safe.strengths.preserve_texture >= 0.90
+
+
+def test_resolve_preset_blocks_unsafe_overrides() -> None:
+    with pytest.raises(ValueError, match="forbids liquify or face reshape"):
+        resolve_preset("child_safe", {"allow_liquify": True})
+
+    with pytest.raises(ValueError, match="forbids liquify or face reshape"):
+        resolve_preset("natural_family", {"allow_face_reshape": True})
+
+    with pytest.raises(ValueError, match="skin_smoothing <="):
+        resolve_preset("child_safe", {"skin_smoothing": 0.75})
+
+    with pytest.raises(ValueError, match="Unknown strength override"):
+        resolve_preset("natural_family", {"nonexistent": 0.5})
+
+
+def test_resolve_preset_applies_safe_overrides_without_mutating_builtin() -> None:
+    resolved = resolve_preset(
+        "backlit_warm",
+        {"warmth_shift": 0.25, "shadow_lift": 0.5},
+        export_format="png",
+        create_psd=False,
+    )
+    assert resolved.strengths.warmth_shift == 0.25
+    assert resolved.strengths.shadow_lift == 0.5
+    assert resolved.export_format == "png"
+    assert resolved.create_psd is False
+    assert get_preset("backlit_warm").strengths.warmth_shift == 0.18
+
+
+def test_model_validation_bounds() -> None:
+    with pytest.raises(ValidationError):
+        RetouchStrengths(skin_smoothing=1.5)
+
+    req = BatchRequest(input_dir="in", output_dir="out")
+    assert req.compute_mode == ComputeMode.LOCAL
+
+    event = AgentEvent(event_type="assistant_delta", content="hello")
+    assert event.timestamp.tzinfo is not None
