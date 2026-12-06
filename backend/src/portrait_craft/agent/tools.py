@@ -1,0 +1,229 @@
+"""Unified tool service shared by FastMCP and the native in-app AgentRunner."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.core.jobs import JobManager
+from portrait_craft.core.models import BatchRequest, ComputeMode, SingleRetouchRequest
+from portrait_craft.core.pipeline import inspect_directory
+from portrait_craft.core.presets import list_presets as core_list_presets
+from portrait_craft.core.security import PathGuard
+
+
+class PortraitTools:
+    """Single source of truth for all Portrait Craft automation & agent tools."""
+
+    def __init__(
+        self,
+        *,
+        job_manager: JobManager,
+        photocraft: PhotoCraftAdapter,
+        path_guard: PathGuard,
+    ) -> None:
+        self.job_manager = job_manager
+        self.photocraft = photocraft
+        self.path_guard = path_guard
+
+    async def inspect_folder(self, folder: str, recursive: bool = False) -> dict[str, Any]:
+        """Inspect a folder read-only and return RAW/raster counts and file list."""
+        resolved = self.path_guard.validate_read_path(folder, must_exist=False)
+        inspection = inspect_directory(resolved, recursive=recursive)
+        return inspection.model_dump(mode="json")
+
+    async def list_presets(self) -> dict[str, Any]:
+        """List available non-destructive portrait retouching presets."""
+        presets = [preset.model_dump(mode="json") for preset in core_list_presets()]
+        return {"presets": presets, "count": len(presets)}
+
+    async def retouch_batch(
+        self,
+        input_dir: str,
+        output_dir: str,
+        preset: str = "natural_family",
+        compute_mode: str = "local",
+        create_psd: bool = True,
+        create_proof: bool = True,
+        export_format: str = "jpg",
+        recursive: bool = False,
+        max_images: int | None = None,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Queue a non-destructive batch portrait retouching job."""
+        request = BatchRequest(
+            input_dir=input_dir,
+            output_dir=output_dir,
+            preset=preset,
+            compute_mode=ComputeMode(compute_mode),
+            create_psd=create_psd,
+            create_proof=create_proof,
+            export_format="png" if export_format.lower() == "png" else "jpg",
+            recursive=recursive,
+            max_images=max_images,
+        )
+        job = await self.job_manager.submit_batch(request)
+        if wait:
+            job = await self.job_manager.wait_for_job(job.job_id)
+        return job.model_dump(mode="json")
+
+    async def get_job_status(self, job_id: str) -> dict[str, Any]:
+        """Fetch the live or final status snapshot for a job."""
+        job = self.job_manager.get_job(job_id)
+        return job.model_dump(mode="json")
+
+    async def retouch_single(
+        self,
+        input_path: str,
+        output_dir: str,
+        preset: str = "natural_family",
+        compute_mode: str = "local",
+        create_psd: bool = True,
+        create_proof: bool = True,
+        export_format: str = "jpg",
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Queue a non-destructive single-image portrait retouching job."""
+        request = SingleRetouchRequest(
+            input_path=input_path,
+            output_dir=output_dir,
+            preset=preset,
+            compute_mode=ComputeMode(compute_mode),
+            create_psd=create_psd,
+            create_proof=create_proof,
+            export_format="png" if export_format.lower() == "png" else "jpg",
+        )
+        job = await self.job_manager.submit_single(request)
+        if wait:
+            job = await self.job_manager.wait_for_job(job.job_id)
+        return job.model_dump(mode="json")
+
+    async def open_in_editor(self, path: str) -> dict[str, Any]:
+        """Open an exported PSD or raster file in the local PhotoCraft desktop editor."""
+        resolved = self.path_guard.resolve_safe(path)
+        if self.path_guard.write_roots or self.path_guard.read_roots:
+            allowed_roots = [*self.path_guard.write_roots, *self.path_guard.read_roots]
+            if not any(
+                resolved == root or resolved.is_relative_to(root)
+                for root in allowed_roots
+            ):
+                from portrait_craft.core.security import PathSecurityError
+
+                raise PathSecurityError(
+                    f"Editor target path '{resolved}' is outside configured allowed roots."
+                )
+        return self.photocraft.open_in_photocraft(Path(resolved))
+
+    def openai_tool_schemas(self) -> list[dict[str, Any]]:
+        """Return OpenAI-compatible function-calling schemas for the native agent loop."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "inspect_folder",
+                    "description": "Inspect a directory read-only and inventory RAW/raster portraits.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folder": {"type": "string"},
+                            "recursive": {"type": "boolean", "default": False},
+                        },
+                        "required": ["folder"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "list_presets",
+                    "description": "List available built-in child-safe portrait retouching presets.",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "retouch_batch",
+                    "description": (
+                        "Run a non-destructive batch retouching job from input_dir to a separate output_dir."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input_dir": {"type": "string"},
+                            "output_dir": {"type": "string"},
+                            "preset": {"type": "string", "default": "natural_family"},
+                            "compute_mode": {
+                                "type": "string",
+                                "enum": ["local", "cloud", "hybrid"],
+                                "default": "local",
+                            },
+                            "wait": {"type": "boolean", "default": False},
+                        },
+                        "required": ["input_dir", "output_dir"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_job_status",
+                    "description": "Get progress and results for a portrait retouching job.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"job_id": {"type": "string"}},
+                        "required": ["job_id"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "retouch_single",
+                    "description": "Retouch a single portrait file into a separate output directory.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "input_path": {"type": "string"},
+                            "output_dir": {"type": "string"},
+                            "preset": {"type": "string", "default": "natural_family"},
+                            "compute_mode": {
+                                "type": "string",
+                                "enum": ["local", "cloud", "hybrid"],
+                                "default": "local",
+                            },
+                            "wait": {"type": "boolean", "default": False},
+                        },
+                        "required": ["input_path", "output_dir"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "open_in_editor",
+                    "description": "Open a finished PSD or image in the PhotoCraft desktop editor.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            },
+        ]
+
+    async def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Execute a tool by name using validated JSON arguments."""
+        handlers = {
+            "inspect_folder": self.inspect_folder,
+            "list_presets": self.list_presets,
+            "retouch_batch": self.retouch_batch,
+            "get_job_status": self.get_job_status,
+            "retouch_single": self.retouch_single,
+            "open_in_editor": self.open_in_editor,
+        }
+        handler = handlers.get(name)
+        if handler is None:
+            raise ValueError(f"Unknown tool: {name}")
+        return await handler(**args)

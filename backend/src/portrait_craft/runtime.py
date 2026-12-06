@@ -1,0 +1,87 @@
+"""Application dependency container wiring core, compute, adapters, and agent tools."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from portrait_craft.adapters.darktable import DarktableAdapter
+from portrait_craft.adapters.lightcraft import LightCraftAdapter
+from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.agent.runner import AgentRunner
+from portrait_craft.agent.tools import PortraitTools
+from portrait_craft.compute.base import ComputeRegistry
+from portrait_craft.compute.cloud_provider import CloudComputeProvider
+from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.core.jobs import JobManager
+from portrait_craft.core.pipeline import RetouchPipeline
+from portrait_craft.core.security import PathGuard
+
+
+@dataclass
+class AppContainer:
+    """Central dependency bundle shared across FastAPI, FastMCP, and CLI."""
+
+    path_guard: PathGuard
+    local_compute: LocalComputeProvider
+    cloud_compute: CloudComputeProvider
+    compute_registry: ComputeRegistry
+    photocraft: PhotoCraftAdapter
+    darktable: DarktableAdapter
+    lightcraft: LightCraftAdapter
+    pipeline: RetouchPipeline
+    job_manager: JobManager
+    tools: PortraitTools
+    agent_runner: AgentRunner
+
+
+def create_container(
+    *,
+    read_roots: Iterable[str | Path] | None = None,
+    write_roots: Iterable[str | Path] | None = None,
+    photocraft: PhotoCraftAdapter | None = None,
+    darktable: DarktableAdapter | None = None,
+    lightcraft: LightCraftAdapter | None = None,
+    local_compute: LocalComputeProvider | None = None,
+    cloud_compute: CloudComputeProvider | None = None,
+) -> AppContainer:
+    """Build a wired Portrait Craft application container."""
+    guard = PathGuard(read_roots=read_roots, write_roots=write_roots)
+    local_provider = local_compute or LocalComputeProvider()
+    cloud_provider = cloud_compute or CloudComputeProvider()
+    registry = ComputeRegistry(
+        local_provider=local_provider,
+        cloud_provider=cloud_provider,
+    )
+    pc_adapter = photocraft or PhotoCraftAdapter()
+    dt_adapter = darktable or DarktableAdapter()
+    lc_adapter = lightcraft or LightCraftAdapter()
+
+    pipeline = RetouchPipeline(
+        compute_registry=registry,
+        photocraft=pc_adapter,
+        darktable=dt_adapter,
+        path_guard=guard,
+    )
+    job_manager = JobManager(pipeline=pipeline, path_guard=guard)
+    tools = PortraitTools(
+        job_manager=job_manager,
+        photocraft=pc_adapter,
+        path_guard=guard,
+    )
+    agent_runner = AgentRunner(tools=tools)
+
+    return AppContainer(
+        path_guard=guard,
+        local_compute=local_provider,
+        cloud_compute=cloud_provider,
+        compute_registry=registry,
+        photocraft=pc_adapter,
+        darktable=dt_adapter,
+        lightcraft=lc_adapter,
+        pipeline=pipeline,
+        job_manager=job_manager,
+        tools=tools,
+        agent_runner=agent_runner,
+    )
