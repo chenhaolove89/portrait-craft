@@ -5,23 +5,35 @@ import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import type { LocalEditorState } from "./components/LocalBrushControls";
 import {
   connectJobWebSocket,
+  connectTetherWebSocket,
   fetchHealth,
   fetchPresets,
   inspectFolder,
   listJobs,
+  listTetherSessions,
   openInPhotoCraft,
   previewEdits,
   submitBatchJob,
+  submitDeliveryJob,
+  startTetherSession,
+  stopTetherSession,
+  verifyDelivery,
 } from "./services/client";
+import { loadCulling, storeCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
+import type { CullFilter, CullingPatch } from "./services/culling";
 import { fromPreset } from "./services/recipes";
 import { updateLocalLayer } from "./services/local";
 import { useEditHistory } from "./services/useEditHistory";
 import { loadWorkspace, selectInspectedPreview, storeWorkspace } from "./services/workspace";
+import { inspectionFromSnapshot, mergeProjectCulling, mergeProjectHistories } from "./services/projectSnapshots";
+import type { ProjectRestoreResult } from "./types/project";
 import type {
   BatchJobStatus,
   BrushStroke,
   ComputeMode,
+  DeliveryItem,
+  DeliveryVerification,
   EditPreview,
   EditSettings,
   FaceRegion,
@@ -30,6 +42,8 @@ import type {
   ImageTaskResult,
   PresetConfig,
   RetouchStrengths,
+  TetherCapture,
+  TetherSession,
   WorkbenchRecipe,
 } from "./types/api";
 
@@ -234,7 +248,12 @@ export function App() {
   const [computeMode, setComputeMode] = useState<ComputeMode>(initialWorkspace?.compute_mode || "local");
   const [presets, setPresets] = useState<PresetConfig[]>(FALLBACK_PRESETS);
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
+  const [culling, setCulling] = useState(loadCulling);
+  const [cullFilter, setCullFilter] = useState<CullFilter>("all");
   const [jobs, setJobs] = useState<BatchJobStatus[]>([]);
+  const [deliveryVerification, setDeliveryVerification] = useState<DeliveryVerification | null>(null);
+  const [tetherSession, setTetherSession] = useState<TetherSession | null>(null);
+  const [tetherStarting, setTetherStarting] = useState(false);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [selectedResult, setSelectedResult] = useState<ImageTaskResult | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -263,8 +282,11 @@ export function App() {
   const previewRecipeRef = useRef<string | null>(null);
   const inspectionVersion = useRef(0);
   const jobSocketsRef = useRef<Record<string, WebSocket>>({});
+  const tetherSocketRef = useRef<WebSocket | null>(null);
+  const seenTetherCapturesRef = useRef(new Set<string>());
   const persistenceErrorShown = useRef(false);
   const persistenceTrimShown = useRef(false);
+  const cullingPersistenceErrorShown = useRef(false);
   const previewSource = previewPath || selectedResult?.source_path || "";
   const fallbackRecipeRef = useRef(initialRecipe);
   const {
@@ -278,6 +300,7 @@ export function App() {
     undo,
     redo,
     jump,
+    replaceHistories,
   } = useEditHistory(previewSource, fallbackRecipeRef.current, initialWorkspace?.histories ?? {});
   fallbackRecipeRef.current = recipe;
 
@@ -443,6 +466,21 @@ export function App() {
     discardPreview();
   }, [discardPreview, nonLocalRecipeSignature]);
 
+  const handleCull = useCallback((path: string, patch: CullingPatch) => {
+    setCulling((current) => updateCulling(current, path, patch));
+  }, []);
+
+  useEffect(() => {
+    try {
+      storeCulling(culling);
+    } catch {
+      if (!cullingPersistenceErrorShown.current) {
+        cullingPersistenceErrorShown.current = true;
+        setEditorFeedback("Culling decisions could not be saved. Keep this window open and free some browser storage.");
+      }
+    }
+  }, [culling]);
+
   useEffect(() => {
     try {
       const saved = storeWorkspace({
@@ -552,6 +590,92 @@ export function App() {
     return true;
   }, [agentPreview, commit, previewSource]);
 
+  const handleTetherCapture = useCallback(async (capture: TetherCapture, directory: string) => {
+    const requestId = ++inspectionVersion.current;
+    try {
+      const result = await inspectFolder(directory);
+      if (requestId !== inspectionVersion.current) return;
+      setInspection(result);
+      setPreviewPath(capture.imported_path);
+      discardPreview();
+      setEditorFeedback(`Captured and verified: ${capture.filename}. Camera files were not changed.`);
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "Unable to load the imported capture");
+    }
+  }, [discardPreview]);
+
+  const attachTether = useCallback((session: TetherSession) => {
+    setTetherSession(session);
+    tetherSocketRef.current?.close();
+    if (session.captured_count > 0) {
+      const requestId = ++inspectionVersion.current;
+      void inspectFolder(session.session_dir).then((result) => {
+        if (requestId === inspectionVersion.current) setInspection(result);
+      }).catch(() => {
+        // A capture directory may have been moved; the session state remains visible.
+      });
+    }
+    tetherSocketRef.current = connectTetherWebSocket(session.session_id, (update) => {
+      setTetherSession(update.session);
+      if (update.capture && !seenTetherCapturesRef.current.has(update.capture.capture_id)) {
+        seenTetherCapturesRef.current.add(update.capture.capture_id);
+        void handleTetherCapture(update.capture, update.session.session_dir);
+      } else if (update.event_type === "error") {
+        setEditorFeedback(update.message);
+      }
+    }, () => {
+      setTetherSession((current) => current?.status === "watching" ? {
+        ...current,
+        status: "error",
+        last_error: "Connection closed. Reconnect to confirm the capture session state.",
+      } : current);
+    });
+  }, [handleTetherCapture]);
+
+  useEffect(() => {
+    void listTetherSessions().then((sessions) => {
+      const watching = sessions.find((session) => session.status === "watching");
+      if (watching) attachTether(watching);
+    }).catch(() => {
+      // The ordinary offline backend state is already shown in the agent drawer.
+    });
+  }, [attachTether]);
+
+  useEffect(() => () => tetherSocketRef.current?.close(), []);
+
+  const handleStartTether = async (watchDir: string, sessionDir: string, recursiveWatch: boolean) => {
+    setTetherStarting(true);
+    setEditorFeedback(null);
+    try {
+      if (tetherSession?.status === "error") {
+        const sessions = await listTetherSessions();
+        const existing = sessions.find((session) => session.session_id === tetherSession.session_id);
+        if (existing) {
+          attachTether(existing);
+          return;
+        }
+      }
+      const session = await startTetherSession(watchDir, sessionDir, recursiveWatch);
+      attachTether(session);
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "Unable to start tethered capture");
+    } finally {
+      setTetherStarting(false);
+    }
+  };
+
+  const handleStopTether = async () => {
+    if (!tetherSession) return;
+    setTetherStarting(true);
+    try {
+      setTetherSession(await stopTetherSession(tetherSession.session_id));
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "Unable to stop tethered capture");
+    } finally {
+      setTetherStarting(false);
+    }
+  };
+
   const handleRunBatch = async () => {
     setIsSubmitting(true);
     setEditorFeedback(null);
@@ -584,6 +708,48 @@ export function App() {
     }
   };
 
+  const handleDelivery = async (items: DeliveryItem[]) => {
+    setIsSubmitting(true);
+    setEditorFeedback(null);
+    setDeliveryVerification(null);
+    discardPreview();
+    try {
+      const job = await submitDeliveryJob({
+        output_dir: outputDir,
+        items,
+        compute_mode: computeMode,
+      });
+      upsertJob(job);
+      setActiveJobId(job.job_id);
+      // Do not change the photo currently being edited when a delivery starts.
+      setSelectedResult(null);
+      const ws = connectJobWebSocket(job.job_id, upsertJob, () => {
+        delete jobSocketsRef.current[job.job_id];
+      });
+      jobSocketsRef.current[job.job_id]?.close();
+      jobSocketsRef.current[job.job_id] = ws;
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "Selection delivery submission failed");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleVerifyDelivery = async () => {
+    const job = jobs.find((candidate) => candidate.job_id === activeJobId);
+    if (!job?.delivery_manifest_path) return;
+    try {
+      const report = await verifyDelivery(job.job_id);
+      setDeliveryVerification(report);
+      setEditorFeedback(report.valid
+        ? `Delivery verified: ${report.checked_files} files match their SHA-256 checksums.`
+        : "Delivery verification failed. Review the reported files before handing them off.");
+    } catch (err) {
+      setDeliveryVerification(null);
+      setEditorFeedback(err instanceof Error ? err.message : "Delivery verification failed");
+    }
+  };
+
   const handleOpenInPhotoCraft = async (targetPath: string) => {
     try {
       const res = await openInPhotoCraft(targetPath);
@@ -592,6 +758,45 @@ export function App() {
       setEditorFeedback(err instanceof Error ? err.message : "Failed to launch PhotoCraft");
     }
   };
+
+  const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
+    if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
+    const { snapshot } = result;
+    const requestId = ++inspectionVersion.current;
+    restoredPreviewPending.current = true;
+    setInputDir(snapshot.input_dir);
+    setOutputDir(snapshot.output_dir);
+    setComputeMode(snapshot.compute_mode);
+    setPreviewPath(snapshot.selected_path || snapshot.images[0].source_path);
+    setSelectedResult(null);
+    setDeliveryVerification(null);
+    setCullFilter("all");
+    replaceHistories((current) => mergeProjectHistories(current, snapshot));
+    setCulling((current) => mergeProjectCulling(current, snapshot));
+    setInspection(inspectionFromSnapshot(snapshot));
+    setFaceRegions([]);
+    setBodyFaceIndices([]);
+    setSelectedFace(null);
+    setLocalEditorState((current) => ({ ...current, layerId: null, toolActive: false }));
+    discardPreview();
+    setEditorFeedback(`已恢复第 ${snapshot.version} 版，正在刷新图库…`);
+    try {
+      const inspected = await inspectFolder(snapshot.input_dir, recursive);
+      if (requestId !== inspectionVersion.current) return;
+      const restoredInspection = inspectionFromSnapshot(snapshot, inspected);
+      setInspection(restoredInspection);
+      setPreviewPath((current) => selectInspectedPreview(
+        current, restoredInspection.images.map((image) => image.path), true,
+      ));
+      restoredPreviewPending.current = false;
+      setEditorFeedback(`已恢复第 ${snapshot.version} 版；原图未修改，其他项目的本地历史已保留。`);
+    } catch (error) {
+      if (requestId === inspectionVersion.current) {
+        restoredPreviewPending.current = false;
+        setEditorFeedback(`版本已恢复，但图库刷新失败：${error instanceof Error ? error.message : "请重新检查目录"}`);
+      }
+    }
+  }, [discardPreview, recursive, replaceHistories]);
 
   const activeJob = jobs.find((j) => j.job_id === activeJobId) || null;
 
@@ -605,6 +810,10 @@ export function App() {
         computeMode={computeMode}
         presets={presets}
         inspection={inspection}
+        culling={culling}
+        histories={histories}
+        onRestoreProject={handleRestoreProject}
+        onNotice={setEditorFeedback}
         jobs={jobs}
         activeJobId={activeJobId}
         isSubmitting={isSubmitting}
@@ -661,6 +870,13 @@ export function App() {
         showClothingMask={showClothingMask}
         onLocalStroke={handleLocalStroke}
         selectedFace={selectedFace}
+        sourcePath={previewSource}
+        inspection={inspection}
+        culling={culling}
+        cullFilter={cullFilter}
+        onCullFilter={setCullFilter}
+        onCull={handleCull}
+        onPreviewPath={(path) => { setPreviewPath(path); discardPreview(); }}
         onSelectFace={setSelectedFace}
         onClosePreview={discardPreview}
         onSelectResult={(result) => {
@@ -669,6 +885,30 @@ export function App() {
           discardPreview();
         }}
         onOpenInPhotoCraft={(path) => void handleOpenInPhotoCraft(path)}
+        delivery={{
+          histories,
+          fallbackRecipe: recipe,
+          isSubmitting,
+          job: activeJob,
+          verification: deliveryVerification,
+          onExport: (items) => void handleDelivery(items),
+          onVerify: () => void handleVerifyDelivery(),
+          onApplyReview: (items) => {
+            setCulling((current) => items.reduce((updated, item) => updateCulling(
+              updated, item.source_path,
+              { rating: item.rating, flag: item.flag, comment: item.comment },
+            ), current));
+          },
+          onNotice: setEditorFeedback,
+        }}
+        tether={{
+          inputDir,
+          outputDir,
+          session: tetherSession,
+          isStarting: tetherStarting,
+          onStart: (watchDir, sessionDir, recursiveWatch) => void handleStartTether(watchDir, sessionDir, recursiveWatch),
+          onStop: () => void handleStopTether(),
+        }}
       />
 
       <RightAgentDrawer

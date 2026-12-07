@@ -2,11 +2,15 @@ import type {
   AgentEvent,
   BatchJobStatus,
   ComputeMode,
+  DeliveryItem,
+  DeliveryVerification,
   EditPreview,
   FolderInspection,
   HealthReport,
   LutAsset,
   PresetConfig,
+  TetherSession,
+  TetherUpdate,
   WorkbenchRecipe,
 } from "../types/api";
 
@@ -80,6 +84,21 @@ export function submitBatchJob(params: WorkbenchRecipe & {
   });
 }
 
+export function submitDeliveryJob(params: {
+  output_dir: string;
+  items: DeliveryItem[];
+  compute_mode: ComputeMode;
+}): Promise<BatchJobStatus> {
+  return requestJson<BatchJobStatus>("/deliveries", {
+    method: "POST",
+    body: JSON.stringify(params),
+  });
+}
+
+export function verifyDelivery(jobId: string): Promise<DeliveryVerification> {
+  return requestJson<DeliveryVerification>(`/deliveries/${encodeURIComponent(jobId)}/verify`);
+}
+
 export function previewEdits(inputPath: string, recipe: WorkbenchRecipe): Promise<EditPreview> {
   return requestJson<EditPreview>("/edit/preview", {
     method: "POST",
@@ -124,8 +143,9 @@ export function openInPhotoCraft(
   });
 }
 
-export function getPreviewUrl(filePath: string): string {
-  return `${getApiBaseUrl()}/files/preview?path=${encodeURIComponent(filePath)}`;
+export function getPreviewUrl(filePath: string, maxEdge?: number): string {
+  const size = maxEdge === undefined ? "" : `&max_edge=${maxEdge}`;
+  return `${getApiBaseUrl()}/files/preview?path=${encodeURIComponent(filePath)}${size}`;
 }
 
 export function connectJobWebSocket(
@@ -148,6 +168,41 @@ export function connectJobWebSocket(
   ws.onclose = () => {
     onClose?.();
   };
+  return ws;
+}
+
+export function startTetherSession(watchDir: string, sessionDir: string, recursive: boolean): Promise<TetherSession> {
+  return requestJson<TetherSession>("/tether/sessions", {
+    method: "POST",
+    body: JSON.stringify({ watch_dir: watchDir, session_dir: sessionDir, recursive }),
+  });
+}
+
+export function listTetherSessions(): Promise<TetherSession[]> {
+  return requestJson<TetherSession[]>("/tether/sessions");
+}
+
+export function stopTetherSession(sessionId: string): Promise<TetherSession> {
+  return requestJson<TetherSession>(`/tether/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function connectTetherWebSocket(
+  sessionId: string,
+  onUpdate: (update: TetherUpdate) => void,
+  onClose?: () => void,
+): WebSocket {
+  const ws = new WebSocket(`${toWsBaseUrl(getApiBaseUrl())}/ws/tether/${encodeURIComponent(sessionId)}`);
+  ws.onmessage = (event) => {
+    try {
+      const data = JSON.parse(event.data as string) as TetherUpdate;
+      if (data.session?.session_id) onUpdate(data);
+    } catch {
+      // Ignore malformed frames; a following session update can restore the view.
+    }
+  };
+  ws.onclose = () => onClose?.();
   return ws;
 }
 

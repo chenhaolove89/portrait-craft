@@ -278,9 +278,24 @@ export type JobState =
   | "failed"
   | "cancelled";
 
+export interface DeliveryItem {
+  input_path: string;
+  recipe: WorkbenchRecipe;
+  rating: number;
+  flag: "none" | "keep" | "reject";
+}
+
+export interface DeliveryVerification {
+  job_id: string;
+  manifest_path: string;
+  valid: boolean;
+  checked_files: number;
+  issues: string[];
+}
+
 export interface BatchJobStatus {
   job_id: string;
-  kind: "batch" | "single";
+  kind: "batch" | "single" | "selection";
   status: JobState;
   preset: string;
   compute_mode: ComputeMode;
@@ -294,6 +309,7 @@ export interface BatchJobStatus {
   current_file: string | null;
   results: ImageTaskResult[];
   error: string | null;
+  delivery_manifest_path: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -307,6 +323,36 @@ export interface FolderInspection {
   raster_count: number;
   images: Array<{ filename: string; path: string; is_raw: boolean }>;
   warnings: string[];
+}
+
+export interface TetherCapture {
+  capture_id: string;
+  filename: string;
+  source_path: string;
+  imported_path: string;
+  size_bytes: number;
+  sha256: string;
+  is_raw: boolean;
+  captured_at: string;
+}
+
+export interface TetherSession {
+  session_id: string;
+  status: "watching" | "stopped" | "error";
+  watch_dir: string;
+  session_dir: string;
+  recursive: boolean;
+  captured_count: number;
+  failed_count: number;
+  last_error: string | null;
+  created_at: string;
+}
+
+export interface TetherUpdate {
+  event_type: "session" | "capture" | "error" | "stopped";
+  session: TetherSession;
+  capture: TetherCapture | null;
+  message: string;
 }
 
 export interface ToolDoctorStatus {

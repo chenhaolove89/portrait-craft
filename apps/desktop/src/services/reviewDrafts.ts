@@ -1,0 +1,80 @@
+import type { ReviewFlag, ReviewPublicGallery, ReviewSelection } from "../types/review";
+
+export interface ReviewDraft {
+  clientName: string;
+  baseVersion: number;
+  selections: Record<string, ReviewSelection>;
+}
+
+function key(token: string, clientId: string): string {
+  return `portrait-craft.public-review.${token}.${clientId}`;
+}
+
+export function reviewClientId(token: string, storage = localStorage): string {
+  const storageKey = `portrait-craft.review-client.${token}`;
+  const id = crypto.randomUUID().replaceAll("-", "");
+  try {
+    const existing = storage.getItem(storageKey);
+    if (existing && /^[A-Za-z0-9_-]{16,64}$/.test(existing)) return existing;
+    storage.setItem(storageKey, id);
+  } catch {
+    // Keep a stable per-page identity even when browser storage is unavailable.
+  }
+  return id;
+}
+
+export function initialReviewDraft(gallery: ReviewPublicGallery): ReviewDraft {
+  return {
+    clientName: gallery.submission?.client_name || "",
+    baseVersion: gallery.submission?.version || 0,
+    selections: Object.fromEntries(gallery.images.map((image) => {
+      const submitted = gallery.submission?.selections.find((item) => item.image_id === image.image_id);
+      return [image.image_id, submitted || {
+        image_id: image.image_id,
+        rating: image.photographer_rating,
+        flag: image.photographer_flag,
+        comment: "",
+      }];
+    })),
+  };
+}
+
+export function loadReviewDraft(
+  token: string,
+  clientId: string,
+  gallery: ReviewPublicGallery,
+  storage = localStorage,
+): ReviewDraft {
+  const fallback = initialReviewDraft(gallery);
+  try {
+    const stored = JSON.parse(storage.getItem(key(token, clientId)) || "null") as Partial<ReviewDraft> | null;
+    if (!stored || typeof stored !== "object") return fallback;
+    const expected = new Set(gallery.images.map((image) => image.image_id));
+    const valid = stored.selections && Object.keys(stored.selections).length === expected.size &&
+      Object.values(stored.selections).every((item) => expected.has(item.image_id) &&
+        Number.isInteger(item.rating) && item.rating >= 0 && item.rating <= 5 &&
+        ["none", "keep", "reject"].includes(item.flag) && typeof item.comment === "string" && item.comment.length <= 2000);
+    if (!valid) return fallback;
+    return {
+      clientName: typeof stored.clientName === "string" ? stored.clientName.slice(0, 80) : fallback.clientName,
+      baseVersion: typeof stored.baseVersion === "number" && Number.isSafeInteger(stored.baseVersion) && stored.baseVersion >= 0
+        ? Math.floor(stored.baseVersion) : fallback.baseVersion,
+      selections: stored.selections as Record<string, ReviewSelection>,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function storeReviewDraft(
+  token: string,
+  clientId: string,
+  draft: ReviewDraft,
+  storage = localStorage,
+): void {
+  storage.setItem(key(token, clientId), JSON.stringify(draft));
+}
+
+export function selectionLabel(flag: ReviewFlag): string {
+  return flag === "keep" ? "保留" : flag === "reject" ? "排除" : "未标记";
+}

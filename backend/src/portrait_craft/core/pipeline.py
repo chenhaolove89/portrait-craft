@@ -295,6 +295,17 @@ class RetouchPipeline:
 
         return matte
 
+    async def source_preview(self, path: str | Path, max_edge: int = 1800) -> Image.Image:
+        """Decode a source and resize it without retouching or face analysis."""
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        if not 64 <= max_edge <= 2400:
+            raise ValueError("Preview long edge must be between 64 and 2400 pixels.")
+        with TemporaryDirectory(prefix="portrait-craft-source-preview-") as directory:
+            working_path, _ = await self._stage_raw_decode(source, Path(directory))
+            return read_working_srgb(working_path).resized(max_edge).to_image()
+
     async def render_preview(
         self,
         path: str,

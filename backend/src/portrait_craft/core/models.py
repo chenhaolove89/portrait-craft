@@ -196,6 +196,99 @@ class SingleRetouchRequest(ExportRecipe):
     compute_mode: ComputeMode = ComputeMode.LOCAL
 
 
+class DeliveryItem(BaseModel):
+    """One explicitly selected image, its culling decision, and its own recipe."""
+
+    input_path: str = Field(min_length=1, max_length=4096)
+    recipe: ExportRecipe = Field(default_factory=ExportRecipe)
+    rating: int = Field(default=0, ge=0, le=5)
+    flag: Literal["none", "keep", "reject"] = "none"
+
+
+class DeliveryRequest(BaseModel):
+    """Export a chosen set without replacing individual edits with one global preset."""
+
+    output_dir: str = Field(min_length=1, max_length=4096)
+    items: list[DeliveryItem] = Field(min_length=1, max_length=500)
+    compute_mode: ComputeMode = ComputeMode.LOCAL
+
+
+class DeliveryFile(BaseModel):
+    """Portable output locator and its integrity fingerprint."""
+
+    kind: Literal["export", "psd", "proof", "face_proof"]
+    relative_path: str
+    size_bytes: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class DeliveryManifestItem(BaseModel):
+    source_path: str
+    source_size_bytes: int | None = Field(default=None, ge=0)
+    source_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    rating: int = Field(ge=0, le=5)
+    flag: Literal["none", "keep", "reject"]
+    recipe: ExportRecipe
+    status: Literal["pending", "running", "succeeded", "failed"] = "pending"
+    outputs: list[DeliveryFile] = Field(default_factory=list)
+    error: str | None = None
+
+
+class DeliveryManifest(BaseModel):
+    schema_version: Literal[1] = 1
+    job_id: str
+    status: Literal["queued", "running", "completed", "partial_failed", "failed", "cancelled"]
+    created_at: datetime
+    updated_at: datetime
+    items: list[DeliveryManifestItem]
+
+
+class DeliveryVerification(BaseModel):
+    job_id: str
+    manifest_path: str
+    valid: bool
+    checked_files: int = 0
+    issues: list[str] = Field(default_factory=list)
+
+
+class TetherRequest(BaseModel):
+    """Watch a camera-software hot folder and import only newly arriving images."""
+
+    watch_dir: str = Field(min_length=1, max_length=4096)
+    session_dir: str = Field(min_length=1, max_length=4096)
+    recursive: bool = False
+
+
+class TetherCapture(BaseModel):
+    capture_id: str
+    filename: str
+    source_path: str
+    imported_path: str
+    size_bytes: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    is_raw: bool
+    captured_at: datetime
+
+
+class TetherSession(BaseModel):
+    session_id: str
+    status: Literal["watching", "stopped", "error"]
+    watch_dir: str
+    session_dir: str
+    recursive: bool = False
+    captured_count: int = 0
+    failed_count: int = 0
+    last_error: str | None = None
+    created_at: datetime
+
+
+class TetherUpdate(BaseModel):
+    event_type: Literal["session", "capture", "error", "stopped"]
+    session: TetherSession
+    capture: TetherCapture | None = None
+    message: str = ""
+
+
 class ImageFileInfo(BaseModel):
     """Inventory metadata for a discovered image file."""
 
@@ -256,7 +349,7 @@ class BatchJobStatus(BaseModel):
     """Live state snapshot for an asynchronous batch or single-image job."""
 
     job_id: str
-    kind: Literal["batch", "single"] = "batch"
+    kind: Literal["batch", "single", "selection"] = "batch"
     status: Literal[
         "queued",
         "running",
@@ -277,6 +370,7 @@ class BatchJobStatus(BaseModel):
     current_file: str | None = None
     results: list[ImageTaskResult] = Field(default_factory=list)
     error: str | None = None
+    delivery_manifest_path: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 

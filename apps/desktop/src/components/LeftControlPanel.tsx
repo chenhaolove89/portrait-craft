@@ -2,7 +2,10 @@ import { Cpu, Cloud, FolderSearch, Play, ShieldCheck, Layers } from "lucide-reac
 import { ColorMatchPanel } from "./ColorMatchPanel";
 import { EditWorkbench } from "./EditWorkbench";
 import { PresetLibrary } from "./PresetLibrary";
-import type { EditHistoryEntry } from "../services/workspace";
+import { ProjectVersionPanel } from "./ProjectVersionPanel";
+import type { CullingState } from "../services/culling";
+import type { EditHistoryEntry, ImageEditHistory } from "../services/workspace";
+import type { ProjectRestoreResult } from "../types/project";
 import type { LocalEditorState } from "./LocalBrushControls";
 import type {
   BatchJobStatus,
@@ -22,6 +25,10 @@ interface LeftControlPanelProps {
   computeMode: ComputeMode;
   presets: PresetConfig[];
   inspection: FolderInspection | null;
+  culling: CullingState;
+  histories: Record<string, ImageEditHistory>;
+  onRestoreProject: (result: ProjectRestoreResult) => Promise<void>;
+  onNotice: (message: string) => void;
   jobs: BatchJobStatus[];
   activeJobId: string | null;
   isSubmitting: boolean;
@@ -70,6 +77,10 @@ export function LeftControlPanel({
   computeMode,
   presets,
   inspection,
+  culling,
+  histories,
+  onRestoreProject,
+  onNotice,
   jobs,
   activeJobId,
   isSubmitting,
@@ -173,6 +184,13 @@ export function LeftControlPanel({
             )}
           </div>
         )}
+      </section>
+
+      <section className="section-card">
+        <ProjectVersionPanel inputDir={inputDir} outputDir={outputDir} computeMode={computeMode}
+          images={inspection?.images ?? []} culling={culling} histories={histories}
+          fallbackRecipe={recipe} previewPath={previewPath}
+          onRestore={onRestoreProject} onNotice={onNotice} />
       </section>
 
       <section className="section-card">

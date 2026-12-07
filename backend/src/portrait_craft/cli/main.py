@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -18,6 +19,7 @@ from portrait_craft.core.models import (
     ExportRecipe,
 )
 from portrait_craft.core.presets import parse_export_recipe
+from portrait_craft.core.security import is_loopback_host, resolve_admin_token_requirement
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -191,10 +193,28 @@ def serve(
         Path | None,
         typer.Option("--asset-dir", help="Managed LUT asset library (default: .portrait-craft/luts)"),
     ] = None,
+    require_admin_token: Annotated[
+        bool,
+        typer.Option(
+            "--require-admin-token", envvar="PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN",
+            help="Require the administrator token even for loopback and reverse-proxy requests",
+        ),
+    ] = False,
 ) -> None:
     """Start the FastAPI + WebSocket backend server."""
-    container = create_container(read_roots=read_root, write_roots=write_root, asset_dir=asset_dir)
-    fastapi_app = create_app(container=container)
+    requested_admin_token = (
+        True if not is_loopback_host(host) else (require_admin_token or None)
+    )
+    try:
+        admin_required = resolve_admin_token_requirement(
+            requested_admin_token, os.getenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN"),
+        )
+        container = create_container(
+            read_roots=read_root, write_roots=write_root, asset_dir=asset_dir,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    fastapi_app = create_app(container=container, require_admin_token=admin_required)
     uvicorn.run(fastapi_app, host=host, port=port)
 
 
