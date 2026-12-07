@@ -63,3 +63,39 @@ async def test_manual_clone_reaches_framed_preview_and_delivery_file(tmp_path: P
     np.testing.assert_array_equal(exported.rgb[60, 40], exported.rgb[60, 127])
     assert exported.rgb[60, 40, 0] > exported.rgb[10, 40, 0] + 0.3
     assert hashlib.sha256(source.read_bytes()).digest() == original
+
+
+def test_roi_clone_preserves_large_feathered_stroke_across_crop_boundary() -> None:
+    width, height = 640, 480
+    rng = np.random.default_rng(11)
+    source = rng.uniform(0.1, 0.85, size=(height, width, 3)).astype(np.float32)
+    source[:, :220, 0] = np.clip(source[:, :220, 0] + 0.15, 0.0, 1.0)
+    stroke = RepairStroke(
+        kind="clone",
+        source=(0.15, 0.45),
+        points=[(0.4, 0.4), (0.75, 0.7)],
+        size=0.35,
+        feather=1.0,
+        flow=0.75,
+    )
+    full_edited = apply_repairs(source, [stroke])
+
+    ox, oy, rw, rh = 240, 180, 160, 160
+    roi_input = source[oy:oy + rh, ox:ox + rw].copy()
+    roi_with_sample_source = apply_repairs(
+        roi_input,
+        [stroke],
+        full_size=(width, height),
+        origin=(ox, oy),
+        sample_source=source,
+    )
+    roi_with_provider = apply_repairs(
+        roi_input,
+        [stroke],
+        full_size=(width, height),
+        origin=(ox, oy),
+        sample_provider=lambda box, _idx: source[box[1]:box[3], box[0]:box[2]],
+    )
+    expected = full_edited[oy:oy + rh, ox:ox + rw]
+    np.testing.assert_allclose(roi_with_sample_source, expected, atol=1e-6)
+    np.testing.assert_allclose(roi_with_provider, expected, atol=1e-6)

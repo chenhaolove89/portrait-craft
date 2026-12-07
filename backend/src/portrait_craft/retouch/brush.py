@@ -62,30 +62,44 @@ def rasterize_brush(
     return (left, top, right, bottom), canvas
 
 
+def rasterize_brush_region(
+    stroke: BrushPath,
+    size: tuple[int, int],
+    region: Bounds,
+) -> tuple[Bounds, FloatMask] | None:
+    """Rasterize the full unclipped stroke for complete feather context, then slice to region."""
+    full_canvas = (0, 0, size[0], size[1])
+    full_bounds = stroke_bounds(stroke, size, full_canvas)
+    if full_bounds is None:
+        return None
+    ox0 = max(region[0], full_bounds[0])
+    oy0 = max(region[1], full_bounds[1])
+    ox1 = min(region[2], full_bounds[2])
+    oy1 = min(region[3], full_bounds[3])
+    if ox1 <= ox0 or oy1 <= oy0:
+        return None
+    raster = rasterize_brush(stroke, size, full_bounds)
+    if raster is None:
+        return None
+    (left, top, _, _), brush = raster
+    if (ox0, oy0, ox1, oy1) == full_bounds:
+        return full_bounds, brush
+    patch = brush[oy0 - top:oy1 - top, ox0 - left:ox1 - left]
+    return (ox0, oy0, ox1, oy1), patch
+
+
 def paint_mask(
     mask: FloatMask, strokes: list[BrushStroke], size: tuple[int, int],
     origin: tuple[int, int] = (0, 0),
 ) -> None:
     """Apply ordered paint and erase operations to a mask or a region of it."""
     x, y = origin
-    bounds = (x, y, x + mask.shape[1], y + mask.shape[0])
-    full_canvas = (0, 0, size[0], size[1])
+    region_bounds = (x, y, x + mask.shape[1], y + mask.shape[0])
     for stroke in strokes:
-        full_bounds = stroke_bounds(stroke, size, full_canvas)
-        if full_bounds is None:
-            continue
-        ox0 = max(bounds[0], full_bounds[0])
-        oy0 = max(bounds[1], full_bounds[1])
-        ox1 = min(bounds[2], full_bounds[2])
-        oy1 = min(bounds[3], full_bounds[3])
-        if ox1 <= ox0 or oy1 <= oy0:
-            continue
-        # Rasterize the unclipped stroke so feathered blur kernels see full context before slicing.
-        raster = rasterize_brush(stroke, size, full_bounds)
+        raster = rasterize_brush_region(stroke, size, region_bounds)
         if raster is None:
             continue
-        (left, top, _, _), brush = raster
-        patch = brush[oy0 - top:oy1 - top, ox0 - left:ox1 - left]
+        (ox0, oy0, ox1, oy1), patch = raster
         alpha = np.clip(patch * stroke.flow, 0, 1)
         region = mask[oy0 - y:oy1 - y, ox0 - x:ox1 - x]
         if stroke.mode == "erase":

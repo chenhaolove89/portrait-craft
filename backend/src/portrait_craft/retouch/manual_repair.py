@@ -8,7 +8,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.core.edit_settings import RepairStroke
-from portrait_craft.retouch.brush import Bounds, FloatMask, rasterize_brush, stroke_bounds
+from portrait_craft.retouch.brush import (
+    Bounds,
+    FloatMask,
+    rasterize_brush,
+    rasterize_brush_region,
+    stroke_bounds,
+)
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 
 FloatImage = NDArray[np.float32]
@@ -188,14 +194,14 @@ def apply_repairs(
                     iy0 - ny0:iy1 - ny0, ix0 - nx0:ix1 - nx0
                 ]
             else:
-                raster = rasterize_brush(stroke, (src_w, src_h), region)
+                raster = rasterize_brush_region(stroke, (src_w, src_h), region)
                 if raster is not None:
                     bounds, alpha = raster
                     local_bounds = (bounds[0] - ox, bounds[1] - oy, bounds[2] - ox, bounds[3] - oy)
                     _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
             continue
 
-        raster = rasterize_brush(stroke, (src_w, src_h), region)
+        raster = rasterize_brush_region(stroke, (src_w, src_h), region)
         if raster is None:
             continue
         bounds, alpha = raster
