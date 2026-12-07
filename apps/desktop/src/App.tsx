@@ -55,7 +55,12 @@ import { useSharedWorkspace } from "./services/useSharedWorkspace";
 import { useEditHistory } from "./services/useEditHistory";
 import { resolveWorkspaceRestoreAction, selectInspectedPreview } from "./services/workspace";
 import type { PersistedWorkspace } from "./services/workspace";
-import { inspectionFromSnapshot, mergeProjectCulling, mergeProjectHistories } from "./services/projectSnapshots";
+import {
+  inspectionFromSnapshot,
+  mergeProjectCulling,
+  mergeProjectHistories,
+  snapshotRestoreScope,
+} from "./services/projectSnapshots";
 import type { ProjectRestoreResult } from "./types/project";
 import type {
   BatchJobStatus,
@@ -1309,9 +1314,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
     const { snapshot } = result;
     const requestId = ++inspectionVersion.current;
+    const scope = snapshotRestoreScope(snapshot);
     restoredPreviewPending.current = true;
-    setImportScope("folder");
-    setImportedPaths([]);
+    setImportScope(scope.importScope);
+    setImportedPaths(scope.importedPaths);
     setInputDir(snapshot.input_dir);
     setOutputDir(snapshot.output_dir);
     setComputeMode(snapshot.compute_mode);
@@ -1331,7 +1337,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     discardPreview();
     setEditorFeedback(`已恢复第 ${snapshot.version} 版，正在刷新图库…`);
     try {
-      const inspected = await inspectFolder(snapshot.input_dir, recursive);
+      const inspected = scope.importScope === "paths"
+        ? await inspectPaths(scope.importedPaths, false)
+        : await inspectFolder(snapshot.input_dir, recursive);
       if (requestId !== inspectionVersion.current) return;
       const restoredInspection = inspectionFromSnapshot(snapshot, inspected);
       setInspection(restoredInspection);
