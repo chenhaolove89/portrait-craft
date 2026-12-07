@@ -389,13 +389,17 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }, []);
 
+  const hydrateContextRef = useRef({ commit, initialWorkspace, preset: recipe.preset });
+  hydrateContextRef.current = { commit, initialWorkspace, preset: recipe.preset };
+
   const hydrateBackendData = useCallback(() => {
     void fetchPresets()
       .then((loaded) => {
         if (loaded.length > 0) {
           setPresets(loaded);
-          if (!initialWorkspace && !loaded.some((preset) => preset.name === recipe.preset)) {
-            commit(fromPreset(loaded[0]), `Preset: ${loaded[0].display_name}`);
+          const ctx = hydrateContextRef.current;
+          if (!ctx.initialWorkspace && !loaded.some((preset) => preset.name === ctx.preset)) {
+            ctx.commit(fromPreset(loaded[0]), `Preset: ${loaded[0].display_name}`);
           }
         }
       })
@@ -410,7 +414,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       .catch(() => {
         // ignore initial offline state
       });
-  }, [commit, initialWorkspace, recipe.preset]);
+  }, []);
+
+  useEffect(() => () => {
+    Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -436,7 +444,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     return () => {
       active = false;
       if (timer !== undefined) window.clearTimeout(timer);
-      Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
     };
   }, [hydrateBackendData, refreshHealth]);
 
