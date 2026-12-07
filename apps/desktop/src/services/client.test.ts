@@ -6,17 +6,23 @@ describe("waitForNativeBackendReady", () => {
     const checkStatus = vi
       .fn()
       .mockResolvedValueOnce({ auto_started: true, managed_running: true, reachable: false })
-      .mockResolvedValueOnce({ auto_started: true, managed_running: true, reachable: false })
+      .mockResolvedValueOnce({ auto_started: true, managed_running: true, reachable: true })
       .mockResolvedValueOnce({ auto_started: true, managed_running: true, reachable: true });
+    const checkHealth = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true);
 
     const ready = await waitForNativeBackendReady({
       timeoutMs: 1000,
       pollIntervalMs: 5,
       checkStatus,
+      checkHealth,
     });
 
     expect(ready).toBe(true);
     expect(checkStatus).toHaveBeenCalledTimes(3);
+    expect(checkHealth).toHaveBeenCalledTimes(2);
   });
 
   it("stops immediately when no managed backend is starting", async () => {

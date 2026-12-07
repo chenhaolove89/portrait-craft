@@ -289,6 +289,93 @@ async def test_preview_cache_reuses_decoded_analysis_and_invalidates_on_change(t
     assert calls == 2
 
 
+async def test_preview_cache_invalidates_semantic_mattes_when_geometry_changes(
+    tmp_path: Path,
+) -> None:
+    subject_calls = 0
+    clothing_calls = 0
+
+    class _NoFace(FaceAnalyzer):
+        name = "no-face"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return []
+
+    class _CountingSubject:
+        backend_name = "counting-subject"
+
+        def matte(self, image: np.ndarray) -> np.ndarray:
+            nonlocal subject_calls
+            subject_calls += 1
+            return np.ones(image.shape[:2], dtype=np.float32)
+
+    class _CountingClothing:
+        available = True
+
+        def matte(self, image: np.ndarray, *, include_body_skin: bool = False) -> Any:
+            del include_body_skin
+            from portrait_craft.retouch.clothing import SemanticMatte
+
+            nonlocal clothing_calls
+            clothing_calls += 1
+            shape = image.shape[:2]
+            return SemanticMatte(
+                clothing=np.ones(shape, dtype=np.float32),
+                person=np.ones(shape, dtype=np.float32),
+                clothing_coverage=1.0,
+            )
+
+    source = tmp_path / "portrait.png"
+    Image.new("RGB", (120, 90), (140, 120, 110)).save(source)
+    local = LocalComputeProvider(
+        face_analyzer=_NoFace(),
+        body_analyzer=StaticBodyAnalyzer(),
+        clothing_segmenter=_CountingClothing(),  # type: ignore[arg-type]
+    )
+    local.subject_masker = _CountingSubject()  # type: ignore[assignment]
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[tmp_path / "out"],
+        local_compute=local,
+    )
+
+    from portrait_craft.core.edit_settings import ColorAdjustments, EditSettings
+
+    base_preset = get_preset("studio_portrait").model_copy(
+        update={
+            "adjustments": EditSettings(
+                subject=ColorAdjustments(exposure=0.1),
+                clothing=ColorAdjustments(exposure=0.1),
+            ),
+        }
+    )
+    await container.pipeline.render_preview_details(str(source), base_preset)
+    # Non-geometry color tweaks should reuse cached mattes.
+    color_tweaked = base_preset.model_copy(
+        update={
+            "adjustments": EditSettings(
+                subject=ColorAdjustments(exposure=0.25),
+                clothing=ColorAdjustments(exposure=0.2),
+            ),
+        }
+    )
+    await container.pipeline.render_preview_details(str(source), color_tweaked)
+    assert subject_calls == 1
+    assert clothing_calls == 1
+
+    # Enabling body geometry invalidates cached subject and clothing mattes.
+    warped = color_tweaked.model_copy(
+        update={
+            "strengths": color_tweaked.strengths.model_copy(
+                update={"allow_body_reshape": True, "waist_slim": 0.45},
+            ),
+        }
+    )
+    await container.pipeline.render_preview_details(str(source), warped)
+    assert subject_calls == 2
+    assert clothing_calls == 2
+
+
 def test_region_aware_color_match_transfers_subject_and_background_separately() -> None:
     ref = np.zeros((120, 120, 3), dtype=np.uint8)
     ref[:, :60] = (210, 150, 120)  # warm foreground

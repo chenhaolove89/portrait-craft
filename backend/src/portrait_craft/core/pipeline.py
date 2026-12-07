@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -265,7 +266,48 @@ class _PreviewCacheEntry:
     face_summary: FaceDetectionSummary
     analyzed_faces: list[AnalyzedFace]
     subject_matte: NDArray[np.float32] | None = None
+    subject_geometry_key: tuple[Any, ...] | None = None
     clothing_matte: SemanticMatte | None = None
+    clothing_geometry_key: tuple[Any, ...] | None = None
+
+
+def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
+    """Build a comparable key for retouch parameters that warp the subject silhouette."""
+    s = preset.strengths
+    face_warps = tuple(
+        (
+            edit.face_index,
+            edit.overrides.eye_size,
+            edit.overrides.nose_width,
+            edit.overrides.mouth_width,
+            edit.overrides.jaw_slim,
+            edit.overrides.head_scale,
+            edit.overrides.shoulder_width,
+            edit.overrides.waist_slim,
+            edit.overrides.arm_slim,
+            edit.overrides.hip_width,
+            edit.overrides.leg_slim,
+            edit.overrides.leg_length,
+        )
+        for edit in preset.face_edits
+    )
+    return (
+        s.allow_liquify,
+        s.allow_face_reshape,
+        s.allow_body_reshape,
+        s.eye_size,
+        s.nose_width,
+        s.mouth_width,
+        s.jaw_slim,
+        s.head_scale,
+        s.shoulder_width,
+        s.waist_slim,
+        s.arm_slim,
+        s.hip_width,
+        s.leg_slim,
+        s.leg_length,
+        face_warps,
+    )
 
 
 class RetouchPipeline:
@@ -409,14 +451,26 @@ class RetouchPipeline:
             if portrait_mask else None
         )
 
+        geometry_key = _geometry_signature(preset)
+
         def cached_subject_matte(image: RGBImage) -> NDArray[np.float32]:
-            if entry.subject_matte is None or entry.subject_matte.shape != image.shape[:2]:
+            if (
+                entry.subject_matte is None
+                or entry.subject_matte.shape != image.shape[:2]
+                or entry.subject_geometry_key != geometry_key
+            ):
                 entry.subject_matte = self.local_compute.subject_masker.matte(image)
+                entry.subject_geometry_key = geometry_key
             return entry.subject_matte
 
         def cached_clothing_matte(image: RGBImage) -> NDArray[np.float32]:
-            if entry.clothing_matte is None or entry.clothing_matte.clothing.shape != image.shape[:2]:
+            if (
+                entry.clothing_matte is None
+                or entry.clothing_matte.clothing.shape != image.shape[:2]
+                or entry.clothing_geometry_key != geometry_key
+            ):
                 entry.clothing_matte = self.local_compute.clothing_segmenter.matte(image)
+                entry.clothing_geometry_key = geometry_key
             if clothing_results is not None:
                 clothing_results.append(entry.clothing_matte)
             return entry.clothing_matte.clothing

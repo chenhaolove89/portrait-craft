@@ -30,19 +30,28 @@ export async function waitForNativeBackendReady(options?: {
   timeoutMs?: number;
   pollIntervalMs?: number;
   checkStatus?: () => Promise<NativeBackendStatus | null>;
+  checkHealth?: () => Promise<boolean>;
 }): Promise<boolean> {
   const timeoutMs = options?.timeoutMs ?? 8000;
   const pollIntervalMs = options?.pollIntervalMs ?? 180;
   const checkStatus = options?.checkStatus ?? (async () => (
     isTauri() ? invoke<NativeBackendStatus>("get_backend_status").catch(() => null) : null
   ));
+  const checkHealth = options?.checkHealth ?? (async () => {
+    try {
+      await fetchHealth();
+      return true;
+    } catch {
+      return false;
+    }
+  });
 
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const status = await checkStatus();
     if (!status) return false;
-    if (status.reachable) return true;
-    if (!status.auto_started && !status.managed_running) return false;
+    if (status.reachable && await checkHealth()) return true;
+    if (!status.auto_started && !status.managed_running && !status.reachable) return false;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
   }
