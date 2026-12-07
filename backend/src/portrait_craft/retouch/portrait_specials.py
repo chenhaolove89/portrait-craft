@@ -312,7 +312,7 @@ def reduce_eye_bags(
     sculpt_zone = np.maximum(wrinkle_zone * eff_wrinkle, trough_zone * eff_bag * 0.78)
     valley_zone = np.maximum(trough_zone * eff_bag * 0.85, wrinkle_zone * eff_wrinkle * 0.96)
     shadow_extra = (
-        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(eff_bag, 0.50) * 0.85
+        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(eff_bag, eff_wrinkle) * 0.85
         if eyeglass_shadow_mask is not None
         else np.zeros(shape, dtype=np.float32)
     )

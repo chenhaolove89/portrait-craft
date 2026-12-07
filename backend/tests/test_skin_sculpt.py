@@ -337,3 +337,37 @@ def test_smile_line_sculpt_zero_nasolabial_keeps_primary_fold_intact() -> None:
     px, py = int(round(float(p_upper[0][0]))), int(round(float(p_upper[0][1])))
     assert abs(float(edited[py, px].mean()) - float(image[py, px].mean())) < 3.5
     assert float(edited[cy, cx].mean()) > float(image[cy, cx].mean()) + 8.0
+
+
+def test_low_strength_edits_scale_eyeglass_shadow_and_texture_proportionally() -> None:
+    image, landmarks = _textured_face_image(480, seed=149)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+
+    cv2.ellipse(image, (175, 209), (44, 34), 0, 0, 360, (14, 12, 12), 5)
+    cv2.ellipse(image, (175, 230), (20, 4), 0, 0, 360, (142, 108, 96), -1)
+    guards = build_accessory_guards(image, landmarks, face.skin_mask)
+
+    tiny_eye = reduce_eye_bags(
+        image,
+        landmarks,
+        guards.working_skin_mask,
+        strength=0.02,
+        fine_wrinkle_strength=0.0,
+        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+        anatomy_protect_map=guards.anatomy_protect_mask,
+    )
+    assert abs(float(tiny_eye[230, 175].mean()) - float(image[230, 175].mean())) < 3.0
+
+    low_smooth = sculpt_skin_bands(
+        image,
+        guards.working_skin_mask,
+        face_width=260.0,
+        smooth_mid_strength=0.01,
+        wrinkle_strength=0.0,
+        preserve_texture=0.72,
+    )
+    fore_orig = image[88:124, 160:240].astype(np.float32)
+    fore_edit = low_smooth[88:124, 160:240].astype(np.float32)
+    high_orig = fore_orig - cv2.GaussianBlur(fore_orig, (0, 0), 1.0)
+    high_edit = fore_edit - cv2.GaussianBlur(fore_edit, (0, 0), 1.0)
+    assert float(np.std(high_edit)) >= float(np.std(high_orig)) * 0.92

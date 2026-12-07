@@ -906,13 +906,15 @@ def sculpt_skin_bands(
     clamp_ratio = np.clip(0.92 * erase_w, 0.0, 0.97)
     direct_ridge_damp = np.clip(erase_w * (0.35 + 0.65 * ridge_map) * 0.88, 0.0, 0.94)
     new_neg = (neg_val - excess_neg * clamp_ratio) * (1.0 - direct_ridge_damp)
-    new_h_l = np.where(band_h_l < 0.0, -new_neg * tex_keep, band_h_l * tex_keep)
+    active_tex_strength = np.clip(np.maximum(np.maximum(s_mid, erase_w), valley_w), 0.0, 1.0)
+    eff_tex_keep = 1.0 - (1.0 - tex_keep) * active_tex_strength
+    new_h_l = np.where(band_h_l < 0.0, -new_neg * eff_tex_keep, band_h_l * eff_tex_keep)
 
     suppressed_amount = np.maximum(0.0, new_h_l - band_h_l)
     if tau_h > 0.55 and float(np.max(suppressed_amount)) > 0.30:
         seed = int(round(face_width * 17.0) + shape[0] * 31 + shape[1] * 97)
         grain = _band_limited_pore_grain(shape, sigma_h, seed)
-        fill_weight = smoothstep(suppressed_amount, 0.30, 1.8) * np.clip(erase_w, 0.0, 1.0) * tex_keep
+        fill_weight = smoothstep(suppressed_amount, 0.30, 1.8) * np.clip(erase_w, 0.0, 1.0) * eff_tex_keep
         new_h_l += grain * (tau_h * 0.72) * fill_weight
 
     # --- Band M_fine: Smooth bumpy orange-peel skin & fine wrinkles ---
