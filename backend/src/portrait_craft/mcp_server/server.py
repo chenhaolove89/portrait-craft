@@ -36,6 +36,15 @@ def create_mcp_server(
         return await tools.list_presets()
 
     @mcp.tool()
+    async def prepare_edit(
+        input_path: str,
+        instruction: str,
+        recipe: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare a validated edit proposal for review; do not render or modify the source."""
+        return await tools.prepare_edit(input_path=input_path, instruction=instruction, recipe=recipe)
+
+    @mcp.tool()
     async def retouch_batch(
         input_dir: str,
         output_dir: str,

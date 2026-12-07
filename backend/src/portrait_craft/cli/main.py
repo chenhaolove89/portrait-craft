@@ -17,6 +17,7 @@ from portrait_craft.core.models import (
     ComputeMode,
     ExportRecipe,
 )
+from portrait_craft.core.presets import parse_export_recipe
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -111,18 +112,22 @@ def batch(
         bool,
         typer.Option("--protect-skin/--no-protect-skin"),
     ] = True,
+    asset_dir: Annotated[
+        Path | None,
+        typer.Option("--asset-dir", help="Managed LUT asset library (default: .portrait-craft/luts)"),
+    ] = None,
 ) -> None:
     """Run a non-destructive batch retouching job from the terminal."""
 
     try:
-        saved = ExportRecipe.model_validate_json(recipe.read_text(encoding="utf-8-sig")) if recipe else ExportRecipe()
+        saved = parse_export_recipe(recipe.read_text(encoding="utf-8-sig")) if recipe else ExportRecipe()
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc), param_hint="--recipe") from exc
     if bit_depth is not None and bit_depth not in {8, 16}:
         raise typer.BadParameter("PNG and TIFF bit depth must be 8 or 16.", param_hint="--bit-depth")
 
     async def _run() -> int:
-        container = create_container(read_roots=read_root, write_roots=write_root)
+        container = create_container(read_roots=read_root, write_roots=write_root, asset_dir=asset_dir)
         source = input_dir.expanduser().resolve(strict=False)
         destination = output_dir or source.parent / f"{source.name}_retouched"
         color_match = (
@@ -182,9 +187,13 @@ def serve(
         list[Path] | None,
         typer.Option("--write-root", help="Optional allowed write root(s)"),
     ] = None,
+    asset_dir: Annotated[
+        Path | None,
+        typer.Option("--asset-dir", help="Managed LUT asset library (default: .portrait-craft/luts)"),
+    ] = None,
 ) -> None:
     """Start the FastAPI + WebSocket backend server."""
-    container = create_container(read_roots=read_root, write_roots=write_root)
+    container = create_container(read_roots=read_root, write_roots=write_root, asset_dir=asset_dir)
     fastapi_app = create_app(container=container)
     uvicorn.run(fastapi_app, host=host, port=port)
 

@@ -19,6 +19,7 @@ from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.edit_settings import ColorAdjustments
 from portrait_craft.core.framing import Frame
+from portrait_craft.core.luts import CubeLUT, LutLibrary
 from portrait_craft.core.models import (
     ComputeMode,
     FaceDetectionSummary,
@@ -173,6 +174,19 @@ def build_facial_detail_proof(
     return canvas
 
 
+def _local_layers(preset: PresetConfig) -> list[LayerPlan]:
+    return [
+        LayerPlan(
+            name=layer.name,
+            kind="local_adjustment",
+            opacity=layer.opacity,
+            notes=f"{len(layer.strokes)} source-space brush strokes with feather and flow",
+        )
+        for layer in preset.adjustments.local_adjustments
+        if layer.visible and layer.strokes
+    ]
+
+
 def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
     layers: list[LayerPlan] = []
     if preset.adjustments.clothing != ColorAdjustments():
@@ -180,6 +194,13 @@ def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
             name="Clothing Tone & Color",
             kind="clothing_color",
             notes="MediaPipe clothes-class confidence matte; accessories excluded",
+        ))
+    if preset.adjustments.lut is not None and preset.adjustments.lut.strength > 0:
+        layers.append(LayerPlan(
+            name="Creative 3D LUT",
+            kind="creative_lut",
+            opacity=preset.adjustments.lut.strength,
+            notes="Locally managed .cube asset with tiled trilinear sRGB interpolation",
         ))
     if preset.adjustments.background_blur > 0:
         layers.append(LayerPlan(
@@ -231,16 +252,30 @@ class RetouchPipeline:
         photocraft: PhotoCraftAdapter,
         darktable: DarktableAdapter,
         path_guard: PathGuard,
+        lut_library: LutLibrary | None = None,
     ) -> None:
         self.compute_registry = compute_registry
         self.photocraft = photocraft
         self.darktable = darktable
         self.path_guard = path_guard
+        self.lut_library = lut_library
         local = compute_registry.local_provider
         self.local_compute = local if isinstance(local, LocalComputeProvider) else LocalComputeProvider()
 
+    def _selected_lut(self, preset: PresetConfig) -> CubeLUT | None:
+        settings = preset.adjustments.lut
+        if settings is None or settings.strength == 0:
+            return None
+        if self.lut_library is None:
+            raise ValueError("No LUT asset library is configured for this pipeline.")
+        try:
+            return self.lut_library.get(settings.asset_id)
+        except FileNotFoundError as exc:
+            raise ValueError("The selected LUT is not installed; import it or choose None.") from exc
+
     def validate_export_preset(self, preset: PresetConfig) -> None:
-        """Validate depth/format compatibility before starting an asynchronous job."""
+        """Validate local LUT assets and depth/format compatibility before starting a job."""
+        self._selected_lut(preset)
         if preset.export_format == "jpg" and preset.export_bit_depth != 8:
             raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
 
@@ -273,7 +308,7 @@ class RetouchPipeline:
         path: str,
         preset: PresetConfig,
     ) -> PreviewRender:
-        source = self.path_guard.validate_read_path(path, must_exist=True, expect_dir=False)
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
         with TemporaryDirectory(prefix="portrait-craft-preview-") as directory:
@@ -327,11 +362,13 @@ class RetouchPipeline:
     ) -> tuple[Image.Image, list[LayerPlan]]:
         retouched, layers = await provider.retouch_portrait(base, preset, faces)
         graded = await provider.color_grade(retouched, preset)
+        lut = self._selected_lut(preset)
         adjusted = apply_adjustments(
             graded,
             preset.adjustments,
             self.local_compute.subject_masker.matte,
             clothing_matte=self._clothing_matte(preset, clothing_results),
+            lut=lut,
         )
         if adjusted is not graded:
             layers = [
@@ -342,7 +379,7 @@ class RetouchPipeline:
                     notes="Global and masked color adjustments with image detail controls",
                 ),
             ]
-        return adjusted, [*layers, *_semantic_layers(preset)]
+        return adjusted, [*layers, *_semantic_layers(preset), *_local_layers(preset)]
 
     async def _render_precision(
         self,
@@ -353,6 +390,7 @@ class RetouchPipeline:
         clothing_results: list[SemanticMatte] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = self._clothing_matte(preset, clothing_results)
+        lut = self._selected_lut(preset)
         if isinstance(provider, LocalComputeProvider):
             retouched, layers = provider.retouch_precision(base, preset, faces)
             graded = provider.color_grade_precision(retouched, preset)
@@ -362,6 +400,7 @@ class RetouchPipeline:
                     preset.adjustments,
                     self.local_compute.subject_masker.matte,
                     clothing_matte=clothing_matte,
+                    lut=lut,
                 )
             )
             adjustments_changed = adjusted.rgb is not graded.rgb
@@ -378,6 +417,7 @@ class RetouchPipeline:
                 preset.adjustments,
                 self.local_compute.subject_masker.matte,
                 clothing_matte=clothing_matte,
+                lut=lut,
             )
             adjusted = base.apply_8bit_edit(view, adjusted_view)
             adjustments_changed = adjusted_view is not graded_view
@@ -390,7 +430,7 @@ class RetouchPipeline:
                     notes="Floating-point global and masked color/detail adjustments",
                 ),
             ]
-        return adjusted, [*layers, *_semantic_layers(preset)]
+        return adjusted, [*layers, *_semantic_layers(preset), *_local_layers(preset)]
 
     async def process_image(
         self,

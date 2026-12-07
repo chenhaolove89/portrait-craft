@@ -4,11 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.core.edit_intents import propose_recipe_changes
 from portrait_craft.core.jobs import JobManager
-from portrait_craft.core.models import BatchRequest, ComputeMode, SingleRetouchRequest
-from portrait_craft.core.pipeline import inspect_directory
+from portrait_craft.core.luts import LutLibrary
+from portrait_craft.core.models import (
+    BatchRequest,
+    ComputeMode,
+    ExportRecipe,
+    SingleRetouchRequest,
+)
+from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, inspect_directory
 from portrait_craft.core.presets import list_presets as core_list_presets
 from portrait_craft.core.security import PathGuard
 
@@ -22,14 +30,16 @@ class PortraitTools:
         job_manager: JobManager,
         photocraft: PhotoCraftAdapter,
         path_guard: PathGuard,
+        lut_library: LutLibrary | None = None,
     ) -> None:
         self.job_manager = job_manager
         self.photocraft = photocraft
         self.path_guard = path_guard
+        self.lut_library = lut_library
 
     async def inspect_folder(self, folder: str, recursive: bool = False) -> dict[str, Any]:
         """Inspect a folder read-only and return RAW/raster counts and file list."""
-        resolved = self.path_guard.validate_read_path(folder, must_exist=False)
+        resolved = self.path_guard.validate_readable_path(folder, must_exist=False)
         inspection = inspect_directory(resolved, recursive=recursive)
         return inspection.model_dump(mode="json")
 
@@ -123,6 +133,32 @@ class PortraitTools:
                 )
         return self.photocraft.open_in_photocraft(Path(resolved))
 
+    async def prepare_edit(
+        self,
+        input_path: str,
+        instruction: str,
+        recipe: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare a bounded recipe for actual desktop preview and explicit user confirmation."""
+        source = self.path_guard.validate_readable_path(input_path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        base = ExportRecipe.model_validate(recipe or {})
+        proposal, changes = propose_recipe_changes(base, instruction)
+        if proposal.adjustments and proposal.adjustments.lut and proposal.adjustments.lut.strength > 0:
+            if self.lut_library is None:
+                raise ValueError("No LUT asset library is configured.")
+            self.lut_library.get(proposal.adjustments.lut.asset_id)
+        return {
+            "kind": "portrait-craft.edit-proposal",
+            "version": 1,
+            "id": uuid4().hex,
+            "input_path": str(source),
+            "recipe": proposal.model_dump(mode="json"),
+            "changes": changes,
+            "requires_confirmation": True,
+        }
+
     def openai_tool_schemas(self) -> list[dict[str, Any]]:
         """Return OpenAI-compatible function-calling schemas for the native agent loop."""
         return [
@@ -147,6 +183,26 @@ class PortraitTools:
                     "name": "list_presets",
                     "description": "List available built-in child-safe portrait retouching presets.",
                     "parameters": {"type": "object", "properties": {}},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "prepare_edit",
+                    "description": (
+                        "Prepare a validated, non-geometric edit proposal for the current photo. "
+                        "The desktop renders the real preview; the user must explicitly apply it. "
+                        "Use the supplied instruction; the current path and recipe are injected locally."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "instruction": {"type": "string", "maxLength": 500},
+                            "input_path": {"type": "string"},
+                            "recipe": {"type": "object"},
+                        },
+                        "required": ["instruction"],
+                    },
                 },
             },
             {
@@ -232,6 +288,7 @@ class PortraitTools:
         handlers = {
             "inspect_folder": self.inspect_folder,
             "list_presets": self.list_presets,
+            "prepare_edit": self.prepare_edit,
             "retouch_batch": self.retouch_batch,
             "get_job_status": self.get_job_status,
             "retouch_single": self.retouch_single,

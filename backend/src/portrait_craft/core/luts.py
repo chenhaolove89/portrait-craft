@@ -1,0 +1,260 @@
+"""Validated, locally managed 3D .cube assets and tiled trilinear rendering."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+from numpy.typing import NDArray
+from pydantic import BaseModel, ConfigDict, Field
+
+MAX_CUBE_CHARACTERS = 8_000_000
+_ASSET_ID = re.compile(r"[0-9a-f]{64}")
+_RGB = tuple[float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class CubeLUT:
+    size: int
+    table: NDArray[np.float32]
+    domain_min: _RGB = (0.0, 0.0, 0.0)
+    domain_max: _RGB = (1.0, 1.0, 1.0)
+    title: str | None = None
+
+
+class LutAsset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    name: str = Field(min_length=1, max_length=100)
+    size: int = Field(ge=2, le=64)
+    title: str | None = Field(default=None, max_length=100)
+    domain_min: _RGB
+    domain_max: _RGB
+    created_at: str
+
+
+def _vector(parts: list[str], keyword: str) -> _RGB:
+    if len(parts) != 3:
+        raise ValueError(f"{keyword} requires exactly three finite numbers.")
+    try:
+        values = tuple(float(value) for value in parts)
+    except ValueError as exc:
+        raise ValueError(f"{keyword} requires exactly three finite numbers.") from exc
+    if not all(np.isfinite(values)):
+        raise ValueError(f"{keyword} requires exactly three finite numbers.")
+    return (values[0], values[1], values[2])
+
+
+def parse_cube(content: str) -> CubeLUT:
+    """Parse red-fastest 3D .cube data, with explicit input-domain mapping."""
+    if len(content) > MAX_CUBE_CHARACTERS:
+        raise ValueError("LUT files must not exceed 8 MB of UTF-8 text.")
+    size: int | None = None
+    domain_min = (0.0, 0.0, 0.0)
+    domain_max = (1.0, 1.0, 1.0)
+    domain_seen: set[str] = set()
+    input_range_seen = False
+    title: str | None = None
+    rows: list[list[float]] = []
+    for number, original in enumerate(content.lstrip("\ufeff").splitlines(), start=1):
+        line = original.partition("#")[0].strip()
+        if not line:
+            continue
+        keyword, _, arguments = line.partition(" ")
+        parts = arguments.split()
+        if keyword == "TITLE":
+            title = arguments.strip().strip('"').strip()[:100] or None
+        elif keyword == "LUT_3D_SIZE":
+            if size is not None or len(parts) != 1:
+                raise ValueError(f"Invalid or duplicate LUT_3D_SIZE on line {number}.")
+            try:
+                size = int(parts[0])
+            except ValueError as exc:
+                raise ValueError("LUT_3D_SIZE must be an integer.") from exc
+            if not 2 <= size <= 64:
+                raise ValueError("Only 3D LUT sizes between 2 and 64 are supported.")
+        elif keyword in {"DOMAIN_MIN", "DOMAIN_MAX", "LUT_3D_INPUT_RANGE"}:
+            if input_range_seen or keyword in domain_seen or (keyword == "LUT_3D_INPUT_RANGE" and domain_seen):
+                raise ValueError("Specify the LUT input domain only once.")
+            if keyword == "LUT_3D_INPUT_RANGE":
+                input_range_seen = True
+                if len(parts) != 6:
+                    raise ValueError("LUT_3D_INPUT_RANGE requires six finite numbers.")
+                domain_min = _vector(parts[:3], keyword)
+                domain_max = _vector(parts[3:], keyword)
+            elif keyword == "DOMAIN_MIN":
+                domain_seen.add(keyword)
+                domain_min = _vector(parts, keyword)
+            else:
+                domain_seen.add(keyword)
+                domain_max = _vector(parts, keyword)
+        elif keyword == "LUT_1D_SIZE":
+            raise ValueError("Only 3D .cube LUTs are supported; 1D LUTs cannot be imported.")
+        elif len(parts) == 2 or keyword[0].isdigit() or keyword[0] in {"+", "-", "."}:
+            row = _vector([keyword, *parts], f"LUT data on line {number}")
+            rows.append(list(row))
+        else:
+            raise ValueError(f"Unsupported .cube directive '{keyword}' on line {number}.")
+    if size is None:
+        raise ValueError("The .cube file has no LUT_3D_SIZE directive.")
+    if any(high <= low for low, high in zip(domain_min, domain_max, strict=True)):
+        raise ValueError("Every LUT input-domain maximum must exceed its minimum.")
+    if len(rows) != size**3:
+        raise ValueError(f"Expected {size**3} LUT data rows, found {len(rows)}.")
+    table = np.asarray(rows, dtype=np.float32).reshape(size, size, size, 3)
+    table.setflags(write=False)
+    return CubeLUT(size, table, domain_min, domain_max, title)
+
+
+def apply_lut_float(
+    rgb: NDArray[np.float32], lut: CubeLUT, strength: float = 1.0,
+) -> NDArray[np.float32]:
+    """Apply a tiled trilinear LUT in sRGB, blending against exact source samples."""
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or not np.all(np.isfinite(rgb)):
+        raise ValueError("LUT input must be a finite height × width × RGB float array.")
+    if not 0 <= strength <= 1 or not np.isfinite(strength):
+        raise ValueError("LUT strength must be between zero and one.")
+    source = np.clip(rgb.astype(np.float32), 0, 1)
+    if strength == 0:
+        return source
+    output = np.empty_like(source)
+    low = np.asarray(lut.domain_min, dtype=np.float32)
+    scale = (lut.size - 1) / (np.asarray(lut.domain_max, dtype=np.float32) - low)
+    table = lut.table.reshape(-1, 3)
+    for top in range(0, source.shape[0], 128):
+        tile = source[top : top + 128]
+        coordinates = np.clip((tile - low) * scale, 0, lut.size - 1)
+        lower = np.floor(coordinates).astype(np.int32)
+        fraction = (coordinates - lower).astype(np.float32)
+        upper = np.minimum(lower + 1, lut.size - 1)
+        r, g, b = lower.transpose(2, 0, 1)
+        ri, gi, bi = upper.transpose(2, 0, 1)
+        fr, fg, fb = fraction.transpose(2, 0, 1)[..., None]
+        # Adobe .cube serialization is r + N*g + N*N*b: red changes fastest.
+        base = r + lut.size * g + lut.size * lut.size * b
+        red_offset = ri - r
+        green_offset = (gi - g) * lut.size
+        blue_offset = (bi - b) * lut.size * lut.size
+        c000 = table[base]
+        c001 = table[base + blue_offset]
+        c010 = table[base + green_offset]
+        c011 = table[base + green_offset + blue_offset]
+        c100 = table[base + red_offset]
+        c101 = table[base + red_offset + blue_offset]
+        c110 = table[base + red_offset + green_offset]
+        c111 = table[base + red_offset + green_offset + blue_offset]
+        c00 = c000 * (1 - fb) + c001 * fb
+        c01 = c010 * (1 - fb) + c011 * fb
+        c10 = c100 * (1 - fb) + c101 * fb
+        c11 = c110 * (1 - fb) + c111 * fb
+        c0 = c00 * (1 - fg) + c01 * fg
+        c1 = c10 * (1 - fg) + c11 * fg
+        mapped = np.clip(c0 * (1 - fr) + c1 * fr, 0, 1)
+        output[top : top + 128] = tile + (mapped - tile) * strength
+    return output
+
+
+class LutLibrary:
+    """Hash-addressed .cube files under one managed root; no request paths are followed."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._cache: OrderedDict[str, CubeLUT] = OrderedDict()
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _validate_id(asset_id: str) -> None:
+        if not _ASSET_ID.fullmatch(asset_id):
+            raise ValueError("A LUT asset id must be a lowercase SHA-256 digest.")
+
+    def _path(self, asset_id: str, suffix: str) -> Path:
+        self._validate_id(asset_id)
+        return self.root / f"{asset_id}.{suffix}"
+
+    def _write_atomic(self, target: Path, payload: bytes) -> None:
+        temporary = self.root / f".{uuid.uuid4().hex}.tmp"
+        try:
+            with temporary.open("xb") as stream:
+                stream.write(payload)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def import_cube(self, content: str, name: str | None = None) -> LutAsset:
+        lut = parse_cube(content)
+        payload = content.encode("utf-8")
+        if len(payload) > MAX_CUBE_CHARACTERS:
+            raise ValueError("LUT files must not exceed 8 MB of UTF-8 text.")
+        asset_id = hashlib.sha256(payload).hexdigest()
+        asset = LutAsset(
+            id=asset_id,
+            name=(name or "").strip()[:100] or lut.title or "Untitled LUT",
+            size=lut.size,
+            title=lut.title,
+            domain_min=lut.domain_min,
+            domain_max=lut.domain_max,
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        with self._lock:
+            self.root.mkdir(parents=True, exist_ok=True)
+            cube_path = self._path(asset_id, "cube")
+            if cube_path.exists() and cube_path.read_bytes() != payload:
+                raise ValueError("The stored LUT no longer matches its content digest.")
+            if not cube_path.exists():
+                self._write_atomic(cube_path, payload)
+            self._write_atomic(
+                self._path(asset_id, "json"),
+                asset.model_dump_json(indent=2).encode("utf-8"),
+            )
+            self._cache[asset_id] = lut
+        return asset
+
+    def list(self) -> list[LutAsset]:
+        if not self.root.is_dir():
+            return []
+        assets: list[LutAsset] = []
+        for metadata_path in self.root.glob("*.json"):
+            if not _ASSET_ID.fullmatch(metadata_path.stem):
+                continue
+            try:
+                asset = LutAsset.model_validate_json(metadata_path.read_text(encoding="utf-8"))
+                if asset.id != metadata_path.stem or not self._path(asset.id, "cube").is_file():
+                    continue
+                assets.append(asset)
+            except (OSError, ValueError):
+                continue
+        return sorted(assets, key=lambda asset: (asset.name.casefold(), asset.id))
+
+    def get(self, asset_id: str) -> CubeLUT:
+        path = self._path(asset_id, "cube")
+        with self._lock:
+            cached = self._cache.get(asset_id)
+            if cached is not None:
+                self._cache.move_to_end(asset_id)
+                return cached
+            if not path.is_file():
+                raise FileNotFoundError("The selected LUT is not installed in this asset library.")
+            if path.stat().st_size > MAX_CUBE_CHARACTERS:
+                raise ValueError("The stored LUT exceeds the 8 MB limit.")
+            lut = parse_cube(path.read_text(encoding="utf-8-sig"))
+            self._cache[asset_id] = lut
+            while len(self._cache) > 4:
+                self._cache.popitem(last=False)
+            return lut
+
+    def delete(self, asset_id: str) -> bool:
+        path = self._path(asset_id, "cube")
+        with self._lock:
+            existed = path.is_file()
+            path.unlink(missing_ok=True)
+            self._path(asset_id, "json").unlink(missing_ok=True)
+            self._cache.pop(asset_id, None)
+            return existed

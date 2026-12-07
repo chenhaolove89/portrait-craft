@@ -15,6 +15,7 @@ from portrait_craft.compute.base import ComputeRegistry
 from portrait_craft.compute.cloud_provider import CloudComputeProvider
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.jobs import JobManager
+from portrait_craft.core.luts import LutLibrary
 from portrait_craft.core.pipeline import RetouchPipeline
 from portrait_craft.core.security import PathGuard
 
@@ -31,6 +32,7 @@ class AppContainer:
     darktable: DarktableAdapter
     lightcraft: LightCraftAdapter
     pipeline: RetouchPipeline
+    lut_library: LutLibrary
     job_manager: JobManager
     tools: PortraitTools
     agent_runner: AgentRunner
@@ -45,6 +47,7 @@ def create_container(
     lightcraft: LightCraftAdapter | None = None,
     local_compute: LocalComputeProvider | None = None,
     cloud_compute: CloudComputeProvider | None = None,
+    asset_dir: str | Path | None = None,
 ) -> AppContainer:
     """Build a wired Portrait Craft application container."""
     guard = PathGuard(read_roots=read_roots, write_roots=write_roots)
@@ -58,17 +61,20 @@ def create_container(
     dt_adapter = darktable or DarktableAdapter()
     lc_adapter = lightcraft or LightCraftAdapter()
 
+    lut_library = LutLibrary(Path(asset_dir) if asset_dir else Path.cwd() / ".portrait-craft" / "luts")
     pipeline = RetouchPipeline(
         compute_registry=registry,
         photocraft=pc_adapter,
         darktable=dt_adapter,
         path_guard=guard,
+        lut_library=lut_library,
     )
     job_manager = JobManager(pipeline=pipeline, path_guard=guard)
     tools = PortraitTools(
         job_manager=job_manager,
         photocraft=pc_adapter,
         path_guard=guard,
+        lut_library=lut_library,
     )
     agent_runner = AgentRunner(tools=tools)
 
@@ -81,6 +87,7 @@ def create_container(
         darktable=dt_adapter,
         lightcraft=lc_adapter,
         pipeline=pipeline,
+        lut_library=lut_library,
         job_manager=job_manager,
         tools=tools,
         agent_runner=agent_runner,

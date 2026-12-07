@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from portrait_craft.core.edit_settings import ColorAdjustments, DetailAdjustments, EditSettings
+from portrait_craft.core.luts import CubeLUT, apply_lut_float
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.tonal_math import (
     lab_to_rgb,
@@ -61,6 +62,7 @@ def _adjust_hsl(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
         hue += influence * band.hue
         light += 0.32 * influence * band.lightness
         saturation += 0.65 * influence * band.saturation
+
     saturation *= 1 + settings.saturation + 0.7 * settings.vibrance * (1 - saturation)
     np.mod(hue, 360, out=hue)
     np.clip(light, 0, 1, out=light)
@@ -179,6 +181,7 @@ def _apply_adjustment_array(
     settings: EditSettings,
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None,
+    lut: CubeLUT | None,
 ) -> np.ndarray:
     graded = _adjust_color(rgb, settings.color)
     matte: NDArray[np.float32] | None = None
@@ -201,20 +204,33 @@ def _apply_adjustment_array(
         if analysis_view is None:
             analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
         graded = _adjust_clothing(graded, settings.clothing, clothing_matte(analysis_view))
+    if settings.lut is not None and settings.lut.strength > 0:
+        if lut is None:
+            raise ValueError("A validated 3D LUT is required for the selected creative look.")
+        if rgb.dtype == np.float32:
+            graded = apply_lut_float(graded, lut, settings.lut.strength)
+        else:
+            graded = np.rint(
+                apply_lut_float(graded.astype(np.float32) / 255, lut, settings.lut.strength) * 255
+            ).astype(np.uint8)
     if settings.background_blur > 0:
         if matte is None:
             if analysis_view is None:
                 analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
         graded = _blur_background(graded, matte, settings.background_blur)
-    return _adjust_detail(graded, settings.detail)
+    from portrait_craft.retouch.local_masks import apply_local_adjustments
+
+    return apply_local_adjustments(_adjust_detail(graded, settings.detail), settings.local_adjustments)
 
 
 def _is_neutral(settings: EditSettings) -> bool:
     return (
         settings.color == settings.subject == settings.background == settings.clothing == _NEUTRAL_COLOR
         and settings.background_blur == 0
+        and (settings.lut is None or settings.lut.strength == 0)
         and settings.detail == _NEUTRAL_DETAIL
+        and not settings.local_adjustments
     )
 
 
@@ -224,12 +240,13 @@ def apply_adjustments(
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    lut: CubeLUT | None = None,
 ) -> Image.Image:
     if _is_neutral(settings):
         return image
     rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
     return Image.fromarray(
-        _apply_adjustment_array(rgb, settings, subject_matte, clothing_matte)
+        _apply_adjustment_array(rgb, settings, subject_matte, clothing_matte, lut)
     )
 
 
@@ -239,10 +256,11 @@ def apply_adjustments_float(
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    lut: CubeLUT | None = None,
 ) -> NDArray[np.float32]:
     """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
     if _is_neutral(settings):
         return image
     return _apply_adjustment_array(
-        image, settings, subject_matte, clothing_matte
+        image, settings, subject_matte, clothing_matte, lut
     ).astype(np.float32)

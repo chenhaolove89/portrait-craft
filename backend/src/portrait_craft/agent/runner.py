@@ -11,12 +11,16 @@ from typing import Any
 import httpx
 
 from portrait_craft.agent.tools import PortraitTools
-from portrait_craft.core.models import AgentEvent
+from portrait_craft.core.models import AgentEditContext, AgentEvent
 
 SYSTEM_PROMPT = (
     "You are Portrait Craft Studio Assistant. You help photographers inspect portrait folders, "
     "select non-destructive child-safe presets, launch batch/single retouching jobs using local "
     "or cloud compute, monitor job progress, and open layered PSD outputs in PhotoCraft. "
+    "For current-image adjustments, call prepare_edit with only the user's instruction. Its path "
+    "and recipe come from the trusted desktop context, never from invented paths. It prepares a "
+    "recipe for actual desktop preview and explicit confirmation; do not claim to have inspected "
+    "pixels or applied an edit. Do not enable face/body geometry or generative replacement. "
     "Never recommend overwriting camera originals."
 )
 
@@ -67,6 +71,7 @@ class AgentRunner:
         *,
         history: list[dict[str, Any]] | None = None,
         session_id: str | None = None,
+        edit_context: AgentEditContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Execute a user prompt through the LLM tool loop or deterministic offline parser."""
         prompt = message.strip()
@@ -83,11 +88,14 @@ class AgentRunner:
                 prompt,
                 history=history,
                 session_id=session_id,
+                edit_context=edit_context,
             ):
                 yield event
             return
 
-        async for event in self._run_offline_fallback(prompt, session_id=session_id):
+        async for event in self._run_offline_fallback(
+            prompt, session_id=session_id, edit_context=edit_context,
+        ):
             yield event
 
     async def _execute_tool_and_emit(
@@ -95,18 +103,32 @@ class AgentRunner:
         tool_name: str,
         tool_args: dict[str, Any],
         session_id: str | None,
+        edit_context: AgentEditContext | None = None,
     ) -> tuple[dict[str, Any], list[AgentEvent]]:
+        dispatch_args = tool_args
+        emitted_args = tool_args
+        if tool_name == "prepare_edit":
+            instruction = tool_args.get("instruction")
+            emitted_args = {"instruction": instruction if isinstance(instruction, str) else ""}
+            if edit_context is None:
+                dispatch_args = {}
+            else:
+                dispatch_args = {
+                    **emitted_args,
+                    "input_path": edit_context.input_path,
+                    "recipe": edit_context.recipe.model_dump(mode="json"),
+                }
         events: list[AgentEvent] = [
             AgentEvent(
                 event_type="tool_call",
                 tool_name=tool_name,
-                tool_args=tool_args,
+                tool_args=emitted_args,
                 content=f"Calling {tool_name}",
                 session_id=session_id,
             )
         ]
         try:
-            result = await self.tools.dispatch(tool_name, tool_args)
+            result = await self.tools.dispatch(tool_name, dispatch_args)
             events.append(
                 AgentEvent(
                     event_type="tool_result",
@@ -135,6 +157,7 @@ class AgentRunner:
         prompt: str,
         *,
         session_id: str | None,
+        edit_context: AgentEditContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Deterministic offline parser for testing and no-API-key desktop operation."""
         lower = prompt.lower()
@@ -262,12 +285,31 @@ class AgentRunner:
             yield AgentEvent(event_type="done", content="done", session_id=session_id)
             return
 
+        if edit_context is not None and lower not in {"help", "commands", "?", "帮助"}:
+            result, events = await self._execute_tool_and_emit(
+                "prepare_edit", {"instruction": prompt}, session_id, edit_context,
+            )
+            for ev in events:
+                yield ev
+            if "error" in result:
+                reply = f"Could not prepare this edit: {result['error']}"
+            else:
+                reply = (
+                    "Edit proposal: " + "; ".join(result.get("changes", [])) +
+                    ". Review the actual preview, then choose Apply to add it to undo history."
+                )
+            yield AgentEvent(event_type="assistant_delta", content=reply, session_id=session_id)
+            yield AgentEvent(event_type="done", content="done", session_id=session_id)
+            return
+
         yield AgentEvent(
             event_type="assistant_delta",
             content=(
                 "Offline assistant ready (no LLM API key configured). Try commands like "
                 "'list presets', 'inspect <folder>', 'retouch batch <input_dir> <output_dir> "
-                "using child_safe', 'job status <job_id>', or 'open <psd_path>'."
+                "using child_safe', 'job status <job_id>', or 'open <psd_path>'. With a photo "
+                "selected, try 'brighten, warm up, smooth skin and slightly blur the background' "
+                "or '提亮、暖一点、柔肤，稍微背景虚化'."
             ),
             session_id=session_id,
         )
@@ -279,6 +321,7 @@ class AgentRunner:
         *,
         history: list[dict[str, Any]] | None,
         session_id: str | None,
+        edit_context: AgentEditContext | None = None,
     ) -> AsyncIterator[AgentEvent]:
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         if history:
@@ -327,14 +370,21 @@ class AgentRunner:
                         name,
                         parsed_args,
                         session_id,
+                        edit_context,
                     )
                     for ev in events:
                         yield ev
+                    model_result = result
+                    if name == "prepare_edit" and isinstance(result.get("recipe"), dict):
+                        model_result = {key: value for key, value in result.items() if key != "recipe"}
+                        model_result["recipe"] = (
+                            "Validated recipe returned directly to the desktop; no pixel data available."
+                        )
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": tc["id"],
-                            "content": json.dumps(result),
+                            "content": json.dumps(model_result),
                         }
                     )
 

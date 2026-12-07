@@ -43,10 +43,15 @@ class PathGuard:
         *,
         must_exist: bool = False,
         expect_dir: bool | None = None,
+        include_write_roots: bool = False,
     ) -> Path:
         """Validate a read path against read_roots and optional existence checks."""
         resolved = self.resolve_safe(raw_path)
-        if self.read_roots and not _is_within_any(resolved, self.read_roots):
+        allowed_roots = [
+            *self.read_roots,
+            *(self.write_roots if include_write_roots else []),
+        ]
+        if allowed_roots and not _is_within_any(resolved, allowed_roots):
             raise PathSecurityError(
                 f"Read path '{resolved}' is outside allowed read_roots: {self.read_roots}"
             )
@@ -57,6 +62,21 @@ class PathGuard:
         if expect_dir is False and resolved.exists() and not resolved.is_file():
             raise IsADirectoryError(f"Expected file but got directory: {resolved}")
         return resolved
+
+    def validate_readable_path(
+        self,
+        raw_path: str | Path,
+        *,
+        must_exist: bool = False,
+        expect_dir: bool | None = None,
+    ) -> Path:
+        """Read camera originals or explicitly managed output/capture files, never other paths."""
+        return self.validate_read_path(
+            raw_path,
+            must_exist=must_exist,
+            expect_dir=expect_dir,
+            include_write_roots=True,
+        )
 
     def validate_write_path(self, raw_path: str | Path) -> Path:
         """Validate a write path against configured write_roots."""
@@ -73,7 +93,7 @@ class PathGuard:
         output_dir: str | Path,
     ) -> tuple[Path, Path]:
         """Validate batch input/output directories and refuse in-place overwrites."""
-        src = self.validate_read_path(input_dir, must_exist=True, expect_dir=True)
+        src = self.validate_readable_path(input_dir, must_exist=True, expect_dir=True)
         dst = self.validate_write_path(output_dir)
 
         if dst == src or dst.is_relative_to(src):
@@ -89,7 +109,7 @@ class PathGuard:
         output_dir: str | Path,
     ) -> tuple[Path, Path]:
         """Validate single-image input file and output directory without in-place writes."""
-        src = self.validate_read_path(input_file, must_exist=True, expect_dir=False)
+        src = self.validate_readable_path(input_file, must_exist=True, expect_dir=False)
         dst = self.validate_write_path(output_dir)
 
         if dst == src.parent or dst.is_relative_to(src.parent):
