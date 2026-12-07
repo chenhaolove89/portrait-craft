@@ -3,6 +3,7 @@ import {
   appendStrokePoint,
   createLocalLayer,
   normalizeLocalLayers,
+  resolveBrushCanvasActive,
   resolveLocalBrushToolActive,
   updateLocalLayer,
 } from "./local";
@@ -85,5 +86,22 @@ describe("local adjustment recipes", () => {
       idleBrush,
       false,
     )).toBe(true);
+  });
+
+  it("suspends painting and clone source picking while Space pan or drag pan is active", () => {
+    const base = {
+      panKeyActive: false,
+      isPanning: false,
+      repairActive: true,
+      canRepair: true,
+      localActive: false,
+      localLayerVisible: true,
+      localStrokeCount: 0,
+    };
+    expect(resolveBrushCanvasActive(base)).toBe(true);
+    expect(resolveBrushCanvasActive({ ...base, panKeyActive: true })).toBe(false);
+    expect(resolveBrushCanvasActive({ ...base, isPanning: true })).toBe(false);
+    expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true })).toBe(true);
+    expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true, panKeyActive: true })).toBe(false);
   });
 });

@@ -3,6 +3,7 @@ import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, Wheel
 import { Eye, Hand, Image as ImageIcon, MoveHorizontal, RefreshCw, ScanFace, Users, Zap } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
 import { parseDroppedUriList } from "../services/fileDrop";
+import { resolveBrushCanvasActive } from "../services/local";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
 import {
@@ -600,7 +601,15 @@ export function CenterViewport({
                       strokes={!repairActive && localLayer?.visible ? localLayer.strokes : undefined}
                       opacity={repairActive ? 1 : localLayer?.opacity}
                       brush={repairActive ? repairEditor.brush : localEditorState.brush}
-                      active={repairActive ? canRepair : localActive && !!localLayer.visible && localLayer.strokes.length < 64}
+                      active={resolveBrushCanvasActive({
+                        panKeyActive,
+                        isPanning,
+                        repairActive,
+                        canRepair,
+                        localActive,
+                        localLayerVisible: !!localLayer?.visible,
+                        localStrokeCount: localLayer?.strokes.length ?? 0,
+                      })}
                       showMask={repairActive ? repairEditor.showMask : localEditorState.showMask}
                       cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                       onPickSource={tool === "clone" ? onPickCloneSource : undefined}

@@ -129,3 +129,18 @@ export function resolveLocalBrushToolActive(
   }
   return undefined;
 }
+
+/** Suspends brush and clone-source pointer capture while Space pan or active drag-pan is engaged. */
+export function resolveBrushCanvasActive(params: {
+  panKeyActive: boolean;
+  isPanning: boolean;
+  repairActive: boolean;
+  canRepair: boolean;
+  localActive: boolean;
+  localLayerVisible: boolean;
+  localStrokeCount: number;
+}): boolean {
+  if (params.panKeyActive || params.isPanning) return false;
+  if (params.repairActive) return params.canRepair;
+  return params.localActive && params.localLayerVisible && params.localStrokeCount < 64;
+}
