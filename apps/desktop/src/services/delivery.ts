@@ -76,6 +76,26 @@ export function buildDeliveryPlan(
   return { items, savedRecipes, defaultRecipes: items.length - savedRecipes };
 }
 
+function fileStem(path: string): string {
+  const basename = path.split(/[\\/]/).pop() ?? path;
+  const dotIndex = basename.lastIndexOf(".");
+  return dotIndex > 0 ? basename.slice(0, dotIndex) : basename;
+}
+
+/** Detects colliding output filename stems across an entire multi-chunk delivery list. */
+export function findDuplicateOutputStem(items: readonly { input_path: string }[]): string | null {
+  const seen = new Set<string>();
+  for (const item of items) {
+    const stem = fileStem(item.input_path);
+    const normalized = stem.toLowerCase();
+    if (seen.has(normalized)) {
+      return stem;
+    }
+    seen.add(normalized);
+  }
+  return null;
+}
+
 /** Splits delivery exports into backend-accepted chunks without exceeding request limits. */
 export function chunkDeliveryItems<T>(
   items: readonly T[],

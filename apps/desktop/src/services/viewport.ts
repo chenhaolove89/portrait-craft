@@ -1,4 +1,4 @@
-import type { PreviewCropRect } from "../types/api";
+import type { EditPreview, PortraitMask, PreviewCropRect } from "../types/api";
 
 export type ZoomMode = "fit" | "100" | "200" | "custom";
 
@@ -114,4 +114,32 @@ export function isCropContainedInRoi(
     reqX1 <= rx + rw + margin &&
     reqY1 <= ry + rh + margin
   );
+}
+
+/**
+ * Retains full-frame mask metadata when accepting a native-resolution ROI preview response,
+ * because the backend ROI endpoint omits fit-scale portrait/clothing mask previews.
+ */
+export function mergeRoiPreviewMetadata(
+  basePreview: EditPreview | null,
+  roiPreview: EditPreview,
+): EditPreview {
+  if (!basePreview) return roiPreview;
+  return {
+    ...roiPreview,
+    clothing_mask: roiPreview.clothing_mask ?? basePreview.clothing_mask,
+    portrait_mask: roiPreview.portrait_mask ?? basePreview.portrait_mask,
+    portrait_mask_target: roiPreview.portrait_mask_target ?? basePreview.portrait_mask_target,
+  };
+}
+
+/** Evaluates mask readiness from the retained fit preview before falling back to the active preview. */
+export function isPreviewMaskPending(
+  maskTarget: PortraitMask | null | undefined,
+  editPreview: Pick<EditPreview, "portrait_mask_target"> | null,
+  fitPreview: Pick<EditPreview, "portrait_mask_target"> | null,
+): boolean {
+  if (!maskTarget) return false;
+  const source = fitPreview ?? editPreview;
+  return source?.portrait_mask_target !== maskTarget;
 }

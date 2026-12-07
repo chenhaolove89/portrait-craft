@@ -5,6 +5,7 @@ import {
   buildBatchPayload,
   buildDeliveryPlan,
   chunkDeliveryItems,
+  findDuplicateOutputStem,
   MAX_DELIVERY_ITEMS,
   selectDeliveryImages,
 } from "./delivery";
@@ -119,5 +120,16 @@ describe("selection delivery", () => {
     expect(chunks).toHaveLength(2);
     expect(chunks[0]).toHaveLength(MAX_DELIVERY_ITEMS);
     expect(chunks[1]).toHaveLength(20);
+  });
+
+  it("detects output-stem collisions across chunks before submitting split deliveries", () => {
+    const multiChunk = Array.from({ length: 505 }, (_, i) => ({
+      input_path: `D:\\ShootA\\img_${String(i).padStart(4, "0")}.jpg`,
+    }));
+    expect(findDuplicateOutputStem(multiChunk)).toBeNull();
+
+    // Colliding stem in a later chunk (case-insensitive, cross-directory, different extension)
+    multiChunk[504] = { input_path: "/Volumes/ShootB/IMG_0003.CR3" };
+    expect(findDuplicateOutputStem(multiChunk)).toBe("IMG_0003");
   });
 });

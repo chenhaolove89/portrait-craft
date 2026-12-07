@@ -38,7 +38,7 @@ import {
 import { filterLibrary, getCulling, loadCulling, storeCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingPatch } from "./services/culling";
-import { buildBatchPayload, chunkDeliveryItems } from "./services/delivery";
+import { buildBatchPayload, chunkDeliveryItems, findDuplicateOutputStem } from "./services/delivery";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
 import { changePhotoSelection } from "./services/photoSelection";
@@ -50,6 +50,7 @@ import { updateLocalLayer } from "./services/local";
 import { hasManualEdits, maskForTool, withoutManualEdits } from "./services/manualRepair";
 import type { RepairEditorState } from "./services/manualRepair";
 import { extractShortcutContext, resolveEditorKeyDown } from "./services/shortcuts";
+import { isPreviewMaskPending, mergeRoiPreviewMetadata } from "./services/viewport";
 import type { ZoomMode } from "./services/viewport";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
 import { useEditHistory } from "./services/useEditHistory";
@@ -980,7 +981,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const rendered = renderedPreview.current;
   const activePreview = rendered?.path === previewSource ? editPreview : null;
   const activeFitPreview = rendered?.path === previewSource ? fitPreview : null;
-  const maskPending = !!maskTarget && activePreview?.portrait_mask_target !== maskTarget;
+  const maskPending = isPreviewMaskPending(maskTarget, activePreview, activeFitPreview);
   const previewCurrent = !!activePreview && rendered?.key === renderKey && !maskPending;
   const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
@@ -1041,7 +1042,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     })
       .then((roiPreview) => {
         if (expectedVersion === previewVersion.current) {
-          setEditPreview(roiPreview);
+          setEditPreview((current) => mergeRoiPreviewMetadata(current, roiPreview));
           setFaceRegions(roiPreview.face_regions);
           setFaceDiagnostics(roiPreview.face_diagnostics ?? []);
           setBodyFaceIndices(roiPreview.body_face_indices ?? []);
@@ -1270,6 +1271,13 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           export_max_edge, create_psd, create_proof,
         },
       }));
+      const duplicateStem = findDuplicateOutputStem(preparedItems);
+      if (duplicateStem) {
+        setEditorFeedback(
+          `检测到重复的输出文件名 "${duplicateStem}"（不同目录或格式重名会导致导出互相覆盖），请移除重名项后再导出。`,
+        );
+        return;
+      }
       const batches = chunkDeliveryItems(preparedItems);
       for (let i = 0; i < batches.length; i += 1) {
         const job = await submitDeliveryJob({
