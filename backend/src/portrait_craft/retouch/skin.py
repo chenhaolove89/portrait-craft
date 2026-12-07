@@ -144,7 +144,7 @@ def smooth_skin(
 
     resolved_w = face_width if face_width is not None else effective_face_width(None, skin_mask)
     valley_map = (
-        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(0.45, eff_smooth, eff_wrinkle)
+        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(eff_smooth, eff_wrinkle)
         if eyeglass_shadow_mask is not None
         else None
     )

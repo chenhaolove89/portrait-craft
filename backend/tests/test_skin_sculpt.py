@@ -27,6 +27,8 @@ from portrait_craft.retouch.portrait_specials import (
     reduce_eye_bags,
     soften_nasolabial_folds,
 )
+from portrait_craft.retouch.pose import StaticBodyAnalyzer
+from portrait_craft.retouch.skin import smooth_skin
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, sculpt_skin_bands
 
 
@@ -208,7 +210,7 @@ def test_commercial_vs_natural_vs_child_safe_preset_gradient_and_safety() -> Non
     cv2.ellipse(image, (254, 272), (16, 26), 12, -55, 55, (144, 106, 90), 4)
     face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
     summary = FaceDetectionSummary(faces_detected=1)
-    engine = LocalRetouchEngine()
+    engine = LocalRetouchEngine(body_analyzer=StaticBodyAnalyzer())
 
     deltas: dict[str, float] = {}
     for pname in ("child_safe", "natural_portrait", "studio_portrait", "commercial_portrait"):
@@ -232,3 +234,106 @@ def test_edit_intents_recognize_fine_wrinkles_and_smile_bracket_sculpting() -> N
     assert proposal.strength_overrides["fine_wrinkle_removal"] >= 0.42
     assert proposal.strength_overrides["smile_line_sculpt"] >= 0.42
     assert len(changes) >= 2
+
+
+def test_upper_eyelid_creases_and_expanded_eye_corners_stay_untouched() -> None:
+    image, landmarks = _textured_face_image(480, seed=108)
+    s = 480.0 / 400.0
+    # Populate realistic upper-orbit & eyelid arcs so double-eyelid fan exclusion activates.
+    right_orbit = (226, 247, 30, 29, 27, 28, 56, 190)
+    right_ulid = (33, 246, 161, 160, 159, 158, 157, 173, 133)
+    left_orbit = (446, 467, 260, 259, 257, 258, 286, 414)
+    left_ulid = (263, 466, 388, 387, 386, 385, 384, 398, 362)
+    for orbit, ulid, cx in ((right_orbit, right_ulid, 146.0), (left_orbit, left_ulid, 254.0)):
+        xs_o = np.linspace((cx - 26.0) * s, (cx + 26.0) * s, len(orbit))
+        ys_o = (160.0 - 9.0 * np.sin(np.linspace(0, np.pi, len(orbit)))) * s
+        landmarks[list(orbit), 0] = xs_o
+        landmarks[list(orbit), 1] = ys_o
+        xs_u = np.linspace((cx - 25.0) * s, (cx + 25.0) * s, len(ulid))
+        ys_u = (172.0 - 6.0 * np.sin(np.linspace(0, np.pi, len(ulid)))) * s
+        landmarks[list(ulid), 0] = xs_u
+        landmarks[list(ulid), 1] = ys_u
+
+    # Paint crisp double-eyelid creases (~12px above eye center), dark eye corners, and an under-eye wrinkle below aegyo-sal.
+    crease_y = int(round(156.0 * s))
+    corner_y = int(round(174.0 * s))
+    inner_x = int(round(174.0 * s))
+    wrinkle_y = int(round(199.0 * s))
+    cv2.line(image, (150, crease_y), (200, crease_y), (118, 86, 74), 2)
+    cv2.circle(image, (inner_x, corner_y), 3, (124, 88, 76), -1)
+    cv2.line(image, (148, wrinkle_y), (204, wrinkle_y), (144, 108, 92), 3)
+
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    summary = FaceDetectionSummary(faces_detected=1)
+    engine = LocalRetouchEngine(body_analyzer=StaticBodyAnalyzer())
+    preset = get_preset("commercial_portrait")
+    edited = np.asarray(engine.retouch(Image.fromarray(image), preset, summary, faces=[face]).image)
+
+    # Double-eyelid crease & inner eye corner remain intact while lower under-eye wrinkle is lifted cleanly.
+    np.testing.assert_allclose(edited[crease_y, 175], image[crease_y, 175], atol=10)
+    np.testing.assert_allclose(edited[corner_y, inner_x], image[corner_y, inner_x], atol=8)
+    assert float(edited[wrinkle_y, 175].mean()) > float(image[wrinkle_y, 175].mean()) + 10.0
+
+
+def test_frame_edges_never_bleed_or_spawn_shadow_blotch_islands() -> None:
+    image, landmarks = _textured_face_image(480, seed=123)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+
+    # Draw thick dark frame rim + mild inner-lens soft skin shadow adjacent to nose pad (L~48, chroma~14).
+    cv2.ellipse(image, (305, 209), (44, 34), 0, 0, 360, (12, 10, 10), 6)
+    cv2.ellipse(image, (271, 224), (5, 8), 0, 0, 360, (144, 112, 100), -1)
+
+    guards = build_accessory_guards(image, landmarks, face.skin_mask)
+    # Soft inner-lens nose-pad skin shadow must NOT be swallowed as a frame blotch island.
+    assert guards.eyeglass_frame_mask[224, 271] < 80
+    assert guards.working_skin_mask[224, 271] > 180
+
+    edited = smooth_skin(
+        image,
+        guards.working_skin_mask,
+        strength=0.68,
+        preserve_texture=0.95,
+        face_width=260.0,
+        wrinkle_strength=0.94,
+        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+        anatomy_protect_map=guards.anatomy_protect_mask,
+    )
+    # Skin directly inside the dark rim never turns darker/gray from frame bleeding.
+    assert float(edited[209, 286].mean()) >= float(image[209, 286].mean()) - 4.0
+
+    # Eyeglass shadow smoothing scales proportionally down at tiny smoothing strengths (no 45% floor jump).
+    tiny_smooth = smooth_skin(
+        image,
+        guards.working_skin_mask,
+        strength=0.04,
+        preserve_texture=0.95,
+        face_width=260.0,
+        wrinkle_strength=0.0,
+        eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+        anatomy_protect_map=guards.anatomy_protect_mask,
+    )
+    assert abs(float(tiny_smooth[224, 271].mean()) - float(image[224, 271].mean())) < 3.0
+
+
+def test_smile_line_sculpt_zero_nasolabial_keeps_primary_fold_intact() -> None:
+    image, landmarks = _textured_face_image(480, seed=131)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    # Paint dark upper primary nasolabial crease and outer mouth smile bracket.
+    p_upper = landmarks[list(RIGHT_NASOLABIAL)][:2]
+    cv2.line(image, tuple(np.rint(p_upper[0]).astype(int)), tuple(np.rint(p_upper[1]).astype(int)), (134, 96, 82), 3)
+    lip_pts = landmarks[sorted({i for edge in FACEMESH_LIPS for i in edge})]
+    left_corner = lip_pts[int(np.argmin(lip_pts[:, 0]))]
+    cx = int(round(float(left_corner[0] - 28.0)))
+    cy = int(round(float(left_corner[1] + 6.0)))
+    cv2.circle(image, (cx, cy), 4, (134, 96, 82), -1)
+
+    edited = soften_nasolabial_folds(
+        image,
+        landmarks,
+        face.skin_mask,
+        strength=0.0,
+        smile_line_strength=0.90,
+    )
+    px, py = int(round(float(p_upper[0][0]))), int(round(float(p_upper[0][1])))
+    assert abs(float(edited[py, px].mean()) - float(image[py, px].mean())) < 3.5
+    assert float(edited[cy, cx].mean()) > float(image[cy, cx].mean()) + 8.0

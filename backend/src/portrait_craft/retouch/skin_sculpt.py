@@ -8,8 +8,10 @@ import cv2
 import numpy as np
 from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
+    FACEMESH_LEFT_EYEBROW,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
+    FACEMESH_RIGHT_EYEBROW,
 )
 from numpy.typing import NDArray
 
@@ -21,12 +23,22 @@ FloatMap = NDArray[np.float32]
 _LIP_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LIPS for i in edge}))
 _RIGHT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYE for i in edge}))
 _LEFT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYE for i in edge}))
+_RIGHT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYEBROW for i in edge}))
+_LEFT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYEBROW for i in edge}))
 
 # Nose bridge, alar rim, and nostril contours that must stay crisp during cheek/fold sculpting.
 _NOSE_RIM_INDICES: tuple[int, ...] = (129, 49, 102, 64, 98, 97, 2, 326, 327, 294, 331, 279, 358)
 _NOSE_BRIDGE_INDICES: tuple[int, ...] = (6, 197, 195, 5, 4, 1)
 _NOSTRIL_ZONE_INDICES: tuple[int, ...] = (98, 64, 49, 4, 279, 294, 327, 2, 94)
 _PHILTRUM_INDICES: tuple[int, ...] = (2, 164, 0, 37, 267)
+
+# Upper-orbit arch & eyelid arcs separating double-eyelid creases from under-eye smoothing.
+_RIGHT_UPPER_ORBIT_INDICES: tuple[int, ...] = (226, 247, 30, 29, 27, 28, 56, 190)
+_RIGHT_UPPER_LID_INDICES: tuple[int, ...] = (33, 246, 161, 160, 159, 158, 157, 173, 133)
+_LEFT_UPPER_ORBIT_INDICES: tuple[int, ...] = (446, 467, 260, 259, 257, 258, 286, 414)
+_LEFT_UPPER_LID_INDICES: tuple[int, ...] = (263, 466, 388, 387, 386, 385, 384, 398, 362)
+_RIGHT_LOWER_LID_INDICES: tuple[int, ...] = (33, 7, 163, 144, 145, 153, 154, 155, 133)
+_LEFT_LOWER_LID_INDICES: tuple[int, ...] = (362, 382, 381, 380, 374, 373, 390, 249, 263)
 
 _DXX_KERNEL = np.array([[0.0, 0.0, 0.0], [1.0, -2.0, 1.0], [0.0, 0.0, 0.0]], dtype=np.float32)
 _DYY_KERNEL = _DXX_KERNEL.T
@@ -93,6 +105,20 @@ def infill_masked_channel(values: FloatMap, clean_weight: FloatMap, sigma_fill: 
     """Extrapolate clean surrounding skin smoothly across excluded pixels before multi-band filtering."""
     smooth_bg = weighted_blur(values, clean_weight, sigma_fill)
     return values * clean_weight + smooth_bg * (1.0 - clean_weight)
+
+
+def _normalized_gauss(
+    values: FloatMap,
+    valid_weight: FloatMap,
+    sigma: float,
+    fallback: FloatMap,
+) -> FloatMap:
+    """Normalized Gaussian convolution that avoids dark border bleeding and low-support overshoot."""
+    if sigma <= 0.1:
+        return values.copy()
+    total = cv2.GaussianBlur(valid_weight, (0, 0), sigma)
+    weighted = cv2.GaussianBlur(values * valid_weight, (0, 0), sigma)
+    return np.where(total > 0.04, weighted / np.maximum(total, 1e-4), fallback)
 
 
 def _odd_int(value: float, minimum: int = 3, maximum: int = 31) -> int:
@@ -205,47 +231,135 @@ def _exclude_boundary_hair_and_nostrils(
     for corner_pt in (lip_pts[int(np.argmin(lip_proj))], lip_pts[int(np.argmax(lip_proj))]):
         cv2.circle(prot, (int(round(float(corner_pt[0]))), int(round(float(corner_pt[1])))), corner_r, 175, -1)
 
-    # Protect narrow eyelid rims, eyelash roots, and upper-eyelid creases without blocking lower smile lines.
-    lid_ring = np.zeros((height, width), dtype=np.uint8)
-    for eye_idx in (_RIGHT_EYE_INDICES, _LEFT_EYE_INDICES):
+    # Guard upper eyelids/double-eyelid creases, expanded eye corners, eyelash roots, and narrow aegyo-sal ridge.
+    orbital_hard = np.zeros((height, width), dtype=np.uint8)
+    upper_lid_fan = np.zeros((height, width), dtype=np.uint8)
+    aegyo_band = np.zeros((height, width), dtype=np.uint8)
+
+    eye_groups = (
+        (_RIGHT_EYE_INDICES, _RIGHT_BROW_INDICES, _RIGHT_UPPER_ORBIT_INDICES, _RIGHT_UPPER_LID_INDICES, _RIGHT_LOWER_LID_INDICES),
+        (_LEFT_EYE_INDICES, _LEFT_BROW_INDICES, _LEFT_UPPER_ORBIT_INDICES, _LEFT_UPPER_LID_INDICES, _LEFT_LOWER_LID_INDICES),
+    )
+    angle_deg = float(np.degrees(np.arctan2(right_axis[1], right_axis[0])))
+
+    for eye_idx, brow_idx, orbit_idx, ulid_idx, llid_idx in eye_groups:
         eye_pts = landmarks[list(eye_idx)]
         eye_hull = cv2.convexHull(np.rint(eye_pts).astype(np.int32))
-        cv2.polylines(lid_ring, [eye_hull], True, 215, max(2, round(face_width * 0.007)), cv2.LINE_AA)
         eye_center = np.mean(eye_pts, axis=0)
-        rel_eye = eye_pts - eye_center
-        upper_mask = (rel_eye @ down_axis) <= 0.0
-        upper_pts = eye_pts[upper_mask] if np.count_nonzero(upper_mask) >= 3 else eye_pts
-        upper_order = np.argsort((upper_pts - eye_center) @ right_axis)
-        crease_arc = upper_pts[upper_order] - down_axis[None, :] * (face_width * 0.011)
+        eye_span = max(8.0, float(np.linalg.norm(eye_pts.max(axis=0) - eye_pts.min(axis=0))))
+        corner_rx = max(3, round(max(face_width * 0.024, eye_span * 0.14)))
+        corner_ry = max(2, round(max(face_width * 0.014, eye_span * 0.08)))
+
+        # Expand horizontal inner/outer eye corners safely so corners never shrink or fill with skin tone.
+        eye_proj = (eye_pts - eye_center) @ right_axis
+        for corner_pt in (eye_pts[int(np.argmin(eye_proj))], eye_pts[int(np.argmax(eye_proj))]):
+            cv2.ellipse(
+                orbital_hard,
+                (int(round(float(corner_pt[0]))), int(round(float(corner_pt[1])))),
+                (corner_rx, corner_ry),
+                angle_deg,
+                0,
+                360,
+                255,
+                -1,
+            )
+        hull_mask = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillConvexPoly(hull_mask, eye_hull, 255)
+        hull_pad = max(1, round(face_width * 0.008))
+        hull_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (hull_pad * 2 + 1, hull_pad * 2 + 1))
+        orbital_hard = np.maximum(orbital_hard, cv2.dilate(hull_mask, hull_k))
+
+        # Protect the entire upper eyelid & hooded eye socket spanning from eyelashes up to the eyebrow,
+        # so double eyelids, outer hooded folds, and inner-socket contours never flatten.
+        brow_pts = landmarks[list(brow_idx)]
+        brow_spread = float(np.linalg.norm(brow_pts.max(axis=0) - brow_pts.min(axis=0)))
+        max_brow_dist = float(np.max(np.linalg.norm(brow_pts - eye_center, axis=1)))
+        orbit_pts = landmarks[list(orbit_idx)]
+        ulid_pts = landmarks[list(ulid_idx)]
+        orbit_spread = float(np.linalg.norm(orbit_pts.max(axis=0) - orbit_pts.min(axis=0)))
+        max_orbit_dist = float(np.max(np.linalg.norm(orbit_pts - eye_center, axis=1)))
+        if brow_spread >= eye_span * 0.60 and max_brow_dist <= eye_span * 2.10:
+            brow_ord = np.argsort((brow_pts - eye_center) @ right_axis)
+            ulid_valid = ulid_pts if orbit_spread >= eye_span * 0.60 and max_orbit_dist <= eye_span * 1.60 else eye_pts
+            ulid_ord = np.argsort((ulid_valid - eye_center) @ right_axis)
+            fan_poly = np.vstack((brow_pts[brow_ord], ulid_valid[ulid_ord][::-1]))
+            cv2.fillPoly(upper_lid_fan, [np.rint(fan_poly).astype(np.int32)], 255)
+        elif orbit_spread >= eye_span * 0.60 and max_orbit_dist <= eye_span * 1.60:
+            orbit_ord = np.argsort((orbit_pts - eye_center) @ right_axis)
+            ulid_ord = np.argsort((ulid_pts - eye_center) @ right_axis)
+            upper_arch = orbit_pts[orbit_ord] - down_axis[None, :] * (face_width * 0.010)
+            fan_poly = np.vstack((upper_arch, ulid_pts[ulid_ord][::-1]))
+            cv2.fillPoly(upper_lid_fan, [np.rint(fan_poly).astype(np.int32)], 255)
+        else:
+            rel_eye = eye_pts - eye_center
+            upper_pts = eye_pts[(rel_eye @ down_axis) <= 0.0]
+            if len(upper_pts) >= 3:
+                ord_u = np.argsort((upper_pts - eye_center) @ right_axis)
+                crease_arc = upper_pts[ord_u] - down_axis[None, :] * (face_width * 0.015)
+                cv2.polylines(
+                    upper_lid_fan,
+                    [np.rint(crease_arc).astype(np.int32)],
+                    False,
+                    220,
+                    max(2, round(face_width * 0.018)),
+                    cv2.LINE_AA,
+                )
+
+        # Preserve narrow lower-eyelid lash rim & natural aegyo-sal highlight ridge (~0.016 * face_width below lashes)
+        # while leaving the smile/dry wrinkles below the aegyo-sal completely editable.
+        llid_pts = landmarks[list(llid_idx)]
+        llid_spread = float(np.linalg.norm(llid_pts.max(axis=0) - llid_pts.min(axis=0)))
+        if llid_spread < eye_span * 0.35:
+            rel_eye = eye_pts - eye_center
+            cand_l = eye_pts[(rel_eye @ down_axis) >= 0.0]
+            llid_pts = cand_l if len(cand_l) >= 3 else eye_pts
+        llid_ord = np.argsort((llid_pts - eye_center) @ right_axis)
+        llid_sorted = llid_pts[llid_ord]
+        aegyo_arc = llid_sorted + down_axis[None, :] * (face_width * 0.006)
         cv2.polylines(
-            lid_ring,
-            [np.rint(crease_arc).astype(np.int32)],
+            aegyo_band,
+            [np.rint(aegyo_arc).astype(np.int32)],
             False,
-            195,
-            max(2, round(face_width * 0.012)),
+            235,
+            max(2, round(face_width * 0.011)),
             cv2.LINE_AA,
         )
-    prot = np.maximum(prot, lid_ring)
 
-    prot_soft = cv2.GaussianBlur(prot, (0, 0), max(1.5, face_width * 0.012)).astype(np.float32) / 255.0
+    upper_fan_soft = cv2.GaussianBlur(upper_lid_fan, (0, 0), max(1.8, face_width * 0.014))
+    aegyo_band_soft = cv2.GaussianBlur(aegyo_band, (0, 0), max(0.7, face_width * 0.003))
+    prot = np.maximum(prot, np.clip(np.maximum(upper_fan_soft, aegyo_band_soft), 0, 255).astype(np.uint8))
 
-    # Protect protruding lower eyelashes, eyeliner wings, and true vermilion lip outer corners.
+    prot_soft = cv2.GaussianBlur(prot, (0, 0), max(1.3, face_width * 0.010)).astype(np.float32) / 255.0
+
+    # Strongly shield expanded eye corners, squinting dark palpebral fissures, upper-eyelid creases, and tight lash roots.
     lash_roi = np.zeros((height, width), dtype=np.uint8)
     for eye_idx in (_RIGHT_EYE_INDICES, _LEFT_EYE_INDICES):
         eye_hull = cv2.convexHull(np.rint(landmarks[list(eye_idx)]).astype(np.int32))
         cv2.fillConvexPoly(lash_roi, eye_hull, 255)
-    lash_pad = max(2, round(face_width * 0.020))
+    lash_pad = max(3, round(face_width * 0.025))
     lash_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lash_pad * 2 + 1, lash_pad * 2 + 1))
     lash_band = cv2.dilate(lash_roi, lash_k) > 0
-    dark_lashes = lash_band & (light < min(46.0, skin_l_med - 15.0))
+    dark_lashes = lash_band & (light < min(48.0, skin_l_med - 11.0))
+
+    orbital_soft = cv2.GaussianBlur(orbital_hard, (0, 0), max(0.8, face_width * 0.003)).astype(np.float32) / 255.0
+    # Attenuate working mask smoothly across the upper-eyelid fan & tight lash/aegyo-sal rim so double eyelids stay crisp.
+    orbit_guard = np.maximum(
+        orbital_soft,
+        np.maximum(
+            (upper_fan_soft.astype(np.float32) / 255.0) * 0.94,
+            (aegyo_band_soft.astype(np.float32) / 255.0) * 0.42,
+        ),
+    )
     if np.any(dark_lashes):
         mk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        lash_feather = max(1.6, face_width * 0.0045)
+        lash_feather = max(1.4, face_width * 0.0040)
         dark_soft = cv2.GaussianBlur(cv2.dilate(dark_lashes.astype(np.uint8) * 255, mk), (0, 0), lash_feather)
-        cleaned = np.rint(
-            np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - dark_soft.astype(np.float32) / 255.0), 0.0, 1.0)
-            * 255.0
-        ).astype(np.uint8)
+        orbit_guard = np.maximum(orbit_guard, dark_soft.astype(np.float32) / 255.0)
+
+    cleaned = np.rint(
+        np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - np.clip(orbit_guard, 0.0, 1.0)), 0.0, 1.0)
+        * 255.0
+    ).astype(np.uint8)
 
     # Shield true red lip corners / vermilion tissue extending slightly outside FACEMESH_LIPS hull
     # using chroma + darkness gating so skin retouching never washes out mouth corners.
@@ -401,17 +515,20 @@ def _detect_eyeglass_masks(
     along = rel_x * right_axis[0] + rel_y * right_axis[1]
     down = rel_x * down_axis[0] + rel_y * down_axis[1]
 
-    # Cover oversized rims cleanly while seeding core frames inside orbital bounds away from outer hair.
+    # Keep dark frame seeding strictly interior away from outer temple hair while letting hysteresis extend outward.
     eye_roi = (
         (np.abs(along) <= eye_dist * 1.25)
         & (down >= -eye_dist * 0.48)
         & (down <= eye_dist * 0.85)
     )
     seed_roi = (
-        (np.abs(along) <= eye_dist * 1.12)
-        & (down >= -eye_dist * 0.42)
-        & (down <= eye_dist * 0.78)
+        (np.abs(along) <= eye_dist * 0.94)
+        & (down >= -eye_dist * 0.40)
+        & (down <= eye_dist * 0.72)
     )
+    outer_border = skin_mask == 0
+    outer_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, round(face_width * 0.035)) * 2 + 1,) * 2)
+    near_outer = cv2.dilate(outer_border.astype(np.uint8), outer_k) > 0
     cheek_sample = (skin_mask > 160) & (down > eye_dist * 0.58)
     if int(np.count_nonzero(cheek_sample)) < 24:
         cheek_sample = skin_mask > 160
@@ -429,6 +546,7 @@ def _detect_eyeglass_masks(
     dark_cand = (
         seed_roi
         & (skin_mask > 20)
+        & (~near_outer)
         & (light < min(31.0, cheek_ref_l * 0.46))
         & ((cheek_ref_l - light) > 25.0)
     )
@@ -461,6 +579,9 @@ def _detect_eyeglass_masks(
         if w_box * h_box > 0 and (area / float(w_box * h_box)) > 0.62:
             continue
         comp = labels == label
+        # True eyeglass frames wrap beneath the eye line (not just upper-temple hair streaks).
+        if float(np.max(down[comp])) <= eye_dist * 0.12:
+            continue
         ring = (cv2.dilate(comp.astype(np.uint8), edge_kernel) > 0) & (~comp)
         p80_grad = float(np.percentile(grad_mag[ring], 80)) if np.any(ring) else 0.0
         p25_l = float(np.percentile(light[comp], 25))
@@ -470,32 +591,32 @@ def _detect_eyeglass_masks(
     if not np.any(frame_core):
         return empty_mask, empty_shadow
 
-    # Hysteresis growth + morphological closing captures glossy dark-gray frame arcs,
-    # outer vertical temples, bridges, and nose pads connected to confirmed dark frames.
+    # Hysteresis growth captures glossy dark-gray frame arcs & nose pads while strictly rejecting
+    # soft under-eye/nose-bridge skin shadows that could create unsmoothed blotch islands inside the lens.
     glossy_cand = (
         eye_roi
         & (skin_mask > 10)
         & (
-            ((light < min(36.0, cheek_ref_l * 0.52)) & ((cheek_ref_l - light) > 20.0))
+            ((light < min(33.0, cheek_ref_l * 0.48)) & ((cheek_ref_l - light) > 23.0))
             | (
-                (light < min(54.0, cheek_ref_l - 10.0))
-                & (chroma < min(10.5, cheek_ref_c * 0.45))
-                & ((grad_mag > 2.2) | (light < min(43.0, cheek_ref_l - 16.0)))
+                (light < min(52.0, cheek_ref_l - 12.0))
+                & (chroma < min(8.5, cheek_ref_c * 0.36))
+                & ((grad_mag > 3.8) | (light < min(41.0, cheek_ref_l - 18.0)))
             )
         )
     )
-    # Strip diffuse lens-shadow patches thicker than a frame rim.
-    glossy_blob_r = max(4, round(face_width * 0.016))
+    # Strip any diffuse lens-shadow patches thicker than a slender frame rim.
+    glossy_blob_r = max(4, round(face_width * 0.015))
     glossy_blob_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (glossy_blob_r * 2 + 1, glossy_blob_r * 2 + 1))
     glossy_fat = cv2.morphologyEx(glossy_cand.astype(np.uint8) * 255, cv2.MORPH_OPEN, glossy_blob_k)
     if np.any(glossy_fat):
         glossy_fat = cv2.dilate(glossy_fat, np.ones((3, 3), dtype=np.uint8))
         glossy_cand = glossy_cand & (glossy_fat == 0)
 
-    close_r = max(2, round(face_width * 0.008))
+    close_r = max(2, round(face_width * 0.007))
     close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
     glossy_closed = cv2.morphologyEx((glossy_cand | (frame_core > 0)).astype(np.uint8) * 255, cv2.MORPH_CLOSE, close_k)
-    full_cand = ((frame_core > 0) | ((glossy_closed > 0) & (light < min(56.0, cheek_ref_l - 7.5)))).astype(np.uint8)
+    full_cand = ((frame_core > 0) | ((glossy_closed > 0) & (light < min(52.0, cheek_ref_l - 10.0)))).astype(np.uint8)
     ext_cnt, ext_lbls, _, _ = cv2.connectedComponentsWithStats(full_cand, connectivity=8)
     extended_core = frame_core.copy()
     frame_touch = cv2.dilate(frame_core, edge_kernel) > 0
@@ -504,13 +625,13 @@ def _detect_eyeglass_masks(
         if np.any(comp & frame_touch):
             extended_core[comp] = 255
 
-    pad = max(2, min(6, round(face_width * 0.0056)))
+    pad = max(2, min(5, round(face_width * 0.0052)))
     k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
     dilated = cv2.dilate(extended_core, k)
     rim = (dilated > 0) & (
         (extended_core > 0)
-        | (light < min(44.0, cheek_ref_l * 0.60))
-        | ((light < min(56.0, cheek_ref_l - 8.0)) & (chroma < min(11.0, cheek_ref_c * 0.48)) & (grad_mag > 2.0))
+        | (light < min(41.0, cheek_ref_l * 0.56))
+        | ((light < min(53.0, cheek_ref_l - 10.0)) & (chroma < min(9.5, cheek_ref_c * 0.42)) & (grad_mag > 3.0))
     )
     frame_raw = rim.astype(np.uint8) * 255
     frame_soft = np.rint(
@@ -710,10 +831,17 @@ def sculpt_skin_bands(
     lab = rgb_to_lab(image)
     light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
 
+    # Normalized-convolution source weights exclude transition edges & jet-black frames/nostrils
+    # so dark accessory borders can never bleed gray haze into adjacent bright skin.
+    skin_l_med = float(np.median(light[core]))
+    pure_skin_w = smoothstep(weight, 0.42, 0.88)
+    non_dark_artifact = smoothstep(light, 18.0, 34.0) if skin_l_med > 44.0 else np.ones(shape, dtype=np.float32)
+    sample_w = np.clip(pure_skin_w * non_dark_artifact, 0.0, 1.0)
+    if float(sample_w.max()) < 0.05:
+        sample_w = weight
+
     sigma_infill = max(2.0, face_width * 0.012)
-    l_fill = infill_masked_channel(light, weight, sigma_infill)
-    a_fill = infill_masked_channel(red, weight, sigma_infill)
-    b_fill = infill_masked_channel(yellow, weight, sigma_infill)
+    l_fill = infill_masked_channel(light, sample_w, sigma_infill)
 
     # Detect linear creases first so non-crease skin envelopes aren't pulled down by parallel wrinkles.
     ridge_map = detect_linear_wrinkles(l_fill, weight, face_width)
@@ -728,40 +856,30 @@ def sculpt_skin_bands(
 
     # Downweight detected dark ridges when computing the clean surrounding skin surface reference.
     clean_surface_w = np.clip(
-        weight * (1.0 - 0.88 * np.maximum(ridge_map * max(0.35, s_wrinkle), zone_w * ridge_map)),
-        1e-4,
+        sample_w * (1.0 - 0.88 * np.maximum(ridge_map * max(0.35, s_wrinkle), zone_w * ridge_map)),
+        0.0,
         1.0,
-    ) * (weight > 0.02)
+    ) * (sample_w > 0.02)
 
     # Fine micro-pore band H (~1.25px at 646px face_w) stays strictly intact outside creases.
     sigma_h = max(0.45, min(1.75, face_width * 0.0019))
     sigma_m1 = max(1.2, face_width * 0.0072)
     sigma_m2 = max(2.8, face_width * 0.025)
 
-    l_h = cv2.GaussianBlur(l_fill, (0, 0), sigma_h)
-    l_m1 = weighted_blur(l_h, clean_surface_w, sigma_m1)
-    l_m2 = weighted_blur(l_m1, clean_surface_w, sigma_m2)
+    def _decompose(ch: FloatMap, ch_fallback: FloatMap) -> tuple[FloatMap, FloatMap, FloatMap, FloatMap]:
+        h_low = _normalized_gauss(ch, sample_w, sigma_h, ch_fallback)
+        m1_low = _normalized_gauss(h_low, clean_surface_w, sigma_m1, ch_fallback)
+        m2_low = _normalized_gauss(m1_low, clean_surface_w, sigma_m2, m1_low)
+        return ch - h_low, h_low - m1_low, m1_low - m2_low, m2_low
 
-    a_h = cv2.GaussianBlur(a_fill, (0, 0), sigma_h)
-    a_m1 = weighted_blur(a_h, clean_surface_w, sigma_m1)
-    a_m2 = weighted_blur(a_m1, clean_surface_w, sigma_m2)
-
-    b_h = cv2.GaussianBlur(b_fill, (0, 0), sigma_h)
-    b_m1 = weighted_blur(b_h, clean_surface_w, sigma_m1)
-    b_m2 = weighted_blur(b_m1, clean_surface_w, sigma_m2)
-
-    band_h_l = light - l_h
-    band_h_a = red - a_h
-    band_h_b = yellow - b_h
-    m_fine_l = l_h - l_m1
-    m_fine_a = a_h - a_m1
-    m_fine_b = b_h - b_m1
-    m_struct_l = l_m1 - l_m2
-    m_struct_a = a_m1 - a_m2
-    m_struct_b = b_m1 - b_m2
+    a_fill = infill_masked_channel(red, sample_w, sigma_infill)
+    b_fill = infill_masked_channel(yellow, sample_w, sigma_infill)
+    band_h_l, m_fine_l, m_struct_l, l_m2 = _decompose(light, l_fill)
+    band_h_a, m_fine_a, m_struct_a, a_m2 = _decompose(red, a_fill)
+    band_h_b, m_fine_b, m_struct_b, b_m2 = _decompose(yellow, b_fill)
+    l_m1 = l_m2 + m_struct_l
 
     # Guard stray dark lashes/eyeliner & dark rim edges without blocking normal wrinkles or backlit skin shadows.
-    skin_l_med = float(np.median(light[core]))
     feature_keep = np.maximum(
         smoothstep(skin_l_med - light, 34.0, 44.0) * smoothstep(28.0 - light, 0.0, 10.0),
         smoothstep(l_m1 - light, 18.0, 28.0) * smoothstep(45.0 - light, 0.0, 12.0),
@@ -774,7 +892,7 @@ def sculpt_skin_bands(
         np.maximum(s_wrinkle * ridge_suppress, zone_w * (0.62 + 0.38 * ridge_map)),
         0.0,
         0.97,
-    ) * (1.0 - 0.92 * anat_prot)
+    ) * (1.0 - 0.97 * anat_prot)
 
     # --- Band H: Preserve isotropic micro-pores; clamp linear crease grooves & match pore grain ---
     clean_non_ridge = core & (ridge_map < 0.20)
@@ -798,7 +916,7 @@ def sculpt_skin_bands(
         new_h_l += grain * (tau_h * 0.72) * fill_weight
 
     # --- Band M_fine: Smooth bumpy orange-peel skin & fine wrinkles ---
-    damp_protect = 1.0 - 0.85 * anat_prot
+    damp_protect = np.clip(1.0 - 0.96 * anat_prot, 0.04, 1.0)
     att_fine_neg = np.clip(
         (0.68 * s_mid + 0.84 * valley_w + 0.55 * erase_w) * damp_protect,
         0.0,

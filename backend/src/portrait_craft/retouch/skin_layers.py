@@ -37,9 +37,13 @@ def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
         reduced = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
         weights = cv2.resize(skin.astype(np.float32) / 255.0, size, interpolation=cv2.INTER_AREA)
     luma = cv2.cvtColor(reduced, cv2.COLOR_RGB2GRAY)
+    # Normalized-convolution source weights avoid dark frame/rim edges bleeding into neutral-gray field.
+    sample_weights = smoothstep(weights, 0.35, 0.85)
+    if float(sample_weights.max()) < 0.05:
+        sample_weights = weights
     side = min(size)
-    neighborhood = _skin_mean(luma, weights, max(1.0, side * 0.013))
-    broader = _skin_mean(luma, weights, max(2.2, side * 0.068))
+    neighborhood = _skin_mean(luma, sample_weights, max(1.0, side * 0.013))
+    broader = _skin_mean(luma, sample_weights, max(2.2, side * 0.068))
     difference = broader - neighborhood
     pos_guard = 1.0 - smoothstep(difference, 0.10, 0.26)
     neg_guard = 1.0 - smoothstep(-difference, 0.06, 0.16)
