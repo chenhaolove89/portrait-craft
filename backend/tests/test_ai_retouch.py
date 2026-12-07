@@ -255,3 +255,28 @@ def test_vivid_face_light_lifts_a_darker_face_more() -> None:
         np.testing.assert_array_equal(edited[116, 88], source[116, 88])
 
     assert lifts[0] > lifts[1] + 3.0
+
+
+def test_vivid_face_light_stays_smooth_across_cool_forehead_and_faint_brows() -> None:
+    landmarks = _synthetic_landmarks()
+    mask = _skin_mask()
+    strengths = get_preset("vivid_portrait").strengths
+    source = np.full((240, 240, 3), (146, 125, 130), dtype=np.uint8)
+    # Simulate cooler shade skin near the right brow and dark bangs along the upper forehead.
+    source[78:106, 70:115] = (127, 110, 118)
+    source[34:54, 72:168] = (38, 30, 28)
+
+    guarded = vivid_skin_mask(source, mask, landmarks)
+    edited = apply_vivid_face_light(source, landmarks, guarded, strengths)
+
+    before_luma = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    after_luma = cv2.cvtColor(edited, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # Cool brow-area skin must lift smoothly alongside the neighboring glabella without a blotch step.
+    brow_lift = float(np.mean(after_luma[88:102, 85:105] - before_luma[88:102, 85:105]))
+    glabella_lift = float(np.mean(after_luma[88:102, 116:124] - before_luma[88:102, 116:124]))
+    assert brow_lift > 6.0
+    assert abs(glabella_lift - brow_lift) < 4.0
+    # Dark bangs and eye centers must remain protected from washout or tinting.
+    np.testing.assert_allclose(edited[34:50, 80:160], source[34:50, 80:160], atol=2)
+    np.testing.assert_array_equal(edited[116, 88], source[116, 88])
+    np.testing.assert_array_equal(edited[116, 152], source[116, 152])

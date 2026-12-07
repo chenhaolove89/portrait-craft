@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import FACEMESH_LIPS
+from mediapipe.python.solutions.face_mesh_connections import (
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYEBROW,
+)
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
-from portrait_craft.retouch.face import EYE_REGIONS, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.face import EYE_REGIONS, FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 _LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
@@ -21,9 +25,11 @@ def vivid_skin_mask(image: RGBImage, skin_mask: Mask, landmarks: Landmarks) -> M
     lab = rgb_to_lab(image)
     light, red, yellow = lab.transpose(2, 0, 1)
     skin_color = smoothstep(light, 27, 46)
-    skin_color *= smoothstep(red, -1, 5) * smoothstep(yellow, -1, 6)
+    # Cool outdoor-shade skin keeps warm a* while b* can dip slightly negative;
+    # still reject neutral gray/white glare and strongly cool blue reflections.
+    skin_color *= smoothstep(red, 0.5, 4.0) * smoothstep(yellow, -10.0, -3.5)
     skin_color *= 1.0 - smoothstep(light, 86, 97)
-    feathered_color = cv2.GaussianBlur(skin_color, (0, 0), max(1.0, image.shape[0] * 0.007))
+    feathered_color = cv2.GaussianBlur(skin_color, (0, 0), max(1.0, image.shape[0] * 0.015))
     guard = np.minimum(feathered_color, skin_color + 0.24)
 
     y = np.arange(image.shape[0], dtype=np.float32)[:, None]
@@ -40,6 +46,48 @@ def vivid_skin_mask(image: RGBImage, skin_mask: Mask, landmarks: Landmarks) -> M
     return np.rint(skin_mask * guard).astype(np.uint8)
 
 
+def _vivid_face_light_alpha(
+    skin_mask: Mask,
+    landmarks: Landmarks,
+    light: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """Reconstruct a smooth face-lighting envelope across eyebrow polygons."""
+    if not np.any(skin_mask):
+        return np.zeros(skin_mask.shape, dtype=np.float32)
+    _, _, _, face_h = cv2.boundingRect(np.rint(landmarks[list(FACE_OVAL)]).astype(np.int32))
+    face_h = max(face_h, 1)
+    brow_mask = np.zeros(skin_mask.shape, dtype=np.uint8)
+    for connections in (FACEMESH_LEFT_EYEBROW, FACEMESH_RIGHT_EYEBROW):
+        indices = sorted({point for edge in connections for point in edge})
+        hull = cv2.convexHull(np.rint(landmarks[indices]).astype(np.int32))
+        cv2.fillConvexPoly(brow_mask, hull, 255)
+    pad = max(2, round(face_h * 0.018))
+    brow_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
+    brow_region = cv2.dilate(brow_mask, brow_kernel)
+    inpainted_mask = cv2.inpaint(
+        skin_mask,
+        brow_region,
+        max(3.0, face_h * 0.015),
+        cv2.INPAINT_TELEA,
+    )
+    light_alpha = (
+        cv2.GaussianBlur(inpainted_mask, (0, 0), max(2.0, face_h * 0.016)).astype(np.float32)
+        / 255.0
+    )
+
+    eye_exclusion = np.zeros(skin_mask.shape, dtype=np.uint8)
+    for connections in EYE_REGIONS:
+        indices = sorted({point for edge in connections for point in edge})
+        hull = cv2.convexHull(np.rint(landmarks[indices]).astype(np.int32))
+        cv2.fillConvexPoly(eye_exclusion, hull, 255)
+    eye_soft = (
+        cv2.GaussianBlur(eye_exclusion, (0, 0), max(1.0, face_h * 0.008)).astype(np.float32)
+        / 255.0
+    )
+    eye_guard = np.where(eye_exclusion > 0, 0.0, 1.0 - eye_soft)
+    return light_alpha * eye_guard * smoothstep(light, 20, 36)
+
+
 def apply_vivid_face_light(
     image: RGBImage,
     landmarks: Landmarks,
@@ -49,7 +97,7 @@ def apply_vivid_face_light(
     """Lift each face according to its own skin exposure and retain highlight detail."""
     lab = rgb_to_lab(image)
     light, red, yellow = lab.transpose(2, 0, 1)
-    alpha = skin_mask.astype(np.float32) / 255.0
+    alpha = _vivid_face_light_alpha(skin_mask, landmarks, light)
     reliable_skin = skin_mask > 148
     if np.any(reliable_skin):
         middle = float(np.median(light[reliable_skin]))
@@ -73,7 +121,7 @@ def apply_vivid_face_light(
     red += 30.0 * tint
     yellow += 11.0 * tint
 
-    affected = (skin_mask > 0) | (tint > 0)
+    affected = (alpha > 0) | (tint > 0)
     result = image.copy()
     result[affected] = lab_to_rgb(lab)[affected]
     return result

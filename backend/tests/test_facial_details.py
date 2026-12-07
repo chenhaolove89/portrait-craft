@@ -139,6 +139,18 @@ def test_flyaway_cleanup_follows_hairline_contour_and_leaves_forehead_chord_unto
     np.testing.assert_array_equal(result.image[chord_region], image[chord_region])
 
 
+def test_flyaway_cleanup_does_not_smear_dark_bangs_onto_forehead_skin() -> None:
+    image = _portrait(flyaway=False, teeth=False)
+    landmarks = _landmarks()
+    # Dark bang cluster at top hairline plus an attached thin wisp dipping onto bright skin.
+    cv2.rectangle(image, (108, 34), (132, 40), (35, 25, 22), -1)
+    cv2.line(image, (120, 38), (123, 56), (40, 28, 24), 1, cv2.LINE_AA)
+
+    result = remove_flyaways(image, landmarks, enabled=True, strength=0.8)
+
+    assert np.all(result.image >= image)
+
+
 def test_teeth_whitening_lifts_and_deyellows_only_visible_teeth() -> None:
     image = _portrait(flyaway=False, teeth=True)
     landmarks = _landmarks()

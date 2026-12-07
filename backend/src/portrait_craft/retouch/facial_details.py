@@ -164,6 +164,8 @@ def remove_flyaways(
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1,) * 2)
     inpaint_mask = cv2.bitwise_and(cv2.dilate(selected, kernel), roi)
     repaired = cv2.inpaint(image, inpaint_mask, max(2.0, face_height * 0.006), cv2.INPAINT_TELEA)
+    # Never let Telea inpainting drag adjacent dark bangs/hair onto bright skin.
+    repaired = np.maximum(image, repaired)
     soft_mask = cv2.GaussianBlur(inpaint_mask, (0, 0), max(0.45, radius * 0.45))
     soft_mask = cv2.bitwise_and(soft_mask, roi)
     alpha = (soft_mask.astype(np.float32) / 255.0 * min(1.0, strength))[:, :, None]
