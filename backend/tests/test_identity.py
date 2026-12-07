@@ -1,0 +1,251 @@
+"""Tests for local identity embeddings, swapped-position matching, and session tone consistency."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+from mediapipe.python.solutions.face_mesh_connections import (
+    FACEMESH_LEFT_EYE,
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYE,
+    FACEMESH_RIGHT_EYEBROW,
+)
+from PIL import Image
+
+from portrait_craft.core.models import (
+    BatchRequest,
+    FaceEdit,
+    FaceRetouchOverrides,
+)
+from portrait_craft.retouch.face import (
+    FACE_OVAL,
+    AnalyzedFace,
+    FaceAnalyzer,
+    LandmarkSkinMaskBuilder,
+)
+from portrait_craft.retouch.identity import (
+    apply_session_tone_consistency,
+    build_session_tone_targets,
+    cluster_session_identities,
+    extract_photo_identities,
+    remap_face_edits_by_identity,
+)
+from portrait_craft.retouch.skin_tone import compute_ita_metrics
+from portrait_craft.retouch.tonal_math import rgb_to_lab
+from portrait_craft.runtime import create_container
+
+
+def _ellipse(
+    landmarks: np.ndarray,
+    indices: list[int] | tuple[int, ...],
+    center: tuple[float, float],
+    radii: tuple[float, float],
+) -> None:
+    angles = np.linspace(0, 2 * np.pi, len(indices), endpoint=False)
+    landmarks[indices, 0] = center[0] + np.cos(angles) * radii[0]
+    landmarks[indices, 1] = center[1] + np.sin(angles) * radii[1]
+
+
+def _make_person_landmarks(
+    cx: float,
+    cy: float,
+    *,
+    variant: str,
+) -> np.ndarray:
+    lm = np.tile(np.array([cx, cy], dtype=np.float32), (478, 1))
+    if variant == "narrow_a":
+        rx, ry = 56.0, 84.0
+        eye_dx, eye_y, eye_r = 25.0, cy - 12.0, (10.0, 4.5)
+        brow_y = cy - 26.0
+        mouth_y, mouth_w, mouth_h = cy + 36.0, 16.0, 5.5
+        nose_w, nose_len = 11.0, 24.0
+    else:
+        rx, ry = 76.0, 74.0
+        eye_dx, eye_y, eye_r = 31.0, cy - 10.0, (14.0, 6.5)
+        brow_y = cy - 28.0
+        mouth_y, mouth_w, mouth_h = cy + 32.0, 25.0, 9.0
+        nose_w, nose_len = 18.0, 17.0
+
+    angles = np.linspace(-np.pi / 2, 3 * np.pi / 2, len(FACE_OVAL), endpoint=False)
+    lm[list(FACE_OVAL), 0] = cx + np.cos(angles) * rx
+    lm[list(FACE_OVAL), 1] = cy + np.sin(angles) * ry
+
+    for conn, center in (
+        (FACEMESH_RIGHT_EYE, (cx - eye_dx, eye_y)),
+        (FACEMESH_LEFT_EYE, (cx + eye_dx, eye_y)),
+    ):
+        _ellipse(lm, sorted({i for e in conn for i in e}), center, eye_r)
+    for conn, center in (
+        (FACEMESH_RIGHT_EYEBROW, (cx - eye_dx, brow_y)),
+        (FACEMESH_LEFT_EYEBROW, (cx + eye_dx, brow_y)),
+    ):
+        _ellipse(lm, sorted({i for e in conn for i in e}), center, (eye_r[0] + 3.0, 3.0))
+
+    lip_idx = sorted({i for e in FACEMESH_LIPS for i in e})
+    _ellipse(lm, lip_idx, (cx, mouth_y), (mouth_w, mouth_h))
+    lm[61] = (cx - mouth_w, mouth_y)
+    lm[291] = (cx + mouth_w, mouth_y)
+    lm[6] = (cx, eye_y)
+    lm[1] = (cx, eye_y + nose_len)
+    lm[2] = (cx, eye_y + nose_len + 4.0)
+    lm[0] = (cx, mouth_y - mouth_h)
+    lm[129] = (cx - nose_w, eye_y + nose_len)
+    lm[358] = (cx + nose_w, eye_y + nose_len)
+    lm[98] = (cx - nose_w * 0.7, eye_y + nose_len + 2.0)
+    lm[327] = (cx + nose_w * 0.7, eye_y + nose_len + 2.0)
+    lm[234] = (cx - rx, cy)
+    lm[454] = (cx + rx, cy)
+    lm[172] = (cx - rx * (0.72 if variant == "narrow_a" else 0.90), cy + ry * 0.45)
+    lm[397] = (cx + rx * (0.72 if variant == "narrow_a" else 0.90), cy + ry * 0.45)
+    lm[54] = (cx - rx * 0.80, cy - ry * 0.60)
+    lm[284] = (cx + rx * 0.80, cy - ry * 0.60)
+    lm[10] = (cx, cy - ry)
+    lm[152] = (cx, cy + ry)
+    return lm
+
+
+def _draw_person(
+    canvas: np.ndarray,
+    cx: float,
+    cy: float,
+    *,
+    variant: str,
+    exposure_scale: float = 1.0,
+) -> AnalyzedFace:
+    lm = _make_person_landmarks(cx, cy, variant=variant)
+    skin_rgb = np.array(
+        (214, 174, 152) if variant == "narrow_a" else (174, 126, 98),
+        dtype=np.float32,
+    ) * exposure_scale
+    skin_color = tuple(int(np.clip(c, 0, 255)) for c in skin_rgb)
+    oval = np.rint(lm[list(FACE_OVAL)]).astype(np.int32)
+    cv2.fillPoly(canvas, [oval], skin_color)
+
+    brow_color = (34, 24, 20) if variant == "narrow_a" else (72, 48, 36)
+    for idx_group in (FACEMESH_RIGHT_EYEBROW, FACEMESH_LEFT_EYEBROW):
+        pts = np.rint(lm[sorted({i for e in idx_group for i in e})]).astype(np.int32)
+        cv2.fillConvexPoly(canvas, cv2.convexHull(pts), brow_color)
+    for idx_group in (FACEMESH_RIGHT_EYE, FACEMESH_LEFT_EYE):
+        pts = np.rint(lm[sorted({i for e in idx_group for i in e})]).astype(np.int32)
+        cv2.fillConvexPoly(canvas, cv2.convexHull(pts), (38, 34, 30))
+
+    lip_color = (182, 74, 88) if variant == "narrow_a" else (142, 82, 76)
+    lip_pts = np.rint(lm[sorted({i for e in FACEMESH_LIPS for i in e})]).astype(np.int32)
+    cv2.fillConvexPoly(canvas, cv2.convexHull(lip_pts), lip_color)
+    return LandmarkSkinMaskBuilder().build(canvas.shape, lm)
+
+
+def test_cross_photo_identity_clustering_and_swapped_position_face_edit_remapping() -> None:
+    photo1 = np.full((320, 480, 3), (45, 52, 64), dtype=np.uint8)
+    face1_a = _draw_person(photo1, 130.0, 160.0, variant="narrow_a", exposure_scale=1.0)
+    face1_b = _draw_person(photo1, 350.0, 160.0, variant="round_b", exposure_scale=1.0)
+
+    # Photo 2 swaps left-right positions and introduces slight exposure shift.
+    photo2 = np.full((320, 480, 3), (52, 58, 70), dtype=np.uint8)
+    face2_b = _draw_person(photo2, 130.0, 160.0, variant="round_b", exposure_scale=0.92)
+    face2_a = _draw_person(photo2, 350.0, 160.0, variant="narrow_a", exposure_scale=0.92)
+
+    id1 = extract_photo_identities("photo1", photo1, [face1_a, face1_b])
+    id2 = extract_photo_identities("photo2", photo2, [face2_b, face2_a])
+    clustered = cluster_session_identities([id1, id2])
+
+    assert len(clustered.clusters) == 2
+    p1_assign = clustered.assignments["photo1"]
+    p2_assign = clustered.assignments["photo2"]
+    # Photo 1: face_index 0 is person A, face_index 1 is person B.
+    # Photo 2 swapped positions: face_index 0 must match person B, face_index 1 must match person A.
+    assert p2_assign[0].person_id == p1_assign[1].person_id
+    assert p2_assign[1].person_id == p1_assign[0].person_id
+
+    source_edits = [
+        FaceEdit(face_index=0, overrides=FaceRetouchOverrides(skin_whitening=0.82, jaw_slim=0.4)),
+        FaceEdit(face_index=1, overrides=FaceRetouchOverrides(skin_whitening=0.22)),
+    ]
+    remapped = remap_face_edits_by_identity(p1_assign, source_edits, p2_assign)
+    assert [e.face_index for e in remapped] == [0, 1]
+    assert remapped[0].overrides.skin_whitening == 0.22
+    assert remapped[1].overrides.skin_whitening == 0.82
+    assert remapped[1].overrides.jaw_slim == 0.4
+
+
+def test_session_tone_consistency_reduces_skin_tone_drift_across_backlit_and_normal_shots() -> None:
+    photo_bright = np.full((260, 260, 3), (38, 42, 48), dtype=np.uint8)
+    face_bright = _draw_person(photo_bright, 130.0, 130.0, variant="narrow_a", exposure_scale=1.08)
+
+    photo_dark = np.full((260, 260, 3), (38, 42, 48), dtype=np.uint8)
+    face_dark = _draw_person(photo_dark, 130.0, 130.0, variant="narrow_a", exposure_scale=0.76)
+
+    id_b = extract_photo_identities("bright.jpg", photo_bright, [face_bright])
+    id_d = extract_photo_identities("dark.jpg", photo_dark, [face_dark])
+    clustered = cluster_session_identities([id_b, id_d])
+    targets = build_session_tone_targets(clustered, strength=0.9, min_occurrences=2)
+
+    assert "bright.jpg" in targets and "dark.jpg" in targets
+    target_d = targets["dark.jpg"][0]
+    target_b = targets["bright.jpg"][0]
+
+    before_l_gap = abs(
+        compute_ita_metrics(rgb_to_lab(photo_bright), face_bright.skin_mask).l_med
+        - compute_ita_metrics(rgb_to_lab(photo_dark), face_dark.skin_mask).l_med
+    )
+
+    aligned_dark = apply_session_tone_consistency(photo_dark, face_dark.skin_mask, target_d)
+    aligned_bright = apply_session_tone_consistency(photo_bright, face_bright.skin_mask, target_b)
+
+    after_l_gap = abs(
+        compute_ita_metrics(rgb_to_lab(aligned_bright), face_bright.skin_mask).l_med
+        - compute_ita_metrics(rgb_to_lab(aligned_dark), face_dark.skin_mask).l_med
+    )
+    assert after_l_gap < before_l_gap * 0.65
+    # Background pixels stay untouched.
+    np.testing.assert_array_equal(aligned_dark[:15, :15], photo_dark[:15, :15])
+
+
+async def test_batch_job_applies_session_tone_consistency_end_to_end(tmp_path) -> None:
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+
+    img1 = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face1 = _draw_person(img1, 130.0, 130.0, variant="narrow_a", exposure_scale=1.06)
+    img2 = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face2 = _draw_person(img2, 130.0, 130.0, variant="narrow_a", exposure_scale=0.78)
+    Image.fromarray(img1).save(src_dir / "a.png")
+    Image.fromarray(img2).save(src_dir / "b.png")
+
+    class _MockFaceAnalyzer(FaceAnalyzer):
+        name = "mock-identity"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face1 if float(image[130, 130, 0]) > 195 else face2]
+
+    container = create_container(read_roots=[src_dir], write_roots=[out_dir])
+    container.local_compute.engine.face_analyzer = _MockFaceAnalyzer()
+
+    job = await container.job_manager.submit_batch(
+        BatchRequest(
+            input_dir=str(src_dir),
+            output_dir=str(out_dir),
+            preset="natural_portrait",
+            create_psd=False,
+            create_proof=False,
+            session_tone_consistency=True,
+            session_tone_strength=0.85,
+        )
+    )
+    finished = await container.job_manager.wait_for_job(job.job_id)
+    assert finished.status == "completed"
+    out_a = np.asarray(Image.open(finished.results[0].output_export_path))
+    out_b = np.asarray(Image.open(finished.results[1].output_export_path))
+
+    # Session tone consistency pulls the darker shot closer to the brighter shot than raw difference.
+    raw_gap = abs(
+        compute_ita_metrics(rgb_to_lab(img1), face1.skin_mask).l_med
+        - compute_ita_metrics(rgb_to_lab(img2), face2.skin_mask).l_med
+    )
+    out_gap = abs(
+        compute_ita_metrics(rgb_to_lab(out_a), face1.skin_mask).l_med
+        - compute_ita_metrics(rgb_to_lab(out_b), face2.skin_mask).l_med
+    )
+    assert out_gap < raw_gap * 0.75

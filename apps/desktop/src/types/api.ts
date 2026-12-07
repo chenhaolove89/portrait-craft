@@ -28,6 +28,8 @@ export interface RetouchStrengths {
   jaw_slim: number;
   body_skin_smoothing: number;
   body_skin_evenness: number;
+  underarm_cleanup: number;
+  clothing_dewrinkle: number;
   head_scale: number;
   shoulder_width: number;
   waist_slim: number;
@@ -81,6 +83,7 @@ export interface FacialDetailModule {
 
 export interface FacialDetailSettings {
   flyaway_removal: FacialDetailModule;
+  outer_flyaway_removal: FacialDetailModule;
   teeth_whitening: FacialDetailModule;
   catchlight: FacialDetailModule;
 }
@@ -183,6 +186,8 @@ export interface FaceRetouchOverrides {
   jaw_slim?: number;
   body_skin_smoothing?: number;
   body_skin_evenness?: number;
+  underarm_cleanup?: number;
+  clothing_dewrinkle?: number;
   head_scale?: number;
   shoulder_width?: number;
   waist_slim?: number;
@@ -222,6 +227,44 @@ export interface FaceDiagnostic {
   skin_tone_tier: SkinToneTier;
   whitening_hint: string;
   effective_whitening_gain: number;
+  person_id?: string | null;
+  person_label?: string | null;
+}
+
+export interface PresetThumbnailsResponse {
+  input_path: string;
+  thumbnails: Record<string, string>;
+}
+
+export interface SessionFaceIdentity {
+  face_index: number;
+  person_id: string;
+  person_label: string;
+  similarity: number;
+  l_med: number;
+  ita_deg: number;
+  box: FaceRegion | null;
+}
+
+export interface SessionPhotoIdentities {
+  input_path?: string;
+  path: string;
+  faces: SessionFaceIdentity[];
+}
+
+export interface SessionIdentityCluster {
+  person_id: string;
+  person_label: string;
+  occurrences: number;
+  target_l_med: number;
+  target_a_med: number;
+  target_b_med: number;
+  target_ita_deg: number;
+}
+
+export interface SessionIdentitiesResponse {
+  photos: SessionPhotoIdentities[];
+  clusters: SessionIdentityCluster[];
 }
 
 export interface ColorMatchSettings {

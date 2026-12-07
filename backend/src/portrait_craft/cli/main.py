@@ -12,6 +12,7 @@ import typer
 import uvicorn
 
 from portrait_craft.api.app import create_app
+from portrait_craft.core.benchmark import BenchmarkReport, run_benchmark
 from portrait_craft.core.edit_settings import EditSettings
 from portrait_craft.core.models import (
     BatchRequest,
@@ -21,7 +22,11 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.original_storage import LocalOriginalStore, S3OriginalStore
 from portrait_craft.core.presets import get_preset, parse_export_recipe
-from portrait_craft.core.security import is_loopback_host, resolve_admin_token_requirement
+from portrait_craft.core.security import (
+    PathSecurityError,
+    is_loopback_host,
+    resolve_admin_token_requirement,
+)
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -37,6 +42,8 @@ def _apply_detail_options(
     *,
     flyaway_removal: bool | None,
     flyaway_strength: float | None,
+    outer_flyaway_removal: bool | None = None,
+    outer_flyaway_strength: float | None = None,
     teeth_whitening: bool | None,
     teeth_strength: float | None,
     catchlight: bool | None,
@@ -45,6 +52,7 @@ def _apply_detail_options(
     updated = adjustments.model_copy(deep=True)
     options = (
         ("flyaway_removal", flyaway_removal, flyaway_strength),
+        ("outer_flyaway_removal", outer_flyaway_removal, outer_flyaway_strength),
         ("teeth_whitening", teeth_whitening, teeth_strength),
         ("catchlight", catchlight, catchlight_strength),
     )
@@ -157,6 +165,22 @@ def batch(
         float | None,
         typer.Option("--flyaway-strength", min=0.0, max=1.0),
     ] = None,
+    outer_flyaway_removal: Annotated[
+        bool | None,
+        typer.Option("--outer-flyaway-removal/--no-outer-flyaway-removal", help="Toggle outer-silhouette stray hair cleanup"),
+    ] = None,
+    outer_flyaway_strength: Annotated[
+        float | None,
+        typer.Option("--outer-flyaway-strength", min=0.0, max=1.0),
+    ] = None,
+    session_tone_consistency: Annotated[
+        bool,
+        typer.Option("--session-tone-consistency/--no-session-tone-consistency", help="Align skin tone per identity across session"),
+    ] = False,
+    session_tone_strength: Annotated[
+        float,
+        typer.Option("--session-tone-strength", min=0.0, max=1.0),
+    ] = 0.65,
     teeth_whitening: Annotated[
         bool | None,
         typer.Option("--teeth-whitening/--no-teeth-whitening", help="Toggle visible-teeth whitening"),
@@ -200,6 +224,8 @@ def batch(
         detail_options = (
             flyaway_removal,
             flyaway_strength,
+            outer_flyaway_removal,
+            outer_flyaway_strength,
             teeth_whitening,
             teeth_strength,
             catchlight,
@@ -212,6 +238,8 @@ def batch(
                 base_adjustments,
                 flyaway_removal=flyaway_removal,
                 flyaway_strength=flyaway_strength,
+                outer_flyaway_removal=outer_flyaway_removal,
+                outer_flyaway_strength=outer_flyaway_strength,
                 teeth_whitening=teeth_whitening,
                 teeth_strength=teeth_strength,
                 catchlight=catchlight,
@@ -234,6 +262,8 @@ def batch(
             create_proof=proof if proof is not None else saved.create_proof,
             color_match=color_match if reference else saved.color_match,
             recursive=recursive,
+            session_tone_consistency=session_tone_consistency,
+            session_tone_strength=session_tone_strength,
         )
         job = await container.job_manager.submit_batch(req)
         final_job = job
@@ -342,6 +372,111 @@ def serve(
         raise typer.BadParameter(str(exc)) from exc
     fastapi_app = create_app(container=container, require_admin_token=admin_required)
     uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command()
+def benchmark(
+    input_target: Annotated[Path, typer.Argument(help="Read-only file or folder to benchmark")],
+    preset: Annotated[str, typer.Option("--preset", help="Built-in preset name")] = "commercial_portrait",
+    compute: Annotated[ComputeMode, typer.Option("--compute", help="Compute provider mode")] = ComputeMode.LOCAL,
+    recursive: Annotated[bool, typer.Option("--recursive", help="Scan subfolders")] = False,
+    max_images: Annotated[int | None, typer.Option("--max-images", min=1)] = None,
+    session_tone_consistency: Annotated[
+        bool,
+        typer.Option("--session-tone-consistency/--no-session-tone-consistency", help="Evaluate session skin consistency"),
+    ] = False,
+    session_tone_strength: Annotated[
+        float,
+        typer.Option("--session-tone-strength", min=0.0, max=1.0),
+    ] = 0.65,
+    json_output: Annotated[bool, typer.Option("--json", help="Print full JSON report")] = False,
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="Save JSON benchmark report")] = None,
+    baseline: Annotated[Path | None, typer.Option("--baseline", help="Compare against baseline JSON report")] = None,
+    fail_on_regression: Annotated[
+        bool,
+        typer.Option("--fail-on-regression/--no-fail-on-regression", help="Exit 2 when baseline regressions are detected"),
+    ] = False,
+    read_root: Annotated[
+        list[Path] | None,
+        typer.Option("--read-root", help="Optional allowed read root(s)"),
+    ] = None,
+    write_root: Annotated[
+        list[Path] | None,
+        typer.Option("--write-root", help="Optional allowed write root(s)"),
+    ] = None,
+) -> None:
+    """Measure quantifiable skin tone, pore retention, makeup delta, and timing metrics."""
+
+    async def _run() -> BenchmarkReport:
+        container = create_container(read_roots=read_root, write_roots=write_root)
+        baseline_report: BenchmarkReport | None = None
+        if baseline is not None:
+            resolved_base = container.path_guard.validate_readable_path(
+                baseline, must_exist=True, expect_dir=False,
+            )
+            baseline_report = BenchmarkReport.model_validate_json(
+                resolved_base.read_text(encoding="utf-8")
+            )
+        report = await run_benchmark(
+            container.pipeline,
+            input_target,
+            preset_name=preset,
+            compute_mode=compute,
+            recursive=recursive,
+            max_images=max_images,
+            session_tone_consistency=session_tone_consistency,
+            session_tone_strength=session_tone_strength,
+            baseline=baseline_report,
+        )
+        if output is not None:
+            resolved_out = container.path_guard.validate_write_path(output)
+            container.path_guard.assert_target_not_source(
+                resolved_out,
+                [Path(item.source_path) for item in report.images],
+            )
+            resolved_out.parent.mkdir(parents=True, exist_ok=True)
+            resolved_out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        return report
+
+    try:
+        report = asyncio.run(_run())
+    except (PathSecurityError, FileNotFoundError, ValueError, OSError) as exc:
+        typer.echo(f"Benchmark error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(
+            f"Benchmark [{report.preset}] images={report.succeeded_images}/{report.total_images} "
+            f"avg_ms={report.avg_duration_ms:.1f} "
+            f"pore_retention={report.avg_pore_retention_ratio} "
+            f"makeup_delta={report.avg_makeup_chroma_delta}"
+        )
+        for item in report.images:
+            if item.error:
+                typer.echo(f"  - {item.filename}: ERROR {item.error}")
+            else:
+                typer.echo(
+                    f"  - {item.filename}: faces={item.faces_detected} "
+                    f"dL={item.mean_delta_l_med} dITA={item.mean_delta_ita_deg} "
+                    f"pore={item.mean_pore_retention_ratio} makeup={item.mean_makeup_chroma_delta} "
+                    f"({item.duration_ms:.1f}ms)"
+                )
+        if report.baseline_comparison is not None:
+            comp = report.baseline_comparison
+            typer.echo(
+                f"Baseline diff vs {comp.baseline_preset}: passed={comp.passed} "
+                f"pore_delta={comp.avg_pore_retention_delta} "
+                f"makeup_change={comp.avg_makeup_chroma_delta_change}"
+            )
+            for msg in comp.regressions:
+                typer.echo(f"  REGRESSION: {msg}", err=True)
+
+    if fail_on_regression and report.baseline_comparison and not report.baseline_comparison.passed:
+        raise typer.Exit(code=2)
+    if report.failed_images > 0 and report.succeeded_images == 0:
+        raise typer.Exit(code=1)
 
 
 @app.command()

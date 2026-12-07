@@ -1086,3 +1086,63 @@ def test_roi_clone_source_patch_uses_full_background_blur_halo(tmp_path: Path) -
     assert float(np.mean(edge_roi)) > float(np.mean(center_full)) + 1.0
     assert abs(float(np.mean(edge_roi)) - float(np.mean(edge_full))) < 1.0
     assert float(np.mean(np.abs(edge_roi - edge_full))) < 3.5
+
+
+def test_preset_thumbnails_and_session_identities_api_with_path_security(tmp_path: Path) -> None:
+    in_dir = tmp_path / "originals"
+    out_dir = tmp_path / "outputs"
+    outside = tmp_path / "outside.jpg"
+    in_dir.mkdir()
+    out_dir.mkdir()
+
+    photo = in_dir / "session_01.jpg"
+    photo2 = in_dir / "session_02.jpg"
+    Image.new("RGB", (320, 220), (195, 152, 132)).save(photo, format="JPEG", quality=95)
+    Image.new("RGB", (320, 220), (170, 132, 112)).save(photo2, format="JPEG", quality=95)
+    Image.new("RGB", (120, 120), (180, 140, 120)).save(outside, format="JPEG")
+
+    container = create_container(read_roots=[in_dir], write_roots=[out_dir])
+    app = create_app(container=container)
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        for endpoint in ("/presets/thumbnails", "/api/presets/thumbnails"):
+            resp = client.post(
+                endpoint,
+                json={"input_path": str(photo), "presets": ["natural_portrait", "commercial_portrait"], "max_edge": 160},
+            )
+            assert resp.status_code == 200, resp.text
+            payload = resp.json()
+            assert set(payload["thumbnails"].keys()) == {"natural_portrait", "commercial_portrait"}
+            for data_url in payload["thumbnails"].values():
+                assert data_url.startswith("data:image/jpeg;base64,")
+                with Image.open(BytesIO(b64decode(data_url.split(",", 1)[1]))) as thumb_img:
+                    assert max(thumb_img.size) == 160
+
+        # Reject UNC, network URI, device namespace, and paths outside read_roots.
+        for bad_path in (
+            r"\\attacker\share\evil.jpg",
+            "//attacker/share/evil.jpg",
+            "smb://attacker/share/evil.jpg",
+            r"\\.\PhysicalDrive0",
+            str(outside),
+        ):
+            blocked = client.post(
+                "/presets/thumbnails",
+                json={"input_path": bad_path},
+            )
+            assert blocked.status_code == 403, f"Expected 403 for {bad_path}, got {blocked.status_code}"
+
+        id_resp = client.post(
+            "/session/identities",
+            json={"paths": [str(photo), str(photo2)]},
+        )
+        assert id_resp.status_code == 200, id_resp.text
+        id_data = id_resp.json()
+        assert len(id_data["photos"]) == 2
+        assert id_data["photos"][0]["input_path"] == str(photo)
+
+        blocked_id = client.post(
+            "/session/identities",
+            json={"paths": [str(photo), r"\\attacker\share\evil.jpg"]},
+        )
+        assert blocked_id.status_code == 403

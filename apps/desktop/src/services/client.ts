@@ -10,7 +10,9 @@ import type {
   HealthReport,
   LutAsset,
   PresetConfig,
+  PresetThumbnailsResponse,
   PreviewCropRect,
+  SessionIdentitiesResponse,
   TetherSession,
   TetherUpdate,
   WorkbenchRecipe,
@@ -110,9 +112,37 @@ export function fetchHealth(): Promise<HealthReport> {
   return requestJson<HealthReport>("/health");
 }
 
-export async function fetchPresets(): Promise<PresetConfig[]> {
-  const res = await requestJson<{ presets: PresetConfig[] }>("/presets");
-  return res.presets;
+export function fetchPresets(): Promise<PresetConfig[]> {
+  return requestJson<{ presets: PresetConfig[] }>("/presets").then((res) => res.presets);
+}
+
+export function fetchPresetThumbnails(
+  inputPath: string,
+  options?: { presets?: string[]; maxEdge?: number; signal?: AbortSignal },
+): Promise<PresetThumbnailsResponse> {
+  return requestJson<PresetThumbnailsResponse>("/presets/thumbnails", {
+    method: "POST",
+    signal: options?.signal,
+    body: JSON.stringify({
+      input_path: inputPath,
+      presets: options?.presets,
+      max_edge: options?.maxEdge ?? 180,
+    }),
+  });
+}
+
+export function inspectSessionIdentities(
+  paths: string[],
+  options?: { similarityThreshold?: number; signal?: AbortSignal },
+): Promise<SessionIdentitiesResponse> {
+  return requestJson<SessionIdentitiesResponse>("/session/identities", {
+    method: "POST",
+    signal: options?.signal,
+    body: JSON.stringify({
+      paths,
+      similarity_threshold: options?.similarityThreshold ?? 0.72,
+    }),
+  });
 }
 
 export function inspectFolder(folder: string, recursive = false): Promise<FolderInspection> {
@@ -135,6 +165,8 @@ export function submitBatchJob(params: WorkbenchRecipe & {
   output_dir: string;
   compute_mode: ComputeMode;
   recursive: boolean;
+  session_tone_consistency?: boolean;
+  session_tone_strength?: number;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/jobs", {
     method: "POST",
@@ -146,6 +178,8 @@ export function submitDeliveryJob(params: {
   output_dir: string;
   items: DeliveryItem[];
   compute_mode: ComputeMode;
+  session_tone_consistency?: boolean;
+  session_tone_strength?: number;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/deliveries", {
     method: "POST",

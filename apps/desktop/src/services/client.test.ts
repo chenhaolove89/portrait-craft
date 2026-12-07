@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { waitForNativeBackendReady } from "./client";
+import {
+  fetchPresetThumbnails,
+  inspectSessionIdentities,
+  waitForNativeBackendReady,
+} from "./client";
 
 describe("waitForNativeBackendReady", () => {
   it("polls until a managed autostarted backend becomes reachable", async () => {
@@ -40,5 +44,36 @@ describe("waitForNativeBackendReady", () => {
 
     expect(ready).toBe(false);
     expect(checkStatus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("preset thumbnails and session identities API client", () => {
+  it("posts preset thumbnail and identity clustering requests to the backend", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          input_path: "D:/shoot/a.jpg",
+          thumbnails: { commercial_portrait: "data:image/jpeg;base64,AAAA" },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          photos: [{ input_path: "D:/shoot/a.jpg", path: "D:/shoot/a.jpg", faces: [] }],
+          clusters: [],
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const thumbs = await fetchPresetThumbnails("D:/shoot/a.jpg", { maxEdge: 180 });
+    expect(thumbs.thumbnails.commercial_portrait).toContain("data:image/jpeg");
+    expect(fetchMock.mock.calls[0][0]).toMatch(/\/presets\/thumbnails$/);
+
+    const ids = await inspectSessionIdentities(["D:/shoot/a.jpg"]);
+    expect(ids.photos).toHaveLength(1);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/session\/identities$/);
+
+    vi.unstubAllGlobals();
   });
 });

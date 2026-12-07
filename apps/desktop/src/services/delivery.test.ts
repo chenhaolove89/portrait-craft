@@ -132,4 +132,18 @@ describe("selection delivery", () => {
     multiChunk[504] = { input_path: "/Volumes/ShootB/IMG_0003.CR3" };
     expect(findDuplicateOutputStem(multiChunk)).toBe("IMG_0003");
   });
+
+  it("forwards session_tone_consistency flag when enabled in batch payload", () => {
+    const payload = buildBatchPayload({
+      importScope: "folder",
+      inputDir: "D:\\Shoot",
+      images,
+      outputDir: "D:\\Exports",
+      recipe: makeRecipe(),
+      computeMode: "local",
+      recursive: false,
+      sessionToneConsistency: true,
+    });
+    expect(payload.session_tone_consistency).toBe(true);
+  });
 });

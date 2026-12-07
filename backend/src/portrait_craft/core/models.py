@@ -49,6 +49,8 @@ class RetouchStrengths(BaseModel):
     jaw_slim: float = Field(default=0.0, ge=0.0, le=1.0)
     body_skin_smoothing: float = Field(default=0.0, ge=0.0, le=1.0)
     body_skin_evenness: float = Field(default=0.0, ge=0.0, le=1.0)
+    underarm_cleanup: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    clothing_dewrinkle: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     head_scale: float = Field(default=0.0, ge=-1.0, le=1.0)
     shoulder_width: float = Field(default=0.0, ge=-1.0, le=1.0)
     waist_slim: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -88,6 +90,8 @@ class FaceRetouchOverrides(BaseModel):
     jaw_slim: float | None = Field(default=None, ge=0.0, le=1.0)
     body_skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
     body_skin_evenness: float | None = Field(default=None, ge=0.0, le=1.0)
+    underarm_cleanup: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    clothing_dewrinkle: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     head_scale: float | None = Field(default=None, ge=-1.0, le=1.0)
     shoulder_width: float | None = Field(default=None, ge=-1.0, le=1.0)
     waist_slim: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -213,6 +217,20 @@ class FaceDiagnostic(BaseModel):
     skin_tone_tier: Literal["very_light", "light", "intermediate", "tan", "brown", "dark"]
     whitening_hint: str
     effective_whitening_gain: float = Field(ge=0.0, le=1.0)
+    person_id: str | None = None
+    person_label: str | None = None
+
+
+class SessionToneTarget(BaseModel):
+    """Session-level target skin tone statistics for one clustered identity."""
+
+    person_id: str
+    face_index: int = Field(ge=0, le=31)
+    target_l_med: float
+    target_a_med: float
+    target_b_med: float
+    target_ita_deg: float
+    strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class ExportRecipe(EditRecipe):
@@ -235,6 +253,8 @@ class BatchRequest(ExportRecipe):
     compute_mode: ComputeMode = ComputeMode.LOCAL
     recursive: bool = False
     max_images: int | None = Field(default=None, ge=1)
+    session_tone_consistency: bool = False
+    session_tone_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _require_input_source(self) -> BatchRequest:
@@ -266,6 +286,8 @@ class DeliveryRequest(BaseModel):
     output_dir: str = Field(min_length=1, max_length=4096)
     items: list[DeliveryItem] = Field(min_length=1, max_length=500)
     compute_mode: ComputeMode = ComputeMode.LOCAL
+    session_tone_consistency: bool = False
+    session_tone_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class DeliveryFile(BaseModel):

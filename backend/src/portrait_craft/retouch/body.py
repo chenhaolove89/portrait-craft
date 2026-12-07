@@ -38,6 +38,7 @@ def body_processing_requested(strengths: RetouchStrengths) -> bool:
     return (
         strengths.body_skin_smoothing > 0
         or strengths.body_skin_evenness > 0
+        or strengths.underarm_cleanup > 0
         or (strengths.allow_body_reshape and body_geometry_strength(strengths) > 0)
     )
 
@@ -159,6 +160,157 @@ def apply_body_skin(
                 result = result.copy()
             result[y0:y1, x0:x1] = smoothed_crop
     return result, True
+
+
+def apply_underarm_cleanup(
+    image: RGBImage,
+    pose: BodyPose,
+    strength: float,
+    face: AnalyzedFace | None = None,
+    clothing_matte: NDArray[np.float32] | None = None,
+) -> tuple[RGBImage, bool]:
+    """Soften deep underarm crease shadows and uneven skin hue without warping any background lines."""
+    if strength <= 0.0 or pose.segmentation is None:
+        return image.copy(), False
+
+    height, width = image.shape[:2]
+    if pose.segmentation.shape[:2] != (height, width):
+        return image.copy(), False
+
+    p11, p12 = pose.landmarks[11], pose.landmarks[12]
+    if p11[2] >= 0.45 and p12[2] >= 0.45:
+        shoulder_width = max(24.0, float(np.linalg.norm(p11[:2] - p12[:2])))
+    else:
+        shoulder_width = max(24.0, float(face.face_height * 2.1) if face is not None else 96.0)
+
+    axilla_raw = np.zeros((height, width), dtype=np.uint8)
+    ring_raw = np.zeros((height, width), dtype=np.uint8)
+    for shoulder_idx, elbow_idx, hip_idx in ((11, 13, 23), (12, 14, 24)):
+        sh = pose.landmarks[shoulder_idx]
+        el = pose.landmarks[elbow_idx]
+        hp = pose.landmarks[hip_idx]
+        if sh[2] < 0.45 or el[2] < 0.45:
+            continue
+        arm_vec = el[:2] - sh[:2]
+        arm_len = float(np.linalg.norm(arm_vec))
+        if arm_len < 6.0:
+            continue
+        u_arm = arm_vec / arm_len
+        if hp[2] >= 0.45 and float(np.linalg.norm(hp[:2] - sh[:2])) >= 6.0:
+            torso_vec = hp[:2] - sh[:2]
+            u_torso = torso_vec / float(np.linalg.norm(torso_vec))
+        else:
+            u_torso = np.array([0.0, 1.0], dtype=np.float32)
+
+        center_a = sh[:2] + u_arm * (shoulder_width * 0.14) + u_torso * (shoulder_width * 0.16)
+        center_b = sh[:2] + u_arm * (shoulder_width * 0.21) + u_torso * (shoulder_width * 0.07)
+        angle_deg = float(np.degrees(np.arctan2(u_arm[1], u_arm[0])))
+        cv2.ellipse(
+            axilla_raw,
+            (int(round(float(center_a[0]))), int(round(float(center_a[1])))),
+            (max(5, round(shoulder_width * 0.21)), max(4, round(shoulder_width * 0.16))),
+            angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+        cv2.ellipse(
+            axilla_raw,
+            (int(round(float(center_b[0]))), int(round(float(center_b[1])))),
+            (max(4, round(shoulder_width * 0.15)), max(3, round(shoulder_width * 0.11))),
+            angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+        cv2.circle(
+            ring_raw,
+            (int(round(float(center_a[0]))), int(round(float(center_a[1])))),
+            max(8, round(shoulder_width * 0.40)),
+            255,
+            -1,
+        )
+
+    if not np.any(axilla_raw):
+        return image.copy(), False
+
+    bx, by, bw, bh = cv2.boundingRect(ring_raw)
+    pad = max(8, round(shoulder_width * 0.12))
+    x0 = max(0, bx - pad)
+    y0 = max(0, by - pad)
+    x1 = min(width, bx + bw + pad)
+    y1 = min(height, by + bh + pad)
+    if x1 <= x0 or y1 <= y0:
+        return image.copy(), False
+
+    crop = image[y0:y1, x0:x1]
+    matte_crop = smoothstep(pose.segmentation[y0:y1, x0:x1].astype(np.float32), 0.32, 0.80)
+    cloth_excl = (
+        1.0 - smoothstep(clothing_matte[y0:y1, x0:x1].astype(np.float32), 0.28, 0.65)
+        if clothing_matte is not None and clothing_matte.shape[:2] == (height, width)
+        else np.ones(crop.shape[:2], dtype=np.float32)
+    )
+
+    lab = rgb_to_lab(crop)
+    light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    if face is not None and np.any(face.skin_mask > 210):
+        face_lab = rgb_to_lab(image)
+        ref_a_face = float(np.median(face_lab[:, :, 1][face.skin_mask > 210]))
+        ref_b_face = float(np.median(face_lab[:, :, 2][face.skin_mask > 210]))
+        chroma_dist = np.hypot(red - ref_a_face, yellow - ref_b_face)
+        skin_chroma = 1.0 - smoothstep(chroma_dist, 18.0, 40.0)
+    else:
+        skin_chroma = smoothstep(red, -2.0, 6.0) * smoothstep(yellow, -1.0, 8.0)
+
+    skin_gate = matte_crop * cloth_excl * skin_chroma * smoothstep(light, 7.0, 22.0)
+    axilla_soft = (
+        cv2.GaussianBlur(
+            axilla_raw[y0:y1, x0:x1],
+            (0, 0),
+            max(2.0, shoulder_width * 0.045),
+        ).astype(np.float32)
+        / 255.0
+    )
+    weight = axilla_soft * skin_gate
+    if float(weight.max()) < 0.05:
+        return image.copy(), False
+
+    ring_zone = (ring_raw[y0:y1, x0:x1] > 0) & (axilla_raw[y0:y1, x0:x1] == 0) & (skin_gate > 0.45) & (light > 24.0)
+    if int(np.count_nonzero(ring_zone)) < 24:
+        ring_zone = (skin_gate > 0.45) & (light > 26.0)
+    if int(np.count_nonzero(ring_zone)) < 16:
+        return image.copy(), False
+
+    ref_l = float(np.percentile(light[ring_zone], 62))
+    ref_a = float(np.median(red[ring_zone]))
+    ref_b = float(np.median(yellow[ring_zone]))
+
+    sigma_fine = max(1.0, min(10.0, shoulder_width * 0.009))
+    sigma_mid = max(2.2, min(26.0, shoulder_width * 0.028))
+    l_fine = cv2.GaussianBlur(light, (0, 0), sigma_fine)
+    l_low = cv2.GaussianBlur(l_fine, (0, 0), sigma_mid)
+    l_high = light - l_fine
+
+    shadow_deficit = np.maximum(0.0, ref_l - l_low)
+    shadow_gate = smoothstep(shadow_deficit, 2.0, 15.0) * weight
+    eff_strength = min(1.0, max(0.0, float(strength)))
+    l_lift = np.minimum(shadow_deficit * 0.56, 15.5) * shadow_gate * eff_strength
+    # Slightly ease deep linear crease valleys while keeping natural micro-pore texture intact.
+    crease_relief = np.maximum(0.0, l_low - l_fine) * 0.35 * shadow_gate * eff_strength
+    lab_out = lab.copy()
+    lab_out[:, :, 0] = np.clip(l_fine + l_lift + crease_relief + l_high * (1.0 - 0.15 * shadow_gate * eff_strength), 0.0, 100.0)
+    chroma_blend = 0.42 * shadow_gate * eff_strength
+    lab_out[:, :, 1] = red + (ref_a - red) * chroma_blend
+    lab_out[:, :, 2] = yellow + (ref_b - yellow) * chroma_blend
+
+    converted = lab_to_rgb(lab_out)
+    output = image.copy()
+    active = weight > 0.01
+    output[y0:y1, x0:x1][active] = converted[active]
+    return output, True
 
 
 class _BodyWarp:
@@ -353,6 +505,7 @@ def apply_body_retouch(
     *,
     geometry_allowed: bool,
     skin_allowed: bool = True,
+    clothing_matte: NDArray[np.float32] | None = None,
 ) -> BodyRetouchResult:
     """Resolve body parameters per matched face, falling back to global settings."""
     output = image.copy()
@@ -372,8 +525,13 @@ def apply_body_retouch(
         face_index = associations.get(body_index)
         face = faces[face_index] if face_index is not None and face_index < len(faces) else None
         if skin_allowed:
-            output, changed = apply_body_skin(output, pose, strengths, face)
-            skin_poses += int(changed)
+            output, skin_changed = apply_body_skin(output, pose, strengths, face)
+            underarm_changed = False
+            if strengths.underarm_cleanup > 0:
+                output, underarm_changed = apply_underarm_cleanup(
+                    output, pose, strengths.underarm_cleanup, face, clothing_matte=clothing_matte,
+                )
+            skin_poses += int(skin_changed or underarm_changed)
         if geometry_allowed and strengths.allow_body_reshape:
             before = output
             output = apply_body_geometry(output, pose, strengths)

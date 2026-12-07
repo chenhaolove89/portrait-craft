@@ -24,6 +24,8 @@ export interface DeliveryPanelProps {
   onRule: (rule: DeliveryRule) => void;
   isSubmitting: boolean;
   canExport: boolean;
+  sessionToneConsistency?: boolean;
+  onSessionToneConsistency?: (enabled: boolean) => void;
   job: BatchJobStatus | null;
   verification: DeliveryVerification | null;
   onExport: (items: DeliveryItem[]) => void;
@@ -34,7 +36,8 @@ export interface DeliveryPanelProps {
 
 export function DeliveryPanel({
   images, culling, histories, fallbackRecipe, selectedPaths, rule, onRule,
-  isSubmitting, canExport, job, verification, onExport, onVerify, onApplyReview, onNotice,
+  isSubmitting, canExport, sessionToneConsistency = false, onSessionToneConsistency,
+  job, verification, onExport, onVerify, onApplyReview, onNotice,
 }: DeliveryPanelProps) {
   const plan = buildDeliveryPlan(images, culling, histories, fallbackRecipe, rule, selectedPaths);
   const deliveryJob = job?.kind === "selection" ? job : null;
@@ -60,6 +63,16 @@ export function DeliveryPanel({
       <p className="delivery-note">
         {plan.savedRecipes} 张沿用各自的修图记录，{plan.defaultRecipes} 张采用当前统一参数。
       </p>
+      {onSessionToneConsistency && (
+        <label className="geometry-toggle delivery-consistency-toggle">
+          <input
+            type="checkbox"
+            checked={sessionToneConsistency}
+            onChange={(event) => onSessionToneConsistency(event.target.checked)}
+          />
+          同场次人物肤色一致（跨图自动聚类对齐 L* / ITA°）
+        </label>
+      )}
       {plan.items.length > 500 && <p className="delivery-error">单次最多导出 500 张，请缩小范围。</p>}
       {deliveryJob && (
         <div className="delivery-status">

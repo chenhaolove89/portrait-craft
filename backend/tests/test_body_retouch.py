@@ -10,12 +10,15 @@ import pytest
 from PIL import Image
 
 from portrait_craft.core.models import FaceRetouchOverrides, RetouchStrengths
+from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.body import (
     apply_body_geometry,
     apply_body_retouch,
     apply_body_skin,
+    apply_underarm_cleanup,
     build_body_skin_mask,
 )
+from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
 from portrait_craft.retouch.engine import LocalRetouchEngine
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, MediaPipeFaceAnalyzer
 from portrait_craft.retouch.pose import (
@@ -313,3 +316,93 @@ def get_preset_for_body_test():
     from portrait_craft.core.presets import get_preset
 
     return get_preset("natural_family")
+
+
+def test_underarm_cleanup_softens_dark_shadow_without_touching_background_lines_or_garment() -> None:
+    pose = _pose(offset_x=0.0, canvas_width=320)
+    # Raise left arm like a selfie pose.
+    pose.landmarks[13] = (88.0, 108.0, 1.0)
+    pose.landmarks[15] = (72.0, 72.0, 1.0)
+    pose.segmentation[90:155, 80:135] = 1.0
+
+    image = np.full((640, 320, 3), (220, 224, 230), dtype=np.uint8)
+    # Crisp vertical door-frame line right next to the underarm silhouette (background).
+    cv2.line(image, (72, 20), (72, 300), (45, 50, 60), 2)
+    # Healthy skin on shoulder/upper arm & torso skin near underarm.
+    image[pose.segmentation > 0.5] = (202, 152, 126)
+    # Deep dark underarm shadow pocket around shoulder-armpit crease.
+    cv2.ellipse(image, (118, 145), (14, 18), 15, 0, 360, (112, 82, 70), -1)
+    # Black vest / garment collar covering chest right next to armpit.
+    clothing_matte = np.zeros((640, 320), dtype=np.float32)
+    clothing_matte[135:260, 128:198] = 1.0
+    image[135:260, 128:198] = (26, 26, 30)
+
+    edited, changed = apply_underarm_cleanup(
+        image,
+        pose,
+        strength=0.85,
+        clothing_matte=clothing_matte,
+    )
+    assert changed is True
+    # Underarm shadow lifted and evened toward surrounding skin.
+    assert float(edited[140:152, 112:123].mean()) > float(image[140:152, 112:123].mean()) + 8.0
+    # Background straight line & black vest pixels remain 100% untouched.
+    np.testing.assert_array_equal(edited[20:300, 70:76], image[20:300, 70:76])
+    np.testing.assert_array_equal(edited[145:220, 138:190], image[145:220, 138:190])
+
+
+def test_clothing_dewrinkle_softens_creases_and_preserves_sharp_prints_and_buttons() -> None:
+    image = np.full((320, 420, 3), (120, 130, 145), dtype=np.uint8)
+    clothing_matte = np.zeros((320, 420), dtype=np.float32)
+
+    # Left white shirt with soft mid-frequency creases and a sharp black hand-drawn heart print.
+    clothing_matte[40:280, 30:195] = 1.0
+    image[40:280, 30:195] = (232, 232, 230)
+    xx = np.arange(30, 195, dtype=np.float32)[None, :]
+    crease = (14.0 * np.sin((xx - 30.0) * 0.16)).astype(np.float32)
+    shirt_l = np.clip(232.0 + crease, 180, 250)
+    image[55:260, 30:195] = np.repeat(shirt_l[:, :, None], 3, axis=2).astype(np.uint8)
+    # Sharp black drawn heart outline inside white shirt.
+    heart_pts = np.array([[95, 135], [112, 120], [128, 135], [112, 162]], dtype=np.int32)
+    heart_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+    cv2.polylines(heart_mask, [heart_pts], True, 255, 3)
+    cv2.polylines(image, [heart_pts], True, (22, 22, 25), 3)
+
+    # Right black vest with subtle creases and a vivid orange button.
+    clothing_matte[40:280, 225:390] = 1.0
+    image[40:280, 225:390] = (34, 34, 38)
+    vest_x = np.arange(225, 390, dtype=np.float32)[None, :]
+    vest_crease = np.clip(38.0 + 10.0 * np.sin((vest_x - 225.0) * 0.18), 18, 62)
+    image[55:260, 225:390] = np.repeat(vest_crease[:, :, None], 3, axis=2).astype(np.uint8)
+    button_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+    cv2.circle(button_mask, (305, 150), 9, 255, -1)
+    cv2.circle(image, (305, 150), 9, (242, 125, 35), -1)
+
+    edited = apply_clothing_dewrinkle(image, clothing_matte, strength=0.85)
+
+    # Mid-frequency crease variance on plain shirt area drops cleanly.
+    plain_shirt = (slice(190, 240), slice(45, 175))
+    assert float(np.std(edited[plain_shirt].astype(float))) < float(
+        np.std(image[plain_shirt].astype(float))
+    ) * 0.78
+    # Crisp black heart print & vivid orange button stay 100% sharp and unblurred.
+    np.testing.assert_array_equal(edited[heart_mask > 0], image[heart_mask > 0])
+    np.testing.assert_array_equal(edited[button_mask > 0], image[button_mask > 0])
+    # Adjacent white shirt around the black heart has no dark halo bleed.
+    halo_ring = (cv2.dilate(heart_mask, np.ones((9, 9), np.uint8)) > 0) & (
+        cv2.dilate(heart_mask, np.ones((3, 3), np.uint8)) == 0
+    )
+    assert abs(float(edited[halo_ring].mean()) - float(image[halo_ring].mean())) < 4.5
+    # Background remains untouched.
+    np.testing.assert_array_equal(edited[:35], image[:35])
+
+
+def test_presets_configure_underarm_and_clothing_dewrinkle_safely() -> None:
+    commercial = get_preset("commercial_portrait")
+    assert commercial.strengths.underarm_cleanup > 0.0
+    assert commercial.strengths.clothing_dewrinkle > 0.0
+    assert commercial.adjustments.facial_details.outer_flyaway_removal.enabled is True
+    for conservative_name in ("natural_portrait", "child_safe"):
+        preset = get_preset(conservative_name)
+        assert preset.strengths.underarm_cleanup == 0.0
+        assert preset.strengths.clothing_dewrinkle == 0.0

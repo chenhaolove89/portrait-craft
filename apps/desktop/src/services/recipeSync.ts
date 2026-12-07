@@ -1,4 +1,11 @@
-import type { ColorAdjustments, FaceEdit, FaceRetouchOverrides, RetouchStrengths, WorkbenchRecipe } from "../types/api";
+import type {
+  ColorAdjustments,
+  FaceEdit,
+  FaceRetouchOverrides,
+  RetouchStrengths,
+  SessionFaceIdentity,
+  WorkbenchRecipe,
+} from "../types/api";
 
 const CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35;
 const CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45;
@@ -27,6 +34,37 @@ const DEFAULT_CHILD_SAFE_PRESETS = new Set([
 
 export interface SyncRecipeOptions {
   childSafePresets?: ReadonlySet<string>;
+  matchFaceByIdentity?: boolean;
+  sourceFaceIdentities?: readonly Pick<SessionFaceIdentity, "face_index" | "person_id">[];
+  targetFaceIdentities?: readonly Pick<SessionFaceIdentity, "face_index" | "person_id">[];
+}
+
+export function remapFaceEditsByIdentity(
+  sourceFaces: readonly Pick<SessionFaceIdentity, "face_index" | "person_id">[],
+  sourceFaceEdits: readonly FaceEdit[],
+  targetFaces: readonly Pick<SessionFaceIdentity, "face_index" | "person_id">[],
+): FaceEdit[] {
+  if (!sourceFaceEdits.length) return [];
+  const sourceByIndex = new Map<number, string>();
+  for (const face of sourceFaces) {
+    sourceByIndex.set(face.face_index, face.person_id);
+  }
+  const targetByPerson = new Map<string, number>();
+  for (const face of targetFaces) {
+    targetByPerson.set(face.person_id, face.face_index);
+  }
+  const mapped = new Map<number, FaceEdit>();
+  for (const edit of sourceFaceEdits) {
+    const personId = sourceByIndex.get(edit.face_index);
+    if (!personId) continue;
+    const targetIndex = targetByPerson.get(personId);
+    if (targetIndex === undefined) continue;
+    mapped.set(targetIndex, {
+      face_index: targetIndex,
+      overrides: { ...edit.overrides },
+    });
+  }
+  return [...mapped.values()].sort((left, right) => left.face_index - right.face_index);
 }
 
 function enforceChildSafeConstraints(
@@ -131,6 +169,7 @@ export type SyncField = typeof SYNC_FIELDS[number][0];
 export interface RecipeSyncBatch {
   sourcePath: string;
   fields: SyncField[];
+  matchFaceByIdentity?: boolean;
   entries: Array<{ path: string; beforeId: string; afterId: string }>;
 }
 
@@ -149,6 +188,7 @@ const SKIN_WHITENING_GROUP_KEYS = [
 const WRINKLE_DETAIL_GROUP_KEYS = [
   "shine_removal", "eye_bag_removal", "nasolabial_fold", "fine_wrinkle_removal", "smile_line_sculpt",
   "under_eye_cleanup", "dodge_burn", "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
+  "underarm_cleanup", "clothing_dewrinkle",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const RESHAPE_GROUP_KEYS = [
   "allow_face_reshape", "eye_size", "nose_width", "mouth_width", "jaw_slim",
@@ -159,6 +199,7 @@ const PORTRAIT_KEYS = [
   "fine_wrinkle_removal", "smile_line_sculpt",
   "neutral_gray", "skin_smoothing", "preserve_texture", "under_eye_cleanup", "dodge_burn",
   "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail", "body_skin_smoothing", "body_skin_evenness",
+  "underarm_cleanup", "clothing_dewrinkle",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 
 function equalValue(left: unknown, right: unknown): boolean {
@@ -227,7 +268,7 @@ export function syncRecipeFields(
       case "wrinklesAndDetails": {
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, WRINKLE_DETAIL_GROUP_KEYS, expected?.strength_overrides);
         const facial_details = { ...before.facial_details };
-        for (const key of ["flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+        for (const key of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
           facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
             ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
         }
@@ -239,7 +280,7 @@ export function syncRecipeFields(
         break;
       case "portraitDetails": {
         const facial_details = { ...before.facial_details };
-        for (const key of ["flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+        for (const key of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
           facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
             ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
         }
@@ -278,8 +319,35 @@ export function syncRecipeFields(
     }
   }
 
+  let rawFaceEdits = target.face_edits;
+  if (
+    !expected &&
+    options?.matchFaceByIdentity &&
+    source.face_edits.length > 0 &&
+    options.sourceFaceIdentities &&
+    options.targetFaceIdentities
+  ) {
+    const remapped = remapFaceEditsByIdentity(
+      options.sourceFaceIdentities,
+      source.face_edits,
+      options.targetFaceIdentities,
+    );
+    if (remapped.length > 0) {
+      const merged = new Map<number, FaceEdit>();
+      for (const existing of target.face_edits) {
+        merged.set(existing.face_index, existing);
+      }
+      for (const item of remapped) {
+        merged.set(item.face_index, item);
+      }
+      rawFaceEdits = [...merged.values()].sort((left, right) => left.face_index - right.face_index);
+    }
+  } else if (expected && options?.matchFaceByIdentity && equalValue(target.face_edits, expected.face_edits)) {
+    rawFaceEdits = source.face_edits;
+  }
+
   const reconciled = enforceChildSafeConstraints(
-    presetName, strength_overrides, target.face_edits, options?.childSafePresets,
+    presetName, strength_overrides, rawFaceEdits, options?.childSafePresets,
   );
   strength_overrides = reconciled.strengthOverrides;
   const face_edits = reconciled.faceEdits;
@@ -388,5 +456,10 @@ export function parseRecipeSyncBatch(value: unknown): RecipeSyncBatch | null {
   if (!batch.fields.every((field) => SYNC_FIELDS.some(([key]) => field === key))) return null;
   if (!batch.entries.every((entry) => entry && typeof entry.path === "string" &&
     typeof entry.beforeId === "string" && typeof entry.afterId === "string")) return null;
-  return { sourcePath: batch.sourcePath, fields: batch.fields, entries: batch.entries };
+  return {
+    sourcePath: batch.sourcePath,
+    fields: batch.fields,
+    ...(batch.matchFaceByIdentity ? { matchFaceByIdentity: true } : {}),
+    entries: batch.entries,
+  };
 }

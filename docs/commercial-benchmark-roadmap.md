@@ -61,12 +61,12 @@
 
 ---
 
-### 2.2 下一阶段（PR #13+）规划 P1 项
+### 2.2 第二阶段（PR #13）已落地 P1 项与后续 P1 演进
 
-| 优先级 | 模块 | 计划能力与技术方向 |
+| 优先级 | 模块 | 状态与落地能力 |
 | :---: | :--- | :--- |
-| **P1-1** | 跨背景飞散碎发精修 | 结合可选 BiRefNet/MODNet 高精度 Alpha Matting 分离前景头发与复杂背景，扩展 `remove_flyaways` 至外轮廓发丝与背景交叉区域修补，防止背景边缘伪影。 |
-| **P1-2** | 同场次多图人物身份跨图一致性 | 提取轻量化人脸特征向量，在同文件夹/同场次批量精修与参数同步时自动匹配同一位人物（即使人物站位左右互换），避免多人合照 `face_index` 错位并统一同人肤色亮度基准。 |
-| **P1-3** | 腋下/副乳/衣领褶皱局部美型 | 基于 MediaPipe Pose 锁骨/肩肘关键点与衣物语义分割边界，增加腋下边缘平滑收整与领口/肩部衣物褶皱高频柔化，严格避免拉扯背景门框直线。 |
-| **P1-4** | 可量化商业修图客观基准集 | 构建覆盖不同 $\text{ITA}^\circ$ 肤色段、大逆光、戴黑框眼镜、明显酒窝、儿童特写、多人合照的脱敏测试基准集，自动产出高频纹理保留度（Pore Ratio）、$\Delta E_{00}$、色彩一致性与伪影回归报告。 |
-| **P1-5** | 学习型 AI 追色引擎（AdaInt LUT） | 沿用 `retouch/color_match.py` 的 `ColorMatcher` 抽象边界，引入基于条件自适应插值 3D LUT 的空间/语义感知追色模型 hooks，缩小与像素蛋糕“一键 AI 追色”的局部光影重塑差距。 |
+| **P1-1** | 跨背景飞散碎发精修 | ✅ **已落地（PR #13）**：`retouch/facial_details.py` 新增 `outer_flyaway_removal`（联动工作台与细节参数），基于 `subject_matte` 外侧窄带各向异性识别并采用背景侧归一化文本保留修补，干净清除飘散发丝同时保护粗建筑线条、发夹与 `child_safe` 自然发际。 |
+| **P1-2** | 同场次多图人物身份跨图一致性 | ✅ **已落地（PR #13）**：新增纯本地无权重 `retouch/identity.py`（478 点相位编码几何比例 + 高通对齐外观结构特征 + 带同图互斥约束匈牙利 1-to-1 聚类）与 `POST /session/identities`，支持跨站位互换匹配同步 `face_edits` 与批量 `session_tone_consistency` 肤色一致收敛。 |
+| **P1-3** | 腋下暗影柔化与衣物高频去褶 | ✅ **已落地（PR #13）**：基于 Pose 关键点与衣物语义分割在 `retouch/body.py` / `retouch/clothing.py` 新增 `underarm_cleanup` 与 `clothing_dewrinkle`（`commercial_portrait` 温和开启、`natural_portrait`/`child_safe` 默认 0），在保护直线背景与 100% 保留印花/纽扣锐度下显著提升商业成片观感。 |
+| **P1-4** | 预设实图缩略图与可量化客观基准 | ✅ **已落地（PR #13）**：新增 `POST /presets/thumbnails`（带 LRU 缓存与 `PathGuard` 路径安全校验）升级工作台「1. 一键预设与风格」为实时当前照片缩略图卡片；新增 `core/benchmark.py` 与 `portrait-craft benchmark` 子命令输出 $L_{\text{med}}^*$、$\text{ITA}^\circ$、`pore_retention_ratio`、妆容变化、耗时与基线回归检查。 |
+| **P1-5** | 学习型 AI 追色引擎（AdaInt LUT） | ⏳ **后续演进**：沿用 `retouch/color_match.py` 的 `ColorMatcher` 抽象边界，引入基于条件自适应插值 3D LUT 的空间/语义感知追色模型 hooks，缩小与像素蛋糕“一键 AI 追色”的局部光影重塑差距。 |

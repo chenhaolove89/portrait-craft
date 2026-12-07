@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import type { WorkbenchRecipe } from "../types/api";
+import type { SessionFaceIdentity, WorkbenchRecipe } from "../types/api";
 import { syncRecipeFields, undoSelectiveRecipeSync } from "./recipeSync";
 import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
@@ -58,28 +58,51 @@ export interface PhotoSyncRequest {
   fields: SyncField[];
   defaultRecipe: WorkbenchRecipe;
   childSafePresets?: ReadonlySet<string>;
+  matchFaceByIdentity?: boolean;
+  identityByPath?: Record<string, readonly SessionFaceIdentity[]>;
 }
 
 export function syncPhotoHistories(histories: Histories, request: PhotoSyncRequest, now = new Date().toISOString()) {
-  const { sourcePath, sourceRecipe, targets, fields, defaultRecipe, childSafePresets } = request;
-  const syncOptions = childSafePresets ? { childSafePresets } : undefined;
+  const {
+    sourcePath, sourceRecipe, targets, fields, defaultRecipe, childSafePresets,
+    matchFaceByIdentity, identityByPath,
+  } = request;
   const source = histories[sourcePath];
   const recipe = source?.entries[source.index]?.recipe ?? sourceRecipe;
+  const sourceIdentities = identityByPath?.[sourcePath];
   const entries: RecipeSyncBatch["entries"] = [];
-  if (!fields.length) return { histories, batch: null };
+  if (!fields.length && !matchFaceByIdentity) return { histories, batch: null };
   const next = { ...histories };
   for (const path of new Set(targets)) {
     if (path === sourcePath) continue;
     const saved = histories[path];
     const before = saved ?? createHistory(defaultRecipe, now);
     const previous = before.entries[before.index];
+    const syncOptions = {
+      ...(childSafePresets ? { childSafePresets } : {}),
+      ...(matchFaceByIdentity ? {
+        matchFaceByIdentity: true,
+        sourceFaceIdentities: sourceIdentities,
+        targetFaceIdentities: identityByPath?.[path],
+      } : {}),
+    };
     const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
     if (saved && synced === previous.recipe) continue;
     const updated = appendHistory(before, synced, "分项同步", now, false);
     next[path] = updated;
     entries.push({ path, beforeId: previous.id, afterId: updated.entries[updated.index].id });
   }
-  return entries.length ? { histories: next, batch: { sourcePath, fields, entries } } : { histories, batch: null };
+  return entries.length
+    ? {
+        histories: next,
+        batch: {
+          sourcePath,
+          fields,
+          ...(matchFaceByIdentity ? { matchFaceByIdentity: true } : {}),
+          entries,
+        },
+      }
+    : { histories, batch: null };
 }
 
 export function undoPhotoSync(
@@ -110,7 +133,10 @@ export function undoPhotoSync(
         current.entries[beforeIndex].recipe,
         batch.fields,
         current.entries[appliedIndex].recipe,
-        syncOptions,
+        {
+          ...(syncOptions ?? {}),
+          ...(batch.matchFaceByIdentity ? { matchFaceByIdentity: true } : {}),
+        },
       );
       if (restored === active) continue;
       next[path] = appendHistory(current, restored, "撤销分项同步", now, false);

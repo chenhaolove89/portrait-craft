@@ -120,18 +120,29 @@ export function buildBatchPayload(params: {
   recipe: WorkbenchRecipe;
   computeMode: ComputeMode;
   recursive: boolean;
+  sessionToneConsistency?: boolean;
+  sessionToneStrength?: number;
 }): WorkbenchRecipe & {
   input_dir: string;
   input_paths?: string[];
   output_dir: string;
   compute_mode: ComputeMode;
   recursive: boolean;
+  session_tone_consistency?: boolean;
+  session_tone_strength?: number;
 } {
-  const { importScope, inputDir, images, outputDir, recipe, computeMode, recursive } = params;
+  const {
+    importScope, inputDir, images, outputDir, recipe, computeMode, recursive,
+    sessionToneConsistency, sessionToneStrength,
+  } = params;
   const sanitizedRecipe: WorkbenchRecipe = {
     ...recipe,
     adjustments: withoutManualEdits(recipe.adjustments),
   };
+  const extra = sessionToneConsistency !== undefined ? {
+    session_tone_consistency: sessionToneConsistency,
+    ...(sessionToneStrength !== undefined ? { session_tone_strength: sessionToneStrength } : {}),
+  } : {};
   if (importScope === "paths") {
     return {
       ...sanitizedRecipe,
@@ -140,6 +151,7 @@ export function buildBatchPayload(params: {
       output_dir: outputDir,
       compute_mode: computeMode,
       recursive: false,
+      ...extra,
     };
   }
   return {
@@ -148,5 +160,6 @@ export function buildBatchPayload(params: {
     output_dir: outputDir,
     compute_mode: computeMode,
     recursive,
+    ...extra,
   };
 }

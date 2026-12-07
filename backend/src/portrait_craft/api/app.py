@@ -96,6 +96,17 @@ class FingerprintRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=2000)
 
 
+class PresetThumbnailsRequest(BaseModel):
+    input_path: str = Field(min_length=1, max_length=4096)
+    presets: list[str] | None = Field(default=None, max_length=32)
+    max_edge: int = Field(default=180, ge=96, le=256)
+
+
+class SessionIdentitiesRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=500)
+    similarity_threshold: float = Field(default=0.72, ge=0.2, le=0.98)
+
+
 class SourceFingerprint(BaseModel):
     source_path: str
     filename: str
@@ -371,6 +382,38 @@ def create_app(
     @api.get("/presets")
     async def get_presets() -> dict[str, Any]:
         return await deps.tools.list_presets()
+
+    @api.post("/presets/thumbnails")
+    @api.post("/api/presets/thumbnails")
+    async def preset_thumbnails(payload: PresetThumbnailsRequest) -> dict[str, Any]:
+        try:
+            source, thumbnails = await deps.pipeline.render_preset_thumbnails(
+                payload.input_path,
+                payload.presets,
+                max_edge=payload.max_edge,
+            )
+            return {"input_path": str(source), "thumbnails": thumbnails}
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/session/identities")
+    @api.post("/api/session/identities")
+    async def session_identities(payload: SessionIdentitiesRequest) -> dict[str, Any]:
+        try:
+            return await deps.pipeline.inspect_session_identities(
+                payload.paths,
+                similarity_threshold=payload.similarity_threshold,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.post("/edit/preview")
     async def edit_preview(request: EditPreviewRequest) -> dict[str, Any]:

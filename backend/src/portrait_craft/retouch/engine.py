@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 
 from portrait_craft.core.edit_settings import BrushStroke, PortraitMask
@@ -15,6 +17,7 @@ from portrait_craft.core.models import (
     LayerPlan,
     PresetConfig,
     RetouchStrengths,
+    SessionToneTarget,
 )
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
@@ -23,6 +26,7 @@ from portrait_craft.retouch.body import (
     body_processing_requested,
 )
 from portrait_craft.retouch.brush import correct_mask
+from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
 from portrait_craft.retouch.face import (
     FACE_OVAL,
     AnalyzedFace,
@@ -35,10 +39,12 @@ from portrait_craft.retouch.face import (
 from portrait_craft.retouch.facial_details import (
     enhance_catchlights,
     remove_flyaways,
+    remove_outer_flyaways,
     whiten_teeth,
 )
 from portrait_craft.retouch.features import apply_facial_features
 from portrait_craft.retouch.geometry import apply_face_reshape
+from portrait_craft.retouch.identity import apply_session_tone_consistency
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
@@ -111,10 +117,21 @@ def _face_cache_key(
     preset: PresetConfig,
     use_detail_teeth: bool,
     background_luma: float,
+    session_target: SessionToneTarget | None = None,
 ) -> tuple[object, ...]:
     s = strengths
     details = preset.adjustments.facial_details
     corr = preset.adjustments.mask_corrections
+    target_sig = (
+        (
+            round(session_target.target_l_med, 2),
+            round(session_target.target_a_med, 2),
+            round(session_target.target_b_med, 2),
+            round(session_target.strength, 3),
+        )
+        if session_target is not None
+        else None
+    )
     return (
         face_index,
         preset.look,
@@ -122,6 +139,7 @@ def _face_cache_key(
         round(face_light_strength, 4),
         round(background_luma, 4),
         use_detail_teeth,
+        target_sig,
         s.skin_smoothing,
         s.skin_whitening,
         s.skin_tone_unify,
@@ -145,8 +163,12 @@ def _face_cache_key(
         s.mouth_width,
         s.jaw_slim,
         s.allow_face_reshape,
+        s.underarm_cleanup,
+        s.clothing_dewrinkle,
         details.flyaway_removal.enabled,
         details.flyaway_removal.strength,
+        details.outer_flyaway_removal.enabled,
+        details.outer_flyaway_removal.strength,
         details.teeth_whitening.enabled,
         details.teeth_whitening.strength,
         details.catchlight.enabled,
@@ -249,6 +271,9 @@ class LocalRetouchEngine:
         background_luma_override: float | None = None,
         face_crop_cache: dict[tuple[object, ...], RGBImage] | None = None,
         body_result_override: BodyRetouchResult | None = None,
+        subject_matte: NDArray[np.float32] | None = None,
+        clothing_matte: NDArray[np.float32] | None = None,
+        session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> EngineResult:
         rgb_image = image.convert("RGB")
         source = np.asarray(rgb_image, dtype=np.uint8)
@@ -266,31 +291,83 @@ class LocalRetouchEngine:
         body_requested = body_processing_requested(preset.strengths) or any(
             body_processing_requested(strengths) for strengths in local_strengths
         )
+        clothing_dewrinkle_requested = preset.strengths.clothing_dewrinkle > 0 or any(
+            strengths.clothing_dewrinkle > 0 for strengths in local_strengths
+        )
         body_result = BodyRetouchResult(output)
+        resolved_bodies: list[BodyPose] | None = bodies
+        associations: dict[int, int] = {}
         if body_result_override is not None:
             body_result = body_result_override
             output = body_result.image.copy()
         elif body_requested:
-            bodies = self.analyze_bodies(source) if bodies is None else sorted(
-                bodies,
+            resolved_bodies = self.analyze_bodies(source) if resolved_bodies is None else sorted(
+                resolved_bodies,
                 key=lambda body: body.center_x,
             )
-            associations = associate_bodies_to_faces(bodies, faces)
+            associations = associate_bodies_to_faces(resolved_bodies, faces)
             body_result = apply_body_retouch(
                 output,
-                bodies,
+                resolved_bodies,
                 associations,
                 faces,
                 preset.strengths,
                 overrides,
                 geometry_allowed=apply_geometry and not preset.child_safe,
+                clothing_matte=clothing_matte,
             )
             output = body_result.image
+        if clothing_dewrinkle_requested and clothing_matte is not None:
+            per_face_dewrinkle = any(
+                (edit.overrides.clothing_dewrinkle is not None) for edit in preset.face_edits
+            )
+            if per_face_dewrinkle and resolved_bodies:
+                if not associations:
+                    associations = associate_bodies_to_faces(resolved_bodies, faces)
+                claimed_mask = np.zeros(source.shape[:2], dtype=np.float32)
+                for b_idx, pose in enumerate(resolved_bodies):
+                    if pose.segmentation is None:
+                        continue
+                    f_idx = associations.get(b_idx, -1)
+                    local_ov = overrides.get(f_idx)
+                    eff_dw = (
+                        local_ov.clothing_dewrinkle
+                        if local_ov is not None and local_ov.clothing_dewrinkle is not None
+                        else preset.strengths.clothing_dewrinkle
+                    )
+                    person_m = np.clip(pose.segmentation.astype(np.float32), 0.0, 1.0)
+                    claimed_mask = np.maximum(claimed_mask, person_m)
+                    if eff_dw > 0:
+                        output = apply_clothing_dewrinkle(
+                            output,
+                            clothing_matte,
+                            eff_dw,
+                            roi_bounds=roi_bounds,
+                            person_mask=person_m,
+                        )
+                if preset.strengths.clothing_dewrinkle > 0:
+                    unclaimed = np.clip(1.0 - claimed_mask, 0.0, 1.0)
+                    if np.any(unclaimed > 0.1):
+                        output = apply_clothing_dewrinkle(
+                            output,
+                            clothing_matte,
+                            preset.strengths.clothing_dewrinkle,
+                            roi_bounds=roi_bounds,
+                            person_mask=unclaimed,
+                        )
+            elif preset.strengths.clothing_dewrinkle > 0:
+                output = apply_clothing_dewrinkle(
+                    output,
+                    clothing_matte,
+                    preset.strengths.clothing_dewrinkle,
+                    roi_bounds=roi_bounds,
+                )
         details = preset.adjustments.facial_details
         corrections = preset.adjustments.mask_corrections
         source_size = (source.shape[1], source.shape[0])
         candidate_count = 0
         flyaway_candidates = 0
+        outer_flyaway_candidates = 0
         teeth_faces = 0
         catchlight_eyes = 0
         background_luma = (
@@ -306,7 +383,7 @@ class LocalRetouchEngine:
             for face_index in range(len(faces))
         ]
         body_tone_ref_faces = (
-            body_tone_reference_faces(faces, body_tone_strengths, bodies)
+            body_tone_reference_faces(faces, body_tone_strengths, resolved_bodies)
             if roi_bounds is not None
             else set()
         )
@@ -318,15 +395,22 @@ class LocalRetouchEngine:
         body_skin_sig = (
             preset.strengths.body_skin_smoothing,
             preset.strengths.body_skin_evenness,
+            preset.strengths.underarm_cleanup,
+            preset.strengths.clothing_dewrinkle,
             tuple(
                 (
                     edit.face_index,
                     edit.overrides.body_skin_smoothing,
                     edit.overrides.body_skin_evenness,
+                    edit.overrides.underarm_cleanup,
+                    edit.overrides.clothing_dewrinkle,
                 )
                 for edit in preset.face_edits
             ),
-        ) if body_result.skin_poses > 0 else ()
+        ) if (body_result.skin_poses > 0 or clothing_dewrinkle_requested) else ()
+        tone_target_by_face = {
+            t.face_index: t for t in (session_tone_targets or ())
+        }
         resolved: list[tuple[RetouchStrengths, float]] = []
         for face_index, face in enumerate(faces):
             local_overrides = overrides.get(face_index)
@@ -360,6 +444,7 @@ class LocalRetouchEngine:
                 other_idx != face_index and _boxes_overlap((cx0, cy0, cx1, cy1), other_box)
                 for other_idx, other_box in enumerate(all_face_bounds)
             )
+            session_target = tone_target_by_face.get(face_index)
             cache_key: tuple[object, ...] | None = None
             if can_cache_face_crops and not has_overlap_with_other_face:
                 cache_key = (
@@ -370,6 +455,7 @@ class LocalRetouchEngine:
                         preset,
                         use_detail_teeth,
                         background_luma,
+                        session_target=session_target,
                     ),
                     apply_geometry,
                     body_skin_sig,
@@ -491,6 +577,14 @@ class LocalRetouchEngine:
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
                 )
+            if session_target is not None:
+                crop = apply_session_tone_consistency(
+                    crop,
+                    working_mask,
+                    session_target,
+                    makeup_protect_map=makeup_guard.makeup_mask,
+                    child_safe=preset.child_safe,
+                )
             crop = apply_facial_features(crop, local_landmarks, strengths)
             teeth = whiten_teeth(
                 crop,
@@ -513,6 +607,26 @@ class LocalRetouchEngine:
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = crop.copy()
             output[cy0:cy1, cx0:cx1] = crop
+
+        if (
+            details.outer_flyaway_removal.enabled
+            and details.outer_flyaway_removal.strength > 0
+            and faces
+            and subject_matte is not None
+        ):
+            outer_res = remove_outer_flyaways(
+                output,
+                faces,
+                subject_matte,
+                enabled=True,
+                strength=details.outer_flyaway_removal.strength,
+                child_safe=preset.child_safe,
+                roi_bounds=roi_bounds,
+            )
+            output = outer_res.image
+            outer_flyaway_candidates = outer_res.candidates
+            if mask_preview is not None and mask_preview[0] == "hairline":
+                np.maximum(mask_preview[1], outer_res.mask, out=mask_preview[1])
 
         has_faces = bool(faces)
         texture_keep = min(
@@ -581,7 +695,7 @@ class LocalRetouchEngine:
                 default=0.0,
             )
         body_skin_opacity = max(
-            max(s.body_skin_smoothing, s.body_skin_evenness)
+            max(s.body_skin_smoothing, s.body_skin_evenness, s.underarm_cleanup)
             for s in [preset.strengths, *local_strengths]
         )
         body_reshape_opacity = (
@@ -685,13 +799,16 @@ class LocalRetouchEngine:
                 ),
             ),
             LayerPlan(
-                name="Hairline Flyaway Cleanup",
+                name="Hairline & Outer Stray Hair Cleanup",
                 kind="retouch_detail",
-                opacity=details.flyaway_removal.strength,
-                visible=flyaway_candidates > 0,
+                opacity=max(
+                    details.flyaway_removal.strength if details.flyaway_removal.enabled else 0.0,
+                    details.outer_flyaway_removal.strength if details.outer_flyaway_removal.enabled else 0.0,
+                ),
+                visible=(flyaway_candidates + outer_flyaway_candidates) > 0,
                 notes=(
-                    f"{flyaway_candidates} thin dark candidates inside the upper hairline band; "
-                    "outer hairstyle silhouette excluded; cv2 Telea inpaint"
+                    f"{flyaway_candidates} forehead & {outer_flyaway_candidates} outer-silhouette "
+                    "stray candidates; dense hair and architecture excluded"
                 ),
             ),
             LayerPlan(
