@@ -229,7 +229,15 @@ class JobManager:
         source_root: Path | None,
     ) -> None:
         job = self._jobs[job_id]
-        output_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            job.status = "failed"
+            job.error = f"Unable to initialize output directory: {exc}"
+            job.current_file = None
+            job.updated_at = datetime.now(UTC)
+            self._notify(job)
+            return
         job.status = "running"
         job.updated_at = datetime.now(UTC)
         self._notify(job)

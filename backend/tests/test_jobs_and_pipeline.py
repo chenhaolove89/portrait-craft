@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 
@@ -183,3 +184,31 @@ async def test_recursive_batch_reuses_reference_and_preserves_subfolders(tmp_pat
         assert Path(item.output_proof_path).is_file()
     for original, expected_hash in before_hashes.items():
         assert _sha256(original) == expected_hash
+
+
+async def test_output_initialization_failure_publishes_terminal_status(tmp_path: Path) -> None:
+    input_dir = tmp_path / "originals"
+    input_dir.mkdir()
+    _write_synthetic_portrait(input_dir / "portrait.jpg", (210, 160, 130))
+    output_dir = tmp_path / "destination-is-a-file"
+    output_dir.write_text("not a directory", encoding="utf-8")
+    container = create_container(read_roots=[input_dir], write_roots=[tmp_path])
+
+    job = await container.job_manager.submit_batch(
+        BatchRequest(
+            input_dir=str(input_dir),
+            output_dir=str(output_dir),
+            preset="child_safe",
+        )
+    )
+
+    async def collect_updates() -> list[str]:
+        return [snapshot.status async for snapshot in container.job_manager.subscribe(job.job_id)]
+
+    observed_statuses = await asyncio.wait_for(collect_updates(), timeout=2.0)
+    final_job = container.job_manager.get_job(job.job_id)
+    assert observed_statuses[-1] == "failed"
+    assert final_job.status == "failed"
+    assert final_job.error is not None
+    assert "Unable to initialize output directory" in final_job.error
+    assert final_job.completed_images == 0
