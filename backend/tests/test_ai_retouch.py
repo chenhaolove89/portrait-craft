@@ -186,6 +186,32 @@ def test_face_mesh_retry_maps_tiles_to_source_and_deduplicates(
     np.testing.assert_allclose(faces[0].landmarks, source_points, atol=1e-4)
 
 
+def test_face_mesh_tiling_keeps_full_frame_face_and_recovers_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = np.zeros((600, 800, 3), dtype=np.uint8)
+    image[:, :, 0] = np.arange(600)[:, None] // 4
+    image[:, :, 1] = np.arange(800)[None, :] // 4
+    first = _synthetic_landmarks() + np.array([280, 180], dtype=np.float32)
+    second = _synthetic_landmarks() + np.array([400, 300], dtype=np.float32)
+
+    def detect(tile: np.ndarray) -> list[np.ndarray]:
+        if tile.shape == image.shape:
+            return [first]
+        top, left = tile[0, 0, :2].astype(int) * 4
+        offset = np.array([left, top], dtype=np.float32)
+        return [first - offset, second - offset]
+
+    analyzer = MediaPipeFaceAnalyzer(detection_max_side=512)
+    monkeypatch.setattr(analyzer, "_detect_landmarks", detect)
+
+    faces = analyzer.analyze(image)
+
+    assert len(faces) == 2
+    np.testing.assert_allclose(faces[0].landmarks, first, atol=1e-4)
+    np.testing.assert_allclose(faces[1].landmarks, second, atol=1e-4)
+
+
 def test_under_eye_lift_stays_inside_skin_mask() -> None:
     image = np.full((240, 240, 3), 110, dtype=np.uint8)
     skin_mask = _skin_mask()
@@ -393,3 +419,28 @@ def test_jaw_slimming_narrows_lower_face_without_touching_forehead() -> None:
     after_width = np.count_nonzero(edited[180, :, 0] > 200)
     assert 0 < after_width < before_width
     np.testing.assert_array_equal(edited[60], image[60])
+
+
+def test_vivid_face_light_stays_smooth_across_cool_forehead_and_faint_brows() -> None:
+    landmarks = _synthetic_landmarks()
+    mask = _skin_mask()
+    strengths = get_preset("vivid_portrait").strengths
+    source = np.full((240, 240, 3), (146, 125, 130), dtype=np.uint8)
+    # Simulate cooler shade skin near the right brow and dark bangs along the upper forehead.
+    source[78:106, 70:115] = (127, 110, 118)
+    source[34:54, 72:168] = (38, 30, 28)
+
+    guarded = vivid_skin_mask(source, mask, landmarks)
+    edited = apply_vivid_face_light(source, landmarks, guarded, strengths)
+
+    before_luma = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    after_luma = cv2.cvtColor(edited, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    # Cool brow-area skin must lift smoothly alongside the neighboring glabella without a blotch step.
+    brow_lift = float(np.mean(after_luma[88:102, 85:105] - before_luma[88:102, 85:105]))
+    glabella_lift = float(np.mean(after_luma[88:102, 116:124] - before_luma[88:102, 116:124]))
+    assert brow_lift > 6.0
+    assert abs(glabella_lift - brow_lift) < 4.0
+    # Dark bangs and eye centers must remain protected from washout or tinting.
+    np.testing.assert_allclose(edited[34:50, 80:160], source[34:50, 80:160], atol=2)
+    np.testing.assert_array_equal(edited[116, 88], source[116, 88])
+    np.testing.assert_array_equal(edited[116, 152], source[116, 152])

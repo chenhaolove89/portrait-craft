@@ -11,6 +11,8 @@ import type {
   FaceRegion,
   FaceRetouchOverrides,
   EditSettings,
+  FacialDetailModule,
+  FacialDetailSettings,
   FolderInspection,
   Framing,
   Hue,
@@ -85,6 +87,11 @@ const BODY_RESHAPE: RangeSpec<PortraitField>[] = [
   { field: "hip_width", label: "Hip width", min: -1, max: 1 },
   { field: "leg_slim", label: "Leg slimming", min: 0, max: 1 },
   { field: "leg_length", label: "Leg length", min: -1, max: 1 },
+];
+const FACIAL_DETAILS: { field: keyof FacialDetailSettings; label: string }[] = [
+  { field: "flyaway_removal", label: "Flyaway removal" },
+  { field: "teeth_whitening", label: "Natural teeth whitening" },
+  { field: "catchlight", label: "Catchlight boost" },
 ];
 const DETAIL: RangeSpec<keyof DetailAdjustments>[] = [
   { field: "clarity", label: "Clarity", min: -1, max: 1 },
@@ -184,6 +191,17 @@ export function EditWorkbench({
       { ...recipe, adjustments: { ...settings, framing: { ...settings.framing, ...partial } } },
       label,
     );
+  const updateFacial = (field: keyof FacialDetailSettings, partial: Partial<FacialDetailModule>) =>
+    onChange({
+      ...recipe,
+      adjustments: {
+        ...settings,
+        facial_details: {
+          ...settings.facial_details,
+          [field]: { ...settings.facial_details[field], ...partial },
+        },
+      },
+    }, "Portrait details");
   const updateBand = (key: keyof typeof band, value: number) =>
     updateColor({ hsl: { ...color.hsl, [hue]: { ...band, [key]: value } } }, `HSL ${hue} ${key}`);
   const colorSliders = (specs: typeof TONE) => specs.map(({ field, ...range }) => (
@@ -341,6 +359,21 @@ export function EditWorkbench({
             <Range key={field} {...range} value={portraitValue(field)}
               onChange={(value) => updatePortrait(field, value, range.label)} />
           ))}
+          <details className="edit-details facial-detail-pack" open>
+            <summary>Portrait detail pack</summary>
+            {FACIAL_DETAILS.map(({ field, label }) => (
+              <div className="facial-detail-control" key={field}>
+                <label className="detail-toggle">
+                  <input type="checkbox" checked={settings.facial_details[field].enabled}
+                    onChange={(event) => updateFacial(field, { enabled: event.target.checked })} />
+                  <span>{label}</span>
+                </label>
+                <Range label={`${label} strength`} min={0} max={1}
+                  value={settings.facial_details[field].strength}
+                  onChange={(value) => updateFacial(field, { strength: value })} />
+              </div>
+            ))}
+          </details>
         </>
       )}
 

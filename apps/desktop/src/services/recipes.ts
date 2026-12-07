@@ -3,11 +3,19 @@ import type {
   ColorAdjustments,
   EditSettings,
   FaceRetouchOverrides,
+  FacialDetailSettings,
   PresetConfig,
   WorkbenchRecipe,
 } from "../types/api";
 
 const STORAGE_KEY = "portrait-craft.recipes.v1";
+const FALLBACK_FLYAWAY: Record<string, number | undefined> = {
+  backlit_warm: 0.16,
+  child_safe: 0.1,
+  cool_glow_portrait: 0.16,
+  natural_family: 0.18,
+  vivid_portrait: 0.18,
+};
 
 export interface SavedRecipe {
   id: string;
@@ -40,21 +48,35 @@ function neutralColor(): ColorAdjustments {
   };
 }
 
+function neutralFacialDetails(): FacialDetailSettings {
+  return {
+    flyaway_removal: { enabled: false, strength: 0.15 },
+    teeth_whitening: { enabled: false, strength: 0.16 },
+    catchlight: { enabled: false, strength: 0.12 },
+  };
+}
+
 function neutralEdits(): EditSettings {
   return {
     color: neutralColor(), subject: neutralColor(), background: neutralColor(),
     background_blur: 0, clothing: neutralColor(), lut: null,
     detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
+    facial_details: neutralFacialDetails(),
     framing: { rotation: 0, flip_horizontal: false, aspect_ratio: "original" },
     local_adjustments: [],
   };
 }
 
 export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
+  const adjustments = preset.adjustments ? structuredClone(preset.adjustments) : neutralEdits();
+  const flyawayStrength = FALLBACK_FLYAWAY[preset.name];
+  if (!preset.adjustments && flyawayStrength !== undefined) {
+    adjustments.facial_details.flyaway_removal = { enabled: true, strength: flyawayStrength };
+  }
   return normalizeRecipe({
     preset: preset.name,
     strength_overrides: { ...preset.strengths },
-    adjustments: preset.adjustments ? structuredClone(preset.adjustments) : neutralEdits(),
+    adjustments,
     face_edits: [],
     export_format: preset.export_format,
     export_bit_depth: preset.export_bit_depth ?? 8,
@@ -98,6 +120,10 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       background_blur: recipe.adjustments.background_blur ?? 0,
       clothing: { ...neutralColor(), ...recipe.adjustments.clothing },
       lut: recipe.adjustments.lut ?? null,
+      facial_details: {
+        ...neutralFacialDetails(),
+        ...recipe.adjustments.facial_details,
+      },
       local_adjustments: normalizeLocalLayers(recipe.adjustments.local_adjustments),
     },
     export_bit_depth: recipe.export_bit_depth ?? 8,

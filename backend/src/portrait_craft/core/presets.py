@@ -8,6 +8,8 @@ from portrait_craft.core.edit_settings import (
     ColorAdjustments,
     DetailAdjustments,
     EditSettings,
+    FacialDetailModule,
+    FacialDetailSettings,
     HueBand,
 )
 from portrait_craft.core.models import (
@@ -34,6 +36,12 @@ def parse_export_recipe(serialized: str) -> ExportRecipe:
         raise ValueError("The preset file must contain a recipe object.")
     return ExportRecipe.model_validate(document)
 
+
+def _detail_pack(flyaway_strength: float) -> FacialDetailSettings:
+    return FacialDetailSettings(
+        flyaway_removal=FacialDetailModule(enabled=True, strength=flyaway_strength),
+    )
+
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "cool_glow_portrait": PresetConfig(
         name="cool_glow_portrait",
@@ -59,6 +67,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 },
             ),
             detail=DetailAdjustments(sharpening=0.08, noise_reduction=0.04),
+            facial_details=_detail_pack(0.16),
         ),
     ),
     "vivid_portrait": PresetConfig(
@@ -76,6 +85,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             preserve_texture=0.96,
         ),
         look="vivid",
+        adjustments=EditSettings(facial_details=_detail_pack(0.18)),
     ),
     "natural_family": PresetConfig(
         name="natural_family",
@@ -98,6 +108,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.18)),
     ),
     "child_safe": PresetConfig(
         name="child_safe",
@@ -120,6 +131,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.10)),
     ),
     "backlit_warm": PresetConfig(
         name="backlit_warm",
@@ -142,6 +154,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.16)),
     ),
     "studio_portrait": PresetConfig(
         name="studio_portrait",
