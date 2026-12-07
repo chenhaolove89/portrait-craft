@@ -98,6 +98,8 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   | "shine_removal"
   | "eye_bag_removal"
   | "nasolabial_fold"
+  | "fine_wrinkle_removal"
+  | "smile_line_sculpt"
   | "eye_white"
   | "teeth_whitening"
   | "lip_color"
@@ -122,6 +124,8 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   shine_removal: 0,
   eye_bag_removal: 0,
   nasolabial_fold: 0,
+  fine_wrinkle_removal: 0,
+  smile_line_sculpt: 0,
   eye_white: 0,
   teeth_whitening: 0,
   lip_color: 0,
@@ -173,22 +177,96 @@ const FALLBACK_PRESETS: PresetConfig[] = [
   {
     name: "studio_portrait",
     display_name: "Studio Portrait",
-    description: "Adult studio retouching with optional, explicitly enabled local face geometry.",
+    description: "Adult studio retouching with balanced crease sculpting and optional face geometry.",
     strengths: {
-      skin_smoothing: 0.28,
-      blemish_removal: 0.5,
-      under_eye_cleanup: 0.25,
-      dodge_burn: 0.3,
+      skin_smoothing: 0.42,
+      blemish_removal: 0.6,
+      under_eye_cleanup: 0.4,
+      dodge_burn: 0.46,
       warmth_shift: 0.08,
-      highlight_recovery: 0.3,
-      shadow_lift: 0.2,
-      preserve_texture: 0.92,
+      highlight_recovery: 0.28,
+      shadow_lift: 0.24,
+      preserve_texture: 0.95,
       ...ZERO_FEATURE_BODY_STRENGTHS,
+      neutral_gray: 0.66,
+      shine_removal: 0.7,
+      eye_bag_removal: 0.7,
+      nasolabial_fold: 0.66,
+      fine_wrinkle_removal: 0.72,
+      smile_line_sculpt: 0.68,
       allow_liquify: false,
       allow_face_reshape: false,
     },
     look: "natural",
     child_safe: false,
+    export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
+  {
+    name: "commercial_portrait",
+    display_name: "Commercial Glamour",
+    description: "Flagship commercial skin & crease sculpting preset matching studio glamour clarity.",
+    strengths: {
+      skin_smoothing: 0.64,
+      blemish_removal: 0.7,
+      under_eye_cleanup: 0.52,
+      dodge_burn: 0.62,
+      warmth_shift: 0.1,
+      highlight_recovery: 0.28,
+      shadow_lift: 0.3,
+      preserve_texture: 0.95,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
+      neutral_gray: 0.8,
+      body_skin_tone: 0.88,
+      body_skin_smoothing: 0.46,
+      body_skin_evenness: 0.56,
+      shine_removal: 0.82,
+      eye_bag_removal: 0.9,
+      nasolabial_fold: 0.9,
+      fine_wrinkle_removal: 0.94,
+      smile_line_sculpt: 0.92,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    look: "natural",
+    child_safe: false,
+    export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
+  {
+    name: "natural_portrait",
+    display_name: "Natural Portrait",
+    description: "Authentic natural-texture portrait look retaining lifelike skin relief.",
+    strengths: {
+      skin_smoothing: 0.20,
+      blemish_removal: 0.48,
+      under_eye_cleanup: 0.24,
+      dodge_burn: 0.24,
+      warmth_shift: 0.08,
+      highlight_recovery: 0.28,
+      shadow_lift: 0.22,
+      preserve_texture: 0.94,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
+      neutral_gray: 0.22,
+      shine_removal: 0.30,
+      eye_bag_removal: 0.24,
+      nasolabial_fold: 0.18,
+      fine_wrinkle_removal: 0.22,
+      smile_line_sculpt: 0.16,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    child_safe: true,
     export_format: "jpg",
     export_bit_depth: 8,
     tiff_compression: "none",
@@ -1171,7 +1249,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                       <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
                       <span className="preset-tile-info">
                         <strong>{preset.display_name}</strong>
-                        <small>{preset.child_safe ? "自然护童" : "成人影棚"}</small>
+                        <small>
+                          {preset.name === "commercial_portrait"
+                            ? "商业精修"
+                            : preset.name === "child_safe"
+                              ? "自然护童"
+                              : preset.child_safe
+                                ? "真实自然"
+                                : "成人影棚"}
+                        </small>
                       </span>
                     </button>
                   ))}

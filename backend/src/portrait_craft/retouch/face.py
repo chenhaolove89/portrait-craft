@@ -242,6 +242,12 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         tile_height, tile_width = max(1, round(height * 0.45)), max(1, round(width * 0.45))
         groups: list[Landmarks] = []
         boxes: list[tuple[int, int, int, int]] = []
+        scores: list[float] = []
+        for points in initial or []:
+            groups.append(points)
+            boxes.append(cv2.boundingRect(points[list(FACE_OVAL)]))
+            scores.append(2.0)
+
         tops = sorted({0, (height - tile_height) // 2, height - tile_height})
         lefts = sorted({0, (width - tile_width) // 2, width - tile_width})
         for top in tops:
@@ -249,15 +255,14 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
                 tile = image[top : top + tile_height, left : left + tile_width]
                 offset = np.array([left, top], dtype=np.float32)
                 for points in self._detect_landmarks(tile):
-                    pixels = points + offset
-                    groups.append(pixels)
-                    boxes.append(cv2.boundingRect(pixels[list(FACE_OVAL)]))
-        for points in initial or []:
-            groups.append(points)
-            boxes.append(cv2.boundingRect(points[list(FACE_OVAL)]))
+                    groups.append(points + offset)
+                    boxes.append(cv2.boundingRect((points + offset)[list(FACE_OVAL)]))
+                    scores.append(1.0)
 
-        kept_indices = cv2.dnn.NMSBoxes(boxes, [1.0] * len(boxes), 0.0, 0.4)
-        return [groups[index] for index in kept_indices[: self.max_faces]]
+        if not groups:
+            return []
+        kept_indices = cv2.dnn.NMSBoxes(boxes, scores, 0.0, 0.4)
+        return [groups[int(index)] for index in kept_indices[: self.max_faces]]
 
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
         if image.ndim != 3 or image.shape[2] != 3:

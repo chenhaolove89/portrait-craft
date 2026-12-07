@@ -6,9 +6,11 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import Mask, RGBImage
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
+from portrait_craft.retouch.skin_sculpt import effective_face_width, sculpt_skin_bands
 
 
 @dataclass(slots=True)
@@ -129,39 +131,30 @@ def smooth_skin(
     *,
     strength: float,
     preserve_texture: float,
+    face_width: float | None = None,
+    wrinkle_strength: float = 0.0,
+    eyeglass_shadow_mask: NDArray[np.float32] | None = None,
+    anatomy_protect_map: NDArray[np.float32] | None = None,
 ) -> RGBImage:
-    """Edge-guided frequency separation with a fixed minimum fine-texture retention."""
-    if strength <= 0 or not np.any(skin_mask):
+    """Face-scale adaptive multi-band frequency balance preserving fine pore texture."""
+    eff_smooth = float(np.clip(strength, 0.0, 1.0))
+    eff_wrinkle = float(np.clip(wrinkle_strength, 0.0, 1.0))
+    if (eff_smooth <= 0.0 and eff_wrinkle <= 0.0) or not np.any(skin_mask):
         return image.copy()
-    if not hasattr(cv2.ximgproc, "guidedFilter"):
-        raise RuntimeError("opencv-contrib-python with ximgproc.guidedFilter is required")
 
-    x, y, w, h = cv2.boundingRect(skin_mask)
-    radius = max(2, round(h * 0.025))
-    normalized = image.astype(np.float32) / 255.0
-    low_frequency = np.empty_like(normalized)
-    for channel in range(3):
-        low_frequency[:, :, channel] = cv2.ximgproc.guidedFilter(
-            normalized,
-            normalized[:, :, channel],
-            radius,
-            0.0008,
-        )
-
-    high_frequency = normalized - low_frequency
-    even_low_frequency = cv2.GaussianBlur(
-        low_frequency,
-        (0, 0),
-        max(1.0, radius * 3.0),
+    resolved_w = face_width if face_width is not None else effective_face_width(None, skin_mask)
+    valley_map = (
+        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(0.45, eff_smooth, eff_wrinkle)
+        if eyeglass_shadow_mask is not None
+        else None
     )
-    texture_keep = max(0.85, min(1.0, preserve_texture))
-    target = even_low_frequency + high_frequency * texture_keep
-    smoothing_weight = min(0.60, strength * 0.70)
-    adjusted = normalized * (1.0 - smoothing_weight) + target * smoothing_weight
-
-    alpha = skin_mask.astype(np.float32) / 255.0
-    adjusted = normalized * (1.0 - alpha[:, :, None]) + adjusted * alpha[:, :, None]
-    output = image.copy()
-    changed = skin_mask > 0
-    output[changed] = np.rint(np.clip(adjusted[changed] * 255.0, 0, 255)).astype(np.uint8)
-    return output
+    return sculpt_skin_bands(
+        image,
+        skin_mask,
+        face_width=resolved_w,
+        smooth_mid_strength=float(np.clip(eff_smooth * 0.90, 0.0, 0.90)),
+        wrinkle_strength=eff_wrinkle,
+        preserve_texture=float(np.clip(preserve_texture, 0.72, 1.0)),
+        valley_lift_map=valley_map,
+        anatomy_protect_map=anatomy_protect_map,
+    )

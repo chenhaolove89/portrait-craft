@@ -13,6 +13,8 @@ const testPreset: PresetConfig = {
     shine_removal: 0,
     eye_bag_removal: 0,
     nasolabial_fold: 0,
+    fine_wrinkle_removal: 0,
+    smile_line_sculpt: 0,
     under_eye_cleanup: 0.2,
     dodge_burn: 0.2,
     warmth_shift: 0.1,

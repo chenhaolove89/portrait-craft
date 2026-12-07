@@ -38,6 +38,7 @@ from portrait_craft.retouch.skin_layers import (
     match_body_skin_tones,
     render_neutral_gray_psd_canvas,
 )
+from portrait_craft.retouch.skin_sculpt import build_accessory_guards
 from portrait_craft.retouch.subject import MediaPipeSubjectMasker
 
 
@@ -254,15 +255,18 @@ class LocalComputeProvider(ComputeProvider):
             left, top, right, bottom = face_crop_bounds(face, source.shape)
             region = np.s_[top:bottom, left:right]
             origin = (left, top)
+            local_landmarks = face.landmarks - np.asarray(origin, dtype=np.float32)
             mask = corrected_face_skin(
-                face.skin_mask[region], face.landmarks - np.asarray(origin, dtype=np.float32),
+                face.skin_mask[region], local_landmarks,
                 preset.adjustments.mask_corrections.skin, image.size, origin,
             )
             crop = output[region]
+            crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
+            working_mask = build_accessory_guards(crop_u8, local_landmarks, mask).working_skin_mask
             eff_strength = strength * strength_limit
             if capture_gray_canvas is not None:
-                gray_crops.append(((left, top, right, bottom), mask, eff_strength))
-            adjusted = apply_neutral_gray(crop, mask, eff_strength)
+                gray_crops.append(((left, top, right, bottom), working_mask, eff_strength))
+            adjusted = apply_neutral_gray(crop, working_mask, eff_strength)
             if adjusted is not crop:
                 output[region] = adjusted
                 gray_count += 1

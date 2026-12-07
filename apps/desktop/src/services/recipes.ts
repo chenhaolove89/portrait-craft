@@ -15,6 +15,7 @@ const FALLBACK_FLYAWAY: Record<string, number | undefined> = {
   child_safe: 0.1,
   cool_glow_portrait: 0.16,
   natural_family: 0.18,
+  natural_portrait: 0.16,
   vivid_portrait: 0.18,
 };
 
@@ -102,6 +103,8 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       shine_removal: recipe.strength_overrides.shine_removal ?? 0,
       eye_bag_removal: recipe.strength_overrides.eye_bag_removal ?? 0,
       nasolabial_fold: recipe.strength_overrides.nasolabial_fold ?? 0,
+      fine_wrinkle_removal: recipe.strength_overrides.fine_wrinkle_removal ?? 0,
+      smile_line_sculpt: recipe.strength_overrides.smile_line_sculpt ?? 0,
       eye_white: recipe.strength_overrides.eye_white ?? 0,
       teeth_whitening: recipe.strength_overrides.teeth_whitening ?? 0,
       lip_color: recipe.strength_overrides.lip_color ?? 0,

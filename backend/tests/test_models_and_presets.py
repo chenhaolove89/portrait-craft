@@ -28,9 +28,11 @@ def test_builtin_presets_enforce_child_safe_defaults() -> None:
         "cool_glow_portrait",
         "vivid_portrait",
         "natural_family",
+        "natural_portrait",
         "child_safe",
         "backlit_warm",
         "studio_portrait",
+        "commercial_portrait",
     ]
     assert get_preset("cool_glow_portrait").adjustments.background.hsl["aqua"].hue > 0
     assert get_preset("vivid_portrait").look == "vivid"
@@ -40,11 +42,19 @@ def test_builtin_presets_enforce_child_safe_defaults() -> None:
         assert preset.strengths.allow_liquify is False
         assert preset.strengths.allow_face_reshape is False
         assert preset.strengths.allow_body_reshape is False
-        assert preset.strengths.body_skin_smoothing == 0
-        assert preset.strengths.body_skin_evenness == 0
+        if preset.name != "commercial_portrait":
+            assert preset.strengths.body_skin_smoothing == 0
+            assert preset.strengths.body_skin_evenness == 0
         if preset.child_safe:
             assert preset.strengths.skin_smoothing <= 0.35
+            assert preset.strengths.fine_wrinkle_removal <= 0.45
+            assert preset.strengths.smile_line_sculpt <= 0.45
     assert get_preset("studio_portrait").child_safe is False
+    commercial = get_preset("commercial_portrait")
+    assert commercial.child_safe is False
+    assert commercial.strengths.fine_wrinkle_removal >= 0.85
+    assert commercial.strengths.smile_line_sculpt >= 0.85
+    assert commercial.strengths.skin_smoothing > get_preset("natural_portrait").strengths.skin_smoothing
 
     child_safe = get_preset("child_safe")
     assert child_safe.strengths.skin_smoothing < get_preset("natural_family").strengths.skin_smoothing

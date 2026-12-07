@@ -54,11 +54,11 @@ Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）�
 | 子包 | 关键模块 | 职责说明 |
 | :--- | :--- | :--- |
 | `core/` | `color.py`, `precision.py`, `framing.py` | 基于魔数与容器头的跨格式读取（含扩展名误标为 `.jpg` 的 HEIC/TIFF、损坏 ICC 安全回退）、ICC 转 sRGB / DCF Adobe RGB 转换、float32 高精度 `WorkingImage`、8/16-bit PNG/TIFF（None/LZW/Deflate）及 JPEG 导出、构图裁切旋转翻转。 |
-| `core/` | `models.py`, `edit_settings.py`, `presets.py` | Pydantic v2 领域模型、`RetouchStrengths`、`FaceEdit`（0–31 稳定从左至右分人覆盖）、6 套内置预设及 `child_safe` 硬约束（禁止液化/塑形、磨皮上限 0.35）。 |
+| `core/` | `models.py`, `edit_settings.py`, `presets.py` | Pydantic v2 领域模型、`RetouchStrengths`（含 `fine_wrinkle_removal`、`smile_line_sculpt` 等深度精修参数）、`FaceEdit`（0–31 稳定从左至右分人覆盖）、8 套内置预设（从真实自然 `natural_portrait` 到商业无瑕 `commercial_portrait`）及 `child_safe` 硬约束（禁止液化/塑形、磨皮上限 0.35、祛纹雕塑上限 0.45）。 |
 | `core/` | `pipeline.py`, `jobs.py`, `luts.py`, `edit_intents.py` | 18 类 `LayerPlan` 渲染管线、交互预览 LRU 缓存（`_PreviewCacheEntry`）、批量/单张/按选片交付队列、`.cube` 3D LUT 本地资产库、中英文离线意图解析（无需外网 LLM 即可解析自然语言调节指令）。 |
 | `core/` | `delivery.py`, `tether.py`, `projects.py`, `review_shares.py` | SHA-256 交付清单生成与逐文件完整性校验、联机拍摄热文件夹监控（稳定轮询 + 解码验证 + 哈希防损导入）、项目快照保存与恢复、客户协同选片分享链接。 |
 | `core/` | `collaboration.py`, `original_storage.py`, `security.py` | SQLite（WAL）多账号与项目权限（owner/editor/viewer）、基于文件 SHA-256 的原图指纹匹配、本地私有目录与 S3 兼容存储（`boto3`）、`PathGuard` 原图防覆写与读写白名单边界、`X-Review-Admin-Token` 与 WebSocket 鉴权。 |
-| `retouch/` | `face.py`, `skin.py`, `portrait_specials.py`, `skin_layers.py` | MediaPipe 478 点人脸检测（含大图分块重检侧脸/小脸）、皮肤保护蒙版、自动小瑕疵祛除（保护深色痣）、专项人像精修（频域分离祛油光、泪沟眼袋与黑眼圈中和、法令纹阴影柔化）、原生分辨率中性灰匀肤（`Soft Light`）与全身肤色统一。 |
+| `retouch/` | `face.py`, `skin.py`, `skin_sculpt.py`, `portrait_specials.py`, `skin_layers.py` | MediaPipe 478 点人脸检测（优先全图稳健框结合分块重检小脸）、`skin_sculpt.py` 人脸尺度自适应多频段分解（保留微毛孔、`M_fine` 祛细纹与橘皮、`M_struct` 非对称暗沟提拉、眼下贴纸/黑框镜架/真痣/鼻梁护盾）、自动小瑕疵祛除、专项人像精修（频域祛油光、眼袋/泪沟/鱼尾纹、鼻唇沟+嘴角外侧括号笑纹走廊）、原生分辨率中性灰匀肤（`Soft Light`）与全身肤色统一。 |
 | `retouch/` | `inpaint.py`, `matting.py`, `facial_details.py`, `lighting.py`, `look.py` | 纹理保留修补 `texture_preserving_inpaint` + 可选 ONNX LaMa 钩子、可选 ONNX BiRefNet/MODNet 抠图钩子、保守细节包（碎发清理、可见牙齿提亮、已有眼神光增强）、头歪斜角自适应眼下提亮、`vivid` 前景感知立体修容与背景冷调。 |
 | `retouch/` | `features.py`, `geometry.py`, `body.py`, `pose.py`, `clothing.py` | 眼白/润唇/眉毛清晰度、面部液化与五官塑形、MediaPipe Pose 身体磨皮/匀肤/美体塑形、Selfie Multiclass 衣物语义分割。 |
 | `retouch/` | `adjustments.py`, `color_match.py`, `local_masks.py`, `manual_repair.py`, `brush.py` | 全局/主体/背景/衣物四分区调色（白平衡、曝光、黑/白点、伽马、5 点曲线、8 色相 HSL、背景虚化）、3D LUT、局部画笔蒙版（随构图旋转裁剪同步）、手工修复/克隆画笔、参考图 LAB Reinhard（可选直方图匹配、肤色保护、主体/背景分区仿色 `region_match`）。 |
@@ -82,11 +82,13 @@ Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）�
 | `cool_glow_portrait` | Cool Glow Portrait | 前景通透提亮、人脸阴影提拉与暖润肤色、背景青蓝抑制（`vivid` Look） | `False` |
 | `vivid_portrait` | Vivid Portrait | 深化并冷却背景、分人独立光影与眼周保护、轻润唇彩（`vivid` Look） | `False` |
 | `natural_family` | Natural Family | 均衡纪实风格，温和祛瑕疵、保留真实皮肤纹理与自然日光色调 | `True` |
+| `natural_portrait` | Natural Portrait | 真实自然质感：克制柔化眼周倦容与轻微干纹，高比例保留原生皮肤起伏与微毛孔 | `True` |
 | `child_safe` | Child Safe | 极保守儿童/婴幼儿方案：保留雀斑毛孔，仅极轻清理临时干扰点 | `True` |
 | `backlit_warm` | Backlit Warm | 逆光与黄金时段：强力高光回收与暗部提亮，纯净暖调 | `True` |
-| `studio_portrait` | Studio Portrait | 成人棚拍精修基线（塑形开关默认关闭，需显式开启） | `False` |
+| `studio_portrait` | Studio Portrait | 成人棚拍质感：均衡祛纹与中性灰匀肤，保留适度肌肤结构（塑形默认关闭） | `False` |
+| `commercial_portrait` | Commercial Glamour | 商业精修旗舰：拉满多频段祛细纹、眼下笑纹、法令纹、嘴角括号纹及镜框暗影平顺，保留细腻微毛孔颗粒 | `False` |
 
-> **Child-Safe 硬约束**：凡 `child_safe=True` 的预设，`resolve_preset()` 强制拒绝 `allow_liquify`、`allow_face_reshape`、`allow_body_reshape`，且全局与单人 `skin_smoothing` 上限为 `0.35`。
+> **Child-Safe 硬约束**：凡 `child_safe=True` 的预设，`resolve_preset()` 强制拒绝 `allow_liquify`、`allow_face_reshape`、`allow_body_reshape`，全局与单人 `skin_smoothing` 上限为 `0.35`，且 `fine_wrinkle_removal` 与 `smile_line_sculpt` 上限为 `0.45`。真实质感与商业精修完全通过内置预设与工作台滑块连续调节。
 
 ### 3.2 MediaPipe 与可选外部模型安置
 
@@ -150,7 +152,7 @@ npm run tauri dev
 
 ## 5. 当前工程边界与已知限制
 
-1. **生产默认采用工程精修 v1**：专项祛油光/眼袋/法令纹、高低频温和匀肤、原生分辨率中性灰柔光、纹理保留局部修复和眼下/分人提亮均采用可解释的工程图像管线。`skin_training/` 离线残差 U-Net 仅用于实验评估，未在生产默认启用（详见 [Skin Model Report](skin-model/README.md)）。
+1. **生产默认采用多频段工程精修管线**：脸宽自适应 4 频段皮肤与纹路雕塑（`skin_sculpt.py`）、专项祛油光/眼袋/法令纹/嘴角括号纹（`portrait_specials.py`）、高低频温和磨皮、原生分辨率中性灰柔光、纹理保留局部修复和眼下/分人提亮均采用纯本地可解释工程算法。`skin_training/` 离线残差 U-Net 仅用于实验评估，未在生产默认启用（详见 [Skin Model Report](skin-model/README.md)）。
 2. **参考图仿色适用范围**：`ColorMatcher` 当前实现为基于 LAB 通道统计的 Reinhard 转移（可选全局分位数直方图匹配、人脸皮肤保护与主体/背景双区 `region_match`），适合氛围和白平衡贴近，但不包含局部光影重塑或商业软件（如像素蛋糕）的空间自适应 AI 追色；全局匹配时若强行拉低均值可能使人脸偏暗灰，建议优先使用工作台调色或结合 `protect_skin` / `region_match` 控制强度。
 3. **可选 ONNX 模型与外部二进制不捆绑**：仓库遵循 Apache-2.0 协议，不包含 `.task` / `.tflite` / `.onnx` / `.pt` 模型权重，也不随代码分发 `photocraft-cli` 或 `darktable-cli` 商业/外部二进制工具。
 4. **S3 对象存储真实桶待联调**：`S3OriginalStore` 基于 `boto3` 标准凭据链实现上传流式校验与下载，单元测试使用模拟客户端通过，接入真实生产 S3/R2/MinIO 桶前需在目标环境联调 CORS、IAM 权限与分片生命周期策略。

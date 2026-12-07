@@ -8,6 +8,8 @@ export interface RetouchStrengths {
   shine_removal: number;
   eye_bag_removal: number;
   nasolabial_fold: number;
+  fine_wrinkle_removal: number;
+  smile_line_sculpt: number;
   under_eye_cleanup: number;
   dodge_burn: number;
   warmth_shift: number;
@@ -162,6 +164,8 @@ export interface FaceRetouchOverrides {
   shine_removal?: number;
   eye_bag_removal?: number;
   nasolabial_fold?: number;
+  fine_wrinkle_removal?: number;
+  smile_line_sculpt?: number;
   under_eye_cleanup?: number;
   dodge_burn?: number;
   preserve_texture?: number;

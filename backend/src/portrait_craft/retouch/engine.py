@@ -55,6 +55,7 @@ from portrait_craft.retouch.pose import (
     normalized_body_landmarks,
 )
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
+from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
 
 
 @dataclass(slots=True)
@@ -257,6 +258,9 @@ class LocalRetouchEngine:
             mask = corrected_face_skin(
                 mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
             )
+            guards = build_accessory_guards(crop, local_landmarks, mask)
+            working_mask = guards.working_skin_mask
+            face_width = effective_face_width(local_landmarks, working_mask)
 
             flyaways = remove_flyaways(
                 crop,
@@ -271,53 +275,64 @@ class LocalRetouchEngine:
             if mask_preview is not None:
                 target, destination = mask_preview
                 area = destination[cy0:cy1, cx0:cx1]
-                np.maximum(area, mask if target == "skin" else flyaways.mask, out=area)
+                np.maximum(area, working_mask if target == "skin" else flyaways.mask, out=area)
             flyaway_candidates += flyaways.candidates
             crop = flyaways.image
             blemishes = remove_blemishes(
                 crop,
-                mask,
+                working_mask,
                 strength=strengths.blemish_removal,
                 child_safe=preset.child_safe,
                 inpainter=self.inpainter,
             )
             candidate_count += blemishes.candidate_count
             crop = blemishes.image
-            special_limit = 0.65 if preset.child_safe else 1.0
+            special_limit = 0.45 if preset.child_safe else 1.0
             if strengths.shine_removal > 0:
                 crop = remove_facial_shine(
                     crop,
-                    mask,
+                    working_mask,
                     local_landmarks,
                     strength=strengths.shine_removal * special_limit,
                 )
-            if strengths.eye_bag_removal > 0:
+            eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
+            if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
                 crop = reduce_eye_bags(
                     crop,
                     local_landmarks,
-                    mask,
+                    working_mask,
                     strength=strengths.eye_bag_removal * special_limit,
+                    fine_wrinkle_strength=eff_eye_wrinkle * special_limit,
+                    eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                    anatomy_protect_map=guards.anatomy_protect_mask,
                 )
-            if strengths.nasolabial_fold > 0:
+            eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
+            if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
                 crop = soften_nasolabial_folds(
                     crop,
                     local_landmarks,
-                    mask,
+                    working_mask,
                     strength=strengths.nasolabial_fold * special_limit,
+                    smile_line_strength=eff_smile * special_limit,
+                    anatomy_protect_map=guards.anatomy_protect_mask,
                 )
             crop = smooth_skin(
                 crop,
-                mask,
+                working_mask,
                 strength=strengths.skin_smoothing,
                 preserve_texture=strengths.preserve_texture,
+                face_width=face_width,
+                wrinkle_strength=strengths.fine_wrinkle_removal * special_limit,
+                eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                anatomy_protect_map=guards.anatomy_protect_mask,
             )
             if vivid:
-                crop = apply_vivid_face_light(crop, local_landmarks, mask, strengths)
+                crop = apply_vivid_face_light(crop, local_landmarks, working_mask, strengths)
             else:
                 crop = apply_local_lighting(
                     crop,
                     local_landmarks,
-                    mask,
+                    working_mask,
                     under_eye_strength=strengths.under_eye_cleanup,
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
@@ -369,13 +384,15 @@ class LocalRetouchEngine:
                     strengths.shine_removal,
                     strengths.eye_bag_removal,
                     strengths.nasolabial_fold,
+                    strengths.fine_wrinkle_removal,
+                    strengths.smile_line_sculpt,
                 )
                 for strengths, _ in resolved
             ),
             default=0.0,
         )
         smoothing_strength = max(
-            (strengths.skin_smoothing for strengths, _ in resolved),
+            (max(strengths.skin_smoothing, strengths.fine_wrinkle_removal * 0.5) for strengths, _ in resolved),
             default=0.0,
         )
         feature_opacity = max(
@@ -451,10 +468,10 @@ class LocalRetouchEngine:
             LayerPlan(
                 name="Guided Skin Frequency Balance",
                 kind="retouch_skin",
-                opacity=round(min(0.60, smoothing_strength * 0.70), 2),
+                opacity=round(min(0.94, smoothing_strength * 0.94), 2),
                 visible=has_faces and smoothing_strength > 0,
                 notes=(
-                    "Skin-only guided filter; fine texture retention="
+                    "Face-scale adaptive multi-band skin balance; fine texture retention="
                     f"{texture_keep:.2f}; no liquify or face synthesis"
                 ),
             ),

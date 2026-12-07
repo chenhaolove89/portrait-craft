@@ -28,17 +28,27 @@ def _skin_mean(values: FloatMask, weights: FloatMask, sigma: float) -> FloatMask
 
 
 def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
-    """Estimate a small neutral-gray layer from mid-scale light and shadow variations."""
-    size = _bounded_size(rgb.shape, 512)
-    reduced = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
-    weights = cv2.resize(skin.astype(np.float32) / 255.0, size, interpolation=cv2.INTER_AREA)
+    """Estimate a native-scale neutral-gray layer with asymmetric shadow-valley lift."""
+    size = _bounded_size(rgb.shape, 1024)
+    if size == (rgb.shape[1], rgb.shape[0]):
+        reduced = rgb
+        weights = skin.astype(np.float32) / 255.0
+    else:
+        reduced = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+        weights = cv2.resize(skin.astype(np.float32) / 255.0, size, interpolation=cv2.INTER_AREA)
     luma = cv2.cvtColor(reduced, cv2.COLOR_RGB2GRAY)
     side = min(size)
-    neighborhood = _skin_mean(luma, weights, max(1.0, side * 0.016))
-    broader = _skin_mean(luma, weights, max(2.0, side * 0.085))
+    neighborhood = _skin_mean(luma, weights, max(1.0, side * 0.013))
+    broader = _skin_mean(luma, weights, max(2.2, side * 0.068))
     difference = broader - neighborhood
-    contour_protection = 1.0 - smoothstep(np.abs(difference), 0.06, 0.16)
-    return 0.5 + np.clip(difference * 1.8, -0.10, 0.10) * contour_protection
+    pos_guard = 1.0 - smoothstep(difference, 0.10, 0.26)
+    neg_guard = 1.0 - smoothstep(-difference, 0.06, 0.16)
+    shift = np.where(
+        difference >= 0.0,
+        np.clip(difference * 2.15, 0.0, 0.16) * pos_guard,
+        np.clip(difference * 1.70, -0.11, 0.0) * neg_guard,
+    )
+    return 0.5 + shift
 
 
 def apply_neutral_gray(rgb: FloatRGB, skin: Mask, strength: float) -> FloatRGB:
