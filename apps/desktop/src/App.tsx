@@ -94,10 +94,14 @@ function manualRenderKey(recipe: WorkbenchRecipe): string {
 const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   RetouchStrengths,
   | "neutral_gray"
+  | "skin_whitening"
+  | "skin_tone_unify"
   | "body_skin_tone"
   | "shine_removal"
   | "eye_bag_removal"
   | "nasolabial_fold"
+  | "fine_wrinkle_removal"
+  | "smile_line_sculpt"
   | "eye_white"
   | "teeth_whitening"
   | "lip_color"
@@ -118,10 +122,14 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   | "allow_body_reshape"
 > = {
   neutral_gray: 0,
+  skin_whitening: 0,
+  skin_tone_unify: 0,
   body_skin_tone: 0,
   shine_removal: 0,
   eye_bag_removal: 0,
   nasolabial_fold: 0,
+  fine_wrinkle_removal: 0,
+  smile_line_sculpt: 0,
   eye_white: 0,
   teeth_whitening: 0,
   lip_color: 0,
@@ -173,22 +181,103 @@ const FALLBACK_PRESETS: PresetConfig[] = [
   {
     name: "studio_portrait",
     display_name: "Studio Portrait",
-    description: "Adult studio retouching with optional, explicitly enabled local face geometry.",
+    description: "Adult studio retouching with balanced graduated crease sculpting, ITA whitening, and natural jawline.",
     strengths: {
-      skin_smoothing: 0.28,
-      blemish_removal: 0.5,
-      under_eye_cleanup: 0.25,
-      dodge_burn: 0.3,
-      warmth_shift: 0.08,
-      highlight_recovery: 0.3,
-      shadow_lift: 0.2,
-      preserve_texture: 0.92,
+      skin_smoothing: 0.14,
+      blemish_removal: 0.36,
+      under_eye_cleanup: 0.32,
+      dodge_burn: 0.32,
+      warmth_shift: 0.06,
+      highlight_recovery: 0.26,
+      shadow_lift: 0.22,
+      preserve_texture: 0.97,
       ...ZERO_FEATURE_BODY_STRENGTHS,
+      neutral_gray: 0.36,
+      skin_whitening: 0.46,
+      skin_tone_unify: 0.58,
+      shine_removal: 0.44,
+      eye_bag_removal: 0.52,
+      nasolabial_fold: 0.46,
+      fine_wrinkle_removal: 0.62,
+      smile_line_sculpt: 0.5,
+      jaw_slim: 0.18,
       allow_liquify: false,
-      allow_face_reshape: false,
+      allow_face_reshape: true,
     },
     look: "natural",
     child_safe: false,
+    export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
+  {
+    name: "commercial_portrait",
+    display_name: "Commercial Glamour",
+    description: "Flagship commercial finish: ITA whitening, dimple-safe graduated crease sculpting, natural slim jaw & 80%+ pore grain.",
+    strengths: {
+      skin_smoothing: 0.36,
+      blemish_removal: 0.6,
+      under_eye_cleanup: 0.38,
+      dodge_burn: 0.38,
+      warmth_shift: 0.06,
+      highlight_recovery: 0.26,
+      shadow_lift: 0.26,
+      preserve_texture: 0.95,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
+      neutral_gray: 0.56,
+      skin_whitening: 0.74,
+      skin_tone_unify: 0.84,
+      body_skin_tone: 0.88,
+      body_skin_smoothing: 0.34,
+      body_skin_evenness: 0.48,
+      shine_removal: 0.54,
+      eye_bag_removal: 0.76,
+      nasolabial_fold: 0.74,
+      fine_wrinkle_removal: 0.9,
+      smile_line_sculpt: 0.84,
+      lip_color: 0.16,
+      jaw_slim: 0.46,
+      allow_liquify: false,
+      allow_face_reshape: true,
+    },
+    look: "natural",
+    child_safe: false,
+    export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
+  {
+    name: "natural_portrait",
+    display_name: "Natural Portrait",
+    description: "Authentic natural-texture portrait look retaining lifelike skin relief.",
+    strengths: {
+      skin_smoothing: 0.20,
+      blemish_removal: 0.48,
+      under_eye_cleanup: 0.24,
+      dodge_burn: 0.24,
+      warmth_shift: 0.08,
+      highlight_recovery: 0.28,
+      shadow_lift: 0.22,
+      preserve_texture: 0.94,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
+      neutral_gray: 0.22,
+      shine_removal: 0.30,
+      eye_bag_removal: 0.24,
+      nasolabial_fold: 0.18,
+      fine_wrinkle_removal: 0.22,
+      smile_line_sculpt: 0.16,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    child_safe: true,
     export_format: "jpg",
     export_bit_depth: 8,
     tiff_compression: "none",
@@ -1171,7 +1260,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                       <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
                       <span className="preset-tile-info">
                         <strong>{preset.display_name}</strong>
-                        <small>{preset.child_safe ? "自然护童" : "成人影棚"}</small>
+                        <small>
+                          {preset.name === "commercial_portrait"
+                            ? "商业精修"
+                            : preset.name === "child_safe"
+                              ? "自然护童"
+                              : preset.child_safe
+                                ? "真实自然"
+                                : "成人影棚"}
+                        </small>
                       </span>
                     </button>
                   ))}

@@ -3,11 +3,15 @@ export type ComputeMode = "local" | "cloud" | "hybrid";
 export interface RetouchStrengths {
   skin_smoothing: number;
   neutral_gray: number;
+  skin_whitening: number;
+  skin_tone_unify: number;
   body_skin_tone: number;
   blemish_removal: number;
   shine_removal: number;
   eye_bag_removal: number;
   nasolabial_fold: number;
+  fine_wrinkle_removal: number;
+  smile_line_sculpt: number;
   under_eye_cleanup: number;
   dodge_burn: number;
   warmth_shift: number;
@@ -157,11 +161,15 @@ export interface EditSettings {
 export interface FaceRetouchOverrides {
   skin_smoothing?: number;
   neutral_gray?: number;
+  skin_whitening?: number;
+  skin_tone_unify?: number;
   body_skin_tone?: number;
   blemish_removal?: number;
   shine_removal?: number;
   eye_bag_removal?: number;
   nasolabial_fold?: number;
+  fine_wrinkle_removal?: number;
+  smile_line_sculpt?: number;
   under_eye_cleanup?: number;
   dodge_burn?: number;
   preserve_texture?: number;

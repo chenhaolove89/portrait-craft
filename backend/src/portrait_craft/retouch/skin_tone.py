@@ -1,0 +1,388 @@
+"""Adaptive CIE LAB ITA-angle skin whitening, reflectance tone unification, and makeup preservation."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+from mediapipe.python.solutions.face_mesh_connections import (
+    FACEMESH_LEFT_EYE,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYE,
+)
+from numpy.typing import NDArray
+
+from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.skin_sculpt import (
+    _normalized_gauss,
+    effective_face_width,
+    face_axes,
+    infill_masked_channel,
+    weighted_blur,
+)
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+FloatMap = NDArray[np.float32]
+
+_RIGHT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYE for i in edge}))
+_LEFT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYE for i in edge}))
+_LIP_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LIPS for i in edge}))
+_NOSE_BRIDGE_INDICES: tuple[int, ...] = (6, 197, 195, 5, 4, 1)
+
+
+@dataclass(slots=True)
+class SkinToneMetrics:
+    """Median CIE LAB skin color summary and Individual Typology Angle (ITA)."""
+
+    l_med: float
+    a_med: float
+    b_med: float
+    ita_deg: float
+
+
+@dataclass(slots=True)
+class MakeupAndContourGuard:
+    """Soft guards isolating authentic makeup regions and 3D nose contour highlights/shadows."""
+
+    makeup_mask: FloatMap
+    eyeshadow_mask: FloatMap
+    blush_mask: FloatMap
+    nose_highlight_mask: FloatMap
+    nose_contour_mask: FloatMap
+
+
+def _scalar_smoothstep(value: float, lower: float, upper: float) -> float:
+    t = min(1.0, max(0.0, (value - lower) / max(upper - lower, 1e-6)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def compute_ita_metrics(lab: NDArray[np.float32], skin_mask: Mask) -> SkinToneMetrics:
+    """Compute core clean skin LAB medians and CIE Individual Typology Angle (ITA degrees)."""
+    light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    core = (skin_mask > 155) & (light > 22.0) & (light < 91.0)
+    if int(np.count_nonzero(core)) < 32:
+        core = (skin_mask > 80) & (light > 14.0) & (light < 96.0)
+    if not np.any(core):
+        core = skin_mask > 0
+    if not np.any(core):
+        return SkinToneMetrics(l_med=65.0, a_med=10.0, b_med=15.0, ita_deg=45.0)
+
+    l_med = float(np.median(light[core]))
+    a_med = float(np.median(red[core]))
+    b_med = float(np.median(yellow[core]))
+    ita_deg = math.atan2(l_med - 50.0, max(b_med, 1.0)) * (180.0 / math.pi)
+    return SkinToneMetrics(l_med=l_med, a_med=a_med, b_med=b_med, ita_deg=ita_deg)
+
+
+def adaptive_whitening_gains(
+    metrics: SkinToneMetrics,
+    whitening_strength: float,
+) -> tuple[float, float, float, float]:
+    """Return (gain_factor, target_delta_l, target_delta_a, target_delta_b) from ITA & L_med.
+
+    - Already-fair skin (ITA >= 55 deg AND L_med >= 75): converges gain_factor to ~0.18x (Delta L* <= 1.2).
+    - Medium / warm-yellow / backlit skin (ITA in [26, 55) deg or L_med in [52, 74)): delivers
+      full soft brightening (+2.5..+5.5 L*) and gentle anti-yellow / rosy vitality balance.
+    - Deep skin (ITA < 22 deg): smoothly drops gain_factor to ~0.18x to preserve authentic tone.
+    """
+    strength = float(min(1.0, max(0.0, whitening_strength)))
+    if strength <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+
+    fair_ita = _scalar_smoothstep(metrics.ita_deg, 52.0, 62.0)
+    fair_l = _scalar_smoothstep(metrics.l_med, 72.0, 75.0)
+    already_fair = fair_ita * fair_l
+    deep_protect = _scalar_smoothstep(metrics.ita_deg, 15.0, 26.0) * _scalar_smoothstep(
+        metrics.l_med, 44.0, 52.0
+    )
+    gain_factor = float(min(1.0, max(0.16, (1.0 - 0.82 * already_fair) * (0.18 + 0.82 * deep_protect))))
+
+    # Target ideal luminous zone around L*~75.6 while strictly converging fair skin (<= +0.95 L*).
+    l_deficit = min(16.0, max(0.0, 75.6 - metrics.l_med))
+    base_lift = (2.8 + 0.36 * l_deficit) * gain_factor * strength
+    if already_fair > 0.70:
+        base_lift = min(base_lift, 0.95 * strength)
+
+    # Gentle anti-yellow shift when b* exceeds balanced peach skin (~11.6), plus subtle rosy flush.
+    yellow_excess = max(0.0, metrics.b_med - 11.4)
+    delta_b = -min(3.4, yellow_excess * 0.36) * gain_factor * strength
+    rosy_room = min(1.0, max(0.0, (14.2 - metrics.a_med) / 4.0))
+    delta_a = (0.45 + 0.85 * rosy_room) * gain_factor * strength * (0.35 + 0.65 * deep_protect)
+    return gain_factor, base_lift, delta_a, delta_b
+
+
+def detect_makeup_and_contour_mask(
+    lab: NDArray[np.float32],
+    landmarks: Landmarks | None,
+    skin_mask: Mask,
+    face_width: float,
+) -> MakeupAndContourGuard:
+    """Detect existing warm eye shadow, cheek blush, and 3D nose bridge highlight/contour bands."""
+    shape = lab.shape[:2]
+    zeros = np.zeros(shape, dtype=np.float32)
+    if (
+        landmarks is None
+        or len(landmarks) < max(FACE_OVAL) + 1
+        or not np.any(skin_mask > 20)
+    ):
+        return MakeupAndContourGuard(zeros, zeros, zeros, zeros, zeros)
+
+    right_eye_pts = landmarks[list(_RIGHT_EYE_INDICES)]
+    left_eye_pts = landmarks[list(_LEFT_EYE_INDICES)]
+    right_eye = np.mean(right_eye_pts, axis=0)
+    left_eye = np.mean(left_eye_pts, axis=0)
+    eye_dist = float(np.linalg.norm(left_eye - right_eye))
+    if eye_dist < 12.0:
+        return MakeupAndContourGuard(zeros, zeros, zeros, zeros, zeros)
+
+    right_axis, down_axis, _ = face_axes(landmarks)
+    eye_mid = (right_eye + left_eye) * 0.5
+    yy, xx = np.mgrid[0:shape[0], 0:shape[1]].astype(np.float32)
+
+    light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    skin_weight = skin_mask.astype(np.float32) / 255.0
+    core = (skin_mask > 150) & (light > 24.0) & (light < 92.0)
+    if not np.any(core):
+        return MakeupAndContourGuard(zeros, zeros, zeros, zeros, zeros)
+
+    # Use smoothly blurred chroma to ignore isolated pinhole blemishes while isolating genuine makeup washes.
+    chroma_sigma = max(1.8, face_width * 0.022)
+    a_smooth = weighted_blur(red, np.maximum(skin_weight, 1e-4), chroma_sigma)
+    b_smooth = weighted_blur(yellow, np.maximum(skin_weight, 1e-4), chroma_sigma)
+    a_base = float(np.percentile(a_smooth[core], 40))
+    b_base = float(np.percentile(b_smooth[core], 40))
+
+    # 1) Eye shadow zone: upper lids + outer eye-corner triangle + lower-eyelid aegyo-sal wash.
+    eye_zone = np.zeros(shape, dtype=np.uint8)
+    for eye_pts, out_sign in ((right_eye_pts, -1.0), (left_eye_pts, 1.0)):
+        eye_c = np.mean(eye_pts, axis=0)
+        e_span = max(8.0, float(np.linalg.norm(eye_pts.max(axis=0) - eye_pts.min(axis=0))))
+        outer_pt = eye_c + right_axis * (out_sign * e_span * 0.48)
+        lower_outer = outer_pt + down_axis * (e_span * 0.44) + right_axis * (out_sign * e_span * 0.16)
+        temple_wing = outer_pt + right_axis * (out_sign * e_span * 0.56) + down_axis * (e_span * 0.12)
+        inner_lower = eye_c + down_axis * (e_span * 0.42)
+        upper_center = eye_c - down_axis * (e_span * 0.26)
+        poly = np.vstack(([inner_lower, lower_outer, temple_wing, upper_center],))
+        cv2.fillConvexPoly(eye_zone, cv2.convexHull(np.rint(poly).astype(np.int32)), 255)
+    eye_zone_soft = cv2.GaussianBlur(eye_zone, (0, 0), max(1.8, face_width * 0.022)).astype(np.float32) / 255.0
+    warm_pigment = smoothstep(
+        (a_smooth - a_base) + 0.35 * np.maximum(0.0, b_smooth - b_base),
+        0.75,
+        2.8,
+    )
+    eyeshadow_mask = np.clip(eye_zone_soft * warm_pigment * skin_weight * 1.25, 0.0, 1.0)
+
+    # 2) Cheek blush zone: wide warm-rose washes over the zygomatic apple cheeks, avoiding perioral/alar redness.
+    blush_zone = np.zeros(shape, dtype=np.uint8)
+    angle_deg = float(np.degrees(np.arctan2(right_axis[1], right_axis[0])))
+    for side_sign in (-1.0, 1.0):
+        blush_c = eye_mid + right_axis * (side_sign * eye_dist * 0.72) + down_axis * (eye_dist * 0.44)
+        cv2.ellipse(
+            blush_zone,
+            (int(round(float(blush_c[0]))), int(round(float(blush_c[1])))),
+            (max(4, int(round(face_width * 0.155))), max(4, int(round(face_width * 0.115)))),
+            angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+    blush_zone_soft = cv2.GaussianBlur(blush_zone, (0, 0), max(2.2, face_width * 0.034)).astype(np.float32) / 255.0
+    blush_pigment = smoothstep(a_smooth - a_base, 0.85, 3.0)
+    blush_mask = np.clip(blush_zone_soft * blush_pigment * skin_weight * 1.2, 0.0, 1.0)
+
+    makeup_mask = np.clip(np.maximum(eyeshadow_mask, blush_mask), 0.0, 1.0)
+
+    # 3) 3D nose bridge highlight spine + nose tip glow + bilateral nose-contour shadow bands.
+    bridge_raw = np.zeros(shape, dtype=np.uint8)
+    bridge_pts = landmarks[list(_NOSE_BRIDGE_INDICES)]
+    if float(np.linalg.norm(bridge_pts[-1] - bridge_pts[0])) >= face_width * 0.08:
+        cv2.polylines(
+            bridge_raw,
+            [np.rint(bridge_pts).astype(np.int32)],
+            False,
+            255,
+            max(2, round(face_width * 0.022)),
+            cv2.LINE_AA,
+        )
+        nose_tip = bridge_pts[-2]
+        cv2.circle(
+            bridge_raw,
+            (int(round(float(nose_tip[0]))), int(round(float(nose_tip[1])))),
+            max(2, round(face_width * 0.024)),
+            255,
+            -1,
+        )
+    nose_hi_soft = cv2.GaussianBlur(bridge_raw, (0, 0), max(1.0, face_width * 0.012)).astype(np.float32) / 255.0
+
+    # Add inner-canthus pearl highlight dots right inside the orbital medial wall.
+    for corner_idx in (133, 362):
+        pt = landmarks[corner_idx]
+        cv2.circle(
+            bridge_raw,
+            (int(round(float(pt[0]))), int(round(float(pt[1])))),
+            max(2, round(face_width * 0.014)),
+            210,
+            -1,
+        )
+    nose_highlight_mask = np.clip(
+        cv2.GaussianBlur(bridge_raw, (0, 0), max(1.0, face_width * 0.012)).astype(np.float32) / 255.0,
+        0.0,
+        1.0,
+    )
+
+    contour_raw = np.zeros(shape, dtype=np.uint8)
+    if float(np.linalg.norm(bridge_pts[-1] - bridge_pts[0])) >= face_width * 0.08:
+        for side_sign in (-1.0, 1.0):
+            side_pts = bridge_pts + right_axis[None, :] * (side_sign * face_width * 0.040)
+            cv2.polylines(
+                contour_raw,
+                [np.rint(side_pts).astype(np.int32)],
+                False,
+                255,
+                max(2, round(face_width * 0.028)),
+                cv2.LINE_AA,
+            )
+    nose_contour_soft = cv2.GaussianBlur(contour_raw, (0, 0), max(1.2, face_width * 0.014)).astype(np.float32) / 255.0
+    nose_contour_mask = np.clip(np.maximum(nose_hi_soft * 0.85, nose_contour_soft), 0.0, 1.0)
+
+    return MakeupAndContourGuard(
+        makeup_mask=makeup_mask,
+        eyeshadow_mask=eyeshadow_mask,
+        blush_mask=blush_mask,
+        nose_highlight_mask=nose_highlight_mask,
+        nose_contour_mask=nose_contour_mask,
+    )
+
+
+def apply_adaptive_skin_tone(
+    image: RGBImage,
+    landmarks: Landmarks | None,
+    clean_skin_mask: Mask,
+    *,
+    whitening_strength: float,
+    unify_strength: float,
+    makeup_guard: MakeupAndContourGuard | None = None,
+    apply_makeup_vibrance: bool = False,
+) -> RGBImage:
+    """Apply ITA-adaptive skin brightening, reflectance tone evening, and makeup vibrance protection."""
+    s_white = float(min(1.0, max(0.0, whitening_strength)))
+    s_unify = float(min(1.0, max(0.0, unify_strength)))
+    if (s_white <= 0.0 and s_unify <= 0.0 and not apply_makeup_vibrance) or not np.any(clean_skin_mask > 20):
+        return image.copy()
+
+    face_width = effective_face_width(landmarks, clean_skin_mask)
+    lab = rgb_to_lab(image)
+    light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    guard = (
+        makeup_guard
+        if makeup_guard is not None
+        else detect_makeup_and_contour_mask(lab, landmarks, clean_skin_mask, face_width)
+    )
+    skin_weight = clean_skin_mask.astype(np.float32) / 255.0
+    pure_w = smoothstep(skin_weight, 0.25, 0.75)
+    if float(pure_w.max()) < 0.05:
+        pure_w = skin_weight
+
+    # Extrapolate smooth edge skin prior to band separation so feathered hairline borders never collapse to zero.
+    sigma_infill = max(2.2, face_width * 0.016)
+    l_fill = infill_masked_channel(light, pure_w, sigma_infill)
+    a_fill = infill_masked_channel(red, pure_w, sigma_infill)
+    b_fill = infill_masked_channel(yellow, pure_w, sigma_infill)
+
+    # Separate fine micro-pore band strictly untouched while adjusting low-frequency reflectance.
+    sigma_pore = max(0.65, min(2.0, face_width * 0.0045))
+    l_low = _normalized_gauss(light, pure_w, sigma_pore, l_fill)
+    a_low = _normalized_gauss(red, pure_w, sigma_pore, a_fill)
+    b_low = _normalized_gauss(yellow, pure_w, sigma_pore, b_fill)
+    l_high = light - l_low
+    a_high = red - a_low
+    b_high = yellow - b_low
+
+    out_l_low = l_low.copy()
+    out_a_low = a_low.copy()
+    out_b_low = b_low.copy()
+
+    # Stage 1: Reflectance skin tone unification targeting blotchy perioral yellowness,
+    # localized blotchy redness outside blush/eyeshadow, and broad corner dullness.
+    if s_unify > 0.0:
+        unify_ref_w = np.clip(
+            pure_w * (1.0 - 0.85 * guard.makeup_mask) * (1.0 - 0.80 * guard.nose_contour_mask),
+            0.0,
+            1.0,
+        )
+        if float(unify_ref_w.max()) < 0.05:
+            unify_ref_w = pure_w
+        ref_sigma = max(4.0, face_width * 0.068)
+        ref_l_field = _normalized_gauss(l_low, unify_ref_w, ref_sigma, l_fill)
+        ref_a_field = _normalized_gauss(a_low, unify_ref_w, ref_sigma, a_fill)
+        ref_b_field = _normalized_gauss(b_low, unify_ref_w, ref_sigma, b_fill)
+
+        unify_protect = np.clip(
+            (1.0 - np.clip(guard.makeup_mask * 1.35, 0.0, 1.0)) * (1.0 - 0.85 * guard.nose_contour_mask),
+            0.0,
+            1.0,
+        )
+        # Attenuate blotchy yellowness and non-blush blotchy redness without flattening cheek color.
+        yellow_blotch = np.maximum(0.0, b_low - ref_b_field)
+        yellow_gate = smoothstep(yellow_blotch, 0.9, 3.8)
+        red_blotch = np.maximum(0.0, a_low - ref_a_field)
+        red_gate = smoothstep(red_blotch, 1.8, 5.2)
+        chroma_even = np.maximum(yellow_gate, red_gate) * unify_protect * s_unify * pure_w
+
+        out_a_low = out_a_low + np.clip(ref_a_field - out_a_low, -5.5, 4.0) * chroma_even * 0.56
+        out_b_low = out_b_low + np.clip(ref_b_field - out_b_low, -8.5, 5.5) * chroma_even * 0.66
+
+        # Even out patchy dark blotches slightly while preserving nose side shadows and feathered hairline boundaries.
+        l_dip = np.clip(ref_l_field - l_low, 0.0, 12.0)
+        l_blotch_gate = smoothstep(l_dip, 1.0, 5.0) * (1.0 - smoothstep(l_dip, 12.0, 22.0)) * pure_w
+        out_l_low = out_l_low + l_dip * 0.38 * l_blotch_gate * unify_protect * s_unify
+
+    # Stage 2: ITA-adaptive face brightening + anti-yellow tuning.
+    if s_white > 0.0:
+        metrics = compute_ita_metrics(lab, clean_skin_mask)
+        gain_factor, target_lift, delta_a, delta_b = adaptive_whitening_gains(metrics, s_white)
+        if target_lift > 0.001 or abs(delta_b) > 0.001:
+            shadow_room = smoothstep(metrics.l_med + 5.0 - out_l_low, -4.0, 14.0)
+            highlight_headroom = 1.0 - smoothstep(out_l_low, 77.0, 91.5)
+            dark_floor = smoothstep(out_l_low, 16.0, 32.0)
+            tone_lift = target_lift * (0.68 + 0.50 * shadow_room) * highlight_headroom * dark_floor
+            # Slightly restrain brightening directly over vivid eye shadow so pigment stays rich.
+            tone_lift *= 1.0 - 0.38 * guard.eyeshadow_mask
+            out_l_low = np.clip(out_l_low + tone_lift, 0.0, 100.0)
+
+            makeup_chroma_keep = 1.0 - 0.85 * guard.makeup_mask
+            out_a_low = out_a_low + delta_a * dark_floor * highlight_headroom * (1.0 - 0.70 * guard.eyeshadow_mask)
+            out_b_low = out_b_low + delta_b * dark_floor * makeup_chroma_keep
+
+    # Stage 3: Pure-pigment vibrance restoration strictly where genuine makeup excess exists.
+    if apply_makeup_vibrance and float(guard.makeup_mask.max()) > 0.02:
+        core = clean_skin_mask > 150
+        if np.any(core):
+            base_a = float(np.percentile(a_low[core], 40))
+            base_b = float(np.percentile(b_low[core], 40))
+            a_excess = np.maximum(0.0, out_a_low - base_a)
+            b_excess = np.maximum(0.0, out_b_low - base_b)
+            # Only enrich pixels that natively carry higher blush/eyeshadow pigment (>1.1 LAB excess).
+            vibrance_gate = smoothstep(a_excess, 1.1, 4.5) * np.clip(
+                guard.eyeshadow_mask * 1.15 + guard.blush_mask * 0.90,
+                0.0,
+                1.0,
+            )
+            out_a_low = out_a_low + np.minimum(3.2, a_excess * 0.22) * vibrance_gate
+            out_b_low = out_b_low + np.minimum(2.8, b_excess * 0.16) * vibrance_gate
+
+    new_l = np.clip(out_l_low + l_high, 0.0, 100.0)
+    new_a = out_a_low + a_high
+    new_b = out_b_low + b_high
+
+    converted = lab_to_rgb(np.stack((new_l, new_a, new_b), axis=-1))
+    alpha = smoothstep(skin_weight, 0.08, 0.72)[..., None]
+    blended = image.astype(np.float32) * (1.0 - alpha) + converted.astype(np.float32) * alpha
+    out = image.copy()
+    changed = skin_weight > 0.02
+    out[changed] = np.rint(np.clip(blended[changed], 0.0, 255.0)).astype(np.uint8)
+    return out

@@ -1329,6 +1329,14 @@
   background: linear-gradient(135deg, #f2d5b3 0%, #8f7b6d 55%, #242834 100%);
 }
 
+.swatch-commercial_portrait {
+  background: linear-gradient(135deg, #ffe5cc 0%, #d49b7e 50%, #3a2b3d 100%);
+}
+
+.swatch-natural_portrait {
+  background: linear-gradient(135deg, #f7dec0 0%, #a5bea6 55%, #4a5d54 100%);
+}
+
 .swatch-natural_family {
   background: linear-gradient(135deg, #f5d8b2 0%, #8db89d 60%, #435e59 100%);
 }

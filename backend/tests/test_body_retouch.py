@@ -195,11 +195,17 @@ def test_body_skin_requires_anatomical_matte() -> None:
 
 
 def test_body_overrides_are_independent_per_matched_face() -> None:
+    rng = np.random.default_rng(502)
     image = np.full((640, 640, 3), (30, 70, 110), dtype=np.uint8)
     left = _pose(-100, 640)
     right = _pose(100, 640)
-    image[left.segmentation > 0.5] = (196, 146, 117)
-    image[right.segmentation > 0.5] = (196, 146, 117)
+    skin_patch = np.clip(
+        np.full((640, 640, 3), (196.0, 146.0, 117.0), dtype=np.float32) + rng.normal(0.0, 10.0, (640, 640, 3)),
+        0,
+        255,
+    ).astype(np.uint8)
+    image[left.segmentation > 0.5] = skin_patch[left.segmentation > 0.5]
+    image[right.segmentation > 0.5] = skin_patch[right.segmentation > 0.5]
     left_mask = build_body_skin_mask(image, left)
     right_mask = build_body_skin_mask(image, right)
     result = apply_body_retouch(

@@ -142,12 +142,22 @@ def apply_body_skin(
         result = result.copy()
         result[changed] = converted[changed]
     if strengths.body_skin_smoothing > 0:
-        result = smooth_skin(
-            result,
-            mask,
-            strength=min(0.5, strengths.body_skin_smoothing * 0.70),
-            preserve_texture=max(0.94, strengths.preserve_texture),
-        )
+        bx, by, bw, bh = cv2.boundingRect(mask)
+        if bw > 0 and bh > 0:
+            pad = max(12, min(48, round(min(bw, bh) * 0.08)))
+            x0 = max(0, bx - pad)
+            y0 = max(0, by - pad)
+            x1 = min(result.shape[1], bx + bw + pad)
+            y1 = min(result.shape[0], by + bh + pad)
+            smoothed_crop = smooth_skin(
+                result[y0:y1, x0:x1],
+                mask[y0:y1, x0:x1],
+                strength=min(0.5, strengths.body_skin_smoothing * 0.70),
+                preserve_texture=max(0.94, strengths.preserve_texture),
+            )
+            if result is image:
+                result = result.copy()
+            result[y0:y1, x0:x1] = smoothed_crop
     return result, True
 
 

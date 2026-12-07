@@ -77,6 +77,12 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
     if _has(lower, r"neutral\s+gray|dodge\s+and\s+burn|中性灰|匀肤"):
         strengths["neutral_gray"] = _bounded(max(strengths["neutral_gray"], 0.45), 0, 1)
         changes.append("Neutral-gray local skin evening")
+    if _has(lower, r"whiten\s+skin|brighten\s+skin|skin\s+whitening|美白肤色|提亮肤色|显白|冷白皮"):
+        strengths["skin_whitening"] = _bounded(max(strengths["skin_whitening"], 0.25 if base.child_safe else 0.55), 0, 1)
+        changes.append("ITA-adaptive skin whitening")
+    if _has(lower, r"even\s+skin\s+tone|unify\s+skin|肤色统一|匀净肤色|去黄气"):
+        strengths["skin_tone_unify"] = _bounded(max(strengths["skin_tone_unify"], 0.50), 0, 1)
+        changes.append("Reflectance skin tone unification")
     if _has(lower, r"blemish|祛痘|去瑕疵"):
         strengths["blemish_removal"] = _bounded(max(strengths["blemish_removal"], 0.6), 0, 1)
         changes.append("Automatic small-blemish cleanup (no generative fill)")
@@ -86,9 +92,15 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
     if _has(lower, r"eye\s*bags?|dark\s*circles?|tear\s*trough|去眼袋|淡化眼袋|黑眼圈|泪沟"):
         strengths["eye_bag_removal"] = _bounded(max(strengths["eye_bag_removal"], 0.45), 0, 1)
         changes.append("Under-eye bag & dark-circle reduction")
+    if _has(lower, r"wrinkle|crow.?s\s*feet|fine\s*lines?|细纹|干纹|鱼尾纹|眼下纹"):
+        strengths["fine_wrinkle_removal"] = _bounded(max(strengths["fine_wrinkle_removal"], 0.42), 0, 1)
+        changes.append("Fine crease & under-eye wrinkle softening")
     if _has(lower, r"nasolabial|smile\s*lines?|laugh\s*lines?|法令纹|淡化法令纹|去法令纹"):
         strengths["nasolabial_fold"] = _bounded(max(strengths["nasolabial_fold"], 0.42), 0, 1)
         changes.append("Nasolabial fold softening")
+    if _has(lower, r"laugh\s*bracket|marionette|mid.?face\s*lift|括号纹|笑纹|木偶纹|面中嘭润"):
+        strengths["smile_line_sculpt"] = _bounded(max(strengths["smile_line_sculpt"], 0.42), 0, 1)
+        changes.append("Outer smile-bracket & mid-face sculpting")
     if _has(lower, r"whiten\s+(?:my\s+)?teeth|美白牙齿|牙齿美白"):
         strengths["teeth_whitening"] = _bounded(max(strengths["teeth_whitening"], 0.5), 0, 1)
         changes.append("Conservative teeth whitening")
