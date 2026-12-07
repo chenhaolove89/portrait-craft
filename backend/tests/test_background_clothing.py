@@ -218,7 +218,7 @@ def test_model_adapter_lazy_loads_six_classes_and_closes(
     assert matte.clothing_coverage == 1
     assert len(creations) == 1
     assert len(task.inputs) == 2
-    assert options_seen[0].base_options.model_asset_path == str(model_path)
+    assert options_seen[0].base_options.model_asset_buffer == model_path.read_bytes()
     assert options_seen[0].output_category_mask is True
     assert options_seen[0].output_confidence_masks is True
     segmenter.close()

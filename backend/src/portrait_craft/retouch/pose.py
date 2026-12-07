@@ -88,11 +88,12 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
         if not self.model_path.is_file():
             raise FileNotFoundError(
                 f"Body pose model is missing: {self.model_path}. "
-                "Restore the bundled MediaPipe Pose Landmarker model."
+                "Install the optional MediaPipe Pose Landmarker model using the model manifest."
             )
         if self._landmarker is None:
             options = vision.PoseLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=str(self.model_path)),
+                # Python opens the file so Windows can resolve non-ASCII paths.
+                base_options=BaseOptions(model_asset_buffer=self.model_path.read_bytes()),
                 running_mode=vision.RunningMode.IMAGE,
                 num_poses=self.max_poses,
                 min_pose_detection_confidence=self.min_detection_confidence,
