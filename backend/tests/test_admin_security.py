@@ -1,4 +1,4 @@
-"""Administrator-token boundaries for reverse proxies and non-loopback servers."""
+"""Administrator-token boundaries for reverse proxies and collaboration bootstrap."""
 
 from __future__ import annotations
 
@@ -13,6 +13,11 @@ from portrait_craft.cli.main import app as cli
 from portrait_craft.runtime import create_container
 
 ADMIN_TOKEN = "test-only-admin-secret-with-32+-characters"
+ACCOUNT = {
+    "username": "owner",
+    "display_name": "摄影师甲",
+    "password": "a long test password",
+}
 
 
 def test_protected_loopback_private_api_requires_a_long_admin_token(
@@ -35,6 +40,33 @@ def test_protected_loopback_private_api_requires_a_long_admin_token(
         ).status_code == 200
 
 
+def test_reverse_proxy_bootstrap_requires_independent_admin_credentials(tmp_path: Path) -> None:
+    container = create_container(
+        project_dir=tmp_path / "projects",
+        collaboration_db=tmp_path / "collaboration" / "accounts.sqlite3",
+    )
+    app = create_app(container, review_admin_token=ADMIN_TOKEN, require_admin_token=True)
+    with TestClient(app, client=("127.0.0.1", 50000)) as proxy:
+        assert proxy.post("/collaboration/bootstrap", json=ACCOUNT).status_code == 403
+        assert proxy.post(
+            "/collaboration/bootstrap", json=ACCOUNT,
+            headers={"X-Review-Admin-Token": "incorrect"},
+        ).status_code == 403
+        initialized = proxy.post(
+            "/collaboration/bootstrap", json=ACCOUNT,
+            headers={"X-Review-Admin-Token": ADMIN_TOKEN},
+        )
+        assert initialized.status_code == 201, initialized.text
+        assert initialized.json()["user"]["is_admin"] is True
+        repeated = proxy.post(
+            "/collaboration/bootstrap", json=ACCOUNT,
+            headers={"X-Review-Admin-Token": ADMIN_TOKEN},
+        )
+        assert repeated.status_code == 409
+        assert initialized.json()["token"] not in repeated.text
+        assert ADMIN_TOKEN not in repeated.text
+
+
 def test_non_loopback_serve_refuses_missing_secret_before_opening_a_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -52,15 +84,17 @@ def test_non_loopback_serve_refuses_missing_secret_before_opening_a_socket(
     monkeypatch.setenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN", ADMIN_TOKEN)
     accepted = runner.invoke(cli, [
         "serve", "--host", "0.0.0.0",
+        "--collaboration-db", str(tmp_path / "accounts.sqlite3"),
         "--asset-dir", str(tmp_path / "luts"),
     ])
     assert accepted.exit_code == 0, accepted.output
     assert len(calls) == 1
     with TestClient(calls[0], client=("127.0.0.1", 50000)) as proxy:
-        assert proxy.get("/presets").status_code == 403
-        assert proxy.get(
-            "/presets", headers={"X-Review-Admin-Token": ADMIN_TOKEN},
-        ).status_code == 200
+        assert proxy.post("/collaboration/bootstrap", json=ACCOUNT).status_code == 403
+        assert proxy.post(
+            "/collaboration/bootstrap", json=ACCOUNT,
+            headers={"X-Review-Admin-Token": ADMIN_TOKEN},
+        ).status_code == 201
 
 
 def test_localhost_serve_keeps_the_default_loopback_convenience(

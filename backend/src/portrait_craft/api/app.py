@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import mimetypes
@@ -20,7 +21,9 @@ from pillow_heif import is_supported as is_heif
 from pydantic import BaseModel, Field
 
 from portrait_craft import __version__
+from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
 from portrait_craft.core.models import (
@@ -36,7 +39,7 @@ from portrait_craft.core.models import (
     TetherRequest,
     TetherSession,
 )
-from portrait_craft.core.pipeline import SUPPORTED_RAW_EXTENSIONS
+from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
     ProjectRestoreResult,
@@ -82,6 +85,17 @@ class OpenEditorRequest(BaseModel):
 class LutImportRequest(BaseModel):
     content: str = Field(max_length=MAX_CUBE_CHARACTERS)
     name: str | None = Field(default=None, max_length=100)
+
+
+class FingerprintRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=2000)
+
+
+class SourceFingerprint(BaseModel):
+    source_path: str
+    filename: str
+    source_size_bytes: int
+    source_sha256: str
 
 
 def _encoded_preview(image: Image.Image) -> str:
@@ -199,7 +213,7 @@ def create_app(
         public_asset = request.method == "GET" and path.startswith("/assets/") and Path(
             path,
         ).suffix.lower() in {".js", ".css", ".map", ".woff", ".woff2", ".svg", ".png", ".webp", ".jpg", ".jpeg"}
-        if path.startswith("/public/shares/") or (
+        if path.startswith("/collaboration/") or path.startswith("/public/shares/") or (
             request.method == "GET" and (path.startswith("/share/") or public_asset)
         ):
             return await call_next(request)
@@ -212,6 +226,28 @@ def create_app(
     api.state.container = deps
     api.state.web_dist = frontend
     private_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+    @api.post("/images/fingerprints", response_model=list[SourceFingerprint])
+    async def fingerprint_images(payload: FingerprintRequest, request: Request) -> list[SourceFingerprint]:
+        authorize_review_admin(request)
+        semaphore = asyncio.Semaphore(4)
+
+        async def fingerprint(raw_path: str) -> SourceFingerprint:
+            async with semaphore:
+                source = deps.path_guard.validate_readable_path(
+                    raw_path, must_exist=True, expect_dir=False,
+                )
+                if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                    raise ValueError(f"Unsupported image format: {source.suffix}")
+                size, digest = await file_fingerprint(source)
+                return SourceFingerprint(
+                    source_path=str(source), filename=source.name,
+                    source_size_bytes=size, source_sha256=digest,
+                )
+
+        unique = {os.path.normcase(path): path for path in payload.paths}
+        with project_errors():
+            return await asyncio.gather(*(fingerprint(path) for path in unique.values()))
 
     @api.get("/projects", response_model=list[ProjectSummary])
     async def list_projects(request: Request) -> list[ProjectSummary]:
@@ -618,6 +654,11 @@ def create_app(
                     await websocket.send_json(event.model_dump(mode="json"))
         except WebSocketDisconnect:
             return
+
+    register_collaboration_routes(
+        api, deps.collaboration,
+        bootstrap_token=admin_token if admin_required else None,
+    )
 
     # Register this after the existing /assets/luts API so it cannot shadow it.
     @api.get("/assets/{asset_path:path}")
