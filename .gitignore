@@ -15,6 +15,7 @@ target/
 .env.*
 
 # Models & heavy imaging artifacts
+.skin-model/
 models/
 output/
 *.psd

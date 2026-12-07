@@ -105,6 +105,8 @@ The desktop **AI Color Match** panel accepts the same reference image, 0–100% 
 
 ## Quickstart
 
+For offline skin-model experiments, see the paired-data preparation, GPU smoke, native-pixel comparison, and data licensing notes. [Skin training and results](docs/skin-model/README.md)
+
 ### Backend Setup & Verification
 
 ```powershell

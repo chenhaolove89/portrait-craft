@@ -32,7 +32,9 @@ jobs:
         run: uv run ruff check src tests
 
       - name: Run Pytest suite
-        run: uv run pytest -v
+        run: |
+          uv pip install 'torch==2.8.0+cpu' --index https://download.pytorch.org/whl/cpu
+          uv run --no-sync pytest -v
 
   desktop:
     name: Desktop Frontend (TypeScript + Vite)
