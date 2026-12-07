@@ -30,8 +30,60 @@ class RetouchStrengths(BaseModel):
     highlight_recovery: float = Field(default=0.30, ge=0.0, le=1.0)
     shadow_lift: float = Field(default=0.20, ge=0.0, le=1.0)
     preserve_texture: float = Field(default=0.88, ge=0.0, le=1.0)
+    eye_white: float = Field(default=0.0, ge=0.0, le=1.0)
+    teeth_whitening: float = Field(default=0.0, ge=0.0, le=1.0)
+    lip_color: float = Field(default=0.0, ge=0.0, le=1.0)
+    eyebrow_detail: float = Field(default=0.0, ge=0.0, le=1.0)
+    eye_size: float = Field(default=0.0, ge=-1.0, le=1.0)
+    nose_width: float = Field(default=0.0, ge=-1.0, le=1.0)
+    mouth_width: float = Field(default=0.0, ge=-1.0, le=1.0)
+    jaw_slim: float = Field(default=0.0, ge=0.0, le=1.0)
+    body_skin_smoothing: float = Field(default=0.0, ge=0.0, le=1.0)
+    body_skin_evenness: float = Field(default=0.0, ge=0.0, le=1.0)
+    head_scale: float = Field(default=0.0, ge=-1.0, le=1.0)
+    shoulder_width: float = Field(default=0.0, ge=-1.0, le=1.0)
+    waist_slim: float = Field(default=0.0, ge=0.0, le=1.0)
+    arm_slim: float = Field(default=0.0, ge=0.0, le=1.0)
+    hip_width: float = Field(default=0.0, ge=-1.0, le=1.0)
+    leg_slim: float = Field(default=0.0, ge=0.0, le=1.0)
+    leg_length: float = Field(default=0.0, ge=-1.0, le=1.0)
     allow_liquify: bool = Field(default=False)
     allow_face_reshape: bool = Field(default=False)
+    allow_body_reshape: bool = Field(default=False)
+
+
+class FaceRetouchOverrides(BaseModel):
+    """Optional local overrides for one left-to-right indexed face."""
+
+    skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
+    blemish_removal: float | None = Field(default=None, ge=0.0, le=1.0)
+    under_eye_cleanup: float | None = Field(default=None, ge=0.0, le=1.0)
+    dodge_burn: float | None = Field(default=None, ge=0.0, le=1.0)
+    preserve_texture: float | None = Field(default=None, ge=0.0, le=1.0)
+    eye_white: float | None = Field(default=None, ge=0.0, le=1.0)
+    teeth_whitening: float | None = Field(default=None, ge=0.0, le=1.0)
+    lip_color: float | None = Field(default=None, ge=0.0, le=1.0)
+    eyebrow_detail: float | None = Field(default=None, ge=0.0, le=1.0)
+    eye_size: float | None = Field(default=None, ge=-1.0, le=1.0)
+    nose_width: float | None = Field(default=None, ge=-1.0, le=1.0)
+    mouth_width: float | None = Field(default=None, ge=-1.0, le=1.0)
+    jaw_slim: float | None = Field(default=None, ge=0.0, le=1.0)
+    body_skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
+    body_skin_evenness: float | None = Field(default=None, ge=0.0, le=1.0)
+    head_scale: float | None = Field(default=None, ge=-1.0, le=1.0)
+    shoulder_width: float | None = Field(default=None, ge=-1.0, le=1.0)
+    waist_slim: float | None = Field(default=None, ge=0.0, le=1.0)
+    arm_slim: float | None = Field(default=None, ge=0.0, le=1.0)
+    hip_width: float | None = Field(default=None, ge=-1.0, le=1.0)
+    leg_slim: float | None = Field(default=None, ge=0.0, le=1.0)
+    leg_length: float | None = Field(default=None, ge=-1.0, le=1.0)
+
+
+class FaceEdit(BaseModel):
+    """Local retouch settings assigned to a stable, left-to-right face index."""
+
+    face_index: int = Field(ge=0, le=31)
+    overrides: FaceRetouchOverrides = Field(default_factory=FaceRetouchOverrides)
 
 
 class PresetConfig(BaseModel):
@@ -43,8 +95,11 @@ class PresetConfig(BaseModel):
     strengths: RetouchStrengths
     look: Literal["natural", "vivid"] = "natural"
     adjustments: EditSettings = Field(default_factory=EditSettings)
+    face_edits: list[FaceEdit] = Field(default_factory=list, max_length=32)
     child_safe: bool = True
-    export_format: Literal["jpg", "png"] = "jpg"
+    export_format: Literal["jpg", "png", "tiff"] = "jpg"
+    export_bit_depth: Literal[8, 16] = 8
+    tiff_compression: Literal["none", "lzw", "deflate"] = "none"
     export_quality: int = Field(default=95, ge=1, le=100)
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
@@ -62,7 +117,13 @@ class LayerPlan(BaseModel):
         "retouch_blemish",
         "retouch_skin",
         "dodge_burn",
+        "facial_features",
+        "face_reshape",
+        "body_skin",
+        "body_reshape",
         "color_grade",
+        "clothing_color",
+        "background_blur",
     ]
     blend_mode: str = "Normal"
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
@@ -76,10 +137,22 @@ class EditRecipe(BaseModel):
     preset: str = "natural_family"
     strength_overrides: dict[str, float | bool] = Field(default_factory=dict)
     adjustments: EditSettings | None = None
+    face_edits: list[FaceEdit] = Field(default_factory=list, max_length=32)
 
 
 class EditPreviewRequest(EditRecipe):
     input_path: str
+    export_max_edge: int | None = Field(default=None, ge=160, le=12000)
+
+
+class PreviewFaceRegion(BaseModel):
+    """Normalized face bounds inside the currently framed preview image."""
+
+    face_index: int = Field(ge=0, le=31)
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    width: float = Field(ge=0.0, le=1.0)
+    height: float = Field(ge=0.0, le=1.0)
 
 
 class ColorMatchSettings(BaseModel):
@@ -93,7 +166,9 @@ class ColorMatchSettings(BaseModel):
 
 
 class ExportRecipe(EditRecipe):
-    export_format: Literal["jpg", "png"] = "jpg"
+    export_format: Literal["jpg", "png", "tiff"] = "jpg"
+    export_bit_depth: Literal[8, 16] = 8
+    tiff_compression: Literal["none", "lzw", "deflate"] = "none"
     export_quality: int = Field(default=95, ge=1, le=100)
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
@@ -151,6 +226,9 @@ class FaceDetectionSummary(BaseModel):
     provider: str = "local"
     notes: str = ""
     landmark_points: list[list[list[float]]] = Field(default_factory=list, exclude=True)
+    bodies_detected: int = 0
+    body_face_indices: list[int | None] = Field(default_factory=list)
+    body_landmark_points: list[list[list[float]]] = Field(default_factory=list, exclude=True)
 
 
 class ImageTaskResult(BaseModel):

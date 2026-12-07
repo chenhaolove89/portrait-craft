@@ -81,12 +81,16 @@ class JobManager:
             request.preset,
             request.strength_overrides,
             adjustments=request.adjustments,
+            face_edits=request.face_edits,
             export_format=request.export_format,
+            export_bit_depth=request.export_bit_depth,
+            tiff_compression=request.tiff_compression,
             export_quality=request.export_quality,
             export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
         )
+        self.pipeline.validate_export_preset(preset)
 
         inspection = inspect_directory(src_dir, recursive=request.recursive)
         image_paths = [Path(item.path) for item in inspection.images]
@@ -114,12 +118,16 @@ class JobManager:
             request.preset,
             request.strength_overrides,
             adjustments=request.adjustments,
+            face_edits=request.face_edits,
             export_format=request.export_format,
+            export_bit_depth=request.export_bit_depth,
+            tiff_compression=request.tiff_compression,
             export_quality=request.export_quality,
             export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
         )
+        self.pipeline.validate_export_preset(preset)
         color_match = self._prepare_color_match(request.color_match)
         return self._enqueue(
             kind="single",

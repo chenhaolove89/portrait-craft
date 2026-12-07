@@ -8,7 +8,12 @@ from portrait_craft.core.edit_settings import (
     EditSettings,
     HueBand,
 )
-from portrait_craft.core.models import ComputeMode, PresetConfig, RetouchStrengths
+from portrait_craft.core.models import (
+    ComputeMode,
+    FaceEdit,
+    PresetConfig,
+    RetouchStrengths,
+)
 
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
 
@@ -121,6 +126,28 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
     ),
+    "studio_portrait": PresetConfig(
+        name="studio_portrait",
+        display_name="Studio Portrait",
+        description=(
+            "Adult studio retouching with optional, explicitly enabled local face geometry. "
+            "Geometry remains off until allow_face_reshape is enabled."
+        ),
+        strengths=RetouchStrengths(
+            skin_smoothing=0.28,
+            blemish_removal=0.50,
+            under_eye_cleanup=0.25,
+            dodge_burn=0.30,
+            warmth_shift=0.08,
+            highlight_recovery=0.30,
+            shadow_lift=0.20,
+            preserve_texture=0.92,
+            allow_liquify=False,
+            allow_face_reshape=False,
+        ),
+        child_safe=False,
+        recommended_compute=ComputeMode.LOCAL,
+    ),
 }
 
 
@@ -143,7 +170,10 @@ def resolve_preset(
     overrides: dict[str, float | bool] | None = None,
     *,
     adjustments: EditSettings | None = None,
+    face_edits: list[FaceEdit] | None = None,
     export_format: str | None = None,
+    export_bit_depth: int | None = None,
+    tiff_compression: str | None = None,
     export_quality: int | None = None,
     export_max_edge: int | None = None,
     create_psd: bool | None = None,
@@ -162,9 +192,14 @@ def resolve_preset(
     strengths = RetouchStrengths.model_validate(strength_data)
 
     if preset.child_safe:
-        if strengths.allow_liquify or strengths.allow_face_reshape:
+        if (
+            strengths.allow_liquify
+            or strengths.allow_face_reshape
+            or strengths.allow_body_reshape
+        ):
             raise ValueError(
-                f"Preset '{preset.name}' is child-safe and forbids liquify or face reshape."
+                f"Preset '{preset.name}' is child-safe and forbids liquify or face reshape, "
+                "and forbids body reshape."
             )
         if strengths.skin_smoothing > CHILD_SAFE_MAX_SKIN_SMOOTHING:
             raise ValueError(
@@ -173,10 +208,27 @@ def resolve_preset(
             )
 
     updates: dict[str, object] = {"strengths": strengths}
+    if face_edits is not None:
+        indices = [edit.face_index for edit in face_edits]
+        if len(indices) != len(set(indices)):
+            raise ValueError("Each face_index may have only one local override.")
+        if preset.child_safe and any(
+            (edit.overrides.skin_smoothing or 0) > CHILD_SAFE_MAX_SKIN_SMOOTHING
+            for edit in face_edits
+        ):
+            raise ValueError(
+                f"Preset '{preset.name}' enforces per-face skin_smoothing <= "
+                f"{CHILD_SAFE_MAX_SKIN_SMOOTHING}."
+            )
+        updates["face_edits"] = [edit.model_copy(deep=True) for edit in face_edits]
     if adjustments is not None:
         updates["adjustments"] = adjustments
     if export_format is not None:
         updates["export_format"] = export_format
+    if export_bit_depth is not None:
+        updates["export_bit_depth"] = export_bit_depth
+    if tiff_compression is not None:
+        updates["tiff_compression"] = tiff_compression
     if export_quality is not None:
         updates["export_quality"] = export_quality
     if export_max_edge is not None:

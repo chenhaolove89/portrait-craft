@@ -1,20 +1,22 @@
 import { useState } from "react";
+import { clearFaceStrengths, setFaceStrength } from "../services/recipes";
 import type {
   ColorAdjustments,
   DetailAdjustments,
+  FaceRegion,
+  FaceRetouchOverrides,
   FolderInspection,
   Framing,
   Hue,
-  RetouchStrengths,
   WorkbenchRecipe,
 } from "../types/api";
 
-type ColorScope = "color" | "subject" | "background";
-type Panel = "Portrait" | "Light" | "Color" | "Detail" | "Output";
+type ColorScope = "color" | "subject" | "background" | "clothing";
+type Panel = "Portrait" | "Body" | "Light" | "Color" | "Detail" | "Output";
 type NumberField<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
 type RangeSpec<K> = { field: K; label: string; min: number; max: number; step?: number; scale?: number };
 
-const PANELS: Panel[] = ["Portrait", "Light", "Color", "Detail", "Output"];
+const PANELS: Panel[] = ["Portrait", "Body", "Light", "Color", "Detail", "Output"];
 const TONE: RangeSpec<NumberField<ColorAdjustments>>[] = [
   { field: "exposure", label: "Exposure (EV)", min: -4, max: 4, step: 0.05, scale: 1 },
   { field: "contrast", label: "Contrast", min: -1, max: 1 },
@@ -34,14 +36,49 @@ const COLOR: RangeSpec<NumberField<ColorAdjustments>>[] = [
   { field: "vibrance", label: "Vibrance", min: -1, max: 1 },
   { field: "saturation", label: "Saturation", min: -1, max: 1 },
 ];
-const PORTRAIT: RangeSpec<NumberField<RetouchStrengths>>[] = [
+type PortraitField = keyof FaceRetouchOverrides | "warmth_shift" | "shadow_lift";
+const PORTRAIT: RangeSpec<PortraitField>[] = [
   { field: "blemish_removal", label: "Blemish cleanup", min: 0, max: 1 },
   { field: "skin_smoothing", label: "Skin smoothing", min: 0, max: 0.35 },
   { field: "preserve_texture", label: "Preserve texture", min: 0.85, max: 1 },
   { field: "under_eye_cleanup", label: "Under-eye lift", min: 0, max: 1 },
   { field: "dodge_burn", label: "Face light", min: 0, max: 1 },
+  { field: "eye_white", label: "Eye whites", min: 0, max: 1 },
+  { field: "teeth_whitening", label: "Teeth whitening", min: 0, max: 1 },
+  { field: "lip_color", label: "Lip color", min: 0, max: 1 },
+  { field: "eyebrow_detail", label: "Eyebrow detail", min: 0, max: 1 },
   { field: "warmth_shift", label: "Skin warmth", min: -1, max: 1 },
   { field: "shadow_lift", label: "Shadow lift", min: 0, max: 1 },
+];
+const PERSON: RangeSpec<PortraitField>[] = [
+  { field: "blemish_removal", label: "Blemish cleanup", min: 0, max: 1 },
+  { field: "skin_smoothing", label: "Skin smoothing", min: 0, max: 0.35 },
+  { field: "preserve_texture", label: "Preserve texture", min: 0.85, max: 1 },
+  { field: "under_eye_cleanup", label: "Under-eye lift", min: 0, max: 1 },
+  { field: "dodge_burn", label: "Face light", min: 0, max: 1 },
+  { field: "eye_white", label: "Eye whites", min: 0, max: 1 },
+  { field: "teeth_whitening", label: "Teeth whitening", min: 0, max: 1 },
+  { field: "lip_color", label: "Lip color", min: 0, max: 1 },
+  { field: "eyebrow_detail", label: "Eyebrow detail", min: 0, max: 1 },
+];
+const RESHAPE: RangeSpec<PortraitField>[] = [
+  { field: "eye_size", label: "Eye size", min: -1, max: 1 },
+  { field: "nose_width", label: "Nose width", min: -1, max: 1 },
+  { field: "mouth_width", label: "Mouth width", min: -1, max: 1 },
+  { field: "jaw_slim", label: "Jaw slimming", min: 0, max: 1 },
+];
+const BODY_SKIN: RangeSpec<PortraitField>[] = [
+  { field: "body_skin_smoothing", label: "Body skin smoothing", min: 0, max: 1 },
+  { field: "body_skin_evenness", label: "Body skin evenness", min: 0, max: 1 },
+];
+const BODY_RESHAPE: RangeSpec<PortraitField>[] = [
+  { field: "head_scale", label: "Head size", min: -1, max: 1 },
+  { field: "shoulder_width", label: "Shoulder width", min: -1, max: 1 },
+  { field: "waist_slim", label: "Waist slimming", min: 0, max: 1 },
+  { field: "arm_slim", label: "Arm slimming", min: 0, max: 1 },
+  { field: "hip_width", label: "Hip width", min: -1, max: 1 },
+  { field: "leg_slim", label: "Leg slimming", min: 0, max: 1 },
+  { field: "leg_length", label: "Leg length", min: -1, max: 1 },
 ];
 const DETAIL: RangeSpec<keyof DetailAdjustments>[] = [
   { field: "clarity", label: "Clarity", min: -1, max: 1 },
@@ -59,7 +96,7 @@ const CURVE_LABELS = ["Black", "Shadows", "Midtones", "Highlights", "White"];
 const ASPECT_RATIOS: Framing["aspect_ratio"][] = ["original", "1:1", "3:2", "2:3", "4:3", "3:4", "4:5", "16:9"];
 
 function Range({
-  label, value, min, max, step = 0.01, scale = 100, onChange,
+  label, value, min, max, step = 0.01, scale = 100, disabled = false, onChange,
 }: {
   label: string;
   value: number;
@@ -67,13 +104,14 @@ function Range({
   max: number;
   step?: number;
   scale?: number;
+  disabled?: boolean;
   onChange: (value: number) => void;
 }) {
   return (
     <label className="edit-range">
       <span>{label}</span>
       <output>{(value * scale).toFixed(scale === 1 && step < 1 ? 2 : 0)}</output>
-      <input type="range" min={min} max={max} step={step} value={value}
+      <input type="range" aria-label={label} min={min} max={max} step={step} value={value} disabled={disabled}
         onChange={(event) => onChange(Number(event.target.value))} />
     </label>
   );
@@ -87,11 +125,23 @@ interface EditWorkbenchProps {
   previewPath: string;
   onPreviewPath: (path: string) => void;
   previewBusy: boolean;
+  faceRegions: FaceRegion[];
+  bodyFaceIndices: Array<number | null>;
+  selectedFace: number | null;
+  geometryAvailable: boolean;
+  onSelectFace: (faceIndex: number | null) => void;
   onPreview: () => void;
+  clothingCoverage: number | null;
+  clothingMaskAvailable: boolean;
+  showClothingMask: boolean;
+  onShowClothingMask: (visible: boolean) => void;
 }
 
 export function EditWorkbench({
-  recipe, onChange, onReset, inspection, previewPath, onPreviewPath, previewBusy, onPreview,
+  recipe, onChange, onReset, inspection, previewPath, onPreviewPath, previewBusy,
+  faceRegions, bodyFaceIndices, selectedFace, geometryAvailable,
+  onSelectFace, onPreview,
+  clothingCoverage, clothingMaskAvailable, showClothingMask, onShowClothingMask,
 }: EditWorkbenchProps) {
   const [panel, setPanel] = useState<Panel>("Portrait");
   const [scope, setScope] = useState<ColorScope>("color");
@@ -109,6 +159,55 @@ export function EditWorkbench({
   const colorSliders = (specs: typeof TONE) => specs.map(({ field, ...range }) => (
     <Range key={field} {...range} value={color[field]} onChange={(value) => updateColor({ [field]: value })} />
   ));
+  const currentFaceEdit = selectedFace === null ? undefined
+    : recipe.face_edits.find((edit) => edit.face_index === selectedFace);
+  const geometryEnabled = geometryAvailable && recipe.strength_overrides.allow_face_reshape;
+  const bodyGeometryEnabled = geometryAvailable && recipe.strength_overrides.allow_body_reshape;
+  const bodyUnavailable = selectedFace !== null && bodyFaceIndices.length > 0 &&
+    !bodyFaceIndices.includes(selectedFace);
+  const portraitSpecs = [
+    ...(selectedFace === null ? PORTRAIT : PERSON),
+    ...(geometryEnabled ? RESHAPE : []),
+  ];
+  const portraitValue = (field: PortraitField) => {
+    if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
+      return currentFaceEdit?.overrides[field] ?? recipe.strength_overrides[field];
+    }
+    return recipe.strength_overrides[field];
+  };
+  const updatePortrait = (field: PortraitField, value: number) => {
+    if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
+      onChange(setFaceStrength(recipe, selectedFace, field, value));
+    } else {
+      onChange({
+        ...recipe,
+        strength_overrides: { ...recipe.strength_overrides, [field]: value },
+      });
+    }
+  };
+
+  const personControls = (
+    <div className="person-retouch-head">
+      <label className="field person-select"><span>Retouch target</span>
+        <select aria-label="Retouch person" value={selectedFace ?? "all"}
+          disabled={faceRegions.length === 0}
+          onChange={(event) => onSelectFace(event.target.value === "all" ? null : Number(event.target.value))}>
+          <option value="all">Everyone</option>
+          {faceRegions.map((region) => (
+            <option key={region.face_index} value={region.face_index}>
+              Person {region.face_index + 1}
+            </option>
+          ))}
+        </select>
+      </label>
+      {selectedFace !== null && currentFaceEdit && (
+        <button type="button" className="link-btn"
+          onClick={() => onChange(clearFaceStrengths(recipe, selectedFace))}>
+          Use global
+        </button>
+      )}
+    </div>
+  );
 
   return (
     <section className="section-card edit-workbench">
@@ -124,23 +223,130 @@ export function EditWorkbench({
 
       {(panel === "Light" || panel === "Color") && (
         <div className="edit-tabs edit-scopes" role="group" aria-label="Adjustment area">
-          {(["color", "subject", "background"] as const).map((name) => (
+          {(["color", "subject", "background", "clothing"] as const).map((name) => (
             <button type="button" key={name} aria-pressed={scope === name} onClick={() => setScope(name)}>
-              {name === "color" ? "All" : name === "subject" ? "Subject" : "Background"}
+              {{ color: "All", subject: "Subject", background: "Background", clothing: "Clothes" }[name]}
             </button>
           ))}
         </div>
       )}
 
-      {panel === "Portrait" && PORTRAIT.map(({ field, ...range }) => (
-        <Range key={field} {...range} value={recipe.strength_overrides[field]}
-          onChange={(value) => onChange({
-            ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value },
-          })} />
-      ))}
+      {scope === "clothing" && (panel === "Light" || panel === "Color") && (
+        <div className="semantic-clothing-controls">
+          <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`}
+            role="status">
+            {clothingCoverage === null
+              ? "Render Preview to detect clothing and measure its editable area."
+              : clothingCoverage < 0.001
+                ? "No reliable clothing area detected. These settings will not synthesize a garment mask."
+                : `Clothing mask covers ${(clothingCoverage * 100).toFixed(1)}% of this frame.`}
+          </div>
+          <label className="geometry-toggle">
+            <input type="checkbox" aria-label="Show clothes mask"
+              disabled={!clothingMaskAvailable} checked={showClothingMask}
+              onChange={(event) => onShowClothingMask(event.target.checked)} />
+            Show clothes mask
+          </label>
+          <div className="person-hint">
+            Only the model&apos;s clothes class is edited; accessories and skin are excluded. Dark clothing, occlusion and distant people may be incomplete. No generative outfit replacement.
+          </div>
+        </div>
+      )}
+
+      {panel === "Portrait" && (
+        <>
+          {personControls}
+          <div className="person-hint">
+            {faceRegions.length === 0
+              ? "Preview this image to detect and select individual people."
+              : selectedFace === null
+                ? `${faceRegions.length} visible ${faceRegions.length === 1 ? "person" : "people"}. Select a person for local overrides.`
+                : `Person ${selectedFace + 1}: local cleanup, texture, under-eye and face-light overrides.`}
+          </div>
+          <label
+            className="geometry-toggle"
+            title="Available with Studio Portrait. Child-safe presets forbid face geometry."
+          >
+            <input
+              type="checkbox"
+              disabled={!geometryAvailable}
+              checked={geometryEnabled}
+              onChange={(event) => onChange({
+                ...recipe,
+                strength_overrides: {
+                  ...recipe.strength_overrides,
+                  allow_face_reshape: event.target.checked,
+                },
+              })}
+            />
+            Adult face geometry
+          </label>
+          {geometryEnabled && (
+            <div className="person-hint">
+              Bounded local eye, nose, mouth and jaw warps; no generative synthesis.
+            </div>
+          )}
+          {portraitSpecs.map(({ field, ...range }) => (
+            <Range key={field} {...range} value={portraitValue(field)}
+              onChange={(value) => updatePortrait(field, value)} />
+          ))}
+        </>
+      )}
+
+      {panel === "Body" && (
+        <>
+          {personControls}
+          <div className="person-hint">
+            {bodyUnavailable
+              ? `No reliable body pose is matched to Person ${selectedFace! + 1}.`
+              : bodyFaceIndices.length > 0
+                ? `${bodyFaceIndices.length} body ${bodyFaceIndices.length === 1 ? "pose" : "poses"}; skin edits use visible limbs and person mattes.`
+                : "Preview a full-body image to detect people. Only reliable visible limbs are edited."}
+          </div>
+          {BODY_SKIN.map(({ field, ...range }) => (
+            <Range key={field} {...range} value={portraitValue(field)} disabled={bodyUnavailable}
+              onChange={(value) => updatePortrait(field, value)} />
+          ))}
+          <label className="geometry-toggle"
+            title="Available with Studio Portrait. Child-safe presets forbid body geometry.">
+            <input type="checkbox" disabled={!geometryAvailable || bodyUnavailable}
+              checked={bodyGeometryEnabled}
+              onChange={(event) => onChange({
+                ...recipe,
+                strength_overrides: {
+                  ...recipe.strength_overrides,
+                  allow_body_reshape: event.target.checked,
+                },
+              })} />
+            Adult body geometry
+          </label>
+          {bodyGeometryEnabled && (
+            <>
+              <div className="person-hint">
+                Bounded pose-guided proportions; upright leg lengthening only. No anatomy synthesis or free liquify.
+              </div>
+              {BODY_RESHAPE.map(({ field, ...range }) => (
+                <Range key={field} {...range} value={portraitValue(field)} disabled={bodyUnavailable}
+                  onChange={(value) => updatePortrait(field, value)} />
+              ))}
+            </>
+          )}
+        </>
+      )}
 
       {panel === "Light" && (
         <>
+          {scope === "background" && (
+            <>
+              <Range label="Background blur" min={0} max={1} value={settings.background_blur}
+                onChange={(value) => onChange({
+                  ...recipe, adjustments: { ...settings, background_blur: value },
+                })} />
+              <div className="person-hint">
+                Optical-style Gaussian blur outside the person matte, not generative background replacement. Inspect hair and occlusion boundaries before export.
+              </div>
+            </>
+          )}
           {colorSliders(TONE)}
           <details className="edit-details">
             <summary>Levels</summary>
@@ -207,8 +413,12 @@ export function EditWorkbench({
             </label>
             <label className="field"><span>Format</span>
               <select aria-label="Format" value={recipe.export_format}
-                onChange={(event) => onChange({ ...recipe, export_format: event.target.value === "png" ? "png" : "jpg" })}>
-                <option value="jpg">JPEG</option><option value="png">PNG</option>
+                onChange={(event) => onChange({
+                  ...recipe,
+                  export_format: event.target.value as WorkbenchRecipe["export_format"],
+                  export_bit_depth: event.target.value === "jpg" ? 8 : recipe.export_bit_depth,
+                })}>
+                <option value="jpg">JPEG 8-bit</option><option value="png">PNG</option><option value="tiff">TIFF</option>
               </select>
             </label>
             <label className="field"><span>Long edge</span>
@@ -218,6 +428,30 @@ export function EditWorkbench({
                 {[1080, 1920, 2560, 3840, 6000].map((size) => <option key={size} value={size}>{size} px</option>)}
               </select>
             </label>
+          </div>
+          {recipe.export_format !== "jpg" && (
+            <div className="edit-fields">
+              <label className="field"><span>Bit depth</span>
+                <select aria-label="Bit depth" value={recipe.export_bit_depth}
+                  onChange={(event) => onChange({ ...recipe, export_bit_depth: Number(event.target.value) as 8 | 16 })}>
+                  <option value={8}>8-bit / channel</option><option value={16}>16-bit / channel</option>
+                </select>
+              </label>
+              {recipe.export_format === "tiff" && (
+                <label className="field"><span>TIFF compression</span>
+                  <select aria-label="TIFF compression" value={recipe.tiff_compression}
+                    onChange={(event) => onChange({
+                      ...recipe,
+                      tiff_compression: event.target.value as WorkbenchRecipe["tiff_compression"],
+                    })}>
+                    <option value="none">None</option><option value="lzw">LZW</option><option value="deflate">Deflate</option>
+                  </select>
+                </label>
+              )}
+            </div>
+          )}
+          <div className="person-hint">
+            16-bit PNG/TIFF retain high-precision tonal work. Local AI masks use 8-bit analysis with source-precision compositing. JPEG, preview proofs, and the current PSD handoff are 8-bit sRGB.
           </div>
           {recipe.export_format === "jpg" && <Range label="JPEG quality" value={recipe.export_quality}
             min={1} max={100} step={1} scale={1} onChange={(value) => onChange({ ...recipe, export_quality: value })} />}

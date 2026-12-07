@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import mediapipe as mp
@@ -13,6 +15,22 @@ from mediapipe.python._framework_bindings import resource_util
 from mediapipe.python.solution_base import SolutionBase
 
 _RESOURCE_LOCK = threading.Lock()
+
+
+@contextmanager
+def task_resources() -> Iterator[None]:
+    """Keep Tasks model paths independent from legacy graph resource roots on Windows."""
+    if os.name != "nt":
+        yield
+        return
+    with _RESOURCE_LOCK:
+        # The Tasks native loader otherwise prefixes an absolute model path with
+        # the site-packages resource directory used by legacy MediaPipe graphs.
+        resource_util.set_resource_dir("")
+        try:
+            yield
+        finally:
+            resource_util.set_resource_dir("")
 
 
 def load_solution(
@@ -52,4 +70,4 @@ def load_solution(
             return graph
         finally:
             os.chdir(cwd)
-            resource_util.set_resource_dir(str(site_packages))
+            resource_util.set_resource_dir("")

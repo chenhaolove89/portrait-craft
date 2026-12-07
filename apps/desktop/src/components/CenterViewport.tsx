@@ -8,6 +8,9 @@ interface CenterViewportProps {
   selectedResult: ImageTaskResult | null;
   editorFeedback: string | null;
   editPreview: EditPreview | null;
+  showClothingMask: boolean;
+  selectedFace: number | null;
+  onSelectFace: (faceIndex: number) => void;
   onClosePreview: () => void;
   onSelectResult: (result: ImageTaskResult) => void;
   onOpenInPhotoCraft: (targetPath: string) => void;
@@ -18,6 +21,9 @@ export function CenterViewport({
   selectedResult,
   editorFeedback,
   editPreview,
+  showClothingMask,
+  selectedFace,
+  onSelectFace,
   onClosePreview,
   onSelectResult,
   onOpenInPhotoCraft,
@@ -107,11 +113,34 @@ export function CenterViewport({
       <div className="comparison-stage">
         {previewSrc ? (
           <div className="preview-frame">
-            <img
-              src={previewSrc}
-              alt="Portrait comparison preview"
-              className="preview-image"
-            />
+            <div className="preview-image-wrap">
+              <img
+                src={previewSrc}
+                alt="Portrait comparison preview"
+                className="preview-image"
+              />
+              {showClothingMask && !showingBefore && editPreview?.clothing_mask && (
+                <img src={editPreview.clothing_mask} alt="Detected clothing mask"
+                  className="preview-image clothing-mask-overlay" />
+              )}
+              {editPreview?.face_regions.map((region) => (
+                <button
+                  type="button"
+                  key={region.face_index}
+                  className={`face-marker ${selectedFace === region.face_index ? "active" : ""}`}
+                  style={{
+                    left: `${(region.x + region.width / 2) * 100}%`,
+                    top: `${(region.y + region.height * 0.16) * 100}%`,
+                  }}
+                  title={`Adjust person ${region.face_index + 1}`}
+                  aria-label={`Adjust person ${region.face_index + 1}`}
+                  aria-pressed={selectedFace === region.face_index}
+                  onClick={() => onSelectFace(region.face_index)}
+                >
+                  {region.face_index + 1}
+                </button>
+              ))}
+            </div>
             {editPreview ? (
               !showingBefore && <div className="exposure-histogram" role="img" aria-label="Adjusted luminance histogram">
                 {editPreview.histogram.map((value, index) => (

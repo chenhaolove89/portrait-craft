@@ -5,6 +5,7 @@ import { PresetLibrary } from "./PresetLibrary";
 import type {
   BatchJobStatus,
   ComputeMode,
+  FaceRegion,
   FolderInspection,
   PresetConfig,
   WorkbenchRecipe,
@@ -24,6 +25,14 @@ interface LeftControlPanelProps {
   recipe: WorkbenchRecipe;
   previewPath: string;
   previewBusy: boolean;
+  faceRegions: FaceRegion[];
+  bodyFaceIndices: Array<number | null>;
+  selectedFace: number | null;
+  clothingCoverage: number | null;
+  clothingMaskAvailable: boolean;
+  showClothingMask: boolean;
+  onShowClothingMask: (visible: boolean) => void;
+  onSelectFace: (faceIndex: number | null) => void;
   onChangeInputDir: (value: string) => void;
   onChangeOutputDir: (value: string) => void;
   onChangeRecursive: (value: boolean) => void;
@@ -52,6 +61,14 @@ export function LeftControlPanel({
   recipe,
   previewPath,
   previewBusy,
+  faceRegions,
+  bodyFaceIndices,
+  selectedFace,
+  clothingCoverage,
+  clothingMaskAvailable,
+  showClothingMask,
+  onShowClothingMask,
+  onSelectFace,
   onChangeInputDir,
   onChangeOutputDir,
   onChangeRecursive,
@@ -145,7 +162,12 @@ export function LeftControlPanel({
 
       <EditWorkbench recipe={recipe} onChange={onRecipe} onReset={onResetRecipe}
         inspection={inspection} previewPath={previewPath} onPreviewPath={onPreviewPath}
-        previewBusy={previewBusy} onPreview={onPreview} />
+        previewBusy={previewBusy} faceRegions={faceRegions} bodyFaceIndices={bodyFaceIndices}
+        selectedFace={selectedFace}
+        geometryAvailable={presets.find((preset) => preset.name === recipe.preset)?.child_safe === false}
+        onSelectFace={onSelectFace} onPreview={onPreview}
+        clothingCoverage={clothingCoverage} clothingMaskAvailable={clothingMaskAvailable}
+        showClothingMask={showClothingMask} onShowClothingMask={onShowClothingMask} />
 
       <section className="section-card">
         <div className="section-label">Compute Provider</div>

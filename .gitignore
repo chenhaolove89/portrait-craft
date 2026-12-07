@@ -17,6 +17,13 @@ target/
 # Models & heavy imaging artifacts
 .skin-model/
 models/
+!backend/src/portrait_craft/models/
+backend/src/portrait_craft/models/*
+!backend/src/portrait_craft/models/Apache-2.0.txt
+!backend/src/portrait_craft/models/NOTICE.md
+!backend/src/portrait_craft/models/README.md
+.runtime/
+.portrait-craft/
 output/
 *.psd
 *.psb

@@ -44,6 +44,8 @@ def create_mcp_server(
         create_psd: bool = True,
         create_proof: bool = True,
         export_format: str = "jpg",
+        export_bit_depth: int = 8,
+        tiff_compression: str = "none",
         recursive: bool = False,
         max_images: int | None = None,
         wait: bool = False,
@@ -57,6 +59,8 @@ def create_mcp_server(
             create_psd=create_psd,
             create_proof=create_proof,
             export_format=export_format,
+            export_bit_depth=export_bit_depth,
+            tiff_compression=tiff_compression,
             recursive=recursive,
             max_images=max_images,
             wait=wait,
@@ -76,6 +80,8 @@ def create_mcp_server(
         create_psd: bool = True,
         create_proof: bool = True,
         export_format: str = "jpg",
+        export_bit_depth: int = 8,
+        tiff_compression: str = "none",
         wait: bool = False,
     ) -> dict[str, Any]:
         """Run a non-destructive single-image retouching job to a separate output directory."""
@@ -87,6 +93,8 @@ def create_mcp_server(
             create_psd=create_psd,
             create_proof=create_proof,
             export_format=export_format,
+            export_bit_depth=export_bit_depth,
+            tiff_compression=tiff_compression,
             wait=wait,
         )
 

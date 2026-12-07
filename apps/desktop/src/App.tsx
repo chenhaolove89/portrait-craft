@@ -17,12 +17,55 @@ import type {
   BatchJobStatus,
   ComputeMode,
   EditPreview,
+  FaceRegion,
   FolderInspection,
   HealthReport,
   ImageTaskResult,
   PresetConfig,
+  RetouchStrengths,
   WorkbenchRecipe,
 } from "./types/api";
+
+const ZERO_FEATURE_BODY_STRENGTHS: Pick<
+  RetouchStrengths,
+  | "eye_white"
+  | "teeth_whitening"
+  | "lip_color"
+  | "eyebrow_detail"
+  | "eye_size"
+  | "nose_width"
+  | "mouth_width"
+  | "jaw_slim"
+  | "body_skin_smoothing"
+  | "body_skin_evenness"
+  | "head_scale"
+  | "shoulder_width"
+  | "waist_slim"
+  | "arm_slim"
+  | "hip_width"
+  | "leg_slim"
+  | "leg_length"
+  | "allow_body_reshape"
+> = {
+  eye_white: 0,
+  teeth_whitening: 0,
+  lip_color: 0,
+  eyebrow_detail: 0,
+  eye_size: 0,
+  nose_width: 0,
+  mouth_width: 0,
+  jaw_slim: 0,
+  body_skin_smoothing: 0,
+  body_skin_evenness: 0,
+  head_scale: 0,
+  shoulder_width: 0,
+  waist_slim: 0,
+  arm_slim: 0,
+  hip_width: 0,
+  leg_slim: 0,
+  leg_length: 0,
+  allow_body_reshape: false,
+};
 
 const FALLBACK_PRESETS: PresetConfig[] = [
   {
@@ -38,12 +81,42 @@ const FALLBACK_PRESETS: PresetConfig[] = [
       highlight_recovery: 0.25,
       shadow_lift: 0.28,
       preserve_texture: 0.96,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
       allow_liquify: false,
       allow_face_reshape: false,
     },
     look: "vivid",
     child_safe: true,
     export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
+  {
+    name: "studio_portrait",
+    display_name: "Studio Portrait",
+    description: "Adult studio retouching with optional, explicitly enabled local face geometry.",
+    strengths: {
+      skin_smoothing: 0.28,
+      blemish_removal: 0.5,
+      under_eye_cleanup: 0.25,
+      dodge_burn: 0.3,
+      warmth_shift: 0.08,
+      highlight_recovery: 0.3,
+      shadow_lift: 0.2,
+      preserve_texture: 0.92,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    look: "natural",
+    child_safe: false,
+    export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
     export_quality: 95,
     create_psd: true,
     create_proof: true,
@@ -63,11 +136,14 @@ const FALLBACK_PRESETS: PresetConfig[] = [
       highlight_recovery: 0.3,
       shadow_lift: 0.2,
       preserve_texture: 0.88,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
       allow_liquify: false,
       allow_face_reshape: false,
     },
     child_safe: true,
     export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
     export_quality: 95,
     create_psd: true,
     create_proof: true,
@@ -86,11 +162,14 @@ const FALLBACK_PRESETS: PresetConfig[] = [
       highlight_recovery: 0.25,
       shadow_lift: 0.18,
       preserve_texture: 0.95,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
       allow_liquify: false,
       allow_face_reshape: false,
     },
     child_safe: true,
     export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
     export_quality: 95,
     create_psd: true,
     create_proof: true,
@@ -109,11 +188,14 @@ const FALLBACK_PRESETS: PresetConfig[] = [
       highlight_recovery: 0.45,
       shadow_lift: 0.42,
       preserve_texture: 0.85,
+      ...ZERO_FEATURE_BODY_STRENGTHS,
       allow_liquify: false,
       allow_face_reshape: false,
     },
     child_safe: true,
     export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
     export_quality: 95,
     create_psd: true,
     create_proof: true,
@@ -140,6 +222,10 @@ export function App() {
   const [editorFeedback, setEditorFeedback] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState("");
   const [editPreview, setEditPreview] = useState<EditPreview | null>(null);
+  const [showClothingMask, setShowClothingMask] = useState(false);
+  const [faceRegions, setFaceRegions] = useState<FaceRegion[]>([]);
+  const [bodyFaceIndices, setBodyFaceIndices] = useState<Array<number | null>>([]);
+  const [selectedFace, setSelectedFace] = useState<number | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
   const previewVersion = useRef(0);
   const inspectionVersion = useRef(0);
@@ -208,6 +294,7 @@ export function App() {
   const discardPreview = () => {
     previewVersion.current += 1;
     setEditPreview(null);
+    setShowClothingMask(false);
   };
 
   const changeRecipe = (updated: WorkbenchRecipe) => {
@@ -245,20 +332,33 @@ export function App() {
   };
 
   const previewSource = previewPath || selectedResult?.source_path || "";
+  useEffect(() => {
+    setFaceRegions([]);
+    setBodyFaceIndices([]);
+    setSelectedFace(null);
+  }, [previewSource]);
+
   const handlePreview = async () => {
     if (!previewSource) return;
     const requestId = ++previewVersion.current;
     setPreviewBusy(true);
+    setShowClothingMask(false);
     setEditorFeedback(null);
     try {
       const preview = await previewEdits(previewSource, recipe);
-      if (requestId === previewVersion.current) setEditPreview(preview);
+      if (requestId === previewVersion.current) {
+        setEditPreview(preview);
+        setFaceRegions(preview.face_regions);
+        setBodyFaceIndices(preview.body_face_indices ?? []);
+        setSelectedFace((current) => current !== null &&
+          preview.face_regions.some((region) => region.face_index === current) ? current : null);
+      }
     } catch (err) {
       if (requestId === previewVersion.current) {
         setEditorFeedback(err instanceof Error ? err.message : "Preview render failed");
       }
     } finally {
-      setPreviewBusy(false);
+      if (requestId === previewVersion.current) setPreviewBusy(false);
     }
   };
 
@@ -320,6 +420,14 @@ export function App() {
         recipe={recipe}
         previewPath={previewSource}
         previewBusy={previewBusy}
+        faceRegions={faceRegions}
+        bodyFaceIndices={bodyFaceIndices}
+        selectedFace={selectedFace}
+        clothingCoverage={editPreview?.clothing_coverage ?? null}
+        clothingMaskAvailable={!!editPreview?.clothing_mask}
+        showClothingMask={showClothingMask}
+        onShowClothingMask={setShowClothingMask}
+        onSelectFace={setSelectedFace}
         onChangeInputDir={changeInputDir}
         onChangeOutputDir={setOutputDir}
         onChangeRecursive={(value) => { setRecursive(value); setInspection(null); discardPreview(); }}
@@ -344,6 +452,9 @@ export function App() {
         selectedResult={selectedResult}
         editorFeedback={editorFeedback}
         editPreview={editPreview}
+        showClothingMask={showClothingMask}
+        selectedFace={selectedFace}
+        onSelectFace={setSelectedFace}
         onClosePreview={discardPreview}
         onSelectResult={(result) => { setSelectedResult(result); discardPreview(); }}
         onOpenInPhotoCraft={(path) => void handleOpenInPhotoCraft(path)}

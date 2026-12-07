@@ -17,16 +17,27 @@ from portrait_craft.core.presets import get_preset, list_presets, resolve_preset
 def test_builtin_presets_enforce_child_safe_defaults() -> None:
     presets = list_presets()
     names = [p.name for p in presets]
-    assert names == ["cool_glow_portrait", "vivid_portrait", "natural_family", "child_safe", "backlit_warm"]
+    assert names == [
+        "cool_glow_portrait",
+        "vivid_portrait",
+        "natural_family",
+        "child_safe",
+        "backlit_warm",
+        "studio_portrait",
+    ]
     assert get_preset("cool_glow_portrait").adjustments.background.hsl["aqua"].hue > 0
     assert get_preset("vivid_portrait").look == "vivid"
     assert get_preset("natural_family").look == "natural"
 
     for preset in presets:
-        assert preset.child_safe is True
         assert preset.strengths.allow_liquify is False
         assert preset.strengths.allow_face_reshape is False
-        assert preset.strengths.skin_smoothing <= 0.35
+        assert preset.strengths.allow_body_reshape is False
+        assert preset.strengths.body_skin_smoothing == 0
+        assert preset.strengths.body_skin_evenness == 0
+        if preset.child_safe:
+            assert preset.strengths.skin_smoothing <= 0.35
+    assert get_preset("studio_portrait").child_safe is False
 
     child_safe = get_preset("child_safe")
     assert child_safe.strengths.skin_smoothing < get_preset("natural_family").strengths.skin_smoothing
@@ -39,6 +50,9 @@ def test_resolve_preset_blocks_unsafe_overrides() -> None:
 
     with pytest.raises(ValueError, match="forbids liquify or face reshape"):
         resolve_preset("natural_family", {"allow_face_reshape": True})
+
+    with pytest.raises(ValueError, match="forbids body reshape"):
+        resolve_preset("child_safe", {"allow_body_reshape": True})
 
     with pytest.raises(ValueError, match="skin_smoothing <="):
         resolve_preset("child_safe", {"skin_smoothing": 0.75})
@@ -61,9 +75,22 @@ def test_resolve_preset_applies_safe_overrides_without_mutating_builtin() -> Non
     assert get_preset("backlit_warm").strengths.warmth_shift == 0.18
 
 
+def test_studio_preset_requires_explicit_geometry_permission() -> None:
+    studio = resolve_preset(
+        "studio_portrait",
+        {"allow_face_reshape": True, "eye_size": 0.2},
+    )
+    assert studio.child_safe is False
+    assert studio.strengths.allow_face_reshape is True
+    assert studio.strengths.eye_size == 0.2
+    assert get_preset("studio_portrait").strengths.allow_face_reshape is False
+
+
 def test_model_validation_bounds() -> None:
     with pytest.raises(ValidationError):
         RetouchStrengths(skin_smoothing=1.5)
+    with pytest.raises(ValidationError):
+        RetouchStrengths(eye_size=1.5)
 
     req = BatchRequest(input_dir="in", output_dir="out")
     assert req.compute_mode == ComputeMode.LOCAL

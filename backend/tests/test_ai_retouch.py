@@ -14,10 +14,13 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 from PIL import Image
 
-from portrait_craft.core.models import FaceDetectionSummary
+from portrait_craft.core.models import FaceDetectionSummary, RetouchStrengths
 from portrait_craft.core.pipeline import build_facial_detail_proof
 from portrait_craft.core.presets import get_preset
+from portrait_craft.retouch.engine import LocalRetouchEngine
 from portrait_craft.retouch.face import FACE_OVAL, LandmarkSkinMaskBuilder, MediaPipeFaceAnalyzer
+from portrait_craft.retouch.features import apply_facial_features
+from portrait_craft.retouch.geometry import apply_face_reshape
 from portrait_craft.retouch.lighting import apply_local_lighting
 from portrait_craft.retouch.look import apply_vivid_face_light, apply_vivid_grade, vivid_skin_mask
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
@@ -229,3 +232,164 @@ def test_vivid_face_light_lifts_a_darker_face_more() -> None:
         np.testing.assert_array_equal(edited[116, 88], source[116, 88])
 
     assert lifts[0] > lifts[1] + 3.0
+
+
+def _mouth_feature_image() -> np.ndarray:
+    image = np.full((240, 240, 3), (160, 120, 100), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    lip_indices = sorted({point for edge in FACEMESH_LIPS for point in edge})
+    lip_hull = cv2.convexHull(np.rint(landmarks[lip_indices]).astype(np.int32))
+    cv2.fillConvexPoly(image, lip_hull, (150, 70, 65))
+    cv2.ellipse(image, (120, 164), (14, 4), 0, 0, 360, (175, 165, 140), -1)
+    return image
+
+
+def test_eye_white_brightening_protects_iris_and_runs_in_engine() -> None:
+    image = np.full((240, 240, 3), (160, 120, 100), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    indices = sorted({point for edge in FACEMESH_LEFT_EYE for point in edge})
+    eye_hull = cv2.convexHull(np.rint(landmarks[indices]).astype(np.int32))
+    cv2.fillConvexPoly(image, eye_hull, (185, 180, 170))
+    cv2.circle(image, (88, 116), 3, (45, 50, 55), -1)
+    strengths = RetouchStrengths(eye_white=1.0)
+
+    edited = apply_facial_features(image, landmarks, strengths)
+
+    assert float(np.mean(edited[116, 78])) > float(np.mean(image[116, 78])) + 2
+    np.testing.assert_array_equal(edited[116, 88], image[116, 88])
+    np.testing.assert_array_equal(edited[40, 40], image[40, 40])
+
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    preset = get_preset("natural_family")
+    preset = preset.model_copy(
+        update={
+            "strengths": preset.strengths.model_copy(
+                update={
+                    "skin_smoothing": 0.0,
+                    "blemish_removal": 0.0,
+                    "under_eye_cleanup": 0.0,
+                    "dodge_burn": 0.0,
+                    "shadow_lift": 0.0,
+                    "eye_white": 1.0,
+                }
+            )
+        }
+    )
+    result = LocalRetouchEngine().retouch(
+        Image.fromarray(image),
+        preset,
+        FaceDetectionSummary(faces_detected=1),
+        faces=[face],
+    )
+    feature_layer = next(layer for layer in result.layers if layer.kind == "facial_features")
+    assert feature_layer.visible is True
+    assert np.any(np.asarray(result.image)[116, 78] != image[116, 78])
+
+
+def test_teeth_whitening_stays_inside_inner_mouth() -> None:
+    image = _mouth_feature_image()
+    landmarks = _synthetic_landmarks()
+
+    edited = apply_facial_features(image, landmarks, RetouchStrengths(teeth_whitening=1.0))
+
+    assert float(np.mean(edited[164, 120])) > float(np.mean(image[164, 120])) + 8
+    np.testing.assert_array_equal(edited[157, 120], image[157, 120])
+    np.testing.assert_array_equal(edited[40, 40], image[40, 40])
+
+
+def test_lip_color_enhances_lips_without_recoloring_teeth() -> None:
+    image = _mouth_feature_image()
+    landmarks = _synthetic_landmarks()
+
+    edited = apply_facial_features(image, landmarks, RetouchStrengths(lip_color=1.0))
+
+    assert int(edited[157, 120, 0]) > int(image[157, 120, 0]) + 3
+    np.testing.assert_array_equal(edited[164, 120], image[164, 120])
+    np.testing.assert_array_equal(edited[40, 40], image[40, 40])
+
+
+def test_eyebrow_detail_is_limited_to_dark_brow_region() -> None:
+    image = np.full((240, 240, 3), (160, 120, 100), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    indices = sorted({point for edge in FACEMESH_LEFT_EYEBROW for point in edge})
+    brow_hull = cv2.convexHull(np.rint(landmarks[indices]).astype(np.int32))
+    cv2.fillConvexPoly(image, brow_hull, (70, 50, 40))
+
+    edited = apply_facial_features(image, landmarks, RetouchStrengths(eyebrow_detail=1.0))
+
+    assert np.any(edited[90:102, 75:102] != image[90:102, 75:102])
+    np.testing.assert_array_equal(edited[40, 40], image[40, 40])
+
+
+def test_eye_geometry_enlarges_features_and_requires_permission() -> None:
+    image = np.full((240, 240, 3), (160, 120, 100), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    cv2.ellipse(image, (88, 116), (10, 4), 0, 0, 360, (240, 238, 232), -1)
+    before_width = cv2.boundingRect((image[:, :, 0] > 220).astype(np.uint8))[2]
+
+    disabled = apply_face_reshape(image, landmarks, RetouchStrengths(eye_size=1.0))
+    np.testing.assert_array_equal(disabled, image)
+
+    edited = apply_face_reshape(
+        image,
+        landmarks,
+        RetouchStrengths(eye_size=1.0, allow_face_reshape=True),
+    )
+    after_width = cv2.boundingRect((edited[:, :, 0] > 220).astype(np.uint8))[2]
+    assert after_width > before_width
+    np.testing.assert_array_equal(edited[40, 40], image[40, 40])
+
+
+def test_nose_geometry_can_reduce_nose_width() -> None:
+    image = np.full((240, 240, 3), (160, 120, 100), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    landmarks[1] = (120, 140)
+    landmarks[2] = (120, 154)
+    landmarks[98] = (108, 149)
+    landmarks[327] = (132, 149)
+    cv2.rectangle(image, (108, 145), (132, 151), (40, 40, 40), -1)
+    before_count = np.count_nonzero(image[149, :, 0] < 80)
+
+    edited = apply_face_reshape(
+        image,
+        landmarks,
+        RetouchStrengths(nose_width=-1.0, allow_face_reshape=True),
+    )
+    after_count = np.count_nonzero(edited[149, :, 0] < 80)
+    assert 0 < after_count < before_count
+
+
+def test_mouth_geometry_can_increase_mouth_width() -> None:
+    image = np.full((240, 240, 3), (160, 120, 100), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    lip_indices = sorted({point for edge in FACEMESH_LIPS for point in edge})
+    lip_hull = cv2.convexHull(np.rint(landmarks[lip_indices]).astype(np.int32))
+    cv2.fillConvexPoly(image, lip_hull, (150, 70, 65))
+
+    def red_width(pixels: np.ndarray) -> int:
+        row = pixels[164].astype(int)
+        return int(np.count_nonzero((row[:, 0] > 120) & (row[:, 0] - row[:, 1] > 60)))
+
+    edited = apply_face_reshape(
+        image,
+        landmarks,
+        RetouchStrengths(mouth_width=1.0, allow_face_reshape=True),
+    )
+    assert red_width(edited) > red_width(image)
+
+
+def test_jaw_slimming_narrows_lower_face_without_touching_forehead() -> None:
+    image = np.zeros((240, 240, 3), dtype=np.uint8)
+    landmarks = _synthetic_landmarks()
+    oval = np.rint(landmarks[list(FACE_OVAL)]).astype(np.int32)
+    cv2.fillPoly(image, [oval], (255, 255, 255))
+    before_width = np.count_nonzero(image[180, :, 0] > 200)
+
+    edited = apply_face_reshape(
+        image,
+        landmarks,
+        RetouchStrengths(jaw_slim=1.0, allow_face_reshape=True),
+    )
+    after_width = np.count_nonzero(edited[180, :, 0] > 200)
+    assert 0 < after_width < before_width
+    np.testing.assert_array_equal(edited[60], image[60])
