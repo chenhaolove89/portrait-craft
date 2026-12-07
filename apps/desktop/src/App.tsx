@@ -377,18 +377,19 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   } = useEditHistory(previewSource, fallbackRecipeRef.current, initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync);
   fallbackRecipeRef.current = recipe;
 
-  const refreshHealth = useCallback(async () => {
+  const refreshHealth = useCallback(async (): Promise<boolean> => {
     try {
       const report = await fetchHealth();
       setHealth(report);
       setHealthError(null);
+      return true;
     } catch (err) {
       setHealthError(err instanceof Error ? err.message : "Backend unavailable");
+      return false;
     }
   }, []);
 
-  useEffect(() => {
-    void refreshHealth();
+  const hydrateBackendData = useCallback(() => {
     void fetchPresets()
       .then((loaded) => {
         if (loaded.length > 0) {
@@ -404,16 +405,40 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     void listJobs()
       .then((loadedJobs) => {
         setJobs(loadedJobs);
-        if (loadedJobs.length > 0) setActiveJobId(loadedJobs[0].job_id);
+        if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
       })
       .catch(() => {
         // ignore initial offline state
       });
+  }, [commit, initialWorkspace, recipe.preset]);
+
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    let attempts = 0;
+
+    const probe = async () => {
+      const ok = await refreshHealth();
+      if (!active) return;
+      if (ok) {
+        hydrateBackendData();
+        return;
+      }
+      attempts += 1;
+      const delay = attempts <= 25 ? 1200 : 5000;
+      timer = window.setTimeout(() => {
+        if (active) void probe();
+      }, delay);
+    };
+
+    void probe();
 
     return () => {
+      active = false;
+      if (timer !== undefined) window.clearTimeout(timer);
       Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
     };
-  }, [refreshHealth]);
+  }, [hydrateBackendData, refreshHealth]);
 
   const upsertJob = useCallback((updated: BatchJobStatus) => {
     setJobs((prev) => {

@@ -20,11 +20,40 @@ import type { SourceFingerprint } from "../types/collaboration";
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
 let nativeApiBase: string | undefined;
 
+export interface NativeBackendStatus {
+  auto_started: boolean;
+  managed_running: boolean;
+  reachable: boolean;
+}
+
+export async function waitForNativeBackendReady(options?: {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  checkStatus?: () => Promise<NativeBackendStatus | null>;
+}): Promise<boolean> {
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const pollIntervalMs = options?.pollIntervalMs ?? 180;
+  const checkStatus = options?.checkStatus ?? (async () => (
+    isTauri() ? invoke<NativeBackendStatus>("get_backend_status").catch(() => null) : null
+  ));
+
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const status = await checkStatus();
+    if (!status) return false;
+    if (status.reachable) return true;
+    if (!status.auto_started && !status.managed_running) return false;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+  }
+}
+
 export async function initializeNativeBackend(): Promise<void> {
   if (!isTauri()) return;
   const configured = await invoke<string | null>("get_backend_url").catch(() => null);
   const url = configured?.trim();
   if (url && /^https?:\/\//i.test(url)) nativeApiBase = url;
+  await waitForNativeBackendReady();
 }
 
 export function getApiBaseUrl(): string {
