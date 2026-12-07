@@ -2,9 +2,12 @@ import { Cpu, Cloud, FolderSearch, Play, ShieldCheck, Layers } from "lucide-reac
 import { ColorMatchPanel } from "./ColorMatchPanel";
 import { EditWorkbench } from "./EditWorkbench";
 import { PresetLibrary } from "./PresetLibrary";
+import type { EditHistoryEntry } from "../services/workspace";
+import type { LocalEditorState } from "./LocalBrushControls";
 import type {
   BatchJobStatus,
   ComputeMode,
+  EditSettings,
   FaceRegion,
   FolderInspection,
   PresetConfig,
@@ -23,6 +26,11 @@ interface LeftControlPanelProps {
   activeJobId: string | null;
   isSubmitting: boolean;
   recipe: WorkbenchRecipe;
+  previewImage?: string;
+  localEditorState: LocalEditorState;
+  onLocalEditorState: (patch: Partial<LocalEditorState>) => void;
+  onLocalSettings: (settings: EditSettings, label?: string) => void;
+  previewReady: boolean;
   previewPath: string;
   previewBusy: boolean;
   faceRegions: FaceRegion[];
@@ -41,8 +49,15 @@ interface LeftControlPanelProps {
   onInspect: () => void;
   onRunBatch: () => void;
   onSelectJob: (jobId: string) => void;
-  onRecipe: (value: WorkbenchRecipe) => void;
+  onRecipe: (value: WorkbenchRecipe, label?: string) => void;
   onResetRecipe: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  historyEntries: EditHistoryEntry[];
+  historyIndex: number;
+  onHistorySelect: (index: number) => void;
   onPreviewPath: (path: string) => void;
   onPreview: () => void;
 }
@@ -59,6 +74,11 @@ export function LeftControlPanel({
   activeJobId,
   isSubmitting,
   recipe,
+  previewImage,
+  localEditorState,
+  onLocalEditorState,
+  onLocalSettings,
+  previewReady,
   previewPath,
   previewBusy,
   faceRegions,
@@ -79,6 +99,13 @@ export function LeftControlPanel({
   onSelectJob,
   onRecipe,
   onResetRecipe,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+  historyEntries,
+  historyIndex,
+  onHistorySelect,
   onPreviewPath,
   onPreview,
 }: LeftControlPanelProps) {
@@ -155,17 +182,21 @@ export function LeftControlPanel({
             {presets.map((preset) => <option key={preset.name} value={preset.name}>{preset.display_name}</option>)}
           </select>
         </label>
-        <PresetLibrary recipe={recipe} onApply={onRecipe} />
+        <PresetLibrary recipe={recipe} onApply={onRecipe} previewImage={previewImage} />
       </section>
 
       <ColorMatchPanel recipe={recipe} onChange={onRecipe} />
 
       <EditWorkbench recipe={recipe} onChange={onRecipe} onReset={onResetRecipe}
+        canUndo={canUndo} canRedo={canRedo} onUndo={onUndo} onRedo={onRedo}
+        historyEntries={historyEntries} historyIndex={historyIndex} onHistorySelect={onHistorySelect}
         inspection={inspection} previewPath={previewPath} onPreviewPath={onPreviewPath}
         previewBusy={previewBusy} faceRegions={faceRegions} bodyFaceIndices={bodyFaceIndices}
         selectedFace={selectedFace}
         geometryAvailable={presets.find((preset) => preset.name === recipe.preset)?.child_safe === false}
         onSelectFace={onSelectFace} onPreview={onPreview}
+        localEditorState={localEditorState} onLocalEditorState={onLocalEditorState}
+        onLocalSettings={onLocalSettings} previewReady={previewReady}
         clothingCoverage={clothingCoverage} clothingMaskAvailable={clothingMaskAvailable}
         showClothingMask={showClothingMask} onShowClothingMask={onShowClothingMask} />
 

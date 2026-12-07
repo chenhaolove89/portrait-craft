@@ -71,14 +71,61 @@ export interface Framing {
   aspect_ratio: "original" | "1:1" | "3:2" | "2:3" | "4:3" | "3:4" | "4:5" | "16:9";
 }
 
+export interface LocalToneAdjustments {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  temperature: number;
+  tint: number;
+  saturation: number;
+}
+
+export type SourcePoint = [number, number];
+export interface BrushStroke {
+  mode: "paint" | "erase";
+  size: number;
+  feather: number;
+  flow: number;
+  points: SourcePoint[];
+}
+
+export type BrushSettings = Omit<BrushStroke, "points">;
+
+export interface LocalAdjustment {
+  id: string;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  adjustments: LocalToneAdjustments;
+  strokes: BrushStroke[];
+}
+
+export interface LutSettings {
+  asset_id: string;
+  strength: number;
+}
+
+export interface LutAsset {
+  id: string;
+  name: string;
+  size: number;
+  title: string | null;
+  domain_min: [number, number, number];
+  domain_max: [number, number, number];
+  created_at: string;
+}
+
 export interface EditSettings {
   color: ColorAdjustments;
   subject: ColorAdjustments;
   background: ColorAdjustments;
   background_blur: number;
   clothing: ColorAdjustments;
+  lut: LutSettings | null;
   detail: DetailAdjustments;
   framing: Framing;
+  local_adjustments: LocalAdjustment[];
 }
 
 export interface FaceRetouchOverrides {
@@ -188,7 +235,9 @@ export interface LayerPlan {
     | "body_reshape"
     | "color_grade"
     | "clothing_color"
-    | "background_blur";
+    | "creative_lut"
+    | "background_blur"
+    | "local_adjustment";
   blend_mode: string;
   opacity: number;
   visible: boolean;

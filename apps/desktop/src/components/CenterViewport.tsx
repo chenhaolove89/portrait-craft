@@ -1,14 +1,19 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ExternalLink, Eye, Focus, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
-import type { BatchJobStatus, EditPreview, ImageTaskResult } from "../types/api";
+import type { BatchJobStatus, BrushStroke, EditPreview, ImageTaskResult, WorkbenchRecipe } from "../types/api";
+import { LocalMaskCanvas } from "./LocalMaskCanvas";
+import type { LocalEditorState } from "./LocalBrushControls";
 
 interface CenterViewportProps {
   activeJob: BatchJobStatus | null;
   selectedResult: ImageTaskResult | null;
   editorFeedback: string | null;
   editPreview: EditPreview | null;
+  recipe: WorkbenchRecipe;
+  localEditorState: LocalEditorState;
   showClothingMask: boolean;
+  onLocalStroke: (layerId: string, stroke: BrushStroke) => void;
   selectedFace: number | null;
   onSelectFace: (faceIndex: number) => void;
   onClosePreview: () => void;
@@ -21,7 +26,10 @@ export function CenterViewport({
   selectedResult,
   editorFeedback,
   editPreview,
+  recipe,
+  localEditorState,
   showClothingMask,
+  onLocalStroke,
   selectedFace,
   onSelectFace,
   onClosePreview,
@@ -29,6 +37,13 @@ export function CenterViewport({
   onOpenInPhotoCraft,
 }: CenterViewportProps) {
   const [viewMode, setViewMode] = useState<"proof" | "face" | "after" | "before">("proof");
+  const localLayer = recipe.adjustments.local_adjustments.find(
+    (layer) => layer.id === localEditorState.layerId,
+  );
+  const localActive = localEditorState.toolActive && !!localLayer;
+  useEffect(() => {
+    if (localActive && editPreview) setViewMode("after");
+  }, [editPreview, localActive]);
 
   const editorTarget =
     selectedResult?.output_psd_path || selectedResult?.output_export_path || null;
@@ -123,7 +138,13 @@ export function CenterViewport({
                 <img src={editPreview.clothing_mask} alt="Detected clothing mask"
                   className="preview-image clothing-mask-overlay" />
               )}
-              {editPreview?.face_regions.map((region) => (
+              {editPreview && (
+                <LocalMaskCanvas preview={editPreview} framing={recipe.adjustments.framing}
+                  layer={localLayer} brush={localEditorState.brush}
+                  active={localActive && !showingBefore} showMask={localEditorState.showMask}
+                  onStroke={onLocalStroke} />
+              )}
+              {!localActive && editPreview?.face_regions.map((region) => (
                 <button
                   type="button"
                   key={region.face_index}

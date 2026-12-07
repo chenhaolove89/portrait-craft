@@ -1,0 +1,182 @@
+import type { ComputeMode, WorkbenchRecipe } from "../types/api";
+import { normalizeRecipe } from "./recipes";
+
+const STORAGE_KEY = "portrait-craft.workspace.v1";
+const MAX_STORED_IMAGES = 24;
+const MAX_STORED_ENTRIES = 50;
+// Stay below the common 5 MiB localStorage quota; culling and presets have separate keys.
+const MAX_WORKSPACE_CHARACTERS = 4_500_000;
+
+export interface EditHistoryEntry {
+  id: string;
+  label: string;
+  created_at: string;
+  recipe: WorkbenchRecipe;
+}
+
+export interface ImageEditHistory {
+  entries: EditHistoryEntry[];
+  index: number;
+  updated_at: string;
+}
+
+export interface PersistedWorkspace {
+  version: 1;
+  input_dir: string;
+  output_dir: string;
+  compute_mode: ComputeMode;
+  preview_path: string;
+  active_recipe: WorkbenchRecipe;
+  histories: Record<string, ImageEditHistory>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isColor(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return Array.isArray(value.curve) && value.curve.length === 5 &&
+    value.curve.every((point) => typeof point === "number" && Number.isFinite(point)) &&
+    isRecord(value.hsl);
+}
+
+function isRecipe(value: unknown): value is WorkbenchRecipe {
+  if (!isRecord(value) || !isRecord(value.adjustments)) return false;
+  const settings = value.adjustments;
+  return typeof value.preset === "string" && isRecord(value.strength_overrides) &&
+    ["color", "subject", "background"].every((scope) => isColor(settings[scope])) &&
+    isRecord(settings.detail) && isRecord(settings.framing) &&
+    (value.face_edits === undefined || (Array.isArray(value.face_edits) &&
+      value.face_edits.every((edit) => isRecord(edit) && Number.isInteger(edit.face_index) &&
+        isRecord(edit.overrides)))) &&
+    ["jpg", "png", "tiff"].includes(String(value.export_format)) &&
+    typeof value.export_quality === "number" && Number.isFinite(value.export_quality) &&
+    (value.export_max_edge === null || typeof value.export_max_edge === "number");
+}
+
+function parseHistories(value: unknown): Record<string, ImageEditHistory> {
+  if (!value || typeof value !== "object") return {};
+  const histories: Record<string, ImageEditHistory> = {};
+  for (const [path, candidate] of Object.entries(value)) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const history = candidate as Partial<ImageEditHistory>;
+    if (!Array.isArray(history.entries)) continue;
+    const allEntries = history.entries.filter((entry): entry is EditHistoryEntry =>
+      !!entry && typeof entry.id === "string" && typeof entry.label === "string" &&
+      typeof entry.created_at === "string" && isRecipe(entry.recipe),
+    );
+    const entries = allEntries.slice(-MAX_STORED_ENTRIES).map((entry) => ({
+      ...entry,
+      recipe: normalizeRecipe(entry.recipe),
+    }));
+    if (!entries.length) continue;
+    const dropped = allEntries.length - entries.length;
+    histories[path] = {
+      entries,
+      index: Math.max(0, Math.min((Number(history.index) || 0) - dropped, entries.length - 1)),
+      updated_at: typeof history.updated_at === "string"
+        ? history.updated_at
+        : entries[entries.length - 1].created_at,
+    };
+  }
+  return histories;
+}
+
+export function loadWorkspace(): PersistedWorkspace | null {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (!stored || typeof stored !== "object") return null;
+    const workspace = stored as Partial<PersistedWorkspace>;
+    if (workspace.version !== 1 || !isRecipe(workspace.active_recipe)) return null;
+    return {
+      version: 1,
+      input_dir: typeof workspace.input_dir === "string" ? workspace.input_dir : "",
+      output_dir: typeof workspace.output_dir === "string" ? workspace.output_dir : "",
+      compute_mode: ["local", "cloud", "hybrid"].includes(workspace.compute_mode || "")
+        ? workspace.compute_mode as ComputeMode
+        : "local",
+      preview_path: typeof workspace.preview_path === "string" ? workspace.preview_path : "",
+      active_recipe: normalizeRecipe(workspace.active_recipe),
+      histories: parseHistories(workspace.histories),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function selectInspectedPreview(
+  current: string,
+  inspectedPaths: string[],
+  preserveRestored = false,
+): string {
+  if (inspectedPaths.includes(current) || (preserveRestored && current)) return current;
+  return inspectedPaths[0] || "";
+}
+
+export interface WorkspaceStorageResult {
+  trimmed: boolean;
+  characters: number;
+}
+
+export function storeWorkspace(
+  workspace: PersistedWorkspace,
+  characterBudget = MAX_WORKSPACE_CHARACTERS,
+): WorkspaceStorageResult {
+  const budget = Math.max(1, Math.floor(characterBudget));
+  const recentImages = Object.entries(workspace.histories)
+    .sort(([, left], [, right]) => right.updated_at.localeCompare(left.updated_at))
+    .slice(0, MAX_STORED_IMAGES);
+  const histories: Record<string, ImageEditHistory> = Object.fromEntries(recentImages.map(([path, history]) => {
+    const entries = history.entries.slice(-MAX_STORED_ENTRIES);
+    const dropped = history.entries.length - entries.length;
+    return [path, {
+      ...history,
+      entries,
+      index: Math.max(0, Math.min(history.index - dropped, entries.length - 1)),
+    }];
+  }));
+  const serialize = () => JSON.stringify({ ...workspace, histories });
+  let serialized = serialize();
+  let trimmed = false;
+  if (serialized.length > budget) {
+    // Remove oldest undo snapshots first, never the selected snapshot for an image.
+    const removable = Object.entries(histories).flatMap(([path, history]) =>
+      history.entries.flatMap((entry, index) => index === history.index ? [] : [{ path, entry, index }]),
+    ).sort((left, right) => left.entry.created_at.localeCompare(right.entry.created_at));
+    let estimatedLength = serialized.length;
+    const discarded = new Set<EditHistoryEntry>();
+    for (const { entry } of removable) {
+      if (estimatedLength <= budget) break;
+      discarded.add(entry);
+      // Removing an entry also removes one separating comma; index digits can only shrink.
+      estimatedLength -= JSON.stringify(entry).length + 1;
+      trimmed = true;
+    }
+    for (const history of Object.values(histories)) {
+      const selected = history.entries[history.index];
+      history.entries = history.entries.filter((entry) => !discarded.has(entry));
+      history.index = history.entries.indexOf(selected);
+    }
+    serialized = serialize();
+    // If necessary, retain only the current snapshot of other, least-recent images.
+    for (const [path, history] of Object.entries(histories)
+      .sort(([, left], [, right]) => left.updated_at.localeCompare(right.updated_at))) {
+      if (serialized.length <= MAX_WORKSPACE_CHARACTERS) break;
+      if (path === (workspace.preview_path || "__workspace__")) continue;
+      if (history.entries.length > 1) {
+        history.entries = [history.entries[history.index]];
+        history.index = 0;
+      } else {
+        delete histories[path];
+      }
+      trimmed = true;
+      serialized = serialize();
+    }
+  }
+  if (serialized.length > budget) {
+    throw new Error("Current local masks exceed the browser storage budget. Undo some strokes or shorten long paths before closing this window.");
+  }
+  localStorage.setItem(STORAGE_KEY, serialized);
+  return { trimmed, characters: serialized.length };
+}
