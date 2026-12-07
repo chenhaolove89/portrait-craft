@@ -21,6 +21,9 @@ from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.edit_settings import Framing
 from portrait_craft.core.framing import Frame
+from portrait_craft.core.models import FaceDetectionSummary
+from portrait_craft.core.precision import WorkingImage
+from portrait_craft.core.presets import get_preset
 from portrait_craft.mcp_server.server import create_mcp_server
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.retouch.pose import StaticBodyAnalyzer
@@ -486,3 +489,186 @@ def test_preview_wysiwyg_roi_color_match_diagnostics_and_inspect_paths(tmp_path:
             assert exported_img.size == (2000, 1500)
             full_crop_arr = np.asarray(exported_img.crop((rx, ry, rx + rw, ry + rh)), dtype=np.int16)
         assert np.mean(np.abs(roi_arr - full_crop_arr)) < 4.5
+
+
+def test_roi_clone_samples_graded_pixels_across_boundary(tmp_path: Path) -> None:
+    """Codex P2 #1: clone strokes in ROI preview must sample graded/repaired pixels matching full export."""
+    in_dir = tmp_path / "originals"
+    out_dir = tmp_path / "outputs"
+    in_dir.mkdir()
+
+    arr = np.full((1200, 1600, 3), 75, dtype=np.uint8)
+    arr[60:320, 60:320] = (145, 110, 95)  # warm-ish off-ROI clone source block
+    photo_path = in_dir / "clone_scene.jpg"
+    Image.fromarray(arr, mode="RGB").save(photo_path, format="JPEG", quality=96)
+
+    container = create_container(
+        read_roots=[in_dir],
+        write_roots=[out_dir],
+        local_compute=LocalComputeProvider(
+            face_analyzer=_DualSkinFaceAnalyzer(),
+            body_analyzer=StaticBodyAnalyzer(),
+        ),
+    )
+    app = create_app(container=container)
+    recipe_req = {
+        "preset": "natural_portrait",
+        "adjustments": {
+            "color": {"exposure": 1.35, "temperature": 0.65},
+            "repairs": [
+                {
+                    "kind": "clone",
+                    "size": 0.08,
+                    "feather": 0.25,
+                    "flow": 1.0,
+                    "source": [0.12, 0.16],
+                    "points": [[0.76, 0.78]],
+                }
+            ],
+        },
+        "export_quality": 95,
+    }
+
+    def _decode_data_url(url: str) -> Image.Image:
+        payload = url.split(",", 1)[1]
+        return Image.open(BytesIO(b64decode(payload)))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        roi_resp = client.post(
+            "/edit/preview",
+            json={
+                "input_path": str(photo_path),
+                **recipe_req,
+                "crop_rect": {"x": 0.65, "y": 0.65, "width": 0.30, "height": 0.30},
+                "full_resolution_roi": True,
+            },
+        )
+        assert roi_resp.status_code == 200
+        roi_json = roi_resp.json()
+        rx, ry, rw, rh = roi_json["roi_box"]
+        with _decode_data_url(roi_json["after"]) as roi_img:
+            roi_arr = np.asarray(roi_img, dtype=np.int16)
+
+        export_req = client.post(
+            "/deliveries",
+            json={
+                "output_dir": str(out_dir),
+                "compute_mode": "local",
+                "items": [{"input_path": str(photo_path), "recipe": recipe_req, "rating": 5, "flag": "keep"}],
+            },
+        )
+        assert export_req.status_code == 202
+        job_id = export_req.json()["job_id"]
+        job_detail = None
+        with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+            while True:
+                frame = ws.receive_json()
+                if frame.get("status") in {"completed", "partial_failed", "failed", "cancelled"}:
+                    job_detail = frame
+                    break
+        assert job_detail is not None and job_detail["status"] == "completed", job_detail
+        exported_file = Path(job_detail["results"][0]["output_export_path"])
+        with Image.open(exported_file) as exported_img:
+            full_crop_arr = np.asarray(exported_img.crop((rx, ry, rx + rw, ry + rh)), dtype=np.int16)
+
+        dest_ly = round(0.78 * (1200 - 1)) - ry
+        dest_lx = round(0.76 * (1600 - 1)) - rx
+        patch_roi = roi_arr[dest_ly - 24 : dest_ly + 24, dest_lx - 24 : dest_lx + 24]
+        patch_full = full_crop_arr[dest_ly - 24 : dest_ly + 24, dest_lx - 24 : dest_lx + 24]
+        assert np.mean(patch_roi[:, :, 0]) > 210
+        assert np.mean(np.abs(patch_roi - patch_full)) < 4.5
+
+
+def test_roi_partial_face_geometry_preserves_skin_layer_neutral_gray() -> None:
+    """Codex P2 #2: reshaping a partially visible face must retain neutral-gray skin layers."""
+    h, w = 600, 800
+    img = np.full((h, w, 3), 100, dtype=np.uint8)
+    face_box = (160, 120, 440, 440)
+    fx0, fy0, fx1, fy1 = face_box
+    yy, xx = np.mgrid[0 : fy1 - fy0, 0 : fx1 - fx0]
+    face_base = np.full((fy1 - fy0, fx1 - fx0), 192.0, dtype=np.float32)
+    # Create smooth medium-scale shadow blotches (sigma ~11px) so neutral-gray soft light activates strongly.
+    face_base -= 36.0 * np.exp(-(((xx - 175.0) ** 2 + (yy - 165.0) ** 2) / (2.0 * 11.0**2)))
+    face_base -= 32.0 * np.exp(-(((xx - 210.0) ** 2 + (yy - 215.0) ** 2) / (2.0 * 11.0**2)))
+    img[fy0:fy1, fx0:fx1] = np.repeat(np.clip(face_base, 90, 245).astype(np.uint8)[:, :, None], 3, axis=2)
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[fy0 + 14 : fy1 - 14, fx0 + 14 : fx1 - 14] = 255
+    center = np.array([(fx0 + fx1) * 0.5, (fy0 + fy1) * 0.5], dtype=np.float32)
+    landmarks = np.tile(center, (468, 1))
+    landmarks[33] = [fx0 + 80, fy0 + 110]
+    landmarks[263] = [fx0 + 200, fy0 + 110]
+    landmarks[61] = [fx0 + 100, fy0 + 220]
+    landmarks[291] = [fx0 + 180, fy0 + 220]
+    face = AnalyzedFace(landmarks=landmarks, skin_mask=mask, bounds=face_box)
+
+    class _SinglePartialFaceAnalyzer(FaceAnalyzer):
+        name = "single-partial-face"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face]
+
+    provider = LocalComputeProvider(
+        face_analyzer=_SinglePartialFaceAnalyzer(),
+        body_analyzer=StaticBodyAnalyzer(),
+    )
+    summary = FaceDetectionSummary(
+        faces_detected=1,
+        skin_mask_coverage=0.1,
+        subject_regions=[{"x": fx0, "y": fy0, "width": fx1 - fx0, "height": fy1 - fy0}],
+        retouched=True,
+    )
+    base_preset = get_preset("studio_portrait")
+    with_gray = base_preset.model_copy(
+        update={
+            "strengths": base_preset.strengths.model_copy(
+                update={
+                    "skin_smoothing": 0.0,
+                    "blemish_removal": 0.0,
+                    "skin_whitening": 0.0,
+                    "skin_tone_unify": 0.0,
+                    "neutral_gray": 0.85,
+                    "allow_face_reshape": True,
+                    "jaw_slim": 0.35,
+                }
+            )
+        }
+    )
+    no_gray = with_gray.model_copy(
+        update={"strengths": with_gray.strengths.model_copy(update={"neutral_gray": 0.0})}
+    )
+
+    roi_bounds = (280, 220, 720, 540)  # slices directly across the face crop
+    rx0, ry0, rx1, ry1 = roi_bounds
+    source_view = Image.fromarray(img, mode="RGB")
+
+    full_gray, _ = provider.retouch_precision(
+        WorkingImage(img.astype(np.float32) / 255.0),
+        with_gray,
+        summary,
+        faces=[face],
+        source_view=source_view,
+    )
+    roi_gray, _ = provider.retouch_precision(
+        WorkingImage(img.astype(np.float32) / 255.0),
+        with_gray,
+        summary,
+        faces=[face],
+        roi_bounds=roi_bounds,
+        source_view=source_view,
+    )
+    roi_no_gray, _ = provider.retouch_precision(
+        WorkingImage(img.astype(np.float32) / 255.0),
+        no_gray,
+        summary,
+        faces=[face],
+        roi_bounds=roi_bounds,
+        source_view=source_view,
+    )
+
+    full_slice = full_gray.rgb[ry0:ry1, rx0:rx1]
+    overlap = np.s_[10:180, 10:140]  # inside visible face region of ROI
+    blotch_roi = np.s_[50:80, 40:70]  # centered on face_base shadow blotch at (335, 285)
+    assert np.mean(np.abs(roi_gray.rgb[blotch_roi] - roi_no_gray.rgb[blotch_roi])) > 0.012
+    assert np.mean(np.abs(roi_gray.rgb[overlap] - full_slice[overlap])) < 0.005
+    assert np.mean(np.abs(roi_gray.rgb[blotch_roi] - full_slice[blotch_roi])) < 0.005

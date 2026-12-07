@@ -1522,10 +1522,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onSelectPreset={selectPreset}
               onChange={changeRecipe}
               onReset={() => selectPreset(recipe.preset)}
-              canUndo={canUndo}
-              canRedo={canRedo}
-              onUndo={undo}
-              onRedo={redo}
               historyEntries={historyEntries}
               historyIndex={historyIndex}
               onHistorySelect={jump}

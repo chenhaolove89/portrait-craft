@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -10,6 +12,7 @@ from portrait_craft.retouch.brush import Bounds, FloatMask, rasterize_brush
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 
 FloatImage = NDArray[np.float32]
+CloneSampleProvider = Callable[[Bounds, int], FloatImage]
 
 
 def _heal(
@@ -56,6 +59,8 @@ def _clone(
     full_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     sample_source: FloatImage | None = None,
+    sample_provider: CloneSampleProvider | None = None,
+    stroke_index: int = 0,
 ) -> None:
     if stroke.source is None:
         return
@@ -80,6 +85,30 @@ def _clone(
         target[:] = target * (1 - weight) + sample * weight
         return
 
+    if full_size is not None and sample_provider is not None:
+        x0 = max(left, ox, -dx)
+        x1 = min(right, ox + width, src_w - dx)
+        y0 = max(top, oy, -dy)
+        y1 = min(bottom, oy + height, src_h - dy)
+        if x0 >= x1 or y0 >= y1:
+            return
+        sx0, sy0, sx1, sy1 = x0 + dx, y0 + dy, x1 + dx, y1 + dy
+        target = rgb[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+        if sx0 >= ox and sy0 >= oy and sx1 <= ox + width and sy1 <= oy + height:
+            sample = rgb[sy0 - oy:sy1 - oy, sx0 - ox:sx1 - ox]
+        else:
+            sample = sample_provider((sx0, sy0, sx1, sy1), stroke_index)
+            ix0, iy0 = max(sx0, ox), max(sy0, oy)
+            ix1, iy1 = min(sx1, ox + width), min(sy1, oy + height)
+            if ix1 > ix0 and iy1 > iy0:
+                sample = sample.copy()
+                sample[iy0 - sy0:iy1 - sy0, ix0 - sx0:ix1 - sx0] = rgb[
+                    iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox
+                ]
+        weight = (alpha[y0 - top:y1 - top, x0 - left:x1 - left] * stroke.flow)[..., None]
+        target[:] = target * (1 - weight) + sample * weight
+        return
+
     x0, x1 = max(left, -dx), min(right, width - dx)
     y0, y1 = max(top, -dy), min(bottom, height - dy)
     if x0 >= x1 or y0 >= y1:
@@ -98,6 +127,7 @@ def apply_repairs(
     full_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     sample_source: FloatImage | None = None,
+    sample_provider: CloneSampleProvider | None = None,
 ) -> FloatImage:
     if not strokes:
         return rgb
@@ -106,7 +136,7 @@ def apply_repairs(
     src_w, src_h = full_size if full_size is not None else (width, height)
     ox, oy = origin
     region = (ox, oy, ox + width, oy + height)
-    for stroke in strokes:
+    for stroke_index, stroke in enumerate(strokes):
         raster = rasterize_brush(stroke, (src_w, src_h), region)
         if raster is None:
             continue
@@ -117,11 +147,13 @@ def apply_repairs(
         else:
             _clone(
                 edited,
-                bounds if sample_source is not None else local_bounds,
+                bounds if (sample_source is not None or sample_provider is not None) else local_bounds,
                 alpha,
                 stroke,
                 full_size=(src_w, src_h),
                 origin=origin,
                 sample_source=sample_source,
+                sample_provider=sample_provider,
+                stroke_index=stroke_index,
             )
     return edited

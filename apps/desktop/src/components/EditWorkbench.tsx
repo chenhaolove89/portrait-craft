@@ -3,10 +3,8 @@ import type { CSSProperties, ReactNode } from "react";
 import {
   Copy,
   Lock,
-  Redo2,
   RotateCcw,
   Sparkles,
-  Undo2,
   Unlock,
   Upload,
 } from "lucide-react";
@@ -292,10 +290,6 @@ interface EditWorkbenchProps {
   onSelectPreset: (name: string) => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   onReset: () => void;
-  canUndo: boolean;
-  canRedo: boolean;
-  onUndo: () => void;
-  onRedo: () => void;
   historyEntries: EditHistoryEntry[];
   historyIndex: number;
   onHistorySelect: (index: number) => void;
@@ -331,10 +325,6 @@ export function EditWorkbench({
   onSelectPreset,
   onChange,
   onReset,
-  canUndo,
-  canRedo,
-  onUndo,
-  onRedo,
   historyEntries,
   historyIndex,
   onHistorySelect,
@@ -505,13 +495,7 @@ export function EditWorkbench({
             <span className="preset-badge-pill">{activePresetMeta?.display_name ?? recipe.preset}</span>
           </div>
           <div className="edit-history-actions">
-            <button type="button" className="icon-tool-btn" disabled={!canUndo} onClick={onUndo} title="撤销 (Ctrl+Z)" aria-label="撤销">
-              <Undo2 size={14} />
-            </button>
-            <button type="button" className="icon-tool-btn" disabled={!canRedo} onClick={onRedo} title="重做 (Ctrl+Shift+Z)" aria-label="重做">
-              <Redo2 size={14} />
-            </button>
-            <button type="button" className="icon-tool-btn" onClick={onReset} title="重置当前预设全部参数" aria-label="重置">
+            <button type="button" className="icon-tool-btn" onClick={onReset} title="重置当前预设全部参数" aria-label="重置全部参数">
               <RotateCcw size={14} />
             </button>
           </div>

@@ -970,6 +970,76 @@ class RetouchPipeline:
                 thumb, include_body_skin=True,
             ).body_skin
 
+        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+        local_strengths = [
+            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            for local in overrides.values()
+        ]
+        body_requested = body_processing_requested(preset.strengths) or any(
+            body_processing_requested(strengths) for strengths in local_strengths
+        )
+        body_geom_requested = (not preset.child_safe) and any(
+            s.allow_body_reshape
+            and (
+                s.head_scale
+                or s.shoulder_width
+                or s.waist_slim
+                or s.arm_slim
+                or s.hip_width
+                or s.leg_slim
+                or s.leg_length
+            )
+            for s in [preset.strengths, *local_strengths]
+        )
+        body_result_override: BodyRetouchResult | None = None
+        if body_requested and not body_geom_requested:
+            body_sig = (
+                preset.strengths.body_skin_smoothing,
+                preset.strengths.body_skin_evenness,
+                preset.strengths.preserve_texture,
+                preset.strengths.allow_body_reshape,
+                preset.strengths.head_scale,
+                preset.strengths.shoulder_width,
+                preset.strengths.waist_slim,
+                preset.strengths.arm_slim,
+                preset.strengths.hip_width,
+                preset.strengths.leg_slim,
+                preset.strengths.leg_length,
+                tuple(
+                    (
+                        e.face_index,
+                        e.overrides.body_skin_smoothing,
+                        e.overrides.body_skin_evenness,
+                        e.overrides.preserve_texture,
+                        e.overrides.head_scale,
+                        e.overrides.shoulder_width,
+                        e.overrides.waist_slim,
+                        e.overrides.arm_slim,
+                        e.overrides.hip_width,
+                        e.overrides.leg_slim,
+                        e.overrides.leg_length,
+                    )
+                    for e in preset.face_edits
+                ),
+            )
+            body_result_override = entry.body_cache.get(body_sig)
+            if body_result_override is not None:
+                entry.body_cache.move_to_end(body_sig)
+            else:
+                associations = associate_bodies_to_faces(entry.bodies, entry.analyzed_faces)
+                body_result_override = apply_body_retouch(
+                    entry.source_u8,
+                    entry.bodies,
+                    associations,
+                    entry.analyzed_faces,
+                    preset.strengths,
+                    overrides,
+                    geometry_allowed=False,
+                )
+                entry.body_cache[body_sig] = body_result_override
+                while len(entry.body_cache) > 2:
+                    entry.body_cache.popitem(last=False)
+
         retouch_sig = (
             preset.look,
             preset.child_safe,
@@ -978,185 +1048,148 @@ class RetouchPipeline:
             preset.adjustments.facial_details.model_dump_json(),
             preset.adjustments.mask_corrections.model_dump_json(),
         )
-        roi_cache_key = (comp_box, retouch_sig)
-        retouched = entry.retouch_roi_cache.get(roi_cache_key)
-        if retouched is not None:
-            entry.retouch_roi_cache.move_to_end(roi_cache_key)
-        else:
-            overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
-            local_strengths = [
-                preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
-                for local in overrides.values()
-            ]
-            body_requested = body_processing_requested(preset.strengths) or any(
-                body_processing_requested(strengths) for strengths in local_strengths
-            )
-            body_geom_requested = (not preset.child_safe) and any(
-                s.allow_body_reshape
-                and (
-                    s.head_scale
-                    or s.shoulder_width
-                    or s.waist_slim
-                    or s.arm_slim
-                    or s.hip_width
-                    or s.leg_slim
-                    or s.leg_length
+        lut = self._selected_lut(preset)
+        source_stats: ReinhardSourceStats | None = None
+        if (
+            color_match is not None
+            and color_match.settings.strength > 0
+            and isinstance(color_match.transform, ReinhardColorMatchTransform)
+        ):
+            # Estimate whole-image statistics from the full-frame graded Fit view when cached,
+            # or generate a quick thumbnail grade so ROI color matching aligns with export.
+            stat = source.stat()
+            pre_cm_key = (f"{source}:{stat.st_mtime_ns}:{stat.st_size}", preset.model_dump_json())
+            with self._preview_cache_lock:
+                whole_view = self._fit_graded_cache.get(pre_cm_key)
+            if whole_view is None:
+                fit_entry = await self._get_or_build_preview_entry(source)
+                fit_edited, _ = await self._render_precision(
+                    self.local_compute,
+                    WorkingImage(fit_entry.before.rgb.copy()),
+                    preset,
+                    fit_entry.face_summary,
+                    analyzed_faces=fit_entry.analyzed_faces,
                 )
-                for s in [preset.strengths, *local_strengths]
+                whole_view = fit_edited.to_image()
+                with self._preview_cache_lock:
+                    self._fit_graded_cache[pre_cm_key] = whole_view
+                    self._fit_graded_cache.move_to_end(pre_cm_key)
+                    while len(self._fit_graded_cache) > 6:
+                        self._fit_graded_cache.popitem(last=False)
+            small_subj = None
+            if color_match.settings.region_match:
+                import cv2
+
+                full_subj = cached_subject_matte_full()
+                small_subj = cv2.resize(
+                    full_subj, whole_view.size, interpolation=cv2.INTER_AREA,
+                )
+            source_stats = color_match.transform.estimate_source_stats(
+                whole_view, subject_mask=small_subj,
             )
-            body_result_override: BodyRetouchResult | None = None
-            if body_requested and not body_geom_requested:
-                body_sig = (
-                    preset.strengths.body_skin_smoothing,
-                    preset.strengths.body_skin_evenness,
-                    preset.strengths.preserve_texture,
-                    preset.strengths.allow_body_reshape,
-                    preset.strengths.head_scale,
-                    preset.strengths.shoulder_width,
-                    preset.strengths.waist_slim,
-                    preset.strengths.arm_slim,
-                    preset.strengths.hip_width,
-                    preset.strengths.leg_slim,
-                    preset.strengths.leg_length,
-                    tuple(
-                        (
-                            e.face_index,
-                            e.overrides.body_skin_smoothing,
-                            e.overrides.body_skin_evenness,
-                            e.overrides.preserve_texture,
-                            e.overrides.head_scale,
-                            e.overrides.shoulder_width,
-                            e.overrides.waist_slim,
-                            e.overrides.arm_slim,
-                            e.overrides.hip_width,
-                            e.overrides.leg_slim,
-                            e.overrides.leg_length,
-                        )
-                        for e in preset.face_edits
+
+        def _render_adjusted_box(box: tuple[int, int, int, int], *, use_cache: bool) -> NDArray[np.float32]:
+            bx0, by0, bx1, by1 = box
+            box_cache_key = (box, retouch_sig)
+            box_retouched = entry.retouch_roi_cache.get(box_cache_key) if use_cache else None
+            if box_retouched is not None:
+                entry.retouch_roi_cache.move_to_end(box_cache_key)
+            else:
+                box_retouched, _ = self.local_compute.retouch_precision(
+                    entry.before,
+                    preset,
+                    entry.face_summary,
+                    faces=entry.analyzed_faces,
+                    roi_bounds=box,
+                    source_view=entry.view,
+                    background_luma_override=entry.background_luma,
+                    face_crop_cache=entry.face_crop_cache,
+                    bodies=entry.bodies,
+                    body_skin_override=entry.body_skin_small,
+                    body_result_override=body_result_override,
+                )
+                if use_cache:
+                    entry.retouch_roi_cache[box_cache_key] = box_retouched
+                    while len(entry.retouch_roi_cache) > 4:
+                        entry.retouch_roi_cache.popitem(last=False)
+
+            if preset.look == "vivid":
+                from portrait_craft.retouch.look import apply_vivid_grade_float
+
+                graded_box = WorkingImage(
+                    apply_vivid_grade_float(
+                        box_retouched.rgb, cached_subject_matte_full()[by0:by1, bx0:bx1],
                     ),
                 )
-                body_result_override = entry.body_cache.get(body_sig)
-                if body_result_override is not None:
-                    entry.body_cache.move_to_end(body_sig)
-                else:
-                    associations = associate_bodies_to_faces(entry.bodies, entry.analyzed_faces)
-                    body_result_override = apply_body_retouch(
-                        entry.source_u8,
-                        entry.bodies,
-                        associations,
-                        entry.analyzed_faces,
-                        preset.strengths,
-                        overrides,
-                        geometry_allowed=False,
-                    )
-                    entry.body_cache[body_sig] = body_result_override
-                    while len(entry.body_cache) > 2:
-                        entry.body_cache.popitem(last=False)
+            else:
+                graded_box = self.local_compute.color_grade_precision(box_retouched, preset)
 
-            retouched, _ = self.local_compute.retouch_precision(
-                entry.before,
-                preset,
-                entry.face_summary,
-                faces=entry.analyzed_faces,
-                roi_bounds=comp_box,
-                source_view=entry.view,
-                background_luma_override=entry.background_luma,
-                face_crop_cache=entry.face_crop_cache,
-                bodies=entry.bodies,
-                body_skin_override=entry.body_skin_small,
-                body_result_override=body_result_override,
+            box_adjusted = WorkingImage(
+                apply_adjustments_float(
+                    graded_box.rgb,
+                    preset.adjustments,
+                    lambda _img: cached_subject_matte_full()[by0:by1, bx0:bx1],
+                    clothing_matte=(
+                        (lambda _img: cached_clothing_matte_full().clothing[by0:by1, bx0:bx1])
+                        if clothing_results is not None else None
+                    ),
+                    lut=lut,
+                    reference_size=native_size,
+                    origin=(bx0, by0),
+                )
             )
-            entry.retouch_roi_cache[roi_cache_key] = retouched
-            while len(entry.retouch_roi_cache) > 4:
-                entry.retouch_roi_cache.popitem(last=False)
+            if color_match is not None and color_match.settings.strength > 0:
+                skin_mask_box = None
+                subject_mask_box = None
+                if color_match.settings.protect_skin and entry.analyzed_faces:
+                    skin_mask_box = (
+                        np.maximum.reduce(
+                            [face.skin_mask[by0:by1, bx0:bx1] for face in entry.analyzed_faces],
+                        ).astype(np.float32)
+                        / 255.0
+                    )
+                if color_match.settings.region_match:
+                    subject_mask_box = cached_subject_matte_full()[by0:by1, bx0:bx1]
+                adj_view = box_adjusted.to_image()
+                matched_view = color_match.apply(
+                    adj_view,
+                    skin_mask=skin_mask_box,
+                    subject_mask=subject_mask_box,
+                    source_stats=source_stats,
+                )
+                box_adjusted = box_adjusted.apply_8bit_edit(adj_view, matched_view)
+            return box_adjusted.rgb
+
+        def _sample_clone_region(src_box: tuple[int, int, int, int], stroke_index: int) -> NDArray[np.float32]:
+            sx_a, sy_a, sx_b, sy_b = src_box
+            pad = max(32, halo // 2)
+            ex0, ey0 = max(0, sx_a - pad), max(0, sy_a - pad)
+            ex1, ey1 = min(w, sx_b + pad), min(h, sy_b + pad)
+            patch_rgb = _render_adjusted_box((ex0, ey0, ex1, ey1), use_cache=False)
+            prior_repairs = preset.adjustments.repairs[:stroke_index]
+            if prior_repairs:
+                patch_rgb = apply_repairs(
+                    patch_rgb,
+                    prior_repairs,
+                    inpainter=self.local_compute.inpainter,
+                    full_size=native_size,
+                    origin=(ex0, ey0),
+                    sample_provider=lambda sub_box, sub_idx: _sample_clone_region(sub_box, sub_idx),
+                )
+            return np.ascontiguousarray(patch_rgb[sy_a - ey0:sy_b - ey0, sx_a - ex0:sx_b - ex0])
+
+        adjusted_rgb = _render_adjusted_box(comp_box, use_cache=True)
         while len(entry.face_crop_cache) > 24:
             entry.face_crop_cache.popitem(last=False)
 
-        if preset.look == "vivid":
-            from portrait_craft.retouch.look import apply_vivid_grade_float
-
-            graded = WorkingImage(
-                apply_vivid_grade_float(retouched.rgb, cached_subject_matte_full()[cy0:cy1, cx0:cx1]),
-            )
-        else:
-            graded = self.local_compute.color_grade_precision(retouched, preset)
-
-        lut = self._selected_lut(preset)
-        adjusted = WorkingImage(
-            apply_adjustments_float(
-                graded.rgb,
-                preset.adjustments,
-                roi_subject_matte,
-                clothing_matte=roi_clothing_matte if clothing_results is not None else None,
-                lut=lut,
-                reference_size=native_size,
-                origin=(cx0, cy0),
-            )
-        )
-
-        if color_match is not None and color_match.settings.strength > 0:
-            skin_mask_roi = None
-            subject_mask_roi = None
-            if color_match.settings.protect_skin and entry.analyzed_faces:
-                skin_mask_roi = (
-                    np.maximum.reduce(
-                        [face.skin_mask[cy0:cy1, cx0:cx1] for face in entry.analyzed_faces],
-                    ).astype(np.float32)
-                    / 255.0
-                )
-            full_subj = cached_subject_matte_full() if color_match.settings.region_match else None
-            if full_subj is not None:
-                subject_mask_roi = full_subj[cy0:cy1, cx0:cx1]
-            source_stats: ReinhardSourceStats | None = None
-            if isinstance(color_match.transform, ReinhardColorMatchTransform):
-                # Estimate whole-image statistics from the full-frame graded Fit view when cached,
-                # or generate a quick thumbnail grade so ROI color matching aligns with export.
-                stat = source.stat()
-                pre_cm_key = (f"{source}:{stat.st_mtime_ns}:{stat.st_size}", preset.model_dump_json())
-                with self._preview_cache_lock:
-                    whole_view = self._fit_graded_cache.get(pre_cm_key)
-                if whole_view is None:
-                    fit_entry = await self._get_or_build_preview_entry(source)
-                    fit_edited, _ = await self._render_precision(
-                        self.local_compute,
-                        WorkingImage(fit_entry.before.rgb.copy()),
-                        preset,
-                        fit_entry.face_summary,
-                        analyzed_faces=fit_entry.analyzed_faces,
-                    )
-                    whole_view = fit_edited.to_image()
-                    with self._preview_cache_lock:
-                        self._fit_graded_cache[pre_cm_key] = whole_view
-                        self._fit_graded_cache.move_to_end(pre_cm_key)
-                        while len(self._fit_graded_cache) > 6:
-                            self._fit_graded_cache.popitem(last=False)
-                small_subj = None
-                if full_subj is not None:
-                    import cv2
-
-                    small_subj = cv2.resize(
-                        full_subj, whole_view.size, interpolation=cv2.INTER_AREA,
-                    )
-                source_stats = color_match.transform.estimate_source_stats(
-                    whole_view, subject_mask=small_subj,
-                )
-            adj_view = adjusted.to_image()
-            matched_view = color_match.apply(
-                adj_view,
-                skin_mask=skin_mask_roi,
-                subject_mask=subject_mask_roi,
-                source_stats=source_stats,
-            )
-            adjusted = adjusted.apply_8bit_edit(adj_view, matched_view)
-
         adjusted = WorkingImage(
             apply_repairs(
-                adjusted.rgb,
+                adjusted_rgb,
                 preset.adjustments.repairs,
                 inpainter=self.local_compute.inpainter,
                 full_size=native_size,
                 origin=(cx0, cy0),
-                sample_source=entry.before.rgb,
+                sample_provider=_sample_clone_region,
             )
         )
 

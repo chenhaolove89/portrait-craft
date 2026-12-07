@@ -422,6 +422,8 @@ class LocalComputeProvider(ComputeProvider):
                     image,
                     view,
                     result.image,
+                    bodies=bodies,
+                    body_skin_override=body_skin_override,
                 )
                 reshaped_bodies = 0
                 body_op = 0.0
@@ -476,6 +478,9 @@ class LocalComputeProvider(ComputeProvider):
         base_full: WorkingImage,
         view_full: Image.Image,
         cleaned_full: Image.Image,
+        *,
+        bodies: list[BodyPose] | None = None,
+        body_skin_override: np.ndarray | None = None,
     ) -> tuple[WorkingImage, float]:
         """Apply bounded face geometry warps for faces overlapping an ROI without full-frame warp overhead."""
         rx0, ry0, rx1, ry1 = roi_bounds
@@ -504,9 +509,28 @@ class LocalComputeProvider(ComputeProvider):
                 face_f = WorkingImage(output[cy0 - ry0:cy1 - ry0, cx0 - rx0:cx1 - rx0].copy())
             else:
                 box = (cx0, cy0, cx1, cy1)
-                face_f = WorkingImage(base_full.rgb[cy0:cy1, cx0:cx1].copy()).apply_8bit_edit(
+                raw_face_f = WorkingImage(base_full.rgb[cy0:cy1, cx0:cx1].copy()).apply_8bit_edit(
                     view_full.crop(box), cleaned_full.crop(box),
                 )
+                face_f, _ = self._skin_layers(
+                    raw_face_f,
+                    cleaned_arr,
+                    faces,
+                    preset,
+                    roi_bounds=box,
+                    base_full_image=base_full,
+                    view_full_image=view_full,
+                    cleaned_full_image=cleaned_full,
+                    bodies=bodies,
+                    body_skin_override=body_skin_override,
+                )
+                ix0, iy0 = max(cx0, rx0), max(cy0, ry0)
+                ix1, iy1 = min(cx1, rx1), min(cy1, ry1)
+                merged = face_f.rgb.copy()
+                merged[iy0 - cy0:iy1 - cy0, ix0 - cx0:ix1 - cx0] = output[
+                    iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0
+                ]
+                face_f = WorkingImage(merged)
             face_u8 = np.rint(np.clip(face_f.rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
             warped_u8 = apply_face_reshape(face_u8, local_landmarks, strengths)
