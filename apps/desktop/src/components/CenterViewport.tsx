@@ -1,9 +1,20 @@
 import { useEffect, useState } from "react";
-import { ExternalLink, Eye, Focus, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
+import { ExternalLink, Eye, Focus, Grid2X2, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
-import type { BatchJobStatus, BrushStroke, EditPreview, ImageTaskResult, WorkbenchRecipe } from "../types/api";
+import type { CullFilter, CullingPatch, CullingState } from "../services/culling";
+import type {
+  BatchJobStatus,
+  BrushStroke,
+  EditPreview,
+  FolderInspection,
+  ImageTaskResult,
+  WorkbenchRecipe,
+} from "../types/api";
 import { LocalMaskCanvas } from "./LocalMaskCanvas";
 import type { LocalEditorState } from "./LocalBrushControls";
+import { PhotoLibrary } from "./PhotoLibrary";
+import type { DeliveryPanelProps } from "./DeliveryPanel";
+import type { TetherPanelProps } from "./TetherPanel";
 
 interface CenterViewportProps {
   activeJob: BatchJobStatus | null;
@@ -15,10 +26,19 @@ interface CenterViewportProps {
   showClothingMask: boolean;
   onLocalStroke: (layerId: string, stroke: BrushStroke) => void;
   selectedFace: number | null;
+  sourcePath: string;
+  inspection: FolderInspection | null;
+  culling: CullingState;
+  cullFilter: CullFilter;
+  onCullFilter: (filter: CullFilter) => void;
+  onCull: (path: string, patch: CullingPatch) => void;
+  onPreviewPath: (path: string) => void;
   onSelectFace: (faceIndex: number) => void;
   onClosePreview: () => void;
   onSelectResult: (result: ImageTaskResult) => void;
   onOpenInPhotoCraft: (targetPath: string) => void;
+  delivery: Omit<DeliveryPanelProps, "images" | "culling">;
+  tether: TetherPanelProps;
 }
 
 export function CenterViewport({
@@ -31,12 +51,22 @@ export function CenterViewport({
   showClothingMask,
   onLocalStroke,
   selectedFace,
+  sourcePath,
+  inspection,
+  culling,
+  cullFilter,
+  onCullFilter,
+  onCull,
+  onPreviewPath,
   onSelectFace,
   onClosePreview,
   onSelectResult,
   onOpenInPhotoCraft,
+  delivery,
+  tether,
 }: CenterViewportProps) {
   const [viewMode, setViewMode] = useState<"proof" | "face" | "after" | "before">("proof");
+  const [showLibrary, setShowLibrary] = useState(true);
   const localLayer = recipe.adjustments.local_adjustments.find(
     (layer) => layer.id === localEditorState.layerId,
   );
@@ -44,14 +74,16 @@ export function CenterViewport({
   useEffect(() => {
     if (localActive && editPreview) setViewMode("after");
   }, [editPreview, localActive]);
+  const sourceActive = !!sourcePath && sourcePath !== selectedResult?.source_path;
 
-  const editorTarget =
+  const editorTarget = sourceActive ? null :
     selectedResult?.output_psd_path || selectedResult?.output_export_path || null;
-  const faceProof = selectedResult?.output_detail_proof_path;
+  const faceProof = sourceActive ? undefined : selectedResult?.output_detail_proof_path;
   const activeView = viewMode === "face" && !faceProof ? "proof" : viewMode;
   const showingBefore = activeView === "before";
 
   const previewPath = (() => {
+    if (sourceActive) return sourcePath;
     if (!selectedResult) return null;
     if (activeView === "face") return faceProof;
     if (activeView === "proof" && selectedResult.output_proof_path) {
@@ -109,6 +141,12 @@ export function CenterViewport({
             <ImageIcon size={14} /> Original
           </button>
         </div>}
+
+        <button type="button" className={`tab-btn ${showLibrary ? "active" : ""}`}
+          disabled={!inspection || inspection.images.length === 0}
+          aria-pressed={showLibrary} onClick={() => setShowLibrary((visible) => !visible)}>
+          <Grid2X2 size={14} /> Library
+        </button>
 
         {editPreview ? (
           <button type="button" className="btn btn-secondary" onClick={onClosePreview}>Close Preview</button>
@@ -184,6 +222,11 @@ export function CenterViewport({
         )}
       </div>
 
+      {showLibrary && inspection && inspection.images.length > 0 ? (
+        <PhotoLibrary images={inspection.images} selectedPath={sourcePath} culling={culling}
+          filter={cullFilter} onFilter={onCullFilter} onCull={onCull} onSelect={onPreviewPath}
+          delivery={delivery} tether={tether} />
+      ) : (
       <div className="viewport-bottom-grid">
         <section className="detail-card">
           <div className="section-label">
@@ -260,6 +303,7 @@ export function CenterViewport({
           )}
         </section>
       </div>
+      )}
     </main>
   );
 }
