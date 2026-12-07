@@ -118,7 +118,7 @@ class MediaPipeClothingSegmenter:
         with self._lock, task_resources():
             if self._segmenter is None:
                 options = vision.ImageSegmenterOptions(
-                    base_options=mp_tasks.BaseOptions(model_asset_path=str(self.model_path)),
+                    base_options=mp_tasks.BaseOptions(model_asset_buffer=self.model_path.read_bytes()),
                     running_mode=vision.RunningMode.IMAGE,
                     output_category_mask=True,
                     output_confidence_masks=True,
