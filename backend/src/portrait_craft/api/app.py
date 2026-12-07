@@ -47,6 +47,14 @@ def _encoded_preview(image: Image.Image) -> str:
     return "data:image/jpeg;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
+def _encoded_clothing_mask(image: Image.Image | None) -> str | None:
+    if image is None:
+        return None
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
+
+
 def create_app(container: AppContainer | None = None) -> FastAPI:
     """Create a FastAPI application wired to an AppContainer."""
     deps = container or create_container()
@@ -106,26 +114,49 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     @api.post("/edit/preview")
     async def edit_preview(request: EditPreviewRequest) -> dict[str, Any]:
         try:
-            preset = resolve_preset(request.preset, request.strength_overrides, adjustments=request.adjustments)
-            before, after, faces = await deps.pipeline.render_preview(request.input_path, preset)
+            preset = resolve_preset(
+                request.preset,
+                request.strength_overrides,
+                adjustments=request.adjustments,
+                face_edits=request.face_edits,
+            )
+            preview = await deps.pipeline.render_preview_details(
+                request.input_path,
+                preset,
+            )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        luminance = after.convert("L").histogram()
+        luminance = preview.after.convert("L").histogram()
         return {
-            "before": _encoded_preview(before),
-            "after": _encoded_preview(after),
+            "before": _encoded_preview(preview.before),
+            "after": _encoded_preview(preview.after),
             "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
-            "faces": faces,
+            "faces": preview.faces,
+            "face_regions": [region.model_dump(mode="json") for region in preview.face_regions],
+            "bodies": preview.bodies,
+            "body_face_indices": preview.body_face_indices,
+            "source_size": list(preview.source_size),
+            "clothing_coverage": preview.clothing_coverage,
+            "clothing_mask": _encoded_clothing_mask(preview.clothing_mask),
         }
 
     @api.post("/edit/recipe", response_model=ExportRecipe)
     async def validate_recipe(request: ExportRecipe) -> ExportRecipe:
         try:
-            preset = resolve_preset(request.preset, request.strength_overrides, adjustments=request.adjustments)
+            preset = resolve_preset(
+                request.preset,
+                request.strength_overrides,
+                adjustments=request.adjustments,
+                face_edits=request.face_edits,
+                export_format=request.export_format,
+                export_bit_depth=request.export_bit_depth,
+                tiff_compression=request.tiff_compression,
+            )
+            deps.pipeline.validate_export_preset(preset)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return request.model_copy(

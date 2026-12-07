@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.compute.base import ComputeProvider, ComputeRegistry
 from portrait_craft.compute.local_provider import LocalComputeProvider
-from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.core.edit_settings import ColorAdjustments
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.models import (
     ComputeMode,
@@ -22,10 +27,18 @@ from portrait_craft.core.models import (
     ImageTaskResult,
     LayerPlan,
     PresetConfig,
+    PreviewFaceRegion,
+)
+from portrait_craft.core.precision import (
+    WorkingImage,
+    read_working_srgb,
+    save_working_image,
 )
 from portrait_craft.core.security import PathGuard
-from portrait_craft.retouch.adjustments import apply_adjustments
+from portrait_craft.retouch.adjustments import apply_adjustments, apply_adjustments_float
+from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import PreparedColorMatch
+from portrait_craft.retouch.face import RGBImage
 
 SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
     {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
@@ -160,6 +173,54 @@ def build_facial_detail_proof(
     return canvas
 
 
+def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
+    layers: list[LayerPlan] = []
+    if preset.adjustments.clothing != ColorAdjustments():
+        layers.append(LayerPlan(
+            name="Clothing Tone & Color",
+            kind="clothing_color",
+            notes="MediaPipe clothes-class confidence matte; accessories excluded",
+        ))
+    if preset.adjustments.background_blur > 0:
+        layers.append(LayerPlan(
+            name="Protected Background Blur",
+            kind="background_blur",
+            opacity=preset.adjustments.background_blur,
+            notes="Overlapping-tile Gaussian blur outside the protected person matte",
+        ))
+    return layers
+
+
+def _framed_clothing_mask(matte: NDArray[np.float32], frame: Frame) -> Image.Image:
+    return frame.apply(Image.fromarray(np.rint(matte * 255).astype(np.uint8)))
+
+
+def _clothing_preview_mask(matte: NDArray[np.float32], frame: Frame) -> Image.Image:
+    alpha = _framed_clothing_mask(matte, frame).point(lambda value: round(value * 0.6))
+    overlay = Image.new("RGBA", alpha.size, (35, 201, 152, 0))
+    overlay.putalpha(alpha)
+    return overlay
+
+
+def _clothing_coverage(matte: NDArray[np.float32], frame: Frame) -> float:
+    mask = _framed_clothing_mask(matte, frame)
+    histogram = mask.histogram()
+    return sum(histogram[89:]) / (mask.width * mask.height)
+
+
+@dataclass(slots=True)
+class PreviewRender:
+    before: Image.Image
+    after: Image.Image
+    faces: int
+    face_regions: list[PreviewFaceRegion]
+    bodies: int
+    body_face_indices: list[int | None]
+    source_size: tuple[int, int]
+    clothing_coverage: float | None = None
+    clothing_mask: Image.Image | None = None
+
+
 class RetouchPipeline:
     """Executes non-destructive staged retouching from RAW/raster through PSD/export."""
 
@@ -178,22 +239,83 @@ class RetouchPipeline:
         local = compute_registry.local_provider
         self.local_compute = local if isinstance(local, LocalComputeProvider) else LocalComputeProvider()
 
+    def validate_export_preset(self, preset: PresetConfig) -> None:
+        """Validate depth/format compatibility before starting an asynchronous job."""
+        if preset.export_format == "jpg" and preset.export_bit_depth != 8:
+            raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
+
+    def _clothing_matte(
+        self,
+        preset: PresetConfig,
+        results: list[SemanticMatte] | None = None,
+    ) -> Callable[[RGBImage], NDArray[np.float32]] | None:
+        if preset.adjustments.clothing == ColorAdjustments():
+            return None
+
+        def matte(image: RGBImage) -> NDArray[np.float32]:
+            semantic = self.local_compute.clothing_segmenter.matte(image)
+            if results is not None:
+                results.append(semantic)
+            return semantic.clothing
+
+        return matte
+
     async def render_preview(
         self,
         path: str,
         preset: PresetConfig,
-    ) -> tuple[Image.Image, Image.Image, int]:
+    ) -> tuple[Image.Image, Image.Image, int, list[PreviewFaceRegion]]:
+        preview = await self.render_preview_details(path, preset)
+        return preview.before, preview.after, preview.faces, preview.face_regions
+
+    async def render_preview_details(
+        self,
+        path: str,
+        preset: PresetConfig,
+    ) -> PreviewRender:
         source = self.path_guard.validate_read_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
         with TemporaryDirectory(prefix="portrait-craft-preview-") as directory:
             working_path, _ = await self._stage_raw_decode(source, Path(directory))
-            before = read_srgb(working_path)
-        before.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
-        faces = self.local_compute.inspect_image(before)
-        edited, _ = await self._render(self.local_compute, before, preset, faces)
+            before = read_working_srgb(working_path).resized(1200)
+        view = before.to_image()
+        faces = self.local_compute.inspect_image(view)
+        clothing_results = [] if preset.adjustments.clothing != ColorAdjustments() else None
+        edited, _ = await self._render_precision(
+            self.local_compute, before, preset, faces, clothing_results
+        )
         frame = Frame.create(before.size, preset.adjustments.framing)
-        return frame.apply(before), frame.apply(edited), faces.faces_detected
+        framed_before = frame.apply(view)
+        regions: list[PreviewFaceRegion] = []
+        for face_index, region in enumerate(faces.subject_regions):
+            for framed in frame.regions([region]):
+                regions.append(
+                    PreviewFaceRegion(
+                        face_index=face_index,
+                        x=framed["x"] / framed_before.width,
+                        y=framed["y"] / framed_before.height,
+                        width=framed["width"] / framed_before.width,
+                        height=framed["height"] / framed_before.height,
+                    )
+                )
+        return PreviewRender(
+            before=framed_before,
+            after=edited.framed(frame).to_image(),
+            faces=faces.faces_detected,
+            face_regions=regions,
+            bodies=faces.bodies_detected,
+            body_face_indices=faces.body_face_indices,
+            source_size=before.size,
+            clothing_coverage=(
+                _clothing_coverage(clothing_results[-1].clothing, frame)
+                if clothing_results else None
+            ),
+            clothing_mask=(
+                _clothing_preview_mask(clothing_results[-1].clothing, frame)
+                if clothing_results else None
+            ),
+        )
 
     async def _render(
         self,
@@ -201,10 +323,16 @@ class RetouchPipeline:
         base: Image.Image,
         preset: PresetConfig,
         faces: FaceDetectionSummary,
+        clothing_results: list[SemanticMatte] | None = None,
     ) -> tuple[Image.Image, list[LayerPlan]]:
         retouched, layers = await provider.retouch_portrait(base, preset, faces)
         graded = await provider.color_grade(retouched, preset)
-        adjusted = apply_adjustments(graded, preset.adjustments, self.local_compute.subject_masker.matte)
+        adjusted = apply_adjustments(
+            graded,
+            preset.adjustments,
+            self.local_compute.subject_masker.matte,
+            clothing_matte=self._clothing_matte(preset, clothing_results),
+        )
         if adjusted is not graded:
             layers = [
                 *layers,
@@ -214,7 +342,55 @@ class RetouchPipeline:
                     notes="Global and masked color adjustments with image detail controls",
                 ),
             ]
-        return adjusted, layers
+        return adjusted, [*layers, *_semantic_layers(preset)]
+
+    async def _render_precision(
+        self,
+        provider: ComputeProvider,
+        base: WorkingImage,
+        preset: PresetConfig,
+        faces: FaceDetectionSummary,
+        clothing_results: list[SemanticMatte] | None = None,
+    ) -> tuple[WorkingImage, list[LayerPlan]]:
+        clothing_matte = self._clothing_matte(preset, clothing_results)
+        if isinstance(provider, LocalComputeProvider):
+            retouched, layers = provider.retouch_precision(base, preset, faces)
+            graded = provider.color_grade_precision(retouched, preset)
+            adjusted = WorkingImage(
+                apply_adjustments_float(
+                    graded.rgb,
+                    preset.adjustments,
+                    self.local_compute.subject_masker.matte,
+                    clothing_matte=clothing_matte,
+                )
+            )
+            adjustments_changed = adjusted.rgb is not graded.rgb
+        else:
+            # Existing external providers consume 8-bit views. Retain every source
+            # level unaffected by their returned edits rather than upconverting a
+            # fully quantized 8-bit result and calling it a high-depth master.
+            view = base.to_image()
+            retouched, layers = await provider.retouch_portrait(view, preset, faces)
+            graded_view = await provider.color_grade(retouched, preset)
+            graded = base.apply_8bit_edit(view, graded_view)
+            adjusted_view = apply_adjustments(
+                graded_view,
+                preset.adjustments,
+                self.local_compute.subject_masker.matte,
+                clothing_matte=clothing_matte,
+            )
+            adjusted = base.apply_8bit_edit(view, adjusted_view)
+            adjustments_changed = adjusted_view is not graded_view
+        if adjustments_changed:
+            layers = [
+                *layers,
+                LayerPlan(
+                    name="Tone, Color & Detail",
+                    kind="color_grade",
+                    notes="Floating-point global and masked color/detail adjustments",
+                ),
+            ]
+        return adjusted, [*layers, *_semantic_layers(preset)]
 
     async def process_image(
         self,
@@ -245,16 +421,22 @@ class RetouchPipeline:
             warnings.append("No face detected; skin, blemish, and local lighting stages skipped")
 
         # Stage 3 & 4: Retouch + Color Grade via selected ComputeProvider
-        base_image = read_srgb(working_path)
+        base_image = read_working_srgb(working_path)
 
-        graded_image, layers = await self._render(provider, base_image, preset, face_summary)
+        clothing_results = [] if preset.adjustments.clothing != ColorAdjustments() else None
+        graded_image, layers = await self._render_precision(
+            provider, base_image, preset, face_summary, clothing_results
+        )
         if color_match is not None and color_match.settings.strength > 0:
             skin_mask = None
+            base_view = base_image.to_image()
             if color_match.settings.protect_skin:
-                skin_mask = self.local_compute.skin_mask(base_image, face_summary)
+                skin_mask = self.local_compute.skin_mask(base_view, face_summary)
                 if face_summary.faces_detected == 0:
                     warnings.append("No face detected; reference color match applied without skin protection")
-            graded_image = color_match.apply(graded_image, skin_mask=skin_mask)
+            graded_view = graded_image.to_image()
+            matched_view = color_match.apply(graded_view, skin_mask=skin_mask)
+            graded_image = graded_image.apply_8bit_edit(graded_view, matched_view)
             layers.append(
                 LayerPlan(
                     name="Reference Color Match",
@@ -267,28 +449,31 @@ class RetouchPipeline:
                 )
             )
         frame = Frame.create(base_image.size, preset.adjustments.framing)
-        framed_export = frame.apply(graded_image)
-        export_image = framed_export
-        if preset.export_max_edge and max(export_image.size) > preset.export_max_edge:
-            export_image = export_image.copy()
-            export_image.thumbnail((preset.export_max_edge, preset.export_max_edge), Image.Resampling.LANCZOS)
+        if clothing_results is not None and (
+            not clothing_results
+            or _clothing_coverage(clothing_results[-1].clothing, frame) < 0.001
+        ):
+            warnings.append("No reliable clothing region detected; clothing adjustments may have no visible effect")
+        framed_export = graded_image.framed(frame)
+        export_image = framed_export.resized(preset.export_max_edge)
 
         # Stage 5: Export, Before/After Proof, and PhotoCraft Layered PSD assembly
         stem = source_path.stem
         ext = preset.export_format.lower()
+        if ext == "jpg" and preset.export_bit_depth != 8:
+            raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
         export_path = self.path_guard.assert_target_not_source(
             exports_dir / f"{stem}.{ext}",
             [source_path],
         )
-        if ext == "png":
-            export_image.save(export_path, format="PNG", icc_profile=SRGB_ICC)
-        else:
-            export_image.save(
-                export_path,
-                format="JPEG",
-                quality=preset.export_quality,
-                icc_profile=SRGB_ICC,
-            )
+        save_working_image(
+            export_image,
+            export_path,
+            export_format=ext,
+            bit_depth=preset.export_bit_depth,
+            quality=preset.export_quality,
+            compression=preset.tiff_compression,
+        )
 
         proof_path: Path | None = None
         detail_proof_path: Path | None = None
@@ -298,14 +483,15 @@ class RetouchPipeline:
                 proofs_dir / f"{stem}_proof.jpg",
                 [source_path],
             )
-            framed_before = frame.apply(base_image)
-            proof_img = build_before_after_proof(framed_before, framed_export)
+            framed_before = base_image.framed(frame).to_image()
+            framed_export_view = framed_export.to_image()
+            proof_img = build_before_after_proof(framed_before, framed_export_view)
             proof_img.save(proof_path, format="JPEG", quality=92, icc_profile=SRGB_ICC)
 
             proof_summary = face_summary.model_copy(
                 update={"subject_regions": frame.regions(face_summary.subject_regions)},
             )
-            detail_proof = build_facial_detail_proof(framed_before, framed_export, proof_summary)
+            detail_proof = build_facial_detail_proof(framed_before, framed_export_view, proof_summary)
             if detail_proof is not None:
                 detail_proof_path = self.path_guard.assert_target_not_source(
                     proofs_dir / f"{stem}_face_100.jpg",
@@ -325,8 +511,8 @@ class RetouchPipeline:
             if self.photocraft.discover_cli() is not None:
                 base_png = work_dir / f"{stem}_base.png"
                 retouch_png = work_dir / f"{stem}_retouch.png"
-                base_image.save(base_png, format="PNG", icc_profile=SRGB_ICC)
-                graded_image.save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
+                base_image.to_image().save(base_png, format="PNG", icc_profile=SRGB_ICC)
+                graded_image.to_image().save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
                 await self.photocraft.assemble_layered_psd(
                     base_image_path=base_png,
                     retouched_image_path=retouch_png,

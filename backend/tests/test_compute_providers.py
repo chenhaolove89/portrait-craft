@@ -21,6 +21,7 @@ from portrait_craft.compute.local_provider import LocalComputeProvider, LocalMod
 from portrait_craft.core.models import ComputeMode, FaceDetectionSummary
 from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
+from portrait_craft.retouch.pose import StaticBodyAnalyzer
 
 
 class _SyntheticFaceAnalyzer(FaceAnalyzer):
@@ -56,6 +57,7 @@ async def test_local_compute_provider_mvp_pipeline(tmp_path: Path) -> None:
     provider = LocalComputeProvider(
         model_hooks=LocalModelHooks(models_dir=tmp_path / "models"),
         face_analyzer=_SyntheticFaceAnalyzer(),
+        body_analyzer=StaticBodyAnalyzer(),
     )
 
     health = await provider.healthcheck()
@@ -139,7 +141,10 @@ async def test_cloud_compute_provider_http_contract_and_retry(tmp_path: Path) ->
             retry_backoff_seconds=0.01,
             client=client,
         )
-        local = LocalComputeProvider()
+        local = LocalComputeProvider(
+            face_analyzer=_SyntheticFaceAnalyzer(),
+            body_analyzer=StaticBodyAnalyzer(),
+        )
         registry = ComputeRegistry(local_provider=local, cloud_provider=cloud)
 
         health = await registry.get(ComputeMode.CLOUD).healthcheck()

@@ -74,7 +74,7 @@ def batch(
     ] = ComputeMode.LOCAL,
     export_format: Annotated[
         str | None,
-        typer.Option("--format", help="Output format: jpg or png"),
+        typer.Option("--format", help="Output format: jpg, png, or tiff"),
     ] = None,
     psd: Annotated[bool | None, typer.Option("--psd/--no-psd", help="Assemble PSD via PhotoCraft")] = None,
     proof: Annotated[
@@ -91,6 +91,8 @@ def batch(
         typer.Option("--write-root", help="Optional allowed write root(s)"),
     ] = None,
     recipe: Annotated[Path | None, typer.Option("--recipe", help="Saved workbench recipe JSON")] = None,
+    bit_depth: Annotated[int | None, typer.Option("--bit-depth", min=8, max=16)] = None,
+    tiff_compression: Annotated[str | None, typer.Option("--tiff-compression")] = None,
     quality: Annotated[int | None, typer.Option("--quality", min=1, max=100)] = None,
     max_edge: Annotated[int | None, typer.Option("--max-edge", min=160, max=12000)] = None,
     reference: Annotated[
@@ -116,6 +118,8 @@ def batch(
         saved = ExportRecipe.model_validate_json(recipe.read_text(encoding="utf-8-sig")) if recipe else ExportRecipe()
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc), param_hint="--recipe") from exc
+    if bit_depth is not None and bit_depth not in {8, 16}:
+        raise typer.BadParameter("PNG and TIFF bit depth must be 8 or 16.", param_hint="--bit-depth")
 
     async def _run() -> int:
         container = create_container(read_roots=read_root, write_roots=write_root)
@@ -137,8 +141,11 @@ def batch(
             preset=preset or saved.preset,
             strength_overrides=saved.strength_overrides,
             adjustments=saved.adjustments,
+            face_edits=saved.face_edits,
             compute_mode=compute,
-            export_format=("png" if export_format.lower() == "png" else "jpg") if export_format else saved.export_format,
+            export_format=export_format.lower() if export_format else saved.export_format,
+            export_bit_depth=bit_depth if bit_depth is not None else saved.export_bit_depth,
+            tiff_compression=tiff_compression or saved.tiff_compression,
             export_quality=quality if quality is not None else saved.export_quality,
             export_max_edge=max_edge if max_edge is not None else saved.export_max_edge,
             create_psd=psd if psd is not None else saved.create_psd,

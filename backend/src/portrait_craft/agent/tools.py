@@ -47,6 +47,8 @@ class PortraitTools:
         create_psd: bool = True,
         create_proof: bool = True,
         export_format: str = "jpg",
+        export_bit_depth: int = 8,
+        tiff_compression: str = "none",
         recursive: bool = False,
         max_images: int | None = None,
         wait: bool = False,
@@ -59,7 +61,9 @@ class PortraitTools:
             compute_mode=ComputeMode(compute_mode),
             create_psd=create_psd,
             create_proof=create_proof,
-            export_format="png" if export_format.lower() == "png" else "jpg",
+            export_format=export_format.lower(),
+            export_bit_depth=export_bit_depth,
+            tiff_compression=tiff_compression,
             recursive=recursive,
             max_images=max_images,
         )
@@ -82,6 +86,8 @@ class PortraitTools:
         create_psd: bool = True,
         create_proof: bool = True,
         export_format: str = "jpg",
+        export_bit_depth: int = 8,
+        tiff_compression: str = "none",
         wait: bool = False,
     ) -> dict[str, Any]:
         """Queue a non-destructive single-image portrait retouching job."""
@@ -92,7 +98,9 @@ class PortraitTools:
             compute_mode=ComputeMode(compute_mode),
             create_psd=create_psd,
             create_proof=create_proof,
-            export_format="png" if export_format.lower() == "png" else "jpg",
+            export_format=export_format.lower(),
+            export_bit_depth=export_bit_depth,
+            tiff_compression=tiff_compression,
         )
         job = await self.job_manager.submit_single(request)
         if wait:
@@ -154,6 +162,9 @@ class PortraitTools:
                             "input_dir": {"type": "string"},
                             "output_dir": {"type": "string"},
                             "preset": {"type": "string", "default": "natural_family"},
+                            "export_format": {"type": "string", "enum": ["jpg", "png", "tiff"], "default": "jpg"},
+                            "export_bit_depth": {"type": "integer", "enum": [8, 16], "default": 8},
+                            "tiff_compression": {"type": "string", "enum": ["none", "lzw", "deflate"], "default": "none"},
                             "compute_mode": {
                                 "type": "string",
                                 "enum": ["local", "cloud", "hybrid"],
@@ -188,6 +199,9 @@ class PortraitTools:
                             "input_path": {"type": "string"},
                             "output_dir": {"type": "string"},
                             "preset": {"type": "string", "default": "natural_family"},
+                            "export_format": {"type": "string", "enum": ["jpg", "png", "tiff"], "default": "jpg"},
+                            "export_bit_depth": {"type": "integer", "enum": [8, 16], "default": 8},
+                            "tiff_compression": {"type": "string", "enum": ["none", "lzw", "deflate"], "default": "none"},
                             "compute_mode": {
                                 "type": "string",
                                 "enum": ["local", "cloud", "hybrid"],

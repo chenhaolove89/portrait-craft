@@ -9,7 +9,13 @@ from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
 from portrait_craft.retouch.face import EYE_REGIONS, Landmarks, Mask, RGBImage
-from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+from portrait_craft.retouch.tonal_math import (
+    lab_to_rgb,
+    lab_to_rgb_float,
+    rgb_to_lab,
+    rgb_to_lab_float,
+    smoothstep,
+)
 
 _LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
 _SCENE_LIGHTNESS = (0, 12, 28, 44, 60, 78, 91, 100)
@@ -79,30 +85,46 @@ def apply_vivid_face_light(
     return result
 
 
+def _apply_vivid_lab(
+    lab: NDArray[np.float32], subject_matte: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    light, red, yellow = lab.transpose(2, 0, 1)
+    person = subject_matte
+    # Preserve strong warm colors such as signage, and keep skin believable if
+    # part of a person falls outside the segmentation matte.
+    warm = smoothstep(red, 4, 12) * smoothstep(yellow, 8, 18)
+    bright = smoothstep(light, 93, 100)
+    background = (1.0 - person) * (1.0 - 0.79 * warm) * (1.0 - 0.4 * bright)
+    cool = smoothstep(-yellow, 5, 16) * (1.0 - smoothstep(red, 0, 10))
+    cool *= smoothstep(light, 22, 56) * (1.0 - smoothstep(light, 93, 100))
+    mapped_light = np.interp(light, _SCENE_LIGHTNESS, _VIVID_LIGHTNESS).astype(np.float32)
+    light += (mapped_light - light - 7.5 * cool) * background
+    red -= 8.5 * cool * background
+    yellow -= 14.5 * cool * background
+    skin = warm * (1.0 - smoothstep(red, 24, 39)) * person
+    light += 2.35 * skin * (1.0 - smoothstep(light, 78, 96))
+    red += 0.65 * skin
+    yellow += 0.95 * skin
+    return lab
+
+
 def apply_vivid_grade(image: RGBImage, subject_matte: NDArray[np.float32]) -> RGBImage:
     """Deepen the scene and cooler colors around a softly protected foreground."""
     result = np.empty_like(image)
     for top in range(0, image.shape[0], 192):
         bottom = top + 192
-        lab = rgb_to_lab(image[top:bottom])
-        light, red, yellow = lab.transpose(2, 0, 1)
-        person = subject_matte[top:bottom]
-
-        # Preserve strong warm colors such as signage, and keep skin believable if
-        # part of a person falls outside the segmentation matte.
-        warm = smoothstep(red, 4, 12) * smoothstep(yellow, 8, 18)
-        bright = smoothstep(light, 93, 100)
-        background = (1.0 - person) * (1.0 - 0.79 * warm) * (1.0 - 0.4 * bright)
-        cool = smoothstep(-yellow, 5, 16) * (1.0 - smoothstep(red, 0, 10))
-        cool *= smoothstep(light, 22, 56) * (1.0 - smoothstep(light, 93, 100))
-        mapped_light = np.interp(light, _SCENE_LIGHTNESS, _VIVID_LIGHTNESS).astype(np.float32)
-        light += (mapped_light - light - 7.5 * cool) * background
-        red -= 8.5 * cool * background
-        yellow -= 14.5 * cool * background
-
-        skin = warm * (1.0 - smoothstep(red, 24, 39)) * person
-        light += 2.35 * skin * (1.0 - smoothstep(light, 78, 96))
-        red += 0.65 * skin
-        yellow += 0.95 * skin
+        lab = _apply_vivid_lab(rgb_to_lab(image[top:bottom]), subject_matte[top:bottom])
         result[top:bottom] = lab_to_rgb(lab)
+    return result
+
+
+def apply_vivid_grade_float(
+    image: NDArray[np.float32], subject_matte: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    """The same scene look without an intermediate 8-bit quantization."""
+    result = np.empty_like(image)
+    for top in range(0, image.shape[0], 192):
+        bottom = top + 192
+        lab = _apply_vivid_lab(rgb_to_lab_float(image[top:bottom]), subject_matte[top:bottom])
+        result[top:bottom] = lab_to_rgb_float(lab)
     return result

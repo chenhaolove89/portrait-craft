@@ -7,15 +7,35 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image
 
-from portrait_craft.core.models import FaceDetectionSummary, LayerPlan, PresetConfig
+from portrait_craft.core.models import (
+    FaceDetectionSummary,
+    LayerPlan,
+    PresetConfig,
+    RetouchStrengths,
+)
+from portrait_craft.retouch.body import (
+    BodyRetouchResult,
+    apply_body_retouch,
+    body_geometry_strength,
+    body_processing_requested,
+)
 from portrait_craft.retouch.face import (
     AnalyzedFace,
     FaceAnalyzer,
     MediaPipeFaceAnalyzer,
     RGBImage,
 )
+from portrait_craft.retouch.features import apply_facial_features
+from portrait_craft.retouch.geometry import apply_face_reshape
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
+from portrait_craft.retouch.pose import (
+    BodyAnalyzer,
+    BodyPose,
+    MediaPipeBodyAnalyzer,
+    associate_bodies_to_faces,
+    normalized_body_landmarks,
+)
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
 
 
@@ -29,11 +49,22 @@ class EngineResult:
 class LocalRetouchEngine:
     """Runs all portrait understanding and retouching stages on local CPU resources."""
 
-    def __init__(self, face_analyzer: FaceAnalyzer | None = None) -> None:
+    def __init__(
+        self,
+        face_analyzer: FaceAnalyzer | None = None,
+        body_analyzer: BodyAnalyzer | None = None,
+    ) -> None:
         self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer()
+        self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer()
 
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
-        return self.face_analyzer.analyze(image)
+        return sorted(
+            self.face_analyzer.analyze(image),
+            key=lambda face: (face.bounds[0] + face.bounds[2]) / 2,
+        )
+
+    def analyze_bodies(self, image: RGBImage) -> list[BodyPose]:
+        return sorted(self.body_analyzer.analyze(image), key=lambda body: body.center_x)
 
     def summarize(
         self,
@@ -41,11 +72,15 @@ class LocalRetouchEngine:
         image_shape: tuple[int, ...],
         *,
         provider: str,
+        bodies: list[BodyPose] | None = None,
     ) -> FaceDetectionSummary:
         height, width = image_shape[:2]
+        faces = sorted(faces, key=lambda face: (face.bounds[0] + face.bounds[2]) / 2)
+        bodies = sorted(bodies or [], key=lambda body: body.center_x)
+        associations = associate_bodies_to_faces(bodies, faces)
         regions: list[dict[str, int]] = []
         landmark_points: list[list[list[float]]] = []
-        for face in faces:
+        for face in sorted(faces, key=lambda item: (item.bounds[0] + item.bounds[2]) / 2):
             x0, y0, x1, y1 = face.bounds
             regions.append(
                 {
@@ -67,8 +102,15 @@ class LocalRetouchEngine:
             faces_detected=len(faces),
             subject_regions=regions,
             provider=provider,
-            notes=notes,
+            notes=(
+                notes
+                + f"; {len(bodies)} body poses; "
+                + (self.body_analyzer.name if bodies else "no reliable body pose")
+            ),
             landmark_points=landmark_points,
+            bodies_detected=len(bodies),
+            body_face_indices=[associations.get(index) for index in range(len(bodies))],
+            body_landmark_points=normalized_body_landmarks(bodies, image_shape),
         )
 
     def retouch(
@@ -78,6 +120,7 @@ class LocalRetouchEngine:
         face_summary: FaceDetectionSummary,
         *,
         faces: list[AnalyzedFace] | None = None,
+        bodies: list[BodyPose] | None = None,
     ) -> EngineResult:
         rgb_image = image.convert("RGB")
         source = np.asarray(rgb_image, dtype=np.uint8)
@@ -90,12 +133,51 @@ class LocalRetouchEngine:
                 faces = self.face_analyzer.analyze(source)
 
         output = source.copy()
-        strengths = preset.strengths
         vivid = preset.look == "vivid"
-        face_light_strength = max(strengths.dodge_burn, strengths.shadow_lift)
+        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+        faces = sorted(faces, key=lambda face: (face.bounds[0] + face.bounds[2]) / 2)
+        local_strengths = [
+            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            for local in overrides.values()
+        ]
+        body_requested = body_processing_requested(preset.strengths) or any(
+            body_processing_requested(strengths) for strengths in local_strengths
+        )
+        body_result = BodyRetouchResult(output)
+        if body_requested:
+            bodies = self.analyze_bodies(source) if bodies is None else sorted(
+                bodies,
+                key=lambda body: body.center_x,
+            )
+            associations = associate_bodies_to_faces(bodies, faces)
+            body_result = apply_body_retouch(
+                output,
+                bodies,
+                associations,
+                faces,
+                preset.strengths,
+                overrides,
+                geometry_allowed=not preset.child_safe,
+            )
+            output = body_result.image
         candidate_count = 0
         background_luma = estimate_background_luma(source) if faces and not vivid else 0.0
-        for face in faces:
+        resolved: list[tuple[RetouchStrengths, float]] = []
+        for face_index, face in enumerate(faces):
+            local_overrides = overrides.get(face_index)
+            strengths = preset.strengths
+            if local_overrides is not None:
+                strengths = strengths.model_copy(
+                    update=local_overrides.model_dump(exclude_none=True),
+                )
+            face_light_strength = max(strengths.dodge_burn, strengths.shadow_lift)
+            if local_overrides is not None and local_overrides.dodge_burn is not None:
+                # The person-specific face-light slider replaces both local light controls.
+                # Global shadow recovery remains a separate, full-image grading operation.
+                face_light_strength = local_overrides.dodge_burn
+                strengths = strengths.model_copy(update={"shadow_lift": 0.0})
+            resolved.append((strengths, face_light_strength))
+
             x0, y0, x1, y1 = face.bounds
             pad_x = round((x1 - x0) * 0.14)
             pad_y = round((y1 - y0) * 0.14)
@@ -138,14 +220,73 @@ class LocalRetouchEngine:
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
                 )
+            crop = apply_facial_features(crop, local_landmarks, strengths)
+            if not preset.child_safe:
+                crop = apply_face_reshape(crop, local_landmarks, strengths)
             output[cy0:cy1, cx0:cx1] = crop
 
         has_faces = bool(faces)
-        texture_keep = max(0.85, strengths.preserve_texture)
+        texture_keep = min(
+            (max(0.85, strengths.preserve_texture) for strengths, _ in resolved),
+            default=max(0.85, preset.strengths.preserve_texture),
+        )
         lighting_opacity = max(
-            strengths.under_eye_cleanup,
-            face_light_strength,
-            abs(strengths.warmth_shift) if vivid else 0.0,
+            (
+                max(
+                    strengths.under_eye_cleanup,
+                    face_light_strength,
+                    abs(strengths.warmth_shift) if vivid else 0.0,
+                )
+                for strengths, face_light_strength in resolved
+            ),
+            default=0.0,
+        )
+        blemish_opacity = max(
+            (strengths.blemish_removal for strengths, _ in resolved),
+            default=0.0,
+        )
+        smoothing_strength = max(
+            (strengths.skin_smoothing for strengths, _ in resolved),
+            default=0.0,
+        )
+        feature_opacity = max(
+            (
+                max(
+                    strengths.eye_white,
+                    strengths.teeth_whitening,
+                    strengths.lip_color,
+                    strengths.eyebrow_detail,
+                )
+                for strengths, _ in resolved
+            ),
+            default=0.0,
+        )
+        reshape_opacity = 0.0
+        if not preset.child_safe:
+            reshape_opacity = max(
+                (
+                    max(
+                        abs(strengths.eye_size),
+                        abs(strengths.nose_width),
+                        abs(strengths.mouth_width),
+                        strengths.jaw_slim,
+                    )
+                    for strengths, _ in resolved
+                    if strengths.allow_face_reshape
+                ),
+                default=0.0,
+            )
+        body_skin_opacity = max(
+            max(s.body_skin_smoothing, s.body_skin_evenness)
+            for s in [preset.strengths, *local_strengths]
+        )
+        body_reshape_opacity = max(
+            (
+                body_geometry_strength(s)
+                for s in [preset.strengths, *local_strengths]
+                if s.allow_body_reshape
+            ),
+            default=0.0,
         )
         layers = [
             LayerPlan(
@@ -157,8 +298,8 @@ class LocalRetouchEngine:
             LayerPlan(
                 name="Conservative Blemish Cleanup",
                 kind="retouch_blemish",
-                opacity=round(strengths.blemish_removal, 2),
-                visible=has_faces and strengths.blemish_removal > 0,
+                opacity=round(blemish_opacity, 2),
+                visible=has_faces and blemish_opacity > 0,
                 notes=(
                     f"{candidate_count} small temporary-looking candidates; "
                     "dark compact moles rejected; cv2 Telea inpaint"
@@ -167,8 +308,8 @@ class LocalRetouchEngine:
             LayerPlan(
                 name="Guided Skin Frequency Balance",
                 kind="retouch_skin",
-                opacity=round(min(0.60, strengths.skin_smoothing * 0.70), 2),
-                visible=has_faces and strengths.skin_smoothing > 0,
+                opacity=round(min(0.60, smoothing_strength * 0.70), 2),
+                visible=has_faces and smoothing_strength > 0,
                 notes=(
                     "Skin-only guided filter; fine texture retention="
                     f"{texture_keep:.2f}; no liquify or face synthesis"
@@ -183,6 +324,46 @@ class LocalRetouchEngine:
                     "Individual face exposure, warm skin tones, and lip color"
                     if vivid
                     else "Feathered landmark masks and low-strength gamma curves"
+                ),
+            ),
+            LayerPlan(
+                name="Pose-Constrained Body Skin",
+                kind="body_skin",
+                opacity=round(body_skin_opacity, 2),
+                visible=body_result.skin_poses > 0,
+                notes=(
+                    f"{body_result.skin_poses} visible body skin regions; "
+                    "pose limb capsules, person mattes and skin chroma; texture retained"
+                ),
+            ),
+            LayerPlan(
+                name="Opt-in Body Geometry",
+                kind="body_reshape",
+                opacity=round(body_reshape_opacity, 2),
+                visible=body_result.reshaped_poses > 0,
+                notes=(
+                    f"{body_result.reshaped_poses} poses locally warped; bounded head, "
+                    "shoulder, waist, hip, arm and leg proportions; no anatomy synthesis"
+                ),
+            ),
+            LayerPlan(
+                name="Eye, Teeth, Lip & Brow Detail",
+                kind="facial_features",
+                opacity=round(feature_opacity, 2),
+                visible=has_faces and feature_opacity > 0,
+                notes=(
+                    "Landmark and color-gated eye whites, inner-mouth teeth, "
+                    "lips and eyebrows; no facial geometry changes"
+                ),
+            ),
+            LayerPlan(
+                name="Opt-in Facial Geometry",
+                kind="face_reshape",
+                opacity=round(reshape_opacity, 2),
+                visible=has_faces and reshape_opacity > 0,
+                notes=(
+                    "Bounded local eye, nose, mouth and jaw inverse warps; "
+                    "adult preset and explicit permission required"
                 ),
             ),
             LayerPlan(

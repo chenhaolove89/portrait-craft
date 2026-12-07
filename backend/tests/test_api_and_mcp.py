@@ -56,7 +56,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
 
         presets = client.get("/presets")
         assert presets.status_code == 200
-        assert presets.json()["count"] == 5
+        assert presets.json()["count"] == 6
         assert presets.json()["presets"][0]["name"] == "cool_glow_portrait"
 
         inspect_resp = client.post("/inspect", json={"folder": str(in_dir)})
@@ -72,16 +72,22 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
         recipe = {
             "preset": "vivid_portrait",
             "adjustments": {"color": {"exposure": 0.6}, "framing": {"rotation": 90, "aspect_ratio": "4:5"}},
+            "face_edits": [{"face_index": 0, "overrides": {"skin_smoothing": 0.25}}],
             "export_max_edge": 160,
         }
         checked = client.post("/edit/recipe", json=recipe)
         assert checked.status_code == 200
         assert checked.json()["adjustments"]["color"]["exposure"] == 0.6
+        assert checked.json()["face_edits"][0]["overrides"]["skin_smoothing"] == 0.25
         rejected = client.post("/edit/recipe", json={**recipe, "strength_overrides": {"allow_liquify": True}})
         assert rejected.status_code == 422
         rendered = client.post("/edit/preview", json={"input_path": str(heif_path), **recipe})
         assert rendered.status_code == 200
         preview = rendered.json()
+        assert preview["face_regions"] == []
+        assert preview["source_size"] == [240, 160]
+        assert preview["clothing_coverage"] is None
+        assert preview["clothing_mask"] is None
         assert sum(preview["histogram"]) == 160 * 200
         before_bytes = b64decode(preview["before"].split(",", 1)[1])
         after_bytes = b64decode(preview["after"].split(",", 1)[1])

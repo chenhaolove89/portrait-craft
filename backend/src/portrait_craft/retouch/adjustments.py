@@ -11,7 +11,13 @@ from PIL import Image
 
 from portrait_craft.core.edit_settings import ColorAdjustments, DetailAdjustments, EditSettings
 from portrait_craft.retouch.face import RGBImage
-from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+from portrait_craft.retouch.tonal_math import (
+    lab_to_rgb,
+    lab_to_rgb_float,
+    rgb_to_lab,
+    rgb_to_lab_float,
+    smoothstep,
+)
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
@@ -38,7 +44,8 @@ def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDAr
 
 
 def _adjust_hsl(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
-    hsl = cv2.cvtColor(image.astype(np.float32) / 255, cv2.COLOR_RGB2HLS)
+    scale = 1.0 if image.dtype == np.float32 else 255.0
+    hsl = cv2.cvtColor(image.astype(np.float32) / scale, cv2.COLOR_RGB2HLS)
     hue, light, saturation = hsl.transpose(2, 0, 1)
     original_hue = hue.copy()
     original_saturation = saturation.copy()
@@ -54,28 +61,33 @@ def _adjust_hsl(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
         hue += influence * band.hue
         light += 0.32 * influence * band.lightness
         saturation += 0.65 * influence * band.saturation
-
     saturation *= 1 + settings.saturation + 0.7 * settings.vibrance * (1 - saturation)
     np.mod(hue, 360, out=hue)
     np.clip(light, 0, 1, out=light)
     np.clip(saturation, 0, 1, out=saturation)
-    return np.rint(cv2.cvtColor(hsl, cv2.COLOR_HLS2RGB) * 255).astype(np.uint8)
+    rgb = cv2.cvtColor(hsl, cv2.COLOR_HLS2RGB)
+    if image.dtype == np.float32:
+        return rgb.astype(np.float32)
+    return np.rint(rgb * 255).astype(np.uint8)
 
 
 def _adjust_color(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
     if settings == _NEUTRAL_COLOR:
         return image
 
+    floating = image.dtype == np.float32
+    to_lab = rgb_to_lab_float if floating else rgb_to_lab
+    from_lab = lab_to_rgb_float if floating else lab_to_rgb
     output = np.empty_like(image)
     for top in range(0, image.shape[0], 192):
         tile = image[top : top + 192]
-        lab = rgb_to_lab(tile)
+        lab = to_lab(tile)
         light, red, yellow = lab.transpose(2, 0, 1)
         light[:] = _adjust_tone(light, settings)
         weight = smoothstep(light, 2, 22) * (1 - 0.50 * smoothstep(light, 90, 100))
         red += (10 * settings.tint + 2.5 * settings.temperature) * weight
         yellow += 20 * settings.temperature * weight
-        tile = lab_to_rgb(lab)
+        tile = from_lab(lab)
         if settings.hsl or settings.vibrance or settings.saturation:
             tile = _adjust_hsl(tile, settings)
         output[top : top + 192] = tile
@@ -86,7 +98,8 @@ def _adjust_detail(image: RGBImage, settings: DetailAdjustments) -> RGBImage:
     if settings == _NEUTRAL_DETAIL:
         return image
 
-    lab = rgb_to_lab(image)
+    floating = image.dtype == np.float32
+    lab = rgb_to_lab_float(image) if floating else rgb_to_lab(image)
     light = lab[:, :, 0].copy()
     if settings.noise_reduction:
         softened = cv2.bilateralFilter(light, 7, 5.5, 2.0)
@@ -103,30 +116,133 @@ def _adjust_detail(image: RGBImage, settings: DetailAdjustments) -> RGBImage:
         grain = np.random.default_rng(42).standard_normal(light.shape, dtype=np.float32)
         light += grain * (settings.grain * 2.4)
     lab[:, :, 0] = np.clip(light, 0, 100)
-    return lab_to_rgb(lab)
+    return lab_to_rgb_float(lab) if floating else lab_to_rgb(lab)
+
+
+def _adjust_clothing(
+    rgb: RGBImage,
+    settings: ColorAdjustments,
+    matte: NDArray[np.float32] | None,
+) -> RGBImage:
+    if matte is None or not np.any(matte):
+        return rgb
+    if matte.shape != rgb.shape[:2] or not np.all(np.isfinite(matte)):
+        raise ValueError("Clothing matte must be finite and match the source dimensions.")
+    output = rgb.copy()
+    for top in range(0, rgb.shape[0], 192):
+        tile = rgb[top : top + 192]
+        alpha = np.clip(matte[top : top + 192, :, None], 0, 1)
+        adjusted = _adjust_color(tile, settings)
+        mixed = adjusted * alpha + tile * (1 - alpha)
+        output[top : top + 192] = (
+            mixed if rgb.dtype == np.float32 else np.rint(mixed).astype(np.uint8)
+        )
+    return output
+
+
+def _blur_background(
+    rgb: RGBImage,
+    matte: NDArray[np.float32],
+    amount: float,
+) -> RGBImage:
+    """Blur overlapping tiles without allocating a full-size second image."""
+    if matte.shape != rgb.shape[:2] or not np.all(np.isfinite(matte)):
+        raise ValueError("Person matte must be finite and match the source dimensions.")
+    height, width = rgb.shape[:2]
+    sigma = min(80.0, max(0.35, min(height, width) * 0.015 * amount))
+    padding = max(8, int(np.ceil(sigma * 3.5)))
+    output = rgb.copy()
+    for top in range(0, height, 384):
+        bottom = min(height, top + 384)
+        pad_top, pad_bottom = max(0, top - padding), min(height, bottom + padding)
+        for left in range(0, width, 384):
+            right = min(width, left + 384)
+            pad_left, pad_right = max(0, left - padding), min(width, right + padding)
+            padded = rgb[pad_top:pad_bottom, pad_left:pad_right]
+            blurred = cv2.GaussianBlur(
+                padded, (0, 0), sigmaX=sigma, sigmaY=sigma,
+                borderType=cv2.BORDER_REFLECT101,
+            )
+            y, x = top - pad_top, left - pad_left
+            tile = padded[y : y + bottom - top, x : x + right - left]
+            blur_tile = blurred[y : y + bottom - top, x : x + right - left]
+            alpha = np.clip(matte[top:bottom, left:right, None], 0, 1)
+            mixed = tile * alpha + blur_tile * (1 - alpha)
+            output[top:bottom, left:right] = (
+                mixed if rgb.dtype == np.float32 else np.rint(mixed).astype(np.uint8)
+            )
+    return output
+
+
+def _apply_adjustment_array(
+    rgb: np.ndarray,
+    settings: EditSettings,
+    subject_matte: Callable[[RGBImage], NDArray[np.float32]],
+    clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None,
+) -> np.ndarray:
+    graded = _adjust_color(rgb, settings.color)
+    matte: NDArray[np.float32] | None = None
+    analysis_view: RGBImage | None = None
+    if settings.subject != _NEUTRAL_COLOR or settings.background != _NEUTRAL_COLOR:
+        analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+        matte = subject_matte(analysis_view)
+        foreground = _adjust_color(graded, settings.subject)
+        backdrop = _adjust_color(graded, settings.background)
+        blended = np.empty_like(graded)
+        for top in range(0, rgb.shape[0], 192):
+            alpha = matte[top : top + 192, :, None]
+            fg, bg = foreground[top : top + 192], backdrop[top : top + 192]
+            mixed = fg * alpha + bg * (1 - alpha)
+            blended[top : top + 192] = (
+                mixed if rgb.dtype == np.float32 else np.rint(mixed).astype(np.uint8)
+            )
+        graded = blended
+    if settings.clothing != _NEUTRAL_COLOR and clothing_matte is not None:
+        if analysis_view is None:
+            analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+        graded = _adjust_clothing(graded, settings.clothing, clothing_matte(analysis_view))
+    if settings.background_blur > 0:
+        if matte is None:
+            if analysis_view is None:
+                analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+            matte = subject_matte(analysis_view)
+        graded = _blur_background(graded, matte, settings.background_blur)
+    return _adjust_detail(graded, settings.detail)
+
+
+def _is_neutral(settings: EditSettings) -> bool:
+    return (
+        settings.color == settings.subject == settings.background == settings.clothing == _NEUTRAL_COLOR
+        and settings.background_blur == 0
+        and settings.detail == _NEUTRAL_DETAIL
+    )
 
 
 def apply_adjustments(
     image: Image.Image,
     settings: EditSettings,
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
+    *,
+    clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
 ) -> Image.Image:
-    global_color, subject, background, detail = (
-        settings.color, settings.subject, settings.background, settings.detail
-    )
-    if global_color == subject == background == _NEUTRAL_COLOR and detail == _NEUTRAL_DETAIL:
+    if _is_neutral(settings):
         return image
-
     rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
-    graded = _adjust_color(rgb, global_color)
-    if subject != _NEUTRAL_COLOR or background != _NEUTRAL_COLOR:
-        matte = subject_matte(rgb)
-        foreground = _adjust_color(graded, subject)
-        backdrop = _adjust_color(graded, background)
-        blended = np.empty_like(graded)
-        for top in range(0, rgb.shape[0], 192):
-            alpha = matte[top : top + 192, :, None]
-            fg, bg = foreground[top : top + 192], backdrop[top : top + 192]
-            blended[top : top + 192] = np.rint(fg * alpha + bg * (1 - alpha)).astype(np.uint8)
-        graded = blended
-    return Image.fromarray(_adjust_detail(graded, detail))
+    return Image.fromarray(
+        _apply_adjustment_array(rgb, settings, subject_matte, clothing_matte)
+    )
+
+
+def apply_adjustments_float(
+    image: NDArray[np.float32],
+    settings: EditSettings,
+    subject_matte: Callable[[RGBImage], NDArray[np.float32]],
+    *,
+    clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+) -> NDArray[np.float32]:
+    """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
+    if _is_neutral(settings):
+        return image
+    return _apply_adjustment_array(
+        image, settings, subject_matte, clothing_matte
+    ).astype(np.float32)

@@ -14,6 +14,7 @@ from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.models import BatchRequest, ColorMatchSettings, ComputeMode
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
+from portrait_craft.retouch.pose import StaticBodyAnalyzer
 from portrait_craft.runtime import create_container
 
 
@@ -63,7 +64,10 @@ async def test_end_to_end_synthetic_batch_and_fault_isolation(tmp_path: Path) ->
         read_roots=[input_dir],
         write_roots=[output_dir],
         photocraft=PhotoCraftAdapter(cli_path=tmp_path / "missing-photocraft.exe"),
-        local_compute=LocalComputeProvider(face_analyzer=_BatchSyntheticFaceAnalyzer()),
+        local_compute=LocalComputeProvider(
+            face_analyzer=_BatchSyntheticFaceAnalyzer(),
+            body_analyzer=StaticBodyAnalyzer(),
+        ),
     )
 
     job = await container.job_manager.submit_batch(
@@ -147,7 +151,10 @@ async def test_recursive_batch_reuses_reference_and_preserves_subfolders(tmp_pat
         read_roots=[tmp_path],
         write_roots=[output_dir],
         photocraft=PhotoCraftAdapter(cli_path=tmp_path / "missing-photocraft.exe"),
-        local_compute=LocalComputeProvider(face_analyzer=_BatchSyntheticFaceAnalyzer()),
+        local_compute=LocalComputeProvider(
+            face_analyzer=_BatchSyntheticFaceAnalyzer(),
+            body_analyzer=StaticBodyAnalyzer(),
+        ),
     )
     job = await container.job_manager.submit_batch(
         BatchRequest(

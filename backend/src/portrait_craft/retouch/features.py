@@ -1,0 +1,141 @@
+"""Conservative, non-geometric facial feature refinements using FaceMesh landmarks."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+import cv2
+import numpy as np
+from mediapipe.python.solutions.face_mesh_connections import (
+    FACEMESH_LEFT_EYE,
+    FACEMESH_LEFT_EYEBROW,
+    FACEMESH_LIPS,
+    FACEMESH_RIGHT_EYE,
+    FACEMESH_RIGHT_EYEBROW,
+)
+from numpy.typing import NDArray
+
+from portrait_craft.core.models import RetouchStrengths
+from portrait_craft.retouch.face import Landmarks, RGBImage
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+EYE_CONNECTIONS = (FACEMESH_LEFT_EYE, FACEMESH_RIGHT_EYE)
+BROW_CONNECTIONS = (FACEMESH_LEFT_EYEBROW, FACEMESH_RIGHT_EYEBROW)
+LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
+
+
+def _points(landmarks: Landmarks, connections: Iterable[tuple[int, int]]) -> NDArray[np.float32]:
+    indices = sorted({point for edge in connections for point in edge})
+    return landmarks[indices]
+
+
+def _region_mask(
+    shape: tuple[int, int],
+    points: NDArray[np.float32],
+    *,
+    feather: float = 0.7,
+) -> NDArray[np.float32]:
+    mask = np.zeros(shape, dtype=np.uint8)
+    rounded = np.rint(points).astype(np.int32)
+    if len(np.unique(rounded, axis=0)) < 3:
+        return mask.astype(np.float32)
+    cv2.fillConvexPoly(mask, cv2.convexHull(rounded), 255)
+    softened = cv2.GaussianBlur(mask, (0, 0), feather)
+    return softened.astype(np.float32) / 255.0
+
+
+def _mouth_regions(
+    shape: tuple[int, int],
+    landmarks: Landmarks,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    points = landmarks[LIP_POINTS]
+    lips = _region_mask(shape, points, feather=0.8)
+    inner = np.zeros(shape, dtype=np.uint8)
+    left, top = np.min(points, axis=0)
+    right, bottom = np.max(points, axis=0)
+    width, height = float(right - left), float(bottom - top)
+    if width < 4 or height < 2:
+        return lips, inner.astype(np.float32)
+    center = (round((left + right) / 2), round((top + bottom) / 2))
+    axes = (max(1, round(width * 0.32)), max(1, round(height * 0.22)))
+    cv2.ellipse(inner, center, axes, 0, 0, 360, 255, -1)
+    inner_soft = cv2.GaussianBlur(inner, (0, 0), 0.55).astype(np.float32) / 255.0
+    return np.clip(lips - inner_soft, 0.0, 1.0), inner_soft
+
+
+def apply_facial_features(
+    image: RGBImage,
+    landmarks: Landmarks,
+    strengths: RetouchStrengths,
+) -> RGBImage:
+    """Refine eyes, teeth, lips and brows without warping facial geometry.
+
+    Color and landmark gates restrict each operation. In particular, eye whites
+    exclude the central iris, teeth stay inside the inner mouth, and lip color
+    excludes that inner mouth region. Pixels outside every active mask are copied.
+    """
+    if max(
+        strengths.eye_white,
+        strengths.teeth_whitening,
+        strengths.lip_color,
+        strengths.eyebrow_detail,
+    ) <= 0:
+        return image.copy()
+
+    shape = image.shape[:2]
+    lab = rgb_to_lab(image)
+    light, red, yellow = lab.transpose(2, 0, 1)
+    eye_alpha = np.zeros(shape, dtype=np.float32)
+    for connections in EYE_CONNECTIONS:
+        points = _points(landmarks, connections)
+        left, top = np.min(points, axis=0)
+        right, bottom = np.max(points, axis=0)
+        width, height = float(right - left), float(bottom - top)
+        if width < 4 or height < 2:
+            continue
+        region = _region_mask(shape, points)
+        x = np.arange(shape[1], dtype=np.float32)[None, :]
+        y = np.arange(shape[0], dtype=np.float32)[:, None]
+        dx = (x - (left + right) / 2) / max(2.0, width * 0.24)
+        dy = (y - (top + bottom) / 2) / max(2.0, height * 0.65)
+        iris_guard = smoothstep(np.sqrt(dx * dx + dy * dy), 0.65, 1.15)
+        white = region * iris_guard * smoothstep(light, 42, 72)
+        white *= 1.0 - smoothstep(np.abs(red), 6, 16)
+        white *= 1.0 - smoothstep(np.abs(yellow), 8, 22)
+        eye_alpha = np.maximum(eye_alpha, white)
+    eye_alpha *= 0.55 * strengths.eye_white
+
+    lip_region, inner_mouth = _mouth_regions(shape, landmarks)
+    teeth_alpha = inner_mouth * smoothstep(light, 45, 72)
+    teeth_alpha *= 1.0 - smoothstep(red, 14, 26)
+    teeth_alpha *= 1.0 - smoothstep(yellow, 24, 42)
+    teeth_alpha *= 0.65 * strengths.teeth_whitening
+
+    lip_alpha = lip_region * smoothstep(red, 5, 15)
+    lip_alpha *= 1.0 - smoothstep(light, 78, 95)
+    lip_alpha *= 0.55 * strengths.lip_color
+
+    brow_alpha = np.zeros(shape, dtype=np.float32)
+    for connections in BROW_CONNECTIONS:
+        region = _region_mask(shape, _points(landmarks, connections), feather=0.8)
+        brow_alpha = np.maximum(brow_alpha, region)
+    brow_alpha *= 1.0 - smoothstep(light, 32, 65)
+    brow_alpha *= 0.45 * strengths.eyebrow_detail
+
+    light += (94.0 - light) * eye_alpha
+    red *= 1.0 - 0.55 * eye_alpha
+    yellow *= 1.0 - 0.65 * eye_alpha
+    light += (96.0 - light) * teeth_alpha
+    red *= 1.0 - 0.60 * teeth_alpha
+    yellow *= 1.0 - 0.80 * teeth_alpha
+    red += 18.0 * lip_alpha
+    yellow += 5.0 * lip_alpha
+    light -= 2.0 * lip_alpha
+    brow_detail = light - cv2.GaussianBlur(light, (0, 0), 1.0)
+    light += brow_detail * brow_alpha - 2.0 * brow_alpha
+
+    affected = (eye_alpha + teeth_alpha + lip_alpha + brow_alpha) > 0.0001
+    result = image.copy()
+    converted = lab_to_rgb(lab)
+    result[affected] = converted[affected]
+    return result

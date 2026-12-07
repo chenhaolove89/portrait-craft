@@ -6,7 +6,11 @@ import asyncio
 import os
 import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+
+import numpy as np
+import tifffile
 
 from portrait_craft.adapters.photocraft import AdapterExecutionError
 
@@ -109,16 +113,29 @@ class DarktableAdapter:
                 "Refusing to write darktable intermediate TIFF into the RAW source directory."
             )
 
-        cmd: list[str] = [str(cli), str(raw_path)]
+        # darktable-cli treats backslashes in output paths as escape characters
+        # on Windows. Use resolved POSIX-style paths for RAW, XMP, and output.
+        cmd: list[str] = [str(cli), raw_resolved.as_posix()]
         if xmp_path is not None:
-            cmd.append(str(xmp_path))
+            cmd.append(xmp_path.resolve(strict=False).as_posix())
         cmd.extend(
             [
-                str(output_tiff_path),
+                out_resolved.as_posix(),
                 "--out-ext",
                 "tif",
                 "--hq",
                 "true",
+                "--icc-type",
+                "SRGB",
+                "--core",
+                "--conf",
+                "plugins/imageio/storage/overwrite=1",
+                "--conf",
+                "plugins/imageio/format/tiff/bpp=16",
+                "--conf",
+                "plugins/imageio/format/tiff/compress=1",
+                "--conf",
+                "plugins/imageio/format/tiff/compresslevel=6",
             ]
         )
         if style:
@@ -135,27 +152,64 @@ class DarktableAdapter:
         timeout: float = 120.0,
     ) -> Path:
         """Execute darktable-cli to convert a RAW image into a working TIFF."""
+        raw_resolved = raw_path.resolve(strict=False)
+        output_resolved = output_tiff_path.resolve(strict=False)
+        if output_resolved == raw_resolved or output_resolved.parent == raw_resolved.parent:
+            raise ValueError(
+                "Refusing to write darktable intermediate TIFF into the RAW source directory."
+            )
         output_tiff_path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = self.build_tiff_command(
-            raw_path,
-            output_tiff_path,
-            xmp_path=xmp_path,
-            style=style,
-        )
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        if proc.returncode != 0:
+        # darktable-cli can rename an existing target to *_01 even when its
+        # overwrite preference is set. Decode into an empty directory, validate
+        # the actual bytes, then atomically replace only the requested target.
+        with TemporaryDirectory(
+            prefix=".raw-decode-",
+            dir=output_tiff_path.parent,
+        ) as directory:
+            staged_tiff = Path(directory) / output_tiff_path.name
+            cmd = self.build_tiff_command(
+                raw_path,
+                staged_tiff,
+                xmp_path=xmp_path,
+                style=style,
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except TimeoutError as exc:
+                proc.kill()
+                await proc.communicate()
+                raise AdapterExecutionError(
+                    f"darktable-cli timed out after {timeout:g} seconds: {raw_path}"
+                ) from exc
             out_text = stdout.decode("utf-8", errors="replace")
             err_text = stderr.decode("utf-8", errors="replace")
-            raise AdapterExecutionError(
-                f"darktable-cli failed (code {proc.returncode}): {err_text or out_text}"
-            )
-        if not output_tiff_path.exists():
-            raise AdapterExecutionError(
-                f"darktable-cli finished without creating expected TIFF: {output_tiff_path}"
-            )
+            if proc.returncode != 0:
+                raise AdapterExecutionError(
+                    f"darktable-cli failed (code {proc.returncode}): {err_text or out_text}"
+                )
+            if not staged_tiff.exists():
+                raise AdapterExecutionError(
+                    f"darktable-cli finished without creating expected TIFF: {staged_tiff}. "
+                    f"Decoder output: {err_text or out_text}"
+                )
+            try:
+                with tifffile.TiffFile(staged_tiff) as tiff:
+                    page = tiff.pages[0]
+                    if page.dtype != np.dtype(np.uint16) or page.samplesperpixel < 3:
+                        raise AdapterExecutionError(
+                            "darktable-cli did not produce a 16-bit RGB TIFF; "
+                            "refusing to silently downgrade the RAW working image."
+                        )
+            except AdapterExecutionError:
+                raise
+            except (tifffile.TiffFileError, IndexError, OSError) as exc:
+                raise AdapterExecutionError(
+                    f"darktable-cli produced an unreadable TIFF: {staged_tiff}: {exc}"
+                ) from exc
+            staged_tiff.replace(output_tiff_path)
         return output_tiff_path

@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
+import tifffile
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.lightcraft import LightCraftAdapter
@@ -144,16 +146,25 @@ async def test_darktable_command_and_develop_mock(
         style="natural_family",
     )
     assert cmd[0] == str(fake_dt)
-    assert str(xmp_file) in cmd
+    assert cmd[1:4] == [
+        raw_file.resolve().as_posix(),
+        xmp_file.resolve().as_posix(),
+        tiff_out.resolve().as_posix(),
+    ]
     assert "--out-ext" in cmd and "tif" in cmd
     assert "--style" in cmd and "natural_family" in cmd
+    assert cmd[cmd.index("--icc-type") + 1] == "SRGB"
+    assert "plugins/imageio/storage/overwrite=1" in cmd
+    assert "plugins/imageio/format/tiff/bpp=16" in cmd
 
     with pytest.raises(ValueError, match="Refusing to write darktable intermediate TIFF"):
         adapter.build_tiff_command(raw_file, raw_file.parent / "DSC001.tif")
 
     async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
-        tiff_out.parent.mkdir(parents=True, exist_ok=True)
-        tiff_out.write_bytes(b"II*\x00stub-tiff")
+        staged_tiff = Path(args[3])
+        assert staged_tiff.parent != raw_file.parent
+        assert staged_tiff != tiff_out
+        tifffile.imwrite(staged_tiff, np.zeros((4, 4, 3), dtype=np.uint16), photometric="rgb")
         return _FakeProcess(0, stdout=b"exported")
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)

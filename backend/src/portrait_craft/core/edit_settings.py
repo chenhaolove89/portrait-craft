@@ -63,5 +63,7 @@ class EditSettings(BaseModel):
     color: ColorAdjustments = Field(default_factory=ColorAdjustments)
     subject: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background: ColorAdjustments = Field(default_factory=ColorAdjustments)
+    background_blur: Unit = 0
+    clothing: ColorAdjustments = Field(default_factory=ColorAdjustments)
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
     framing: Framing = Field(default_factory=Framing)

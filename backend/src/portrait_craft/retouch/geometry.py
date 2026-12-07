@@ -1,0 +1,140 @@
+"""Opt-in, bounded local face geometry using a single inverse-warp remap."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+from mediapipe.python.solutions.face_mesh_connections import FACEMESH_LIPS
+from numpy.typing import NDArray
+
+from portrait_craft.core.models import RetouchStrengths
+from portrait_craft.retouch.face import EYE_REGIONS, FACE_OVAL, Landmarks, RGBImage
+from portrait_craft.retouch.tonal_math import smoothstep
+
+LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
+
+
+def _scale_region(
+    map_x: NDArray[np.float32],
+    map_y: NDArray[np.float32],
+    affected: NDArray[np.float32],
+    *,
+    center: tuple[float, float],
+    radii: tuple[float, float],
+    scale_x: float,
+    scale_y: float = 1.0,
+) -> NDArray[np.float32]:
+    """Blend a compact local inverse scale into the shared remap coordinates."""
+    height, width = map_x.shape
+    x = np.arange(width, dtype=np.float32)[None, :]
+    y = np.arange(height, dtype=np.float32)[:, None]
+    dx = x - center[0]
+    dy = y - center[1]
+    radius = (dx / max(2.0, radii[0])) ** 2 + (dy / max(2.0, radii[1])) ** 2
+    weight = np.clip(1.0 - radius, 0.0, 1.0) ** 2
+    map_x += dx * (1.0 / (1.0 + (np.clip(scale_x, 0.75, 1.30) - 1.0) * weight) - 1.0)
+    map_y += dy * (1.0 / (1.0 + (np.clip(scale_y, 0.75, 1.30) - 1.0) * weight) - 1.0)
+    return np.maximum(affected, weight)
+
+
+def apply_face_reshape(
+    image: RGBImage,
+    landmarks: Landmarks,
+    strengths: RetouchStrengths,
+) -> RGBImage:
+    """Apply explicit local geometry without generative synthesis or global warping."""
+    geometry = max(
+        abs(strengths.eye_size),
+        abs(strengths.nose_width),
+        abs(strengths.mouth_width),
+        strengths.jaw_slim,
+    )
+    if not strengths.allow_face_reshape or geometry <= 0:
+        return image.copy()
+
+    height, width = image.shape[:2]
+    map_x, map_y = np.meshgrid(
+        np.arange(width, dtype=np.float32),
+        np.arange(height, dtype=np.float32),
+    )
+    affected = np.zeros((height, width), dtype=np.float32)
+    oval = landmarks[list(FACE_OVAL)]
+    face_left, face_top = np.min(oval, axis=0)
+    face_right, face_bottom = np.max(oval, axis=0)
+    face_width = max(8.0, float(face_right - face_left))
+    face_height = max(8.0, float(face_bottom - face_top))
+
+    if strengths.eye_size != 0:
+        for connections in EYE_REGIONS:
+            indices = sorted({point for edge in connections for point in edge})
+            points = landmarks[indices]
+            left, top = np.min(points, axis=0)
+            right, bottom = np.max(points, axis=0)
+            eye_width = float(right - left)
+            eye_height = float(bottom - top)
+            if eye_width < 4 or eye_height < 2:
+                continue
+            affected = _scale_region(
+                map_x,
+                map_y,
+                affected,
+                center=(float((left + right) / 2), float((top + bottom) / 2)),
+                radii=(eye_width * 1.25, max(eye_height * 1.8, eye_width * 0.65)),
+                scale_x=1.0 + 0.18 * strengths.eye_size,
+                scale_y=1.0 + 0.18 * strengths.eye_size,
+            )
+
+    if strengths.nose_width != 0:
+        nose_center_x = float((landmarks[98, 0] + landmarks[327, 0]) / 2)
+        nose_center_y = float((landmarks[1, 1] + landmarks[2, 1]) / 2)
+        nose_width = max(face_width * 0.12, float(abs(landmarks[327, 0] - landmarks[98, 0])))
+        affected = _scale_region(
+            map_x,
+            map_y,
+            affected,
+            center=(nose_center_x, nose_center_y),
+            radii=(nose_width * 1.4, face_height * 0.18),
+            scale_x=1.0 + 0.16 * strengths.nose_width,
+        )
+
+    if strengths.mouth_width != 0:
+        points = landmarks[LIP_POINTS]
+        left, top = np.min(points, axis=0)
+        right, bottom = np.max(points, axis=0)
+        mouth_width = float(right - left)
+        mouth_height = float(bottom - top)
+        if mouth_width >= 4 and mouth_height >= 2:
+            affected = _scale_region(
+                map_x,
+                map_y,
+                affected,
+                center=(float((left + right) / 2), float((top + bottom) / 2)),
+                radii=(mouth_width * 1.35, max(mouth_height * 1.8, face_height * 0.08)),
+                scale_x=1.0 + 0.18 * strengths.mouth_width,
+            )
+
+    if strengths.jaw_slim > 0:
+        lip_y = float(np.mean(landmarks[LIP_POINTS, 1]))
+        chin_y = float(landmarks[152, 1])
+        center_x = float((face_left + face_right) / 2)
+        x = np.arange(width, dtype=np.float32)[None, :]
+        y = np.arange(height, dtype=np.float32)[:, None]
+        side = smoothstep(np.abs(x - center_x) / (face_width * 0.5), 0.18, 0.95)
+        vertical = smoothstep(y, lip_y, max(lip_y + 1.0, chin_y - face_height * 0.05))
+        vertical *= 1.0 - smoothstep(y, chin_y, chin_y + face_height * 0.08)
+        weight = side * vertical
+        scale = 1.0 - 0.16 * strengths.jaw_slim
+        map_x += (x - center_x) * (1.0 / (1.0 + (scale - 1.0) * weight) - 1.0)
+        affected = np.maximum(affected, weight)
+
+    warped = cv2.remap(
+        image,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+    result = image.copy()
+    changed = affected > 0.0001
+    result[changed] = warped[changed]
+    return result
