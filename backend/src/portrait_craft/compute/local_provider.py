@@ -35,7 +35,12 @@ from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
 from portrait_craft.retouch.geometry import apply_face_reshape
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
-from portrait_craft.retouch.pose import BodyAnalyzer, BodyPose, MediaPipeBodyAnalyzer
+from portrait_craft.retouch.pose import (
+    BodyAnalyzer,
+    BodyPose,
+    MediaPipeBodyAnalyzer,
+    body_tone_reference_faces,
+)
 from portrait_craft.retouch.skin_layers import (
     apply_neutral_gray,
     match_body_skin_tones,
@@ -270,13 +275,20 @@ class LocalComputeProvider(ComputeProvider):
         output = image.rgb.copy()
         layers = []
         strength_limit = 0.70 if preset.child_safe else 1.0
+        tone_ref_faces = (
+            body_tone_reference_faces(faces, tone_strengths, bodies)
+            if roi_bounds is not None
+            else set()
+        )
+        tone_source = source
         gray_count = 0
         gray_crops: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = []
-        for strength, face in zip(gray_strengths, faces, strict=True):
+        for face_index, (strength, face) in enumerate(zip(gray_strengths, faces, strict=True)):
             if strength <= 0:
                 continue
             left, top, right, bottom = face_crop_bounds(face, source.shape)
-            if roi_bounds is not None and not _boxes_overlap((left, top, right, bottom), roi_bounds):
+            in_roi = roi_bounds is None or _boxes_overlap((left, top, right, bottom), roi_bounds)
+            if not in_roi and face_index not in tone_ref_faces:
                 continue
             region = np.s_[top:bottom, left:right]
             origin = (left, top)
@@ -306,10 +318,14 @@ class LocalComputeProvider(ComputeProvider):
             crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
             working_mask = build_accessory_guards(crop_u8, local_landmarks, mask).working_skin_mask
             eff_strength = strength * strength_limit
-            if capture_gray_canvas is not None:
+            if capture_gray_canvas is not None and in_roi:
                 gray_crops.append(((left, top, right, bottom), working_mask, eff_strength))
             adjusted = apply_neutral_gray(crop, working_mask, eff_strength)
             if adjusted is not crop:
+                if roi_bounds is not None and face_index in tone_ref_faces:
+                    if tone_source is source:
+                        tone_source = source.copy()
+                    tone_source[region] = np.rint(np.clip(adjusted, 0.0, 1.0) * 255.0).astype(np.uint8)
                 ix0, iy0 = max(left, rx0), max(top, ry0)
                 ix1, iy1 = min(right, rx1), min(bottom, ry1)
                 if ix1 > ix0 and iy1 > iy0:
@@ -331,7 +347,7 @@ class LocalComputeProvider(ComputeProvider):
         if tone_max:
             models_ready = self.body_pose_available and self.clothing_segmenter.available
             tone_count = match_body_skin_tones(
-                output, source, faces, [value * strength_limit for value in tone_strengths],
+                output, tone_source, faces, [value * strength_limit for value in tone_strengths],
                 self.engine.body_analyzer, self.clothing_segmenter,
                 roi_bounds=roi_bounds,
                 poses_override=bodies,

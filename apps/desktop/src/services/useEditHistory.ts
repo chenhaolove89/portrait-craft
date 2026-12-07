@@ -57,10 +57,12 @@ export interface PhotoSyncRequest {
   targets: readonly string[];
   fields: SyncField[];
   defaultRecipe: WorkbenchRecipe;
+  childSafePresets?: ReadonlySet<string>;
 }
 
 export function syncPhotoHistories(histories: Histories, request: PhotoSyncRequest, now = new Date().toISOString()) {
-  const { sourcePath, sourceRecipe, targets, fields, defaultRecipe } = request;
+  const { sourcePath, sourceRecipe, targets, fields, defaultRecipe, childSafePresets } = request;
+  const syncOptions = childSafePresets ? { childSafePresets } : undefined;
   const source = histories[sourcePath];
   const recipe = source?.entries[source.index]?.recipe ?? sourceRecipe;
   const entries: RecipeSyncBatch["entries"] = [];
@@ -71,7 +73,7 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
     const saved = histories[path];
     const before = saved ?? createHistory(defaultRecipe, now);
     const previous = before.entries[before.index];
-    const synced = syncRecipeFields(previous.recipe, recipe, fields);
+    const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
     if (saved && synced === previous.recipe) continue;
     const updated = appendHistory(before, synced, "分项同步", now, false);
     next[path] = updated;

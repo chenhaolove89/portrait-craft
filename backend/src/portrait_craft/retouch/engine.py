@@ -52,6 +52,7 @@ from portrait_craft.retouch.pose import (
     BodyPose,
     MediaPipeBodyAnalyzer,
     associate_bodies_to_faces,
+    body_tone_reference_faces,
     normalized_body_landmarks,
 )
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
@@ -298,6 +299,17 @@ class LocalRetouchEngine:
             else (estimate_background_luma(source) if faces and not vivid else 0.0)
         )
         all_face_bounds = [face_crop_bounds(face, source.shape) for face in faces]
+        body_tone_strengths = [
+            preset.strengths.body_skin_tone
+            if (local := overrides.get(face_index)) is None or local.body_skin_tone is None
+            else local.body_skin_tone
+            for face_index in range(len(faces))
+        ]
+        body_tone_ref_faces = (
+            body_tone_reference_faces(faces, body_tone_strengths, bodies)
+            if roi_bounds is not None
+            else set()
+        )
         can_cache_face_crops = (
             face_crop_cache is not None
             and mask_preview is None
@@ -340,7 +352,8 @@ class LocalRetouchEngine:
             cx0, cy0, cx1, cy1 = all_face_bounds[face_index]
             if cx1 <= cx0 or cy1 <= cy0:
                 continue
-            if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
+            in_roi = roi_bounds is None or _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds)
+            if not in_roi and face_index not in body_tone_ref_faces:
                 continue
 
             has_overlap_with_other_face = any(
@@ -391,7 +404,7 @@ class LocalRetouchEngine:
                     size=source_size, origin=(cx0, cy0),
                 ) if corrections.hairline else None,
             )
-            if mask_preview is not None:
+            if mask_preview is not None and in_roi:
                 target, destination = mask_preview
                 area = destination[cy0:cy1, cx0:cx1]
                 np.maximum(area, working_mask if target == "skin" else flyaways.mask, out=area)

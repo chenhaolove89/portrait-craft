@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { buildDeliveryPlan } from "./delivery";
 import { changePhotoSelection } from "./photoSelection";
+import { syncRecipeFields } from "./recipeSync";
 import { makeRecipe } from "./testFixtures";
 import { appendHistory, createHistory, syncPhotoHistories, undoPhotoSync } from "./useEditHistory";
 
@@ -154,5 +155,77 @@ describe("group retouching", () => {
     expect(synced.color_match?.reference_path).toBe("D:/refs/film.jpg");
     expect(synced.strength_overrides.jaw_slim).toBe(0);
     expect(synced.strength_overrides.allow_face_reshape).toBe(false);
+  });
+
+  it("reconciles child-safe reshape and strength limits when syncing presetBase without reshape", () => {
+    const childSafeSource = makeRecipe(0.2);
+    childSafeSource.preset = "natural_portrait";
+    childSafeSource.strength_overrides.skin_smoothing = 0.18;
+    childSafeSource.strength_overrides.skin_whitening = 0.18;
+
+    const adultTarget = makeRecipe(-0.1);
+    adultTarget.preset = "commercial_portrait";
+    adultTarget.strength_overrides.allow_liquify = true;
+    adultTarget.strength_overrides.allow_face_reshape = true;
+    adultTarget.strength_overrides.allow_body_reshape = true;
+    adultTarget.strength_overrides.skin_smoothing = 0.65;
+    adultTarget.strength_overrides.fine_wrinkle_removal = 0.9;
+    adultTarget.strength_overrides.smile_line_sculpt = 0.84;
+    adultTarget.strength_overrides.skin_whitening = 0.74;
+    adultTarget.strength_overrides.jaw_slim = 0.46;
+    adultTarget.face_edits = [{
+      face_index: 0,
+      overrides: {
+        skin_smoothing: 0.7,
+        fine_wrinkle_removal: 0.85,
+        smile_line_sculpt: 0.6,
+        skin_whitening: 0.8,
+        jaw_slim: 0.35,
+      },
+    }];
+
+    const original = { first: createHistory(childSafeSource, now), second: createHistory(adultTarget, now) };
+    const { histories, batch } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: childSafeSource,
+      targets: ["second"],
+      fields: ["presetBase"],
+      defaultRecipe: makeRecipe(),
+    }, now);
+
+    const synced = histories.second.entries[histories.second.index].recipe;
+    expect(synced.preset).toBe("natural_portrait");
+    expect(synced.strength_overrides.allow_liquify).toBe(false);
+    expect(synced.strength_overrides.allow_face_reshape).toBe(false);
+    expect(synced.strength_overrides.allow_body_reshape).toBe(false);
+    expect(synced.strength_overrides.skin_smoothing).toBe(0.35);
+    expect(synced.strength_overrides.fine_wrinkle_removal).toBe(0.45);
+    expect(synced.strength_overrides.smile_line_sculpt).toBe(0.45);
+    expect(synced.strength_overrides.skin_whitening).toBe(0.25);
+    expect(synced.face_edits[0].overrides).toEqual({
+      skin_smoothing: 0.35,
+      fine_wrinkle_removal: 0.45,
+      smile_line_sculpt: 0.45,
+      skin_whitening: 0.25,
+      jaw_slim: 0.35,
+    });
+    expect(synced.adjustments.color.exposure).toBe(-0.1);
+
+    const undo = undoPhotoSync(histories, batch!, now);
+    const reverted = undo.histories.second.entries[undo.histories.second.index].recipe;
+    expect(reverted.preset).toBe("commercial_portrait");
+    expect(reverted.strength_overrides.allow_face_reshape).toBe(true);
+    expect(reverted.strength_overrides.skin_whitening).toBe(0.74);
+
+    // Syncing excessive adult skin/reshape controls onto an already child-safe photo also clamps safely.
+    const fromAdult = syncRecipeFields(childSafeSource, adultTarget, ["skinAndWhitening", "wrinklesAndDetails", "reshape"]);
+    expect(fromAdult.preset).toBe("natural_portrait");
+    expect(fromAdult.strength_overrides.allow_face_reshape).toBe(false);
+    expect(fromAdult.strength_overrides.allow_body_reshape).toBe(false);
+    expect(fromAdult.strength_overrides.allow_liquify).toBe(false);
+    expect(fromAdult.strength_overrides.skin_smoothing).toBe(0.35);
+    expect(fromAdult.strength_overrides.fine_wrinkle_removal).toBe(0.45);
+    expect(fromAdult.strength_overrides.smile_line_sculpt).toBe(0.45);
+    expect(fromAdult.strength_overrides.skin_whitening).toBe(0.25);
   });
 });

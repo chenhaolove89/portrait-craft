@@ -1,4 +1,89 @@
-import type { ColorAdjustments, RetouchStrengths, WorkbenchRecipe } from "../types/api";
+import type { ColorAdjustments, FaceEdit, FaceRetouchOverrides, RetouchStrengths, WorkbenchRecipe } from "../types/api";
+
+const CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35;
+const CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45;
+const CHILD_SAFE_MAX_WHITENING = 0.25;
+const DEFAULT_CHILD_SAFE_PRESETS = new Set([
+  "natural_family",
+  "natural_portrait",
+  "child_safe",
+  "backlit_warm",
+]);
+
+export interface SyncRecipeOptions {
+  childSafePresets?: ReadonlySet<string>;
+}
+
+function enforceChildSafeConstraints(
+  presetName: string,
+  strengthOverrides: RetouchStrengths,
+  faceEdits: FaceEdit[],
+  childSafePresets?: ReadonlySet<string>,
+): { strengthOverrides: RetouchStrengths; faceEdits: FaceEdit[] } {
+  const isChildSafe = childSafePresets
+    ? childSafePresets.has(presetName)
+    : DEFAULT_CHILD_SAFE_PRESETS.has(presetName);
+  if (!isChildSafe) {
+    return { strengthOverrides, faceEdits };
+  }
+
+  let nextStrengths = strengthOverrides;
+  const clampedSmoothing = Math.min(strengthOverrides.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING);
+  const clampedWrinkle = Math.min(strengthOverrides.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT);
+  const clampedSmile = Math.min(strengthOverrides.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT);
+  const clampedWhitening = Math.min(strengthOverrides.skin_whitening, CHILD_SAFE_MAX_WHITENING);
+  if (
+    strengthOverrides.allow_liquify ||
+    strengthOverrides.allow_face_reshape ||
+    strengthOverrides.allow_body_reshape ||
+    clampedSmoothing !== strengthOverrides.skin_smoothing ||
+    clampedWrinkle !== strengthOverrides.fine_wrinkle_removal ||
+    clampedSmile !== strengthOverrides.smile_line_sculpt ||
+    clampedWhitening !== strengthOverrides.skin_whitening
+  ) {
+    nextStrengths = {
+      ...strengthOverrides,
+      allow_liquify: false,
+      allow_face_reshape: false,
+      allow_body_reshape: false,
+      skin_smoothing: clampedSmoothing,
+      fine_wrinkle_removal: clampedWrinkle,
+      smile_line_sculpt: clampedSmile,
+      skin_whitening: clampedWhitening,
+    };
+  }
+
+  let faceEditsChanged = false;
+  const nextFaceEdits = faceEdits.map((edit) => {
+    const o = edit.overrides;
+    const nextOverrides: FaceRetouchOverrides = { ...o };
+    let changed = false;
+    if (o.skin_smoothing !== undefined && o.skin_smoothing > CHILD_SAFE_MAX_SKIN_SMOOTHING) {
+      nextOverrides.skin_smoothing = CHILD_SAFE_MAX_SKIN_SMOOTHING;
+      changed = true;
+    }
+    if (o.fine_wrinkle_removal !== undefined && o.fine_wrinkle_removal > CHILD_SAFE_MAX_WRINKLE_SCULPT) {
+      nextOverrides.fine_wrinkle_removal = CHILD_SAFE_MAX_WRINKLE_SCULPT;
+      changed = true;
+    }
+    if (o.smile_line_sculpt !== undefined && o.smile_line_sculpt > CHILD_SAFE_MAX_WRINKLE_SCULPT) {
+      nextOverrides.smile_line_sculpt = CHILD_SAFE_MAX_WRINKLE_SCULPT;
+      changed = true;
+    }
+    if (o.skin_whitening !== undefined && o.skin_whitening > CHILD_SAFE_MAX_WHITENING) {
+      nextOverrides.skin_whitening = CHILD_SAFE_MAX_WHITENING;
+      changed = true;
+    }
+    if (!changed) return edit;
+    faceEditsChanged = true;
+    return { ...edit, overrides: nextOverrides };
+  });
+
+  return {
+    strengthOverrides: nextStrengths,
+    faceEdits: faceEditsChanged ? nextFaceEdits : faceEdits,
+  };
+}
 
 export const SYNC_FIELDS = [
   ["presetBase", "预设基底"],
@@ -84,7 +169,11 @@ function copyValues<T extends object>(
 
 /** Copy chosen portable fields. An expected recipe limits an undo to values still set by the sync. */
 export function syncRecipeFields(
-  target: WorkbenchRecipe, source: WorkbenchRecipe, fields: readonly SyncField[], expected?: WorkbenchRecipe,
+  target: WorkbenchRecipe,
+  source: WorkbenchRecipe,
+  fields: readonly SyncField[],
+  expected?: WorkbenchRecipe,
+  options?: SyncRecipeOptions,
 ): WorkbenchRecipe {
   const from = source.adjustments;
   const before = target.adjustments;
@@ -174,15 +263,22 @@ export function syncRecipeFields(
     }
   }
 
+  const reconciled = enforceChildSafeConstraints(
+    presetName, strength_overrides, target.face_edits, options?.childSafePresets,
+  );
+  strength_overrides = reconciled.strengthOverrides;
+  const face_edits = reconciled.faceEdits;
+
   const adjustments = { ...before, ...patches, color };
   return (
     presetName === target.preset &&
     equalValue(colorMatch, target.color_match) &&
-    strength_overrides === target.strength_overrides &&
+    equalValue(strength_overrides, target.strength_overrides) &&
+    equalValue(face_edits, target.face_edits) &&
     equalValue(adjustments, before)
   )
     ? target
-    : { ...target, preset: presetName, color_match: colorMatch, strength_overrides, adjustments };
+    : { ...target, preset: presetName, color_match: colorMatch, strength_overrides, face_edits, adjustments };
 }
 
 export function parseRecipeSyncBatch(value: unknown): RecipeSyncBatch | null {

@@ -1347,7 +1347,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setEditorFeedback("当前照片或选区已变化，请重新选择要同步的照片。");
       return;
     }
-    syncSelected({ sourcePath, sourceRecipe: recipe, targets, fields, defaultRecipe: defaultPhotoRecipe });
+    const childSafePresets = new Set(presets.filter((preset) => preset.child_safe).map((preset) => preset.name));
+    syncSelected({
+      sourcePath, sourceRecipe: recipe, targets, fields, defaultRecipe: defaultPhotoRecipe, childSafePresets,
+    });
     if (enqueueDelivery) {
       const allPaths = [sourcePath, ...targets];
       setDeliveryRule("selected");
@@ -1356,7 +1359,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         const items: DeliveryItem[] = allPaths.map((path) => {
           const hist = histories[path];
           const existing = hist?.entries[hist.index]?.recipe ?? defaultPhotoRecipe;
-          const nextRecipe = path === sourcePath ? recipe : syncRecipeFields(existing, recipe, fields);
+          const nextRecipe = path === sourcePath
+            ? recipe
+            : syncRecipeFields(existing, recipe, fields, undefined, { childSafePresets });
           const meta = getCulling(culling, path);
           return { input_path: path, recipe: nextRecipe, rating: meta.rating, flag: meta.flag };
         });

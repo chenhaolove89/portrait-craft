@@ -205,3 +205,126 @@ def test_match_body_skin_tones_scales_native_poses_override_above_1024px() -> No
     assert native_pose.segmentation is not None and native_pose.segmentation.shape == (full_h, full_w)
     assert float(native_pose.landmarks[0, 0]) == 700.0
 
+
+def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
+    full_h, full_w = 512, 320
+    channels = np.broadcast_to(np.array([0.42, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
+    # Warm darker face skin in upper half, completely above the lower-half body ROI
+    face_mask = np.zeros((full_h, full_w), dtype=np.uint8)
+    face_mask[48:168, 96:224] = 255
+    channels[48:168, 96:224] = (0.44, 0.57, 0.45)
+    # Dark exposed body skin exclusively in the lower half (y >= 320)
+    skin = np.zeros((full_h, full_w), dtype=np.float32)
+    skin[320:480, 90:230] = 1.0
+    channels[320:480, 90:230] = (0.38, 0.52, 0.49)
+
+    landmarks = np.broadcast_to(np.array([160.0, 108.0], dtype=np.float32), (468, 2)).copy()
+    landmarks[33] = (130.0, 92.0)
+    landmarks[263] = (190.0, 92.0)
+    landmarks[1] = (160.0, 112.0)
+    landmarks[10] = (160.0, 56.0)
+    landmarks[152] = (160.0, 164.0)
+    face = AnalyzedFace(landmarks=landmarks, skin_mask=face_mask, bounds=(96, 48, 224, 168))
+
+    pose_points = np.broadcast_to(np.array([160.0, 112.0, 1.0], dtype=np.float32), (33, 3)).copy()
+    pose_points[11, :2] = (96.0, 260.0)
+    pose_points[12, :2] = (224.0, 260.0)
+    pose_matte = np.zeros((full_h, full_w), dtype=np.float32)
+    pose_matte[40:496, 60:260] = 1.0
+    pose = BodyPose(landmarks=pose_points, segmentation=pose_matte, bounds=(60, 40, 260, 496))
+
+    rgb = cv2.cvtColor(channels, cv2.COLOR_YCrCb2RGB)
+    source_u8 = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    source_img = Image.fromarray(source_u8)
+    provider = LocalComputeProvider(
+        face_analyzer=_Faces([face]),
+        body_analyzer=StaticBodyAnalyzer([pose]),
+        clothing_segmenter=_BodySkin(skin),
+    )
+    summary = provider.inspect_image(source_img)
+
+    preset = PresetConfig(
+        name="commercial_offscreen_ref",
+        display_name="Commercial Offscreen Ref",
+        description="",
+        child_safe=False,
+        strengths=RetouchStrengths(
+            skin_smoothing=0.0,
+            blemish_removal=0.0,
+            under_eye_cleanup=0.0,
+            dodge_burn=0.35,
+            warmth_shift=0.0,
+            shadow_lift=0.0,
+            highlight_recovery=0.0,
+            skin_whitening=0.85,
+            skin_tone_unify=0.45,
+            neutral_gray=0.35,
+            body_skin_tone=0.90,
+        ),
+    )
+
+    full_rendered, _ = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        source_view=source_img,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+
+    body_only_roi = (60, 300, 260, 500)
+    face_crop_cache: dict[tuple[object, ...], np.ndarray] = {}
+    roi_rendered, roi_layers = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        roi_bounds=body_only_roi,
+        source_view=source_img,
+        face_crop_cache=face_crop_cache,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+    tone_layer = next(item for item in roi_layers if item.kind == "body_skin_tone")
+    assert tone_layer.visible and "1 person(s)" in tone_layer.notes
+    assert len(face_crop_cache) == 1
+
+    full_patch = full_rendered.rgb[300:500, 60:260]
+    np.testing.assert_allclose(roi_rendered.rgb, full_patch, atol=0.008)
+
+    # Confirm whitening affected the body result (not matching unwhitened raw face pixels)
+    unwhitened_preset = preset.model_copy(
+        update={
+            "strengths": preset.strengths.model_copy(
+                update={"skin_whitening": 0.0, "skin_tone_unify": 0.0, "neutral_gray": 0.0, "dodge_burn": 0.0},
+            ),
+        },
+    )
+    unwhitened_roi, _ = provider.retouch_precision(
+        WorkingImage(rgb),
+        unwhitened_preset,
+        summary,
+        faces=[face],
+        roi_bounds=body_only_roi,
+        source_view=source_img,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+    assert np.mean(roi_rendered.rgb[40:140, 50:150]) > np.mean(unwhitened_roi.rgb[40:140, 50:150]) + 0.005
+
+    # Repeated offscreen ROI pan reuses populated face_crop_cache and stays identical
+    roi_cached, _ = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        roi_bounds=body_only_roi,
+        source_view=source_img,
+        face_crop_cache=face_crop_cache,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+    np.testing.assert_array_equal(roi_cached.rgb, roi_rendered.rgb)
+
+
