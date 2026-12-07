@@ -1248,7 +1248,7 @@ class RetouchPipeline:
             if cached is not None:
                 return cached
             sx_a, sy_a, sx_b, sy_b = src_box
-            pad = max(32, halo // 2)
+            pad = max(32, halo)
             ex0, ey0 = max(0, sx_a - pad), max(0, sy_a - pad)
             ex1, ey1 = min(w, sx_b + pad), min(h, sy_b + pad)
             patch_rgb = _render_adjusted_box((ex0, ey0, ex1, ey1), use_cache=False)

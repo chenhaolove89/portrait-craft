@@ -38,7 +38,7 @@ import {
 import { filterLibrary, getCulling, loadCulling, storeCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingPatch } from "./services/culling";
-import { buildBatchItemsFromImages } from "./services/delivery";
+import { buildBatchPayload, chunkDeliveryItems } from "./services/delivery";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
 import { changePhotoSelection } from "./services/photoSelection";
@@ -1208,42 +1208,41 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   };
 
+  const trackSubmittedJob = (job: BatchJobStatus, setActive = true) => {
+    upsertJob(job);
+    if (setActive) setActiveJobId(job.job_id);
+    const ws = connectJobWebSocket(
+      job.job_id,
+      (snapshot) => upsertJob(snapshot),
+      () => {
+        delete jobSocketsRef.current[job.job_id];
+      },
+    );
+    jobSocketsRef.current[job.job_id]?.close();
+    jobSocketsRef.current[job.job_id] = ws;
+  };
+
   const handleRunBatch = async () => {
     const outDir = cleanFolderPath(outputDir);
     if (!outDir) return;
     setIsSubmitting(true);
     setEditorFeedback(null);
     try {
-      const scopedImages = importScope === "paths" ? images ?? [] : [];
+      const scopedImages = images ?? [];
       if (importScope === "paths" && !scopedImages.length) {
         setEditorFeedback("当前没有可导出的已导入照片。");
         return;
       }
-      const job = importScope === "paths"
-        ? await submitDeliveryJob({
-            output_dir: outDir,
-            items: buildBatchItemsFromImages(scopedImages, culling, recipe),
-            compute_mode: computeMode,
-          })
-        : await submitBatchJob({
-            input_dir: inputDir,
-            output_dir: outDir,
-            ...recipe,
-            adjustments: withoutManualEdits(recipe.adjustments),
-            compute_mode: computeMode,
-            recursive,
-          });
-      upsertJob(job);
-      setActiveJobId(job.job_id);
-
-      const ws = connectJobWebSocket(
-        job.job_id,
-        (snapshot) => upsertJob(snapshot),
-        () => {
-          delete jobSocketsRef.current[job.job_id];
-        }
-      );
-      jobSocketsRef.current[job.job_id] = ws;
+      const job = await submitBatchJob(buildBatchPayload({
+        importScope,
+        inputDir,
+        images: scopedImages,
+        outputDir: outDir,
+        recipe,
+        computeMode,
+        recursive,
+      }));
+      trackSubmittedJob(job, true);
       if (hasManualEdits(recipe.adjustments)) {
         setEditorFeedback("如需带上单张照片的修复笔刷，请使用「导出当前」或「按选片导出」。");
       }
@@ -1256,7 +1255,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const handleDelivery = async (items: DeliveryItem[]) => {
     const directory = cleanFolderPath(outputDir);
-    if (!directory || isSubmitting) return;
+    if (!directory || isSubmitting || !items.length) return;
     setIsSubmitting(true);
     setEditorFeedback(null);
     setDeliveryVerification(null);
@@ -1264,24 +1263,22 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       export_format, export_bit_depth, tiff_compression, export_quality, export_max_edge, create_psd, create_proof,
     } = recipe;
     try {
-      const job = await submitDeliveryJob({
-        output_dir: directory,
-        items: items.map((item) => ({
-          ...item,
-          recipe: {
-            ...item.recipe, export_format, export_bit_depth, tiff_compression, export_quality,
-            export_max_edge, create_psd, create_proof,
-          },
-        })),
-        compute_mode: computeMode,
-      });
-      upsertJob(job);
-      setActiveJobId(job.job_id);
-      const ws = connectJobWebSocket(job.job_id, upsertJob, () => {
-        delete jobSocketsRef.current[job.job_id];
-      });
-      jobSocketsRef.current[job.job_id]?.close();
-      jobSocketsRef.current[job.job_id] = ws;
+      const preparedItems = items.map((item) => ({
+        ...item,
+        recipe: {
+          ...item.recipe, export_format, export_bit_depth, tiff_compression, export_quality,
+          export_max_edge, create_psd, create_proof,
+        },
+      }));
+      const batches = chunkDeliveryItems(preparedItems);
+      for (let i = 0; i < batches.length; i += 1) {
+        const job = await submitDeliveryJob({
+          output_dir: directory,
+          items: batches[i],
+          compute_mode: computeMode,
+        });
+        trackSubmittedJob(job, i === 0);
+      }
     } catch (err) {
       setEditorFeedback(err instanceof Error ? err.message : "Selection delivery submission failed");
     } finally {

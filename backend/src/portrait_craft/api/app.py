@@ -79,7 +79,7 @@ class InspectRequest(BaseModel):
 
 
 class InspectPathsRequest(BaseModel):
-    paths: list[str] = Field(min_length=1, max_length=500)
+    paths: list[str] = Field(min_length=1, max_length=10000)
     recursive: bool = False
 
 

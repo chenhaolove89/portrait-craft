@@ -219,3 +219,36 @@ async def test_output_initialization_failure_publishes_terminal_status(tmp_path:
     assert final_job.error is not None
     assert "Unable to initialize output directory" in final_job.error
     assert final_job.completed_images == 0
+
+
+async def test_submit_batch_preserves_explicit_input_paths_above_delivery_limit(tmp_path: Path) -> None:
+    folder_a = tmp_path / "folder_a"
+    folder_b = tmp_path / "folder_b"
+    out_dir = tmp_path / "out"
+    folder_a.mkdir()
+    folder_b.mkdir()
+
+    # Include an unimported sibling inside folder_a that must NOT be exported.
+    ignored = folder_a / "unimported_sibling.jpg"
+    ignored.write_bytes(b"placeholder")
+
+    imported_paths: list[str] = []
+    for idx in range(520):
+        target_dir = folder_a if idx < 510 else folder_b
+        file_path = target_dir / f"img_{idx:04d}.jpg"
+        file_path.write_bytes(b"placeholder")
+        imported_paths.append(str(file_path))
+
+    container = create_container(read_roots=[tmp_path], write_roots=[out_dir])
+    job = await container.job_manager.submit_batch(
+        BatchRequest(
+            input_paths=imported_paths,
+            output_dir=str(out_dir),
+            preset="child_safe",
+        )
+    )
+    assert job.kind == "batch"
+    assert job.total_images == 520
+    assert [item.source_path for item in job.results] == [str(Path(p).resolve()) for p in imported_paths]
+    assert str(ignored.resolve()) not in {item.source_path for item in job.results}
+    await container.job_manager.cancel_job(job.job_id)

@@ -131,6 +131,7 @@ export function inspectPaths(paths: string[], recursive = false): Promise<Folder
 
 export function submitBatchJob(params: WorkbenchRecipe & {
   input_dir: string;
+  input_paths?: string[];
   output_dir: string;
   compute_mode: ComputeMode;
   recursive: boolean;

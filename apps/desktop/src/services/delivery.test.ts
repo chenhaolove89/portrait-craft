@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { updateCulling } from "./culling";
-import { buildBatchItemsFromImages, buildDeliveryPlan, selectDeliveryImages } from "./delivery";
+import {
+  buildBatchItemsFromImages,
+  buildBatchPayload,
+  buildDeliveryPlan,
+  chunkDeliveryItems,
+  MAX_DELIVERY_ITEMS,
+  selectDeliveryImages,
+} from "./delivery";
 import { makeRecipe } from "./testFixtures";
 import { createHistory, appendHistory } from "./useEditHistory";
 
@@ -71,5 +78,46 @@ describe("selection delivery", () => {
     expect(items[0].recipe.adjustments.repairs).toEqual([]);
     expect(items[0].recipe.adjustments.mask_corrections.skin).toEqual([]);
     expect(shared.adjustments.repairs).toHaveLength(1);
+  });
+
+  it("submits explicit-scope batches beyond 500 items via input_paths and chunks large deliveries", () => {
+    const largeImport = Array.from({ length: 520 }, (_, i) => ({
+      path: `D:\\Shoot\\IMG_${String(i).padStart(4, "0")}.jpg`,
+      filename: `IMG_${String(i).padStart(4, "0")}.jpg`,
+      is_raw: false,
+    }));
+    const shared = makeRecipe(0.2);
+    shared.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.5, 0.5]] }];
+
+    const batchPayload = buildBatchPayload({
+      importScope: "paths",
+      inputDir: "D:\\Shoot",
+      images: largeImport,
+      outputDir: "D:\\Exports",
+      recipe: shared,
+      computeMode: "local",
+      recursive: true,
+    });
+    expect(batchPayload.input_paths).toHaveLength(520);
+    expect(batchPayload.recursive).toBe(false);
+    expect(batchPayload.adjustments.repairs).toEqual([]);
+
+    const folderPayload = buildBatchPayload({
+      importScope: "folder",
+      inputDir: "D:\\Shoot",
+      images: largeImport,
+      outputDir: "D:\\Exports",
+      recipe: shared,
+      computeMode: "local",
+      recursive: true,
+    });
+    expect(folderPayload.input_paths).toBeUndefined();
+    expect(folderPayload.recursive).toBe(true);
+
+    const deliveryItems = buildBatchItemsFromImages(largeImport, {}, shared);
+    const chunks = chunkDeliveryItems(deliveryItems);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]).toHaveLength(MAX_DELIVERY_ITEMS);
+    expect(chunks[1]).toHaveLength(20);
   });
 });

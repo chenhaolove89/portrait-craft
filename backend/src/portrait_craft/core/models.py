@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from portrait_craft.core.edit_settings import EditSettings, PortraitMask
 
@@ -229,11 +229,18 @@ class ExportRecipe(EditRecipe):
 class BatchRequest(ExportRecipe):
     """Request to run a non-destructive batch portrait retouching job."""
 
-    input_dir: str
+    input_dir: str = ""
+    input_paths: list[str] | None = Field(default=None, min_length=1, max_length=10000)
     output_dir: str
     compute_mode: ComputeMode = ComputeMode.LOCAL
     recursive: bool = False
     max_images: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _require_input_source(self) -> BatchRequest:
+        if self.input_paths is None and not self.input_dir.strip():
+            raise ValueError("Provide either input_dir or non-empty input_paths.")
+        return self
 
 
 class SingleRetouchRequest(ExportRecipe):

@@ -976,3 +976,113 @@ def test_roi_broad_healing_stroke_matches_full_export(tmp_path: Path) -> None:
     center = roi_arr[roi_arr.shape[0] // 2 - 20 : roi_arr.shape[0] // 2 + 20,
                      roi_arr.shape[1] // 2 - 20 : roi_arr.shape[1] // 2 + 20]
     assert float(np.mean(center)) < 145.0
+
+
+def test_roi_clone_source_patch_uses_full_background_blur_halo(tmp_path: Path) -> None:
+    """Clone source patches outside the viewport must see the full background-blur halo."""
+    h, w = 1600, 2400
+    img = np.full((h, w, 3), 250, dtype=np.uint8)
+    # Carve a dark box around the clone source block (size=0.08 -> radius=64, src_box ~[534..666, 334..466])
+    # with a 50px margin on all sides: halo//2 (48px) stays strictly inside black (10),
+    # while the full halo (96px at sigma=24) pulls in the surrounding white walls.
+    img[284:516, 484:716] = 10
+
+    in_dir = tmp_path / "originals"
+    out_dir = tmp_path / "exports"
+    in_dir.mkdir()
+    photo = in_dir / "clone_blur_halo.png"
+    Image.fromarray(img, mode="RGB").save(photo, format="PNG")
+
+    class _BackgroundOnlySegmenter:
+        def matte(self, image: np.ndarray) -> np.ndarray:
+            return np.zeros(image.shape[:2], dtype=np.float32)
+
+    provider = LocalComputeProvider(
+        face_analyzer=_DualSkinFaceAnalyzer(),
+        body_analyzer=StaticBodyAnalyzer(),
+    )
+    provider.subject_masker = _BackgroundOnlySegmenter()
+    container = create_container(
+        read_roots=[in_dir],
+        write_roots=[out_dir],
+        local_compute=provider,
+    )
+    recipe_req = {
+        "preset": "natural_portrait",
+        "export_format": "png",
+        "create_psd": False,
+        "create_proof": False,
+        "strength_overrides": {
+            "skin_smoothing": 0.0,
+            "blemish_removal": 0.0,
+            "skin_whitening": 0.0,
+            "skin_tone_unify": 0.0,
+            "neutral_gray": 0.0,
+            "under_eye_cleanup": 0.0,
+            "dodge_burn": 0.0,
+            "warmth_shift": 0.0,
+            "shadow_lift": 0.0,
+            "highlight_recovery": 0.0,
+        },
+        "adjustments": {
+            "background_blur": 1.0,
+            "repairs": [
+                {
+                    "kind": "clone",
+                    "size": 0.08,
+                    "feather": 0.0,
+                    "flow": 1.0,
+                    "source": [600 / (w - 1), 400 / (h - 1)],
+                    "points": [[0.85, 0.75]],
+                }
+            ],
+        },
+    }
+
+    with TestClient(create_app(container=container), client=("127.0.0.1", 50000)) as client:
+        roi_resp = client.post(
+            "/edit/preview",
+            json={
+                "input_path": str(photo),
+                **recipe_req,
+                "crop_rect": {"x": 0.75, "y": 0.65, "width": 0.20, "height": 0.20},
+                "full_resolution_roi": True,
+            },
+        )
+        assert roi_resp.status_code == 200
+        roi_json = roi_resp.json()
+        rx, ry, rw, rh = roi_json["roi_box"]
+        with Image.open(BytesIO(b64decode(roi_json["after"].split(",", 1)[1]))) as roi_img:
+            roi_arr = np.asarray(roi_img, dtype=np.int16)
+
+        export_req = client.post(
+            "/deliveries",
+            json={
+                "output_dir": str(out_dir),
+                "compute_mode": "local",
+                "items": [{"input_path": str(photo), "recipe": recipe_req}],
+            },
+        )
+        assert export_req.status_code == 202
+        job_id = export_req.json()["job_id"]
+        with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+            while True:
+                frame = ws.receive_json()
+                if frame.get("status") in {"completed", "partial_failed", "failed", "cancelled"}:
+                    job_detail = frame
+                    break
+        assert job_detail["status"] == "completed", job_detail
+        with Image.open(Path(job_detail["results"][0]["output_export_path"])) as exported_img:
+            full_arr = np.asarray(exported_img.crop((rx, ry, rx + rw, ry + rh)), dtype=np.int16)
+
+    dest_lx = round(0.85 * (w - 1)) - rx
+    dest_ly = round(0.75 * (h - 1)) - ry
+    # Center of cloned circle is far from white walls (stays at dark 10);
+    # rim band captures the white-wall blur spillover beyond halo//2.
+    center_full = full_arr[dest_ly - 4 : dest_ly + 4, dest_lx - 4 : dest_lx + 4]
+    edge_roi = roi_arr[dest_ly - 4 : dest_ly + 4, dest_lx + 55 : dest_lx + 59]
+    edge_full = full_arr[dest_ly - 4 : dest_ly + 4, dest_lx + 55 : dest_lx + 59]
+    assert float(np.mean(edge_full)) > float(np.mean(center_full)) + 1.0
+    assert float(np.mean(edge_roi)) > float(np.mean(center_full)) + 1.0
+    assert abs(float(np.mean(edge_roi)) - float(np.mean(edge_full))) < 1.0
+    assert float(np.mean(np.abs(edge_roi - edge_full))) < 3.5

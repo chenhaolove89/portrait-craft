@@ -76,11 +76,32 @@ class JobManager:
             allow_zero_strength=True,
         )
 
+    def _validate_explicit_image_paths(
+        self,
+        raw_paths: list[str],
+        output_dir_raw: str,
+    ) -> tuple[list[Path], Path]:
+        """Validate explicit input paths, formats, and colliding output stems."""
+        sources: list[Path] = []
+        destinations: set[str] = set()
+        resolved_out: Path | None = None
+        for raw_path in raw_paths:
+            source, output_dir = self.path_guard.ensure_non_destructive_file(raw_path, output_dir_raw)
+            if resolved_out is None:
+                resolved_out = output_dir
+            if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                raise ValueError(f"Unsupported image format: {source.suffix}")
+            if source.stem.casefold() in destinations:
+                raise ValueError(
+                    f"Duplicate output filename stem '{source.stem}'. "
+                    "Choose files with unique names to prevent overwriting exports and proofs."
+                )
+            destinations.add(source.stem.casefold())
+            sources.append(source)
+        assert resolved_out is not None
+        return sources, resolved_out
+
     async def submit_batch(self, request: BatchRequest) -> BatchJobStatus:
-        src_dir, dst_dir = self.path_guard.ensure_non_destructive_batch(
-            request.input_dir,
-            request.output_dir,
-        )
         preset = resolve_preset(
             request.preset,
             request.strength_overrides,
@@ -96,8 +117,21 @@ class JobManager:
         )
         self.pipeline.validate_export_preset(preset)
 
-        inspection = inspect_directory(src_dir, recursive=request.recursive)
-        image_paths = [Path(item.path) for item in inspection.images]
+        if request.input_paths is not None:
+            image_paths, dst_dir = self._validate_explicit_image_paths(
+                request.input_paths, request.output_dir,
+            )
+            src_dir: Path | None = None
+            input_target = f"{len(image_paths)} explicitly imported photos"
+        else:
+            src_dir, dst_dir = self.path_guard.ensure_non_destructive_batch(
+                request.input_dir,
+                request.output_dir,
+            )
+            inspection = inspect_directory(src_dir, recursive=request.recursive)
+            image_paths = [Path(item.path) for item in inspection.images]
+            input_target = str(src_dir)
+
         if request.max_images is not None:
             image_paths = image_paths[: request.max_images]
         edits = preset.adjustments
@@ -107,7 +141,7 @@ class JobManager:
 
         return self._enqueue(
             kind="batch",
-            input_target=str(src_dir),
+            input_target=input_target,
             output_dir=dst_dir,
             image_paths=image_paths,
             preset=preset,
@@ -117,20 +151,12 @@ class JobManager:
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
+        sources, output_dir = self._validate_explicit_image_paths(
+            [item.input_path for item in request.items],
+            request.output_dir,
+        )
         prepared: list[PreparedDeliveryItem] = []
-        destinations: set[str] = set()
-        for item in request.items:
-            source, output_dir = self.path_guard.ensure_non_destructive_file(
-                item.input_path, request.output_dir,
-            )
-            if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
-                raise ValueError(f"Unsupported image format: {source.suffix}")
-            if source.stem.casefold() in destinations:
-                raise ValueError(
-                    f"Duplicate output filename stem '{source.stem}'. "
-                    "Choose files with unique names to prevent overwriting exports and proofs."
-                )
-            destinations.add(source.stem.casefold())
+        for source, item in zip(sources, request.items, strict=True):
             recipe = item.recipe
             preset = resolve_preset(
                 recipe.preset,
