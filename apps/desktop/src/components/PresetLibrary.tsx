@@ -29,7 +29,7 @@ export function PresetLibrary({
   const [favoritesOnly, setFavoritesOnly] = useState(false);
   const [editorId, setEditorId] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [category, setCategory] = useState("Uncategorized");
+  const [category, setCategory] = useState("未分类");
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
   const [importing, setImporting] = useState(false);
@@ -45,7 +45,7 @@ export function PresetLibrary({
       setSaved(entries);
       return true;
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "Preset storage is full; export and remove unused presets.");
+      setError(problem instanceof Error ? problem.message : "预设存储空间已满，请导出并清理旧预设。");
       return false;
     }
   }
@@ -53,7 +53,7 @@ export function PresetLibrary({
   function openEditor(item?: SavedRecipe) {
     setEditorId(item?.id ?? "");
     setName(item?.name ?? "");
-    setCategory(item?.category ?? "Uncategorized");
+    setCategory(item?.category ?? "未分类");
     setError("");
     setStatus("");
   }
@@ -63,7 +63,7 @@ export function PresetLibrary({
     if (!title || editorId === null) return;
     const existing = saved.find((item) => item.id === editorId);
     if (saved.some((item) => item.id !== editorId && item.name.toLocaleLowerCase() === title.toLocaleLowerCase())) {
-      setError("A preset with this name already exists.");
+      setError("已存在同名预设，请更换名称。");
       return;
     }
     setSaving(true);
@@ -79,16 +79,16 @@ export function PresetLibrary({
         }
       }
       const item = existing ? {
-        ...existing, name: title, category: category.trim() || "Uncategorized",
+        ...existing, name: title, category: category.trim() || "未分类",
         updated_at: new Date().toISOString(),
       } : createSavedRecipe(title, recipe, { category, thumbnail });
       if (!commit(existing ? saved.map((entry) => entry.id === item.id ? item : entry) : [...saved, item])) return;
       setSelected(item.id);
       setEditorId(null);
-      setStatus((existing ? `Renamed “${item.name}”.` : `Saved “${item.name}”.`) +
-        (thumbnailFailed ? " Thumbnail unavailable; the complete recipe was saved." : ""));
+      setStatus((existing ? `已重命名为“${item.name}”。` : `已保存预设“${item.name}”。`) +
+        (thumbnailFailed ? " 缩略图暂不可用，完整参数已保存。" : ""));
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "Could not save this preset.");
+      setError(problem instanceof Error ? problem.message : "无法保存该预设。");
     } finally {
       setSaving(false);
     }
@@ -100,39 +100,52 @@ export function PresetLibrary({
     setStatus("");
     const pending: Array<{ name: string; category: string; favorite: boolean; thumbnail?: string; recipe: unknown }> = [];
     const problems: string[] = [];
-    if (files.length > 16) problems.push("Only the first 16 files were read; import smaller batches.");
+    if (files.length > 16) problems.push("单次最多读取前 16 个文件，其余请分批导入。");
     try {
       for (const file of files.slice(0, 16)) {
         try {
-          if (file.size > MAX_FILE_BYTES) throw new Error("Preset file exceeds the 16 MB limit.");
+          if (file.size > MAX_FILE_BYTES) throw new Error("预设文件超出 16 MB 限制。");
           const entries = parseRecipeBundle(await file.text());
-          if (pending.length + entries.length > 64) throw new Error("An import may contain at most 64 presets.");
+          if (pending.length + entries.length > 64) throw new Error("单次导入最多包含 64 个预设。");
           pending.push(...entries);
         } catch (problem) {
-          problems.push(`${file.name}: ${problem instanceof Error ? problem.message : "Invalid preset file"}`);
+          problems.push(`${file.name}: ${problem instanceof Error ? problem.message : "预设文件格式无效"}`);
         }
       }
       const additions: SavedRecipe[] = [];
+      let clearedNonPortableRefs = 0;
       for (const entry of pending) {
         try {
+          const hadColorRef = Boolean(
+            entry.recipe && typeof entry.recipe === "object" &&
+            (entry.recipe as { color_match?: { reference_path?: string } }).color_match?.reference_path?.trim(),
+          );
           const imported = await validateRecipe(entry.recipe);
+          if (hadColorRef && !imported.color_match) {
+            clearedNonPortableRefs += 1;
+          }
           additions.push(createSavedRecipe(
             uniquePresetName(entry.name, [...saved, ...additions]), imported, entry,
           ));
         } catch (problem) {
-          problems.push(`${entry.name}: ${problem instanceof Error ? problem.message : "Recipe validation failed"}`);
+          problems.push(`${entry.name}: ${problem instanceof Error ? problem.message : "预设参数校验失败"}`);
         }
       }
       if (additions.length) {
         if (!commit([...saved, ...additions])) return;
         setSelected(additions[0].id);
-        setStatus(`Imported ${additions.length} preset${additions.length === 1 ? "" : "s"}.`);
+        setStatus(
+          `已成功导入 ${additions.length} 个预设。` +
+          (clearedNonPortableRefs > 0
+            ? `（已清除 ${clearedNonPortableRefs} 项不可用的跨机参考图路径，请在仿色面板重新选择本地参考图）`
+            : ""),
+        );
         if (additions.length === 1) onApply(additions[0].recipe, `Preset: ${additions[0].name}`);
       }
       if (problems.length) {
-        setError(`${problems.length} item${problems.length === 1 ? "" : "s"} skipped. ${problems[0]}`);
+        setError(`已跳过 ${problems.length} 项：${problems[0]}`);
       } else if (!additions.length) {
-        setError("No presets were imported.");
+        setError("未导入任何预设。");
       }
     } finally {
       setImporting(false);
@@ -148,7 +161,7 @@ export function PresetLibrary({
     link.download = `${title.replace(/[<>:"/\\|?*]/g, "_").slice(0, 80)}.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setStatus(`Exported ${entries.length} preset${entries.length === 1 ? "" : "s"}${includeLocalMasks ? " with local masks" : ""}.`);
+    setStatus(`已导出 ${entries.length} 个预设${includeLocalMasks ? "（含局部画笔蒙版）" : ""}。`);
   }
 
   function exportCurrent() {
@@ -161,12 +174,12 @@ export function PresetLibrary({
 
   function duplicate(item: SavedRecipe) {
     try {
-      const copy = createSavedRecipe(uniquePresetName(`${item.name} copy`, saved), item.recipe, item);
+      const copy = createSavedRecipe(uniquePresetName(`${item.name} 副本`, saved), item.recipe, item);
       commit([...saved, copy]);
       setSelected(copy.id);
-      setStatus(`Duplicated “${item.name}”.`);
+      setStatus(`已复制预设“${item.name}”。`);
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "Could not duplicate this preset.");
+      setError(problem instanceof Error ? problem.message : "无法复制该预设。");
     }
   }
 
@@ -180,43 +193,43 @@ export function PresetLibrary({
   return (
     <div className="preset-library">
       <div className="preset-actions">
-        <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor()}>Save preset</button>
+        <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor()}>保存预设</button>
         <button type="button" className="link-btn" disabled={busy} onClick={() => fileInput.current?.click()}>
-          {importing ? "Importing…" : "Import"}
+          {importing ? "正在导入…" : "导入"}
         </button>
-        <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>Export</button>
+        <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>导出</button>
         <button type="button" className="link-btn" disabled={busy || !saved.length}
-          onClick={() => download(saved, "portrait-craft-presets")}>Export all</button>
+          onClick={() => download(saved, "portrait-craft-presets")}>导出全部</button>
       </div>
       <input ref={fileInput} type="file" accept=".json,application/json" multiple hidden
         onChange={(event) => { if (event.target.files?.length) void importFiles([...event.target.files]); }} />
       {editorId !== null && (
         <form className="preset-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="input-row">
-            <input aria-label="Preset name" placeholder="Preset name" value={name} maxLength={60}
+            <input aria-label="预设名称" placeholder="输入预设名称" value={name} maxLength={60}
               disabled={saving} onChange={(event) => setName(event.target.value)} />
             <button type="submit" className="btn btn-secondary" disabled={!name.trim() || saving}>
-              {saving ? "Saving…" : editorId ? "Rename" : "Save"}
+              {saving ? "保存中…" : editorId ? "重命名" : "保存"}
             </button>
-            <button type="button" className="link-btn" disabled={saving} onClick={() => setEditorId(null)}>Cancel</button>
+            <button type="button" className="link-btn" disabled={saving} onClick={() => setEditorId(null)}>取消</button>
           </div>
-          <input aria-label="Preset category" placeholder="Category (for example Wedding)" value={category}
+          <input aria-label="预设分组" placeholder="分组名称（如：婚礼外景）" value={category}
             maxLength={40} disabled={saving} onChange={(event) => setCategory(event.target.value)} />
         </form>
       )}
       {saved.length > 0 && (
         <details className="preset-catalog" open>
-          <summary>My presets <span>{saved.length}</span></summary>
+          <summary>我的预设 <span>{saved.length}</span></summary>
           <div className="preset-filters">
-            <input aria-label="Search presets" type="search" placeholder="Search presets" value={query}
+            <input aria-label="搜索预设" type="search" placeholder="搜索我的预设" value={query}
               onChange={(event) => setQuery(event.target.value)} />
-            <select aria-label="Preset category filter" value={categoryFilter}
+            <select aria-label="预设分类筛选" value={categoryFilter}
               onChange={(event) => setCategoryFilter(event.target.value)}>
-              <option value="all">All categories</option>
+              <option value="all">全部分类</option>
               {categories.map((item) => <option value={item} key={item}>{item}</option>)}
             </select>
             <label className="geometry-toggle"><input type="checkbox" checked={favoritesOnly}
-              onChange={(event) => setFavoritesOnly(event.target.checked)} /> Favorites</label>
+              onChange={(event) => setFavoritesOnly(event.target.checked)} /> 仅显示收藏</label>
           </div>
           <div className="saved-presets">
             {visible.map((item) => (
@@ -231,38 +244,38 @@ export function PresetLibrary({
                     <span><strong>{item.name}</strong><small>{item.category} · {item.recipe.preset}</small></span>
                   </button>
                   <button type="button" className={`preset-favorite ${item.favorite ? "active" : ""}`}
-                    aria-label={`${item.favorite ? "Remove" : "Add"} ${item.name} ${item.favorite ? "from" : "to"} favorites`}
+                    aria-label={`${item.favorite ? "取消收藏" : "收藏"} ${item.name}`}
                     aria-pressed={item.favorite} onClick={() => commit(saved.map((entry) => entry.id === item.id
                       ? { ...entry, favorite: !entry.favorite, updated_at: new Date().toISOString() } : entry))}>
                     <Star size={15} fill={item.favorite ? "currentColor" : "none"} />
                   </button>
                 </div>
                 {deleteId === item.id ? (
-                  <div className="preset-item-actions"><span>Delete this preset?</span>
+                  <div className="preset-item-actions"><span>确认删除该预设？</span>
                     <button type="button" className="link-btn text-warn" onClick={() => {
                       if (!commit(saved.filter((entry) => entry.id !== item.id))) return;
                       if (selected === item.id) setSelected("");
                       setDeleteId("");
-                      setStatus(`Deleted “${item.name}”. Original photos were not changed.`);
-                    }}>Delete</button>
-                    <button type="button" className="link-btn" onClick={() => setDeleteId("")}>Cancel</button>
+                      setStatus(`已删除预设“${item.name}”，原图不受影响。`);
+                    }}>确认删除</button>
+                    <button type="button" className="link-btn" onClick={() => setDeleteId("")}>取消</button>
                   </div>
                 ) : (
                   <div className="preset-item-actions">
-                    <button type="button" className="link-btn" onClick={() => openEditor(item)}>Rename</button>
-                    <button type="button" className="link-btn" onClick={() => duplicate(item)}>Duplicate</button>
-                    <button type="button" className="link-btn" onClick={() => setDeleteId(item.id)}>Delete</button>
+                    <button type="button" className="link-btn" onClick={() => openEditor(item)}>重命名</button>
+                    <button type="button" className="link-btn" onClick={() => duplicate(item)}>复制</button>
+                    <button type="button" className="link-btn" onClick={() => setDeleteId(item.id)}>删除</button>
                   </div>
                 )}
               </article>
             ))}
-            {!visible.length && <div className="empty-muted">No presets match these filters.</div>}
+            {!visible.length && <div className="empty-muted">暂无匹配的预设。</div>}
           </div>
         </details>
       )}
       <label className="geometry-toggle preset-mask-export"><input type="checkbox" checked={includeLocalMasks}
-        onChange={(event) => setIncludeLocalMasks(event.target.checked)} /> Include brush masks in exports</label>
-      {includeLocalMasks && <small className="person-hint">Local masks are image-specific; use only with matching compositions.</small>}
+        onChange={(event) => setIncludeLocalMasks(event.target.checked)} /> 导出包含局部画笔蒙版</label>
+      {includeLocalMasks && <small className="person-hint">局部画笔蒙版与构图位置绑定，仅建议用于构图一致的照片。</small>}
       {status && <div role="status" className="preset-status">{status}</div>}
       {error && <div role="alert" className="text-warn">{error}</div>}
     </div>

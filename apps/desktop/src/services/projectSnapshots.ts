@@ -6,6 +6,7 @@ import type {
   ProjectVersionSnapshot,
 } from "../types/project";
 import type { CullingState } from "./culling";
+import type { ImportScope } from "./delivery";
 import { normalizeRecipe } from "./recipes";
 import { createHistory } from "./useEditHistory";
 import type { ImageEditHistory } from "./workspace";
@@ -102,4 +103,21 @@ export function inspectionFromSnapshot(
     images,
     warnings: [],
   };
+}
+
+export function snapshotRestoreScope(snapshot: ProjectVersionSnapshot): {
+  importScope: ImportScope;
+  importedPaths: string[];
+} {
+  const seen = new Map<string, string>();
+  for (const image of snapshot.images) {
+    const cleaned = image.source_path.trim();
+    if (!cleaned) continue;
+    const key = projectPathKey(cleaned);
+    if (!seen.has(key)) seen.set(key, cleaned);
+  }
+  const importedPaths = [...seen.values()];
+  return importedPaths.length > 0
+    ? { importScope: "paths", importedPaths }
+    : { importScope: "folder", importedPaths: [] };
 }

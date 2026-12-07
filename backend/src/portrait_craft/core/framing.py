@@ -42,6 +42,53 @@ class Frame:
             image = image.crop(self.box)
         return image
 
+    def apply_oriented_only(self, image: Image.Image) -> Image.Image:
+        """Apply rotation and horizontal flip without center-aspect cropping (for pre-cropped ROIs)."""
+        if self.settings.rotation:
+            image = image.transpose(_ROTATIONS[self.settings.rotation])
+        if self.settings.flip_horizontal:
+            image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        return image
+
+    @property
+    def framed_size(self) -> tuple[int, int]:
+        left, top, right, bottom = self.box
+        return right - left, bottom - top
+
+    def unmap_framed_box(
+        self,
+        framed_box: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int]:
+        """Map a (left, top, right, bottom) rectangle in framed space back to source pixel bounds."""
+        f_left, f_top, f_right, f_bottom = self.box
+        fw, fh = f_right - f_left, f_bottom - f_top
+        fx0 = max(0, min(fw - 1, framed_box[0]))
+        fy0 = max(0, min(fh - 1, framed_box[1]))
+        fx1 = max(fx0 + 1, min(fw, framed_box[2]))
+        fy1 = max(fy0 + 1, min(fh, framed_box[3]))
+
+        ox0, oy0, ox1, oy1 = f_left + fx0, f_top + fy0, f_left + fx1, f_top + fy1
+        ow, oh = self.oriented_size
+        if self.settings.flip_horizontal:
+            ox0, ox1 = ow - ox1, ow - ox0
+
+        width, height = self.size
+        match self.settings.rotation:
+            case 90:
+                sx0, sy0, sx1, sy1 = oy0, height - ox1, oy1, height - ox0
+            case 180:
+                sx0, sy0, sx1, sy1 = width - ox1, height - oy1, width - ox0, height - oy0
+            case 270:
+                sx0, sy0, sx1, sy1 = width - oy1, ox0, width - oy0, ox1
+            case _:
+                sx0, sy0, sx1, sy1 = ox0, oy0, ox1, oy1
+
+        sx0 = max(0, min(width - 1, sx0))
+        sy0 = max(0, min(height - 1, sy0))
+        sx1 = max(sx0 + 1, min(width, sx1))
+        sy1 = max(sy0 + 1, min(height, sy1))
+        return sx0, sy0, sx1, sy1
+
     def _orient(self, x: int, y: int) -> tuple[int, int]:
         width, height = self.size
         match self.settings.rotation:

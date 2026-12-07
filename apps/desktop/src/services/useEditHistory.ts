@@ -1,6 +1,6 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { WorkbenchRecipe } from "../types/api";
-import { syncRecipeFields } from "./recipeSync";
+import { syncRecipeFields, undoSelectiveRecipeSync } from "./recipeSync";
 import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
 
@@ -57,10 +57,12 @@ export interface PhotoSyncRequest {
   targets: readonly string[];
   fields: SyncField[];
   defaultRecipe: WorkbenchRecipe;
+  childSafePresets?: ReadonlySet<string>;
 }
 
 export function syncPhotoHistories(histories: Histories, request: PhotoSyncRequest, now = new Date().toISOString()) {
-  const { sourcePath, sourceRecipe, targets, fields, defaultRecipe } = request;
+  const { sourcePath, sourceRecipe, targets, fields, defaultRecipe, childSafePresets } = request;
+  const syncOptions = childSafePresets ? { childSafePresets } : undefined;
   const source = histories[sourcePath];
   const recipe = source?.entries[source.index]?.recipe ?? sourceRecipe;
   const entries: RecipeSyncBatch["entries"] = [];
@@ -71,7 +73,7 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
     const saved = histories[path];
     const before = saved ?? createHistory(defaultRecipe, now);
     const previous = before.entries[before.index];
-    const synced = syncRecipeFields(previous.recipe, recipe, fields);
+    const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
     if (saved && synced === previous.recipe) continue;
     const updated = appendHistory(before, synced, "分项同步", now, false);
     next[path] = updated;
@@ -80,8 +82,14 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
   return entries.length ? { histories: next, batch: { sourcePath, fields, entries } } : { histories, batch: null };
 }
 
-export function undoPhotoSync(histories: Histories, batch: RecipeSyncBatch, now = new Date().toISOString()) {
+export function undoPhotoSync(
+  histories: Histories,
+  batch: RecipeSyncBatch,
+  now = new Date().toISOString(),
+  childSafePresets?: ReadonlySet<string>,
+) {
   const next = { ...histories };
+  const syncOptions = childSafePresets ? { childSafePresets } : undefined;
   let reverted = 0;
   let unavailable = 0;
   for (const { path, beforeId, afterId } of batch.entries) {
@@ -97,8 +105,13 @@ export function undoPhotoSync(histories: Histories, batch: RecipeSyncBatch, now 
       next[path] = jumpHistory(current, beforeIndex, now);
     } else {
       const active = current.entries[current.index].recipe;
-      const restored = syncRecipeFields(active, current.entries[beforeIndex].recipe,
-        batch.fields, current.entries[appliedIndex].recipe);
+      const restored = undoSelectiveRecipeSync(
+        active,
+        current.entries[beforeIndex].recipe,
+        batch.fields,
+        current.entries[appliedIndex].recipe,
+        syncOptions,
+      );
       if (restored === active) continue;
       next[path] = appendHistory(current, restored, "撤销分项同步", now, false);
     }
@@ -163,7 +176,10 @@ export function useEditHistory(
     });
   }, [key, replaceHistories]);
 
+  const lastChildSafePresetsRef = useRef<ReadonlySet<string> | undefined>(undefined);
+
   const syncSelected = useCallback((request: PhotoSyncRequest) => {
+    lastChildSafePresetsRef.current = request.childSafePresets;
     setState((current) => {
       const { histories, batch } = syncPhotoHistories(current.histories, request);
       return {
@@ -176,7 +192,9 @@ export function useEditHistory(
   const undoLastSync = useCallback(() => {
     setState((current) => {
       if (!current.lastSync) return current;
-      const { histories, reverted, unavailable } = undoPhotoSync(current.histories, current.lastSync);
+      const { histories, reverted, unavailable } = undoPhotoSync(
+        current.histories, current.lastSync, undefined, lastChildSafePresetsRef.current,
+      );
       const text = unavailable > 0
         ? `已撤销 ${reverted} 张照片的同步。${unavailable} 张照片的同步记录已失效。`
         : reverted > 0 ? `已撤销 ${reverted} 张照片的同步。` : "同步参数已修改或撤销。";

@@ -16,7 +16,11 @@ from portrait_craft.core.models import (
     ExportRecipe,
     SingleRetouchRequest,
 )
-from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, inspect_directory
+from portrait_craft.core.pipeline import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    inspect_directory,
+    inspect_paths,
+)
 from portrait_craft.core.presets import list_presets as core_list_presets
 from portrait_craft.core.security import PathGuard
 
@@ -41,6 +45,15 @@ class PortraitTools:
         """Inspect a folder read-only and return RAW/raster counts and file list."""
         resolved = self.path_guard.validate_readable_path(folder, must_exist=False)
         inspection = inspect_directory(resolved, recursive=recursive)
+        return inspection.model_dump(mode="json")
+
+    async def inspect_paths(self, paths: list[str], recursive: bool = False) -> dict[str, Any]:
+        """Inspect dropped files and/or folders read-only."""
+        resolved = [
+            self.path_guard.validate_readable_path(item, must_exist=True)
+            for item in paths
+        ]
+        inspection = inspect_paths(resolved, recursive=recursive)
         return inspection.model_dump(mode="json")
 
     async def list_presets(self) -> dict[str, Any]:

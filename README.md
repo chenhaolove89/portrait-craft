@@ -2,7 +2,7 @@
 
 Non-destructive, AI-assisted batch portrait retouching studio built around **PhotoCraft** (multi-layer PSD composition) and **darktable** (16-bit RAW development), featuring a Python 3.12 FastAPI + FastMCP backend, pluggable local/cloud compute providers, a unified tool registry shared between external MCP clients and an in-app AI agent, and a Tauri 2 + React 18 + TypeScript 3-tab desktop studio UI.
 
-For a full module inventory, API/MCP/CLI reference, model hook specification, and engineering boundaries, see the [Architecture & User Guide](docs/architecture-and-usage.md).
+For a full module inventory, API/MCP/CLI reference, model hook specification, and engineering boundaries, see the [Architecture & User Guide](docs/architecture-and-usage.md). For competitive benchmarking against commercial tools and the staged roadmap, see [Commercial Benchmark Roadmap](docs/commercial-benchmark-roadmap.md).
 
 ## Core Principles
 
@@ -17,7 +17,7 @@ For a full module inventory, API/MCP/CLI reference, model hook specification, an
 +------------------------------------------------------------------------------+
 |                  Tauri 2 + React 18 + TypeScript Desktop UI                  |
 |   图库 (Library): Import, Culling, Multi-Select Sync, Tether, Review, Collab |
-|   精修 (Edit):    Live/Split Canvas, 8 Tool Panels, Per-Face, Brush, Repair  |
+|   精修 (Edit):    1:1/200% WYSIWYG ROI, ITA Face Cards, Live ColorMatch, Shortcuts|
 |   交付 (Delivery): Batch & Selection Export, Color Match, Proofs, PSD        |
 +-----------------------------+--------------------------+---------------------+
                               | REST + WebSocket         | External MCP Clients
@@ -85,8 +85,8 @@ For a full module inventory, API/MCP/CLI reference, model hook specification, an
 
 ### Presets & 3-Tab Desktop Workbench (`apps/desktop`)
 - **Built-in Presets**: 8 presets ranging from lifelike restraint (`natural_family`, `natural_portrait`, `child_safe`, `backlit_warm`) to studio & commercial glamour (`cool_glow_portrait`, `vivid_portrait`, `studio_portrait`, `commercial_portrait` — featuring ITA-adaptive whitening, graduated dimple-safe wrinkle sculpting, makeup protection, crisp 80%+ pore grain, and subtle natural jawline slimming), plus **My presets** library and continuous workbench sliders (`skin_whitening`, `skin_tone_unify`, `fine_wrinkle_removal`, `smile_line_sculpt`, `skin_smoothing`, etc.).
-- **图库 (Library)**: Directory import (recursive + companion RAW tracking), ratings and keep/reject culling, Ctrl/Cmd/Shift multi-selection, **同步参数** selective parameter sync (with undo), **项目版本** snapshots, **联机热文件夹 (Tether)**, **客户协同选片 (/share/{token})**, and **多人协作** account/project sync.
-- **精修 (Edit)**: Original / Edited / **interactive wipe-split** / side-by-side comparison, hold-to-view original, 1:1 pixel zoom, luminance histogram, LRU preview cache (`_PreviewCacheEntry`), person selector, and 8 tool panels (**人像、美体、光影、色彩、画质、局部、祛瑕、构图**) covering global/subject/background/clothing grading, background blur, 5-point curve, 8-band HSL, `.cube` 3D LUT library, undoable source-space local brush masks, manual heal/clone repair strokes, and non-destructive crop/rotate/flip.
+- **图库 (Library)**: Directory or drag-and-drop file/folder import (`POST /inspect/paths`, recursive + companion RAW tracking), ratings and keep/reject culling, Ctrl/Cmd/Shift multi-selection, **批量同步参数** 5-category sync (with undo & direct enqueue to delivery), **项目版本** snapshots, **联机热文件夹 (Tether)**, **客户协同选片 (/share/{token})**, and **多人协作** account/project sync.
+- **精修 (Edit)**: Neutral `#141518` darkroom canvas, Original / Edited / **interactive wipe-split** / synced side-by-side comparison, hold-`\` view original, mouse-wheel zoom & `Space+drag` pan, **100% / 200% native-resolution WYSIWYG ROI preview** (`full_resolution_roi` + live `color_match` preview + LRU caching), **cropped face-avatar switcher + $\text{ITA}^\circ$ skin-tone diagnostics**, collapsible filmstrip with edited/rating badges, 6 accordion tool groups (Presets with 4 tier filters, Face Switcher, Skin & ITA Whitening, Wrinkles/Makeup/Details, Reshape with `child_safe` lock, Color Grading/Subject-Background-Clothing HSL/LUT/ColorMatch/Brushes/Framing), retoucher shortcut overlay (`?`), and double-click / amber-dot reset to the active preset baseline.
 - **交付 (Delivery)**: Batch queue and per-photo selection delivery (`--format jpg|png|tiff`, 8/16-bit, None/LZW/Deflate TIFF), PhotoCraft PSD handoff, **AI 仿色 (Reference Color Match)** with LAB Reinhard transfer, optional histogram matching, skin protection, and foreground/background **region-aware matching (`region_match`)**, plus SHA-256 **交付清单校验**.
 
 ### Batch Queue, Reference Color Matching & Engineering Boundaries

@@ -3,9 +3,27 @@
 from __future__ import annotations
 
 import ipaddress
+import ntpath
 import os
+import re
 from collections.abc import Iterable
 from pathlib import Path
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]{1,}:")
+
+
+def is_network_or_device_path(raw_path: str | Path) -> bool:
+    """Detect UNC shares, Windows device namespaces, and network URI schemes before OS resolution."""
+    text = str(raw_path).strip()
+    if not text:
+        return False
+    if _URL_SCHEME_RE.match(text):
+        return True
+    normalized = text.replace("/", "\\")
+    if normalized.startswith("\\\\") or normalized.startswith("\\??\\"):
+        return True
+    drive, _ = ntpath.splitdrive(normalized)
+    return drive.startswith("\\\\")
 
 
 def is_loopback_host(host: str) -> bool:
@@ -70,7 +88,16 @@ class PathGuard:
         """Expand and resolve a path including symlinks and relative segments."""
         if not str(raw_path).strip():
             raise PathSecurityError("Path must not be empty.")
-        return Path(raw_path).expanduser().resolve(strict=False)
+        if is_network_or_device_path(raw_path):
+            raise PathSecurityError(
+                "Network, UNC, and device paths are not permitted. Select a local file."
+            )
+        resolved = Path(raw_path).expanduser().resolve(strict=False)
+        if is_network_or_device_path(resolved):
+            raise PathSecurityError(
+                "Resolved target points to a network, UNC, or device path, which is not permitted."
+            )
+        return resolved
 
     def validate_read_path(
         self,

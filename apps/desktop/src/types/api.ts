@@ -205,6 +205,25 @@ export interface FaceRegion {
   height: number;
 }
 
+export interface PreviewCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type SkinToneTier = "very_light" | "light" | "intermediate" | "tan" | "brown" | "dark";
+
+export interface FaceDiagnostic {
+  face_index: number;
+  box: FaceRegion;
+  l_med: number;
+  ita_deg: number;
+  skin_tone_tier: SkinToneTier;
+  whitening_hint: string;
+  effective_whitening_gain: number;
+}
+
 export interface ColorMatchSettings {
   reference_path: string;
   strength: number;
@@ -235,9 +254,13 @@ export interface EditPreview {
   histogram: number[];
   faces: number;
   face_regions: FaceRegion[];
+  face_diagnostics?: FaceDiagnostic[];
   bodies: number;
   body_face_indices: Array<number | null>;
   source_size: [number, number];
+  framed_size?: [number, number];
+  roi_box?: [number, number, number, number] | null;
+  full_resolution_roi?: boolean;
   clothing_coverage: number | null;
   clothing_mask: string | null;
   portrait_mask?: string | null;

@@ -1,15 +1,37 @@
-import type { DeliveryItem, FolderInspection, WorkbenchRecipe } from "../types/api";
+import type { ComputeMode, DeliveryItem, FolderInspection, WorkbenchRecipe } from "../types/api";
 import { getCulling } from "./culling";
 import type { CullingState } from "./culling";
 import type { ImageEditHistory } from "./workspace";
 import { withoutManualEdits } from "./manualRepair";
 
+export const MAX_DELIVERY_ITEMS = 500;
 export type DeliveryRule = "selected" | "keep" | "fourPlus" | "five" | "all";
+export type ImportScope = "folder" | "paths";
 
 export interface DeliveryPlan {
   items: DeliveryItem[];
   savedRecipes: number;
   defaultRecipes: number;
+}
+
+export function buildBatchItemsFromImages(
+  images: FolderInspection["images"],
+  culling: CullingState,
+  recipe: WorkbenchRecipe,
+): DeliveryItem[] {
+  const sharedRecipe: WorkbenchRecipe = structuredClone({
+    ...recipe,
+    adjustments: withoutManualEdits(recipe.adjustments),
+  });
+  return images.map((image) => {
+    const entry = getCulling(culling, image.path);
+    return {
+      input_path: image.path,
+      recipe: sharedRecipe,
+      rating: entry.rating,
+      flag: entry.flag,
+    };
+  });
 }
 
 export function selectDeliveryImages<T extends { path: string }>(
@@ -52,4 +74,79 @@ export function buildDeliveryPlan(
     return { input_path: image.path, recipe, rating: entry.rating, flag: entry.flag };
   });
   return { items, savedRecipes, defaultRecipes: items.length - savedRecipes };
+}
+
+function fileStem(path: string): string {
+  const basename = path.split(/[\\/]/).pop() ?? path;
+  const dotIndex = basename.lastIndexOf(".");
+  return dotIndex > 0 ? basename.slice(0, dotIndex) : basename;
+}
+
+/** Detects colliding output filename stems across an entire multi-chunk delivery list. */
+export function findDuplicateOutputStem(items: readonly { input_path: string }[]): string | null {
+  const seen = new Set<string>();
+  for (const item of items) {
+    const stem = fileStem(item.input_path);
+    const normalized = stem.toLowerCase();
+    if (seen.has(normalized)) {
+      return stem;
+    }
+    seen.add(normalized);
+  }
+  return null;
+}
+
+/** Splits delivery exports into backend-accepted chunks without exceeding request limits. */
+export function chunkDeliveryItems<T>(
+  items: readonly T[],
+  maxItems: number = MAX_DELIVERY_ITEMS,
+): T[][] {
+  if (maxItems <= 0) {
+    throw new Error("Chunk size must be positive.");
+  }
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += maxItems) {
+    chunks.push(items.slice(i, i + maxItems));
+  }
+  return chunks;
+}
+
+/** Builds a batch retouch submission that preserves explicit file-list scope beyond delivery limits. */
+export function buildBatchPayload(params: {
+  importScope: ImportScope;
+  inputDir: string;
+  images: readonly { path: string }[];
+  outputDir: string;
+  recipe: WorkbenchRecipe;
+  computeMode: ComputeMode;
+  recursive: boolean;
+}): WorkbenchRecipe & {
+  input_dir: string;
+  input_paths?: string[];
+  output_dir: string;
+  compute_mode: ComputeMode;
+  recursive: boolean;
+} {
+  const { importScope, inputDir, images, outputDir, recipe, computeMode, recursive } = params;
+  const sanitizedRecipe: WorkbenchRecipe = {
+    ...recipe,
+    adjustments: withoutManualEdits(recipe.adjustments),
+  };
+  if (importScope === "paths") {
+    return {
+      ...sanitizedRecipe,
+      input_dir: inputDir,
+      input_paths: images.map((image) => image.path),
+      output_dir: outputDir,
+      compute_mode: computeMode,
+      recursive: false,
+    };
+  }
+  return {
+    ...sanitizedRecipe,
+    input_dir: inputDir,
+    output_dir: outputDir,
+    compute_mode: computeMode,
+    recursive,
+  };
 }

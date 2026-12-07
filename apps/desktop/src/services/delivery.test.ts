@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { updateCulling } from "./culling";
-import { buildDeliveryPlan, selectDeliveryImages } from "./delivery";
+import {
+  buildBatchItemsFromImages,
+  buildBatchPayload,
+  buildDeliveryPlan,
+  chunkDeliveryItems,
+  findDuplicateOutputStem,
+  MAX_DELIVERY_ITEMS,
+  selectDeliveryImages,
+} from "./delivery";
 import { makeRecipe } from "./testFixtures";
 import { createHistory, appendHistory } from "./useEditHistory";
 
@@ -49,5 +57,79 @@ describe("selection delivery", () => {
     expect(plan.items[1].recipe.adjustments.mask_corrections.skin).toHaveLength(0);
     plan.items[1].recipe.adjustments.color.exposure = -1;
     expect(fallback.adjustments.color.exposure).toBe(0.5);
+  });
+
+  it("preserves explicit multi-folder image paths for file-list batch export", () => {
+    const imported = [
+      { path: "D:\\ShootA\\one.jpg", filename: "one.jpg", is_raw: false },
+      { path: "E:\\ShootB\\two.cr3", filename: "two.cr3", is_raw: true },
+    ];
+    const culling = updateCulling({}, imported[0].path, { rating: 5, flag: "keep" });
+    const shared = makeRecipe(0.35);
+    shared.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.4, 0.4]] }];
+    shared.adjustments.mask_corrections.skin = [
+      { mode: "paint", size: 0.08, feather: 0.5, flow: 0.8, points: [[0.5, 0.5]] },
+    ];
+
+    const items = buildBatchItemsFromImages(imported, culling, shared);
+    expect(items.map((item) => item.input_path)).toEqual(["D:\\ShootA\\one.jpg", "E:\\ShootB\\two.cr3"]);
+    expect(items[0].rating).toBe(5);
+    expect(items[0].flag).toBe("keep");
+    expect(items[0].recipe.adjustments.color.exposure).toBe(0.35);
+    expect(items[0].recipe.adjustments.repairs).toEqual([]);
+    expect(items[0].recipe.adjustments.mask_corrections.skin).toEqual([]);
+    expect(shared.adjustments.repairs).toHaveLength(1);
+  });
+
+  it("submits explicit-scope batches beyond 500 items via input_paths and chunks large deliveries", () => {
+    const largeImport = Array.from({ length: 520 }, (_, i) => ({
+      path: `D:\\Shoot\\IMG_${String(i).padStart(4, "0")}.jpg`,
+      filename: `IMG_${String(i).padStart(4, "0")}.jpg`,
+      is_raw: false,
+    }));
+    const shared = makeRecipe(0.2);
+    shared.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.5, 0.5]] }];
+
+    const batchPayload = buildBatchPayload({
+      importScope: "paths",
+      inputDir: "D:\\Shoot",
+      images: largeImport,
+      outputDir: "D:\\Exports",
+      recipe: shared,
+      computeMode: "local",
+      recursive: true,
+    });
+    expect(batchPayload.input_paths).toHaveLength(520);
+    expect(batchPayload.recursive).toBe(false);
+    expect(batchPayload.adjustments.repairs).toEqual([]);
+
+    const folderPayload = buildBatchPayload({
+      importScope: "folder",
+      inputDir: "D:\\Shoot",
+      images: largeImport,
+      outputDir: "D:\\Exports",
+      recipe: shared,
+      computeMode: "local",
+      recursive: true,
+    });
+    expect(folderPayload.input_paths).toBeUndefined();
+    expect(folderPayload.recursive).toBe(true);
+
+    const deliveryItems = buildBatchItemsFromImages(largeImport, {}, shared);
+    const chunks = chunkDeliveryItems(deliveryItems);
+    expect(chunks).toHaveLength(2);
+    expect(chunks[0]).toHaveLength(MAX_DELIVERY_ITEMS);
+    expect(chunks[1]).toHaveLength(20);
+  });
+
+  it("detects output-stem collisions across chunks before submitting split deliveries", () => {
+    const multiChunk = Array.from({ length: 505 }, (_, i) => ({
+      input_path: `D:\\ShootA\\img_${String(i).padStart(4, "0")}.jpg`,
+    }));
+    expect(findDuplicateOutputStem(multiChunk)).toBeNull();
+
+    // Colliding stem in a later chunk (case-insensitive, cross-directory, different extension)
+    multiChunk[504] = { input_path: "/Volumes/ShootB/IMG_0003.CR3" };
+    expect(findDuplicateOutputStem(multiChunk)).toBe("IMG_0003");
   });
 });

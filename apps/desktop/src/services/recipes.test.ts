@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { EditSettings, WorkbenchRecipe } from "../types/api";
-import { clearFaceStrengths, normalizeRecipe, setFaceStrength } from "./recipes";
+import { clearFaceStrengthField, clearFaceStrengths, normalizeRecipe, setFaceStrength } from "./recipes";
 import { makeRecipe } from "./testFixtures";
 
 describe("per-person recipes", () => {
@@ -90,5 +90,14 @@ describe("per-person recipes", () => {
 
     const perFace = setFaceStrength(migrated, 0, "eye_bag_removal", 0.6);
     expect(perFace.face_edits[0].overrides.eye_bag_removal).toBe(0.6);
+  });
+
+  it("clears a single face strength override and drops empty face entries", () => {
+    let recipe = setFaceStrength(makeRecipe(), 0, "skin_whitening", 0.72);
+    recipe = setFaceStrength(recipe, 0, "eye_bag_removal", 0.35);
+    const trimmed = clearFaceStrengthField(recipe, 0, "skin_whitening");
+    expect(trimmed.face_edits[0].overrides).toEqual({ eye_bag_removal: 0.35 });
+    const emptied = clearFaceStrengthField(trimmed, 0, "eye_bag_removal");
+    expect(emptied.face_edits).toEqual([]);
   });
 });

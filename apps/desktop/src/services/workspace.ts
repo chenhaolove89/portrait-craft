@@ -1,4 +1,5 @@
 import type { ComputeMode, WorkbenchRecipe } from "../types/api";
+import type { ImportScope } from "./delivery";
 import { normalizeRecipe } from "./recipes";
 import { parseRecipeSyncBatch } from "./recipeSync";
 import type { RecipeSyncBatch } from "./recipeSync";
@@ -28,6 +29,8 @@ export interface PersistedWorkspace {
   output_dir: string;
   compute_mode: ComputeMode;
   preview_path: string;
+  import_scope?: ImportScope;
+  imported_paths?: string[];
   active_recipe: WorkbenchRecipe;
   histories: Record<string, ImageEditHistory>;
   last_sync?: RecipeSyncBatch;
@@ -91,6 +94,10 @@ export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
   const workspace = stored as Partial<PersistedWorkspace>;
   if (workspace.version !== 1 || !isRecipe(workspace.active_recipe)) return null;
   const lastSync = parseRecipeSyncBatch(workspace.last_sync);
+  const importedPaths = Array.isArray(workspace.imported_paths)
+    ? Array.from(new Set(workspace.imported_paths.filter((item): item is string => typeof item === "string" && !!item.trim())))
+    : [];
+  const hasExplicitPaths = workspace.import_scope === "paths" && importedPaths.length > 0;
   return {
     version: 1,
     input_dir: typeof workspace.input_dir === "string" ? workspace.input_dir : "",
@@ -99,10 +106,27 @@ export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
       ? workspace.compute_mode as ComputeMode
       : "local",
     preview_path: typeof workspace.preview_path === "string" ? workspace.preview_path : "",
+    ...(hasExplicitPaths ? { import_scope: "paths" as const, imported_paths: importedPaths } : {}),
     active_recipe: normalizeRecipe(workspace.active_recipe),
     histories: parseHistories(workspace.histories),
     ...(lastSync ? { last_sync: lastSync } : {}),
   };
+}
+
+export type WorkspaceRestoreAction =
+  | { kind: "paths"; paths: string[] }
+  | { kind: "folder"; folder: string }
+  | { kind: "none" };
+
+export function resolveWorkspaceRestoreAction(workspace: PersistedWorkspace | null): WorkspaceRestoreAction {
+  if (!workspace) return { kind: "none" };
+  if (workspace.import_scope === "paths" && workspace.imported_paths?.length) {
+    return { kind: "paths", paths: workspace.imported_paths };
+  }
+  if (workspace.input_dir) {
+    return { kind: "folder", folder: workspace.input_dir };
+  }
+  return { kind: "none" };
 }
 
 export function loadWorkspace(): PersistedWorkspace | null {

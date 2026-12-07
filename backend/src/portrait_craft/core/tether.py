@@ -43,6 +43,7 @@ class _Session:
     snapshot: TetherSession
     task: asyncio.Task[None] | None = None
     subscribers: set[asyncio.Queue[TetherUpdate]] = field(default_factory=set)
+    audit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class TetherManager:
@@ -136,7 +137,8 @@ class TetherManager:
             if self._copies:
                 await asyncio.gather(*list(self._copies.values()), return_exceptions=True)
             self._emit(session, "stopped", message="Capture session stopped.")
-            await asyncio.to_thread(self._audit, session, None, None)
+            async with session.audit_lock:
+                await asyncio.to_thread(self._audit, session, None, None)
         return session.snapshot.model_copy(deep=True)
 
     async def close(self) -> None:
@@ -187,10 +189,16 @@ class TetherManager:
         for queue in list(session.subscribers):
             queue.put_nowait(update)
 
-    def _audit(self, session: _Session, capture: TetherCapture | None, error: str | None) -> None:
+    def _audit(
+        self,
+        session: _Session,
+        capture: TetherCapture | None,
+        error: str | None,
+        snapshot: TetherSession | None = None,
+    ) -> None:
         path = self._audit_paths[session.snapshot.session_id]
         document = json.loads(path.read_text(encoding="utf-8"))
-        document["session"] = session.snapshot.model_dump(mode="json")
+        document["session"] = (snapshot or session.snapshot).model_dump(mode="json")
         if capture is not None:
             document["captures"].append(capture.model_dump(mode="json"))
         if error is not None:
@@ -232,10 +240,13 @@ class TetherManager:
             raise
         except Exception as exc:
             session = self._sessions[session_id]
-            session.snapshot.status = "error"
-            session.snapshot.last_error = str(exc)
+            async with session.audit_lock:
+                next_snapshot = session.snapshot.model_copy(
+                    update={"status": "error", "last_error": str(exc)},
+                )
+                await asyncio.to_thread(self._audit, session, None, str(exc), next_snapshot)
+                session.snapshot = next_snapshot
             self._emit(session, "error", message=str(exc))
-            await asyncio.to_thread(self._audit, session, None, str(exc))
 
     async def _import(self, session_id: str, source: Path) -> None:
         session = self._sessions[session_id]
@@ -279,13 +290,25 @@ class TetherManager:
                 is_raw=validated.suffix.lower() in SUPPORTED_RAW_EXTENSIONS,
                 captured_at=datetime.now(UTC),
             )
-            session.snapshot.captured_count += 1
-            await asyncio.to_thread(self._audit, session, capture, None)
+            # Persist the audit file before advancing the visible session counters.
+            async with session.audit_lock:
+                next_snapshot = session.snapshot.model_copy(
+                    update={"captured_count": session.snapshot.captured_count + 1},
+                )
+                await asyncio.to_thread(self._audit, session, capture, None, next_snapshot)
+                session.snapshot = next_snapshot
             self._emit(session, "capture", capture=capture, message=f"Captured {validated.name}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            session.snapshot.failed_count += 1
-            session.snapshot.last_error = f"{source.name}: {exc}"
-            await asyncio.to_thread(self._audit, session, None, str(exc))
-            self._emit(session, "error", message=session.snapshot.last_error)
+            error_message = f"{source.name}: {exc}"
+            async with session.audit_lock:
+                next_snapshot = session.snapshot.model_copy(
+                    update={
+                        "failed_count": session.snapshot.failed_count + 1,
+                        "last_error": error_message,
+                    },
+                )
+                await asyncio.to_thread(self._audit, session, None, str(exc), next_snapshot)
+                session.snapshot = next_snapshot
+            self._emit(session, "error", message=error_message)

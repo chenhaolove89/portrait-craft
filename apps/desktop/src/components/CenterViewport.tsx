@@ -1,16 +1,34 @@
-import { useEffect, useRef, useState } from "react";
-import type { CSSProperties, PointerEvent as ReactPointerEvent, SyntheticEvent } from "react";
-import { Eye, Image as ImageIcon, MoveHorizontal, RefreshCw, Users, Zap } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
+import { Eye, Hand, Image as ImageIcon, MoveHorizontal, RefreshCw, ScanFace, Users, Zap } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
+import { parseDroppedUriList } from "../services/fileDrop";
+import { resolveBrushCanvasActive } from "../services/local";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
-import type { BrushStroke, EditPreview, Framing, SourcePoint, WorkbenchRecipe } from "../types/api";
+import {
+  clampPan,
+  computeFitScale,
+  computeVisibleCropRect,
+  isCropContainedInRoi,
+  resolveEffectiveScale,
+} from "../services/viewport";
+import type { ViewportSize, ZoomMode } from "../services/viewport";
+import type {
+  BrushStroke,
+  EditPreview,
+  Framing,
+  PreviewCropRect,
+  SourcePoint,
+  WorkbenchRecipe,
+} from "../types/api";
 import { LocalMaskCanvas } from "./LocalMaskCanvas";
 import type { LocalEditorState } from "./LocalBrushControls";
 
 interface CenterViewportProps {
   sourcePath: string;
   editPreview: EditPreview | null;
+  fitPreview: EditPreview | null;
   renderedFraming: Framing;
   previewBusy: boolean;
   previewCurrent: boolean;
@@ -18,6 +36,14 @@ interface CenterViewportProps {
   livePreview: boolean;
   onLivePreview: (enabled: boolean) => void;
   onPreview: () => void;
+  zoomMode: ZoomMode;
+  onZoomMode: (mode: ZoomMode) => void;
+  holdingBefore: boolean;
+  onHoldingBefore: (holding: boolean) => void;
+  panKeyActive: boolean;
+  onRequestRoi: (cropRect: PreviewCropRect) => void;
+  onDropFiles: (paths: string[], rawFiles?: File[]) => void;
+  isDraggingOver?: boolean;
   recipe: WorkbenchRecipe;
   localEditorState: LocalEditorState;
   showClothingMask: boolean;
@@ -30,33 +56,97 @@ interface CenterViewportProps {
 }
 
 const VIEWS = [
-  ["before", "原图"],
   ["after", "效果"],
+  ["before", "原图"],
   ["split", "卷帘"],
-  ["compare", "并排"],
+  ["compare", "双屏"],
 ] as const;
 
-function sizeToFit(event: SyntheticEvent<HTMLImageElement>) {
-  const photo = event.currentTarget;
-  photo.style.setProperty("--photo-ratio", String(photo.naturalWidth / photo.naturalHeight));
-}
-
 export function CenterViewport({
-  sourcePath, editPreview, renderedFraming, previewBusy, previewCurrent, previewReady,
-  livePreview, onLivePreview, onPreview, recipe, localEditorState, showClothingMask,
-  onLocalStroke, repairEditor, onRepairStroke, onPickCloneSource, selectedFace, onSelectFace,
+  sourcePath,
+  editPreview,
+  fitPreview,
+  renderedFraming,
+  previewBusy,
+  previewCurrent,
+  previewReady,
+  livePreview,
+  onLivePreview,
+  onPreview,
+  zoomMode,
+  onZoomMode,
+  holdingBefore,
+  onHoldingBefore,
+  panKeyActive,
+  onRequestRoi,
+  onDropFiles,
+  isDraggingOver = false,
+  recipe,
+  localEditorState,
+  showClothingMask,
+  onLocalStroke,
+  repairEditor,
+  onRepairStroke,
+  onPickCloneSource,
+  selectedFace,
+  onSelectFace,
 }: CenterViewportProps) {
   const [view, setView] = useState<(typeof VIEWS)[number][0]>("after");
-  const [actualSize, setActualSize] = useState(false);
   const [wipePercent, setWipePercent] = useState(50);
-  const [holdingBefore, setHoldingBefore] = useState(false);
+  const [showFaceOverlay, setShowFaceOverlay] = useState(true);
+  const [customScale, setCustomScale] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [domDragOver, setDomDragOver] = useState(false);
+  const [paneSize, setPaneSize] = useState<ViewportSize>({ width: 900, height: 640 });
+
+  const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
+  const primaryPaneRef = useRef<HTMLDivElement | null>(null);
+  const attachPrimaryPane = useCallback((node: HTMLDivElement | null) => {
+    primaryPaneRef.current = node;
+    setPaneElement((current) => (current === node ? current : node));
+  }, []);
   const splitWrapRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
+  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const lastRoiRequestKey = useRef("");
+  const onRequestRoiRef = useRef(onRequestRoi);
+  onRequestRoiRef.current = onRequestRoi;
+
+  const basePreview = fitPreview ?? editPreview;
+  const framedSize: [number, number] = useMemo(() => {
+    if (editPreview?.framed_size && editPreview.framed_size[0] > 0) return editPreview.framed_size;
+    if (fitPreview?.framed_size && fitPreview.framed_size[0] > 0) return fitPreview.framed_size;
+    if (basePreview?.source_size && basePreview.source_size[0] > 0) return basePreview.source_size;
+    return [1440, 960];
+  }, [basePreview, editPreview, fitPreview]);
 
   useEffect(() => {
-    setActualSize(false);
     setWipePercent(50);
+    setPan({ x: 0, y: 0 });
+    lastRoiRequestKey.current = "";
   }, [sourcePath]);
+
+  useEffect(() => {
+    if (zoomMode === "fit") {
+      setPan({ x: 0, y: 0 });
+    }
+  }, [zoomMode]);
+
+  useEffect(() => {
+    const node = paneElement;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const updateSize = () => {
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setPaneSize({ width: rect.width, height: rect.height });
+      }
+    };
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [paneElement]);
 
   const { tool } = repairEditor;
   const localLayer = recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId);
@@ -65,22 +155,86 @@ export function CenterViewport({
   const repairActive = tool !== null;
   const hairline = recipe.adjustments.facial_details.flyaway_removal;
   const repairCount = mask
-    ? recipe.adjustments.mask_corrections[mask].length : recipe.adjustments.repairs.length;
+    ? recipe.adjustments.mask_corrections[mask].length
+    : recipe.adjustments.repairs.length;
   const canRepair = repairActive && repairCount < 64 &&
-    (!mask || !!editPreview?.faces) && (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
+    (!mask || !!basePreview?.faces) && (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
     if (localActive || tool) setView("after");
   }, [localActive, tool]);
 
-  const effectiveView = holdingBefore && editPreview ? "before" : view;
-  const showingBefore = !editPreview || effectiveView === "before";
-  const comparing = !!editPreview && effectiveView === "compare";
-  const splitting = !!editPreview && effectiveView === "split";
+  const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
+  const effectiveScale = useMemo(
+    () => resolveEffectiveScale(zoomMode, customScale, framedSize, paneSize),
+    [customScale, framedSize, paneSize, zoomMode],
+  );
+  const clampedPan = useMemo(
+    () => clampPan(pan.x, pan.y, framedSize, effectiveScale, paneSize),
+    [effectiveScale, framedSize, pan.x, pan.y, paneSize],
+  );
+  const visibleCropRect = useMemo(
+    () => computeVisibleCropRect(framedSize, paneSize, effectiveScale, clampedPan.panX, clampedPan.panY),
+    [clampedPan.panX, clampedPan.panY, effectiveScale, framedSize, paneSize],
+  );
+
+  const highResActive = zoomMode === "100" || zoomMode === "200" || (zoomMode === "custom" && effectiveScale >= Math.max(0.62, fitScale * 1.45));
+  const roiReady = Boolean(
+    editPreview?.full_resolution_roi &&
+      editPreview.roi_box &&
+      isCropContainedInRoi(visibleCropRect, framedSize, editPreview.roi_box),
+  );
+
+  useEffect(() => {
+    lastRoiRequestKey.current = "";
+  }, [basePreview?.after, previewCurrent]);
+
+  useEffect(() => {
+    if (!sourcePath || !highResActive || !basePreview || !previewCurrent) return;
+    if (roiReady) return;
+    const reqKey = JSON.stringify([
+      sourcePath,
+      basePreview.after.slice(-48),
+      Math.round(visibleCropRect.x * 200),
+      Math.round(visibleCropRect.y * 200),
+      Math.round(visibleCropRect.width * 200),
+      Math.round(visibleCropRect.height * 200),
+      zoomMode,
+    ]);
+    if (reqKey === lastRoiRequestKey.current) return;
+    const timer = window.setTimeout(() => {
+      lastRoiRequestKey.current = reqKey;
+      onRequestRoiRef.current(visibleCropRect);
+    }, 110);
+    return () => window.clearTimeout(timer);
+  }, [basePreview, highResActive, previewCurrent, roiReady, sourcePath, visibleCropRect, zoomMode]);
+
+  const effectiveView = holdingBefore && basePreview ? "before" : view;
+  const showingBefore = !basePreview || effectiveView === "before";
+  const comparing = !!basePreview && effectiveView === "compare";
+  const splitting = !!basePreview && effectiveView === "split";
   const filename = sourcePath.split(/[\\/]/).pop() || sourcePath;
-  const source = editPreview
-    ? (showingBefore ? editPreview.before : editPreview.after)
-    : sourcePath ? getPreviewUrl(sourcePath) : null;
+
+  const fallbackSource = sourcePath ? getPreviewUrl(sourcePath) : null;
+  const baseBeforeSrc = basePreview?.before ?? fallbackSource;
+  const baseAfterSrc = basePreview?.after ?? fallbackSource;
+  const activeRoiBox = editPreview?.full_resolution_roi ? editPreview.roi_box : null;
+
+  const dispW = Math.max(1, Math.round(framedSize[0] * effectiveScale));
+  const dispH = Math.max(1, Math.round(framedSize[1] * effectiveScale));
+  const stageTransformStyle: CSSProperties = {
+    width: `${dispW}px`,
+    height: `${dispH}px`,
+    transform: `translate3d(${Math.round(clampedPan.panX)}px, ${Math.round(clampedPan.panY)}px, 0)`,
+  };
+  const roiOverlayStyle: CSSProperties | null = activeRoiBox
+    ? {
+        left: `${(activeRoiBox[0] / framedSize[0]) * 100}%`,
+        top: `${(activeRoiBox[1] / framedSize[1]) * 100}%`,
+        width: `${(activeRoiBox[2] / framedSize[0]) * 100}%`,
+        height: `${(activeRoiBox[3] / framedSize[1]) * 100}%`,
+      }
+    : null;
 
   function updateWipeFromClientX(clientX: number) {
     const rect = splitWrapRef.current?.getBoundingClientRect();
@@ -90,6 +244,7 @@ export function CenterViewport({
   }
 
   function handleSplitPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (panKeyActive) return;
     draggingSplit.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
     updateWipeFromClientX(event.clientX);
@@ -108,80 +263,298 @@ export function CenterViewport({
     }
   }
 
+  function handlePaneWheel(event: ReactWheelEvent<HTMLDivElement>) {
+    if (!sourcePath || !basePreview) return;
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const pointerX = event.clientX - (rect.left + rect.width * 0.5);
+    const pointerY = event.clientY - (rect.top + rect.height * 0.5);
+    const factor = Math.exp(-event.deltaY * 0.0014);
+    const nextScale = Math.max(Math.min(fitScale * 0.5, 0.25), Math.min(4, effectiveScale * factor));
+    const ratio = nextScale / effectiveScale;
+    const nextPanX = pointerX - (pointerX - clampedPan.panX) * ratio;
+    const nextPanY = pointerY - (pointerY - clampedPan.panY) * ratio;
+
+    if (Math.abs(nextScale - fitScale) / Math.max(0.05, fitScale) < 0.04 && factor < 1) {
+      onZoomMode("fit");
+      setPan({ x: 0, y: 0 });
+    } else {
+      onZoomMode("custom");
+      setCustomScale(nextScale);
+      const bounded = clampPan(nextPanX, nextPanY, framedSize, nextScale, paneSize);
+      setPan({ x: bounded.panX, y: bounded.panY });
+    }
+  }
+
+  const canDragPan = panKeyActive || (zoomMode !== "fit" && !localActive && !repairActive);
+
+  function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0 && event.button !== 1) return;
+    const target = event.target as HTMLElement;
+    if (target.closest("button, .split-divider")) return;
+    if (!canDragPan && event.button !== 1) return;
+    if (splitting && !panKeyActive && event.button === 0) return;
+    event.preventDefault();
+    panDragRef.current = {
+      startX: event.clientX,
+      startY: event.clientY,
+      origPanX: clampedPan.panX,
+      origPanY: clampedPan.panY,
+    };
+    setIsPanning(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handlePanePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = panDragRef.current;
+    if (!drag) return;
+    const nextX = drag.origPanX + (event.clientX - drag.startX);
+    const nextY = drag.origPanY + (event.clientY - drag.startY);
+    const bounded = clampPan(nextX, nextY, framedSize, effectiveScale, paneSize);
+    setPan({ x: bounded.panX, y: bounded.panY });
+  }
+
+  function handlePanePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!panDragRef.current) return;
+    panDragRef.current = null;
+    setIsPanning(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function handleDrop(event: DragEvent<HTMLElement>) {
+    event.preventDefault();
+    setDomDragOver(false);
+    const paths: string[] = [];
+    const files = Array.from(event.dataTransfer.files ?? []);
+    for (const file of files) {
+      const withPath = (file as File & { path?: string }).path;
+      if (withPath) paths.push(withPath);
+    }
+    const uriList = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
+    if (paths.length === 0 && uriList) {
+      paths.push(...parseDroppedUriList(uriList));
+    }
+    onDropFiles(paths, files);
+  }
+
+  const zoomPercent = Math.round(effectiveScale * 100);
+  const showOverlayControls = previewReady && !comparing && !showingBefore && !!basePreview;
+
+  function renderLayerStack(kind: "before" | "after") {
+    const baseSrc = kind === "before" ? baseBeforeSrc : baseAfterSrc;
+    const roiSrc = kind === "before" ? editPreview?.before : editPreview?.after;
+    return (
+      <>
+        {baseSrc && (
+          <img
+            src={baseSrc}
+            alt={kind === "before" ? "原图预览" : "精修效果预览"}
+            className="viewer-photo viewer-base-photo"
+            draggable={false}
+          />
+        )}
+        {highResActive && activeRoiBox && roiSrc && roiOverlayStyle && (
+          <img
+            src={roiSrc}
+            alt={kind === "before" ? "原图 1:1 高清区域" : "精修 1:1 高清区域"}
+            className="viewer-roi-layer"
+            style={roiOverlayStyle}
+            draggable={false}
+          />
+        )}
+      </>
+    );
+  }
+
   return (
-    <section className="edit-viewer" aria-label="编辑画布">
+    <section
+      className={`edit-viewer ${domDragOver || isDraggingOver ? "is-drop-active" : ""}`}
+      aria-label="编辑画布"
+      onDragOver={(event) => {
+        event.preventDefault();
+        if (!domDragOver) setDomDragOver(true);
+      }}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+          setDomDragOver(false);
+        }
+      }}
+      onDrop={handleDrop}
+    >
       <header className="viewer-toolbar">
         <div className="viewer-file" title={sourcePath}>
           <strong>{filename || "未选中照片"}</strong>
           <div className="viewer-meta-chips">
-            {editPreview && <span className="meta-pill">{editPreview.source_size.join(" × ")}</span>}
-            {editPreview && editPreview.faces > 0 && (
+            {basePreview && <span className="meta-pill">{basePreview.source_size.join(" × ")}</span>}
+            {basePreview && basePreview.faces > 0 && (
               <span className="meta-pill meta-pill-accent">
-                <Users size={11} aria-hidden="true" />{editPreview.faces} 人
+                <Users size={11} aria-hidden="true" />{basePreview.faces} 人
+              </span>
+            )}
+            {basePreview && (
+              <span
+                className={`meta-pill roi-status-pill ${highResActive ? (roiReady ? "is-hd" : "is-loading") : ""}`}
+                title={highResActive ? "当前处于原生像素 ROI 渲染，毛孔与妆容和导出一致" : "适应屏幕全局预览"}
+              >
+                <span className="roi-dot" aria-hidden="true" />
+                {highResActive ? (roiReady ? "1:1 原生高清" : "高清渲染中") : "适应全局"}
               </span>
             )}
           </div>
         </div>
+
         <div className="viewer-tools">
           <div className="workbench-segments" role="group" aria-label="对比视图">
             {VIEWS.map(([key, label]) => (
-              <button type="button" key={key} aria-pressed={(editPreview ? view : "before") === key}
-                disabled={!sourcePath || (!editPreview && key !== "before") || ((localActive || repairActive) && (key === "split" || key === "compare"))}
-                onClick={() => setView(key)}>{label}</button>
+              <button
+                type="button"
+                key={key}
+                aria-pressed={(basePreview ? view : "before") === key}
+                disabled={
+                  !sourcePath ||
+                  (!basePreview && key !== "before") ||
+                  ((localActive || repairActive) && (key === "split" || key === "compare"))
+                }
+                onClick={() => setView(key)}
+              >
+                {label}
+              </button>
             ))}
           </div>
-          {editPreview && view !== "before" && (
+
+          {basePreview && view !== "before" && (
             <button
               type="button"
               className={`btn btn-secondary hold-compare-btn ${holdingBefore ? "active" : ""}`}
-              title="按住快速对比原图"
+              title="按住快速对比原图 (快捷键 \ )"
               aria-label="按住对比原图"
-              onPointerDown={() => setHoldingBefore(true)}
-              onPointerUp={() => setHoldingBefore(false)}
-              onPointerLeave={() => setHoldingBefore(false)}
-              onPointerCancel={() => setHoldingBefore(false)}
+              onPointerDown={() => onHoldingBefore(true)}
+              onPointerUp={() => onHoldingBefore(false)}
+              onPointerLeave={() => onHoldingBefore(false)}
+              onPointerCancel={() => onHoldingBefore(false)}
             >
-              <Eye size={13} /><span>原图</span>
+              <Eye size={13} /><span>对比原图</span>
             </button>
           )}
-          <div className="workbench-segments zoom-tools" role="group" aria-label="预览缩放">
-            <button type="button" aria-pressed={!actualSize || comparing} disabled={!source || comparing}
-              onClick={() => setActualSize(false)}>适应</button>
-            <button type="button" title="按预览图的实际像素显示" aria-pressed={actualSize && !comparing}
-              disabled={!source || comparing} onClick={() => setActualSize(true)}>1:1</button>
+
+          <div className="workbench-segments zoom-tools" role="group" aria-label="画布缩放">
+            <button
+              type="button"
+              aria-pressed={zoomMode === "fit"}
+              disabled={!basePreview}
+              title="适应屏幕 (快捷键 0)"
+              onClick={() => {
+                onZoomMode("fit");
+                setPan({ x: 0, y: 0 });
+              }}
+            >
+              适应
+            </button>
+            <button
+              type="button"
+              aria-pressed={zoomMode === "100"}
+              disabled={!basePreview}
+              title="100% 原生像素高清 ROI (快捷键 1)"
+              onClick={() => onZoomMode("100")}
+            >
+              100%
+            </button>
+            <button
+              type="button"
+              aria-pressed={zoomMode === "200"}
+              disabled={!basePreview}
+              title="200% 超清局部检视 (快捷键 2)"
+              onClick={() => onZoomMode("200")}
+            >
+              200%
+            </button>
+            {(zoomMode === "fit" || zoomMode === "custom") && (
+              <span className="zoom-readout" aria-label="当前缩放倍率">{zoomPercent}%</span>
+            )}
           </div>
-          <button type="button" className="btn btn-secondary live-toggle" aria-pressed={livePreview}
-            title="参数变动后自动刷新" onClick={() => onLivePreview(!livePreview)}>
+
+          <button
+            type="button"
+            className={`btn btn-secondary btn-icon ${showFaceOverlay ? "is-toggled" : ""}`}
+            aria-pressed={showFaceOverlay}
+            title="显示 / 隐藏人脸选区悬浮标记"
+            aria-label="人脸定位框开关"
+            disabled={!basePreview?.face_regions.length}
+            onClick={() => setShowFaceOverlay((v) => !v)}
+          >
+            <ScanFace size={14} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-secondary live-toggle"
+            aria-pressed={livePreview}
+            title="参数变动后自动刷新"
+            onClick={() => onLivePreview(!livePreview)}
+          >
             <Zap size={13} /><span>实时</span>
           </button>
-          <button type="button" className={`btn btn-secondary btn-icon ${previewBusy ? "is-spinning" : ""}`}
-            aria-label="刷新预览" title="刷新预览"
-            disabled={!sourcePath || previewBusy} onClick={onPreview}><RefreshCw size={14} /></button>
+
+          <button
+            type="button"
+            className={`btn btn-secondary btn-icon ${previewBusy ? "is-spinning" : ""}`}
+            aria-label="刷新预览"
+            title="刷新预览"
+            disabled={!sourcePath || previewBusy}
+            onClick={onPreview}
+          >
+            <RefreshCw size={14} />
+          </button>
         </div>
       </header>
 
-      {source ? (
-        <div className={`viewer-stage ${comparing ? "comparing" : ""}`} aria-busy={previewBusy}>
-          {comparing && (
-            <div className="viewer-pane">
-              <span className="viewer-image-label">原图</span>
-              <img className="viewer-photo" src={editPreview.before} alt="原图对照" onLoad={sizeToFit} draggable={false} />
+      {sourcePath ? (
+        <div
+          className={`viewer-stage ${comparing ? "comparing" : ""} ${canDragPan ? "can-pan" : ""} ${isPanning ? "is-panning" : ""}`}
+          aria-busy={previewBusy}
+        >
+          {comparing && basePreview && (
+            <div
+              className="viewer-pane viewer-pane-linked"
+              onWheel={handlePaneWheel}
+              onPointerDown={handlePanePointerDown}
+              onPointerMove={handlePanePointerMove}
+              onPointerUp={handlePanePointerUp}
+              onPointerCancel={handlePanePointerUp}
+            >
+              <span className="viewer-image-label">原图 · {zoomPercent}%</span>
+              <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
+                {renderLayerStack("before")}
+              </div>
             </div>
           )}
-          <div className={`viewer-pane ${actualSize && !comparing ? "actual-size" : ""}`}>
-            {comparing && <span className="viewer-image-label viewer-label-after">精修</span>}
-            {splitting && editPreview ? (
+
+          <div
+            ref={attachPrimaryPane}
+            className="viewer-pane viewer-pane-linked"
+            onWheel={handlePaneWheel}
+            onPointerDown={handlePanePointerDown}
+            onPointerMove={handlePanePointerMove}
+            onPointerUp={handlePanePointerUp}
+            onPointerCancel={handlePanePointerUp}
+          >
+            {comparing && <span className="viewer-image-label viewer-label-after">精修 · {zoomPercent}%</span>}
+            {splitting && basePreview ? (
               <div
                 ref={splitWrapRef}
-                className="preview-image-wrap split-curtain"
-                style={{ "--wipe": `${wipePercent}%` } as CSSProperties}
+                className="preview-image-wrap viewport-canvas-stage split-curtain"
+                style={{ ...stageTransformStyle, "--wipe": `${wipePercent}%` } as CSSProperties}
                 onPointerDown={handleSplitPointerDown}
                 onPointerMove={handleSplitPointerMove}
                 onPointerUp={handleSplitPointerUp}
                 onPointerCancel={handleSplitPointerUp}
               >
-                <img src={editPreview.after} alt="精修效果预览" className="viewer-photo" onLoad={sizeToFit} draggable={false} />
-                <img src={editPreview.before} alt="原图卷帘对比" className="viewer-photo split-before-layer" onLoad={sizeToFit} draggable={false} />
+                {renderLayerStack("after")}
+                <div className="split-before-clip" aria-hidden="true">
+                  {renderLayerStack("before")}
+                </div>
                 <span className="viewer-image-label">原图</span>
                 <span className="viewer-image-label viewer-label-after viewer-label-right">精修</span>
                 <div
@@ -193,68 +566,114 @@ export function CenterViewport({
                   aria-valuemax={100}
                   aria-valuenow={Math.round(wipePercent)}
                   onKeyDown={(event) => {
-                    if (event.key === "ArrowLeft") setWipePercent((v) => Math.max(0, v - 5));
-                    if (event.key === "ArrowRight") setWipePercent((v) => Math.min(100, v + 5));
+                    if (event.key === "ArrowLeft") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent((v) => Math.max(0, v - 5));
+                    }
+                    if (event.key === "ArrowRight") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent((v) => Math.min(100, v + 5));
+                    }
                   }}
                 >
                   <span className="split-handle"><MoveHorizontal size={14} aria-hidden="true" /></span>
                 </div>
               </div>
             ) : (
-              <div className="preview-image-wrap">
+              <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
                 {holdingBefore && <span className="viewer-image-label">原图</span>}
-                <img src={source} alt={showingBefore ? "原图预览" : "精修效果预览"}
-                  className="viewer-photo" onLoad={sizeToFit} draggable={false} />
-                {previewReady && !comparing && !showingBefore && editPreview && (
+                {renderLayerStack(showingBefore ? "before" : "after")}
+                {showOverlayControls && basePreview && (
                   <>
-                    {showClothingMask && !repairActive && editPreview.clothing_mask && (
-                      <img src={editPreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
+                    {showClothingMask && !repairActive && basePreview.clothing_mask && (
+                      <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
                     )}
                     {mask && repairEditor.showMask &&
-                      editPreview.portrait_mask_target === mask && editPreview.portrait_mask && (
-                      <img src={editPreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
-                    )}
-                    <LocalMaskCanvas key={tool ?? localLayer?.id ?? "local"}
-                      preview={editPreview} framing={renderedFraming}
+                      basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
+                        <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
+                      )}
+                    <LocalMaskCanvas
+                      key={tool ?? localLayer?.id ?? "local"}
+                      preview={basePreview}
+                      framing={renderedFraming}
                       strokes={!repairActive && localLayer?.visible ? localLayer.strokes : undefined}
                       opacity={repairActive ? 1 : localLayer?.opacity}
                       brush={repairActive ? repairEditor.brush : localEditorState.brush}
-                      active={repairActive ? canRepair : localActive && !!localLayer.visible && localLayer.strokes.length < 64}
+                      active={resolveBrushCanvasActive({
+                        panKeyActive,
+                        isPanning,
+                        repairActive,
+                        canRepair,
+                        localActive,
+                        localLayerVisible: !!localLayer?.visible,
+                        localStrokeCount: localLayer?.strokes.length ?? 0,
+                      })}
                       showMask={repairActive ? repairEditor.showMask : localEditorState.showMask}
                       cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                       onPickSource={tool === "clone" ? onPickCloneSource : undefined}
                       label={repairActive ? "手动修复画布" : "局部蒙版画布"}
                       onStroke={repairActive ? onRepairStroke : (stroke) => {
                         if (localLayer) onLocalStroke(localLayer.id, stroke);
-                      }} />
-                    {!localActive && !repairActive && editPreview.face_regions.map((region) => (
-                      <button type="button" key={region.face_index}
-                        className={`face-marker ${selectedFace === region.face_index ? "active" : ""}`}
+                      }}
+                    />
+                    {showFaceOverlay && !localActive && !repairActive && basePreview.face_regions.map((region) => (
+                      <div
+                        key={region.face_index}
+                        className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""}`}
                         style={{
-                          left: `${(region.x + region.width / 2) * 100}%`,
-                          top: `${(region.y + region.height * 0.14) * 100}%`,
+                          left: `${region.x * 100}%`,
+                          top: `${region.y * 100}%`,
+                          width: `${region.width * 100}%`,
+                          height: `${region.height * 100}%`,
                         }}
-                        title={`点击独立精修人物 ${region.face_index + 1}`}
-                        aria-label={`调节人物 ${region.face_index + 1}`}
-                        aria-pressed={selectedFace === region.face_index}
-                        onClick={() => onSelectFace(region.face_index)}>{region.face_index + 1}</button>
+                      >
+                        <button
+                          type="button"
+                          className={`face-marker ${selectedFace === region.face_index ? "active" : ""}`}
+                          title={`点击独立精修人物 ${region.face_index + 1}`}
+                          aria-label={`调节人物 ${region.face_index + 1}`}
+                          aria-pressed={selectedFace === region.face_index}
+                          onClick={() => onSelectFace(region.face_index)}
+                        >
+                          {region.face_index + 1}
+                        </button>
+                      </div>
                     ))}
                   </>
                 )}
               </div>
             )}
           </div>
-          {(previewBusy || (editPreview && !previewCurrent)) && (
+
+          {panKeyActive && (
+            <div className="viewer-pan-hint" role="status">
+              <Hand size={13} aria-hidden="true" /> 抓手模式 · 拖动平移画布
+            </div>
+          )}
+
+          {(previewBusy || (basePreview && !previewCurrent)) && (
             <div className="viewer-render-state" role="status">
               <span className={`render-pulse ${previewBusy ? "busy" : ""}`} aria-hidden="true" />
-              <span>{previewBusy ? "正在精修渲染…" : "参数已更新，待刷新"}</span>
+              <span>{previewBusy ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…") : "参数已更新，待刷新"}</span>
             </div>
           )}
         </div>
       ) : (
         <div className="library-empty">
           <div className="empty-icon-ring"><ImageIcon size={26} /></div>
-          <p>在图库双击或选一张照片开始精修</p>
+          <p>将照片或文件夹拖入此处，或在图库点击任意照片开始精修</p>
+        </div>
+      )}
+
+      {(domDragOver || isDraggingOver) && (
+        <div className="canvas-drop-overlay" aria-live="polite">
+          <div className="canvas-drop-card">
+            <ImageIcon size={28} />
+            <strong>松开立即导入照片 / 文件夹</strong>
+            <small>自动加载至底部胶片带 · 绝不修改任何原图文件</small>
+          </div>
         </div>
       )}
     </section>

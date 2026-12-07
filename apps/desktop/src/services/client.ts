@@ -10,6 +10,7 @@ import type {
   HealthReport,
   LutAsset,
   PresetConfig,
+  PreviewCropRect,
   TetherSession,
   TetherUpdate,
   WorkbenchRecipe,
@@ -121,8 +122,16 @@ export function inspectFolder(folder: string, recursive = false): Promise<Folder
   });
 }
 
+export function inspectPaths(paths: string[], recursive = false): Promise<FolderInspection> {
+  return requestJson<FolderInspection>("/inspect/paths", {
+    method: "POST",
+    body: JSON.stringify({ paths, recursive }),
+  });
+}
+
 export function submitBatchJob(params: WorkbenchRecipe & {
   input_dir: string;
+  input_paths?: string[];
   output_dir: string;
   compute_mode: ComputeMode;
   recursive: boolean;
@@ -148,12 +157,30 @@ export function verifyDelivery(jobId: string): Promise<DeliveryVerification> {
   return requestJson<DeliveryVerification>(`/deliveries/${encodeURIComponent(jobId)}/verify`);
 }
 
+export interface PreviewEditsOptions {
+  portraitMask?: PortraitMask;
+  cropRect?: PreviewCropRect;
+  fullResolutionRoi?: boolean;
+  signal?: AbortSignal;
+}
+
 export function previewEdits(
-  inputPath: string, recipe: WorkbenchRecipe, portraitMask?: PortraitMask,
+  inputPath: string,
+  recipe: WorkbenchRecipe,
+  options?: PortraitMask | PreviewEditsOptions,
 ): Promise<EditPreview> {
+  const opts: PreviewEditsOptions =
+    typeof options === "string" ? { portraitMask: options } : (options ?? {});
   return requestJson<EditPreview>("/edit/preview", {
     method: "POST",
-    body: JSON.stringify({ ...recipe, input_path: inputPath, portrait_mask: portraitMask }),
+    signal: opts.signal,
+    body: JSON.stringify({
+      ...recipe,
+      input_path: inputPath,
+      portrait_mask: opts.portraitMask,
+      crop_rect: opts.cropRect,
+      full_resolution_roi: opts.fullResolutionRoi ?? false,
+    }),
   });
 }
 

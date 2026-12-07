@@ -1,22 +1,32 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
   Cloud,
+  Copy,
   Cpu,
+  FileImage,
   FolderOpen,
+  Keyboard,
   Layers,
   LayoutGrid,
   PackageCheck,
+  Redo2,
+  RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Undo2,
   Upload,
   Workflow,
+  X,
 } from "lucide-react";
 import { ExportSettings } from "./EditWorkbench";
 import { PhotoThumbnail } from "./PhotoLibrary";
-import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
+import type { ComputeMode, FolderInspection, HealthReport, WorkbenchRecipe } from "../types/api";
 
 export type WorkbenchMode = "library" | "edit" | "delivery";
 
@@ -33,49 +43,413 @@ interface WorkbenchHeaderProps {
   onToggleAssistant: () => void;
   pendingJobs: number;
   offline: boolean;
+  health: HealthReport | null;
+  healthError: string | null;
+  onRefreshHealth: () => void;
+  currentFileLabel?: string;
+  resolutionLabel?: string;
+  colorSpaceLabel?: string;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
+  syncCount: number;
+  onOpenSync?: () => void;
+  onOpenShortcuts: () => void;
+  onOpenFiles: (paths: string[]) => void;
+  onOpenFolder: (folder: string) => void;
+  onNotice: (message: string) => void;
   action: ReactNode;
 }
 
 export function WorkbenchHeader({
-  mode, onMode, assistantOpen, onToggleAssistant, pendingJobs, offline, action,
+  mode,
+  onMode,
+  assistantOpen,
+  onToggleAssistant,
+  pendingJobs,
+  offline,
+  health,
+  healthError,
+  onRefreshHealth,
+  currentFileLabel,
+  resolutionLabel,
+  colorSpaceLabel,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
+  syncCount,
+  onOpenSync,
+  onOpenShortcuts,
+  onOpenFiles,
+  onOpenFolder,
+  onNotice,
+  action,
 }: WorkbenchHeaderProps) {
+  const [healthDialogOpen, setHealthDialogOpen] = useState(false);
+  const [quickOpenKind, setQuickOpenKind] = useState<"files" | "folder" | null>(null);
+  const [quickInput, setQuickInput] = useState("");
+  const healthDialogRef = useRef<HTMLDialogElement>(null);
+  const quickDialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const node = healthDialogRef.current;
+    if (!node) return;
+    if (healthDialogOpen && !node.open) node.showModal();
+    if (!healthDialogOpen && node.open) node.close();
+  }, [healthDialogOpen]);
+
+  useEffect(() => {
+    const node = quickDialogRef.current;
+    if (!node) return;
+    if (quickOpenKind && !node.open) node.showModal();
+    if (!quickOpenKind && node.open) node.close();
+  }, [quickOpenKind]);
+
+  async function handlePickFiles() {
+    if (isTauri()) {
+      try {
+        const selected = await open({
+          title: "选择人像照片",
+          directory: false,
+          multiple: true,
+          filters: [
+            {
+              name: "人像图像",
+              extensions: ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2"],
+            },
+          ],
+        });
+        const list = Array.isArray(selected) ? selected : selected ? [selected] : [];
+        if (list.length) onOpenFiles(list);
+        return;
+      } catch (error) {
+        onNotice(error instanceof Error ? error.message : "无法打开文件选择窗口。");
+      }
+    }
+    setQuickInput("");
+    setQuickOpenKind("files");
+  }
+
+  async function handlePickFolder() {
+    if (isTauri()) {
+      try {
+        const folder = await open({ title: "打开照片文件夹", directory: true, multiple: false });
+        if (typeof folder === "string" && folder) {
+          onOpenFolder(folder);
+          return;
+        }
+        return;
+      } catch (error) {
+        onNotice(error instanceof Error ? error.message : "无法打开文件夹选择窗口。");
+      }
+    }
+    setQuickInput("");
+    setQuickOpenKind("folder");
+  }
+
+  const localCompute = health?.compute?.local ?? {};
+  const missingLocalModels = [
+    localCompute.body_pose_model === false ? "pose_landmarker_full.task" : null,
+    localCompute.clothing_segmentation === false ? "selfie_multiclass_256x256.tflite" : null,
+  ].filter(Boolean) as string[];
+
   return (
-    <header className="workbench-header">
-      <div className="workbench-brand">
-        <span className="workbench-mark"><Layers size={17} aria-hidden="true" /></span>
-        <span className="brand-name">Portrait <strong>Craft</strong></span>
-        <span className="brand-tier">STUDIO</span>
-        <span
-          className={`header-dot ${offline ? "offline" : "online"}`}
-          title={offline ? "本地后端未连接" : "本地引擎已就绪"}
-          aria-hidden="true"
-        />
-      </div>
-      <nav className="workbench-nav" aria-label="工作区">
-        {MODES.map(([key, label, Icon]) => (
-          <button type="button" key={key} aria-current={mode === key ? "page" : undefined}
-            onClick={() => onMode(key)}>
-            <Icon size={14} aria-hidden="true" />
-            <span>{label}</span>
+    <>
+      <header className="workbench-header">
+        <div className="workbench-header-left">
+          <button
+            type="button"
+            className="workbench-brand-btn"
+            onClick={() => setHealthDialogOpen(true)}
+            title={offline ? "引擎未连接 · 点击查看诊断" : "查看引擎与模型健康状态"}
+          >
+            <span className="workbench-mark"><Layers size={16} aria-hidden="true" /></span>
+            <span className="brand-name">Portrait <strong>Craft</strong></span>
+            <span className="brand-tier">STUDIO</span>
+            <span
+              className={`header-dot ${offline ? "offline" : missingLocalModels.length ? "warn" : "online"}`}
+              aria-hidden="true"
+            />
           </button>
-        ))}
-      </nav>
-      <div className="workbench-header-actions">
-        {offline ? (
-          <span className="status-chip status-chip-warn" role="status">后端离线</span>
-        ) : pendingJobs > 0 && mode !== "delivery" && (
-          <button type="button" className="btn btn-secondary job-shortcut"
-            onClick={() => onMode("delivery")} title="查看导出队列">
-            <Workflow size={14} /><span>{pendingJobs} 进行中</span>
+
+          <nav className="workbench-nav" aria-label="工作区">
+            {MODES.map(([key, label, Icon]) => (
+              <button
+                type="button"
+                key={key}
+                aria-current={mode === key ? "page" : undefined}
+                onClick={() => onMode(key)}
+              >
+                <Icon size={14} aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div className="header-quick-open" role="group" aria-label="快速导入">
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => void handlePickFiles()}
+              title="打开单张或多张人像文件"
+            >
+              <FileImage size={13} /><span>打开文件</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              onClick={() => void handlePickFolder()}
+              title="打开整个拍摄文件夹"
+            >
+              <FolderOpen size={13} /><span>打开文件夹</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="workbench-header-center">
+          {currentFileLabel ? (
+            <div className="header-file-meta" title={currentFileLabel}>
+              <span className="header-file-name">{currentFileLabel}</span>
+              {resolutionLabel && <span className="header-meta-badge">{resolutionLabel}</span>}
+              {colorSpaceLabel && <span className="header-meta-badge subtle">{colorSpaceLabel}</span>}
+            </div>
+          ) : (
+            <span className="header-file-empty">拖入照片或文件夹即可开始精修</span>
+          )}
+        </div>
+
+        <div className="workbench-header-actions">
+          {offline ? (
+            <button
+              type="button"
+              className="status-chip status-chip-warn"
+              onClick={() => setHealthDialogOpen(true)}
+            >
+              后端离线
+            </button>
+          ) : pendingJobs > 0 && mode !== "delivery" ? (
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs job-shortcut"
+              onClick={() => onMode("delivery")}
+              title="查看导出队列"
+            >
+              <Workflow size={13} /><span>{pendingJobs} 进行中</span>
+            </button>
+          ) : null}
+
+          {mode === "edit" && (
+            <div className="header-history-group" role="group" aria-label="撤销与重做">
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                disabled={!canUndo}
+                onClick={onUndo}
+                title="撤销 (Ctrl+Z)"
+                aria-label="撤销"
+              >
+                <Undo2 size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                disabled={!canRedo}
+                onClick={onRedo}
+                title="重做 (Ctrl+Y)"
+                aria-label="重做"
+              >
+                <Redo2 size={14} />
+              </button>
+            </div>
+          )}
+
+          {mode === "edit" && onOpenSync && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={syncCount < 1}
+              onClick={onOpenSync}
+              title={syncCount > 0 ? `同步当前参数到选中的 ${syncCount} 张照片` : "在胶片带 Ctrl/Shift 多选照片后可同步参数"}
+            >
+              <Copy size={13} /><span>同步{syncCount > 0 ? ` (${syncCount})` : ""}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-icon"
+            onClick={onOpenShortcuts}
+            title="快捷键速查 (?)"
+            aria-label="快捷键速查"
+          >
+            <Keyboard size={14} />
           </button>
-        )}
-        <button type="button" className="btn btn-secondary assistant-toggle"
-          aria-pressed={assistantOpen} aria-controls="workbench-assistant" onClick={onToggleAssistant}>
-          <Sparkles size={14} /><span>AI 助手</span>
-        </button>
-        {action}
-      </div>
-    </header>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs assistant-toggle"
+            aria-pressed={assistantOpen}
+            aria-controls="workbench-assistant"
+            onClick={onToggleAssistant}
+          >
+            <Sparkles size={13} /><span>AI 助手</span>
+          </button>
+
+          {action}
+        </div>
+      </header>
+
+      {healthDialogOpen && (
+        <dialog
+          ref={healthDialogRef}
+          className="health-dialog"
+          aria-labelledby="health-dialog-title"
+          {...({ closedby: "any" } as Record<string, unknown>)}
+          onCancel={(event) => { event.preventDefault(); setHealthDialogOpen(false); }}
+        >
+          <div className="health-dialog-shell">
+            <header className="health-dialog-header">
+              <div className="health-dialog-title">
+                <Activity size={17} className="accent-icon" aria-hidden="true" />
+                <h1 id="health-dialog-title">本地引擎与模型状态</h1>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                onClick={() => setHealthDialogOpen(false)}
+                aria-label="关闭诊断窗口"
+              >
+                <X size={15} />
+              </button>
+            </header>
+
+            {healthError ? (
+              <div className="health-alert is-error">
+                <AlertTriangle size={16} aria-hidden="true" />
+                <div>
+                  <strong>后端服务未连接</strong>
+                  <p>{healthError}</p>
+                  <code>cd backend && uv run portrait-craft doctor</code>
+                </div>
+              </div>
+            ) : health ? (
+              <div className="health-grid">
+                <div className="health-summary-row">
+                  <span className="health-badge is-ok"><CheckCircle2 size={13} /> API v{health.version} 在线</span>
+                  <span className="health-badge">{health.mcp.tool_count} 个 MCP 工具已挂载</span>
+                </div>
+
+                <div className="health-tool-list">
+                  {[health.tools.photocraft, health.tools.darktable, health.tools.lightcraft].map((tool) => (
+                    <div key={tool.tool} className="health-tool-row">
+                      <span>{tool.tool}</span>
+                      <span className={tool.available ? "is-ok" : "is-warn"}>
+                        {tool.available ? (tool.version || "可用") : "未检测到"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="health-model-box">
+                  <strong>本地 AI 模型权重检查</strong>
+                  {missingLocalModels.length ? (
+                    <p className="health-hint-warn">
+                      缺少权重：{missingLocalModels.join("、")}。请放到 <code>backend/src/portrait_craft/models/</code> 后重试。
+                    </p>
+                  ) : (
+                    <p className="health-hint-ok">人像皮肤 / 姿态 / 人体分割模型均已就绪。</p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="field-hint">正在读取引擎自检信息…</p>
+            )}
+
+            <footer className="health-dialog-footer">
+              <button type="button" className="btn btn-secondary" onClick={onRefreshHealth}>
+                <RefreshCw size={14} /> 重新自检
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setHealthDialogOpen(false)}>
+                关闭
+              </button>
+            </footer>
+          </div>
+        </dialog>
+      )}
+
+      {quickOpenKind && (
+        <dialog
+          ref={quickDialogRef}
+          className="quick-open-dialog"
+          aria-labelledby="quick-open-title"
+          {...({ closedby: "any" } as Record<string, unknown>)}
+          onCancel={(event) => { event.preventDefault(); setQuickOpenKind(null); }}
+        >
+          <form
+            className="quick-open-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const trimmed = quickInput.trim();
+              if (!trimmed) return;
+              if (quickOpenKind === "folder") {
+                onOpenFolder(trimmed.replace(/^"(.*)"$/, "$1"));
+              } else {
+                const paths = trimmed
+                  .split(/\r?\n/)
+                  .map((line) => line.trim().replace(/^"(.*)"$/, "$1"))
+                  .filter(Boolean);
+                if (paths.length) onOpenFiles(paths);
+              }
+              setQuickOpenKind(null);
+            }}
+          >
+            <header className="health-dialog-header">
+              <h1 id="quick-open-title">
+                {quickOpenKind === "folder" ? "输入照片文件夹路径" : "输入照片文件路径"}
+              </h1>
+              <button
+                type="button"
+                className="btn btn-secondary btn-icon"
+                onClick={() => setQuickOpenKind(null)}
+                aria-label="关闭窗口"
+              >
+                <X size={15} />
+              </button>
+            </header>
+            <label className="field">
+              <span>{quickOpenKind === "folder" ? "本机文件夹完整路径" : "本机照片路径（可换行输入多张）"}</span>
+              {quickOpenKind === "folder" ? (
+                <input
+                  type="text"
+                  value={quickInput}
+                  placeholder="例如：D:\Photos\PortraitSession"
+                  onChange={(event) => setQuickInput(event.target.value)}
+                  autoFocus
+                />
+              ) : (
+                <textarea
+                  rows={4}
+                  value={quickInput}
+                  placeholder="每行粘贴一个本机照片路径"
+                  onChange={(event) => setQuickInput(event.target.value)}
+                  autoFocus
+                />
+              )}
+            </label>
+            <footer className="health-dialog-footer">
+              <button type="button" className="btn btn-secondary" onClick={() => setQuickOpenKind(null)}>
+                取消
+              </button>
+              <button type="submit" className="btn btn-primary" disabled={!quickInput.trim()}>
+                载入工作台
+              </button>
+            </footer>
+          </form>
+        </dialog>
+      )}
+    </>
   );
 }
 

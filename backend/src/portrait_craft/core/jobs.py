@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from portrait_craft.core.color import read_srgb
 from portrait_craft.core.delivery import (
     PreparedDeliveryItem,
     file_fingerprint,
@@ -30,13 +29,12 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.pipeline import (
     SUPPORTED_IMAGE_EXTENSIONS,
-    SUPPORTED_RASTER_EXTENSIONS,
     RetouchPipeline,
     inspect_directory,
 )
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathGuard
-from portrait_craft.retouch.color_match import PreparedColorMatch, prepare_color_match
+from portrait_craft.retouch.color_match import PreparedColorMatch
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "partial_failed", "failed", "cancelled"})
 
@@ -68,39 +66,42 @@ class JobManager:
             raise JobNotFoundError(f"Unknown job_id: {job_id}")
         return job.model_copy(deep=True)
 
-    def _prepare_color_match(
+    async def _prepare_color_match(
         self,
         settings: ColorMatchSettings | None,
     ) -> PreparedColorMatch | None:
-        if settings is None:
-            return None
-        reference_path = self.path_guard.validate_read_path(
-            settings.reference_path,
-            must_exist=True,
-            expect_dir=False,
+        return await self.pipeline.resolve_color_match(
+            settings,
+            include_write_roots=False,
+            allow_zero_strength=True,
         )
-        if reference_path.suffix.lower() not in SUPPORTED_RASTER_EXTENSIONS:
-            raise ValueError(f"Unsupported reference image format: {reference_path.suffix}")
-        normalized = settings.model_copy(update={"reference_path": str(reference_path)})
-        reference_image = read_srgb(reference_path)
-        reference_subject = None
-        if normalized.region_match:
-            import numpy as np
 
-            reference_subject = self.pipeline.local_compute.subject_masker.matte(
-                np.asarray(reference_image, dtype=np.uint8)
-            )
-        return prepare_color_match(
-            reference_image,
-            normalized,
-            reference_subject=reference_subject,
-        )
+    def _validate_explicit_image_paths(
+        self,
+        raw_paths: list[str],
+        output_dir_raw: str,
+    ) -> tuple[list[Path], Path]:
+        """Validate explicit input paths, formats, and colliding output stems."""
+        sources: list[Path] = []
+        destinations: set[str] = set()
+        resolved_out: Path | None = None
+        for raw_path in raw_paths:
+            source, output_dir = self.path_guard.ensure_non_destructive_file(raw_path, output_dir_raw)
+            if resolved_out is None:
+                resolved_out = output_dir
+            if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                raise ValueError(f"Unsupported image format: {source.suffix}")
+            if source.stem.casefold() in destinations:
+                raise ValueError(
+                    f"Duplicate output filename stem '{source.stem}'. "
+                    "Choose files with unique names to prevent overwriting exports and proofs."
+                )
+            destinations.add(source.stem.casefold())
+            sources.append(source)
+        assert resolved_out is not None
+        return sources, resolved_out
 
     async def submit_batch(self, request: BatchRequest) -> BatchJobStatus:
-        src_dir, dst_dir = self.path_guard.ensure_non_destructive_batch(
-            request.input_dir,
-            request.output_dir,
-        )
         preset = resolve_preset(
             request.preset,
             request.strength_overrides,
@@ -116,18 +117,31 @@ class JobManager:
         )
         self.pipeline.validate_export_preset(preset)
 
-        inspection = inspect_directory(src_dir, recursive=request.recursive)
-        image_paths = [Path(item.path) for item in inspection.images]
+        if request.input_paths is not None:
+            image_paths, dst_dir = self._validate_explicit_image_paths(
+                request.input_paths, request.output_dir,
+            )
+            src_dir: Path | None = None
+            input_target = f"{len(image_paths)} explicitly imported photos"
+        else:
+            src_dir, dst_dir = self.path_guard.ensure_non_destructive_batch(
+                request.input_dir,
+                request.output_dir,
+            )
+            inspection = inspect_directory(src_dir, recursive=request.recursive)
+            image_paths = [Path(item.path) for item in inspection.images]
+            input_target = str(src_dir)
+
         if request.max_images is not None:
             image_paths = image_paths[: request.max_images]
         edits = preset.adjustments
         if len(image_paths) > 1 and (edits.repairs or edits.mask_corrections.skin or edits.mask_corrections.hairline):
             raise ValueError("Individual repairs and mask corrections require a recipe for each photo.")
-        color_match = self._prepare_color_match(request.color_match)
+        color_match = await self._prepare_color_match(request.color_match)
 
         return self._enqueue(
             kind="batch",
-            input_target=str(src_dir),
+            input_target=input_target,
             output_dir=dst_dir,
             image_paths=image_paths,
             preset=preset,
@@ -137,20 +151,12 @@ class JobManager:
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
+        sources, output_dir = self._validate_explicit_image_paths(
+            [item.input_path for item in request.items],
+            request.output_dir,
+        )
         prepared: list[PreparedDeliveryItem] = []
-        destinations: set[str] = set()
-        for item in request.items:
-            source, output_dir = self.path_guard.ensure_non_destructive_file(
-                item.input_path, request.output_dir,
-            )
-            if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
-                raise ValueError(f"Unsupported image format: {source.suffix}")
-            if source.stem.casefold() in destinations:
-                raise ValueError(
-                    f"Duplicate output filename stem '{source.stem}'. "
-                    "Choose files with unique names to prevent overwriting exports and proofs."
-                )
-            destinations.add(source.stem.casefold())
+        for source, item in zip(sources, request.items, strict=True):
             recipe = item.recipe
             preset = resolve_preset(
                 recipe.preset,
@@ -167,7 +173,7 @@ class JobManager:
             )
             # Resolve missing assets and incompatible depth settings before starting a job.
             self.pipeline.validate_export_preset(preset)
-            self._prepare_color_match(recipe.color_match)
+            await self._prepare_color_match(recipe.color_match)
             prepared.append(PreparedDeliveryItem(source, preset, item))
 
         return self._enqueue(
@@ -209,7 +215,7 @@ class JobManager:
             create_proof=request.create_proof,
         )
         self.pipeline.validate_export_preset(preset)
-        color_match = self._prepare_color_match(request.color_match)
+        color_match = await self._prepare_color_match(request.color_match)
         return self._enqueue(
             kind="single",
             input_target=str(src_file),
@@ -373,7 +379,7 @@ class JobManager:
                 size, original_digest = await file_fingerprint(item.source_path)
                 manifest.items[index].source_size_bytes = size
                 manifest.items[index].source_sha256 = original_digest
-                color_match = self._prepare_color_match(item.request.recipe.color_match)
+                color_match = await self._prepare_color_match(item.request.recipe.color_match)
                 result = await self.pipeline.process_image(
                     source_path=item.source_path,
                     output_dir=output_dir,

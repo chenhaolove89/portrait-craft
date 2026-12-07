@@ -7,6 +7,7 @@ import {
   mergeProjectCulling,
   mergeProjectHistories,
   projectForFolder,
+  snapshotRestoreScope,
 } from "./projectSnapshots";
 import { createHistory } from "./useEditHistory";
 import { makeRecipe } from "./testFixtures";
@@ -113,5 +114,22 @@ describe("project version snapshots", () => {
       "http://127.0.0.1:8765/projects/project%20id/versions/version%2Fid/restore",
       { method: "POST", headers: { "Content-Type": "application/json" } },
     );
+  });
+
+  it("restores an explicit path scope from snapshot images so multi-folder and scoped batches match", () => {
+    const crossA = { ...image(), source_path: "D:\\ShootA\\one.jpg", filename: "one.jpg" };
+    const crossB = { ...image(makeRecipe(-0.2)), source_path: "E:\\ShootB\\two.cr3", filename: "two.cr3" };
+    const crossDup = { ...image(), source_path: "d:/shoota/one.jpg", filename: "one.jpg" };
+    const restored = snapshot([crossA, crossB, crossDup]);
+    restored.input_dir = "D:\\ShootA";
+
+    expect(snapshotRestoreScope(restored)).toEqual({
+      importScope: "paths",
+      importedPaths: ["D:\\ShootA\\one.jpg", "E:\\ShootB\\two.cr3"],
+    });
+    expect(snapshotRestoreScope(snapshot([]))).toEqual({
+      importScope: "folder",
+      importedPaths: [],
+    });
   });
 });

@@ -101,3 +101,31 @@ def test_local_float_editing_preserves_source_precision_and_untouched_samples() 
     assert output.dtype == np.float32
     np.testing.assert_array_equal(output[0, 0], source[0, 0])
     assert np.count_nonzero(np.rint(output * 65535).astype(np.uint16) % 257) > 1000
+
+
+def test_roi_local_mask_preserves_large_feathered_strokes_across_crop_boundary() -> None:
+    width, height = 1200, 900
+    strokes = [
+        BrushStroke(size=0.35, feather=1.0, flow=0.75, points=[(0.2, 0.25), (0.8, 0.75)]),
+        BrushStroke(size=0.18, feather=0.9, flow=0.5, mode="erase", points=[(0.45, 0.45), (0.65, 0.55)]),
+    ]
+    layer = _layer(strokes, exposure=0.45)
+    full_mask = rasterize_local_mask(layer, (width, height))
+
+    origin = (480, 360)
+    crop_size = (240, 240)
+    roi_mask = rasterize_local_mask(layer, (width, height), crop_size=crop_size, origin=origin)
+    expected_mask = full_mask[origin[1]:origin[1] + crop_size[1], origin[0]:origin[0] + crop_size[0]]
+    np.testing.assert_allclose(roi_mask, expected_mask, atol=1e-6)
+
+    rng = np.random.default_rng(7)
+    full_img = rng.uniform(0.15, 0.75, size=(height, width, 3)).astype(np.float32)
+    roi_img = full_img[origin[1]:origin[1] + crop_size[1], origin[0]:origin[0] + crop_size[0]].copy()
+    settings = EditSettings(local_adjustments=[layer])
+
+    full_out = apply_adjustments_float(full_img, settings, _never_segment)
+    roi_out = apply_adjustments_float(
+        roi_img, settings, _never_segment, reference_size=(width, height), origin=origin,
+    )
+    expected_out = full_out[origin[1]:origin[1] + crop_size[1], origin[0]:origin[0] + crop_size[0]]
+    np.testing.assert_allclose(roi_out, expected_out, atol=1e-6)

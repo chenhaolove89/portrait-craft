@@ -191,6 +191,21 @@ def associate_bodies_to_faces(
     return associations
 
 
+def body_tone_reference_faces(
+    faces: list[AnalyzedFace],
+    tone_strengths: list[float],
+    bodies: list[BodyPose] | None = None,
+) -> set[int]:
+    """Identify faces that serve as chroma/luma references for active body skin-tone matching."""
+    if not any(value > 0 for value in tone_strengths):
+        return set()
+    if bodies is None:
+        return {idx for idx, value in enumerate(tone_strengths) if value > 0}
+    sorted_bodies = sorted(bodies, key=lambda body: body.center_x)
+    associations = associate_bodies_to_faces(sorted_bodies, faces)
+    return {face_idx for face_idx in associations.values() if tone_strengths[face_idx] > 0}
+
+
 def normalized_body_landmarks(
     bodies: list[BodyPose],
     image_shape: tuple[int, ...],

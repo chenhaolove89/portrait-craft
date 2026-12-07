@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from portrait_craft.core.edit_settings import EditSettings, PortraitMask
 
@@ -164,10 +164,33 @@ class EditRecipe(BaseModel):
     face_edits: list[FaceEdit] = Field(default_factory=list, max_length=32)
 
 
+class PreviewCropRect(BaseModel):
+    """Normalized viewport crop inside the framed image space for full-res ROI rendering."""
+
+    x: float = Field(ge=0.0, lt=1.0, allow_inf_nan=False)
+    y: float = Field(ge=0.0, lt=1.0, allow_inf_nan=False)
+    width: float = Field(gt=0.0, le=1.0, allow_inf_nan=False)
+    height: float = Field(gt=0.0, le=1.0, allow_inf_nan=False)
+
+
+class ColorMatchSettings(BaseModel):
+    """Reference-image color transfer settings shared by CLI, API, and desktop."""
+
+    reference_path: str
+    strength: float = Field(default=0.75, ge=0.0, le=1.0)
+    histogram_match: bool = False
+    protect_skin: bool = True
+    region_match: bool = False
+    method: Literal["reinhard"] = "reinhard"
+
+
 class EditPreviewRequest(EditRecipe):
     input_path: str
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     portrait_mask: PortraitMask | None = None
+    color_match: ColorMatchSettings | None = None
+    crop_rect: PreviewCropRect | None = None
+    full_resolution_roi: bool = False
 
 
 class PreviewFaceRegion(BaseModel):
@@ -180,15 +203,16 @@ class PreviewFaceRegion(BaseModel):
     height: float = Field(ge=0.0, le=1.0)
 
 
-class ColorMatchSettings(BaseModel):
-    """Reference-image color transfer settings shared by CLI, API, and desktop."""
+class FaceDiagnostic(BaseModel):
+    """Lightweight skin-tone & adaptive whitening diagnostic summary per face."""
 
-    reference_path: str
-    strength: float = Field(default=0.75, ge=0.0, le=1.0)
-    histogram_match: bool = False
-    protect_skin: bool = True
-    region_match: bool = False
-    method: Literal["reinhard"] = "reinhard"
+    face_index: int = Field(ge=0, le=31)
+    box: PreviewFaceRegion
+    l_med: float
+    ita_deg: float
+    skin_tone_tier: Literal["very_light", "light", "intermediate", "tan", "brown", "dark"]
+    whitening_hint: str
+    effective_whitening_gain: float = Field(ge=0.0, le=1.0)
 
 
 class ExportRecipe(EditRecipe):
@@ -205,11 +229,18 @@ class ExportRecipe(EditRecipe):
 class BatchRequest(ExportRecipe):
     """Request to run a non-destructive batch portrait retouching job."""
 
-    input_dir: str
+    input_dir: str = ""
+    input_paths: list[str] | None = Field(default=None, min_length=1, max_length=10000)
     output_dir: str
     compute_mode: ComputeMode = ComputeMode.LOCAL
     recursive: bool = False
     max_images: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _require_input_source(self) -> BatchRequest:
+        if self.input_paths is None and not self.input_dir.strip():
+            raise ValueError("Provide either input_dir or non-empty input_paths.")
+        return self
 
 
 class SingleRetouchRequest(ExportRecipe):

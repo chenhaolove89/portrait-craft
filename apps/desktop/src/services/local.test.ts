@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { appendStrokePoint, createLocalLayer, normalizeLocalLayers, updateLocalLayer } from "./local";
+import {
+  appendStrokePoint,
+  createLocalLayer,
+  normalizeLocalLayers,
+  resolveBrushCanvasActive,
+  resolveLocalBrushToolActive,
+  updateLocalLayer,
+} from "./local";
 import type { SourcePoint } from "../types/api";
 
 describe("local adjustment recipes", () => {
@@ -46,5 +53,55 @@ describe("local adjustment recipes", () => {
     const compacted = appendStrokePoint(points, [1, 0.5]);
     expect(compacted.length).toBeLessThan(1024);
     expect(compacted.at(-1)).toEqual([1, 0.5]);
+  });
+
+  it("auto-enables painting only on tab/layer transitions and preserves explicit deactivation", () => {
+    const idleBrush = { inBrushTab: true, layerId: "L1", repairTool: null };
+    expect(resolveLocalBrushToolActive(
+      { inBrushTab: false, layerId: "L1", repairTool: null },
+      idleBrush,
+      false,
+    )).toBe(true);
+
+    // User clicks "绘制中" toggle to stop painting (toolActive -> false) while staying on the same tab/layer
+    expect(resolveLocalBrushToolActive(idleBrush, idleBrush, false)).toBeUndefined();
+
+    // Switching layers activates painting for the newly chosen layer
+    expect(resolveLocalBrushToolActive(
+      idleBrush,
+      { inBrushTab: true, layerId: "L2", repairTool: null },
+      false,
+    )).toBe(true);
+
+    // Leaving the brush tab turns active painting off
+    expect(resolveLocalBrushToolActive(
+      idleBrush,
+      { inBrushTab: false, layerId: "L1", repairTool: null },
+      true,
+    )).toBe(false);
+
+    // Exiting a manual repair tool while a local layer is selected restores painting
+    expect(resolveLocalBrushToolActive(
+      { inBrushTab: true, layerId: "L1", repairTool: "heal" },
+      idleBrush,
+      false,
+    )).toBe(true);
+  });
+
+  it("suspends painting and clone source picking while Space pan or drag pan is active", () => {
+    const base = {
+      panKeyActive: false,
+      isPanning: false,
+      repairActive: true,
+      canRepair: true,
+      localActive: false,
+      localLayerVisible: true,
+      localStrokeCount: 0,
+    };
+    expect(resolveBrushCanvasActive(base)).toBe(true);
+    expect(resolveBrushCanvasActive({ ...base, panKeyActive: true })).toBe(false);
+    expect(resolveBrushCanvasActive({ ...base, isPanning: true })).toBe(false);
+    expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true })).toBe(true);
+    expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true, panKeyActive: true })).toBe(false);
   });
 });

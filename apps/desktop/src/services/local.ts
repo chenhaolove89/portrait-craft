@@ -99,3 +99,48 @@ export function appendStrokePoint(points: SourcePoint[], point: SourcePoint, for
     quantized,
   ];
 }
+
+export interface LocalBrushSyncState {
+  inBrushTab: boolean;
+  layerId: string | null;
+  repairTool: string | null;
+}
+
+/**
+ * Determine whether local-mask painting should auto-toggle on tab/layer transitions
+ * without overriding an explicit user click to stop painting.
+ */
+export function resolveLocalBrushToolActive(
+  prev: LocalBrushSyncState,
+  next: LocalBrushSyncState,
+  currentToolActive: boolean,
+): boolean | undefined {
+  if (!next.inBrushTab) {
+    return currentToolActive ? false : undefined;
+  }
+  if (!next.layerId || next.repairTool) {
+    return undefined;
+  }
+  const enteredBrushTab = !prev.inBrushTab;
+  const changedLayer = prev.layerId !== next.layerId;
+  const exitedRepairTool = !!prev.repairTool;
+  if (enteredBrushTab || changedLayer || exitedRepairTool) {
+    return true;
+  }
+  return undefined;
+}
+
+/** Suspends brush and clone-source pointer capture while Space pan or active drag-pan is engaged. */
+export function resolveBrushCanvasActive(params: {
+  panKeyActive: boolean;
+  isPanning: boolean;
+  repairActive: boolean;
+  canRepair: boolean;
+  localActive: boolean;
+  localLayerVisible: boolean;
+  localStrokeCount: number;
+}): boolean {
+  if (params.panKeyActive || params.isPanning) return false;
+  if (params.repairActive) return params.canRepair;
+  return params.localActive && params.localLayerVisible && params.localStrokeCount < 64;
+}

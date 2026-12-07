@@ -135,3 +135,196 @@ def test_precision_provider_matches_each_body_to_its_own_face_and_honors_local_z
     one_person, _ = provider.retouch_precision(image, local_zero, summary)
     np.testing.assert_array_equal(one_person.rgb[:, 160:], image.rgb[:, 160:])
     np.testing.assert_array_equal(one_person.rgb[:, :160], after.rgb[:, :160])
+
+
+def test_match_body_skin_tones_scales_native_poses_override_above_1024px() -> None:
+    full_h, full_w = 1152, 1408
+    channels = np.broadcast_to(np.array([0.46, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
+    face_mask = np.zeros((full_h, full_w), dtype=np.uint8)
+    face_mask[160:320, 620:780] = 255
+    channels[160:320, 620:780, 1:] = (0.58, 0.45)
+    # Exposed shoulder/arm below the face inside the bottom-right ROI crop
+    channels[560:920, 600:860, 1:] = (0.51, 0.50)
+
+    landmarks = np.broadcast_to(np.array([700.0, 240.0], dtype=np.float32), (468, 2)).copy()
+    face = AnalyzedFace(landmarks=landmarks, skin_mask=face_mask, bounds=(620, 160, 780, 320))
+    pose_points = np.broadcast_to(np.array([700.0, 240.0, 1.0], dtype=np.float32), (33, 3)).copy()
+    pose_points[11, :2] = (540.0, 420.0)
+    pose_points[12, :2] = (860.0, 420.0)
+    pose_matte = np.zeros((full_h, full_w), dtype=np.float32)
+    pose_matte[120:1040, 460:960] = 1.0
+    native_pose = BodyPose(landmarks=pose_points, segmentation=pose_matte, bounds=(460, 120, 960, 1040))
+
+    # Small semantic matte matching _bounded_size((1152, 1408, 3), 1024) -> (1024, 838)
+    small_h, small_w = 838, 1024
+    small_skin = np.zeros((small_h, small_w), dtype=np.float32)
+    sy0, sy1 = round(560 * small_h / full_h), round(920 * small_h / full_h)
+    sx0, sx1 = round(600 * small_w / full_w), round(860 * small_w / full_w)
+    small_skin[sy0:sy1, sx0:sx1] = 1.0
+
+    rgb = cv2.cvtColor(channels, cv2.COLOR_YCrCb2RGB)
+    source_u8 = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    provider = LocalComputeProvider(
+        face_analyzer=_Faces([face]),
+        body_analyzer=StaticBodyAnalyzer([]),
+        clothing_segmenter=_BodySkin(small_skin),
+    )
+    preset = PresetConfig(
+        name="test-body-scale",
+        display_name="Test Body Scale",
+        description="",
+        strengths=RetouchStrengths(
+            skin_smoothing=0,
+            blemish_removal=0,
+            under_eye_cleanup=0,
+            dodge_burn=0,
+            warmth_shift=0,
+            shadow_lift=0,
+            highlight_recovery=0,
+            body_skin_tone=0.9,
+        ),
+    )
+    summary = provider.inspect_image(Image.fromarray(source_u8))
+    roi_box = (520, 500, 940, 980)
+    roi_rendered, layers = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        roi_bounds=roi_box,
+        source_view=Image.fromarray(source_u8),
+        bodies=[native_pose],
+        body_skin_override=small_skin,
+    )
+    layer = next(item for item in layers if item.kind == "body_skin_tone")
+    assert layer.visible and "1 person(s)" in layer.notes
+    assert roi_rendered.rgb.shape[:2] == (roi_box[3] - roi_box[1], roi_box[2] - roi_box[0])
+    # Exposed arm pixel inside ROI shifted toward warmer face Cr chroma without mutating cached pose
+    roi_ycrcb = cv2.cvtColor(roi_rendered.rgb, cv2.COLOR_RGB2YCrCb)
+    assert roi_ycrcb[700 - 500, 720 - 520, 1] > channels[700, 720, 1] + 0.015
+    assert native_pose.segmentation is not None and native_pose.segmentation.shape == (full_h, full_w)
+    assert float(native_pose.landmarks[0, 0]) == 700.0
+
+
+def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
+    full_h, full_w = 512, 320
+    channels = np.broadcast_to(np.array([0.42, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
+    # Warm darker face skin in upper half, completely above the lower-half body ROI
+    face_mask = np.zeros((full_h, full_w), dtype=np.uint8)
+    face_mask[48:168, 96:224] = 255
+    channels[48:168, 96:224] = (0.44, 0.57, 0.45)
+    # Dark exposed body skin exclusively in the lower half (y >= 320)
+    skin = np.zeros((full_h, full_w), dtype=np.float32)
+    skin[320:480, 90:230] = 1.0
+    channels[320:480, 90:230] = (0.38, 0.52, 0.49)
+
+    landmarks = np.broadcast_to(np.array([160.0, 108.0], dtype=np.float32), (468, 2)).copy()
+    landmarks[33] = (130.0, 92.0)
+    landmarks[263] = (190.0, 92.0)
+    landmarks[1] = (160.0, 112.0)
+    landmarks[10] = (160.0, 56.0)
+    landmarks[152] = (160.0, 164.0)
+    face = AnalyzedFace(landmarks=landmarks, skin_mask=face_mask, bounds=(96, 48, 224, 168))
+
+    pose_points = np.broadcast_to(np.array([160.0, 112.0, 1.0], dtype=np.float32), (33, 3)).copy()
+    pose_points[11, :2] = (96.0, 260.0)
+    pose_points[12, :2] = (224.0, 260.0)
+    pose_matte = np.zeros((full_h, full_w), dtype=np.float32)
+    pose_matte[40:496, 60:260] = 1.0
+    pose = BodyPose(landmarks=pose_points, segmentation=pose_matte, bounds=(60, 40, 260, 496))
+
+    rgb = cv2.cvtColor(channels, cv2.COLOR_YCrCb2RGB)
+    source_u8 = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    source_img = Image.fromarray(source_u8)
+    provider = LocalComputeProvider(
+        face_analyzer=_Faces([face]),
+        body_analyzer=StaticBodyAnalyzer([pose]),
+        clothing_segmenter=_BodySkin(skin),
+    )
+    summary = provider.inspect_image(source_img)
+
+    preset = PresetConfig(
+        name="commercial_offscreen_ref",
+        display_name="Commercial Offscreen Ref",
+        description="",
+        child_safe=False,
+        strengths=RetouchStrengths(
+            skin_smoothing=0.0,
+            blemish_removal=0.0,
+            under_eye_cleanup=0.0,
+            dodge_burn=0.35,
+            warmth_shift=0.0,
+            shadow_lift=0.0,
+            highlight_recovery=0.0,
+            skin_whitening=0.85,
+            skin_tone_unify=0.45,
+            neutral_gray=0.35,
+            body_skin_tone=0.90,
+        ),
+    )
+
+    full_rendered, _ = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        source_view=source_img,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+
+    body_only_roi = (60, 300, 260, 500)
+    face_crop_cache: dict[tuple[object, ...], np.ndarray] = {}
+    roi_rendered, roi_layers = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        roi_bounds=body_only_roi,
+        source_view=source_img,
+        face_crop_cache=face_crop_cache,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+    tone_layer = next(item for item in roi_layers if item.kind == "body_skin_tone")
+    assert tone_layer.visible and "1 person(s)" in tone_layer.notes
+    assert len(face_crop_cache) == 1
+
+    full_patch = full_rendered.rgb[300:500, 60:260]
+    np.testing.assert_allclose(roi_rendered.rgb, full_patch, atol=0.008)
+
+    # Confirm whitening affected the body result (not matching unwhitened raw face pixels)
+    unwhitened_preset = preset.model_copy(
+        update={
+            "strengths": preset.strengths.model_copy(
+                update={"skin_whitening": 0.0, "skin_tone_unify": 0.0, "neutral_gray": 0.0, "dodge_burn": 0.0},
+            ),
+        },
+    )
+    unwhitened_roi, _ = provider.retouch_precision(
+        WorkingImage(rgb),
+        unwhitened_preset,
+        summary,
+        faces=[face],
+        roi_bounds=body_only_roi,
+        source_view=source_img,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+    assert np.mean(roi_rendered.rgb[40:140, 50:150]) > np.mean(unwhitened_roi.rgb[40:140, 50:150]) + 0.005
+
+    # Repeated offscreen ROI pan reuses populated face_crop_cache and stays identical
+    roi_cached, _ = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        roi_bounds=body_only_roi,
+        source_view=source_img,
+        face_crop_cache=face_crop_cache,
+        bodies=[pose],
+        body_skin_override=skin,
+    )
+    np.testing.assert_array_equal(roi_cached.rgb, roi_rendered.rgb)
+
+

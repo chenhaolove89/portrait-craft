@@ -12,19 +12,36 @@ FloatMask = NDArray[np.float32]
 Bounds = tuple[int, int, int, int]
 
 
-def rasterize_brush(
-    stroke: BrushPath, size: tuple[int, int], bounds: Bounds,
-) -> tuple[Bounds, FloatMask] | None:
+def stroke_bounds(
+    stroke: BrushPath,
+    size: tuple[int, int],
+    bounds: Bounds | None = None,
+) -> Bounds | None:
+    """Compute pixel-aligned bounding box for a stroke within full or bounded canvas coordinates."""
     width, height = size
     radius = max(0.75, stroke.size * min(width, height) * 0.5)
     points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in stroke.points]
     padding = int(np.ceil(radius * (1 + stroke.feather) + 2))
-    left = max(bounds[0], min(x for x, _ in points) - padding)
-    top = max(bounds[1], min(y for _, y in points) - padding)
-    right = min(bounds[2], max(x for x, _ in points) + padding + 1)
-    bottom = min(bounds[3], max(y for _, y in points) + padding + 1)
+    clip = (0, 0, width, height) if bounds is None else bounds
+    left = max(clip[0], min(x for x, _ in points) - padding)
+    top = max(clip[1], min(y for _, y in points) - padding)
+    right = min(clip[2], max(x for x, _ in points) + padding + 1)
+    bottom = min(clip[3], max(y for _, y in points) + padding + 1)
     if right <= left or bottom <= top:
         return None
+    return left, top, right, bottom
+
+
+def rasterize_brush(
+    stroke: BrushPath, size: tuple[int, int], bounds: Bounds,
+) -> tuple[Bounds, FloatMask] | None:
+    width, height = size
+    computed = stroke_bounds(stroke, size, bounds)
+    if computed is None:
+        return None
+    radius = max(0.75, stroke.size * min(width, height) * 0.5)
+    points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in stroke.points]
+    left, top, right, bottom = computed
 
     canvas = np.zeros((bottom - top, right - left), dtype=np.float32)
     local_points = [(x - left, y - top) for x, y in points]
@@ -45,20 +62,46 @@ def rasterize_brush(
     return (left, top, right, bottom), canvas
 
 
+def rasterize_brush_region(
+    stroke: BrushPath,
+    size: tuple[int, int],
+    region: Bounds,
+) -> tuple[Bounds, FloatMask] | None:
+    """Rasterize the full unclipped stroke for complete feather context, then slice to region."""
+    full_canvas = (0, 0, size[0], size[1])
+    full_bounds = stroke_bounds(stroke, size, full_canvas)
+    if full_bounds is None:
+        return None
+    ox0 = max(region[0], full_bounds[0])
+    oy0 = max(region[1], full_bounds[1])
+    ox1 = min(region[2], full_bounds[2])
+    oy1 = min(region[3], full_bounds[3])
+    if ox1 <= ox0 or oy1 <= oy0:
+        return None
+    raster = rasterize_brush(stroke, size, full_bounds)
+    if raster is None:
+        return None
+    (left, top, _, _), brush = raster
+    if (ox0, oy0, ox1, oy1) == full_bounds:
+        return full_bounds, brush
+    patch = brush[oy0 - top:oy1 - top, ox0 - left:ox1 - left]
+    return (ox0, oy0, ox1, oy1), patch
+
+
 def paint_mask(
     mask: FloatMask, strokes: list[BrushStroke], size: tuple[int, int],
     origin: tuple[int, int] = (0, 0),
 ) -> None:
     """Apply ordered paint and erase operations to a mask or a region of it."""
     x, y = origin
-    bounds = (x, y, x + mask.shape[1], y + mask.shape[0])
+    region_bounds = (x, y, x + mask.shape[1], y + mask.shape[0])
     for stroke in strokes:
-        raster = rasterize_brush(stroke, size, bounds)
+        raster = rasterize_brush_region(stroke, size, region_bounds)
         if raster is None:
             continue
-        (left, top, right, bottom), brush = raster
-        alpha = np.clip(brush * stroke.flow, 0, 1)
-        region = mask[top - y:bottom - y, left - x:right - x]
+        (ox0, oy0, ox1, oy1), patch = raster
+        alpha = np.clip(patch * stroke.flow, 0, 1)
+        region = mask[oy0 - y:oy1 - y, ox0 - x:ox1 - x]
         if stroke.mode == "erase":
             region *= 1 - alpha
         else:
