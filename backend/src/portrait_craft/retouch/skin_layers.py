@@ -1,0 +1,163 @@
+"""Local luminance and chroma layers for texture-preserving skin corrections."""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from portrait_craft.core.precision import FloatRGB
+from portrait_craft.retouch.clothing import ClothingSegmenter
+from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
+from portrait_craft.retouch.pose import BodyAnalyzer, associate_bodies_to_faces
+from portrait_craft.retouch.tonal_math import smoothstep
+
+FloatMask = NDArray[np.float32]
+
+
+def _bounded_size(shape: tuple[int, ...], max_edge: int) -> tuple[int, int]:
+    height, width = shape[:2]
+    scale = min(1.0, max_edge / max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _skin_mean(values: FloatMask, weights: FloatMask, sigma: float) -> FloatMask:
+    total = cv2.GaussianBlur(weights, (0, 0), sigma)
+    weighted = cv2.GaussianBlur(values * weights, (0, 0), sigma)
+    return weighted / np.maximum(total, 1e-5)
+
+
+def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
+    """Estimate a small neutral-gray layer from mid-scale light and shadow variations."""
+    size = _bounded_size(rgb.shape, 512)
+    reduced = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
+    weights = cv2.resize(skin.astype(np.float32) / 255.0, size, interpolation=cv2.INTER_AREA)
+    luma = cv2.cvtColor(reduced, cv2.COLOR_RGB2GRAY)
+    side = min(size)
+    neighborhood = _skin_mean(luma, weights, max(1.0, side * 0.016))
+    broader = _skin_mean(luma, weights, max(2.0, side * 0.085))
+    difference = broader - neighborhood
+    contour_protection = 1.0 - smoothstep(np.abs(difference), 0.06, 0.16)
+    return 0.5 + np.clip(difference * 1.8, -0.10, 0.10) * contour_protection
+
+
+def apply_neutral_gray(rgb: FloatRGB, skin: Mask, strength: float) -> FloatRGB:
+    """Apply soft light to native-resolution luma, keeping source chroma and fine detail."""
+    if strength <= 0 or min(skin.shape) < 16 or not np.any(skin > 127):
+        return rgb
+    layer = neutral_gray_layer(rgb, skin)
+    layer = cv2.resize(layer, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
+    luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    # W3C Compositing and Blending, soft-light mode. Use its luma change as a
+    # common RGB offset so the gray layer does not change the subject's hue.
+    dodge = np.where(luma <= 0.25, ((16.0 * luma - 12.0) * luma + 4.0) * luma, np.sqrt(luma))
+    signed = 2.0 * (layer - 0.5)
+    response = np.where(signed >= 0.0, dodge - luma, luma * (1.0 - luma))
+    fade = smoothstep(skin.astype(np.float32) / 255.0, 0.08, 0.88)
+    delta = signed * response * fade * strength
+    delta = np.clip(delta, -rgb.min(axis=2), 1.0 - rgb.max(axis=2))
+    return rgb + delta[..., None]
+
+
+def _face_chroma(channels: FloatRGB, mask: Mask) -> NDArray[np.float32] | None:
+    light = channels[:, :, 0]
+    usable = (mask > 210) & (light > 0.08) & (light < 0.94)
+    if np.count_nonzero(usable) < 24:
+        return None
+    return np.median(channels[:, :, 1:][usable], axis=0)
+
+
+def _body_chroma_shift(
+    channels: FloatRGB, weight: FloatMask, reference: NDArray[np.float32], strength: float,
+) -> NDArray[np.float32]:
+    # Only the broad color cast changes. Small differences such as freckles and
+    # details in the original luma and chroma are carried through the correction.
+    sigma = max(2.0, min(weight.shape) * 0.045)
+    red = _skin_mean(channels[:, :, 1], weight, sigma)
+    blue = _skin_mean(channels[:, :, 2], weight, sigma)
+    drift = reference - np.stack((red, blue), axis=2)
+    distance = np.linalg.norm(drift, axis=2)
+    color_guard = 1.0 - smoothstep(distance, 0.10, 0.20)
+    gain = weight * color_guard * strength * np.minimum(1.0, 0.055 / np.maximum(distance, 1e-6))
+    return drift * gain[..., None]
+
+
+def _add_chroma_in_place(rgb: FloatRGB, chroma_delta: NDArray[np.float32]) -> None:
+    red = 1.403 * chroma_delta[:, :, 0]
+    blue = 1.773 * chroma_delta[:, :, 1]
+    green = -(0.299 * red + 0.114 * blue) / 0.587
+    delta = np.stack((red, green, blue), axis=2)
+    headroom = np.where(delta >= 0, 1.0 - rgb, rgb)
+    magnitude = np.abs(delta)
+    limit = np.divide(headroom, magnitude, out=np.ones_like(delta), where=magnitude > 1e-7)
+    rgb += delta * np.minimum(1.0, limit.min(axis=2, keepdims=True))
+
+
+def match_body_skin_tones(
+    rgb: FloatRGB,
+    source: RGBImage,
+    faces: list[AnalyzedFace],
+    strengths: list[float],
+    body_analyzer: BodyAnalyzer,
+    segmenter: ClothingSegmenter,
+) -> int:
+    """Match exposed body skin to the associated person's face, at native pixel precision."""
+    width, height = _bounded_size(source.shape, 1024)
+    thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+    poses = sorted(body_analyzer.analyze(thumbnail), key=lambda pose: pose.center_x)
+    if not poses:
+        return 0
+    to_small = np.array([width / source.shape[1], height / source.shape[0]], dtype=np.float32)
+    scaled_faces = []
+    for face in faces:
+        x0, y0, x1, y1 = face.bounds
+        scaled_faces.append(AnalyzedFace(
+            landmarks=face.landmarks * to_small,
+            skin_mask=cv2.resize(face.skin_mask, (width, height), interpolation=cv2.INTER_AREA),
+            bounds=(
+                round(x0 * to_small[0]), round(y0 * to_small[1]),
+                round(x1 * to_small[0]), round(y1 * to_small[1]),
+            ),
+        ))
+    associations = associate_bodies_to_faces(poses, scaled_faces)
+    if not any(strengths[index] > 0 for index in associations.values()):
+        return 0
+    semantic = segmenter.matte(thumbnail, include_body_skin=True).body_skin
+    if semantic is None or not np.any(semantic >= 0.3):
+        return 0
+
+    channels = cv2.cvtColor(
+        cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb,
+    )
+    face_mask = np.maximum.reduce([face.skin_mask for face in scaled_faces])
+    skin = semantic * (1.0 - face_mask.astype(np.float32) / 255.0)
+    completed = 0
+    for person, face_index in associations.items():
+        strength = strengths[face_index]
+        matte = poses[person].segmentation
+        if strength <= 0 or matte is None:
+            continue
+        reference = _face_chroma(channels, scaled_faces[face_index].skin_mask)
+        if reference is None:
+            continue
+        weight = skin * smoothstep(matte, 0.50, 0.88)
+        for other, pose in enumerate(poses):
+            if other != person and pose.segmentation is not None:
+                weight *= smoothstep(matte - pose.segmentation, 0.10, 0.38)
+        x, y, w, h = cv2.boundingRect((weight > 0.005).astype(np.uint8))
+        if min(w, h) < 4:
+            continue
+        selection = np.s_[y:y + h, x:x + w]
+        shift = _body_chroma_shift(channels[selection], weight[selection], reference, strength)
+        left, top = np.floor(np.array([x, y]) / to_small).astype(int)
+        right, bottom = np.ceil(np.array([x + w, y + h]) / to_small).astype(int)
+        right, bottom = min(right, source.shape[1]), min(bottom, source.shape[0])
+        size = (right - left, bottom - top)
+        hard_skin = cv2.resize(
+            (weight[selection] > 0.005).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST,
+        )
+        native_shift = cv2.resize(shift, size, interpolation=cv2.INTER_LINEAR)
+        native_shift *= hard_skin[..., None]
+        _add_chroma_in_place(rgb[top:bottom, left:right], native_shift)
+        completed += 1
+    return completed

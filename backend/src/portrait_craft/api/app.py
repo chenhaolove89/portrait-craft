@@ -104,7 +104,7 @@ def _encoded_preview(image: Image.Image) -> str:
     return "data:image/jpeg;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
-def _encoded_clothing_mask(image: Image.Image | None) -> str | None:
+def _encoded_mask(image: Image.Image | None) -> str | None:
     if image is None:
         return None
     buffer = BytesIO()
@@ -379,6 +379,7 @@ def create_app(
             preview = await deps.pipeline.render_preview_details(
                 request.input_path,
                 preset,
+                portrait_mask=request.portrait_mask,
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -397,7 +398,9 @@ def create_app(
             "body_face_indices": preview.body_face_indices,
             "source_size": list(preview.source_size),
             "clothing_coverage": preview.clothing_coverage,
-            "clothing_mask": _encoded_clothing_mask(preview.clothing_mask),
+            "clothing_mask": _encoded_mask(preview.clothing_mask),
+            "portrait_mask": _encoded_mask(preview.portrait_mask),
+            "portrait_mask_target": request.portrait_mask,
         }
 
     @api.post("/edit/recipe", response_model=ExportRecipe)

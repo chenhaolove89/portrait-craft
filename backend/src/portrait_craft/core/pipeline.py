@@ -17,7 +17,7 @@ from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.compute.base import ComputeProvider, ComputeRegistry
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC
-from portrait_craft.core.edit_settings import ColorAdjustments
+from portrait_craft.core.edit_settings import ColorAdjustments, PortraitMask
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.luts import CubeLUT, LutLibrary
 from portrait_craft.core.models import (
@@ -39,7 +39,9 @@ from portrait_craft.core.security import PathGuard
 from portrait_craft.retouch.adjustments import apply_adjustments, apply_adjustments_float
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import PreparedColorMatch
+from portrait_craft.retouch.engine import MaskPreview
 from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.manual_repair import apply_repairs
 
 SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
     {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
@@ -223,6 +225,15 @@ def _clothing_preview_mask(matte: NDArray[np.float32], frame: Frame) -> Image.Im
     return overlay
 
 
+def _portrait_preview_mask(mask: MaskPreview, frame: Frame) -> Image.Image:
+    target, pixels = mask
+    alpha = frame.apply(Image.fromarray(pixels)).point(lambda value: round(value * 0.6))
+    color = (240, 161, 92) if target == "skin" else (87, 190, 245)
+    overlay = Image.new("RGBA", alpha.size, color)
+    overlay.putalpha(alpha)
+    return overlay
+
+
 def _clothing_coverage(matte: NDArray[np.float32], frame: Frame) -> float:
     mask = _framed_clothing_mask(matte, frame)
     histogram = mask.histogram()
@@ -240,6 +251,7 @@ class PreviewRender:
     source_size: tuple[int, int]
     clothing_coverage: float | None = None
     clothing_mask: Image.Image | None = None
+    portrait_mask: Image.Image | None = None
 
 
 class RetouchPipeline:
@@ -318,6 +330,8 @@ class RetouchPipeline:
         self,
         path: str,
         preset: PresetConfig,
+        *,
+        portrait_mask: PortraitMask | None = None,
     ) -> PreviewRender:
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
@@ -328,9 +342,14 @@ class RetouchPipeline:
         view = before.to_image()
         faces = self.local_compute.inspect_image(view)
         clothing_results = [] if preset.adjustments.clothing != ColorAdjustments() else None
-        edited, _ = await self._render_precision(
-            self.local_compute, before, preset, faces, clothing_results
+        mask_preview = (
+            (portrait_mask, np.zeros((view.height, view.width), dtype=np.uint8))
+            if portrait_mask else None
         )
+        edited, _ = await self._render_precision(
+            self.local_compute, before, preset, faces, clothing_results, mask_preview,
+        )
+        edited = WorkingImage(apply_repairs(edited.rgb, preset.adjustments.repairs))
         frame = Frame.create(before.size, preset.adjustments.framing)
         framed_before = frame.apply(view)
         regions: list[PreviewFaceRegion] = []
@@ -353,6 +372,7 @@ class RetouchPipeline:
             bodies=faces.bodies_detected,
             body_face_indices=faces.body_face_indices,
             source_size=before.size,
+            portrait_mask=_portrait_preview_mask(mask_preview, frame) if mask_preview else None,
             clothing_coverage=(
                 _clothing_coverage(clothing_results[-1].clothing, frame)
                 if clothing_results else None
@@ -399,11 +419,14 @@ class RetouchPipeline:
         preset: PresetConfig,
         faces: FaceDetectionSummary,
         clothing_results: list[SemanticMatte] | None = None,
+        mask_preview: MaskPreview | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = self._clothing_matte(preset, clothing_results)
         lut = self._selected_lut(preset)
         if isinstance(provider, LocalComputeProvider):
-            retouched, layers = provider.retouch_precision(base, preset, faces)
+            retouched, layers = provider.retouch_precision(
+                base, preset, faces, mask_preview=mask_preview,
+            )
             graded = provider.color_grade_precision(retouched, preset)
             adjusted = WorkingImage(
                 apply_adjustments_float(
@@ -454,6 +477,9 @@ class RetouchPipeline:
         """Process one portrait image safely without altering the original file."""
         started = time.perf_counter()
         provider = self.compute_registry.get(compute_mode)
+        corrections = preset.adjustments.mask_corrections
+        if not isinstance(provider, LocalComputeProvider) and (corrections.skin or corrections.hairline):
+            raise ValueError("Portrait mask corrections require Local compute.")
         warnings: list[str] = []
 
         work_dir = output_dir / "_work"
@@ -478,6 +504,9 @@ class RetouchPipeline:
         graded_image, layers = await self._render_precision(
             provider, base_image, preset, face_summary, clothing_results
         )
+        for layer in layers:
+            if layer.kind == "body_skin_tone" and not layer.visible:
+                warnings.append(f"Body skin tone match skipped: {layer.notes}")
         if color_match is not None and color_match.settings.strength > 0:
             skin_mask = None
             base_view = base_image.to_image()
@@ -499,6 +528,13 @@ class RetouchPipeline:
                     ),
                 )
             )
+        if preset.adjustments.repairs:
+            graded_image = WorkingImage(apply_repairs(graded_image.rgb, preset.adjustments.repairs))
+            layers.append(LayerPlan(
+                name="Manual Healing & Clone",
+                kind="retouch_detail",
+                notes=f"{len(preset.adjustments.repairs)} source-space repair strokes",
+            ))
         frame = Frame.create(base_image.size, preset.adjustments.framing)
         if clothing_results is not None and (
             not clothing_results

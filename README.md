@@ -14,9 +14,9 @@ Non-destructive, AI-assisted batch portrait retouching studio built around **Pho
 ```
 +------------------------------------------------------------------------------+
 |                         Tauri 2 + React 18 Desktop UI                        |
-|   Left: Batch Input, Presets, Compute Mode & Live Job Queue                  |
-|   Center: Before/After Proof Viewport & "Open in PhotoCraft"                 |
-|   Right: Native Agent Chat Drawer (/ws/agent), Health & MCP Status           |
+|   Library: Folder Import, Culling, and Project Versions                     |
+|   Retouch: Live Canvas, Before/After, Filmstrip, and Adjustment Tools        |
+|   Delivery: Export Settings, Job Queue, Proofs, and PhotoCraft Handoff       |
 +-----------------------------+--------------------------+---------------------+
                               | REST + WebSocket         | External MCP Clients
                               v (/jobs, /ws/jobs,        | (stdio / streamable-http)
@@ -81,34 +81,35 @@ The pipeline reads HEIC/HEIF, including HEIC files named `.jpg`. Embedded ICC pr
 
 ### Editing workbench
 
-Select a photo from the inspected folder and click **Preview** to check an adjustment before running the batch. The workbench includes portrait strengths, exposure and levels, a five-point tone curve, white balance and HSL, sharpening, noise reduction, grain, crop, rotation, and export dimensions. Light and Color can target the whole image, the person matte, or the background. The edited preview includes a luminance histogram.
+Open a photo in **精修** to render its adjustments automatically. The image toolbar has original, edited, and side-by-side views. Use **实时** to pause automatic updates and **刷新预览** to render on demand. **光线** includes a luminance histogram, and **光线** and **色彩** can target the whole image, the subject, the background, or clothing.
 
 **Cool Glow Portrait** (`cool_glow_portrait`) combines the Vivid look with restrained facial shadow and blue-gray background adjustments. Save a recipe in **My presets** to apply the same settings to another batch. Recipe JSON can be imported in the desktop or passed to the CLI.
 
-Use the person selector for independent facial settings. **Body** uses optional local
+Use the person selector for independent facial settings. **身体** uses optional local
 MediaPipe pose landmarks for skin adjustments and explicit adult geometry controls.
-**Light / Color → Clothes** applies adjustments to the clothing matte from the optional
+**光线 / 色彩 → 衣物** applies adjustments to the clothing matte from the optional
 Selfie Multiclass model. Both models have download instructions and SHA-256 checksums in
 the [model manifest](backend/src/portrait_craft/models/README.md).
 
-**Color → All → 3D LUT** imports a `.cube` look into the local LUT library
-(`.portrait-craft/luts`). **Local** adds source-space brush or eraser strokes for selective
+**色彩 → 全图 → 3D LUT** imports a `.cube` look into the local LUT library
+(`.portrait-craft/luts`). **局部** adds source-space brush or eraser strokes for selective
 tone adjustments. Each stroke is undoable, and its mask follows crop, flip, and rotation.
 The preset library can export multiple recipes with optional brush masks.
 
-The **In-App Agent** can prepare a recipe from a text request and render it as a preview
-for the selected photo. **Apply to undo history** saves the reviewed recipe as an edit step.
+The **助手** can preview a recipe from a text request for the selected photo.
+Choose **应用调节** to save the reviewed recipe as an edit step.
 
 ### High-depth output and selection delivery
 
 The darktable adapter validates 16-bit RGB TIFF before the float32 editing pipeline.
-Choose 8- or 16-bit PNG/TIFF in **Output**. TIFF offers uncompressed, LZW, and Deflate modes.
+Choose 8- or 16-bit PNG/TIFF in **交付 → 导出设置**. TIFF offers uncompressed, LZW, and Deflate modes.
 CLI equivalents include `--format tiff --bit-depth 16 --tiff-compression deflate`.
 
-The **Library** supports ratings, keep/reject flags, and per-image histories.
-**Client selection delivery** renders each selected image with its own recipe and writes
-a manifest with SHA-256 fingerprints of the originals and exported files.
-**Verify delivered files** checks the resulting files against that manifest.
+**图库** supports directory import, ratings, and keep/reject flags. Double-click a photo to enter **精修**.
+Use Ctrl/Cmd-click to select individual photos or Shift-click to select a range in the gallery or filmstrip.
+**同步参数** copies checked adjustments from the current photo to the selected targets. **撤销上次同步** reverses the batch.
+**导出选中** opens delivery for the selected photos. **按选片导出** uses each photo’s saved edits with the format, size, and artifact options from **导出设置**.
+**校验交付文件** checks the outputs against the selection delivery manifest.
 
 Client review links share resized previews and collect independent ratings, flags, and comments.
 Build the desktop bundle with `npm run build` so the backend can serve the review page.
@@ -172,6 +173,10 @@ uv run portrait-craft mcp --read-root D:\Photos --write-root D:\Exports
 ```
 
 ### Desktop UI (`apps/desktop`)
+
+The Portrait controls include **中性灰匀肤** (neutral-gray skin). It uses the existing face mask and applies a low-frequency soft-light correction at the working image's native resolution. The Body controls include **全身肤色统一** (face-to-body skin tone), which matches exposed skin to the same person's face using pose and semantic masks. It requires the [local MediaPipe models](backend/src/portrait_craft/models/README.md).
+
+Both controls default to zero, support per-person and per-photo edits, and use the same render path in preview and 16-bit export. To sync them across photos, use **人像精修** for neutral gray and **肤色** for body tone.
 
 ```powershell
 cd apps/desktop

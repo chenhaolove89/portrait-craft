@@ -1,5 +1,7 @@
 import { useCallback, useState } from "react";
 import type { WorkbenchRecipe } from "../types/api";
+import { syncRecipeFields } from "./recipeSync";
+import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
 
 const MAX_HISTORY_ENTRIES = 50;
@@ -47,47 +49,140 @@ export function jumpHistory(
   return { ...history, index, updated_at: updatedAt };
 }
 
+type Histories = Record<string, ImageEditHistory>;
+
+export interface PhotoSyncRequest {
+  sourcePath: string;
+  sourceRecipe: WorkbenchRecipe;
+  targets: readonly string[];
+  fields: SyncField[];
+  defaultRecipe: WorkbenchRecipe;
+}
+
+export function syncPhotoHistories(histories: Histories, request: PhotoSyncRequest, now = new Date().toISOString()) {
+  const { sourcePath, sourceRecipe, targets, fields, defaultRecipe } = request;
+  const source = histories[sourcePath];
+  const recipe = source?.entries[source.index]?.recipe ?? sourceRecipe;
+  const entries: RecipeSyncBatch["entries"] = [];
+  if (!fields.length) return { histories, batch: null };
+  const next = { ...histories };
+  for (const path of new Set(targets)) {
+    if (path === sourcePath) continue;
+    const saved = histories[path];
+    const before = saved ?? createHistory(defaultRecipe, now);
+    const previous = before.entries[before.index];
+    const synced = syncRecipeFields(previous.recipe, recipe, fields);
+    if (saved && synced === previous.recipe) continue;
+    const updated = appendHistory(before, synced, "分项同步", now, false);
+    next[path] = updated;
+    entries.push({ path, beforeId: previous.id, afterId: updated.entries[updated.index].id });
+  }
+  return entries.length ? { histories: next, batch: { sourcePath, fields, entries } } : { histories, batch: null };
+}
+
+export function undoPhotoSync(histories: Histories, batch: RecipeSyncBatch, now = new Date().toISOString()) {
+  const next = { ...histories };
+  let reverted = 0;
+  let unavailable = 0;
+  for (const { path, beforeId, afterId } of batch.entries) {
+    const current = histories[path];
+    const appliedIndex = current?.entries.findIndex((entry) => entry.id === afterId) ?? -1;
+    const beforeIndex = current?.entries.findIndex((entry) => entry.id === beforeId) ?? -1;
+    if (!current || appliedIndex < 0 || beforeIndex < 0) {
+      unavailable += 1;
+      continue;
+    }
+    if (current.index < appliedIndex) continue;
+    if (current.index === appliedIndex) {
+      next[path] = jumpHistory(current, beforeIndex, now);
+    } else {
+      const active = current.entries[current.index].recipe;
+      const restored = syncRecipeFields(active, current.entries[beforeIndex].recipe,
+        batch.fields, current.entries[appliedIndex].recipe);
+      if (restored === active) continue;
+      next[path] = appendHistory(current, restored, "撤销分项同步", now, false);
+    }
+    reverted += 1;
+  }
+  return { histories: reverted ? next : histories, reverted, unavailable };
+}
+
 export function useEditHistory(
   imageKey: string,
   fallbackRecipe: WorkbenchRecipe,
-  initialHistories: Record<string, ImageEditHistory>,
+  initialHistories: Histories,
+  initialBatch: RecipeSyncBatch | null = null,
 ) {
-  const [histories, setHistories] = useState<Record<string, ImageEditHistory>>(initialHistories);
+  const [state, setState] = useState({
+    histories: initialHistories,
+    lastSync: initialBatch,
+    syncNotice: null as { text: string } | null,
+  });
+  const { histories, lastSync, syncNotice } = state;
   const key = imageKey || "__workspace__";
   const active = histories[key];
   const recipe = active?.entries[active.index]?.recipe ?? fallbackRecipe;
 
+  const replaceHistories = useCallback((update: Histories | ((current: Histories) => Histories)) => {
+    setState((current) => {
+      const next = typeof update === "function" ? update(current.histories) : update;
+      return next === current.histories ? current : { ...current, histories: next };
+    });
+  }, []);
+
   const commit = useCallback((updated: WorkbenchRecipe, label = "Adjustments", coalesce = true) => {
-    setHistories((current) => {
+    replaceHistories((current) => {
       const createdAt = new Date().toISOString();
       const history = current[key] ?? createHistory(fallbackRecipe, createdAt);
       return { ...current, [key]: appendHistory(history, updated, label, createdAt, coalesce) };
     });
-  }, [fallbackRecipe, key]);
+  }, [fallbackRecipe, key, replaceHistories]);
 
   const jump = useCallback((index: number) => {
-    setHistories((current) => {
+    replaceHistories((current) => {
       const history = current[key];
       if (!history) return current;
-      return { ...current, [key]: jumpHistory(history, index) };
+      const updated = jumpHistory(history, index);
+      return updated === history ? current : { ...current, [key]: updated };
     });
-  }, [key]);
+  }, [key, replaceHistories]);
 
   const undo = useCallback(() => {
-    setHistories((current) => {
+    replaceHistories((current) => {
       const history = current[key];
       if (!history || history.index <= 0) return current;
       return { ...current, [key]: jumpHistory(history, history.index - 1) };
     });
-  }, [key]);
+  }, [key, replaceHistories]);
 
   const redo = useCallback(() => {
-    setHistories((current) => {
+    replaceHistories((current) => {
       const history = current[key];
       if (!history || history.index >= history.entries.length - 1) return current;
       return { ...current, [key]: jumpHistory(history, history.index + 1) };
     });
-  }, [key]);
+  }, [key, replaceHistories]);
+
+  const syncSelected = useCallback((request: PhotoSyncRequest) => {
+    setState((current) => {
+      const { histories, batch } = syncPhotoHistories(current.histories, request);
+      return {
+        histories, lastSync: batch ?? current.lastSync,
+        syncNotice: { text: batch ? `已同步 ${batch.entries.length} 张照片。` : "所选参数已一致。" },
+      };
+    });
+  }, []);
+
+  const undoLastSync = useCallback(() => {
+    setState((current) => {
+      if (!current.lastSync) return current;
+      const { histories, reverted, unavailable } = undoPhotoSync(current.histories, current.lastSync);
+      const text = unavailable > 0
+        ? `已撤销 ${reverted} 张照片的同步。${unavailable} 张照片的同步记录已失效。`
+        : reverted > 0 ? `已撤销 ${reverted} 张照片的同步。` : "同步参数已修改或撤销。";
+      return { histories, lastSync: null, syncNotice: { text } };
+    });
+  }, []);
 
   return {
     recipe,
@@ -96,10 +191,14 @@ export function useEditHistory(
     historyIndex: active?.index ?? 0,
     canUndo: !!active && active.index > 0,
     canRedo: !!active && active.index < active.entries.length - 1,
+    lastSync,
+    syncNotice,
+    syncSelected,
+    undoLastSync,
     commit,
     undo,
     redo,
     jump,
-    replaceHistories: setHistories,
+    replaceHistories,
   };
 }

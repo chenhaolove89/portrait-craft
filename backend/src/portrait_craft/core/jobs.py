@@ -108,6 +108,9 @@ class JobManager:
         image_paths = [Path(item.path) for item in inspection.images]
         if request.max_images is not None:
             image_paths = image_paths[: request.max_images]
+        edits = preset.adjustments
+        if len(image_paths) > 1 and (edits.repairs or edits.mask_corrections.skin or edits.mask_corrections.hairline):
+            raise ValueError("Individual repairs and mask corrections require a recipe for each photo.")
         color_match = self._prepare_color_match(request.color_match)
 
         return self._enqueue(

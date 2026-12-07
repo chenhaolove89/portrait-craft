@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from portrait_craft.core.edit_settings import EditSettings
+from portrait_craft.core.edit_settings import EditSettings, PortraitMask
 
 
 class ComputeMode(StrEnum):
@@ -23,6 +23,8 @@ class RetouchStrengths(BaseModel):
     """Normalized non-destructive retouching parameters."""
 
     skin_smoothing: float = Field(default=0.22, ge=0.0, le=1.0)
+    neutral_gray: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    body_skin_tone: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     blemish_removal: float = Field(default=0.45, ge=0.0, le=1.0)
     under_eye_cleanup: float = Field(default=0.22, ge=0.0, le=1.0)
     dodge_burn: float = Field(default=0.20, ge=0.0, le=1.0)
@@ -56,6 +58,8 @@ class FaceRetouchOverrides(BaseModel):
     """Optional local overrides for one left-to-right indexed face."""
 
     skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
+    neutral_gray: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    body_skin_tone: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     blemish_removal: float | None = Field(default=None, ge=0.0, le=1.0)
     under_eye_cleanup: float | None = Field(default=None, ge=0.0, le=1.0)
     dodge_burn: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -116,6 +120,8 @@ class LayerPlan(BaseModel):
         "raw_developed",
         "retouch_blemish",
         "retouch_skin",
+        "neutral_gray",
+        "body_skin_tone",
         "retouch_detail",
         "dodge_burn",
         "facial_features",
@@ -146,6 +152,7 @@ class EditRecipe(BaseModel):
 class EditPreviewRequest(EditRecipe):
     input_path: str
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
+    portrait_mask: PortraitMask | None = None
 
 
 class PreviewFaceRegion(BaseModel):

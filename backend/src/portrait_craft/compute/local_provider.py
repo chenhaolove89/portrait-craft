@@ -23,10 +23,16 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
-from portrait_craft.retouch.engine import LocalRetouchEngine
-from portrait_craft.retouch.face import FaceAnalyzer
+from portrait_craft.retouch.engine import (
+    LocalRetouchEngine,
+    MaskPreview,
+    corrected_face_skin,
+    face_crop_bounds,
+)
+from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
 from portrait_craft.retouch.pose import BodyAnalyzer, MediaPipeBodyAnalyzer
+from portrait_craft.retouch.skin_layers import apply_neutral_gray, match_body_skin_tones
 from portrait_craft.retouch.subject import MediaPipeSubjectMasker
 
 
@@ -56,6 +62,12 @@ class LocalModelHooks:
             hook: (self.models_dir / filename).is_file()
             for hook, filename in self.expected_manifests.items()
         }
+
+
+def _skin_layers_requested(preset: PresetConfig) -> bool:
+    return bool(preset.strengths.neutral_gray or preset.strengths.body_skin_tone) or any(
+        edit.overrides.neutral_gray or edit.overrides.body_skin_tone for edit in preset.face_edits
+    )
 
 
 class LocalComputeProvider(ComputeProvider):
@@ -94,10 +106,6 @@ class LocalComputeProvider(ComputeProvider):
             and (subject_root / "selfie_segmentation.tflite").is_file()
         )
         models_ready = all(path.is_file() for path in model_paths)
-        body_model_available = (
-            not isinstance(self.engine.body_analyzer, MediaPipeBodyAnalyzer)
-            or self.engine.body_analyzer.model_path.is_file()
-        )
         guided_filter = hasattr(cv2.ximgproc, "guidedFilter")
         iris_landmarks = getattr(self.engine.face_analyzer, "refine_landmarks", False)
         return {
@@ -113,7 +121,7 @@ class LocalComputeProvider(ComputeProvider):
             "face_landmarks": 478 if iris_landmarks else 468,
             "iris_landmarks": iris_landmarks,
             "body_landmarks": 33,
-            "body_pose_model": body_model_available,
+            "body_pose_model": self.body_pose_available,
             "max_body_poses": self.engine.body_analyzer.max_poses
             if isinstance(self.engine.body_analyzer, MediaPipeBodyAnalyzer)
             else 0,
@@ -126,19 +134,18 @@ class LocalComputeProvider(ComputeProvider):
             "ml_hooks": self.model_hooks.inspect_available(),
         }
 
+    @property
+    def body_pose_available(self) -> bool:
+        analyzer = self.engine.body_analyzer
+        return not isinstance(analyzer, MediaPipeBodyAnalyzer) or analyzer.model_path.is_file()
+
     async def inspect_faces(self, image_path: Path) -> FaceDetectionSummary:
         return self.inspect_image(read_srgb(image_path))
 
     def inspect_image(self, image: Image.Image) -> FaceDetectionSummary:
         array = np.asarray(image, dtype=np.uint8)
         faces = self.engine.analyze(array)
-        if (
-            isinstance(self.engine.body_analyzer, MediaPipeBodyAnalyzer)
-            and not self.engine.body_analyzer.model_path.is_file()
-        ):
-            bodies = []
-        else:
-            bodies = self.engine.analyze_bodies(array)
+        bodies = self.engine.analyze_bodies(array) if self.body_pose_available else []
         return self.engine.summarize(faces, array.shape, provider=self.name, bodies=bodies)
 
     def skin_mask(
@@ -148,15 +155,7 @@ class LocalComputeProvider(ComputeProvider):
     ) -> np.ndarray:
         """Reuse inspected landmarks to build a soft full-frame skin-protection mask."""
         array = np.asarray(image.convert("RGB"), dtype=np.uint8)
-        if face_summary.faces_detected == 0:
-            return np.zeros(array.shape[:2], dtype=np.float32)
-        if face_summary.landmark_points:
-            faces = self.engine.face_analyzer.from_landmarks(
-                array,
-                face_summary.landmark_points,
-            )
-        else:
-            faces = self.engine.analyze(array)
+        faces = self.engine.restore_faces(array, face_summary)
         if not faces:
             return np.zeros(array.shape[:2], dtype=np.float32)
         mask = np.maximum.reduce([face.skin_mask for face in faces])
@@ -168,18 +167,94 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
     ) -> tuple[Image.Image, list[LayerPlan]]:
+        if _skin_layers_requested(preset):
+            rendered, layers = self.retouch_precision(
+                WorkingImage.from_image(image), preset, face_summary,
+            )
+            return rendered.to_image(), layers
         result = self.engine.retouch(image, preset, face_summary)
         return result.image, result.layers
+
+    def _skin_layers(
+        self, image: WorkingImage, source: RGBImage, faces: list[AnalyzedFace], preset: PresetConfig,
+    ) -> tuple[WorkingImage, list[LayerPlan]]:
+        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+        gray_strengths = []
+        tone_strengths = []
+        for index in range(len(faces)):
+            local = overrides.get(index)
+            gray = local.neutral_gray if local is not None else None
+            tone = local.body_skin_tone if local is not None else None
+            gray_strengths.append(preset.strengths.neutral_gray if gray is None else gray)
+            tone_strengths.append(preset.strengths.body_skin_tone if tone is None else tone)
+        gray_max = max(gray_strengths, default=0.0)
+        tone_max = max(tone_strengths, default=0.0)
+        if max(gray_max, tone_max) <= 0:
+            return image, []
+
+        output = image.rgb.copy()
+        layers = []
+        strength_limit = 0.70 if preset.child_safe else 1.0
+        gray_count = 0
+        for strength, face in zip(gray_strengths, faces, strict=True):
+            if strength <= 0:
+                continue
+            left, top, right, bottom = face_crop_bounds(face, source.shape)
+            region = np.s_[top:bottom, left:right]
+            origin = (left, top)
+            mask = corrected_face_skin(
+                face.skin_mask[region], face.landmarks - np.asarray(origin, dtype=np.float32),
+                preset.adjustments.mask_corrections.skin, image.size, origin,
+            )
+            crop = output[region]
+            adjusted = apply_neutral_gray(crop, mask, strength * strength_limit)
+            if adjusted is not crop:
+                output[region] = adjusted
+                gray_count += 1
+        if gray_max:
+            layers.append(LayerPlan(
+                name="Neutral Gray Skin", kind="neutral_gray", blend_mode="Soft Light (Luma)",
+                opacity=gray_max, visible=gray_count > 0,
+                notes=f"Local contrast correction on {gray_count} face(s), at source resolution",
+            ))
+
+        if tone_max:
+            models_ready = self.body_pose_available and self.clothing_segmenter.available
+            tone_count = match_body_skin_tones(
+                output, source, faces, [value * strength_limit for value in tone_strengths],
+                self.engine.body_analyzer, self.clothing_segmenter,
+            ) if models_ready else 0
+            layers.append(LayerPlan(
+                name="Face-to-Body Skin Tone", kind="body_skin_tone", opacity=tone_max,
+                visible=tone_count > 0,
+                notes=(
+                    f"Matched exposed body skin on {tone_count} person(s)"
+                    if models_ready else "MediaPipe body pose and semantic models are required"
+                ),
+            ))
+        return WorkingImage(output), layers
 
     def retouch_precision(
         self,
         image: WorkingImage,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
+        *,
+        mask_preview: MaskPreview | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = image.to_image()
-        result = self.engine.retouch(view, preset, face_summary)
-        return image.apply_8bit_edit(view, result.image), result.layers
+        faces = None
+        skin_layers = []
+        if _skin_layers_requested(preset):
+            source = np.asarray(view, dtype=np.uint8)
+            faces = self.engine.restore_faces(source, face_summary)
+            corrected, skin_layers = self._skin_layers(image, source, faces, preset)
+            if corrected is not image:
+                image = corrected
+                view = image.to_image()
+        result = self.engine.retouch(view, preset, face_summary, faces=faces, mask_preview=mask_preview)
+        layers = [result.layers[0], *skin_layers, *result.layers[1:]]
+        return image.apply_8bit_edit(view, result.image), layers
 
     def color_grade_precision(
         self,

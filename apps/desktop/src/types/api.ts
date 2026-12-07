@@ -2,6 +2,8 @@ export type ComputeMode = "local" | "cloud" | "hybrid";
 
 export interface RetouchStrengths {
   skin_smoothing: number;
+  neutral_gray: number;
+  body_skin_tone: number;
   blemish_removal: number;
   under_eye_cleanup: number;
   dodge_burn: number;
@@ -103,6 +105,13 @@ export interface BrushStroke {
 
 export type BrushSettings = Omit<BrushStroke, "points">;
 
+export interface RepairStroke extends Omit<BrushStroke, "mode"> {
+  kind: "heal" | "clone";
+  source?: SourcePoint | null;
+}
+
+export type PortraitMask = "skin" | "hairline";
+
 export interface LocalAdjustment {
   id: string;
   name: string;
@@ -138,10 +147,14 @@ export interface EditSettings {
   facial_details: FacialDetailSettings;
   framing: Framing;
   local_adjustments: LocalAdjustment[];
+  repairs: RepairStroke[];
+  mask_corrections: Record<PortraitMask, BrushStroke[]>;
 }
 
 export interface FaceRetouchOverrides {
   skin_smoothing?: number;
+  neutral_gray?: number;
+  body_skin_tone?: number;
   blemish_removal?: number;
   under_eye_cleanup?: number;
   dodge_burn?: number;
@@ -212,6 +225,8 @@ export interface EditPreview {
   source_size: [number, number];
   clothing_coverage: number | null;
   clothing_mask: string | null;
+  portrait_mask?: string | null;
+  portrait_mask_target?: PortraitMask | null;
 }
 
 export interface PresetConfig {
@@ -240,6 +255,8 @@ export interface LayerPlan {
     | "raw_developed"
     | "retouch_blemish"
     | "retouch_skin"
+    | "neutral_gray"
+    | "body_skin_tone"
     | "retouch_detail"
     | "dodge_burn"
     | "facial_features"

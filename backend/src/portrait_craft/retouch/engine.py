@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
+import cv2
 import numpy as np
 from PIL import Image
 
+from portrait_craft.core.edit_settings import BrushStroke, PortraitMask
 from portrait_craft.core.models import (
     FaceDetectionSummary,
     LayerPlan,
@@ -19,9 +22,13 @@ from portrait_craft.retouch.body import (
     body_geometry_strength,
     body_processing_requested,
 )
+from portrait_craft.retouch.brush import correct_mask
 from portrait_craft.retouch.face import (
+    FACE_OVAL,
     AnalyzedFace,
     FaceAnalyzer,
+    Landmarks,
+    Mask,
     MediaPipeFaceAnalyzer,
     RGBImage,
 )
@@ -51,6 +58,35 @@ class EngineResult:
     blemish_candidates: int
 
 
+MaskPreview = tuple[PortraitMask, Mask]
+
+
+def face_crop_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    x0, y0, x1, y1 = face.bounds
+    pad_x = round((x1 - x0) * 0.14)
+    pad_y = round((y1 - y0) * 0.14)
+    return (
+        max(0, x0 - pad_x), max(0, y0 - pad_y),
+        min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
+    )
+
+
+def corrected_face_skin(
+    mask: Mask,
+    landmarks: Landmarks,
+    corrections: list[BrushStroke],
+    source_size: tuple[int, int],
+    origin: tuple[int, int],
+) -> Mask:
+    """Apply the workbench skin brush within the original face oval."""
+    if not corrections:
+        return mask
+    oval = np.zeros_like(mask)
+    cv2.fillPoly(oval, [np.rint(landmarks[list(FACE_OVAL)]).astype(np.int32)], 255)
+    corrected = correct_mask(mask, corrections, source_size, origin)
+    return np.minimum(corrected, np.maximum(mask, oval))
+
+
 class LocalRetouchEngine:
     """Runs all portrait understanding and retouching stages on local CPU resources."""
 
@@ -67,6 +103,16 @@ class LocalRetouchEngine:
             self.face_analyzer.analyze(image),
             key=lambda face: (face.bounds[0] + face.bounds[2]) / 2,
         )
+
+    def restore_faces(
+        self, image: RGBImage, summary: FaceDetectionSummary,
+    ) -> list[AnalyzedFace]:
+        if summary.faces_detected == 0:
+            return []
+        if summary.landmark_points:
+            faces = self.face_analyzer.from_landmarks(image, summary.landmark_points)
+            return sorted(faces, key=lambda face: (face.bounds[0] + face.bounds[2]) / 2)
+        return self.analyze(image)
 
     def analyze_bodies(self, image: RGBImage) -> list[BodyPose]:
         return sorted(self.body_analyzer.analyze(image), key=lambda body: body.center_x)
@@ -126,16 +172,12 @@ class LocalRetouchEngine:
         *,
         faces: list[AnalyzedFace] | None = None,
         bodies: list[BodyPose] | None = None,
+        mask_preview: MaskPreview | None = None,
     ) -> EngineResult:
         rgb_image = image.convert("RGB")
         source = np.asarray(rgb_image, dtype=np.uint8)
         if faces is None:
-            if face_summary.faces_detected == 0:
-                faces = []
-            elif face_summary.landmark_points:
-                faces = self.face_analyzer.from_landmarks(source, face_summary.landmark_points)
-            else:
-                faces = self.face_analyzer.analyze(source)
+            faces = self.restore_faces(source, face_summary)
 
         output = source.copy()
         vivid = preset.look == "vivid"
@@ -166,6 +208,8 @@ class LocalRetouchEngine:
             )
             output = body_result.image
         details = preset.adjustments.facial_details
+        corrections = preset.adjustments.mask_corrections
+        source_size = (source.shape[1], source.shape[0])
         candidate_count = 0
         flyaway_candidates = 0
         teeth_faces = 0
@@ -193,16 +237,7 @@ class LocalRetouchEngine:
                 strengths = strengths.model_copy(update={"teeth_whitening": 0.0})
             resolved.append((strengths, face_light_strength))
 
-            x0, y0, x1, y1 = face.bounds
-            pad_x = round((x1 - x0) * 0.14)
-            pad_y = round((y1 - y0) * 0.14)
-            crop_bounds = (
-                max(0, x0 - pad_x),
-                max(0, y0 - pad_y),
-                min(source.shape[1], x1 + pad_x),
-                min(source.shape[0], y1 + pad_y),
-            )
-            cx0, cy0, cx1, cy1 = crop_bounds
+            cx0, cy0, cx1, cy1 = face_crop_bounds(face, source.shape)
             if cx1 <= cx0 or cy1 <= cy0:
                 continue
             crop = output[cy0:cy1, cx0:cx1].copy()
@@ -210,13 +245,24 @@ class LocalRetouchEngine:
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
             if vivid:
                 mask = vivid_skin_mask(crop, mask, local_landmarks)
+            mask = corrected_face_skin(
+                mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
+            )
 
             flyaways = remove_flyaways(
                 crop,
                 local_landmarks,
                 enabled=details.flyaway_removal.enabled,
                 strength=details.flyaway_removal.strength,
+                edit_mask=partial(
+                    correct_mask, strokes=corrections.hairline,
+                    size=source_size, origin=(cx0, cy0),
+                ) if corrections.hairline else None,
             )
+            if mask_preview is not None:
+                target, destination = mask_preview
+                area = destination[cy0:cy1, cx0:cx1]
+                np.maximum(area, mask if target == "skin" else flyaways.mask, out=area)
             flyaway_candidates += flyaways.candidates
             crop = flyaways.image
             blemishes = remove_blemishes(

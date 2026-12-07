@@ -2,8 +2,9 @@ import type { DeliveryItem, FolderInspection, WorkbenchRecipe } from "../types/a
 import { getCulling } from "./culling";
 import type { CullingState } from "./culling";
 import type { ImageEditHistory } from "./workspace";
+import { withoutManualEdits } from "./manualRepair";
 
-export type DeliveryRule = "keep" | "fourPlus" | "five" | "all";
+export type DeliveryRule = "selected" | "keep" | "fourPlus" | "five" | "all";
 
 export interface DeliveryPlan {
   items: DeliveryItem[];
@@ -15,8 +16,10 @@ export function selectDeliveryImages<T extends { path: string }>(
   images: readonly T[],
   culling: CullingState,
   rule: DeliveryRule,
+  selectedPaths?: ReadonlySet<string>,
 ): T[] {
   return images.filter(({ path }) => {
+    if (rule === "selected") return selectedPaths?.has(path) === true;
     const entry = getCulling(culling, path);
     if (entry.flag === "reject") return false;
     if (rule === "keep") return entry.flag === "keep";
@@ -32,8 +35,9 @@ export function buildDeliveryPlan(
   histories: Record<string, ImageEditHistory>,
   fallback: WorkbenchRecipe,
   rule: DeliveryRule,
+  selectedPaths?: ReadonlySet<string>,
 ): DeliveryPlan {
-  const selected = selectDeliveryImages(images, culling, rule);
+  const selected = selectDeliveryImages(images, culling, rule, selectedPaths);
   let savedRecipes = 0;
   const items = selected.map((image) => {
     const entry = getCulling(culling, image.path);
@@ -43,7 +47,7 @@ export function buildDeliveryPlan(
     const recipe = structuredClone(saved ?? fallback);
     if (!saved) {
       // Never leak a mask from another composition into an unedited photo.
-      recipe.adjustments.local_adjustments = [];
+      recipe.adjustments = withoutManualEdits({ ...recipe.adjustments, local_adjustments: [] });
     }
     return { input_path: image.path, recipe, rating: entry.rating, flag: entry.flag };
   });

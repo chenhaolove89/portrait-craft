@@ -18,11 +18,12 @@ from PIL import Image
 
 from portrait_craft.cli.main import _apply_detail_options
 from portrait_craft.compute.local_provider import LocalComputeProvider
-from portrait_craft.core.edit_settings import FacialDetailModule
+from portrait_craft.core.edit_settings import BrushStroke, FacialDetailModule
 from portrait_craft.core.models import FaceDetectionSummary, FaceEdit, FaceRetouchOverrides
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.presets import get_preset, list_presets
-from portrait_craft.retouch.face import FACE_OVAL
+from portrait_craft.retouch.engine import LocalRetouchEngine
+from portrait_craft.retouch.face import FACE_OVAL, LandmarkSkinMaskBuilder
 from portrait_craft.retouch.facial_details import (
     HAIRLINE,
     LEFT_IRIS_CENTER,
@@ -320,3 +321,38 @@ def test_detail_whitening_replaces_global_strength_and_respects_person_override(
     preset.adjustments.facial_details.teeth_whitening.enabled = False
     disabled, _ = provider.retouch_precision(source, preset, faces)
     np.testing.assert_array_equal(opted_out.rgb, disabled.rgb)
+
+
+def test_manual_erase_suppresses_flyaway_repair() -> None:
+    image = _portrait(flyaway=True, teeth=False)
+    landmarks = _landmarks()
+    detected = remove_flyaways(image, landmarks, enabled=True, strength=0.5)
+    assert detected.candidates > 0
+    erased = remove_flyaways(
+        image, landmarks, enabled=True, strength=0.5, edit_mask=np.zeros_like,
+    )
+    assert not np.any(erased.mask)
+    np.testing.assert_array_equal(erased.image, image)
+
+
+def test_skin_correction_reaches_the_mask_used_by_the_engine() -> None:
+    image = _portrait(flyaway=False, teeth=False)
+    face = LandmarkSkinMaskBuilder().build(image.shape, _landmarks())
+    engine = LocalRetouchEngine()
+    preset = get_preset("natural_family").model_copy(deep=True)
+    before = np.zeros(image.shape[:2], dtype=np.uint8)
+    engine.retouch(
+        Image.fromarray(image), preset, FaceDetectionSummary(faces_detected=1),
+        faces=[face], mask_preview=("skin", before),
+    )
+    assert before[127, 120] > 0
+    preset.adjustments.mask_corrections.skin = [BrushStroke(
+        mode="erase", points=[(120 / 239, 127 / 239)], size=0.12, feather=0, flow=1,
+    )]
+    corrected = np.zeros_like(before)
+    engine.retouch(
+        Image.fromarray(image), preset, FaceDetectionSummary(faces_detected=1),
+        faces=[face], mask_preview=("skin", corrected),
+    )
+    assert corrected[127, 120] == 0
+    np.testing.assert_array_equal(corrected[:90], before[:90])

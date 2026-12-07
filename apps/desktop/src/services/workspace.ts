@@ -1,5 +1,7 @@
 import type { ComputeMode, WorkbenchRecipe } from "../types/api";
 import { normalizeRecipe } from "./recipes";
+import { parseRecipeSyncBatch } from "./recipeSync";
+import type { RecipeSyncBatch } from "./recipeSync";
 
 const STORAGE_KEY = "portrait-craft.workspace.v1";
 const MAX_STORED_IMAGES = 24;
@@ -28,6 +30,7 @@ export interface PersistedWorkspace {
   preview_path: string;
   active_recipe: WorkbenchRecipe;
   histories: Record<string, ImageEditHistory>;
+  last_sync?: RecipeSyncBatch;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -83,23 +86,28 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
   return histories;
 }
 
+export function parseWorkspace(stored: unknown): PersistedWorkspace | null {
+  if (!stored || typeof stored !== "object") return null;
+  const workspace = stored as Partial<PersistedWorkspace>;
+  if (workspace.version !== 1 || !isRecipe(workspace.active_recipe)) return null;
+  const lastSync = parseRecipeSyncBatch(workspace.last_sync);
+  return {
+    version: 1,
+    input_dir: typeof workspace.input_dir === "string" ? workspace.input_dir : "",
+    output_dir: typeof workspace.output_dir === "string" ? workspace.output_dir : "",
+    compute_mode: ["local", "cloud", "hybrid"].includes(workspace.compute_mode || "")
+      ? workspace.compute_mode as ComputeMode
+      : "local",
+    preview_path: typeof workspace.preview_path === "string" ? workspace.preview_path : "",
+    active_recipe: normalizeRecipe(workspace.active_recipe),
+    histories: parseHistories(workspace.histories),
+    ...(lastSync ? { last_sync: lastSync } : {}),
+  };
+}
+
 export function loadWorkspace(): PersistedWorkspace | null {
   try {
-    const stored: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-    if (!stored || typeof stored !== "object") return null;
-    const workspace = stored as Partial<PersistedWorkspace>;
-    if (workspace.version !== 1 || !isRecipe(workspace.active_recipe)) return null;
-    return {
-      version: 1,
-      input_dir: typeof workspace.input_dir === "string" ? workspace.input_dir : "",
-      output_dir: typeof workspace.output_dir === "string" ? workspace.output_dir : "",
-      compute_mode: ["local", "cloud", "hybrid"].includes(workspace.compute_mode || "")
-        ? workspace.compute_mode as ComputeMode
-        : "local",
-      preview_path: typeof workspace.preview_path === "string" ? workspace.preview_path : "",
-      active_recipe: normalizeRecipe(workspace.active_recipe),
-      histories: parseHistories(workspace.histories),
-    };
+    return parseWorkspace(JSON.parse(localStorage.getItem(STORAGE_KEY) || "null"));
   } catch {
     return null;
   }
@@ -138,7 +146,7 @@ export function storeWorkspace(
   }));
   const serialize = () => JSON.stringify({ ...workspace, histories });
   let serialized = serialize();
-  let trimmed = false;
+  let trimmed = Object.keys(workspace.histories).length > recentImages.length;
   if (serialized.length > budget) {
     // Remove oldest undo snapshots first, never the selected snapshot for an image.
     const removable = Object.entries(histories).flatMap(([path, history]) =>

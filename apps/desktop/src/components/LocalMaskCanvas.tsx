@@ -7,18 +7,21 @@ import type {
   BrushStroke,
   EditPreview,
   Framing,
-  LocalAdjustment,
   SourcePoint,
 } from "../types/api";
 
 interface LocalMaskCanvasProps {
   preview: EditPreview;
   framing: Framing;
-  layer?: LocalAdjustment;
+  strokes?: readonly BrushStroke[];
+  opacity?: number;
   brush: BrushSettings;
   active: boolean;
   showMask: boolean;
-  onStroke: (layerId: string, stroke: BrushStroke) => void;
+  onStroke: (stroke: BrushStroke) => void;
+  cloneSource?: SourcePoint | null;
+  onPickSource?: (source: SourcePoint) => void;
+  label?: string;
 }
 
 interface Cursor {
@@ -60,13 +63,14 @@ function paintStroke(
 }
 
 export function LocalMaskCanvas({
-  preview, framing, layer, brush, active, showMask, onStroke,
+  preview, framing, strokes, opacity = 1, brush, active, showMask, onStroke,
+  cloneSource, onPickSource, label = "Local mask painting canvas",
 }: LocalMaskCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<BrushStroke | null>(null);
   const [draft, setDraft] = useState<BrushStroke | null>(null);
   const [cursor, setCursor] = useState<Cursor | null>(null);
-  const canPaint = active && !!layer?.visible && layer.strokes.length < 64;
+  const samplePosition = cloneSource ? toFramedPoint(cloneSource, preview.source_size, framing) : null;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -78,10 +82,10 @@ export function LocalMaskCanvas({
       canvas.height = image.naturalHeight;
       const context = canvas.getContext("2d");
       if (!context || !showMask) return;
-      const strokes = layer?.visible ? [...layer.strokes] : [];
-      if (draft) strokes.push(draft);
-      strokes.forEach((stroke) => paintStroke(
-        context, stroke, preview.source_size, framing, layer?.opacity ?? 1,
+      const visibleStrokes = [...(strokes ?? [])];
+      if (draft) visibleStrokes.push(draft);
+      visibleStrokes.forEach((stroke) => paintStroke(
+        context, stroke, preview.source_size, framing, opacity,
       ));
       context.filter = "none";
       context.globalAlpha = 1;
@@ -90,7 +94,7 @@ export function LocalMaskCanvas({
     draw();
     image.addEventListener("load", draw);
     return () => image.removeEventListener("load", draw);
-  }, [draft, framing, layer, preview.source_size, showMask]);
+  }, [draft, framing, opacity, preview.source_size, showMask, strokes]);
 
   const locate = (event: PointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
@@ -109,9 +113,13 @@ export function LocalMaskCanvas({
   };
 
   const pointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
-    if (!canPaint || !layer || event.button !== 0 || !event.isPrimary) return;
+    if (!active || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     const { source, cursor: nextCursor } = locate(event);
+    if (onPickSource && (event.altKey || !cloneSource)) {
+      onPickSource(source);
+      return;
+    }
     const pressure = event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 1;
     const stroke: BrushStroke = { ...brush, flow: Math.max(0.01, brush.flow * pressure), points: [source] };
     draftRef.current = stroke;
@@ -138,7 +146,7 @@ export function LocalMaskCanvas({
     if (!draft) return;
     // Pointerup may carry the final sub-threshold movement; never lose the stroke's end.
     const stroke = { ...draft, points: appendStrokePoint(draft.points, locate(event).source, true) };
-    if (layer && canPaint) onStroke(layer.id, stroke);
+    if (active) onStroke(stroke);
     draftRef.current = null;
     setDraft(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -154,13 +162,19 @@ export function LocalMaskCanvas({
 
   return (
     <>
-      <canvas ref={canvasRef} className={`local-mask-canvas ${canPaint ? "painting" : ""}`}
-        aria-label="Local mask painting canvas" data-local-mask={canPaint ? "active" : "inactive"}
+      <canvas ref={canvasRef} className={`local-mask-canvas ${active ? "painting" : ""}`}
+        aria-label={label} data-local-mask={active ? "active" : "inactive"}
         onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp}
-        onPointerCancel={cancel} onPointerLeave={() => { if (!draftRef.current) setCursor(null); }} />
-      {canPaint && cursor && <div className={`brush-cursor ${brush.mode}`} aria-hidden="true" style={{
+        onPointerCancel={cancel} onLostPointerCapture={cancel}
+        onPointerLeave={() => { if (!draftRef.current) setCursor(null); }} />
+      {active && cursor && <div className={`brush-cursor ${brush.mode}`} aria-hidden="true" style={{
         left: cursor.x, top: cursor.y, width: cursor.size, height: cursor.size,
       }} />}
+      {active && onPickSource && samplePosition && samplePosition.every((value) => value >= 0 && value <= 1) && (
+        <div className="clone-sample" aria-hidden="true" style={{
+          left: `${samplePosition[0] * 100}%`, top: `${samplePosition[1] * 100}%`,
+        }} />
+      )}
     </>
   );
 }

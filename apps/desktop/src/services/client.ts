@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AgentEvent,
   BatchJobStatus,
@@ -12,14 +13,23 @@ import type {
   TetherSession,
   TetherUpdate,
   WorkbenchRecipe,
+  PortraitMask,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
+let nativeApiBase: string | undefined;
+
+export async function initializeNativeBackend(): Promise<void> {
+  if (!isTauri()) return;
+  const configured = await invoke<string | null>("get_backend_url").catch(() => null);
+  const url = configured?.trim();
+  if (url && /^https?:\/\//i.test(url)) nativeApiBase = url;
+}
 
 export function getApiBaseUrl(): string {
   const configured = import.meta.env.VITE_API_BASE_URL as string | undefined;
-  return (configured || DEFAULT_API_BASE).replace(/\/$/, "");
+  return (nativeApiBase || configured || DEFAULT_API_BASE).replace(/\/$/, "");
 }
 
 function toWsBaseUrl(httpBase: string): string {
@@ -100,10 +110,12 @@ export function verifyDelivery(jobId: string): Promise<DeliveryVerification> {
   return requestJson<DeliveryVerification>(`/deliveries/${encodeURIComponent(jobId)}/verify`);
 }
 
-export function previewEdits(inputPath: string, recipe: WorkbenchRecipe): Promise<EditPreview> {
+export function previewEdits(
+  inputPath: string, recipe: WorkbenchRecipe, portraitMask?: PortraitMask,
+): Promise<EditPreview> {
   return requestJson<EditPreview>("/edit/preview", {
     method: "POST",
-    body: JSON.stringify({ ...recipe, input_path: inputPath }),
+    body: JSON.stringify({ ...recipe, input_path: inputPath, portrait_mask: portraitMask }),
   });
 }
 

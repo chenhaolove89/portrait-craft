@@ -61,14 +61,38 @@ class LocalToneAdjustments(BaseModel):
     saturation: Signed = 0
 
 
-class BrushStroke(BaseModel):
+class BrushPath(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["paint", "erase"] = "paint"
     size: float = Field(0.08, ge=0.002, le=0.5, allow_inf_nan=False)
     feather: Unit = 0.5
     flow: float = Field(0.7, gt=0, le=1, allow_inf_nan=False)
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=1024)
+
+
+class BrushStroke(BrushPath):
+    mode: Literal["paint", "erase"] = "paint"
+
+
+class RepairStroke(BrushPath):
+    kind: Literal["heal", "clone"]
+    source: tuple[Unit, Unit] | None = None
+
+    @model_validator(mode="after")
+    def clone_has_source(self) -> RepairStroke:
+        if self.kind == "clone" and self.source is None:
+            raise ValueError("A clone stroke needs a source point.")
+        return self
+
+
+PortraitMask = Literal["skin", "hairline"]
+
+
+class MaskCorrections(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    skin: list[BrushStroke] = Field(default_factory=list, max_length=64)
+    hairline: list[BrushStroke] = Field(default_factory=list, max_length=64)
 
 
 class LocalAdjustment(BaseModel):
@@ -129,6 +153,8 @@ class EditSettings(BaseModel):
     facial_details: FacialDetailSettings = Field(default_factory=FacialDetailSettings)
     framing: Framing = Field(default_factory=Framing)
     local_adjustments: list[LocalAdjustment] = Field(default_factory=list, max_length=8)
+    repairs: list[RepairStroke] = Field(default_factory=list, max_length=64)
+    mask_corrections: MaskCorrections = Field(default_factory=MaskCorrections)
 
     @model_validator(mode="after")
     def unique_local_adjustment_ids(self) -> EditSettings:
