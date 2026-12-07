@@ -1,9 +1,26 @@
 export interface ShortcutContext {
   isEditingText: boolean;
   isRangeSlider: boolean;
+  isInteractiveControl?: boolean;
   hasModalOpen: boolean;
   mode: "library" | "edit" | "delivery";
 }
+
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "option",
+  "slider",
+]);
+const INTERACTIVE_SELECTOR =
+  'button, summary, a[href], select, input[type="checkbox"], input[type="radio"], ' +
+  'input[type="button"], input[type="submit"], input[type="reset"], ' +
+  '[role="button"], [role="checkbox"], [role="radio"], [role="switch"], ' +
+  '[role="tab"], [role="menuitem"], [role="option"], [role="slider"]';
 
 export function extractShortcutContext(target: EventTarget | null, hasModalOpen: boolean, mode: "library" | "edit" | "delivery"): ShortcutContext {
   const hasDom = typeof HTMLElement !== "undefined";
@@ -11,19 +28,47 @@ export function extractShortcutContext(target: EventTarget | null, hasModalOpen:
     hasDom && target instanceof HTMLElement
       ? target
       : target && typeof target === "object" && "tagName" in target
-        ? (target as { tagName?: string; type?: string; isContentEditable?: boolean })
+        ? (target as {
+            tagName?: string;
+            type?: string;
+            href?: string;
+            role?: string | null;
+            isContentEditable?: boolean;
+            getAttribute?: (name: string) => string | null;
+            closest?: (selector: string) => unknown;
+          })
         : null;
   const tag = (el?.tagName ?? "").toUpperCase();
-  const inputType = tag === "INPUT" && el && "type" in el ? String(el.type ?? "") : "";
+  const inputType = tag === "INPUT" && el && "type" in el ? String(el.type ?? "").toLowerCase() : "";
   const isRangeSlider = tag === "INPUT" && inputType === "range";
+  const roleAttr = (
+    el && "getAttribute" in el && typeof el.getAttribute === "function"
+      ? el.getAttribute("role")
+      : el && "role" in el
+        ? el.role
+        : null
+  )?.toLowerCase();
+  const isInteractiveControl = Boolean(
+    el &&
+      (tag === "BUTTON" ||
+        tag === "SELECT" ||
+        tag === "SUMMARY" ||
+        (tag === "A" && Boolean(
+          ("getAttribute" in el && typeof el.getAttribute === "function" && el.getAttribute("href") !== null) ||
+          ("href" in el && Boolean(el.href)),
+        )) ||
+        (tag === "INPUT" && ["checkbox", "radio", "button", "submit", "reset", "range"].includes(inputType)) ||
+        (roleAttr ? INTERACTIVE_ROLES.has(roleAttr) : false) ||
+        ("closest" in el && typeof el.closest === "function" && Boolean(el.closest(INTERACTIVE_SELECTOR)))),
+  );
   const isEditingText = Boolean(
     el &&
       (el.isContentEditable ||
         tag === "TEXTAREA" ||
         tag === "SELECT" ||
-        (tag === "INPUT" && !isRangeSlider && !["checkbox", "radio", "button", "submit"].includes(inputType))),
+        (tag === "INPUT" && !isRangeSlider && !["checkbox", "radio", "button", "submit", "reset"].includes(inputType))),
   );
-  return { isEditingText, isRangeSlider, hasModalOpen, mode };
+  return { isEditingText, isRangeSlider, isInteractiveControl, hasModalOpen, mode };
 }
 
 export type WorkbenchShortcutAction =
@@ -49,7 +94,7 @@ export function resolveEditorKeyDown(
   if (event.key === "\\" || event.code === "Backslash") {
     return { type: "hold_before_start" };
   }
-  if (event.code === "Space" && !ctx.isRangeSlider) {
+  if (event.code === "Space" && !ctx.isRangeSlider && !ctx.isInteractiveControl) {
     return { type: "hold_pan_start" };
   }
   if (!event.shiftKey && !event.repeat) {

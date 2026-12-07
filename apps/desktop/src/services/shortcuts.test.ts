@@ -26,4 +26,38 @@ describe("retoucher keyboard shortcuts", () => {
     expect(resolveEditorKeyDown({ key: "1", code: "Digit1", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, modalCtx)).toBeNull();
     expect(resolveEditorKeyDown({ key: "?", code: "Slash", ctrlKey: false, metaKey: false, altKey: false, shiftKey: true, repeat: false }, modalCtx)).toEqual({ type: "toggle_shortcuts_help" });
   });
+
+  it("leaves Space free to activate focused interactive form controls and ARIA widgets", () => {
+    const spaceKey = {
+      key: " ",
+      code: "Space",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      repeat: false,
+    };
+
+    const controls: EventTarget[] = [
+      { tagName: "BUTTON" } as unknown as EventTarget,
+      { tagName: "INPUT", type: "checkbox" } as unknown as EventTarget,
+      { tagName: "INPUT", type: "radio" } as unknown as EventTarget,
+      { tagName: "SELECT" } as unknown as EventTarget,
+      { tagName: "SUMMARY" } as unknown as EventTarget,
+      { tagName: "A", href: "#top" } as unknown as EventTarget,
+      { tagName: "DIV", role: "switch" } as unknown as EventTarget,
+      { tagName: "SPAN", getAttribute: (attr: string) => (attr === "role" ? "tab" : null) } as unknown as EventTarget,
+      { tagName: "DIV", closest: () => ({ tagName: "BUTTON" }) } as unknown as EventTarget,
+    ];
+
+    for (const control of controls) {
+      const ctx = extractShortcutContext(control, false, "edit");
+      expect(ctx.isInteractiveControl).toBe(true);
+      expect(resolveEditorKeyDown(spaceKey, ctx)).toBeNull();
+    }
+
+    const canvasCtx = extractShortcutContext({ tagName: "DIV" } as unknown as EventTarget, false, "edit");
+    expect(canvasCtx.isInteractiveControl).toBe(false);
+    expect(resolveEditorKeyDown(spaceKey, canvasCtx)).toEqual({ type: "hold_pan_start" });
+  });
 });
