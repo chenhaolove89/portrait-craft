@@ -551,3 +551,132 @@ async def test_preview_keeps_pre_retouch_clothing_mask_separate_from_post_warp_m
     assert entry.pre_clothing_matte is not None
     assert entry.clothing_matte is not None
     assert entry.pre_clothing_matte is not entry.clothing_matte
+
+
+async def test_fullres_roi_preview_uses_unwarped_pre_retouch_mattes(
+    tmp_path: Path,
+) -> None:
+    from portrait_craft.core.edit_settings import (
+        ColorAdjustments,
+        EditSettings,
+        FacialDetailModule,
+        FacialDetailSettings,
+    )
+    from portrait_craft.core.models import PreviewCropRect
+    from portrait_craft.retouch.clothing import SemanticMatte
+    from portrait_craft.runtime import create_container
+
+    img_dir = tmp_path / "in"
+    img_dir.mkdir()
+    canvas = np.full((640, 320, 3), (40, 48, 60), dtype=np.uint8)
+    xx = np.arange(100, 220, dtype=np.float32)[None, :]
+    garment_l = np.clip(210.0 + 14.0 * np.sin((xx - 100.0) * 0.2), 170, 248)
+    canvas[130:275, 100:220] = np.repeat(garment_l[:, :, None], 3, axis=2).astype(np.uint8)
+    photo = img_dir / "dress_roi.png"
+    Image.fromarray(canvas).save(photo)
+
+    subject_calls: list[np.ndarray] = []
+    clothing_calls: list[np.ndarray] = []
+
+    class _StubSubjectMasker:
+        available = True
+
+        def matte(self, array: np.ndarray) -> np.ndarray:
+            subject_calls.append(array.copy())
+            mask = np.zeros(array.shape[:2], dtype=np.float32)
+            mask[40:560, 80:240] = 1.0
+            return mask
+
+    class _StubClothingSegmenter:
+        available = True
+
+        def matte(self, array: np.ndarray, *, include_body_skin: bool = False) -> SemanticMatte:
+            clothing_calls.append(array.copy())
+            mask = np.zeros(array.shape[:2], dtype=np.float32)
+            mask[130:275, 100:220] = 1.0
+            return SemanticMatte(
+                clothing=mask,
+                person=mask,
+                clothing_coverage=0.25,
+                body_skin=np.zeros_like(mask) if include_body_skin else None,
+            )
+
+    class _MockFace(FaceAnalyzer):
+        name = "mock-roi-warp-face"
+
+        def analyze(self, img: np.ndarray) -> list[AnalyzedFace]:
+            return []
+
+    class _MockBody(BodyAnalyzer):
+        name = "mock-roi-warp-body"
+
+        def analyze(self, img: np.ndarray) -> list[BodyPose]:
+            return [_pose(0, 320)]
+
+    container = create_container(read_roots=[img_dir])
+    container.local_compute.engine.face_analyzer = _MockFace()
+    container.local_compute.engine.body_analyzer = _MockBody()
+    container.local_compute.subject_masker = _StubSubjectMasker()
+    container.local_compute.clothing_segmenter = _StubClothingSegmenter()
+
+    preset = get_preset("commercial_portrait").model_copy(
+        update={
+            "look": "vivid",
+            "strengths": _strengths(
+                clothing_dewrinkle=0.5,
+                underarm_cleanup=0.5,
+                waist_slim=0.85,
+                allow_body_reshape=True,
+            ),
+            "adjustments": EditSettings(
+                clothing=ColorAdjustments(exposure=0.35),
+                facial_details=FacialDetailSettings(
+                    flyaway_removal=FacialDetailModule(enabled=True, strength=0.6),
+                    outer_flyaway_removal=FacialDetailModule(enabled=True, strength=0.8),
+                ),
+            ),
+        }
+    )
+    await container.pipeline.render_preview_details(
+        str(photo),
+        preset,
+        crop_rect=PreviewCropRect(x=0.1, y=0.1, width=0.8, height=0.8),
+        full_resolution_roi=True,
+    )
+    # 1st call on each: unwarped source matte for retouching; 2nd call: post-warp matte for grading/adjustments.
+    assert len(subject_calls) == 2
+    assert len(clothing_calls) == 2
+    np.testing.assert_array_equal(subject_calls[0], canvas)
+    np.testing.assert_array_equal(clothing_calls[0], canvas)
+    assert not np.array_equal(subject_calls[0], subject_calls[1])
+    assert not np.array_equal(clothing_calls[0], clothing_calls[1])
+
+    entry = await container.pipeline._get_or_build_fullres_entry(photo)
+    assert entry.pre_subject_matte is not None
+    assert entry.subject_matte is not None
+    assert entry.pre_subject_matte is not entry.subject_matte
+    assert entry.pre_clothing_matte is not None
+    assert entry.clothing_matte is not None
+    assert entry.pre_clothing_matte is not entry.clothing_matte
+
+    second_preset = preset.model_copy(
+        update={
+            "strengths": _strengths(
+                clothing_dewrinkle=0.5,
+                underarm_cleanup=0.5,
+                waist_slim=0.45,
+                allow_body_reshape=True,
+            ),
+        }
+    )
+    await container.pipeline.render_preview_details(
+        str(photo),
+        second_preset,
+        crop_rect=PreviewCropRect(x=0.1, y=0.1, width=0.8, height=0.8),
+        full_resolution_roi=True,
+    )
+    # Changing geometry strength reuses cached pre_* source mattes while recomputing post-warp mattes.
+    assert len(subject_calls) == 3
+    assert len(clothing_calls) == 3
+    assert not np.array_equal(subject_calls[1], subject_calls[2])
+    assert not np.array_equal(clothing_calls[1], clothing_calls[2])

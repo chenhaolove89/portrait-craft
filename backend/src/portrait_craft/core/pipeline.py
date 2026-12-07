@@ -1058,13 +1058,33 @@ class RetouchPipeline:
                 reshaped_full_cache.append(np.asarray(warped_image, dtype=np.uint8))
             return reshaped_full_cache[0]
 
+        def cached_pre_subject_matte_full() -> NDArray[np.float32]:
+            if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != (h, w):
+                entry.pre_subject_matte = self.local_compute.subject_masker.matte(entry.source_u8)
+            return entry.pre_subject_matte
+
+        def cached_pre_clothing_matte_full() -> SemanticMatte:
+            if (
+                entry.pre_clothing_matte is None
+                or entry.pre_clothing_matte.clothing.shape != (h, w)
+            ):
+                entry.pre_clothing_matte = self.local_compute.clothing_segmenter.matte(entry.source_u8)
+            return entry.pre_clothing_matte
+
         def cached_subject_matte_full() -> NDArray[np.float32]:
             if (
                 entry.subject_matte is None
                 or entry.subject_matte.shape != (h, w)
                 or entry.subject_geometry_key != geometry_key
             ):
-                entry.subject_matte = self.local_compute.subject_masker.matte(_segmentation_source_full())
+                if (
+                    not geometry_active
+                    and entry.pre_subject_matte is not None
+                    and entry.pre_subject_matte.shape == (h, w)
+                ):
+                    entry.subject_matte = entry.pre_subject_matte
+                else:
+                    entry.subject_matte = self.local_compute.subject_masker.matte(_segmentation_source_full())
                 entry.subject_geometry_key = geometry_key
             return entry.subject_matte
 
@@ -1074,17 +1094,18 @@ class RetouchPipeline:
                 or entry.clothing_matte.clothing.shape != (h, w)
                 or entry.clothing_geometry_key != geometry_key
             ):
-                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(_segmentation_source_full())
+                if (
+                    not geometry_active
+                    and entry.pre_clothing_matte is not None
+                    and entry.pre_clothing_matte.clothing.shape == (h, w)
+                ):
+                    entry.clothing_matte = entry.pre_clothing_matte
+                else:
+                    entry.clothing_matte = self.local_compute.clothing_segmenter.matte(_segmentation_source_full())
                 entry.clothing_geometry_key = geometry_key
             if clothing_results is not None:
                 clothing_results.append(entry.clothing_matte)
             return entry.clothing_matte
-
-        def roi_subject_matte(_image: RGBImage) -> NDArray[np.float32]:
-            return cached_subject_matte_full()[cy0:cy1, cx0:cx1]
-
-        def roi_clothing_matte(_image: RGBImage) -> NDArray[np.float32]:
-            return cached_clothing_matte_full().clothing[cy0:cy1, cx0:cx1]
 
         body_tone_needed = preset.strengths.body_skin_tone > 0 or any(
             (e.overrides.body_skin_tone or 0) > 0 for e in preset.face_edits
@@ -1161,7 +1182,7 @@ class RetouchPipeline:
             else:
                 associations = associate_bodies_to_faces(entry.bodies, entry.analyzed_faces)
                 cloth_for_body = (
-                    cached_clothing_matte_full().clothing
+                    cached_pre_clothing_matte_full().clothing
                     if _underarm_cleanup_requested(preset) and self.local_compute.clothing_segmenter.available
                     else None
                 )
@@ -1235,10 +1256,10 @@ class RetouchPipeline:
                 entry.retouch_roi_cache.move_to_end(box_cache_key)
             else:
                 full_subject_for_roi = (
-                    cached_subject_matte_full() if _outer_flyaway_requested(preset) else None
+                    cached_pre_subject_matte_full() if _outer_flyaway_requested(preset) else None
                 )
                 full_clothing_for_roi = (
-                    cached_clothing_matte_full().clothing
+                    cached_pre_clothing_matte_full().clothing
                     if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
                     and self.local_compute.clothing_segmenter.available
                     else None
