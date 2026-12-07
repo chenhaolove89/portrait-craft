@@ -61,6 +61,14 @@ export interface EditSettings {
   framing: Framing;
 }
 
+export interface ColorMatchSettings {
+  reference_path: string;
+  strength: number;
+  histogram_match: boolean;
+  protect_skin: boolean;
+  method: "reinhard";
+}
+
 export interface WorkbenchRecipe {
   preset: string;
   strength_overrides: RetouchStrengths;
@@ -70,6 +78,7 @@ export interface WorkbenchRecipe {
   export_max_edge: number | null;
   create_psd: boolean;
   create_proof: boolean;
+  color_match: ColorMatchSettings | null;
 }
 
 export interface EditPreview {
@@ -126,6 +135,7 @@ export interface ImageTaskResult {
   output_detail_proof_path: string | null;
   intermediate_tiff_path: string | null;
   compute_provider: string | null;
+  color_match_method: string | null;
   layers: LayerPlan[];
   face_summary: FaceDetectionSummary | null;
   warnings: string[];
@@ -147,6 +157,7 @@ export interface BatchJobStatus {
   status: JobState;
   preset: string;
   compute_mode: ComputeMode;
+  color_match: ColorMatchSettings | null;
   input_target: string;
   output_dir: string;
   total_images: number;

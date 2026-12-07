@@ -33,6 +33,7 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
     export_max_edge: preset.export_max_edge ?? null,
     create_psd: preset.create_psd,
     create_proof: preset.create_proof,
+    color_match: null,
   };
 }
 
@@ -43,7 +44,10 @@ export function loadRecipes(): SavedRecipe[] {
     return stored.filter((entry) =>
       typeof entry?.name === "string" && typeof entry.recipe?.preset === "string" &&
       entry.recipe.strength_overrides && entry.recipe.adjustments,
-    );
+    ).map((entry) => ({
+      ...entry,
+      recipe: { ...entry.recipe, color_match: entry.recipe.color_match ?? null },
+    }));
   } catch {
     return [];
   }

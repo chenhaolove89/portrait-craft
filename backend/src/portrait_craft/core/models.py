@@ -82,12 +82,23 @@ class EditPreviewRequest(EditRecipe):
     input_path: str
 
 
+class ColorMatchSettings(BaseModel):
+    """Reference-image color transfer settings shared by CLI, API, and desktop."""
+
+    reference_path: str
+    strength: float = Field(default=0.75, ge=0.0, le=1.0)
+    histogram_match: bool = False
+    protect_skin: bool = True
+    method: Literal["reinhard"] = "reinhard"
+
+
 class ExportRecipe(EditRecipe):
     export_format: Literal["jpg", "png"] = "jpg"
     export_quality: int = Field(default=95, ge=1, le=100)
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
     create_proof: bool = True
+    color_match: ColorMatchSettings | None = None
 
 
 class BatchRequest(ExportRecipe):
@@ -153,6 +164,7 @@ class ImageTaskResult(BaseModel):
     output_detail_proof_path: str | None = None
     intermediate_tiff_path: str | None = None
     compute_provider: str | None = None
+    color_match_method: str | None = None
     layers: list[LayerPlan] = Field(default_factory=list)
     face_summary: FaceDetectionSummary | None = None
     warnings: list[str] = Field(default_factory=list)
@@ -175,6 +187,7 @@ class BatchJobStatus(BaseModel):
     ] = "queued"
     preset: str
     compute_mode: ComputeMode
+    color_match: ColorMatchSettings | None = None
     input_target: str
     output_dir: str
     total_images: int = 0

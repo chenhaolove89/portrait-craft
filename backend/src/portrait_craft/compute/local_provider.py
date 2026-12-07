@@ -110,6 +110,27 @@ class LocalComputeProvider(ComputeProvider):
         faces = self.engine.analyze(array)
         return self.engine.summarize(faces, array.shape, provider=self.name)
 
+    def skin_mask(
+        self,
+        image: Image.Image,
+        face_summary: FaceDetectionSummary,
+    ) -> np.ndarray:
+        """Reuse inspected landmarks to build a soft full-frame skin-protection mask."""
+        array = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        if face_summary.faces_detected == 0:
+            return np.zeros(array.shape[:2], dtype=np.float32)
+        if face_summary.landmark_points:
+            faces = self.engine.face_analyzer.from_landmarks(
+                array,
+                face_summary.landmark_points,
+            )
+        else:
+            faces = self.engine.analyze(array)
+        if not faces:
+            return np.zeros(array.shape[:2], dtype=np.float32)
+        mask = np.maximum.reduce([face.skin_mask for face in faces])
+        return mask.astype(np.float32) / 255.0
+
     async def retouch_portrait(
         self,
         image: Image.Image,

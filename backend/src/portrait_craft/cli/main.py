@@ -11,7 +11,12 @@ import typer
 import uvicorn
 
 from portrait_craft.api.app import create_app
-from portrait_craft.core.models import BatchRequest, ComputeMode, ExportRecipe
+from portrait_craft.core.models import (
+    BatchRequest,
+    ColorMatchSettings,
+    ComputeMode,
+    ExportRecipe,
+)
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -58,7 +63,10 @@ def inspect(
 @app.command()
 def batch(
     input_dir: Annotated[Path, typer.Argument(help="Source portrait folder (read-only)")],
-    output_dir: Annotated[Path, typer.Argument(help="Separate destination output folder")],
+    output_dir: Annotated[
+        Path | None,
+        typer.Argument(help="Separate destination folder (default: sibling '<input>_retouched')"),
+    ] = None,
     preset: Annotated[str | None, typer.Option("--preset", help="Preset name")] = None,
     compute: Annotated[
         ComputeMode,
@@ -85,6 +93,22 @@ def batch(
     recipe: Annotated[Path | None, typer.Option("--recipe", help="Saved workbench recipe JSON")] = None,
     quality: Annotated[int | None, typer.Option("--quality", min=1, max=100)] = None,
     max_edge: Annotated[int | None, typer.Option("--max-edge", min=160, max=12000)] = None,
+    reference: Annotated[
+        Path | None,
+        typer.Option("--reference", help="Reference image for LAB color matching"),
+    ] = None,
+    match_strength: Annotated[
+        float,
+        typer.Option("--match-strength", min=0.0, max=1.0),
+    ] = 0.75,
+    histogram_match: Annotated[
+        bool,
+        typer.Option("--histogram-match/--no-histogram-match"),
+    ] = False,
+    protect_skin: Annotated[
+        bool,
+        typer.Option("--protect-skin/--no-protect-skin"),
+    ] = True,
 ) -> None:
     """Run a non-destructive batch retouching job from the terminal."""
 
@@ -95,9 +119,21 @@ def batch(
 
     async def _run() -> int:
         container = create_container(read_roots=read_root, write_roots=write_root)
+        source = input_dir.expanduser().resolve(strict=False)
+        destination = output_dir or source.parent / f"{source.name}_retouched"
+        color_match = (
+            ColorMatchSettings(
+                reference_path=str(reference),
+                strength=match_strength,
+                histogram_match=histogram_match,
+                protect_skin=protect_skin,
+            )
+            if reference
+            else None
+        )
         req = BatchRequest(
             input_dir=str(input_dir),
-            output_dir=str(output_dir),
+            output_dir=str(destination),
             preset=preset or saved.preset,
             strength_overrides=saved.strength_overrides,
             adjustments=saved.adjustments,
@@ -107,10 +143,19 @@ def batch(
             export_max_edge=max_edge if max_edge is not None else saved.export_max_edge,
             create_psd=psd if psd is not None else saved.create_psd,
             create_proof=proof if proof is not None else saved.create_proof,
+            color_match=color_match if reference else saved.color_match,
             recursive=recursive,
         )
         job = await container.job_manager.submit_batch(req)
-        final_job = await container.job_manager.wait_for_job(job.job_id, timeout=300.0)
+        final_job = job
+        async for update in container.job_manager.subscribe(job.job_id):
+            final_job = update
+            typer.echo(
+                f"{update.status}: {update.completed_images}/{update.total_images}"
+                f" ({update.succeeded_images} succeeded, {update.failed_images} failed)"
+                + (f" - {update.current_file}" if update.current_file else ""),
+                err=True,
+            )
         typer.echo(final_job.model_dump_json(indent=2))
         return 0 if final_job.status in {"completed", "partial_failed"} else 1
 

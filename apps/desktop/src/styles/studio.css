@@ -670,6 +670,11 @@ input[type="text"]:focus {
   border-color: var(--accent);
 }
 
+.frame-status {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
 .status-dot {
   width: 7px;
   height: 7px;

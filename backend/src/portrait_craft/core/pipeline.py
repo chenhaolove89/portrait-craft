@@ -25,6 +25,7 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.security import PathGuard
 from portrait_craft.retouch.adjustments import apply_adjustments
+from portrait_craft.retouch.color_match import PreparedColorMatch
 
 SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
     {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
@@ -221,6 +222,7 @@ class RetouchPipeline:
         output_dir: Path,
         preset: PresetConfig,
         compute_mode: ComputeMode,
+        color_match: PreparedColorMatch | None = None,
     ) -> ImageTaskResult:
         """Process one portrait image safely without altering the original file."""
         started = time.perf_counter()
@@ -246,6 +248,24 @@ class RetouchPipeline:
         base_image = read_srgb(working_path)
 
         graded_image, layers = await self._render(provider, base_image, preset, face_summary)
+        if color_match is not None and color_match.settings.strength > 0:
+            skin_mask = None
+            if color_match.settings.protect_skin:
+                skin_mask = self.local_compute.skin_mask(base_image, face_summary)
+                if face_summary.faces_detected == 0:
+                    warnings.append("No face detected; reference color match applied without skin protection")
+            graded_image = color_match.apply(graded_image, skin_mask=skin_mask)
+            layers.append(
+                LayerPlan(
+                    name="Reference Color Match",
+                    kind="color_grade",
+                    opacity=color_match.settings.strength,
+                    notes=(
+                        f"{color_match.settings.method} LAB transfer from "
+                        f"{color_match.settings.reference_path}"
+                    ),
+                )
+            )
         frame = Frame.create(base_image.size, preset.adjustments.framing)
         framed_export = frame.apply(graded_image)
         export_image = framed_export
@@ -327,6 +347,7 @@ class RetouchPipeline:
             output_detail_proof_path=str(detail_proof_path) if detail_proof_path else None,
             intermediate_tiff_path=str(intermediate_tiff) if intermediate_tiff else None,
             compute_provider=provider.name,
+            color_match_method=color_match.settings.method if color_match else None,
             layers=layers,
             face_summary=face_summary,
             warnings=warnings,

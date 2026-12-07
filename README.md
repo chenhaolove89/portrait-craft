@@ -87,6 +87,22 @@ uv run portrait-craft batch D:/Photos/Shoot D:/Exports/Shoot --recipe ./cool-glo
 
 JPEG and PNG follow the selected framing and output size. The PSD master retains the full canvas for later edits.
 
+### Batch queue and reference color matching
+
+Run a folder through the complete decode, portrait retouch, color grade, export, PSD, and proof pipeline. Each frame has queued/running/succeeded/failed state; a failed frame is recorded without stopping later frames. The desktop exposes folder inspection, optional recursive scanning, presets, live per-frame status, exports, and proofs. Recursive outputs mirror source subfolders beneath the unified output directory to prevent same-name collisions.
+
+```powershell
+# The output defaults to a sibling folder named SampleShoot_retouched.
+uv run portrait-craft batch D:/Photos/SampleShoot --preset natural_family --recursive
+
+# Match every export to one reference image after retouching and grading.
+uv run portrait-craft batch D:/Photos/SampleShoot D:/Exports/Matched --preset vivid_portrait --reference D:/Photos/Reference/final.jpg --match-strength 0.75 --protect-skin
+```
+
+The desktop **AI Color Match** panel accepts the same reference image, 0–100% strength, optional histogram matching, and skin protection. The engineered baseline uses per-channel LAB Reinhard transfer; histogram matching substitutes a global quantile mapping estimated on a bounded preview sample. Reference statistics are prepared once per job and reused. FaceMesh skin masks protect facial skin with feathered edges, and each output records the reference method in its layer plan and job result.
+
+`ColorMatcher` and `ColorMatchTransform` in `retouch/color_match.py` are the replacement boundary for a future learned AdaInt LUT. The current baseline matches global color statistics, not semantic lighting, local contrast, film grain, subject-specific color grading, or the learned spatially adaptive results of commercial tools such as 像素蛋糕. A future AdaInt implementation, trained LUT weights, and semantic/local reference alignment are intentionally not bundled.
+
 ## Quickstart
 
 ### Backend Setup & Verification

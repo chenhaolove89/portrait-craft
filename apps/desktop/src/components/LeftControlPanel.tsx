@@ -1,4 +1,5 @@
 import { Cpu, Cloud, FolderSearch, Play, ShieldCheck, Layers } from "lucide-react";
+import { ColorMatchPanel } from "./ColorMatchPanel";
 import { EditWorkbench } from "./EditWorkbench";
 import { PresetLibrary } from "./PresetLibrary";
 import type {
@@ -12,6 +13,7 @@ import type {
 interface LeftControlPanelProps {
   inputDir: string;
   outputDir: string;
+  recursive: boolean;
   selectedPreset: string;
   computeMode: ComputeMode;
   presets: PresetConfig[];
@@ -24,6 +26,7 @@ interface LeftControlPanelProps {
   previewBusy: boolean;
   onChangeInputDir: (value: string) => void;
   onChangeOutputDir: (value: string) => void;
+  onChangeRecursive: (value: boolean) => void;
   onChangePreset: (value: string) => void;
   onChangeComputeMode: (mode: ComputeMode) => void;
   onInspect: () => void;
@@ -38,6 +41,7 @@ interface LeftControlPanelProps {
 export function LeftControlPanel({
   inputDir,
   outputDir,
+  recursive,
   selectedPreset,
   computeMode,
   presets,
@@ -50,6 +54,7 @@ export function LeftControlPanel({
   previewBusy,
   onChangeInputDir,
   onChangeOutputDir,
+  onChangeRecursive,
   onChangePreset,
   onChangeComputeMode,
   onInspect,
@@ -104,6 +109,14 @@ export function LeftControlPanel({
           />
         </label>
 
+        <div className="edit-checks">
+          <label>
+            <input type="checkbox" checked={recursive}
+              onChange={(event) => onChangeRecursive(event.target.checked)} />
+            Include subfolders
+          </label>
+        </div>
+
         {inspection && (
           <div className="inspection-pill">
             {inspection.exists ? (
@@ -127,6 +140,8 @@ export function LeftControlPanel({
         </label>
         <PresetLibrary recipe={recipe} onApply={onRecipe} />
       </section>
+
+      <ColorMatchPanel recipe={recipe} onChange={onRecipe} />
 
       <EditWorkbench recipe={recipe} onChange={onRecipe} onReset={onResetRecipe}
         inspection={inspection} previewPath={previewPath} onPreviewPath={onPreviewPath}

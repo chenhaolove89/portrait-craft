@@ -71,6 +71,7 @@ export function submitBatchJob(params: WorkbenchRecipe & {
   input_dir: string;
   output_dir: string;
   compute_mode: ComputeMode;
+  recursive: boolean;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/jobs", {
     method: "POST",

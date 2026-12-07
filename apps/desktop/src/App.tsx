@@ -124,6 +124,7 @@ const FALLBACK_PRESETS: PresetConfig[] = [
 export function App() {
   const [inputDir, setInputDir] = useState("D:\\Photos\\SampleShoot");
   const [outputDir, setOutputDir] = useState("D:\\Exports\\SampleShoot_Retouched");
+  const [recursive, setRecursive] = useState(false);
   const [recipe, setRecipe] = useState(() => fromPreset(
     FALLBACK_PRESETS.find((preset) => preset.name === "natural_family") ?? FALLBACK_PRESETS[0],
   ));
@@ -230,7 +231,7 @@ export function App() {
   const handleInspect = async () => {
     const requestId = ++inspectionVersion.current;
     try {
-      const res = await inspectFolder(inputDir);
+      const res = await inspectFolder(inputDir, recursive);
       if (requestId !== inspectionVersion.current) return;
       setInspection(res);
       setPreviewPath(res.images[0]?.path || "");
@@ -271,6 +272,7 @@ export function App() {
         output_dir: outputDir,
         ...recipe,
         compute_mode: computeMode,
+        recursive,
       });
       upsertJob(job);
       setActiveJobId(job.job_id);
@@ -307,6 +309,7 @@ export function App() {
       <LeftControlPanel
         inputDir={inputDir}
         outputDir={outputDir}
+        recursive={recursive}
         selectedPreset={recipe.preset}
         computeMode={computeMode}
         presets={presets}
@@ -319,6 +322,7 @@ export function App() {
         previewBusy={previewBusy}
         onChangeInputDir={changeInputDir}
         onChangeOutputDir={setOutputDir}
+        onChangeRecursive={(value) => { setRecursive(value); setInspection(null); discardPreview(); }}
         onChangePreset={selectPreset}
         onChangeComputeMode={setComputeMode}
         onInspect={() => void handleInspect()}

@@ -143,9 +143,18 @@ export function CenterViewport({
             <div className="layer-summary">
               <div className="artifact-paths">
                 <div>
+                  <span className="key">Status:</span>{" "}
+                  <span className={`status-pill status-${selectedResult.status}`}>{selectedResult.status}</span>
+                </div>
+                <div>
                   <span className="key">Provider:</span>{" "}
                   <span className="mono">{selectedResult.compute_provider || "-"}</span>
                 </div>
+                {selectedResult.color_match_method && <div>
+                  <span className="key">Color match:</span>{" "}
+                  <span className="mono">{selectedResult.color_match_method}</span>
+                </div>}
+                {selectedResult.error && <div className="feedback-banner">{selectedResult.error}</div>}
                 <div>
                   <span className="key">PSD:</span>{" "}
                   <span className="mono">
@@ -191,6 +200,7 @@ export function CenterViewport({
                   >
                     <span className="frame-name">{name}</span>
                     <span className={`status-dot dot-${item.status}`} />
+                    <span className="frame-status">{item.status}</span>
                   </button>
                 );
               })}

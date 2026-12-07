@@ -162,7 +162,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, NotADirectoryError, IsADirectoryError) as exc:
+        except (ValueError, NotADirectoryError, IsADirectoryError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.get("/jobs", response_model=list[BatchJobStatus])
