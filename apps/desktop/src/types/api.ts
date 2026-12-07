@@ -9,8 +9,26 @@ export interface RetouchStrengths {
   highlight_recovery: number;
   shadow_lift: number;
   preserve_texture: number;
+  eye_white: number;
+  teeth_whitening: number;
+  lip_color: number;
+  eyebrow_detail: number;
+  eye_size: number;
+  nose_width: number;
+  mouth_width: number;
+  jaw_slim: number;
+  body_skin_smoothing: number;
+  body_skin_evenness: number;
+  head_scale: number;
+  shoulder_width: number;
+  waist_slim: number;
+  arm_slim: number;
+  hip_width: number;
+  leg_slim: number;
+  leg_length: number;
   allow_liquify: boolean;
   allow_face_reshape: boolean;
+  allow_body_reshape: boolean;
 }
 
 export type Hue = "red" | "orange" | "yellow" | "green" | "aqua" | "blue" | "purple" | "magenta";
@@ -57,8 +75,48 @@ export interface EditSettings {
   color: ColorAdjustments;
   subject: ColorAdjustments;
   background: ColorAdjustments;
+  background_blur: number;
+  clothing: ColorAdjustments;
   detail: DetailAdjustments;
   framing: Framing;
+}
+
+export interface FaceRetouchOverrides {
+  skin_smoothing?: number;
+  blemish_removal?: number;
+  under_eye_cleanup?: number;
+  dodge_burn?: number;
+  preserve_texture?: number;
+  eye_white?: number;
+  teeth_whitening?: number;
+  lip_color?: number;
+  eyebrow_detail?: number;
+  eye_size?: number;
+  nose_width?: number;
+  mouth_width?: number;
+  jaw_slim?: number;
+  body_skin_smoothing?: number;
+  body_skin_evenness?: number;
+  head_scale?: number;
+  shoulder_width?: number;
+  waist_slim?: number;
+  arm_slim?: number;
+  hip_width?: number;
+  leg_slim?: number;
+  leg_length?: number;
+}
+
+export interface FaceEdit {
+  face_index: number;
+  overrides: FaceRetouchOverrides;
+}
+
+export interface FaceRegion {
+  face_index: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface ColorMatchSettings {
@@ -73,7 +131,10 @@ export interface WorkbenchRecipe {
   preset: string;
   strength_overrides: RetouchStrengths;
   adjustments: EditSettings;
-  export_format: "jpg" | "png";
+  face_edits: FaceEdit[];
+  export_format: "jpg" | "png" | "tiff";
+  export_bit_depth: 8 | 16;
+  tiff_compression: "none" | "lzw" | "deflate";
   export_quality: number;
   export_max_edge: number | null;
   create_psd: boolean;
@@ -86,6 +147,12 @@ export interface EditPreview {
   after: string;
   histogram: number[];
   faces: number;
+  face_regions: FaceRegion[];
+  bodies: number;
+  body_face_indices: Array<number | null>;
+  source_size: [number, number];
+  clothing_coverage: number | null;
+  clothing_mask: string | null;
 }
 
 export interface PresetConfig {
@@ -95,8 +162,11 @@ export interface PresetConfig {
   strengths: RetouchStrengths;
   look?: "natural" | "vivid";
   adjustments?: EditSettings;
+  face_edits?: FaceEdit[];
   child_safe: boolean;
-  export_format: "jpg" | "png";
+  export_format: "jpg" | "png" | "tiff";
+  export_bit_depth?: 8 | 16;
+  tiff_compression?: "none" | "lzw" | "deflate";
   export_quality: number;
   export_max_edge?: number | null;
   create_psd: boolean;
@@ -112,7 +182,13 @@ export interface LayerPlan {
     | "retouch_blemish"
     | "retouch_skin"
     | "dodge_burn"
-    | "color_grade";
+    | "facial_features"
+    | "face_reshape"
+    | "body_skin"
+    | "body_reshape"
+    | "color_grade"
+    | "clothing_color"
+    | "background_blur";
   blend_mode: string;
   opacity: number;
   visible: boolean;
@@ -124,6 +200,8 @@ export interface FaceDetectionSummary {
   subject_regions: Array<Record<string, number>>;
   provider: string;
   notes: string;
+  bodies_detected?: number;
+  body_face_indices?: Array<number | null>;
 }
 
 export interface ImageTaskResult {
