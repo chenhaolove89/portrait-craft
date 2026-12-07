@@ -17,7 +17,10 @@ from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.jobs import JobManager
 from portrait_craft.core.luts import LutLibrary
 from portrait_craft.core.pipeline import RetouchPipeline
+from portrait_craft.core.projects import ProjectStore
+from portrait_craft.core.review_shares import ReviewShareStore
 from portrait_craft.core.security import PathGuard
+from portrait_craft.core.tether import TetherManager
 
 
 @dataclass
@@ -34,6 +37,9 @@ class AppContainer:
     pipeline: RetouchPipeline
     lut_library: LutLibrary
     job_manager: JobManager
+    tether_manager: TetherManager
+    review_shares: ReviewShareStore
+    projects: ProjectStore
     tools: PortraitTools
     agent_runner: AgentRunner
 
@@ -48,6 +54,8 @@ def create_container(
     local_compute: LocalComputeProvider | None = None,
     cloud_compute: CloudComputeProvider | None = None,
     asset_dir: str | Path | None = None,
+    review_dir: str | Path | None = None,
+    project_dir: str | Path | None = None,
 ) -> AppContainer:
     """Build a wired Portrait Craft application container."""
     guard = PathGuard(read_roots=read_roots, write_roots=write_roots)
@@ -70,6 +78,18 @@ def create_container(
         lut_library=lut_library,
     )
     job_manager = JobManager(pipeline=pipeline, path_guard=guard)
+    tether_manager = TetherManager(path_guard=guard, pipeline=pipeline)
+    review_shares = ReviewShareStore(
+        Path(review_dir) if review_dir else Path.cwd() / ".portrait-craft" / "reviews",
+        path_guard=guard,
+        pipeline=pipeline,
+    )
+    projects = ProjectStore(
+        Path(project_dir) if project_dir else Path.cwd() / ".portrait-craft" / "projects",
+        path_guard=guard,
+        pipeline=pipeline,
+        lut_library=lut_library,
+    )
     tools = PortraitTools(
         job_manager=job_manager,
         photocraft=pc_adapter,
@@ -89,6 +109,9 @@ def create_container(
         pipeline=pipeline,
         lut_library=lut_library,
         job_manager=job_manager,
+        tether_manager=tether_manager,
+        review_shares=review_shares,
+        projects=projects,
         tools=tools,
         agent_runner=agent_runner,
     )

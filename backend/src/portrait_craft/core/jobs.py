@@ -9,15 +9,27 @@ from pathlib import Path
 from uuid import uuid4
 
 from portrait_craft.core.color import read_srgb
+from portrait_craft.core.delivery import (
+    PreparedDeliveryItem,
+    file_fingerprint,
+    result_files,
+    verify_manifest,
+    write_manifest,
+)
 from portrait_craft.core.models import (
     BatchJobStatus,
     BatchRequest,
     ColorMatchSettings,
+    DeliveryManifest,
+    DeliveryManifestItem,
+    DeliveryRequest,
+    DeliveryVerification,
     ImageTaskResult,
     PresetConfig,
     SingleRetouchRequest,
 )
 from portrait_craft.core.pipeline import (
+    SUPPORTED_IMAGE_EXTENSIONS,
     SUPPORTED_RASTER_EXTENSIONS,
     RetouchPipeline,
     inspect_directory,
@@ -109,6 +121,60 @@ class JobManager:
             source_root=src_dir,
         )
 
+    async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
+        prepared: list[PreparedDeliveryItem] = []
+        destinations: set[str] = set()
+        for item in request.items:
+            source, output_dir = self.path_guard.ensure_non_destructive_file(
+                item.input_path, request.output_dir,
+            )
+            if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                raise ValueError(f"Unsupported image format: {source.suffix}")
+            if source.stem.casefold() in destinations:
+                raise ValueError(
+                    f"Duplicate output filename stem '{source.stem}'. "
+                    "Choose files with unique names to prevent overwriting exports and proofs."
+                )
+            destinations.add(source.stem.casefold())
+            recipe = item.recipe
+            preset = resolve_preset(
+                recipe.preset,
+                recipe.strength_overrides,
+                adjustments=recipe.adjustments,
+                face_edits=recipe.face_edits,
+                export_format=recipe.export_format,
+                export_bit_depth=recipe.export_bit_depth,
+                tiff_compression=recipe.tiff_compression,
+                export_quality=recipe.export_quality,
+                export_max_edge=recipe.export_max_edge,
+                create_psd=recipe.create_psd,
+                create_proof=recipe.create_proof,
+            )
+            # Resolve missing assets and incompatible depth settings before starting a job.
+            self.pipeline.validate_export_preset(preset)
+            self._prepare_color_match(recipe.color_match)
+            prepared.append(PreparedDeliveryItem(source, preset, item))
+
+        return self._enqueue(
+            kind="selection",
+            input_target=f"{len(prepared)} explicitly selected photos",
+            output_dir=output_dir,
+            image_paths=[item.source_path for item in prepared],
+            preset=resolve_preset("natural_family").model_copy(
+                update={"name": "Per-image recipes"},
+            ),
+            request=request,
+            color_match=None,
+            source_root=None,
+            delivery=prepared,
+        )
+
+    async def verify_delivery(self, job_id: str) -> DeliveryVerification:
+        job = self.get_job(job_id)
+        if job.kind != "selection" or not job.delivery_manifest_path:
+            raise ValueError("This job has no delivery manifest.")
+        return await verify_manifest(Path(job.delivery_manifest_path), self.path_guard)
+
     async def submit_single(self, request: SingleRetouchRequest) -> BatchJobStatus:
         src_file, dst_dir = self.path_guard.ensure_non_destructive_file(
             request.input_path,
@@ -148,15 +214,16 @@ class JobManager:
         output_dir: Path,
         image_paths: list[Path],
         preset: PresetConfig,
-        request: BatchRequest | SingleRetouchRequest,
-        color_match: PreparedColorMatch | None,
-        source_root: Path | None,
+        request: BatchRequest | SingleRetouchRequest | DeliveryRequest,
+        color_match: PreparedColorMatch | None = None,
+        source_root: Path | None = None,
+        delivery: list[PreparedDeliveryItem] | None = None,
     ) -> BatchJobStatus:
         job_id = uuid4().hex[:12]
         now = datetime.now(UTC)
         job = BatchJobStatus(
             job_id=job_id,
-            kind="single" if kind == "single" else "batch",
+            kind=kind,
             status="queued",
             preset=preset.name,
             compute_mode=request.compute_mode,
@@ -169,8 +236,10 @@ class JobManager:
             updated_at=now,
         )
         self._jobs[job_id] = job
-        task = asyncio.create_task(
-            self._execute_job(
+        execution = (
+            self._execute_delivery_job(job_id, delivery, output_dir, request.compute_mode)
+            if delivery is not None
+            else self._execute_job(
                 job_id,
                 image_paths,
                 output_dir,
@@ -178,9 +247,9 @@ class JobManager:
                 request.compute_mode,
                 color_match,
                 source_root,
-            ),
-            name=f"portrait-craft-job-{job_id}",
+            )
         )
+        task = asyncio.create_task(execution, name=f"portrait-craft-job-{job_id}")
         self._tasks[job_id] = task
         return job.model_copy(deep=True)
 
@@ -225,6 +294,114 @@ class JobManager:
         snapshot = job.model_copy(deep=True)
         for queue in list(self._subscribers.get(job.job_id, ())):
             queue.put_nowait(snapshot)
+
+    async def _execute_delivery_job(
+        self,
+        job_id: str,
+        items: list[PreparedDeliveryItem],
+        output_dir: Path,
+        compute_mode,
+    ) -> None:
+        job = self._jobs[job_id]
+        if job_id in self._cancelled:
+            return
+        sources = [item.source_path for item in items]
+        manifest_path = output_dir / f"delivery-{job_id}.manifest.json"
+        job.delivery_manifest_path = str(manifest_path)
+        job.status = "running"
+        job.updated_at = datetime.now(UTC)
+        manifest = DeliveryManifest(
+            job_id=job_id,
+            status=job.status,
+            created_at=job.created_at,
+            updated_at=job.updated_at,
+            items=[
+                DeliveryManifestItem(
+                    source_path=str(item.source_path),
+                    rating=item.request.rating,
+                    flag=item.request.flag,
+                    recipe=item.request.recipe,
+                )
+                for item in items
+            ],
+        )
+
+        async def save() -> None:
+            manifest.status = job.status
+            manifest.updated_at = job.updated_at
+            await write_manifest(manifest_path, manifest, sources, self.path_guard)
+            self._notify(job)
+
+        try:
+            output_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            job.status = "failed"
+            job.error = f"Unable to initialize output directory: {exc}"
+            job.current_file = None
+            job.updated_at = datetime.now(UTC)
+            self._notify(job)
+            return
+        await save()
+        for index, item in enumerate(items):
+            if job_id in self._cancelled:
+                job.status = "cancelled"
+                job.current_file = None
+                job.updated_at = datetime.now(UTC)
+                await save()
+                return
+            job.current_file = str(item.source_path)
+            job.results[index].status = "running"
+            manifest.items[index].status = "running"
+            job.updated_at = datetime.now(UTC)
+            await save()
+            try:
+                size, original_digest = await file_fingerprint(item.source_path)
+                manifest.items[index].source_size_bytes = size
+                manifest.items[index].source_sha256 = original_digest
+                color_match = self._prepare_color_match(item.request.recipe.color_match)
+                result = await self.pipeline.process_image(
+                    source_path=item.source_path,
+                    output_dir=output_dir,
+                    preset=item.preset,
+                    compute_mode=compute_mode,
+                    color_match=color_match,
+                )
+                if await file_fingerprint(item.source_path) != (size, original_digest):
+                    raise ValueError("Source changed during delivery; its outputs are not certified.")
+                if not result.output_export_path:
+                    raise ValueError("The export pipeline returned no deliverable image.")
+                manifest.items[index].outputs = await result_files(
+                    result, output_dir, sources, self.path_guard,
+                )
+                manifest.items[index].status = "succeeded"
+                job.results[index] = result
+                job.succeeded_images += 1
+            except Exception as exc:
+                message = str(exc)
+                job.results[index] = ImageTaskResult(
+                    source_path=str(item.source_path), status="failed", error=message,
+                )
+                manifest.items[index].status = "failed"
+                manifest.items[index].error = message
+                manifest.items[index].outputs = []
+                job.failed_images += 1
+            finally:
+                job.completed_images += 1
+                job.updated_at = datetime.now(UTC)
+                await save()
+
+        job.current_file = None
+        if job_id in self._cancelled:
+            job.status = "cancelled"
+        elif job.failed_images == 0:
+            job.status = "completed"
+        elif job.succeeded_images > 0:
+            job.status = "partial_failed"
+        else:
+            job.status = "failed"
+            job.error = "All images in the delivery failed."
+        job.updated_at = datetime.now(UTC)
+        await save()
 
     async def _execute_job(
         self,

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -48,7 +49,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
     )
     app = create_app(container=container)
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         health = client.get("/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
@@ -67,6 +68,12 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
         assert original_preview.headers["content-type"] == "image/jpeg"
         with Image.open(BytesIO(original_preview.content)) as preview_image:
             assert preview_image.size == (240, 160)
+            assert preview_image.info["icc_profile"] == SRGB_ICC
+
+        thumbnail = client.get("/files/preview", params={"path": str(heif_path), "max_edge": 64})
+        assert thumbnail.status_code == 200
+        with Image.open(BytesIO(thumbnail.content)) as preview_image:
+            assert preview_image.size == (64, 43)
             assert preview_image.info["icc_profile"] == SRGB_ICC
 
         recipe = {
@@ -157,6 +164,33 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
             assert "tool_result" in event_types
             assert "assistant_delta" in event_types
             assert event_types[-1] == "done"
+
+
+def test_raw_thumbnail_preview_without_retouching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "portrait.arw"
+    original_bytes = b"fake raw data for an adapter test"
+    source.write_bytes(original_bytes)
+    developed = tmp_path / "developed.tif"
+    Image.new("RGB", (960, 640), (210, 160, 130)).save(developed, format="TIFF")
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path / "out"])
+
+    async def fake_raw_decode(path: Path, work_dir: Path) -> tuple[Path, None]:
+        assert path == source
+        assert work_dir.is_dir()
+        return developed, None
+
+    monkeypatch.setattr(container.pipeline, "_stage_raw_decode", fake_raw_decode)
+    with TestClient(create_app(container=container), client=("127.0.0.1", 50000)) as client:
+        response = client.get("/files/preview", params={"path": str(source), "max_edge": 64})
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/jpeg"
+        with Image.open(BytesIO(response.content)) as preview:
+            assert preview.size == (64, 43)
+            assert preview.info["icc_profile"] == SRGB_ICC
+    assert source.read_bytes() == original_bytes
 
 
 async def test_agent_runner_openai_tool_calling_loop(tmp_path: Path) -> None:

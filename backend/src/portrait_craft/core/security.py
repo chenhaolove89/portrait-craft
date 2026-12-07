@@ -1,9 +1,44 @@
-"""Filesystem security guardrails preventing traversal and in-place overwrites."""
+"""Filesystem guardrails and network-administration security boundaries."""
 
 from __future__ import annotations
 
+import ipaddress
+import os
 from collections.abc import Iterable
 from pathlib import Path
+
+
+def is_loopback_host(host: str) -> bool:
+    """Recognize direct loopback names without trusting proxy-supplied forwarding headers."""
+    candidate = host.strip()
+    if candidate.lower() == "localhost":
+        return True
+    if candidate.startswith("[") and candidate.endswith("]"):
+        candidate = candidate[1:-1]
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_admin_token_requirement(required: bool | None, token: str | None) -> bool:
+    """Resolve the protected-admin mode and reject missing or short secrets."""
+    if required is None:
+        configured = os.getenv("PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN", "").strip().lower()
+        if configured in {"1", "true", "yes", "on"}:
+            required = True
+        elif configured in {"", "0", "false", "no", "off"}:
+            required = False
+        else:
+            raise ValueError(
+                "PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN must be true/false, 1/0, yes/no, or on/off.",
+            )
+    if required and (token is None or len(token) < 32):
+        raise ValueError(
+            "Protected administration requires PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN "
+            "with at least 32 characters.",
+        )
+    return required
 
 
 class PathSecurityError(PermissionError):

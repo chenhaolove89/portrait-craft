@@ -5,32 +5,68 @@ from __future__ import annotations
 import contextlib
 import json
 import mimetypes
+import os
+import secrets
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image
 from pillow_heif import is_supported as is_heif
 from pydantic import BaseModel, Field
 
 from portrait_craft import __version__
-from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
 from portrait_craft.core.models import (
     AgentEditContext,
+    AgentEvent,
     BatchJobStatus,
     BatchRequest,
+    DeliveryRequest,
+    DeliveryVerification,
     EditPreviewRequest,
     ExportRecipe,
     SingleRetouchRequest,
+    TetherRequest,
+    TetherSession,
 )
+from portrait_craft.core.pipeline import SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.presets import resolve_preset
-from portrait_craft.core.security import PathSecurityError
+from portrait_craft.core.project_models import (
+    ProjectRestoreResult,
+    ProjectSnapshotCreated,
+    ProjectSummary,
+    ProjectVersionRequest,
+)
+from portrait_craft.core.projects import ProjectNotFoundError
+from portrait_craft.core.review_models import (
+    CLIENT_ID_PATTERN,
+    ReviewAdminGallery,
+    ReviewApplyRequest,
+    ReviewApplyResult,
+    ReviewCreated,
+    ReviewCreateRequest,
+    ReviewPublicGallery,
+    ReviewSubmission,
+    ReviewSubmitRequest,
+)
+from portrait_craft.core.review_shares import (
+    ReviewNotFoundError,
+    ReviewSubmissionConflictError,
+    ReviewUnavailableError,
+)
+from portrait_craft.core.security import (
+    PathSecurityError,
+    is_loopback_host,
+    resolve_admin_token_requirement,
+)
+from portrait_craft.core.tether import TetherNotFoundError
 from portrait_craft.runtime import AppContainer, create_container
 
 
@@ -62,13 +98,83 @@ def _encoded_clothing_mask(image: Image.Image | None) -> str | None:
     return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
-def create_app(container: AppContainer | None = None) -> FastAPI:
+def create_app(
+    container: AppContainer | None = None,
+    *,
+    review_admin_token: str | None = None,
+    require_admin_token: bool | None = None,
+    web_dist: str | Path | None = None,
+) -> FastAPI:
     """Create a FastAPI application wired to an AppContainer."""
     deps = container or create_container()
+    admin_token = review_admin_token if review_admin_token is not None else os.getenv(
+        "PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN",
+    )
+    admin_required = resolve_admin_token_requirement(require_admin_token, admin_token)
+    default_web_dist = Path(__file__).resolve().parents[4] / "apps" / "desktop" / "dist"
+    frontend = Path(web_dist or os.getenv("PORTRAIT_CRAFT_WEB_DIST", default_web_dist)).resolve()
+
+    def authorize_review_admin(request: Request | WebSocket) -> None:
+        host = request.client.host if request.client else ""
+        if is_loopback_host(host) and not admin_required:
+            return
+        supplied = request.headers.get("X-Review-Admin-Token", "")
+        if not admin_token or not secrets.compare_digest(supplied, admin_token):
+            detail = (
+                "Photographer administration requires X-Review-Admin-Token."
+                if admin_required else
+                "Photographer administration requires loopback or X-Review-Admin-Token."
+            )
+            raise HTTPException(status_code=403, detail=detail)
+
+    async def authorize_review_websocket(websocket: WebSocket) -> bool:
+        try:
+            authorize_review_admin(websocket)
+        except HTTPException:
+            await websocket.close(code=1008)
+            return False
+        return True
+
+    @contextlib.contextmanager
+    def review_errors():
+        try:
+            yield
+        except ReviewNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ReviewUnavailableError as exc:
+            raise HTTPException(status_code=410, detail=str(exc)) from exc
+        except ReviewSubmissionConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @contextlib.contextmanager
+    def project_errors():
+        try:
+            yield
+        except (ProjectNotFoundError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        try:
+            yield
+        finally:
+            await deps.tether_manager.close()
+
     api = FastAPI(
         title="Portrait Craft API",
         version=__version__,
         description="Non-destructive AI-assisted portrait retouching studio API",
+        lifespan=lifespan,
     )
 
     api.add_middleware(
@@ -86,7 +192,114 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @api.middleware("http")
+    async def protect_private_api(request: Request, call_next):
+        path = request.url.path
+        public_asset = request.method == "GET" and path.startswith("/assets/") and Path(
+            path,
+        ).suffix.lower() in {".js", ".css", ".map", ".woff", ".woff2", ".svg", ".png", ".webp", ".jpg", ".jpeg"}
+        if path.startswith("/public/shares/") or (
+            request.method == "GET" and (path.startswith("/share/") or public_asset)
+        ):
+            return await call_next(request)
+        try:
+            authorize_review_admin(request)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        return await call_next(request)
+
     api.state.container = deps
+    api.state.web_dist = frontend
+    private_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+    @api.get("/projects", response_model=list[ProjectSummary])
+    async def list_projects(request: Request) -> list[ProjectSummary]:
+        authorize_review_admin(request)
+        return deps.projects.list()
+
+    @api.post("/projects/snapshots", response_model=ProjectSnapshotCreated, status_code=201)
+    async def create_project_snapshot(payload: ProjectVersionRequest, request: Request) -> ProjectSnapshotCreated:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.create(payload)
+
+    @api.post(
+        "/projects/{project_id}/versions/{version_id}/restore",
+        response_model=ProjectRestoreResult,
+    )
+    async def restore_project_snapshot(
+        project_id: str, version_id: str, request: Request,
+    ) -> ProjectRestoreResult:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.restore(project_id, version_id)
+
+    @api.post("/reviews", response_model=ReviewCreated, status_code=201)
+    async def create_review(payload: ReviewCreateRequest, request: Request) -> ReviewCreated:
+        authorize_review_admin(request)
+        with review_errors():
+            created = await deps.review_shares.create(payload)
+        created.share_url = str(request.base_url).rstrip("/") + created.share_url
+        return created
+
+    @api.get("/reviews", response_model=list[ReviewAdminGallery])
+    async def list_reviews(request: Request) -> list[ReviewAdminGallery]:
+        authorize_review_admin(request)
+        return deps.review_shares.list()
+
+    @api.get("/reviews/{review_id}", response_model=ReviewAdminGallery)
+    async def get_review(review_id: str, request: Request) -> ReviewAdminGallery:
+        authorize_review_admin(request)
+        with review_errors():
+            return deps.review_shares.get(review_id)
+
+    @api.post("/reviews/{review_id}/revoke", response_model=ReviewAdminGallery)
+    async def revoke_review(review_id: str, request: Request) -> ReviewAdminGallery:
+        authorize_review_admin(request)
+        with review_errors():
+            return await deps.review_shares.revoke(review_id)
+
+    @api.post("/reviews/{review_id}/apply", response_model=ReviewApplyResult)
+    async def apply_review(
+        review_id: str, request: Request, payload: ReviewApplyRequest | None = None,
+    ) -> ReviewApplyResult:
+        authorize_review_admin(request)
+        with review_errors():
+            return deps.review_shares.apply(review_id, payload.client_id if payload else None)
+
+    @api.get("/public/shares/{token}", response_model=ReviewPublicGallery)
+    async def get_public_review(
+        token: str,
+        client_id: str | None = Query(default=None, pattern=CLIENT_ID_PATTERN),
+    ) -> ReviewPublicGallery:
+        with review_errors():
+            return deps.review_shares.public(token, client_id)
+
+    @api.post("/public/shares/{token}/responses", response_model=ReviewSubmission)
+    async def submit_public_review(token: str, payload: ReviewSubmitRequest) -> ReviewSubmission:
+        with review_errors():
+            return await deps.review_shares.submit(token, payload)
+
+    @api.get("/public/shares/{token}/images/{image_id}")
+    async def get_public_review_image(token: str, image_id: str) -> Response:
+        with review_errors():
+            path = deps.review_shares.preview_path(token, image_id)
+        return FileResponse(path, media_type="image/jpeg", headers=private_headers)
+
+    @api.get("/share/{token}")
+    async def get_share_page(token: str) -> Response:
+        with review_errors():
+            deps.review_shares.public(token)
+        index = Path(api.state.web_dist).resolve() / "index.html"
+        if not index.is_file():
+            raise HTTPException(
+                status_code=503,
+                detail="Build apps/desktop before opening this client-selection link.",
+            )
+        return FileResponse(index, media_type="text/html", headers={
+            **private_headers, "Referrer-Policy": "no-referrer",
+        })
 
     @api.get("/health")
     async def health() -> dict[str, Any]:
@@ -221,6 +434,28 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         except (ValueError, NotADirectoryError, IsADirectoryError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @api.post("/deliveries", response_model=BatchJobStatus, status_code=202)
+    async def submit_delivery(payload: DeliveryRequest) -> BatchJobStatus:
+        try:
+            return await deps.job_manager.submit_delivery(payload)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, NotADirectoryError, IsADirectoryError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/deliveries/{job_id}/verify", response_model=DeliveryVerification)
+    async def verify_delivery(job_id: str) -> DeliveryVerification:
+        try:
+            return await deps.job_manager.verify_delivery(job_id)
+        except (JobNotFoundError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid delivery manifest: {exc}") from exc
+
     @api.get("/jobs", response_model=list[BatchJobStatus])
     async def list_jobs() -> list[BatchJobStatus]:
         return deps.job_manager.list_jobs()
@@ -239,8 +474,56 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @api.post("/tether/sessions", response_model=TetherSession, status_code=201)
+    async def start_tether(payload: TetherRequest) -> TetherSession:
+        try:
+            return await deps.tether_manager.start_session(payload)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.get("/tether/sessions", response_model=list[TetherSession])
+    async def list_tether_sessions() -> list[TetherSession]:
+        return deps.tether_manager.list_sessions()
+
+    @api.get("/tether/sessions/{session_id}", response_model=TetherSession)
+    async def get_tether_session(session_id: str) -> TetherSession:
+        try:
+            return deps.tether_manager.get_session(session_id)
+        except TetherNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.delete("/tether/sessions/{session_id}", response_model=TetherSession)
+    async def stop_tether_session(session_id: str) -> TetherSession:
+        try:
+            return await deps.tether_manager.stop_session(session_id)
+        except TetherNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.websocket("/ws/tether/{session_id}")
+    async def ws_tether_updates(websocket: WebSocket, session_id: str) -> None:
+        if not await authorize_review_websocket(websocket):
+            return
+        await websocket.accept()
+        try:
+            async for update in deps.tether_manager.subscribe(session_id):
+                await websocket.send_json(update.model_dump(mode="json"))
+        except TetherNotFoundError:
+            await websocket.send_json({"error": f"Unknown tether session: {session_id}"})
+        except WebSocketDisconnect:
+            return
+        finally:
+            with contextlib.suppress(RuntimeError):
+                await websocket.close()
+
     @api.get("/files/preview")
-    def preview_file(path: str = Query(...)) -> Response:
+    async def preview_file(
+        path: str = Query(...),
+        max_edge: int | None = Query(default=None, ge=64, le=2400),
+    ) -> Response:
         try:
             resolved = deps.path_guard.resolve_safe(path)
             if deps.path_guard.read_roots or deps.path_guard.write_roots:
@@ -249,14 +532,14 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                     raise PathSecurityError(f"Preview path '{resolved}' outside allowed roots.")
             if not resolved.is_file():
                 raise FileNotFoundError(f"File not found: {resolved}")
-            if is_heif(resolved):
-                try:
-                    image = read_srgb(resolved)
-                except (OSError, ValueError) as exc:
-                    raise HTTPException(status_code=422, detail="Unable to decode the HEIF preview.") from exc
-                image.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+            if (
+                max_edge is not None
+                or resolved.suffix.lower() in SUPPORTED_RAW_EXTENSIONS
+                or is_heif(resolved)
+            ):
+                image = await deps.pipeline.source_preview(resolved, max_edge or 1800)
                 buffer = BytesIO()
-                image.save(buffer, format="JPEG", quality=92, icc_profile=SRGB_ICC)
+                image.save(buffer, format="JPEG", quality=88, icc_profile=SRGB_ICC)
                 return Response(buffer.getvalue(), media_type="image/jpeg")
             media_type, _ = mimetypes.guess_type(str(resolved))
             return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")
@@ -264,6 +547,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="Unable to decode this image preview.") from exc
 
     @api.post("/editor/open")
     async def open_editor(payload: OpenEditorRequest) -> dict[str, Any]:
@@ -276,6 +561,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @api.websocket("/ws/jobs/{job_id}")
     async def ws_job_updates(websocket: WebSocket, job_id: str) -> None:
+        if not await authorize_review_websocket(websocket):
+            return
         await websocket.accept()
         try:
             async for snapshot in deps.job_manager.subscribe(job_id):
@@ -290,6 +577,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
 
     @api.websocket("/ws/agent")
     async def ws_agent(websocket: WebSocket) -> None:
+        if not await authorize_review_websocket(websocket):
+            return
         await websocket.accept()
         try:
             while True:
@@ -300,25 +589,26 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                         message = str(parsed.get("message", ""))
                         history = parsed.get("history")
                         session_id = parsed.get("session_id")
-                        raw_context = parsed.get("context")
-                        try:
-                            edit_context = (
-                                AgentEditContext.model_validate(raw_context)
-                                if isinstance(raw_context, dict) else None
-                            )
-                        except ValueError:
-                            edit_context = None
                     else:
                         message = str(parsed)
                         history = None
                         session_id = None
-                        edit_context = None
                 except json.JSONDecodeError:
                     message = raw_text
                     history = None
                     session_id = None
-                    edit_context = None
 
+                try:
+                    context = parsed.get("context") if isinstance(parsed, dict) else None
+                    edit_context = AgentEditContext.model_validate(context) if context else None
+                except ValueError as exc:
+                    error = AgentEvent(
+                        event_type="error",
+                        content=f"Invalid current-edit context: {exc}",
+                        session_id=session_id,
+                    )
+                    await websocket.send_json(error.model_dump(mode="json"))
+                    continue
                 async for event in deps.agent_runner.run(
                     message,
                     history=history,
@@ -328,6 +618,15 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                     await websocket.send_json(event.model_dump(mode="json"))
         except WebSocketDisconnect:
             return
+
+    # Register this after the existing /assets/luts API so it cannot shadow it.
+    @api.get("/assets/{asset_path:path}")
+    async def get_share_asset(asset_path: str) -> Response:
+        root = (Path(api.state.web_dist) / "assets").resolve()
+        asset = (root / asset_path).resolve()
+        if not asset.is_relative_to(root) or not asset.is_file():
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        return FileResponse(asset, headers={"X-Content-Type-Options": "nosniff"})
 
     return api
 
