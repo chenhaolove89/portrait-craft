@@ -680,3 +680,104 @@ async def test_fullres_roi_preview_uses_unwarped_pre_retouch_mattes(
     assert len(clothing_calls) == 3
     assert not np.array_equal(subject_calls[1], subject_calls[2])
     assert not np.array_equal(clothing_calls[1], clothing_calls[2])
+
+
+async def test_export_and_engine_run_clothing_cleanup_before_body_geometry_without_skin_layers(
+    tmp_path: Path,
+) -> None:
+    from portrait_craft.core.models import ComputeMode
+    from portrait_craft.retouch.clothing import SemanticMatte
+    from portrait_craft.runtime import create_container
+
+    img_dir = tmp_path / "in"
+    out_dir = tmp_path / "out"
+    img_dir.mkdir()
+    canvas = np.full((640, 320, 3), (40, 48, 60), dtype=np.uint8)
+    xx = np.arange(105, 215, dtype=np.float32)[None, :]
+    garment_l = np.clip(210.0 + 16.0 * np.sin((xx - 105.0) * 0.22), 165, 248)
+    canvas[135:275, 105:215] = np.repeat(garment_l[:, :, None], 3, axis=2).astype(np.uint8)
+    photo = img_dir / "slim_dewrinkle.png"
+    Image.fromarray(canvas).save(photo)
+
+    clothing_matte = np.zeros((640, 320), dtype=np.float32)
+    clothing_matte[135:275, 105:215] = 1.0
+    pose = _pose(0, 320)
+
+    class _StubClothingSegmenter:
+        available = True
+
+        def matte(self, array: np.ndarray, *, include_body_skin: bool = False) -> SemanticMatte:
+            return SemanticMatte(
+                clothing=clothing_matte.copy(),
+                person=clothing_matte.copy(),
+                clothing_coverage=0.25,
+                body_skin=np.zeros_like(clothing_matte) if include_body_skin else None,
+            )
+
+    class _MockFace(FaceAnalyzer):
+        name = "mock-dewrinkle-face"
+
+        def analyze(self, img: np.ndarray) -> list[AnalyzedFace]:
+            return []
+
+    class _MockBody(BodyAnalyzer):
+        name = "mock-dewrinkle-body"
+
+        def analyze(self, img: np.ndarray) -> list[BodyPose]:
+            return [pose]
+
+    from portrait_craft.core.edit_settings import EditSettings
+
+    preset = get_preset("commercial_portrait").model_copy(
+        update={
+            "look": "natural",
+            "child_safe": False,
+            "export_format": "png",
+            "strengths": _strengths(
+                neutral_gray=0.0,
+                body_skin_tone=0.0,
+                body_skin_smoothing=0.0,
+                body_skin_evenness=0.0,
+                underarm_cleanup=0.0,
+                clothing_dewrinkle=0.82,
+                waist_slim=0.95,
+                allow_body_reshape=True,
+            ),
+            "adjustments": EditSettings(),
+        }
+    )
+
+    # Expected: dewrinkle strictly on unwarped garment + unwarped matte, then body geometry warp.
+    step_dewrinkled = apply_clothing_dewrinkle(canvas.copy(), clothing_matte, 0.82)
+    expected_after = apply_body_geometry(step_dewrinkled, pose, preset.strengths)
+
+    # Anti-regression control (old wrong order): body geometry warp first, then dewrinkle with unwarped mask.
+    wrong_warped_first = apply_body_geometry(canvas.copy(), pose, preset.strengths)
+    wrong_order_after = apply_clothing_dewrinkle(wrong_warped_first, clothing_matte, 0.82)
+    assert not np.array_equal(expected_after, wrong_order_after)
+
+    engine = LocalRetouchEngine(face_analyzer=_MockFace(), body_analyzer=_MockBody())
+    summary = engine.summarize([], canvas.shape, provider="test", bodies=[pose])
+    direct_result = engine.retouch(
+        Image.fromarray(canvas),
+        preset,
+        summary,
+        faces=[],
+        bodies=[pose],
+        apply_geometry=True,
+        clothing_matte=clothing_matte,
+    )
+    np.testing.assert_array_equal(np.asarray(direct_result.image), expected_after)
+
+    container = create_container(read_roots=[img_dir], write_roots=[out_dir])
+    container.local_compute.engine.face_analyzer = _MockFace()
+    container.local_compute.engine.body_analyzer = _MockBody()
+    container.local_compute.clothing_segmenter = _StubClothingSegmenter()
+    export_res = await container.pipeline.process_image(
+        photo,
+        out_dir,
+        preset.model_copy(update={"create_psd": False, "create_proof": False}),
+        ComputeMode.LOCAL,
+    )
+    exported = np.asarray(Image.open(export_res.output_export_path))
+    np.testing.assert_array_equal(exported, expected_after)

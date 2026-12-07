@@ -383,53 +383,72 @@ def _max_weight_one_to_one_assignment(
 ) -> list[tuple[int, int, float]]:
     """Find globally optimal 1-to-1 face-to-cluster pairs with similarity >= min_score.
 
-    Guarantees cannot-link exclusivity within a single photo using Hungarian algorithm
-    for arbitrary numbers of faces and clusters with zero external dependencies.
+    Uses a rectangular Jonker-Volgenant / Hungarian formulation (current faces x
+    [eligible candidate clusters + per-face dummy columns]) and short-circuits when
+    no pair crosses ``min_score``, avoiding cubic scaling in accumulated session clusters.
     """
     n_rows, n_cols = scores.shape
     if n_rows == 0 or n_cols == 0:
         return []
 
-    # Pad into square matrix with dummy columns/rows representing "create new cluster" at cost 0.
-    dim = n_rows + n_cols
-    cost = np.zeros((dim, dim), dtype=np.float64)
-    # Positive gain (score - min_score + eps) becomes negative cost so minimization maximizes total gain.
-    for r in range(n_rows):
-        for c in range(n_cols):
-            if float(scores[r, c]) >= min_score:
-                cost[r, c] = -(float(scores[r, c]) - min_score + 0.05)
+    eligible = scores >= min_score
+    if not np.any(eligible):
+        return []
 
-    # Classic O(dim^3) Jonker-Volgenant / Hungarian min-cost assignment (1-indexed).
-    u = np.zeros(dim + 1, dtype=np.float64)
-    v = np.zeros(dim + 1, dtype=np.float64)
-    p = np.zeros(dim + 1, dtype=np.int32)
-    way = np.zeros(dim + 1, dtype=np.int32)
-    for i in range(1, dim + 1):
+    active_cols = np.flatnonzero(np.any(eligible, axis=0))
+    n_active = int(active_cols.size)
+    if n_active == 0:
+        return []
+    if n_rows == 1:
+        best_pos = int(np.argmax(scores[0, active_cols]))
+        best_col = int(active_cols[best_pos])
+        best_score = float(scores[0, best_col])
+        return [(0, best_col, best_score)] if best_score >= min_score else []
+    if n_active == 1:
+        orig_col = int(active_cols[0])
+        best_row = int(np.argmax(scores[:, orig_col]))
+        best_score = float(scores[best_row, orig_col])
+        return [(best_row, orig_col, best_score)] if best_score >= min_score else []
+
+    # Rectangular cost matrix: n_rows current faces x (n_active candidates + n_rows dummy columns).
+    sub_scores = scores[:, active_cols]
+    total_cols = n_active + n_rows
+    cost = np.zeros((n_rows, total_cols), dtype=np.float64)
+    cost[:, :n_active] = np.where(
+        sub_scores >= min_score,
+        -(sub_scores.astype(np.float64) - min_score + 0.05),
+        0.0,
+    )
+
+    # 1-indexed rectangular Jonker-Volgenant / Hungarian min-cost assignment (n_rows <= total_cols).
+    u = np.zeros(n_rows + 1, dtype=np.float64)
+    v = np.zeros(total_cols + 1, dtype=np.float64)
+    p = np.zeros(total_cols + 1, dtype=np.int32)
+    way = np.zeros(total_cols + 1, dtype=np.int32)
+    for i in range(1, n_rows + 1):
         p[0] = i
         j0 = 0
-        minv = np.full(dim + 1, math.inf, dtype=np.float64)
-        used = np.zeros(dim + 1, dtype=bool)
+        minv = np.full(total_cols + 1, math.inf, dtype=np.float64)
+        used = np.zeros(total_cols + 1, dtype=bool)
         while True:
             used[j0] = True
             i0 = int(p[j0])
-            delta = math.inf
-            j1 = 0
             row_costs = cost[i0 - 1]
-            for j in range(1, dim + 1):
-                if not used[j]:
-                    cur = float(row_costs[j - 1]) - u[i0] - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(dim + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
+            unused_cols = ~used[1:]
+            reduced = row_costs - u[i0] - v[1:]
+            better = unused_cols & (reduced < minv[1:])
+            if np.any(better):
+                minv[1:] = np.where(better, reduced, minv[1:])
+                way[1:] = np.where(better, j0, way[1:])
+            masked_minv = np.where(unused_cols, minv[1:], math.inf)
+            best_idx_0 = int(np.argmin(masked_minv))
+            delta = float(masked_minv[best_idx_0])
+            j1 = best_idx_0 + 1
+
+            u[p[used]] += delta
+            v[used] -= delta
+            unused = ~used
+            minv[unused] -= delta
             j0 = j1
             if p[j0] == 0:
                 break
@@ -440,15 +459,15 @@ def _max_weight_one_to_one_assignment(
             if j0 == 0:
                 break
 
-    col_to_row = [0] * (dim + 1)
-    for j in range(1, dim + 1):
-        col_to_row[int(p[j])] = j
-
     matches: list[tuple[int, int, float]] = []
-    for r in range(n_rows):
-        assigned_col = col_to_row[r + 1] - 1
-        if 0 <= assigned_col < n_cols and float(scores[r, assigned_col]) >= min_score:
-            matches.append((r, assigned_col, float(scores[r, assigned_col])))
+    for j in range(1, n_active + 1):
+        row = int(p[j]) - 1
+        if row >= 0:
+            orig_col = int(active_cols[j - 1])
+            score = float(scores[row, orig_col])
+            if score >= min_score:
+                matches.append((row, orig_col, score))
+    matches.sort(key=lambda item: item[0])
     return matches
 
 
@@ -470,10 +489,21 @@ def cluster_session_identities(
             continue
 
         if cluster_centroids:
-            sim_matrix = np.zeros((len(photo.faces), len(cluster_centroids)), dtype=np.float32)
-            for f_idx, face_feat in enumerate(photo.faces):
-                for c_idx, centroid in enumerate(cluster_centroids):
-                    sim_matrix[f_idx, c_idx] = cosine_similarity(face_feat.embedding, centroid)
+            faces_mat = np.stack([face_feat.embedding for face_feat in photo.faces], axis=0)
+            centroids_mat = np.stack(cluster_centroids, axis=0)
+            if faces_mat.shape[1] == centroids_mat.shape[1] and faces_mat.shape[1] > 0:
+                face_norms = np.linalg.norm(faces_mat, axis=1, keepdims=True)
+                centroid_norms = np.linalg.norm(centroids_mat, axis=1, keepdims=True).T
+                denom = face_norms * centroid_norms
+                raw_dots = faces_mat @ centroids_mat.T
+                sim_matrix = np.where(
+                    denom > 1e-6,
+                    raw_dots / np.maximum(denom, 1e-6),
+                    0.0,
+                )
+                sim_matrix = np.clip(sim_matrix, -1.0, 1.0).astype(np.float32)
+            else:
+                sim_matrix = np.zeros((len(photo.faces), len(cluster_centroids)), dtype=np.float32)
             matched = _max_weight_one_to_one_assignment(sim_matrix, similarity_threshold)
         else:
             matched = []

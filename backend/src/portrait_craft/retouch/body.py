@@ -511,6 +511,7 @@ def apply_body_retouch(
     output = image.copy()
     skin_poses = 0
     reshaped_poses = 0
+    resolved_plans: list[tuple[BodyPose, AnalyzedFace | None, RetouchStrengths]] = []
     for body_index, pose in enumerate(bodies):
         strengths = global_strengths
         local = overrides.get(associations.get(body_index, -1))
@@ -524,7 +525,10 @@ def apply_body_retouch(
             continue
         face_index = associations.get(body_index)
         face = faces[face_index] if face_index is not None and face_index < len(faces) else None
-        if skin_allowed:
+        resolved_plans.append((pose, face, strengths))
+
+    if skin_allowed:
+        for pose, face, strengths in resolved_plans:
             output, skin_changed = apply_body_skin(output, pose, strengths, face)
             underarm_changed = False
             if strengths.underarm_cleanup > 0:
@@ -532,7 +536,11 @@ def apply_body_retouch(
                     output, pose, strengths.underarm_cleanup, face, clothing_matte=clothing_matte,
                 )
             skin_poses += int(skin_changed or underarm_changed)
-        if geometry_allowed and strengths.allow_body_reshape:
+
+    if geometry_allowed:
+        for pose, _face, strengths in resolved_plans:
+            if not strengths.allow_body_reshape:
+                continue
             before = output
             output = apply_body_geometry(output, pose, strengths)
             reshaped_poses += int(not np.array_equal(before, output))

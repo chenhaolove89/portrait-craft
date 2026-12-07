@@ -469,3 +469,101 @@ async def test_hybrid_batch_preserves_session_tone_targets(tmp_path) -> None:
         - compute_ita_metrics(rgb_to_lab(out_b), face_dark.skin_mask).l_med
     )
     assert out_gap < raw_gap * 0.75
+
+
+def test_rectangular_assignment_matches_optimal_and_scales_to_large_session() -> None:
+    import itertools
+    import time
+
+    from portrait_craft.retouch.identity import (
+        FaceIdentityFeature,
+        SessionPhotoFaces,
+        _max_weight_one_to_one_assignment,
+    )
+    from portrait_craft.retouch.skin_tone import SkinToneMetrics
+
+    def _brute_best_gain(scores: np.ndarray, min_score: float) -> float:
+        n_rows, n_cols = scores.shape
+        best = 0.0
+        for row_subset in range(1, 1 << n_rows):
+            rows = [r for r in range(n_rows) if row_subset & (1 << r)]
+            if len(rows) > n_cols:
+                continue
+            for cols in itertools.permutations(range(n_cols), len(rows)):
+                gain = 0.0
+                valid = True
+                for r, c in zip(rows, cols, strict=True):
+                    if float(scores[r, c]) < min_score:
+                        valid = False
+                        break
+                    gain += float(scores[r, c]) - min_score + 0.05
+                if valid and gain > best:
+                    best = gain
+        return best
+
+    rng = np.random.default_rng(2026)
+    min_score = 0.72
+    for shape in ((1, 1), (1, 8), (4, 1), (3, 6), (5, 3), (4, 5)):
+        for trial in range(12):
+            if trial == 0:
+                mat = np.full(shape, min_score - 0.1, dtype=np.float32)
+            else:
+                mat = rng.uniform(0.45, 0.99, size=shape).astype(np.float32)
+            matches = _max_weight_one_to_one_assignment(mat, min_score)
+            used_rows = [r for r, _, _ in matches]
+            used_cols = [c for _, c, _ in matches]
+            assert len(used_rows) == len(set(used_rows))
+            assert len(used_cols) == len(set(used_cols))
+            for r, c, score in matches:
+                assert score >= min_score
+                assert abs(score - float(mat[r, c])) < 1e-6
+            gain = sum(score - min_score + 0.05 for _, _, score in matches)
+            assert abs(gain - _brute_best_gain(mat, min_score)) < 1e-5
+
+    # Regression for large sessions: 400 distinct accumulated clusters with 1-3 faces per photo.
+    num_unique = 400
+    wide_dim = 512
+    basis, _ = np.linalg.qr(np.random.default_rng(99).normal(size=(wide_dim, num_unique)))
+    embeddings = basis.T.astype(np.float32)
+    dummy_metrics = SkinToneMetrics(l_med=66.0, a_med=9.0, b_med=16.0, ita_deg=45.0)
+    photos = [
+        SessionPhotoFaces(
+            photo_id=f"p_{idx:03d}",
+            faces=[
+                FaceIdentityFeature(
+                    face_index=0,
+                    embedding=embeddings[idx],
+                    skin_metrics=dummy_metrics,
+                    box=(10, 10, 60, 60),
+                    norm_center=(0.5, 0.5),
+                )
+            ],
+        )
+        for idx in range(num_unique)
+    ]
+    # Add a swapped group photo referencing two earlier people plus one brand new person.
+    new_vec = np.zeros(wide_dim, dtype=np.float32)
+    new_vec[-1] = 1.0
+    photos.append(
+        SessionPhotoFaces(
+            photo_id="reunion_group",
+            faces=[
+                FaceIdentityFeature(0, embeddings[350], dummy_metrics, (10, 10, 50, 50), (0.2, 0.5)),
+                FaceIdentityFeature(1, embeddings[12], dummy_metrics, (80, 10, 120, 50), (0.5, 0.5)),
+                FaceIdentityFeature(2, new_vec, dummy_metrics, (150, 10, 190, 50), (0.8, 0.5)),
+            ],
+        )
+    )
+
+    started = time.perf_counter()
+    res = cluster_session_identities(photos, similarity_threshold=0.72)
+    elapsed = time.perf_counter() - started
+
+    assert elapsed < 2.0, f"Large session clustering regressed to {elapsed:.2f}s"
+    assert len(res.clusters) == num_unique + 1
+    reunion = res.assignments["reunion_group"]
+    assert reunion[0].person_id == res.assignments["p_350"][0].person_id
+    assert reunion[1].person_id == res.assignments["p_012"][0].person_id
+    assert reunion[2].person_id not in {
+        res.assignments[f"p_{idx:03d}"][0].person_id for idx in range(num_unique)
+    }

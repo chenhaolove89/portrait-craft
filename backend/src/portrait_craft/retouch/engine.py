@@ -294,6 +294,14 @@ class LocalRetouchEngine:
         clothing_dewrinkle_requested = preset.strengths.clothing_dewrinkle > 0 or any(
             strengths.clothing_dewrinkle > 0 for strengths in local_strengths
         )
+        body_geom_requested = (
+            apply_geometry
+            and not preset.child_safe
+            and any(
+                s.allow_body_reshape and body_geometry_strength(s) > 0
+                for s in [preset.strengths, *local_strengths]
+            )
+        )
         body_result = BodyRetouchResult(output)
         resolved_bodies: list[BodyPose] | None = bodies
         associations: dict[int, int] = {}
@@ -306,6 +314,8 @@ class LocalRetouchEngine:
                 key=lambda body: body.center_x,
             )
             associations = associate_bodies_to_faces(resolved_bodies, faces)
+            # Defer body geometry until after clothing dewrinkle and outer-hair cleanup so
+            # unwarped segmentation/pose masks never misalign on reshaped body pixels.
             body_result = apply_body_retouch(
                 output,
                 resolved_bodies,
@@ -313,7 +323,8 @@ class LocalRetouchEngine:
                 faces,
                 preset.strengths,
                 overrides,
-                geometry_allowed=apply_geometry and not preset.child_safe,
+                geometry_allowed=False,
+                skin_allowed=True,
                 clothing_matte=clothing_matte,
             )
             output = body_result.image
@@ -401,7 +412,7 @@ class LocalRetouchEngine:
         can_cache_face_crops = (
             face_crop_cache is not None
             and mask_preview is None
-            and body_result.reshaped_poses == 0
+            and not body_geom_requested
         )
         body_skin_sig = (
             preset.strengths.body_skin_smoothing,
@@ -468,7 +479,7 @@ class LocalRetouchEngine:
                         background_luma,
                         session_target=session_target,
                     ),
-                    apply_geometry,
+                    False,
                     body_skin_sig,
                 )
                 cached_crop = face_crop_cache.get(cache_key)
@@ -613,8 +624,6 @@ class LocalRetouchEngine:
             )
             catchlight_eyes += catchlights.candidates
             crop = catchlights.image
-            if apply_geometry and not preset.child_safe:
-                crop = apply_face_reshape(crop, local_landmarks, strengths)
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = crop.copy()
             output[cy0:cy1, cx0:cx1] = crop
@@ -638,6 +647,50 @@ class LocalRetouchEngine:
             outer_flyaway_candidates = outer_res.candidates
             if mask_preview is not None and mask_preview[0] == "hairline":
                 np.maximum(mask_preview[1], outer_res.mask, out=mask_preview[1])
+
+        if apply_geometry and not preset.child_safe:
+            if body_geom_requested:
+                if resolved_bodies is None:
+                    resolved_bodies = self.analyze_bodies(source)
+                else:
+                    resolved_bodies = sorted(resolved_bodies, key=lambda body: body.center_x)
+                if not associations:
+                    associations = associate_bodies_to_faces(resolved_bodies, faces)
+                geom_result = apply_body_retouch(
+                    output,
+                    resolved_bodies,
+                    associations,
+                    faces,
+                    preset.strengths,
+                    overrides,
+                    geometry_allowed=True,
+                    skin_allowed=False,
+                )
+                output = geom_result.image
+                body_result = BodyRetouchResult(
+                    output,
+                    skin_poses=body_result.skin_poses,
+                    reshaped_poses=geom_result.reshaped_poses,
+                )
+            for face_index, face in enumerate(faces):
+                strengths = resolved[face_index][0]
+                if not strengths.allow_face_reshape:
+                    continue
+                if not (
+                    strengths.eye_size
+                    or strengths.nose_width
+                    or strengths.mouth_width
+                    or strengths.jaw_slim
+                ):
+                    continue
+                cx0, cy0, cx1, cy1 = all_face_bounds[face_index]
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
+                    continue
+                local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+                crop = output[cy0:cy1, cx0:cx1].copy()
+                output[cy0:cy1, cx0:cx1] = apply_face_reshape(crop, local_landmarks, strengths)
 
         has_faces = bool(faces)
         texture_keep = min(
