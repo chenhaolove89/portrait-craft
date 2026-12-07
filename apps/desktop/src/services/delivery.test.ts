@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { updateCulling } from "./culling";
-import { buildDeliveryPlan, selectDeliveryImages } from "./delivery";
+import { buildBatchItemsFromImages, buildDeliveryPlan, selectDeliveryImages } from "./delivery";
 import { makeRecipe } from "./testFixtures";
 import { createHistory, appendHistory } from "./useEditHistory";
 
@@ -49,5 +49,27 @@ describe("selection delivery", () => {
     expect(plan.items[1].recipe.adjustments.mask_corrections.skin).toHaveLength(0);
     plan.items[1].recipe.adjustments.color.exposure = -1;
     expect(fallback.adjustments.color.exposure).toBe(0.5);
+  });
+
+  it("preserves explicit multi-folder image paths for file-list batch export", () => {
+    const imported = [
+      { path: "D:\\ShootA\\one.jpg", filename: "one.jpg", is_raw: false },
+      { path: "E:\\ShootB\\two.cr3", filename: "two.cr3", is_raw: true },
+    ];
+    const culling = updateCulling({}, imported[0].path, { rating: 5, flag: "keep" });
+    const shared = makeRecipe(0.35);
+    shared.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.4, 0.4]] }];
+    shared.adjustments.mask_corrections.skin = [
+      { mode: "paint", size: 0.08, feather: 0.5, flow: 0.8, points: [[0.5, 0.5]] },
+    ];
+
+    const items = buildBatchItemsFromImages(imported, culling, shared);
+    expect(items.map((item) => item.input_path)).toEqual(["D:\\ShootA\\one.jpg", "E:\\ShootB\\two.cr3"]);
+    expect(items[0].rating).toBe(5);
+    expect(items[0].flag).toBe("keep");
+    expect(items[0].recipe.adjustments.color.exposure).toBe(0.35);
+    expect(items[0].recipe.adjustments.repairs).toEqual([]);
+    expect(items[0].recipe.adjustments.mask_corrections.skin).toEqual([]);
+    expect(shared.adjustments.repairs).toHaveLength(1);
   });
 });

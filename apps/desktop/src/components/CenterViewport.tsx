@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
 import { Eye, Hand, Image as ImageIcon, MoveHorizontal, RefreshCw, ScanFace, Users, Zap } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
@@ -98,7 +98,12 @@ export function CenterViewport({
   const [domDragOver, setDomDragOver] = useState(false);
   const [paneSize, setPaneSize] = useState<ViewportSize>({ width: 900, height: 640 });
 
-  const primaryPaneRef = useRef<HTMLDivElement>(null);
+  const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
+  const primaryPaneRef = useRef<HTMLDivElement | null>(null);
+  const attachPrimaryPane = useCallback((node: HTMLDivElement | null) => {
+    primaryPaneRef.current = node;
+    setPaneElement((current) => (current === node ? current : node));
+  }, []);
   const splitWrapRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
   const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
@@ -127,7 +132,7 @@ export function CenterViewport({
   }, [zoomMode]);
 
   useEffect(() => {
-    const node = primaryPaneRef.current;
+    const node = paneElement;
     if (!node || typeof ResizeObserver === "undefined") return;
     const updateSize = () => {
       const rect = node.getBoundingClientRect();
@@ -139,7 +144,7 @@ export function CenterViewport({
     const observer = new ResizeObserver(updateSize);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [view]);
+  }, [paneElement]);
 
   const { tool } = repairEditor;
   const localLayer = recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId);
@@ -533,7 +538,7 @@ export function CenterViewport({
           )}
 
           <div
-            ref={primaryPaneRef}
+            ref={attachPrimaryPane}
             className="viewer-pane viewer-pane-linked"
             onWheel={handlePaneWheel}
             onPointerDown={handlePanePointerDown}

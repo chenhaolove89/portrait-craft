@@ -1037,6 +1037,16 @@
   z-index: 2;
 }
 
+.studio-workbench .clothing-mask-overlay,
+.studio-workbench .local-mask-canvas {
+  z-index: 3;
+}
+
+.studio-workbench .brush-cursor,
+.studio-workbench .clone-sample {
+  z-index: 4;
+}
+
 /* Interactive Split-Wipe Curtain (PixCake signature control) */
 .split-curtain {
   cursor: ew-resize;

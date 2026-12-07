@@ -135,3 +135,73 @@ def test_precision_provider_matches_each_body_to_its_own_face_and_honors_local_z
     one_person, _ = provider.retouch_precision(image, local_zero, summary)
     np.testing.assert_array_equal(one_person.rgb[:, 160:], image.rgb[:, 160:])
     np.testing.assert_array_equal(one_person.rgb[:, :160], after.rgb[:, :160])
+
+
+def test_match_body_skin_tones_scales_native_poses_override_above_1024px() -> None:
+    full_h, full_w = 1152, 1408
+    channels = np.broadcast_to(np.array([0.46, 0.50, 0.50], dtype=np.float32), (full_h, full_w, 3)).copy()
+    face_mask = np.zeros((full_h, full_w), dtype=np.uint8)
+    face_mask[160:320, 620:780] = 255
+    channels[160:320, 620:780, 1:] = (0.58, 0.45)
+    # Exposed shoulder/arm below the face inside the bottom-right ROI crop
+    channels[560:920, 600:860, 1:] = (0.51, 0.50)
+
+    landmarks = np.broadcast_to(np.array([700.0, 240.0], dtype=np.float32), (468, 2)).copy()
+    face = AnalyzedFace(landmarks=landmarks, skin_mask=face_mask, bounds=(620, 160, 780, 320))
+    pose_points = np.broadcast_to(np.array([700.0, 240.0, 1.0], dtype=np.float32), (33, 3)).copy()
+    pose_points[11, :2] = (540.0, 420.0)
+    pose_points[12, :2] = (860.0, 420.0)
+    pose_matte = np.zeros((full_h, full_w), dtype=np.float32)
+    pose_matte[120:1040, 460:960] = 1.0
+    native_pose = BodyPose(landmarks=pose_points, segmentation=pose_matte, bounds=(460, 120, 960, 1040))
+
+    # Small semantic matte matching _bounded_size((1152, 1408, 3), 1024) -> (1024, 838)
+    small_h, small_w = 838, 1024
+    small_skin = np.zeros((small_h, small_w), dtype=np.float32)
+    sy0, sy1 = round(560 * small_h / full_h), round(920 * small_h / full_h)
+    sx0, sx1 = round(600 * small_w / full_w), round(860 * small_w / full_w)
+    small_skin[sy0:sy1, sx0:sx1] = 1.0
+
+    rgb = cv2.cvtColor(channels, cv2.COLOR_YCrCb2RGB)
+    source_u8 = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+    provider = LocalComputeProvider(
+        face_analyzer=_Faces([face]),
+        body_analyzer=StaticBodyAnalyzer([]),
+        clothing_segmenter=_BodySkin(small_skin),
+    )
+    preset = PresetConfig(
+        name="test-body-scale",
+        display_name="Test Body Scale",
+        description="",
+        strengths=RetouchStrengths(
+            skin_smoothing=0,
+            blemish_removal=0,
+            under_eye_cleanup=0,
+            dodge_burn=0,
+            warmth_shift=0,
+            shadow_lift=0,
+            highlight_recovery=0,
+            body_skin_tone=0.9,
+        ),
+    )
+    summary = provider.inspect_image(Image.fromarray(source_u8))
+    roi_box = (520, 500, 940, 980)
+    roi_rendered, layers = provider.retouch_precision(
+        WorkingImage(rgb),
+        preset,
+        summary,
+        faces=[face],
+        roi_bounds=roi_box,
+        source_view=Image.fromarray(source_u8),
+        bodies=[native_pose],
+        body_skin_override=small_skin,
+    )
+    layer = next(item for item in layers if item.kind == "body_skin_tone")
+    assert layer.visible and "1 person(s)" in layer.notes
+    assert roi_rendered.rgb.shape[:2] == (roi_box[3] - roi_box[1], roi_box[2] - roi_box[0])
+    # Exposed arm pixel inside ROI shifted toward warmer face Cr chroma without mutating cached pose
+    roi_ycrcb = cv2.cvtColor(roi_rendered.rgb, cv2.COLOR_RGB2YCrCb)
+    assert roi_ycrcb[700 - 500, 720 - 520, 1] > channels[700, 720, 1] + 0.015
+    assert native_pose.segmentation is not None and native_pose.segmentation.shape == (full_h, full_w)
+    assert float(native_pose.landmarks[0, 0]) == 700.0
+

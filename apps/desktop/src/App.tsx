@@ -38,7 +38,8 @@ import {
 import { filterLibrary, getCulling, loadCulling, storeCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingPatch } from "./services/culling";
-import type { DeliveryRule } from "./services/delivery";
+import { buildBatchItemsFromImages } from "./services/delivery";
+import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
@@ -395,6 +396,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [livePreview, setLivePreview] = useState(true);
   const [inspecting, setInspecting] = useState(false);
   const [recursive, setRecursive] = useState(false);
+  const [importScope, setImportScope] = useState<ImportScope>("folder");
   const [computeMode, setComputeMode] = useState<ComputeMode>(initialWorkspace?.compute_mode || "local");
   const [presets, setPresets] = useState<PresetConfig[]>(FALLBACK_PRESETS);
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
@@ -701,6 +703,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       }
       setInputDir(res.folder);
       setRecursive(includeSubfolders);
+      setImportScope("folder");
       setInspection(res);
       setCullFilter("all");
       setSelection(null);
@@ -736,6 +739,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       }
       setInputDir(res.folder);
       setRecursive(false);
+      setImportScope("paths");
       setInspection(res);
       setCullFilter("all");
       setSelection(null);
@@ -1094,6 +1098,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     try {
       const result = await inspectFolder(directory);
       if (requestId !== inspectionVersion.current) return;
+      setImportScope("folder");
       setInspection(result);
       setPreviewPath(capture.imported_path);
       discardPreview();
@@ -1109,7 +1114,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     if (session.captured_count > 0) {
       const requestId = ++inspectionVersion.current;
       void inspectFolder(session.session_dir).then((result) => {
-        if (requestId === inspectionVersion.current) setInspection(result);
+        if (requestId === inspectionVersion.current) {
+          setImportScope("folder");
+          setInspection(result);
+        }
       }).catch(() => {
         // A capture directory may have been moved; the session state remains visible.
       });
@@ -1176,17 +1184,30 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   };
 
   const handleRunBatch = async () => {
+    const outDir = cleanFolderPath(outputDir);
+    if (!outDir) return;
     setIsSubmitting(true);
     setEditorFeedback(null);
     try {
-      const job = await submitBatchJob({
-        input_dir: inputDir,
-        output_dir: cleanFolderPath(outputDir),
-        ...recipe,
-        adjustments: withoutManualEdits(recipe.adjustments),
-        compute_mode: computeMode,
-        recursive,
-      });
+      const scopedImages = importScope === "paths" ? images ?? [] : [];
+      if (importScope === "paths" && !scopedImages.length) {
+        setEditorFeedback("当前没有可导出的已导入照片。");
+        return;
+      }
+      const job = importScope === "paths"
+        ? await submitDeliveryJob({
+            output_dir: outDir,
+            items: buildBatchItemsFromImages(scopedImages, culling, recipe),
+            compute_mode: computeMode,
+          })
+        : await submitBatchJob({
+            input_dir: inputDir,
+            output_dir: outDir,
+            ...recipe,
+            adjustments: withoutManualEdits(recipe.adjustments),
+            compute_mode: computeMode,
+            recursive,
+          });
       upsertJob(job);
       setActiveJobId(job.job_id);
 
@@ -1269,6 +1290,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     const { snapshot } = result;
     const requestId = ++inspectionVersion.current;
     restoredPreviewPending.current = true;
+    setImportScope("folder");
     setInputDir(snapshot.input_dir);
     setOutputDir(snapshot.output_dir);
     setComputeMode(snapshot.compute_mode);
@@ -1563,7 +1585,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           <div className="inspector-page" hidden={mode !== "delivery"}>
             <DeliveryInspector outputDir={outputDir} onOutputDir={setOutputDir} computeMode={computeMode}
               onComputeMode={setComputeMode} recipe={recipe} onRecipe={changeRecipe} isSubmitting={isSubmitting}
-              canRunBatch={canExport && !!inputDir} onRunBatch={() => void handleRunBatch()} onNotice={setEditorFeedback} />
+              canRunBatch={canExport && (importScope === "paths" ? Boolean(images?.length) : !!inputDir)}
+              onRunBatch={() => void handleRunBatch()} onNotice={setEditorFeedback} />
           </div>
         </aside>
       </div>

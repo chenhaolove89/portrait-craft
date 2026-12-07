@@ -5,11 +5,32 @@ import type { ImageEditHistory } from "./workspace";
 import { withoutManualEdits } from "./manualRepair";
 
 export type DeliveryRule = "selected" | "keep" | "fourPlus" | "five" | "all";
+export type ImportScope = "folder" | "paths";
 
 export interface DeliveryPlan {
   items: DeliveryItem[];
   savedRecipes: number;
   defaultRecipes: number;
+}
+
+export function buildBatchItemsFromImages(
+  images: FolderInspection["images"],
+  culling: CullingState,
+  recipe: WorkbenchRecipe,
+): DeliveryItem[] {
+  const sharedRecipe: WorkbenchRecipe = structuredClone({
+    ...recipe,
+    adjustments: withoutManualEdits(recipe.adjustments),
+  });
+  return images.map((image) => {
+    const entry = getCulling(culling, image.path);
+    return {
+      input_path: image.path,
+      recipe: sharedRecipe,
+      rating: entry.rating,
+      flag: entry.flag,
+    };
+  });
 }
 
 export function selectDeliveryImages<T extends { path: string }>(

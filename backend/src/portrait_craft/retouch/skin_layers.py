@@ -141,6 +141,42 @@ def _add_tone_in_place(rgb: FloatRGB, ycrcb_delta: NDArray[np.float32]) -> None:
     rgb += delta * np.minimum(1.0, limit.min(axis=2, keepdims=True))
 
 
+def _scale_poses(
+    poses: list,
+    to_small: np.ndarray,
+    width: int,
+    height: int,
+) -> list:
+    """Scale native-resolution cached poses to the 1024-pixel skin-analysis grid without mutating cache."""
+    from portrait_craft.retouch.pose import BodyPose
+
+    sx, sy = float(to_small[0]), float(to_small[1])
+    scaled: list[BodyPose] = []
+    for pose in poses:
+        seg = pose.segmentation
+        if seg is not None and seg.shape[:2] != (height, width):
+            seg = cv2.resize(seg, (width, height), interpolation=cv2.INTER_AREA)
+        if sx == 1.0 and sy == 1.0:
+            scaled.append(
+                pose
+                if seg is pose.segmentation
+                else BodyPose(landmarks=pose.landmarks, segmentation=seg, bounds=pose.bounds)
+            )
+            continue
+        landmarks = pose.landmarks.copy()
+        landmarks[:, 0] *= sx
+        landmarks[:, 1] *= sy
+        px0, py0, px1, py1 = pose.bounds
+        bounds = (
+            max(0, min(width, round(px0 * sx))),
+            max(0, min(height, round(py0 * sy))),
+            max(0, min(width, round(px1 * sx))),
+            max(0, min(height, round(py1 * sy))),
+        )
+        scaled.append(BodyPose(landmarks=landmarks, segmentation=seg, bounds=bounds))
+    return scaled
+
+
 def match_body_skin_tones(
     rgb: FloatRGB,
     source: RGBImage,
@@ -158,7 +194,7 @@ def match_body_skin_tones(
     width, height = _bounded_size(source.shape, 1024)
     to_small = np.array([width / full_w, height / full_h], dtype=np.float32)
     if poses_override is not None:
-        poses = poses_override
+        poses = _scale_poses(poses_override, to_small, width, height)
     else:
         thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
         poses = sorted(body_analyzer.analyze(thumbnail), key=lambda pose: pose.center_x)
