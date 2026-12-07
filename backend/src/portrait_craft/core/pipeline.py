@@ -1240,7 +1240,13 @@ class RetouchPipeline:
                 box_adjusted = box_adjusted.apply_8bit_edit(adj_view, matched_view)
             return box_adjusted.rgb
 
+        sample_cache: dict[tuple[tuple[int, int, int, int], int], NDArray[np.float32]] = {}
+
         def _sample_clone_region(src_box: tuple[int, int, int, int], stroke_index: int) -> NDArray[np.float32]:
+            cache_key = (src_box, stroke_index)
+            cached = sample_cache.get(cache_key)
+            if cached is not None:
+                return cached
             sx_a, sy_a, sx_b, sy_b = src_box
             pad = max(32, halo // 2)
             ex0, ey0 = max(0, sx_a - pad), max(0, sy_a - pad)
@@ -1256,7 +1262,9 @@ class RetouchPipeline:
                     origin=(ex0, ey0),
                     sample_provider=lambda sub_box, sub_idx: _sample_clone_region(sub_box, sub_idx),
                 )
-            return np.ascontiguousarray(patch_rgb[sy_a - ey0:sy_b - ey0, sx_a - ex0:sx_b - ex0])
+            result = np.ascontiguousarray(patch_rgb[sy_a - ey0:sy_b - ey0, sx_a - ex0:sx_b - ex0])
+            sample_cache[cache_key] = result
+            return result
 
         adjusted_rgb = _render_adjusted_box(comp_box, use_cache=True)
         while len(entry.face_crop_cache) > 24:

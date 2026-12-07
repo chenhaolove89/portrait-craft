@@ -12,19 +12,36 @@ FloatMask = NDArray[np.float32]
 Bounds = tuple[int, int, int, int]
 
 
-def rasterize_brush(
-    stroke: BrushPath, size: tuple[int, int], bounds: Bounds,
-) -> tuple[Bounds, FloatMask] | None:
+def stroke_bounds(
+    stroke: BrushPath,
+    size: tuple[int, int],
+    bounds: Bounds | None = None,
+) -> Bounds | None:
+    """Compute pixel-aligned bounding box for a stroke within full or bounded canvas coordinates."""
     width, height = size
     radius = max(0.75, stroke.size * min(width, height) * 0.5)
     points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in stroke.points]
     padding = int(np.ceil(radius * (1 + stroke.feather) + 2))
-    left = max(bounds[0], min(x for x, _ in points) - padding)
-    top = max(bounds[1], min(y for _, y in points) - padding)
-    right = min(bounds[2], max(x for x, _ in points) + padding + 1)
-    bottom = min(bounds[3], max(y for _, y in points) + padding + 1)
+    clip = (0, 0, width, height) if bounds is None else bounds
+    left = max(clip[0], min(x for x, _ in points) - padding)
+    top = max(clip[1], min(y for _, y in points) - padding)
+    right = min(clip[2], max(x for x, _ in points) + padding + 1)
+    bottom = min(clip[3], max(y for _, y in points) + padding + 1)
     if right <= left or bottom <= top:
         return None
+    return left, top, right, bottom
+
+
+def rasterize_brush(
+    stroke: BrushPath, size: tuple[int, int], bounds: Bounds,
+) -> tuple[Bounds, FloatMask] | None:
+    width, height = size
+    computed = stroke_bounds(stroke, size, bounds)
+    if computed is None:
+        return None
+    radius = max(0.75, stroke.size * min(width, height) * 0.5)
+    points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in stroke.points]
+    left, top, right, bottom = computed
 
     canvas = np.zeros((bottom - top, right - left), dtype=np.float32)
     local_points = [(x - left, y - top) for x, y in points]

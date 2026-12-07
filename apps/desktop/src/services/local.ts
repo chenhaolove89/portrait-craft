@@ -99,3 +99,33 @@ export function appendStrokePoint(points: SourcePoint[], point: SourcePoint, for
     quantized,
   ];
 }
+
+export interface LocalBrushSyncState {
+  inBrushTab: boolean;
+  layerId: string | null;
+  repairTool: string | null;
+}
+
+/**
+ * Determine whether local-mask painting should auto-toggle on tab/layer transitions
+ * without overriding an explicit user click to stop painting.
+ */
+export function resolveLocalBrushToolActive(
+  prev: LocalBrushSyncState,
+  next: LocalBrushSyncState,
+  currentToolActive: boolean,
+): boolean | undefined {
+  if (!next.inBrushTab) {
+    return currentToolActive ? false : undefined;
+  }
+  if (!next.layerId || next.repairTool) {
+    return undefined;
+  }
+  const enteredBrushTab = !prev.inBrushTab;
+  const changedLayer = prev.layerId !== next.layerId;
+  const exitedRepairTool = !!prev.repairTool;
+  if (enteredBrushTab || changedLayer || exitedRepairTool) {
+    return true;
+  }
+  return undefined;
+}

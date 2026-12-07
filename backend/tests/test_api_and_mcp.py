@@ -920,3 +920,59 @@ async def test_raw_color_match_reference_works_across_preview_and_job_export(
                 ),
             )
         )
+
+
+def test_roi_broad_healing_stroke_matches_full_export(tmp_path: Path) -> None:
+    h, w = 1600, 1600
+    img = np.full((h, w, 3), (110, 120, 115), dtype=np.uint8)
+    # Paint a bright defect patch strictly inside the center of a 20% healing stroke
+    img[720:880, 720:880] = (245, 245, 245)
+
+    in_dir = tmp_path / "originals"
+    out_dir = tmp_path / "exports"
+    in_dir.mkdir()
+    photo = in_dir / "heal_broad.png"
+    Image.fromarray(img, mode="RGB").save(photo, format="PNG")
+
+    container = create_container(read_roots=[in_dir], write_roots=[out_dir])
+    req_body = {
+        "input_path": str(photo),
+        "preset": "natural_portrait",
+        "strength_overrides": {
+            "skin_smoothing": 0.0,
+            "blemish_removal": 0.0,
+            "skin_whitening": 0.0,
+            "skin_tone_unify": 0.0,
+            "neutral_gray": 0.0,
+            "under_eye_cleanup": 0.0,
+            "dodge_burn": 0.0,
+            "warmth_shift": 0.0,
+            "shadow_lift": 0.0,
+            "highlight_recovery": 0.0,
+        },
+        "adjustments": {
+            "repairs": [
+                {
+                    "kind": "heal",
+                    "size": 0.20,
+                    "feather": 0.2,
+                    "flow": 1.0,
+                    "points": [[0.46, 0.50], [0.54, 0.50]],
+                }
+            ]
+        },
+        # Small 200% viewport completely enclosed inside the broad 20% healing stroke
+        "crop_rect": {"x": 0.48, "y": 0.48, "width": 0.04, "height": 0.04},
+        "full_resolution_roi": True,
+    }
+    with TestClient(create_app(container=container), client=("127.0.0.1", 50000)) as client:
+        resp = client.post("/edit/preview", json=req_body)
+        assert resp.status_code == 200
+        with Image.open(BytesIO(b64decode(resp.json()["after"].split(",", 1)[1]))) as roi_img:
+            roi_arr = np.asarray(roi_img, dtype=np.float32)
+
+    # Without full-stroke context reconstruction, comp_box is smaller than the heal stroke so
+    # _heal skips due to np.all(mask) and the center would remain bright white (~245).
+    center = roi_arr[roi_arr.shape[0] // 2 - 20 : roi_arr.shape[0] // 2 + 20,
+                     roi_arr.shape[1] // 2 - 20 : roi_arr.shape[1] // 2 + 20]
+    assert float(np.mean(center)) < 145.0

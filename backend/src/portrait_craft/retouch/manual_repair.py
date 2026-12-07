@@ -8,11 +8,18 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.core.edit_settings import RepairStroke
-from portrait_craft.retouch.brush import Bounds, FloatMask, rasterize_brush
+from portrait_craft.retouch.brush import Bounds, FloatMask, rasterize_brush, stroke_bounds
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 
 FloatImage = NDArray[np.float32]
 CloneSampleProvider = Callable[[Bounds, int], FloatImage]
+
+
+def _heal_context(bounds: Bounds) -> tuple[int, float]:
+    stroke_span = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+    inpaint_radius = float(np.clip(stroke_span * 0.28, 3.0, 14.0))
+    context = max(10, min(32, int(round(inpaint_radius * 2.2))))
+    return context, inpaint_radius
 
 
 def _heal(
@@ -28,9 +35,7 @@ def _heal(
     if not np.any(hole):
         return
     height, width = rgb.shape[:2]
-    stroke_span = max(right - left, bottom - top)
-    inpaint_radius = float(np.clip(stroke_span * 0.28, 3.0, 14.0))
-    context = max(10, min(32, int(round(inpaint_radius * 2.2))))
+    context, inpaint_radius = _heal_context(bounds)
     x0, y0 = max(0, left - context), max(0, top - context)
     x1, y1 = min(width, right + context), min(height, bottom + context)
     patch = rgb[y0:y1, x0:x1]
@@ -137,23 +142,73 @@ def apply_repairs(
     ox, oy = origin
     region = (ox, oy, ox + width, oy + height)
     for stroke_index, stroke in enumerate(strokes):
+        if stroke.kind == "heal":
+            full_bounds = stroke_bounds(stroke, (src_w, src_h))
+            if full_bounds is None:
+                continue
+            fl, ft, fr, fb = full_bounds
+            ix0, iy0 = max(fl, ox), max(ft, oy)
+            ix1, iy1 = min(fr, ox + width), min(fb, oy + height)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            context, _ = _heal_context(full_bounds)
+            need_box = (
+                max(0, fl - context),
+                max(0, ft - context),
+                min(src_w, fr + context),
+                min(src_h, fb + context),
+            )
+            nx0, ny0, nx1, ny1 = need_box
+            if nx0 >= ox and ny0 >= oy and nx1 <= ox + width and ny1 <= oy + height:
+                local_bounds = (fl - ox, ft - oy, fr - ox, fb - oy)
+                raster = rasterize_brush(stroke, (src_w, src_h), full_bounds)
+                if raster is not None:
+                    _, alpha = raster
+                    _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
+            elif sample_provider is not None:
+                raster = rasterize_brush(stroke, (src_w, src_h), full_bounds)
+                if raster is None:
+                    continue
+                _, full_alpha = raster
+                work_patch = sample_provider(need_box, stroke_index).copy()
+                ox0, oy0 = max(ox, nx0), max(oy, ny0)
+                ox1, oy1 = min(ox + width, nx1), min(oy + height, ny1)
+                if ox1 > ox0 and oy1 > oy0:
+                    work_patch[oy0 - ny0:oy1 - ny0, ox0 - nx0:ox1 - nx0] = edited[
+                        oy0 - oy:oy1 - oy, ox0 - ox:ox1 - ox
+                    ]
+                _heal(
+                    work_patch,
+                    (fl - nx0, ft - ny0, fr - nx0, fb - ny0),
+                    full_alpha,
+                    stroke.flow,
+                    inpainter=inpainter,
+                )
+                edited[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox] = work_patch[
+                    iy0 - ny0:iy1 - ny0, ix0 - nx0:ix1 - nx0
+                ]
+            else:
+                raster = rasterize_brush(stroke, (src_w, src_h), region)
+                if raster is not None:
+                    bounds, alpha = raster
+                    local_bounds = (bounds[0] - ox, bounds[1] - oy, bounds[2] - ox, bounds[3] - oy)
+                    _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
+            continue
+
         raster = rasterize_brush(stroke, (src_w, src_h), region)
         if raster is None:
             continue
         bounds, alpha = raster
         local_bounds = (bounds[0] - ox, bounds[1] - oy, bounds[2] - ox, bounds[3] - oy)
-        if stroke.kind == "heal":
-            _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
-        else:
-            _clone(
-                edited,
-                bounds if (sample_source is not None or sample_provider is not None) else local_bounds,
-                alpha,
-                stroke,
-                full_size=(src_w, src_h),
-                origin=origin,
-                sample_source=sample_source,
-                sample_provider=sample_provider,
-                stroke_index=stroke_index,
-            )
+        _clone(
+            edited,
+            bounds if (sample_source is not None or sample_provider is not None) else local_bounds,
+            alpha,
+            stroke,
+            full_size=(src_w, src_h),
+            origin=origin,
+            sample_source=sample_source,
+            sample_provider=sample_provider,
+            stroke_index=stroke_index,
+        )
     return edited

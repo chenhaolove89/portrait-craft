@@ -8,6 +8,7 @@ import {
   Unlock,
   Upload,
 } from "lucide-react";
+import { resolveLocalBrushToolActive } from "../services/local";
 import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../services/recipes";
 import type { EditHistoryEntry } from "../services/workspace";
 import { LocalBrushControls } from "./LocalBrushControls";
@@ -358,11 +359,23 @@ export function EditWorkbench({
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
 
+  const prevLocalSyncRef = useRef({
+    inBrushTab: gradeTab === "brushFrame",
+    layerId: localEditorState.layerId,
+    repairTool: manualRepair.state.tool,
+  });
+
   useEffect(() => {
-    if (gradeTab === "brushFrame" && localEditorState.layerId && !manualRepair.state.tool) {
-      onLocalEditorState({ toolActive: true });
-    } else if (gradeTab !== "brushFrame" && localEditorState.toolActive) {
-      onLocalEditorState({ toolActive: false });
+    const prev = prevLocalSyncRef.current;
+    const next = {
+      inBrushTab: gradeTab === "brushFrame",
+      layerId: localEditorState.layerId,
+      repairTool: manualRepair.state.tool,
+    };
+    prevLocalSyncRef.current = next;
+    const desired = resolveLocalBrushToolActive(prev, next, localEditorState.toolActive);
+    if (desired !== undefined && desired !== localEditorState.toolActive) {
+      onLocalEditorState({ toolActive: desired });
     }
   }, [gradeTab, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
 
