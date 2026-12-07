@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { deleteLutAsset, importLutAsset, listLutAssets } from "../services/client";
 import { readCubeFile, resolveLutSelection } from "../services/lutAssets";
 import type { LutSettings } from "../types/api";
@@ -107,10 +108,12 @@ export function LutLibrary({
           </select>
         </label>
         {settings && (
-          <label className="edit-range"><span>LUT strength</span>
-            <output>{Math.round(settings.strength * 100)}%</output>
+          <label className={`edit-range ${settings.strength > 0 ? "is-active" : ""}`}>
+            <span className="range-label-wrap"><span>LUT 强度</span></span>
+            <output className={settings.strength > 0 ? "active-value" : undefined}>{Math.round(settings.strength * 100)}%</output>
             <input aria-label="LUT strength" type="range" min="0" max="1" step="0.01"
               value={settings.strength} disabled={busy}
+              style={{ "--fill-start": "0%", "--fill-end": `${Math.round(settings.strength * 100)}%` } as CSSProperties}
               onChange={(event) => onChange({ ...settings, strength: Number(event.target.value) }, "LUT strength")} />
           </label>
         )}

@@ -59,6 +59,30 @@ def apply_neutral_gray(rgb: FloatRGB, skin: Mask, strength: float) -> FloatRGB:
     return rgb + delta[..., None]
 
 
+def render_neutral_gray_psd_canvas(
+    rgb: FloatRGB,
+    skin_crops: list[tuple[tuple[int, int, int, int], Mask, float]],
+) -> RGBImage | None:
+    """Render a 50%-gray Soft Light PSD canvas encoding all active neutral-gray face corrections."""
+    if not skin_crops:
+        return None
+    canvas = np.full(rgb.shape[:2], 0.5, dtype=np.float32)
+    applied = False
+    for (left, top, right, bottom), mask, strength in skin_crops:
+        if strength <= 0 or min(mask.shape) < 16 or not np.any(mask > 127):
+            continue
+        crop = rgb[top:bottom, left:right]
+        layer = neutral_gray_layer(crop, mask)
+        layer = cv2.resize(layer, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
+        fade = smoothstep(mask.astype(np.float32) / 255.0, 0.08, 0.88)
+        canvas[top:bottom, left:right] += (layer - 0.5) * fade * strength
+        applied = True
+    if not applied:
+        return None
+    gray_u8 = np.rint(np.clip(canvas, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return np.repeat(gray_u8[:, :, None], 3, axis=2)
+
+
 def _face_chroma(channels: FloatRGB, mask: Mask) -> NDArray[np.float32] | None:
     light = channels[:, :, 0]
     usable = (mask > 210) & (light > 0.08) & (light < 0.94)

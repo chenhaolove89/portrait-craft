@@ -39,8 +39,14 @@ from portrait_craft.retouch.facial_details import (
 )
 from portrait_craft.retouch.features import apply_facial_features
 from portrait_craft.retouch.geometry import apply_face_reshape
+from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
+from portrait_craft.retouch.portrait_specials import (
+    reduce_eye_bags,
+    remove_facial_shine,
+    soften_nasolabial_folds,
+)
 from portrait_craft.retouch.pose import (
     BodyAnalyzer,
     BodyPose,
@@ -94,9 +100,11 @@ class LocalRetouchEngine:
         self,
         face_analyzer: FaceAnalyzer | None = None,
         body_analyzer: BodyAnalyzer | None = None,
+        inpainter: OptionalOnnxLamaInpainter | None = None,
     ) -> None:
         self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer()
         self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer()
+        self.inpainter = inpainter
 
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
         return sorted(
@@ -270,10 +278,34 @@ class LocalRetouchEngine:
                 mask,
                 strength=strengths.blemish_removal,
                 child_safe=preset.child_safe,
+                inpainter=self.inpainter,
             )
             candidate_count += blemishes.candidate_count
+            crop = blemishes.image
+            special_limit = 0.65 if preset.child_safe else 1.0
+            if strengths.shine_removal > 0:
+                crop = remove_facial_shine(
+                    crop,
+                    mask,
+                    local_landmarks,
+                    strength=strengths.shine_removal * special_limit,
+                )
+            if strengths.eye_bag_removal > 0:
+                crop = reduce_eye_bags(
+                    crop,
+                    local_landmarks,
+                    mask,
+                    strength=strengths.eye_bag_removal * special_limit,
+                )
+            if strengths.nasolabial_fold > 0:
+                crop = soften_nasolabial_folds(
+                    crop,
+                    local_landmarks,
+                    mask,
+                    strength=strengths.nasolabial_fold * special_limit,
+                )
             crop = smooth_skin(
-                blemishes.image,
+                crop,
                 mask,
                 strength=strengths.skin_smoothing,
                 preserve_texture=strengths.preserve_texture,
@@ -328,6 +360,17 @@ class LocalRetouchEngine:
         )
         blemish_opacity = max(
             (strengths.blemish_removal for strengths, _ in resolved),
+            default=0.0,
+        )
+        specials_opacity = max(
+            (
+                max(
+                    strengths.shine_removal,
+                    strengths.eye_bag_removal,
+                    strengths.nasolabial_fold,
+                )
+                for strengths, _ in resolved
+            ),
             default=0.0,
         )
         smoothing_strength = max(
@@ -387,7 +430,17 @@ class LocalRetouchEngine:
                 visible=has_faces and blemish_opacity > 0,
                 notes=(
                     f"{candidate_count} small temporary-looking candidates; "
-                    "dark compact moles rejected; cv2 Telea inpaint"
+                    "dark compact moles rejected; texture-preserving inpaint"
+                ),
+            ),
+            LayerPlan(
+                name="Shine, Eye-Bag & Nasolabial Refinement",
+                kind="retouch_specials",
+                opacity=round(specials_opacity, 2),
+                visible=has_faces and specials_opacity > 0,
+                notes=(
+                    "Frequency-separated specular shine control, tear-trough shadow & dark-circle "
+                    "neutralization, and nasolabial crease softening with preserved pores"
                 ),
             ),
             LayerPlan(

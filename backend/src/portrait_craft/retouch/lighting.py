@@ -31,23 +31,41 @@ def estimate_background_luma(image: RGBImage) -> float:
 
 def _under_eye_mask(shape: tuple[int, int], landmarks: Landmarks) -> Mask:
     mask = np.zeros(shape, dtype=np.uint8)
-    for connections in (FACEMESH_LEFT_EYE, FACEMESH_RIGHT_EYE):
-        indices = sorted({index for edge in connections for index in edge})
-        points = landmarks[indices]
-        x0, y0 = np.min(points, axis=0)
-        x1, y1 = np.max(points, axis=0)
-        eye_width = max(2.0, float(x1 - x0))
-        center = (
-            int(round((x0 + x1) / 2.0)),
-            int(round(y1 + eye_width * 0.13)),
-        )
+    right_pts = landmarks[sorted({index for edge in FACEMESH_RIGHT_EYE for index in edge})]
+    left_pts = landmarks[sorted({index for edge in FACEMESH_LEFT_EYE for index in edge})]
+    right_center = np.mean(right_pts, axis=0)
+    left_center = np.mean(left_pts, axis=0)
+    eye_axis = left_center - right_center
+    span = float(np.linalg.norm(eye_axis))
+    if span >= 4.0:
+        right_unit = eye_axis / span
+        down_unit = np.array([-right_unit[1], right_unit[0]], dtype=np.float32)
+        if down_unit[1] < 0.0:
+            down_unit = -down_unit
+        angle_deg = float(np.degrees(np.arctan2(right_unit[1], right_unit[0])))
+    else:
+        right_unit = np.array([1.0, 0.0], dtype=np.float32)
+        down_unit = np.array([0.0, 1.0], dtype=np.float32)
+        angle_deg = 0.0
+
+    yy, xx = np.mgrid[0 : shape[0], 0 : shape[1]].astype(np.float32)
+    for points in (left_pts, right_pts):
+        center_eye = np.mean(points, axis=0)
+        rel = points - center_eye
+        along = rel @ right_unit
+        perp = rel @ down_unit
+        eye_width = max(2.0, float(along.max() - along.min()))
+        lower_edge = float(perp.max())
+        ellipse_center = center_eye + down_unit * (lower_edge + eye_width * 0.13)
+        center = (int(round(float(ellipse_center[0]))), int(round(float(ellipse_center[1]))))
         axes = (
             max(1, int(round(eye_width * 0.55))),
             max(1, int(round(eye_width * 0.20))),
         )
         eye = np.zeros(shape, dtype=np.uint8)
-        cv2.ellipse(eye, center, axes, 0, 0, 360, 255, -1)
-        eye[: max(0, int(round(y1))), :] = 0
+        cv2.ellipse(eye, center, axes, angle_deg, 0, 360, 255, -1)
+        signed_down = (xx - center_eye[0]) * down_unit[0] + (yy - center_eye[1]) * down_unit[1]
+        eye[signed_down < lower_edge] = 0
         eye = cv2.GaussianBlur(eye, (0, 0), max(1.0, eye_width * 0.08))
         mask = cv2.max(mask, eye)
     return mask

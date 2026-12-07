@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { Brush, Eraser, Eye, EyeOff, Plus, Trash2 } from "lucide-react";
 import { createLocalLayer, updateLocalLayer } from "../services/local";
 import type {
@@ -73,17 +74,21 @@ export function LocalBrushControls({
           onClick={() => onState({ toolActive: !state.toolActive })}>{state.toolActive ? "绘制中" : "开始绘制"}</button>
       </div>
       <fieldset className="local-fieldset" disabled={!layer}>
-        <label className="edit-range"><span>画笔大小</span><output>{Math.round(state.brush.size * 100)}</output>
+        <label className="edit-range is-active"><span className="range-label-wrap"><span>画笔大小</span></span><output className="active-value">{Math.round(state.brush.size * 100)}</output>
           <input aria-label="画笔大小" type="range" min={0.005} max={0.35} step={0.005} value={state.brush.size}
+            style={{ "--fill-start": "0%", "--fill-end": `${((state.brush.size - 0.005) / (0.35 - 0.005)) * 100}%` } as CSSProperties}
             onChange={(event) => onState({ brush: { ...state.brush, size: Number(event.target.value) } })} /></label>
-        <label className="edit-range"><span>羽化</span><output>{Math.round(state.brush.feather * 100)}</output>
+        <label className="edit-range is-active"><span className="range-label-wrap"><span>羽化</span></span><output className="active-value">{Math.round(state.brush.feather * 100)}</output>
           <input aria-label="画笔羽化" type="range" min={0} max={1} step={0.01} value={state.brush.feather}
+            style={{ "--fill-start": "0%", "--fill-end": `${state.brush.feather * 100}%` } as CSSProperties}
             onChange={(event) => onState({ brush: { ...state.brush, feather: Number(event.target.value) } })} /></label>
-        <label className="edit-range"><span>流量</span><output>{Math.round(state.brush.flow * 100)}</output>
+        <label className="edit-range is-active"><span className="range-label-wrap"><span>流量</span></span><output className="active-value">{Math.round(state.brush.flow * 100)}</output>
           <input aria-label="笔刷流量" type="range" min={0.05} max={1} step={0.01} value={state.brush.flow}
+            style={{ "--fill-start": "0%", "--fill-end": `${((state.brush.flow - 0.05) / 0.95) * 100}%` } as CSSProperties}
             onChange={(event) => onState({ brush: { ...state.brush, flow: Number(event.target.value) } })} /></label>
-        <label className="edit-range"><span>图层不透明度</span><output>{Math.round((layer?.opacity ?? 1) * 100)}</output>
+        <label className="edit-range is-active"><span className="range-label-wrap"><span>图层不透明度</span></span><output className="active-value">{Math.round((layer?.opacity ?? 1) * 100)}</output>
           <input aria-label="图层不透明度" type="range" min={0} max={1} step={0.01} value={layer?.opacity ?? 1}
+            style={{ "--fill-start": "0%", "--fill-end": `${(layer?.opacity ?? 1) * 100}%` } as CSSProperties}
             onChange={(event) => update("图层不透明度", (current) => ({ ...current, opacity: Number(event.target.value) }))} /></label>
       </fieldset>
       {layer && (
@@ -103,17 +108,28 @@ export function LocalBrushControls({
                 onState({ layerId: null, toolActive: false });
               }}><Trash2 size={12} /> 删除</button>
           </div>
-          {TONE.map(({ field, label, scale = 100 }) => (
-            <label className="edit-range" key={field}><span>{label}</span>
-              <output>{(layer.adjustments[field] * scale).toFixed(scale === 1 ? 2 : 0)}</output>
-              <input aria-label={`局部${label}`} type="range" min={field === "exposure" ? -4 : -1}
-                max={field === "exposure" ? 4 : 1} step={field === "exposure" ? 0.05 : 0.01}
-                value={layer.adjustments[field]}
-                onChange={(event) => update(`局部${label}`, (current) => ({
-                  ...current, adjustments: { ...current.adjustments, [field]: Number(event.target.value) },
-                }))} />
-            </label>
-          ))}
+          {TONE.map(({ field, label, scale = 100 }) => {
+            const min = field === "exposure" ? -4 : -1;
+            const max = field === "exposure" ? 4 : 1;
+            const value = layer.adjustments[field];
+            const pct = ((value - min) / (max - min)) * 100;
+            const fillStart = Math.min(50, pct);
+            const fillEnd = Math.max(50, pct);
+            const active = Math.abs(value) > 1e-4;
+            return (
+              <label className={`edit-range ${active ? "is-active" : ""}`} key={field}>
+                <span className="range-label-wrap"><span>{label}</span></span>
+                <output className={active ? "active-value" : undefined}>{(value * scale).toFixed(scale === 1 ? 2 : 0)}</output>
+                <input aria-label={`局部${label}`} type="range" min={min}
+                  max={max} step={field === "exposure" ? 0.05 : 0.01}
+                  value={value}
+                  style={{ "--fill-start": `${fillStart}%`, "--fill-end": `${fillEnd}%` } as CSSProperties}
+                  onChange={(event) => update(`局部${label}`, (current) => ({
+                    ...current, adjustments: { ...current.adjustments, [field]: Number(event.target.value) },
+                  }))} />
+              </label>
+            );
+          })}
           {layer.strokes.length >= 64 && <div className="person-hint text-warn">该图层已满。新增图层可继续绘制。</div>}
         </>
       )}

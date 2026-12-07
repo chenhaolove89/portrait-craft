@@ -1,18 +1,20 @@
 :root {
   color-scheme: dark;
-  --bg-root: #0d0f14;
-  --bg-panel: #141821;
-  --bg-card: #1b202c;
-  --bg-elevated: #222838;
-  --border: #2a3142;
-  --text-main: #edf1f7;
-  --text-muted: #93a0b8;
-  --accent: #d98a4e;
-  --accent-hover: #e69b61;
-  --ok: #34c78a;
-  --warn: #e6b84e;
-  --err: #e06c75;
-  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --bg-root: #0f1116;
+  --bg-panel: #14171e;
+  --bg-card: #1a1e27;
+  --bg-elevated: #232835;
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text-main: #f3f5fa;
+  --text-muted: #8f99ad;
+  --accent: #f0b86c;
+  --accent-hover: #f7cb88;
+  --cobalt: #5c8dff;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --err: #f87171;
+  font-family: "Inter", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
 }
 
 * {

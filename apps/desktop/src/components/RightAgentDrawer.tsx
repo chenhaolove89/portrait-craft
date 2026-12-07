@@ -41,7 +41,7 @@ export function RightAgentDrawer({
     {
       id: "welcome",
       role: "assistant",
-      text: "Studio Assistant ready. Select a photo and ask for a warm, brighter portrait with gentle skin cleanup. Every AI proposal requires a real preview and your confirmation.",
+      text: "修图助手已就绪。选择照片后可直接描述修图需求（如“祛油光、淡化眼袋并轻度中性灰匀肤”），所有 AI 方案都会先生成实图预览，经你确认后才应用。",
     },
   ]);
   const wsRef = useRef<WebSocket | null>(null);
@@ -180,6 +180,15 @@ export function RightAgentDrawer({
               </span>
             </div>
             <div className="health-row">
+              <span>修复 / 抠图</span>
+              <span
+                className="pill-ok"
+                title={`${String(health.compute.local.inpaint_backend ?? "texture-preserving-cv")} · ${String(health.compute.local.subject_matting_backend ?? "mediapipe")}`}
+              >
+                {String(health.compute.local.inpaint_backend ?? "").includes("onnx") ? "LaMa ONNX" : "纹理保留修复"} · {String(health.compute.local.subject_matting_backend ?? "").includes("onnx") ? "ONNX 抠图" : "MediaPipe"}
+              </span>
+            </div>
+            <div className="health-row">
               <span>
                 <Plug size={12} /> MCP 工具
               </span>
@@ -201,11 +210,11 @@ export function RightAgentDrawer({
         </button>
         <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
           onClick={() => sendMessage("提亮、暖一点、柔肤，稍微背景虚化")}>
-          自然精修预览
+          自然精修
         </button>
-        <button type="button" className="chip-btn" disabled={!!renderingId}
-          onClick={() => sendMessage("help")}>
-          可用命令
+        <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
+          onClick={() => sendMessage("祛油光、淡化眼袋和法令纹，加中性灰匀肤")}>
+          商业精修专项
         </button>
       </div>
 

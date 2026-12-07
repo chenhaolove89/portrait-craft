@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import { Eraser, ScanFace, Stamp, WandSparkles } from "lucide-react";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState, RepairTool } from "../services/manualRepair";
@@ -73,14 +74,18 @@ export function ManualRepairControls({
         ["size", "画笔大小", 0.002, 0.20, 0.002],
         ["feather", "羽化", 0, 1, 0.05],
         ["flow", "强度", 0.05, 1, 0.05],
-      ] as const).map(([field, label, min, max, step]) => (
-        <label className="edit-range" key={field}>
-          <span>{label}</span>
-          <output>{Math.round(brush[field] * 100)}%</output>
-          <input type="range" min={min} max={max} step={step} value={brush[field]}
-            onChange={(event) => onState({ brush: { ...brush, [field]: Number(event.target.value) } })} />
-        </label>
-      ))}
+      ] as const).map(([field, label, min, max, step]) => {
+        const pct = Math.max(0, Math.min(100, ((brush[field] - min) / (max - min)) * 100));
+        return (
+          <label className="edit-range is-active" key={field}>
+            <span className="range-label-wrap"><span>{label}</span></span>
+            <output className="active-value">{Math.round(brush[field] * 100)}%</output>
+            <input type="range" min={min} max={max} step={step} value={brush[field]}
+              style={{ "--fill-start": "0%", "--fill-end": `${pct}%` } as CSSProperties}
+              onChange={(event) => onState({ brush: { ...brush, [field]: Number(event.target.value) } })} />
+          </label>
+        );
+      })}
       {instruction && <p className="person-hint" role="status">{instruction}</p>}
       <button type="button" className="btn btn-secondary" disabled={!count} onClick={onClear}>清空当前笔刷</button>
     </div>

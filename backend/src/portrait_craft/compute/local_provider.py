@@ -30,9 +30,14 @@ from portrait_craft.retouch.engine import (
     face_crop_bounds,
 )
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
+from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
 from portrait_craft.retouch.pose import BodyAnalyzer, MediaPipeBodyAnalyzer
-from portrait_craft.retouch.skin_layers import apply_neutral_gray, match_body_skin_tones
+from portrait_craft.retouch.skin_layers import (
+    apply_neutral_gray,
+    match_body_skin_tones,
+    render_neutral_gray_psd_canvas,
+)
 from portrait_craft.retouch.subject import MediaPipeSubjectMasker
 
 
@@ -54,6 +59,15 @@ class LocalModelHooks:
     def from_env(cls) -> LocalModelHooks:
         raw_dir = os.environ.get("PORTRAIT_CRAFT_MODELS_DIR")
         return cls(models_dir=Path(raw_dir).expanduser() if raw_dir else None)
+
+    def manifest_path(self, hook: str) -> Path | None:
+        if self.models_dir is None:
+            return None
+        filename = self.expected_manifests.get(hook)
+        if not filename:
+            return None
+        candidate = self.models_dir / filename
+        return candidate if candidate.is_file() else None
 
     def inspect_available(self) -> dict[str, bool]:
         if self.models_dir is None or not self.models_dir.exists():
@@ -85,11 +99,15 @@ class LocalComputeProvider(ComputeProvider):
         clothing_segmenter: ClothingSegmenter | None = None,
     ) -> None:
         self.model_hooks = model_hooks or LocalModelHooks.from_env()
+        self.inpainter = OptionalOnnxLamaInpainter(self.model_hooks.manifest_path("inpaint"))
         self.engine = LocalRetouchEngine(
             face_analyzer=face_analyzer,
             body_analyzer=body_analyzer,
+            inpainter=self.inpainter,
         )
-        self.subject_masker = MediaPipeSubjectMasker()
+        self.subject_masker = MediaPipeSubjectMasker(
+            onnx_manifest=self.model_hooks.manifest_path("matting"),
+        )
         self.clothing_segmenter = clothing_segmenter or MediaPipeClothingSegmenter()
 
     async def healthcheck(self) -> dict[str, Any]:
@@ -126,6 +144,8 @@ class LocalComputeProvider(ComputeProvider):
             if isinstance(self.engine.body_analyzer, MediaPipeBodyAnalyzer)
             else 0,
             "subject_segmentation": subject_segmentation,
+            "subject_matting_backend": self.subject_masker.backend_name,
+            "inpaint_backend": "onnx-lama" if self.inpainter.available else "texture-preserving-cv",
             "clothing_segmentation": self.clothing_segmenter.available,
             "clothing_classes": ["background", "hair", "body-skin", "face-skin", "clothes", "others"],
             "models_dir": str(self.model_hooks.models_dir)
@@ -176,7 +196,13 @@ class LocalComputeProvider(ComputeProvider):
         return result.image, result.layers
 
     def _skin_layers(
-        self, image: WorkingImage, source: RGBImage, faces: list[AnalyzedFace], preset: PresetConfig,
+        self,
+        image: WorkingImage,
+        source: RGBImage,
+        faces: list[AnalyzedFace],
+        preset: PresetConfig,
+        *,
+        capture_gray_canvas: list[RGBImage] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         gray_strengths = []
@@ -196,6 +222,7 @@ class LocalComputeProvider(ComputeProvider):
         layers = []
         strength_limit = 0.70 if preset.child_safe else 1.0
         gray_count = 0
+        gray_crops: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = []
         for strength, face in zip(gray_strengths, faces, strict=True):
             if strength <= 0:
                 continue
@@ -207,15 +234,22 @@ class LocalComputeProvider(ComputeProvider):
                 preset.adjustments.mask_corrections.skin, image.size, origin,
             )
             crop = output[region]
-            adjusted = apply_neutral_gray(crop, mask, strength * strength_limit)
+            eff_strength = strength * strength_limit
+            if capture_gray_canvas is not None:
+                gray_crops.append(((left, top, right, bottom), mask, eff_strength))
+            adjusted = apply_neutral_gray(crop, mask, eff_strength)
             if adjusted is not crop:
                 output[region] = adjusted
                 gray_count += 1
+        if capture_gray_canvas is not None and gray_crops:
+            psd_gray = render_neutral_gray_psd_canvas(image.rgb, gray_crops)
+            if psd_gray is not None:
+                capture_gray_canvas.append(psd_gray)
         if gray_max:
             layers.append(LayerPlan(
                 name="Neutral Gray Skin", kind="neutral_gray", blend_mode="Soft Light (Luma)",
                 opacity=gray_max, visible=gray_count > 0,
-                notes=f"Local contrast correction on {gray_count} face(s), at source resolution",
+                notes=f"Local contrast correction on {gray_count} face(s), post-blemish at source resolution",
             ))
 
         if tone_max:
@@ -240,21 +274,31 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
         *,
+        faces: list[AnalyzedFace] | None = None,
         mask_preview: MaskPreview | None = None,
+        capture_gray_canvas: list[RGBImage] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = image.to_image()
-        faces = None
-        skin_layers = []
+        source = np.asarray(view, dtype=np.uint8)
+        resolved_faces = faces if faces is not None else self.engine.restore_faces(source, face_summary)
+        # Run blemish/flyaway/special cleanup before float32 neutral-gray evening so
+        # temporary blemishes never bleed into the low-frequency soft-light field.
+        result = self.engine.retouch(
+            view, preset, face_summary, faces=resolved_faces, mask_preview=mask_preview,
+        )
+        composited = image.apply_8bit_edit(view, result.image)
+        skin_layers: list[LayerPlan] = []
         if _skin_layers_requested(preset):
-            source = np.asarray(view, dtype=np.uint8)
-            faces = self.engine.restore_faces(source, face_summary)
-            corrected, skin_layers = self._skin_layers(image, source, faces, preset)
-            if corrected is not image:
-                image = corrected
-                view = image.to_image()
-        result = self.engine.retouch(view, preset, face_summary, faces=faces, mask_preview=mask_preview)
-        layers = [result.layers[0], *skin_layers, *result.layers[1:]]
-        return image.apply_8bit_edit(view, result.image), layers
+            cleaned_source = np.asarray(result.image, dtype=np.uint8)
+            composited, skin_layers = self._skin_layers(
+                composited,
+                cleaned_source,
+                resolved_faces,
+                preset,
+                capture_gray_canvas=capture_gray_canvas,
+            )
+        layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
+        return composited, layers
 
     def color_grade_precision(
         self,

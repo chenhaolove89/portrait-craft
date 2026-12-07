@@ -2,7 +2,18 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Cloud, Cpu, FolderOpen, Layers, PanelRight, Upload, Workflow } from "lucide-react";
+import {
+  Cloud,
+  Cpu,
+  FolderOpen,
+  Layers,
+  LayoutGrid,
+  PackageCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+  Workflow,
+} from "lucide-react";
 import { ExportSettings } from "./EditWorkbench";
 import { PhotoThumbnail } from "./PhotoLibrary";
 import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
@@ -10,7 +21,9 @@ import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/ap
 export type WorkbenchMode = "library" | "edit" | "delivery";
 
 const MODES = [
-  ["library", "图库"], ["edit", "精修"], ["delivery", "交付"],
+  ["library", "图库", LayoutGrid],
+  ["edit", "精修", SlidersHorizontal],
+  ["delivery", "交付", PackageCheck],
 ] as const;
 
 interface WorkbenchHeaderProps {
@@ -29,25 +42,36 @@ export function WorkbenchHeader({
   return (
     <header className="workbench-header">
       <div className="workbench-brand">
-        <span className="workbench-mark"><Layers size={19} aria-hidden="true" /></span>
-        <span>Portrait <strong>Craft</strong></span>
+        <span className="workbench-mark"><Layers size={17} aria-hidden="true" /></span>
+        <span className="brand-name">Portrait <strong>Craft</strong></span>
+        <span className="brand-tier">STUDIO</span>
+        <span
+          className={`header-dot ${offline ? "offline" : "online"}`}
+          title={offline ? "本地后端未连接" : "本地引擎已就绪"}
+          aria-hidden="true"
+        />
       </div>
       <nav className="workbench-nav" aria-label="工作区">
-        {MODES.map(([key, label]) => (
+        {MODES.map(([key, label, Icon]) => (
           <button type="button" key={key} aria-current={mode === key ? "page" : undefined}
-            onClick={() => onMode(key)}>{label}</button>
+            onClick={() => onMode(key)}>
+            <Icon size={14} aria-hidden="true" />
+            <span>{label}</span>
+          </button>
         ))}
       </nav>
       <div className="workbench-header-actions">
         {offline ? (
-          <span className="text-warn" role="status">后端离线</span>
+          <span className="status-chip status-chip-warn" role="status">后端离线</span>
         ) : pendingJobs > 0 && mode !== "delivery" && (
           <button type="button" className="btn btn-secondary job-shortcut"
-            onClick={() => onMode("delivery")} title="查看导出队列"><Workflow size={15} />{pendingJobs}</button>
+            onClick={() => onMode("delivery")} title="查看导出队列">
+            <Workflow size={14} /><span>{pendingJobs} 进行中</span>
+          </button>
         )}
         <button type="button" className="btn btn-secondary assistant-toggle"
           aria-pressed={assistantOpen} aria-controls="workbench-assistant" onClick={onToggleAssistant}>
-          <PanelRight size={16} /> 助手
+          <Sparkles size={14} /><span>AI 助手</span>
         </button>
         {action}
       </div>
@@ -88,7 +112,7 @@ function FolderField({ label, value, placeholder, disabled, onChange, onNotice }
       </label>
       {isTauri() && <button type="button" className="btn btn-secondary btn-icon"
         title={`浏览${label}`} aria-label={`浏览${label}`} disabled={disabled || choosing}
-        onClick={() => void pickFolder()}><FolderOpen size={16} /></button>}
+        onClick={() => void pickFolder()}><FolderOpen size={15} /></button>}
     </div>
   );
 }
@@ -126,8 +150,8 @@ export function GalleryInspector({
               <input type="checkbox" checked={subfolders} disabled={inspecting}
                 onChange={(event) => setSubfolders(event.target.checked)} /> 包含子文件夹
             </label>
-            <button type="submit" className="btn btn-secondary" disabled={!path.trim() || inspecting}>
-              <FolderOpen size={15} />{inspecting ? "正在载入…" : "载入"}
+            <button type="submit" className="btn btn-accent" disabled={!path.trim() || inspecting}>
+              <FolderOpen size={14} />{inspecting ? "正在载入…" : "载入图库"}
             </button>
           </div>
         </form>
@@ -169,16 +193,16 @@ export function DeliveryInspector({
         <ExportSettings recipe={recipe} onChange={onRecipe} />
       </section>
 
-      <details className="inspector-card inspector-details">
-        <summary>处理选项</summary>
+      <details className="inspector-card inspector-details" open>
+        <summary>算力与批量处理</summary>
         <div className="compute-toggle" role="group" aria-label="计算方式">
           <button type="button" className={`compute-btn ${computeMode === "local" ? "active" : ""}`}
-            aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={15} /> 本机</button>
+            aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={14} /> 本机引擎</button>
           <button type="button" className={`compute-btn ${computeMode === "cloud" ? "active" : ""}`}
-            aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={15} /> 云端</button>
+            aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} /> 云端节点</button>
         </div>
         <button type="button" className="btn btn-secondary btn-run" disabled={!canRunBatch || isSubmitting}
-          onClick={onRunBatch}><Upload size={15} />批量应用当前参数</button>
+          onClick={onRunBatch}><Upload size={14} />批量应用当前参数</button>
       </details>
     </div>
   );

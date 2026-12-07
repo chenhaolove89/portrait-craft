@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from portrait_craft import __version__
 from portrait_craft.api.collaboration import register_collaboration_routes
-from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
@@ -571,10 +571,13 @@ def create_app(
                     raise PathSecurityError(f"Preview path '{resolved}' outside allowed roots.")
             if not resolved.is_file():
                 raise FileNotFoundError(f"File not found: {resolved}")
+            detected_format = detect_image_format(resolved)
             if (
                 max_edge is not None
                 or resolved.suffix.lower() in SUPPORTED_RAW_EXTENSIONS
                 or is_heif(resolved)
+                or resolved.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}
+                or detected_format not in {"JPEG", "PNG", "WEBP"}
             ):
                 image = await deps.pipeline.source_preview(resolved, max_edge or 1800)
                 buffer = BytesIO()

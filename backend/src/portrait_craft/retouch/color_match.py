@@ -36,6 +36,7 @@ class ColorMatchTransform(ABC):
         *,
         strength: float,
         skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
     ) -> Image.Image:
         """Apply the prepared reference look without changing the target dimensions."""
 
@@ -51,12 +52,33 @@ class ColorMatcher(ABC):
 class ReinhardColorMatchTransform(ColorMatchTransform):
     """Per-channel LAB Reinhard transfer with optional quantile histogram matching."""
 
-    def __init__(self, reference: Image.Image, *, histogram_match: bool) -> None:
-        reference_lab = rgb_to_lab(np.asarray(_statistics_sample(reference), dtype=np.uint8))
+    def __init__(
+        self,
+        reference: Image.Image,
+        *,
+        histogram_match: bool,
+        reference_subject: NDArray[np.float32] | None = None,
+    ) -> None:
+        ref_sample = np.asarray(_statistics_sample(reference), dtype=np.uint8)
+        reference_lab = rgb_to_lab(ref_sample)
         self._reference_mean = reference_lab.mean(axis=(0, 1))
         self._reference_std = reference_lab.std(axis=(0, 1))
         self._reference_quantiles = _channel_quantiles(reference_lab)
         self._histogram_match = histogram_match
+        self._ref_fg_stats: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None
+        self._ref_bg_stats: tuple[NDArray[np.float32], NDArray[np.float32]] | None = None
+        if reference_subject is not None:
+            import cv2
+
+            resized = cv2.resize(
+                reference_subject, (ref_sample.shape[1], ref_sample.shape[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+            fg = resized >= 0.55
+            bg = resized <= 0.35
+            if int(np.count_nonzero(fg)) >= 64 and int(np.count_nonzero(bg)) >= 64:
+                self._ref_fg_stats = (reference_lab[fg].mean(axis=0), reference_lab[fg].std(axis=0))
+                self._ref_bg_stats = (reference_lab[bg].mean(axis=0), reference_lab[bg].std(axis=0))
 
     def apply(
         self,
@@ -64,6 +86,7 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
         *,
         strength: float,
         skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
     ) -> Image.Image:
         if not 0.0 <= strength <= 1.0:
             raise ValueError("Color match strength must be between 0 and 1.")
@@ -72,8 +95,11 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
             return Image.fromarray(source.copy())
         if skin_mask is not None and skin_mask.shape != source.shape[:2]:
             raise ValueError("Skin mask dimensions must match the target image.")
+        if subject_mask is not None and subject_mask.shape != source.shape[:2]:
+            raise ValueError("Subject mask dimensions must match the target image.")
 
-        sample_lab = rgb_to_lab(np.asarray(_statistics_sample(target), dtype=np.uint8))
+        sample_rgb = np.asarray(_statistics_sample(target), dtype=np.uint8)
+        sample_lab = rgb_to_lab(sample_rgb)
         source_mean = sample_lab.mean(axis=(0, 1))
         source_std = sample_lab.std(axis=(0, 1))
         source_quantiles = _channel_quantiles(sample_lab) if self._histogram_match else None
@@ -82,6 +108,32 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
             0.5,
             2.0,
         )
+
+        use_regions = (
+            subject_mask is not None
+            and not self._histogram_match
+            and self._ref_fg_stats is not None
+            and self._ref_bg_stats is not None
+        )
+        fg_src_mean = bg_src_mean = fg_scale = bg_scale = None
+        if use_regions and subject_mask is not None and self._ref_fg_stats and self._ref_bg_stats:
+            import cv2
+
+            small_subj = cv2.resize(
+                subject_mask, (sample_rgb.shape[1], sample_rgb.shape[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+            fg = small_subj >= 0.55
+            bg = small_subj <= 0.35
+            if int(np.count_nonzero(fg)) >= 64 and int(np.count_nonzero(bg)) >= 64:
+                fg_src_mean = sample_lab[fg].mean(axis=0)
+                fg_src_std = sample_lab[fg].std(axis=0)
+                bg_src_mean = sample_lab[bg].mean(axis=0)
+                bg_src_std = sample_lab[bg].std(axis=0)
+                fg_scale = np.clip(self._ref_fg_stats[1] / np.maximum(fg_src_std, 1e-3), 0.55, 1.85)
+                bg_scale = np.clip(self._ref_bg_stats[1] / np.maximum(bg_src_std, 1e-3), 0.5, 2.0)
+            else:
+                use_regions = False
 
         output = np.empty_like(source)
         for top in range(0, source.shape[0], 256):
@@ -96,6 +148,20 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
                         source_quantiles[:, channel],
                         self._reference_quantiles[:, channel],
                     )
+            elif (
+                use_regions
+                and subject_mask is not None
+                and self._ref_fg_stats is not None
+                and self._ref_bg_stats is not None
+                and fg_src_mean is not None
+                and bg_src_mean is not None
+                and fg_scale is not None
+                and bg_scale is not None
+            ):
+                fg_matched = (lab - fg_src_mean) * fg_scale + self._ref_fg_stats[0]
+                bg_matched = (lab - bg_src_mean) * bg_scale + self._ref_bg_stats[0]
+                subj_w = np.clip(subject_mask[top:bottom], 0.0, 1.0)[:, :, None]
+                matched = fg_matched * subj_w + bg_matched * (1.0 - subj_w)
             else:
                 matched = (lab - source_mean) * scale + self._reference_mean
 
@@ -114,11 +180,21 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
 class ReinhardColorMatcher(ColorMatcher):
     """Engineered matcher; no training weights or network inference are required."""
 
-    def __init__(self, *, histogram_match: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        histogram_match: bool = False,
+        reference_subject: NDArray[np.float32] | None = None,
+    ) -> None:
         self.histogram_match = histogram_match
+        self.reference_subject = reference_subject
 
     def prepare(self, reference: Image.Image) -> ReinhardColorMatchTransform:
-        return ReinhardColorMatchTransform(reference, histogram_match=self.histogram_match)
+        return ReinhardColorMatchTransform(
+            reference,
+            histogram_match=self.histogram_match,
+            reference_subject=self.reference_subject,
+        )
 
 
 @dataclass(slots=True)
@@ -133,11 +209,13 @@ class PreparedColorMatch:
         target: Image.Image,
         *,
         skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
     ) -> Image.Image:
         return self.transform.apply(
             target,
             strength=self.settings.strength,
             skin_mask=skin_mask if self.settings.protect_skin else None,
+            subject_mask=subject_mask if self.settings.region_match else None,
         )
 
 
@@ -146,9 +224,13 @@ def prepare_color_match(
     settings: ColorMatchSettings,
     *,
     matcher: ColorMatcher | None = None,
+    reference_subject: NDArray[np.float32] | None = None,
 ) -> PreparedColorMatch:
     """Prepare the selected algorithm while keeping pipeline code algorithm-agnostic."""
     if settings.method != "reinhard":
         raise ValueError(f"Unsupported color match method: {settings.method}")
-    selected = matcher or ReinhardColorMatcher(histogram_match=settings.histogram_match)
+    selected = matcher or ReinhardColorMatcher(
+        histogram_match=settings.histogram_match,
+        reference_subject=reference_subject if settings.region_match else None,
+    )
     return PreparedColorMatch(settings=settings, transform=selected.prepare(reference))

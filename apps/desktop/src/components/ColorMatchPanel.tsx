@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import type { ColorMatchSettings, WorkbenchRecipe } from "../types/api";
 
 interface ColorMatchPanelProps {
@@ -44,15 +45,16 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
       <div className="empty-muted">仿色在导出时应用。</div>
       {match && (
         <>
-          <label className="edit-range">
-            <span>仿色强度</span>
-            <output>{Math.round(match.strength * 100)}%</output>
+          <label className={`edit-range ${match.strength > 0 ? "is-active" : ""}`}>
+            <span className="range-label-wrap"><span>仿色强度</span></span>
+            <output className={match.strength > 0 ? "active-value" : undefined}>{Math.round(match.strength * 100)}%</output>
             <input
               type="range"
               min={0}
               max={1}
               step={0.05}
               value={match.strength}
+              style={{ "--fill-start": "0%", "--fill-end": `${Math.round(match.strength * 100)}%` } as CSSProperties}
               onChange={(event) => update({ strength: Number(event.target.value) })}
             />
           </label>
@@ -72,6 +74,14 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
                 onChange={(event) => update({ histogram_match: event.target.checked })}
               />
               匹配直方图
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={!!match.region_match}
+                onChange={(event) => update({ region_match: event.target.checked })}
+              />
+              主体/背景分区仿色
             </label>
           </div>
         </>

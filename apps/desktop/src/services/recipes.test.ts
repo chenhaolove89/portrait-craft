@@ -73,4 +73,22 @@ describe("per-person recipes", () => {
     recipe = clearFaceStrengths(recipe, 1);
     expect(recipe.face_edits).toEqual([]);
   });
+
+  it("migrates legacy recipes without specialized portrait sliders to zero and preserves per-face overrides", () => {
+    const legacy = makeRecipe();
+    const rawStrengths = { ...legacy.strength_overrides } as Record<string, unknown>;
+    delete rawStrengths.shine_removal;
+    delete rawStrengths.eye_bag_removal;
+    delete rawStrengths.nasolabial_fold;
+    const migrated = normalizeRecipe({
+      ...legacy,
+      strength_overrides: rawStrengths as unknown as WorkbenchRecipe["strength_overrides"],
+    });
+    expect(migrated.strength_overrides.shine_removal).toBe(0);
+    expect(migrated.strength_overrides.eye_bag_removal).toBe(0);
+    expect(migrated.strength_overrides.nasolabial_fold).toBe(0);
+
+    const perFace = setFaceStrength(migrated, 0, "eye_bag_removal", 0.6);
+    expect(perFace.face_edits[0].overrides.eye_bag_removal).toBe(0.6);
+  });
 });

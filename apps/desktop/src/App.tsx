@@ -95,6 +95,9 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   RetouchStrengths,
   | "neutral_gray"
   | "body_skin_tone"
+  | "shine_removal"
+  | "eye_bag_removal"
+  | "nasolabial_fold"
   | "eye_white"
   | "teeth_whitening"
   | "lip_color"
@@ -116,6 +119,9 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
 > = {
   neutral_gray: 0,
   body_skin_tone: 0,
+  shine_removal: 0,
+  eye_bag_removal: 0,
+  nasolabial_fold: 0,
   eye_white: 0,
   teeth_whitening: 0,
   lip_color: 0,
@@ -1118,18 +1124,30 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               manualRepair={{ state: repairEditor, onState: updateRepairEditor, onClear: clearRepairStrokes }}
               clothingCoverage={activePreview?.clothing_coverage ?? null} clothingMaskAvailable={!!activePreview?.clothing_mask}
               showClothingMask={showClothingMask} onShowClothingMask={setShowClothingMask}
-              presetControls={<details className="edit-details workbench-preset">
-                <summary>预设</summary>
-                <label className="field">
-                  <span>内置预设</span>
-                  <select value={recipe.preset} onChange={(event) => selectPreset(event.target.value)}>
-                    {presets.map((preset) => <option key={preset.name} value={preset.name}>{preset.display_name}</option>)}
-                  </select>
-                </label>
+              presetControls={<details className="edit-details studio-card workbench-preset">
+                <summary>预设方案 <small>{presets.find((p) => p.name === recipe.preset)?.display_name ?? recipe.preset}</small></summary>
+                <div className="preset-grid" role="group" aria-label="内置人像预设">
+                  {presets.map((preset) => (
+                    <button
+                      type="button"
+                      key={preset.name}
+                      className={`preset-tile ${recipe.preset === preset.name ? "active" : ""}`}
+                      aria-pressed={recipe.preset === preset.name}
+                      title={preset.description}
+                      onClick={() => selectPreset(preset.name)}
+                    >
+                      <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
+                      <span className="preset-tile-info">
+                        <strong>{preset.display_name}</strong>
+                        <small>{preset.child_safe ? "自然护童" : "成人影棚"}</small>
+                      </span>
+                    </button>
+                  ))}
+                </div>
                 <PresetLibrary recipe={recipe} onApply={changeRecipe} previewImage={activePreview?.after} />
               </details>}
-              colorMatchControls={<details className="edit-details workbench-color-match">
-                <summary>AI 仿色</summary>
+              colorMatchControls={<details className="edit-details studio-card workbench-color-match">
+                <summary>AI 参考仿色</summary>
                 <ColorMatchPanel recipe={recipe} onChange={changeRecipe} />
               </details>} />
           </div>

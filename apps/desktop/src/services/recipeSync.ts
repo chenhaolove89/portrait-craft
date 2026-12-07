@@ -29,7 +29,8 @@ const COLOR_KEYS = [
 ] as const satisfies readonly (keyof ColorAdjustments)[];
 const SKIN_KEYS = ["warmth_shift", "shadow_lift", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
 const PORTRAIT_KEYS = [
-  "blemish_removal", "neutral_gray", "skin_smoothing", "preserve_texture", "under_eye_cleanup", "dodge_burn",
+  "blemish_removal", "shine_removal", "eye_bag_removal", "nasolabial_fold",
+  "neutral_gray", "skin_smoothing", "preserve_texture", "under_eye_cleanup", "dodge_burn",
   "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail", "body_skin_smoothing", "body_skin_evenness",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 

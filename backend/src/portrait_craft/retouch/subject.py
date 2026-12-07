@@ -1,8 +1,9 @@
-"""Soft local person masks for foreground-aware color grading."""
+"""Soft local person masks with optional ONNX high-res matting hook (BiRefNet/MODNet)."""
 
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -11,17 +12,26 @@ from mediapipe.python.solutions import selfie_segmentation
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.matting import OptionalOnnxMattingSegmenter
 from portrait_craft.retouch.mediapipe_runtime import load_solution
 
 
 class MediaPipeSubjectMasker:
-    """Keep the bundled person-segmentation graph ready between batch images."""
+    """Keep the bundled person-segmentation graph ready, delegating to ONNX matting when present."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, onnx_manifest: Path | None = None) -> None:
         self._graph: SolutionBase | None = None
         self._lock = threading.Lock()
+        self._onnx_matting = OptionalOnnxMattingSegmenter(onnx_manifest)
+
+    @property
+    def backend_name(self) -> str:
+        return "onnx-matting" if self._onnx_matting.available else "mediapipe-selfie-guided"
 
     def matte(self, image: RGBImage) -> NDArray[np.float32]:
+        onnx_matte = self._onnx_matting.matte(image)
+        if onnx_matte is not None:
+            return onnx_matte
         height, width = image.shape[:2]
         scale = min(1.0, 768 / max(height, width))
         size = (max(1, round(width * scale)), max(1, round(height * scale)))

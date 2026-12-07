@@ -98,4 +98,26 @@ describe("group retouching", () => {
     expect(plan.savedRecipes).toBe(1);
     expect(plan.defaultRecipes).toBe(1);
   });
+
+  it("syncs specialized portrait retouch sliders (shine, eye bag, nasolabial, neutral gray) under portrait", () => {
+    const baseline = makeRecipe();
+    const source = makeRecipe();
+    source.strength_overrides.shine_removal = 0.55;
+    source.strength_overrides.eye_bag_removal = 0.45;
+    source.strength_overrides.nasolabial_fold = 0.4;
+    source.strength_overrides.neutral_gray = 0.3;
+    const original = { first: createHistory(source, now), second: createHistory(baseline, now) };
+    const { histories } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: source,
+      targets: ["second"],
+      fields: ["portrait"],
+      defaultRecipe: baseline,
+    }, now);
+    const synced = histories.second.entries[histories.second.index].recipe.strength_overrides;
+    expect(synced.shine_removal).toBe(0.55);
+    expect(synced.eye_bag_removal).toBe(0.45);
+    expect(synced.nasolabial_fold).toBe(0.4);
+    expect(synced.neutral_gray).toBe(0.3);
+  });
 });

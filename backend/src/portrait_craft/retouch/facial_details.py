@@ -15,6 +15,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.inpaint import texture_preserving_inpaint
 
 HAIRLINE: tuple[int, ...] = (162, 21, 54, 103, 67, 109, 10, 338, 297, 332)
 MOUTH_INNER: tuple[int, ...] = (
@@ -150,8 +151,14 @@ def remove_flyaways(
 
     local_background = cv2.GaussianBlur(gray, (0, 0), max(1.0, line_length / 3))
     dark_ridges = cv2.subtract(local_background, gray)
+    roi_pixels = gray[roi > 0]
+    skin_ceiling = (
+        float(np.clip(np.percentile(roi_pixels, 75) - 10.0, 140.0, 210.0))
+        if roi_pixels.size >= 16
+        else 185.0
+    )
     candidates = np.where(
-        (roi > 0) & (response >= 12) & (dark_ridges >= 8) & (gray < 185),
+        (roi > 0) & (response >= 12) & (dark_ridges >= 8) & (gray < skin_ceiling),
         255,
         0,
     ).astype(np.uint8)
@@ -174,8 +181,13 @@ def remove_flyaways(
     if not np.any(inpaint_mask):
         return _empty_result(image)
 
-    repaired = cv2.inpaint(image, inpaint_mask, max(2.0, face_height * 0.006), cv2.INPAINT_TELEA)
-    # Never let Telea inpainting drag adjacent dark bangs/hair onto bright skin.
+    repaired = texture_preserving_inpaint(
+        image,
+        inpaint_mask,
+        max(2.0, face_height * 0.006),
+        reference_mask=protected_interior,
+    )
+    # Never let inpainting drag adjacent dark bangs/hair onto bright skin.
     repaired = np.maximum(image, repaired)
     alpha = (soft_mask.astype(np.float32) / 255.0 * min(1.0, strength))[:, :, None]
     blended = image.astype(np.float32) * (1.0 - alpha) + repaired.astype(np.float32) * alpha

@@ -5,6 +5,9 @@ export interface RetouchStrengths {
   neutral_gray: number;
   body_skin_tone: number;
   blemish_removal: number;
+  shine_removal: number;
+  eye_bag_removal: number;
+  nasolabial_fold: number;
   under_eye_cleanup: number;
   dodge_burn: number;
   warmth_shift: number;
@@ -156,6 +159,9 @@ export interface FaceRetouchOverrides {
   neutral_gray?: number;
   body_skin_tone?: number;
   blemish_removal?: number;
+  shine_removal?: number;
+  eye_bag_removal?: number;
+  nasolabial_fold?: number;
   under_eye_cleanup?: number;
   dodge_burn?: number;
   preserve_texture?: number;
@@ -196,6 +202,7 @@ export interface ColorMatchSettings {
   strength: number;
   histogram_match: boolean;
   protect_skin: boolean;
+  region_match?: boolean;
   method: "reinhard";
 }
 
@@ -254,6 +261,7 @@ export interface LayerPlan {
     | "base"
     | "raw_developed"
     | "retouch_blemish"
+    | "retouch_specials"
     | "retouch_skin"
     | "neutral_gray"
     | "body_skin_tone"

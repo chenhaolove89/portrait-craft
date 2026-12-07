@@ -13,6 +13,7 @@ import httpx
 from PIL import Image
 
 from portrait_craft.compute.base import ComputeProvider
+from portrait_craft.core.color import read_srgb
 from portrait_craft.core.models import (
     ComputeMode,
     FaceDetectionSummary,
@@ -159,8 +160,7 @@ class CloudComputeProvider(ComputeProvider):
             }
 
     async def inspect_faces(self, image_path: Path) -> FaceDetectionSummary:
-        with Image.open(image_path) as img:
-            encoded = _encode_image_b64(img)
+        encoded = _encode_image_b64(read_srgb(image_path))
         data = await self._request(
             "POST",
             "/v1/inspect-faces",

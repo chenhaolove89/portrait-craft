@@ -74,9 +74,21 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
         strengths["skin_smoothing"] = _bounded(max(strengths["skin_smoothing"], 0.22), 0, 1)
         strengths["preserve_texture"] = _bounded(max(strengths["preserve_texture"], 0.92), 0, 1)
         changes.append("Texture-preserving skin smoothing")
+    if _has(lower, r"neutral\s+gray|dodge\s+and\s+burn|中性灰|匀肤"):
+        strengths["neutral_gray"] = _bounded(max(strengths["neutral_gray"], 0.45), 0, 1)
+        changes.append("Neutral-gray local skin evening")
     if _has(lower, r"blemish|祛痘|去瑕疵"):
         strengths["blemish_removal"] = _bounded(max(strengths["blemish_removal"], 0.6), 0, 1)
         changes.append("Automatic small-blemish cleanup (no generative fill)")
+    if _has(lower, r"shine|oil|oily|glare|祛油光|去油光|控油"):
+        strengths["shine_removal"] = _bounded(max(strengths["shine_removal"], 0.48), 0, 1)
+        changes.append("Specular facial shine attenuation")
+    if _has(lower, r"eye\s*bags?|dark\s*circles?|tear\s*trough|去眼袋|淡化眼袋|黑眼圈|泪沟"):
+        strengths["eye_bag_removal"] = _bounded(max(strengths["eye_bag_removal"], 0.45), 0, 1)
+        changes.append("Under-eye bag & dark-circle reduction")
+    if _has(lower, r"nasolabial|smile\s*lines?|laugh\s*lines?|法令纹|淡化法令纹|去法令纹"):
+        strengths["nasolabial_fold"] = _bounded(max(strengths["nasolabial_fold"], 0.42), 0, 1)
+        changes.append("Nasolabial fold softening")
     if _has(lower, r"whiten\s+(?:my\s+)?teeth|美白牙齿|牙齿美白"):
         strengths["teeth_whitening"] = _bounded(max(strengths["teeth_whitening"], 0.5), 0, 1)
         changes.append("Conservative teeth whitening")
