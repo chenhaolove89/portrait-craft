@@ -69,13 +69,25 @@ def paint_mask(
     """Apply ordered paint and erase operations to a mask or a region of it."""
     x, y = origin
     bounds = (x, y, x + mask.shape[1], y + mask.shape[0])
+    full_canvas = (0, 0, size[0], size[1])
     for stroke in strokes:
-        raster = rasterize_brush(stroke, size, bounds)
+        full_bounds = stroke_bounds(stroke, size, full_canvas)
+        if full_bounds is None:
+            continue
+        ox0 = max(bounds[0], full_bounds[0])
+        oy0 = max(bounds[1], full_bounds[1])
+        ox1 = min(bounds[2], full_bounds[2])
+        oy1 = min(bounds[3], full_bounds[3])
+        if ox1 <= ox0 or oy1 <= oy0:
+            continue
+        # Rasterize the unclipped stroke so feathered blur kernels see full context before slicing.
+        raster = rasterize_brush(stroke, size, full_bounds)
         if raster is None:
             continue
-        (left, top, right, bottom), brush = raster
-        alpha = np.clip(brush * stroke.flow, 0, 1)
-        region = mask[top - y:bottom - y, left - x:right - x]
+        (left, top, _, _), brush = raster
+        patch = brush[oy0 - top:oy1 - top, ox0 - left:ox1 - left]
+        alpha = np.clip(patch * stroke.flow, 0, 1)
+        region = mask[oy0 - y:oy1 - y, ox0 - x:ox1 - x]
         if stroke.mode == "erase":
             region *= 1 - alpha
         else:
