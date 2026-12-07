@@ -39,16 +39,27 @@ describe("per-person recipes", () => {
     const adjustments: Partial<EditSettings> = { ...makeRecipe().adjustments };
     delete adjustments.background_blur;
     delete adjustments.clothing;
+    delete adjustments.facial_details;
     delete adjustments.lut;
     const migrated = normalizeRecipe({
       ...makeRecipe(), adjustments: adjustments as EditSettings,
     });
     expect(migrated.adjustments.background_blur).toBe(0);
     expect(migrated.adjustments.lut).toBeNull();
+    expect(migrated.adjustments.facial_details).toEqual(makeRecipe().adjustments.facial_details);
+    expect(Object.values(migrated.adjustments.facial_details).every(({ enabled }) => !enabled)).toBe(true);
     expect(migrated.adjustments.clothing).toEqual(makeRecipe().adjustments.clothing);
     expect(migrated.adjustments.clothing).not.toBe(migrated.adjustments.color);
     migrated.adjustments.clothing.exposure = 0.5;
     expect(migrated.adjustments.color.exposure).toBe(0);
+  });
+
+  it("preserves saved detail settings and per-person edits", () => {
+    const saved = setFaceStrength(makeRecipe(), 0, "teeth_whitening", 0);
+    saved.adjustments.facial_details.teeth_whitening = { enabled: true, strength: 0.24 };
+    const migrated = normalizeRecipe(saved);
+    expect(migrated.adjustments.facial_details.teeth_whitening).toEqual({ enabled: true, strength: 0.24 });
+    expect(migrated.face_edits[0].overrides).toEqual({ teeth_whitening: 0 });
   });
 
   it("retains other local controls and can restore a person to global settings", () => {

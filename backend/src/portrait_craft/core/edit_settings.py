@@ -82,6 +82,25 @@ class LocalAdjustment(BaseModel):
     strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
 
 
+class FacialDetailModule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    strength: Unit = 0.15
+
+
+class FacialDetailSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    flyaway_removal: FacialDetailModule = Field(default_factory=FacialDetailModule)
+    teeth_whitening: FacialDetailModule = Field(
+        default_factory=lambda: FacialDetailModule(strength=0.16),
+    )
+    catchlight: FacialDetailModule = Field(
+        default_factory=lambda: FacialDetailModule(strength=0.12),
+    )
+
+
 class Framing(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -107,6 +126,7 @@ class EditSettings(BaseModel):
     clothing: ColorAdjustments = Field(default_factory=ColorAdjustments)
     lut: LutSettings | None = None
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
+    facial_details: FacialDetailSettings = Field(default_factory=FacialDetailSettings)
     framing: Framing = Field(default_factory=Framing)
     local_adjustments: list[LocalAdjustment] = Field(default_factory=list, max_length=8)
 

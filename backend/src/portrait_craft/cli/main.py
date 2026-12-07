@@ -12,6 +12,7 @@ import typer
 import uvicorn
 
 from portrait_craft.api.app import create_app
+from portrait_craft.core.edit_settings import EditSettings
 from portrait_craft.core.models import (
     BatchRequest,
     ColorMatchSettings,
@@ -19,7 +20,7 @@ from portrait_craft.core.models import (
     ExportRecipe,
 )
 from portrait_craft.core.original_storage import LocalOriginalStore, S3OriginalStore
-from portrait_craft.core.presets import parse_export_recipe
+from portrait_craft.core.presets import get_preset, parse_export_recipe
 from portrait_craft.core.security import is_loopback_host, resolve_admin_token_requirement
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
@@ -29,6 +30,35 @@ app = typer.Typer(
     help="Non-destructive AI-assisted portrait retouching studio CLI.",
     no_args_is_help=True,
 )
+
+
+def _apply_detail_options(
+    adjustments: EditSettings,
+    *,
+    flyaway_removal: bool | None,
+    flyaway_strength: float | None,
+    teeth_whitening: bool | None,
+    teeth_strength: float | None,
+    catchlight: bool | None,
+    catchlight_strength: float | None,
+) -> EditSettings:
+    updated = adjustments.model_copy(deep=True)
+    options = (
+        ("flyaway_removal", flyaway_removal, flyaway_strength),
+        ("teeth_whitening", teeth_whitening, teeth_strength),
+        ("catchlight", catchlight, catchlight_strength),
+    )
+    for name, enabled, strength in options:
+        changes: dict[str, float | bool] = {}
+        if enabled is not None:
+            changes["enabled"] = enabled
+        if strength is not None:
+            changes["strength"] = strength
+            if enabled is None:
+                changes["enabled"] = strength > 0
+        current = getattr(updated.facial_details, name)
+        setattr(updated.facial_details, name, current.model_copy(update=changes))
+    return updated
 
 
 @app.command()
@@ -119,6 +149,30 @@ def batch(
         Path | None,
         typer.Option("--asset-dir", help="Managed LUT asset library (default: .portrait-craft/luts)"),
     ] = None,
+    flyaway_removal: Annotated[
+        bool | None,
+        typer.Option("--flyaway-removal/--no-flyaway-removal", help="Toggle hairline flyaway cleanup"),
+    ] = None,
+    flyaway_strength: Annotated[
+        float | None,
+        typer.Option("--flyaway-strength", min=0.0, max=1.0),
+    ] = None,
+    teeth_whitening: Annotated[
+        bool | None,
+        typer.Option("--teeth-whitening/--no-teeth-whitening", help="Toggle visible-teeth whitening"),
+    ] = None,
+    teeth_strength: Annotated[
+        float | None,
+        typer.Option("--teeth-strength", min=0.0, max=1.0),
+    ] = None,
+    catchlight: Annotated[
+        bool | None,
+        typer.Option("--catchlight/--no-catchlight", help="Toggle existing-catchlight enhancement"),
+    ] = None,
+    catchlight_strength: Annotated[
+        float | None,
+        typer.Option("--catchlight-strength", min=0.0, max=1.0),
+    ] = None,
 ) -> None:
     """Run a non-destructive batch retouching job from the terminal."""
 
@@ -143,12 +197,32 @@ def batch(
             if reference
             else None
         )
+        detail_options = (
+            flyaway_removal,
+            flyaway_strength,
+            teeth_whitening,
+            teeth_strength,
+            catchlight,
+            catchlight_strength,
+        )
+        adjustments = saved.adjustments
+        if any(value is not None for value in detail_options):
+            base_adjustments = adjustments or get_preset(preset or saved.preset).adjustments
+            adjustments = _apply_detail_options(
+                base_adjustments,
+                flyaway_removal=flyaway_removal,
+                flyaway_strength=flyaway_strength,
+                teeth_whitening=teeth_whitening,
+                teeth_strength=teeth_strength,
+                catchlight=catchlight,
+                catchlight_strength=catchlight_strength,
+            )
         req = BatchRequest(
             input_dir=str(input_dir),
             output_dir=str(destination),
             preset=preset or saved.preset,
             strength_overrides=saved.strength_overrides,
-            adjustments=saved.adjustments,
+            adjustments=adjustments,
             face_edits=saved.face_edits,
             compute_mode=compute,
             export_format=export_format.lower() if export_format else saved.export_format,

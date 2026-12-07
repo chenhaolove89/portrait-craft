@@ -25,6 +25,11 @@ from portrait_craft.retouch.face import (
     MediaPipeFaceAnalyzer,
     RGBImage,
 )
+from portrait_craft.retouch.facial_details import (
+    enhance_catchlights,
+    remove_flyaways,
+    whiten_teeth,
+)
 from portrait_craft.retouch.features import apply_facial_features
 from portrait_craft.retouch.geometry import apply_face_reshape
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
@@ -160,7 +165,11 @@ class LocalRetouchEngine:
                 geometry_allowed=not preset.child_safe,
             )
             output = body_result.image
+        details = preset.adjustments.facial_details
         candidate_count = 0
+        flyaway_candidates = 0
+        teeth_faces = 0
+        catchlight_eyes = 0
         background_luma = estimate_background_luma(source) if faces and not vivid else 0.0
         resolved: list[tuple[RetouchStrengths, float]] = []
         for face_index, face in enumerate(faces):
@@ -176,6 +185,12 @@ class LocalRetouchEngine:
                 # Global shadow recovery remains a separate, full-image grading operation.
                 face_light_strength = local_overrides.dodge_burn
                 strengths = strengths.model_copy(update={"shadow_lift": 0.0})
+            use_detail_teeth = details.teeth_whitening.enabled and (
+                local_overrides is None or local_overrides.teeth_whitening is None
+            )
+            if use_detail_teeth and strengths.teeth_whitening:
+                # The detail pack replaces global whitening for faces without an override.
+                strengths = strengths.model_copy(update={"teeth_whitening": 0.0})
             resolved.append((strengths, face_light_strength))
 
             x0, y0, x1, y1 = face.bounds
@@ -196,6 +211,14 @@ class LocalRetouchEngine:
             if vivid:
                 mask = vivid_skin_mask(crop, mask, local_landmarks)
 
+            flyaways = remove_flyaways(
+                crop,
+                local_landmarks,
+                enabled=details.flyaway_removal.enabled,
+                strength=details.flyaway_removal.strength,
+            )
+            flyaway_candidates += flyaways.candidates
+            crop = flyaways.image
             blemishes = remove_blemishes(
                 crop,
                 mask,
@@ -221,6 +244,22 @@ class LocalRetouchEngine:
                     background_luma=background_luma,
                 )
             crop = apply_facial_features(crop, local_landmarks, strengths)
+            teeth = whiten_teeth(
+                crop,
+                local_landmarks,
+                enabled=use_detail_teeth,
+                strength=details.teeth_whitening.strength,
+            )
+            teeth_faces += teeth.candidates
+            crop = teeth.image
+            catchlights = enhance_catchlights(
+                crop,
+                local_landmarks,
+                enabled=details.catchlight.enabled,
+                strength=details.catchlight.strength,
+            )
+            catchlight_eyes += catchlights.candidates
+            crop = catchlights.image
             if not preset.child_safe:
                 crop = apply_face_reshape(crop, local_landmarks, strengths)
             output[cy0:cy1, cx0:cx1] = crop
@@ -364,6 +403,36 @@ class LocalRetouchEngine:
                 notes=(
                     "Bounded local eye, nose, mouth and jaw inverse warps; "
                     "adult preset and explicit permission required"
+                ),
+            ),
+            LayerPlan(
+                name="Hairline Flyaway Cleanup",
+                kind="retouch_detail",
+                opacity=details.flyaway_removal.strength,
+                visible=flyaway_candidates > 0,
+                notes=(
+                    f"{flyaway_candidates} thin dark candidates inside the upper hairline band; "
+                    "outer hairstyle silhouette excluded; cv2 Telea inpaint"
+                ),
+            ),
+            LayerPlan(
+                name="Natural Teeth Whitening",
+                kind="retouch_detail",
+                opacity=details.teeth_whitening.strength,
+                visible=teeth_faces > 0,
+                notes=(
+                    f"Visible tooth regions refined on {teeth_faces} face(s); closed or "
+                    "toothless mouths skipped; lips and gingiva excluded; lift capped at 238"
+                ),
+            ),
+            LayerPlan(
+                name="Existing Catchlight Enhancement",
+                kind="retouch_detail",
+                opacity=details.catchlight.strength,
+                visible=catchlight_eyes > 0,
+                notes=(
+                    f"Positive-only local iris lift on {catchlight_eyes} eye(s); original "
+                    "catchlights retained; no eye synthesis and value capped at 244"
                 ),
             ),
             LayerPlan(

@@ -65,6 +65,17 @@ export interface DetailAdjustments {
   grain: number;
 }
 
+export interface FacialDetailModule {
+  enabled: boolean;
+  strength: number;
+}
+
+export interface FacialDetailSettings {
+  flyaway_removal: FacialDetailModule;
+  teeth_whitening: FacialDetailModule;
+  catchlight: FacialDetailModule;
+}
+
 export interface Framing {
   rotation: 0 | 90 | 180 | 270;
   flip_horizontal: boolean;
@@ -124,6 +135,7 @@ export interface EditSettings {
   clothing: ColorAdjustments;
   lut: LutSettings | null;
   detail: DetailAdjustments;
+  facial_details: FacialDetailSettings;
   framing: Framing;
   local_adjustments: LocalAdjustment[];
 }
@@ -228,6 +240,7 @@ export interface LayerPlan {
     | "raw_developed"
     | "retouch_blemish"
     | "retouch_skin"
+    | "retouch_detail"
     | "dodge_burn"
     | "facial_features"
     | "face_reshape"
