@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -11,7 +13,12 @@ from portrait_craft.core.models import (
     ComputeMode,
     RetouchStrengths,
 )
-from portrait_craft.core.presets import get_preset, list_presets, resolve_preset
+from portrait_craft.core.presets import (
+    get_preset,
+    list_presets,
+    parse_export_recipe,
+    resolve_preset,
+)
 
 
 def test_builtin_presets_enforce_child_safe_defaults() -> None:
@@ -97,3 +104,20 @@ def test_model_validation_bounds() -> None:
 
     event = AgentEvent(event_type="assistant_delta", content="hello")
     assert event.timestamp.tzinfo is not None
+
+
+def test_desktop_recipe_exchange_supports_legacy_and_single_preset_bundles() -> None:
+    recipe = parse_export_recipe('{"preset": "natural_family", "export_bit_depth": 16}')
+    assert recipe.export_bit_depth == 16
+    bundle = json.dumps({
+        "kind": "portrait-craft.preset-library",
+        "version": 1,
+        "presets": [{"name": "Archival", "category": "Wedding", "recipe": recipe.model_dump(mode="json")}],
+    })
+    assert parse_export_recipe(bundle) == recipe
+    with pytest.raises(ValueError, match="exactly one preset"):
+        parse_export_recipe(json.dumps({
+            "kind": "portrait-craft.preset-library", "version": 1, "presets": [],
+        }))
+    with pytest.raises(ValueError, match="recipe object"):
+        parse_export_recipe("[]")

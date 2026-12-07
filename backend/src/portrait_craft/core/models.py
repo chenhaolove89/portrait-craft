@@ -123,7 +123,9 @@ class LayerPlan(BaseModel):
         "body_reshape",
         "color_grade",
         "clothing_color",
+        "creative_lut",
         "background_blur",
+        "local_adjustment",
     ]
     blend_mode: str = "Normal"
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
@@ -277,6 +279,13 @@ class BatchJobStatus(BaseModel):
     error: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class AgentEditContext(BaseModel):
+    """Trusted desktop selection forwarded locally to prepare_edit."""
+
+    input_path: str
+    recipe: ExportRecipe = Field(default_factory=ExportRecipe)
 
 
 class AgentEvent(BaseModel):

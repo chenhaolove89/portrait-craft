@@ -1,0 +1,50 @@
+import { describe, expect, it } from "vitest";
+import { appendStrokePoint, createLocalLayer, normalizeLocalLayers, updateLocalLayer } from "./local";
+import type { SourcePoint } from "../types/api";
+
+describe("local adjustment recipes", () => {
+  it("updates only the selected layer without mutating its siblings", () => {
+    const first = createLocalLayer("first", 0);
+    const second = createLocalLayer("second", 1);
+    const changed = updateLocalLayer([first, second], "second", (layer) => ({
+      ...layer, adjustments: { ...layer.adjustments, temperature: 0.4 },
+    }));
+    expect(changed[0]).toBe(first);
+    expect(changed[1].adjustments.temperature).toBe(0.4);
+    expect(second.adjustments.temperature).toBe(0);
+  });
+
+  it("normalizes legacy local data and rejects malformed or duplicate layers", () => {
+    const valid = createLocalLayer("valid", 0);
+    valid.strokes = [{ mode: "paint", size: 0.1, feather: 0.5, flow: 0.7, points: [[0.2, 0.3]] }];
+    const restored = normalizeLocalLayers([
+      { ...valid, adjustments: { exposure: 0.75 } },
+      { ...valid, id: "duplicate" },
+      { ...valid, id: "duplicate" },
+      { ...valid, id: "bad-points", strokes: [{ points: [[2, 0.5]] }] },
+      null,
+    ]);
+    expect(restored).toHaveLength(3);
+    expect(restored[0].adjustments.exposure).toBe(0.75);
+    expect(restored[0].adjustments.tint).toBe(0);
+    expect(restored[1].strokes).toEqual(valid.strokes);
+    expect(restored[2].strokes).toEqual([]);
+    expect(normalizeLocalLayers(undefined)).toEqual([]);
+  });
+
+  it("samples pointer input and bounds long-stroke persistence without losing its ends", () => {
+    let points: SourcePoint[] = [[0, 0]];
+    expect(appendStrokePoint(points, [0.0001, 0])).toBe(points);
+    for (let index = 1; index <= 1100; index += 1) {
+      points = appendStrokePoint(points, [index / 1100, 0.5]);
+    }
+    expect(points.length).toBeLessThan(1024);
+    expect(points[0]).toEqual([0, 0]);
+    expect(appendStrokePoint(points, [1, 0.5], true).at(-1)).toEqual([1, 0.5]);
+
+    points = Array.from({ length: 1024 }, (_, index) => [index / 1023, 0.5] as SourcePoint);
+    const compacted = appendStrokePoint(points, [1, 0.5]);
+    expect(compacted.length).toBeLessThan(1024);
+    expect(compacted.at(-1)).toEqual([1, 0.5]);
+  });
+});

@@ -52,7 +52,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
         health = client.get("/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
-        assert health.json()["mcp"]["tool_count"] == 6
+        assert health.json()["mcp"]["tool_count"] == 7
 
         presets = client.get("/presets")
         assert presets.status_code == 200
@@ -246,6 +246,7 @@ async def test_fastmcp_tool_registration_and_invocation(tmp_path: Path) -> None:
     assert tool_names == {
         "inspect_folder",
         "list_presets",
+        "prepare_edit",
         "retouch_batch",
         "get_job_status",
         "retouch_single",

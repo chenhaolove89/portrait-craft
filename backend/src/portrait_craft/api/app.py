@@ -15,12 +15,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from PIL import Image
 from pillow_heif import is_supported as is_heif
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from portrait_craft import __version__
 from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.jobs import JobNotFoundError
+from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
 from portrait_craft.core.models import (
+    AgentEditContext,
     BatchJobStatus,
     BatchRequest,
     EditPreviewRequest,
@@ -39,6 +41,11 @@ class InspectRequest(BaseModel):
 
 class OpenEditorRequest(BaseModel):
     path: str
+
+
+class LutImportRequest(BaseModel):
+    content: str = Field(max_length=MAX_CUBE_CHARACTERS)
+    name: str | None = Field(default=None, max_length=100)
 
 
 def _encoded_preview(image: Image.Image) -> str:
@@ -157,11 +164,29 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                 tiff_compression=request.tiff_compression,
             )
             deps.pipeline.validate_export_preset(preset)
-        except ValueError as exc:
+        except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return request.model_copy(
             update={"adjustments": preset.adjustments, "strength_overrides": preset.strengths.model_dump()},
         )
+
+    @api.get("/assets/luts", response_model=list[LutAsset])
+    async def list_luts() -> list[LutAsset]:
+        return deps.lut_library.list()
+
+    @api.post("/assets/luts", response_model=LutAsset, status_code=201)
+    async def import_lut(request: LutImportRequest) -> LutAsset:
+        try:
+            return deps.lut_library.import_cube(request.content, request.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.delete("/assets/luts/{asset_id}")
+    async def delete_lut(asset_id: str) -> dict[str, bool]:
+        try:
+            return {"deleted": deps.lut_library.delete(asset_id)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.post("/inspect")
     async def post_inspect(payload: InspectRequest) -> dict[str, Any]:
@@ -275,19 +300,30 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                         message = str(parsed.get("message", ""))
                         history = parsed.get("history")
                         session_id = parsed.get("session_id")
+                        raw_context = parsed.get("context")
+                        try:
+                            edit_context = (
+                                AgentEditContext.model_validate(raw_context)
+                                if isinstance(raw_context, dict) else None
+                            )
+                        except ValueError:
+                            edit_context = None
                     else:
                         message = str(parsed)
                         history = None
                         session_id = None
+                        edit_context = None
                 except json.JSONDecodeError:
                     message = raw_text
                     history = None
                     session_id = None
+                    edit_context = None
 
                 async for event in deps.agent_runner.run(
                     message,
                     history=history,
                     session_id=session_id,
+                    edit_context=edit_context,
                 ):
                     await websocket.send_json(event.model_dump(mode="json"))
         except WebSocketDisconnect:

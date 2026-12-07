@@ -1,3 +1,4 @@
+import { normalizeLocalLayers } from "./local";
 import type {
   ColorAdjustments,
   EditSettings,
@@ -9,9 +10,27 @@ import type {
 const STORAGE_KEY = "portrait-craft.recipes.v1";
 
 export interface SavedRecipe {
+  id: string;
   name: string;
+  category: string;
+  favorite: boolean;
+  created_at: string;
+  updated_at: string;
+  thumbnail?: string;
   recipe: WorkbenchRecipe;
 }
+
+export interface ImportedRecipe {
+  name: string;
+  category: string;
+  favorite: boolean;
+  thumbnail?: string;
+  recipe: unknown;
+}
+
+export type PresetExportEntry = Pick<
+  SavedRecipe, "name" | "category" | "favorite" | "thumbnail" | "recipe"
+>;
 
 function neutralColor(): ColorAdjustments {
   return {
@@ -24,10 +43,28 @@ function neutralColor(): ColorAdjustments {
 function neutralEdits(): EditSettings {
   return {
     color: neutralColor(), subject: neutralColor(), background: neutralColor(),
-    background_blur: 0, clothing: neutralColor(),
+    background_blur: 0, clothing: neutralColor(), lut: null,
     detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
     framing: { rotation: 0, flip_horizontal: false, aspect_ratio: "original" },
+    local_adjustments: [],
   };
+}
+
+export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
+  return normalizeRecipe({
+    preset: preset.name,
+    strength_overrides: { ...preset.strengths },
+    adjustments: preset.adjustments ? structuredClone(preset.adjustments) : neutralEdits(),
+    face_edits: [],
+    export_format: preset.export_format,
+    export_bit_depth: preset.export_bit_depth ?? 8,
+    tiff_compression: preset.tiff_compression ?? "none",
+    export_quality: preset.export_quality,
+    export_max_edge: preset.export_max_edge ?? null,
+    create_psd: preset.create_psd,
+    create_proof: preset.create_proof,
+    color_match: null,
+  });
 }
 
 export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
@@ -60,28 +97,13 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       ...recipe.adjustments,
       background_blur: recipe.adjustments.background_blur ?? 0,
       clothing: { ...neutralColor(), ...recipe.adjustments.clothing },
+      lut: recipe.adjustments.lut ?? null,
+      local_adjustments: normalizeLocalLayers(recipe.adjustments.local_adjustments),
     },
     export_bit_depth: recipe.export_bit_depth ?? 8,
     tiff_compression: recipe.tiff_compression ?? "none",
     color_match: recipe.color_match ?? null,
   };
-}
-
-export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
-  return normalizeRecipe({
-    preset: preset.name,
-    strength_overrides: { ...preset.strengths },
-    adjustments: preset.adjustments ? structuredClone(preset.adjustments) : neutralEdits(),
-    face_edits: [],
-    export_format: preset.export_format,
-    export_bit_depth: preset.export_bit_depth ?? 8,
-    tiff_compression: preset.tiff_compression ?? "none",
-    export_quality: preset.export_quality,
-    export_max_edge: preset.export_max_edge ?? null,
-    create_psd: preset.create_psd,
-    create_proof: preset.create_proof,
-    color_match: null,
-  });
 }
 
 export function setFaceStrength(
@@ -104,17 +126,69 @@ export function clearFaceStrengths(recipe: WorkbenchRecipe, faceIndex: number): 
   };
 }
 
+function record(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : null;
+}
+
+function label(value: unknown, fallback: string, maxLength = 60): string {
+  return (typeof value === "string" ? value.trim() : "").slice(0, maxLength) || fallback;
+}
+
+function thumbnail(value: unknown): string | undefined {
+  return typeof value === "string" && value.length <= 80_000 &&
+    /^data:image\/jpeg;base64,[a-zA-Z0-9+/]+={0,2}$/.test(value) ? value : undefined;
+}
+
+export function createSavedRecipe(
+  name: string,
+  recipe: WorkbenchRecipe,
+  metadata: Partial<Pick<SavedRecipe, "category" | "favorite" | "thumbnail">> = {},
+): SavedRecipe {
+  const now = new Date().toISOString();
+  return {
+    id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    name: label(name, recipe.preset),
+    category: label(metadata.category, "Uncategorized", 40),
+    favorite: metadata.favorite === true,
+    created_at: now,
+    updated_at: now,
+    thumbnail: thumbnail(metadata.thumbnail),
+    recipe: structuredClone(recipe),
+  };
+}
+
+export function uniquePresetName(value: string, recipes: SavedRecipe[]): string {
+  const base = label(value, "Untitled preset");
+  const names = new Set(recipes.map((item) => item.name.toLocaleLowerCase()));
+  if (!names.has(base.toLocaleLowerCase())) return base;
+  for (let index = 2; ; index += 1) {
+    const suffix = ` (${index})`;
+    const candidate = `${base.slice(0, 60 - suffix.length)}${suffix}`;
+    if (!names.has(candidate.toLocaleLowerCase())) return candidate;
+  }
+}
+
 export function loadRecipes(): SavedRecipe[] {
   try {
     const stored: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]");
     if (!Array.isArray(stored)) return [];
-    return stored.filter((entry) =>
-      typeof entry?.name === "string" && typeof entry.recipe?.preset === "string" &&
-      entry.recipe.strength_overrides && entry.recipe.adjustments,
-    ).map((entry) => ({
-      ...entry,
-      recipe: normalizeRecipe(entry.recipe as WorkbenchRecipe),
-    }));
+    return stored.flatMap((value): SavedRecipe[] => {
+      const entry = record(value);
+      const recipe = record(entry?.recipe);
+      if (!entry || !recipe || typeof recipe.preset !== "string" ||
+        !record(recipe.strength_overrides) || !record(recipe.adjustments)) return [];
+      const saved = createSavedRecipe(
+        label(entry.name, recipe.preset),
+        normalizeRecipe(recipe as unknown as WorkbenchRecipe),
+        entry,
+      );
+      // Keep stable IDs and timestamps when reading existing libraries.
+      saved.id = label(entry.id, saved.id, 100);
+      saved.created_at = label(entry.created_at, saved.created_at, 40);
+      saved.updated_at = label(entry.updated_at, saved.updated_at, 40);
+      return [saved];
+    });
   } catch {
     return [];
   }
@@ -122,4 +196,82 @@ export function loadRecipes(): SavedRecipe[] {
 
 export function storeRecipes(recipes: SavedRecipe[]): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(recipes));
+}
+
+export function parseRecipeBundle(text: string): ImportedRecipe[] {
+  const root = record(JSON.parse(text) as unknown);
+  if (!root) throw new Error("Choose a Portrait Craft recipe or preset-library JSON file.");
+  const bundled = root.kind === "portrait-craft.preset-library";
+  if (root.version !== 1 || (bundled && !Array.isArray(root.presets)) ||
+    (!bundled && typeof root.preset !== "string")) {
+    throw new Error("Unsupported preset file; expected a version 1 recipe or preset library.");
+  }
+  const entries = bundled ? root.presets as unknown[] : [root];
+  if (entries.length < 1 || entries.length > 64) {
+    throw new Error("A preset library must contain between 1 and 64 presets.");
+  }
+  return entries.map((value, index) => {
+    const entry = record(value);
+    const recipe = bundled ? entry?.recipe : entry;
+    if (!entry || !record(recipe)) throw new Error(`Preset ${index + 1} has no valid recipe.`);
+    return {
+      name: label(entry.name, `Imported preset ${index + 1}`),
+      category: label(entry.category, "Imported", 40),
+      favorite: entry.favorite === true,
+      thumbnail: thumbnail(entry.thumbnail),
+      recipe,
+    };
+  });
+}
+
+export function createRecipeBundle(
+  entries: PresetExportEntry[], includeLocalMasks = false,
+): string {
+  return JSON.stringify({
+    kind: "portrait-craft.preset-library",
+    version: 1,
+    includes_local_masks: includeLocalMasks,
+    presets: entries.map((entry) => ({
+      name: entry.name,
+      category: entry.category,
+      favorite: entry.favorite,
+      thumbnail: thumbnail(entry.thumbnail),
+      recipe: {
+        ...entry.recipe,
+        adjustments: {
+          ...entry.recipe.adjustments,
+          local_adjustments: includeLocalMasks ? entry.recipe.adjustments.local_adjustments : [],
+        },
+      },
+    })),
+  }, null, 2);
+}
+
+export async function createPresetThumbnail(dataUrl: string): Promise<string | undefined> {
+  if (!dataUrl.startsWith("data:image/")) return undefined;
+  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const candidate = new Image();
+    const timeout = globalThis.setTimeout(() => reject(new Error("Thumbnail decoding timed out.")), 2500);
+    candidate.onload = () => {
+      globalThis.clearTimeout(timeout);
+      resolve(candidate);
+    };
+    candidate.onerror = () => {
+      globalThis.clearTimeout(timeout);
+      reject(new Error("Could not decode the preview thumbnail."));
+    };
+    candidate.src = dataUrl;
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = 160;
+  canvas.height = 100;
+  const context = canvas.getContext("2d");
+  if (!context) return undefined;
+  const scale = Math.min(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
+  const width = Math.max(1, Math.round(image.naturalWidth * scale));
+  const height = Math.max(1, Math.round(image.naturalHeight * scale));
+  context.fillStyle = "#141821";
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(image, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
+  return canvas.toDataURL("image/jpeg", 0.76);
 }

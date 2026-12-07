@@ -1,0 +1,65 @@
+import { describe, expect, it } from "vitest";
+import type { EditSettings, WorkbenchRecipe } from "../types/api";
+import { clearFaceStrengths, normalizeRecipe, setFaceStrength } from "./recipes";
+import { makeRecipe } from "./testFixtures";
+
+describe("per-person recipes", () => {
+  it("updates only the selected face and keeps a deterministic face order", () => {
+    const original = makeRecipe();
+    const withSecondFace = setFaceStrength(original, 2, "dodge_burn", 0.7);
+    const withBothFaces = setFaceStrength(withSecondFace, 0, "skin_smoothing", 0.12);
+
+    expect(withBothFaces.face_edits.map((edit) => edit.face_index)).toEqual([0, 2]);
+    expect(withBothFaces.face_edits[0].overrides).toEqual({ skin_smoothing: 0.12 });
+    expect(withBothFaces.face_edits[1].overrides).toEqual({ dodge_burn: 0.7 });
+    expect(withBothFaces.strength_overrides).toEqual(original.strength_overrides);
+    expect(original.face_edits).toEqual([]);
+  });
+
+  it("migrates legacy export settings and preserves a 16-bit TIFF recipe", () => {
+    const legacy: Partial<WorkbenchRecipe> = makeRecipe();
+    delete legacy.export_bit_depth;
+    delete legacy.tiff_compression;
+    const migrated = normalizeRecipe(legacy as WorkbenchRecipe);
+    expect(migrated.export_bit_depth).toBe(8);
+    expect(migrated.tiff_compression).toBe("none");
+
+    const archival = normalizeRecipe({
+      ...makeRecipe(),
+      export_format: "tiff",
+      export_bit_depth: 16,
+      tiff_compression: "deflate",
+    });
+    expect(archival.export_format).toBe("tiff");
+    expect(archival.export_bit_depth).toBe(16);
+    expect(archival.tiff_compression).toBe("deflate");
+  });
+
+  it("migrates legacy recipes without enabling semantic edits", () => {
+    const adjustments: Partial<EditSettings> = { ...makeRecipe().adjustments };
+    delete adjustments.background_blur;
+    delete adjustments.clothing;
+    delete adjustments.lut;
+    const migrated = normalizeRecipe({
+      ...makeRecipe(), adjustments: adjustments as EditSettings,
+    });
+    expect(migrated.adjustments.background_blur).toBe(0);
+    expect(migrated.adjustments.lut).toBeNull();
+    expect(migrated.adjustments.clothing).toEqual(makeRecipe().adjustments.clothing);
+    expect(migrated.adjustments.clothing).not.toBe(migrated.adjustments.color);
+    migrated.adjustments.clothing.exposure = 0.5;
+    expect(migrated.adjustments.color.exposure).toBe(0);
+  });
+
+  it("retains other local controls and can restore a person to global settings", () => {
+    let recipe = setFaceStrength(makeRecipe(), 1, "under_eye_cleanup", 0.5);
+    recipe = setFaceStrength(recipe, 1, "blemish_removal", 0.1);
+    expect(recipe.face_edits[0].overrides).toEqual({
+      under_eye_cleanup: 0.5,
+      blemish_removal: 0.1,
+    });
+
+    recipe = clearFaceStrengths(recipe, 1);
+    expect(recipe.face_edits).toEqual([]);
+  });
+});

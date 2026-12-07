@@ -5,6 +5,7 @@ import type {
   EditPreview,
   FolderInspection,
   HealthReport,
+  LutAsset,
   PresetConfig,
   WorkbenchRecipe,
 } from "../types/api";
@@ -90,6 +91,23 @@ export function validateRecipe(value: unknown): Promise<WorkbenchRecipe> {
   return requestJson<WorkbenchRecipe>("/edit/recipe", {
     method: "POST",
     body: JSON.stringify(value),
+  });
+}
+
+export function listLutAssets(): Promise<LutAsset[]> {
+  return requestJson<LutAsset[]>("/assets/luts");
+}
+
+export function importLutAsset(content: string, name?: string): Promise<LutAsset> {
+  return requestJson<LutAsset>("/assets/luts", {
+    method: "POST",
+    body: JSON.stringify({ content, name }),
+  });
+}
+
+export function deleteLutAsset(assetId: string): Promise<{ deleted: boolean }> {
+  return requestJson<{ deleted: boolean }>(`/assets/luts/${encodeURIComponent(assetId)}`, {
+    method: "DELETE",
   });
 }
 

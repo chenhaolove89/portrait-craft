@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Activity, Bot, Plug, Send, Wrench } from "lucide-react";
 import { connectAgentWebSocket } from "../services/client";
-import type { AgentEvent, HealthReport } from "../types/api";
+import { parseAgentEditProposal } from "../services/agentEdits";
+import type { AgentEditProposal } from "../services/agentEdits";
+import type { AgentEvent, HealthReport, WorkbenchRecipe } from "../types/api";
 
 interface ChatEntry {
   id: string;
@@ -9,18 +11,29 @@ interface ChatEntry {
   text: string;
   toolName?: string;
   payload?: unknown;
+  proposal?: AgentEditProposal;
+  previewState?: "rendering" | "ready" | "error";
+  actionError?: string;
 }
 
 interface RightAgentDrawerProps {
   health: HealthReport | null;
   healthError: string | null;
   onRefreshHealth: () => void;
+  inputPath: string;
+  recipe: WorkbenchRecipe;
+  onPrepareEdit: (proposal: AgentEditProposal) => Promise<void>;
+  onApplyEdit: (proposal: AgentEditProposal) => boolean;
 }
 
 export function RightAgentDrawer({
   health,
   healthError,
   onRefreshHealth,
+  inputPath,
+  recipe,
+  onPrepareEdit,
+  onApplyEdit,
 }: RightAgentDrawerProps) {
   const [connected, setConnected] = useState(false);
   const [input, setInput] = useState("");
@@ -28,10 +41,16 @@ export function RightAgentDrawer({
     {
       id: "welcome",
       role: "assistant",
-      text: "Studio Assistant ready. Ask me to list presets, inspect a photo folder, or start a non-destructive batch job.",
+      text: "Studio Assistant ready. Select a photo and ask for a warm, brighter portrait with gentle skin cleanup. Every AI proposal requires a real preview and your confirmation.",
     },
   ]);
   const wsRef = useRef<WebSocket | null>(null);
+  const [renderingId, setRenderingId] = useState<string | null>(null);
+  const [appliedId, setAppliedId] = useState<string | null>(null);
+  const contextRef = useRef({ input_path: inputPath, recipe });
+  contextRef.current = { input_path: inputPath, recipe };
+  const prepareRef = useRef(onPrepareEdit);
+  prepareRef.current = onPrepareEdit;
 
   useEffect(() => {
     const ws = connectAgentWebSocket({
@@ -60,16 +79,31 @@ export function RightAgentDrawer({
             },
           ]);
         } else if (event.event_type === "tool_result") {
-          setEntries((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${Math.random()}`,
-              role: "tool",
-              toolName: event.tool_name || "tool",
-              text: `${event.tool_name} result`,
-              payload: event.tool_result,
-            },
-          ]);
+          const proposal = event.tool_name === "prepare_edit"
+            ? parseAgentEditProposal(event.tool_result) : null;
+          const id = `${Date.now()}-${Math.random()}`;
+          if (!proposal) {
+            setEntries((prev) => [...prev, {
+              id, role: "tool", toolName: event.tool_name || "tool",
+              text: `${event.tool_name} result`, payload: event.tool_result,
+            }]);
+            return;
+          }
+          setRenderingId(proposal.id);
+          setEntries((prev) => [...prev, {
+            id, role: "tool", toolName: "prepare_edit",
+            text: "Rendering the proposed edit…", proposal, previewState: "rendering",
+          }]);
+          void prepareRef.current(proposal).then(() => {
+            setEntries((prev) => prev.map((entry) => entry.id === id
+              ? { ...entry, text: "Preview ready. Review it before applying.", previewState: "ready" }
+              : entry));
+          }).catch((problem: unknown) => {
+            setEntries((prev) => prev.map((entry) => entry.id === id ? {
+              ...entry, text: "Preview was not rendered.", previewState: "error",
+              actionError: problem instanceof Error ? problem.message : "Preview failed",
+            } : entry));
+          }).finally(() => setRenderingId(null));
         }
       },
     });
@@ -81,7 +115,7 @@ export function RightAgentDrawer({
 
   const sendMessage = (textOverride?: string) => {
     const prompt = (textOverride ?? input).trim();
-    if (!prompt) return;
+    if (!prompt || renderingId) return;
 
     setEntries((prev) => [
       ...prev,
@@ -89,7 +123,7 @@ export function RightAgentDrawer({
     ]);
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ message: prompt }));
+      wsRef.current.send(JSON.stringify({ message: prompt, context: contextRef.current }));
     } else {
       setEntries((prev) => [
         ...prev,
@@ -165,11 +199,12 @@ export function RightAgentDrawer({
         >
           List presets
         </button>
-        <button
-          type="button"
-          className="chip-btn"
-          onClick={() => sendMessage("help")}
-        >
+        <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
+          onClick={() => sendMessage("提亮、暖一点、柔肤，稍微背景虚化")}>
+          Natural edit preview
+        </button>
+        <button type="button" className="chip-btn" disabled={!!renderingId}
+          onClick={() => sendMessage("help")}>
           Commands
         </button>
       </div>
@@ -177,7 +212,24 @@ export function RightAgentDrawer({
       <div className="chat-stream">
         {entries.map((entry) => (
           <div key={entry.id} className={`chat-bubble chat-${entry.role}`}>
-            {entry.role === "tool" ? (
+            {entry.proposal ? (
+              <div className="agent-edit-proposal">
+                <div className="tool-card-title"><Wrench size={12} /><span>{entry.text}</span></div>
+                <ul>{entry.proposal.changes.map((change) => <li key={change}>{change}</li>)}</ul>
+                <button type="button" className="btn btn-secondary" aria-label="Apply AI edit"
+                  disabled={entry.previewState !== "ready" || appliedId === entry.proposal.id}
+                  onClick={() => {
+                    if (onApplyEdit(entry.proposal!)) setAppliedId(entry.proposal!.id);
+                    else setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
+                      ...candidate, actionError: "This preview is stale. Select the original photo and request the edit again.",
+                    } : candidate));
+                  }}>
+                  {appliedId === entry.proposal.id ? "Added to undo history" : "Apply to undo history"}
+                </button>
+                <small>Only the recipe changes. Camera originals are never overwritten.</small>
+                {entry.actionError && <div className="text-warn" role="alert">{entry.actionError}</div>}
+              </div>
+            ) : entry.role === "tool" ? (
               <div className="tool-card">
                 <div className="tool-card-title">
                   <Wrench size={12} />

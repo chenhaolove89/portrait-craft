@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Signed = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)]
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
@@ -49,12 +49,52 @@ class DetailAdjustments(BaseModel):
     grain: Unit = 0
 
 
+class LocalToneAdjustments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    exposure: float = Field(0, ge=-4, le=4, allow_inf_nan=False)
+    contrast: Signed = 0
+    highlights: Signed = 0
+    shadows: Signed = 0
+    temperature: Signed = 0
+    tint: Signed = 0
+    saturation: Signed = 0
+
+
+class BrushStroke(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["paint", "erase"] = "paint"
+    size: float = Field(0.08, ge=0.002, le=0.5, allow_inf_nan=False)
+    feather: Unit = 0.5
+    flow: float = Field(0.7, gt=0, le=1, allow_inf_nan=False)
+    points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=1024)
+
+
+class LocalAdjustment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    name: str = Field(default="Local adjustment", min_length=1, max_length=80)
+    visible: bool = True
+    opacity: Unit = 1
+    adjustments: LocalToneAdjustments = Field(default_factory=LocalToneAdjustments)
+    strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
+
+
 class Framing(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     rotation: Literal[0, 90, 180, 270] = 0
     flip_horizontal: bool = False
     aspect_ratio: Literal["original", "1:1", "3:2", "2:3", "4:3", "3:4", "4:5", "16:9"] = "original"
+
+
+class LutSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    strength: Unit = 1
 
 
 class EditSettings(BaseModel):
@@ -65,5 +105,14 @@ class EditSettings(BaseModel):
     background: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background_blur: Unit = 0
     clothing: ColorAdjustments = Field(default_factory=ColorAdjustments)
+    lut: LutSettings | None = None
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
     framing: Framing = Field(default_factory=Framing)
+    local_adjustments: list[LocalAdjustment] = Field(default_factory=list, max_length=8)
+
+    @model_validator(mode="after")
+    def unique_local_adjustment_ids(self) -> EditSettings:
+        identifiers = [layer.id for layer in self.local_adjustments]
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError("Each local adjustment must have a unique id.")
+        return self

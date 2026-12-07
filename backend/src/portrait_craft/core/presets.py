@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from portrait_craft.core.edit_settings import (
     ColorAdjustments,
     DetailAdjustments,
@@ -10,12 +12,27 @@ from portrait_craft.core.edit_settings import (
 )
 from portrait_craft.core.models import (
     ComputeMode,
+    ExportRecipe,
     FaceEdit,
     PresetConfig,
     RetouchStrengths,
 )
 
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
+
+
+def parse_export_recipe(serialized: str) -> ExportRecipe:
+    """Read a legacy recipe or one preset from a desktop preset-library bundle."""
+    document = json.loads(serialized)
+    if isinstance(document, dict) and document.get("kind") == "portrait-craft.preset-library":
+        entries = document.get("presets")
+        if document.get("version") != 1 or not isinstance(entries, list) or len(entries) != 1:
+            raise ValueError("The CLI accepts a version 1 library containing exactly one preset.")
+        entry = entries[0]
+        document = entry.get("recipe") if isinstance(entry, dict) else None
+    if not isinstance(document, dict):
+        raise ValueError("The preset file must contain a recipe object.")
+    return ExportRecipe.model_validate(document)
 
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "cool_glow_portrait": PresetConfig(
