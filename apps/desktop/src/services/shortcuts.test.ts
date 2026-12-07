@@ -60,4 +60,27 @@ describe("retoucher keyboard shortcuts", () => {
     expect(canvasCtx.isInteractiveControl).toBe(false);
     expect(resolveEditorKeyDown(spaceKey, canvasCtx)).toEqual({ type: "hold_pan_start" });
   });
+
+  it("exempts custom ARIA role=slider dividers from Left/Right photo navigation", () => {
+    const leftKey = { key: "ArrowLeft", code: "ArrowLeft", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false };
+    const rightKey = { key: "ArrowRight", code: "ArrowRight", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false };
+
+    const sliders: EventTarget[] = [
+      { tagName: "DIV", role: "slider" } as unknown as EventTarget,
+      { tagName: "DIV", getAttribute: (attr: string) => (attr === "role" ? "slider" : null) } as unknown as EventTarget,
+      { tagName: "SPAN", closest: (selector: string) => (selector.includes("slider") ? { tagName: "DIV" } : null) } as unknown as EventTarget,
+    ];
+
+    for (const slider of sliders) {
+      const ctx = extractShortcutContext(slider, false, "edit");
+      expect(ctx.isRangeSlider).toBe(true);
+      expect(ctx.isInteractiveControl).toBe(true);
+      expect(resolveEditorKeyDown(leftKey, ctx)).toBeNull();
+      expect(resolveEditorKeyDown(rightKey, ctx)).toBeNull();
+    }
+
+    const canvasCtx = extractShortcutContext({ tagName: "DIV" } as unknown as EventTarget, false, "edit");
+    expect(resolveEditorKeyDown(leftKey, canvasCtx)).toEqual({ type: "navigate", delta: -1 });
+    expect(resolveEditorKeyDown(rightKey, canvasCtx)).toEqual({ type: "navigate", delta: 1 });
+  });
 });

@@ -40,7 +40,6 @@ export function extractShortcutContext(target: EventTarget | null, hasModalOpen:
         : null;
   const tag = (el?.tagName ?? "").toUpperCase();
   const inputType = tag === "INPUT" && el && "type" in el ? String(el.type ?? "").toLowerCase() : "";
-  const isRangeSlider = tag === "INPUT" && inputType === "range";
   const roleAttr = (
     el && "getAttribute" in el && typeof el.getAttribute === "function"
       ? el.getAttribute("role")
@@ -48,6 +47,13 @@ export function extractShortcutContext(target: EventTarget | null, hasModalOpen:
         ? el.role
         : null
   )?.toLowerCase();
+  const hasAncestor = (selector: string) =>
+    Boolean(el && "closest" in el && typeof el.closest === "function" && el.closest(selector));
+  const isRangeSlider = Boolean(
+    (tag === "INPUT" && inputType === "range") ||
+      roleAttr === "slider" ||
+      hasAncestor('[role="slider"]'),
+  );
   const isInteractiveControl = Boolean(
     el &&
       (tag === "BUTTON" ||
@@ -59,7 +65,7 @@ export function extractShortcutContext(target: EventTarget | null, hasModalOpen:
         )) ||
         (tag === "INPUT" && ["checkbox", "radio", "button", "submit", "reset", "range"].includes(inputType)) ||
         (roleAttr ? INTERACTIVE_ROLES.has(roleAttr) : false) ||
-        ("closest" in el && typeof el.closest === "function" && Boolean(el.closest(INTERACTIVE_SELECTOR)))),
+        hasAncestor(INTERACTIVE_SELECTOR)),
   );
   const isEditingText = Boolean(
     el &&

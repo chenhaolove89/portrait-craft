@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
 import { Eye, Hand, Image as ImageIcon, MoveHorizontal, RefreshCw, ScanFace, Users, Zap } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
+import { parseDroppedUriList } from "../services/fileDrop";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
 import {
@@ -332,15 +333,7 @@ export function CenterViewport({
     }
     const uriList = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
     if (paths.length === 0 && uriList) {
-      for (const line of uriList.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("#")) continue;
-        if (trimmed.startsWith("file:///")) {
-          paths.push(decodeURIComponent(trimmed.replace(/^file:\/\/\//, "")).replace(/\//g, "\\"));
-        } else if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith("/")) {
-          paths.push(trimmed);
-        }
-      }
+      paths.push(...parseDroppedUriList(uriList));
     }
     onDropFiles(paths, files);
   }
@@ -572,8 +565,16 @@ export function CenterViewport({
                   aria-valuemax={100}
                   aria-valuenow={Math.round(wipePercent)}
                   onKeyDown={(event) => {
-                    if (event.key === "ArrowLeft") setWipePercent((v) => Math.max(0, v - 5));
-                    if (event.key === "ArrowRight") setWipePercent((v) => Math.min(100, v + 5));
+                    if (event.key === "ArrowLeft") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent((v) => Math.max(0, v - 5));
+                    }
+                    if (event.key === "ArrowRight") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setWipePercent((v) => Math.min(100, v + 5));
+                    }
                   }}
                 >
                   <span className="split-handle"><MoveHorizontal size={14} aria-hidden="true" /></span>
