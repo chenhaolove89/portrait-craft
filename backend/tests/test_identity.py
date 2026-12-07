@@ -17,12 +17,15 @@ from PIL import Image
 
 from portrait_craft.core.models import (
     BatchRequest,
+    ComputeMode,
     DeliveryItem,
     DeliveryRequest,
     ExportRecipe,
     FaceEdit,
     FaceRetouchOverrides,
+    SessionToneTarget,
 )
+from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.face import (
     FACE_OVAL,
     AnalyzedFace,
@@ -336,3 +339,84 @@ async def test_delivery_job_shares_session_tone_targets_across_chunk_boundary(tm
     after_l_updated = compute_ita_metrics(rgb_to_lab(out_b_updated), face_dark.skin_mask).l_med
     # Previously path_a pulled dark B brighter (after_l > before_l); now darker path_a pulls B darker.
     assert after_l_updated < after_l - 2.0
+
+
+async def test_process_image_remaps_session_tone_targets_when_export_finds_extra_left_face(
+    tmp_path,
+) -> None:
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+
+    # Export finds two people left (x~0.23) & right (x~0.73), while preview target was face_index=0 at right (x~0.73).
+    img = np.full((320, 480, 3), (38, 44, 52), dtype=np.uint8)
+    left_face = _draw_person(img, 110.0, 160.0, variant="narrow_a", exposure_scale=0.80)
+    right_face = _draw_person(img, 350.0, 160.0, variant="round_b", exposure_scale=0.72)
+    src_path = src_dir / "group.png"
+    Image.fromarray(img).save(src_path)
+
+    class _DualFaceAnalyzer(FaceAnalyzer):
+        name = "dual-export-mock"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [left_face, right_face]
+
+    container = create_container(read_roots=[src_dir], write_roots=[out_dir])
+    container.local_compute.engine.face_analyzer = _DualFaceAnalyzer()
+
+    # Target belongs spatially to the right face (norm_cx ~ 0.729) despite having preview face_index=0.
+    stale_indexed_target = SessionToneTarget(
+        person_id="person_a",
+        face_index=0,
+        target_l_med=82.0,
+        target_a_med=10.0,
+        target_b_med=14.0,
+        target_ita_deg=66.0,
+        strength=0.95,
+        norm_cx=350.0 / 480.0,
+        norm_cy=160.0 / 320.0,
+    )
+    preset = get_preset("natural_portrait").model_copy(
+        update={
+            "create_psd": False,
+            "create_proof": False,
+            "strengths": get_preset("natural_portrait").strengths.model_copy(
+                update={
+                    "skin_smoothing": 0.0,
+                    "blemish_removal": 0.0,
+                    "under_eye_cleanup": 0.0,
+                    "dodge_burn": 0.0,
+                    "warmth_shift": 0.0,
+                    "shadow_lift": 0.0,
+                    "highlight_recovery": 0.0,
+                    "body_skin_tone": 0.0,
+                }
+            ),
+        }
+    )
+    res_base = await container.pipeline.process_image(
+        src_path,
+        out_dir / "base",
+        preset,
+        ComputeMode.LOCAL,
+        session_tone_targets=None,
+    )
+    res_mapped = await container.pipeline.process_image(
+        src_path,
+        out_dir / "mapped",
+        preset,
+        ComputeMode.LOCAL,
+        session_tone_targets=[stale_indexed_target],
+    )
+    exported_base = np.asarray(Image.open(res_base.output_export_path))
+    exported_mapped = np.asarray(Image.open(res_mapped.output_export_path))
+
+    lab_base = rgb_to_lab(exported_base)
+    lab_mapped = rgb_to_lab(exported_mapped)
+    left_base = compute_ita_metrics(lab_base, left_face.skin_mask).l_med
+    left_mapped = compute_ita_metrics(lab_mapped, left_face.skin_mask).l_med
+    right_base = compute_ita_metrics(lab_base, right_face.skin_mask).l_med
+    right_mapped = compute_ita_metrics(lab_mapped, right_face.skin_mask).l_med
+
+    assert right_mapped > right_base + 3.0
+    assert abs(left_mapped - left_base) < 0.25

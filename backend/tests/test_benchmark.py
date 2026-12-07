@@ -12,7 +12,13 @@ from PIL import Image
 from typer.testing import CliRunner
 
 from portrait_craft.cli.main import app as cli_app
-from portrait_craft.core.benchmark import BenchmarkReport, compare_with_baseline, run_benchmark
+from portrait_craft.core.benchmark import (
+    BenchmarkReport,
+    ImageBenchmarkResult,
+    compare_with_baseline,
+    run_benchmark,
+)
+from portrait_craft.core.models import ComputeMode
 from portrait_craft.retouch.face import (
     FACE_OVAL,
     AnalyzedFace,
@@ -213,3 +219,46 @@ async def test_benchmark_preserves_before_identity_assignments_without_recluster
     assert len(report.session_consistency.persons) == 1
     assert report.session_consistency.persons[0].occurrences == 2
     assert calls == 1
+
+
+def test_compare_with_baseline_handles_duplicate_filenames_across_subfolders() -> None:
+    baseline = BenchmarkReport(
+        preset="commercial_portrait",
+        compute_mode=ComputeMode.LOCAL,
+        total_images=2,
+        succeeded_images=2,
+        failed_images=0,
+        total_duration_ms=200.0,
+        avg_duration_ms=100.0,
+        avg_pore_retention_ratio=0.92,
+        avg_makeup_chroma_delta=0.8,
+        images=[
+            ImageBenchmarkResult(
+                source_path="/shoot/session-a/portrait.jpg",
+                filename="portrait.jpg",
+                relative_path="session-a/portrait.jpg",
+                faces_detected=1,
+                mean_pore_retention_ratio=0.92,
+            ),
+            ImageBenchmarkResult(
+                source_path="/shoot/session-b/portrait.jpg",
+                filename="portrait.jpg",
+                relative_path="session-b/portrait.jpg",
+                faces_detected=2,
+                mean_pore_retention_ratio=0.92,
+            ),
+        ],
+    )
+    assert compare_with_baseline(baseline, baseline).passed is True
+
+    regressed = baseline.model_copy(
+        update={
+            "images": [
+                baseline.images[0],
+                baseline.images[1].model_copy(update={"faces_detected": 1}),
+            ]
+        }
+    )
+    diff = compare_with_baseline(regressed, baseline)
+    assert diff.passed is False
+    assert any("session-b/portrait.jpg" in msg for msg in diff.regressions)

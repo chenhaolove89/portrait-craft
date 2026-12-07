@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -30,6 +31,7 @@ from portrait_craft.retouch.identity import (
     build_session_tone_targets,
     cluster_session_identities,
     extract_photo_identities,
+    remap_session_tone_targets,
 )
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
 from portrait_craft.retouch.skin_tone import compute_ita_metrics, detect_makeup_and_contour_mask
@@ -57,6 +59,7 @@ class ImageBenchmarkResult(BaseModel):
 
     source_path: str
     filename: str
+    relative_path: str | None = None
     width: int = 0
     height: int = 0
     faces_detected: int = 0
@@ -234,17 +237,44 @@ def compare_with_baseline(
             f"(from {baseline.avg_makeup_chroma_delta:.3f} to {current.avg_makeup_chroma_delta:.3f})."
         )
 
-    baseline_by_name = {item.filename: item for item in baseline.images}
-    for item in current.images:
-        ref = baseline_by_name.get(item.filename)
+    def _image_match_keys(images: list[ImageBenchmarkResult]) -> dict[int, str]:
+        if all(item.relative_path for item in images):
+            return {idx: str(item.relative_path) for idx, item in enumerate(images)}
+        if not images:
+            return {}
+        try:
+            parents = [str(Path(item.source_path).parent) for item in images]
+            common = os.path.commonpath(parents)
+        except ValueError:
+            common = ""
+        keys: dict[int, str] = {}
+        for idx, item in enumerate(images):
+            if item.relative_path:
+                keys[idx] = item.relative_path
+            elif common:
+                try:
+                    keys[idx] = Path(item.source_path).relative_to(common).as_posix()
+                except ValueError:
+                    keys[idx] = item.source_path
+            else:
+                keys[idx] = item.source_path
+        return keys
+
+    base_keys = _image_match_keys(baseline.images)
+    baseline_by_key = {base_keys[idx]: item for idx, item in enumerate(baseline.images)}
+    cur_keys = _image_match_keys(current.images)
+    for idx, item in enumerate(current.images):
+        match_key = cur_keys[idx]
+        label = item.relative_path or match_key or item.filename
+        ref = baseline_by_key.get(match_key)
         if ref is None:
             continue
         if item.error is not None and ref.error is None:
-            regressions.append(f"{item.filename}: processing failed ({item.error}).")
+            regressions.append(f"{label}: processing failed ({item.error}).")
             continue
         if item.faces_detected < ref.faces_detected:
             regressions.append(
-                f"{item.filename}: detected faces dropped from {ref.faces_detected} to {item.faces_detected}."
+                f"{label}: detected faces dropped from {ref.faces_detected} to {item.faces_detected}."
             )
         if (
             item.mean_pore_retention_ratio is not None
@@ -252,7 +282,7 @@ def compare_with_baseline(
             and (ref.mean_pore_retention_ratio - item.mean_pore_retention_ratio) > max_pore_drop
         ):
             regressions.append(
-                f"{item.filename}: pore retention dropped from {ref.mean_pore_retention_ratio:.4f} "
+                f"{label}: pore retention dropped from {ref.mean_pore_retention_ratio:.4f} "
                 f"to {item.mean_pore_retention_ratio:.4f}."
             )
 
@@ -302,9 +332,11 @@ async def run_benchmark(
     """Run non-destructive objective benchmark over a file or folder of portraits."""
     preset = preset_override or resolve_preset(preset_name)
     pipeline.validate_export_preset(preset)
+    resolved_root = pipeline.path_guard.validate_readable_path(input_target, must_exist=True)
+    input_root = resolved_root if resolved_root.is_dir() else None
     image_paths = _resolve_benchmark_inputs(
         pipeline,
-        input_target,
+        resolved_root,
         recursive=recursive,
         max_images=max_images,
     )
@@ -369,13 +401,18 @@ async def run_benchmark(
                 face_summary = await provider.inspect_faces(path)
                 analyzed_faces = pipeline.local_compute.engine.restore_faces(before_arr, face_summary)
 
+            aligned_targets = remap_session_tone_targets(
+                session_targets.get(str(path)),
+                face_summary.subject_regions,
+                base_image.size,
+            )
             rendered_working, _ = await pipeline._render_precision(
                 provider,
                 base_image,
                 preset,
                 face_summary,
                 analyzed_faces=analyzed_faces,
-                session_tone_targets=session_targets.get(str(path)),
+                session_tone_targets=aligned_targets,
             )
             after_arr = np.asarray(rendered_working.to_image(), dtype=np.uint8)
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -413,10 +450,14 @@ async def run_benchmark(
                 if face_metrics
                 else None
             )
+            rel_path = (
+                path.relative_to(input_root).as_posix() if input_root is not None else path.name
+            )
             results.append(
                 ImageBenchmarkResult(
                     source_path=str(path),
                     filename=path.name,
+                    relative_path=rel_path,
                     width=base_image.size[0],
                     height=base_image.size[1],
                     faces_detected=face_summary.faces_detected,
@@ -431,10 +472,14 @@ async def run_benchmark(
         except Exception as exc:
             elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
             total_ms += elapsed_ms
+            rel_path = (
+                path.relative_to(input_root).as_posix() if input_root is not None else path.name
+            )
             results.append(
                 ImageBenchmarkResult(
                     source_path=str(path),
                     filename=path.name,
+                    relative_path=rel_path,
                     duration_ms=elapsed_ms,
                     error=str(exc),
                 )

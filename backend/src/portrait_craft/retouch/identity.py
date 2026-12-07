@@ -42,6 +42,7 @@ class FaceIdentityFeature:
     embedding: NDArray[np.float32]
     skin_metrics: SkinToneMetrics
     box: tuple[int, int, int, int]
+    norm_center: tuple[float, float] | None = None
 
 
 @dataclass(slots=True)
@@ -62,6 +63,7 @@ class AssignedFaceIdentity:
     person_label: str
     similarity: float
     skin_metrics: SkinToneMetrics
+    norm_center: tuple[float, float] | None = None
 
 
 @dataclass(slots=True)
@@ -335,11 +337,16 @@ def extract_face_identity(
         combined = np.concatenate([geom_vec * 0.44, _l2_normalize(app_vec) * 0.56])
     else:
         combined = _l2_normalize(app_vec)
+    h, w = image.shape[:2]
+    x0, y0, x1, y1 = face.bounds
+    norm_cx = float(np.clip((x0 + x1) / (2.0 * max(1, w)), 0.0, 1.0))
+    norm_cy = float(np.clip((y0 + y1) / (2.0 * max(1, h)), 0.0, 1.0))
     return FaceIdentityFeature(
         face_index=face_index,
         embedding=_l2_normalize(combined),
         skin_metrics=skin_metrics,
         box=face.bounds,
+        norm_center=(round(norm_cx, 4), round(norm_cy, 4)),
     )
 
 
@@ -485,6 +492,7 @@ def cluster_session_identities(
                 person_label=plabel,
                 similarity=round(score, 4),
                 skin_metrics=feat.skin_metrics,
+                norm_center=feat.norm_center,
             )
 
         for f_idx, feat in enumerate(photo.faces):
@@ -502,6 +510,7 @@ def cluster_session_identities(
                 person_label=plabel,
                 similarity=1.0,
                 skin_metrics=feat.skin_metrics,
+                norm_center=feat.norm_center,
             )
 
         assignments[photo.photo_id] = [item for item in photo_assignments if item is not None]
@@ -622,11 +631,65 @@ def build_session_tone_targets(
                     target_b_med=target_b,
                     target_ita_deg=target_ita,
                     strength=eff_strength,
+                    norm_cx=item.norm_center[0] if item.norm_center else None,
+                    norm_cy=item.norm_center[1] if item.norm_center else None,
                 )
             )
         if photo_targets:
             targets[photo_id] = photo_targets
     return targets
+
+
+def remap_session_tone_targets(
+    targets: Sequence[SessionToneTarget] | None,
+    target_regions: Sequence[dict[str, int]],
+    image_size: tuple[int, int],
+    *,
+    max_center_distance: float = 0.22,
+) -> list[SessionToneTarget] | None:
+    """Align session tone targets to the export pass's detected face boxes using normalized locations."""
+    if not targets:
+        return None
+    if not target_regions:
+        return []
+    width = max(1, int(image_size[0]))
+    height = max(1, int(image_size[1]))
+
+    spatial_indices = [
+        idx for idx, t in enumerate(targets) if t.norm_cx is not None and t.norm_cy is not None
+    ]
+    remapped: dict[int, SessionToneTarget] = {}
+    claimed_faces: set[int] = set()
+
+    if spatial_indices:
+        region_centers = [
+            (
+                (float(reg.get("x", 0)) + float(reg.get("width", 0)) * 0.5) / width,
+                (float(reg.get("y", 0)) + float(reg.get("height", 0)) * 0.5) / height,
+            )
+            for reg in target_regions
+        ]
+        scores = np.full((len(spatial_indices), len(region_centers)), -1.0, dtype=np.float32)
+        for row, t_idx in enumerate(spatial_indices):
+            t = targets[t_idx]
+            assert t.norm_cx is not None and t.norm_cy is not None
+            for col, (rcx, rcy) in enumerate(region_centers):
+                dist = math.hypot(rcx - t.norm_cx, rcy - t.norm_cy)
+                if dist <= max_center_distance:
+                    scores[row, col] = float(1.0 - dist / max_center_distance)
+        for row, col, _score in _max_weight_one_to_one_assignment(scores, min_score=0.0):
+            t = targets[spatial_indices[row]]
+            remapped[col] = t.model_copy(update={"face_index": col})
+            claimed_faces.add(col)
+
+    for idx, t in enumerate(targets):
+        if idx in spatial_indices:
+            continue
+        if 0 <= t.face_index < len(target_regions) and t.face_index not in claimed_faces:
+            remapped[t.face_index] = t
+            claimed_faces.add(t.face_index)
+
+    return [remapped[f_idx] for f_idx in sorted(remapped)]
 
 
 def apply_session_tone_consistency(

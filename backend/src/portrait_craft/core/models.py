@@ -231,6 +231,8 @@ class SessionToneTarget(BaseModel):
     target_b_med: float
     target_ita_deg: float
     strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
+    norm_cx: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    norm_cy: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class ExportRecipe(EditRecipe):

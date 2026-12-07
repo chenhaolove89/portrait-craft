@@ -73,6 +73,7 @@ from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.identity import (
     cluster_session_identities,
     extract_photo_identities,
+    remap_session_tone_targets,
 )
 from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.manual_repair import apply_repairs
@@ -1752,6 +1753,11 @@ class RetouchPipeline:
         retouch_stage_holder: list[WorkingImage] = []
         gray_canvas_holder: list[RGBImage] = []
         want_psd = preset.create_psd and self.photocraft.discover_cli() is not None
+        aligned_session_targets = remap_session_tone_targets(
+            session_tone_targets,
+            face_summary.subject_regions,
+            base_image.size,
+        )
         graded_image, layers = await self._render_precision(
             provider,
             base_image,
@@ -1760,7 +1766,7 @@ class RetouchPipeline:
             clothing_results,
             capture_retouch_stage=retouch_stage_holder if want_psd else None,
             capture_gray_canvas=gray_canvas_holder if want_psd else None,
-            session_tone_targets=session_tone_targets,
+            session_tone_targets=aligned_session_targets,
         )
         for layer in layers:
             if layer.kind == "body_skin_tone" and not layer.visible:
