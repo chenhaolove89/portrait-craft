@@ -420,3 +420,52 @@ async def test_process_image_remaps_session_tone_targets_when_export_finds_extra
 
     assert right_mapped > right_base + 3.0
     assert abs(left_mapped - left_base) < 0.25
+
+
+async def test_hybrid_batch_preserves_session_tone_targets(tmp_path) -> None:
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+
+    img_bright = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face_bright = _draw_person(img_bright, 130.0, 130.0, variant="narrow_a", exposure_scale=1.06)
+    img_dark = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face_dark = _draw_person(img_dark, 130.0, 130.0, variant="narrow_a", exposure_scale=0.76)
+    Image.fromarray(img_bright).save(src_dir / "a.png")
+    Image.fromarray(img_dark).save(src_dir / "b.png")
+
+    class _MockFaceAnalyzer(FaceAnalyzer):
+        name = "mock-hybrid-identity"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face_bright if float(image[130, 130, 0]) > 195 else face_dark]
+
+    container = create_container(read_roots=[src_dir], write_roots=[out_dir])
+    container.local_compute.engine.face_analyzer = _MockFaceAnalyzer()
+
+    job = await container.job_manager.submit_batch(
+        BatchRequest(
+            input_dir=str(src_dir),
+            output_dir=str(out_dir),
+            preset="natural_portrait",
+            compute_mode=ComputeMode.HYBRID,
+            create_psd=False,
+            create_proof=False,
+            session_tone_consistency=True,
+            session_tone_strength=0.88,
+        )
+    )
+    finished = await container.job_manager.wait_for_job(job.job_id)
+    assert finished.status == "completed"
+    out_a = np.asarray(Image.open(finished.results[0].output_export_path))
+    out_b = np.asarray(Image.open(finished.results[1].output_export_path))
+
+    raw_gap = abs(
+        compute_ita_metrics(rgb_to_lab(img_bright), face_bright.skin_mask).l_med
+        - compute_ita_metrics(rgb_to_lab(img_dark), face_dark.skin_mask).l_med
+    )
+    out_gap = abs(
+        compute_ita_metrics(rgb_to_lab(out_a), face_bright.skin_mask).l_med
+        - compute_ita_metrics(rgb_to_lab(out_b), face_dark.skin_mask).l_med
+    )
+    assert out_gap < raw_gap * 0.75

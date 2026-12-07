@@ -482,3 +482,72 @@ def test_engine_resolves_bodies_for_per_face_clothing_dewrinkle_when_body_skin_d
         np.std(image[left_patch].astype(float))
     ) * 0.85
     np.testing.assert_array_equal(edited[right_patch], image[right_patch])
+
+
+async def test_preview_keeps_pre_retouch_clothing_mask_separate_from_post_warp_mask(
+    tmp_path: Path,
+) -> None:
+    from portrait_craft.core.edit_settings import ColorAdjustments, EditSettings
+    from portrait_craft.retouch.clothing import SemanticMatte
+    from portrait_craft.runtime import create_container
+
+    img_dir = tmp_path / "in"
+    img_dir.mkdir()
+    canvas = np.full((640, 320, 3), (40, 48, 60), dtype=np.uint8)
+    xx = np.arange(100, 220, dtype=np.float32)[None, :]
+    garment_l = np.clip(210.0 + 14.0 * np.sin((xx - 100.0) * 0.2), 170, 248)
+    canvas[130:275, 100:220] = np.repeat(garment_l[:, :, None], 3, axis=2).astype(np.uint8)
+    photo = img_dir / "dress.png"
+    Image.fromarray(canvas).save(photo)
+
+    calls: list[np.ndarray] = []
+
+    class _StubClothingSegmenter:
+        available = True
+
+        def matte(self, array: np.ndarray, *, include_body_skin: bool = False) -> SemanticMatte:
+            calls.append(array.copy())
+            mask = np.zeros(array.shape[:2], dtype=np.float32)
+            mask[130:275, 100:220] = 1.0
+            return SemanticMatte(
+                clothing=mask,
+                person=mask,
+                clothing_coverage=0.25,
+                body_skin=np.zeros_like(mask) if include_body_skin else None,
+            )
+
+    class _MockFace(FaceAnalyzer):
+        name = "mock-warp-face"
+
+        def analyze(self, img: np.ndarray) -> list[AnalyzedFace]:
+            return []
+
+    class _MockBody(BodyAnalyzer):
+        name = "mock-warp-body"
+
+        def analyze(self, img: np.ndarray) -> list[BodyPose]:
+            return [_pose(0, 320)]
+
+    container = create_container(read_roots=[img_dir])
+    container.local_compute.engine.face_analyzer = _MockFace()
+    container.local_compute.engine.body_analyzer = _MockBody()
+    container.local_compute.clothing_segmenter = _StubClothingSegmenter()
+
+    preset = get_preset("commercial_portrait").model_copy(
+        update={
+            "strengths": _strengths(
+                clothing_dewrinkle=0.5,
+                waist_slim=0.85,
+                allow_body_reshape=True,
+            ),
+            "adjustments": EditSettings(clothing=ColorAdjustments(exposure=0.35)),
+        }
+    )
+    await container.pipeline.render_preview_details(str(photo), preset)
+    # 1st call: pre-retouch unwarped source matte; 2nd call: post-warp adjustment matte.
+    assert len(calls) == 2
+    assert not np.array_equal(calls[0], calls[1])
+    entry = await container.pipeline._get_or_build_preview_entry(photo)
+    assert entry.pre_clothing_matte is not None
+    assert entry.clothing_matte is not None
+    assert entry.pre_clothing_matte is not entry.clothing_matte

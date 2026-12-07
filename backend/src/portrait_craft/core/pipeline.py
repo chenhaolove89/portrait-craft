@@ -21,7 +21,11 @@ from PIL import Image, ImageDraw
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter, PsdLayerArtifact
-from portrait_craft.compute.base import ComputeProvider, ComputeRegistry
+from portrait_craft.compute.base import (
+    ComputeProvider,
+    ComputeRegistry,
+    HybridComputeProvider,
+)
 from portrait_craft.compute.local_provider import (
     LocalComputeProvider,
     _clothing_dewrinkle_requested,
@@ -384,6 +388,8 @@ class _PreviewCacheEntry:
     subject_geometry_key: tuple[Any, ...] | None = None
     clothing_matte: SemanticMatte | None = None
     clothing_geometry_key: tuple[Any, ...] | None = None
+    pre_subject_matte: NDArray[np.float32] | None = None
+    pre_clothing_matte: SemanticMatte | None = None
 
 
 @dataclass(slots=True)
@@ -405,6 +411,8 @@ class _FullResCacheEntry:
     subject_geometry_key: tuple[Any, ...] | None = None
     clothing_matte: SemanticMatte | None = None
     clothing_geometry_key: tuple[Any, ...] | None = None
+    pre_subject_matte: NDArray[np.float32] | None = None
+    pre_clothing_matte: SemanticMatte | None = None
     body_skin_small: NDArray[np.float32] | None = None
 
 
@@ -899,20 +907,23 @@ class RetouchPipeline:
             return entry.clothing_matte.clothing
 
         view_arr = np.asarray(view, dtype=np.uint8)
-        pre_subject = cached_subject_matte(view_arr) if _outer_flyaway_requested(preset) else None
+        if _outer_flyaway_requested(preset):
+            if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != view_arr.shape[:2]:
+                entry.pre_subject_matte = self.local_compute.subject_masker.matte(view_arr)
+            pre_subject = entry.pre_subject_matte
+        else:
+            pre_subject = None
         need_clothing_for_retouch = (
             (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
             and self.local_compute.clothing_segmenter.available
         )
         if need_clothing_for_retouch:
             if (
-                entry.clothing_matte is None
-                or entry.clothing_matte.clothing.shape != view_arr.shape[:2]
-                or entry.clothing_geometry_key != geometry_key
+                entry.pre_clothing_matte is None
+                or entry.pre_clothing_matte.clothing.shape != view_arr.shape[:2]
             ):
-                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(view_arr)
-                entry.clothing_geometry_key = geometry_key
-            pre_clothing = entry.clothing_matte.clothing
+                entry.pre_clothing_matte = self.local_compute.clothing_segmenter.matte(view_arr)
+            pre_clothing = entry.pre_clothing_matte.clothing
         else:
             pre_clothing = None
 
@@ -1431,8 +1442,13 @@ class RetouchPipeline:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
         lut = self._selected_lut(preset)
-        if isinstance(provider, LocalComputeProvider):
-            retouched, layers = provider.retouch_precision(
+        effective_provider = (
+            provider.local
+            if isinstance(provider, HybridComputeProvider) and provider.is_local_fallback
+            else provider
+        )
+        if isinstance(effective_provider, LocalComputeProvider):
+            retouched, layers = effective_provider.retouch_precision(
                 base,
                 preset,
                 faces,
@@ -1452,7 +1468,7 @@ class RetouchPipeline:
                 matte = subject_matte(np.asarray(pixels, dtype=np.uint8))
                 graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
             else:
-                graded = provider.color_grade_precision(retouched, preset)
+                graded = effective_provider.color_grade_precision(retouched, preset)
             adjusted = WorkingImage(
                 apply_adjustments_float(
                     graded.rgb,
@@ -1468,10 +1484,18 @@ class RetouchPipeline:
             # level unaffected by their returned edits rather than upconverting a
             # fully quantized 8-bit result and calling it a high-depth master.
             view = base.to_image()
-            retouched, layers = await provider.retouch_portrait(view, preset, faces)
+            if session_tone_targets is not None:
+                retouched, layers = await effective_provider.retouch_portrait(
+                    view,
+                    preset,
+                    faces,
+                    session_tone_targets=session_tone_targets,
+                )
+            else:
+                retouched, layers = await effective_provider.retouch_portrait(view, preset, faces)
             if capture_retouch_stage is not None:
                 capture_retouch_stage.append(base.apply_8bit_edit(view, retouched))
-            graded_view = await provider.color_grade(retouched, preset)
+            graded_view = await effective_provider.color_grade(retouched, preset)
             graded = base.apply_8bit_edit(view, graded_view)
             adjusted_view = apply_adjustments(
                 graded_view,

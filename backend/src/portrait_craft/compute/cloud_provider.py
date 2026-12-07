@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from portrait_craft.core.models import (
     FaceDetectionSummary,
     LayerPlan,
     PresetConfig,
+    SessionToneTarget,
 )
 
 
@@ -178,15 +180,22 @@ class CloudComputeProvider(ComputeProvider):
         image: Image.Image,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
+        *,
+        session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> tuple[Image.Image, list[LayerPlan]]:
+        payload: dict[str, Any] = {
+            "image_b64": _encode_image_b64(image),
+            "preset": preset.model_dump(mode="json"),
+            "face_summary": face_summary.model_dump(mode="json"),
+        }
+        if session_tone_targets:
+            payload["session_tone_targets"] = [
+                t.model_dump(mode="json") for t in session_tone_targets
+            ]
         data = await self._request(
             "POST",
             "/v1/retouch",
-            {
-                "image_b64": _encode_image_b64(image),
-                "preset": preset.model_dump(mode="json"),
-                "face_summary": face_summary.model_dump(mode="json"),
-            },
+            payload,
         )
         out_img = _decode_image_b64(data["image_b64"])
         raw_layers = data.get("layers", [])
