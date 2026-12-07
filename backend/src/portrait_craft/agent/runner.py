@@ -142,7 +142,7 @@ class AgentRunner:
         batch_request = ("retouch" in lower or "batch" in lower) and len(paths) >= 2
 
         preset = "natural_family"
-        for candidate in ("child_safe", "backlit_warm", "vivid_portrait", "natural_family"):
+        for candidate in ("child_safe", "backlit_warm", "cool_glow_portrait", "vivid_portrait", "natural_family"):
             if candidate in lower:
                 preset = candidate
                 break

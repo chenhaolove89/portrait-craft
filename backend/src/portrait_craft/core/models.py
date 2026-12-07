@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from portrait_craft.core.edit_settings import EditSettings
+
 
 class ComputeMode(StrEnum):
     """Execution backend selection for compute-intensive stages."""
@@ -40,9 +42,11 @@ class PresetConfig(BaseModel):
     description: str
     strengths: RetouchStrengths
     look: Literal["natural", "vivid"] = "natural"
+    adjustments: EditSettings = Field(default_factory=EditSettings)
     child_safe: bool = True
     export_format: Literal["jpg", "png"] = "jpg"
     export_quality: int = Field(default=95, ge=1, le=100)
+    export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
     create_proof: bool = True
     recommended_compute: ComputeMode = ComputeMode.LOCAL
@@ -66,34 +70,42 @@ class LayerPlan(BaseModel):
     notes: str = ""
 
 
-class BatchRequest(BaseModel):
+class EditRecipe(BaseModel):
+    """Portable editing parameters used by the desktop and command line."""
+
+    preset: str = "natural_family"
+    strength_overrides: dict[str, float | bool] = Field(default_factory=dict)
+    adjustments: EditSettings | None = None
+
+
+class EditPreviewRequest(EditRecipe):
+    input_path: str
+
+
+class ExportRecipe(EditRecipe):
+    export_format: Literal["jpg", "png"] = "jpg"
+    export_quality: int = Field(default=95, ge=1, le=100)
+    export_max_edge: int | None = Field(default=None, ge=160, le=12000)
+    create_psd: bool = True
+    create_proof: bool = True
+
+
+class BatchRequest(ExportRecipe):
     """Request to run a non-destructive batch portrait retouching job."""
 
     input_dir: str
     output_dir: str
-    preset: str = "natural_family"
     compute_mode: ComputeMode = ComputeMode.LOCAL
-    strength_overrides: dict[str, float | bool] = Field(default_factory=dict)
-    export_format: Literal["jpg", "png"] = "jpg"
-    export_quality: int = Field(default=95, ge=1, le=100)
-    create_psd: bool = True
-    create_proof: bool = True
     recursive: bool = False
     max_images: int | None = Field(default=None, ge=1)
 
 
-class SingleRetouchRequest(BaseModel):
+class SingleRetouchRequest(ExportRecipe):
     """Request to retouch a single portrait image non-destructively."""
 
     input_path: str
     output_dir: str
-    preset: str = "natural_family"
     compute_mode: ComputeMode = ComputeMode.LOCAL
-    strength_overrides: dict[str, float | bool] = Field(default_factory=dict)
-    export_format: Literal["jpg", "png"] = "jpg"
-    export_quality: int = Field(default=95, ge=1, le=100)
-    create_psd: bool = True
-    create_proof: bool = True
 
 
 class ImageFileInfo(BaseModel):
