@@ -18,6 +18,7 @@ from portrait_craft.core.models import (
     ComputeMode,
     ExportRecipe,
 )
+from portrait_craft.core.original_storage import LocalOriginalStore, S3OriginalStore
 from portrait_craft.core.presets import parse_export_recipe
 from portrait_craft.core.security import is_loopback_host, resolve_admin_token_requirement
 from portrait_craft.mcp_server.server import run_mcp_server
@@ -193,6 +194,47 @@ def serve(
         Path | None,
         typer.Option("--asset-dir", help="Managed LUT asset library (default: .portrait-craft/luts)"),
     ] = None,
+    collaboration_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--collaboration-db",
+            envvar="PORTRAIT_CRAFT_COLLABORATION_DB",
+            help="Enable account-based sharing with this persistent SQLite database",
+        ),
+    ] = None,
+    object_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--object-dir", envvar="PORTRAIT_CRAFT_OBJECT_DIR",
+            help="Private local directory for shared original bytes",
+        ),
+    ] = None,
+    object_s3_bucket: Annotated[
+        str | None,
+        typer.Option(
+            "--object-s3-bucket", envvar="PORTRAIT_CRAFT_OBJECT_S3_BUCKET",
+            help="Private S3-compatible bucket for shared original bytes",
+        ),
+    ] = None,
+    object_s3_prefix: Annotated[
+        str,
+        typer.Option("--object-s3-prefix", envvar="PORTRAIT_CRAFT_OBJECT_S3_PREFIX"),
+    ] = "portrait-craft",
+    object_s3_region: Annotated[
+        str | None,
+        typer.Option("--object-s3-region", envvar="PORTRAIT_CRAFT_OBJECT_S3_REGION"),
+    ] = None,
+    object_s3_endpoint: Annotated[
+        str | None,
+        typer.Option("--object-s3-endpoint", envvar="PORTRAIT_CRAFT_OBJECT_S3_ENDPOINT"),
+    ] = None,
+    max_original_bytes: Annotated[
+        int,
+        typer.Option(
+            "--max-original-bytes", envvar="PORTRAIT_CRAFT_MAX_ORIGINAL_BYTES", min=1,
+            help="Maximum original upload size (default: 1 GiB)",
+        ),
+    ] = 1024 * 1024 * 1024,
     require_admin_token: Annotated[
         bool,
         typer.Option(
@@ -202,6 +244,10 @@ def serve(
     ] = False,
 ) -> None:
     """Start the FastAPI + WebSocket backend server."""
+    if object_dir and object_s3_bucket:
+        raise typer.BadParameter("Choose either --object-dir or --object-s3-bucket, not both.")
+    if (object_dir or object_s3_bucket) and not collaboration_db:
+        raise typer.BadParameter("Original storage requires --collaboration-db.")
     requested_admin_token = (
         True if not is_loopback_host(host) else (require_admin_token or None)
     )
@@ -209,8 +255,14 @@ def serve(
         admin_required = resolve_admin_token_requirement(
             requested_admin_token, os.getenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN"),
         )
+        original_store = S3OriginalStore(
+            object_s3_bucket, prefix=object_s3_prefix,
+            region=object_s3_region, endpoint_url=object_s3_endpoint,
+        ) if object_s3_bucket else LocalOriginalStore(object_dir) if object_dir else None
         container = create_container(
             read_roots=read_root, write_roots=write_root, asset_dir=asset_dir,
+            collaboration_db=collaboration_db, original_store=original_store,
+            max_original_bytes=max_original_bytes,
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc

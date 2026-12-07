@@ -81,6 +81,38 @@ Select a photo from the inspected folder and click **Preview** to check an adjus
 
 **Cool Glow Portrait** (`cool_glow_portrait`) combines the Vivid look with restrained facial shadow and blue-gray background adjustments. Save a recipe in **My presets** to apply the same settings to another batch. Recipe JSON can be imported in the desktop or passed to the CLI.
 
+Use the person selector for independent facial settings. **Body** uses optional local
+MediaPipe pose landmarks for skin adjustments and explicit adult geometry controls.
+**Light / Color → Clothes** applies adjustments to the clothing matte from the optional
+Selfie Multiclass model. Both models have download instructions and SHA-256 checksums in
+the [model manifest](backend/src/portrait_craft/models/README.md).
+
+**Color → All → 3D LUT** imports a `.cube` look into the local LUT library
+(`.portrait-craft/luts`). **Local** adds source-space brush or eraser strokes for selective
+tone adjustments. Each stroke is undoable, and its mask follows crop, flip, and rotation.
+The preset library can export multiple recipes with optional brush masks.
+
+The **In-App Agent** can prepare a recipe from a text request and render it as a preview
+for the selected photo. **Apply to undo history** saves the reviewed recipe as an edit step.
+
+### High-depth output and selection delivery
+
+The darktable adapter validates 16-bit RGB TIFF before the float32 editing pipeline.
+Choose 8- or 16-bit PNG/TIFF in **Output**. TIFF offers uncompressed, LZW, and Deflate modes.
+CLI equivalents include `--format tiff --bit-depth 16 --tiff-compression deflate`.
+
+The **Library** supports ratings, keep/reject flags, and per-image histories.
+**Client selection delivery** renders each selected image with its own recipe and writes
+a manifest with SHA-256 fingerprints of the originals and exported files.
+**Verify delivered files** checks the resulting files against that manifest.
+
+Client review links share resized previews and collect independent ratings, flags, and comments.
+Build the desktop bundle with `npm run build` so the backend can serve the review page.
+For a non-loopback server, configure `PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN` and use HTTPS for network access.
+
+Use **项目版本** to save and restore project settings, photo recipes, and culling decisions.
+The tether panel watches a capture folder and imports verified copies of newly completed photos.
+
 ```powershell
 uv run portrait-craft batch D:/Photos/Shoot D:/Exports/Shoot --recipe ./cool-glow.json
 ```
@@ -170,6 +202,44 @@ Example `mcpServers` configuration for stdio clients (Claude Desktop / Cursor / 
 }
 ```
 
+## Collaboration and original storage
+
+Enable the optional collaboration service with a persistent SQLite database. Run this from `backend/`:
+
+```powershell
+uv run portrait-craft serve --host 127.0.0.1 --port 8765 `
+  --collaboration-db D:/PortraitCraftServer/private/collaboration.sqlite3
+```
+
+In the desktop **多人协作** panel, initialize an administrator, create participant accounts, and sign in.
+A project owner can invite editors and viewers. Editors can share adjustments, local masks,
+ratings, flags, and comments. Viewers can read the project and download available originals.
+Each shared photo has its own revision. Conflicting edits appear as pending updates and
+receiving a peer's adjustments creates an undoable history entry.
+
+The desktop matches photos by the SHA-256 and size of local originals. Reference-color
+image paths stay on the workstation where they were selected. Collaborators can select
+their own reference and install matching LUT assets in their local LUT library.
+
+With the default loopback server, bootstrap the administrator locally. A server with
+review-admin protection requires the configured `X-Review-Admin-Token` for first setup
+through `POST /collaboration/bootstrap`. Collaboration sessions use individual bearer tokens.
+Use HTTPS for non-loopback clients. The included WebSocket notification service runs within
+one application process. Reconnecting clients can replay missed project events.
+
+For private original storage, add `--object-dir D:/PortraitCraftServer/private/originals`,
+or select an existing private S3-compatible bucket with `--object-s3-bucket YOUR_PRIVATE_BUCKET`.
+The S3 endpoint, region, and key prefix can be configured through
+`--object-s3-endpoint`, `--object-s3-region`, and `--object-s3-prefix`. Boto3 uses its standard
+credential chain. Keep the original directory and SQLite database outside the web static
+directory and back them up together.
+
+The **选择并上传原图** action verifies the received bytes and can attach them to a previously shared
+photo with the same fingerprint. The default upload limit is 1 GiB per file, configurable
+with `--max-original-bytes`. The built-in private-directory store is covered by upload,
+download, migration, and permission tests. S3 adapter tests use a fake client.
+Unbound uploads remain in storage pending a retention or cleanup policy.
+
 ## Cloud Compute Configuration (Optional)
 
 To route `compute_mode="cloud"` or `hybrid` stages to a remote inference service, configure environment variables (never hardcode tokens):
@@ -182,3 +252,4 @@ To route `compute_mode="cloud"` or `hybrid` stages to a remote inference service
 
 - All source code in this repository is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
 - **Model assets**. The FaceMesh and person-segmentation models are supplied by the pinned MediaPipe wheel. Optional external models use local manifests in the Git-ignored `models/` directory. Keep proprietary binaries and externally licensed model weights separate and follow the licenses for those tools and weights.
+- **Local pose and clothing models**. See the [MediaPipe model manifest](backend/src/portrait_craft/models/README.md) for official download sources, checksums, and attribution.

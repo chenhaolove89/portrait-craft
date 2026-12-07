@@ -24,6 +24,7 @@ import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingPatch } from "./services/culling";
 import { fromPreset } from "./services/recipes";
 import { updateLocalLayer } from "./services/local";
+import { useSharedWorkspace } from "./services/useSharedWorkspace";
 import { useEditHistory } from "./services/useEditHistory";
 import { loadWorkspace, selectInspectedPreview, storeWorkspace } from "./services/workspace";
 import { inspectionFromSnapshot, mergeProjectCulling, mergeProjectHistories } from "./services/projectSnapshots";
@@ -371,6 +372,20 @@ export function App() {
     setAgentPreview(null);
     setShowClothingMask(false);
   }, []);
+
+  const handleSharedChange = useCallback((path: string) => {
+    if (path === previewSource) discardPreview();
+  }, [discardPreview, previewSource]);
+  const collaboration = useSharedWorkspace({
+    imagePaths: inspection?.images.map((image) => image.path) ?? [],
+    previewPath: previewSource,
+    fallbackRecipe: recipe,
+    histories,
+    culling,
+    replaceHistories,
+    onCulling: setCulling,
+    onRemoteChange: handleSharedChange,
+  });
 
   const changeRecipe = useCallback((updated: WorkbenchRecipe, label = "Adjustments") => {
     commit(updated, label);
@@ -812,6 +827,7 @@ export function App() {
         inspection={inspection}
         culling={culling}
         histories={histories}
+        collaboration={collaboration}
         onRestoreProject={handleRestoreProject}
         onNotice={setEditorFeedback}
         jobs={jobs}

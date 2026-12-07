@@ -3,6 +3,8 @@ import { ColorMatchPanel } from "./ColorMatchPanel";
 import { EditWorkbench } from "./EditWorkbench";
 import { PresetLibrary } from "./PresetLibrary";
 import { ProjectVersionPanel } from "./ProjectVersionPanel";
+import { CollaborationPanel } from "./CollaborationPanel";
+import type { SharedWorkspaceController } from "../services/useSharedWorkspace";
 import type { CullingState } from "../services/culling";
 import type { EditHistoryEntry, ImageEditHistory } from "../services/workspace";
 import type { ProjectRestoreResult } from "../types/project";
@@ -27,6 +29,7 @@ interface LeftControlPanelProps {
   inspection: FolderInspection | null;
   culling: CullingState;
   histories: Record<string, ImageEditHistory>;
+  collaboration: SharedWorkspaceController;
   onRestoreProject: (result: ProjectRestoreResult) => Promise<void>;
   onNotice: (message: string) => void;
   jobs: BatchJobStatus[];
@@ -79,6 +82,7 @@ export function LeftControlPanel({
   inspection,
   culling,
   histories,
+  collaboration,
   onRestoreProject,
   onNotice,
   jobs,
@@ -191,6 +195,10 @@ export function LeftControlPanel({
           images={inspection?.images ?? []} culling={culling} histories={histories}
           fallbackRecipe={recipe} previewPath={previewPath}
           onRestore={onRestoreProject} onNotice={onNotice} />
+      </section>
+
+      <section className="section-card">
+        <CollaborationPanel workspace={collaboration} />
       </section>
 
       <section className="section-card">

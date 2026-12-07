@@ -13,6 +13,7 @@ import type {
   TetherUpdate,
   WorkbenchRecipe,
 } from "../types/api";
+import type { SourceFingerprint } from "../types/collaboration";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
 
@@ -110,6 +111,13 @@ export function validateRecipe(value: unknown): Promise<WorkbenchRecipe> {
   return requestJson<WorkbenchRecipe>("/edit/recipe", {
     method: "POST",
     body: JSON.stringify(value),
+  });
+}
+
+export function fingerprintImages(paths: string[]): Promise<SourceFingerprint[]> {
+  return requestJson<SourceFingerprint[]>("/images/fingerprints", {
+    method: "POST",
+    body: JSON.stringify({ paths }),
   });
 }
 

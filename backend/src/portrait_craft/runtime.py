@@ -14,8 +14,10 @@ from portrait_craft.agent.tools import PortraitTools
 from portrait_craft.compute.base import ComputeRegistry
 from portrait_craft.compute.cloud_provider import CloudComputeProvider
 from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.core.collaboration import CollaborationStore
 from portrait_craft.core.jobs import JobManager
 from portrait_craft.core.luts import LutLibrary
+from portrait_craft.core.original_storage import OriginalStorage
 from portrait_craft.core.pipeline import RetouchPipeline
 from portrait_craft.core.projects import ProjectStore
 from portrait_craft.core.review_shares import ReviewShareStore
@@ -42,6 +44,7 @@ class AppContainer:
     projects: ProjectStore
     tools: PortraitTools
     agent_runner: AgentRunner
+    collaboration: CollaborationStore | None = None
 
 
 def create_container(
@@ -56,6 +59,9 @@ def create_container(
     asset_dir: str | Path | None = None,
     review_dir: str | Path | None = None,
     project_dir: str | Path | None = None,
+    collaboration_db: str | Path | None = None,
+    original_store: OriginalStorage | None = None,
+    max_original_bytes: int = 1024 * 1024 * 1024,
 ) -> AppContainer:
     """Build a wired Portrait Craft application container."""
     guard = PathGuard(read_roots=read_roots, write_roots=write_roots)
@@ -114,4 +120,8 @@ def create_container(
         projects=projects,
         tools=tools,
         agent_runner=agent_runner,
+        collaboration=CollaborationStore(
+            Path(collaboration_db), lut_library=lut_library,
+            original_store=original_store, max_original_bytes=max_original_bytes,
+        ) if collaboration_db else None,
     )
