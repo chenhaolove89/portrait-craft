@@ -53,7 +53,7 @@ import { extractShortcutContext, resolveEditorKeyDown } from "./services/shortcu
 import type { ZoomMode } from "./services/viewport";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
 import { useEditHistory } from "./services/useEditHistory";
-import { selectInspectedPreview } from "./services/workspace";
+import { resolveWorkspaceRestoreAction, selectInspectedPreview } from "./services/workspace";
 import type { PersistedWorkspace } from "./services/workspace";
 import { inspectionFromSnapshot, mergeProjectCulling, mergeProjectHistories } from "./services/projectSnapshots";
 import type { ProjectRestoreResult } from "./types/project";
@@ -396,7 +396,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [livePreview, setLivePreview] = useState(true);
   const [inspecting, setInspecting] = useState(false);
   const [recursive, setRecursive] = useState(false);
-  const [importScope, setImportScope] = useState<ImportScope>("folder");
+  const [importScope, setImportScope] = useState<ImportScope>(
+    () => (initialWorkspace?.import_scope === "paths" && initialWorkspace.imported_paths?.length ? "paths" : "folder"),
+  );
+  const [importedPaths, setImportedPaths] = useState<string[]>(
+    () => (initialWorkspace?.import_scope === "paths" ? (initialWorkspace.imported_paths ?? []) : []),
+  );
   const [computeMode, setComputeMode] = useState<ComputeMode>(initialWorkspace?.compute_mode || "local");
   const [presets, setPresets] = useState<PresetConfig[]>(FALLBACK_PRESETS);
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
@@ -704,6 +709,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setInputDir(res.folder);
       setRecursive(includeSubfolders);
       setImportScope("folder");
+      setImportedPaths([]);
       setInspection(res);
       setCullFilter("all");
       setSelection(null);
@@ -723,8 +729,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }, [discardPreview]);
 
-  const handleInspectPaths = useCallback(async (rawPaths: string[]) => {
-    const cleaned = rawPaths.map((p) => cleanFolderPath(p)).filter(Boolean);
+  const handleInspectPaths = useCallback(async (rawPaths: string[], options?: { restoring?: boolean }) => {
+    const cleaned = Array.from(new Set(rawPaths.map((p) => cleanFolderPath(p)).filter(Boolean)));
     if (!cleaned.length) return;
     const requestId = ++inspectionVersion.current;
     activeInspection.current = requestId;
@@ -740,14 +746,18 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setInputDir(res.folder);
       setRecursive(false);
       setImportScope("paths");
+      setImportedPaths(cleaned);
       setInspection(res);
       setCullFilter("all");
       setSelection(null);
       setSyncScope(null);
+      const preserveRestored = Boolean(options?.restoring) && restoredPreviewPending.current;
       restoredPreviewPending.current = false;
-      setPreviewPath(res.images[0].path);
+      setPreviewPath((current) => selectInspectedPreview(
+        current, res.images.map((image) => image.path), preserveRestored,
+      ));
       discardPreview();
-      if (res.images.length <= 2) {
+      if (!options?.restoring && res.images.length <= 2) {
         setMode("edit");
       }
     } catch (err) {
@@ -792,10 +802,16 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const restoredInputDir = useRef(false);
   const restoredPreviewPending = useRef(Boolean(initialWorkspace?.preview_path));
   useEffect(() => {
-    if (restoredInputDir.current || !initialWorkspace?.input_dir) return;
+    if (restoredInputDir.current) return;
+    const action = resolveWorkspaceRestoreAction(initialWorkspace);
+    if (action.kind === "none") return;
     restoredInputDir.current = true;
-    void handleInspect(initialWorkspace.input_dir, false);
-  }, [handleInspect, initialWorkspace]);
+    if (action.kind === "paths") {
+      void handleInspectPaths(action.paths, { restoring: true });
+    } else {
+      void handleInspect(action.folder, false);
+    }
+  }, [handleInspect, handleInspectPaths, initialWorkspace]);
 
   useEffect(() => {
     setFaceRegions([]);
@@ -844,6 +860,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       output_dir: outputDir,
       compute_mode: computeMode,
       preview_path: previewSource,
+      import_scope: importScope,
+      ...(importScope === "paths" && importedPaths.length ? { imported_paths: importedPaths } : {}),
       active_recipe: recipe,
       histories,
       last_sync: lastSync ?? undefined,
@@ -859,7 +877,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       }
     });
     return () => { active = false; };
-  }, [computeMode, histories, inputDir, lastSync, outputDir, previewSource, recipe, workspaceError]);
+  }, [computeMode, histories, importScope, importedPaths, inputDir, lastSync, outputDir, previewSource, recipe, workspaceError]);
 
   useEffect(() => {
     if (syncNotice) setEditorFeedback(syncNotice.text);
@@ -1099,6 +1117,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       const result = await inspectFolder(directory);
       if (requestId !== inspectionVersion.current) return;
       setImportScope("folder");
+      setImportedPaths([]);
       setInspection(result);
       setPreviewPath(capture.imported_path);
       discardPreview();
@@ -1116,6 +1135,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       void inspectFolder(session.session_dir).then((result) => {
         if (requestId === inspectionVersion.current) {
           setImportScope("folder");
+          setImportedPaths([]);
           setInspection(result);
         }
       }).catch(() => {
@@ -1291,6 +1311,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     const requestId = ++inspectionVersion.current;
     restoredPreviewPending.current = true;
     setImportScope("folder");
+    setImportedPaths([]);
     setInputDir(snapshot.input_dir);
     setOutputDir(snapshot.output_dir);
     setComputeMode(snapshot.compute_mode);

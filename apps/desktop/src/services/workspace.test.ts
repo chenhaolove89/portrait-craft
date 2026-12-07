@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeRecipe } from "./testFixtures";
 import { appendHistory, createHistory } from "./useEditHistory";
-import { loadWorkspace, selectInspectedPreview, storeWorkspace } from "./workspace";
+import { loadWorkspace, resolveWorkspaceRestoreAction, selectInspectedPreview, storeWorkspace } from "./workspace";
 import type { PersistedWorkspace } from "./workspace";
 import { createLocalLayer } from "./local";
 import type { BrushStroke } from "../types/api";
@@ -155,6 +155,35 @@ describe("workspace persistence", () => {
     expect(loadWorkspace()).toBeNull();
     values.set("portrait-craft.workspace.v1", JSON.stringify({ version: 1, active_recipe: { preset: "broken" } }));
     expect(loadWorkspace()).toBeNull();
+  });
+
+  it("persists explicit multi-folder import scopes across restart and routes restore through explicit paths", () => {
+    const stored: PersistedWorkspace = {
+      ...workspace(),
+      input_dir: "D:\\ShootA",
+      preview_path: "E:\\ShootB\\two.cr3",
+      import_scope: "paths",
+      imported_paths: ["D:\\ShootA\\one.jpg", "E:\\ShootB\\two.cr3", "D:\\ShootA\\one.jpg"],
+    };
+    storeWorkspace(stored);
+    const restored = loadWorkspace();
+    expect(restored?.import_scope).toBe("paths");
+    expect(restored?.imported_paths).toEqual(["D:\\ShootA\\one.jpg", "E:\\ShootB\\two.cr3"]);
+    expect(resolveWorkspaceRestoreAction(restored)).toEqual({
+      kind: "paths",
+      paths: ["D:\\ShootA\\one.jpg", "E:\\ShootB\\two.cr3"],
+    });
+
+    // Empty explicit paths fall back cleanly without misrouting a folder workspace
+    const brokenScope = { ...stored, import_scope: "paths" as const, imported_paths: ["  ", ""] };
+    values.set("portrait-craft.workspace.v1", JSON.stringify(brokenScope));
+    const fallback = loadWorkspace();
+    expect(fallback?.import_scope).toBeUndefined();
+    expect(fallback?.imported_paths).toBeUndefined();
+    expect(resolveWorkspaceRestoreAction(fallback)).toEqual({
+      kind: "folder",
+      folder: "D:\\ShootA",
+    });
   });
 });
 
