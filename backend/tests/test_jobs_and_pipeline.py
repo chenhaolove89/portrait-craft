@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from PIL import ExifTags, Image
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC, read_srgb
-from portrait_craft.core.models import BatchRequest, ComputeMode
+from portrait_craft.core.models import BatchRequest, ColorMatchSettings, ComputeMode
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.runtime import create_container
 
@@ -126,3 +127,88 @@ def test_read_srgb_converts_dcf_adobe_rgb_and_applies_exif_orientation(tmp_path:
 
     assert image.size == (8, 16)
     np.testing.assert_allclose(image.getpixel((4, 8)), (199, 121, 65), atol=1)
+
+
+async def test_recursive_batch_reuses_reference_and_preserves_subfolders(tmp_path: Path) -> None:
+    input_dir = tmp_path / "originals"
+    nested_dir = input_dir / "nested"
+    output_dir = tmp_path / "matched"
+    nested_dir.mkdir(parents=True)
+    root_image = input_dir / "same.jpg"
+    nested_image = nested_dir / "same.jpg"
+    reference = tmp_path / "reference.jpg"
+    _write_synthetic_portrait(root_image, (210, 160, 130))
+    _write_synthetic_portrait(nested_image, (190, 145, 120))
+    Image.new("RGB", (160, 120), (95, 125, 175)).save(reference, format="JPEG")
+    originals = [root_image, nested_image, reference]
+    before_hashes = {path: _sha256(path) for path in originals}
+
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[output_dir],
+        photocraft=PhotoCraftAdapter(cli_path=tmp_path / "missing-photocraft.exe"),
+        local_compute=LocalComputeProvider(face_analyzer=_BatchSyntheticFaceAnalyzer()),
+    )
+    job = await container.job_manager.submit_batch(
+        BatchRequest(
+            input_dir=str(input_dir),
+            output_dir=str(output_dir),
+            preset="child_safe",
+            recursive=True,
+            create_psd=False,
+            create_proof=True,
+            color_match=ColorMatchSettings(
+                reference_path=str(reference),
+                strength=0.8,
+                histogram_match=True,
+                protect_skin=True,
+            ),
+        )
+    )
+    async for _ in container.job_manager.subscribe(job.job_id):
+        pass
+
+    final_job = container.job_manager.get_job(job.job_id)
+    assert final_job.status == "completed"
+    assert final_job.color_match is not None
+    assert final_job.color_match.reference_path == str(reference)
+    assert {Path(item.output_export_path or "") for item in final_job.results} == {
+        output_dir / "exports" / "same.jpg",
+        output_dir / "nested" / "exports" / "same.jpg",
+    }
+    for item in final_job.results:
+        assert item.status == "succeeded"
+        assert item.color_match_method == "reinhard"
+        assert any(layer.name == "Reference Color Match" for layer in item.layers)
+        assert item.output_proof_path is not None
+        assert Path(item.output_proof_path).is_file()
+    for original, expected_hash in before_hashes.items():
+        assert _sha256(original) == expected_hash
+
+
+async def test_output_initialization_failure_publishes_terminal_status(tmp_path: Path) -> None:
+    input_dir = tmp_path / "originals"
+    input_dir.mkdir()
+    _write_synthetic_portrait(input_dir / "portrait.jpg", (210, 160, 130))
+    output_dir = tmp_path / "destination-is-a-file"
+    output_dir.write_text("not a directory", encoding="utf-8")
+    container = create_container(read_roots=[input_dir], write_roots=[tmp_path])
+
+    job = await container.job_manager.submit_batch(
+        BatchRequest(
+            input_dir=str(input_dir),
+            output_dir=str(output_dir),
+            preset="child_safe",
+        )
+    )
+
+    async def collect_updates() -> list[str]:
+        return [snapshot.status async for snapshot in container.job_manager.subscribe(job.job_id)]
+
+    observed_statuses = await asyncio.wait_for(collect_updates(), timeout=2.0)
+    final_job = container.job_manager.get_job(job.job_id)
+    assert observed_statuses[-1] == "failed"
+    assert final_job.status == "failed"
+    assert final_job.error is not None
+    assert "Unable to initialize output directory" in final_job.error
+    assert final_job.completed_images == 0

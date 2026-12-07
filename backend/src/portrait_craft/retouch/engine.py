@@ -15,6 +15,7 @@ from portrait_craft.retouch.face import (
     RGBImage,
 )
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
+from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
 
 
@@ -90,9 +91,10 @@ class LocalRetouchEngine:
 
         output = source.copy()
         strengths = preset.strengths
+        vivid = preset.look == "vivid"
         face_light_strength = max(strengths.dodge_burn, strengths.shadow_lift)
         candidate_count = 0
-        background_luma = estimate_background_luma(source) if faces else 0.0
+        background_luma = estimate_background_luma(source) if faces and not vivid else 0.0
         for face in faces:
             x0, y0, x1, y1 = face.bounds
             pad_x = round((x1 - x0) * 0.14)
@@ -109,6 +111,8 @@ class LocalRetouchEngine:
             crop = output[cy0:cy1, cx0:cx1].copy()
             mask = face.skin_mask[cy0:cy1, cx0:cx1]
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+            if vivid:
+                mask = vivid_skin_mask(crop, mask, local_landmarks)
 
             blemishes = remove_blemishes(
                 crop,
@@ -123,18 +127,26 @@ class LocalRetouchEngine:
                 strength=strengths.skin_smoothing,
                 preserve_texture=strengths.preserve_texture,
             )
-            crop = apply_local_lighting(
-                crop,
-                local_landmarks,
-                mask,
-                under_eye_strength=strengths.under_eye_cleanup,
-                face_light_strength=face_light_strength,
-                background_luma=background_luma,
-            )
+            if vivid:
+                crop = apply_vivid_face_light(crop, local_landmarks, mask, strengths)
+            else:
+                crop = apply_local_lighting(
+                    crop,
+                    local_landmarks,
+                    mask,
+                    under_eye_strength=strengths.under_eye_cleanup,
+                    face_light_strength=face_light_strength,
+                    background_luma=background_luma,
+                )
             output[cy0:cy1, cx0:cx1] = crop
 
         has_faces = bool(faces)
         texture_keep = max(0.85, strengths.preserve_texture)
+        lighting_opacity = max(
+            strengths.under_eye_cleanup,
+            face_light_strength,
+            abs(strengths.warmth_shift) if vivid else 0.0,
+        )
         layers = [
             LayerPlan(
                 name="Original Base",
@@ -163,21 +175,25 @@ class LocalRetouchEngine:
                 ),
             ),
             LayerPlan(
-                name="Local Dodge - Under Eye & Backlit Face",
+                name="Adaptive Face Light & Warmth" if vivid else "Local Dodge - Under Eye & Backlit Face",
                 kind="dodge_burn",
-                opacity=round(
-                    max(strengths.under_eye_cleanup, face_light_strength),
-                    2,
+                opacity=round(lighting_opacity, 2),
+                visible=has_faces and lighting_opacity > 0,
+                notes=(
+                    "Individual face exposure, warm skin tones, and lip color"
+                    if vivid
+                    else "Feathered landmark masks and low-strength gamma curves"
                 ),
-                visible=has_faces
-                and (strengths.under_eye_cleanup > 0 or face_light_strength > 0),
-                notes="Feathered landmark masks and low-strength gamma curves",
             ),
             LayerPlan(
                 name=f"Color Grade ({preset.name})",
                 kind="color_grade",
                 opacity=1.0,
-                notes="Preset tonal curve and warmth pass",
+                notes=(
+                    "Local person segmentation guides deeper background tones and cooler blues"
+                    if vivid
+                    else "Preset tonal curve and warmth pass"
+                ),
             ),
         ]
         return EngineResult(

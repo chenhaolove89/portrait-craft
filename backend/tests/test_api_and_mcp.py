@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from base64 import b64decode
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +15,7 @@ from PIL import Image
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.agent.runner import AgentRunner
 from portrait_craft.api.app import create_app
+from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.mcp_server.server import create_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -26,7 +29,8 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
     in_dir = tmp_path / "originals"
     out_dir = tmp_path / "outputs"
     in_dir.mkdir()
-    _seed_photo(in_dir / "family_01.jpg")
+    heif_path = in_dir / "family_01.jpg"
+    Image.new("RGB", (240, 160), (210, 160, 130)).save(heif_path, format="HEIF")
 
     launched: list[list[str]] = []
     fake_gui = tmp_path / "photocraft.exe"
@@ -52,11 +56,38 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
 
         presets = client.get("/presets")
         assert presets.status_code == 200
-        assert presets.json()["count"] == 3
+        assert presets.json()["count"] == 5
+        assert presets.json()["presets"][0]["name"] == "cool_glow_portrait"
 
         inspect_resp = client.post("/inspect", json={"folder": str(in_dir)})
         assert inspect_resp.status_code == 200
         assert inspect_resp.json()["supported_images"] == 1
+        original_preview = client.get("/files/preview", params={"path": str(heif_path)})
+        assert original_preview.status_code == 200
+        assert original_preview.headers["content-type"] == "image/jpeg"
+        with Image.open(BytesIO(original_preview.content)) as preview_image:
+            assert preview_image.size == (240, 160)
+            assert preview_image.info["icc_profile"] == SRGB_ICC
+
+        recipe = {
+            "preset": "vivid_portrait",
+            "adjustments": {"color": {"exposure": 0.6}, "framing": {"rotation": 90, "aspect_ratio": "4:5"}},
+            "export_max_edge": 160,
+        }
+        checked = client.post("/edit/recipe", json=recipe)
+        assert checked.status_code == 200
+        assert checked.json()["adjustments"]["color"]["exposure"] == 0.6
+        rejected = client.post("/edit/recipe", json={**recipe, "strength_overrides": {"allow_liquify": True}})
+        assert rejected.status_code == 422
+        rendered = client.post("/edit/preview", json={"input_path": str(heif_path), **recipe})
+        assert rendered.status_code == 200
+        preview = rendered.json()
+        assert sum(preview["histogram"]) == 160 * 200
+        before_bytes = b64decode(preview["before"].split(",", 1)[1])
+        after_bytes = b64decode(preview["after"].split(",", 1)[1])
+        with Image.open(BytesIO(before_bytes)) as before, Image.open(BytesIO(after_bytes)) as after:
+            assert before.size == after.size == (160, 200)
+            assert sum(after.getpixel((40, 40))) > sum(before.getpixel((40, 40))) + 20
 
         # In-place overwrite must return 403
         blocked = client.post(
@@ -71,7 +102,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
             json={
                 "input_dir": str(in_dir),
                 "output_dir": str(out_dir),
-                "preset": "natural_family",
+                **recipe,
                 "compute_mode": "local",
             },
         )
@@ -89,9 +120,11 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
                 if frame.get("status") in {"completed", "partial_failed", "failed", "cancelled"}:
                     break
 
-        assert ws_frames[-1]["status"] == "completed"
+        assert ws_frames[-1]["status"] == "completed", ws_frames[-1]
         export_path = ws_frames[-1]["results"][0]["output_export_path"]
         assert Path(export_path).exists()
+        with Image.open(export_path) as exported:
+            assert exported.size == (128, 160)
 
         # Preview endpoint serves generated export securely
         preview = client.get("/files/preview", params={"path": export_path})

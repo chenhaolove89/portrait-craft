@@ -5,21 +5,29 @@ from __future__ import annotations
 import contextlib
 import json
 import mimetypes
+from base64 import b64encode
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from PIL import Image
+from pillow_heif import is_supported as is_heif
 from pydantic import BaseModel
 
 from portrait_craft import __version__
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.models import (
     BatchJobStatus,
     BatchRequest,
+    EditPreviewRequest,
+    ExportRecipe,
     SingleRetouchRequest,
 )
+from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathSecurityError
 from portrait_craft.runtime import AppContainer, create_container
 
@@ -31,6 +39,12 @@ class InspectRequest(BaseModel):
 
 class OpenEditorRequest(BaseModel):
     path: str
+
+
+def _encoded_preview(image: Image.Image) -> str:
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=89, icc_profile=SRGB_ICC)
+    return "data:image/jpeg;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
 def create_app(container: AppContainer | None = None) -> FastAPI:
@@ -89,6 +103,35 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     async def get_presets() -> dict[str, Any]:
         return await deps.tools.list_presets()
 
+    @api.post("/edit/preview")
+    async def edit_preview(request: EditPreviewRequest) -> dict[str, Any]:
+        try:
+            preset = resolve_preset(request.preset, request.strength_overrides, adjustments=request.adjustments)
+            before, after, faces = await deps.pipeline.render_preview(request.input_path, preset)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        luminance = after.convert("L").histogram()
+        return {
+            "before": _encoded_preview(before),
+            "after": _encoded_preview(after),
+            "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
+            "faces": faces,
+        }
+
+    @api.post("/edit/recipe", response_model=ExportRecipe)
+    async def validate_recipe(request: ExportRecipe) -> ExportRecipe:
+        try:
+            preset = resolve_preset(request.preset, request.strength_overrides, adjustments=request.adjustments)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return request.model_copy(
+            update={"adjustments": preset.adjustments, "strength_overrides": preset.strengths.model_dump()},
+        )
+
     @api.post("/inspect")
     async def post_inspect(payload: InspectRequest) -> dict[str, Any]:
         try:
@@ -119,7 +162,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, NotADirectoryError, IsADirectoryError) as exc:
+        except (ValueError, NotADirectoryError, IsADirectoryError, OSError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @api.get("/jobs", response_model=list[BatchJobStatus])
@@ -141,7 +184,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @api.get("/files/preview")
-    async def preview_file(path: str = Query(...)) -> FileResponse:
+    def preview_file(path: str = Query(...)) -> Response:
         try:
             resolved = deps.path_guard.resolve_safe(path)
             if deps.path_guard.read_roots or deps.path_guard.write_roots:
@@ -150,6 +193,15 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
                     raise PathSecurityError(f"Preview path '{resolved}' outside allowed roots.")
             if not resolved.is_file():
                 raise FileNotFoundError(f"File not found: {resolved}")
+            if is_heif(resolved):
+                try:
+                    image = read_srgb(resolved)
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(status_code=422, detail="Unable to decode the HEIF preview.") from exc
+                image.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
+                buffer = BytesIO()
+                image.save(buffer, format="JPEG", quality=92, icc_profile=SRGB_ICC)
+                return Response(buffer.getvalue(), media_type="image/jpeg")
             media_type, _ = mimetypes.guess_type(str(resolved))
             return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")
         except PathSecurityError as exc:

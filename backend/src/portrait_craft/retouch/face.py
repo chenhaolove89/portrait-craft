@@ -2,20 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
 
 import cv2
-import mediapipe as mp
 import numpy as np
-from mediapipe.framework import calculator_pb2
-from mediapipe.python._framework_bindings import resource_util
 from mediapipe.python.solution_base import SolutionBase
 from mediapipe.python.solutions import face_mesh
 from mediapipe.python.solutions.face_mesh_connections import (
@@ -26,6 +19,8 @@ from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_RIGHT_EYEBROW,
 )
 from numpy.typing import NDArray
+
+from portrait_craft.retouch.mediapipe_runtime import load_solution
 
 RGBImage = NDArray[np.uint8]
 Mask = NDArray[np.uint8]
@@ -70,7 +65,6 @@ FACE_OVAL: tuple[int, ...] = (
     109,
 )
 EYE_REGIONS = (FACEMESH_LEFT_EYE, FACEMESH_RIGHT_EYE)
-_MEDIAPIPE_RESOURCE_LOCK = threading.Lock()
 
 
 @dataclass(slots=True)
@@ -184,9 +178,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         self.detection_max_side = detection_max_side
         self.min_detection_confidence = min_detection_confidence
         self.mask_builder = mask_builder or LandmarkSkinMaskBuilder()
-        self._mesh: Any = None
+        self._mesh: SolutionBase | None = None
         self._lock = threading.Lock()
-        self._package_root = Path(mp.__file__).resolve().parent
 
     def _calculator_params(self) -> dict[str, float]:
         return {
@@ -195,26 +188,10 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             "facelandmarkcpu__ThresholdingCalculator.threshold": 0.5,
         }
 
-    @contextmanager
-    def _ascii_resource_workdir(self) -> Iterator[None]:
-        # MediaPipe 0.10's native file loader cannot open UTF-8 paths on Windows.
-        with _MEDIAPIPE_RESOURCE_LOCK:
-            previous = Path.cwd()
-            try:
-                os.chdir(self._package_root.parent)
-                resource_util.set_resource_dir(".")
-                yield
-            finally:
-                os.chdir(previous)
-                resource_util.set_resource_dir(str(self._package_root.parent))
-
-    def _initialize_unicode_safe_mesh(self) -> SolutionBase:
-        graph_path = self._package_root.parent / face_mesh._BINARYPB_FILE_PATH
-        config = calculator_pb2.CalculatorGraphConfig()
-        config.ParseFromString(graph_path.read_bytes())
-        with self._ascii_resource_workdir():
-            mesh = SolutionBase(
-                graph_config=config,
+    def _get_mesh(self) -> SolutionBase:
+        if self._mesh is None:
+            self._mesh = load_solution(
+                face_mesh._BINARYPB_FILE_PATH,
                 side_inputs={
                     "num_faces": self.max_faces,
                     "with_attention": False,
@@ -222,22 +199,6 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
                 },
                 calculator_params=self._calculator_params(),
                 outputs=["multi_face_landmarks"],
-            )
-            resource_util.set_resource_dir(".")
-            mesh.process(np.zeros((64, 64, 3), dtype=np.uint8))
-        return mesh
-
-    def _get_mesh(self) -> Any:
-        if self._mesh is not None:
-            return self._mesh
-        if os.name == "nt" and not str(self._package_root).isascii():
-            self._mesh = self._initialize_unicode_safe_mesh()
-        else:
-            self._mesh = face_mesh.FaceMesh(
-                static_image_mode=True,
-                max_num_faces=self.max_faces,
-                refine_landmarks=False,
-                min_detection_confidence=self.min_detection_confidence,
             )
         return self._mesh
 

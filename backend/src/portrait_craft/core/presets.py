@@ -2,11 +2,59 @@
 
 from __future__ import annotations
 
+from portrait_craft.core.edit_settings import (
+    ColorAdjustments,
+    DetailAdjustments,
+    EditSettings,
+    HueBand,
+)
 from portrait_craft.core.models import ComputeMode, PresetConfig, RetouchStrengths
 
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
 
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
+    "cool_glow_portrait": PresetConfig(
+        name="cool_glow_portrait",
+        display_name="Cool Glow Portrait",
+        description="Cool architectural blues, brighter facial shadows, and warm natural skin.",
+        strengths=RetouchStrengths(
+            skin_smoothing=0.32,
+            blemish_removal=0.62,
+            under_eye_cleanup=0.23,
+            dodge_burn=0.64,
+            warmth_shift=0.135,
+            highlight_recovery=0.25,
+            shadow_lift=0.30,
+            preserve_texture=0.97,
+        ),
+        look="vivid",
+        adjustments=EditSettings(
+            subject=ColorAdjustments(exposure=0.045, shadows=0.16, highlights=-0.075),
+            background=ColorAdjustments(
+                hsl={
+                    "aqua": HueBand(hue=8, saturation=-0.065, saturation_limit=0.66),
+                    "blue": HueBand(hue=5, saturation=-0.025, saturation_limit=0.66),
+                },
+            ),
+            detail=DetailAdjustments(sharpening=0.08, noise_reduction=0.04),
+        ),
+    ),
+    "vivid_portrait": PresetConfig(
+        name="vivid_portrait",
+        display_name="Vivid Portrait",
+        description="Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
+        strengths=RetouchStrengths(
+            skin_smoothing=0.33,
+            blemish_removal=0.62,
+            under_eye_cleanup=0.24,
+            dodge_burn=0.58,
+            warmth_shift=0.16,
+            highlight_recovery=0.25,
+            shadow_lift=0.28,
+            preserve_texture=0.96,
+        ),
+        look="vivid",
+    ),
     "natural_family": PresetConfig(
         name="natural_family",
         display_name="Natural Family",
@@ -94,8 +142,10 @@ def resolve_preset(
     name: str,
     overrides: dict[str, float | bool] | None = None,
     *,
+    adjustments: EditSettings | None = None,
     export_format: str | None = None,
     export_quality: int | None = None,
+    export_max_edge: int | None = None,
     create_psd: bool | None = None,
     create_proof: bool | None = None,
 ) -> PresetConfig:
@@ -123,10 +173,14 @@ def resolve_preset(
             )
 
     updates: dict[str, object] = {"strengths": strengths}
+    if adjustments is not None:
+        updates["adjustments"] = adjustments
     if export_format is not None:
         updates["export_format"] = export_format
     if export_quality is not None:
         updates["export_quality"] = export_quality
+    if export_max_edge is not None:
+        updates["export_max_edge"] = export_max_edge
     if create_psd is not None:
         updates["create_psd"] = create_psd
     if create_proof is not None:

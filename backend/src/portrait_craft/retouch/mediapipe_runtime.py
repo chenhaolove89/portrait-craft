@@ -1,0 +1,55 @@
+"""Initialize bundled MediaPipe graphs on Unicode Windows installs."""
+
+from __future__ import annotations
+
+import os
+import threading
+from pathlib import Path
+
+import mediapipe as mp
+import numpy as np
+from mediapipe.framework import calculator_pb2
+from mediapipe.python._framework_bindings import resource_util
+from mediapipe.python.solution_base import SolutionBase
+
+_RESOURCE_LOCK = threading.Lock()
+
+
+def load_solution(
+    graph_path: str,
+    *,
+    side_inputs: dict[str, int | bool],
+    outputs: list[str],
+    calculator_params: dict[str, float] | None = None,
+) -> SolutionBase:
+    site_packages = Path(mp.__file__).resolve().parent.parent
+    with _RESOURCE_LOCK:
+        if os.name != "nt" or str(site_packages).isascii():
+            return SolutionBase(
+                binary_graph_path=graph_path,
+                side_inputs=side_inputs,
+                outputs=outputs,
+                calculator_params=calculator_params,
+            )
+
+        config = calculator_pb2.CalculatorGraphConfig()
+        config.ParseFromString((site_packages / graph_path).read_bytes())
+        cwd = Path.cwd()
+        try:
+            # The packaged C++ graph can open its model before SolutionBase returns.
+            # Keep its relative model paths valid throughout graph startup.
+            os.chdir(site_packages)
+            resource_util.set_resource_dir(".")
+            graph = SolutionBase(
+                graph_config=config,
+                side_inputs=side_inputs,
+                outputs=outputs,
+                calculator_params=calculator_params,
+            )
+            # Native asset loading happens on the first frame.
+            resource_util.set_resource_dir(".")
+            graph.process(np.zeros((64, 64, 3), dtype=np.uint8))
+            return graph
+        finally:
+            os.chdir(cwd)
+            resource_util.set_resource_dir(str(site_packages))

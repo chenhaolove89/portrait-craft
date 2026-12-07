@@ -1,15 +1,19 @@
-import { useState } from "react";
 import { Cpu, Cloud, FolderSearch, Play, ShieldCheck, Layers } from "lucide-react";
+import { ColorMatchPanel } from "./ColorMatchPanel";
+import { EditWorkbench } from "./EditWorkbench";
+import { PresetLibrary } from "./PresetLibrary";
 import type {
   BatchJobStatus,
   ComputeMode,
   FolderInspection,
   PresetConfig,
+  WorkbenchRecipe,
 } from "../types/api";
 
 interface LeftControlPanelProps {
   inputDir: string;
   outputDir: string;
+  recursive: boolean;
   selectedPreset: string;
   computeMode: ComputeMode;
   presets: PresetConfig[];
@@ -17,18 +21,27 @@ interface LeftControlPanelProps {
   jobs: BatchJobStatus[];
   activeJobId: string | null;
   isSubmitting: boolean;
+  recipe: WorkbenchRecipe;
+  previewPath: string;
+  previewBusy: boolean;
   onChangeInputDir: (value: string) => void;
   onChangeOutputDir: (value: string) => void;
+  onChangeRecursive: (value: boolean) => void;
   onChangePreset: (value: string) => void;
   onChangeComputeMode: (mode: ComputeMode) => void;
   onInspect: () => void;
   onRunBatch: () => void;
   onSelectJob: (jobId: string) => void;
+  onRecipe: (value: WorkbenchRecipe) => void;
+  onResetRecipe: () => void;
+  onPreviewPath: (path: string) => void;
+  onPreview: () => void;
 }
 
 export function LeftControlPanel({
   inputDir,
   outputDir,
+  recursive,
   selectedPreset,
   computeMode,
   presets,
@@ -36,17 +49,22 @@ export function LeftControlPanel({
   jobs,
   activeJobId,
   isSubmitting,
+  recipe,
+  previewPath,
+  previewBusy,
   onChangeInputDir,
   onChangeOutputDir,
+  onChangeRecursive,
   onChangePreset,
   onChangeComputeMode,
   onInspect,
   onRunBatch,
   onSelectJob,
+  onRecipe,
+  onResetRecipe,
+  onPreviewPath,
+  onPreview,
 }: LeftControlPanelProps) {
-  const [showPresetDetails, setShowPresetDetails] = useState(true);
-  const currentPreset = presets.find((p) => p.name === selectedPreset);
-
   return (
     <aside className="panel panel-left">
       <div className="panel-header">
@@ -91,6 +109,14 @@ export function LeftControlPanel({
           />
         </label>
 
+        <div className="edit-checks">
+          <label>
+            <input type="checkbox" checked={recursive}
+              onChange={(event) => onChangeRecursive(event.target.checked)} />
+            Include subfolders
+          </label>
+        </div>
+
         {inspection && (
           <div className="inspection-pill">
             {inspection.exists ? (
@@ -106,44 +132,20 @@ export function LeftControlPanel({
       </section>
 
       <section className="section-card">
-        <div className="section-header-row">
-          <div className="section-label">Preset</div>
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => setShowPresetDetails((prev) => !prev)}
-          >
-            {showPresetDetails ? "Hide details" : "Details"}
-          </button>
-        </div>
-
-        <div className="preset-list">
-          {presets.map((preset) => (
-            <button
-              key={preset.name}
-              type="button"
-              className={`preset-chip ${selectedPreset === preset.name ? "active" : ""}`}
-              onClick={() => onChangePreset(preset.name)}
-            >
-              <div className="preset-chip-title">
-                <span>{preset.display_name}</span>
-                {preset.child_safe && <span className="mini-tag">Child-Safe</span>}
-              </div>
-              {showPresetDetails && (
-                <p className="preset-chip-desc">{preset.description}</p>
-              )}
-            </button>
-          ))}
-        </div>
-
-        {currentPreset && (
-          <div className="strength-summary">
-            <span>Smoothing {Math.round(currentPreset.strengths.skin_smoothing * 100)}%</span>
-            <span>Texture {Math.round(currentPreset.strengths.preserve_texture * 100)}%</span>
-            <span>Liquify Off</span>
-          </div>
-        )}
+        <label className="field">
+          <span>Preset</span>
+          <select aria-label="Preset" value={selectedPreset} onChange={(event) => onChangePreset(event.target.value)}>
+            {presets.map((preset) => <option key={preset.name} value={preset.name}>{preset.display_name}</option>)}
+          </select>
+        </label>
+        <PresetLibrary recipe={recipe} onApply={onRecipe} />
       </section>
+
+      <ColorMatchPanel recipe={recipe} onChange={onRecipe} />
+
+      <EditWorkbench recipe={recipe} onChange={onRecipe} onReset={onResetRecipe}
+        inspection={inspection} previewPath={previewPath} onPreviewPath={onPreviewPath}
+        previewBusy={previewBusy} onPreview={onPreview} />
 
       <section className="section-card">
         <div className="section-label">Compute Provider</div>
@@ -154,7 +156,7 @@ export function LeftControlPanel({
             onClick={() => onChangeComputeMode("local")}
           >
             <Cpu size={14} />
-            <span>Local RTX 2080</span>
+            <span>Local</span>
           </button>
           <button
             type="button"

@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { ExternalLink, Eye, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
+import { ExternalLink, Eye, Focus, Image as ImageIcon, Layers, Sparkles } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
-import type { BatchJobStatus, ImageTaskResult } from "../types/api";
+import type { BatchJobStatus, EditPreview, ImageTaskResult } from "../types/api";
 
 interface CenterViewportProps {
   activeJob: BatchJobStatus | null;
   selectedResult: ImageTaskResult | null;
   editorFeedback: string | null;
+  editPreview: EditPreview | null;
+  onClosePreview: () => void;
   onSelectResult: (result: ImageTaskResult) => void;
   onOpenInPhotoCraft: (targetPath: string) => void;
 }
@@ -15,53 +17,81 @@ export function CenterViewport({
   activeJob,
   selectedResult,
   editorFeedback,
+  editPreview,
+  onClosePreview,
   onSelectResult,
   onOpenInPhotoCraft,
 }: CenterViewportProps) {
-  const [viewMode, setViewMode] = useState<"proof" | "after" | "before">("proof");
+  const [viewMode, setViewMode] = useState<"proof" | "face" | "after" | "before">("proof");
 
   const editorTarget =
     selectedResult?.output_psd_path || selectedResult?.output_export_path || null;
+  const faceProof = selectedResult?.output_detail_proof_path;
+  const activeView = viewMode === "face" && !faceProof ? "proof" : viewMode;
+  const showingBefore = activeView === "before";
 
   const previewPath = (() => {
     if (!selectedResult) return null;
-    if (viewMode === "proof" && selectedResult.output_proof_path) {
+    if (activeView === "face") return faceProof;
+    if (activeView === "proof" && selectedResult.output_proof_path) {
       return selectedResult.output_proof_path;
     }
-    if (viewMode === "before") {
+    if (activeView === "before") {
       return selectedResult.source_path;
     }
     return selectedResult.output_export_path || selectedResult.output_proof_path;
   })();
+  const previewSrc = editPreview
+    ? (showingBefore ? editPreview.before : editPreview.after)
+    : previewPath ? getPreviewUrl(previewPath) : null;
+  const peak = editPreview ? Math.max(...editPreview.histogram, 1) : 1;
 
   return (
     <main className="panel panel-center">
       <header className="viewport-toolbar">
-        <div className="toolbar-group">
+        {editPreview ? (
+          <div className="toolbar-group">
+            <button type="button" className={`tab-btn ${showingBefore ? "active" : ""}`}
+              onClick={() => setViewMode("before")}>Original</button>
+            <button type="button" className={`tab-btn ${!showingBefore ? "active" : ""}`}
+              onClick={() => setViewMode("after")}>Adjusted Preview</button>
+          </div>
+        ) : <div className="toolbar-group">
           <button
             type="button"
-            className={`tab-btn ${viewMode === "proof" ? "active" : ""}`}
+            className={`tab-btn ${activeView === "proof" ? "active" : ""}`}
             onClick={() => setViewMode("proof")}
           >
-            <Eye size={14} /> Before / After Proof
+            <Eye size={14} /> Before / After
           </button>
+          {faceProof && (
+            <button
+              type="button"
+              className={`tab-btn ${activeView === "face" ? "active" : ""}`}
+              onClick={() => setViewMode("face")}
+            >
+              <Focus size={14} /> Face Detail
+            </button>
+          )}
           <button
             type="button"
-            className={`tab-btn ${viewMode === "after" ? "active" : ""}`}
+            className={`tab-btn ${activeView === "after" ? "active" : ""}`}
             onClick={() => setViewMode("after")}
           >
-            <Sparkles size={14} /> Retouched Export
+            <Sparkles size={14} /> Retouched
           </button>
           <button
             type="button"
-            className={`tab-btn ${viewMode === "before" ? "active" : ""}`}
+            className={`tab-btn ${activeView === "before" ? "active" : ""}`}
             onClick={() => setViewMode("before")}
           >
-            <ImageIcon size={14} /> Original Source
+            <ImageIcon size={14} /> Original
           </button>
-        </div>
+        </div>}
 
-        <button
+        {editPreview ? (
+          <button type="button" className="btn btn-secondary" onClick={onClosePreview}>Close Preview</button>
+        ) : <button
           type="button"
           className="btn btn-accent"
           disabled={!editorTarget}
@@ -69,20 +99,26 @@ export function CenterViewport({
         >
           <ExternalLink size={15} />
           <span>Open in PhotoCraft</span>
-        </button>
+        </button>}
       </header>
 
       {editorFeedback && <div className="feedback-banner">{editorFeedback}</div>}
 
       <div className="comparison-stage">
-        {previewPath ? (
+        {previewSrc ? (
           <div className="preview-frame">
             <img
-              src={getPreviewUrl(previewPath)}
+              src={previewSrc}
               alt="Portrait comparison preview"
               className="preview-image"
             />
-            <div className="preview-caption mono">{previewPath}</div>
+            {editPreview ? (
+              !showingBefore && <div className="exposure-histogram" role="img" aria-label="Adjusted luminance histogram">
+                {editPreview.histogram.map((value, index) => (
+                  <span key={index} style={{ height: `${100 * Math.sqrt(value / peak)}%` }} />
+                ))}
+              </div>
+            ) : <div className="preview-caption mono">{previewPath}</div>}
           </div>
         ) : (
           <div className="placeholder-stage">
@@ -107,9 +143,18 @@ export function CenterViewport({
             <div className="layer-summary">
               <div className="artifact-paths">
                 <div>
+                  <span className="key">Status:</span>{" "}
+                  <span className={`status-pill status-${selectedResult.status}`}>{selectedResult.status}</span>
+                </div>
+                <div>
                   <span className="key">Provider:</span>{" "}
                   <span className="mono">{selectedResult.compute_provider || "-"}</span>
                 </div>
+                {selectedResult.color_match_method && <div>
+                  <span className="key">Color match:</span>{" "}
+                  <span className="mono">{selectedResult.color_match_method}</span>
+                </div>}
+                {selectedResult.error && <div className="feedback-banner">{selectedResult.error}</div>}
                 <div>
                   <span className="key">PSD:</span>{" "}
                   <span className="mono">
@@ -155,6 +200,7 @@ export function CenterViewport({
                   >
                     <span className="frame-name">{name}</span>
                     <span className={`status-dot dot-${item.status}`} />
+                    <span className="frame-status">{item.status}</span>
                   </button>
                 );
               })}

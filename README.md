@@ -5,7 +5,7 @@ Non-destructive, AI-assisted batch portrait retouching studio built around **Pho
 ## Core Principles
 
 - **Non-destructive by default**: Original RAW/JPEG files are never overwritten. `PathGuard` strictly refuses in-place writes (`output_dir == input_dir` or writing back to source files) and enforces optional `read_roots` / `write_roots` allowlists.
-- **Identity & child safety**: Built-in presets (`natural_family`, `child_safe`, `backlit_warm`) protect natural facial structure (`allow_liquify=False`, `allow_face_reshape=False`) and keep skin texture realistic.
+- **Identity & child safety**: The built-in presets preserve facial geometry and keep skin texture realistic.
 - **Layered handoff**: Pipelines assemble layered `.psd` documents alongside sRGB `.jpg`/`.png` exports and side-by-side before/after comparison proofs, ready to open directly in PhotoCraft.
 - **Unified Agent & MCP tools**: External MCP clients (Claude Desktop, Cursor, Antigravity, etc.) and the desktop app's native AI agent call the exact same `PortraitTools` service.
 
@@ -63,15 +63,45 @@ Non-destructive, AI-assisted batch portrait retouching studio built around **Pho
 - Node.js `>= 20` and `npm`
 - Rust toolchain (`cargo`) for Tauri 2 native desktop compilation
 
-### Local AI retouching v1
+### Local AI retouching
 
-`LocalComputeProvider` runs entirely on the workstation: MediaPipe FaceMesh supplies 468 landmarks per face, landmark masks exclude eyes, eyebrows, lips, and the hairline, and conservative OpenCV stages handle small blemish candidates, guided skin-frequency balancing, under-eye cleanup, and backlit-face lifting. No facial geometry edits or generative face restoration are performed. `FaceAnalyzer` is the replacement boundary for future segmentation models such as BiSeNet; optional LaMa/IOPaint integration is not required and never triggers a model download.
+`LocalComputeProvider` runs on the workstation. MediaPipe FaceMesh supplies 468 landmarks per face, and OpenCV handles small blemish candidates, skin texture, and light shaping.
+
+**Vivid Portrait** (`vivid_portrait`) is available in the desktop preset picker. It uses bundled MediaPipe person segmentation to deepen the background and cool its blues while protecting the subjects. Each face gets its own light adjustment, with feathered protection near the eyes and a light lip-color adjustment. Pass `--preset vivid_portrait --compute local` to select this look in the CLI.
 
 Each proof-enabled job writes a full before/after proof and, when faces are detected, a native-pixel `proofs/*_face_100.jpg` with a row for each face. These proofs accompany the JPEG/PNG export and optional PhotoCraft PSD.
 
 On large images, a second pass over overlapping crops helps recover small or side-profile faces missed by the full-frame pass. If FaceMesh still cannot locate a face, the job exports the color grade and records that local retouching was skipped.
 
-The pipeline converts embedded ICC profiles and DCF Adobe RGB camera JPEGs to sRGB before processing. Exports and proofs include an sRGB ICC profile.
+The pipeline reads HEIC/HEIF, including HEIC files named `.jpg`. Embedded ICC profiles and DCF Adobe RGB camera JPEGs are converted to sRGB. Exports and proofs include an sRGB ICC profile.
+
+### Editing workbench
+
+Select a photo from the inspected folder and click **Preview** to check an adjustment before running the batch. The workbench includes portrait strengths, exposure and levels, a five-point tone curve, white balance and HSL, sharpening, noise reduction, grain, crop, rotation, and export dimensions. Light and Color can target the whole image, the person matte, or the background. The edited preview includes a luminance histogram.
+
+**Cool Glow Portrait** (`cool_glow_portrait`) combines the Vivid look with restrained facial shadow and blue-gray background adjustments. Save a recipe in **My presets** to apply the same settings to another batch. Recipe JSON can be imported in the desktop or passed to the CLI.
+
+```powershell
+uv run portrait-craft batch D:/Photos/Shoot D:/Exports/Shoot --recipe ./cool-glow.json
+```
+
+JPEG and PNG follow the selected framing and output size. The PSD master retains the full canvas for later edits.
+
+### Batch queue and reference color matching
+
+Run a folder through the complete decode, portrait retouch, color grade, export, PSD, and proof pipeline. Each frame has queued/running/succeeded/failed state; a failed frame is recorded without stopping later frames. The desktop exposes folder inspection, optional recursive scanning, presets, live per-frame status, exports, and proofs. Recursive outputs mirror source subfolders beneath the unified output directory to prevent same-name collisions.
+
+```powershell
+# The output defaults to a sibling folder named SampleShoot_retouched.
+uv run portrait-craft batch D:/Photos/SampleShoot --preset natural_family --recursive
+
+# Match every export to one reference image after retouching and grading.
+uv run portrait-craft batch D:/Photos/SampleShoot D:/Exports/Matched --preset vivid_portrait --reference D:/Photos/Reference/final.jpg --match-strength 0.75 --protect-skin
+```
+
+The desktop **AI Color Match** panel accepts the same reference image, 0–100% strength, optional histogram matching, and skin protection. The engineered baseline uses per-channel LAB Reinhard transfer; histogram matching substitutes a global quantile mapping estimated on a bounded preview sample. Reference statistics are prepared once per job and reused. FaceMesh skin masks protect facial skin with feathered edges, and each output records the reference method in its layer plan and job result.
+
+`ColorMatcher` and `ColorMatchTransform` in `retouch/color_match.py` are the replacement boundary for a future learned AdaInt LUT. The current baseline matches global color statistics, not semantic lighting, local contrast, film grain, subject-specific color grading, or the learned spatially adaptive results of commercial tools such as 像素蛋糕. A future AdaInt implementation, trained LUT weights, and semantic/local reference alignment are intentionally not bundled.
 
 ## Quickstart
 
@@ -149,4 +179,4 @@ To route `compute_mode="cloud"` or `hybrid` stages to a remote inference service
 ## License & Model Weight Separation
 
 - All source code in this repository is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
-- **No non-commercial AI model weights or proprietary binaries are bundled or committed** into this repository. MediaPipe FaceMesh models come from the pinned PyPI package; other local ML backends (such as inpainting, color LUTs, or matting models) remain decoupled behind `ComputeProvider` / `FaceAnalyzer` and optional external runtime manifests (`models/` is git-ignored). Users are responsible for reviewing and complying with the individual licenses of any third-party weights or external tools (`PhotoCraft`, `darktable`) they choose to install locally.
+- **Model assets**. The FaceMesh and person-segmentation models are supplied by the pinned MediaPipe wheel. Optional external models use local manifests in the Git-ignored `models/` directory. Keep proprietary binaries and externally licensed model weights separate and follow the licenses for those tools and weights.

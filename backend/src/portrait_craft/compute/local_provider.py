@@ -23,6 +23,8 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.retouch.engine import LocalRetouchEngine
 from portrait_craft.retouch.face import FaceAnalyzer
+from portrait_craft.retouch.look import apply_vivid_grade
+from portrait_craft.retouch.subject import MediaPipeSubjectMasker
 
 
 @dataclass(slots=True)
@@ -67,6 +69,7 @@ class LocalComputeProvider(ComputeProvider):
     ) -> None:
         self.model_hooks = model_hooks or LocalModelHooks.from_env()
         self.engine = LocalRetouchEngine(face_analyzer=face_analyzer)
+        self.subject_masker = MediaPipeSubjectMasker()
 
     async def healthcheck(self) -> dict[str, Any]:
         module_root = Path(mp.__file__).resolve().parent
@@ -74,6 +77,11 @@ class LocalComputeProvider(ComputeProvider):
             module_root / "modules/face_landmark/face_landmark_front_cpu.binarypb",
             module_root / "modules/face_landmark/face_landmark.tflite",
             module_root / "modules/face_detection/face_detection_short_range.tflite",
+        )
+        subject_root = module_root / "modules/selfie_segmentation"
+        subject_segmentation = (
+            (subject_root / "selfie_segmentation_cpu.binarypb").is_file()
+            and (subject_root / "selfie_segmentation.tflite").is_file()
         )
         models_ready = all(path.is_file() for path in model_paths)
         guided_filter = hasattr(cv2.ximgproc, "guidedFilter")
@@ -87,6 +95,7 @@ class LocalComputeProvider(ComputeProvider):
             "opencv_version": cv2.__version__,
             "guided_filter": guided_filter,
             "face_landmarks": 468,
+            "subject_segmentation": subject_segmentation,
             "models_dir": str(self.model_hooks.models_dir)
             if self.model_hooks.models_dir
             else None,
@@ -94,9 +103,33 @@ class LocalComputeProvider(ComputeProvider):
         }
 
     async def inspect_faces(self, image_path: Path) -> FaceDetectionSummary:
-        array = np.asarray(read_srgb(image_path), dtype=np.uint8)
+        return self.inspect_image(read_srgb(image_path))
+
+    def inspect_image(self, image: Image.Image) -> FaceDetectionSummary:
+        array = np.asarray(image, dtype=np.uint8)
         faces = self.engine.analyze(array)
         return self.engine.summarize(faces, array.shape, provider=self.name)
+
+    def skin_mask(
+        self,
+        image: Image.Image,
+        face_summary: FaceDetectionSummary,
+    ) -> np.ndarray:
+        """Reuse inspected landmarks to build a soft full-frame skin-protection mask."""
+        array = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        if face_summary.faces_detected == 0:
+            return np.zeros(array.shape[:2], dtype=np.float32)
+        if face_summary.landmark_points:
+            faces = self.engine.face_analyzer.from_landmarks(
+                array,
+                face_summary.landmark_points,
+            )
+        else:
+            faces = self.engine.analyze(array)
+        if not faces:
+            return np.zeros(array.shape[:2], dtype=np.float32)
+        mask = np.maximum.reduce([face.skin_mask for face in faces])
+        return mask.astype(np.float32) / 255.0
 
     async def retouch_portrait(
         self,
@@ -113,6 +146,10 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
     ) -> Image.Image:
         rgb = image.convert("RGB")
+        if preset.look == "vivid":
+            pixels = np.asarray(rgb, dtype=np.uint8)
+            return Image.fromarray(apply_vivid_grade(pixels, self.subject_masker.matte(pixels)))
+
         arr = np.asarray(rgb, dtype=np.float32) / 255.0
         strengths = preset.strengths
 

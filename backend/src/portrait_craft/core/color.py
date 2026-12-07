@@ -7,10 +7,12 @@ from pathlib import Path
 
 import numpy as np
 from PIL import ExifTags, Image, ImageCms, ImageOps
+from pillow_heif import register_heif_opener
 
 _SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
 SRGB_ICC = _SRGB_PROFILE.tobytes()
 _ADOBE_RGB_LINEAR = (np.arange(256, dtype=np.float32) / 255.0) ** (563 / 256)
+register_heif_opener(thumbnails=False, decode_threads=3)
 
 
 def _adobe_rgb_to_srgb(image: Image.Image) -> Image.Image:

@@ -9,18 +9,46 @@ import {
   inspectFolder,
   listJobs,
   openInPhotoCraft,
+  previewEdits,
   submitBatchJob,
 } from "./services/client";
+import { fromPreset } from "./services/recipes";
 import type {
   BatchJobStatus,
   ComputeMode,
+  EditPreview,
   FolderInspection,
   HealthReport,
   ImageTaskResult,
   PresetConfig,
+  WorkbenchRecipe,
 } from "./types/api";
 
 const FALLBACK_PRESETS: PresetConfig[] = [
+  {
+    name: "vivid_portrait",
+    display_name: "Vivid Portrait",
+    description: "Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
+    strengths: {
+      skin_smoothing: 0.33,
+      blemish_removal: 0.62,
+      under_eye_cleanup: 0.24,
+      dodge_burn: 0.58,
+      warmth_shift: 0.16,
+      highlight_recovery: 0.25,
+      shadow_lift: 0.28,
+      preserve_texture: 0.96,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    look: "vivid",
+    child_safe: true,
+    export_format: "jpg",
+    export_quality: 95,
+    create_psd: true,
+    create_proof: true,
+    recommended_compute: "local",
+  },
   {
     name: "natural_family",
     display_name: "Natural Family",
@@ -96,7 +124,10 @@ const FALLBACK_PRESETS: PresetConfig[] = [
 export function App() {
   const [inputDir, setInputDir] = useState("D:\\Photos\\SampleShoot");
   const [outputDir, setOutputDir] = useState("D:\\Exports\\SampleShoot_Retouched");
-  const [selectedPreset, setSelectedPreset] = useState("natural_family");
+  const [recursive, setRecursive] = useState(false);
+  const [recipe, setRecipe] = useState(() => fromPreset(
+    FALLBACK_PRESETS.find((preset) => preset.name === "natural_family") ?? FALLBACK_PRESETS[0],
+  ));
   const [computeMode, setComputeMode] = useState<ComputeMode>("local");
   const [presets, setPresets] = useState<PresetConfig[]>(FALLBACK_PRESETS);
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
@@ -107,6 +138,11 @@ export function App() {
   const [health, setHealth] = useState<HealthReport | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [editorFeedback, setEditorFeedback] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState("");
+  const [editPreview, setEditPreview] = useState<EditPreview | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const previewVersion = useRef(0);
+  const inspectionVersion = useRef(0);
   const jobSocketsRef = useRef<Record<string, WebSocket>>({});
 
   const refreshHealth = useCallback(async () => {
@@ -123,7 +159,12 @@ export function App() {
     void refreshHealth();
     void fetchPresets()
       .then((loaded) => {
-        if (loaded.length > 0) setPresets(loaded);
+        if (loaded.length > 0) {
+          setPresets(loaded);
+          setRecipe((current) =>
+            loaded.some((preset) => preset.name === current.preset) ? current : fromPreset(loaded[0]),
+          );
+        }
       })
       .catch(() => {
         // retain fallback preset metadata while offline
@@ -164,25 +205,74 @@ export function App() {
     });
   }, []);
 
+  const discardPreview = () => {
+    previewVersion.current += 1;
+    setEditPreview(null);
+  };
+
+  const changeRecipe = (updated: WorkbenchRecipe) => {
+    setRecipe(updated);
+    discardPreview();
+  };
+
+  const selectPreset = (name: string) => {
+    const selected = presets.find((preset) => preset.name === name);
+    if (selected) changeRecipe(fromPreset(selected));
+  };
+
+  const changeInputDir = (value: string) => {
+    inspectionVersion.current += 1;
+    setInputDir(value);
+    setInspection(null);
+    setPreviewPath("");
+    discardPreview();
+  };
+
   const handleInspect = async () => {
+    const requestId = ++inspectionVersion.current;
     try {
-      const res = await inspectFolder(inputDir);
+      const res = await inspectFolder(inputDir, recursive);
+      if (requestId !== inspectionVersion.current) return;
       setInspection(res);
+      setPreviewPath(res.images[0]?.path || "");
+      discardPreview();
       setEditorFeedback(null);
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Failed to inspect folder");
+      if (requestId === inspectionVersion.current) {
+        setEditorFeedback(err instanceof Error ? err.message : "Failed to inspect folder");
+      }
+    }
+  };
+
+  const previewSource = previewPath || selectedResult?.source_path || "";
+  const handlePreview = async () => {
+    if (!previewSource) return;
+    const requestId = ++previewVersion.current;
+    setPreviewBusy(true);
+    setEditorFeedback(null);
+    try {
+      const preview = await previewEdits(previewSource, recipe);
+      if (requestId === previewVersion.current) setEditPreview(preview);
+    } catch (err) {
+      if (requestId === previewVersion.current) {
+        setEditorFeedback(err instanceof Error ? err.message : "Preview render failed");
+      }
+    } finally {
+      setPreviewBusy(false);
     }
   };
 
   const handleRunBatch = async () => {
     setIsSubmitting(true);
     setEditorFeedback(null);
+    discardPreview();
     try {
       const job = await submitBatchJob({
         input_dir: inputDir,
         output_dir: outputDir,
-        preset: selectedPreset,
+        ...recipe,
         compute_mode: computeMode,
+        recursive,
       });
       upsertJob(job);
       setActiveJobId(job.job_id);
@@ -219,23 +309,33 @@ export function App() {
       <LeftControlPanel
         inputDir={inputDir}
         outputDir={outputDir}
-        selectedPreset={selectedPreset}
+        recursive={recursive}
+        selectedPreset={recipe.preset}
         computeMode={computeMode}
         presets={presets}
         inspection={inspection}
         jobs={jobs}
         activeJobId={activeJobId}
         isSubmitting={isSubmitting}
-        onChangeInputDir={setInputDir}
+        recipe={recipe}
+        previewPath={previewSource}
+        previewBusy={previewBusy}
+        onChangeInputDir={changeInputDir}
         onChangeOutputDir={setOutputDir}
-        onChangePreset={setSelectedPreset}
+        onChangeRecursive={(value) => { setRecursive(value); setInspection(null); discardPreview(); }}
+        onChangePreset={selectPreset}
         onChangeComputeMode={setComputeMode}
         onInspect={() => void handleInspect()}
         onRunBatch={() => void handleRunBatch()}
+        onRecipe={changeRecipe}
+        onResetRecipe={() => selectPreset(recipe.preset)}
+        onPreview={() => void handlePreview()}
+        onPreviewPath={(path) => { setPreviewPath(path); discardPreview(); }}
         onSelectJob={(jobId) => {
           setActiveJobId(jobId);
           const found = jobs.find((j) => j.job_id === jobId);
           setSelectedResult(found?.results[0] || null);
+          discardPreview();
         }}
       />
 
@@ -243,7 +343,9 @@ export function App() {
         activeJob={activeJob}
         selectedResult={selectedResult}
         editorFeedback={editorFeedback}
-        onSelectResult={setSelectedResult}
+        editPreview={editPreview}
+        onClosePreview={discardPreview}
+        onSelectResult={(result) => { setSelectedResult(result); discardPreview(); }}
         onOpenInPhotoCraft={(path) => void handleOpenInPhotoCraft(path)}
       />
 
