@@ -235,7 +235,7 @@ class LocalRetouchEngine:
                 visible=teeth_faces > 0,
                 notes=(
                     f"Visible tooth regions refined on {teeth_faces} face(s); closed or "
-                    "toothless mouths skipped; lips and gingiva excluded; value capped at 238"
+                    "toothless mouths skipped; lips and gingiva excluded; lift capped at 238"
                 ),
             ),
             LayerPlan(

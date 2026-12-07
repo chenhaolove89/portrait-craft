@@ -15,7 +15,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 
-HAIRLINE: tuple[int, ...] = (109, 67, 103, 54, 21, 162, 10, 338, 297, 332)
+HAIRLINE: tuple[int, ...] = (162, 21, 54, 103, 67, 109, 10, 338, 297, 332)
 MOUTH_INNER: tuple[int, ...] = (
     78,
     191,
@@ -38,8 +38,8 @@ MOUTH_INNER: tuple[int, ...] = (
     88,
     95,
 )
-LEFT_IRIS_CENTER = 468
-RIGHT_IRIS_CENTER = 473
+LEFT_IRIS_CENTER = 473
+RIGHT_IRIS_CENTER = 468
 
 
 @dataclass(slots=True)
@@ -245,7 +245,7 @@ def whiten_teeth(
     edited_hsv[:, :, 1] = np.rint(
         np.clip(saturation.astype(np.float32) - saturation_delta, 0, 255)
     ).astype(np.uint8)
-    edited_hsv[:, :, 2] = np.rint(np.clip(original_value + value_delta, 0, 238)).astype(np.uint8)
+    edited_hsv[:, :, 2] = np.rint(np.clip(original_value + value_delta, 0, 255)).astype(np.uint8)
     edited = cv2.cvtColor(edited_hsv, cv2.COLOR_HSV2RGB)
 
     output = image.copy()
@@ -268,9 +268,9 @@ def _iris_disk(
     if not np.any(eye_mask):
         return None
 
-    if len(landmarks) > RIGHT_IRIS_CENTER:
+    iris_indices = sorted({index for edge in iris_connections for index in edge})
+    if len(landmarks) > max(center_index, *iris_indices):
         center = landmarks[center_index]
-        iris_indices = sorted({index for edge in iris_connections for index in edge})
         ring = landmarks[iris_indices]
         radius = float(np.median(np.linalg.norm(ring - center, axis=1)))
     else:

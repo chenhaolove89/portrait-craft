@@ -7,9 +7,11 @@ import numpy as np
 import pytest
 from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
+    FACEMESH_LEFT_EYEBROW,
     FACEMESH_LEFT_IRIS,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
+    FACEMESH_RIGHT_EYEBROW,
     FACEMESH_RIGHT_IRIS,
 )
 
@@ -17,6 +19,7 @@ from portrait_craft.cli.main import _apply_detail_options
 from portrait_craft.core.presets import get_preset, list_presets
 from portrait_craft.retouch.face import FACE_OVAL
 from portrait_craft.retouch.facial_details import (
+    HAIRLINE,
     LEFT_IRIS_CENTER,
     MOUTH_INNER,
     RIGHT_IRIS_CENTER,
@@ -43,14 +46,22 @@ def _landmarks(*, closed_mouth: bool = False) -> np.ndarray:
     landmarks[list(FACE_OVAL), 0] = 120 + np.cos(angles) * 72
     landmarks[list(FACE_OVAL), 1] = 120 + np.sin(angles) * 86
     for connections, center in (
-        (FACEMESH_LEFT_EYE, (88.0, 116.0)),
-        (FACEMESH_RIGHT_EYE, (152.0, 116.0)),
+        (FACEMESH_RIGHT_EYE, (88.0, 116.0)),
+        (FACEMESH_LEFT_EYE, (152.0, 116.0)),
     ):
         indices = sorted({index for edge in connections for index in edge})
         _ellipse(landmarks, indices, center, (15.0, 6.0))
+    for connections, center in (
+        (FACEMESH_RIGHT_EYEBROW, (88.0, 96.0)),
+        (FACEMESH_LEFT_EYEBROW, (152.0, 96.0)),
+    ):
+        indices = sorted({index for edge in connections for index in edge})
+        _ellipse(landmarks, indices, center, (18.0, 4.0))
+    # Use canonical MediaPipe 478-point iris indices directly so swapped module
+    # constants cannot silently pass through a mirrored fixture.
     for connections, center, center_index in (
-        (FACEMESH_LEFT_IRIS, (88.0, 116.0), LEFT_IRIS_CENTER),
-        (FACEMESH_RIGHT_IRIS, (152.0, 116.0), RIGHT_IRIS_CENTER),
+        (FACEMESH_RIGHT_IRIS, (88.0, 116.0), 468),
+        (FACEMESH_LEFT_IRIS, (152.0, 116.0), 473),
     ):
         indices = sorted({index for edge in connections for index in edge} - {center_index})
         _ellipse(landmarks, indices, center, (4.0, 4.0))
@@ -112,6 +123,22 @@ def test_flyaway_cleanup_no_candidate_or_disable_is_pixel_identical() -> None:
     assert not np.any(disabled.mask)
 
 
+def test_flyaway_cleanup_follows_hairline_contour_and_leaves_forehead_chord_untouched() -> None:
+    assert HAIRLINE == (162, 21, 54, 103, 67, 109, 10, 338, 297, 332)
+    image = _portrait(flyaway=True, teeth=False)
+    # Draw an elongated dark forehead mark along the old 162->10 chord.
+    cv2.line(image, (74, 66), (102, 46), (45, 30, 25), 1, cv2.LINE_AA)
+    landmarks = _landmarks()
+
+    result = remove_flyaways(image, landmarks, enabled=True, strength=0.8)
+
+    assert result.candidates >= 1
+    assert np.any(result.mask[34:48, 112:130] > 0)
+    chord_region = (slice(45, 68), slice(72, 104))
+    assert not np.any(result.mask[chord_region])
+    np.testing.assert_array_equal(result.image[chord_region], image[chord_region])
+
+
 def test_teeth_whitening_lifts_and_deyellows_only_visible_teeth() -> None:
     image = _portrait(flyaway=False, teeth=True)
     landmarks = _landmarks()
@@ -128,6 +155,20 @@ def test_teeth_whitening_lifts_and_deyellows_only_visible_teeth() -> None:
     np.testing.assert_array_equal(result.image[164, 120], image[164, 120])
     np.testing.assert_array_equal(result.image[169, 120], image[169, 120])
     np.testing.assert_array_equal(result.image[145, 88], image[145, 88])
+
+
+def test_teeth_whitening_preserves_existing_highlights_above_238() -> None:
+    image = _portrait(flyaway=False, teeth=True)
+    cv2.rectangle(image, (116, 159), (124, 163), (250, 250, 250), -1)
+    landmarks = _landmarks()
+
+    result = whiten_teeth(image, landmarks, enabled=True, strength=0.8)
+
+    assert result.candidates == 1
+    after = cv2.cvtColor(result.image, cv2.COLOR_RGB2HSV)
+    np.testing.assert_array_equal(after[160:163, 117:123, 2], 250)
+    assert int(after[160:163, 109:114, 2].max()) <= 238
+    assert float(after[160:163, 109:114, 2].mean()) > 190.0
 
 
 def test_closed_or_toothless_mouth_and_disabled_whitening_do_not_change_pixels() -> None:
@@ -178,6 +219,35 @@ def test_catchlight_can_be_disabled_completely() -> None:
     result = enhance_catchlights(image, _landmarks(), enabled=False, strength=1.0)
     np.testing.assert_array_equal(result.image, image)
     assert result.candidates == 0
+
+
+def test_catchlight_uses_matching_iris_centers_and_does_not_brighten_sclera() -> None:
+    assert LEFT_IRIS_CENTER == 473
+    assert RIGHT_IRIS_CENTER == 468
+    landmarks = _landmarks()
+    image = _portrait(flyaway=False, teeth=False)
+    for eye_connections in (FACEMESH_RIGHT_EYE, FACEMESH_LEFT_EYE):
+        eye_indices = sorted({index for edge in eye_connections for index in edge})
+        hull = cv2.convexHull(np.rint(landmarks[eye_indices]).astype(np.int32))
+        cv2.fillConvexPoly(image, hull, (215, 215, 215))
+    for center in ((88, 116), (152, 116)):
+        cv2.circle(image, center, 5, (55, 48, 40), -1)
+        cv2.circle(image, (center[0] - 1, center[1] - 1), 1, (250, 250, 250), -1)
+
+    result = enhance_catchlights(image, landmarks, enabled=True, strength=0.8)
+
+    assert result.candidates == 2
+    assert np.any(result.mask[112:121, 84:93] > 0)
+    assert np.any(result.mask[112:121, 148:157] > 0)
+    # Medial sclera inside each eye hull and the inter-eye region must stay untouched.
+    right_medial_sclera = (slice(114, 119), slice(95, 103))
+    left_medial_sclera = (slice(114, 119), slice(137, 145))
+    inter_eye = (slice(110, 123), slice(95, 145))
+    assert not np.any(result.mask[right_medial_sclera])
+    assert not np.any(result.mask[left_medial_sclera])
+    np.testing.assert_array_equal(result.image[right_medial_sclera], image[right_medial_sclera])
+    np.testing.assert_array_equal(result.image[left_medial_sclera], image[left_medial_sclera])
+    np.testing.assert_array_equal(result.image[inter_eye], image[inter_eye])
 
 
 @pytest.mark.parametrize("preset_name", [preset.name for preset in list_presets()])
