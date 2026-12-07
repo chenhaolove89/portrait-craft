@@ -183,6 +183,32 @@ def test_face_mesh_retry_maps_tiles_to_source_and_deduplicates(
     np.testing.assert_allclose(faces[0].landmarks, source_points, atol=1e-4)
 
 
+def test_face_mesh_tiling_keeps_full_frame_face_and_recovers_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = np.zeros((600, 800, 3), dtype=np.uint8)
+    image[:, :, 0] = np.arange(600)[:, None] // 4
+    image[:, :, 1] = np.arange(800)[None, :] // 4
+    first = _synthetic_landmarks() + np.array([280, 180], dtype=np.float32)
+    second = _synthetic_landmarks() + np.array([400, 300], dtype=np.float32)
+
+    def detect(tile: np.ndarray) -> list[np.ndarray]:
+        if tile.shape == image.shape:
+            return [first]
+        top, left = tile[0, 0, :2].astype(int) * 4
+        offset = np.array([left, top], dtype=np.float32)
+        return [first - offset, second - offset]
+
+    analyzer = MediaPipeFaceAnalyzer(detection_max_side=512)
+    monkeypatch.setattr(analyzer, "_detect_landmarks", detect)
+
+    faces = analyzer.analyze(image)
+
+    assert len(faces) == 2
+    np.testing.assert_allclose(faces[0].landmarks, first, atol=1e-4)
+    np.testing.assert_allclose(faces[1].landmarks, second, atol=1e-4)
+
+
 def test_under_eye_lift_stays_inside_skin_mask() -> None:
     image = np.full((240, 240, 3), 110, dtype=np.uint8)
     skin_mask = _skin_mask()

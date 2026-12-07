@@ -242,7 +242,7 @@ class RetouchPipeline:
         # Stage 2: Face & subject inspection
         face_summary = await self._stage_face_inspect(provider, working_path)
         if face_summary.faces_detected == 0:
-            warnings.append("No face detected; skin, blemish, and local lighting stages skipped")
+            warnings.append("No face detected; skin, facial detail, and local lighting stages skipped")
 
         # Stage 3 & 4: Retouch + Color Grade via selected ComputeProvider
         base_image = read_srgb(working_path)

@@ -49,6 +49,21 @@ class DetailAdjustments(BaseModel):
     grain: Unit = 0
 
 
+class FacialDetailModule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    strength: Unit = 0.15
+
+
+class FacialDetailSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    flyaway_removal: FacialDetailModule = Field(default_factory=FacialDetailModule)
+    teeth_whitening: FacialDetailModule = Field(default_factory=FacialDetailModule)
+    catchlight: FacialDetailModule = Field(default_factory=FacialDetailModule)
+
+
 class Framing(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -64,4 +79,5 @@ class EditSettings(BaseModel):
     subject: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background: ColorAdjustments = Field(default_factory=ColorAdjustments)
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
+    facial_details: FacialDetailSettings = Field(default_factory=FacialDetailSettings)
     framing: Framing = Field(default_factory=Framing)

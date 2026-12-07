@@ -162,9 +162,9 @@ class LandmarkSkinMaskBuilder:
 
 
 class MediaPipeFaceAnalyzer(FaceAnalyzer):
-    """Local MediaPipe FaceMesh analyzer producing exactly 468 landmarks per face."""
+    """Local MediaPipe FaceMesh analyzer with optional 478-point iris refinement."""
 
-    name = "mediapipe-facemesh-468"
+    name = "mediapipe-facemesh-478"
 
     def __init__(
         self,
@@ -172,11 +172,14 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         max_faces: int = 5,
         detection_max_side: int = 1024,
         min_detection_confidence: float = 0.5,
+        refine_landmarks: bool = True,
         mask_builder: LandmarkSkinMaskBuilder | None = None,
     ) -> None:
         self.max_faces = max_faces
         self.detection_max_side = detection_max_side
         self.min_detection_confidence = min_detection_confidence
+        self.refine_landmarks = refine_landmarks
+        self.name = f"mediapipe-facemesh-{478 if refine_landmarks else 468}"
         self.mask_builder = mask_builder or LandmarkSkinMaskBuilder()
         self._mesh: SolutionBase | None = None
         self._lock = threading.Lock()
@@ -194,7 +197,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
                 face_mesh._BINARYPB_FILE_PATH,
                 side_inputs={
                     "num_faces": self.max_faces,
-                    "with_attention": False,
+                    "with_attention": self.refine_landmarks,
                     "use_prev_landmarks": False,
                 },
                 calculator_params=self._calculator_params(),
@@ -217,9 +220,10 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
 
         results = self._get_mesh().process(detection_image)
         pixel_scale = np.array([width - 1, height - 1], dtype=np.float32)
+        expected_count = face_mesh.FACEMESH_NUM_LANDMARKS + (10 if self.refine_landmarks else 0)
         groups: list[Landmarks] = []
         for detected in results.multi_face_landmarks or []:
-            if len(detected.landmark) != face_mesh.FACEMESH_NUM_LANDMARKS:
+            if len(detected.landmark) != expected_count:
                 continue
             normalized = np.array(
                 [(point.x, point.y) for point in detected.landmark],
@@ -228,20 +232,29 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             groups.append(normalized * pixel_scale)
         return groups
 
-    def _detect_from_tiles(self, image: RGBImage) -> list[Landmarks]:
-        """Recover faces too small for the full-frame pass and merge tile overlaps."""
+    def _detect_from_tiles(
+        self,
+        image: RGBImage,
+        initial: list[Landmarks] | None = None,
+    ) -> list[Landmarks]:
+        """Recover small faces with overlapping tiles and merge all detections."""
         height, width = image.shape[:2]
-        tile_height, tile_width = max(1, round(height * 0.7)), max(1, round(width * 0.7))
+        tile_height, tile_width = max(1, round(height * 0.45)), max(1, round(width * 0.45))
         groups: list[Landmarks] = []
         boxes: list[tuple[int, int, int, int]] = []
-        for top in (0, height - tile_height):
-            for left in (0, width - tile_width):
+        tops = sorted({0, (height - tile_height) // 2, height - tile_height})
+        lefts = sorted({0, (width - tile_width) // 2, width - tile_width})
+        for top in tops:
+            for left in lefts:
                 tile = image[top : top + tile_height, left : left + tile_width]
                 offset = np.array([left, top], dtype=np.float32)
                 for points in self._detect_landmarks(tile):
                     pixels = points + offset
                     groups.append(pixels)
                     boxes.append(cv2.boundingRect(pixels[list(FACE_OVAL)]))
+        for points in initial or []:
+            groups.append(points)
+            boxes.append(cv2.boundingRect(points[list(FACE_OVAL)]))
 
         kept_indices = cv2.dnn.NMSBoxes(boxes, [1.0] * len(boxes), 0.0, 0.4)
         return [groups[index] for index in kept_indices[: self.max_faces]]
@@ -251,8 +264,8 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             raise ValueError("Face analysis requires an RGB image")
         with self._lock:
             groups = self._detect_landmarks(image)
-            if not groups and max(image.shape[:2]) > self.detection_max_side:
-                groups = self._detect_from_tiles(image)
+            if max(image.shape[:2]) > self.detection_max_side:
+                groups = self._detect_from_tiles(image, initial=groups)
         return [self.mask_builder.build(image.shape, points) for points in groups]
 
     def from_landmarks(
@@ -262,9 +275,12 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
     ) -> list[AnalyzedFace]:
         height, width = image.shape[:2]
         faces: list[AnalyzedFace] = []
+        valid_counts = {face_mesh.FACEMESH_NUM_LANDMARKS}
+        if self.refine_landmarks:
+            valid_counts.add(face_mesh.FACEMESH_NUM_LANDMARKS + 10)
         for normalized in landmark_points:
             points = np.asarray(normalized, dtype=np.float32)
-            if points.shape != (face_mesh.FACEMESH_NUM_LANDMARKS, 2):
+            if points.ndim != 2 or points.shape[1] != 2 or points.shape[0] not in valid_counts:
                 return self.analyze(image)
             pixels = points * np.array([width - 1, height - 1], dtype=np.float32)
             faces.append(self.mask_builder.build(image.shape, pixels))

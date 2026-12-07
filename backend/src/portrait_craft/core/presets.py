@@ -6,11 +6,22 @@ from portrait_craft.core.edit_settings import (
     ColorAdjustments,
     DetailAdjustments,
     EditSettings,
+    FacialDetailModule,
+    FacialDetailSettings,
     HueBand,
 )
 from portrait_craft.core.models import ComputeMode, PresetConfig, RetouchStrengths
 
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
+
+
+def _detail_pack(flyaway_strength: float) -> FacialDetailSettings:
+    return FacialDetailSettings(
+        flyaway_removal=FacialDetailModule(enabled=True, strength=flyaway_strength),
+        teeth_whitening=FacialDetailModule(enabled=False, strength=0.16),
+        catchlight=FacialDetailModule(enabled=False, strength=0.12),
+    )
+
 
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "cool_glow_portrait": PresetConfig(
@@ -37,6 +48,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 },
             ),
             detail=DetailAdjustments(sharpening=0.08, noise_reduction=0.04),
+            facial_details=_detail_pack(0.16),
         ),
     ),
     "vivid_portrait": PresetConfig(
@@ -54,6 +66,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             preserve_texture=0.96,
         ),
         look="vivid",
+        adjustments=EditSettings(facial_details=_detail_pack(0.18)),
     ),
     "natural_family": PresetConfig(
         name="natural_family",
@@ -76,6 +89,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.18)),
     ),
     "child_safe": PresetConfig(
         name="child_safe",
@@ -98,6 +112,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.10)),
     ),
     "backlit_warm": PresetConfig(
         name="backlit_warm",
@@ -120,6 +135,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=True,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.16)),
     ),
 }
 

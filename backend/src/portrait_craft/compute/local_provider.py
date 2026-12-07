@@ -56,7 +56,7 @@ class LocalModelHooks:
 
 
 class LocalComputeProvider(ComputeProvider):
-    """Local 468-landmark FaceMesh pipeline; no cloud API is used by any local stage."""
+    """Local 478-landmark FaceMesh pipeline; no cloud API is used by any local stage."""
 
     name = "local"
     mode = ComputeMode.LOCAL
@@ -76,6 +76,7 @@ class LocalComputeProvider(ComputeProvider):
         model_paths = (
             module_root / "modules/face_landmark/face_landmark_front_cpu.binarypb",
             module_root / "modules/face_landmark/face_landmark.tflite",
+            module_root / "modules/face_landmark/face_landmark_with_attention.tflite",
             module_root / "modules/face_detection/face_detection_short_range.tflite",
         )
         subject_root = module_root / "modules/selfie_segmentation"
@@ -94,7 +95,8 @@ class LocalComputeProvider(ComputeProvider):
             "mediapipe_version": version("mediapipe"),
             "opencv_version": cv2.__version__,
             "guided_filter": guided_filter,
-            "face_landmarks": 468,
+            "face_landmarks": 478 if getattr(self.engine.face_analyzer, "refine_landmarks", False) else 468,
+            "iris_landmarks": getattr(self.engine.face_analyzer, "refine_landmarks", False),
             "subject_segmentation": subject_segmentation,
             "models_dir": str(self.model_hooks.models_dir)
             if self.model_hooks.models_dir

@@ -19,15 +19,27 @@ function neutralEdits(): EditSettings {
   return {
     color: neutralColor(), subject: neutralColor(), background: neutralColor(),
     detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
+    facial_details: {
+      flyaway_removal: { enabled: false, strength: 0.15 },
+      teeth_whitening: { enabled: false, strength: 0.16 },
+      catchlight: { enabled: false, strength: 0.12 },
+    },
     framing: { rotation: 0, flip_horizontal: false, aspect_ratio: "original" },
   };
 }
 
 export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
+  const adjustments = preset.adjustments ? structuredClone(preset.adjustments) : neutralEdits();
+  if (!preset.adjustments) {
+    adjustments.facial_details.flyaway_removal = {
+      enabled: true,
+      strength: preset.name === "child_safe" ? 0.1 : 0.18,
+    };
+  }
   return {
     preset: preset.name,
     strength_overrides: { ...preset.strengths },
-    adjustments: preset.adjustments ? structuredClone(preset.adjustments) : neutralEdits(),
+    adjustments,
     export_format: preset.export_format,
     export_quality: preset.export_quality,
     export_max_edge: preset.export_max_edge ?? null,
@@ -46,7 +58,14 @@ export function loadRecipes(): SavedRecipe[] {
       entry.recipe.strength_overrides && entry.recipe.adjustments,
     ).map((entry) => ({
       ...entry,
-      recipe: { ...entry.recipe, color_match: entry.recipe.color_match ?? null },
+      recipe: {
+        ...entry.recipe,
+        adjustments: {
+          ...entry.recipe.adjustments,
+          facial_details: entry.recipe.adjustments.facial_details ?? neutralEdits().facial_details,
+        },
+        color_match: entry.recipe.color_match ?? null,
+      },
     }));
   } catch {
     return [];

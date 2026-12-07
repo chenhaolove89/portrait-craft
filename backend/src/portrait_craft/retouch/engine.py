@@ -14,6 +14,11 @@ from portrait_craft.retouch.face import (
     MediaPipeFaceAnalyzer,
     RGBImage,
 )
+from portrait_craft.retouch.facial_details import (
+    enhance_catchlights,
+    remove_flyaways,
+    whiten_teeth,
+)
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
@@ -93,7 +98,11 @@ class LocalRetouchEngine:
         strengths = preset.strengths
         vivid = preset.look == "vivid"
         face_light_strength = max(strengths.dodge_burn, strengths.shadow_lift)
+        details = preset.adjustments.facial_details
         candidate_count = 0
+        flyaway_candidates = 0
+        teeth_faces = 0
+        catchlight_eyes = 0
         background_luma = estimate_background_luma(source) if faces and not vivid else 0.0
         for face in faces:
             x0, y0, x1, y1 = face.bounds
@@ -114,6 +123,14 @@ class LocalRetouchEngine:
             if vivid:
                 mask = vivid_skin_mask(crop, mask, local_landmarks)
 
+            flyaways = remove_flyaways(
+                crop,
+                local_landmarks,
+                enabled=details.flyaway_removal.enabled,
+                strength=details.flyaway_removal.strength,
+            )
+            flyaway_candidates += flyaways.candidates
+            crop = flyaways.image
             blemishes = remove_blemishes(
                 crop,
                 mask,
@@ -138,6 +155,22 @@ class LocalRetouchEngine:
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
                 )
+            teeth = whiten_teeth(
+                crop,
+                local_landmarks,
+                enabled=details.teeth_whitening.enabled,
+                strength=details.teeth_whitening.strength,
+            )
+            teeth_faces += teeth.candidates
+            crop = teeth.image
+            catchlights = enhance_catchlights(
+                crop,
+                local_landmarks,
+                enabled=details.catchlight.enabled,
+                strength=details.catchlight.strength,
+            )
+            catchlight_eyes += catchlights.candidates
+            crop = catchlights.image
             output[cy0:cy1, cx0:cx1] = crop
 
         has_faces = bool(faces)
@@ -183,6 +216,36 @@ class LocalRetouchEngine:
                     "Individual face exposure, warm skin tones, and lip color"
                     if vivid
                     else "Feathered landmark masks and low-strength gamma curves"
+                ),
+            ),
+            LayerPlan(
+                name="Hairline Flyaway Cleanup",
+                kind="retouch_detail",
+                opacity=details.flyaway_removal.strength,
+                visible=flyaway_candidates > 0,
+                notes=(
+                    f"{flyaway_candidates} thin dark candidates inside the upper hairline band; "
+                    "outer hairstyle silhouette excluded; cv2 Telea inpaint"
+                ),
+            ),
+            LayerPlan(
+                name="Natural Teeth Whitening",
+                kind="retouch_detail",
+                opacity=details.teeth_whitening.strength,
+                visible=teeth_faces > 0,
+                notes=(
+                    f"Visible tooth regions refined on {teeth_faces} face(s); closed or "
+                    "toothless mouths skipped; lips and gingiva excluded; value capped at 238"
+                ),
+            ),
+            LayerPlan(
+                name="Existing Catchlight Enhancement",
+                kind="retouch_detail",
+                opacity=details.catchlight.strength,
+                visible=catchlight_eyes > 0,
+                notes=(
+                    f"Positive-only local iris lift on {catchlight_eyes} eye(s); original "
+                    "catchlights retained; no eye synthesis and value capped at 244"
                 ),
             ),
             LayerPlan(

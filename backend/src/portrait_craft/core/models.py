@@ -61,6 +61,7 @@ class LayerPlan(BaseModel):
         "raw_developed",
         "retouch_blemish",
         "retouch_skin",
+        "retouch_detail",
         "dodge_burn",
         "color_grade",
     ]

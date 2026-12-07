@@ -2,6 +2,8 @@ import { useState } from "react";
 import type {
   ColorAdjustments,
   DetailAdjustments,
+  FacialDetailModule,
+  FacialDetailSettings,
   FolderInspection,
   Framing,
   Hue,
@@ -42,6 +44,11 @@ const PORTRAIT: RangeSpec<NumberField<RetouchStrengths>>[] = [
   { field: "dodge_burn", label: "Face light", min: 0, max: 1 },
   { field: "warmth_shift", label: "Skin warmth", min: -1, max: 1 },
   { field: "shadow_lift", label: "Shadow lift", min: 0, max: 1 },
+];
+const FACIAL_DETAILS: { field: keyof FacialDetailSettings; label: string }[] = [
+  { field: "flyaway_removal", label: "Flyaway removal" },
+  { field: "teeth_whitening", label: "Teeth whitening" },
+  { field: "catchlight", label: "Catchlight boost" },
 ];
 const DETAIL: RangeSpec<keyof DetailAdjustments>[] = [
   { field: "clarity", label: "Clarity", min: -1, max: 1 },
@@ -104,6 +111,17 @@ export function EditWorkbench({
     onChange({ ...recipe, adjustments: { ...settings, [scope]: { ...color, ...partial } } });
   const updateFraming = (partial: Partial<Framing>) =>
     onChange({ ...recipe, adjustments: { ...settings, framing: { ...settings.framing, ...partial } } });
+  const updateFacial = (field: keyof FacialDetailSettings, partial: Partial<FacialDetailModule>) =>
+    onChange({
+      ...recipe,
+      adjustments: {
+        ...settings,
+        facial_details: {
+          ...settings.facial_details,
+          [field]: { ...settings.facial_details[field], ...partial },
+        },
+      },
+    });
   const updateBand = (key: keyof typeof band, value: number) =>
     updateColor({ hsl: { ...color.hsl, [hue]: { ...band, [key]: value } } });
   const colorSliders = (specs: typeof TONE) => specs.map(({ field, ...range }) => (
@@ -132,12 +150,32 @@ export function EditWorkbench({
         </div>
       )}
 
-      {panel === "Portrait" && PORTRAIT.map(({ field, ...range }) => (
-        <Range key={field} {...range} value={recipe.strength_overrides[field]}
-          onChange={(value) => onChange({
-            ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value },
-          })} />
-      ))}
+      {panel === "Portrait" && (
+        <>
+          {PORTRAIT.map(({ field, ...range }) => (
+            <Range key={field} {...range} value={recipe.strength_overrides[field]}
+              onChange={(value) => onChange({
+                ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value },
+              })} />
+          ))}
+          <details className="edit-details facial-detail-pack" open>
+            <summary>Portrait detail pack</summary>
+            <p className="detail-hint">Landmark-masked, conservative local edits. No face or eye synthesis.</p>
+            {FACIAL_DETAILS.map(({ field, label }) => (
+              <div className="facial-detail-control" key={field}>
+                <label className="detail-toggle">
+                  <input type="checkbox" checked={settings.facial_details[field].enabled}
+                    onChange={(event) => updateFacial(field, { enabled: event.target.checked })} />
+                  <span>{label}</span>
+                </label>
+                <Range label={`${label} strength`} min={0} max={1}
+                  value={settings.facial_details[field].strength}
+                  onChange={(value) => updateFacial(field, { strength: value })} />
+              </div>
+            ))}
+          </details>
+        </>
+      )}
 
       {panel === "Light" && (
         <>

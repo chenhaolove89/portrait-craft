@@ -180,6 +180,16 @@ body,
 }
 .edit-details summary { cursor: pointer; }
 .edit-details[open] > .edit-range { margin-top: 8px; }
+.facial-detail-pack { display: grid; gap: 10px; }
+.facial-detail-control {
+  display: grid;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.detail-toggle { display: flex; align-items: center; gap: 6px; color: var(--text-main); }
+.detail-toggle input { accent-color: var(--accent); margin: 0; }
+.detail-hint { margin: 0; color: var(--text-muted); line-height: 1.4; }
 .hue-swatches { display: flex; gap: 6px; margin: 9px 0; }
 .hue-swatches button {
   width: 21px;

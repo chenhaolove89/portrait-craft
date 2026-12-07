@@ -47,6 +47,17 @@ export interface DetailAdjustments {
   grain: number;
 }
 
+export interface FacialDetailModule {
+  enabled: boolean;
+  strength: number;
+}
+
+export interface FacialDetailSettings {
+  flyaway_removal: FacialDetailModule;
+  teeth_whitening: FacialDetailModule;
+  catchlight: FacialDetailModule;
+}
+
 export interface Framing {
   rotation: 0 | 90 | 180 | 270;
   flip_horizontal: boolean;
@@ -58,6 +69,7 @@ export interface EditSettings {
   subject: ColorAdjustments;
   background: ColorAdjustments;
   detail: DetailAdjustments;
+  facial_details: FacialDetailSettings;
   framing: Framing;
 }
 
@@ -111,6 +123,7 @@ export interface LayerPlan {
     | "raw_developed"
     | "retouch_blemish"
     | "retouch_skin"
+    | "retouch_detail"
     | "dodge_burn"
     | "color_grade";
   blend_mode: string;

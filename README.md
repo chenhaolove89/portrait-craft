@@ -65,7 +65,9 @@ Non-destructive, AI-assisted batch portrait retouching studio built around **Pho
 
 ### Local AI retouching
 
-`LocalComputeProvider` runs on the workstation. MediaPipe FaceMesh supplies 468 landmarks per face, and OpenCV handles small blemish candidates, skin texture, and light shaping.
+`LocalComputeProvider` runs on the workstation. MediaPipe FaceMesh supplies 478 landmarks per face (468 when iris refinement is disabled), and OpenCV handles small blemish candidates, skin texture, and light shaping.
+
+The Portrait detail pack adds independent flyaway-removal, teeth-whitening, and catchlight controls to the workbench and recipe JSON. Built-in presets keep flyaway cleanup conservative and leave teeth whitening and catchlight enhancement off; the CLI can opt in with `--teeth-whitening --teeth-strength 0.16 --catchlight --catchlight-strength 0.12`. Flyaway cleanup is similarly controlled with `--flyaway-removal/--no-flyaway-removal` and `--flyaway-strength`.
 
 **Vivid Portrait** (`vivid_portrait`) is available in the desktop preset picker. It uses bundled MediaPipe person segmentation to deepen the background and cool its blues while protecting the subjects. Each face gets its own light adjustment, with feathered protection near the eyes and a light lip-color adjustment. Pass `--preset vivid_portrait --compute local` to select this look in the CLI.
 
