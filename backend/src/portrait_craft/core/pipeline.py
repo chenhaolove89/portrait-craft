@@ -435,11 +435,29 @@ def _build_face_diagnostics(
     return diagnostics
 
 
+def _fit_axis_with_padding(
+    req0: int,
+    req1: int,
+    axis_limit: int,
+    default_pad: int,
+    max_total: int,
+) -> tuple[int, int]:
+    """Expand a requested axis span by up to default_pad on each side without clipping req0..req1."""
+    span = max(1, req1 - req0)
+    if span >= max_total:
+        return req0, req1
+    pad_budget = min(default_pad * 2, max_total - span)
+    left_pad = min(req0, pad_budget // 2)
+    right_pad = min(axis_limit - req1, pad_budget - left_pad)
+    extra_left = min(req0 - left_pad, pad_budget - left_pad - right_pad)
+    return req0 - left_pad - extra_left, req1 + right_pad
+
+
 def _resolve_framed_roi(
     framed_size: tuple[int, int],
     crop_rect: PreviewCropRect | None,
 ) -> tuple[int, int, int, int]:
-    """Compute a padded native-pixel rectangle inside framed space to cushion pan drags."""
+    """Compute a padded native-pixel rectangle inside framed space without clipping requested bounds."""
     fw, fh = framed_size
     if crop_rect is None:
         rw = min(fw, 1440)
@@ -453,34 +471,19 @@ def _resolve_framed_roi(
     req_x = max(0.0, min(fw - 1.0, crop_rect.x * fw))
     req_y = max(0.0, min(fh - 1.0, crop_rect.y * fh))
 
-    pad_x = min(280.0, max(48.0, req_w * 0.25))
-    pad_y = min(280.0, max(48.0, req_h * 0.25))
+    req_x0 = max(0, int(math.floor(req_x)))
+    req_y0 = max(0, int(math.floor(req_y)))
+    req_x1 = min(fw, int(math.ceil(req_x + req_w)))
+    req_y1 = min(fh, int(math.ceil(req_y + req_h)))
+    if req_x1 <= req_x0:
+        req_x1 = min(fw, req_x0 + 1)
+    if req_y1 <= req_y0:
+        req_y1 = min(fh, req_y0 + 1)
 
-    fx0 = max(0, int(math.floor(req_x - pad_x)))
-    fy0 = max(0, int(math.floor(req_y - pad_y)))
-    fx1 = min(fw, int(math.ceil(req_x + req_w + pad_x)))
-    fy1 = min(fh, int(math.ceil(req_y + req_h + pad_y)))
-
-    # Keep total ROI bounded for fast JPEG Base64 transfer while guaranteeing full viewport coverage.
-    if fx1 - fx0 > _ROI_MAX_EDGE:
-        center_x = req_x + req_w * 0.5
-        half_w = _ROI_MAX_EDGE * 0.5
-        fx0 = max(0, int(round(center_x - half_w)))
-        fx1 = min(fw, fx0 + _ROI_MAX_EDGE)
-        if fx1 - fx0 < _ROI_MAX_EDGE:
-            fx0 = max(0, fx1 - _ROI_MAX_EDGE)
-    if fy1 - fy0 > _ROI_MAX_EDGE:
-        center_y = req_y + req_h * 0.5
-        half_h = _ROI_MAX_EDGE * 0.5
-        fy0 = max(0, int(round(center_y - half_h)))
-        fy1 = min(fh, fy0 + _ROI_MAX_EDGE)
-        if fy1 - fy0 < _ROI_MAX_EDGE:
-            fy0 = max(0, fy1 - _ROI_MAX_EDGE)
-
-    if fx1 <= fx0:
-        fx1 = min(fw, fx0 + 1)
-    if fy1 <= fy0:
-        fy1 = min(fh, fy0 + 1)
+    pad_x = int(math.ceil(min(280.0, max(48.0, req_w * 0.25))))
+    pad_y = int(math.ceil(min(280.0, max(48.0, req_h * 0.25))))
+    fx0, fx1 = _fit_axis_with_padding(req_x0, req_x1, fw, pad_x, _ROI_MAX_EDGE)
+    fy0, fy1 = _fit_axis_with_padding(req_y0, req_y1, fh, pad_y, _ROI_MAX_EDGE)
     return fx0, fy0, fx1, fy1
 
 
@@ -692,36 +695,54 @@ class RetouchPipeline:
                 self._fullres_cache.popitem(last=False)
         return entry
 
-    async def _resolve_color_match(
+    async def resolve_color_match(
         self,
         settings: ColorMatchSettings | None,
+        *,
+        include_write_roots: bool = True,
+        allow_zero_strength: bool = False,
     ) -> PreparedColorMatch | None:
-        if settings is None or not settings.reference_path.strip():
+        """Resolve and decode raster or RAW color-match references using shared path security."""
+        if settings is None:
             return None
-        if is_network_or_device_path(settings.reference_path):
+        raw_ref = settings.reference_path.strip()
+        if raw_ref and is_network_or_device_path(raw_ref):
             raise PathSecurityError(
                 "Network, UNC, and device paths are not permitted for color-match references."
             )
-        if settings.strength <= 0:
+        if not raw_ref:
+            if allow_zero_strength:
+                self.path_guard.validate_read_path(
+                    settings.reference_path,
+                    must_exist=True,
+                    expect_dir=False,
+                    include_write_roots=include_write_roots,
+                )
             return None
-        ref_source = self.path_guard.validate_readable_path(
-            settings.reference_path, must_exist=True, expect_dir=False,
+        if settings.strength <= 0 and not allow_zero_strength:
+            return None
+        ref_source = self.path_guard.validate_read_path(
+            raw_ref,
+            must_exist=True,
+            expect_dir=False,
+            include_write_roots=include_write_roots,
         )
         if ref_source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported reference image format: {ref_source.suffix}")
+        normalized = settings.model_copy(update={"reference_path": str(ref_source)})
         stat = ref_source.stat()
         cache_key = (
             str(ref_source),
             stat.st_mtime_ns,
             stat.st_size,
-            settings.histogram_match,
-            settings.region_match,
+            normalized.histogram_match,
+            normalized.region_match,
         )
         with self._preview_cache_lock:
             cached = self._color_match_cache.get(cache_key)
             if cached is not None:
                 self._color_match_cache.move_to_end(cache_key)
-                return PreparedColorMatch(settings=settings, transform=cached)
+                return PreparedColorMatch(settings=normalized, transform=cached)
 
         if ref_source.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
             with TemporaryDirectory(prefix="portrait-craft-ref-") as directory:
@@ -730,17 +751,25 @@ class RetouchPipeline:
         else:
             reference = read_srgb(ref_source)
         ref_subject = None
-        if settings.region_match:
+        if normalized.region_match:
             ref_sample = reference.copy()
             ref_sample.thumbnail((1024, 1024), Image.Resampling.BILINEAR)
             ref_subject = self.local_compute.subject_masker.matte(np.asarray(ref_sample, dtype=np.uint8))
-        prepared = prepare_color_match(reference, settings, reference_subject=ref_subject)
+        prepared = prepare_color_match(reference, normalized, reference_subject=ref_subject)
         with self._preview_cache_lock:
             self._color_match_cache[cache_key] = prepared.transform
             self._color_match_cache.move_to_end(cache_key)
             while len(self._color_match_cache) > 4:
                 self._color_match_cache.popitem(last=False)
         return prepared
+
+    async def _resolve_color_match(
+        self,
+        settings: ColorMatchSettings | None,
+    ) -> PreparedColorMatch | None:
+        return await self.resolve_color_match(
+            settings, include_write_roots=True, allow_zero_strength=False,
+        )
 
     def _selected_lut(self, preset: PresetConfig) -> CubeLUT | None:
         settings = preset.adjustments.lut

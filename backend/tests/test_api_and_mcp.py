@@ -807,3 +807,116 @@ def test_roi_semantic_mattes_track_reshaped_geometry(tmp_path: Path) -> None:
         assert resp2.status_code == 200
         assert len(subject_masker.seen_images) == 1
         assert len(clothing_segmenter.seen_images) == 1
+
+
+def test_resolve_framed_roi_preserves_requested_viewport_when_limiting_padding() -> None:
+    from portrait_craft.core.models import PreviewCropRect
+    from portrait_craft.core.pipeline import _ROI_MAX_EDGE, _resolve_framed_roi
+
+    # Large viewport exceeding _ROI_MAX_EDGE (e.g. 6000x4000 requesting x=1500..4500) must keep full requested span
+    large_crop = PreviewCropRect(x=0.25, y=0.10, width=0.50, height=0.70)
+    fx0, fy0, fx1, fy1 = _resolve_framed_roi((6000, 4000), large_crop)
+    assert fx0 <= 1500 and fx1 >= 4500
+    assert fx1 - fx0 == 3000
+    assert fy0 <= 400 and fy1 >= 3200
+    assert fy1 - fy0 == 2800
+
+    # Viewport near _ROI_MAX_EDGE (1950px wide) compresses padding cleanly while keeping full requested bounds <= 2200
+    near_cap = PreviewCropRect(x=1000 / 6000, y=500 / 4000, width=1950 / 6000, height=1950 / 4000)
+    nx0, ny0, nx1, ny1 = _resolve_framed_roi((6000, 4000), near_cap)
+    assert nx0 <= 1000 and nx1 >= 2950
+    assert nx1 - nx0 <= _ROI_MAX_EDGE
+    assert ny0 <= 500 and ny1 >= 2450
+    assert ny1 - ny0 <= _ROI_MAX_EDGE
+
+    # Edge-anchored near-cap viewport reallocates unused padding cleanly
+    left_edge = PreviewCropRect(x=10 / 6000, y=10 / 4000, width=2000 / 6000, height=1800 / 4000)
+    lx0, ly0, lx1, ly1 = _resolve_framed_roi((6000, 4000), left_edge)
+    assert lx0 == 0 and lx1 >= 2010 and (lx1 - lx0) <= _ROI_MAX_EDGE
+    assert ly0 == 0 and ly1 >= 1810 and (ly1 - ly0) <= _ROI_MAX_EDGE
+
+
+async def test_raw_color_match_reference_works_across_preview_and_job_export(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.core.models import ColorMatchSettings, SingleRetouchRequest
+    from portrait_craft.core.security import PathSecurityError
+
+    in_dir = tmp_path / "originals"
+    out_dir = tmp_path / "exports"
+    in_dir.mkdir()
+    photo = in_dir / "subject.jpg"
+    Image.new("RGB", (240, 180), (140, 145, 155)).save(photo, format="JPEG")
+
+    raw_ref = in_dir / "warm_film.dng"
+    raw_ref.write_bytes(b"synthetic-dng-reference")
+    developed_ref = tmp_path / "developed_ref.tif"
+    Image.new("RGB", (240, 180), (225, 175, 130)).save(developed_ref, format="TIFF")
+
+    container = create_container(read_roots=[in_dir], write_roots=[out_dir])
+    orig_raw_decode = container.pipeline._stage_raw_decode
+    decoded_refs: list[Path] = []
+
+    async def fake_raw_decode(path: Path, work_dir: Path) -> tuple[Path, Path | None]:
+        if path == raw_ref:
+            assert work_dir.is_dir()
+            decoded_refs.append(path)
+            return developed_ref, None
+        return await orig_raw_decode(path, work_dir)
+
+    monkeypatch.setattr(container.pipeline, "_stage_raw_decode", fake_raw_decode)
+
+    with TestClient(create_app(container=container), client=("127.0.0.1", 50000)) as client:
+        preview_resp = client.post(
+            "/edit/preview",
+            json={
+                "input_path": str(photo),
+                "preset": "natural_portrait",
+                "color_match": {
+                    "reference_path": str(raw_ref),
+                    "strength": 0.85,
+                    "protect_skin": False,
+                    "method": "reinhard",
+                },
+            },
+        )
+        assert preview_resp.status_code == 200
+    assert raw_ref in decoded_refs
+
+    job = await container.job_manager.submit_single(
+        SingleRetouchRequest(
+            input_path=str(photo),
+            output_dir=str(out_dir),
+            preset="natural_portrait",
+            create_psd=False,
+            create_proof=False,
+            color_match=ColorMatchSettings(
+                reference_path=str(raw_ref),
+                strength=0.85,
+                protect_skin=False,
+                method="reinhard",
+            ),
+        )
+    )
+    async for _ in container.job_manager.subscribe(job.job_id):
+        pass
+
+    final = container.job_manager.get_job(job.job_id)
+    assert final.status == "completed"
+    assert final.color_match is not None and final.color_match.reference_path == str(raw_ref)
+    assert any(layer.name == "Reference Color Match" for layer in final.results[0].layers)
+
+    with pytest.raises(PathSecurityError):
+        await container.job_manager.submit_single(
+            SingleRetouchRequest(
+                input_path=str(photo),
+                output_dir=str(out_dir),
+                preset="natural_portrait",
+                color_match=ColorMatchSettings(
+                    reference_path=r"\\attacker\share\ref.dng",
+                    strength=0.85,
+                    method="reinhard",
+                ),
+            )
+        )

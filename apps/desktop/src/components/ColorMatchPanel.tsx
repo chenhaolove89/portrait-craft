@@ -3,6 +3,7 @@ import type { CSSProperties } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Sparkles, X } from "lucide-react";
+import { isNetworkOrDevicePath } from "../services/recipes";
 import type { ColorMatchSettings, WorkbenchRecipe } from "../types/api";
 
 interface ColorMatchPanelProps {
@@ -14,6 +15,12 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
   const match = recipe.color_match;
   const [draftPath, setDraftPath] = useState(match?.reference_path ?? "");
   const [picking, setPicking] = useState(false);
+  const [pathError, setPathError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraftPath(match?.reference_path ?? "");
+    setPathError(null);
+  }, [match?.reference_path]);
 
   useEffect(() => {
     setDraftPath(match?.reference_path ?? "");
@@ -40,11 +47,18 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
 
   const applyPath = (rawPath: string) => {
     const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
-    setDraftPath(cleaned);
     if (!cleaned) {
+      setDraftPath("");
+      setPathError(null);
       if (match) onChange({ ...recipe, color_match: null }, "清除参考仿色");
       return;
     }
+    if (isNetworkOrDevicePath(cleaned)) {
+      setPathError("不支持网络、UNC 或设备路径，请重新选择本地参考照片。");
+      return;
+    }
+    setPathError(null);
+    setDraftPath(cleaned);
     if (cleaned !== match?.reference_path) {
       update({ reference_path: cleaned }, "设置参考仿色图");
     }
@@ -57,7 +71,13 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
         title: "选择参考仿色照片",
         multiple: false,
         directory: false,
-        filters: [{ name: "Images", extensions: ["jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff", "dng", "arw", "cr2", "cr3", "nef"] }],
+        filters: [{
+          name: "Images",
+          extensions: [
+            "jpg", "jpeg", "png", "webp", "heic", "heif", "tif", "tiff",
+            "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2",
+          ],
+        }],
       });
       if (typeof picked === "string" && picked) applyPath(picked);
     } finally {
@@ -119,8 +139,8 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
         >
           <Sparkles size={12} /> 载入并实时预览
         </button>
-        <span className="empty-muted">
-          {match?.reference_path ? "已在实时画布与导出链路中同步生效" : "设置后按回车或点击载入即可实时预览"}
+        <span className={pathError ? "hint-error" : "empty-muted"} role={pathError ? "alert" : undefined}>
+          {pathError ?? (match?.reference_path ? "已在实时画布与导出链路中同步生效" : "设置后按回车或点击载入即可实时预览")}
         </span>
       </div>
 
