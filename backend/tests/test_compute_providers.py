@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -19,6 +20,17 @@ from portrait_craft.compute.cloud_provider import (
 from portrait_craft.compute.local_provider import LocalComputeProvider, LocalModelHooks
 from portrait_craft.core.models import ComputeMode, FaceDetectionSummary
 from portrait_craft.core.presets import get_preset
+from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
+
+
+class _SyntheticFaceAnalyzer(FaceAnalyzer):
+    name = "synthetic-face-analyzer"
+
+    def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+        mask = np.zeros(image.shape[:2], dtype=np.uint8)
+        mask[25:95, 30:90] = 255
+        landmarks = np.tile(np.array([60.0, 60.0], dtype=np.float32), (468, 1))
+        return [AnalyzedFace(landmarks=landmarks, skin_mask=mask, bounds=(30, 25, 90, 95))]
 
 
 def _make_portrait_image(path: Path | None = None) -> Image.Image:
@@ -41,7 +53,10 @@ def _image_to_b64(img: Image.Image) -> str:
 async def test_local_compute_provider_mvp_pipeline(tmp_path: Path) -> None:
     sample_path = tmp_path / "portrait.png"
     img = _make_portrait_image(sample_path)
-    provider = LocalComputeProvider(model_hooks=LocalModelHooks(models_dir=tmp_path / "models"))
+    provider = LocalComputeProvider(
+        model_hooks=LocalModelHooks(models_dir=tmp_path / "models"),
+        face_analyzer=_SyntheticFaceAnalyzer(),
+    )
 
     health = await provider.healthcheck()
     assert health["status"] == "ready"

@@ -16,6 +16,7 @@ target/
 
 # Models & heavy imaging artifacts
 models/
+output/
 *.psd
 *.psb
 *.pcraft

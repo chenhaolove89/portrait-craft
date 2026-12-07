@@ -59,9 +59,19 @@ Non-destructive, AI-assisted batch portrait retouching studio built around **Pho
   - Override with `DARKTABLE_CLI=/path/to/darktable-cli`
 
 ### 2. Runtimes
-- Python `>= 3.12` and [`uv`](https://docs.astral.sh/uv/)
+- Python `3.12` and [`uv`](https://docs.astral.sh/uv/) (the local AI v1 dependency set intentionally targets 3.12)
 - Node.js `>= 20` and `npm`
 - Rust toolchain (`cargo`) for Tauri 2 native desktop compilation
+
+### Local AI retouching v1
+
+`LocalComputeProvider` runs entirely on the workstation: MediaPipe FaceMesh supplies 468 landmarks per face, landmark masks exclude eyes, eyebrows, lips, and the hairline, and conservative OpenCV stages handle small blemish candidates, guided skin-frequency balancing, under-eye cleanup, and backlit-face lifting. No facial geometry edits or generative face restoration are performed. `FaceAnalyzer` is the replacement boundary for future segmentation models such as BiSeNet; optional LaMa/IOPaint integration is not required and never triggers a model download.
+
+Each proof-enabled job writes a full before/after proof and, when faces are detected, a native-pixel `proofs/*_face_100.jpg` with a row for each face. These proofs accompany the JPEG/PNG export and optional PhotoCraft PSD.
+
+On large images, a second pass over overlapping crops helps recover small or side-profile faces missed by the full-frame pass. If FaceMesh still cannot locate a face, the job exports the color grade and records that local retouching was skipped.
+
+The pipeline converts embedded ICC profiles and DCF Adobe RGB camera JPEGs to sRGB before processing. Exports and proofs include an sRGB ICC profile.
 
 ## Quickstart
 
@@ -139,4 +149,4 @@ To route `compute_mode="cloud"` or `hybrid` stages to a remote inference service
 ## License & Model Weight Separation
 
 - All source code in this repository is licensed under the **Apache License 2.0** ([LICENSE](LICENSE)).
-- **No non-commercial AI model weights or proprietary binaries are bundled or committed** into this repository. Local ML backends (such as face landmarking, inpainting, color LUTs, or matting models) are decoupled behind the `ComputeProvider` interface and external runtime manifests/registries (`models/` is git-ignored). Users are responsible for reviewing and complying with the individual licenses of any third-party weights or external tools (`PhotoCraft`, `darktable`) they choose to install locally.
+- **No non-commercial AI model weights or proprietary binaries are bundled or committed** into this repository. MediaPipe FaceMesh models come from the pinned PyPI package; other local ML backends (such as inpainting, color LUTs, or matting models) remain decoupled behind `ComputeProvider` / `FaceAnalyzer` and optional external runtime manifests (`models/` is git-ignored). Users are responsible for reviewing and complying with the individual licenses of any third-party weights or external tools (`PhotoCraft`, `darktable`) they choose to install locally.
