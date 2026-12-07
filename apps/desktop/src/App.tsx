@@ -1338,12 +1338,24 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       }
       const batches = chunkDeliveryItems(preparedItems);
       const consistencyEnabled = sessionToneOverride ?? sessionToneConsistency;
+      const sessionSourcePaths = consistencyEnabled && batches.length > 1
+        ? Array.from(new Set(preparedItems.map((item) => item.input_path)))
+        : undefined;
+      const sessionWhiteningStrength = sessionSourcePaths && sessionSourcePaths.length >= 2
+        ? preparedItems.reduce((sum, item) => {
+          const presetMeta = presets.find((p) => p.name === item.recipe.preset);
+          const rawWhiten = item.recipe.strength_overrides.skin_whitening ?? presetMeta?.strengths.skin_whitening ?? 0;
+          return sum + (presetMeta?.child_safe ? Math.min(0.25, rawWhiten) : rawWhiten);
+        }, 0) / Math.max(1, preparedItems.length)
+        : undefined;
       for (let i = 0; i < batches.length; i += 1) {
         const job = await submitDeliveryJob({
           output_dir: directory,
           items: batches[i],
           compute_mode: computeMode,
           session_tone_consistency: consistencyEnabled,
+          session_source_paths: sessionSourcePaths,
+          session_whitening_strength: sessionWhiteningStrength,
         });
         trackSubmittedJob(job, i === 0);
       }

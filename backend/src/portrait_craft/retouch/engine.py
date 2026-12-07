@@ -321,6 +321,17 @@ class LocalRetouchEngine:
             per_face_dewrinkle = any(
                 (edit.overrides.clothing_dewrinkle is not None) for edit in preset.face_edits
             )
+            if per_face_dewrinkle:
+                if resolved_bodies is None:
+                    resolved_bodies = sorted(
+                        self.analyze_bodies(source),
+                        key=lambda body: body.center_x,
+                    )
+                else:
+                    resolved_bodies = sorted(
+                        resolved_bodies,
+                        key=lambda body: body.center_x,
+                    )
             if per_face_dewrinkle and resolved_bodies:
                 if not associations:
                     associations = associate_bodies_to_faces(resolved_bodies, faces)

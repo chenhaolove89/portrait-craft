@@ -15,6 +15,9 @@ from PIL import Image
 
 from portrait_craft.core.models import (
     BatchRequest,
+    DeliveryItem,
+    DeliveryRequest,
+    ExportRecipe,
     FaceEdit,
     FaceRetouchOverrides,
 )
@@ -249,3 +252,49 @@ async def test_batch_job_applies_session_tone_consistency_end_to_end(tmp_path) -
         - compute_ita_metrics(rgb_to_lab(out_b), face2.skin_mask).l_med
     )
     assert out_gap < raw_gap * 0.75
+
+
+async def test_delivery_job_shares_session_tone_targets_across_chunk_boundary(tmp_path) -> None:
+    src_dir = tmp_path / "src"
+    out_dir = tmp_path / "out"
+    src_dir.mkdir()
+
+    img_bright = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face_bright = _draw_person(img_bright, 130.0, 130.0, variant="narrow_a", exposure_scale=1.08)
+    img_dark = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face_dark = _draw_person(img_dark, 130.0, 130.0, variant="narrow_a", exposure_scale=0.76)
+
+    path_a = src_dir / "a.png"
+    path_b = src_dir / "b.png"
+    Image.fromarray(img_bright).save(path_a)
+    Image.fromarray(img_dark).save(path_b)
+
+    class _MockFaceAnalyzer(FaceAnalyzer):
+        name = "mock-chunk-delivery"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face_bright if float(image[130, 130, 0]) > 195 else face_dark]
+
+    container = create_container(read_roots=[src_dir], write_roots=[out_dir])
+    container.local_compute.engine.face_analyzer = _MockFaceAnalyzer()
+
+    recipe = ExportRecipe(preset="natural_portrait", create_psd=False, create_proof=False)
+    # Submit a trailing 1-item chunk containing only photo B while referencing the full 2-photo session.
+    job = await container.job_manager.submit_delivery(
+        DeliveryRequest(
+            output_dir=str(out_dir),
+            items=[DeliveryItem(input_path=str(path_b), recipe=recipe)],
+            session_tone_consistency=True,
+            session_tone_strength=0.9,
+            session_source_paths=[str(path_a), str(path_b)],
+            session_whitening_strength=0.0,
+        )
+    )
+    finished = await container.job_manager.wait_for_job(job.job_id)
+    assert finished.status == "completed"
+    out_b = np.asarray(Image.open(finished.results[0].output_export_path))
+
+    before_l = compute_ita_metrics(rgb_to_lab(img_dark), face_dark.skin_mask).l_med
+    bright_l = compute_ita_metrics(rgb_to_lab(img_bright), face_bright.skin_mask).l_med
+    after_l = compute_ita_metrics(rgb_to_lab(out_b), face_dark.skin_mask).l_med
+    assert abs(after_l - bright_l) < abs(before_l - bright_l) * 0.78

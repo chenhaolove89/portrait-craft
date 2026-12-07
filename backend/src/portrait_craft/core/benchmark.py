@@ -25,6 +25,7 @@ from portrait_craft.core.presets import resolve_preset
 from portrait_craft.retouch.engine import face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.identity import (
+    SessionIdentityResult,
     SessionPhotoFaces,
     build_session_tone_targets,
     cluster_session_identities,
@@ -311,32 +312,37 @@ async def run_benchmark(
 
     session_targets: dict[str, list[SessionToneTarget]] = {}
     before_photo_identities: list[SessionPhotoFaces] = []
+    before_photo_dims: dict[str, tuple[int, int]] = {}
+    clustered_before: SessionIdentityResult | None = None
     if len(image_paths) >= 2:
         for path in image_paths:
             try:
                 entry = await pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
+                before_photo_dims[str(path)] = (arr.shape[1], arr.shape[0])
                 before_photo_identities.append(
                     extract_photo_identities(str(path), arr, entry.analyzed_faces)
                 )
             except Exception:
                 continue
         if session_tone_consistency and len(before_photo_identities) >= 2:
-            clustered = cluster_session_identities(before_photo_identities)
+            clustered_before = cluster_session_identities(before_photo_identities)
             eff_whiten = (
                 min(0.25, preset.strengths.skin_whitening)
                 if preset.child_safe
                 else preset.strengths.skin_whitening
             )
             session_targets = build_session_tone_targets(
-                clustered,
+                clustered_before,
                 strength=session_tone_strength,
                 min_occurrences=2,
                 whitening_strength=eff_whiten,
             )
 
     results: list[ImageBenchmarkResult] = []
-    after_photo_identities: list[SessionPhotoFaces] = []
+    bench_faces_by_photo: dict[
+        str, tuple[tuple[int, int], list[AnalyzedFace], list[FaceBenchmarkMetrics]]
+    ] = {}
     total_ms = 0.0
 
     for path in image_paths:
@@ -376,9 +382,15 @@ async def run_benchmark(
             total_ms += elapsed_ms
 
             face_metrics = _compute_face_benchmark_metrics(before_arr, after_arr, analyzed_faces)
-            if len(image_paths) >= 2 and analyzed_faces:
-                after_photo_identities.append(
-                    extract_photo_identities(str(path), after_arr, analyzed_faces)
+            if len(image_paths) >= 2 and analyzed_faces and face_metrics:
+                ordered_faces = sorted(
+                    analyzed_faces,
+                    key=lambda item: (item.bounds[0] + item.bounds[2]) / 2,
+                )
+                bench_faces_by_photo[str(path)] = (
+                    (before_arr.shape[1], before_arr.shape[0]),
+                    ordered_faces,
+                    face_metrics,
                 )
 
             mean_pore = (
@@ -435,31 +447,60 @@ async def run_benchmark(
 
     session_summary: SessionConsistencySummary | None = None
     if len(before_photo_identities) >= 2:
-        clustered_before = cluster_session_identities(before_photo_identities)
-        clustered_after = (
-            cluster_session_identities(after_photo_identities)
-            if len(after_photo_identities) >= 2
-            else None
-        )
+        clustered_before = clustered_before or cluster_session_identities(before_photo_identities)
+        before_feats_by_photo = {
+            photo.photo_id: {face.face_index: face for face in photo.faces}
+            for photo in before_photo_identities
+        }
         before_by_pid: dict[str, list[tuple[float, float]]] = {}
-        for items in clustered_before.assignments.values():
-            for item in items:
-                before_by_pid.setdefault(item.person_id, []).append(
-                    (item.skin_metrics.l_med, item.skin_metrics.ita_deg)
-                )
         after_by_pid: dict[str, list[tuple[float, float]]] = {}
-        if clustered_after is not None:
-            for items in clustered_after.assignments.values():
-                for item in items:
-                    after_by_pid.setdefault(item.person_id, []).append(
-                        (item.skin_metrics.l_med, item.skin_metrics.ita_deg)
-                    )
+        for photo_id, items in clustered_before.assignments.items():
+            bench_entry = bench_faces_by_photo.get(photo_id)
+            if bench_entry is None:
+                continue
+            (aw, ah), ordered_faces, metric_list = bench_entry
+            (bw, bh) = before_photo_dims.get(photo_id, (aw, ah))
+            before_feat_map = before_feats_by_photo.get(photo_id, {})
+
+            # Pair each before identity item cleanly to its physical post-edit face metric in the same photo.
+            used_after: set[int] = set()
+            for item in items:
+                matched_idx: int | None = None
+                if len(items) == len(metric_list) and 0 <= item.face_index < len(metric_list):
+                    matched_idx = item.face_index
+                elif before_feat := before_feat_map.get(item.face_index):
+                    bx0, by0, bx1, by1 = before_feat.box
+                    bcx = ((bx0 + bx1) * 0.5) / max(1, bw)
+                    bcy = ((by0 + by1) * 0.5) / max(1, bh)
+                    best_dist = 0.25
+                    for a_idx, a_face in enumerate(ordered_faces):
+                        if a_idx in used_after or a_idx >= len(metric_list):
+                            continue
+                        ax0, ay0, ax1, ay1 = a_face.bounds
+                        acx = ((ax0 + ax1) * 0.5) / max(1, aw)
+                        acy = ((ay0 + ay1) * 0.5) / max(1, ah)
+                        dist = math.hypot(acx - bcx, acy - bcy)
+                        if dist <= best_dist:
+                            best_dist = dist
+                            matched_idx = a_idx
+                if matched_idx is None or matched_idx in used_after:
+                    continue
+                used_after.add(matched_idx)
+                m = metric_list[matched_idx]
+                before_by_pid.setdefault(item.person_id, []).append(
+                    (m.l_med_before, m.ita_deg_before)
+                )
+                after_by_pid.setdefault(item.person_id, []).append(
+                    (m.l_med_after, m.ita_deg_after)
+                )
         person_metrics: list[PersonConsistencyMetrics] = []
         for cluster in clustered_before.clusters:
             if cluster.occurrences < 2:
                 continue
             b_vals = before_by_pid.get(cluster.person_id, [])
-            a_vals = after_by_pid.get(cluster.person_id, b_vals)
+            a_vals = after_by_pid.get(cluster.person_id, [])
+            if len(b_vals) < 2 or len(a_vals) < 2:
+                continue
             b_l = [v[0] for v in b_vals]
             b_ita = [v[1] for v in b_vals]
             a_l = [v[0] for v in a_vals]
@@ -468,13 +509,13 @@ async def run_benchmark(
                 PersonConsistencyMetrics(
                     person_id=cluster.person_id,
                     person_label=cluster.person_label,
-                    occurrences=cluster.occurrences,
-                    l_med_before_std=round(float(np.std(b_l)), 3) if b_l else 0.0,
-                    l_med_after_std=round(float(np.std(a_l)), 3) if a_l else 0.0,
-                    ita_deg_before_std=round(float(np.std(b_ita)), 3) if b_ita else 0.0,
-                    ita_deg_after_std=round(float(np.std(a_ita)), 3) if a_ita else 0.0,
-                    mean_l_med_after=round(float(np.mean(a_l)), 2) if a_l else 0.0,
-                    mean_ita_deg_after=round(float(np.mean(a_ita)), 2) if a_ita else 0.0,
+                    occurrences=len(a_vals),
+                    l_med_before_std=round(float(np.std(b_l)), 3),
+                    l_med_after_std=round(float(np.std(a_l)), 3),
+                    ita_deg_before_std=round(float(np.std(b_ita)), 3),
+                    ita_deg_after_std=round(float(np.std(a_ita)), 3),
+                    mean_l_med_after=round(float(np.mean(a_l)), 2),
+                    mean_ita_deg_after=round(float(np.mean(a_ita)), 2),
                 )
             )
         session_summary = SessionConsistencySummary(

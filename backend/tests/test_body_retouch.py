@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from portrait_craft.core.models import FaceRetouchOverrides, RetouchStrengths
+from portrait_craft.core.models import FaceEdit, FaceRetouchOverrides, RetouchStrengths
 from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.body import (
     apply_body_geometry,
@@ -20,9 +20,16 @@ from portrait_craft.retouch.body import (
 )
 from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
 from portrait_craft.retouch.engine import LocalRetouchEngine
-from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, MediaPipeFaceAnalyzer
+from portrait_craft.retouch.face import (
+    FACE_OVAL,
+    AnalyzedFace,
+    FaceAnalyzer,
+    LandmarkSkinMaskBuilder,
+    MediaPipeFaceAnalyzer,
+)
 from portrait_craft.retouch.pose import (
     POSE_MODEL_PATH,
+    BodyAnalyzer,
     BodyPose,
     MediaPipeBodyAnalyzer,
     associate_bodies_to_faces,
@@ -406,3 +413,72 @@ def test_presets_configure_underarm_and_clothing_dewrinkle_safely() -> None:
         preset = get_preset(conservative_name)
         assert preset.strengths.underarm_cleanup == 0.0
         assert preset.strengths.clothing_dewrinkle == 0.0
+
+
+def test_engine_resolves_bodies_for_per_face_clothing_dewrinkle_when_body_skin_disabled() -> None:
+    image = np.full((340, 520, 3), (45, 55, 70), dtype=np.uint8)
+    left_pose = _pose(-20, 520)  # centered near x=140
+    right_pose = _pose(220, 520)  # centered near x=380
+    # Restrict segmentations/creases cleanly within 340px canvas height.
+    left_pose.segmentation = np.zeros((340, 520), dtype=np.float32)
+    right_pose.segmentation = np.zeros((340, 520), dtype=np.float32)
+    left_pose.segmentation[35:320, 60:220] = 1.0
+    right_pose.segmentation[35:320, 300:460] = 1.0
+
+    clothing_matte = np.zeros((340, 520), dtype=np.float32)
+    clothing_matte[125:290, 95:185] = 1.0
+    clothing_matte[125:290, 335:425] = 1.0
+    xx = np.arange(520, dtype=np.float32)[None, :]
+    shirt_l = np.clip(226.0 + 14.0 * np.sin(xx * 0.16), 175, 250)
+    shirt_rgb = np.repeat(shirt_l[:, :, None], 3, axis=2)
+    shirt_full = np.broadcast_to(shirt_rgb, image.shape).astype(np.uint8)
+    image[clothing_matte > 0.5] = shirt_full[clothing_matte > 0.5]
+
+    def _make_face(cx: float, cy: float) -> AnalyzedFace:
+        lm = np.tile(np.array([cx, cy], dtype=np.float32), (478, 1))
+        angles = np.linspace(-np.pi / 2, 3 * np.pi / 2, len(FACE_OVAL), endpoint=False)
+        lm[list(FACE_OVAL), 0] = cx + np.cos(angles) * 28.0
+        lm[list(FACE_OVAL), 1] = cy + np.sin(angles) * 34.0
+        return LandmarkSkinMaskBuilder().build(image.shape, lm)
+
+    face_l = _make_face(140.0, 65.0)
+    face_r = _make_face(380.0, 65.0)
+
+    class _MockFace(FaceAnalyzer):
+        name = "mock-face"
+
+        def analyze(self, img: np.ndarray) -> list[AnalyzedFace]:
+            return [face_l, face_r]
+
+    class _MockBody(BodyAnalyzer):
+        name = "mock-body"
+
+        def analyze(self, img: np.ndarray) -> list[BodyPose]:
+            return [left_pose, right_pose]
+
+    preset = get_preset("natural_portrait").model_copy(
+        update={
+            "strengths": _strengths(clothing_dewrinkle=0.0, allow_body_reshape=False),
+            "face_edits": [
+                FaceEdit(face_index=0, overrides=FaceRetouchOverrides(clothing_dewrinkle=0.88)),
+            ],
+        }
+    )
+    engine = LocalRetouchEngine(face_analyzer=_MockFace(), body_analyzer=_MockBody())
+    summary = engine.summarize([face_l, face_r], image.shape, provider="test")
+    result = engine.retouch(
+        Image.fromarray(image),
+        preset,
+        summary,
+        faces=[face_l, face_r],
+        bodies=None,
+        clothing_matte=clothing_matte,
+    )
+    edited = np.asarray(result.image)
+
+    left_patch = (slice(150, 260), slice(105, 175))
+    right_patch = (slice(150, 260), slice(345, 415))
+    assert float(np.std(edited[left_patch].astype(float))) < float(
+        np.std(image[left_patch].astype(float))
+    ) * 0.85
+    np.testing.assert_array_equal(edited[right_patch], image[right_patch])

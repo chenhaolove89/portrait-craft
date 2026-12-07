@@ -161,3 +161,55 @@ def test_benchmark_cli_outputs_json_and_enforces_baseline_exit_code(
         ],
     )
     assert fail_res.exit_code == 2
+
+
+async def test_benchmark_preserves_before_identity_assignments_without_reclustering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_dir = tmp_path / "pair"
+    src_dir.mkdir()
+    img1, face1 = _textured_portrait()
+    img2 = np.clip(img1.astype(np.float32) * 0.86, 0, 255).astype(np.uint8)
+    p1 = src_dir / "p1.png"
+    p2 = src_dir / "p2.png"
+    Image.fromarray(img1).save(p1)
+    Image.fromarray(img2).save(p2)
+
+    class _MockFace(FaceAnalyzer):
+        name = "bench-pair-mock"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face1]
+
+    container = create_container(read_roots=[src_dir])
+    container.local_compute.engine.face_analyzer = _MockFace()
+
+    def _forbidden_recluster(*args, **kwargs):
+        raise AssertionError("run_benchmark should reuse before identity assignments instead of reclustering after edits")
+
+    # Verify cluster_session_identities is called only once (for before faces, not twice for before + after).
+    import portrait_craft.core.benchmark as bench_mod
+
+    orig_cluster = bench_mod.cluster_session_identities
+    calls = 0
+
+    def _counted_cluster(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            _forbidden_recluster()
+        return orig_cluster(*args, **kwargs)
+
+    monkeypatch.setattr(bench_mod, "cluster_session_identities", _counted_cluster)
+
+    report = await run_benchmark(
+        container.pipeline,
+        src_dir,
+        preset_name="natural_portrait",
+        session_tone_consistency=True,
+    )
+    assert report.session_consistency is not None
+    assert len(report.session_consistency.persons) == 1
+    assert report.session_consistency.persons[0].occurrences == 2
+    assert calls == 1

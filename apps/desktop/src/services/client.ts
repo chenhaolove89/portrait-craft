@@ -180,6 +180,8 @@ export function submitDeliveryJob(params: {
   compute_mode: ComputeMode;
   session_tone_consistency?: boolean;
   session_tone_strength?: number;
+  session_source_paths?: string[];
+  session_whitening_strength?: number;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/deliveries", {
     method: "POST",
