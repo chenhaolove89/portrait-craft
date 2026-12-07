@@ -257,6 +257,60 @@ def test_engine_and_provider_run_specials_before_float32_neutral_gray() -> None:
     assert rendered.rgb.dtype == np.float32
 
 
+def test_neutral_gray_aligns_with_unwarped_masks_before_face_reshape() -> None:
+    landmarks = _rich_landmarks()
+    face = LandmarkSkinMaskBuilder().build((300, 300, 3), landmarks)
+    # Paint a blotchy skin patch on the cheek and distinct iris pixels inside the right eye.
+    image_u8 = np.full((300, 300, 3), (188, 142, 118), dtype=np.uint8)
+    cv2.circle(image_u8, (150, 172), 20, (140, 102, 84), -1)
+    cv2.circle(image_u8, (112, 134), 6, (40, 70, 160), -1)
+
+    class _SingleFace(FaceAnalyzer):
+        name = "single-face"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face]
+
+    provider = LocalComputeProvider(face_analyzer=_SingleFace(), body_analyzer=StaticBodyAnalyzer())
+    base_preset = get_preset("studio_portrait").model_copy(
+        update={
+            "strengths": RetouchStrengths(
+                blemish_removal=0.0,
+                skin_smoothing=0.0,
+                under_eye_cleanup=0.0,
+                dodge_burn=0.0,
+                shadow_lift=0.0,
+                highlight_recovery=0.0,
+                warmth_shift=0.0,
+                neutral_gray=0.0,
+                allow_face_reshape=True,
+                eye_size=0.9,
+            ),
+        }
+    )
+    gray_and_reshape = base_preset.model_copy(
+        update={"strengths": base_preset.strengths.model_copy(update={"neutral_gray": 0.85})}
+    )
+
+    working = WorkingImage.from_image(Image.fromarray(image_u8))
+    summary = provider.inspect_image(Image.fromarray(image_u8))
+    only_reshape, _ = provider.retouch_precision(working, base_preset, summary)
+    both, layers = provider.retouch_precision(working, gray_and_reshape, summary)
+
+    reshape_layer = next(layer for layer in layers if layer.kind == "face_reshape")
+    assert reshape_layer.visible is True
+    assert reshape_layer.opacity == pytest.approx(0.9)
+
+    # Enlarged eye interior must keep identical warped pixel values because neutral gray
+    # ran against exact pre-warp feature exclusions before applying eye_size warp.
+    eye_region = both.rgb[129:140, 107:118]
+    expected_eye_region = only_reshape.rgb[129:140, 107:118]
+    np.testing.assert_allclose(eye_region, expected_eye_region, atol=5e-4)
+
+    # Cheek blotch outside the eyes is lifted by neutral gray.
+    assert float(both.rgb[172, 150].mean()) > float(only_reshape.rgb[172, 150].mean()) + 0.02
+
+
 async def test_preview_cache_reuses_decoded_analysis_and_invalidates_on_change(tmp_path: Path) -> None:
     calls = 0
 

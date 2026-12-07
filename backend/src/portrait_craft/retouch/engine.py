@@ -181,6 +181,7 @@ class LocalRetouchEngine:
         faces: list[AnalyzedFace] | None = None,
         bodies: list[BodyPose] | None = None,
         mask_preview: MaskPreview | None = None,
+        apply_geometry: bool = True,
     ) -> EngineResult:
         rgb_image = image.convert("RGB")
         source = np.asarray(rgb_image, dtype=np.uint8)
@@ -212,7 +213,7 @@ class LocalRetouchEngine:
                 faces,
                 preset.strengths,
                 overrides,
-                geometry_allowed=not preset.child_safe,
+                geometry_allowed=apply_geometry and not preset.child_safe,
             )
             output = body_result.image
         details = preset.adjustments.facial_details
@@ -338,7 +339,7 @@ class LocalRetouchEngine:
             )
             catchlight_eyes += catchlights.candidates
             crop = catchlights.image
-            if not preset.child_safe:
+            if apply_geometry and not preset.child_safe:
                 crop = apply_face_reshape(crop, local_landmarks, strengths)
             output[cy0:cy1, cx0:cx1] = crop
 
@@ -390,7 +391,7 @@ class LocalRetouchEngine:
             default=0.0,
         )
         reshape_opacity = 0.0
-        if not preset.child_safe:
+        if apply_geometry and not preset.child_safe:
             reshape_opacity = max(
                 (
                     max(
@@ -408,13 +409,17 @@ class LocalRetouchEngine:
             max(s.body_skin_smoothing, s.body_skin_evenness)
             for s in [preset.strengths, *local_strengths]
         )
-        body_reshape_opacity = max(
-            (
-                body_geometry_strength(s)
-                for s in [preset.strengths, *local_strengths]
-                if s.allow_body_reshape
-            ),
-            default=0.0,
+        body_reshape_opacity = (
+            max(
+                (
+                    body_geometry_strength(s)
+                    for s in [preset.strengths, *local_strengths]
+                    if s.allow_body_reshape
+                ),
+                default=0.0,
+            )
+            if apply_geometry and not preset.child_safe
+            else 0.0
         )
         layers = [
             LayerPlan(
@@ -550,3 +555,79 @@ class LocalRetouchEngine:
             layers=layers,
             blemish_candidates=candidate_count,
         )
+
+    def apply_geometry_pass(
+        self,
+        image: Image.Image,
+        preset: PresetConfig,
+        face_summary: FaceDetectionSummary,
+        *,
+        faces: list[AnalyzedFace] | None = None,
+        bodies: list[BodyPose] | None = None,
+    ) -> tuple[Image.Image, int, float, float]:
+        """Apply bounded body/face geometry warps on already-retouched pixels."""
+        rgb_image = image.convert("RGB")
+        if preset.child_safe:
+            return rgb_image, 0, 0.0, 0.0
+        output = np.asarray(rgb_image, dtype=np.uint8).copy()
+        if faces is None:
+            faces = self.restore_faces(output, face_summary)
+        faces = sorted(faces, key=lambda face: (face.bounds[0] + face.bounds[2]) / 2)
+        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+        local_strengths = [
+            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            for local in overrides.values()
+        ]
+        reshaped_bodies = 0
+        body_reshape_opacity = max(
+            (
+                body_geometry_strength(s)
+                for s in [preset.strengths, *local_strengths]
+                if s.allow_body_reshape
+            ),
+            default=0.0,
+        )
+        if body_reshape_opacity > 0:
+            resolved_bodies = self.analyze_bodies(output) if bodies is None else sorted(
+                bodies,
+                key=lambda body: body.center_x,
+            )
+            associations = associate_bodies_to_faces(resolved_bodies, faces)
+            body_result = apply_body_retouch(
+                output,
+                resolved_bodies,
+                associations,
+                faces,
+                preset.strengths,
+                overrides,
+                geometry_allowed=True,
+                skin_allowed=False,
+            )
+            output = body_result.image
+            reshaped_bodies = body_result.reshaped_poses
+
+        face_reshape_opacity = 0.0
+        for face_index, face in enumerate(faces):
+            local_overrides = overrides.get(face_index)
+            strengths = preset.strengths
+            if local_overrides is not None:
+                strengths = strengths.model_copy(
+                    update=local_overrides.model_dump(exclude_none=True),
+                )
+            if not strengths.allow_face_reshape:
+                continue
+            face_reshape_opacity = max(
+                face_reshape_opacity,
+                abs(strengths.eye_size),
+                abs(strengths.nose_width),
+                abs(strengths.mouth_width),
+                strengths.jaw_slim,
+            )
+            cx0, cy0, cx1, cy1 = face_crop_bounds(face, output.shape)
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+            crop = output[cy0:cy1, cx0:cx1].copy()
+            output[cy0:cy1, cx0:cx1] = apply_face_reshape(crop, local_landmarks, strengths)
+
+        return Image.fromarray(output, mode="RGB"), reshaped_bodies, body_reshape_opacity, face_reshape_opacity

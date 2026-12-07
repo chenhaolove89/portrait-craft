@@ -84,6 +84,31 @@ def _skin_layers_requested(preset: PresetConfig) -> bool:
     )
 
 
+def _geometry_requested(preset: PresetConfig) -> bool:
+    if preset.child_safe:
+        return False
+    overrides = [
+        preset.strengths.model_copy(update=edit.overrides.model_dump(exclude_none=True))
+        for edit in preset.face_edits
+    ]
+    for strengths in [preset.strengths, *overrides]:
+        if strengths.allow_face_reshape and (
+            strengths.eye_size or strengths.nose_width or strengths.mouth_width or strengths.jaw_slim
+        ):
+            return True
+        if strengths.allow_body_reshape and (
+            strengths.head_scale
+            or strengths.shoulder_width
+            or strengths.waist_slim
+            or strengths.arm_slim
+            or strengths.hip_width
+            or strengths.leg_slim
+            or strengths.leg_length
+        ):
+            return True
+    return False
+
+
 class LocalComputeProvider(ComputeProvider):
     """Local 478-landmark FaceMesh pipeline; no cloud API is used by any local stage."""
 
@@ -281,14 +306,22 @@ class LocalComputeProvider(ComputeProvider):
         view = image.to_image()
         source = np.asarray(view, dtype=np.uint8)
         resolved_faces = faces if faces is not None else self.engine.restore_faces(source, face_summary)
+        use_skin_layers = _skin_layers_requested(preset)
+        defer_geometry = use_skin_layers and _geometry_requested(preset)
         # Run blemish/flyaway/special cleanup before float32 neutral-gray evening so
-        # temporary blemishes never bleed into the low-frequency soft-light field.
+        # temporary blemishes never bleed into the low-frequency soft-light field, and
+        # defer face/body geometry warps until after skin layers so masks stay aligned.
         result = self.engine.retouch(
-            view, preset, face_summary, faces=resolved_faces, mask_preview=mask_preview,
+            view,
+            preset,
+            face_summary,
+            faces=resolved_faces,
+            mask_preview=mask_preview,
+            apply_geometry=not defer_geometry,
         )
         composited = image.apply_8bit_edit(view, result.image)
         skin_layers: list[LayerPlan] = []
-        if _skin_layers_requested(preset):
+        if use_skin_layers:
             cleaned_source = np.asarray(result.image, dtype=np.uint8)
             composited, skin_layers = self._skin_layers(
                 composited,
@@ -298,6 +331,42 @@ class LocalComputeProvider(ComputeProvider):
                 capture_gray_canvas=capture_gray_canvas,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
+        if defer_geometry:
+            pre_warp_view = composited.to_image()
+            warped_image, reshaped_bodies, body_op, face_op = self.engine.apply_geometry_pass(
+                pre_warp_view,
+                preset,
+                face_summary,
+                faces=resolved_faces,
+            )
+            composited = composited.apply_8bit_edit(pre_warp_view, warped_image)
+            updated_layers: list[LayerPlan] = []
+            for layer in layers:
+                if layer.kind == "body_reshape":
+                    updated_layers.append(
+                        layer.model_copy(
+                            update={
+                                "opacity": round(body_op, 2),
+                                "visible": reshaped_bodies > 0,
+                                "notes": (
+                                    f"{reshaped_bodies} poses locally warped; bounded head, "
+                                    "shoulder, waist, hip, arm and leg proportions; no anatomy synthesis"
+                                ),
+                            }
+                        )
+                    )
+                elif layer.kind == "face_reshape":
+                    updated_layers.append(
+                        layer.model_copy(
+                            update={
+                                "opacity": round(face_op, 2),
+                                "visible": bool(resolved_faces) and face_op > 0,
+                            }
+                        )
+                    )
+                else:
+                    updated_layers.append(layer)
+            layers = updated_layers
         return composited, layers
 
     def color_grade_precision(

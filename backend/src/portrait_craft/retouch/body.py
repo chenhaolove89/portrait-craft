@@ -342,6 +342,7 @@ def apply_body_retouch(
     overrides: dict[int, FaceRetouchOverrides],
     *,
     geometry_allowed: bool,
+    skin_allowed: bool = True,
 ) -> BodyRetouchResult:
     """Resolve body parameters per matched face, falling back to global settings."""
     output = image.copy()
@@ -360,8 +361,9 @@ def apply_body_retouch(
             continue
         face_index = associations.get(body_index)
         face = faces[face_index] if face_index is not None and face_index < len(faces) else None
-        output, changed = apply_body_skin(output, pose, strengths, face)
-        skin_poses += int(changed)
+        if skin_allowed:
+            output, changed = apply_body_skin(output, pose, strengths, face)
+            skin_poses += int(changed)
         if geometry_allowed and strengths.allow_body_reshape:
             before = output
             output = apply_body_geometry(output, pose, strengths)
