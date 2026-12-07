@@ -1,4 +1,5 @@
 import { normalizeLocalLayers } from "./local";
+import { withoutManualEdits } from "./manualRepair";
 import type {
   ColorAdjustments,
   EditSettings,
@@ -64,6 +65,8 @@ function neutralEdits(): EditSettings {
     facial_details: neutralFacialDetails(),
     framing: { rotation: 0, flip_horizontal: false, aspect_ratio: "original" },
     local_adjustments: [],
+    repairs: [],
+    mask_corrections: { skin: [], hairline: [] },
   };
 }
 
@@ -94,6 +97,11 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     ...recipe,
     strength_overrides: {
       ...recipe.strength_overrides,
+      neutral_gray: recipe.strength_overrides.neutral_gray ?? 0,
+      body_skin_tone: recipe.strength_overrides.body_skin_tone ?? 0,
+      shine_removal: recipe.strength_overrides.shine_removal ?? 0,
+      eye_bag_removal: recipe.strength_overrides.eye_bag_removal ?? 0,
+      nasolabial_fold: recipe.strength_overrides.nasolabial_fold ?? 0,
       eye_white: recipe.strength_overrides.eye_white ?? 0,
       teeth_whitening: recipe.strength_overrides.teeth_whitening ?? 0,
       lip_color: recipe.strength_overrides.lip_color ?? 0,
@@ -125,6 +133,11 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
         ...recipe.adjustments.facial_details,
       },
       local_adjustments: normalizeLocalLayers(recipe.adjustments.local_adjustments),
+      repairs: recipe.adjustments.repairs ?? [],
+      mask_corrections: {
+        skin: recipe.adjustments.mask_corrections?.skin ?? [],
+        hairline: recipe.adjustments.mask_corrections?.hairline ?? [],
+      },
     },
     export_bit_depth: recipe.export_bit_depth ?? 8,
     tiff_compression: recipe.tiff_compression ?? "none",
@@ -180,7 +193,7 @@ export function createSavedRecipe(
     created_at: now,
     updated_at: now,
     thumbnail: thumbnail(metadata.thumbnail),
-    recipe: structuredClone(recipe),
+    recipe: structuredClone({ ...recipe, adjustments: withoutManualEdits(recipe.adjustments) }),
   };
 }
 
@@ -265,7 +278,7 @@ export function createRecipeBundle(
       recipe: {
         ...entry.recipe,
         adjustments: {
-          ...entry.recipe.adjustments,
+          ...withoutManualEdits(entry.recipe.adjustments),
           local_adjustments: includeLocalMasks ? entry.recipe.adjustments.local_adjustments : [],
         },
       },

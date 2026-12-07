@@ -1,0 +1,123 @@
+import { describe, expect, it } from "vitest";
+import { buildDeliveryPlan } from "./delivery";
+import { changePhotoSelection } from "./photoSelection";
+import { makeRecipe } from "./testFixtures";
+import { appendHistory, createHistory, syncPhotoHistories, undoPhotoSync } from "./useEditHistory";
+
+const now = "2026-12-07T10:00:00.000Z";
+const paths = ["first", "second", "third", "fourth"];
+
+describe("group retouching", () => {
+  it("uses the current photo as the source while selecting visible ranges and individual targets", () => {
+    const range = changePhotoSelection(null, "first", "third", paths,
+      { shiftKey: true, ctrlKey: false, metaKey: false });
+    expect(range?.paths).toEqual(["first", "second", "third"]);
+    const added = changePhotoSelection(range, "first", "fourth", paths,
+      { shiftKey: false, ctrlKey: true, metaKey: false });
+    expect(added?.paths).toEqual(paths);
+    const removed = changePhotoSelection(added, "first", "second", paths,
+      { shiftKey: false, ctrlKey: false, metaKey: true });
+    expect(removed?.paths).toEqual(["first", "third", "fourth"]);
+    expect(changePhotoSelection(removed, "first", "missing", paths,
+      { shiftKey: false, ctrlKey: true, metaKey: false })).toBe(removed);
+  });
+
+  it("syncs only selected parameters to existing and untouched photos and reverses the batch", () => {
+    const baseline = makeRecipe();
+    const source = makeRecipe(0.7);
+    source.adjustments.color.contrast = 0.6;
+    source.strength_overrides.warmth_shift = 0.45;
+    source.strength_overrides.shadow_lift = 0.5;
+    source.strength_overrides.neutral_gray = 0.35;
+    source.strength_overrides.body_skin_tone = 0.68;
+    source.adjustments.repairs.push({
+      kind: "heal", size: 0.02, feather: 0.2, flow: 0.8, points: [[0.35, 0.26]],
+    });
+    const target = makeRecipe(-0.15);
+    target.adjustments.color.contrast = -0.3;
+    target.adjustments.framing.rotation = 90;
+    target.face_edits = [{ face_index: 0, overrides: { blemish_removal: 0.8 } }];
+    target.adjustments.repairs.push({
+      kind: "clone", size: 0.03, feather: 0.3, flow: 0.8, source: [0.2, 0.3], points: [[0.4, 0.6]],
+    });
+    target.adjustments.mask_corrections.skin.push({
+      mode: "erase", size: 0.03, feather: 0.3, flow: 0.9, points: [[0.45, 0.66]],
+    });
+    const original = { first: createHistory(source, now), second: createHistory(target, now) };
+    const { histories, batch } = syncPhotoHistories(original, {
+      sourcePath: "first", sourceRecipe: source,
+      targets: ["first", "second", "third", "second"],
+      fields: ["exposure", "skin"], defaultRecipe: baseline,
+    }, now);
+    expect(batch?.entries.map((entry) => entry.path)).toEqual(["second", "third"]);
+    expect(histories.first).toBe(original.first);
+    const selected = histories.second.entries[histories.second.index].recipe;
+    const previouslyUntouched = histories.third.entries[histories.third.index].recipe;
+    expect(selected.adjustments.color.exposure).toBe(0.7);
+    expect(selected.adjustments.color.contrast).toBe(-0.3);
+    expect(selected.strength_overrides.warmth_shift).toBe(0.45);
+    expect(selected.strength_overrides.body_skin_tone).toBe(0.68);
+    expect(selected.strength_overrides.neutral_gray).toBe(0);
+    expect(selected.adjustments.repairs).toEqual(target.adjustments.repairs);
+    expect(selected.adjustments.mask_corrections).toEqual(target.adjustments.mask_corrections);
+    expect(selected.face_edits).toEqual(target.face_edits);
+    expect(selected.adjustments.framing.rotation).toBe(90);
+    expect(previouslyUntouched.adjustments).toEqual({
+      ...baseline.adjustments, color: { ...baseline.adjustments.color, exposure: 0.7 },
+    });
+    expect(previouslyUntouched.strength_overrides.shadow_lift).toBe(0.5);
+
+    const editedAfterSync = structuredClone(selected);
+    editedAfterSync.adjustments.color.exposure = 0.35;
+    editedAfterSync.adjustments.color.contrast = -0.45;
+    const withLaterChanges = { ...histories, second: appendHistory(histories.second, editedAfterSync, "Later edits", now) };
+    const undo = undoPhotoSync(withLaterChanges, batch!, now);
+    expect(undo.reverted).toBe(2);
+    const restored = undo.histories.second.entries[undo.histories.second.index].recipe;
+    expect(restored.adjustments.color.exposure).toBe(0.35);
+    expect(restored.adjustments.color.contrast).toBe(-0.45);
+    expect(restored.strength_overrides.warmth_shift).toBe(target.strength_overrides.warmth_shift);
+    expect(restored.strength_overrides.body_skin_tone).toBe(0);
+    expect(restored.adjustments.repairs).toEqual(target.adjustments.repairs);
+    expect(undo.histories.third.entries[undo.histories.third.index].recipe).toEqual(baseline);
+  });
+
+  it("delivers the exact manual selection, including an explicitly chosen photo with a reject flag", () => {
+    const photos = paths.map((path) => ({ path, filename: path, is_raw: false }));
+    const saved = makeRecipe(0.7);
+    const histories = { second: createHistory(saved, now) };
+    const culling = {
+      first: { rating: 5 as const, flag: "keep" as const, updated_at: now },
+      second: { rating: 0 as const, flag: "reject" as const, updated_at: now },
+    };
+    const plan = buildDeliveryPlan(photos, culling, histories, makeRecipe(),
+      "selected", new Set(["second", "third", "not-in-project"]));
+    expect(plan.items.map((item) => item.input_path)).toEqual(["second", "third"]);
+    expect(plan.items[0].recipe.adjustments.color.exposure).toBe(0.7);
+    expect(plan.items[0].flag).toBe("reject");
+    expect(plan.savedRecipes).toBe(1);
+    expect(plan.defaultRecipes).toBe(1);
+  });
+
+  it("syncs specialized portrait retouch sliders (shine, eye bag, nasolabial, neutral gray) under portrait", () => {
+    const baseline = makeRecipe();
+    const source = makeRecipe();
+    source.strength_overrides.shine_removal = 0.55;
+    source.strength_overrides.eye_bag_removal = 0.45;
+    source.strength_overrides.nasolabial_fold = 0.4;
+    source.strength_overrides.neutral_gray = 0.3;
+    const original = { first: createHistory(source, now), second: createHistory(baseline, now) };
+    const { histories } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: source,
+      targets: ["second"],
+      fields: ["portrait"],
+      defaultRecipe: baseline,
+    }, now);
+    const synced = histories.second.entries[histories.second.index].recipe.strength_overrides;
+    expect(synced.shine_removal).toBe(0.55);
+    expect(synced.eye_bag_removal).toBe(0.45);
+    expect(synced.nasolabial_fold).toBe(0.4);
+    expect(synced.neutral_gray).toBe(0.3);
+  });
+});

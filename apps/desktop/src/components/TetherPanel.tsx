@@ -20,22 +20,22 @@ export function TetherPanel({ inputDir, outputDir, session, isStarting, onStart,
   const watching = session?.status === "watching";
   return (
     <details className="delivery-panel tether-panel">
-      <summary><Camera size={14} /> Tethered capture <span>{session ? `${session.captured_count} imported` : "Hot folder"}</span></summary>
-      <label className="field"><span>Camera watch folder</span>
-        <input aria-label="Camera watch folder" value={watchDir} disabled={watching}
+      <summary><Camera size={14} /> 联机拍摄 {session && <span>已导入 {session.captured_count} 张</span>}</summary>
+      <label className="field"><span>相机监视文件夹</span>
+        <input aria-label="相机监视文件夹" value={watchDir} disabled={watching}
           onChange={(event) => setWatchDir(event.target.value)} />
       </label>
-      <label className="field"><span>Verified capture folder (separate from camera files)</span>
-        <input aria-label="Capture folder" value={sessionDir} disabled={watching}
+      <label className="field"><span>拍摄导入文件夹</span>
+        <input aria-label="拍摄导入文件夹" value={sessionDir} disabled={watching}
           onChange={(event) => setSessionDir(event.target.value)} />
       </label>
       <label className="tether-recursive"><input type="checkbox" checked={recursive} disabled={watching}
-        onChange={(event) => setRecursive(event.target.checked)} /> Include subfolders</label>
+        onChange={(event) => setRecursive(event.target.checked)} /> 包含子文件夹</label>
       <div className="delivery-controls">
-        <p className="delivery-note">Point your camera manufacturer's tether software at the watch folder. Only new, stable, decodable RAW/JPEG images are imported; existing files stay untouched.</p>
+        <p className="delivery-note">将相机联机软件的保存路径设为监视文件夹。</p>
         <button type="button" className="btn btn-secondary" disabled={isStarting || (!watching && (!watchDir.trim() || !sessionDir.trim()))}
           onClick={() => watching ? onStop() : onStart(watchDir, sessionDir, recursive)}>
-          {watching ? <Square size={13} /> : <Camera size={13} />}{watching ? "Stop watching" : isStarting ? "Starting..." : "Start watching"}
+          {watching ? <Square size={13} /> : <Camera size={13} />}{watching ? "停止监视" : isStarting ? "正在启动…" : "开始监视"}
         </button>
       </div>
       {session && <div className="delivery-status" role="status">

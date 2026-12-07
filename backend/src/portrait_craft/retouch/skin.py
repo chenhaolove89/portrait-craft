@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 from portrait_craft.retouch.face import Mask, RGBImage
+from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 
 
 @dataclass(slots=True)
@@ -28,6 +29,7 @@ def remove_blemishes(
     *,
     strength: float,
     child_safe: bool,
+    inpainter: OptionalOnnxLamaInpainter | None = None,
 ) -> BlemishResult:
     """Inpaint only small, moderate-contrast color outliers inside eroded skin."""
     empty = np.zeros(image.shape[:2], dtype=np.uint8)
@@ -71,7 +73,11 @@ def remove_blemishes(
     )
     max_area = max(6, int(np.pi * max_radius**2))
     min_area = 2 if face_height < 500 else 3
-    contrast_limit = 48.0 if child_safe else 68.0
+    skin_l_median = float(np.median(lab[:, :, 0][core]))
+    # Adapt the dark-mole floor for deep skin tones while still protecting dark moles on lighter skin.
+    mole_floor = min(28.0, max(12.0, skin_l_median * 0.24))
+    contrast_scale = float(np.clip(skin_l_median / 150.0, 0.72, 1.15))
+    contrast_limit = (48.0 if child_safe else 68.0) * contrast_scale
     accepted: list[tuple[float, int]] = []
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
@@ -81,7 +87,7 @@ def remove_blemishes(
         darkest = float(np.min(lab[:, :, 0][component]))
         local_light = float(np.median(local_lab[:, :, 0][component]))
         contrast = local_light - darkest
-        if darkest < 28.0 or contrast > contrast_limit:
+        if darkest < mole_floor or contrast > contrast_limit:
             continue
         accepted.append((contrast, label))
 
@@ -94,11 +100,16 @@ def remove_blemishes(
     if not selected:
         return BlemishResult(image=image.copy(), candidate_mask=empty, candidate_count=0)
 
-    inpaint_radius = max(1, min(7, round(face_height * 0.003)))
+    inpaint_radius = max(2.0, min(9.0, float(round(face_height * 0.0045))))
     inpaint_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     inpaint_mask = cv2.dilate(candidate_mask, inpaint_kernel)
     inpaint_mask[skin_mask == 0] = 0
-    cleaned = cv2.inpaint(image, inpaint_mask, inpaint_radius, cv2.INPAINT_TELEA)
+    if inpainter is not None:
+        cleaned = inpainter.inpaint(image, inpaint_mask, inpaint_radius, reference_mask=skin_mask)
+    else:
+        cleaned = texture_preserving_inpaint(
+            image, inpaint_mask, inpaint_radius, reference_mask=skin_mask,
+        )
 
     blend = cv2.GaussianBlur(inpaint_mask, (0, 0), 0.65).astype(np.float32) / 255.0
     blend *= skin_mask.astype(np.float32) / 255.0

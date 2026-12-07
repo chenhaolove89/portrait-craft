@@ -30,7 +30,16 @@ def vivid_skin_mask(image: RGBImage, skin_mask: Mask, landmarks: Landmarks) -> M
     """Reduce corrections near the eyes and on cool or reflective features."""
     lab = rgb_to_lab(image)
     light, red, yellow = lab.transpose(2, 0, 1)
-    skin_color = smoothstep(light, 27, 46)
+    core = skin_mask > 180
+    if np.any(core):
+        skin_l_med = float(np.median(light[core]))
+        # Adapt the dark-hair/shadow floor for darker skin tones and backlit portraits
+        # while still rejecting very dark bangs and eyebrows.
+        low_l = float(np.clip(skin_l_med - 24.0, 14.0, 27.0))
+        high_l = float(np.clip(low_l + 19.0, 32.0, 46.0))
+    else:
+        low_l, high_l = 27.0, 46.0
+    skin_color = smoothstep(light, low_l, high_l)
     # Cool outdoor-shade skin keeps warm a* while b* can dip slightly negative;
     # still reject neutral gray/white glare and strongly cool blue reflections.
     skin_color *= smoothstep(red, 0.5, 4.0) * smoothstep(yellow, -10.0, -3.5)

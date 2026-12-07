@@ -7,7 +7,12 @@ const testPreset: PresetConfig = {
   description: "Test defaults",
   strengths: {
     skin_smoothing: 0.2,
+    neutral_gray: 0,
+    body_skin_tone: 0,
     blemish_removal: 0.4,
+    shine_removal: 0,
+    eye_bag_removal: 0,
+    nasolabial_fold: 0,
     under_eye_cleanup: 0.2,
     dodge_burn: 0.2,
     warmth_shift: 0.1,

@@ -16,9 +16,9 @@ import cv2
 import numpy as np
 import tifffile
 from numpy.typing import NDArray
-from PIL import ExifTags, Image, ImageCms
+from PIL import ExifTags, Image, ImageCms, UnidentifiedImageError
 
-from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.color import SRGB_ICC, ensure_heif_registered, read_srgb
 from portrait_craft.core.framing import Frame
 
 FloatRGB = NDArray[np.float32]
@@ -114,23 +114,29 @@ class WorkingImage:
 
 def read_working_srgb(path: Path) -> WorkingImage:
     """Decode 8/16-bit raster data without discarding valid source precision."""
-    with Image.open(path) as opened:
-        icc = opened.info.get("icc_profile")
-        orientation = opened.getexif().get(ExifTags.Base.Orientation, 1)
-        interop_adobe = opened.getexif().get_ifd(ExifTags.IFD.Interop).get(1) == "R03"
-        precision_16 = opened.format in {"TIFF", "PNG"}
+    ensure_heif_registered()
+    try:
+        with Image.open(path) as opened:
+            icc = opened.info.get("icc_profile")
+            exif = opened.getexif()
+            orientation = exif.get(ExifTags.Base.Orientation, 1)
+            interop_adobe = exif.get_ifd(ExifTags.IFD.Interop).get(1) == "R03"
+            opened_format = (opened.format or "").upper()
+    except (UnidentifiedImageError, OSError):
+        return WorkingImage.from_image(read_srgb(path))
 
+    precision_16 = opened_format in {"TIFF", "PNG"}
     # Pillow's RGB CMS transforms are 8-bit; retain them for already 8-bit input,
     # but do not silently quantize 16-bit input during profile conversion.
     if not precision_16:
         return WorkingImage.from_image(read_srgb(path))
 
-    if opened.format == "TIFF":
+    if opened_format == "TIFF":
         array = tifffile.imread(path)
     else:
         array = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if array is None:
-            raise ValueError(f"Could not decode PNG: {path}")
+            return WorkingImage.from_image(read_srgb(path))
         if array.ndim == 3:
             array = cv2.cvtColor(array, cv2.COLOR_BGR2RGB if array.shape[2] == 3 else cv2.COLOR_BGRA2RGBA)
     if array.ndim == 2:
@@ -147,14 +153,19 @@ def read_working_srgb(path: Path) -> WorkingImage:
     else:
         raise ValueError(f"Only 8/16-bit integer RGB working files are supported: {path}")
 
-    if icc and "srgb" not in _profile_name(icc) and "iec 61966" not in _profile_name(icc):
-        if "adobe rgb" in _profile_name(icc):
-            rgb = _adobe_rgb_to_srgb(rgb)
-        else:
-            raise ValueError(
-                "High-depth input needs an sRGB or Adobe RGB matrix profile; "
-                f"unsupported ICC profile in {path.name}."
-            )
+    if icc:
+        try:
+            profile_name = _profile_name(icc)
+        except (ImageCms.PyCMSError, OSError):
+            profile_name = ""
+        if profile_name and "srgb" not in profile_name and "iec 61966" not in profile_name:
+            if "adobe rgb" in profile_name:
+                rgb = _adobe_rgb_to_srgb(rgb)
+            else:
+                raise ValueError(
+                    "High-depth input needs an sRGB or Adobe RGB matrix profile; "
+                    f"unsupported ICC profile in {path.name}."
+                )
     elif interop_adobe:
         rgb = _adobe_rgb_to_srgb(rgb)
     return WorkingImage(np.ascontiguousarray(rgb))

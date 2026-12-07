@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { PackageCheck, ShieldCheck } from "lucide-react";
 import { buildDeliveryPlan } from "../services/delivery";
 import type { DeliveryRule } from "../services/delivery";
@@ -20,7 +19,11 @@ export interface DeliveryPanelProps {
   culling: CullingState;
   histories: Record<string, ImageEditHistory>;
   fallbackRecipe: WorkbenchRecipe;
+  selectedPaths: ReadonlySet<string>;
+  rule: DeliveryRule;
+  onRule: (rule: DeliveryRule) => void;
   isSubmitting: boolean;
+  canExport: boolean;
   job: BatchJobStatus | null;
   verification: DeliveryVerification | null;
   onExport: (items: DeliveryItem[]) => void;
@@ -30,49 +33,48 @@ export interface DeliveryPanelProps {
 }
 
 export function DeliveryPanel({
-  images, culling, histories, fallbackRecipe, isSubmitting, job, verification, onExport, onVerify, onApplyReview, onNotice,
+  images, culling, histories, fallbackRecipe, selectedPaths, rule, onRule,
+  isSubmitting, canExport, job, verification, onExport, onVerify, onApplyReview, onNotice,
 }: DeliveryPanelProps) {
-  const [rule, setRule] = useState<DeliveryRule>("keep");
-  const plan = buildDeliveryPlan(images, culling, histories, fallbackRecipe, rule);
+  const plan = buildDeliveryPlan(images, culling, histories, fallbackRecipe, rule, selectedPaths);
   const deliveryJob = job?.kind === "selection" ? job : null;
   return (
-    <details className="delivery-panel">
-      <summary><PackageCheck size={14} /> Client selection delivery <span>{plan.items.length} selected</span></summary>
+    <section className="inspector-card delivery-selection">
+      <h2 className="inspector-title">按选片导出</h2>
       <div className="delivery-controls">
         <label>
-          <span>Export set (rejected photos excluded)</span>
-          <select aria-label="Delivery selection" value={rule} onChange={(event) => setRule(event.target.value as DeliveryRule)}>
-            <option value="keep">Kept photos</option>
-            <option value="fourPlus">4 stars & up</option>
-            <option value="five">5 stars</option>
-            <option value="all">All except rejected</option>
+          <span>导出范围</span>
+          <select aria-label="导出范围" value={rule} onChange={(event) => onRule(event.target.value as DeliveryRule)}>
+            <option value="selected">当前选中 ({selectedPaths.size} 张)</option>
+            <option value="keep">已保留</option>
+            <option value="fourPlus">四星及以上</option>
+            <option value="five">五星</option>
+            <option value="all">全部（排除淘汰）</option>
           </select>
         </label>
-        <button type="button" className="btn btn-accent" disabled={isSubmitting || plan.items.length === 0 || plan.items.length > 500}
+        <button type="button" className="btn btn-accent" disabled={!canExport || isSubmitting || plan.items.length === 0 || plan.items.length > 500}
           onClick={() => onExport(plan.items)}>
-          <PackageCheck size={14} /> Export {plan.items.length} {plan.items.length === 1 ? "photo" : "photos"}
+          <PackageCheck size={14} /> 导出 {plan.items.length} 张
         </button>
       </div>
       <p className="delivery-note">
-        {plan.savedRecipes} saved {plan.savedRecipes === 1 ? "edit" : "edits"}; {plan.defaultRecipes} use current defaults.
-        Brush masks are included only for photos with their own saved edits.
+        {plan.savedRecipes} 张沿用各自的修图记录，{plan.defaultRecipes} 张采用当前统一参数。
       </p>
-      {plan.items.length > 500 && <p className="delivery-error">Deliver at most 500 photos per job; narrow the selection.</p>}
+      {plan.items.length > 500 && <p className="delivery-error">单次最多导出 500 张，请缩小范围。</p>}
       {deliveryJob && (
         <div className="delivery-status">
-          <span><strong>{deliveryJob.status}</strong> · {deliveryJob.completed_images}/{deliveryJob.total_images} exported</span>
           <button type="button" className="btn btn-secondary" disabled={!deliveryJob.delivery_manifest_path}
-            onClick={onVerify}><ShieldCheck size={13} /> Verify delivered files</button>
+            onClick={onVerify}><ShieldCheck size={13} /> 校验交付文件</button>
           {deliveryJob.delivery_manifest_path && <span className="delivery-manifest mono" title={deliveryJob.delivery_manifest_path}>{deliveryJob.delivery_manifest_path}</span>}
         </div>
       )}
       {verification && deliveryJob?.job_id === verification.job_id && (
         <div className={`delivery-verification ${verification.valid ? "valid" : "invalid"}`} role="status">
-          {verification.valid ? `Verified: ${verification.checked_files} delivered files match their SHA-256 checksums.` :
-            `Verification failed: ${verification.issues.join(" ")}`}
+          {verification.valid ? `已通过 ${verification.checked_files} 个文件的 SHA-256 校验。` :
+            `校验失败。${verification.issues.join(" ")}`}
         </div>
       )}
       <ReviewSharePanel items={plan.items} onApply={onApplyReview} onNotice={onNotice} />
-    </details>
+    </section>
   );
 }

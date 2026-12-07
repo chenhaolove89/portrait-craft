@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,29 @@ from portrait_craft.core.models import LayerPlan
 
 DEFAULT_WINDOWS_CLI = Path(r"C:\Users\陈浩\AppData\Local\Programs\PhotoCraft\photocraft-cli.exe")
 DEFAULT_WINDOWS_GUI = Path(r"C:\Users\陈浩\AppData\Local\Programs\PhotoCraft\photocraft.exe")
+
+_PHOTOCRAFT_BLEND_MODES: dict[str, str] = {
+    "normal": "Normal",
+    "soft light": "SoftLight",
+    "soft light (luma)": "SoftLight",
+    "softlight": "SoftLight",
+    "multiply": "Multiply",
+    "screen": "Screen",
+    "overlay": "Overlay",
+    "luminosity": "Luminosity",
+    "color": "Color",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PsdLayerArtifact:
+    """One rendered intermediate raster placed as an independent PSD layer."""
+
+    path: Path
+    name: str
+    blend_mode: str = "Normal"
+    opacity: float = 1.0
+    visible: bool = True
 
 
 class AdapterExecutionError(RuntimeError):
@@ -251,32 +275,68 @@ class PhotoCraftAdapter:
         output_psd_path: Path,
         layer_plans: Sequence[LayerPlan],
         render_export_path: Path | None = None,
+        extra_layers: Sequence[PsdLayerArtifact] | None = None,
     ) -> dict[str, Any]:
-        """Assemble a non-destructive layered PSD from base + retouched raster via serve RPC."""
+        """Assemble a non-destructive layered PSD from base + stage rasters via serve RPC."""
         output_psd_path.parent.mkdir(parents=True, exist_ok=True)
-        read_roots = list({base_image_path.parent, retouched_image_path.parent})
+        read_roots = {base_image_path.parent, retouched_image_path.parent}
+        for artifact in extra_layers or ():
+            read_roots.add(artifact.path.parent)
 
-        layer_notes = ", ".join(plan.name for plan in layer_plans) or "Retouch Pass"
         requests: list[dict[str, Any]] = [
             {
                 "id": "open_base",
                 "method": "doc.open",
                 "params": {"path": str(base_image_path)},
             },
-            {
-                "id": "place_retouch",
-                "method": "doc.place",
-                "params": {
-                    "path": str(retouched_image_path),
-                    "name": f"Portrait Craft Retouch ({layer_notes})",
-                },
-            },
+        ]
+        if extra_layers:
+            for idx, artifact in enumerate(extra_layers):
+                requests.append(
+                    {
+                        "id": f"place_layer_{idx}",
+                        "method": "doc.place",
+                        "params": {
+                            "path": str(artifact.path),
+                            "name": artifact.name,
+                        },
+                    }
+                )
+                blend = _PHOTOCRAFT_BLEND_MODES.get(artifact.blend_mode.casefold(), "Normal")
+                props: dict[str, Any] = {}
+                if blend != "Normal":
+                    props["blend"] = blend
+                if artifact.opacity < 0.999:
+                    props["opacity"] = round(max(0.0, min(1.0, artifact.opacity)), 3)
+                if not artifact.visible:
+                    props["visible"] = False
+                if props:
+                    requests.append(
+                        {
+                            "id": f"props_layer_{idx}",
+                            "method": "engine.execute",
+                            "params": {"command": "layer.setProps", "params": props},
+                        }
+                    )
+        else:
+            layer_notes = ", ".join(plan.name for plan in layer_plans) or "Retouch Pass"
+            requests.append(
+                {
+                    "id": "place_retouch",
+                    "method": "doc.place",
+                    "params": {
+                        "path": str(retouched_image_path),
+                        "name": f"Portrait Craft Retouch ({layer_notes})",
+                    },
+                }
+            )
+        requests.append(
             {
                 "id": "save_psd",
                 "method": "doc.save",
                 "params": {"path": str(output_psd_path)},
-            },
-        ]
+            }
+        )
         if render_export_path is not None:
             render_export_path.parent.mkdir(parents=True, exist_ok=True)
             requests.append(
@@ -290,12 +350,13 @@ class PhotoCraftAdapter:
 
         responses = await self.serve_rpc(
             requests,
-            read_roots=read_roots,
+            read_roots=list(read_roots),
             write_root=output_psd_path.parent,
         )
         return {
             "psd_path": str(output_psd_path),
             "rpc_steps": len(responses),
+            "placed_layers": len(extra_layers) if extra_layers else 1,
         }
 
     def open_in_photocraft(self, psd_path: Path) -> dict[str, Any]:

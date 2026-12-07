@@ -82,7 +82,19 @@ class JobManager:
         if reference_path.suffix.lower() not in SUPPORTED_RASTER_EXTENSIONS:
             raise ValueError(f"Unsupported reference image format: {reference_path.suffix}")
         normalized = settings.model_copy(update={"reference_path": str(reference_path)})
-        return prepare_color_match(read_srgb(reference_path), normalized)
+        reference_image = read_srgb(reference_path)
+        reference_subject = None
+        if normalized.region_match:
+            import numpy as np
+
+            reference_subject = self.pipeline.local_compute.subject_masker.matte(
+                np.asarray(reference_image, dtype=np.uint8)
+            )
+        return prepare_color_match(
+            reference_image,
+            normalized,
+            reference_subject=reference_subject,
+        )
 
     async def submit_batch(self, request: BatchRequest) -> BatchJobStatus:
         src_dir, dst_dir = self.path_guard.ensure_non_destructive_batch(
@@ -108,6 +120,9 @@ class JobManager:
         image_paths = [Path(item.path) for item in inspection.images]
         if request.max_images is not None:
             image_paths = image_paths[: request.max_images]
+        edits = preset.adjustments
+        if len(image_paths) > 1 and (edits.repairs or edits.mask_corrections.skin or edits.mask_corrections.hairline):
+            raise ValueError("Individual repairs and mask corrections require a recipe for each photo.")
         color_match = self._prepare_color_match(request.color_match)
 
         return self._enqueue(

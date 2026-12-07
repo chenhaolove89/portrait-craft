@@ -1,4 +1,4 @@
-"""Real MediaPipe semantic masks for clothing-only color adjustments."""
+"""Local MediaPipe semantic masks for clothing and exposed body skin."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from numpy.typing import NDArray
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.mediapipe_runtime import task_resources
 
+BODY_SKIN_CLASS_INDEX = 2
 CLOTHING_CLASS_INDEX = 4
 SEMANTIC_CLASS_COUNT = 6
 _MODEL_FILENAME = "selfie_multiclass_256x256.tflite"
@@ -29,13 +30,14 @@ class SemanticMatte:
     clothing: NDArray[np.float32]
     person: NDArray[np.float32]
     clothing_coverage: float
+    body_skin: NDArray[np.float32] | None = None
 
 
 class ClothingSegmenter(Protocol):
     @property
     def available(self) -> bool: ...
 
-    def matte(self, image: RGBImage) -> SemanticMatte: ...
+    def matte(self, image: RGBImage, *, include_body_skin: bool = False) -> SemanticMatte: ...
 
 
 def refine_semantic_matte(
@@ -44,6 +46,7 @@ def refine_semantic_matte(
     category_mask: NDArray[np.uint8],
     *,
     output_size: tuple[int, int] | None = None,
+    include_body_skin: bool = False,
 ) -> SemanticMatte:
     """Refine model probabilities without inventing clothing from body landmarks.
 
@@ -83,12 +86,29 @@ def refine_semantic_matte(
     if destination != size:
         clothing = cv2.resize(clothing, destination, interpolation=cv2.INTER_LINEAR)
         person = cv2.resize(person, destination, interpolation=cv2.INTER_LINEAR)
+    body_skin = None
+    if include_body_skin:
+        body_category = category == BODY_SKIN_CLASS_INDEX
+        confidence = cv2.resize(
+            np.clip(confidence_masks[BODY_SKIN_CLASS_INDEX], 0, 1),
+            size,
+            interpolation=cv2.INTER_LINEAR,
+        )
+        confidence = cv2.GaussianBlur(confidence * body_category, (0, 0), 0.75)
+        body_skin = np.clip((confidence - 0.54) / 0.34, 0.0, 1.0)
+        if destination != size:
+            body_skin = cv2.resize(body_skin, destination, interpolation=cv2.INTER_LINEAR)
+            body_category = cv2.resize(
+                body_category.astype(np.uint8), destination, interpolation=cv2.INTER_NEAREST,
+            ) != 0
+        body_skin *= body_category
     clothing = np.ascontiguousarray(np.clip(clothing, 0, 1), dtype=np.float32)
     person = np.ascontiguousarray(np.clip(person, 0, 1), dtype=np.float32)
     return SemanticMatte(
         clothing=clothing,
         person=person,
         clothing_coverage=float(np.count_nonzero(clothing >= 0.35) / clothing.size),
+        body_skin=body_skin,
     )
 
 
@@ -106,7 +126,7 @@ class MediaPipeClothingSegmenter:
     def available(self) -> bool:
         return self.model_path.is_file()
 
-    def matte(self, image: RGBImage) -> SemanticMatte:
+    def matte(self, image: RGBImage, *, include_body_skin: bool = False) -> SemanticMatte:
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Clothing segmentation expects an RGB uint8 image.")
         if not self.available:
@@ -136,7 +156,8 @@ class MediaPipeClothingSegmenter:
             ).astype(np.float32)
             category = result.category_mask.numpy_view().astype(np.uint8)
         return refine_semantic_matte(
-            thumbnail, confidence, category, output_size=(width, height)
+            thumbnail, confidence, category, output_size=(width, height),
+            include_body_skin=include_body_skin,
         )
 
     def close(self) -> None:

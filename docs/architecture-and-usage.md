@@ -1,0 +1,157 @@
+# Portrait Craft Architecture & User Guide
+
+> 中文说明与英文术语对照的完整技术架构、能力矩阵、开发/运行命令与工程边界指南（与当前代码库 100% 同步）。
+
+## 1. 整体架构（System Architecture）
+
+Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）和 `apps/desktop/`（Tauri 2 + React 18 + TypeScript 桌面工作室工作台）两部分组成：
+
+```text
++------------------------------------------------------------------------------------+
+|                   apps/desktop (Tauri 2 + React 18 + TypeScript)                   |
+|  - 三标签页工作台：图库（Library）/ 精修（Edit）/ 交付（Delivery）                 |
+|  - Tauri 原生壳（src-tauri）：自动检测并拉起本地后端、原生目录选择、工作区状态持久化 |
+|  - 独立客户端网页入口：PublicReviewApp.tsx（/share/{token} 协同选片审核页）           |
++-----------------------------------------+-----------------------+------------------+
+                                          | REST + WebSocket      | External MCP
+                                          v                       v (stdio / http)
++-----------------------------------------+--+         +----------+---------+
+|           backend: FastAPI App             |         | backend: FastMCP   |
+|  app.py + collaboration.py + AgentRunner   |         | server.py (7 tools)|
++-----------------------------------------+--+         +----------+---------+
+                                          |                       |
+                                          +-----------+-----------+
+                                                      v
++------------------------------------------------------------------------------------+
+|                        Unified Tool Registry (`PortraitTools`)                     |
+|  inspect_folder | list_presets | prepare_edit | retouch_batch | get_job_status     |
+|  retouch_single | open_in_editor                                                   |
++-----------------------------------------------------+------------------------------+
+                                                      v
++------------------------------------------------------------------------------------+
+|                       Backend Core (`portrait_craft.core`)                         |
+|  PathGuard | Presets | Pipeline | Precision (float32 / 16-bit) | JobManager        |
+|  DeliveryManifest | TetherManager | ProjectSnapshots | ReviewShares | Collaboration|
+|  LutLibrary | EditIntents (离线意图解析) | OriginalStorage (Local / S3)          |
++--------------------------+---------------------------------------+-----------------+
+                           |                                       |
+                           v                                       v
++--------------------------+-----------------+   +-----------------+-----------------+
+|    ComputeProvider (`compute/`)            |   |    Tool Adapters (`adapters/`)    |
+|  - LocalComputeProvider:                   |   |  - PhotoCraftAdapter:             |
+|    MediaPipe FaceMesh (478pt) / Pose /     |   |    photocraft-cli serve JSON-RPC  |
+|    Selfie Multiclass + OpenCV + float32    |   |    组装多阶段非破坏 PSD & 拉起 GUI |
+|    + 可选 ONNX Hooks (LaMa / BiRefNet)     |   |  - DarktableAdapter:              |
+|  - CloudComputeProvider:                   |   |    darktable-cli RAW -> 16-bit TIF |
+|    HTTPS JSON 远程推理客户端（可重试）      |   |  - LightCraftAdapter (预留探测接口) |
++--------------------------------------------+   +-----------------------------------+
+```
+
+## 2. 目录与核心模块清单
+
+### 2.1 Backend (`backend/src/portrait_craft/`)
+
+| 子包 | 关键模块 | 职责说明 |
+| :--- | :--- | :--- |
+| `core/` | `color.py`, `precision.py`, `framing.py` | 基于魔数与容器头的跨格式读取（含扩展名误标为 `.jpg` 的 HEIC/TIFF、损坏 ICC 安全回退）、ICC 转 sRGB / DCF Adobe RGB 转换、float32 高精度 `WorkingImage`、8/16-bit PNG/TIFF（None/LZW/Deflate）及 JPEG 导出、构图裁切旋转翻转。 |
+| `core/` | `models.py`, `edit_settings.py`, `presets.py` | Pydantic v2 领域模型、`RetouchStrengths`、`FaceEdit`（0–31 稳定从左至右分人覆盖）、6 套内置预设及 `child_safe` 硬约束（禁止液化/塑形、磨皮上限 0.35）。 |
+| `core/` | `pipeline.py`, `jobs.py`, `luts.py`, `edit_intents.py` | 18 类 `LayerPlan` 渲染管线、交互预览 LRU 缓存（`_PreviewCacheEntry`）、批量/单张/按选片交付队列、`.cube` 3D LUT 本地资产库、中英文离线意图解析（无需外网 LLM 即可解析自然语言调节指令）。 |
+| `core/` | `delivery.py`, `tether.py`, `projects.py`, `review_shares.py` | SHA-256 交付清单生成与逐文件完整性校验、联机拍摄热文件夹监控（稳定轮询 + 解码验证 + 哈希防损导入）、项目快照保存与恢复、客户协同选片分享链接。 |
+| `core/` | `collaboration.py`, `original_storage.py`, `security.py` | SQLite（WAL）多账号与项目权限（owner/editor/viewer）、基于文件 SHA-256 的原图指纹匹配、本地私有目录与 S3 兼容存储（`boto3`）、`PathGuard` 原图防覆写与读写白名单边界、`X-Review-Admin-Token` 与 WebSocket 鉴权。 |
+| `retouch/` | `face.py`, `skin.py`, `portrait_specials.py`, `skin_layers.py` | MediaPipe 478 点人脸检测（含大图分块重检侧脸/小脸）、皮肤保护蒙版、自动小瑕疵祛除（保护深色痣）、专项人像精修（频域分离祛油光、泪沟眼袋与黑眼圈中和、法令纹阴影柔化）、原生分辨率中性灰匀肤（`Soft Light`）与全身肤色统一。 |
+| `retouch/` | `inpaint.py`, `matting.py`, `facial_details.py`, `lighting.py`, `look.py` | 纹理保留修补 `texture_preserving_inpaint` + 可选 ONNX LaMa 钩子、可选 ONNX BiRefNet/MODNet 抠图钩子、保守细节包（碎发清理、可见牙齿提亮、已有眼神光增强）、头歪斜角自适应眼下提亮、`vivid` 前景感知立体修容与背景冷调。 |
+| `retouch/` | `features.py`, `geometry.py`, `body.py`, `pose.py`, `clothing.py` | 眼白/润唇/眉毛清晰度、面部液化与五官塑形、MediaPipe Pose 身体磨皮/匀肤/美体塑形、Selfie Multiclass 衣物语义分割。 |
+| `retouch/` | `adjustments.py`, `color_match.py`, `local_masks.py`, `manual_repair.py`, `brush.py` | 全局/主体/背景/衣物四分区调色（白平衡、曝光、黑/白点、伽马、5 点曲线、8 色相 HSL、背景虚化）、3D LUT、局部画笔蒙版（随构图旋转裁剪同步）、手工修复/克隆画笔、参考图 LAB Reinhard（可选直方图匹配、肤色保护、主体/背景分区仿色 `region_match`）。 |
+| `adapters/` | `photocraft.py`, `darktable.py`, `lightcraft.py` | `photocraft-cli` 多阶段非破坏 PSD 合成（含独立人像精修层、50% 灰柔光 `SoftLight` 层、最终调色层）与 GUI 启动；`darktable-cli` 16-bit RGB TIFF RAW 解码；LightCraft 预留探测。 |
+| `api/` / `mcp_server/` / `agent/` / `cli/` | `app.py`, `collaboration.py`, `server.py`, `runner.py`, `tools.py`, `main.py` | FastAPI + WebSocket（`/jobs`, `/ws/jobs/{id}`, `/ws/tether/{id}`, `/ws/agent`, `/ws/collaboration/...`）、7 个 FastMCP 工具、OpenAI 兼容或离线工具路由 Agent、Typer CLI（`doctor`, `inspect`, `batch`, `serve`, `mcp`）。 |
+| `skin_training/` | `prepare.py`, `data.py`, `model.py`, `train.py`, `evaluate.py`, `workspace.py` | 离线成对数据对齐、11.8 万参数残差 U-Net 训练、原生分辨率指标评估（RGB MAE / SSIM / Gradient MAE / Centered Chroma MAE）与人工合成瑕疵鲁棒性验证。 |
+
+### 2.2 Desktop (`apps/desktop/`)
+
+- **三栏三标签页工作台**（`App.tsx` + `WorkbenchPanels.tsx` + `EditWorkbench.tsx` + `CenterViewport.tsx` + `Filmstrip.tsx`）：
+  - **图库（Library）**：目录扫描导入（支持递归与伴随 RAW 标记）、星级与留片/弃片标记、Ctrl/Cmd/Shift 多选、参数选择性同步弹窗（`RecipeSyncDialog.tsx`，含撤销上次同步）、联机热文件夹、客户协同选片页管理、项目快照、多人协作面板。
+  - **精修（Edit）**：实时预览或按需刷新、原图 / 效果 / **卷帘拖拽对比** / 并排对比、按住对比原图、1:1 原尺寸切换、亮度直方图、分人索引选择器（Person 0..N），覆盖 **人像、美体、光影、色彩（全图/主体/背景/衣物 + 3D LUT）、画质、局部笔刷、祛瑕（修复/克隆画笔）、构图** 8 大面板，以及内置/我的预设库与右键 AI 助手抽屉（`RightAgentDrawer.tsx`）。
+  - **交付（Delivery）**：支持「批量应用当前参数」与「按选片各自参数导出」、8/16-bit PNG/TIFF（None/LZW/Deflate）或 JPEG、参考图仿色（含肤色保护、直方图匹配与主体/背景分区仿色）、PhotoCraft 多图层 PSD 导出与一键在 PhotoCraft 中打开、SHA-256 交付清单完整性校验（`DeliveryJobs.tsx` / `DeliveryPanel.tsx`）。
+
+## 3. 完整能力矩阵与内置预设
+
+### 3.1 内置预设（`BUILTIN_PRESETS`）
+
+| 预设名 | 显示名 | 风格与适用场景 | `child_safe` |
+| :--- | :--- | :--- | :---: |
+| `cool_glow_portrait` | Cool Glow Portrait | 前景通透提亮、人脸阴影提拉与暖润肤色、背景青蓝抑制（`vivid` Look） | `False` |
+| `vivid_portrait` | Vivid Portrait | 深化并冷却背景、分人独立光影与眼周保护、轻润唇彩（`vivid` Look） | `False` |
+| `natural_family` | Natural Family | 均衡纪实风格，温和祛瑕疵、保留真实皮肤纹理与自然日光色调 | `True` |
+| `child_safe` | Child Safe | 极保守儿童/婴幼儿方案：保留雀斑毛孔，仅极轻清理临时干扰点 | `True` |
+| `backlit_warm` | Backlit Warm | 逆光与黄金时段：强力高光回收与暗部提亮，纯净暖调 | `True` |
+| `studio_portrait` | Studio Portrait | 成人棚拍精修基线（塑形开关默认关闭，需显式开启） | `False` |
+
+> **Child-Safe 硬约束**：凡 `child_safe=True` 的预设，`resolve_preset()` 强制拒绝 `allow_liquify`、`allow_face_reshape`、`allow_body_reshape`，且全局与单人 `skin_smoothing` 上限为 `0.35`。
+
+### 3.2 MediaPipe 与可选外部模型安置
+
+默认情况下，FaceMesh（478 点）与人像分割（Selfie Segmentation）随 `mediapipe==0.10.21` wheel 自带。以下增强模型需用户按需手动下载至本地 Git 忽略目录 `backend/src/portrait_craft/models/`（权重严禁入库）：
+
+1. **人体姿态模型**：`pose_landmarker_full.task`（启用「美体」面板的身体磨皮、全身肤色统一与成人塑形）
+2. **多类人像/衣物分割模型**：`selfie_multiclass_256x256.tflite`（启用「光影 / 色彩 → 衣物」及更精确的全身肤色统一）
+   - 官方下载 URL、SHA-256 校验值与 Apache-2.0 许可证声明见 [`backend/src/portrait_craft/models/README.md`](../backend/src/portrait_craft/models/README.md) 与 [`NOTICE.md`](../backend/src/portrait_craft/models/NOTICE.md)。
+3. **可选 ONNX 扩展钩子**（设置 `PORTRAIT_CRAFT_MODELS_DIR` 指向包含 manifest JSON 的目录；默认均关闭，未安装时自动回退到内置高保真工程实现）：
+   - `birefnet_matting.json`（`{"model_path": "...", "input_size": 1024, "normalize": "imagenet"}`）：启用 BiRefNet/MODNet 高清抠图（替代 MediaPipe Selfie Segmentation）；
+   - `lama_inpaint.json`（`{"model_path": "...", "input_size": 512}`）：启用 LaMa ONNX 修复（替代纹理保留 `texture_preserving_inpaint`）；
+   - `mediapipe_face.json`、`adaint_lut.json`：预留发现清单占位。
+
+## 4. 环境准备、运行与全量验证命令
+
+### 4.1 后端（Python 3.12 + uv）
+
+```powershell
+cd backend
+uv sync --dev
+# 可选：用于 skin_training 离线实验与单元测试的 PyTorch（CPU 示例）
+uv pip install 'torch==2.8.0+cpu' --index https://download.pytorch.org/whl/cpu
+
+# 静态检查与全量测试
+uv run ruff check src tests
+uv run pytest -v
+
+# 本地依赖与适配器自检（PhotoCraft / darktable / MediaPipe / ONNX / Cloud）
+uv run portrait-craft doctor
+```
+
+常用 CLI 子命令：
+
+```powershell
+# 1. 只读目录巡检
+uv run portrait-craft inspect D:\Photos\Shoot --recursive
+
+# 2. 批量修图（输出至独立目录；支持 --recipe 加载工作台导出预设）
+uv run portrait-craft batch D:\Photos\Shoot D:\Exports\Shoot --preset vivid_portrait --compute local
+uv run portrait-craft batch D:\Photos\Shoot D:\Exports\Shoot --recipe .\my-recipe.json --teeth-whitening --teeth-strength 0.16 --catchlight --catchlight-strength 0.12
+
+# 3. 启动 FastAPI + WebSocket 后端服务（默认 127.0.0.1:8765）
+uv run portrait-craft serve --host 127.0.0.1 --port 8765
+
+# 4. 启动 FastMCP stdio 服务
+uv run portrait-craft mcp --read-root D:\Photos --write-root D:\Exports
+```
+
+### 4.2 桌面前端与 Tauri（Node >= 20 + Rust）
+
+```powershell
+cd apps/desktop
+npm ci
+npm run typecheck
+npm test
+npm run build
+
+# 启动桌面客户端（Windows Tauri 会自动探测并托管拉起本地后端 127.0.0.1:8765）
+npm run tauri dev
+```
+
+## 5. 当前工程边界与已知限制
+
+1. **生产默认采用工程精修 v1**：专项祛油光/眼袋/法令纹、高低频温和匀肤、原生分辨率中性灰柔光、纹理保留局部修复和眼下/分人提亮均采用可解释的工程图像管线。`skin_training/` 离线残差 U-Net 仅用于实验评估，未在生产默认启用（详见 [Skin Model Report](skin-model/README.md)）。
+2. **参考图仿色适用范围**：`ColorMatcher` 当前实现为基于 LAB 通道统计的 Reinhard 转移（可选全局分位数直方图匹配、人脸皮肤保护与主体/背景双区 `region_match`），适合氛围和白平衡贴近，但不包含局部光影重塑或商业软件（如像素蛋糕）的空间自适应 AI 追色；全局匹配时若强行拉低均值可能使人脸偏暗灰，建议优先使用工作台调色或结合 `protect_skin` / `region_match` 控制强度。
+3. **可选 ONNX 模型与外部二进制不捆绑**：仓库遵循 Apache-2.0 协议，不包含 `.task` / `.tflite` / `.onnx` / `.pt` 模型权重，也不随代码分发 `photocraft-cli` 或 `darktable-cli` 商业/外部二进制工具。
+4. **S3 对象存储真实桶待联调**：`S3OriginalStore` 基于 `boto3` 标准凭据链实现上传流式校验与下载，单元测试使用模拟客户端通过，接入真实生产 S3/R2/MinIO 桶前需在目标环境联调 CORS、IAM 权限与分片生命周期策略。
+5. **非回环网络部署安全**：一旦 `--host` 非回环地址，必须设置 `PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN`（或 `--require-admin-token`），并在前端启用 HTTPS 反向代理以保护协同管理接口与 Bearer 会话令牌。

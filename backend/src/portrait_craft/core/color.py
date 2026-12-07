@@ -5,14 +5,56 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 
+import cv2
 import numpy as np
-from PIL import ExifTags, Image, ImageCms, ImageOps
-from pillow_heif import register_heif_opener
+from PIL import ExifTags, Image, ImageCms, ImageOps, UnidentifiedImageError
+from pillow_heif import is_supported as is_heif
+from pillow_heif import open_heif, register_heif_opener
 
 _SRGB_PROFILE = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB"))
 SRGB_ICC = _SRGB_PROFILE.tobytes()
 _ADOBE_RGB_LINEAR = (np.arange(256, dtype=np.float32) / 255.0) ** (563 / 256)
-register_heif_opener(thumbnails=False, decode_threads=3)
+_HEIF_REGISTERED = False
+
+
+def ensure_heif_registered() -> None:
+    """Register the pillow-heif opener once so Image.open handles HEIC regardless of extension."""
+    global _HEIF_REGISTERED
+    if not _HEIF_REGISTERED:
+        register_heif_opener(thumbnails=False, decode_threads=3)
+        _HEIF_REGISTERED = True
+
+
+ensure_heif_registered()
+
+
+def detect_image_format(path: Path) -> str | None:
+    """Inspect magic bytes / container headers instead of trusting the filename suffix."""
+    ensure_heif_registered()
+    try:
+        with Image.open(path) as opened:
+            if opened.format:
+                return opened.format.upper()
+    except (UnidentifiedImageError, OSError):
+        pass
+    if is_heif(path):
+        return "HEIF"
+    return None
+
+
+def _open_with_fallback(path: Path) -> Image.Image:
+    ensure_heif_registered()
+    try:
+        with Image.open(path) as opened:
+            opened.load()
+            return opened.copy()
+    except (UnidentifiedImageError, OSError):
+        if is_heif(path):
+            return open_heif(path).to_pillow()
+        raw = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if raw is None:
+            raise
+        return Image.fromarray(cv2.cvtColor(raw, cv2.COLOR_BGR2RGB), mode="RGB")
 
 
 def _adobe_rgb_to_srgb(image: Image.Image) -> Image.Image:
@@ -33,9 +75,10 @@ def _adobe_rgb_to_srgb(image: Image.Image) -> Image.Image:
 
 def read_srgb(path: Path) -> Image.Image:
     """Apply the embedded profile, or the Adobe RGB encoding declared by DCF R03."""
-    with Image.open(path) as opened:
-        image = ImageOps.exif_transpose(opened)
-        if icc := image.info.get("icc_profile"):
+    opened = _open_with_fallback(path)
+    image = ImageOps.exif_transpose(opened)
+    if icc := image.info.get("icc_profile"):
+        try:
             source_profile = ImageCms.ImageCmsProfile(BytesIO(icc))
             source = (
                 image
@@ -48,8 +91,14 @@ def read_srgb(path: Path) -> Image.Image:
                 _SRGB_PROFILE,
                 outputMode="RGB",
             )
+        except (ImageCms.PyCMSError, OSError):
+            return image.convert("RGB")
 
-        rgb = image.convert("RGB")
-        if image.getexif().get_ifd(ExifTags.IFD.Interop).get(1) == "R03":
+    rgb = image.convert("RGB")
+    try:
+        interop = image.getexif().get_ifd(ExifTags.IFD.Interop)
+        if interop.get(1) == "R03":
             return _adobe_rgb_to_srgb(rgb)
-        return rgb
+    except Exception:
+        pass
+    return rgb

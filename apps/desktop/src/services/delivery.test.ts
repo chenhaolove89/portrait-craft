@@ -30,6 +30,9 @@ describe("selection delivery", () => {
     }];
     const own = makeRecipe(0.25);
     own.adjustments.local_adjustments = structuredClone(fallback.adjustments.local_adjustments);
+    fallback.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.3, 0.5]] }];
+    fallback.adjustments.mask_corrections.skin = fallback.adjustments.local_adjustments[0].strokes;
+    own.adjustments.repairs = structuredClone(fallback.adjustments.repairs);
     const state = updateCulling({}, images[0].path, { rating: 4, flag: "keep" });
     const history = appendHistory(createHistory(fallback), own, "Individual exposure");
     const plan = buildDeliveryPlan(images, state, { [images[0].path]: history }, fallback, "all");
@@ -38,9 +41,12 @@ describe("selection delivery", () => {
     expect(plan.defaultRecipes).toBe(2);
     expect(plan.items[0].recipe.adjustments.color.exposure).toBe(0.25);
     expect(plan.items[0].recipe.adjustments.local_adjustments).toHaveLength(1);
+    expect(plan.items[0].recipe.adjustments.repairs).toHaveLength(1);
     expect(plan.items[0].rating).toBe(4);
     expect(plan.items[1].recipe.adjustments.color.exposure).toBe(0.5);
     expect(plan.items[1].recipe.adjustments.local_adjustments).toHaveLength(0);
+    expect(plan.items[1].recipe.adjustments.repairs).toHaveLength(0);
+    expect(plan.items[1].recipe.adjustments.mask_corrections.skin).toHaveLength(0);
     plan.items[1].recipe.adjustments.color.exposure = -1;
     expect(fallback.adjustments.color.exposure).toBe(0.5);
   });

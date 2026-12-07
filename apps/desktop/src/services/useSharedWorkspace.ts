@@ -28,6 +28,7 @@ import {
 } from "./collaboration";
 import { fingerprintImages } from "./client";
 import { saveOriginalFile } from "./originalTransfer";
+import { withoutManualEdits } from "./manualRepair";
 import {
   appendRemoteHistory,
   applyRemoteCulling,
@@ -365,7 +366,7 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       const { fallbackRecipe } = viewRef.current;
       const local = source ? localContent(source.source_path, true)! : localImageContent({
         ...fallbackRecipe, face_edits: [],
-        adjustments: { ...fallbackRecipe.adjustments, local_adjustments: [] },
+        adjustments: withoutManualEdits({ ...fallbackRecipe.adjustments, local_adjustments: [] }),
       }, {}, "");
       const update = createSharedImageUpdate({
         imageId: receipt.image_id, originalUploadId: receipt.upload_id,

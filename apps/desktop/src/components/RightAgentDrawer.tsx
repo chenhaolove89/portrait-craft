@@ -41,7 +41,7 @@ export function RightAgentDrawer({
     {
       id: "welcome",
       role: "assistant",
-      text: "Studio Assistant ready. Select a photo and ask for a warm, brighter portrait with gentle skin cleanup. Every AI proposal requires a real preview and your confirmation.",
+      text: "修图助手已就绪。选择照片后可直接描述修图需求（如“祛油光、淡化眼袋并轻度中性灰匀肤”），所有 AI 方案都会先生成实图预览，经你确认后才应用。",
     },
   ]);
   const wsRef = useRef<WebSocket | null>(null);
@@ -144,27 +144,27 @@ export function RightAgentDrawer({
       <div className="panel-header">
         <div className="brand-title">
           <Bot size={17} className="accent-icon" />
-          <span>In-App Agent</span>
+          <span>修图助手</span>
         </div>
         <span className={`badge ${connected ? "badge-ok" : "badge-offline"}`}>
-          {connected ? "WS Live" : "Offline"}
+          {connected ? "已连接" : "未连接"}
         </span>
       </div>
 
       <section className="section-card status-card">
         <div className="section-header-row">
           <div className="section-label">
-            <Activity size={13} /> Backend & MCP Status
+            <Activity size={13} /> 后端与工具
           </div>
           <button type="button" className="link-btn" onClick={onRefreshHealth}>
-            Refresh
+            刷新连接
           </button>
         </div>
 
         {health ? (
           <div className="health-grid">
             <div className="health-row">
-              <span>API Backend</span>
+              <span>本地后端</span>
               <span className="pill-ok">{health.status} v{health.version}</span>
             </div>
             <div className="health-row">
@@ -180,14 +180,23 @@ export function RightAgentDrawer({
               </span>
             </div>
             <div className="health-row">
-              <span>
-                <Plug size={12} /> MCP Registry
+              <span>修复 / 抠图</span>
+              <span
+                className="pill-ok"
+                title={`${String(health.compute.local.inpaint_backend ?? "texture-preserving-cv")} · ${String(health.compute.local.subject_matting_backend ?? "mediapipe")}`}
+              >
+                {String(health.compute.local.inpaint_backend ?? "").includes("onnx") ? "LaMa ONNX" : "纹理保留修复"} · {String(health.compute.local.subject_matting_backend ?? "").includes("onnx") ? "ONNX 抠图" : "MediaPipe"}
               </span>
-              <span className="pill-ok">{health.mcp.tool_count} tools</span>
+            </div>
+            <div className="health-row">
+              <span>
+                <Plug size={12} /> MCP 工具
+              </span>
+              <span className="pill-ok">{health.mcp.tool_count} 个</span>
             </div>
           </div>
         ) : (
-          <div className="empty-muted">{healthError || "Checking backend /health..."}</div>
+          <div className="empty-muted">{healthError || "正在检查后端连接…"}</div>
         )}
       </section>
 
@@ -197,15 +206,15 @@ export function RightAgentDrawer({
           className="chip-btn"
           onClick={() => sendMessage("list presets")}
         >
-          List presets
+          查看预设
         </button>
         <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
           onClick={() => sendMessage("提亮、暖一点、柔肤，稍微背景虚化")}>
-          Natural edit preview
+          自然精修
         </button>
-        <button type="button" className="chip-btn" disabled={!!renderingId}
-          onClick={() => sendMessage("help")}>
-          Commands
+        <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
+          onClick={() => sendMessage("祛油光、淡化眼袋和法令纹，加中性灰匀肤")}>
+          商业精修专项
         </button>
       </div>
 
@@ -216,17 +225,16 @@ export function RightAgentDrawer({
               <div className="agent-edit-proposal">
                 <div className="tool-card-title"><Wrench size={12} /><span>{entry.text}</span></div>
                 <ul>{entry.proposal.changes.map((change) => <li key={change}>{change}</li>)}</ul>
-                <button type="button" className="btn btn-secondary" aria-label="Apply AI edit"
+                <button type="button" className="btn btn-secondary" aria-label="应用 AI 调节"
                   disabled={entry.previewState !== "ready" || appliedId === entry.proposal.id}
                   onClick={() => {
                     if (onApplyEdit(entry.proposal!)) setAppliedId(entry.proposal!.id);
                     else setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
-                      ...candidate, actionError: "This preview is stale. Select the original photo and request the edit again.",
+                      ...candidate, actionError: "该预览已过期，请选回对应照片后重新生成。",
                     } : candidate));
                   }}>
-                  {appliedId === entry.proposal.id ? "Added to undo history" : "Apply to undo history"}
+                  {appliedId === entry.proposal.id ? "已应用" : "应用调节"}
                 </button>
-                <small>Only the recipe changes. Camera originals are never overwritten.</small>
                 {entry.actionError && <div className="text-warn" role="alert">{entry.actionError}</div>}
               </div>
             ) : entry.role === "tool" ? (
@@ -259,9 +267,9 @@ export function RightAgentDrawer({
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder="Ask agent (e.g. list presets, inspect folder)..."
+          aria-label="给修图助手的消息" placeholder="输入修图需求"
         />
-        <button type="submit" className="btn btn-primary btn-icon" title="Send">
+        <button type="submit" className="btn btn-primary btn-icon" title="发送" aria-label="发送">
           <Send size={15} />
         </button>
       </form>

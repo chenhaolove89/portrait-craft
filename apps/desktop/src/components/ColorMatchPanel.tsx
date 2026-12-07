@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import type { ColorMatchSettings, WorkbenchRecipe } from "../types/api";
 
 interface ColorMatchPanelProps {
@@ -23,16 +24,12 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
   };
 
   return (
-    <section className="section-card">
-      <div className="section-header-row">
-        <div className="section-label">AI Color Match</div>
-        <span className="badge">LAB · Reinhard</span>
-      </div>
+    <div className="color-match-controls">
       <label className="field">
-        <span>Reference image (optional)</span>
+        <span>参考照片路径</span>
         <input
           type="text"
-          aria-label="Reference image"
+          aria-label="参考照片路径"
           value={match?.reference_path ?? ""}
           onChange={(event) => {
             const referencePath = event.target.value;
@@ -45,18 +42,19 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
           placeholder="D:\Photos\Shoot\final-reference.jpg"
         />
       </label>
-      <div className="empty-muted">Applied after retouching during batch export.</div>
+      <div className="empty-muted">仿色在导出时应用。</div>
       {match && (
         <>
-          <label className="edit-range">
-            <span>Match strength</span>
-            <output>{Math.round(match.strength * 100)}%</output>
+          <label className={`edit-range ${match.strength > 0 ? "is-active" : ""}`}>
+            <span className="range-label-wrap"><span>仿色强度</span></span>
+            <output className={match.strength > 0 ? "active-value" : undefined}>{Math.round(match.strength * 100)}%</output>
             <input
               type="range"
               min={0}
               max={1}
               step={0.05}
               value={match.strength}
+              style={{ "--fill-start": "0%", "--fill-end": `${Math.round(match.strength * 100)}%` } as CSSProperties}
               onChange={(event) => update({ strength: Number(event.target.value) })}
             />
           </label>
@@ -67,7 +65,7 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
                 checked={match.protect_skin}
                 onChange={(event) => update({ protect_skin: event.target.checked })}
               />
-              Protect skin
+              保护肤色
             </label>
             <label>
               <input
@@ -75,11 +73,19 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
                 checked={match.histogram_match}
                 onChange={(event) => update({ histogram_match: event.target.checked })}
               />
-              Histogram match
+              匹配直方图
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                checked={!!match.region_match}
+                onChange={(event) => update({ region_match: event.target.checked })}
+              />
+              主体/背景分区仿色
             </label>
           </div>
         </>
       )}
-    </section>
+    </div>
   );
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import cv2
@@ -14,6 +15,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.inpaint import texture_preserving_inpaint
 
 HAIRLINE: tuple[int, ...] = (162, 21, 54, 103, 67, 109, 10, 338, 297, 332)
 MOUTH_INNER: tuple[int, ...] = (
@@ -108,6 +110,7 @@ def remove_flyaways(
     *,
     enabled: bool,
     strength: float,
+    edit_mask: Callable[[Mask], Mask] | None = None,
 ) -> FacialDetailResult:
     """Inpaint only thin dark ridges inside a narrow upper-hairline band."""
     if not enabled or strength <= 0 or len(landmarks) < max(FACE_OVAL) + 1:
@@ -131,9 +134,10 @@ def remove_flyaways(
     band = max(2, round(face_height * 0.038))
     cv2.polylines(roi, [hairline], False, 255, band, cv2.LINE_AA)
     eyebrow_y = float(np.mean(points[[70, 63, 105, 66, 107, 336, 296, 334, 293, 300], 1]))
+    protected_interior[round(eyebrow_y) :, :] = 0
     roi[round(eyebrow_y) :, :] = 0
     roi = cv2.bitwise_and(roi, protected_interior)
-    if not np.any(roi):
+    if edit_mask is None and not np.any(roi):
         return _empty_result(image)
 
     gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
@@ -147,8 +151,14 @@ def remove_flyaways(
 
     local_background = cv2.GaussianBlur(gray, (0, 0), max(1.0, line_length / 3))
     dark_ridges = cv2.subtract(local_background, gray)
+    roi_pixels = gray[roi > 0]
+    skin_ceiling = (
+        float(np.clip(np.percentile(roi_pixels, 75) - 10.0, 140.0, 210.0))
+        if roi_pixels.size >= 16
+        else 185.0
+    )
     candidates = np.where(
-        (roi > 0) & (response >= 12) & (dark_ridges >= 8) & (gray < 185),
+        (roi > 0) & (response >= 12) & (dark_ridges >= 8) & (gray < skin_ceiling),
         255,
         0,
     ).astype(np.uint8)
@@ -157,23 +167,34 @@ def remove_flyaways(
         min_length=max(5.0, face_width * 0.035),
         max_width=max(2.0, face_height * 0.016),
     )
-    if accepted == 0:
+    if accepted == 0 and edit_mask is None:
         return _empty_result(image)
 
     radius = max(1, round(face_height * 0.003))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1,) * 2)
     inpaint_mask = cv2.bitwise_and(cv2.dilate(selected, kernel), roi)
-    repaired = cv2.inpaint(image, inpaint_mask, max(2.0, face_height * 0.006), cv2.INPAINT_TELEA)
-    # Never let Telea inpainting drag adjacent dark bangs/hair onto bright skin.
-    repaired = np.maximum(image, repaired)
     soft_mask = cv2.GaussianBlur(inpaint_mask, (0, 0), max(0.45, radius * 0.45))
     soft_mask = cv2.bitwise_and(soft_mask, roi)
+    if edit_mask is not None:
+        soft_mask = cv2.bitwise_and(edit_mask(soft_mask), protected_interior)
+        inpaint_mask = (soft_mask >= 16).astype(np.uint8) * 255
+    if not np.any(inpaint_mask):
+        return _empty_result(image)
+
+    repaired = texture_preserving_inpaint(
+        image,
+        inpaint_mask,
+        max(2.0, face_height * 0.006),
+        reference_mask=protected_interior,
+    )
+    # Never let inpainting drag adjacent dark bangs/hair onto bright skin.
+    repaired = np.maximum(image, repaired)
     alpha = (soft_mask.astype(np.float32) / 255.0 * min(1.0, strength))[:, :, None]
     blended = image.astype(np.float32) * (1.0 - alpha) + repaired.astype(np.float32) * alpha
     output = image.copy()
     changed = soft_mask > 0
     output[changed] = np.rint(np.clip(blended[changed], 0, 255)).astype(np.uint8)
-    return FacialDetailResult(image=output, mask=soft_mask, candidates=accepted)
+    return FacialDetailResult(image=output, mask=soft_mask, candidates=max(1, accepted))
 
 
 def _mouth_mask(shape: tuple[int, ...], landmarks: Landmarks) -> tuple[Mask, float, float]:
