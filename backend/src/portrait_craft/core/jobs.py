@@ -331,8 +331,16 @@ class JobManager:
     ) -> dict[str, list[SessionToneTarget]]:
         if len(image_paths) < 2 or strength <= 0.0:
             return {}
+
+        def _path_version(path: Path) -> tuple[str, int, int]:
+            try:
+                st = path.stat()
+                return (str(path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                return (str(path), -1, -1)
+
         cache_key = (
-            tuple(sorted(str(path) for path in image_paths)),
+            tuple(sorted(_path_version(path) for path in image_paths)),
             round(float(whitening_strength), 4),
             round(float(strength), 4),
         )

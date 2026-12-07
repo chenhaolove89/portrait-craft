@@ -288,7 +288,7 @@ class DeliveryRequest(BaseModel):
     compute_mode: ComputeMode = ComputeMode.LOCAL
     session_tone_consistency: bool = False
     session_tone_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
-    session_source_paths: list[str] | None = Field(default=None, min_length=2, max_length=5000)
+    session_source_paths: list[str] | None = Field(default=None, min_length=2, max_length=20000)
     session_whitening_strength: float | None = Field(
         default=None, ge=0.0, le=1.0, allow_inf_nan=False
     )

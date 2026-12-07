@@ -27,7 +27,7 @@ import {
   fetchPresetThumbnails,
   inspectFolder,
   inspectPaths,
-  inspectSessionIdentities,
+  inspectSessionIdentitiesForSync,
   listJobs,
   listTetherSessions,
   openInPhotoCraft,
@@ -1339,7 +1339,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       const batches = chunkDeliveryItems(preparedItems);
       const consistencyEnabled = sessionToneOverride ?? sessionToneConsistency;
       const sessionSourcePaths = consistencyEnabled && batches.length > 1
-        ? Array.from(new Set(preparedItems.map((item) => item.input_path)))
+        ? Array.from(new Set(preparedItems.map((item) => item.input_path))).slice(0, 20000)
         : undefined;
       const sessionWhiteningStrength = sessionSourcePaths && sessionSourcePaths.length >= 2
         ? preparedItems.reduce((sum, item) => {
@@ -1462,11 +1462,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     if (wantIdentity) {
       setSyncBusy(true);
       try {
-        const res = await inspectSessionIdentities([sourcePath, ...targets]);
-        identityByPath = {};
-        for (const item of res.photos) {
-          identityByPath[item.input_path ?? item.path] = item.faces;
-        }
+        identityByPath = await inspectSessionIdentitiesForSync(sourcePath, targets);
       } catch (err) {
         setSyncBusy(false);
         setSyncScope(null);

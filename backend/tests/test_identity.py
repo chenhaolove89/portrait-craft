@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import cv2
 import numpy as np
 from mediapipe.python.solutions.face_mesh_connections import (
@@ -298,3 +300,39 @@ async def test_delivery_job_shares_session_tone_targets_across_chunk_boundary(tm
     bright_l = compute_ita_metrics(rgb_to_lab(img_bright), face_bright.skin_mask).l_med
     after_l = compute_ita_metrics(rgb_to_lab(out_b), face_dark.skin_mask).l_med
     assert abs(after_l - bright_l) < abs(before_l - bright_l) * 0.78
+
+    # Mutate path_a on disk (even darker than before) and verify session-tone cache invalidates.
+    out_dir_2 = out_dir / "updated"
+    img_darker_a = np.full((260, 260, 3), (35, 45, 55), dtype=np.uint8)
+    face_darker_a = _draw_person(img_darker_a, 130.0, 130.0, variant="narrow_a", exposure_scale=0.62)
+    Image.fromarray(img_darker_a).save(path_a)
+    st = path_a.stat()
+    os.utime(path_a, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    orig_analyze = container.local_compute.engine.face_analyzer
+
+    class _UpdatedAnalyzer(FaceAnalyzer):
+        name = "mock-updated"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            if float(image[130, 130, 0]) < 150:
+                return [face_darker_a]
+            return orig_analyze.analyze(image)
+
+    container.local_compute.engine.face_analyzer = _UpdatedAnalyzer()
+    job_2 = await container.job_manager.submit_delivery(
+        DeliveryRequest(
+            output_dir=str(out_dir_2),
+            items=[DeliveryItem(input_path=str(path_b), recipe=recipe)],
+            session_tone_consistency=True,
+            session_tone_strength=0.9,
+            session_source_paths=[str(path_a), str(path_b)],
+            session_whitening_strength=0.0,
+        )
+    )
+    finished_2 = await container.job_manager.wait_for_job(job_2.job_id)
+    assert finished_2.status == "completed"
+    out_b_updated = np.asarray(Image.open(finished_2.results[0].output_export_path))
+    after_l_updated = compute_ita_metrics(rgb_to_lab(out_b_updated), face_dark.skin_mask).l_med
+    # Previously path_a pulled dark B brighter (after_l > before_l); now darker path_a pulls B darker.
+    assert after_l_updated < after_l - 2.0

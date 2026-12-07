@@ -12,6 +12,7 @@ import type {
   PresetConfig,
   PresetThumbnailsResponse,
   PreviewCropRect,
+  SessionFaceIdentity,
   SessionIdentitiesResponse,
   TetherSession,
   TetherUpdate,
@@ -131,6 +132,8 @@ export function fetchPresetThumbnails(
   });
 }
 
+export const MAX_SESSION_IDENTITY_PATHS = 500;
+
 export function inspectSessionIdentities(
   paths: string[],
   options?: { similarityThreshold?: number; signal?: AbortSignal },
@@ -143,6 +146,60 @@ export function inspectSessionIdentities(
       similarity_threshold: options?.similarityThreshold ?? 0.72,
     }),
   });
+}
+
+/**
+ * Inspect cross-photo face identities for any selection size while respecting the API's
+ * 500-path limit per request, mapping subsequent chunks cleanly back to sourcePath IDs.
+ */
+export async function inspectSessionIdentitiesForSync(
+  sourcePath: string,
+  targets: string[],
+  options?: { similarityThreshold?: number; signal?: AbortSignal },
+): Promise<Record<string, SessionFaceIdentity[]>> {
+  const uniqueTargets = Array.from(new Set(targets)).filter((p) => p !== sourcePath);
+  const chunkLimit = MAX_SESSION_IDENTITY_PATHS - 1;
+  const byPath: Record<string, SessionFaceIdentity[]> = {};
+  let canonicalByFaceIndex: Map<number, { person_id: string; person_label: string }> | null = null;
+
+  const chunks = uniqueTargets.length === 0
+    ? [[]]
+    : Array.from(
+        { length: Math.ceil(uniqueTargets.length / chunkLimit) },
+        (_, idx) => uniqueTargets.slice(idx * chunkLimit, (idx + 1) * chunkLimit),
+      );
+
+  for (const chunk of chunks) {
+    const res = await inspectSessionIdentities([sourcePath, ...chunk], options);
+    const chunkPhotoMap = new Map<string, SessionFaceIdentity[]>();
+    for (const item of res.photos) {
+      chunkPhotoMap.set(item.input_path ?? item.path, item.faces);
+    }
+    const sourceFaces = chunkPhotoMap.get(sourcePath) ?? res.photos[0]?.faces ?? [];
+    if (canonicalByFaceIndex === null) {
+      canonicalByFaceIndex = new Map(
+        sourceFaces.map((f) => [f.face_index, { person_id: f.person_id, person_label: f.person_label }]),
+      );
+      byPath[sourcePath] = sourceFaces;
+    }
+
+    const remapIds = new Map<string, { person_id: string; person_label: string }>();
+    for (const f of sourceFaces) {
+      const canonical = canonicalByFaceIndex.get(f.face_index);
+      if (canonical) {
+        remapIds.set(f.person_id, canonical);
+      }
+    }
+
+    for (const targetPath of chunk) {
+      const targetFaces = chunkPhotoMap.get(targetPath) ?? [];
+      byPath[targetPath] = targetFaces.map((face) => {
+        const mapped = remapIds.get(face.person_id);
+        return mapped ? { ...face, person_id: mapped.person_id, person_label: mapped.person_label } : face;
+      });
+    }
+  }
+  return byPath;
 }
 
 export function inspectFolder(folder: string, recursive = false): Promise<FolderInspection> {
