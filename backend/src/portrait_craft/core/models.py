@@ -24,6 +24,8 @@ class RetouchStrengths(BaseModel):
 
     skin_smoothing: float = Field(default=0.22, ge=0.0, le=1.0)
     neutral_gray: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    skin_whitening: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    skin_tone_unify: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_tone: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     blemish_removal: float = Field(default=0.45, ge=0.0, le=1.0)
     shine_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -64,6 +66,8 @@ class FaceRetouchOverrides(BaseModel):
 
     skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
     neutral_gray: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    skin_whitening: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    skin_tone_unify: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_tone: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     blemish_removal: float | None = Field(default=None, ge=0.0, le=1.0)
     shine_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)

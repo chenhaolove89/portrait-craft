@@ -37,7 +37,11 @@ def _preset(*, face_edits: list[FaceEdit] | None = None, **strength_updates: flo
         update={
             "skin_smoothing": 0.0,
             "neutral_gray": 0.0,
+            "skin_whitening": 0.0,
+            "skin_tone_unify": 0.0,
             "body_skin_tone": 0.0,
+            "jaw_slim": 0.0,
+            "allow_face_reshape": False,
             "blemish_removal": 0.0,
             "shine_removal": 0.0,
             "eye_bag_removal": 0.0,

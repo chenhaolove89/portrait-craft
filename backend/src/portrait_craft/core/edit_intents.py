@@ -77,6 +77,12 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
     if _has(lower, r"neutral\s+gray|dodge\s+and\s+burn|中性灰|匀肤"):
         strengths["neutral_gray"] = _bounded(max(strengths["neutral_gray"], 0.45), 0, 1)
         changes.append("Neutral-gray local skin evening")
+    if _has(lower, r"whiten\s+skin|brighten\s+skin|skin\s+whitening|美白肤色|提亮肤色|显白|冷白皮"):
+        strengths["skin_whitening"] = _bounded(max(strengths["skin_whitening"], 0.25 if base.child_safe else 0.55), 0, 1)
+        changes.append("ITA-adaptive skin whitening")
+    if _has(lower, r"even\s+skin\s+tone|unify\s+skin|肤色统一|匀净肤色|去黄气"):
+        strengths["skin_tone_unify"] = _bounded(max(strengths["skin_tone_unify"], 0.50), 0, 1)
+        changes.append("Reflectance skin tone unification")
     if _has(lower, r"blemish|祛痘|去瑕疵"):
         strengths["blemish_removal"] = _bounded(max(strengths["blemish_removal"], 0.6), 0, 1)
         changes.append("Automatic small-blemish cleanup (no generative fill)")

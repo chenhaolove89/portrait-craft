@@ -27,7 +27,7 @@ const TONE_KEYS = [
 const COLOR_KEYS = [
   "temperature", "tint", "vibrance", "saturation", "hsl",
 ] as const satisfies readonly (keyof ColorAdjustments)[];
-const SKIN_KEYS = ["warmth_shift", "shadow_lift", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
+const SKIN_KEYS = ["warmth_shift", "shadow_lift", "skin_whitening", "skin_tone_unify", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
 const PORTRAIT_KEYS = [
   "blemish_removal", "shine_removal", "eye_bag_removal", "nasolabial_fold",
   "fine_wrinkle_removal", "smile_line_sculpt",

@@ -61,8 +61,8 @@ def remove_blemishes(
     core_darkness = dark_delta[core]
     median_darkness = float(np.median(core_darkness))
     mad = float(np.median(np.abs(core_darkness - median_darkness)))
-    threshold = max(7.0 + (2.5 if child_safe else 0.0), 3.0 * max(1.0, mad))
-    threshold -= min(2.0, strength * 2.0)
+    threshold = max(12.2 + (2.5 if child_safe else 0.0), 4.0 * max(1.0, mad))
+    threshold -= min(1.8, strength * 1.8)
     candidates = (
         core
         & (color_distance > threshold * 0.8)
@@ -74,7 +74,7 @@ def remove_blemishes(
         connectivity=8,
     )
     max_area = max(6, int(np.pi * max_radius**2))
-    min_area = 2 if face_height < 500 else 3
+    min_area = 2 if face_height < 500 else 15
     skin_l_median = float(np.median(lab[:, :, 0][core]))
     # Adapt the dark-mole floor for deep skin tones while still protecting dark moles on lighter skin.
     mole_floor = min(28.0, max(12.0, skin_l_median * 0.24))
@@ -135,6 +135,8 @@ def smooth_skin(
     wrinkle_strength: float = 0.0,
     eyeglass_shadow_mask: NDArray[np.float32] | None = None,
     anatomy_protect_map: NDArray[np.float32] | None = None,
+    dimple_protect_map: NDArray[np.float32] | None = None,
+    makeup_protect_map: NDArray[np.float32] | None = None,
 ) -> RGBImage:
     """Face-scale adaptive multi-band frequency balance preserving fine pore texture."""
     eff_smooth = float(np.clip(strength, 0.0, 1.0))
@@ -157,4 +159,6 @@ def smooth_skin(
         preserve_texture=float(np.clip(preserve_texture, 0.72, 1.0)),
         valley_lift_map=valley_map,
         anatomy_protect_map=anatomy_protect_map,
+        dimple_protect_map=dimple_protect_map,
+        makeup_protect_map=makeup_protect_map,
     )

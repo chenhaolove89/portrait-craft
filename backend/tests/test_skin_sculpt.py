@@ -29,7 +29,16 @@ from portrait_craft.retouch.portrait_specials import (
 )
 from portrait_craft.retouch.pose import StaticBodyAnalyzer
 from portrait_craft.retouch.skin import smooth_skin
-from portrait_craft.retouch.skin_sculpt import build_accessory_guards, sculpt_skin_bands
+from portrait_craft.retouch.skin_sculpt import (
+    build_accessory_guards,
+    detect_dimple_mask,
+    sculpt_skin_bands,
+)
+from portrait_craft.retouch.skin_tone import (
+    apply_adaptive_skin_tone,
+    compute_ita_metrics,
+)
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 
 def _ellipse_points(
@@ -230,10 +239,12 @@ def test_commercial_vs_natural_vs_child_safe_preset_gradient_and_safety() -> Non
 
 def test_edit_intents_recognize_fine_wrinkles_and_smile_bracket_sculpting() -> None:
     recipe = ExportRecipe(preset="natural_portrait")
-    proposal, changes = propose_recipe_changes(recipe, "去除眼下细纹和嘴角括号笑纹")
+    proposal, changes = propose_recipe_changes(recipe, "去除眼下细纹和嘴角括号笑纹，美白肤色并去黄气")
     assert proposal.strength_overrides["fine_wrinkle_removal"] >= 0.42
     assert proposal.strength_overrides["smile_line_sculpt"] >= 0.42
-    assert len(changes) >= 2
+    assert proposal.strength_overrides["skin_whitening"] >= 0.20
+    assert proposal.strength_overrides["skin_tone_unify"] >= 0.45
+    assert len(changes) >= 4
 
 
 def test_upper_eyelid_creases_and_expanded_eye_corners_stay_untouched() -> None:
@@ -371,3 +382,164 @@ def test_low_strength_edits_scale_eyeglass_shadow_and_texture_proportionally() -
     high_orig = fore_orig - cv2.GaussianBlur(fore_orig, (0, 0), 1.0)
     high_edit = fore_edit - cv2.GaussianBlur(fore_edit, (0, 0), 1.0)
     assert float(np.std(high_edit)) >= float(np.std(high_orig)) * 0.92
+
+
+def test_ita_adaptive_whitening_protects_fair_and_deep_while_brightening_warm_medium() -> None:
+    def make_lab_face(l_val: float, a_val: float, b_val: float) -> tuple[np.ndarray, np.ndarray]:
+        img, lm = _textured_face_image(400, seed=171)
+        rng = np.random.default_rng(172)
+        lab_patch = np.zeros((400, 400, 3), dtype=np.float32)
+        lab_patch[:, :, 0] = l_val + rng.normal(0.0, 1.4, (400, 400)).astype(np.float32)
+        lab_patch[:, :, 1] = a_val + rng.normal(0.0, 0.5, (400, 400)).astype(np.float32)
+        lab_patch[:, :, 2] = b_val + rng.normal(0.0, 0.5, (400, 400)).astype(np.float32)
+        return lab_to_rgb(lab_patch), lm
+
+    fair_img, fair_lm = make_lab_face(78.0, 11.0, 11.0)     # ITA ~ 68.6 deg (already fair)
+    warm_img, warm_lm = make_lab_face(63.0, 11.0, 18.0)     # ITA ~ 35.8 deg (medium warm-yellow)
+    deep_img, deep_lm = make_lab_face(42.0, 10.0, 17.0)     # ITA < 22 deg (deep tone)
+
+    results = {}
+    for label, img, lm in (("fair", fair_img, fair_lm), ("warm", warm_img, warm_lm), ("deep", deep_img, deep_lm)):
+        face = LandmarkSkinMaskBuilder().build(img.shape, lm)
+        before_m = compute_ita_metrics(rgb_to_lab(img), face.skin_mask)
+        edited = apply_adaptive_skin_tone(
+            img, lm, face.skin_mask, whitening_strength=0.80, unify_strength=0.40,
+        )
+        after_m = compute_ita_metrics(rgb_to_lab(edited), face.skin_mask)
+        results[label] = (
+            before_m,
+            after_m,
+            after_m.l_med - before_m.l_med,
+            after_m.b_med - before_m.b_med,
+        )
+
+    assert results["fair"][0].ita_deg >= 55.0
+    assert 0.05 < results["fair"][2] <= 1.2
+    assert 26.0 <= results["warm"][0].ita_deg < 55.0
+    assert 2.5 <= results["warm"][2] <= 5.5
+    assert results["warm"][2] >= results["fair"][2] * 2.5
+    assert results["warm"][3] < -0.5
+    assert results["deep"][0].ita_deg < 22.0
+    assert results["deep"][2] <= 1.5
+    assert results["deep"][2] < results["warm"][2] * 0.45
+
+
+def test_dimple_curvature_preserves_cheek_dimples_while_clearing_linear_smile_brackets() -> None:
+    image, landmarks = _textured_face_image(480, seed=205)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    # Place a soft 2D isotropic bowl dimple on viewer-right cheek (~0.15 * face_width outside right mouth corner)
+    # and a narrow 1D laugh-bracket crease on the viewer-left cheek near the mouth corner.
+    s = 480.0 / 400.0
+    dimple_cx, dimple_cy = int(round(288.0 * s)), int(round(256.0 * s))
+    lab = rgb_to_lab(image)
+    yy, xx = np.mgrid[0:480, 0:480].astype(np.float32)
+    dist2 = ((xx - dimple_cx) ** 2 + (yy - dimple_cy) ** 2) / (9.0**2)
+    bowl = 13.0 * np.exp(-0.5 * dist2)
+    lab[:, :, 0] = np.clip(lab[:, :, 0] - bowl, 0.0, 100.0)
+    image = lab_to_rgb(lab)
+
+    bracket_pt = (int(round(135.0 * s)), int(round(268.0 * s)))
+    cv2.ellipse(
+        image,
+        (int(round(152.0 * s)), int(round(270.0 * s))),
+        (int(round(17.0 * s)), int(round(28.0 * s))),
+        180.0,
+        -50.0,
+        50.0,
+        (146, 108, 90),
+        3,
+    )
+
+    guards = build_accessory_guards(image, landmarks, face.skin_mask)
+    assert guards.dimple_protect_mask is not None
+    assert float(guards.dimple_protect_mask[dimple_cy, dimple_cx]) >= 0.65
+    assert float(guards.dimple_protect_mask[bracket_pt[1], bracket_pt[0]]) <= 0.25
+
+    edited = soften_nasolabial_folds(
+        image,
+        landmarks,
+        guards.working_skin_mask,
+        strength=0.76,
+        smile_line_strength=0.86,
+        anatomy_protect_map=guards.anatomy_protect_mask,
+        dimple_protect_map=guards.dimple_protect_mask,
+    )
+    bg_l = float(np.mean(rgb_to_lab(image)[dimple_cy - 30 : dimple_cy - 20, dimple_cx - 5 : dimple_cx + 5, 0]))
+    orig_dimple_dip = bg_l - float(rgb_to_lab(image)[dimple_cy, dimple_cx, 0])
+    after_dimple_dip = bg_l - float(rgb_to_lab(edited)[dimple_cy, dimple_cx, 0])
+    assert after_dimple_dip / max(orig_dimple_dip, 1e-4) >= 0.75
+
+    bg_bracket = float(rgb_to_lab(image)[bracket_pt[1], bracket_pt[0] - 18, 0])
+    orig_bracket_dip = bg_bracket - float(rgb_to_lab(image)[bracket_pt[1], bracket_pt[0], 0])
+    after_bracket_dip = bg_bracket - float(rgb_to_lab(edited)[bracket_pt[1], bracket_pt[0], 0])
+    assert 1.0 - (after_bracket_dip / max(orig_bracket_dip, 1e-4)) >= 0.70
+
+    # Also verify standalone detect_dimple_mask API matches guard mask behavior.
+    clean_w = guards.working_skin_mask.astype(np.float32) / 255.0
+    direct = detect_dimple_mask(rgb_to_lab(image)[:, :, 0], landmarks, clean_w, 298.0)
+    assert float(direct[dimple_cy, dimple_cx]) >= 0.65
+
+
+def test_eyeshadow_blush_and_nose_highlight_survive_commercial_retouch() -> None:
+    image, landmarks = _textured_face_image(480, seed=219)
+    # Paint warm coral lower-eyelid eyeshadow near outer left eye corner, rose cheek blush, and 3D nose bridge glow.
+    s = 480.0 / 400.0
+    lab = rgb_to_lab(image)
+    yy, xx = np.mgrid[0:480, 0:480].astype(np.float32)
+
+    es_cx, es_cy = 276.0 * s, 192.0 * s
+    es_w = np.exp(-0.5 * (((xx - es_cx) / (15.0 * s)) ** 2 + ((yy - es_cy) / (7.0 * s)) ** 2))
+    lab[:, :, 1] += es_w * 7.5
+    lab[:, :, 2] += es_w * 4.5
+
+    blush_cx, blush_cy = 274.0 * s, 218.0 * s
+    blush_w = np.exp(-0.5 * (((xx - blush_cx) / (26.0 * s)) ** 2 + ((yy - blush_cy) / (16.0 * s)) ** 2))
+    lab[:, :, 1] += blush_w * 6.5
+
+    landmarks[6] = (200.0 * s, 174.0 * s)
+    landmarks[197] = (200.0 * s, 190.0 * s)
+    landmarks[195] = (200.0 * s, 206.0 * s)
+    landmarks[5] = (200.0 * s, 218.0 * s)
+    landmarks[4] = (200.0 * s, 228.0 * s)
+    landmarks[1] = (200.0 * s, 236.0 * s)
+    bridge_w = smoothstep(10.0 * s - np.abs(xx - 200.0 * s), 0.0, 10.0 * s) * smoothstep(
+        35.0 * s - np.abs(yy - 205.0 * s), 0.0, 25.0 * s
+    )
+    lab[:, :, 0] = np.clip(lab[:, :, 0] + bridge_w * 11.0, 0.0, 100.0)
+    image = lab_to_rgb(lab)
+
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    summary = FaceDetectionSummary(faces_detected=1)
+    engine = LocalRetouchEngine(body_analyzer=StaticBodyAnalyzer())
+    edited = np.asarray(
+        engine.retouch(Image.fromarray(image), get_preset("commercial_portrait"), summary, faces=[face]).image
+    )
+
+    lab_before = rgb_to_lab(image)
+    lab_after = rgb_to_lab(edited)
+    es_iy, es_ix = int(round(es_cy)), int(round(es_cx))
+    bl_iy, bl_ix = int(round(blush_cy)), int(round(blush_cx))
+    br_iy, br_ix = int(round(206.0 * s)), int(round(200.0 * s))
+
+    assert float(lab_after[es_iy, es_ix, 1]) >= float(lab_before[es_iy, es_ix, 1]) - 0.6
+    assert float(lab_after[bl_iy, bl_ix, 1]) >= float(lab_before[bl_iy, bl_ix, 1]) - 0.6
+    assert float(lab_after[br_iy, br_ix, 0]) - float(lab_after[br_iy, br_ix - int(round(20 * s)), 0]) >= 4.0
+
+
+def test_studio_and_commercial_preserve_high_healthy_cheek_pore_texture() -> None:
+    image, landmarks = _textured_face_image(480, seed=251)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    summary = FaceDetectionSummary(faces_detected=1)
+    engine = LocalRetouchEngine(body_analyzer=StaticBodyAnalyzer())
+
+    def cheek_hf_std(arr: np.ndarray) -> float:
+        l_ch = rgb_to_lab(arr)[:, :, 0]
+        hf = l_ch - cv2.GaussianBlur(l_ch, (0, 0), 1.5)
+        return float(np.std(hf[240:300, 145:195]))
+
+    orig_std = cheek_hf_std(image)
+    studio_out = np.asarray(engine.retouch(Image.fromarray(image), get_preset("studio_portrait"), summary, faces=[face]).image)
+    comm_out = np.asarray(engine.retouch(Image.fromarray(image), get_preset("commercial_portrait"), summary, faces=[face]).image)
+
+    assert cheek_hf_std(studio_out) / orig_std >= 0.88
+    assert cheek_hf_std(comm_out) / orig_std >= 0.80

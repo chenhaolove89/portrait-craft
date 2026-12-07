@@ -3,6 +3,8 @@ export type ComputeMode = "local" | "cloud" | "hybrid";
 export interface RetouchStrengths {
   skin_smoothing: number;
   neutral_gray: number;
+  skin_whitening: number;
+  skin_tone_unify: number;
   body_skin_tone: number;
   blemish_removal: number;
   shine_removal: number;
@@ -159,6 +161,8 @@ export interface EditSettings {
 export interface FaceRetouchOverrides {
   skin_smoothing?: number;
   neutral_gray?: number;
+  skin_whitening?: number;
+  skin_tone_unify?: number;
   body_skin_tone?: number;
   blemish_removal?: number;
   shine_removal?: number;

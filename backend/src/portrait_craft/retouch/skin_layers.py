@@ -97,33 +97,43 @@ def render_neutral_gray_psd_canvas(
     return np.repeat(gray_u8[:, :, None], 3, axis=2)
 
 
-def _face_chroma(channels: FloatRGB, mask: Mask) -> NDArray[np.float32] | None:
+def _face_tone_reference(channels: FloatRGB, mask: Mask) -> NDArray[np.float32] | None:
     light = channels[:, :, 0]
     usable = (mask > 210) & (light > 0.08) & (light < 0.94)
     if np.count_nonzero(usable) < 24:
         return None
-    return np.median(channels[:, :, 1:][usable], axis=0)
+    return np.median(channels[usable], axis=0)
 
 
-def _body_chroma_shift(
+def _body_tone_shift(
     channels: FloatRGB, weight: FloatMask, reference: NDArray[np.float32], strength: float,
 ) -> NDArray[np.float32]:
-    # Only the broad color cast changes. Small differences such as freckles and
-    # details in the original luma and chroma are carried through the correction.
+    # Align broad body luma and chroma gently toward the face's post-whitening target while
+    # preserving local freckles, limb shading, and micro-pore skin texture.
     sigma = max(2.0, min(weight.shape) * 0.045)
+    luma = _skin_mean(channels[:, :, 0], weight, sigma)
     red = _skin_mean(channels[:, :, 1], weight, sigma)
     blue = _skin_mean(channels[:, :, 2], weight, sigma)
-    drift = reference - np.stack((red, blue), axis=2)
-    distance = np.linalg.norm(drift, axis=2)
+    drift_chroma = reference[1:] - np.stack((red, blue), axis=2)
+    distance = np.linalg.norm(drift_chroma, axis=2)
     color_guard = 1.0 - smoothstep(distance, 0.10, 0.20)
     gain = weight * color_guard * strength * np.minimum(1.0, 0.055 / np.maximum(distance, 1e-6))
-    return drift * gain[..., None]
+    chroma_shift = drift_chroma * gain[..., None]
+
+    drift_luma = reference[0] - luma
+    has_luma_gap = smoothstep(np.abs(drift_luma), 0.018, 0.045)
+    headroom_guard = (1.0 - smoothstep(channels[:, :, 0], 0.78, 0.93)) * smoothstep(channels[:, :, 0], 0.10, 0.26)
+    luma_shift = np.clip(drift_luma, -0.04, 0.075) * weight * color_guard * strength * 0.62 * headroom_guard * has_luma_gap
+    return np.concatenate((luma_shift[..., None], chroma_shift), axis=2)
 
 
-def _add_chroma_in_place(rgb: FloatRGB, chroma_delta: NDArray[np.float32]) -> None:
-    red = 1.403 * chroma_delta[:, :, 0]
-    blue = 1.773 * chroma_delta[:, :, 1]
-    green = -(0.299 * red + 0.114 * blue) / 0.587
+def _add_tone_in_place(rgb: FloatRGB, ycrcb_delta: NDArray[np.float32]) -> None:
+    luma_delta = ycrcb_delta[:, :, 0]
+    cr_part = 1.403 * ycrcb_delta[:, :, 1]
+    cb_part = 1.773 * ycrcb_delta[:, :, 2]
+    red = luma_delta + cr_part
+    blue = luma_delta + cb_part
+    green = luma_delta - (0.299 * cr_part + 0.114 * cb_part) / 0.587
     delta = np.stack((red, green, blue), axis=2)
     headroom = np.where(delta >= 0, 1.0 - rgb, rgb)
     magnitude = np.abs(delta)
@@ -175,7 +185,7 @@ def match_body_skin_tones(
         matte = poses[person].segmentation
         if strength <= 0 or matte is None:
             continue
-        reference = _face_chroma(channels, scaled_faces[face_index].skin_mask)
+        reference = _face_tone_reference(channels, scaled_faces[face_index].skin_mask)
         if reference is None:
             continue
         weight = skin * smoothstep(matte, 0.50, 0.88)
@@ -186,7 +196,7 @@ def match_body_skin_tones(
         if min(w, h) < 4:
             continue
         selection = np.s_[y:y + h, x:x + w]
-        shift = _body_chroma_shift(channels[selection], weight[selection], reference, strength)
+        shift = _body_tone_shift(channels[selection], weight[selection], reference, strength)
         left, top = np.floor(np.array([x, y]) / to_small).astype(int)
         right, bottom = np.ceil(np.array([x + w, y + h]) / to_small).astype(int)
         right, bottom = min(right, source.shape[1]), min(bottom, source.shape[0])
@@ -196,6 +206,6 @@ def match_body_skin_tones(
         )
         native_shift = cv2.resize(shift, size, interpolation=cv2.INTER_LINEAR)
         native_shift *= hard_skin[..., None]
-        _add_chroma_in_place(rgb[top:bottom, left:right], native_shift)
+        _add_tone_in_place(rgb[top:bottom, left:right], native_shift)
         completed += 1
     return completed

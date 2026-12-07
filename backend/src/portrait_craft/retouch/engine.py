@@ -56,6 +56,11 @@ from portrait_craft.retouch.pose import (
 )
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
+from portrait_craft.retouch.skin_tone import (
+    apply_adaptive_skin_tone,
+    detect_makeup_and_contour_mask,
+)
+from portrait_craft.retouch.tonal_math import rgb_to_lab
 
 
 @dataclass(slots=True)
@@ -261,6 +266,9 @@ class LocalRetouchEngine:
             guards = build_accessory_guards(crop, local_landmarks, mask)
             working_mask = guards.working_skin_mask
             face_width = effective_face_width(local_landmarks, working_mask)
+            makeup_guard = detect_makeup_and_contour_mask(
+                rgb_to_lab(crop), local_landmarks, working_mask, face_width,
+            )
 
             flyaways = remove_flyaways(
                 crop,
@@ -294,6 +302,7 @@ class LocalRetouchEngine:
                     working_mask,
                     local_landmarks,
                     strength=strengths.shine_removal * special_limit,
+                    nose_highlight_mask=makeup_guard.nose_highlight_mask,
                 )
             eff_eye_wrinkle = max(strengths.fine_wrinkle_removal, strengths.eye_bag_removal * 0.85)
             if max(strengths.eye_bag_removal, strengths.fine_wrinkle_removal) > 0:
@@ -305,6 +314,8 @@ class LocalRetouchEngine:
                     fine_wrinkle_strength=eff_eye_wrinkle * special_limit,
                     eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                     anatomy_protect_map=guards.anatomy_protect_mask,
+                    dimple_protect_map=guards.dimple_protect_mask,
+                    makeup_protect_map=makeup_guard.makeup_mask,
                 )
             eff_smile = max(strengths.smile_line_sculpt, strengths.nasolabial_fold * 0.85)
             if max(strengths.nasolabial_fold, strengths.smile_line_sculpt) > 0:
@@ -315,6 +326,8 @@ class LocalRetouchEngine:
                     strength=strengths.nasolabial_fold * special_limit,
                     smile_line_strength=eff_smile * special_limit,
                     anatomy_protect_map=guards.anatomy_protect_mask,
+                    dimple_protect_map=guards.dimple_protect_mask,
+                    makeup_protect_map=makeup_guard.makeup_mask,
                 )
             crop = smooth_skin(
                 crop,
@@ -325,7 +338,24 @@ class LocalRetouchEngine:
                 wrinkle_strength=strengths.fine_wrinkle_removal * special_limit,
                 eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                 anatomy_protect_map=guards.anatomy_protect_mask,
+                dimple_protect_map=guards.dimple_protect_mask,
+                makeup_protect_map=makeup_guard.makeup_mask,
             )
+            eff_whiten = min(0.25, strengths.skin_whitening) if preset.child_safe else strengths.skin_whitening
+            eff_unify = min(0.35, strengths.skin_tone_unify) if preset.child_safe else strengths.skin_tone_unify
+            apply_vibrance = (not preset.child_safe) and (
+                max(eff_whiten, eff_unify, strengths.skin_smoothing) > 0.25
+            )
+            if max(eff_whiten, eff_unify) > 0.0 or apply_vibrance:
+                crop = apply_adaptive_skin_tone(
+                    crop,
+                    local_landmarks,
+                    working_mask,
+                    whitening_strength=eff_whiten,
+                    unify_strength=eff_unify,
+                    makeup_guard=makeup_guard,
+                    apply_makeup_vibrance=apply_vibrance,
+                )
             if vivid:
                 crop = apply_vivid_face_light(crop, local_landmarks, working_mask, strengths)
             else:
@@ -368,6 +398,8 @@ class LocalRetouchEngine:
                 max(
                     strengths.under_eye_cleanup,
                     face_light_strength,
+                    strengths.skin_whitening,
+                    strengths.skin_tone_unify,
                     abs(strengths.warmth_shift) if vivid else 0.0,
                 )
                 for strengths, face_light_strength in resolved

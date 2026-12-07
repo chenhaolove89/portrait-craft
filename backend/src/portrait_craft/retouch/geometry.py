@@ -114,16 +114,31 @@ def apply_face_reshape(
             )
 
     if strengths.jaw_slim > 0:
+        eye_ys = [
+            float(np.mean(landmarks[sorted({pt for e in reg for pt in e}), 1]))
+            for reg in EYE_REGIONS
+        ]
+        eye_y = float(np.mean(eye_ys))
         lip_y = float(np.mean(landmarks[LIP_POINTS, 1]))
         chin_y = float(landmarks[152, 1])
         center_x = float((face_left + face_right) / 2)
         x = np.arange(width, dtype=np.float32)[None, :]
         y = np.arange(height, dtype=np.float32)[:, None]
-        side = smoothstep(np.abs(x - center_x) / (face_width * 0.5), 0.18, 0.95)
-        vertical = smoothstep(y, lip_y, max(lip_y + 1.0, chin_y - face_height * 0.05))
-        vertical *= 1.0 - smoothstep(y, chin_y, chin_y + face_height * 0.08)
-        weight = side * vertical
-        scale = 1.0 - 0.16 * strengths.jaw_slim
+
+        # Span masseter-to-jawline contour smoothly and decay cleanly outside facial edges
+        # so hair and architectural background lines stay completely straight.
+        r_x = np.abs(x - center_x) / (face_width * 0.5)
+        inner_ramp = smoothstep(r_x, 0.34, 0.90)
+        outer_decay = 1.0 - smoothstep(r_x, 1.08, 1.46)
+        side = inner_ramp * outer_decay
+
+        jaw_start = eye_y + (lip_y - eye_y) * 0.25
+        jaw_mid = eye_y + (lip_y - eye_y) * 0.88
+        vertical_up = smoothstep(y, jaw_start, max(jaw_start + 2.0, jaw_mid))
+        vertical_down = 1.0 - smoothstep(y, max(jaw_mid + 2.0, chin_y - face_height * 0.04), chin_y + face_height * 0.08)
+        weight = side * vertical_up * vertical_down
+
+        scale = 1.0 - 0.165 * float(np.clip(strengths.jaw_slim, 0.0, 1.0))
         map_x += (x - center_x) * (1.0 / (1.0 + (scale - 1.0) * weight) - 1.0)
         affected = np.maximum(affected, weight)
 

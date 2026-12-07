@@ -18,7 +18,9 @@ from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.skin_sculpt import (
+    effective_face_width,
     face_axes,
+    nose_highlight_guard,
     sculpt_skin_bands,
     weighted_blur,
 )
@@ -59,9 +61,9 @@ def remove_facial_shine(
     landmarks: Landmarks,
     *,
     strength: float,
+    nose_highlight_mask: NDArray[np.float32] | None = None,
 ) -> RGBImage:
-    """Attenuate specular oil glare inside skin while restoring local skin chroma and pores."""
-    del landmarks
+    """Attenuate specular oil glare inside skin while preserving 3D nose-bridge highlights & pores."""
     if strength <= 0.0 or not np.any(skin_mask):
         return image.copy()
 
@@ -71,6 +73,7 @@ def remove_facial_shine(
 
     _, _, face_w, face_h = cv2.boundingRect(skin_mask)
     face_scale = max(16.0, float(min(face_w, face_h)))
+    face_width = effective_face_width(landmarks, skin_mask)
 
     lab = rgb_to_lab(image)
     light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
@@ -82,22 +85,28 @@ def remove_facial_shine(
     skin_l_p75 = float(np.percentile(light[core], 75))
     skin_c_med = float(np.median(chroma[core]))
 
-    # Compare against broad surrounding skin illumination to isolate localized specular peaks.
+    # Compare against broad surrounding skin illumination to isolate truly washed-out specular oil peaks.
     broad_sigma = max(4.0, face_scale * 0.065)
     local_l = weighted_blur(light, skin_weight, broad_sigma)
     local_c = weighted_blur(chroma, skin_weight, broad_sigma)
 
     excess_l = light - local_l
-    excess_threshold = max(4.5, min(11.0, 1.35 * max(2.2, skin_l_mad)))
-    absolute_floor = max(skin_l_med + 5.0, skin_l_p75 - 1.5, 58.0)
+    excess_threshold = max(5.2, min(11.5, 1.45 * max(2.2, skin_l_mad)))
+    absolute_floor = max(skin_l_med + 7.0, skin_l_p75 + 1.5, 80.0)
 
-    # Specular reflection lifts lightness above surround and drops chroma relative to skin.
-    peak_weight = smoothstep(excess_l, excess_threshold * 0.55, excess_threshold * 1.9)
-    bright_weight = smoothstep(light, absolute_floor - 4.0, absolute_floor + 10.0)
-    desat_ratio = np.clip((local_c - chroma) / max(4.0, skin_c_med * 0.45), 0.0, 1.0)
-    chroma_or_hot = np.maximum(0.45 + 0.55 * desat_ratio, smoothstep(light, 78.0, 92.0))
+    # Target bleached greasy shine (low chroma or L > 84), exempting natural 3D nose/canthus highlights.
+    peak_weight = smoothstep(excess_l, excess_threshold * 0.65, excess_threshold * 1.95)
+    bright_weight = smoothstep(light, absolute_floor - 4.5, absolute_floor + 8.5)
+    desat_ratio = np.clip((local_c - chroma) / max(4.0, skin_c_med * 0.42), 0.0, 1.0)
+    chroma_or_hot = np.maximum(0.28 + 0.72 * desat_ratio, smoothstep(light, 83.0, 94.0))
 
     shine_mask = skin_weight * peak_weight * bright_weight * chroma_or_hot
+    nose_hi = (
+        np.clip(nose_highlight_mask, 0.0, 1.0)
+        if nose_highlight_mask is not None
+        else nose_highlight_guard(landmarks, image.shape[:2], face_width)
+    )
+    shine_mask *= 1.0 - 0.84 * nose_hi
     shine_mask = cv2.GaussianBlur(shine_mask, (0, 0), max(0.8, face_scale * 0.012)) * skin_weight
     if float(shine_mask.max()) < 0.01:
         return image.copy()
@@ -274,8 +283,10 @@ def reduce_eye_bags(
     fine_wrinkle_strength: float = 0.0,
     eyeglass_shadow_mask: NDArray[np.float32] | None = None,
     anatomy_protect_map: NDArray[np.float32] | None = None,
+    dimple_protect_map: NDArray[np.float32] | None = None,
+    makeup_protect_map: NDArray[np.float32] | None = None,
 ) -> RGBImage:
-    """Erase under-eye fine smile creases, crow's feet, tear-trough bags, and dark circles cleanly."""
+    """Erase under-eye fine smile creases, crow's feet, and tear-trough bags while preserving lower eyeshadow."""
     eff_wrinkle = float(np.clip(max(fine_wrinkle_strength, strength * 0.90), 0.0, 1.0))
     eff_bag = float(np.clip(strength, 0.0, 1.0))
     if max(eff_bag, eff_wrinkle) <= 0.0 or not np.any(skin_mask) or len(landmarks) < max(FACE_OVAL) + 1:
@@ -327,14 +338,16 @@ def reduce_eye_bags(
         image,
         skin_mask,
         face_width=face_width,
-        smooth_mid_strength=max(eff_wrinkle, eff_bag) * 0.25,
+        smooth_mid_strength=max(eff_wrinkle, eff_bag) * 0.18,
         wrinkle_strength=eff_wrinkle,
-        preserve_texture=0.94,
+        preserve_texture=0.95,
         active_region_mask=active_zone,
         wrinkle_zone_map=sculpt_zone,
         valley_lift_map=valley_zone,
         aegyo_sal_protect=aegyo_zone,
         anatomy_protect_map=anatomy_protect_map,
+        dimple_protect_map=dimple_protect_map,
+        makeup_protect_map=makeup_protect_map,
     )
 
     if eff_bag <= 0.0:
@@ -385,13 +398,19 @@ def reduce_eye_bags(
         crease_dip = np.clip(trough_broad - l_low, 0.0, 14.0)
 
         aegyo_att = 1.0 - 0.62 * aegyo_zone
-        raw_lift = (shadow_deficit * 0.34 + crease_dip * 0.68) * region * eff_bag * aegyo_att
+        # Guard warm coral/peach lower-eyelid & outer-canthus eyeshadow pigments from being washed out.
+        warm_eyeshadow = smoothstep(red - ref_a, 1.3, 3.2)
+        if makeup_protect_map is not None:
+            warm_eyeshadow = np.maximum(warm_eyeshadow, np.clip(makeup_protect_map, 0.0, 1.0))
+
+        raw_lift = (shadow_deficit * 0.42 + crease_dip * 0.72) * region * eff_bag * aegyo_att
+        raw_lift *= 1.0 - 0.55 * warm_eyeshadow
         # Smooth saturation prevents painted crescent patches inside naturally deep eye sockets.
         lift_l = 11.5 * np.tanh(raw_lift / 11.5)
         lift_l = np.minimum(lift_l, np.maximum(0.0, 91.5 - out_l))
         out_l = np.clip((out_l - l_high) + lift_l + l_high, 0.0, 100.0)
 
-        chroma_alpha = region * (0.20 + 0.60 * shadow_gate) * eff_bag * 0.52
+        chroma_alpha = region * (0.20 + 0.60 * shadow_gate) * eff_bag * 0.52 * (1.0 - 0.96 * warm_eyeshadow)
         out_a = out_a + np.clip(ref_a - out_a, -10.0, 10.0) * chroma_alpha
         out_b = out_b + np.clip(ref_b - out_b, -12.0, 14.0) * chroma_alpha
         total_alpha = np.maximum(total_alpha, region * eff_bag)
@@ -487,8 +506,10 @@ def soften_nasolabial_folds(
     strength: float,
     smile_line_strength: float = 0.0,
     anatomy_protect_map: NDArray[np.float32] | None = None,
+    dimple_protect_map: NDArray[np.float32] | None = None,
+    makeup_protect_map: NDArray[np.float32] | None = None,
 ) -> RGBImage:
-    """Deeply soften nasolabial folds & outer-mouth laugh brackets with mid-face volume lift."""
+    """Graduated nasolabial softening (~50-66%), stronger bracket clearing, and dimple protection."""
     eff_naso = float(np.clip(strength, 0.0, 1.0))
     eff_smile = float(np.clip(max(smile_line_strength, eff_naso * 0.85), 0.0, 1.0))
     if max(eff_naso, eff_smile) <= 0.0 or not np.any(skin_mask) or len(landmarks) < max(FACE_OVAL) + 1:
@@ -542,15 +563,21 @@ def soften_nasolabial_folds(
     nose_guard = 1.0 - (np.clip(anatomy_protect_map, 0.0, 1.0) * 0.90 if anatomy_protect_map is not None else 0.0)
 
     skin_weight = skin_mask.astype(np.float32) / 255.0
+    dimple_att = (
+        1.0 - 0.88 * np.clip(dimple_protect_map, 0.0, 1.0)
+        if dimple_protect_map is not None
+        else np.ones(shape, dtype=np.float32)
+    )
     combined_corridor = np.clip(
-        np.maximum(primary_soft * eff_naso, bracket_soft * eff_smile),
+        np.maximum(primary_soft * eff_naso * 0.62, bracket_soft * eff_smile),
         0.0,
         1.0,
-    ) * lip_guard * nose_guard
+    ) * lip_guard * nose_guard * dimple_att
     if float((combined_corridor * skin_weight).max()) < 0.02:
         return image.copy()
 
-    # Stage 1: Multi-band valley lifting and crease removal strictly inside weighted fold/bracket corridors.
+    # Stage 1: Multi-band valley lifting and crease removal inside weighted corridors (dims primary folds
+    # ~50-66% to retain natural facial musculature while clearing outer brackets ~72-82% and sparing dimples).
     naso_presence = min(1.0, eff_naso * 4.0)
     smile_presence = min(1.0, eff_smile * 4.0)
     midface_weighted = midface_soft * (1.0 - np.clip(primary_soft * 1.35, 0.0, 1.0) * (1.0 - naso_presence))
@@ -560,32 +587,43 @@ def soften_nasolabial_folds(
             midface_weighted * smile_presence * 0.75,
         )
         * lip_guard
-        * nose_guard,
+        * nose_guard
+        * dimple_att,
         0.0,
         1.0,
     )
+    valley_corridor = np.clip(
+        np.maximum(primary_soft * eff_naso * 0.58, bracket_soft * eff_smile),
+        0.0,
+        1.0,
+    ) * lip_guard * nose_guard * dimple_att
     working = sculpt_skin_bands(
         image,
         skin_mask,
         face_width=face_width,
-        smooth_mid_strength=max(eff_naso, eff_smile) * 0.25,
+        smooth_mid_strength=max(eff_naso, eff_smile) * 0.10,
         wrinkle_strength=min(eff_naso, eff_smile),
-        preserve_texture=0.94,
+        preserve_texture=0.95,
         active_region_mask=active_zone,
         wrinkle_zone_map=combined_corridor,
-        valley_lift_map=np.maximum(combined_corridor, midface_weighted * eff_smile * 0.48) * lip_guard * nose_guard,
+        valley_lift_map=valley_corridor,
         anatomy_protect_map=anatomy_protect_map,
-        mid_face_lift_map=midface_weighted * lip_guard * nose_guard,
-        mid_face_lift_strength=eff_smile * 0.62,
+        dimple_protect_map=dimple_protect_map,
+        makeup_protect_map=makeup_protect_map,
+        mid_face_lift_map=midface_weighted * lip_guard * nose_guard * dimple_att,
+        mid_face_lift_strength=eff_smile * 0.50,
     )
 
-    # Stage 2: Reference-cheek deficit fill weighted independently by each corridor control.
-    stage2_corridor = np.clip(
+    # Stage 2: Reference-cheek deficit fill capping structural nasolabial softening at ~56% and brackets ~78%.
+    stage2_primary = primary_soft * eff_naso * 0.56
+    stage2_bracket = bracket_soft * 0.95 * eff_smile * 0.78
+    stage2_corridor = np.clip(np.maximum(stage2_primary, stage2_bracket), 0.0, 1.0)
+    region = stage2_corridor * skin_weight * lip_guard * nose_guard * dimple_att
+    presence_region = np.clip(
         np.maximum(primary_soft * eff_naso, bracket_soft * 0.95 * eff_smile),
         0.0,
         1.0,
-    )
-    region = stage2_corridor * skin_weight * lip_guard * nose_guard
+    ) * skin_weight * lip_guard * nose_guard * dimple_att
     lab = rgb_to_lab(working)
     light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
 
@@ -597,19 +635,18 @@ def soften_nasolabial_folds(
         skin_weight * (1.0 - np.clip(np.maximum(primary_soft, bracket_soft) * 0.90, 0.0, 0.90)),
         0.0,
         1.0,
-    )
+    ) * dimple_att
     surround_sigma = max(3.5, face_width * 0.056)
     surround_l = weighted_blur(l_low, surround_weight, surround_sigma)
     surround_a = weighted_blur(red, surround_weight, surround_sigma)
     surround_b = weighted_blur(yellow, surround_weight, surround_sigma)
 
     crease_deficit = np.clip(surround_l - l_low, 0.0, 22.0)
-    # Up to ~88% crease shadow lift at full commercial strength while preserving pore texture.
-    lift_l = crease_deficit * 0.88 * region
+    lift_l = crease_deficit * region
     lift_l = np.minimum(lift_l, np.maximum(0.0, 93.0 - light))
 
-    crease_gate = smoothstep(crease_deficit, 0.6, 4.5)
-    chroma_alpha = region * crease_gate * 0.48
+    crease_gate = smoothstep(crease_deficit, 0.8, 4.8)
+    chroma_alpha = presence_region * crease_gate * 0.36
 
     new_l = np.clip(l_low + lift_l + l_high, 0.0, 100.0)
     new_a = red + np.clip(surround_a - red, -7.0, 7.0) * chroma_alpha

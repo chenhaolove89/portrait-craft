@@ -99,6 +99,8 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     strength_overrides: {
       ...recipe.strength_overrides,
       neutral_gray: recipe.strength_overrides.neutral_gray ?? 0,
+      skin_whitening: recipe.strength_overrides.skin_whitening ?? 0,
+      skin_tone_unify: recipe.strength_overrides.skin_tone_unify ?? 0,
       body_skin_tone: recipe.strength_overrides.body_skin_tone ?? 0,
       shine_removal: recipe.strength_overrides.shine_removal ?? 0,
       eye_bag_removal: recipe.strength_overrides.eye_bag_removal ?? 0,

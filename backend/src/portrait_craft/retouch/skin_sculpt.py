@@ -54,6 +54,9 @@ class FacialAccessoryMasks:
     eyeglass_shadow_mask: FloatMap
     sticker_mask: Mask
     anatomy_protect_mask: FloatMap
+    dimple_protect_mask: FloatMap | None = None
+    nose_highlight_mask: FloatMap | None = None
+    makeup_protect_mask: FloatMap | None = None
 
 
 def face_axes(landmarks: Landmarks) -> tuple[NDArray[np.float32], NDArray[np.float32], float]:
@@ -219,13 +222,18 @@ def _exclude_boundary_hair_and_nostrils(
     rim_pts = np.rint(landmarks[list(_NOSE_RIM_INDICES)]).astype(np.int32)
     cv2.polylines(prot, [rim_pts], False, 255, max(2, round(face_width * 0.018)), cv2.LINE_AA)
     bridge_pts = np.rint(landmarks[list(_NOSE_BRIDGE_INDICES)]).astype(np.int32)
-    cv2.polylines(prot, [bridge_pts], False, 210, max(2, round(face_width * 0.045)), cv2.LINE_AA)
+    cv2.polylines(prot, [bridge_pts], False, 215, max(2, round(face_width * 0.045)), cv2.LINE_AA)
+    right_axis, down_axis, _ = face_axes(landmarks)
+    for side_sign in (-1.0, 1.0):
+        contour_pts = np.rint(
+            landmarks[list(_NOSE_BRIDGE_INDICES)] + right_axis[None, :] * (side_sign * face_width * 0.038)
+        ).astype(np.int32)
+        cv2.polylines(prot, [contour_pts], False, 190, max(2, round(face_width * 0.028)), cv2.LINE_AA)
     philtrum_pts = np.rint(landmarks[list(_PHILTRUM_INDICES)]).astype(np.int32)
     cv2.polylines(prot, [philtrum_pts], False, 210, max(2, round(face_width * 0.025)), cv2.LINE_AA)
 
     lip_pts = landmarks[list(_LIP_INDICES)]
     lip_center = np.mean(lip_pts, axis=0)
-    right_axis, down_axis, _ = face_axes(landmarks)
     lip_proj = (lip_pts - lip_center) @ right_axis
     corner_r = max(2, round(face_width * 0.020))
     for corner_pt in (lip_pts[int(np.argmin(lip_proj))], lip_pts[int(np.argmax(lip_proj))]):
@@ -718,13 +726,192 @@ def build_accessory_guards(
     working = np.rint(np.clip((clean_base.astype(np.float32) / 255.0) * (1.0 - guard), 0.0, 1.0) * 255.0).astype(
         np.uint8
     )
+    clean_w = working.astype(np.float32) / 255.0
+    l_fill_dimple = infill_masked_channel(lab[:, :, 0], np.maximum(clean_w, 1e-4), max(2.0, resolved_w * 0.012))
+    dimple_mask = detect_dimple_mask(l_fill_dimple, landmarks, clean_w, resolved_w)
+    nose_hi_mask = nose_highlight_guard(landmarks, (height, width), resolved_w)
+
     return FacialAccessoryMasks(
         working_skin_mask=working,
         eyeglass_frame_mask=frame_mask,
         eyeglass_shadow_mask=shadow_mask,
         sticker_mask=sticker,
         anatomy_protect_mask=anatomy_prot,
+        dimple_protect_mask=dimple_mask,
+        nose_highlight_mask=nose_hi_mask,
     )
+
+
+def detect_dimple_mask(
+    l_filled: FloatMap,
+    landmarks: Landmarks | None,
+    clean_weight: FloatMap,
+    face_width: float,
+) -> FloatMap:
+    """Detect 2D isotropic bowl-shaped cheek dimples and lower perioral dimples while rejecting 1D creases.
+
+    Smile brackets are narrow 1D valleys (aspect > 3, lam2 ~ 0), whereas dimples are smooth 2D concave
+    bowls with both Hessian principal curvatures positive (lam1 > 0, lam2 > 0, lam2 / lam1 >= 0.32),
+    positive Gaussian curvature, soft perimeter gradients, and compact aspect ratios (< 2.4).
+    """
+    shape = l_filled.shape[:2]
+    empty = np.zeros(shape, dtype=np.float32)
+    if (
+        landmarks is None
+        or len(landmarks) < max(FACE_OVAL) + 1
+        or not np.any(clean_weight > 0.15)
+        or face_width < 24.0
+    ):
+        return empty
+
+    lip_pts = landmarks[list(_LIP_INDICES)]
+    lip_spread = float(np.linalg.norm(lip_pts.max(axis=0) - lip_pts.min(axis=0)))
+    if lip_spread < face_width * 0.08:
+        return empty
+
+    right_axis, down_axis, _ = face_axes(landmarks)
+    lip_center = np.mean(lip_pts, axis=0)
+    lip_proj = (lip_pts - lip_center) @ right_axis
+    corners = (
+        (lip_pts[int(np.argmin(lip_proj))], -1.0),
+        (lip_pts[int(np.argmax(lip_proj))], 1.0),
+    )
+
+    roi_raw = np.zeros(shape, dtype=np.uint8)
+    angle_deg = float(np.degrees(np.arctan2(right_axis[1], right_axis[0])))
+    for corner_pt, side_sign in corners:
+        # Cheek dimple basin: ~0.08..0.24 * face_width outward from mouth corner, slightly above to level.
+        cheek_c = corner_pt + right_axis * (side_sign * face_width * 0.155) - down_axis * (face_width * 0.045)
+        cv2.ellipse(
+            roi_raw,
+            (int(round(float(cheek_c[0]))), int(round(float(cheek_c[1])))),
+            (max(3, int(round(face_width * 0.095))), max(3, int(round(face_width * 0.085)))),
+            angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+        # Pear-dimple (perioral dimple) basin: ~0.04..0.12 * face_width outward, below mouth corner.
+        pear_c = corner_pt + right_axis * (side_sign * face_width * 0.075) + down_axis * (face_width * 0.068)
+        cv2.ellipse(
+            roi_raw,
+            (int(round(float(pear_c[0]))), int(round(float(pear_c[1])))),
+            (max(2, int(round(face_width * 0.055))), max(2, int(round(face_width * 0.055)))),
+            angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+
+    # Exclude lips tightly so mouth-corner commissures never look like dimples.
+    lip_hull = cv2.convexHull(np.rint(lip_pts).astype(np.int32))
+    lip_excl = np.zeros(shape, dtype=np.uint8)
+    cv2.fillConvexPoly(lip_excl, lip_hull, 255)
+    lip_pad = max(2, round(face_width * 0.025))
+    lip_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lip_pad * 2 + 1, lip_pad * 2 + 1))
+    roi_valid = (roi_raw > 0) & (cv2.dilate(lip_excl, lip_k) == 0) & (clean_weight > 0.25)
+    if not np.any(roi_valid):
+        return empty
+
+    # Broad local cheek brightness baseline and edge-sharpness map to distinguish soft bowls from dark moles.
+    bg_l = _normalized_gauss(l_filled, clean_weight, max(3.5, face_width * 0.055), l_filled)
+    dip = bg_l - l_filled
+    gx = cv2.Sobel(l_filled, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(l_filled, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    grad_mag = np.hypot(gx, gy)
+
+    scales = (max(1.8, face_width * 0.013), max(2.8, face_width * 0.022))
+    best_bowl = np.zeros(shape, dtype=np.float32)
+    best_iso = np.zeros(shape, dtype=np.float32)
+    for sigma in scales:
+        smoothed = cv2.GaussianBlur(l_filled, (0, 0), sigma)
+        ixx = cv2.filter2D(smoothed, cv2.CV_32F, _DXX_KERNEL, borderType=cv2.BORDER_REFLECT_101)
+        iyy = cv2.filter2D(smoothed, cv2.CV_32F, _DYY_KERNEL, borderType=cv2.BORDER_REFLECT_101)
+        ixy = cv2.filter2D(smoothed, cv2.CV_32F, _DXY_KERNEL, borderType=cv2.BORDER_REFLECT_101)
+        scale_norm = sigma * sigma
+        ixx *= scale_norm
+        iyy *= scale_norm
+        ixy *= scale_norm
+
+        trace = ixx + iyy
+        diff = ixx - iyy
+        disc = np.sqrt(diff * diff + 4.0 * ixy * ixy)
+        lam1 = 0.5 * (trace + disc)
+        lam2 = 0.5 * (trace - disc)
+
+        pos_both = (lam1 > 0.25) & (lam2 > 0.0)
+        iso_ratio = np.where(pos_both, lam2 / np.maximum(lam1, 1e-4), 0.0)
+        gauss_curv = np.where(pos_both, np.sqrt(np.maximum(0.0, lam1 * lam2)), 0.0)
+        bowl = gauss_curv * smoothstep(iso_ratio, 0.28, 0.56)
+        mask_better = bowl > best_bowl
+        best_bowl = np.where(mask_better, bowl, best_bowl)
+        best_iso = np.where(mask_better, iso_ratio, best_iso)
+
+    cand = roi_valid & (best_bowl > 0.38) & (best_iso >= 0.30) & (dip >= 1.6) & (dip <= 20.0)
+    if not np.any(cand):
+        return empty
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(cand.astype(np.uint8), connectivity=8)
+    min_area = max(9, int(round((face_width * 0.011) ** 2)))
+    max_area = max(140, int(round((face_width * 0.145) ** 2)))
+    dimple_raw = np.zeros(shape, dtype=np.uint8)
+    edge_kernel = np.ones((3, 3), dtype=np.uint8)
+
+    for label in range(1, count):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if not min_area <= area <= max_area:
+            continue
+        comp = labels == label
+        peak_dip = float(np.max(dip[comp]))
+        if not (2.0 <= peak_dip <= 19.5):
+            continue
+        pts = np.column_stack(np.where(comp))[:, ::-1].astype(np.float32)
+        (_, (w_rot, h_rot), _) = cv2.minAreaRect(pts)
+        minor = max(1.0, float(min(w_rot, h_rot)))
+        major = float(max(w_rot, h_rot))
+        if (major / minor) >= 2.4:
+            continue
+        mean_iso = float(np.mean(best_iso[comp]))
+        if mean_iso < 0.30:
+            continue
+        ring = (cv2.dilate(comp.astype(np.uint8), edge_kernel) > 0) & (~comp)
+        p90_edge_grad = float(np.percentile(grad_mag[ring], 90)) if np.any(ring) else 0.0
+        # Soft concave cheek dimples exhibit gradual edge slopes vs crisp pinpoint dark moles.
+        if (p90_edge_grad / max(peak_dip, 1.0)) > 1.35 and area < max(16, int(round((face_width * 0.022) ** 2))):
+            continue
+        dimple_raw[comp] = 255
+
+    if not np.any(dimple_raw):
+        return empty
+
+    pad_r = max(2, round(face_width * 0.012))
+    dk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_r * 2 + 1, pad_r * 2 + 1))
+    dimple_dilated = cv2.dilate(dimple_raw, dk)
+    feather = max(1.5, face_width * 0.016)
+    dimple_soft = cv2.GaussianBlur(dimple_dilated, (0, 0), feather).astype(np.float32) / 255.0
+    return np.clip(dimple_soft * clean_weight * 1.15, 0.0, 0.96).astype(np.float32)
+
+
+def nose_highlight_guard(
+    landmarks: Landmarks | None,
+    shape: tuple[int, int],
+    face_width: float,
+) -> FloatMap:
+    """Protect 3D nose bridge highlight ridge, tip point, and inner-canthus pearl spots."""
+    out = np.zeros(shape, dtype=np.float32)
+    if landmarks is None or not _synthetic_landmarks_valid(landmarks, face_width):
+        return out
+    mask = np.zeros(shape, dtype=np.uint8)
+    bridge_pts = np.rint(landmarks[list(_NOSE_BRIDGE_INDICES)]).astype(np.int32)
+    cv2.polylines(mask, [bridge_pts], False, 255, max(2, round(face_width * 0.022)), cv2.LINE_AA)
+    nose_tip = bridge_pts[-2]
+    cv2.circle(mask, (int(nose_tip[0]), int(nose_tip[1])), max(2, round(face_width * 0.024)), 255, -1)
+    for corner_idx in (133, 362):
+        pt = landmarks[corner_idx]
+        cv2.circle(mask, (int(round(float(pt[0]))), int(round(float(pt[1])))), max(1, round(face_width * 0.014)), 210, -1)
+    return np.clip(cv2.GaussianBlur(mask, (0, 0), max(1.0, face_width * 0.012)).astype(np.float32) / 255.0, 0.0, 1.0)
 
 
 def detect_linear_wrinkles(
@@ -795,6 +982,8 @@ def sculpt_skin_bands(
     valley_lift_map: FloatMap | None = None,
     aegyo_sal_protect: FloatMap | None = None,
     anatomy_protect_map: FloatMap | None = None,
+    dimple_protect_map: FloatMap | None = None,
+    makeup_protect_map: FloatMap | None = None,
     mid_face_lift_map: FloatMap | None = None,
     mid_face_lift_strength: float = 0.0,
 ) -> RGBImage:
@@ -849,6 +1038,14 @@ def sculpt_skin_bands(
     valley_w = np.clip(valley_lift_map, 0.0, 1.0) if valley_lift_map is not None else np.zeros(shape, dtype=np.float32)
     aegyo_prot = np.clip(aegyo_sal_protect, 0.0, 1.0) if aegyo_sal_protect is not None else np.zeros(shape, dtype=np.float32)
     anat_prot = np.clip(anatomy_protect_map, 0.0, 1.0) if anatomy_protect_map is not None else np.zeros(shape, dtype=np.float32)
+    dimple_prot = np.clip(dimple_protect_map, 0.0, 1.0) if dimple_protect_map is not None else np.zeros(shape, dtype=np.float32)
+    makeup_prot = np.clip(makeup_protect_map, 0.0, 1.0) if makeup_protect_map is not None else np.zeros(shape, dtype=np.float32)
+
+    if float(dimple_prot.max()) > 0.01:
+        dimple_att = 1.0 - 0.88 * dimple_prot
+        zone_w = zone_w * dimple_att
+        valley_w = valley_w * dimple_att
+        ridge_map = ridge_map * dimple_att
 
     s_mid = float(np.clip(smooth_mid_strength, 0.0, 1.0))
     s_wrinkle = float(np.clip(wrinkle_strength, 0.0, 1.0))
@@ -861,10 +1058,11 @@ def sculpt_skin_bands(
         1.0,
     ) * (sample_w > 0.02)
 
-    # Fine micro-pore band H (~1.25px at 646px face_w) stays strictly intact outside creases.
-    sigma_h = max(0.45, min(1.75, face_width * 0.0019))
-    sigma_m1 = max(1.2, face_width * 0.0072)
-    sigma_m2 = max(2.8, face_width * 0.025)
+    # Fine micro-pore band H (~1.9px at 660px face_w) stays strictly intact outside creases;
+    # M_fine captures 2..6px bumps/dry lines, while M_struct covers 6..25px mottled blotches & folds.
+    sigma_h = max(0.85, min(2.15, face_width * 0.0029))
+    sigma_m1 = max(2.0, face_width * 0.0110)
+    sigma_m2 = max(6.0, face_width * 0.052)
 
     def _decompose(ch: FloatMap, ch_fallback: FloatMap) -> tuple[FloatMap, FloatMap, FloatMap, FloatMap]:
         h_low = _normalized_gauss(ch, sample_w, sigma_h, ch_fallback)
@@ -886,15 +1084,24 @@ def sculpt_skin_bands(
     )
     anat_prot = np.clip(np.maximum(anat_prot, feature_keep), 0.0, 1.0)
 
+    # Within localized corridors (nasolabial / under-eye), keep Band H & M_fine pore attenuation strictly
+    # anchored on detected linear ridges while letting M_struct continue lifting broad shadows/bags cleanly.
+    local_valley = valley_w
+    local_zone = zone_w
+    if active_region_mask is not None:
+        ridge_gate = 0.02 + 0.98 * smoothstep(ridge_map, 0.22, 0.56)
+        local_valley = valley_w * ridge_gate
+        local_zone = zone_w * ridge_gate
+
     # Suppress high-frequency dark lines ONLY along linear creases / anatomical wrinkle zones.
-    ridge_suppress = np.clip(ridge_map * 0.95 + zone_w * 0.85, 0.0, 1.0)
+    ridge_suppress = np.clip(ridge_map * 0.95 + local_zone * 0.85, 0.0, 1.0)
     erase_w = np.clip(
-        np.maximum(s_wrinkle * ridge_suppress, zone_w * (0.62 + 0.38 * ridge_map)),
+        np.maximum(s_wrinkle * ridge_suppress, local_zone * (0.62 + 0.38 * ridge_map)),
         0.0,
         0.97,
-    ) * (1.0 - 0.97 * anat_prot)
+    ) * (1.0 - 0.97 * anat_prot) * (1.0 - 0.88 * dimple_prot)
 
-    # --- Band H: Preserve isotropic micro-pores; clamp linear crease grooves & match pore grain ---
+    # --- Band H: Preserve isotropic micro-pores outside wrinkles; clamp linear crease grooves ---
     clean_non_ridge = core & (ridge_map < 0.20)
     sample_pool = band_h_l[clean_non_ridge] if int(np.count_nonzero(clean_non_ridge)) >= 32 else band_h_l[core]
     mad_h = float(np.median(np.abs(sample_pool - float(np.median(sample_pool)))))
@@ -906,8 +1113,9 @@ def sculpt_skin_bands(
     clamp_ratio = np.clip(0.92 * erase_w, 0.0, 0.97)
     direct_ridge_damp = np.clip(erase_w * (0.35 + 0.65 * ridge_map) * 0.88, 0.0, 0.94)
     new_neg = (neg_val - excess_neg * clamp_ratio) * (1.0 - direct_ridge_damp)
-    active_tex_strength = np.clip(np.maximum(np.maximum(s_mid, erase_w), valley_w), 0.0, 1.0)
-    eff_tex_keep = 1.0 - (1.0 - tex_keep) * active_tex_strength
+
+    pore_active = np.clip(np.maximum(erase_w * 0.85, np.maximum(local_valley * 0.36, s_mid * 0.14)), 0.0, 1.0)
+    eff_tex_keep = 1.0 - (1.0 - tex_keep) * pore_active
     new_h_l = np.where(band_h_l < 0.0, -new_neg * eff_tex_keep, band_h_l * eff_tex_keep)
 
     suppressed_amount = np.maximum(0.0, new_h_l - band_h_l)
@@ -917,41 +1125,45 @@ def sculpt_skin_bands(
         fill_weight = smoothstep(suppressed_amount, 0.30, 1.8) * np.clip(erase_w, 0.0, 1.0) * eff_tex_keep
         new_h_l += grain * (tau_h * 0.72) * fill_weight
 
-    # --- Band M_fine: Smooth bumpy orange-peel skin & fine wrinkles ---
-    damp_protect = np.clip(1.0 - 0.96 * anat_prot, 0.04, 1.0)
+    # --- Band M_fine: Smooth blemishes/creases while keeping crisp healthy cheek relief (~80-93% HF_std) ---
+    damp_protect = np.clip((1.0 - 0.96 * anat_prot) * (1.0 - 0.86 * dimple_prot), 0.04, 1.0)
+    fine_texture_room = 0.44 + 0.56 * np.clip(ridge_map * 1.40 + zone_w * 0.85, 0.0, 1.0)
+    eff_mid_fine = s_mid * fine_texture_room
     att_fine_neg = np.clip(
-        (0.68 * s_mid + 0.84 * valley_w + 0.55 * erase_w) * damp_protect,
+        (0.54 * eff_mid_fine + 0.84 * local_valley + 0.55 * erase_w) * damp_protect,
         0.0,
-        0.96,
+        0.95,
     )
     att_fine_pos = np.clip(
-        (0.56 * s_mid + 0.48 * valley_w) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
+        (0.36 * eff_mid_fine + 0.40 * local_valley) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
         0.0,
-        0.84,
+        0.74,
     )
     new_m_fine_l = np.where(
         m_fine_l < 0.0,
         m_fine_l * (1.0 - att_fine_neg),
         m_fine_l * (1.0 - att_fine_pos),
     )
-    att_fine_chroma = np.clip((0.58 * s_mid + 0.58 * valley_w) * damp_protect, 0.0, 0.86)
+    # Decouple chroma from luma wrinkle smoothing and strictly shield blush/eyeshadow regions.
+    chroma_protect = damp_protect * (1.0 - np.clip(makeup_prot * 1.25, 0.0, 1.0))
+    att_fine_chroma = np.clip((0.18 * eff_mid_fine + 0.32 * local_valley) * chroma_protect, 0.0, 0.44)
     new_m_fine_a = m_fine_a * (1.0 - att_fine_chroma)
     new_m_fine_b = m_fine_b * (1.0 - att_fine_chroma)
 
-    # --- Band M_struct: Preserve 3D cheek/nose relief; lift deep folds, laugh brackets & frame shadows ---
-    contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 5.0, 11.5) * (1.0 - np.clip(valley_w * 1.25, 0.0, 1.0))
+    # --- Band M_struct: Preserve 3D cheek/nose relief; lift broad mottle patches, deep folds & frame shadows ---
+    contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 6.5, 13.5) * (1.0 - np.clip(valley_w * 1.15, 0.0, 1.0))
     att_struct_neg = np.clip(
-        (0.28 * s_mid * contour_guard + 0.90 * valley_w + 0.42 * s_wrinkle * ridge_map) * damp_protect,
+        (0.76 * s_mid * contour_guard + 0.88 * valley_w + 0.42 * s_wrinkle * ridge_map) * damp_protect,
         0.0,
-        0.94,
+        0.92,
     )
-    att_struct_pos = np.clip(0.14 * s_mid * damp_protect, 0.0, 0.22) * (1.0 - 0.75 * aegyo_prot)
+    att_struct_pos = np.clip(0.54 * s_mid * contour_guard * damp_protect, 0.0, 0.58) * (1.0 - 0.75 * aegyo_prot)
     new_m_struct_l = np.where(
         m_struct_l < 0.0,
         m_struct_l * (1.0 - att_struct_neg),
         m_struct_l * (1.0 - att_struct_pos),
     )
-    att_struct_chroma = np.clip((0.28 * s_mid * contour_guard + 0.56 * valley_w) * damp_protect, 0.0, 0.74)
+    att_struct_chroma = np.clip((0.14 * s_mid * contour_guard + 0.26 * valley_w) * chroma_protect, 0.0, 0.36)
     new_m_struct_a = m_struct_a * (1.0 - att_struct_chroma)
     new_m_struct_b = m_struct_b * (1.0 - att_struct_chroma)
 

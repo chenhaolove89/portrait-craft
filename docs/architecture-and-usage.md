@@ -85,10 +85,10 @@ Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）�
 | `natural_portrait` | Natural Portrait | 真实自然质感：克制柔化眼周倦容与轻微干纹，高比例保留原生皮肤起伏与微毛孔 | `True` |
 | `child_safe` | Child Safe | 极保守儿童/婴幼儿方案：保留雀斑毛孔，仅极轻清理临时干扰点 | `True` |
 | `backlit_warm` | Backlit Warm | 逆光与黄金时段：强力高光回收与暗部提亮，纯净暖调 | `True` |
-| `studio_portrait` | Studio Portrait | 成人棚拍质感：均衡祛纹与中性灰匀肤，保留适度肌肤结构（塑形默认关闭） | `False` |
-| `commercial_portrait` | Commercial Glamour | 商业精修旗舰：拉满多频段祛细纹、眼下笑纹、法令纹、嘴角括号纹及镜框暗影平顺，保留细腻微毛孔颗粒 | `False` |
+| `studio_portrait` | Studio Portrait | 成人棚拍质感：克制高级磨皮、分级祛纹（保留立体结构）、$\text{ITA}^\circ$ 自适应匀肤与轻微自然瘦脸 | `False` |
+| `commercial_portrait` | Commercial Glamour | 商业精修旗舰：$\text{ITA}^\circ$ 自适应美白与肤色统一、酒窝豁免分级祛纹、彩妆鼻影高光保护、自然小 V 脸与 80%+ 真实微毛孔质感 | `False` |
 
-> **Child-Safe 硬约束**：凡 `child_safe=True` 的预设，`resolve_preset()` 强制拒绝 `allow_liquify`、`allow_face_reshape`、`allow_body_reshape`，全局与单人 `skin_smoothing` 上限为 `0.35`，且 `fine_wrinkle_removal` 与 `smile_line_sculpt` 上限为 `0.45`。真实质感与商业精修完全通过内置预设与工作台滑块连续调节。
+> **Child-Safe 硬约束**：凡 `child_safe=True` 的预设，`resolve_preset()` 强制拒绝 `allow_liquify`、`allow_face_reshape`、`allow_body_reshape`，全局与单人 `skin_smoothing` 上限为 `0.35`，`fine_wrinkle_removal` 与 `smile_line_sculpt` 上限为 `0.45`，`skin_whitening` 上限为 `0.25`。真实质感与商业精修完全通过内置预设与工作台滑块连续调节。
 
 ### 3.2 MediaPipe 与可选外部模型安置
 

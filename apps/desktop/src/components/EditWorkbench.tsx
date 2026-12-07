@@ -87,6 +87,8 @@ const PORTRAIT_SKIN: RangeSpec<PortraitField>[] = [
   { field: "nasolabial_fold", label: "淡化法令纹", min: 0, max: 1, defaultValue: 0, badge: "专项" },
   { field: "fine_wrinkle_removal", label: "祛细纹与笑纹", min: 0, max: 1, defaultValue: 0, badge: "精修" },
   { field: "smile_line_sculpt", label: "括号纹与面中塑形", min: 0, max: 1, defaultValue: 0, badge: "精修" },
+  { field: "skin_whitening", label: "自适应美白", min: 0, max: 1, defaultValue: 0, badge: "ITA" },
+  { field: "skin_tone_unify", label: "局部肤色统一", min: 0, max: 1, defaultValue: 0, badge: "匀肤" },
   { field: "neutral_gray", label: "中性灰匀肤", min: 0, max: 1, defaultValue: 0, badge: "高质" },
   { field: "skin_smoothing", label: "纹理磨皮", min: 0, max: 1, defaultValue: 0 },
   { field: "preserve_texture", label: "保留皮肤纹理", min: 0.72, max: 1, defaultValue: 0.92 },
@@ -432,7 +434,8 @@ export function EditWorkbench({
                     const boundedMax =
                       !geometryAvailable && field === "skin_smoothing" ? 0.35
                         : !geometryAvailable && (field === "fine_wrinkle_removal" || field === "smile_line_sculpt") ? 0.45
-                          : max;
+                          : !geometryAvailable && field === "skin_whitening" ? 0.25
+                            : max;
                     return (
                       <Range key={field} {...range} max={boundedMax} value={Math.min(boundedMax, portraitValue(field))}
                         onChange={(value) => updatePortrait(field, value, range.label)} />

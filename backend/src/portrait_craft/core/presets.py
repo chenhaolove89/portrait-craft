@@ -22,6 +22,7 @@ from portrait_craft.core.models import (
 
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
 CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45
+CHILD_SAFE_MAX_WHITENING = 0.25
 
 
 def parse_export_recipe(serialized: str) -> ExportRecipe:
@@ -49,19 +50,21 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         display_name="Cool Glow Portrait",
         description="Cool architectural blues, brighter facial shadows, and warm natural skin.",
         strengths=RetouchStrengths(
-            skin_smoothing=0.32,
-            neutral_gray=0.36,
-            blemish_removal=0.62,
-            shine_removal=0.42,
+            skin_smoothing=0.28,
+            neutral_gray=0.32,
+            skin_whitening=0.25,
+            skin_tone_unify=0.34,
+            blemish_removal=0.60,
+            shine_removal=0.38,
             eye_bag_removal=0.36,
             nasolabial_fold=0.32,
             fine_wrinkle_removal=0.34,
             smile_line_sculpt=0.28,
             under_eye_cleanup=0.26,
-            dodge_burn=0.64,
-            warmth_shift=0.135,
+            dodge_burn=0.52,
+            warmth_shift=0.12,
             highlight_recovery=0.25,
-            shadow_lift=0.30,
+            shadow_lift=0.28,
             preserve_texture=0.96,
         ),
         look="vivid",
@@ -82,19 +85,21 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         display_name="Vivid Portrait",
         description="Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
         strengths=RetouchStrengths(
-            skin_smoothing=0.33,
-            neutral_gray=0.38,
-            blemish_removal=0.62,
-            shine_removal=0.45,
-            eye_bag_removal=0.38,
+            skin_smoothing=0.29,
+            neutral_gray=0.34,
+            skin_whitening=0.25,
+            skin_tone_unify=0.34,
+            blemish_removal=0.60,
+            shine_removal=0.40,
+            eye_bag_removal=0.36,
             nasolabial_fold=0.34,
             fine_wrinkle_removal=0.36,
             smile_line_sculpt=0.30,
             under_eye_cleanup=0.26,
-            dodge_burn=0.58,
-            warmth_shift=0.16,
+            dodge_burn=0.50,
+            warmth_shift=0.14,
             highlight_recovery=0.25,
-            shadow_lift=0.28,
+            shadow_lift=0.26,
             preserve_texture=0.96,
         ),
         look="vivid",
@@ -110,6 +115,8 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         strengths=RetouchStrengths(
             skin_smoothing=0.22,
             neutral_gray=0.18,
+            skin_whitening=0.14,
+            skin_tone_unify=0.22,
             blemish_removal=0.45,
             shine_removal=0.24,
             eye_bag_removal=0.18,
@@ -137,20 +144,22 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             "and distractions while retaining lifelike skin relief and micro-pores."
         ),
         strengths=RetouchStrengths(
-            skin_smoothing=0.20,
-            neutral_gray=0.22,
+            skin_smoothing=0.18,
+            neutral_gray=0.20,
+            skin_whitening=0.18,
+            skin_tone_unify=0.26,
             blemish_removal=0.48,
-            shine_removal=0.30,
+            shine_removal=0.26,
             eye_bag_removal=0.24,
             nasolabial_fold=0.18,
             fine_wrinkle_removal=0.22,
             smile_line_sculpt=0.16,
-            under_eye_cleanup=0.24,
-            dodge_burn=0.24,
-            warmth_shift=0.08,
+            under_eye_cleanup=0.22,
+            dodge_burn=0.22,
+            warmth_shift=0.07,
             highlight_recovery=0.28,
-            shadow_lift=0.22,
-            preserve_texture=0.94,
+            shadow_lift=0.20,
+            preserve_texture=0.95,
             allow_liquify=False,
             allow_face_reshape=False,
         ),
@@ -189,8 +198,10 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             "facial shadows, and adds a clean warm finish without orange-teal distortion."
         ),
         strengths=RetouchStrengths(
-            skin_smoothing=0.25,
+            skin_smoothing=0.24,
             neutral_gray=0.24,
+            skin_whitening=0.20,
+            skin_tone_unify=0.24,
             blemish_removal=0.45,
             shine_removal=0.25,
             eye_bag_removal=0.24,
@@ -214,26 +225,29 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         name="studio_portrait",
         display_name="Studio Portrait",
         description=(
-            "Adult studio portrait retouching with balanced crease sculpting, neutral-gray evening, "
-            "and optional explicitly enabled face geometry."
+            "Adult studio portrait retouching with balanced graduated crease sculpting, ITA-adaptive "
+            "brightening, high pore texture retention, and subtle natural jawline slimming."
         ),
         strengths=RetouchStrengths(
-            skin_smoothing=0.42,
-            neutral_gray=0.66,
-            blemish_removal=0.60,
-            shine_removal=0.70,
-            eye_bag_removal=0.70,
-            nasolabial_fold=0.66,
-            fine_wrinkle_removal=0.72,
-            smile_line_sculpt=0.68,
-            under_eye_cleanup=0.40,
-            dodge_burn=0.46,
-            warmth_shift=0.08,
-            highlight_recovery=0.28,
-            shadow_lift=0.24,
-            preserve_texture=0.95,
+            skin_smoothing=0.14,
+            neutral_gray=0.36,
+            skin_whitening=0.46,
+            skin_tone_unify=0.58,
+            blemish_removal=0.36,
+            shine_removal=0.44,
+            eye_bag_removal=0.52,
+            nasolabial_fold=0.46,
+            fine_wrinkle_removal=0.62,
+            smile_line_sculpt=0.50,
+            under_eye_cleanup=0.32,
+            dodge_burn=0.32,
+            warmth_shift=0.06,
+            highlight_recovery=0.26,
+            shadow_lift=0.22,
+            preserve_texture=0.97,
+            jaw_slim=0.18,
             allow_liquify=False,
-            allow_face_reshape=False,
+            allow_face_reshape=True,
         ),
         child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
@@ -242,29 +256,33 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         name="commercial_portrait",
         display_name="Commercial Glamour",
         description=(
-            "Flagship commercial studio finish: deeply clears under-eye creases, laugh brackets, "
-            "nasolabial folds, and mid-frequency texture bumps while preserving crisp fine pores."
+            "Flagship commercial finish: ITA-adaptive whitening & tone unification, graduated wrinkle "
+            "sculpting with dimple & makeup guards, natural jawline slimming, and crisp 80%+ pore grain."
         ),
         strengths=RetouchStrengths(
-            skin_smoothing=0.64,
-            neutral_gray=0.80,
+            skin_smoothing=0.36,
+            neutral_gray=0.56,
+            skin_whitening=0.74,
+            skin_tone_unify=0.84,
             body_skin_tone=0.88,
-            body_skin_smoothing=0.46,
-            body_skin_evenness=0.56,
-            blemish_removal=0.70,
-            shine_removal=0.82,
-            eye_bag_removal=0.90,
-            nasolabial_fold=0.90,
-            fine_wrinkle_removal=0.94,
-            smile_line_sculpt=0.92,
-            under_eye_cleanup=0.52,
-            dodge_burn=0.62,
-            warmth_shift=0.10,
-            highlight_recovery=0.28,
-            shadow_lift=0.30,
+            body_skin_smoothing=0.34,
+            body_skin_evenness=0.48,
+            blemish_removal=0.60,
+            shine_removal=0.54,
+            eye_bag_removal=0.76,
+            nasolabial_fold=0.74,
+            fine_wrinkle_removal=0.90,
+            smile_line_sculpt=0.84,
+            under_eye_cleanup=0.38,
+            dodge_burn=0.38,
+            warmth_shift=0.06,
+            highlight_recovery=0.26,
+            shadow_lift=0.26,
             preserve_texture=0.95,
+            lip_color=0.16,
+            jaw_slim=0.46,
             allow_liquify=False,
-            allow_face_reshape=False,
+            allow_face_reshape=True,
         ),
         child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
@@ -335,6 +353,11 @@ def resolve_preset(
                 f"Preset '{preset.name}' enforces fine_wrinkle_removal and smile_line_sculpt <= "
                 f"{CHILD_SAFE_MAX_WRINKLE_SCULPT}."
             )
+        if strengths.skin_whitening > CHILD_SAFE_MAX_WHITENING:
+            raise ValueError(
+                f"Preset '{preset.name}' enforces skin_whitening <= "
+                f"{CHILD_SAFE_MAX_WHITENING}."
+            )
 
     updates: dict[str, object] = {"strengths": strengths}
     if face_edits is not None:
@@ -357,6 +380,14 @@ def resolve_preset(
             raise ValueError(
                 f"Preset '{preset.name}' enforces per-face wrinkle/smile sculpt <= "
                 f"{CHILD_SAFE_MAX_WRINKLE_SCULPT}."
+            )
+        if preset.child_safe and any(
+            (edit.overrides.skin_whitening or 0) > CHILD_SAFE_MAX_WHITENING
+            for edit in face_edits
+        ):
+            raise ValueError(
+                f"Preset '{preset.name}' enforces per-face skin_whitening <= "
+                f"{CHILD_SAFE_MAX_WHITENING}."
             )
         updates["face_edits"] = [edit.model_copy(deep=True) for edit in face_edits]
     if adjustments is not None:
