@@ -374,11 +374,13 @@ def test_version_two_database_migrates_without_losing_edits_or_events(tmp_path: 
 def test_serve_configures_private_storage_and_rejects_ambiguous_backends(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from rich.text import Text
     from typer.testing import CliRunner
 
     from portrait_craft.cli.main import app
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FORCE_COLOR", "1")
     captured = []
     monkeypatch.setattr(
         "portrait_craft.cli.main.uvicorn.run", lambda app, **_: captured.append(app),
@@ -398,7 +400,7 @@ def test_serve_configures_private_storage_and_rejects_ambiguous_backends(
         "serve", "--object-dir", str(tmp_path / "objects"), "--object-s3-bucket", "bucket",
     ])
     assert conflict.exit_code != 0
-    assert "not both" in conflict.output
+    assert "not both" in Text.from_ansi(conflict.output).plain
     missing = runner.invoke(app, ["serve", "--object-dir", str(tmp_path / "objects")])
     assert missing.exit_code != 0
-    assert "requires --collaboration-db" in missing.output
+    assert "requires --collaboration-db" in Text.from_ansi(missing.output).plain
