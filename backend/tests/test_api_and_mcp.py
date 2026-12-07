@@ -672,3 +672,138 @@ def test_roi_partial_face_geometry_preserves_skin_layer_neutral_gray() -> None:
     assert np.mean(np.abs(roi_gray.rgb[blotch_roi] - roi_no_gray.rgb[blotch_roi])) > 0.012
     assert np.mean(np.abs(roi_gray.rgb[overlap] - full_slice[overlap])) < 0.005
     assert np.mean(np.abs(roi_gray.rgb[blotch_roi] - full_slice[blotch_roi])) < 0.005
+
+
+def test_roi_semantic_mattes_track_reshaped_geometry(tmp_path: Path) -> None:
+    from portrait_craft.retouch.clothing import SemanticMatte
+    from portrait_craft.retouch.pose import BodyPose
+
+    h, w = 640, 800
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    # Checkerboard background so background blur changes variance only where matte is background
+    yy, xx = np.mgrid[0:h, 0:w]
+    bg = np.where(((xx // 8 + yy // 8) % 2) == 0, 50, 120).astype(np.uint8)
+    img[:, :, :] = bg[:, :, None]
+    # Bright vertical torso rectangle (x=280..520, y=140..600)
+    img[140:600, 280:520] = (230, 185, 165)
+
+    photo_path = tmp_path / "body_reshape.png"
+    Image.fromarray(img, mode="RGB").save(photo_path, format="PNG")
+
+    face_mask = np.zeros((h, w), dtype=np.uint8)
+    face_mask[80:160, 360:440] = 255
+    face_lm = np.tile(np.array([400.0, 120.0], dtype=np.float32), (468, 1))
+    face_lm[33] = [380.0, 108.0]
+    face_lm[263] = [420.0, 108.0]
+    face_lm[1] = [400.0, 120.0]
+    face_lm[10] = [400.0, 72.0]
+    face_lm[152] = [400.0, 165.0]
+    face = AnalyzedFace(landmarks=face_lm, skin_mask=face_mask, bounds=(360, 80, 440, 160))
+
+    pose_lm = np.tile(np.array([400.0, 120.0, 1.0], dtype=np.float32), (33, 1))
+    pose_lm[11, :2] = [310.0, 220.0]
+    pose_lm[12, :2] = [490.0, 220.0]
+    pose_lm[23, :2] = [330.0, 460.0]
+    pose_lm[24, :2] = [470.0, 460.0]
+    pose_matte = np.zeros((h, w), dtype=np.float32)
+    pose_matte[60:620, 240:560] = 1.0
+    pose = BodyPose(landmarks=pose_lm, segmentation=pose_matte, bounds=(240, 60, 560, 620))
+
+    class _FixtureFaces(FaceAnalyzer):
+        name = "reshape-matte-faces"
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            return [face]
+
+    class _ReshapeAwareSubjectMasker:
+        def __init__(self) -> None:
+            self.seen_images: list[np.ndarray] = []
+
+        def matte(self, image: np.ndarray) -> np.ndarray:
+            self.seen_images.append(image.copy())
+            return np.where(image[:, :, 0] > 180, 1.0, 0.0).astype(np.float32)
+
+    class _ReshapeAwareClothingSegmenter:
+        available = True
+
+        def __init__(self) -> None:
+            self.seen_images: list[np.ndarray] = []
+
+        def matte(self, image: np.ndarray, *, include_body_skin: bool = False) -> SemanticMatte:
+            self.seen_images.append(image.copy())
+            clothes = np.where(image[:, :, 0] > 180, 1.0, 0.0).astype(np.float32)
+            return SemanticMatte(
+                clothing=clothes,
+                person=clothes,
+                clothing_coverage=float(np.mean(clothes)),
+                body_skin=np.zeros_like(clothes) if include_body_skin else None,
+            )
+
+    subject_masker = _ReshapeAwareSubjectMasker()
+    clothing_segmenter = _ReshapeAwareClothingSegmenter()
+    provider = LocalComputeProvider(
+        face_analyzer=_FixtureFaces(),
+        body_analyzer=StaticBodyAnalyzer([pose]),
+        clothing_segmenter=clothing_segmenter,
+    )
+    provider.subject_masker = subject_masker
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[tmp_path / "out"],
+        local_compute=provider,
+        asset_dir=tmp_path / "assets",
+        review_dir=tmp_path / "reviews",
+    )
+    app = create_app(container)
+
+    body_req = {
+        "input_path": str(photo_path),
+        "preset": "studio_portrait",
+        "strength_overrides": {
+            "skin_smoothing": 0.0,
+            "blemish_removal": 0.0,
+            "skin_whitening": 0.0,
+            "skin_tone_unify": 0.0,
+            "neutral_gray": 0.0,
+            "jaw_slim": 0.0,
+            "allow_face_reshape": False,
+            "allow_body_reshape": True,
+            "waist_slim": 0.90,
+        },
+        "adjustments": {
+            "background_blur": 0.90,
+            "clothing": {"exposure": -0.6},
+        },
+        "crop_rect": {"x": 0.25, "y": 0.30, "width": 0.50, "height": 0.45},
+        "full_resolution_roi": True,
+    }
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.post("/edit/preview", json=body_req)
+        assert resp.status_code == 200
+        assert len(subject_masker.seen_images) == 1
+        assert len(clothing_segmenter.seen_images) == 1
+        segmented = subject_masker.seen_images[0]
+        # Waist region (~y=380) must already be slimmed in the image passed to both segmenters
+        original_width = int(np.count_nonzero(img[380, :, 0] > 180))
+        reshaped_width = int(np.count_nonzero(segmented[380, :, 0] > 180))
+        assert reshaped_width < original_width - 10
+
+        # Newly exposed margin (x=282..288) after waist slimming must be blurred cleanly
+        # (checkerboard contrast collapses when matte tracks reshaped boundary),
+        # while interior torso remains darkened by the clothing adjustment.
+        with Image.open(BytesIO(b64decode(resp.json()["after"].split(",", 1)[1]))) as roi_img:
+            roi_arr = np.asarray(roi_img, dtype=np.float32)
+        rx, ry, _, _ = resp.json()["roi_box"]
+        wy = 380 - ry
+        # Compare outside blurred checkerboard region variance vs stripped margin (both < 12 std)
+        strip = roi_arr[wy - 12 : wy + 12, 281 - rx : 287 - rx, 0]
+        assert float(np.std(strip)) < 12.0
+        # Interior torso received negative clothing exposure (-0.6) relative to unadjusted 230
+        assert float(np.mean(roi_arr[wy - 10 : wy + 10, 400 - rx - 10 : 400 - rx + 10, 0])) < 205.0
+
+        # Panning another ROI with the same geometry reuses cached semantic mattes
+        panned = {**body_req, "crop_rect": {"x": 0.30, "y": 0.32, "width": 0.50, "height": 0.45}}
+        resp2 = client.post("/edit/preview", json=panned)
+        assert resp2.status_code == 200
+        assert len(subject_masker.seen_images) == 1
+        assert len(clothing_segmenter.seen_images) == 1

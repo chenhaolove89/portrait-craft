@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createRecipeBundle,
   createSavedRecipe,
+  isNetworkOrDevicePath,
   loadRecipes,
+  normalizeRecipe,
   parseRecipeBundle,
   storeRecipes,
   uniquePresetName,
@@ -83,5 +85,38 @@ describe("preset library persistence and interchange", () => {
     expect(parseRecipeBundle(JSON.stringify(bundle))[0].thumbnail).toBeUndefined();
     values.set("portrait-craft.recipes.v1", "not-json");
     expect(loadRecipes()).toEqual([]);
+  });
+
+  it("rejects network, UNC, and device color-match paths on import and strips them cleanly", () => {
+    for (const unsafe of [
+      "\\\\attacker\\share\\ref.jpg",
+      "//attacker/share/ref.jpg",
+      "\\\\?\\UNC\\attacker\\share\\ref.jpg",
+      "\\\\.\\PhysicalDrive0",
+      "\\??\\UNC\\attacker\\share\\ref.jpg",
+      "smb://attacker/share/ref.jpg",
+      "file://attacker/share/ref.jpg",
+    ]) {
+      expect(isNetworkOrDevicePath(unsafe)).toBe(true);
+      const crafted = {
+        version: 1,
+        name: "Untrusted",
+        ...makeRecipe(),
+        color_match: {
+          reference_path: unsafe,
+          strength: 0.8,
+          histogram_match: true,
+          protect_skin: true,
+          region_match: false,
+          method: "reinhard",
+        },
+      };
+      expect(() => parseRecipeBundle(JSON.stringify(crafted))).toThrow(/network or device path/i);
+      const normalized = normalizeRecipe(crafted as ReturnType<typeof makeRecipe>);
+      expect(normalized.color_match).toBeNull();
+    }
+
+    expect(isNetworkOrDevicePath("D:\\Refs\\studio.jpg")).toBe(false);
+    expect(isNetworkOrDevicePath("/Users/alice/refs/studio.png")).toBe(false);
   });
 });

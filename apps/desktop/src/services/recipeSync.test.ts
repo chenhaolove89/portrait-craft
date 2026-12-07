@@ -227,5 +227,35 @@ describe("group retouching", () => {
     expect(fromAdult.strength_overrides.fine_wrinkle_removal).toBe(0.45);
     expect(fromAdult.strength_overrides.smile_line_sculpt).toBe(0.45);
     expect(fromAdult.strength_overrides.skin_whitening).toBe(0.25);
+
+    // After syncing child-safe presetBase onto an adult photo, make an unrelated edit
+    // (exposure) AND modify one face override manually, then selectively undo batch sync:
+    // untouched clamped fields (allow_face_reshape, skin_whitening, smile_line_sculpt,
+    // untouched face_edits overrides) must be restored while the later manual edit stays intact.
+    const postSyncEdit = structuredClone(synced);
+    postSyncEdit.adjustments.color.exposure = 0.65;
+    postSyncEdit.face_edits[0].overrides.skin_smoothing = 0.12;
+    const withPostEdit = {
+      ...histories,
+      second: appendHistory(histories.second, postSyncEdit, "Later edits", now),
+    };
+    const selectiveUndo = undoPhotoSync(withPostEdit, batch!, now);
+    const selectivelyRestored = selectiveUndo.histories.second.entries[selectiveUndo.histories.second.index].recipe;
+    expect(selectivelyRestored.preset).toBe("commercial_portrait");
+    expect(selectivelyRestored.adjustments.color.exposure).toBe(0.65);
+    expect(selectivelyRestored.strength_overrides.allow_liquify).toBe(true);
+    expect(selectivelyRestored.strength_overrides.allow_face_reshape).toBe(true);
+    expect(selectivelyRestored.strength_overrides.allow_body_reshape).toBe(true);
+    expect(selectivelyRestored.strength_overrides.skin_smoothing).toBe(0.65);
+    expect(selectivelyRestored.strength_overrides.fine_wrinkle_removal).toBe(0.9);
+    expect(selectivelyRestored.strength_overrides.smile_line_sculpt).toBe(0.84);
+    expect(selectivelyRestored.strength_overrides.skin_whitening).toBe(0.74);
+    expect(selectivelyRestored.face_edits[0].overrides).toEqual({
+      skin_smoothing: 0.12,
+      fine_wrinkle_removal: 0.85,
+      smile_line_sculpt: 0.6,
+      skin_whitening: 0.8,
+      jaw_slim: 0.35,
+    });
   });
 });

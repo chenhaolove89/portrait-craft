@@ -428,10 +428,24 @@ def create_app(
                 tiff_compression=request.tiff_compression,
             )
             deps.pipeline.validate_export_preset(preset)
+            validated_color_match = request.color_match
+            if validated_color_match is not None and validated_color_match.reference_path.strip():
+                ref_raw = validated_color_match.reference_path.strip()
+                resolved_ref = deps.pipeline.path_guard.validate_readable_path(
+                    ref_raw, must_exist=False, expect_dir=False,
+                )
+                if not resolved_ref.is_file() or resolved_ref.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                    validated_color_match = None
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return request.model_copy(
-            update={"adjustments": preset.adjustments, "strength_overrides": preset.strengths.model_dump()},
+            update={
+                "adjustments": preset.adjustments,
+                "strength_overrides": preset.strengths.model_dump(),
+                "color_match": validated_color_match,
+            },
         )
 
     @api.get("/assets/luts", response_model=list[LutAsset])

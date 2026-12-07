@@ -5,8 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from portrait_craft.core.security import PathGuard, PathSecurityError
+from portrait_craft.api.app import create_app
+from portrait_craft.core.security import (
+    PathGuard,
+    PathSecurityError,
+    is_network_or_device_path,
+)
+from portrait_craft.runtime import create_container
 
 
 def test_path_guard_enforces_read_and_write_roots(tmp_path: Path) -> None:
@@ -87,7 +94,91 @@ def test_path_guard_blocks_symlink_escape(
     try:
         link.symlink_to(target)
     except OSError:
-        return
+        pass
+    else:
+        with pytest.raises(PathSecurityError):
+            guard.validate_read_path(link)
 
-    with pytest.raises(PathSecurityError):
-        guard.validate_read_path(link)
+
+def test_path_guard_blocks_network_unc_and_device_paths_before_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbid_os_touch(self: Path, *args: object, **kwargs: object) -> object:
+        pytest.fail(f"OS filesystem touch attempted on unsafe path: {self}")
+
+    monkeypatch.setattr(Path, "resolve", forbid_os_touch)
+    monkeypatch.setattr(Path, "exists", forbid_os_touch)
+
+    guard = PathGuard()  # Default Tauri mode with no read_roots configured
+    unsafe_paths = [
+        r"\\attacker\share\ref.jpg",
+        "//attacker/share/ref.jpg",
+        r"\\?\UNC\attacker\share\ref.jpg",
+        r"\\.\PhysicalDrive0",
+        r"\??\UNC\attacker\share\ref.jpg",
+        "smb://attacker/share/ref.jpg",
+        "file://attacker/share/ref.jpg",
+    ]
+    for raw in unsafe_paths:
+        assert is_network_or_device_path(raw) is True
+        with pytest.raises(PathSecurityError):
+            guard.validate_readable_path(raw, must_exist=True, expect_dir=False)
+
+
+def test_api_rejects_network_color_match_paths_and_clears_nonportable_files(tmp_path: Path) -> None:
+    from PIL import Image
+
+    photo = tmp_path / "portrait.jpg"
+    ref_local = tmp_path / "local_ref.jpg"
+    Image.new("RGB", (64, 64), (180, 140, 120)).save(photo)
+    Image.new("RGB", (64, 64), (160, 130, 110)).save(ref_local)
+
+    container = create_container(
+        asset_dir=tmp_path / "assets",
+        review_dir=tmp_path / "reviews",
+    )
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        for bad_ref in [r"\\attacker\share\ref.jpg", "//attacker/share/ref.jpg", "smb://attacker/share/ref.jpg"]:
+            recipe_resp = client.post(
+                "/edit/recipe",
+                json={
+                    "preset": "studio_portrait",
+                    "color_match": {"reference_path": bad_ref, "strength": 0.0, "method": "reinhard"},
+                },
+            )
+            assert recipe_resp.status_code == 403
+            assert "Network, UNC" in recipe_resp.json()["detail"]
+
+            preview_resp = client.post(
+                "/edit/preview",
+                json={
+                    "input_path": str(photo),
+                    "preset": "studio_portrait",
+                    "color_match": {"reference_path": bad_ref, "strength": 0.8, "method": "reinhard"},
+                },
+            )
+            assert preview_resp.status_code == 403
+            assert "Network, UNC" in preview_resp.json()["detail"]
+
+        missing_local = str(tmp_path / "from_other_machine.jpg")
+        sanitized = client.post(
+            "/edit/recipe",
+            json={
+                "preset": "studio_portrait",
+                "color_match": {"reference_path": missing_local, "strength": 0.8, "method": "reinhard"},
+            },
+        )
+        assert sanitized.status_code == 200
+        assert sanitized.json()["color_match"] is None
+
+        kept = client.post(
+            "/edit/recipe",
+            json={
+                "preset": "studio_portrait",
+                "color_match": {"reference_path": str(ref_local), "strength": 0.8, "method": "reinhard"},
+            },
+        )
+        assert kept.status_code == 200
+        assert kept.json()["color_match"]["reference_path"] == str(ref_local)

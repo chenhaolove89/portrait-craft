@@ -146,7 +146,10 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     },
     export_bit_depth: recipe.export_bit_depth ?? 8,
     tiff_compression: recipe.tiff_compression ?? "none",
-    color_match: recipe.color_match ?? null,
+    color_match:
+      recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)
+        ? recipe.color_match
+        : null,
   };
 }
 
@@ -186,6 +189,13 @@ export function clearFaceStrengthField(
   return { ...recipe, face_edits: remaining };
 }
 
+export function isNetworkOrDevicePath(rawPath: string): boolean {
+  const text = rawPath.trim();
+  if (!text) return false;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]{1,}:/.test(text)) return true;
+  const normalized = text.replace(/\//g, "\\");
+  return normalized.startsWith("\\\\") || normalized.startsWith("\\??\\");
+}
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : null;
@@ -273,7 +283,13 @@ export function parseRecipeBundle(text: string): ImportedRecipe[] {
   return entries.map((value, index) => {
     const entry = record(value);
     const recipe = bundled ? entry?.recipe : entry;
-    if (!entry || !record(recipe)) throw new Error(`Preset ${index + 1} has no valid recipe.`);
+    const recipeObj = record(recipe);
+    if (!entry || !recipeObj) throw new Error(`Preset ${index + 1} has no valid recipe.`);
+    const colorMatch = record(recipeObj.color_match);
+    if (colorMatch && typeof colorMatch.reference_path === "string" &&
+      isNetworkOrDevicePath(colorMatch.reference_path)) {
+      throw new Error(`Preset ${index + 1} references an unsupported network or device path.`);
+    }
     return {
       name: label(entry.name, `Imported preset ${index + 1}`),
       category: label(entry.category, "Imported", 40),

@@ -3,6 +3,21 @@ import type { ColorAdjustments, FaceEdit, FaceRetouchOverrides, RetouchStrengths
 const CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35;
 const CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45;
 const CHILD_SAFE_MAX_WHITENING = 0.25;
+const CHILD_SAFE_STRENGTH_KEYS = [
+  "allow_liquify",
+  "allow_face_reshape",
+  "allow_body_reshape",
+  "skin_smoothing",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "skin_whitening",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+const CHILD_SAFE_FACE_OVERRIDE_KEYS = [
+  "skin_smoothing",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "skin_whitening",
+] as const satisfies readonly (keyof FaceRetouchOverrides)[];
 const DEFAULT_CHILD_SAFE_PRESETS = new Set([
   "natural_family",
   "natural_portrait",
@@ -279,6 +294,90 @@ export function syncRecipeFields(
   )
     ? target
     : { ...target, preset: presetName, color_match: colorMatch, strength_overrides, face_edits, adjustments };
+}
+
+/**
+ * Selectively revert synced fields and any collateral child-safe reconciliation adjustments,
+ * preserving subsequent manual edits made by the user after the batch sync.
+ */
+export function undoSelectiveRecipeSync(
+  active: WorkbenchRecipe,
+  before: WorkbenchRecipe,
+  fields: readonly SyncField[],
+  applied: WorkbenchRecipe,
+  options?: SyncRecipeOptions,
+): WorkbenchRecipe {
+  let restored = syncRecipeFields(active, before, fields, applied, options);
+
+  let nextStrengths = restored.strength_overrides;
+  for (const key of CHILD_SAFE_STRENGTH_KEYS) {
+    if (
+      !equalValue(before.strength_overrides[key], applied.strength_overrides[key]) &&
+      equalValue(active.strength_overrides[key], applied.strength_overrides[key]) &&
+      !equalValue(nextStrengths[key], before.strength_overrides[key])
+    ) {
+      if (nextStrengths === restored.strength_overrides) nextStrengths = { ...nextStrengths };
+      nextStrengths = { ...nextStrengths, [key]: before.strength_overrides[key] };
+    }
+  }
+
+  let nextFaceEdits = restored.face_edits;
+  for (const beforeEdit of before.face_edits) {
+    const appliedEdit = applied.face_edits.find((item) => item.face_index === beforeEdit.face_index);
+    const activeEdit = active.face_edits.find((item) => item.face_index === beforeEdit.face_index);
+    if (!appliedEdit || !activeEdit) continue;
+
+    const restoredIndex = nextFaceEdits.findIndex((item) => item.face_index === beforeEdit.face_index);
+    if (restoredIndex < 0) continue;
+
+    let updatedOverrides = nextFaceEdits[restoredIndex].overrides;
+    let faceChanged = false;
+    for (const key of CHILD_SAFE_FACE_OVERRIDE_KEYS) {
+      if (
+        !equalValue(beforeEdit.overrides[key], appliedEdit.overrides[key]) &&
+        equalValue(activeEdit.overrides[key], appliedEdit.overrides[key]) &&
+        !equalValue(updatedOverrides[key], beforeEdit.overrides[key])
+      ) {
+        if (!faceChanged) updatedOverrides = { ...updatedOverrides };
+        if (beforeEdit.overrides[key] === undefined) {
+          delete updatedOverrides[key];
+        } else {
+          updatedOverrides[key] = beforeEdit.overrides[key];
+        }
+        faceChanged = true;
+      }
+    }
+    if (faceChanged) {
+      if (nextFaceEdits === restored.face_edits) nextFaceEdits = [...nextFaceEdits];
+      nextFaceEdits[restoredIndex] = { ...nextFaceEdits[restoredIndex], overrides: updatedOverrides };
+    }
+  }
+
+  const reconciled = enforceChildSafeConstraints(
+    restored.preset,
+    nextStrengths,
+    nextFaceEdits,
+    options?.childSafePresets,
+  );
+  nextStrengths = reconciled.strengthOverrides;
+  nextFaceEdits = reconciled.faceEdits;
+
+  if (
+    equalValue(nextStrengths, restored.strength_overrides) &&
+    equalValue(nextFaceEdits, restored.face_edits)
+  ) {
+    return restored;
+  }
+  restored = { ...restored, strength_overrides: nextStrengths, face_edits: nextFaceEdits };
+  return (
+    restored.preset === active.preset &&
+    equalValue(restored.color_match, active.color_match) &&
+    equalValue(restored.strength_overrides, active.strength_overrides) &&
+    equalValue(restored.face_edits, active.face_edits) &&
+    equalValue(restored.adjustments, active.adjustments)
+  )
+    ? active
+    : restored;
 }
 
 export function parseRecipeSyncBatch(value: unknown): RecipeSyncBatch | null {

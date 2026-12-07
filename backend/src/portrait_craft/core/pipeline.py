@@ -42,7 +42,7 @@ from portrait_craft.core.precision import (
     read_working_srgb,
     save_working_image,
 )
-from portrait_craft.core.security import PathGuard
+from portrait_craft.core.security import PathGuard, PathSecurityError, is_network_or_device_path
 from portrait_craft.retouch.adjustments import apply_adjustments, apply_adjustments_float
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
@@ -499,6 +499,34 @@ def _roi_halo_pixels(preset: PresetConfig, source_size: tuple[int, int]) -> int:
     return min(320, halo)
 
 
+def _geometry_is_active(preset: PresetConfig) -> bool:
+    if preset.child_safe:
+        return False
+    strengths_list = [
+        preset.strengths,
+        *(
+            preset.strengths.model_copy(update=edit.overrides.model_dump(exclude_none=True))
+            for edit in preset.face_edits
+        ),
+    ]
+    for s in strengths_list:
+        if s.allow_face_reshape and (
+            s.eye_size != 0 or s.nose_width != 0 or s.mouth_width != 0 or s.jaw_slim != 0
+        ):
+            return True
+        if s.allow_body_reshape and (
+            s.head_scale != 0
+            or s.shoulder_width != 0
+            or s.waist_slim != 0
+            or s.arm_slim != 0
+            or s.hip_width != 0
+            or s.leg_slim != 0
+            or s.leg_length != 0
+        ):
+            return True
+    return False
+
+
 def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
     """Build a comparable key for retouch parameters that warp the subject silhouette."""
     s = preset.strengths
@@ -520,6 +548,7 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         for edit in preset.face_edits
     )
     return (
+        preset.child_safe,
         s.allow_liquify,
         s.allow_face_reshape,
         s.allow_body_reshape,
@@ -667,7 +696,13 @@ class RetouchPipeline:
         self,
         settings: ColorMatchSettings | None,
     ) -> PreparedColorMatch | None:
-        if settings is None or settings.strength <= 0 or not settings.reference_path.strip():
+        if settings is None or not settings.reference_path.strip():
+            return None
+        if is_network_or_device_path(settings.reference_path):
+            raise PathSecurityError(
+                "Network, UNC, and device paths are not permitted for color-match references."
+            )
+        if settings.strength <= 0:
             return None
         ref_source = self.path_guard.validate_readable_path(
             settings.reference_path, must_exist=True, expect_dir=False,
@@ -928,6 +963,22 @@ class RetouchPipeline:
             [] if preset.adjustments.clothing != ColorAdjustments() else None
         )
         geometry_key = _geometry_signature(preset)
+        geometry_active = _geometry_is_active(preset)
+        reshaped_full_cache: list[RGBImage] = []
+
+        def _segmentation_source_full() -> RGBImage:
+            if not geometry_active:
+                return entry.source_u8
+            if not reshaped_full_cache:
+                warped_image, _, _, _ = self.local_compute.engine.apply_geometry_pass(
+                    entry.view,
+                    preset,
+                    entry.face_summary,
+                    faces=entry.analyzed_faces,
+                    bodies=entry.bodies,
+                )
+                reshaped_full_cache.append(np.asarray(warped_image, dtype=np.uint8))
+            return reshaped_full_cache[0]
 
         def cached_subject_matte_full() -> NDArray[np.float32]:
             if (
@@ -935,7 +986,7 @@ class RetouchPipeline:
                 or entry.subject_matte.shape != (h, w)
                 or entry.subject_geometry_key != geometry_key
             ):
-                entry.subject_matte = self.local_compute.subject_masker.matte(entry.source_u8)
+                entry.subject_matte = self.local_compute.subject_masker.matte(_segmentation_source_full())
                 entry.subject_geometry_key = geometry_key
             return entry.subject_matte
 
@@ -945,7 +996,7 @@ class RetouchPipeline:
                 or entry.clothing_matte.clothing.shape != (h, w)
                 or entry.clothing_geometry_key != geometry_key
             ):
-                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(entry.source_u8)
+                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(_segmentation_source_full())
                 entry.clothing_geometry_key = geometry_key
             if clothing_results is not None:
                 clothing_results.append(entry.clothing_matte)

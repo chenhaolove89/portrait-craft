@@ -113,9 +113,17 @@ export function PresetLibrary({
         }
       }
       const additions: SavedRecipe[] = [];
+      let clearedNonPortableRefs = 0;
       for (const entry of pending) {
         try {
+          const hadColorRef = Boolean(
+            entry.recipe && typeof entry.recipe === "object" &&
+            (entry.recipe as { color_match?: { reference_path?: string } }).color_match?.reference_path?.trim(),
+          );
           const imported = await validateRecipe(entry.recipe);
+          if (hadColorRef && !imported.color_match) {
+            clearedNonPortableRefs += 1;
+          }
           additions.push(createSavedRecipe(
             uniquePresetName(entry.name, [...saved, ...additions]), imported, entry,
           ));
@@ -126,7 +134,12 @@ export function PresetLibrary({
       if (additions.length) {
         if (!commit([...saved, ...additions])) return;
         setSelected(additions[0].id);
-        setStatus(`已成功导入 ${additions.length} 个预设。`);
+        setStatus(
+          `已成功导入 ${additions.length} 个预设。` +
+          (clearedNonPortableRefs > 0
+            ? `（已清除 ${clearedNonPortableRefs} 项不可用的跨机参考图路径，请在仿色面板重新选择本地参考图）`
+            : ""),
+        );
         if (additions.length === 1) onApply(additions[0].recipe, `Preset: ${additions[0].name}`);
       }
       if (problems.length) {
