@@ -39,9 +39,15 @@ def parse_export_recipe(serialized: str) -> ExportRecipe:
     return ExportRecipe.model_validate(document)
 
 
-def _detail_pack(flyaway_strength: float) -> FacialDetailSettings:
+def _detail_pack(
+    flyaway_strength: float,
+    *,
+    outer_enabled: bool = False,
+    outer_strength: float = 0.0,
+) -> FacialDetailSettings:
     return FacialDetailSettings(
         flyaway_removal=FacialDetailModule(enabled=True, strength=flyaway_strength),
+        outer_flyaway_removal=FacialDetailModule(enabled=outer_enabled, strength=outer_strength),
     )
 
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
@@ -77,7 +83,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 },
             ),
             detail=DetailAdjustments(sharpening=0.08, noise_reduction=0.04),
-            facial_details=_detail_pack(0.16),
+            facial_details=_detail_pack(0.16, outer_enabled=True, outer_strength=0.28),
         ),
     ),
     "vivid_portrait": PresetConfig(
@@ -103,7 +109,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             preserve_texture=0.96,
         ),
         look="vivid",
-        adjustments=EditSettings(facial_details=_detail_pack(0.18)),
+        adjustments=EditSettings(facial_details=_detail_pack(0.18, outer_enabled=True, outer_strength=0.28)),
     ),
     "natural_family": PresetConfig(
         name="natural_family",
@@ -251,6 +257,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.16, outer_enabled=True, outer_strength=0.40)),
     ),
     "commercial_portrait": PresetConfig(
         name="commercial_portrait",
@@ -267,6 +274,8 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             body_skin_tone=0.88,
             body_skin_smoothing=0.34,
             body_skin_evenness=0.48,
+            underarm_cleanup=0.52,
+            clothing_dewrinkle=0.38,
             blemish_removal=0.60,
             shine_removal=0.54,
             eye_bag_removal=0.76,
@@ -286,6 +295,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         ),
         child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
+        adjustments=EditSettings(facial_details=_detail_pack(0.18, outer_enabled=True, outer_strength=0.62)),
     ),
 }
 

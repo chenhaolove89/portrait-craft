@@ -104,6 +104,17 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
     if _has(lower, r"whiten\s+(?:my\s+)?teeth|美白牙齿|牙齿美白"):
         strengths["teeth_whitening"] = _bounded(max(strengths["teeth_whitening"], 0.5), 0, 1)
         changes.append("Conservative teeth whitening")
+    if _has(lower, r"outer\s+(?:flyaway|stray)|stray\s+hair|外轮廓碎发|背景飞丝|杂发"):
+        settings.facial_details.outer_flyaway_removal = settings.facial_details.outer_flyaway_removal.model_copy(
+            update={"enabled": True, "strength": _bounded(max(settings.facial_details.outer_flyaway_removal.strength, 0.55), 0, 1)}
+        )
+        changes.append("Outer-silhouette stray hair cleanup")
+    if _has(lower, r"underarm|armpit|腋下|副乳"):
+        strengths["underarm_cleanup"] = _bounded(max(strengths["underarm_cleanup"], 0.50), 0, 1)
+        changes.append("Underarm shadow & tone cleanup")
+    if _has(lower, r"dewrinkle|garment\s+crease|clothing\s+wrinkle|衣物去褶|衣服褶皱|去褶皱"):
+        strengths["clothing_dewrinkle"] = _bounded(max(strengths["clothing_dewrinkle"], 0.42), 0, 1)
+        changes.append("Garment mid-frequency crease softening")
 
     if _has(lower, r"(?:remove|clear|disable)\s+(?:the\s+)?background\s+blur|取消背景虚化"):
         settings.background_blur = 0

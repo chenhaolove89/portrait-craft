@@ -31,6 +31,7 @@ from portrait_craft.retouch.facial_details import (
     RIGHT_IRIS_CENTER,
     enhance_catchlights,
     remove_flyaways,
+    remove_outer_flyaways,
     whiten_teeth,
 )
 
@@ -356,3 +357,60 @@ def test_skin_correction_reaches_the_mask_used_by_the_engine() -> None:
     )
     assert corrected[127, 120] == 0
     np.testing.assert_array_equal(corrected[:90], before[:90])
+
+
+def test_outer_flyaway_cleanup_clears_stray_strands_without_halos_or_architecture_damage() -> None:
+    landmarks = _landmarks()
+    landmarks[:, 0] += 60.0
+    landmarks[:, 1] += 70.0
+    face = LandmarkSkinMaskBuilder().build((360, 360, 3), landmarks)
+
+    # Bright neutral sky/wall background; dense dark hair crown inside subject matte.
+    image = np.full((360, 360, 3), (228, 230, 234), dtype=np.uint8)
+    subject_matte = np.zeros((360, 360), dtype=np.float32)
+    cv2.ellipse(subject_matte, (180, 175), (78, 95), 0, 0, 360, 1.0, -1)
+    cv2.ellipse(image, (180, 145), (76, 62), 0, 0, 360, (36, 28, 24), -1)
+    oval = np.rint(landmarks[list(FACE_OVAL)]).astype(np.int32)
+    cv2.fillPoly(image, [oval], (200, 152, 126))
+
+    # 1) Isolated thin dark stray hairs drifting into the bright outer silhouette band.
+    cv2.line(image, (175, 76), (171, 56), (40, 32, 28), 1, cv2.LINE_AA)
+    cv2.line(image, (258, 150), (275, 146), (42, 34, 30), 1, cv2.LINE_AA)
+
+    # 2) Bright colorful hair clip accessory near hair crown (must stay untouched).
+    cv2.rectangle(image, (226, 98), (242, 108), (236, 90, 130), -1)
+
+    # 3) Rigid straight architectural line spanning across the top ROI border (must stay untouched).
+    cv2.line(image, (0, 22), (359, 22), (65, 70, 80), 1)
+
+    result = remove_outer_flyaways(
+        image,
+        [face],
+        subject_matte,
+        enabled=True,
+        strength=0.85,
+        child_safe=False,
+    )
+
+    assert result.candidates >= 2
+    # Stray strands cleaned cleanly toward background brightness with zero dark-hair halo.
+    assert float(result.image[58:70, 170:176].mean()) > float(image[58:70, 170:176].mean()) + 6.0
+    assert np.all(result.image[58:70, 170:176] >= image[58:70, 170:176])
+    assert float(result.image[145:151, 261:273].mean()) > float(image[145:151, 261:273].mean()) + 6.0
+    # Dense hair core, hair clip, and rigid architectural line remain pixel-identical.
+    np.testing.assert_array_equal(result.image[120:145, 160:200], image[120:145, 160:200])
+    np.testing.assert_array_equal(result.image[98:108, 226:242], image[98:108, 226:242])
+    np.testing.assert_array_equal(result.image[21:24, :120], image[21:24, :120])
+
+    # Child-safe mode stays strictly more conservative than adult mode.
+    child_res = remove_outer_flyaways(
+        image,
+        [face],
+        subject_matte,
+        enabled=True,
+        strength=0.85,
+        child_safe=True,
+    )
+    assert float(np.mean(np.abs(child_res.image.astype(float) - image.astype(float)))) < float(
+        np.mean(np.abs(result.image.astype(float) - image.astype(float)))
+    )

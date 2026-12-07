@@ -100,4 +100,25 @@ describe("per-person recipes", () => {
     const emptied = clearFaceStrengthField(trimmed, 0, "eye_bag_removal");
     expect(emptied.face_edits).toEqual([]);
   });
+
+  it("migrates new underarm, clothing dewrinkle, and outer flyaway settings cleanly", () => {
+    const legacy = makeRecipe();
+    const rawStrengths = { ...legacy.strength_overrides } as Record<string, unknown>;
+    delete rawStrengths.underarm_cleanup;
+    delete rawStrengths.clothing_dewrinkle;
+    const rawDetails = { ...legacy.adjustments.facial_details } as Record<string, unknown>;
+    delete rawDetails.outer_flyaway_removal;
+
+    const migrated = normalizeRecipe({
+      ...legacy,
+      strength_overrides: rawStrengths as unknown as WorkbenchRecipe["strength_overrides"],
+      adjustments: {
+        ...legacy.adjustments,
+        facial_details: rawDetails as unknown as WorkbenchRecipe["adjustments"]["facial_details"],
+      },
+    });
+    expect(migrated.strength_overrides.underarm_cleanup).toBe(0);
+    expect(migrated.strength_overrides.clothing_dewrinkle).toBe(0);
+    expect(migrated.adjustments.facial_details.outer_flyaway_removal).toEqual({ enabled: false, strength: 0.16 });
+  });
 });

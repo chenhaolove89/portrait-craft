@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+import numpy as np
+
 from portrait_craft.core.delivery import (
     PreparedDeliveryItem,
     file_fingerprint,
@@ -25,6 +27,7 @@ from portrait_craft.core.models import (
     DeliveryVerification,
     ImageTaskResult,
     PresetConfig,
+    SessionToneTarget,
     SingleRetouchRequest,
 )
 from portrait_craft.core.pipeline import (
@@ -35,6 +38,11 @@ from portrait_craft.core.pipeline import (
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathGuard
 from portrait_craft.retouch.color_match import PreparedColorMatch
+from portrait_craft.retouch.identity import (
+    build_session_tone_targets,
+    cluster_session_identities,
+    extract_photo_identities,
+)
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "partial_failed", "failed", "cancelled"})
 
@@ -53,6 +61,9 @@ class JobManager:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled: set[str] = set()
         self._subscribers: dict[str, set[asyncio.Queue[BatchJobStatus]]] = {}
+        self._session_tone_cache: dict[
+            tuple[tuple[str, ...], float, float], dict[str, list[SessionToneTarget]]
+        ] = {}
 
     def list_jobs(self) -> list[BatchJobStatus]:
         return [
@@ -148,6 +159,8 @@ class JobManager:
             request=request,
             color_match=color_match,
             source_root=src_dir,
+            session_tone_consistency=request.session_tone_consistency,
+            session_tone_strength=request.session_tone_strength,
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
@@ -176,6 +189,22 @@ class JobManager:
             await self._prepare_color_match(recipe.color_match)
             prepared.append(PreparedDeliveryItem(source, preset, item))
 
+        session_sources: list[Path] | None = None
+        if request.session_source_paths is not None:
+            seen_session: set[Path] = set()
+            resolved_session: list[Path] = []
+            for raw in request.session_source_paths:
+                validated = self.path_guard.validate_readable_path(
+                    raw, must_exist=True, expect_dir=False
+                )
+                if validated.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                    raise ValueError(f"Unsupported image format: {validated.suffix}")
+                if validated not in seen_session:
+                    seen_session.add(validated)
+                    resolved_session.append(validated)
+            if len(resolved_session) >= 2:
+                session_sources = resolved_session
+
         return self._enqueue(
             kind="selection",
             input_target=f"{len(prepared)} explicitly selected photos",
@@ -188,6 +217,10 @@ class JobManager:
             color_match=None,
             source_root=None,
             delivery=prepared,
+            session_tone_consistency=request.session_tone_consistency,
+            session_tone_strength=request.session_tone_strength,
+            session_sources=session_sources,
+            session_whitening_override=request.session_whitening_strength,
         )
 
     async def verify_delivery(self, job_id: str) -> DeliveryVerification:
@@ -239,6 +272,10 @@ class JobManager:
         color_match: PreparedColorMatch | None = None,
         source_root: Path | None = None,
         delivery: list[PreparedDeliveryItem] | None = None,
+        session_tone_consistency: bool = False,
+        session_tone_strength: float = 0.65,
+        session_sources: list[Path] | None = None,
+        session_whitening_override: float | None = None,
     ) -> BatchJobStatus:
         job_id = uuid4().hex[:12]
         now = datetime.now(UTC)
@@ -258,7 +295,16 @@ class JobManager:
         )
         self._jobs[job_id] = job
         execution = (
-            self._execute_delivery_job(job_id, delivery, output_dir, request.compute_mode)
+            self._execute_delivery_job(
+                job_id,
+                delivery,
+                output_dir,
+                request.compute_mode,
+                session_tone_consistency=session_tone_consistency,
+                session_tone_strength=session_tone_strength,
+                session_sources=session_sources,
+                session_whitening_override=session_whitening_override,
+            )
             if delivery is not None
             else self._execute_job(
                 job_id,
@@ -268,11 +314,60 @@ class JobManager:
                 request.compute_mode,
                 color_match,
                 source_root,
+                session_tone_consistency=session_tone_consistency,
+                session_tone_strength=session_tone_strength,
             )
         )
         task = asyncio.create_task(execution, name=f"portrait-craft-job-{job_id}")
         self._tasks[job_id] = task
         return job.model_copy(deep=True)
+
+    async def _compute_session_tone_targets(
+        self,
+        image_paths: list[Path],
+        *,
+        whitening_strength: float,
+        strength: float,
+    ) -> dict[str, list[SessionToneTarget]]:
+        if len(image_paths) < 2 or strength <= 0.0:
+            return {}
+
+        def _path_version(path: Path) -> tuple[str, int, int]:
+            try:
+                st = path.stat()
+                return (str(path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                return (str(path), -1, -1)
+
+        cache_key = (
+            tuple(sorted(_path_version(path) for path in image_paths)),
+            round(float(whitening_strength), 4),
+            round(float(strength), 4),
+        )
+        cached = self._session_tone_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        photo_faces = []
+        for path in image_paths:
+            try:
+                entry = await self.pipeline._get_or_build_preview_entry(path)
+                arr = np.asarray(entry.view, dtype=np.uint8)
+                photo_faces.append(extract_photo_identities(str(path), arr, entry.analyzed_faces))
+            except Exception:
+                continue
+        if len(photo_faces) < 2:
+            return {}
+        clustered = cluster_session_identities(photo_faces)
+        computed = build_session_tone_targets(
+            clustered,
+            strength=strength,
+            min_occurrences=2,
+            whitening_strength=whitening_strength,
+        )
+        if len(self._session_tone_cache) >= 16:
+            self._session_tone_cache.pop(next(iter(self._session_tone_cache)))
+        self._session_tone_cache[cache_key] = computed
+        return computed
 
     async def cancel_job(self, job_id: str) -> BatchJobStatus:
         job = self._jobs.get(job_id)
@@ -322,6 +417,11 @@ class JobManager:
         items: list[PreparedDeliveryItem],
         output_dir: Path,
         compute_mode,
+        *,
+        session_tone_consistency: bool = False,
+        session_tone_strength: float = 0.65,
+        session_sources: list[Path] | None = None,
+        session_whitening_override: float | None = None,
     ) -> None:
         job = self._jobs[job_id]
         if job_id in self._cancelled:
@@ -363,6 +463,25 @@ class JobManager:
             self._notify(job)
             return
         await save()
+        session_targets: dict[str, list[SessionToneTarget]] = {}
+        target_sources = session_sources if session_sources and len(session_sources) >= 2 else sources
+        if session_tone_consistency and len(target_sources) >= 2:
+            avg_whiten = (
+                session_whitening_override
+                if session_whitening_override is not None
+                else sum(
+                    min(0.25, item.preset.strengths.skin_whitening)
+                    if item.preset.child_safe
+                    else item.preset.strengths.skin_whitening
+                    for item in items
+                )
+                / max(1, len(items))
+            )
+            session_targets = await self._compute_session_tone_targets(
+                target_sources,
+                whitening_strength=avg_whiten,
+                strength=session_tone_strength,
+            )
         for index, item in enumerate(items):
             if job_id in self._cancelled:
                 job.status = "cancelled"
@@ -386,6 +505,7 @@ class JobManager:
                     preset=item.preset,
                     compute_mode=compute_mode,
                     color_match=color_match,
+                    session_tone_targets=session_targets.get(str(item.source_path)),
                 )
                 if await file_fingerprint(item.source_path) != (size, original_digest):
                     raise ValueError("Source changed during delivery; its outputs are not certified.")
@@ -433,6 +553,9 @@ class JobManager:
         compute_mode,
         color_match: PreparedColorMatch | None,
         source_root: Path | None,
+        *,
+        session_tone_consistency: bool = False,
+        session_tone_strength: float = 0.65,
     ) -> None:
         job = self._jobs[job_id]
         try:
@@ -447,6 +570,19 @@ class JobManager:
         job.status = "running"
         job.updated_at = datetime.now(UTC)
         self._notify(job)
+
+        session_targets: dict[str, list[SessionToneTarget]] = {}
+        if session_tone_consistency and len(image_paths) >= 2:
+            eff_whiten = (
+                min(0.25, preset.strengths.skin_whitening)
+                if preset.child_safe
+                else preset.strengths.skin_whitening
+            )
+            session_targets = await self._compute_session_tone_targets(
+                image_paths,
+                whitening_strength=eff_whiten,
+                strength=session_tone_strength,
+            )
 
         for idx, img_path in enumerate(image_paths):
             if job_id in self._cancelled:
@@ -471,6 +607,7 @@ class JobManager:
                     preset=preset,
                     compute_mode=compute_mode,
                     color_match=color_match,
+                    session_tone_targets=session_targets.get(str(img_path)),
                 )
                 job.results[idx] = result
                 job.succeeded_images += 1

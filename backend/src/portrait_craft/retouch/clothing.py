@@ -16,6 +16,8 @@ from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.mediapipe_runtime import task_resources
+from portrait_craft.retouch.skin_sculpt import _normalized_gauss
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 BODY_SKIN_CLASS_INDEX = 2
 CLOTHING_CLASS_INDEX = 4
@@ -165,3 +167,112 @@ class MediaPipeClothingSegmenter:
             if self._segmenter is not None:
                 self._segmenter.close()
                 self._segmenter = None
+
+
+def apply_clothing_dewrinkle(
+    image: RGBImage,
+    clothing_matte: NDArray[np.float32] | None,
+    strength: float,
+    *,
+    roi_bounds: tuple[int, int, int, int] | None = None,
+    person_mask: NDArray[np.float32] | None = None,
+) -> RGBImage:
+    """Soften mid-frequency garment creases while strictly preserving sharp prints and buttons."""
+    if strength <= 0.0 or clothing_matte is None:
+        return image.copy()
+
+    height, width = image.shape[:2]
+    if clothing_matte.shape[:2] != (height, width):
+        return image.copy()
+
+    w_full = smoothstep(np.clip(clothing_matte.astype(np.float32), 0.0, 1.0), 0.28, 0.76)
+    if person_mask is not None and person_mask.shape[:2] == (height, width):
+        w_full *= np.clip(person_mask.astype(np.float32), 0.0, 1.0)
+    active = w_full > 0.02
+    if not np.any(active):
+        return image.copy()
+
+    bx, by, bw, bh = cv2.boundingRect(active.astype(np.uint8))
+    if bw < 8 or bh < 8:
+        return image.copy()
+
+    ref_scale = max(128.0, float(min(height, width)))
+    sigma_fabric = max(16.0, ref_scale * 0.042)
+    sigma_fine = max(1.0, ref_scale * 0.0020)
+    sigma_mid = max(10.0, ref_scale * 0.024)
+    pad = max(16, int(np.ceil(sigma_fabric * 3.0)))
+
+    if roi_bounds is not None:
+        rx0, ry0, rx1, ry1 = roi_bounds
+        ix0, iy0 = max(bx, rx0), max(by, ry0)
+        ix1, iy1 = min(bx + bw, rx1), min(by + bh, ry1)
+        if ix1 <= ix0 or iy1 <= iy0:
+            return image.copy()
+        x0 = max(0, ix0 - pad)
+        y0 = max(0, iy0 - pad)
+        x1 = min(width, ix1 + pad)
+        y1 = min(height, iy1 + pad)
+    else:
+        x0 = max(0, bx - pad)
+        y0 = max(0, by - pad)
+        x1 = min(width, bx + bw + pad)
+        y1 = min(height, by + bh + pad)
+        ix0, iy0, ix1, iy1 = x0, y0, x1, y1
+
+    crop = image[y0:y1, x0:x1]
+    w_crop = w_full[y0:y1, x0:x1]
+    if not np.any(w_crop > 0.02):
+        return image.copy()
+
+    lab = rgb_to_lab(crop)
+    light = lab[:, :, 0]
+    a_ch = lab[:, :, 1]
+    b_ch = lab[:, :, 2]
+
+    # Isolate local garment base chroma/luma to detect buttons, logos, and sharp ink prints.
+    l_base = _normalized_gauss(light, w_crop, sigma_fabric, light)
+    a_base = _normalized_gauss(a_ch, w_crop, sigma_fabric, a_ch)
+    b_base = _normalized_gauss(b_ch, w_crop, sigma_fabric, b_ch)
+
+    chroma_diff = np.hypot(a_ch - a_base, b_ch - b_base)
+    luma_diff = np.abs(light - l_base)
+    gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    grad_l = np.hypot(gx, gy)
+
+    colored_feature = smoothstep(chroma_diff, 5.5, 13.0)
+    high_contrast_print = smoothstep(luma_diff, 14.0, 28.0) * smoothstep(grad_l, 3.2, 9.0)
+    extreme_ink = smoothstep(luma_diff, 22.0, 38.0)
+    sharp_detail = smoothstep(grad_l, 7.0, 16.5)
+
+    raw_guard = np.clip(
+        np.maximum.reduce([colored_feature, high_contrast_print, extreme_ink, sharp_detail]),
+        0.0,
+        1.0,
+    )
+    pad_r = max(2, round(ref_scale * 0.0028))
+    guard_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_r * 2 + 1, pad_r * 2 + 1))
+    guard_bin = (raw_guard >= 0.18).astype(np.uint8) * 255
+    guard_dilated = cv2.GaussianBlur(
+        cv2.dilate(guard_bin, guard_k), (0, 0), max(0.8, pad_r * 0.55),
+    ).astype(np.float32) / 255.0
+    feature_guard = np.clip(np.maximum(raw_guard, guard_dilated), 0.0, 1.0)
+
+    # Attenuate only mid-frequency garment creases while leaving fine weave micro-grain untouched.
+    # Exclude protected print/button pixels from Gaussian support so dark ink never bleeds halos onto fabric.
+    safe_cloth_w = w_crop * np.clip(1.0 - feature_guard * 1.4, 0.0, 1.0)
+    l_fine = _normalized_gauss(light, safe_cloth_w, sigma_fine, light)
+    l_mid = _normalized_gauss(light, safe_cloth_w, sigma_mid, light)
+    crease_delta = np.clip(l_mid - l_fine, -18.0, 18.0)
+    eff_alpha = w_crop * ((1.0 - feature_guard) ** 1.6) * min(0.84, float(strength) * 0.78)
+    lab_out = lab.copy()
+    lab_out[:, :, 0] = np.clip(light + crease_delta * eff_alpha, 0.0, 100.0)
+    converted = lab_to_rgb(lab_out)
+
+    output = image.copy()
+    inner_mask = (w_crop > 0.02) & (feature_guard < 0.30)
+    inner_view = output[iy0:iy1, ix0:ix1]
+    crop_mask = inner_mask[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
+    crop_converted = converted[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
+    inner_view[crop_mask] = crop_converted[crop_mask]
+    return output

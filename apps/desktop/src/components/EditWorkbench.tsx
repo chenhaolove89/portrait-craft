@@ -77,10 +77,13 @@ const WRINKLE_MAKEUP_SPECS: RangeSpec<PortraitField>[] = [
   { field: "teeth_whitening", label: "牙齿提亮", min: 0, max: 1 },
   { field: "lip_color", label: "自然润唇", min: 0, max: 1 },
   { field: "eyebrow_detail", label: "眉毛清晰度", min: 0, max: 1 },
+  { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1, badge: "身体" },
+  { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, badge: "护印" },
 ];
 
 const FACIAL_DETAILS: { field: keyof FacialDetailSettings; label: string }[] = [
   { field: "flyaway_removal", label: "祛额前碎发" },
+  { field: "outer_flyaway_removal", label: "祛外轮廓飞丝" },
   { field: "teeth_whitening", label: "自然牙齿美白" },
   { field: "catchlight", label: "眼神光提亮" },
 ];
@@ -288,6 +291,8 @@ interface EditWorkbenchProps {
   recipe: WorkbenchRecipe;
   presetDefaults: WorkbenchRecipe;
   presets: PresetConfig[];
+  presetThumbnails?: Record<string, string>;
+  presetThumbnailsLoading?: boolean;
   onSelectPreset: (name: string) => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   onReset: () => void;
@@ -323,6 +328,8 @@ export function EditWorkbench({
   recipe,
   presetDefaults,
   presets,
+  presetThumbnails,
+  presetThumbnailsLoading = false,
   onSelectPreset,
   onChange,
   onReset,
@@ -473,7 +480,7 @@ export function EditWorkbench({
               : max;
       const disabled =
         field === "body_skin_tone" ? bodyToneDisabled
-          : (field === "body_skin_smoothing" || field === "body_skin_evenness" || BODY_RESHAPE_SPECS.some((b) => b.field === field)) ? bodyUnavailable
+          : (field === "body_skin_smoothing" || field === "body_skin_evenness" || field === "underarm_cleanup" || BODY_RESHAPE_SPECS.some((b) => b.field === field)) ? bodyUnavailable
             : false;
       const defaultVal = Math.min(boundedMax, portraitDefault(field));
       const val = Math.min(boundedMax, portraitValue(field));
@@ -555,19 +562,26 @@ export function EditWorkbench({
           <div className="preset-grid" role="group" aria-label="内置人像预设">
             {filteredPresets.map((preset) => {
               const tier = classifyPresetTier(preset);
+              const thumbUrl = presetThumbnails?.[preset.name];
               return (
                 <button
                   type="button"
                   key={preset.name}
-                  className={`preset-tile ${recipe.preset === preset.name ? "active" : ""}`}
+                  className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${recipe.preset === preset.name ? "active" : ""}`}
                   aria-pressed={recipe.preset === preset.name}
                   title={preset.description}
                   onClick={() => onSelectPreset(preset.name)}
                 >
-                  <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
+                  <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
+                    {thumbUrl ? (
+                      <img src={thumbUrl} alt={`${preset.display_name} 实时预览`} className="preset-thumb-img" />
+                    ) : (
+                      <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
+                    )}
+                    <em className="preset-tier-tag">{tier.label}</em>
+                  </span>
                   <span className="preset-tile-info">
                     <strong>{preset.display_name}</strong>
-                    <small>{tier.label}</small>
                   </span>
                 </button>
               );

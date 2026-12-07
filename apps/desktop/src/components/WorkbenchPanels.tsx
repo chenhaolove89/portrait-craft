@@ -548,6 +548,8 @@ interface DeliveryInspectorProps {
   onComputeMode: (mode: ComputeMode) => void;
   recipe: WorkbenchRecipe;
   onRecipe: (recipe: WorkbenchRecipe, label?: string) => void;
+  sessionToneConsistency?: boolean;
+  onSessionToneConsistency?: (enabled: boolean) => void;
   canRunBatch: boolean;
   isSubmitting: boolean;
   onRunBatch: () => void;
@@ -556,6 +558,7 @@ interface DeliveryInspectorProps {
 
 export function DeliveryInspector({
   outputDir, onOutputDir, computeMode, onComputeMode, recipe, onRecipe,
+  sessionToneConsistency = false, onSessionToneConsistency,
   canRunBatch, isSubmitting, onRunBatch, onNotice,
 }: DeliveryInspectorProps) {
   return (
@@ -575,6 +578,16 @@ export function DeliveryInspector({
           <button type="button" className={`compute-btn ${computeMode === "cloud" ? "active" : ""}`}
             aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} /> 云端节点</button>
         </div>
+        {onSessionToneConsistency && (
+          <label className="geometry-toggle delivery-consistency-toggle">
+            <input
+              type="checkbox"
+              checked={sessionToneConsistency}
+              onChange={(event) => onSessionToneConsistency(event.target.checked)}
+            />
+            同场次肤色一致（跨图人物肤色对齐）
+          </label>
+        )}
         <button type="button" className="btn btn-secondary btn-run" disabled={!canRunBatch || isSubmitting}
           onClick={onRunBatch}><Upload size={14} />批量应用当前参数</button>
       </details>

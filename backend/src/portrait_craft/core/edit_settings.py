@@ -117,6 +117,7 @@ class FacialDetailSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     flyaway_removal: FacialDetailModule = Field(default_factory=FacialDetailModule)
+    outer_flyaway_removal: FacialDetailModule = Field(default_factory=FacialDetailModule)
     teeth_whitening: FacialDetailModule = Field(
         default_factory=lambda: FacialDetailModule(strength=0.16),
     )

@@ -12,6 +12,7 @@ import { PhotoLibrary } from "./components/PhotoLibrary";
 import { PresetLibrary } from "./components/PresetLibrary";
 import { ProjectVersionPanel } from "./components/ProjectVersionPanel";
 import { RecipeSyncDialog } from "./components/RecipeSyncDialog";
+import type { SyncRunOptions } from "./components/RecipeSyncDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { TetherPanel } from "./components/TetherPanel";
 import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./components/WorkbenchPanels";
@@ -23,8 +24,10 @@ import {
   connectTetherWebSocket,
   fetchHealth,
   fetchPresets,
+  fetchPresetThumbnails,
   inspectFolder,
   inspectPaths,
+  inspectSessionIdentitiesForSync,
   listJobs,
   listTetherSessions,
   openInPhotoCraft,
@@ -79,6 +82,7 @@ import type {
   PresetConfig,
   PreviewCropRect,
   RetouchStrengths,
+  SessionFaceIdentity,
   SourcePoint,
   TetherCapture,
   TetherSession,
@@ -127,6 +131,8 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   | "jaw_slim"
   | "body_skin_smoothing"
   | "body_skin_evenness"
+  | "underarm_cleanup"
+  | "clothing_dewrinkle"
   | "head_scale"
   | "shoulder_width"
   | "waist_slim"
@@ -155,6 +161,8 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   jaw_slim: 0,
   body_skin_smoothing: 0,
   body_skin_evenness: 0,
+  underarm_cleanup: 0,
+  clothing_dewrinkle: 0,
   head_scale: 0,
   shoulder_width: 0,
   waist_slim: 0,
@@ -249,6 +257,8 @@ const FALLBACK_PRESETS: PresetConfig[] = [
       body_skin_tone: 0.88,
       body_skin_smoothing: 0.34,
       body_skin_evenness: 0.48,
+      underarm_cleanup: 0.52,
+      clothing_dewrinkle: 0.38,
       shine_removal: 0.54,
       eye_bag_removal: 0.76,
       nasolabial_fold: 0.74,
@@ -415,7 +425,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [cullFilter, setCullFilter] = useState<CullFilter>("all");
   const [selection, setSelection] = useState<PhotoSelection | null>(null);
   const [syncScope, setSyncScope] = useState<{ sourcePath: string; targets: string[] } | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [sessionToneConsistency, setSessionToneConsistency] = useState(false);
   const [deliveryRule, setDeliveryRule] = useState<DeliveryRule>("keep");
+  const [presetThumbsByPath, setPresetThumbsByPath] = useState<Record<string, Record<string, string>>>({});
+  const [presetThumbsLoading, setPresetThumbsLoading] = useState(false);
+  const thumbAbortRef = useRef<AbortController | null>(null);
   const [jobs, setJobs] = useState<BatchJobStatus[]>([]);
   const [deliveryVerification, setDeliveryVerification] = useState<DeliveryVerification | null>(null);
   const [tetherSession, setTetherSession] = useState<TetherSession | null>(null);
@@ -1070,6 +1085,48 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [brushPending, handlePreview, health, healthError, livePreview, mode, previewBusy,
     previewCurrent, previewSource, requestKey, stagedPreview]);
 
+  useEffect(() => {
+    if (mode !== "edit" || !health || healthError || !previewSource) {
+      thumbAbortRef.current?.abort();
+      setPresetThumbsLoading(false);
+      return;
+    }
+    if (presetThumbsByPath[previewSource]) {
+      setPresetThumbsLoading(false);
+      return;
+    }
+    if (!previewCurrent || previewBusy) return;
+
+    thumbAbortRef.current?.abort();
+    const controller = new AbortController();
+    thumbAbortRef.current = controller;
+    setPresetThumbsLoading(true);
+    const targetPath = previewSource;
+    const timer = window.setTimeout(() => {
+      void fetchPresetThumbnails(targetPath, { maxEdge: 180, signal: controller.signal })
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setPresetThumbsByPath((prev) => {
+            const entries = Object.entries(prev).slice(-15);
+            return { ...Object.fromEntries(entries), [targetPath]: res.thumbnails };
+          });
+        })
+        .catch(() => {
+          // Fallback gradient swatches stay displayed if thumbnail generation fails or aborts.
+        })
+        .finally(() => {
+          if (thumbAbortRef.current === controller) {
+            thumbAbortRef.current = null;
+            setPresetThumbsLoading(false);
+          }
+        });
+    }, 60);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [health, healthError, mode, presetThumbsByPath, previewBusy, previewCurrent, previewSource]);
+
   const prepareAgentEdit = useCallback(async (proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource) {
       throw new Error("The selected photo changed before the AI preview started. Request the edit again.");
@@ -1242,6 +1299,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         recipe,
         computeMode,
         recursive,
+        sessionToneConsistency,
       }));
       trackSubmittedJob(job, true);
       if (hasManualEdits(recipe.adjustments)) {
@@ -1254,7 +1312,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   };
 
-  const handleDelivery = async (items: DeliveryItem[]) => {
+  const handleDelivery = async (items: DeliveryItem[], sessionToneOverride?: boolean) => {
     const directory = cleanFolderPath(outputDir);
     if (!directory || isSubmitting || !items.length) return;
     setIsSubmitting(true);
@@ -1279,11 +1337,25 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         return;
       }
       const batches = chunkDeliveryItems(preparedItems);
+      const consistencyEnabled = sessionToneOverride ?? sessionToneConsistency;
+      const sessionSourcePaths = consistencyEnabled && batches.length > 1
+        ? Array.from(new Set(preparedItems.map((item) => item.input_path))).slice(0, 20000)
+        : undefined;
+      const sessionWhiteningStrength = sessionSourcePaths && sessionSourcePaths.length >= 2
+        ? preparedItems.reduce((sum, item) => {
+          const presetMeta = presets.find((p) => p.name === item.recipe.preset);
+          const rawWhiten = item.recipe.strength_overrides.skin_whitening ?? presetMeta?.strengths.skin_whitening ?? 0;
+          return sum + (presetMeta?.child_safe ? Math.min(0.25, rawWhiten) : rawWhiten);
+        }, 0) / Math.max(1, preparedItems.length)
+        : undefined;
       for (let i = 0; i < batches.length; i += 1) {
         const job = await submitDeliveryJob({
           output_dir: directory,
           items: batches[i],
           compute_mode: computeMode,
+          session_tone_consistency: consistencyEnabled,
+          session_source_paths: sessionSourcePaths,
+          session_whitening_strength: sessionWhiteningStrength,
         });
         trackSubmittedJob(job, i === 0);
       }
@@ -1373,33 +1445,72 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     face_edits: [],
   }), [presets, recipe.preset]);
 
-  function applyPhotoSync(fields: SyncField[], enqueueDelivery = false) {
-    if (!syncScope) return;
+  async function applyPhotoSync(
+    fields: SyncField[],
+    enqueueDelivery = false,
+    options?: SyncRunOptions,
+  ) {
+    if (!syncScope || syncBusy) return;
     const { sourcePath, targets } = syncScope;
-    setSyncScope(null);
     if (!selectedPhoto || sourcePath !== previewSource || targets.some((path) => !selectedPaths.has(path))) {
+      setSyncScope(null);
       setEditorFeedback("当前照片或选区已变化，请重新选择要同步的照片。");
       return;
     }
+    const wantIdentity = Boolean(options?.matchFaceByIdentity && recipe.face_edits.length > 0);
+    let identityByPath: Record<string, SessionFaceIdentity[]> | undefined;
+    if (wantIdentity) {
+      setSyncBusy(true);
+      try {
+        identityByPath = await inspectSessionIdentitiesForSync(sourcePath, targets);
+      } catch (err) {
+        setSyncBusy(false);
+        setSyncScope(null);
+        setEditorFeedback(`按身份匹配人脸失败：${err instanceof Error ? err.message : "请重试"}`);
+        return;
+      }
+      setSyncBusy(false);
+    }
+
+    setSyncScope(null);
+    const nextSessionConsistency = options?.sessionToneConsistency ?? sessionToneConsistency;
+    if (options?.sessionToneConsistency !== undefined) {
+      setSessionToneConsistency(options.sessionToneConsistency);
+    }
     const childSafePresets = new Set(presets.filter((preset) => preset.child_safe).map((preset) => preset.name));
     syncSelected({
-      sourcePath, sourceRecipe: recipe, targets, fields, defaultRecipe: defaultPhotoRecipe, childSafePresets,
+      sourcePath,
+      sourceRecipe: recipe,
+      targets,
+      fields,
+      defaultRecipe: defaultPhotoRecipe,
+      childSafePresets,
+      matchFaceByIdentity: wantIdentity,
+      identityByPath,
     });
     if (enqueueDelivery) {
       const allPaths = [sourcePath, ...targets];
       setDeliveryRule("selected");
       setMode("delivery");
       if (canExport) {
+        const sourceFaces = identityByPath?.[sourcePath];
         const items: DeliveryItem[] = allPaths.map((path) => {
           const hist = histories[path];
           const existing = hist?.entries[hist.index]?.recipe ?? defaultPhotoRecipe;
           const nextRecipe = path === sourcePath
             ? recipe
-            : syncRecipeFields(existing, recipe, fields, undefined, { childSafePresets });
+            : syncRecipeFields(existing, recipe, fields, undefined, {
+                childSafePresets,
+                ...(wantIdentity ? {
+                  matchFaceByIdentity: true,
+                  sourceFaceIdentities: sourceFaces,
+                  targetFaceIdentities: identityByPath?.[path],
+                } : {}),
+              });
           const meta = getCulling(culling, path);
           return { input_path: path, recipe: nextRecipe, rating: meta.rating, flag: meta.flag };
         });
-        void handleDelivery(items);
+        void handleDelivery(items, nextSessionConsistency);
       } else {
         setEditorFeedback(`已将参数同步至 ${targets.length} 张照片；请先指定导出文件夹后开始批量导出。`);
       }
@@ -1552,6 +1663,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             <DeliveryPanel images={images ?? []} culling={culling} histories={histories}
               fallbackRecipe={deliveryRule === "selected" ? defaultPhotoRecipe : recipe}
               selectedPaths={selectedPaths} rule={deliveryRule} onRule={setDeliveryRule}
+              sessionToneConsistency={sessionToneConsistency}
+              onSessionToneConsistency={setSessionToneConsistency}
               canExport={canExport} isSubmitting={isSubmitting} job={activeJob} verification={deliveryVerification}
               onExport={(items) => void handleDelivery(items)} onVerify={() => void handleVerifyDelivery()}
               onApplyReview={(items) => setCulling((current) => items.reduce((updated, item) => updateCulling(
@@ -1580,6 +1693,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               recipe={recipe}
               presetDefaults={defaultPhotoRecipe}
               presets={presets}
+              presetThumbnails={presetThumbsByPath[previewSource]}
+              presetThumbnailsLoading={presetThumbsLoading}
               onSelectPreset={selectPreset}
               onChange={changeRecipe}
               onReset={() => selectPreset(recipe.preset)}
@@ -1623,15 +1738,25 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>
             <DeliveryInspector outputDir={outputDir} onOutputDir={setOutputDir} computeMode={computeMode}
-              onComputeMode={setComputeMode} recipe={recipe} onRecipe={changeRecipe} isSubmitting={isSubmitting}
+              onComputeMode={setComputeMode} recipe={recipe} onRecipe={changeRecipe}
+              sessionToneConsistency={sessionToneConsistency}
+              onSessionToneConsistency={setSessionToneConsistency}
+              isSubmitting={isSubmitting}
               canRunBatch={canExport && (importScope === "paths" ? Boolean(images?.length) : !!inputDir)}
               onRunBatch={() => void handleRunBatch()} onNotice={setEditorFeedback} />
           </div>
         </aside>
       </div>
 
-      {syncScope && <RecipeSyncDialog sourceName={syncScope.sourcePath.split(/[\\/]/).pop() || syncScope.sourcePath}
-        targetCount={syncScope.targets.length} onClose={() => setSyncScope(null)} onSync={applyPhotoSync} />}
+      {syncScope && <RecipeSyncDialog
+        sourceName={syncScope.sourcePath.split(/[\\/]/).pop() || syncScope.sourcePath}
+        targetCount={syncScope.targets.length}
+        hasFaceEdits={recipe.face_edits.length > 0}
+        defaultSessionConsistency={sessionToneConsistency}
+        busy={syncBusy}
+        onClose={() => { if (!syncBusy) setSyncScope(null); }}
+        onSync={(fields, enqueue, opts) => void applyPhotoSync(fields, enqueue, opts)}
+      />}
       {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
       <div id="workbench-assistant" className="workbench-assistant" hidden={!assistantOpen}>
         <RightAgentDrawer health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}

@@ -258,4 +258,53 @@ describe("group retouching", () => {
       jaw_slim: 0.35,
     });
   });
+
+  it("remaps per-face edits by person_id when photo subjects swap left-right positions and undoes cleanly", () => {
+    const baseline = makeRecipe();
+    const source = makeRecipe(0.2);
+    source.preset = "commercial_portrait";
+    source.strength_overrides.underarm_cleanup = 0.52;
+    source.strength_overrides.clothing_dewrinkle = 0.38;
+    source.adjustments.facial_details.outer_flyaway_removal = { enabled: true, strength: 0.62 };
+    source.face_edits = [
+      { face_index: 0, overrides: { skin_whitening: 0.8, jaw_slim: 0.4 } },
+      { face_index: 1, overrides: { skin_whitening: 0.25 } },
+    ];
+    const target = makeRecipe(-0.1);
+    target.preset = "commercial_portrait";
+
+    const original = { first: createHistory(source, now), second: createHistory(target, now) };
+    const { histories, batch } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: source,
+      targets: ["second"],
+      fields: ["wrinklesAndDetails"],
+      defaultRecipe: baseline,
+      matchFaceByIdentity: true,
+      identityByPath: {
+        first: [
+          { face_index: 0, person_id: "person_a", person_label: "人物 A", similarity: 1, l_med: 72, ita_deg: 55, box: null },
+          { face_index: 1, person_id: "person_b", person_label: "人物 B", similarity: 1, l_med: 64, ita_deg: 38, box: null },
+        ],
+        second: [
+          // Swapped: person_b is now left (0), person_a is now right (1)
+          { face_index: 0, person_id: "person_b", person_label: "人物 B", similarity: 0.94, l_med: 63, ita_deg: 37, box: null },
+          { face_index: 1, person_id: "person_a", person_label: "人物 A", similarity: 0.95, l_med: 71, ita_deg: 54, box: null },
+        ],
+      },
+    }, now);
+
+    const synced = histories.second.entries[histories.second.index].recipe;
+    expect(synced.strength_overrides.underarm_cleanup).toBe(0.52);
+    expect(synced.strength_overrides.clothing_dewrinkle).toBe(0.38);
+    expect(synced.adjustments.facial_details.outer_flyaway_removal).toEqual({ enabled: true, strength: 0.62 });
+    expect(synced.face_edits).toEqual([
+      { face_index: 0, overrides: { skin_whitening: 0.25 } },
+      { face_index: 1, overrides: { skin_whitening: 0.8, jaw_slim: 0.4 } },
+    ]);
+
+    const undo = undoPhotoSync(histories, batch!, now);
+    expect(undo.reverted).toBe(1);
+    expect(undo.histories.second.entries[undo.histories.second.index].recipe.face_edits).toEqual([]);
+  });
 });

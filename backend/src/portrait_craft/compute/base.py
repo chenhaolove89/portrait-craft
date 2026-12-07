@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from portrait_craft.core.models import (
     FaceDetectionSummary,
     LayerPlan,
     PresetConfig,
+    SessionToneTarget,
 )
 
 
@@ -36,6 +38,8 @@ class ComputeProvider(ABC):
         image: Image.Image,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
+        *,
+        session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> tuple[Image.Image, list[LayerPlan]]:
         """Apply non-destructive retouching pass and return image + PSD layer plan."""
 
@@ -61,6 +65,10 @@ class HybridComputeProvider(ComputeProvider):
     def _cloud_is_configured(self) -> bool:
         return bool(getattr(self.cloud, "is_configured", False))
 
+    @property
+    def is_local_fallback(self) -> bool:
+        return not self._cloud_is_configured()
+
     async def healthcheck(self) -> dict[str, Any]:
         local_health = await self.local.healthcheck()
         cloud_health = await self.cloud.healthcheck()
@@ -83,8 +91,17 @@ class HybridComputeProvider(ComputeProvider):
         image: Image.Image,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
+        *,
+        session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> tuple[Image.Image, list[LayerPlan]]:
         target = self.cloud if self._cloud_is_configured() else self.local
+        if session_tone_targets is not None:
+            return await target.retouch_portrait(
+                image,
+                preset,
+                face_summary,
+                session_tone_targets=session_tone_targets,
+            )
         return await target.retouch_portrait(image, preset, face_summary)
 
     async def color_grade(

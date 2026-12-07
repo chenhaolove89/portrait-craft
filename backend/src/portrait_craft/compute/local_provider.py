@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 import cv2
 import mediapipe as mp
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 
 from portrait_craft.compute.base import ComputeProvider
@@ -20,6 +22,7 @@ from portrait_craft.core.models import (
     FaceDetectionSummary,
     LayerPlan,
     PresetConfig,
+    SessionToneTarget,
 )
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
@@ -91,6 +94,23 @@ def _skin_layers_requested(preset: PresetConfig) -> bool:
     return bool(preset.strengths.neutral_gray or preset.strengths.body_skin_tone) or any(
         edit.overrides.neutral_gray or edit.overrides.body_skin_tone for edit in preset.face_edits
     )
+
+
+def _clothing_dewrinkle_requested(preset: PresetConfig) -> bool:
+    return bool(preset.strengths.clothing_dewrinkle) or any(
+        edit.overrides.clothing_dewrinkle for edit in preset.face_edits
+    )
+
+
+def _underarm_cleanup_requested(preset: PresetConfig) -> bool:
+    return bool(preset.strengths.underarm_cleanup) or any(
+        edit.overrides.underarm_cleanup for edit in preset.face_edits
+    )
+
+
+def _outer_flyaway_requested(preset: PresetConfig) -> bool:
+    outer = preset.adjustments.facial_details.outer_flyaway_removal
+    return bool(outer.enabled and outer.strength > 0)
 
 
 def _body_geometry_requested(preset: PresetConfig) -> bool:
@@ -232,13 +252,37 @@ class LocalComputeProvider(ComputeProvider):
         image: Image.Image,
         preset: PresetConfig,
         face_summary: FaceDetectionSummary,
+        *,
+        session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> tuple[Image.Image, list[LayerPlan]]:
         if _skin_layers_requested(preset):
             rendered, layers = self.retouch_precision(
-                WorkingImage.from_image(image), preset, face_summary,
+                WorkingImage.from_image(image),
+                preset,
+                face_summary,
+                session_tone_targets=session_tone_targets,
             )
             return rendered.to_image(), layers
-        result = self.engine.retouch(image, preset, face_summary)
+        source = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        subject_matte = (
+            self.subject_masker.matte(source)
+            if _outer_flyaway_requested(preset)
+            else None
+        )
+        clothing_matte = (
+            self.clothing_segmenter.matte(source).clothing
+            if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+            and self.clothing_segmenter.available
+            else None
+        )
+        result = self.engine.retouch(
+            image,
+            preset,
+            face_summary,
+            subject_matte=subject_matte,
+            clothing_matte=clothing_matte,
+            session_tone_targets=session_tone_targets,
+        )
         return result.image, result.layers
 
     def _skin_layers(
@@ -379,10 +423,28 @@ class LocalComputeProvider(ComputeProvider):
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
         body_result_override: BodyRetouchResult | None = None,
+        subject_matte: NDArray[np.float32] | None = None,
+        clothing_matte: NDArray[np.float32] | None = None,
+        session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = source_view or image.to_image()
         source = np.asarray(view, dtype=np.uint8)
         resolved_faces = faces if faces is not None else self.engine.restore_faces(source, face_summary)
+        resolved_subject_matte = (
+            subject_matte
+            if subject_matte is not None
+            else (self.subject_masker.matte(source) if _outer_flyaway_requested(preset) else None)
+        )
+        resolved_clothing_matte = (
+            clothing_matte
+            if clothing_matte is not None
+            else (
+                self.clothing_segmenter.matte(source).clothing
+                if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+                and self.clothing_segmenter.available
+                else None
+            )
+        )
         use_skin_layers = _skin_layers_requested(preset)
         defer_geometry = use_skin_layers and _geometry_requested(preset)
         # If body geometry warps are active on a full image, compute full frame and slice ROI at the end.
@@ -402,6 +464,9 @@ class LocalComputeProvider(ComputeProvider):
             background_luma_override=background_luma_override,
             face_crop_cache=face_crop_cache,
             body_result_override=body_result_override,
+            subject_matte=resolved_subject_matte,
+            clothing_matte=resolved_clothing_matte,
+            session_tone_targets=session_tone_targets,
         )
         if active_roi is not None:
             rx0, ry0, rx1, ry1 = active_roi

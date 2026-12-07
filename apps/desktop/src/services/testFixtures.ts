@@ -33,6 +33,8 @@ const testPreset: PresetConfig = {
     jaw_slim: 0,
     body_skin_smoothing: 0,
     body_skin_evenness: 0,
+    underarm_cleanup: 0,
+    clothing_dewrinkle: 0,
     head_scale: 0,
     shoulder_width: 0,
     waist_slim: 0,

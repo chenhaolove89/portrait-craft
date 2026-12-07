@@ -53,6 +53,7 @@ function neutralColor(): ColorAdjustments {
 function neutralFacialDetails(): FacialDetailSettings {
   return {
     flyaway_removal: { enabled: false, strength: 0.15 },
+    outer_flyaway_removal: { enabled: false, strength: 0.16 },
     teeth_whitening: { enabled: false, strength: 0.16 },
     catchlight: { enabled: false, strength: 0.12 },
   };
@@ -117,6 +118,8 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       jaw_slim: recipe.strength_overrides.jaw_slim ?? 0,
       body_skin_smoothing: recipe.strength_overrides.body_skin_smoothing ?? 0,
       body_skin_evenness: recipe.strength_overrides.body_skin_evenness ?? 0,
+      underarm_cleanup: recipe.strength_overrides.underarm_cleanup ?? 0,
+      clothing_dewrinkle: recipe.strength_overrides.clothing_dewrinkle ?? 0,
       head_scale: recipe.strength_overrides.head_scale ?? 0,
       shoulder_width: recipe.strength_overrides.shoulder_width ?? 0,
       waist_slim: recipe.strength_overrides.waist_slim ?? 0,

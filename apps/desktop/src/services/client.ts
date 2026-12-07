@@ -10,7 +10,10 @@ import type {
   HealthReport,
   LutAsset,
   PresetConfig,
+  PresetThumbnailsResponse,
   PreviewCropRect,
+  SessionFaceIdentity,
+  SessionIdentitiesResponse,
   TetherSession,
   TetherUpdate,
   WorkbenchRecipe,
@@ -110,9 +113,93 @@ export function fetchHealth(): Promise<HealthReport> {
   return requestJson<HealthReport>("/health");
 }
 
-export async function fetchPresets(): Promise<PresetConfig[]> {
-  const res = await requestJson<{ presets: PresetConfig[] }>("/presets");
-  return res.presets;
+export function fetchPresets(): Promise<PresetConfig[]> {
+  return requestJson<{ presets: PresetConfig[] }>("/presets").then((res) => res.presets);
+}
+
+export function fetchPresetThumbnails(
+  inputPath: string,
+  options?: { presets?: string[]; maxEdge?: number; signal?: AbortSignal },
+): Promise<PresetThumbnailsResponse> {
+  return requestJson<PresetThumbnailsResponse>("/presets/thumbnails", {
+    method: "POST",
+    signal: options?.signal,
+    body: JSON.stringify({
+      input_path: inputPath,
+      presets: options?.presets,
+      max_edge: options?.maxEdge ?? 180,
+    }),
+  });
+}
+
+export const MAX_SESSION_IDENTITY_PATHS = 500;
+
+export function inspectSessionIdentities(
+  paths: string[],
+  options?: { similarityThreshold?: number; signal?: AbortSignal },
+): Promise<SessionIdentitiesResponse> {
+  return requestJson<SessionIdentitiesResponse>("/session/identities", {
+    method: "POST",
+    signal: options?.signal,
+    body: JSON.stringify({
+      paths,
+      similarity_threshold: options?.similarityThreshold ?? 0.72,
+    }),
+  });
+}
+
+/**
+ * Inspect cross-photo face identities for any selection size while respecting the API's
+ * 500-path limit per request, mapping subsequent chunks cleanly back to sourcePath IDs.
+ */
+export async function inspectSessionIdentitiesForSync(
+  sourcePath: string,
+  targets: string[],
+  options?: { similarityThreshold?: number; signal?: AbortSignal },
+): Promise<Record<string, SessionFaceIdentity[]>> {
+  const uniqueTargets = Array.from(new Set(targets)).filter((p) => p !== sourcePath);
+  const chunkLimit = MAX_SESSION_IDENTITY_PATHS - 1;
+  const byPath: Record<string, SessionFaceIdentity[]> = {};
+  let canonicalByFaceIndex: Map<number, { person_id: string; person_label: string }> | null = null;
+
+  const chunks = uniqueTargets.length === 0
+    ? [[]]
+    : Array.from(
+        { length: Math.ceil(uniqueTargets.length / chunkLimit) },
+        (_, idx) => uniqueTargets.slice(idx * chunkLimit, (idx + 1) * chunkLimit),
+      );
+
+  for (const chunk of chunks) {
+    const res = await inspectSessionIdentities([sourcePath, ...chunk], options);
+    const chunkPhotoMap = new Map<string, SessionFaceIdentity[]>();
+    for (const item of res.photos) {
+      chunkPhotoMap.set(item.input_path ?? item.path, item.faces);
+    }
+    const sourceFaces = chunkPhotoMap.get(sourcePath) ?? res.photos[0]?.faces ?? [];
+    if (canonicalByFaceIndex === null) {
+      canonicalByFaceIndex = new Map(
+        sourceFaces.map((f) => [f.face_index, { person_id: f.person_id, person_label: f.person_label }]),
+      );
+      byPath[sourcePath] = sourceFaces;
+    }
+
+    const remapIds = new Map<string, { person_id: string; person_label: string }>();
+    for (const f of sourceFaces) {
+      const canonical = canonicalByFaceIndex.get(f.face_index);
+      if (canonical) {
+        remapIds.set(f.person_id, canonical);
+      }
+    }
+
+    for (const targetPath of chunk) {
+      const targetFaces = chunkPhotoMap.get(targetPath) ?? [];
+      byPath[targetPath] = targetFaces.map((face) => {
+        const mapped = remapIds.get(face.person_id);
+        return mapped ? { ...face, person_id: mapped.person_id, person_label: mapped.person_label } : face;
+      });
+    }
+  }
+  return byPath;
 }
 
 export function inspectFolder(folder: string, recursive = false): Promise<FolderInspection> {
@@ -135,6 +222,8 @@ export function submitBatchJob(params: WorkbenchRecipe & {
   output_dir: string;
   compute_mode: ComputeMode;
   recursive: boolean;
+  session_tone_consistency?: boolean;
+  session_tone_strength?: number;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/jobs", {
     method: "POST",
@@ -146,6 +235,10 @@ export function submitDeliveryJob(params: {
   output_dir: string;
   items: DeliveryItem[];
   compute_mode: ComputeMode;
+  session_tone_consistency?: boolean;
+  session_tone_strength?: number;
+  session_source_paths?: string[];
+  session_whitening_strength?: number;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/deliveries", {
     method: "POST",
