@@ -148,14 +148,22 @@ def match_body_skin_tones(
     strengths: list[float],
     body_analyzer: BodyAnalyzer,
     segmenter: ClothingSegmenter,
+    *,
+    roi_bounds: tuple[int, int, int, int] | None = None,
+    poses_override: list | None = None,
+    body_skin_override: FloatMask | None = None,
 ) -> int:
     """Match exposed body skin to the associated person's face, at native pixel precision."""
+    full_h, full_w = source.shape[:2]
     width, height = _bounded_size(source.shape, 1024)
-    thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
-    poses = sorted(body_analyzer.analyze(thumbnail), key=lambda pose: pose.center_x)
+    to_small = np.array([width / full_w, height / full_h], dtype=np.float32)
+    if poses_override is not None:
+        poses = poses_override
+    else:
+        thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+        poses = sorted(body_analyzer.analyze(thumbnail), key=lambda pose: pose.center_x)
     if not poses:
         return 0
-    to_small = np.array([width / source.shape[1], height / source.shape[0]], dtype=np.float32)
     scaled_faces = []
     for face in faces:
         x0, y0, x1, y1 = face.bounds
@@ -170,15 +178,27 @@ def match_body_skin_tones(
     associations = associate_bodies_to_faces(poses, scaled_faces)
     if not any(strengths[index] > 0 for index in associations.values()):
         return 0
-    semantic = segmenter.matte(thumbnail, include_body_skin=True).body_skin
+    if body_skin_override is not None:
+        semantic = body_skin_override
+    else:
+        thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
+        semantic = segmenter.matte(thumbnail, include_body_skin=True).body_skin
     if semantic is None or not np.any(semantic >= 0.3):
         return 0
 
-    channels = cv2.cvtColor(
-        cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb,
-    )
+    if roi_bounds is None:
+        channels = cv2.cvtColor(
+            cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2YCrCb,
+        )
+    else:
+        # Estimate face references directly from native cleaned source (faces already post-whitening).
+        channels = cv2.cvtColor(
+            cv2.resize(source.astype(np.float32) / 255.0, (width, height), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_RGB2YCrCb,
+        )
     face_mask = np.maximum.reduce([face.skin_mask for face in scaled_faces])
     skin = semantic * (1.0 - face_mask.astype(np.float32) / 255.0)
+    rx0, ry0, rx1, ry1 = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
     completed = 0
     for person, face_index in associations.items():
         strength = strengths[face_index]
@@ -199,13 +219,22 @@ def match_body_skin_tones(
         shift = _body_tone_shift(channels[selection], weight[selection], reference, strength)
         left, top = np.floor(np.array([x, y]) / to_small).astype(int)
         right, bottom = np.ceil(np.array([x + w, y + h]) / to_small).astype(int)
-        right, bottom = min(right, source.shape[1]), min(bottom, source.shape[0])
+        right, bottom = min(right, full_w), min(bottom, full_h)
+        ix0, iy0 = max(left, rx0), max(top, ry0)
+        ix1, iy1 = min(right, rx1), min(bottom, ry1)
+        if ix1 <= ix0 or iy1 <= iy0:
+            completed += 1
+            continue
         size = (right - left, bottom - top)
         hard_skin = cv2.resize(
             (weight[selection] > 0.005).astype(np.uint8), size, interpolation=cv2.INTER_NEAREST,
         )
         native_shift = cv2.resize(shift, size, interpolation=cv2.INTER_LINEAR)
         native_shift *= hard_skin[..., None]
-        _add_tone_in_place(rgb[top:bottom, left:right], native_shift)
+        if roi_bounds is None:
+            _add_tone_in_place(rgb[top:bottom, left:right], native_shift)
+        else:
+            crop_shift = native_shift[iy0 - top:iy1 - top, ix0 - left:ix1 - left]
+            _add_tone_in_place(rgb[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0], crop_shift)
         completed += 1
     return completed

@@ -49,6 +49,21 @@ class ColorMatcher(ABC):
         """Analyze or fit one reference image for reuse across a batch."""
 
 
+@dataclass(slots=True)
+class ReinhardSourceStats:
+    """Whole-frame LAB statistics so ROI color matching matches full-image exports."""
+
+    source_mean: NDArray[np.float32]
+    source_std: NDArray[np.float32]
+    source_quantiles: NDArray[np.float32] | None
+    scale: NDArray[np.float32]
+    use_regions: bool
+    fg_src_mean: NDArray[np.float32] | None = None
+    bg_src_mean: NDArray[np.float32] | None = None
+    fg_scale: NDArray[np.float32] | None = None
+    bg_scale: NDArray[np.float32] | None = None
+
+
 class ReinhardColorMatchTransform(ColorMatchTransform):
     """Per-channel LAB Reinhard transfer with optional quantile histogram matching."""
 
@@ -80,24 +95,12 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
                 self._ref_fg_stats = (reference_lab[fg].mean(axis=0), reference_lab[fg].std(axis=0))
                 self._ref_bg_stats = (reference_lab[bg].mean(axis=0), reference_lab[bg].std(axis=0))
 
-    def apply(
+    def estimate_source_stats(
         self,
         target: Image.Image,
         *,
-        strength: float,
-        skin_mask: NDArray[np.float32] | None = None,
         subject_mask: NDArray[np.float32] | None = None,
-    ) -> Image.Image:
-        if not 0.0 <= strength <= 1.0:
-            raise ValueError("Color match strength must be between 0 and 1.")
-        source = np.asarray(target.convert("RGB"), dtype=np.uint8)
-        if strength == 0.0:
-            return Image.fromarray(source.copy())
-        if skin_mask is not None and skin_mask.shape != source.shape[:2]:
-            raise ValueError("Skin mask dimensions must match the target image.")
-        if subject_mask is not None and subject_mask.shape != source.shape[:2]:
-            raise ValueError("Subject mask dimensions must match the target image.")
-
+    ) -> ReinhardSourceStats:
         sample_rgb = np.asarray(_statistics_sample(target), dtype=np.uint8)
         sample_lab = rgb_to_lab(sample_rgb)
         source_mean = sample_lab.mean(axis=(0, 1))
@@ -108,7 +111,6 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
             0.5,
             2.0,
         )
-
         use_regions = (
             subject_mask is not None
             and not self._histogram_match
@@ -134,6 +136,46 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
                 bg_scale = np.clip(self._ref_bg_stats[1] / np.maximum(bg_src_std, 1e-3), 0.5, 2.0)
             else:
                 use_regions = False
+        return ReinhardSourceStats(
+            source_mean=source_mean,
+            source_std=source_std,
+            source_quantiles=source_quantiles,
+            scale=scale,
+            use_regions=use_regions,
+            fg_src_mean=fg_src_mean,
+            bg_src_mean=bg_src_mean,
+            fg_scale=fg_scale,
+            bg_scale=bg_scale,
+        )
+
+    def apply(
+        self,
+        target: Image.Image,
+        *,
+        strength: float,
+        skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
+        source_stats: ReinhardSourceStats | None = None,
+    ) -> Image.Image:
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError("Color match strength must be between 0 and 1.")
+        source = np.asarray(target.convert("RGB"), dtype=np.uint8)
+        if strength == 0.0:
+            return Image.fromarray(source.copy())
+        if skin_mask is not None and skin_mask.shape != source.shape[:2]:
+            raise ValueError("Skin mask dimensions must match the target image.")
+        if subject_mask is not None and subject_mask.shape != source.shape[:2]:
+            raise ValueError("Subject mask dimensions must match the target image.")
+
+        stats = source_stats or self.estimate_source_stats(target, subject_mask=subject_mask)
+        source_mean = stats.source_mean
+        source_quantiles = stats.source_quantiles
+        scale = stats.scale
+        use_regions = stats.use_regions and subject_mask is not None
+        fg_src_mean = stats.fg_src_mean
+        bg_src_mean = stats.bg_src_mean
+        fg_scale = stats.fg_scale
+        bg_scale = stats.bg_scale
 
         output = np.empty_like(source)
         for top in range(0, source.shape[0], 256):
@@ -210,13 +252,16 @@ class PreparedColorMatch:
         *,
         skin_mask: NDArray[np.float32] | None = None,
         subject_mask: NDArray[np.float32] | None = None,
+        source_stats: ReinhardSourceStats | None = None,
     ) -> Image.Image:
-        return self.transform.apply(
-            target,
-            strength=self.settings.strength,
-            skin_mask=skin_mask if self.settings.protect_skin else None,
-            subject_mask=subject_mask if self.settings.region_match else None,
-        )
+        kwargs: dict[str, object] = {
+            "strength": self.settings.strength,
+            "skin_mask": skin_mask if self.settings.protect_skin else None,
+            "subject_mask": subject_mask if self.settings.region_match else None,
+        }
+        if isinstance(self.transform, ReinhardColorMatchTransform) and source_stats is not None:
+            kwargs["source_stats"] = source_stats
+        return self.transform.apply(target, **kwargs)
 
 
 def prepare_color_match(

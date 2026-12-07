@@ -48,16 +48,38 @@ def _heal(
 
 
 def _clone(
-    rgb: FloatImage, bounds: Bounds, alpha: FloatMask, stroke: RepairStroke,
+    rgb: FloatImage,
+    bounds: Bounds,
+    alpha: FloatMask,
+    stroke: RepairStroke,
+    *,
+    full_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
+    sample_source: FloatImage | None = None,
 ) -> None:
     if stroke.source is None:
         return
     height, width = rgb.shape[:2]
+    src_w, src_h = full_size if full_size is not None else (width, height)
+    ox, oy = origin
     dest_x, dest_y = stroke.points[0]
     source_x, source_y = stroke.source
-    dx = round(source_x * (width - 1)) - round(dest_x * (width - 1))
-    dy = round(source_y * (height - 1)) - round(dest_y * (height - 1))
-    left, top, right, bottom = bounds
+    dx = round(source_x * (src_w - 1)) - round(dest_x * (src_w - 1))
+    dy = round(source_y * (src_h - 1)) - round(dest_y * (src_h - 1))
+    left, top, right, bottom = bounds  # in full-source coordinates
+    if sample_source is not None:
+        x0 = max(left, ox, -dx)
+        x1 = min(right, ox + width, src_w - dx)
+        y0 = max(top, oy, -dy)
+        y1 = min(bottom, oy + height, src_h - dy)
+        if x0 >= x1 or y0 >= y1:
+            return
+        target = rgb[y0 - oy:y1 - oy, x0 - ox:x1 - ox]
+        sample = sample_source[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+        weight = (alpha[y0 - top:y1 - top, x0 - left:x1 - left] * stroke.flow)[..., None]
+        target[:] = target * (1 - weight) + sample * weight
+        return
+
     x0, x1 = max(left, -dx), min(right, width - dx)
     y0, y1 = max(top, -dy), min(bottom, height - dy)
     if x0 >= x1 or y0 >= y1:
@@ -73,18 +95,33 @@ def apply_repairs(
     strokes: list[RepairStroke],
     *,
     inpainter: OptionalOnnxLamaInpainter | None = None,
+    full_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
+    sample_source: FloatImage | None = None,
 ) -> FloatImage:
     if not strokes:
         return rgb
     edited = rgb.copy()
     height, width = rgb.shape[:2]
+    src_w, src_h = full_size if full_size is not None else (width, height)
+    ox, oy = origin
+    region = (ox, oy, ox + width, oy + height)
     for stroke in strokes:
-        raster = rasterize_brush(stroke, (width, height), (0, 0, width, height))
+        raster = rasterize_brush(stroke, (src_w, src_h), region)
         if raster is None:
             continue
         bounds, alpha = raster
+        local_bounds = (bounds[0] - ox, bounds[1] - oy, bounds[2] - ox, bounds[3] - oy)
         if stroke.kind == "heal":
-            _heal(edited, bounds, alpha, stroke.flow, inpainter=inpainter)
+            _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
         else:
-            _clone(edited, bounds, alpha, stroke)
+            _clone(
+                edited,
+                bounds if sample_source is not None else local_bounds,
+                alpha,
+                stroke,
+                full_size=(src_w, src_h),
+                origin=origin,
+                sample_source=sample_source,
+            )
     return edited

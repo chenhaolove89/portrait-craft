@@ -42,6 +42,36 @@ class SkinToneMetrics:
     ita_deg: float
 
 
+def classify_ita_tier(
+    metrics: SkinToneMetrics,
+    *,
+    child_safe: bool = False,
+) -> tuple[str, str]:
+    """Classify CIE ITA degree into an interpretable skin-tone tier and adaptive whitening hint."""
+    ita = metrics.ita_deg
+    if ita > 55.0:
+        tier = "very_light"
+        hint = "白皙肤色 · 微匀护妆" if metrics.l_med >= 74.0 else "清透提亮 · 护妆匀净"
+    elif ita > 41.0:
+        tier = "light"
+        hint = "清透亮肤 · 均衡提亮"
+    elif ita > 28.0:
+        tier = "intermediate"
+        hint = "中性暖调 · 温和提亮"
+    elif ita > 10.0:
+        tier = "tan"
+        hint = "偏暖暗肤 · 柔和提亮"
+    elif ita > -30.0:
+        tier = "brown"
+        hint = "深暖肤色 · 保真提亮"
+    else:
+        tier = "dark"
+        hint = "深肤色 · 本色高光保护"
+    if child_safe:
+        hint = f"护童限幅 · {hint}"
+    return tier, hint
+
+
 @dataclass(slots=True)
 class MakeupAndContourGuard:
     """Soft guards isolating authentic makeup regions and 3D nose contour highlights/shadows."""

@@ -22,17 +22,20 @@ from portrait_craft.core.models import (
     PresetConfig,
 )
 from portrait_craft.core.precision import WorkingImage
+from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
 from portrait_craft.retouch.engine import (
     LocalRetouchEngine,
     MaskPreview,
+    _boxes_overlap,
     corrected_face_skin,
     face_crop_bounds,
 )
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
+from portrait_craft.retouch.geometry import apply_face_reshape
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
-from portrait_craft.retouch.pose import BodyAnalyzer, MediaPipeBodyAnalyzer
+from portrait_craft.retouch.pose import BodyAnalyzer, BodyPose, MediaPipeBodyAnalyzer
 from portrait_craft.retouch.skin_layers import (
     apply_neutral_gray,
     match_body_skin_tones,
@@ -85,7 +88,7 @@ def _skin_layers_requested(preset: PresetConfig) -> bool:
     )
 
 
-def _geometry_requested(preset: PresetConfig) -> bool:
+def _body_geometry_requested(preset: PresetConfig) -> bool:
     if preset.child_safe:
         return False
     overrides = [
@@ -93,10 +96,6 @@ def _geometry_requested(preset: PresetConfig) -> bool:
         for edit in preset.face_edits
     ]
     for strengths in [preset.strengths, *overrides]:
-        if strengths.allow_face_reshape and (
-            strengths.eye_size or strengths.nose_width or strengths.mouth_width or strengths.jaw_slim
-        ):
-            return True
         if strengths.allow_body_reshape and (
             strengths.head_scale
             or strengths.shoulder_width
@@ -108,6 +107,22 @@ def _geometry_requested(preset: PresetConfig) -> bool:
         ):
             return True
     return False
+
+
+def _geometry_requested(preset: PresetConfig) -> bool:
+    if preset.child_safe:
+        return False
+    if _body_geometry_requested(preset):
+        return True
+    overrides = [
+        preset.strengths.model_copy(update=edit.overrides.model_dump(exclude_none=True))
+        for edit in preset.face_edits
+    ]
+    return any(
+        strengths.allow_face_reshape
+        and (strengths.eye_size or strengths.nose_width or strengths.mouth_width or strengths.jaw_slim)
+        for strengths in [preset.strengths, *overrides]
+    )
 
 
 class LocalComputeProvider(ComputeProvider):
@@ -229,6 +244,12 @@ class LocalComputeProvider(ComputeProvider):
         preset: PresetConfig,
         *,
         capture_gray_canvas: list[RGBImage] | None = None,
+        roi_bounds: tuple[int, int, int, int] | None = None,
+        base_full_image: WorkingImage | None = None,
+        view_full_image: Image.Image | None = None,
+        cleaned_full_image: Image.Image | None = None,
+        bodies: list[BodyPose] | None = None,
+        body_skin_override: np.ndarray | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         gray_strengths = []
@@ -244,6 +265,8 @@ class LocalComputeProvider(ComputeProvider):
         if max(gray_max, tone_max) <= 0:
             return image, []
 
+        full_h, full_w = source.shape[:2]
+        rx0, ry0, rx1, ry1 = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
         output = image.rgb.copy()
         layers = []
         strength_limit = 0.70 if preset.child_safe else 1.0
@@ -253,14 +276,33 @@ class LocalComputeProvider(ComputeProvider):
             if strength <= 0:
                 continue
             left, top, right, bottom = face_crop_bounds(face, source.shape)
+            if roi_bounds is not None and not _boxes_overlap((left, top, right, bottom), roi_bounds):
+                continue
             region = np.s_[top:bottom, left:right]
             origin = (left, top)
             local_landmarks = face.landmarks - np.asarray(origin, dtype=np.float32)
             mask = corrected_face_skin(
                 face.skin_mask[region], local_landmarks,
-                preset.adjustments.mask_corrections.skin, image.size, origin,
+                preset.adjustments.mask_corrections.skin, (full_w, full_h), origin,
             )
-            crop = output[region]
+            if roi_bounds is None:
+                crop = output[region]
+            elif (
+                left >= rx0 and top >= ry0 and right <= rx1 and bottom <= ry1
+            ):
+                crop = output[top - ry0:bottom - ry0, left - rx0:right - rx0]
+            elif (
+                base_full_image is not None
+                and view_full_image is not None
+                and cleaned_full_image is not None
+            ):
+                box = (left, top, right, bottom)
+                face_base = WorkingImage(base_full_image.rgb[region].copy())
+                crop = face_base.apply_8bit_edit(
+                    view_full_image.crop(box), cleaned_full_image.crop(box),
+                ).rgb
+            else:
+                crop = source[region].astype(np.float32) / 255.0
             crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
             working_mask = build_accessory_guards(crop_u8, local_landmarks, mask).working_skin_mask
             eff_strength = strength * strength_limit
@@ -268,8 +310,13 @@ class LocalComputeProvider(ComputeProvider):
                 gray_crops.append(((left, top, right, bottom), working_mask, eff_strength))
             adjusted = apply_neutral_gray(crop, working_mask, eff_strength)
             if adjusted is not crop:
-                output[region] = adjusted
-                gray_count += 1
+                ix0, iy0 = max(left, rx0), max(top, ry0)
+                ix1, iy1 = min(right, rx1), min(bottom, ry1)
+                if ix1 > ix0 and iy1 > iy0:
+                    output[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0] = adjusted[
+                        iy0 - top:iy1 - top, ix0 - left:ix1 - left
+                    ]
+                    gray_count += 1
         if capture_gray_canvas is not None and gray_crops:
             psd_gray = render_neutral_gray_psd_canvas(image.rgb, gray_crops)
             if psd_gray is not None:
@@ -286,6 +333,9 @@ class LocalComputeProvider(ComputeProvider):
             tone_count = match_body_skin_tones(
                 output, source, faces, [value * strength_limit for value in tone_strengths],
                 self.engine.body_analyzer, self.clothing_segmenter,
+                roi_bounds=roi_bounds,
+                poses_override=bodies,
+                body_skin_override=body_skin_override,
             ) if models_ready else 0
             layers.append(LayerPlan(
                 name="Face-to-Body Skin Tone", kind="body_skin_tone", opacity=tone_max,
@@ -306,12 +356,21 @@ class LocalComputeProvider(ComputeProvider):
         faces: list[AnalyzedFace] | None = None,
         mask_preview: MaskPreview | None = None,
         capture_gray_canvas: list[RGBImage] | None = None,
+        roi_bounds: tuple[int, int, int, int] | None = None,
+        source_view: Image.Image | None = None,
+        background_luma_override: float | None = None,
+        face_crop_cache: dict[tuple[object, ...], RGBImage] | None = None,
+        bodies: list[BodyPose] | None = None,
+        body_skin_override: np.ndarray | None = None,
+        body_result_override: BodyRetouchResult | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
-        view = image.to_image()
+        view = source_view or image.to_image()
         source = np.asarray(view, dtype=np.uint8)
         resolved_faces = faces if faces is not None else self.engine.restore_faces(source, face_summary)
         use_skin_layers = _skin_layers_requested(preset)
         defer_geometry = use_skin_layers and _geometry_requested(preset)
+        # If body geometry warps are active on a full image, compute full frame and slice ROI at the end.
+        active_roi = None if _body_geometry_requested(preset) else roi_bounds
         # Run blemish/flyaway/special cleanup before float32 neutral-gray evening so
         # temporary blemishes never bleed into the low-frequency soft-light field, and
         # defer face/body geometry warps until after skin layers so masks stay aligned.
@@ -320,10 +379,22 @@ class LocalComputeProvider(ComputeProvider):
             preset,
             face_summary,
             faces=resolved_faces,
+            bodies=bodies,
             mask_preview=mask_preview,
             apply_geometry=not defer_geometry,
+            roi_bounds=active_roi,
+            background_luma_override=background_luma_override,
+            face_crop_cache=face_crop_cache,
+            body_result_override=body_result_override,
         )
-        composited = image.apply_8bit_edit(view, result.image)
+        if active_roi is not None:
+            rx0, ry0, rx1, ry1 = active_roi
+            roi_working = WorkingImage(image.rgb[ry0:ry1, rx0:rx1].copy())
+            composited = roi_working.apply_8bit_edit(
+                view.crop(active_roi), result.image.crop(active_roi),
+            )
+        else:
+            composited = image.apply_8bit_edit(view, result.image)
         skin_layers: list[LayerPlan] = []
         if use_skin_layers:
             cleaned_source = np.asarray(result.image, dtype=np.uint8)
@@ -333,17 +404,37 @@ class LocalComputeProvider(ComputeProvider):
                 resolved_faces,
                 preset,
                 capture_gray_canvas=capture_gray_canvas,
+                roi_bounds=active_roi,
+                base_full_image=image if active_roi is not None else None,
+                view_full_image=view if active_roi is not None else None,
+                cleaned_full_image=result.image if active_roi is not None else None,
+                bodies=bodies,
+                body_skin_override=body_skin_override,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if defer_geometry:
-            pre_warp_view = composited.to_image()
-            warped_image, reshaped_bodies, body_op, face_op = self.engine.apply_geometry_pass(
-                pre_warp_view,
-                preset,
-                face_summary,
-                faces=resolved_faces,
-            )
-            composited = composited.apply_8bit_edit(pre_warp_view, warped_image)
+            if active_roi is not None:
+                composited, face_op = self._apply_roi_face_geometry(
+                    composited,
+                    active_roi,
+                    preset,
+                    resolved_faces,
+                    image,
+                    view,
+                    result.image,
+                )
+                reshaped_bodies = 0
+                body_op = 0.0
+            else:
+                pre_warp_view = composited.to_image()
+                warped_image, reshaped_bodies, body_op, face_op = self.engine.apply_geometry_pass(
+                    pre_warp_view,
+                    preset,
+                    face_summary,
+                    faces=resolved_faces,
+                    bodies=bodies,
+                )
+                composited = composited.apply_8bit_edit(pre_warp_view, warped_image)
             updated_layers: list[LayerPlan] = []
             for layer in layers:
                 if layer.kind == "body_reshape":
@@ -371,7 +462,64 @@ class LocalComputeProvider(ComputeProvider):
                 else:
                     updated_layers.append(layer)
             layers = updated_layers
+        if roi_bounds is not None and active_roi is None:
+            rx0, ry0, rx1, ry1 = roi_bounds
+            composited = WorkingImage(np.ascontiguousarray(composited.rgb[ry0:ry1, rx0:rx1]))
         return composited, layers
+
+    def _apply_roi_face_geometry(
+        self,
+        composited_roi: WorkingImage,
+        roi_bounds: tuple[int, int, int, int],
+        preset: PresetConfig,
+        faces: list[AnalyzedFace],
+        base_full: WorkingImage,
+        view_full: Image.Image,
+        cleaned_full: Image.Image,
+    ) -> tuple[WorkingImage, float]:
+        """Apply bounded face geometry warps for faces overlapping an ROI without full-frame warp overhead."""
+        rx0, ry0, rx1, ry1 = roi_bounds
+        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+        face_op = 0.0
+        output = composited_roi.rgb.copy()
+        cleaned_arr = np.asarray(cleaned_full, dtype=np.uint8)
+        for face_index, face in enumerate(faces):
+            local_overrides = overrides.get(face_index)
+            strengths = preset.strengths
+            if local_overrides is not None:
+                strengths = strengths.model_copy(update=local_overrides.model_dump(exclude_none=True))
+            if not strengths.allow_face_reshape:
+                continue
+            face_op = max(
+                face_op,
+                abs(strengths.eye_size),
+                abs(strengths.nose_width),
+                abs(strengths.mouth_width),
+                strengths.jaw_slim,
+            )
+            cx0, cy0, cx1, cy1 = face_crop_bounds(face, cleaned_arr.shape)
+            if cx1 <= cx0 or cy1 <= cy0 or not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
+                continue
+            if cx0 >= rx0 and cy0 >= ry0 and cx1 <= rx1 and cy1 <= ry1:
+                face_f = WorkingImage(output[cy0 - ry0:cy1 - ry0, cx0 - rx0:cx1 - rx0].copy())
+            else:
+                box = (cx0, cy0, cx1, cy1)
+                face_f = WorkingImage(base_full.rgb[cy0:cy1, cx0:cx1].copy()).apply_8bit_edit(
+                    view_full.crop(box), cleaned_full.crop(box),
+                )
+            face_u8 = np.rint(np.clip(face_f.rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+            local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+            warped_u8 = apply_face_reshape(face_u8, local_landmarks, strengths)
+            warped_f = face_f.apply_8bit_edit(
+                Image.fromarray(face_u8, mode="RGB"),
+                Image.fromarray(warped_u8, mode="RGB"),
+            ).rgb
+            ix0, iy0 = max(cx0, rx0), max(cy0, ry0)
+            ix1, iy1 = min(cx1, rx1), min(cy1, ry1)
+            output[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0] = warped_f[
+                iy0 - cy0:iy1 - cy0, ix0 - cx0:ix1 - cx0
+            ]
+        return WorkingImage(output), face_op
 
     def color_grade_precision(
         self,

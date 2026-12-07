@@ -96,18 +96,25 @@ def _adjust_color(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
     return output
 
 
-def _adjust_detail(image: RGBImage, settings: DetailAdjustments) -> RGBImage:
+def _adjust_detail(
+    image: RGBImage,
+    settings: DetailAdjustments,
+    *,
+    reference_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
+) -> RGBImage:
     if settings == _NEUTRAL_DETAIL:
         return image
 
     floating = image.dtype == np.float32
     lab = rgb_to_lab_float(image) if floating else rgb_to_lab(image)
     light = lab[:, :, 0].copy()
+    ref_w, ref_h = reference_size if reference_size is not None else (image.shape[1], image.shape[0])
     if settings.noise_reduction:
         softened = cv2.bilateralFilter(light, 7, 5.5, 2.0)
         light += settings.noise_reduction * (softened - light)
     if settings.clarity:
-        radius = max(2.0, min(image.shape[:2]) * 0.004)
+        radius = max(2.0, min(ref_h, ref_w) * 0.004)
         local = cv2.GaussianBlur(light, (0, 0), radius)
         light += settings.clarity * 0.55 * np.clip(light - local, -15.0, 15.0)
     if settings.sharpening:
@@ -115,7 +122,12 @@ def _adjust_detail(image: RGBImage, settings: DetailAdjustments) -> RGBImage:
         fine = np.clip(light - soft, -7, 7)
         light += settings.sharpening * fine * smoothstep(np.abs(fine), 0.35, 2.0)
     if settings.grain:
-        grain = np.random.default_rng(42).standard_normal(light.shape, dtype=np.float32)
+        if reference_size is not None and (ref_w, ref_h) != (image.shape[1], image.shape[0]):
+            full_grain = np.random.default_rng(42).standard_normal((ref_h, ref_w), dtype=np.float32)
+            ox, oy = origin
+            grain = full_grain[oy : oy + image.shape[0], ox : ox + image.shape[1]]
+        else:
+            grain = np.random.default_rng(42).standard_normal(light.shape, dtype=np.float32)
         light += grain * (settings.grain * 2.4)
     lab[:, :, 0] = np.clip(light, 0, 100)
     return lab_to_rgb_float(lab) if floating else lab_to_rgb(lab)
@@ -146,12 +158,15 @@ def _blur_background(
     rgb: RGBImage,
     matte: NDArray[np.float32],
     amount: float,
+    *,
+    reference_size: tuple[int, int] | None = None,
 ) -> RGBImage:
     """Blur overlapping tiles without allocating a full-size second image."""
     if matte.shape != rgb.shape[:2] or not np.all(np.isfinite(matte)):
         raise ValueError("Person matte must be finite and match the source dimensions.")
     height, width = rgb.shape[:2]
-    sigma = min(80.0, max(0.35, min(height, width) * 0.015 * amount))
+    ref_w, ref_h = reference_size if reference_size is not None else (width, height)
+    sigma = min(80.0, max(0.35, min(ref_h, ref_w) * 0.015 * amount))
     padding = max(8, int(np.ceil(sigma * 3.5)))
     output = rgb.copy()
     for top in range(0, height, 384):
@@ -182,6 +197,9 @@ def _apply_adjustment_array(
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None,
     lut: CubeLUT | None,
+    *,
+    reference_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
 ) -> np.ndarray:
     graded = _adjust_color(rgb, settings.color)
     matte: NDArray[np.float32] | None = None
@@ -218,10 +236,26 @@ def _apply_adjustment_array(
             if analysis_view is None:
                 analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
-        graded = _blur_background(graded, matte, settings.background_blur)
+        graded = _blur_background(
+            graded,
+            matte,
+            settings.background_blur,
+            reference_size=reference_size,
+        )
     from portrait_craft.retouch.local_masks import apply_local_adjustments
 
-    return apply_local_adjustments(_adjust_detail(graded, settings.detail), settings.local_adjustments)
+    detailed = _adjust_detail(
+        graded,
+        settings.detail,
+        reference_size=reference_size,
+        origin=origin,
+    )
+    return apply_local_adjustments(
+        detailed,
+        settings.local_adjustments,
+        full_size=reference_size,
+        origin=origin,
+    )
 
 
 def _is_neutral(settings: EditSettings) -> bool:
@@ -257,10 +291,18 @@ def apply_adjustments_float(
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     lut: CubeLUT | None = None,
+    reference_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
 ) -> NDArray[np.float32]:
     """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
     if _is_neutral(settings):
         return image
     return _apply_adjustment_array(
-        image, settings, subject_matte, clothing_matte, lut
+        image,
+        settings,
+        subject_matte,
+        clothing_matte,
+        lut,
+        reference_size=reference_size,
+        origin=origin,
     ).astype(np.float32)

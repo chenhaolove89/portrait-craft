@@ -1,6 +1,11 @@
 import type { ColorAdjustments, RetouchStrengths, WorkbenchRecipe } from "../types/api";
 
 export const SYNC_FIELDS = [
+  ["presetBase", "预设基底"],
+  ["skinAndWhitening", "皮肤与美白"],
+  ["wrinklesAndDetails", "祛纹与细节"],
+  ["reshape", "五官美型"],
+  ["colorAndRegions", "调色与分区"],
   ["exposure", "曝光"],
   ["tone", "对比度与影调"],
   ["color", "色温与色彩"],
@@ -11,6 +16,14 @@ export const SYNC_FIELDS = [
   ["background", "背景调色与虚化"],
   ["clothing", "衣物调色"],
   ["detail", "画质细节"],
+] as const;
+
+export const SYNC_CATEGORIES = [
+  ["presetBase", "预设基底", "基础预设方案与安全档位"],
+  ["skinAndWhitening", "皮肤与美白", "ITA 美白、肤色统一、中性灰、磨皮、祛瑕疵"],
+  ["wrinklesAndDetails", "祛纹与细节", "眼袋、细纹、法令纹、祛油光、碎发与眼神光"],
+  ["reshape", "五官美型", "成人脸部与身形微塑比例（受护童锁保护）"],
+  ["colorAndRegions", "调色与分区", "曝光影调、主体/背景/衣物 HSL、LUT 与仿色"],
 ] as const;
 
 export type SyncField = typeof SYNC_FIELDS[number][0];
@@ -27,7 +40,20 @@ const TONE_KEYS = [
 const COLOR_KEYS = [
   "temperature", "tint", "vibrance", "saturation", "hsl",
 ] as const satisfies readonly (keyof ColorAdjustments)[];
+const ALL_COLOR_KEYS = ["exposure", ...TONE_KEYS, ...COLOR_KEYS] as const satisfies readonly (keyof ColorAdjustments)[];
 const SKIN_KEYS = ["warmth_shift", "shadow_lift", "skin_whitening", "skin_tone_unify", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
+const SKIN_WHITENING_GROUP_KEYS = [
+  ...SKIN_KEYS, "neutral_gray", "blemish_removal", "skin_smoothing", "preserve_texture",
+  "body_skin_smoothing", "body_skin_evenness",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+const WRINKLE_DETAIL_GROUP_KEYS = [
+  "shine_removal", "eye_bag_removal", "nasolabial_fold", "fine_wrinkle_removal", "smile_line_sculpt",
+  "under_eye_cleanup", "dodge_burn", "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+const RESHAPE_GROUP_KEYS = [
+  "allow_face_reshape", "eye_size", "nose_width", "mouth_width", "jaw_slim",
+  "allow_body_reshape", "head_scale", "shoulder_width", "waist_slim", "arm_slim", "hip_width", "leg_slim", "leg_length",
+] as const satisfies readonly (keyof RetouchStrengths)[];
 const PORTRAIT_KEYS = [
   "blemish_removal", "shine_removal", "eye_bag_removal", "nasolabial_fold",
   "fine_wrinkle_removal", "smile_line_sculpt",
@@ -63,12 +89,19 @@ export function syncRecipeFields(
   const from = source.adjustments;
   const before = target.adjustments;
   const expectedAdjustments = expected?.adjustments;
+  let presetName = target.preset;
+  let colorMatch = target.color_match;
   let color = before.color;
   let strength_overrides = target.strength_overrides;
   const patches: Partial<typeof before> = {};
 
   for (const field of fields) {
     switch (field) {
+      case "presetBase":
+        if (!expected || target.preset === expected.preset) {
+          presetName = source.preset;
+        }
+        break;
       case "exposure":
         color = copyValues(color, from.color, ["exposure"], expectedAdjustments?.color);
         break;
@@ -81,8 +114,24 @@ export function syncRecipeFields(
       case "skin":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, SKIN_KEYS, expected?.strength_overrides);
         break;
+      case "skinAndWhitening":
+        strength_overrides = copyValues(strength_overrides, source.strength_overrides, SKIN_WHITENING_GROUP_KEYS, expected?.strength_overrides);
+        break;
       case "portrait":
         strength_overrides = copyValues(strength_overrides, source.strength_overrides, PORTRAIT_KEYS, expected?.strength_overrides);
+        break;
+      case "wrinklesAndDetails": {
+        strength_overrides = copyValues(strength_overrides, source.strength_overrides, WRINKLE_DETAIL_GROUP_KEYS, expected?.strength_overrides);
+        const facial_details = { ...before.facial_details };
+        for (const key of ["flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+          facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
+            ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
+        }
+        patches.facial_details = facial_details;
+        break;
+      }
+      case "reshape":
+        strength_overrides = copyValues(strength_overrides, source.strength_overrides, RESHAPE_GROUP_KEYS, expected?.strength_overrides);
         break;
       case "portraitDetails": {
         const facial_details = { ...before.facial_details };
@@ -96,8 +145,7 @@ export function syncRecipeFields(
       case "subject":
       case "background":
       case "clothing":
-        patches[field] = copyValues(before[field], from[field], Object.keys(from[field]) as (keyof ColorAdjustments)[],
-          expectedAdjustments?.[field]);
+        patches[field] = copyValues(before[field], from[field], ALL_COLOR_KEYS, expectedAdjustments?.[field]);
         if (field === "background" && (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur)) {
           patches.background_blur = from.background_blur;
         }
@@ -106,12 +154,35 @@ export function syncRecipeFields(
         patches.detail = copyValues(before.detail, from.detail, ["clarity", "sharpening", "noise_reduction", "grain"],
           expectedAdjustments?.detail);
         break;
+      case "colorAndRegions":
+        color = copyValues(color, from.color, ALL_COLOR_KEYS, expectedAdjustments?.color);
+        for (const scope of ["subject", "background", "clothing"] as const) {
+          patches[scope] = copyValues(before[scope], from[scope], ALL_COLOR_KEYS, expectedAdjustments?.[scope]);
+        }
+        if (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur) {
+          patches.background_blur = from.background_blur;
+        }
+        if (!expectedAdjustments || equalValue(before.lut, expectedAdjustments.lut)) {
+          patches.lut = from.lut ? { ...from.lut } : null;
+        }
+        patches.detail = copyValues(before.detail, from.detail, ["clarity", "sharpening", "noise_reduction", "grain"],
+          expectedAdjustments?.detail);
+        if (!expected || equalValue(target.color_match, expected.color_match)) {
+          colorMatch = source.color_match ? { ...source.color_match } : null;
+        }
+        break;
     }
   }
 
   const adjustments = { ...before, ...patches, color };
-  return strength_overrides === target.strength_overrides && equalValue(adjustments, before)
-    ? target : { ...target, strength_overrides, adjustments };
+  return (
+    presetName === target.preset &&
+    equalValue(colorMatch, target.color_match) &&
+    strength_overrides === target.strength_overrides &&
+    equalValue(adjustments, before)
+  )
+    ? target
+    : { ...target, preset: presetName, color_match: colorMatch, strength_overrides, adjustments };
 }
 
 export function parseRecipeSyncBatch(value: unknown): RecipeSyncBatch | null {

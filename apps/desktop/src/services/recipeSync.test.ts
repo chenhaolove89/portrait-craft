@@ -120,4 +120,39 @@ describe("group retouching", () => {
     expect(synced.nasolabial_fold).toBe(0.4);
     expect(synced.neutral_gray).toBe(0.3);
   });
+
+  it("syncs commercial 5-category presets, color_match, and facial details selectively", () => {
+    const baseline = makeRecipe();
+    const source = makeRecipe(0.35);
+    source.preset = "commercial_portrait";
+    source.strength_overrides.skin_whitening = 0.6;
+    source.strength_overrides.jaw_slim = 0.25;
+    source.strength_overrides.allow_face_reshape = true;
+    source.adjustments.facial_details.flyaway_removal = { enabled: true, strength: 0.55 };
+    source.color_match = {
+      reference_path: "D:/refs/film.jpg",
+      strength: 0.8,
+      histogram_match: false,
+      protect_skin: true,
+      region_match: false,
+      method: "reinhard",
+    };
+
+    const original = { first: createHistory(source, now), second: createHistory(baseline, now) };
+    const { histories } = syncPhotoHistories(original, {
+      sourcePath: "first",
+      sourceRecipe: source,
+      targets: ["second"],
+      fields: ["presetBase", "skinAndWhitening", "wrinklesAndDetails", "colorAndRegions"],
+      defaultRecipe: baseline,
+    }, now);
+
+    const synced = histories.second.entries[histories.second.index].recipe;
+    expect(synced.preset).toBe("commercial_portrait");
+    expect(synced.strength_overrides.skin_whitening).toBe(0.6);
+    expect(synced.adjustments.facial_details.flyaway_removal).toEqual({ enabled: true, strength: 0.55 });
+    expect(synced.color_match?.reference_path).toBe("D:/refs/film.jpg");
+    expect(synced.strength_overrides.jaw_slim).toBe(0);
+    expect(synced.strength_overrides.allow_face_reshape).toBe(false);
+  });
 });

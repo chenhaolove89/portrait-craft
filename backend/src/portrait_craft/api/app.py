@@ -78,6 +78,11 @@ class InspectRequest(BaseModel):
     recursive: bool = False
 
 
+class InspectPathsRequest(BaseModel):
+    paths: list[str] = Field(min_length=1, max_length=500)
+    recursive: bool = False
+
+
 class OpenEditorRequest(BaseModel):
     path: str
 
@@ -380,6 +385,9 @@ def create_app(
                 request.input_path,
                 preset,
                 portrait_mask=request.portrait_mask,
+                color_match_settings=request.color_match,
+                crop_rect=request.crop_rect,
+                full_resolution_roi=request.full_resolution_roi,
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -394,9 +402,13 @@ def create_app(
             "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
             "faces": preview.faces,
             "face_regions": [region.model_dump(mode="json") for region in preview.face_regions],
+            "face_diagnostics": [item.model_dump(mode="json") for item in preview.face_diagnostics],
             "bodies": preview.bodies,
             "body_face_indices": preview.body_face_indices,
             "source_size": list(preview.source_size),
+            "framed_size": list(preview.framed_size),
+            "roi_box": list(preview.roi_box) if preview.roi_box is not None else None,
+            "full_resolution_roi": preview.full_resolution_roi,
             "clothing_coverage": preview.clothing_coverage,
             "clothing_mask": _encoded_mask(preview.clothing_mask),
             "portrait_mask": _encoded_mask(preview.portrait_mask),
@@ -449,6 +461,20 @@ def create_app(
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @api.post("/inspect/paths")
+    async def post_inspect_paths(payload: InspectPathsRequest) -> dict[str, Any]:
+        try:
+            return await deps.tools.inspect_paths(
+                paths=payload.paths,
+                recursive=payload.recursive,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.get("/inspect")
     async def get_inspect(

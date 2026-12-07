@@ -99,6 +99,62 @@ def corrected_face_skin(
     return np.minimum(corrected, np.maximum(mask, oval))
 
 
+def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+
+def _face_cache_key(
+    face_index: int,
+    strengths: RetouchStrengths,
+    face_light_strength: float,
+    preset: PresetConfig,
+    use_detail_teeth: bool,
+    background_luma: float,
+) -> tuple[object, ...]:
+    s = strengths
+    details = preset.adjustments.facial_details
+    corr = preset.adjustments.mask_corrections
+    return (
+        face_index,
+        preset.look,
+        preset.child_safe,
+        round(face_light_strength, 4),
+        round(background_luma, 4),
+        use_detail_teeth,
+        s.skin_smoothing,
+        s.skin_whitening,
+        s.skin_tone_unify,
+        s.blemish_removal,
+        s.shine_removal,
+        s.eye_bag_removal,
+        s.nasolabial_fold,
+        s.fine_wrinkle_removal,
+        s.smile_line_sculpt,
+        s.under_eye_cleanup,
+        s.dodge_burn,
+        s.warmth_shift,
+        s.shadow_lift,
+        s.preserve_texture,
+        s.eye_white,
+        s.teeth_whitening,
+        s.lip_color,
+        s.eyebrow_detail,
+        s.eye_size,
+        s.nose_width,
+        s.mouth_width,
+        s.jaw_slim,
+        s.allow_face_reshape,
+        details.flyaway_removal.enabled,
+        details.flyaway_removal.strength,
+        details.teeth_whitening.enabled,
+        details.teeth_whitening.strength,
+        details.catchlight.enabled,
+        details.catchlight.strength,
+        tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.skin),
+        tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.hairline),
+    )
+
+
 class LocalRetouchEngine:
     """Runs all portrait understanding and retouching stages on local CPU resources."""
 
@@ -188,6 +244,10 @@ class LocalRetouchEngine:
         bodies: list[BodyPose] | None = None,
         mask_preview: MaskPreview | None = None,
         apply_geometry: bool = True,
+        roi_bounds: tuple[int, int, int, int] | None = None,
+        background_luma_override: float | None = None,
+        face_crop_cache: dict[tuple[object, ...], RGBImage] | None = None,
+        body_result_override: BodyRetouchResult | None = None,
     ) -> EngineResult:
         rgb_image = image.convert("RGB")
         source = np.asarray(rgb_image, dtype=np.uint8)
@@ -206,7 +266,10 @@ class LocalRetouchEngine:
             body_processing_requested(strengths) for strengths in local_strengths
         )
         body_result = BodyRetouchResult(output)
-        if body_requested:
+        if body_result_override is not None:
+            body_result = body_result_override
+            output = body_result.image.copy()
+        elif body_requested:
             bodies = self.analyze_bodies(source) if bodies is None else sorted(
                 bodies,
                 key=lambda body: body.center_x,
@@ -229,7 +292,29 @@ class LocalRetouchEngine:
         flyaway_candidates = 0
         teeth_faces = 0
         catchlight_eyes = 0
-        background_luma = estimate_background_luma(source) if faces and not vivid else 0.0
+        background_luma = (
+            background_luma_override
+            if background_luma_override is not None
+            else (estimate_background_luma(source) if faces and not vivid else 0.0)
+        )
+        all_face_bounds = [face_crop_bounds(face, source.shape) for face in faces]
+        can_cache_face_crops = (
+            face_crop_cache is not None
+            and mask_preview is None
+            and body_result.reshaped_poses == 0
+        )
+        body_skin_sig = (
+            preset.strengths.body_skin_smoothing,
+            preset.strengths.body_skin_evenness,
+            tuple(
+                (
+                    edit.face_index,
+                    edit.overrides.body_skin_smoothing,
+                    edit.overrides.body_skin_evenness,
+                )
+                for edit in preset.face_edits
+            ),
+        ) if body_result.skin_poses > 0 else ()
         resolved: list[tuple[RetouchStrengths, float]] = []
         for face_index, face in enumerate(faces):
             local_overrides = overrides.get(face_index)
@@ -252,9 +337,35 @@ class LocalRetouchEngine:
                 strengths = strengths.model_copy(update={"teeth_whitening": 0.0})
             resolved.append((strengths, face_light_strength))
 
-            cx0, cy0, cx1, cy1 = face_crop_bounds(face, source.shape)
+            cx0, cy0, cx1, cy1 = all_face_bounds[face_index]
             if cx1 <= cx0 or cy1 <= cy0:
                 continue
+            if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
+                continue
+
+            has_overlap_with_other_face = any(
+                other_idx != face_index and _boxes_overlap((cx0, cy0, cx1, cy1), other_box)
+                for other_idx, other_box in enumerate(all_face_bounds)
+            )
+            cache_key: tuple[object, ...] | None = None
+            if can_cache_face_crops and not has_overlap_with_other_face:
+                cache_key = (
+                    *_face_cache_key(
+                        face_index,
+                        strengths,
+                        face_light_strength,
+                        preset,
+                        use_detail_teeth,
+                        background_luma,
+                    ),
+                    apply_geometry,
+                    body_skin_sig,
+                )
+                cached_crop = face_crop_cache.get(cache_key)
+                if cached_crop is not None and cached_crop.shape == (cy1 - cy0, cx1 - cx0, 3):
+                    output[cy0:cy1, cx0:cx1] = cached_crop
+                    continue
+
             crop = output[cy0:cy1, cx0:cx1].copy()
             mask = face.skin_mask[cy0:cy1, cx0:cx1]
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
@@ -386,6 +497,8 @@ class LocalRetouchEngine:
             crop = catchlights.image
             if apply_geometry and not preset.child_safe:
                 crop = apply_face_reshape(crop, local_landmarks, strengths)
+            if cache_key is not None and face_crop_cache is not None:
+                face_crop_cache[cache_key] = crop.copy()
             output[cy0:cy1, cx0:cx1] = crop
 
         has_faces = bool(faces)
@@ -613,6 +726,7 @@ class LocalRetouchEngine:
         *,
         faces: list[AnalyzedFace] | None = None,
         bodies: list[BodyPose] | None = None,
+        roi_bounds: tuple[int, int, int, int] | None = None,
     ) -> tuple[Image.Image, int, float, float]:
         """Apply bounded body/face geometry warps on already-retouched pixels."""
         rgb_image = image.convert("RGB")
@@ -674,6 +788,8 @@ class LocalRetouchEngine:
             )
             cx0, cy0, cx1, cy1 = face_crop_bounds(face, output.shape)
             if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
                 continue
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
             crop = output[cy0:cy1, cx0:cx1].copy()

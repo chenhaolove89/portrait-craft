@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
 import { CenterViewport } from "./components/CenterViewport";
 import { CollaborationPanel } from "./components/CollaborationPanel";
@@ -11,6 +12,7 @@ import { PhotoLibrary } from "./components/PhotoLibrary";
 import { PresetLibrary } from "./components/PresetLibrary";
 import { ProjectVersionPanel } from "./components/ProjectVersionPanel";
 import { RecipeSyncDialog } from "./components/RecipeSyncDialog";
+import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { TetherPanel } from "./components/TetherPanel";
 import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./components/WorkbenchPanels";
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
@@ -22,6 +24,7 @@ import {
   fetchHealth,
   fetchPresets,
   inspectFolder,
+  inspectPaths,
   listJobs,
   listTetherSessions,
   openInPhotoCraft,
@@ -39,11 +42,14 @@ import type { DeliveryRule } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
+import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
 import { fromPreset } from "./services/recipes";
 import { updateLocalLayer } from "./services/local";
 import { hasManualEdits, maskForTool, withoutManualEdits } from "./services/manualRepair";
 import type { RepairEditorState } from "./services/manualRepair";
+import { extractShortcutContext, resolveEditorKeyDown } from "./services/shortcuts";
+import type { ZoomMode } from "./services/viewport";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
 import { useEditHistory } from "./services/useEditHistory";
 import { selectInspectedPreview } from "./services/workspace";
@@ -58,11 +64,13 @@ import type {
   DeliveryVerification,
   EditPreview,
   EditSettings,
+  FaceDiagnostic,
   FaceRegion,
   FolderInspection,
   HealthReport,
   Framing,
   PresetConfig,
+  PreviewCropRect,
   RetouchStrengths,
   SourcePoint,
   TetherCapture,
@@ -78,8 +86,8 @@ interface RenderedPreview {
 }
 
 function recipeRenderKey(recipe: WorkbenchRecipe): string {
-  const { preset, strength_overrides, adjustments, face_edits } = recipe;
-  return JSON.stringify([preset, strength_overrides, adjustments, face_edits]);
+  const { preset, strength_overrides, adjustments, face_edits, color_match } = recipe;
+  return JSON.stringify([preset, strength_overrides, adjustments, face_edits, color_match]);
 }
 
 function cleanFolderPath(path: string): string {
@@ -406,12 +414,19 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [editorFeedback, setEditorFeedback] = useState<string | null>(workspaceError);
   const [previewPath, setPreviewPath] = useState(initialWorkspace?.preview_path || "");
   const [editPreview, setEditPreview] = useState<EditPreview | null>(null);
+  const [fitPreview, setFitPreview] = useState<EditPreview | null>(null);
   const [agentPreview, setAgentPreview] = useState<{
     id: string;
     baseRecipe: WorkbenchRecipe;
     preview: EditPreview;
   } | null>(null);
   const [showClothingMask, setShowClothingMask] = useState(false);
+  const [zoomMode, setZoomMode] = useState<ZoomMode>("fit");
+  const [holdingBefore, setHoldingBefore] = useState(false);
+  const [panKeyActive, setPanKeyActive] = useState(false);
+  const [filmstripCollapsed, setFilmstripCollapsed] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [draggingWindow, setDraggingWindow] = useState(false);
   const [localEditorState, setLocalEditorState] = useState<LocalEditorState>({
     layerId: null,
     toolActive: false,
@@ -423,6 +438,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     cloneSource: null, showMask: true,
   });
   const [faceRegions, setFaceRegions] = useState<FaceRegion[]>([]);
+  const [faceDiagnostics, setFaceDiagnostics] = useState<FaceDiagnostic[]>([]);
   const [bodyFaceIndices, setBodyFaceIndices] = useState<Array<number | null>>([]);
   const [selectedFace, setSelectedFace] = useState<number | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
@@ -430,6 +446,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const previewVersion = useRef(0);
   const renderedPreview = useRef<RenderedPreview | null>(null);
   const requestedPreview = useRef<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const roiAbortRef = useRef<AbortController | null>(null);
   const inspectionVersion = useRef(0);
   const activeInspection = useRef<number | null>(null);
   const jobSocketsRef = useRef<Record<string, WebSocket>>({});
@@ -548,13 +566,19 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const discardPreview = useCallback(() => {
     previewVersion.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    roiAbortRef.current?.abort();
+    roiAbortRef.current = null;
     renderedPreview.current = null;
     requestedPreview.current = null;
     setPreviewBusy(false);
     setPreviewError(null);
     setEditPreview(null);
+    setFitPreview(null);
     setAgentPreview(null);
     setShowClothingMask(false);
+    setZoomMode("fit");
   }, []);
 
   const handleSharedChange = useCallback((path: string) => {
@@ -696,6 +720,71 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }, [discardPreview]);
 
+  const handleInspectPaths = useCallback(async (rawPaths: string[]) => {
+    const cleaned = rawPaths.map((p) => cleanFolderPath(p)).filter(Boolean);
+    if (!cleaned.length) return;
+    const requestId = ++inspectionVersion.current;
+    activeInspection.current = requestId;
+    setInspecting(true);
+    setEditorFeedback(null);
+    try {
+      const res = await inspectPaths(cleaned, false);
+      if (requestId !== inspectionVersion.current) return;
+      if (!res.images.length) {
+        setEditorFeedback("未在传入路径中找到受支持的人像照片。");
+        return;
+      }
+      setInputDir(res.folder);
+      setRecursive(false);
+      setInspection(res);
+      setCullFilter("all");
+      setSelection(null);
+      setSyncScope(null);
+      restoredPreviewPending.current = false;
+      setPreviewPath(res.images[0].path);
+      discardPreview();
+      if (res.images.length <= 2) {
+        setMode("edit");
+      }
+    } catch (err) {
+      if (requestId === inspectionVersion.current) {
+        setEditorFeedback(err instanceof Error ? err.message : "无法载入所选照片或文件夹。");
+      }
+    } finally {
+      if (activeInspection.current === requestId) setInspecting(false);
+    }
+  }, [discardPreview]);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/webview")
+      .then(async ({ getCurrentWebview }) => {
+        if (!active) return;
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          if (!active) return;
+          if (event.payload.type === "enter" || event.payload.type === "over") {
+            setDraggingWindow(true);
+          } else if (event.payload.type === "leave") {
+            setDraggingWindow(false);
+          } else if (event.payload.type === "drop") {
+            setDraggingWindow(false);
+            if (event.payload.paths.length) {
+              void handleInspectPaths(event.payload.paths);
+            }
+          }
+        });
+      })
+      .catch(() => {
+        // Ignore in non-Tauri web runtime
+      });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [handleInspectPaths]);
+
   const restoredInputDir = useRef(false);
   const restoredPreviewPending = useRef(Boolean(initialWorkspace?.preview_path));
   useEffect(() => {
@@ -706,6 +795,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   useEffect(() => {
     setFaceRegions([]);
+    setFaceDiagnostics([]);
     setBodyFaceIndices([]);
     setSelectedFace(null);
   }, [previewSource]);
@@ -772,27 +862,88 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [syncNotice]);
 
   useEffect(() => {
-    const handleHistoryShortcut = (event: KeyboardEvent) => {
-      if ((!event.ctrlKey && !event.metaKey) || event.altKey || syncScope) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target;
-      if (target instanceof HTMLElement && (target.isContentEditable ||
-        ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
-      if (target instanceof HTMLElement && target.closest("#workbench-assistant")) return;
+      const inAssistant = target instanceof HTMLElement && !!target.closest("#workbench-assistant");
       const key = event.key.toLowerCase();
-      if (key === "a" && !event.shiftKey && mode !== "delivery" && visiblePaths.length) {
-        event.preventDefault();
-        setSelection({ paths: visiblePaths, anchor: previewSource || visiblePaths[0] });
-      } else if (key === "z" && !event.shiftKey && canUndo) {
-        event.preventDefault();
-        undo();
-      } else if ((key === "y" || (key === "z" && event.shiftKey)) && canRedo) {
-        event.preventDefault();
-        redo();
+
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !syncScope && !shortcutsOpen) {
+        if (target instanceof HTMLElement && (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+        if (inAssistant) return;
+        if (key === "a" && !event.shiftKey && mode !== "delivery" && visiblePaths.length) {
+          event.preventDefault();
+          setSelection({ paths: visiblePaths, anchor: previewSource || visiblePaths[0] });
+          return;
+        } else if (key === "z" && !event.shiftKey && canUndo) {
+          event.preventDefault();
+          undo();
+          return;
+        } else if ((key === "y" || (key === "z" && event.shiftKey)) && canRedo) {
+          event.preventDefault();
+          redo();
+          return;
+        }
+      }
+
+      if (inAssistant) return;
+      const ctx = extractShortcutContext(target, Boolean(syncScope || shortcutsOpen), mode);
+      const action = resolveEditorKeyDown(event, ctx);
+      if (!action) return;
+      switch (action.type) {
+        case "toggle_shortcuts_help":
+          event.preventDefault();
+          setShortcutsOpen((open) => !open);
+          break;
+        case "hold_before_start":
+          event.preventDefault();
+          setHoldingBefore(true);
+          break;
+        case "hold_pan_start":
+          event.preventDefault();
+          setPanKeyActive(true);
+          break;
+        case "zoom":
+          event.preventDefault();
+          setZoomMode(action.mode);
+          break;
+        case "navigate": {
+          if (visiblePaths.length <= 1) return;
+          event.preventDefault();
+          const idx = visiblePaths.indexOf(previewSource);
+          const nextIdx = idx < 0
+            ? 0
+            : (idx + action.delta + visiblePaths.length) % visiblePaths.length;
+          const nextPath = visiblePaths[nextIdx];
+          if (nextPath && nextPath !== previewSource) {
+            setSelection(null);
+            setPreviewPath(nextPath);
+            discardPreview();
+          }
+          break;
+        }
       }
     };
-    window.addEventListener("keydown", handleHistoryShortcut);
-    return () => window.removeEventListener("keydown", handleHistoryShortcut);
-  }, [canRedo, canUndo, mode, previewSource, redo, syncScope, undo, visiblePaths]);
+
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "\\" || event.code === "Backslash") setHoldingBefore(false);
+      if (event.code === "Space") setPanKeyActive(false);
+    };
+
+    const handleWindowBlur = () => {
+      setHoldingBefore(false);
+      setPanKeyActive(false);
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }, [canRedo, canUndo, discardPreview, mode, previewSource, redo, shortcutsOpen, syncScope, undo, visiblePaths]);
 
   const renderKey = useMemo(() => recipeRenderKey(recipe), [recipe]);
   const manualKey = useMemo(() => manualRenderKey(recipe), [recipe]);
@@ -801,6 +952,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     [previewSource, renderKey, maskTarget]);
   const rendered = renderedPreview.current;
   const activePreview = rendered?.path === previewSource ? editPreview : null;
+  const activeFitPreview = rendered?.path === previewSource ? fitPreview : null;
   const maskPending = !!maskTarget && activePreview?.portrait_mask_target !== maskTarget;
   const previewCurrent = !!activePreview && rendered?.key === renderKey && !maskPending;
   const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending);
@@ -809,31 +961,76 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const handlePreview = useCallback(async () => {
     if (!previewSource) return;
+    previewAbortRef.current?.abort();
+    roiAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     const requestId = ++previewVersion.current;
     requestedPreview.current = requestKey;
     setPreviewBusy(true);
     setAgentPreview(null);
     setPreviewError(null);
     try {
-      const preview = await previewEdits(previewSource, recipe, maskTarget);
+      const preview = await previewEdits(previewSource, recipe, {
+        portraitMask: maskTarget,
+        signal: controller.signal,
+      });
       if (requestId === previewVersion.current) {
         renderedPreview.current = {
           path: previewSource, key: renderKey, manualKey, framing: recipe.adjustments.framing,
         };
+        setFitPreview(preview);
         setEditPreview(preview);
         setFaceRegions(preview.face_regions);
+        setFaceDiagnostics(preview.face_diagnostics ?? []);
         setBodyFaceIndices(preview.body_face_indices ?? []);
         setSelectedFace((current) => current !== null &&
           preview.face_regions.some((region) => region.face_index === current) ? current : null);
       }
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
       if (requestId === previewVersion.current) {
         setPreviewError(err instanceof Error ? err.message : "无法生成预览。");
       }
     } finally {
+      if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
   }, [manualKey, maskTarget, previewSource, recipe, renderKey, requestKey]);
+
+  const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
+    if (mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
+    roiAbortRef.current?.abort();
+    const controller = new AbortController();
+    roiAbortRef.current = controller;
+    const expectedVersion = previewVersion.current;
+    setPreviewBusy(true);
+    setPreviewError(null);
+    void previewEdits(previewSource, recipe, {
+      portraitMask: maskTarget,
+      cropRect,
+      fullResolutionRoi: true,
+      signal: controller.signal,
+    })
+      .then((roiPreview) => {
+        if (expectedVersion === previewVersion.current) {
+          setEditPreview(roiPreview);
+          setFaceRegions(roiPreview.face_regions);
+          setFaceDiagnostics(roiPreview.face_diagnostics ?? []);
+          setBodyFaceIndices(roiPreview.body_face_indices ?? []);
+        }
+      })
+      .catch((err) => {
+        if (err instanceof Error && err.name === "AbortError") return;
+        if (expectedVersion === previewVersion.current) {
+          setPreviewError(err instanceof Error ? err.message : "无法生成 1:1 高清局部预览。");
+        }
+      })
+      .finally(() => {
+        if (roiAbortRef.current === controller) roiAbortRef.current = null;
+        if (expectedVersion === previewVersion.current) setPreviewBusy(false);
+      });
+  }, [health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
     if (mode !== "edit" || !health || healthError || !previewSource || stagedPreview ||
@@ -865,8 +1062,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         manualKey: manualRenderKey(proposal.recipe), framing: proposal.recipe.adjustments.framing,
       };
       setEditPreview(preview);
+      setFitPreview(preview);
       setAgentPreview({ id: proposal.id, baseRecipe: recipe, preview });
       setFaceRegions(preview.face_regions);
+      setFaceDiagnostics(preview.face_diagnostics ?? []);
       setBodyFaceIndices(preview.body_face_indices ?? []);
       setSelectedFace(null);
     } catch (err) {
@@ -1118,7 +1317,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     face_edits: [],
   }), [presets, recipe.preset]);
 
-  function applyPhotoSync(fields: SyncField[]) {
+  function applyPhotoSync(fields: SyncField[], enqueueDelivery = false) {
     if (!syncScope) return;
     const { sourcePath, targets } = syncScope;
     setSyncScope(null);
@@ -1127,7 +1326,30 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       return;
     }
     syncSelected({ sourcePath, sourceRecipe: recipe, targets, fields, defaultRecipe: defaultPhotoRecipe });
+    if (enqueueDelivery) {
+      const allPaths = [sourcePath, ...targets];
+      setDeliveryRule("selected");
+      setMode("delivery");
+      if (canExport) {
+        const items: DeliveryItem[] = allPaths.map((path) => {
+          const hist = histories[path];
+          const existing = hist?.entries[hist.index]?.recipe ?? defaultPhotoRecipe;
+          const nextRecipe = path === sourcePath ? recipe : syncRecipeFields(existing, recipe, fields);
+          const meta = getCulling(culling, path);
+          return { input_path: path, recipe: nextRecipe, rating: meta.rating, flag: meta.flag };
+        });
+        void handleDelivery(items);
+      } else {
+        setEditorFeedback(`已将参数同步至 ${targets.length} 张照片；请先指定导出文件夹后开始批量导出。`);
+      }
+    }
   }
+
+  const headerFileLabel = previewSource ? (previewSource.split(/[\\/]/).pop() || previewSource) : undefined;
+  const headerResolutionLabel = activePreview?.source_size
+    ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
+    : undefined;
+  const headerColorLabel = recipe.color_match?.reference_path ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
 
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
@@ -1149,9 +1371,29 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   return (
     <div className="studio-workbench">
-      <WorkbenchHeader mode={mode} onMode={setMode} assistantOpen={assistantOpen}
+      <WorkbenchHeader
+        mode={mode}
+        onMode={setMode}
+        assistantOpen={assistantOpen}
         onToggleAssistant={() => setAssistantOpen((open) => !open)}
-        pendingJobs={pendingJobs} offline={!!healthError}
+        pendingJobs={pendingJobs}
+        offline={!!healthError}
+        health={health}
+        healthError={healthError}
+        onRefreshHealth={() => void refreshHealth()}
+        currentFileLabel={headerFileLabel}
+        resolutionLabel={headerResolutionLabel}
+        colorSpaceLabel={headerColorLabel}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        onUndo={undo}
+        onRedo={redo}
+        syncCount={syncTargets.length}
+        onOpenSync={syncTargets.length ? () => setSyncScope({ sourcePath: previewSource, targets: syncTargets }) : undefined}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onOpenFiles={(paths) => void handleInspectPaths(paths)}
+        onOpenFolder={(folder) => void handleInspect(folder, recursive)}
+        onNotice={setEditorFeedback}
         action={mode === "library" ? (
           <button type="button" className="btn btn-primary" disabled={!selectedPhoto}
             onClick={() => setMode("edit")}>精修当前 <ArrowRight size={16} /></button>
@@ -1160,14 +1402,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             if (selectedPaths.size > 1) setDeliveryRule("selected");
             setMode("delivery");
           }}>
-            <Upload size={15} /> 导出照片
+            <Upload size={15} /> 导出成片
           </button>
         ) : (
           <button type="button" className="btn btn-primary" disabled={!previewSource || !canExport || isSubmitting}
             onClick={() => void handleDelivery([{
               input_path: previewSource, recipe, rating: selectedCulling.rating, flag: selectedCulling.flag,
             }])}><Upload size={15} /> 导出当前</button>
-        )} />
+        )}
+      />
 
       {visibleNotice && <div className="workbench-notice">
         <span role="status">{visibleNotice}</span>
@@ -1183,21 +1426,61 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onCull={handleCull} onSelect={selectPhoto} onEdit={editPhoto} />
           </div>
           <div className="workbench-editor" hidden={mode !== "edit"}>
-            <CenterViewport sourcePath={previewSource}
-              editPreview={activePreview} renderedFraming={rendered?.framing ?? recipe.adjustments.framing}
-              previewBusy={previewBusy} previewCurrent={previewCurrent || !!stagedPreview}
-              previewReady={previewReady} livePreview={livePreview} onLivePreview={(enabled) => {
+            <CenterViewport
+              sourcePath={previewSource}
+              editPreview={activePreview}
+              fitPreview={activeFitPreview}
+              renderedFraming={rendered?.framing ?? recipe.adjustments.framing}
+              previewBusy={previewBusy}
+              previewCurrent={previewCurrent || !!stagedPreview}
+              previewReady={previewReady}
+              livePreview={livePreview}
+              onLivePreview={(enabled) => {
                 if (enabled && !previewBusy) requestedPreview.current = null;
                 setLivePreview(enabled);
-              }} onPreview={() => void handlePreview()}
-              recipe={recipe} localEditorState={localEditorState} showClothingMask={showClothingMask}
-              onLocalStroke={handleLocalStroke} repairEditor={repairEditor} onRepairStroke={handleRepairStroke}
+              }}
+              onPreview={() => void handlePreview()}
+              zoomMode={zoomMode}
+              onZoomMode={setZoomMode}
+              holdingBefore={holdingBefore}
+              onHoldingBefore={setHoldingBefore}
+              panKeyActive={panKeyActive}
+              onRequestRoi={handleRequestRoi}
+              onDropFiles={(paths, rawFiles) => {
+                if (paths.length) {
+                  void handleInspectPaths(paths);
+                } else if (rawFiles && rawFiles.length) {
+                  setEditorFeedback(`浏览器沙箱未开放本地路径（${rawFiles[0].name}），请使用顶栏「打开文件 / 打开文件夹」或桌面端窗口拖放。`);
+                }
+              }}
+              isDraggingOver={draggingWindow}
+              recipe={recipe}
+              localEditorState={localEditorState}
+              showClothingMask={showClothingMask}
+              onLocalStroke={handleLocalStroke}
+              repairEditor={repairEditor}
+              onRepairStroke={handleRepairStroke}
               onPickCloneSource={(source: SourcePoint) => updateRepairEditor({ cloneSource: source })}
-              selectedFace={selectedFace} onSelectFace={setSelectedFace} />
+              selectedFace={selectedFace}
+              onSelectFace={setSelectedFace}
+            />
             {mode === "edit" && <>
               {groupActions}
-              <Filmstrip images={filmstrip} currentPath={previewSource} selectedPaths={selectedPaths}
-                culling={culling} onSelect={selectPhoto} onNavigate={focusPhoto} />
+              <Filmstrip
+                images={filmstrip}
+                currentPath={previewSource}
+                selectedPaths={selectedPaths}
+                culling={culling}
+                histories={histories}
+                collapsed={filmstripCollapsed}
+                onToggleCollapse={() => setFilmstripCollapsed((collapsed) => !collapsed)}
+                onSelect={selectPhoto}
+                onNavigate={focusPhoto}
+                onSelectAll={() => visiblePaths.length && setSelection({
+                  paths: visiblePaths,
+                  anchor: previewSource || visiblePaths[0],
+                })}
+              />
             </>}
           </div>
           <div className="delivery-board" hidden={mode !== "delivery"}>
@@ -1232,53 +1515,54 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             </GalleryInspector>
           </div>
           <div className="inspector-page edit-inspector" hidden={mode !== "edit"}>
-            <EditWorkbench recipe={recipe} onChange={changeRecipe} onReset={() => selectPreset(recipe.preset)}
-              canUndo={canUndo} canRedo={canRedo} onUndo={undo} onRedo={redo}
-              historyEntries={historyEntries} historyIndex={historyIndex} onHistorySelect={jump}
-              histogram={activePreview?.histogram} previewReady={previewReady}
-              faceRegions={faceRegions} bodyFaceIndices={bodyFaceIndices} selectedFace={selectedFace}
+            <EditWorkbench
+              recipe={recipe}
+              presetDefaults={defaultPhotoRecipe}
+              presets={presets}
+              onSelectPreset={selectPreset}
+              onChange={changeRecipe}
+              onReset={() => selectPreset(recipe.preset)}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              onUndo={undo}
+              onRedo={redo}
+              historyEntries={historyEntries}
+              historyIndex={historyIndex}
+              onHistorySelect={jump}
+              presetLibraryControls={
+                <PresetLibrary
+                  recipe={recipe}
+                  onApply={changeRecipe}
+                  previewImage={activeFitPreview?.after ?? activePreview?.after}
+                />
+              }
+              colorMatchControls={<ColorMatchPanel recipe={recipe} onChange={changeRecipe} />}
+              histogram={activeFitPreview?.histogram ?? activePreview?.histogram}
+              previewImage={activeFitPreview?.after ?? activePreview?.after}
+              faceRegions={faceRegions}
+              faceDiagnostics={faceDiagnostics}
+              bodyFaceIndices={bodyFaceIndices}
               bodyToneAvailable={health?.compute.local.body_pose_model !== false &&
                 health?.compute.local.clothing_segmentation !== false}
+              selectedFace={selectedFace}
               geometryAvailable={presets.find((preset) => preset.name === recipe.preset)?.child_safe === false}
-              onSelectFace={setSelectedFace} localEditorState={localEditorState} onLocalEditorState={updateLocalEditorState}
+              onSelectFace={setSelectedFace}
+              localEditorState={localEditorState}
+              onLocalEditorState={updateLocalEditorState}
               onLocalSettings={changeLocalSettings}
               manualRepair={{ state: repairEditor, onState: updateRepairEditor, onClear: clearRepairStrokes }}
-              clothingCoverage={activePreview?.clothing_coverage ?? null} clothingMaskAvailable={!!activePreview?.clothing_mask}
-              showClothingMask={showClothingMask} onShowClothingMask={setShowClothingMask}
-              presetControls={<details className="edit-details studio-card workbench-preset">
-                <summary>预设方案 <small>{presets.find((p) => p.name === recipe.preset)?.display_name ?? recipe.preset}</small></summary>
-                <div className="preset-grid" role="group" aria-label="内置人像预设">
-                  {presets.map((preset) => (
-                    <button
-                      type="button"
-                      key={preset.name}
-                      className={`preset-tile ${recipe.preset === preset.name ? "active" : ""}`}
-                      aria-pressed={recipe.preset === preset.name}
-                      title={preset.description}
-                      onClick={() => selectPreset(preset.name)}
-                    >
-                      <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
-                      <span className="preset-tile-info">
-                        <strong>{preset.display_name}</strong>
-                        <small>
-                          {preset.name === "commercial_portrait"
-                            ? "商业精修"
-                            : preset.name === "child_safe"
-                              ? "自然护童"
-                              : preset.child_safe
-                                ? "真实自然"
-                                : "成人影棚"}
-                        </small>
-                      </span>
-                    </button>
-                  ))}
-                </div>
-                <PresetLibrary recipe={recipe} onApply={changeRecipe} previewImage={activePreview?.after} />
-              </details>}
-              colorMatchControls={<details className="edit-details studio-card workbench-color-match">
-                <summary>AI 参考仿色</summary>
-                <ColorMatchPanel recipe={recipe} onChange={changeRecipe} />
-              </details>} />
+              clothingCoverage={activeFitPreview?.clothing_coverage ?? activePreview?.clothing_coverage ?? null}
+              clothingMaskAvailable={!!(activeFitPreview?.clothing_mask ?? activePreview?.clothing_mask)}
+              showClothingMask={showClothingMask}
+              onShowClothingMask={setShowClothingMask}
+              previewReady={previewReady}
+              syncAvailableCount={syncTargets.length}
+              onOpenSync={() => syncTargets.length && setSyncScope({ sourcePath: previewSource, targets: syncTargets })}
+              onGoDelivery={() => {
+                if (selectedPaths.size > 1) setDeliveryRule("selected");
+                setMode("delivery");
+              }}
+            />
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>
             <DeliveryInspector outputDir={outputDir} onOutputDir={setOutputDir} computeMode={computeMode}
@@ -1290,6 +1574,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
       {syncScope && <RecipeSyncDialog sourceName={syncScope.sourcePath.split(/[\\/]/).pop() || syncScope.sourcePath}
         targetCount={syncScope.targets.length} onClose={() => setSyncScope(null)} onSync={applyPhotoSync} />}
+      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
       <div id="workbench-assistant" className="workbench-assistant" hidden={!assistantOpen}>
         <RightAgentDrawer health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}
           inputPath={previewSource} recipe={recipe} onPrepareEdit={prepareAgentEdit} onApplyEdit={applyAgentEdit} />

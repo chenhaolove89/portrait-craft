@@ -170,6 +170,22 @@ export function clearFaceStrengths(recipe: WorkbenchRecipe, faceIndex: number): 
   };
 }
 
+export function clearFaceStrengthField(
+  recipe: WorkbenchRecipe,
+  faceIndex: number,
+  field: keyof FaceRetouchOverrides,
+): WorkbenchRecipe {
+  const existing = recipe.face_edits.find((edit) => edit.face_index === faceIndex);
+  if (!existing || existing.overrides[field] === undefined) return recipe;
+  const { [field]: _removed, ...rest } = existing.overrides;
+  const remaining = recipe.face_edits.filter((edit) => edit.face_index !== faceIndex);
+  if (Object.keys(rest).length > 0) {
+    remaining.push({ face_index: faceIndex, overrides: rest });
+    remaining.sort((left, right) => left.face_index - right.face_index);
+  }
+  return { ...recipe, face_edits: remaining };
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : null;

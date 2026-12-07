@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -16,8 +17,13 @@ from PIL import Image
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.agent.runner import AgentRunner
 from portrait_craft.api.app import create_app
+from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.core.edit_settings import Framing
+from portrait_craft.core.framing import Frame
 from portrait_craft.mcp_server.server import create_mcp_server
+from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
+from portrait_craft.retouch.pose import StaticBodyAnalyzer
 from portrait_craft.runtime import create_container
 
 
@@ -314,3 +320,169 @@ async def test_fastmcp_tool_registration_and_invocation(tmp_path: Path) -> None:
     single_payload = json.loads(single_res[0][0].text)
     assert single_payload["status"] == "completed"
     assert single_payload["succeeded_images"] == 1
+
+
+class _DualSkinFaceAnalyzer(FaceAnalyzer):
+    name = "dual-skin-synthetic"
+
+    def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+        faces: list[AnalyzedFace] = []
+        h, w = image.shape[:2]
+        for (fx0, fy0, fx1, fy1) in (
+            (int(w * 0.22), int(h * 0.20), int(w * 0.44), int(h * 0.56)),
+            (int(w * 0.56), int(h * 0.22), int(w * 0.78), int(h * 0.58)),
+        ):
+            mask = np.zeros((h, w), dtype=np.uint8)
+            mask[fy0 + 8 : fy1 - 8, fx0 + 8 : fx1 - 8] = 255
+            center = np.array([(fx0 + fx1) * 0.5, (fy0 + fy1) * 0.5], dtype=np.float32)
+            landmarks = np.tile(center, (468, 1))
+            faces.append(AnalyzedFace(landmarks=landmarks, skin_mask=mask, bounds=(fx0, fy0, fx1, fy1)))
+        return faces
+
+
+def test_frame_unmap_framed_box_roundtrip_all_orientations() -> None:
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 255, size=(120, 160, 3), dtype=np.uint8)
+    source = Image.fromarray(arr, mode="RGB")
+    for rotation in (0, 90, 180, 270):
+        for flip in (False, True):
+            for aspect in ("original", "4:5", "16:9"):
+                framing = Framing(rotation=rotation, flip_horizontal=flip, aspect_ratio=aspect)
+                frame = Frame.create(source.size, framing)
+                fw, fh = frame.framed_size
+                box = (fw // 7, fh // 6, max(fw // 7 + 8, fw * 2 // 3), max(fh // 6 + 8, fh * 3 // 4))
+                expected = frame.apply(source).crop(box)
+                src_box = frame.unmap_framed_box(box)
+                actual = frame.apply_oriented_only(source.crop(src_box))
+                assert actual.size == expected.size
+                assert np.array_equal(np.asarray(actual), np.asarray(expected))
+
+
+def test_preview_wysiwyg_roi_color_match_diagnostics_and_inspect_paths(tmp_path: Path) -> None:
+    in_dir = tmp_path / "originals"
+    out_dir = tmp_path / "outputs"
+    in_dir.mkdir()
+
+    arr = np.full((1500, 2000, 3), 90, dtype=np.uint8)
+    arr[300:840, 440:880] = (232, 205, 186)  # bright fair face
+    arr[330:870, 1120:1560] = (170, 128, 96)  # warmer tan face
+    # Add fine grid pattern in face-1 ROI so 1:1 sharpness vs downscaled is measurable
+    arr[420:620:2, 500:760] = np.clip(arr[420:620:2, 500:760].astype(np.int16) - 25, 0, 255).astype(np.uint8)
+    portrait_path = in_dir / "session_portrait.jpg"
+    Image.fromarray(arr, mode="RGB").save(portrait_path, format="JPEG", quality=96)
+
+    ref_arr = np.full((200, 200, 3), (85, 135, 195), dtype=np.uint8)
+    ref_path = in_dir / "cool_ref.jpg"
+    Image.fromarray(ref_arr, mode="RGB").save(ref_path, format="JPEG", quality=95)
+
+    local_compute = LocalComputeProvider(
+        face_analyzer=_DualSkinFaceAnalyzer(),
+        body_analyzer=StaticBodyAnalyzer(),
+    )
+    container = create_container(
+        read_roots=[in_dir],
+        write_roots=[out_dir],
+        local_compute=local_compute,
+    )
+    app = create_app(container=container)
+
+    def _decode_data_url(url: str) -> Image.Image:
+        payload = url.split(",", 1)[1]
+        return Image.open(BytesIO(b64decode(payload)))
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        inspected = client.post(
+            "/inspect/paths",
+            json={"paths": [str(portrait_path), str(in_dir)], "recursive": False},
+        )
+        assert inspected.status_code == 200
+        inspected_json = inspected.json()
+        assert inspected_json["supported_images"] == 2
+        assert str(portrait_path) in {item["path"] for item in inspected_json["images"]}
+
+        base_req = {
+            "input_path": str(portrait_path),
+            "preset": "studio_portrait",
+            "strength_overrides": {"skin_whitening": 0.45, "preserve_texture": 0.92},
+        }
+        fit_plain = client.post("/edit/preview", json=base_req)
+        assert fit_plain.status_code == 200
+        plain_data = fit_plain.json()
+        assert plain_data["source_size"] == [2000, 1500]
+        assert plain_data["framed_size"] == [2000, 1500]
+        assert plain_data["full_resolution_roi"] is False
+        assert plain_data["roi_box"] is None
+        assert len(plain_data["face_diagnostics"]) == 2
+        diag0, diag1 = plain_data["face_diagnostics"]
+        assert diag0["ita_deg"] > diag1["ita_deg"]
+        assert diag0["l_med"] > diag1["l_med"]
+        assert diag0["whitening_hint"]
+        assert 0.0 <= diag0["effective_whitening_gain"] <= 1.0
+
+        matched_req = {
+            **base_req,
+            "color_match": {
+                "reference_path": str(ref_path),
+                "strength": 0.85,
+                "protect_skin": False,
+                "method": "reinhard",
+            },
+        }
+        fit_matched = client.post("/edit/preview", json=matched_req)
+        assert fit_matched.status_code == 200
+        plain_img = np.asarray(_decode_data_url(plain_data["after"]), dtype=np.int16)
+        matched_img = np.asarray(_decode_data_url(fit_matched.json()["after"]), dtype=np.int16)
+        assert np.mean(np.abs(matched_img - plain_img)) > 5.0
+
+        roi_resp = client.post(
+            "/edit/preview",
+            json={
+                **matched_req,
+                "crop_rect": {"x": 0.20, "y": 0.20, "width": 0.30, "height": 0.30},
+                "full_resolution_roi": True,
+            },
+        )
+        assert roi_resp.status_code == 200
+        roi_data = roi_resp.json()
+        assert roi_data["full_resolution_roi"] is True
+        assert roi_data["framed_size"] == [2000, 1500]
+        rx, ry, rw, rh = roi_data["roi_box"]
+        assert rw >= 600 and rh >= 450
+        with _decode_data_url(roi_data["after"]) as roi_after_img:
+            assert roi_after_img.size == (rw, rh)
+            roi_arr = np.asarray(roi_after_img, dtype=np.int16)
+
+        export_req = client.post(
+            "/deliveries",
+            json={
+                "output_dir": str(out_dir),
+                "compute_mode": "local",
+                "items": [
+                    {
+                        "input_path": str(portrait_path),
+                        "recipe": {
+                            **matched_req,
+                            "export_quality": 95,
+                        },
+                        "rating": 5,
+                        "flag": "keep",
+                    }
+                ],
+            },
+        )
+        assert export_req.status_code == 202
+        job_id = export_req.json()["job_id"]
+        job_detail = None
+        with client.websocket_connect(f"/ws/jobs/{job_id}") as ws:
+            while True:
+                frame = ws.receive_json()
+                if frame.get("status") in {"completed", "partial_failed", "failed", "cancelled"}:
+                    job_detail = frame
+                    break
+        assert job_detail is not None and job_detail["status"] == "completed", job_detail
+        exported_file = Path(job_detail["results"][0]["output_export_path"])
+        assert exported_file.is_file()
+        with Image.open(exported_file) as exported_img:
+            assert exported_img.size == (2000, 1500)
+            full_crop_arr = np.asarray(exported_img.crop((rx, ry, rx + rw, ry + rh)), dtype=np.int16)
+        assert np.mean(np.abs(roi_arr - full_crop_arr)) < 4.5

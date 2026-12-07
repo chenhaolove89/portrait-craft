@@ -111,6 +111,15 @@ class WorkingImage:
         left, top, right, bottom = frame.box
         return WorkingImage(np.ascontiguousarray(array[top:bottom, left:right]))
 
+    def framed_oriented_only(self, frame: Frame) -> WorkingImage:
+        """Apply rotation and horizontal flip without center-aspect cropping (for pre-cropped ROIs)."""
+        array = self.rgb
+        if frame.settings.rotation:
+            array = np.rot90(array, -frame.settings.rotation // 90)
+        if frame.settings.flip_horizontal:
+            array = np.fliplr(array)
+        return WorkingImage(np.ascontiguousarray(array))
+
 
 def read_working_srgb(path: Path) -> WorkingImage:
     """Decode 8/16-bit raster data without discarding valid source precision."""
