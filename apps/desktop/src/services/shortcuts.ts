@@ -87,6 +87,7 @@ export type WorkbenchShortcutAction =
   | { type: "hold_pan_start" }
   | { type: "brush_size"; delta: -1 | 1 }
   | { type: "tool"; tool: "crop" | "liquify" | "eyedropper" }
+  | { type: "toggle_clipping_warning" }
   | { type: "cancel_active_tool" }
   | { type: "confirm_active_tool" };
 
@@ -163,6 +164,7 @@ export function resolveEditorKeyDown(
     if (lower === "c") return { type: "tool", tool: "crop" };
     if (lower === "l") return { type: "tool", tool: "liquify" };
     if (lower === "i") return { type: "tool", tool: "eyedropper" };
+    if (lower === "j") return { type: "toggle_clipping_warning" };
   }
   if ((event.key === "[" || event.code === "BracketLeft") && !event.altKey) {
     return { type: "brush_size", delta: -1 };
@@ -195,6 +197,7 @@ export const SHORTCUT_GROUPS = [
       { keys: ["C"], desc: "进入 / 退出裁切与拉直工具" },
       { keys: ["L"], desc: "进入 / 退出手工液化工具" },
       { keys: ["I"], desc: "开启 / 关闭白平衡吸管取点" },
+      { keys: ["J"], desc: "开启 / 关闭高光死白与阴影死黑警示" },
       { keys: ["[" , "]"], desc: "缩小 / 放大液化、中性灰或局部画笔半径" },
     ],
   },

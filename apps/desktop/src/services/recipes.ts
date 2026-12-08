@@ -4,7 +4,11 @@ import { withoutManualEdits } from "./manualRepair";
 import type {
   BlushShade,
   BrushStroke,
+  CameraCalibrationSettings,
   ColorAdjustments,
+  ColorGradingSettings,
+  ColorWheelSettings,
+  DefringeSettings,
   DodgeBurnStroke,
   EditSettings,
   FaceRetouchOverrides,
@@ -392,9 +396,115 @@ function normalizeRestore(value: unknown): RestoreSettings {
   };
 }
 
+export function defaultColorWheel(): ColorWheelSettings {
+  return { hue: 0, saturation: 0, luminance: 0 };
+}
+
+export function defaultColorGrading(): ColorGradingSettings {
+  return {
+    shadows: defaultColorWheel(),
+    midtones: defaultColorWheel(),
+    highlights: defaultColorWheel(),
+    blending: 50,
+    balance: 0,
+  };
+}
+
+export function defaultCameraCalibration(): CameraCalibrationSettings {
+  return {
+    shadow_tint: 0,
+    red_hue: 0,
+    red_saturation: 0,
+    green_hue: 0,
+    green_saturation: 0,
+    blue_hue: 0,
+    blue_saturation: 0,
+  };
+}
+
+export function defaultDefringe(): DefringeSettings {
+  return {
+    purple_amount: 0,
+    purple_hue_low: 265,
+    purple_hue_high: 335,
+    green_amount: 0,
+    green_hue_low: 85,
+    green_hue_high: 165,
+  };
+}
+
+function normalizeColorWheel(value: unknown): ColorWheelSettings {
+  const base = defaultColorWheel();
+  const rec = record(value);
+  if (!rec) return base;
+  const clamp = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return {
+    hue: clamp(rec.hue, base.hue, 0, 360),
+    saturation: clamp(rec.saturation, base.saturation, 0, 100),
+    luminance: clamp(rec.luminance, base.luminance, -100, 100),
+  };
+}
+
+function normalizeColorGrading(value: unknown): ColorGradingSettings {
+  const base = defaultColorGrading();
+  const rec = record(value);
+  if (!rec) return base;
+  const clamp = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return {
+    shadows: normalizeColorWheel(rec.shadows),
+    midtones: normalizeColorWheel(rec.midtones),
+    highlights: normalizeColorWheel(rec.highlights),
+    blending: clamp(rec.blending, base.blending, 0, 100),
+    balance: clamp(rec.balance, base.balance, -100, 100),
+  };
+}
+
+function normalizeCameraCalibration(value: unknown): CameraCalibrationSettings {
+  const base = defaultCameraCalibration();
+  const rec = record(value);
+  if (!rec) return base;
+  const clamp = (v: unknown, fallback: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(-100, Math.min(100, v)) : fallback;
+  return {
+    shadow_tint: clamp(rec.shadow_tint, base.shadow_tint),
+    red_hue: clamp(rec.red_hue, base.red_hue),
+    red_saturation: clamp(rec.red_saturation, base.red_saturation),
+    green_hue: clamp(rec.green_hue, base.green_hue),
+    green_saturation: clamp(rec.green_saturation, base.green_saturation),
+    blue_hue: clamp(rec.blue_hue, base.blue_hue),
+    blue_saturation: clamp(rec.blue_saturation, base.blue_saturation),
+  };
+}
+
+function normalizeDefringe(value: unknown): DefringeSettings {
+  const base = defaultDefringe();
+  const rec = record(value);
+  if (!rec) return base;
+  const clamp = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  const pLow = clamp(rec.purple_hue_low, base.purple_hue_low, 0, 360);
+  const pHigh = Math.max(pLow, clamp(rec.purple_hue_high, base.purple_hue_high, 0, 360));
+  const gLow = clamp(rec.green_hue_low, base.green_hue_low, 0, 360);
+  const gHigh = Math.max(gLow, clamp(rec.green_hue_high, base.green_hue_high, 0, 360));
+  return {
+    purple_amount: clamp(rec.purple_amount, base.purple_amount, 0, 100),
+    purple_hue_low: pLow,
+    purple_hue_high: pHigh,
+    green_amount: clamp(rec.green_amount, base.green_amount, 0, 100),
+    green_hue_low: gLow,
+    green_hue_high: gHigh,
+  };
+}
+
 function neutralEdits(): EditSettings {
   return {
-    color: neutralColor(), subject: neutralColor(), background: neutralColor(),
+    color: neutralColor(),
+    color_grading: defaultColorGrading(),
+    camera_calibration: defaultCameraCalibration(),
+    defringe: defaultDefringe(),
+    subject: neutralColor(), background: neutralColor(),
     background_blur: 0,
     background_blur_mode: "depth_3d",
     depth_focal_plane: 0.78,
@@ -503,6 +613,9 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     adjustments: {
       ...recipe.adjustments,
       color: normalizeColor(recipe.adjustments.color),
+      color_grading: normalizeColorGrading(recipe.adjustments.color_grading),
+      camera_calibration: normalizeCameraCalibration(recipe.adjustments.camera_calibration),
+      defringe: normalizeDefringe(recipe.adjustments.defringe),
       subject: normalizeColor(recipe.adjustments.subject),
       background: normalizeColor(recipe.adjustments.background),
       background_blur: recipe.adjustments.background_blur ?? 0,

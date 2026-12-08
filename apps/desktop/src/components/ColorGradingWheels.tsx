@@ -1,0 +1,343 @@
+import { useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import { RotateCcw } from "lucide-react";
+import { defaultColorGrading, defaultColorWheel } from "../services/recipes";
+import type { ColorGradingSettings, ColorWheelSettings } from "../types/api";
+import { OpticalSlider } from "./OpticalSlider";
+
+type WheelKey = "shadows" | "midtones" | "highlights";
+type WheelViewMode = "all" | WheelKey;
+
+const WHEEL_META: ReadonlyArray<{ key: WheelKey; label: string; shortLabel: string }> = [
+  { key: "shadows", label: "阴影", shortLabel: "阴影" },
+  { key: "midtones", label: "中间调", shortLabel: "中灰" },
+  { key: "highlights", label: "高光", shortLabel: "高光" },
+];
+
+interface SingleWheelProps {
+  wheelKey: WheelKey;
+  label: string;
+  value: ColorWheelSettings;
+  defaultValue: ColorWheelSettings;
+  size: number;
+  expanded?: boolean;
+  onChange: (next: ColorWheelSettings) => void;
+  onReset: () => void;
+}
+
+export function wheelDotPosition(hue: number, saturation: number, radius: number): { x: number; y: number } {
+  const rad = ((hue - 90) * Math.PI) / 180;
+  const dist = (Math.max(0, Math.min(100, saturation)) / 100) * radius;
+  return {
+    x: Math.cos(rad) * dist,
+    y: Math.sin(rad) * dist,
+  };
+}
+
+export function pointerToWheelHueSat(
+  clientX: number,
+  clientY: number,
+  rect: Pick<DOMRect, "left" | "top" | "width" | "height">,
+): { hue: number; saturation: number } {
+  const cx = rect.left + rect.width * 0.5;
+  const cy = rect.top + rect.height * 0.5;
+  const radius = Math.max(1, Math.min(rect.width, rect.height) * 0.5 - 4);
+  const dx = clientX - cx;
+  const dy = clientY - cy;
+  const dist = Math.min(radius, Math.hypot(dx, dy));
+  const saturation = Math.round((dist / radius) * 100);
+  if (saturation === 0) {
+    return { hue: 0, saturation: 0 };
+  }
+  const rawDeg = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+  const hue = Math.round(((rawDeg % 360) + 360) % 360);
+  return { hue, saturation };
+}
+
+function SingleColorWheel({
+  wheelKey,
+  label,
+  value,
+  defaultValue,
+  size,
+  expanded = false,
+  onChange,
+  onReset,
+}: SingleWheelProps) {
+  const wheelRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const activeRadius = size * 0.5 - 4;
+  const dot = wheelDotPosition(value.hue, value.saturation, activeRadius);
+  const modified = value.saturation > 0 || Math.abs(value.luminance) > 0;
+  const swatchColor = value.saturation > 0
+    ? `hsl(${Math.round(value.hue)}, ${Math.min(88, Math.max(24, Math.round(value.saturation * 0.85)))}%, 62%)`
+    : "#eceef2";
+
+  const applyPointer = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const node = wheelRef.current;
+    if (!node) return;
+    const rect = node.getBoundingClientRect();
+    const { hue, saturation } = pointerToWheelHueSat(event.clientX, event.clientY, rect);
+    onChange({ ...value, hue, saturation });
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    setDragging(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+    applyPointer(event);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    applyPointer(event);
+  };
+
+  const handlePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    setDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  return (
+    <div className={`cg-wheel-card ${expanded ? "is-expanded" : ""} ${modified ? "is-modified" : ""}`}>
+      <div className="cg-wheel-head">
+        <span className="cg-wheel-title">{label}</span>
+        <span className="cg-wheel-readout tnum">
+          H {Math.round(value.hue)}° · S {Math.round(value.saturation)}
+        </span>
+      </div>
+
+      <div
+        ref={wheelRef}
+        className={`cg-wheel-disc ${dragging ? "is-dragging" : ""}`}
+        style={{ width: `${size}px`, height: `${size}px` }}
+        role="application"
+        aria-label={`${label}色轮（拖拽调色，双击复位）`}
+        data-wheel={wheelKey}
+        tabIndex={0}
+        title="拖拽调整色相与饱和度 · 双击复位该色轮"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDoubleClick={(event) => {
+          event.stopPropagation();
+          onReset();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Backspace" || event.key === "Delete" || event.key === "0") {
+            event.preventDefault();
+            onReset();
+          }
+        }}
+      >
+        <span className="cg-wheel-spectrum" aria-hidden="true" />
+        <span className="cg-wheel-core-vignette" aria-hidden="true" />
+        <span className="cg-wheel-crosshair-x" aria-hidden="true" />
+        <span className="cg-wheel-crosshair-y" aria-hidden="true" />
+        <svg
+          className="cg-wheel-vector"
+          width={size}
+          height={size}
+          viewBox={`${-size * 0.5} ${-size * 0.5} ${size} ${size}`}
+          aria-hidden="true"
+        >
+          <line
+            x1={0}
+            y1={0}
+            x2={dot.x}
+            y2={dot.y}
+            stroke="rgba(236, 238, 242, 0.52)"
+            strokeWidth={1.15}
+            strokeDasharray={value.saturation > 0 ? undefined : "2 2"}
+          />
+        </svg>
+        <span
+          className="cg-wheel-handle"
+          style={{
+            transform: `translate(${dot.x}px, ${dot.y}px)`,
+            backgroundColor: swatchColor,
+          }}
+          aria-hidden="true"
+        />
+      </div>
+
+      <div className="cg-wheel-luma">
+        <OpticalSlider
+          label={expanded ? `${label}明度` : "明度"}
+          ariaLabel={`${label}明度`}
+          min={-100}
+          max={100}
+          step={1}
+          scale={1}
+          defaultValue={defaultValue.luminance}
+          value={value.luminance}
+          onChange={(lum) => onChange({ ...value, luminance: Math.round(lum) })}
+        />
+      </div>
+
+      {expanded && (
+        <div className="slider-stack cg-wheel-fine-sliders">
+          <OpticalSlider
+            label="色相 (°)"
+            ariaLabel={`${label}色相`}
+            min={0}
+            max={360}
+            step={1}
+            scale={1}
+            suffix="°"
+            defaultValue={defaultValue.hue}
+            value={value.hue}
+            onChange={(hue) => onChange({ ...value, hue: Math.round(hue) })}
+          />
+          <OpticalSlider
+            label="饱和度"
+            ariaLabel={`${label}饱和度`}
+            min={0}
+            max={100}
+            step={1}
+            scale={1}
+            defaultValue={defaultValue.saturation}
+            value={value.saturation}
+            onChange={(sat) => onChange({ ...value, saturation: Math.round(sat) })}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface ColorGradingWheelsProps {
+  value: ColorGradingSettings;
+  defaultValue?: ColorGradingSettings;
+  onChange: (next: ColorGradingSettings, label: string) => void;
+}
+
+export function ColorGradingWheels({
+  value,
+  defaultValue = defaultColorGrading(),
+  onChange,
+}: ColorGradingWheelsProps) {
+  const [viewMode, setViewMode] = useState<WheelViewMode>("all");
+
+  const hasAnyChange =
+    value.shadows.saturation > 0 ||
+    Math.abs(value.shadows.luminance) > 0 ||
+    value.midtones.saturation > 0 ||
+    Math.abs(value.midtones.luminance) > 0 ||
+    value.highlights.saturation > 0 ||
+    Math.abs(value.highlights.luminance) > 0 ||
+    value.blending !== defaultValue.blending ||
+    value.balance !== defaultValue.balance;
+
+  const updateWheel = (key: WheelKey, nextWheel: ColorWheelSettings, label: string) => {
+    onChange({ ...value, [key]: nextWheel }, label);
+  };
+
+  return (
+    <div className="cg-container" aria-label="颜色分级三色轮">
+      <div className="cg-toolbar">
+        <div className="cg-view-tabs" role="tablist" aria-label="三色轮视图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "all"}
+            className={`cg-tab-btn ${viewMode === "all" ? "is-active" : ""}`}
+            onClick={() => setViewMode("all")}
+          >
+            三轮
+          </button>
+          {WHEEL_META.map((item) => {
+            const activeWheel = value[item.key].saturation > 0 || Math.abs(value[item.key].luminance) > 0;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                role="tab"
+                aria-selected={viewMode === item.key}
+                className={`cg-tab-btn ${viewMode === item.key ? "is-active" : ""} ${activeWheel ? "has-edit" : ""}`}
+                onClick={() => setViewMode(item.key)}
+              >
+                {item.shortLabel}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          className="link-btn cg-reset-all"
+          disabled={!hasAnyChange}
+          title="复位颜色分级三色轮全部参数"
+          onClick={() => onChange(defaultColorGrading(), "复位颜色分级三色轮")}
+        >
+          <RotateCcw size={11} aria-hidden="true" /> 复位
+        </button>
+      </div>
+
+      {viewMode === "all" ? (
+        <div className="cg-wheels-trio">
+          {WHEEL_META.map((item) => (
+            <SingleColorWheel
+              key={item.key}
+              wheelKey={item.key}
+              label={item.shortLabel}
+              value={value[item.key]}
+              defaultValue={defaultValue[item.key]}
+              size={84}
+              onChange={(next) => updateWheel(item.key, next, `颜色分级·${item.label}`)}
+              onReset={() => updateWheel(item.key, defaultColorWheel(), `复位颜色分级·${item.label}`)}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="cg-wheel-single">
+          {(() => {
+            const meta = WHEEL_META.find((item) => item.key === viewMode) ?? WHEEL_META[0];
+            return (
+              <SingleColorWheel
+                wheelKey={meta.key}
+                label={meta.label}
+                value={value[meta.key]}
+                defaultValue={defaultValue[meta.key]}
+                size={156}
+                expanded
+                onChange={(next) => updateWheel(meta.key, next, `颜色分级·${meta.label}`)}
+                onReset={() => updateWheel(meta.key, defaultColorWheel(), `复位颜色分级·${meta.label}`)}
+              />
+            );
+          })()}
+        </div>
+      )}
+
+      <div className="slider-stack cg-global-sliders">
+        <OpticalSlider
+          label="混合 (Blending)"
+          min={0}
+          max={100}
+          step={1}
+          scale={1}
+          defaultValue={defaultValue.blending}
+          value={value.blending}
+          hint="控制阴影 / 中间调 / 高光三段色轮的重叠平滑宽度"
+          onChange={(blending) => onChange({ ...value, blending: Math.round(blending) }, "颜色分级·混合")}
+        />
+        <OpticalSlider
+          label="平衡 (Balance)"
+          min={-100}
+          max={100}
+          step={1}
+          scale={1}
+          defaultValue={defaultValue.balance}
+          value={value.balance}
+          hint="负值扩展阴影着色域，正值扩展高光着色域"
+          onChange={(balance) => onChange({ ...value, balance: Math.round(balance) }, "颜色分级·平衡")}
+        />
+      </div>
+    </div>
+  );
+}

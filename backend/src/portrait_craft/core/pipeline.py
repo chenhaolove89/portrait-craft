@@ -93,9 +93,14 @@ from portrait_craft.retouch.identity import (
 )
 from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
-from portrait_craft.retouch.local_masks import layer_has_active_mask
+from portrait_craft.retouch.local_masks import (
+    layer_has_active_mask,
+    local_layers_need_subject_matte,
+    rasterize_local_mask,
+)
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.pose import BodyPose, associate_bodies_to_faces
+from portrait_craft.retouch.pro_color import defringe_is_active
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import face_restore_is_active, restore_is_active
 from portrait_craft.retouch.skin_tone import (
@@ -310,12 +315,22 @@ def _local_layers(preset: PresetConfig) -> list[LayerPlan]:
         if not layer_has_active_mask(layer):
             continue
         inv_tag = " (inverted)" if layer.invert else ""
+        stroke_tag = f" + {len(layer.strokes)} brush refine strokes" if layer.strokes else ""
+        range_tag = (
+            f" · {layer.range_mask.mode} range mask"
+            if layer.range_mask.mode != "none"
+            else ""
+        )
         if layer.mask_type == "linear_gradient":
-            notes = f"Source-space linear gradient mask{inv_tag}"
+            notes = f"Source-space linear gradient mask{stroke_tag}{range_tag}{inv_tag}"
         elif layer.mask_type == "radial_gradient":
-            notes = f"Source-space radial gradient mask{inv_tag}"
+            notes = f"Source-space radial gradient mask{stroke_tag}{range_tag}{inv_tag}"
+        elif layer.mask_type == "subject":
+            notes = f"BiRefNet/subject matte local mask{stroke_tag}{range_tag}{inv_tag}"
+        elif layer.mask_type == "background":
+            notes = f"Background matte local mask{stroke_tag}{range_tag}{inv_tag}"
         else:
-            notes = f"{len(layer.strokes)} source-space brush strokes with feather and flow{inv_tag}"
+            notes = f"{len(layer.strokes)} source-space brush strokes with feather and flow{range_tag}{inv_tag}"
         plans.append(
             LayerPlan(
                 name=layer.name,
@@ -406,6 +421,14 @@ def _portrait_preview_mask(mask: MaskPreview, frame: Frame) -> Image.Image:
     return overlay
 
 
+def _local_preview_mask(mask: NDArray[np.float32], frame: Frame) -> Image.Image:
+    u8 = np.rint(np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
+    alpha = frame.apply(Image.fromarray(u8)).point(lambda value: round(value * 0.56))
+    overlay = Image.new("RGBA", alpha.size, (238, 108, 92))
+    overlay.putalpha(alpha)
+    return overlay
+
+
 def _clothing_coverage(matte: NDArray[np.float32], frame: Frame) -> float:
     mask = _framed_clothing_mask(matte, frame)
     histogram = mask.histogram()
@@ -432,6 +455,7 @@ class PreviewRender:
     clothing_coverage: float | None = None
     clothing_mask: Image.Image | None = None
     portrait_mask: Image.Image | None = None
+    local_mask: Image.Image | None = None
 
 
 @dataclass(slots=True)
@@ -595,6 +619,8 @@ def _roi_halo_pixels(preset: PresetConfig, source_size: tuple[int, int]) -> int:
         radius = max(2.0, min(w, h) * 0.004)
         halo = max(halo, int(math.ceil(radius * 3.5)) + 8)
     if detail.sharpening > 0 or detail.noise_reduction > 0:
+        halo = max(halo, 16)
+    if defringe_is_active(preset.adjustments.defringe):
         halo = max(halo, 16)
     if abs(preset.adjustments.dehaze) > 1e-4:
         halo = max(halo, min(80, max(24, int(math.ceil(min(w, h) * 0.02)))))
@@ -1045,6 +1071,7 @@ class RetouchPipeline:
         preset: PresetConfig,
         *,
         portrait_mask: PortraitMask | None = None,
+        local_mask_layer_id: str | None = None,
         color_match_settings: ColorMatchSettings | None = None,
         crop_rect: PreviewCropRect | None = None,
         full_resolution_roi: bool = False,
@@ -1222,6 +1249,26 @@ class RetouchPipeline:
                     origin=(0, 0),
                 )
             )
+        local_mask_overlay: Image.Image | None = None
+        if local_mask_layer_id:
+            target_layer = next(
+                (item for item in preset.adjustments.local_adjustments if item.id == local_mask_layer_id),
+                None,
+            )
+            if target_layer is not None:
+                layer_subj = (
+                    cached_subject_matte(view_arr)
+                    if local_layers_need_subject_matte([target_layer], preview_layer_id=target_layer.id)
+                    else None
+                )
+                raw_local_mask = rasterize_local_mask(
+                    target_layer,
+                    before.size,
+                    subject_matte=layer_subj,
+                    source_rgb=edited.rgb,
+                )
+                local_mask_overlay = _local_preview_mask(raw_local_mask, frame)
+
         return PreviewRender(
             before=framed_before,
             after=framed_after.to_image(),
@@ -1235,6 +1282,7 @@ class RetouchPipeline:
             full_resolution_roi=False,
             face_diagnostics=diagnostics,
             portrait_mask=_portrait_preview_mask(mask_preview, frame) if mask_preview else None,
+            local_mask=local_mask_overlay,
             clothing_coverage=(
                 _clothing_coverage(clothing_results[-1].clothing, frame)
                 if clothing_results else None

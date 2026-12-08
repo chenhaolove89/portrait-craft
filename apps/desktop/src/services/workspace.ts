@@ -174,13 +174,49 @@ function isDefaultRestore(value: WorkbenchRecipe["adjustments"]["restore"]): boo
   );
 }
 
+function isDefaultColorGrading(value: WorkbenchRecipe["adjustments"]["color_grading"]): boolean {
+  if (!value) return true;
+  const zeroWheel = (w: { saturation: number; luminance: number }) => w.saturation === 0 && w.luminance === 0;
+  return (
+    zeroWheel(value.shadows) &&
+    zeroWheel(value.midtones) &&
+    zeroWheel(value.highlights) &&
+    value.blending === 50 &&
+    value.balance === 0
+  );
+}
+
+function isDefaultCameraCalibration(value: WorkbenchRecipe["adjustments"]["camera_calibration"]): boolean {
+  if (!value) return true;
+  return (
+    value.shadow_tint === 0 &&
+    value.red_hue === 0 &&
+    value.red_saturation === 0 &&
+    value.green_hue === 0 &&
+    value.green_saturation === 0 &&
+    value.blue_hue === 0 &&
+    value.blue_saturation === 0
+  );
+}
+
+function isDefaultDefringe(value: WorkbenchRecipe["adjustments"]["defringe"]): boolean {
+  if (!value) return true;
+  return value.purple_amount === 0 && value.green_amount === 0;
+}
+
 function compactRecipeForStorage(recipe: WorkbenchRecipe): WorkbenchRecipe {
   const dropRelight = isDefaultRelight(recipe.adjustments.relight);
   const dropRestore = isDefaultRestore(recipe.adjustments.restore);
-  if (!dropRelight && !dropRestore) return recipe;
+  const dropGrading = isDefaultColorGrading(recipe.adjustments.color_grading);
+  const dropCalibration = isDefaultCameraCalibration(recipe.adjustments.camera_calibration);
+  const dropDefringe = isDefaultDefringe(recipe.adjustments.defringe);
+  if (!dropRelight && !dropRestore && !dropGrading && !dropCalibration && !dropDefringe) return recipe;
   const adjustments = { ...recipe.adjustments };
   if (dropRelight) delete adjustments.relight;
   if (dropRestore) delete adjustments.restore;
+  if (dropGrading) delete adjustments.color_grading;
+  if (dropCalibration) delete adjustments.camera_calibration;
+  if (dropDefringe) delete adjustments.defringe;
   return { ...recipe, adjustments };
 }
 

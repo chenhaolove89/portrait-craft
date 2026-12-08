@@ -261,6 +261,7 @@ class EditPreviewRequest(EditRecipe):
     input_path: str
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     portrait_mask: PortraitMask | None = None
+    local_mask_layer_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     color_match: ColorMatchSettings | None = None
     crop_rect: PreviewCropRect | None = None
     full_resolution_roi: bool = False

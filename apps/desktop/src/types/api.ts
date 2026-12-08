@@ -120,6 +120,39 @@ export interface ColorAdjustments {
   hsl: Partial<Record<Hue, HueBand>>;
 }
 
+export interface ColorWheelSettings {
+  hue: number;
+  saturation: number;
+  luminance: number;
+}
+
+export interface ColorGradingSettings {
+  shadows: ColorWheelSettings;
+  midtones: ColorWheelSettings;
+  highlights: ColorWheelSettings;
+  blending: number;
+  balance: number;
+}
+
+export interface CameraCalibrationSettings {
+  shadow_tint: number;
+  red_hue: number;
+  red_saturation: number;
+  green_hue: number;
+  green_saturation: number;
+  blue_hue: number;
+  blue_saturation: number;
+}
+
+export interface DefringeSettings {
+  purple_amount: number;
+  purple_hue_low: number;
+  purple_hue_high: number;
+  green_amount: number;
+  green_hue_low: number;
+  green_hue_high: number;
+}
+
 export interface DetailAdjustments {
   clarity: number;
   sharpening: number;
@@ -173,6 +206,7 @@ export interface Framing {
   straighten_angle?: number;
   perspective_horizontal?: number;
   perspective_vertical?: number;
+  lens_distortion?: number;
   aspect_ratio: AspectRatio;
   crop_box?: [number, number, number, number] | null;
 }
@@ -206,7 +240,18 @@ export interface RepairStroke extends Omit<BrushStroke, "mode"> {
 
 export type PortraitMask = "skin" | "hairline" | "protect";
 
-export type LocalMaskType = "brush" | "linear_gradient" | "radial_gradient";
+export type LocalMaskType = "brush" | "linear_gradient" | "radial_gradient" | "subject" | "background";
+
+export type RangeMaskMode = "none" | "luminance" | "color";
+
+export interface RangeMaskSettings {
+  mode: RangeMaskMode;
+  min_luma: number;
+  max_luma: number;
+  target_rgb: [number, number, number];
+  tolerance: number;
+  smoothness: number;
+}
 
 export interface LinearGradientMask {
   start: SourcePoint;
@@ -231,6 +276,7 @@ export interface LocalAdjustment {
   strokes: BrushStroke[];
   linear_gradient?: LinearGradientMask | null;
   radial_gradient?: RadialGradientMask | null;
+  range_mask?: RangeMaskSettings;
 }
 
 export type ManualLiquifyMode = "push" | "reconstruct";
@@ -278,6 +324,9 @@ export interface LutAsset {
 
 export interface EditSettings {
   color: ColorAdjustments;
+  color_grading?: ColorGradingSettings;
+  camera_calibration?: CameraCalibrationSettings;
+  defringe?: DefringeSettings;
   subject: ColorAdjustments;
   background: ColorAdjustments;
   background_blur: number;
@@ -465,6 +514,8 @@ export interface EditPreview {
   clothing_mask: string | null;
   portrait_mask?: string | null;
   portrait_mask_target?: PortraitMask | null;
+  local_mask?: string | null;
+  local_mask_layer_id?: string | null;
 }
 
 export interface PresetConfig {

@@ -1,15 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
+  Check,
   Copy,
   Cpu,
   Crop,
+  Layers,
   Lock,
+  Pencil,
   Pipette,
+  Plus,
   RotateCcw,
   Sparkles,
+  Trash2,
   Unlock,
   Upload,
+  X,
 } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
@@ -17,12 +23,17 @@ import { normalizeFraming } from "../services/framing";
 import {
   clearFaceStrengthField,
   clearFaceStrengths,
+  defaultCameraCalibration,
+  defaultColorGrading,
+  defaultDefringe,
   defaultRelightSettings,
   defaultRestoreSettings,
   localizePresetName,
   setFaceStrength,
 } from "../services/recipes";
+import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
+import { ColorGradingWheels } from "./ColorGradingWheels";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
 import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalBrushControls } from "./LocalBrushControls";
@@ -37,7 +48,10 @@ import { ToneCurveEditor } from "./ToneCurveEditor";
 import type {
   AccelerationStatus,
   BlushShade,
+  CameraCalibrationSettings,
   ColorAdjustments,
+  ColorGradingSettings,
+  DefringeSettings,
   DetailAdjustments,
   EditSettings,
   FaceDiagnostic,
@@ -337,6 +351,12 @@ interface EditWorkbenchProps {
   onClearDodgeBurn?: () => void;
   acceleration?: AccelerationStatus | null;
   onOpenModelCenter?: () => void;
+  virtualCopies?: VirtualCopy[];
+  activeVirtualCopyId?: string;
+  onCreateVirtualCopy?: () => void;
+  onSelectVirtualCopy?: (copyId: string) => void;
+  onRenameVirtualCopy?: (copyId: string, name: string) => void;
+  onDeleteVirtualCopy?: (copyId: string) => void;
 }
 
 export function EditWorkbench({
@@ -391,11 +411,19 @@ export function EditWorkbench({
   onClearDodgeBurn,
   acceleration = null,
   onOpenModelCenter,
+  virtualCopies,
+  activeVirtualCopyId,
+  onCreateVirtualCopy,
+  onSelectVirtualCopy,
+  onRenameVirtualCopy,
+  onDeleteVirtualCopy,
 }: EditWorkbenchProps) {
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
   const [scope, setScope] = useState<ColorScope>("color");
   const [hue, setHue] = useState<Hue>("blue");
+  const [editingCopyId, setEditingCopyId] = useState<string | null>(null);
+  const [editingCopyName, setEditingCopyName] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const gradeDetailsRef = useRef<HTMLDetailsElement>(null);
 
@@ -606,6 +634,118 @@ export function EditWorkbench({
               <option key={entry.id} value={index}>{index + 1}. {entry.label}</option>
             ))}
           </select>
+        )}
+        {virtualCopies && virtualCopies.length > 0 && onCreateVirtualCopy && onSelectVirtualCopy && (
+          <div className="vc-bar" aria-label="同图虚拟副本（A/B 风格快照）">
+            <div className="vc-bar-head">
+              <span className="vc-bar-title">
+                <Layers size={11} aria-hidden="true" /> 虚拟副本 (A/B)
+              </span>
+              <button
+                type="button"
+                className="btn btn-glass btn-xs vc-add-btn"
+                disabled={virtualCopies.length >= 12}
+                title="以当前手调参数派生轻量虚拟副本（绝不复制原片文件）"
+                onClick={onCreateVirtualCopy}
+              >
+                <Plus size={11} aria-hidden="true" /> 新建副本
+              </button>
+            </div>
+            <div className="vc-pills" role="tablist" aria-label="虚拟副本切换条">
+              {virtualCopies.map((copy) => {
+                const isActive = copy.id === activeVirtualCopyId;
+                const isEditing = editingCopyId === copy.id;
+                if (isEditing) {
+                  return (
+                    <form
+                      key={copy.id}
+                      className="vc-rename-form"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        if (editingCopyName.trim()) {
+                          onRenameVirtualCopy?.(copy.id, editingCopyName.trim());
+                        }
+                        setEditingCopyId(null);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        aria-label="重命名虚拟副本"
+                        value={editingCopyName}
+                        maxLength={48}
+                        autoFocus
+                        onChange={(event) => setEditingCopyName(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === "Escape") setEditingCopyId(null);
+                        }}
+                      />
+                      <button type="submit" className="vc-mini-action" aria-label="确认重命名">
+                        <Check size={11} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="vc-mini-action"
+                        aria-label="取消重命名"
+                        onClick={() => setEditingCopyId(null)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </form>
+                  );
+                }
+                return (
+                  <div
+                    key={copy.id}
+                    className={`vc-pill ${isActive ? "is-active" : ""}`}
+                    role="tab"
+                    aria-selected={isActive}
+                  >
+                    <button
+                      type="button"
+                      className="vc-pill-label"
+                      title={`切换到「${copy.name}」· 双击重命名`}
+                      onClick={() => onSelectVirtualCopy(copy.id)}
+                      onDoubleClick={() => {
+                        setEditingCopyId(copy.id);
+                        setEditingCopyName(copy.name);
+                      }}
+                    >
+                      {copy.name}
+                    </button>
+                    {isActive && onRenameVirtualCopy && (
+                      <button
+                        type="button"
+                        className="vc-mini-action"
+                        aria-label={`重命名 ${copy.name}`}
+                        title="重命名副本"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setEditingCopyId(copy.id);
+                          setEditingCopyName(copy.name);
+                        }}
+                      >
+                        <Pencil size={10} aria-hidden="true" />
+                      </button>
+                    )}
+                    {virtualCopies.length > 1 && onDeleteVirtualCopy && (
+                      <button
+                        type="button"
+                        className="vc-mini-action is-danger"
+                        aria-label={`删除 ${copy.name}`}
+                        title="删除虚拟副本"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onDeleteVirtualCopy(copy.id);
+                        }}
+                      >
+                        <Trash2 size={10} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         )}
       </div>
 
@@ -1143,6 +1283,266 @@ export function EditWorkbench({
                     {colorSliders(LEVELS)}
                   </div>
                 </details>
+                {scope === "color" && (() => {
+                  const colorGrading: ColorGradingSettings = settings.color_grading ?? defaultColorGrading();
+                  const defaultGrading = defaultSettings.color_grading ?? defaultColorGrading();
+                  const calibration: CameraCalibrationSettings = settings.camera_calibration ?? defaultCameraCalibration();
+                  const defaultCal = defaultSettings.camera_calibration ?? defaultCameraCalibration();
+                  const defringe: DefringeSettings = settings.defringe ?? defaultDefringe();
+                  const defaultDef = defaultSettings.defringe ?? defaultDefringe();
+                  const updateCalibration = (patch: Partial<CameraCalibrationSettings>, label: string) =>
+                    onChange({
+                      ...recipe,
+                      adjustments: { ...settings, camera_calibration: { ...calibration, ...patch } },
+                    }, label);
+                  const updateDefringe = (patch: Partial<DefringeSettings>, label: string) => {
+                    const merged: DefringeSettings = { ...defringe, ...patch };
+                    if (merged.purple_hue_low > merged.purple_hue_high) {
+                      if ("purple_hue_low" in patch) merged.purple_hue_high = merged.purple_hue_low;
+                      else merged.purple_hue_low = merged.purple_hue_high;
+                    }
+                    if (merged.green_hue_low > merged.green_hue_high) {
+                      if ("green_hue_low" in patch) merged.green_hue_high = merged.green_hue_low;
+                      else merged.green_hue_low = merged.green_hue_high;
+                    }
+                    onChange({
+                      ...recipe,
+                      adjustments: { ...settings, defringe: merged },
+                    }, label);
+                  };
+                  const hasCal = Object.values(calibration).some((v) => Math.abs(v) > 0);
+                  const hasLens =
+                    Math.abs(settings.framing.lens_distortion ?? 0) > 0 ||
+                    defringe.purple_amount > 0 ||
+                    defringe.green_amount > 0;
+                  const hasGrading =
+                    colorGrading.shadows.saturation > 0 ||
+                    Math.abs(colorGrading.shadows.luminance) > 0 ||
+                    colorGrading.midtones.saturation > 0 ||
+                    Math.abs(colorGrading.midtones.luminance) > 0 ||
+                    colorGrading.highlights.saturation > 0 ||
+                    Math.abs(colorGrading.highlights.luminance) > 0;
+
+                  return (
+                    <>
+                      <details className="edit-subdetails" open={hasGrading}>
+                        <summary>颜色分级三色轮（Color Grading）</summary>
+                        <ColorGradingWheels
+                          value={colorGrading}
+                          defaultValue={defaultGrading}
+                          onChange={(next, label) =>
+                            onChange({ ...recipe, adjustments: { ...settings, color_grading: next } }, label)
+                          }
+                        />
+                      </details>
+
+                      <details className="edit-subdetails" open={hasCal}>
+                        <summary>相机三原色校准（Camera Calibration）</summary>
+                        <div className="slider-stack">
+                          <div className="pro-panel-subhead">
+                            <span>线性三原色矩阵 · 保持白点中性</span>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              disabled={!hasCal}
+                              onClick={() =>
+                                onChange({
+                                  ...recipe,
+                                  adjustments: { ...settings, camera_calibration: defaultCameraCalibration() },
+                                }, "复位相机三原色校准")
+                              }
+                            >
+                              复位
+                            </button>
+                          </div>
+                          <OpticalSlider
+                            label="阴影色调"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.shadow_tint}
+                            value={calibration.shadow_tint}
+                            hint="负值偏绿，正值偏洋红"
+                            onChange={(v) => updateCalibration({ shadow_tint: Math.round(v) }, "相机校准·阴影色调")}
+                          />
+                          <OpticalSlider
+                            label="红原色 · 色相"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.red_hue}
+                            value={calibration.red_hue}
+                            onChange={(v) => updateCalibration({ red_hue: Math.round(v) }, "相机校准·红原色色相")}
+                          />
+                          <OpticalSlider
+                            label="红原色 · 饱和度"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.red_saturation}
+                            value={calibration.red_saturation}
+                            onChange={(v) => updateCalibration({ red_saturation: Math.round(v) }, "相机校准·红原色饱和度")}
+                          />
+                          <OpticalSlider
+                            label="绿原色 · 色相"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.green_hue}
+                            value={calibration.green_hue}
+                            onChange={(v) => updateCalibration({ green_hue: Math.round(v) }, "相机校准·绿原色色相")}
+                          />
+                          <OpticalSlider
+                            label="绿原色 · 饱和度"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.green_saturation}
+                            value={calibration.green_saturation}
+                            onChange={(v) => updateCalibration({ green_saturation: Math.round(v) }, "相机校准·绿原色饱和度")}
+                          />
+                          <OpticalSlider
+                            label="蓝原色 · 色相"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.blue_hue}
+                            value={calibration.blue_hue}
+                            hint="负值往青调靠拢（经典青橙与通透肤色核心）"
+                            onChange={(v) => updateCalibration({ blue_hue: Math.round(v) }, "相机校准·蓝原色色相")}
+                          />
+                          <OpticalSlider
+                            label="蓝原色 · 饱和度"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultCal.blue_saturation}
+                            value={calibration.blue_saturation}
+                            onChange={(v) => updateCalibration({ blue_saturation: Math.round(v) }, "相机校准·蓝原色饱和度")}
+                          />
+                        </div>
+                      </details>
+
+                      <details className="edit-subdetails" open={hasLens}>
+                        <summary>镜头光学与去紫边 / 绿边（Lens）</summary>
+                        <div className="slider-stack">
+                          <div className="pro-panel-subhead">
+                            <span>单次逆映射零黑角 · 仅高反差边缘去色差</span>
+                            <button
+                              type="button"
+                              className="link-btn"
+                              disabled={!hasLens}
+                              onClick={() =>
+                                onChange({
+                                  ...recipe,
+                                  adjustments: {
+                                    ...settings,
+                                    framing: { ...settings.framing, lens_distortion: 0 },
+                                    defringe: defaultDefringe(),
+                                  },
+                                }, "复位镜头光学与去色差")
+                              }
+                            >
+                              复位
+                            </button>
+                          </div>
+                          <OpticalSlider
+                            label="镜头径向畸变"
+                            min={-100}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultSettings.framing.lens_distortion ?? 0}
+                            value={settings.framing.lens_distortion ?? 0}
+                            hint="正值校正桶形畸变，负值校正枕形畸变（自动防黑角裁剪）"
+                            onChange={(v) => updateFraming({ lens_distortion: Math.round(v) }, "镜头径向畸变")}
+                          />
+                          <OpticalSlider
+                            label="逆光去紫边"
+                            min={0}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultDef.purple_amount}
+                            value={defringe.purple_amount}
+                            hint="仅作用于逆光发丝/镜框等高对比强边缘，不误伤紫色衣物或口红"
+                            onChange={(v) => updateDefringe({ purple_amount: Math.round(v) }, "镜头·去紫边")}
+                          />
+                          {defringe.purple_amount > 0 && (
+                            <div className="defringe-hue-pair">
+                              <OpticalSlider
+                                label="紫边色相低 (°)"
+                                min={220}
+                                max={330}
+                                step={1}
+                                scale={1}
+                                suffix="°"
+                                defaultValue={defaultDef.purple_hue_low}
+                                value={defringe.purple_hue_low}
+                                onChange={(v) => updateDefringe({ purple_hue_low: Math.round(v) }, "紫边色相下界")}
+                              />
+                              <OpticalSlider
+                                label="紫边色相高 (°)"
+                                min={260}
+                                max={360}
+                                step={1}
+                                scale={1}
+                                suffix="°"
+                                defaultValue={defaultDef.purple_hue_high}
+                                value={defringe.purple_hue_high}
+                                onChange={(v) => updateDefringe({ purple_hue_high: Math.round(v) }, "紫边色相上界")}
+                              />
+                            </div>
+                          )}
+                          <OpticalSlider
+                            label="逆光去绿边"
+                            min={0}
+                            max={100}
+                            step={1}
+                            scale={1}
+                            defaultValue={defaultDef.green_amount}
+                            value={defringe.green_amount}
+                            hint="仅作用于高对比边缘青绿溢出，不误伤绿色植被"
+                            onChange={(v) => updateDefringe({ green_amount: Math.round(v) }, "镜头·去绿边")}
+                          />
+                          {defringe.green_amount > 0 && (
+                            <div className="defringe-hue-pair">
+                              <OpticalSlider
+                                label="绿边色相低 (°)"
+                                min={60}
+                                max={150}
+                                step={1}
+                                scale={1}
+                                suffix="°"
+                                defaultValue={defaultDef.green_hue_low}
+                                value={defringe.green_hue_low}
+                                onChange={(v) => updateDefringe({ green_hue_low: Math.round(v) }, "绿边色相下界")}
+                              />
+                              <OpticalSlider
+                                label="绿边色相高 (°)"
+                                min={100}
+                                max={200}
+                                step={1}
+                                scale={1}
+                                suffix="°"
+                                defaultValue={defaultDef.green_hue_high}
+                                value={defringe.green_hue_high}
+                                onChange={(v) => updateDefringe({ green_hue_high: Math.round(v) }, "绿边色相上界")}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </details>
+                    </>
+                  );
+                })()}
                 {scope === "color" && (
                   <details className="edit-subdetails">
                     <summary>去雾与暗角（Vignette & Dehaze）</summary>

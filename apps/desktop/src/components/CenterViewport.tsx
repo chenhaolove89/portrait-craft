@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
+import { isTauri } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
+  BookOpen,
   Brush,
   Columns2,
   Contrast,
   Crop,
   Eye,
+  FolderOpen,
   Hand,
   Image as ImageIcon,
   MoveHorizontal,
@@ -20,10 +25,13 @@ import {
   Zap,
 } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
+import { analyzeClippingPixels, formatSignedLab, srgbToLab } from "../services/colorMath";
+import type { ClippingStats, PixelReadout } from "../services/colorMath";
 import { parseDroppedUriList } from "../services/fileDrop";
 import { resolveBrushCanvasActive } from "../services/local";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
+import { isNetworkOrDevicePath } from "../services/recipes";
 import {
   clampPan,
   computeFitScale,
@@ -95,12 +103,19 @@ interface CenterViewportProps {
   onLocalUpdateLayer?: (layer: LocalAdjustment, commit: boolean, label: string) => void;
   wbEyedropperActive?: boolean;
   onSampleWhiteBalance?: (point: SourcePoint) => void;
+  clippingWarning?: boolean;
+  onToggleClippingWarning?: () => void;
+  referencePath?: string | null;
+  onChangeReferencePath?: (path: string | null) => void;
+  onPickRangeColor?: (rgb: [number, number, number]) => void;
+  onNotice?: (message: string) => void;
 }
 
 const VIEWS = [
   ["after", "效果"],
   ["split", "卷帘"],
   ["compare", "双屏"],
+  ["reference", "参考"],
 ] as const;
 
 export function CenterViewport({
@@ -146,6 +161,12 @@ export function CenterViewport({
   onLocalUpdateLayer,
   wbEyedropperActive = false,
   onSampleWhiteBalance,
+  clippingWarning = false,
+  onToggleClippingWarning,
+  referencePath = null,
+  onChangeReferencePath,
+  onPickRangeColor,
+  onNotice,
 }: CenterViewportProps) {
   const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
   const [wipePercent, setWipePercent] = useState(50);
@@ -155,7 +176,18 @@ export function CenterViewport({
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
   const [domDragOver, setDomDragOver] = useState(false);
+  const [refDragOver, setRefDragOver] = useState(false);
+  const [refInputOpen, setRefInputOpen] = useState(false);
+  const [refInputValue, setRefInputValue] = useState("");
+  const [refLoadError, setRefLoadError] = useState(false);
   const [paneSize, setPaneSize] = useState<ViewportSize>({ width: 900, height: 640 });
+  const [pixelReadout, setPixelReadout] = useState<PixelReadout | null>(null);
+  const [clippingStats, setClippingStats] = useState<ClippingStats | null>(null);
+  const [sampleVersion, setSampleVersion] = useState(0);
+
+  const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sampleImageDataRef = useRef<ImageData | null>(null);
+  const clippingCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
   const primaryPaneRef = useRef<HTMLDivElement | null>(null);
@@ -208,13 +240,21 @@ export function CenterViewport({
   const { tool } = repairEditor;
   const localLayer = recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId);
   const localMaskType = localLayer?.mask_type ?? "brush";
+  const localBrushRefine = Boolean(localEditorState.brushRefine && localMaskType !== "brush");
+  const colorRangePickerActive = Boolean(
+    localEditorState.colorRangePicker &&
+    localLayer &&
+    localLayer.range_mask?.mode === "color" &&
+    !cropMode &&
+    !wbEyedropperActive,
+  );
   const cropActive = Boolean(cropMode && draftFraming && onDraftFramingChange && onConfirmCrop && onCancelCrop && onResetCrop);
   const eyedropperActive = Boolean(wbEyedropperActive && !cropActive);
-  const liquifyActive = Boolean(liquifyState?.active && !cropActive && !eyedropperActive);
-  const dodgeBurnActive = Boolean(dodgeBurnState?.active && !cropActive && !eyedropperActive && !liquifyActive);
+  const liquifyActive = Boolean(liquifyState?.active && !cropActive && !eyedropperActive && !colorRangePickerActive);
+  const dodgeBurnActive = Boolean(dodgeBurnState?.active && !cropActive && !eyedropperActive && !liquifyActive && !colorRangePickerActive);
   const localActive = localEditorState.toolActive && !!localLayer && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive;
   const mask = maskForTool(tool);
-  const repairActive = tool !== null && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive;
+  const repairActive = tool !== null && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive && !colorRangePickerActive;
   const hairline = recipe.adjustments.facial_details.flyaway_removal;
   const repairCount = mask
     ? (recipe.adjustments.mask_corrections[mask]?.length ?? 0)
@@ -224,11 +264,11 @@ export function CenterViewport({
     (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive) {
-      setView("after");
+    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive || colorRangePickerActive) {
+      setView((current) => (current === "reference" ? current : "after"));
       setPanToolLocked(false);
     }
-  }, [cropActive, dodgeBurnActive, eyedropperActive, liquifyActive, localActive, tool]);
+  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, liquifyActive, localActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
   const effectiveScale = useMemo(
@@ -278,12 +318,173 @@ export function CenterViewport({
   const effectiveView = holdingBefore && basePreview ? "before" : view;
   const showingBefore = !basePreview || effectiveView === "before";
   const comparing = !!basePreview && effectiveView === "compare";
+  const referencing = effectiveView === "reference";
   const splitting = !!basePreview && effectiveView === "split";
 
   const fallbackSource = sourcePath ? getPreviewUrl(sourcePath) : null;
   const baseBeforeSrc = basePreview?.before ?? fallbackSource;
   const baseAfterSrc = basePreview?.after ?? fallbackSource;
+  const inspectedSrc = showingBefore ? baseBeforeSrc : baseAfterSrc;
   const activeRoiBox = editPreview?.full_resolution_roi ? editPreview.roi_box : null;
+  const safeReferenceUrl = useMemo(() => {
+    if (!referencePath || isNetworkOrDevicePath(referencePath)) return null;
+    return getPreviewUrl(referencePath, 1800);
+  }, [referencePath]);
+
+  useEffect(() => {
+    setRefLoadError(false);
+  }, [referencePath]);
+
+  // Decode currently inspected preview into a lightweight offscreen buffer for Lab readout & clipping warning.
+  useEffect(() => {
+    if (!inspectedSrc || typeof document === "undefined") {
+      sampleImageDataRef.current = null;
+      setClippingStats(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled) return;
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) return;
+      const maxDim = 960;
+      const scale = Math.min(1, maxDim / Math.max(nw, nh));
+      const sw = Math.max(1, Math.round(nw * scale));
+      const sh = Math.max(1, Math.round(nh * scale));
+      const canvas = sampleCanvasRef.current ?? document.createElement("canvas");
+      sampleCanvasRef.current = canvas;
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, sw, sh);
+      try {
+        sampleImageDataRef.current = ctx.getImageData(0, 0, sw, sh);
+        setSampleVersion((v) => v + 1);
+      } catch {
+        sampleImageDataRef.current = null;
+      }
+    };
+    img.src = inspectedSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedSrc]);
+
+  // Paint highlight/shadow clipping overlay canvas whenever clippingWarning or sampled image updates.
+  useEffect(() => {
+    const overlay = clippingCanvasRef.current;
+    const srcData = sampleImageDataRef.current;
+    if (!clippingWarning || !overlay || !srcData) {
+      if (overlay) {
+        const ctx = overlay.getContext("2d");
+        ctx?.clearRect(0, 0, overlay.width, overlay.height);
+      }
+      if (!clippingWarning) setClippingStats(null);
+      return;
+    }
+    overlay.width = srcData.width;
+    overlay.height = srcData.height;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    const out = ctx.createImageData(srcData.width, srcData.height);
+    const stats = analyzeClippingPixels(srcData.data, out.data);
+    ctx.putImageData(out, 0, 0);
+    setClippingStats(stats);
+  }, [clippingWarning, sampleVersion]);
+
+  const samplePixelAtNormalized = useCallback((nx: number, ny: number): PixelReadout | null => {
+    const imgData = sampleImageDataRef.current;
+    if (!imgData || imgData.width <= 0 || imgData.height <= 0) return null;
+    const px = Math.max(0, Math.min(imgData.width - 1, Math.round(nx * (imgData.width - 1))));
+    const py = Math.max(0, Math.min(imgData.height - 1, Math.round(ny * (imgData.height - 1))));
+    const offset = (py * imgData.width + px) * 4;
+    const r = imgData.data[offset];
+    const g = imgData.data[offset + 1];
+    const b = imgData.data[offset + 2];
+    return {
+      r,
+      g,
+      b,
+      lab: srgbToLab(r, g, b),
+      normX: nx,
+      normY: ny,
+    };
+  }, []);
+
+  const handleStageHoverMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = (event.clientX - rect.left) / rect.width;
+    const ny = (event.clientY - rect.top) / rect.height;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) {
+      setPixelReadout(null);
+      return;
+    }
+    setPixelReadout(samplePixelAtNormalized(nx, ny));
+  }, [samplePixelAtNormalized]);
+
+  const assignReferencePath = useCallback((rawPath: string) => {
+    const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
+    if (!cleaned) return;
+    if (isNetworkOrDevicePath(cleaned)) {
+      onNotice?.("安全策略已拦截：参考图禁止使用 UNC 网络路径或设备路径，请选择本机文件。");
+      return;
+    }
+    onChangeReferencePath?.(cleaned);
+    setRefInputOpen(false);
+    setRefInputValue("");
+  }, [onChangeReferencePath, onNotice]);
+
+  const handlePickReferenceFile = useCallback(async () => {
+    if (isTauri()) {
+      try {
+        const picked = await openDialog({
+          title: "选择对照参考样片",
+          directory: false,
+          multiple: false,
+          filters: [
+            {
+              name: "图像文件",
+              extensions: ["jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "dng", "arw", "cr2", "cr3", "nef", "raf", "orf", "rw2"],
+            },
+          ],
+        });
+        if (typeof picked === "string" && picked) {
+          assignReferencePath(picked);
+        }
+        return;
+      } catch (error) {
+        onNotice?.(error instanceof Error ? error.message : "无法打开参考样片选择窗口。");
+      }
+    }
+    setRefInputValue(referencePath ?? "");
+    setRefInputOpen(true);
+  }, [assignReferencePath, onNotice, referencePath]);
+
+  const handleReferenceDrop = useCallback((event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setRefDragOver(false);
+    const paths: string[] = [];
+    const files = Array.from(event.dataTransfer.files ?? []);
+    for (const file of files) {
+      const withPath = (file as File & { path?: string }).path;
+      if (withPath) paths.push(withPath);
+    }
+    const uriList = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
+    if (paths.length === 0 && uriList) {
+      paths.push(...parseDroppedUriList(uriList));
+    }
+    if (paths.length > 0) {
+      assignReferencePath(paths[0]);
+    } else if (files.length > 0) {
+      onNotice?.("浏览器环境不支持直接获取本地路径，请点击「输入参考路径」加载本地样片。");
+    }
+  }, [assignReferencePath, onNotice]);
 
   const dispW = Math.max(1, Math.round(framedSize[0] * effectiveScale));
   const dispH = Math.max(1, Math.round(framedSize[1] * effectiveScale));
@@ -416,17 +617,19 @@ export function CenterViewport({
   };
   const activeBrushLabel = cropActive
     ? null
-    : eyedropperActive
-      ? "白平衡吸管 · 请点击画面中性灰或白色区域"
-      : liquifyActive && liquifyState
-        ? `手工液化 · ${liquifyModeLabel[liquifyState.mode] ?? "推拉"}`
-        : dodgeBurnActive && dodgeBurnState
-          ? `中性灰 · ${dodgeBurnState.mode === "dodge" ? "减淡提亮 (Dodge)" : "加深修容 (Burn)"} · ${{ shadows: "阴影", midtones: "中间调", highlights: "高光" }[dodgeBurnState.range]}`
-          : repairActive
-            ? ({ protect: "护痣 / 护妆保护画笔（AI 免疫区）", heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
-            : localActive
-              ? `局部调整 · ${localLayer?.name ?? "图层"}`
-              : null;
+    : colorRangePickerActive
+      ? "颜色范围吸管 · 请点击画面目标颜色（如树叶绿或肤色）"
+      : eyedropperActive
+        ? "白平衡吸管 · 请点击画面中性灰或白色区域"
+        : liquifyActive && liquifyState
+          ? `手工液化 · ${liquifyModeLabel[liquifyState.mode] ?? "推拉"}`
+          : dodgeBurnActive && dodgeBurnState
+            ? `中性灰 · ${dodgeBurnState.mode === "dodge" ? "减淡提亮 (Dodge)" : "加深修容 (Burn)"} · ${{ shadows: "阴影", midtones: "中间调", highlights: "高光" }[dodgeBurnState.range]}`
+            : repairActive
+              ? ({ protect: "护痣 / 护妆保护画笔（AI 免疫区）", heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
+              : localActive
+                ? `局部调整 · ${localLayer?.name ?? "图层"}${localBrushRefine ? (localEditorState.brush.mode === "erase" ? "（笔刷扣除）" : "（笔刷加选）") : ""}`
+                : null;
 
   function renderLayerStack(kind: "before" | "after") {
     const baseSrc = kind === "before" ? baseBeforeSrc : baseAfterSrc;
@@ -471,7 +674,7 @@ export function CenterViewport({
     >
       {sourcePath ? (
         <div
-          className={`viewer-stage ${comparing ? "comparing" : ""} ${canDragPan ? "can-pan" : ""} ${isPanning ? "is-panning" : ""}`}
+          className={`viewer-stage ${comparing || referencing ? "comparing" : ""} ${canDragPan ? "can-pan" : ""} ${isPanning ? "is-panning" : ""}`}
           aria-busy={previewBusy}
         >
           {comparing && basePreview && (
@@ -490,6 +693,106 @@ export function CenterViewport({
             </div>
           )}
 
+          {referencing && (
+            <div
+              className={`viewer-pane viewer-reference-pane ${refDragOver ? "is-ref-drop" : ""}`}
+              aria-label="参考图对照面板"
+              onDragOver={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (!refDragOver) setRefDragOver(true);
+              }}
+              onDragLeave={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+                  setRefDragOver(false);
+                }
+              }}
+              onDrop={handleReferenceDrop}
+            >
+              <div className="reference-pane-bar pc-glass-l2">
+                <span className="reference-pane-title">
+                  <BookOpen size={12} aria-hidden="true" />
+                  {referencePath ? `参考样片 · ${referencePath.split(/[\\/]/).pop()}` : "参考图对照（Reference）"}
+                </span>
+                <div className="reference-pane-actions">
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    onClick={() => void handlePickReferenceFile()}
+                  >
+                    <FolderOpen size={11} aria-hidden="true" /> {referencePath ? "更换" : "选择样片"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    onClick={() => {
+                      setRefInputValue(referencePath ?? "");
+                      setRefInputOpen((open) => !open);
+                    }}
+                  >
+                    路径
+                  </button>
+                  {referencePath && (
+                    <button
+                      type="button"
+                      className="btn btn-glass btn-xs"
+                      aria-label="清除参考图"
+                      onClick={() => onChangeReferencePath?.(null)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {refInputOpen && (
+                <form
+                  className="reference-path-form pc-glass-l2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    assignReferencePath(refInputValue);
+                  }}
+                >
+                  <input
+                    type="text"
+                    aria-label="本机参考图路径"
+                    placeholder="输入本机样片路径（禁止 UNC/网络路径）…"
+                    value={refInputValue}
+                    onChange={(event) => setRefInputValue(event.target.value)}
+                    autoFocus
+                  />
+                  <button type="submit" className="btn btn-accent btn-xs">载入</button>
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => setRefInputOpen(false)}>取消</button>
+                </form>
+              )}
+
+              {safeReferenceUrl && !refLoadError ? (
+                <div className="reference-image-wrap">
+                  <img
+                    src={safeReferenceUrl}
+                    alt="参考样片"
+                    className="viewer-photo reference-photo"
+                    draggable={false}
+                    onError={() => setRefLoadError(true)}
+                  />
+                </div>
+              ) : (
+                <div className="reference-empty">
+                  <BookOpen size={24} aria-hidden="true" />
+                  <strong>{refLoadError ? "参考样片载入失败或超出安全目录" : "拖入或选择一张参考样片"}</strong>
+                  <small>左侧静态锁定参考色调，右侧实时手调三色轮 / 曲线 / HSL 追色</small>
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    onClick={() => void handlePickReferenceFile()}
+                  >
+                    <FolderOpen size={12} aria-hidden="true" /> 选择本地样片
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           <div
             className="viewer-pane viewer-pane-linked"
             onWheel={handlePaneWheel}
@@ -499,18 +802,29 @@ export function CenterViewport({
             onPointerCancel={handlePanePointerUp}
           >
             <div ref={attachPrimaryPane} className="viewer-safe-bounds" aria-hidden="true" />
-            {comparing && <span className="viewer-image-label viewer-label-after">精修 · {zoomPercent}%</span>}
+            {(comparing || referencing) && <span className="viewer-image-label viewer-label-after">当前精修 · {zoomPercent}%</span>}
             {splitting && basePreview ? (
               <div
                 ref={splitWrapRef}
                 className="preview-image-wrap viewport-canvas-stage split-curtain"
                 style={{ ...stageTransformStyle, "--wipe": `${wipePercent}%` } as CSSProperties}
                 onPointerDown={handleSplitPointerDown}
-                onPointerMove={handleSplitPointerMove}
+                onPointerMove={(event) => {
+                  handleSplitPointerMove(event);
+                  handleStageHoverMove(event);
+                }}
                 onPointerUp={handleSplitPointerUp}
                 onPointerCancel={handleSplitPointerUp}
+                onPointerLeave={() => setPixelReadout(null)}
               >
                 {renderLayerStack("after")}
+                {clippingWarning && (
+                  <canvas
+                    ref={clippingCanvasRef}
+                    className="viewer-clipping-canvas"
+                    aria-label="高光阴影剪裁警示层"
+                  />
+                )}
                 <div className="split-before-clip" aria-hidden="true">
                   {renderLayerStack("before")}
                 </div>
@@ -541,14 +855,50 @@ export function CenterViewport({
                 </div>
               </div>
             ) : (
-              <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
+              <div
+                className="preview-image-wrap viewport-canvas-stage"
+                style={stageTransformStyle}
+                onPointerMove={handleStageHoverMove}
+                onPointerLeave={() => setPixelReadout(null)}
+              >
                 {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
+                {clippingWarning && (
+                  <canvas
+                    ref={clippingCanvasRef}
+                    className="viewer-clipping-canvas"
+                    aria-label="高光阴影剪裁警示层"
+                  />
+                )}
                 {cropActive && basePreview && draftFraming && onDraftFramingChange && (
                   <CropStraightenOverlay
                     sourceSize={basePreview.source_size}
                     draftFraming={draftFraming}
                     onDraftChange={onDraftFramingChange}
+                  />
+                )}
+                {colorRangePickerActive && onPickRangeColor && (
+                  <div
+                    className="wb-eyedropper-overlay"
+                    role="button"
+                    tabIndex={0}
+                    aria-label="颜色范围蒙版吸管取色区域"
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      if (rect.width <= 0 || rect.height <= 0) return;
+                      const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+                      const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+                      const sampled = samplePixelAtNormalized(nx, ny);
+                      if (sampled) {
+                        onPickRangeColor([
+                          Math.round((sampled.r / 255) * 10000) / 10000,
+                          Math.round((sampled.g / 255) * 10000) / 10000,
+                          Math.round((sampled.b / 255) * 10000) / 10000,
+                        ]);
+                      }
+                    }}
                   />
                 )}
                 {eyedropperActive && onSampleWhiteBalance && (
@@ -577,6 +927,10 @@ export function CenterViewport({
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
+                    {!repairActive && !liquifyActive && !dodgeBurnActive && localActive && localLayer && localEditorState.showMask &&
+                      basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id && (
+                        <img src={basePreview.local_mask} alt="复合局部蒙版预览" className="clothing-mask-overlay" />
+                      )}
                     {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
                       <LiquifyCanvas
                         preview={basePreview}
@@ -597,18 +951,18 @@ export function CenterViewport({
                         suspended={effectivePanActive || isPanning}
                         onStroke={onDodgeBurnStroke}
                       />
-                    ) : !repairActive && localActive && localLayer && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
+                    ) : !repairActive && localActive && localLayer && !localBrushRefine && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
                       <LocalGradientOverlay
                         preview={basePreview}
                         framing={renderedFraming}
                         layer={localLayer}
-                        showMask={localEditorState.showMask}
+                        showMask={localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id)}
                         suspended={effectivePanActive || isPanning}
                         onUpdateLayer={onLocalUpdateLayer}
                       />
                     ) : (
                       <LocalMaskCanvas
-                        key={tool ?? localLayer?.id ?? "local"}
+                        key={tool ?? `${localLayer?.id ?? "local"}_${localBrushRefine ? "refine" : "base"}`}
                         preview={basePreview}
                         framing={renderedFraming}
                         strokes={
@@ -616,7 +970,7 @@ export function CenterViewport({
                             ? (recipe.adjustments.mask_corrections.protect ?? [])
                             : (!repairActive && localLayer?.visible ? localLayer.strokes : undefined)
                         }
-                        maskColor={tool === "protect" ? "#48d48a" : "#f0a15c"}
+                        maskColor={tool === "protect" ? "#48d48a" : "#ee6c5c"}
                         opacity={repairActive ? 1 : localLayer?.opacity}
                         brush={repairActive ? repairEditor.brush : localEditorState.brush}
                         active={resolveBrushCanvasActive({
@@ -628,8 +982,13 @@ export function CenterViewport({
                           localLayerVisible: !!localLayer?.visible,
                           localStrokeCount: localLayer?.strokes.length ?? 0,
                           localMaskType,
+                          brushRefineMode: localBrushRefine,
                         })}
-                        showMask={repairActive ? repairEditor.showMask : localEditorState.showMask}
+                        showMask={
+                          repairActive
+                            ? repairEditor.showMask
+                            : (localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer?.id))
+                        }
                         cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                         onPickSource={tool === "clone" ? onPickCloneSource : undefined}
                         label={tool === "protect" ? "AI 保护画布" : repairActive ? "手动修复画布" : "局部蒙版画布"}
@@ -670,6 +1029,43 @@ export function CenterViewport({
               </div>
             )}
           </div>
+
+          {/* ── 画布顶部悬浮像素读数仪（RGB + CIE Lab）与死白死黑警示徽标 ── */}
+          {(pixelReadout || clippingWarning) && (
+            <div className="viewer-hud-readout pc-glass-l2" role="status" aria-label="像素色彩与曝光检视仪">
+              {pixelReadout ? (
+                <div className="hud-color-metrics tnum">
+                  <span
+                    className="hud-swatch-dot"
+                    style={{ backgroundColor: `rgb(${pixelReadout.r}, ${pixelReadout.g}, ${pixelReadout.b})` }}
+                    aria-hidden="true"
+                  />
+                  <span className="hud-rgb-group">
+                    <em>R</em>{pixelReadout.r} <em>G</em>{pixelReadout.g} <em>B</em>{pixelReadout.b}
+                  </span>
+                  <span className="hud-sep" aria-hidden="true" />
+                  <span className="hud-lab-group">
+                    <em>L*</em>{pixelReadout.lab.l.toFixed(1)} <em>a*</em>{formatSignedLab(pixelReadout.lab.a)} <em>b*</em>{formatSignedLab(pixelReadout.lab.b)}
+                  </span>
+                </div>
+              ) : (
+                <div className="hud-color-metrics hud-placeholder">
+                  <span>悬停画面读取 RGB / CIE Lab</span>
+                </div>
+              )}
+              {clippingWarning && (
+                <>
+                  <span className="hud-sep" aria-hidden="true" />
+                  <span className="hud-clip-legend tnum" aria-label="高光阴影剪裁警示统计">
+                    <span className="clip-dot clip-hi" aria-hidden="true" />
+                    过曝 {clippingStats && clippingStats.totalPixels > 0 ? `${((clippingStats.highlightPixels / clippingStats.totalPixels) * 100).toFixed(1)}%` : "0.0%"}
+                    <span className="clip-dot clip-lo" aria-hidden="true" />
+                    死黑 {clippingStats && clippingStats.totalPixels > 0 ? `${((clippingStats.shadowPixels / clippingStats.totalPixels) * 100).toFixed(1)}%` : "0.0%"}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
 
           {effectivePanActive && (
             <div className="viewer-pan-hint" role="status">
@@ -786,6 +1182,17 @@ export function CenterViewport({
               >
                 <Columns2 size={13} aria-hidden="true" />
                 <span>双屏</span>
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${view === "reference" ? "accent-active" : ""}`}
+                aria-pressed={view === "reference"}
+                disabled={!sourcePath}
+                title="左侧锁定参考样片，右侧实时手调追色（Reference View）"
+                onClick={() => setView((v) => (v === "reference" ? "after" : "reference"))}
+              >
+                <BookOpen size={13} aria-hidden="true" />
+                <span>参考</span>
               </button>
               {basePreview && view !== "before" && (
                 <button
@@ -923,6 +1330,19 @@ export function CenterViewport({
                     <Pipette size={14} aria-hidden="true" />
                   </button>
                 </>
+              )}
+              {onToggleClippingWarning && (
+                <button
+                  type="button"
+                  className={`pill-btn pill-icon-btn ${clippingWarning ? "accent-active" : ""}`}
+                  aria-pressed={clippingWarning}
+                  disabled={!basePreview}
+                  title="高光过曝(红) / 阴影死黑(蓝)警示 (快捷键 J)"
+                  aria-label="高光阴影剪裁警示"
+                  onClick={onToggleClippingWarning}
+                >
+                  <AlertTriangle size={14} aria-hidden="true" />
+                </button>
               )}
               <button
                 type="button"
