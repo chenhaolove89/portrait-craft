@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import math
+import os
 import re
 import threading
 import time
@@ -1791,27 +1792,28 @@ class SmartCullService:
         paths: list[str] | None = None,
         recursive: bool = False,
         max_images: int | None = None,
-    ) -> tuple[str, list[Path]]:
-        collected: list[Path] = []
+    ) -> tuple[str, list[tuple[str, Path]]]:
+        collected: list[tuple[str, Path]] = []
         seen: set[str] = set()
         target_label = ""
 
-        def _add_file(p: Path) -> None:
-            if p.suffix.lower() not in _SUPPORTED_IMAGE:
+        def _add_file(display_path: Path) -> None:
+            if display_path.suffix.lower() not in _SUPPORTED_IMAGE:
                 return
             validated = self.path_guard.validate_readable_path(
-                p, must_exist=True, expect_dir=False
+                display_path, must_exist=True, expect_dir=False
             )
             if validated.suffix.lower() not in _SUPPORTED_IMAGE:
                 raise ValueError(f"Unsupported image format: {validated.suffix}")
-            key = str(validated)
+            display_str = str(display_path)
+            key = os.path.normcase(display_str)
             if key not in seen:
                 seen.add(key)
-                collected.append(validated)
+                collected.append((display_str, validated))
 
-        def _scan_dir(root_dir: Path) -> None:
-            stack = [root_dir]
-            visited_dirs: set[Path] = {root_dir}
+        def _scan_dir(display_root: Path, validated_root: Path) -> None:
+            stack = [display_root]
+            visited_dirs: set[Path] = {validated_root}
             discovered: list[Path] = []
             while stack:
                 current = stack.pop()
@@ -1823,7 +1825,7 @@ class SmartCullService:
                             )
                             if safe_sub not in visited_dirs:
                                 visited_dirs.add(safe_sub)
-                                stack.append(safe_sub)
+                                stack.append(entry)
                     elif entry.is_file():
                         discovered.append(entry)
             for item in sorted(discovered, key=lambda p: _natural_sort_key(p.name)):
@@ -1833,20 +1835,22 @@ class SmartCullService:
             resolved_dir = self.path_guard.validate_readable_path(
                 folder, must_exist=True, expect_dir=True
             )
-            target_label = str(resolved_dir)
-            _scan_dir(resolved_dir)
+            display_dir = Path(folder)
+            target_label = str(display_dir)
+            _scan_dir(display_dir, resolved_dir)
 
         if paths:
             for raw in paths:
                 resolved = self.path_guard.validate_readable_path(raw, must_exist=True)
+                display_raw = Path(raw)
                 if not target_label:
-                    target_label = str(resolved if resolved.is_dir() else resolved.parent)
+                    target_label = str(display_raw if resolved.is_dir() else display_raw.parent)
                 if resolved.is_dir():
-                    _scan_dir(resolved)
+                    _scan_dir(display_raw, resolved)
                 else:
                     if resolved.suffix.lower() not in _SUPPORTED_IMAGE:
                         raise ValueError(f"Unsupported image format: {resolved.suffix}")
-                    _add_file(resolved)
+                    _add_file(display_raw)
 
         if not collected:
             raise ValueError("No supported portrait image files found for smart culling.")
@@ -1854,7 +1858,11 @@ class SmartCullService:
             collected = collected[:max_images]
         return target_label, collected
 
-    async def _analyze_single_path(self, resolved: Path) -> tuple[PhotoCullAnalysis, _VisualSignature]:
+    async def _analyze_single_path(
+        self,
+        display_path: str,
+        resolved: Path,
+    ) -> tuple[PhotoCullAnalysis, _VisualSignature]:
         stat = resolved.stat()
         cache_key = (str(resolved), stat.st_mtime_ns, stat.st_size)
         with self._cache_lock:
@@ -1862,7 +1870,13 @@ class SmartCullService:
             if cached is not None:
                 self._analysis_cache.move_to_end(cache_key)
                 analysis, sig = cached
-                return analysis.model_copy(update={"cached": True}), sig
+                return analysis.model_copy(
+                    update={
+                        "path": display_path,
+                        "filename": Path(display_path).name,
+                        "cached": True,
+                    }
+                ), sig
 
         rgb, captured_at = await _decode_source_for_culling(resolved, darktable=self.darktable)
 
@@ -1870,7 +1884,7 @@ class SmartCullService:
             with self._analyzer_lock:
                 analyzer = self._get_face_analyzer()
                 return analyze_photo_array(
-                    str(resolved),
+                    display_path,
                     rgb,
                     analyzer,
                     captured_at=captured_at,
@@ -1907,10 +1921,10 @@ class SmartCullService:
         analyses: list[PhotoCullAnalysis] = []
         signatures: dict[str, _VisualSignature] = {}
         total = len(files)
-        for index, file_path in enumerate(files):
+        for index, (display_path, resolved_path) in enumerate(files):
             if progress_cb is not None:
-                progress_cb(index, total, file_path.name)
-            analysis, sig = await self._analyze_single_path(file_path)
+                progress_cb(index, total, Path(display_path).name)
+            analysis, sig = await self._analyze_single_path(display_path, resolved_path)
             analyses.append(analysis)
             signatures[analysis.path] = sig
 
@@ -1960,7 +1974,7 @@ class SmartCullService:
             status="queued",
             completed=0,
             total=len(files),
-            current_file=files[0].name if files else None,
+            current_file=Path(files[0][0]).name if files else None,
         )
         with self._jobs_lock:
             self._jobs[job_id] = status
@@ -2161,10 +2175,10 @@ class SmartCullService:
             def _validate_analyses() -> list[PhotoCullAnalysis]:
                 validated: list[PhotoCullAnalysis] = []
                 for item in analyses:
-                    resolved = self.path_guard.validate_readable_path(
+                    self.path_guard.validate_readable_path(
                         item.path, must_exist=True, expect_dir=False
                     )
-                    validated.append(item.model_copy(update={"path": str(resolved)}))
+                    validated.append(item)
                 return validated
 
             target_analyses = await asyncio.to_thread(_validate_analyses)

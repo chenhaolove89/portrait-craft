@@ -1038,3 +1038,47 @@ def test_malformed_raster_fallback_enforces_byte_budget(tmp_path: Path) -> None:
     finally:
         mp.undo()
 
+
+def test_culling_preserves_display_path_for_allowed_image_symlink(tmp_path: Path) -> None:
+    import pytest
+
+    album = tmp_path / "album"
+    originals = tmp_path / "originals"
+    album.mkdir()
+    originals.mkdir()
+
+    spec = _SyntheticFaceSpec(0.5, 0.45, 0.25, 0.40, eye_open_ratio=0.35, smile_lift=0.06)
+    tag = (60, 180, 90)
+    real_target = originals / "a.jpg"
+    alias_link = album / "alias.jpg"
+    img_arr = _tag_image(_render_portrait_scene([spec]), tag)
+    Image.fromarray(img_arr).save(real_target, quality=95)
+    alias_link.write_bytes(b"symlink-placeholder")
+
+    orig_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == alias_link:
+            return real_target
+        return orig_resolve(self, strict=strict)
+
+    analyzer = _SyntheticCullFaceAnalyzer({tag: [spec]})
+    svc = SmartCullService(
+        path_guard=PathGuard([album, originals], [tmp_path / "out"]),
+        face_analyzer=analyzer,
+    )
+    mp = pytest.MonkeyPatch()
+    mp.setattr(Path, "resolve", fake_resolve)
+    try:
+        report = asyncio.run(svc.analyze(folder=str(album)))
+        assert len(report.photos) == 1
+        assert report.photos[0].path == str(alias_link)
+        assert report.photos[0].filename == "alias.jpg"
+        assert report.groups[0].best_path == str(alias_link)
+
+        applied = asyncio.run(svc.apply_strategy(analyses=report.photos, strategy="best_per_burst"))
+        assert str(alias_link) in applied.updated
+        assert str(real_target) not in applied.updated
+    finally:
+        mp.undo()
+
