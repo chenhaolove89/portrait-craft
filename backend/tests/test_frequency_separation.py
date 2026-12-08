@@ -318,11 +318,12 @@ async def test_roi_vs_16bit_export_parity_and_psd_dual_layers(
     # Capture PSD extra_layers passed to PhotoCraftAdapter
     captured_layers: list[PsdLayerArtifact] = []
     orig_assemble = PhotoCraftAdapter.assemble_layered_psd
+    real_cli_available = container.photocraft.discover_cli() is not None
 
     async def spy_assemble(self: PhotoCraftAdapter, **kwargs: Any) -> dict[str, Any]:
         extra = kwargs.get("extra_layers") or []
         captured_layers.extend(extra)
-        if self.discover_cli() is not None:
+        if real_cli_available:
             return await orig_assemble(self, **kwargs)
         psd_out: Path = kwargs["output_psd_path"]
         psd_out.parent.mkdir(parents=True, exist_ok=True)
@@ -330,7 +331,7 @@ async def test_roi_vs_16bit_export_parity_and_psd_dual_layers(
         return {"psd_path": str(psd_out), "rpc_steps": 1, "placed_layers": len(extra)}
 
     monkeypatch.setattr(PhotoCraftAdapter, "assemble_layered_psd", spy_assemble)
-    if container.photocraft.discover_cli() is None:
+    if not real_cli_available:
         monkeypatch.setattr(container.photocraft, "discover_cli", lambda: Path("mock-photocraft-cli"))
 
     fs_settings = FrequencySeparationSettings(
