@@ -27,6 +27,7 @@ from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.core.color import (
     SRGB_ICC,
+    _adobe_rgb_to_srgb,
     _convert_opened_to_srgb,
     _open_with_fallback,
     ensure_heif_registered,
@@ -54,12 +55,26 @@ _NATURAL_NUM_RE = re.compile(r"(\d+)")
 
 # Bounded resolution / memory budgets for commercial high-megapixel & multi-face photos
 _MAX_SOURCE_IMAGE_PIXELS = 160_000_000
+_MAX_RAW_FILE_BYTES = 256 * 1024 * 1024
+_MAX_RAW_PREVIEW_BYTES = 32 * 1024 * 1024
+_RAW_SCAN_CHUNK_BYTES = 1024 * 1024
 _MAX_CULL_WORK_EDGE = 3840
 _CULL_DETECTION_MAX_EDGE = 1600
 _CULL_TINY_FACE_MAX_EDGE = 2400
 _ROI_SHARPNESS_MAX_EDGE = 480
 _CENTER_FALLBACK_MAX_EDGE = 960
 _MAX_CROP_SOURCE_CACHE_ITEMS = 4
+_MAX_CROP_SOURCE_CACHE_PIXELS = 25_000_000
+
+_ORIENTATION_TO_TRANSPOSE: dict[int, Image.Transpose] = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
 
 # MediaPipe 468/478 landmark indices for EAR, gaze, pose, and mouth expressions
 _RIGHT_EYE_6 = (33, 133, 160, 144, 158, 153)
@@ -250,92 +265,158 @@ def _orient_array(array: RGBImage, orientation: int) -> RGBImage:
     return array
 
 
+def _decode_embedded_jpeg_bytes(
+    jpeg_bytes: bytes,
+    *,
+    captured: datetime | None,
+    orientation: int,
+) -> tuple[Image.Image, datetime | None]:
+    with Image.open(BytesIO(jpeg_bytes)) as preview:
+        pw, ph = preview.size
+        if pw * ph > _MAX_SOURCE_IMAGE_PIXELS:
+            raise ValueError(
+                f"Embedded preview ({pw}x{ph}) exceeds safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
+            )
+        preview.load()
+        if captured is None:
+            ex = preview.getexif()
+            ifd = ex.get_ifd(ExifTags.IFD.Exif)
+            captured = _parse_exif_datetime(
+                ifd.get(36867) or ex.get(306),
+                ifd.get(37521),
+            )
+        img_rgb = ImageOps.exif_transpose(preview).convert("RGB")
+        if preview.getexif().get(274, 1) == 1 and orientation != 1:
+            arr = _orient_array(np.asarray(img_rgb, dtype=np.uint8), orientation)
+            img_rgb = Image.fromarray(arr, mode="RGB")
+        return img_rgb, captured
+
+
+def _scan_bounded_raw_jpeg_preview(raw_path: Path) -> Image.Image | None:
+    """Stream RAW file in fixed chunks to find the largest bounded embedded JPEG."""
+    best_img: Image.Image | None = None
+    best_area = 0
+    buf = bytearray()
+    attempts = 0
+    max_attempts = 32
+
+    def _consume_ready_candidates(*, final: bool) -> None:
+        nonlocal best_img, best_area, attempts
+        while attempts < max_attempts:
+            start = buf.find(b"\xff\xd8\xff")
+            if start < 0:
+                if final:
+                    buf.clear()
+                elif len(buf) > 3:
+                    del buf[:-3]
+                return
+            if start > 0:
+                del buf[:start]
+            if len(buf) < 25000:
+                if final:
+                    buf.clear()
+                return
+            end = buf.find(b"\xff\xd9", 25000)
+            if end < 0:
+                if len(buf) > _MAX_RAW_PREVIEW_BYTES:
+                    # Skip unbounded or malformed SOI header so scan memory stays strictly capped
+                    attempts += 1
+                    del buf[:3]
+                    continue
+                if final:
+                    attempts += 1
+                    del buf[:3]
+                    continue
+                return
+            attempts += 1
+            cand_len = end + 2
+            if cand_len <= _MAX_RAW_PREVIEW_BYTES:
+                cand = bytes(buf[:cand_len])
+                try:
+                    with Image.open(BytesIO(cand)) as cand_im:
+                        w, h = cand_im.size
+                        if w * h <= _MAX_SOURCE_IMAGE_PIXELS and w * h > best_area:
+                            cand_im.load()
+                            best_area = w * h
+                            best_img = ImageOps.exif_transpose(cand_im).convert("RGB")
+                except Exception:
+                    pass
+            del buf[:3]
+
+    with raw_path.open("rb") as fh:
+        while attempts < max_attempts:
+            chunk = fh.read(_RAW_SCAN_CHUNK_BYTES)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            _consume_ready_candidates(final=False)
+        _consume_ready_candidates(final=True)
+
+    return best_img
+
+
 def _extract_raw_preview_and_exif(
     raw_path: Path,
 ) -> tuple[Image.Image | None, datetime | None]:
-    """Read-only extraction of embedded high-res JPEG preview and EXIF capture timestamp from RAW."""
+    """Read-only bounded extraction of embedded JPEG preview and EXIF capture timestamp from RAW."""
+    file_size = raw_path.stat().st_size
+    if file_size > _MAX_RAW_FILE_BYTES:
+        raise ValueError(
+            f"RAW file {raw_path.name} ({file_size:,} bytes) exceeds safe culling size budget ({_MAX_RAW_FILE_BYTES:,} bytes)."
+        )
+
     captured: datetime | None = None
     orientation = 1
 
+    tiff_jpeg_bytes: bytes | None = None
     with contextlib.suppress(Exception), tifffile.TiffFile(raw_path) as tif:
-            best_offset: int | None = None
-            best_length = 0
-            for page_index, page in enumerate(tif.pages):
-                if page_index == 0:
-                    ori_tag = page.tags.get("Orientation")
-                    if ori_tag is not None and isinstance(ori_tag.value, int):
-                        orientation = ori_tag.value
-                    dt_tag = page.tags.get("DateTime")
-                    if dt_tag is not None:
-                        captured = _parse_exif_datetime(dt_tag.value) or captured
-                    exif_tag = page.tags.get("ExifTag")
-                    if exif_tag is not None and isinstance(exif_tag.value, dict):
-                        captured = (
-                            _parse_exif_datetime(
-                                exif_tag.value.get("DateTimeOriginal"),
-                                exif_tag.value.get("SubSecTimeOriginal"),
-                            )
-                            or _parse_exif_datetime(exif_tag.value.get("DateTimeDigitized"))
-                            or captured
+        best_offset: int | None = None
+        best_length = 0
+        for page_index, page in enumerate(tif.pages):
+            if page_index == 0:
+                ori_tag = page.tags.get("Orientation")
+                if ori_tag is not None and isinstance(ori_tag.value, int):
+                    orientation = ori_tag.value
+                dt_tag = page.tags.get("DateTime")
+                if dt_tag is not None:
+                    captured = _parse_exif_datetime(dt_tag.value) or captured
+                exif_tag = page.tags.get("ExifTag")
+                if exif_tag is not None and isinstance(exif_tag.value, dict):
+                    captured = (
+                        _parse_exif_datetime(
+                            exif_tag.value.get("DateTimeOriginal"),
+                            exif_tag.value.get("SubSecTimeOriginal"),
                         )
-                off_tag = page.tags.get("JPEGInterchangeFormat") or page.tags.get("JpgFromRawStart")
-                len_tag = page.tags.get("JPEGInterchangeFormatLength") or page.tags.get(
-                    "JpgFromRawLength"
-                )
-                if off_tag is not None and len_tag is not None:
-                    off_val = int(off_tag.value[0] if isinstance(off_tag.value, tuple) else off_tag.value)
-                    len_val = int(len_tag.value[0] if isinstance(len_tag.value, tuple) else len_tag.value)
-                    if len_val > best_length:
-                        best_offset = off_val
-                        best_length = len_val
-            if best_offset is not None and best_length > 1024:
-                with raw_path.open("rb") as fh:
-                    fh.seek(best_offset)
-                    jpeg_bytes = fh.read(best_length)
-                with Image.open(BytesIO(jpeg_bytes)) as preview:
-                    preview.load()
-                    if captured is None:
-                        ex = preview.getexif()
-                        ifd = ex.get_ifd(ExifTags.IFD.Exif)
-                        captured = _parse_exif_datetime(
-                            ifd.get(36867) or ex.get(306),
-                            ifd.get(37521),
-                        )
-                    img_rgb = ImageOps.exif_transpose(preview).convert("RGB")
-                    if preview.getexif().get(274, 1) == 1 and orientation != 1:
-                        arr = _orient_array(np.asarray(img_rgb, dtype=np.uint8), orientation)
-                        img_rgb = Image.fromarray(arr, mode="RGB")
-                    return img_rgb, captured
+                        or _parse_exif_datetime(exif_tag.value.get("DateTimeDigitized"))
+                        or captured
+                    )
+            off_tag = page.tags.get("JPEGInterchangeFormat") or page.tags.get("JpgFromRawStart")
+            len_tag = page.tags.get("JPEGInterchangeFormatLength") or page.tags.get(
+                "JpgFromRawLength"
+            )
+            if off_tag is not None and len_tag is not None:
+                off_val = int(off_tag.value[0] if isinstance(off_tag.value, tuple) else off_tag.value)
+                len_val = int(len_tag.value[0] if isinstance(len_tag.value, tuple) else len_tag.value)
+                if (
+                    1024 < len_val <= _MAX_RAW_PREVIEW_BYTES
+                    and 0 <= off_val <= file_size - len_val
+                    and len_val > best_length
+                ):
+                    best_offset = off_val
+                    best_length = len_val
+        if best_offset is not None and best_length > 1024:
+            with raw_path.open("rb") as fh:
+                fh.seek(best_offset)
+                tiff_jpeg_bytes = fh.read(best_length)
 
-    # Fallback: scan bounded embedded JPEG stream (e.g. CR3/RAF/ORF)
-    with contextlib.suppress(Exception):
-        data = raw_path.read_bytes()
-        best_img: Image.Image | None = None
-        best_area = 0
-        pos = 0
-        while True:
-            start = data.find(b"\xff\xd8\xff", pos)
-            if start < 0:
-                break
-            # Find candidate EOI after header; skip tiny thumbnails (< 25 KB)
-            search_from = start + 25000
-            end = data.find(b"\xff\xd9", search_from)
-            if end < 0:
-                pos = start + 3
-                continue
-            cand = data[start : end + 2]
-            try:
-                with Image.open(BytesIO(cand)) as cand_im:
-                    cand_im.load()
-                    w, h = cand_im.size
-                    if w * h > best_area:
-                        best_area = w * h
-                        best_img = ImageOps.exif_transpose(cand_im).convert("RGB")
-            except Exception:
-                pass
-            pos = start + 3
-        if best_img is not None:
-            return best_img, captured
+    if tiff_jpeg_bytes is not None:
+        return _decode_embedded_jpeg_bytes(
+            tiff_jpeg_bytes, captured=captured, orientation=orientation
+        )
+
+    # Streamed fallback for non-TIFF RAW containers (e.g. CR3/RAF/ORF) without whole-file read_bytes()
+    with contextlib.suppress(OSError):
+        return _scan_bounded_raw_jpeg_preview(raw_path), captured
 
     return None, captured
 
@@ -1431,6 +1512,133 @@ def compute_apply_decisions(
     )
 
 
+def _map_display_norm_box_to_raw_pixels(
+    raw_w: int,
+    raw_h: int,
+    orientation: int,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+) -> tuple[int, int, int, int]:
+    """Map display-oriented normalized box [x, y, w, h] into un-transposed pixel bounds."""
+    dx0 = _clamp01(x)
+    dy0 = _clamp01(y)
+    dx1 = _clamp01(x + w)
+    dy1 = _clamp01(y + h)
+
+    if orientation == 2:
+        rx0, ry0, rx1, ry1 = 1.0 - dx1, dy0, 1.0 - dx0, dy1
+    elif orientation == 3:
+        rx0, ry0, rx1, ry1 = 1.0 - dx1, 1.0 - dy1, 1.0 - dx0, 1.0 - dy0
+    elif orientation == 4:
+        rx0, ry0, rx1, ry1 = dx0, 1.0 - dy1, dx1, 1.0 - dy0
+    elif orientation == 5:
+        rx0, ry0, rx1, ry1 = dy0, dx0, dy1, dx1
+    elif orientation == 6:
+        rx0, ry0, rx1, ry1 = dy0, 1.0 - dx1, dy1, 1.0 - dx0
+    elif orientation == 7:
+        rx0, ry0, rx1, ry1 = 1.0 - dy1, 1.0 - dx1, 1.0 - dy0, 1.0 - dx0
+    elif orientation == 8:
+        rx0, ry0, rx1, ry1 = 1.0 - dy1, dx0, 1.0 - dy0, dx1
+    else:
+        rx0, ry0, rx1, ry1 = dx0, dy0, dx1, dy1
+
+    px0 = max(0, min(raw_w - 2, int(math.floor(rx0 * raw_w))))
+    py0 = max(0, min(raw_h - 2, int(math.floor(ry0 * raw_h))))
+    px1 = max(px0 + 2, min(raw_w, int(math.ceil(rx1 * raw_w))))
+    py1 = max(py0 + 2, min(raw_h, int(math.ceil(ry1 * raw_h))))
+    return px0, py0, px1, py1
+
+
+def _crop_native_raster_region(
+    path: Path,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+) -> Image.Image:
+    """Crop a native-resolution ROI before color conversion or downsampling."""
+    ensure_heif_registered()
+
+    def _crop_opened(opened: Image.Image) -> Image.Image:
+        raw_w, raw_h = opened.size
+        if raw_w * raw_h > _MAX_SOURCE_IMAGE_PIXELS:
+            raise ValueError(
+                f"Image dimensions ({raw_w}x{raw_h}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
+            )
+        exif = opened.getexif()
+        orientation = int(exif.get(274, 1) or 1)
+        icc = opened.info.get("icc_profile")
+        interop_r03 = False
+        if not icc:
+            with contextlib.suppress(Exception):
+                interop_r03 = exif.get_ifd(ExifTags.IFD.Interop).get(1) == "R03"
+        px0, py0, px1, py1 = _map_display_norm_box_to_raw_pixels(
+            raw_w, raw_h, orientation, x, y, w, h
+        )
+        region = opened.crop((px0, py0, px1, py1))
+        transpose_method = _ORIENTATION_TO_TRANSPOSE.get(orientation)
+        if transpose_method is not None:
+            region = region.transpose(transpose_method)
+        region.info.pop("exif", None)
+        if icc:
+            region.info["icc_profile"] = icc
+            return _convert_opened_to_srgb(region)
+        rgb_crop = region.convert("RGB")
+        if interop_r03:
+            return _adobe_rgb_to_srgb(rgb_crop)
+        return rgb_crop
+
+    try:
+        with Image.open(path) as probe:
+            return _crop_opened(probe)
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Image pixel dimensions exceed safe decompression budget.") from exc
+    except (OSError, UnidentifiedImageError):
+        fallback = _open_with_fallback(path)
+        return _crop_opened(fallback)
+
+
+def _finalize_crop_bytes(cropped: Image.Image, max_edge: int, fmt: Literal["jpeg", "webp"]) -> bytes:
+    cw, ch = cropped.size
+    if max(cw, ch) > max_edge:
+        scale = max_edge / float(max(cw, ch))
+        cropped = cropped.resize(
+            (max(1, round(cw * scale)), max(1, round(ch * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = BytesIO()
+    if fmt == "webp":
+        cropped.save(buf, format="WEBP", quality=92, icc_profile=SRGB_ICC)
+    else:
+        cropped.save(buf, format="JPEG", quality=92, icc_profile=SRGB_ICC)
+    return buf.getvalue()
+
+
+async def _decode_native_source_for_crop(
+    path: Path,
+    *,
+    darktable: DarktableAdapter | None = None,
+) -> Image.Image:
+    """Decode full-resolution source PIL image (within safe pixel limits) for loupe cropping."""
+    ext = path.suffix.lower()
+    if ext in _SUPPORTED_RAW:
+        preview, _ = _extract_raw_preview_and_exif(path)
+        if preview is not None and max(preview.size) >= 640:
+            return preview
+        if darktable is not None and darktable.discover_cli() is not None:
+            with TemporaryDirectory(prefix="portrait-craft-cull-raw-") as tmpdir:
+                out_tif = Path(tmpdir) / f"{path.stem}.tif"
+                developed = await darktable.develop_to_tiff(path, out_tif)
+                return await asyncio.to_thread(_read_bounded_raster_rgb, developed, max_edge=100_000)
+        if preview is not None:
+            return preview
+        raise ValueError(f"Unable to decode RAW preview for {path.name}")
+
+    return await asyncio.to_thread(_read_bounded_raster_rgb, path, max_edge=100_000)
+
+
 class SmartCullService:
     """Thread-safe smart culling engine with file-stat caching, eye loupe cropper, and async jobs."""
 
@@ -1744,48 +1952,59 @@ class SmartCullService:
                 self._eye_crop_cache.move_to_end(crop_key)
                 return hit
 
+        def _crop_and_encode_pil(img: Image.Image) -> bytes:
+            img_w, img_h = img.size
+            px0, py0, px1, py1 = _map_display_norm_box_to_raw_pixels(
+                img_w, img_h, 1, x, y, w, h
+            )
+            return _finalize_crop_bytes(img.crop((px0, py0, px1, py1)), max_edge, fmt)
+
         src_key = (str(resolved), stat.st_mtime_ns, stat.st_size)
         with self._cache_lock:
             source_img = self._crop_source_cache.get(src_key)
             if source_img is not None:
                 self._crop_source_cache.move_to_end(src_key)
 
-        if source_img is None:
-            rgb, _ = await _decode_source_for_culling(
-                resolved,
-                darktable=self.darktable,
-                max_edge=_MAX_CULL_WORK_EDGE,
-            )
-            source_img = Image.fromarray(rgb, mode="RGB")
-            with self._cache_lock:
-                self._crop_source_cache[src_key] = source_img
-                self._crop_source_cache.move_to_end(src_key)
-                while len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS:
-                    self._crop_source_cache.popitem(last=False)
+        if source_img is not None:
+            encoded = await asyncio.to_thread(_crop_and_encode_pil, source_img)
+        else:
+            is_raw = resolved.suffix.lower() in _SUPPORTED_RAW
+            if not is_raw:
+                # Inspect native raster dimensions first: cache modest photos (<=25MP), direct-crop huge photos
+                probe_pixels: int | None = None
+                ensure_heif_registered()
+                with contextlib.suppress(Exception), Image.open(resolved) as probe:
+                    pw, ph = probe.size
+                    if pw * ph > _MAX_SOURCE_IMAGE_PIXELS:
+                        raise ValueError(
+                            f"Image dimensions ({pw}x{ph}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
+                        )
+                    probe_pixels = pw * ph
 
-        img_w, img_h = source_img.size
-        px0 = max(0, min(img_w - 2, int(math.floor(x * img_w))))
-        py0 = max(0, min(img_h - 2, int(math.floor(y * img_h))))
-        px1 = max(px0 + 2, min(img_w, int(math.ceil((x + w) * img_w))))
-        py1 = max(py0 + 2, min(img_h, int(math.ceil((y + h) * img_h))))
+                if probe_pixels is not None and probe_pixels <= _MAX_CROP_SOURCE_CACHE_PIXELS:
+                    native_img = await _decode_native_source_for_crop(resolved, darktable=self.darktable)
+                    with self._cache_lock:
+                        self._crop_source_cache[src_key] = native_img
+                        self._crop_source_cache.move_to_end(src_key)
+                        while len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS:
+                            self._crop_source_cache.popitem(last=False)
+                    encoded = await asyncio.to_thread(_crop_and_encode_pil, native_img)
+                else:
+                    def _direct_crop() -> bytes:
+                        region = _crop_native_raster_region(resolved, x, y, w, h)
+                        return _finalize_crop_bytes(region, max_edge, fmt)
 
-        def _encode_crop() -> bytes:
-            cropped = source_img.crop((px0, py0, px1, py1))
-            cw, ch = cropped.size
-            if max(cw, ch) > max_edge:
-                scale = max_edge / float(max(cw, ch))
-                cropped = cropped.resize(
-                    (max(1, round(cw * scale)), max(1, round(ch * scale))),
-                    Image.Resampling.LANCZOS,
-                )
-            buf = BytesIO()
-            if fmt == "webp":
-                cropped.save(buf, format="WEBP", quality=92, icc_profile=SRGB_ICC)
+                    encoded = await asyncio.to_thread(_direct_crop)
             else:
-                cropped.save(buf, format="JPEG", quality=92, icc_profile=SRGB_ICC)
-            return buf.getvalue()
+                native_img = await _decode_native_source_for_crop(resolved, darktable=self.darktable)
+                if native_img.size[0] * native_img.size[1] <= _MAX_CROP_SOURCE_CACHE_PIXELS:
+                    with self._cache_lock:
+                        self._crop_source_cache[src_key] = native_img
+                        self._crop_source_cache.move_to_end(src_key)
+                        while len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS:
+                            self._crop_source_cache.popitem(last=False)
+                encoded = await asyncio.to_thread(_crop_and_encode_pil, native_img)
 
-        encoded = await asyncio.to_thread(_encode_crop)
         with self._cache_lock:
             self._eye_crop_cache[crop_key] = encoded
             self._eye_crop_cache.move_to_end(crop_key)

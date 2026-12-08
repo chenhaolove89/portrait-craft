@@ -49,6 +49,7 @@ import {
   loadCulling,
   mergePathsIntoBurstGroup,
   mergeUndoSnapshot,
+  resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
   storeCulling,
@@ -549,6 +550,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     [images, culling, cullFilter, aiByPath],
   );
   const visiblePaths = useMemo(() => filmstrip.map((image) => image.path), [filmstrip]);
+  useEffect(() => {
+    if (mode !== "library" || !visiblePaths.length) return;
+    if (!visiblePaths.includes(previewSource)) {
+      setPreviewPath(visiblePaths[0]);
+    }
+  }, [mode, previewSource, visiblePaths]);
   const selectedPaths = useMemo(() => {
     const picked = new Set(selection?.paths ?? [previewSource]);
     return new Set(visiblePaths.filter((path) => picked.has(path)));
@@ -970,7 +977,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [aiAnalyzing, images, previewSource]);
 
   const handleApplyAiStrategy = useCallback(async () => {
-    const activeAnalyses = Object.values(aiByPath).filter((p) => p.manual_best || !dismissedAiPaths.has(p.path));
+    const currentImagePaths = new Set((images ?? []).map((img) => img.path));
+    const activeAnalyses = Object.values(aiByPath).filter(
+      (p) => currentImagePaths.has(p.path) && (p.manual_best || !dismissedAiPaths.has(p.path)),
+    );
     if (!activeAnalyses.length) {
       setEditorFeedback("当前没有可应用 AI 策略的照片（已取消 AI 推荐标签的照片将保持人工判断）。");
       return;
@@ -997,7 +1007,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     } catch (error) {
       setEditorFeedback(`采纳 AI 选片建议失败：${error instanceof Error ? error.message : "请重试"}`);
     }
-  }, [aiByPath, aiStrategy, culling, dismissedAiPaths]);
+  }, [aiByPath, aiStrategy, culling, dismissedAiPaths, images]);
 
   const handleSetManualBest = useCallback((groupId: string, path: string) => {
     setManualOverrides((cur) => {
@@ -1151,7 +1161,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             setShortcutsOpen((open) => !open);
             break;
           case "flag": {
-            const targetPath = previewSource || visiblePaths[0];
+            const targetPath = resolveVisibleLibraryTarget(previewSource, visiblePaths);
             if (!targetPath) return;
             event.preventDefault();
             const cur = getCulling(culling, targetPath);
@@ -1160,7 +1170,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             break;
           }
           case "rating": {
-            const targetPath = previewSource || visiblePaths[0];
+            const targetPath = resolveVisibleLibraryTarget(previewSource, visiblePaths);
             if (!targetPath) return;
             event.preventDefault();
             const cur = getCulling(culling, targetPath);
@@ -1168,7 +1178,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             break;
           }
           case "color_label": {
-            const targetPath = previewSource || visiblePaths[0];
+            const targetPath = resolveVisibleLibraryTarget(previewSource, visiblePaths);
             if (!targetPath) return;
             event.preventDefault();
             const cur = getCulling(culling, targetPath);
@@ -1665,6 +1675,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setPreviewPath(snapshot.selected_path || snapshot.images[0].source_path);
     setDeliveryVerification(null);
     setCullFilter("all");
+    cullAbortRef.current?.abort();
+    setCullReport(null);
+    setAiUndoSnapshot(null);
+    setManualOverrides(EMPTY_MANUAL_OVERRIDES);
     setSelection(null);
     setSyncScope(null);
     replaceHistories((current) => mergeProjectHistories(current, snapshot));

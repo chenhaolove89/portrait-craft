@@ -10,6 +10,7 @@ import {
   mergePathsIntoBurstGroup,
   mergeUndoSnapshot,
   resolveBurstCompareCandidates,
+  resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
   storeCulling,
@@ -388,5 +389,19 @@ describe("photo culling", () => {
       "p2.jpg": { flag: "none", rating: 0 },
       "p3.jpg": { flag: "none", rating: 2 },
     });
+
+    // 4. Keyboard targeting restricts marking to visible paths and drops stale project analyses
+    expect(resolveVisibleLibraryTarget("p1.jpg", ["p2.jpg", "p3.jpg"])).toBe("p2.jpg");
+    expect(resolveVisibleLibraryTarget("p2.jpg", ["p2.jpg", "p3.jpg"])).toBe("p2.jpg");
+    expect(resolveVisibleLibraryTarget("p1.jpg", [])).toBe("");
+
+    const projectBView = buildEffectiveCullView(
+      [{ path: third, filename: "third.png" }],
+      overridden.groups,
+      overridden.aiByPath,
+      { ...EMPTY_MANUAL_OVERRIDES, forcedBestByGroup: { burst_long: "p6.jpg" } },
+    );
+    expect(projectBView.groups).toEqual([]);
+    expect(Object.keys(projectBView.aiByPath)).toEqual([]);
   });
 });

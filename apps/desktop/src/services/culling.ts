@@ -222,6 +222,14 @@ export function mergeUndoSnapshot(
   return merged;
 }
 
+export function resolveVisibleLibraryTarget(
+  previewSource: string,
+  visiblePaths: readonly string[],
+): string {
+  if (!visiblePaths.length) return "";
+  return visiblePaths.includes(previewSource) ? previewSource : visiblePaths[0];
+}
+
 function sliceWindowContaining<T extends { path: string }>(
   items: readonly T[],
   targetPath: string,
@@ -316,17 +324,14 @@ export function buildEffectiveCullView(
   dismissedPaths: Set<string>;
 } {
   const imagePathSet = new Set(images.map((img) => img.path));
-  let sourceGroups: BurstGroup[];
-  if (overrides.customGroups) {
-    sourceGroups = overrides.customGroups
-      .map((g) => ({ ...g, photo_paths: g.photo_paths.filter((p) => imagePathSet.has(p)) }))
-      .filter((g) => g.photo_paths.length > 0);
-  } else {
-    sourceGroups = baseGroups.map((g) => ({ ...g, photo_paths: [...g.photo_paths] }));
-  }
+  const rawGroups = overrides.customGroups ?? baseGroups;
+  const sourceGroups: BurstGroup[] = rawGroups
+    .map((g) => ({ ...g, photo_paths: g.photo_paths.filter((p) => imagePathSet.has(p)) }))
+    .filter((g) => g.photo_paths.length > 0);
 
   const nextAiByPath: Record<string, PhotoCullAnalysis> = {};
   for (const [p, analysis] of Object.entries(baseAiByPath)) {
+    if (!imagePathSet.has(p)) continue;
     nextAiByPath[p] = { ...analysis };
   }
 
@@ -334,7 +339,7 @@ export function buildEffectiveCullView(
   const dismissedPaths = new Set<string>();
 
   for (const [p, dismissed] of Object.entries(overrides.dismissedAiPaths)) {
-    if (!dismissed) continue;
+    if (!dismissed || !imagePathSet.has(p)) continue;
     dismissedPaths.add(p);
     if (nextAiByPath[p]) {
       nextAiByPath[p] = {

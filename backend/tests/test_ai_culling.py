@@ -744,3 +744,113 @@ def test_culling_high_res_multi_face_bounded_memory_and_decode_budget(tmp_path: 
     finally:
         mp2.undo()
 
+
+def test_eye_crop_preserves_native_resolution_and_exif_orientation(tmp_path: Path) -> None:
+    import pytest
+
+    from portrait_craft.culling import ai_cull
+
+    # Create a 5000x3200 (>3840) image where one 320x320 crop holds sharp bright vertical stripes
+    # (which disappear into flat gray if pre-downsampled before cropping) and force direct crop path.
+    w, h = 5000, 3200
+    arr = np.full((h, w, 3), 30, dtype=np.uint8)
+    # Place 2px-period sharp zebra stripes in normalized region x=[0.40, 0.464], y=[0.30, 0.40] (320x320 px)
+    x0, x1 = int(0.40 * w), int(0.464 * w)
+    y0, y1 = int(0.30 * h), int(0.40 * h)
+    arr[y0:y1, x0:x1] = 20
+    arr[y0:y1, x0:x1:2] = 245
+
+    native_png = tmp_path / "native_5000.png"
+    Image.fromarray(arr, mode="RGB").save(native_png)
+
+    # Also write an EXIF orientation=6 rotated JPEG (stored 400x800 -> displays as 800x400) with bright green quadrant
+    disp_arr = np.full((400, 800, 3), (20, 40, 180), dtype=np.uint8)
+    # Bright green block strictly inside display normalized box [0.1, 0.1, 0.2, 0.2] -> pixels (80..240, 40..120)
+    disp_arr[40:120, 80:240] = (20, 235, 30)
+    # Store rotated by +90 deg CCW (ROTATE_90) and mark EXIF Orientation=6 (clockwise 90 deg needed to restore display)
+    stored_for_orient6 = Image.fromarray(disp_arr, mode="RGB").transpose(Image.Transpose.ROTATE_90)
+    exif_o6 = Image.Exif()
+    exif_o6[274] = 6
+    orient_jpg = tmp_path / "orient6.jpg"
+    stored_for_orient6.save(orient_jpg, format="JPEG", quality=95, exif=exif_o6)
+
+    service = SmartCullService(path_guard=PathGuard([tmp_path], [tmp_path]))
+    mp = pytest.MonkeyPatch()
+    # Force non-cached direct crop path on native_5000 without needing an >25MP file on disk
+    mp.setattr(ai_cull, "_MAX_CROP_SOURCE_CACHE_PIXELS", 1_000_000)
+    try:
+        crop_bytes = asyncio.run(
+            service.render_eye_crop(
+                str(native_png),
+                x=0.40,
+                y=0.30,
+                w=0.064,
+                h=0.10,
+                max_edge=360,
+                fmt="jpeg",
+            )
+        )
+        with Image.open(BytesIO(crop_bytes)) as out_im:
+            out_arr = np.asarray(out_im.convert("L"))
+            # Native pre-crop retains high contrast zebra peaks; pre-downsampled source would crush std below 20
+            assert out_im.size == (320, 320)
+            assert float(np.std(out_arr)) > 55.0
+        # Huge direct-cropped photo must not reside in _crop_source_cache
+        assert not service._crop_source_cache
+
+        orient_bytes = asyncio.run(
+            service.render_eye_crop(
+                str(orient_jpg),
+                x=0.10,
+                y=0.10,
+                w=0.20,
+                h=0.20,
+                max_edge=300,
+                fmt="jpeg",
+            )
+        )
+        with Image.open(BytesIO(orient_bytes)) as orient_im:
+            o_arr = np.asarray(orient_im)
+            # Must hit the bright green quadrant rather than blue background
+            assert float(np.mean(o_arr[:, :, 1])) > 190.0
+            assert float(np.mean(o_arr[:, :, 2])) < 60.0
+    finally:
+        mp.undo()
+
+
+def test_raw_fallback_preview_scan_is_size_bounded(tmp_path: Path) -> None:
+    import pytest
+
+    from portrait_craft.culling import ai_cull
+
+    # Create a non-TIFF container (.cr3) containing malformed SOI noise + a >25KB valid embedded JPEG
+    jpg_buf = BytesIO()
+    noise_rgb = np.random.default_rng(7).integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    Image.fromarray(noise_rgb, mode="RGB").save(jpg_buf, format="JPEG", quality=92)
+    valid_jpeg = jpg_buf.getvalue()
+    assert len(valid_jpeg) > 25000
+
+    cr3_path = tmp_path / "sample.cr3"
+    # Malformed huge SOI prefix (> chunk size) followed by valid embedded preview JPEG
+    cr3_path.write_bytes(b"ftypcrx " + b"\xff\xd8\xff" + (b"\x00" * 70_000) + valid_jpeg + b"\x00" * 4096)
+
+    mp = pytest.MonkeyPatch()
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("unbounded read_bytes() must not be called on RAW files")
+
+    mp.setattr(Path, "read_bytes", _forbid_read_bytes)
+    mp.setattr(ai_cull, "_RAW_SCAN_CHUNK_BYTES", 16 * 1024)
+    mp.setattr(ai_cull, "_MAX_RAW_PREVIEW_BYTES", 512 * 1024)
+    try:
+        preview, _captured = ai_cull._extract_raw_preview_and_exif(cr3_path)
+        assert preview is not None
+        assert preview.size == (640, 480)
+
+        # Oversized RAW beyond file budget fails cleanly before reading contents
+        mp.setattr(ai_cull, "_MAX_RAW_FILE_BYTES", 4096)
+        with pytest.raises(ValueError, match="safe culling size budget"):
+            ai_cull._extract_raw_preview_and_exif(cr3_path)
+    finally:
+        mp.undo()
+
