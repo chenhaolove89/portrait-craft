@@ -159,8 +159,13 @@ class JobManager:
             or edits.mask_corrections.hairline
             or edits.mask_corrections.protect
             or edits.dodge_burn_strokes
+            or edits.frequency_separation.low_strokes
+            or edits.frequency_separation.high_strokes
         ):
-            raise ValueError("Individual repairs, dodge/burn, and mask corrections require a recipe for each photo.")
+            raise ValueError(
+                "Individual repairs, dodge/burn, frequency separation, and mask corrections "
+                "require a recipe for each photo."
+            )
         color_match = await self._prepare_color_match(request.color_match)
 
         return self._enqueue(

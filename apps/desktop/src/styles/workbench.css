@@ -4096,6 +4096,176 @@
   gap: 5px;
 }
 
+/* ── P2 Manual Tooling: Frequency Separation Dual-Layer Canvas & Controls ── */
+
+.freq-sep-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 6;
+  pointer-events: none;
+}
+
+.freq-sep-canvas.active {
+  pointer-events: auto;
+  cursor: none;
+}
+
+.freq-sep-cursor {
+  position: absolute;
+  z-index: 7;
+  pointer-events: none;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid rgba(214, 184, 141, 0.92);
+  box-shadow: 0 0 0 1px rgba(13, 14, 16, 0.78), inset 0 0 12px rgba(214, 184, 141, 0.14);
+}
+
+.freq-sep-cursor.layer-high {
+  border-color: rgba(212, 224, 240, 0.94);
+  box-shadow: 0 0 0 1px rgba(13, 14, 16, 0.84), inset 0 0 10px rgba(188, 214, 242, 0.22);
+}
+
+.freq-sep-cursor-tag {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: rgba(244, 245, 248, 0.92);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+  line-height: 1;
+}
+
+.freq-sep-source-reticle {
+  position: absolute;
+  z-index: 8;
+  width: 22px;
+  height: 22px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  border-radius: 50%;
+  border: 1.5px solid rgba(214, 184, 141, 0.95);
+  box-shadow: 0 0 0 1px rgba(13, 14, 16, 0.86), 0 0 10px rgba(214, 184, 141, 0.36);
+}
+
+.freq-sep-source-reticle.is-high {
+  border-color: rgba(232, 238, 246, 0.96);
+  box-shadow: 0 0 0 1px rgba(13, 14, 16, 0.9), 0 0 10px rgba(214, 184, 141, 0.42);
+}
+
+.freq-sep-source-reticle .reticle-h,
+.freq-sep-source-reticle .reticle-v {
+  position: absolute;
+  background: rgba(214, 184, 141, 0.96);
+  box-shadow: 0 0 2px rgba(13, 14, 16, 0.95);
+}
+
+.freq-sep-source-reticle .reticle-h {
+  left: -4px;
+  right: -4px;
+  top: 50%;
+  height: 1.5px;
+  transform: translateY(-50%);
+}
+
+.freq-sep-source-reticle .reticle-v {
+  top: -4px;
+  bottom: -4px;
+  left: 50%;
+  width: 1.5px;
+  transform: translateX(-50%);
+}
+
+.freq-sep-source-reticle .reticle-tag {
+  position: absolute;
+  left: 16px;
+  top: -12px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 600;
+  color: var(--pc-text-primary);
+  background: rgba(19, 20, 23, 0.88);
+  border: 1px solid rgba(214, 184, 141, 0.45);
+  line-height: 1.2;
+}
+
+.freq-sep-controls {
+  display: grid;
+  gap: 9px;
+}
+
+.freq-sep-block {
+  display: grid;
+  gap: 5px;
+}
+
+.freq-sep-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.freq-sep-sublabel {
+  font-size: 11px;
+  color: var(--pc-text-muted);
+  letter-spacing: 0.01em;
+}
+
+.freq-sep-radius-chip {
+  font-size: 11px;
+  color: var(--pc-accent);
+  background: var(--pc-accent-soft);
+  border: 1px solid var(--pc-accent-border);
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+
+.freq-sep-tool-tabs button,
+.freq-sep-solo-tabs button,
+.freq-sep-method-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.freq-sep-tip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--pc-radius-ctrl);
+  background: var(--pc-card-bg);
+  border: 1px solid var(--pc-card-border);
+  color: var(--pc-text-secondary);
+}
+
+.freq-sep-actions {
+  flex-wrap: wrap;
+}
+
+.pill-solo-reset-btn {
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--pc-accent-border);
+  background: var(--pc-accent-soft);
+  color: var(--pc-accent-bright);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background var(--pc-dur-fast) var(--pc-ease-out);
+}
+
+.pill-solo-reset-btn:hover {
+  background: rgba(214, 184, 141, 0.24);
+}
+
 .repair-tool-tabs {
   flex-wrap: wrap;
 }

@@ -620,6 +620,7 @@ def create_app(
                 color_match_settings=request.color_match,
                 crop_rect=request.crop_rect,
                 full_resolution_roi=request.full_resolution_roi,
+                freq_sep_view=request.freq_sep_view,
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc

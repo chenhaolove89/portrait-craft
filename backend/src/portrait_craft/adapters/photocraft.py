@@ -25,6 +25,8 @@ _PHOTOCRAFT_BLEND_MODES: dict[str, str] = {
     "multiply": "Multiply",
     "screen": "Screen",
     "overlay": "Overlay",
+    "linear light": "LinearLight",
+    "linearlight": "LinearLight",
     "luminosity": "Luminosity",
     "color": "Color",
 }

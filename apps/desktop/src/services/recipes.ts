@@ -14,6 +14,9 @@ import type {
   FaceRetouchOverrides,
   FacialDetailSettings,
   FilenameTemplate,
+  FreqSepHighStroke,
+  FreqSepLowStroke,
+  FrequencySeparationSettings,
   LipstickShade,
   ManualLiquifyStroke,
   PresetConfig,
@@ -266,6 +269,101 @@ function normalizeDodgeBurnStrokes(value: unknown): DodgeBurnStroke[] {
       points: points.map((p): SourcePoint => [p[0], p[1]]),
     }];
   }).slice(0, 128);
+}
+
+function isUnitPoint(pt: unknown): pt is SourcePoint {
+  return (
+    Array.isArray(pt) &&
+    pt.length === 2 &&
+    typeof pt[0] === "number" &&
+    Number.isFinite(pt[0]) &&
+    pt[0] >= 0 &&
+    pt[0] <= 1 &&
+    typeof pt[1] === "number" &&
+    Number.isFinite(pt[1]) &&
+    pt[1] >= 0 &&
+    pt[1] <= 1
+  );
+}
+
+export function defaultFrequencySeparation(): FrequencySeparationSettings {
+  return {
+    method: "median_bilateral",
+    split_radius: 0.008,
+    radius_px: null,
+    low_strokes: [],
+    high_strokes: [],
+  };
+}
+
+function normalizeFrequencySeparation(value: unknown): FrequencySeparationSettings {
+  const base = defaultFrequencySeparation();
+  const rec = record(value);
+  if (!rec) return base;
+  const method = rec.method === "gaussian" ? "gaussian" : "median_bilateral";
+  const split_radius = typeof rec.split_radius === "number" && Number.isFinite(rec.split_radius)
+    ? Math.max(0.002, Math.min(0.025, rec.split_radius))
+    : base.split_radius;
+  const radius_px = typeof rec.radius_px === "number" && Number.isFinite(rec.radius_px)
+    ? Math.max(2, Math.min(24, rec.radius_px))
+    : null;
+  const low_strokes: FreqSepLowStroke[] = Array.isArray(rec.low_strokes)
+    ? rec.low_strokes.flatMap((item): FreqSepLowStroke[] => {
+      const s = record(item);
+      if (!s || !Array.isArray(s.points) || s.points.length < 1 || s.points.length > 256) return [];
+      const points = s.points.filter(isUnitPoint);
+      if (!points.length || points.length !== s.points.length) return [];
+      const radius = typeof s.radius === "number" && Number.isFinite(s.radius)
+        ? Math.max(0.002, Math.min(0.35, s.radius))
+        : 0.045;
+      const feather = typeof s.feather === "number" && Number.isFinite(s.feather)
+        ? Math.max(0, Math.min(1, s.feather))
+        : 0.72;
+      const flow = typeof s.flow === "number" && Number.isFinite(s.flow)
+        ? Math.max(0.001, Math.min(1, s.flow))
+        : 0.45;
+      const sample_point = isUnitPoint(s.sample_point)
+        ? ([s.sample_point[0], s.sample_point[1]] as SourcePoint)
+        : null;
+      return [{
+        mode: s.mode === "low_sample_paint" ? "low_sample_paint" : "mixer_smooth",
+        radius,
+        feather,
+        flow,
+        sample_point,
+        points: points.map((p): SourcePoint => [p[0], p[1]]),
+      }];
+    }).slice(0, 128)
+    : [];
+  const high_strokes: FreqSepHighStroke[] = Array.isArray(rec.high_strokes)
+    ? rec.high_strokes.flatMap((item): FreqSepHighStroke[] => {
+      const s = record(item);
+      if (!s || !Array.isArray(s.points) || s.points.length < 1 || s.points.length > 256) return [];
+      const points = s.points.filter(isUnitPoint);
+      if (!points.length || points.length !== s.points.length) return [];
+      const mode = s.mode === "high_clone" ? "high_clone" : "high_heal";
+      const source = isUnitPoint(s.source) ? ([s.source[0], s.source[1]] as SourcePoint) : null;
+      if (mode === "high_clone" && !source) return [];
+      const radius = typeof s.radius === "number" && Number.isFinite(s.radius)
+        ? Math.max(0.002, Math.min(0.25, s.radius))
+        : 0.018;
+      const feather = typeof s.feather === "number" && Number.isFinite(s.feather)
+        ? Math.max(0, Math.min(1, s.feather))
+        : 0.45;
+      const flow = typeof s.flow === "number" && Number.isFinite(s.flow)
+        ? Math.max(0.001, Math.min(1, s.flow))
+        : 0.85;
+      return [{
+        mode,
+        radius,
+        feather,
+        flow,
+        source,
+        points: points.map((p): SourcePoint => [p[0], p[1]]),
+      }];
+    }).slice(0, 128)
+    : [];
+  return { method, split_radius, radius_px, low_strokes, high_strokes };
 }
 
 function normalizeFreezeStrokes(value: unknown): BrushStroke[] {
@@ -524,6 +622,7 @@ function neutralEdits(): EditSettings {
     repairs: [],
     mask_corrections: { skin: [], hairline: [], protect: [] },
     dodge_burn_strokes: [],
+    frequency_separation: defaultFrequencySeparation(),
     liquify_strokes: [],
     liquify_freeze_strokes: [],
   };
@@ -664,6 +763,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
         protect: normalizeFreezeStrokes(recipe.adjustments.mask_corrections?.protect),
       },
       dodge_burn_strokes: normalizeDodgeBurnStrokes(recipe.adjustments.dodge_burn_strokes),
+      frequency_separation: normalizeFrequencySeparation(recipe.adjustments.frequency_separation),
       liquify_strokes: normalizeManualLiquifyStrokes(recipe.adjustments.liquify_strokes),
       liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
     },

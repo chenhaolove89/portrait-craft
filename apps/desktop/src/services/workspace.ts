@@ -204,19 +204,34 @@ function isDefaultDefringe(value: WorkbenchRecipe["adjustments"]["defringe"]): b
   return value.purple_amount === 0 && value.green_amount === 0;
 }
 
+function isDefaultFrequencySeparation(value: WorkbenchRecipe["adjustments"]["frequency_separation"]): boolean {
+  if (!value) return true;
+  return (
+    value.method === "median_bilateral" &&
+    value.split_radius === 0.008 &&
+    (value.radius_px === null || value.radius_px === undefined) &&
+    value.low_strokes.length === 0 &&
+    value.high_strokes.length === 0
+  );
+}
+
 function compactRecipeForStorage(recipe: WorkbenchRecipe): WorkbenchRecipe {
   const dropRelight = isDefaultRelight(recipe.adjustments.relight);
   const dropRestore = isDefaultRestore(recipe.adjustments.restore);
   const dropGrading = isDefaultColorGrading(recipe.adjustments.color_grading);
   const dropCalibration = isDefaultCameraCalibration(recipe.adjustments.camera_calibration);
   const dropDefringe = isDefaultDefringe(recipe.adjustments.defringe);
-  if (!dropRelight && !dropRestore && !dropGrading && !dropCalibration && !dropDefringe) return recipe;
+  const dropFreqSep = isDefaultFrequencySeparation(recipe.adjustments.frequency_separation);
+  if (!dropRelight && !dropRestore && !dropGrading && !dropCalibration && !dropDefringe && !dropFreqSep) {
+    return recipe;
+  }
   const adjustments = { ...recipe.adjustments };
   if (dropRelight) delete adjustments.relight;
   if (dropRestore) delete adjustments.restore;
   if (dropGrading) delete adjustments.color_grading;
   if (dropCalibration) delete adjustments.camera_calibration;
   if (dropDefringe) delete adjustments.defringe;
+  if (dropFreqSep) delete adjustments.frequency_separation;
   return { ...recipe, adjustments };
 }
 

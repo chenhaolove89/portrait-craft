@@ -37,7 +37,7 @@ from portrait_craft.compute.local_provider import (
     _underarm_cleanup_requested,
 )
 from portrait_craft.core.color import SRGB_ICC, read_srgb, read_srgb_thumbnail
-from portrait_craft.core.edit_settings import ColorAdjustments, PortraitMask
+from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.luts import CubeLUT, LutLibrary
 from portrait_craft.core.models import (
@@ -85,6 +85,16 @@ from portrait_craft.retouch.color_match import (
 )
 from portrait_craft.retouch.engine import MaskPreview, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.freq_sep import (
+    FrequencySeparationResult,
+    apply_frequency_separation,
+    apply_high_freq_strokes,
+    apply_low_freq_strokes,
+    estimate_freq_sep_roi_halo,
+    freq_sep_has_strokes,
+    resolve_split_radius_px,
+    split_frequency_layers,
+)
 from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.identity import (
     cluster_session_identities,
@@ -607,7 +617,12 @@ def _resolve_framed_roi(
     return fx0, fy0, fx1, fy1
 
 
-def _roi_halo_pixels(preset: PresetConfig, source_size: tuple[int, int]) -> int:
+def _roi_halo_pixels(
+    preset: PresetConfig,
+    source_size: tuple[int, int],
+    *,
+    freq_sep_view: FreqSepSoloView = "composite",
+) -> int:
     w, h = source_size
     halo = 0
     if preset.adjustments.background_blur > 0:
@@ -626,6 +641,13 @@ def _roi_halo_pixels(preset: PresetConfig, source_size: tuple[int, int]) -> int:
         halo = max(halo, min(80, max(24, int(math.ceil(min(w, h) * 0.02)))))
     if preset.adjustments.liquify_strokes:
         halo = max(halo, estimate_liquify_roi_halo(preset.adjustments.liquify_strokes, source_size))
+    fs_halo = estimate_freq_sep_roi_halo(
+        preset.adjustments.frequency_separation,
+        source_size,
+        solo_view=freq_sep_view,
+    )
+    if fs_halo > 0:
+        halo = max(halo, fs_halo)
     return min(480, halo)
 
 
@@ -1075,6 +1097,7 @@ class RetouchPipeline:
         color_match_settings: ColorMatchSettings | None = None,
         crop_rect: PreviewCropRect | None = None,
         full_resolution_roi: bool = False,
+        freq_sep_view: FreqSepSoloView = "composite",
     ) -> PreviewRender:
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
@@ -1087,6 +1110,7 @@ class RetouchPipeline:
                 portrait_mask=portrait_mask,
                 color_match=prepared_color_match,
                 crop_rect=crop_rect,
+                freq_sep_view=freq_sep_view,
             )
 
         entry = await self._get_or_build_preview_entry(source)
@@ -1223,6 +1247,15 @@ class RetouchPipeline:
                 inpainter=self.local_compute.inpainter,
             )
         )
+        if freq_sep_has_strokes(preset.adjustments.frequency_separation) or freq_sep_view != "composite":
+            fs_fit = apply_frequency_separation(
+                edited.rgb,
+                preset.adjustments.frequency_separation,
+                solo_view=freq_sep_view,
+                full_size=before.size,
+                origin=(0, 0),
+            )
+            edited = WorkingImage(fs_fit.image)
         frame = Frame.create(before.size, preset.adjustments.framing)
         native_frame = Frame.create(entry.native_size, preset.adjustments.framing)
         framed_before = frame.apply(view)
@@ -1240,7 +1273,7 @@ class RetouchPipeline:
                 )
         diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
         framed_after = edited.framed(frame)
-        if abs(preset.adjustments.vignette_amount) > 1e-4:
+        if freq_sep_view == "composite" and abs(preset.adjustments.vignette_amount) > 1e-4:
             framed_after = WorkingImage(
                 apply_vignette(
                     framed_after.rgb,
@@ -1301,6 +1334,7 @@ class RetouchPipeline:
         portrait_mask: PortraitMask | None = None,
         color_match: PreparedColorMatch | None = None,
         crop_rect: PreviewCropRect | None = None,
+        freq_sep_view: FreqSepSoloView = "composite",
     ) -> PreviewRender:
         entry = await self._get_or_build_fullres_entry(source)
         native_size = entry.before.size
@@ -1310,7 +1344,7 @@ class RetouchPipeline:
         roi_box = (fx0, fy0, fx1 - fx0, fy1 - fy0)
 
         sx0, sy0, sx1, sy1 = frame.unmap_framed_box((fx0, fy0, fx1, fy1))
-        halo = _roi_halo_pixels(preset, native_size)
+        halo = _roi_halo_pixels(preset, native_size, freq_sep_view=freq_sep_view)
         w, h = native_size
         cx0 = max(0, sx0 - halo)
         cy0 = max(0, sy0 - halo)
@@ -1714,12 +1748,92 @@ class RetouchPipeline:
             )
         )
 
+        fs_settings = preset.adjustments.frequency_separation
+        if freq_sep_has_strokes(fs_settings) or freq_sep_view != "composite":
+            fs_radius_px = resolve_split_radius_px(fs_settings, native_size)
+            fs_split_pad = max(32, int(math.ceil(fs_radius_px * 3.5)) + 20)
+            fs_low_cache: dict[tuple[tuple[int, int, int, int], int], NDArray[np.float32]] = {}
+            fs_high_cache: dict[tuple[tuple[int, int, int, int], int], NDArray[np.float32]] = {}
+
+            def _render_repaired_box(req_box: tuple[int, int, int, int]) -> NDArray[np.float32]:
+                rx0, ry0, rx1, ry1 = req_box
+                box_rgb = _render_adjusted_box(req_box, use_cache=False)
+                if preset.adjustments.repairs:
+                    box_rgb = apply_repairs(
+                        box_rgb,
+                        preset.adjustments.repairs,
+                        inpainter=self.local_compute.inpainter,
+                        full_size=native_size,
+                        origin=(rx0, ry0),
+                        sample_provider=_sample_clone_region,
+                    )
+                return box_rgb
+
+            def _sample_fs_low(src_box: tuple[int, int, int, int], stroke_index: int) -> NDArray[np.float32]:
+                cache_key = (src_box, stroke_index)
+                cached = fs_low_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                ax0, ay0, ax1, ay1 = src_box
+                pad = max(fs_split_pad, halo)
+                ex0, ey0 = max(0, ax0 - pad), max(0, ay0 - pad)
+                ex1, ey1 = min(w, ax1 + pad), min(h, ay1 + pad)
+                repaired_patch = _render_repaired_box((ex0, ey0, ex1, ey1))
+                low_patch, _ = split_frequency_layers(repaired_patch, fs_radius_px, method=fs_settings.method)
+                prior_low = fs_settings.low_strokes[:stroke_index]
+                if prior_low:
+                    low_patch = apply_low_freq_strokes(
+                        low_patch,
+                        prior_low,
+                        full_size=native_size,
+                        origin=(ex0, ey0),
+                        low_provider=lambda sub_box, sub_idx: _sample_fs_low(sub_box, sub_idx),
+                    )
+                res = np.ascontiguousarray(low_patch[ay0 - ey0 : ay1 - ey0, ax0 - ex0 : ax1 - ex0])
+                fs_low_cache[cache_key] = res
+                return res
+
+            def _sample_fs_high(src_box: tuple[int, int, int, int], stroke_index: int) -> NDArray[np.float32]:
+                cache_key = (src_box, stroke_index)
+                cached = fs_high_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+                ax0, ay0, ax1, ay1 = src_box
+                pad = max(fs_split_pad, halo)
+                ex0, ey0 = max(0, ax0 - pad), max(0, ay0 - pad)
+                ex1, ey1 = min(w, ax1 + pad), min(h, ay1 + pad)
+                repaired_patch = _render_repaired_box((ex0, ey0, ex1, ey1))
+                _, high_patch = split_frequency_layers(repaired_patch, fs_radius_px, method=fs_settings.method)
+                prior_high = fs_settings.high_strokes[:stroke_index]
+                if prior_high:
+                    high_patch = apply_high_freq_strokes(
+                        high_patch,
+                        prior_high,
+                        full_size=native_size,
+                        origin=(ex0, ey0),
+                        high_provider=lambda sub_box, sub_idx: _sample_fs_high(sub_box, sub_idx),
+                    )
+                res = np.ascontiguousarray(high_patch[ay0 - ey0 : ay1 - ey0, ax0 - ex0 : ax1 - ex0])
+                fs_high_cache[cache_key] = res
+                return res
+
+            fs_roi = apply_frequency_separation(
+                adjusted.rgb,
+                fs_settings,
+                solo_view=freq_sep_view,
+                full_size=native_size,
+                origin=(cx0, cy0),
+                low_provider=_sample_fs_low,
+                high_provider=_sample_fs_high,
+            )
+            adjusted = WorkingImage(fs_roi.image)
+
         inner_after = WorkingImage(
             np.ascontiguousarray(adjusted.rgb[sy0 - cy0:sy1 - cy0, sx0 - cx0:sx1 - cx0]),
         )
         inner_before = WorkingImage(np.ascontiguousarray(entry.before.rgb[sy0:sy1, sx0:sx1]))
         framed_after = inner_after.framed_roi(frame, (fx0, fy0, fx1, fy1), (sx0, sy0, sx1, sy1))
-        if abs(preset.adjustments.vignette_amount) > 1e-4:
+        if freq_sep_view == "composite" and abs(preset.adjustments.vignette_amount) > 1e-4:
             framed_after = WorkingImage(
                 apply_vignette(
                     framed_after.rgb,
@@ -2348,6 +2462,43 @@ class RetouchPipeline:
                 kind="retouch_detail",
                 notes=f"{len(preset.adjustments.repairs)} source-space repair strokes",
             ))
+        freq_sep_result: FrequencySeparationResult | None = None
+        fs_settings = preset.adjustments.frequency_separation
+        if freq_sep_has_strokes(fs_settings):
+            freq_sep_result = apply_frequency_separation(
+                graded_image.rgb,
+                fs_settings,
+                solo_view="composite",
+                full_size=base_image.size,
+                origin=(0, 0),
+            )
+            graded_image = WorkingImage(freq_sep_result.image)
+            layers.append(
+                LayerPlan(
+                    name="Frequency Separation - Low (光影层)",
+                    kind="frequency_separation",
+                    blend_mode="Normal",
+                    opacity=1.0,
+                    visible=True,
+                    notes=(
+                        f"{fs_settings.method} split (r={resolve_split_radius_px(fs_settings, base_image.size):.1f}px), "
+                        f"{len(fs_settings.low_strokes)} low-frequency strokes"
+                    ),
+                )
+            )
+            layers.append(
+                LayerPlan(
+                    name="Frequency Separation - High (纹理层)",
+                    kind="frequency_separation",
+                    blend_mode="Linear Light",
+                    opacity=1.0,
+                    visible=True,
+                    notes=(
+                        f"50%-gray Linear Light texture layer, "
+                        f"{len(fs_settings.high_strokes)} high-frequency strokes"
+                    ),
+                )
+            )
         frame = Frame.create(base_image.size, preset.adjustments.framing)
         if clothing_results is not None and (
             not clothing_results
@@ -2455,6 +2606,33 @@ class RetouchPipeline:
                             blend_mode="SoftLight",
                             opacity=1.0,
                             visible=False,
+                        )
+                    )
+                if freq_sep_result is not None:
+                    fs_low_png = work_dir / f"{stem}_freq_sep_low.png"
+                    fs_high_png = work_dir / f"{stem}_freq_sep_high.png"
+                    frame.apply(Image.fromarray(freq_sep_result.psd_low_u8(), mode="RGB")).save(
+                        fs_low_png, format="PNG", icc_profile=SRGB_ICC,
+                    )
+                    frame.apply(Image.fromarray(freq_sep_result.psd_high_u8(), mode="RGB")).save(
+                        fs_high_png, format="PNG", icc_profile=SRGB_ICC,
+                    )
+                    stage_artifacts.append(
+                        PsdLayerArtifact(
+                            path=fs_low_png,
+                            name="Frequency Separation - Low (光影层)",
+                            blend_mode="Normal",
+                            opacity=1.0,
+                            visible=True,
+                        )
+                    )
+                    stage_artifacts.append(
+                        PsdLayerArtifact(
+                            path=fs_high_png,
+                            name="Frequency Separation - High (纹理层)",
+                            blend_mode="LinearLight",
+                            opacity=1.0,
+                            visible=True,
                         )
                     )
                 stage_artifacts.append(

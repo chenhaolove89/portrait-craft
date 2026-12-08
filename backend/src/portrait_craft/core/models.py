@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from portrait_craft.core.edit_settings import EditSettings, PortraitMask
+from portrait_craft.core.edit_settings import EditSettings, FreqSepSoloView, PortraitMask
 
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
 BlushShade = Literal["peach", "rose", "apricot", "berry"]
@@ -212,6 +212,7 @@ class LayerPlan(BaseModel):
         "body_skin_tone",
         "retouch_detail",
         "dodge_burn",
+        "frequency_separation",
         "facial_features",
         "face_reshape",
         "body_skin",
@@ -266,6 +267,7 @@ class EditPreviewRequest(EditRecipe):
     crop_rect: PreviewCropRect | None = None
     full_resolution_roi: bool = False
     untrimmed_framing: bool = False
+    freq_sep_view: FreqSepSoloView = "composite"
 
 
 class SampleWhiteBalanceRequest(EditRecipe):

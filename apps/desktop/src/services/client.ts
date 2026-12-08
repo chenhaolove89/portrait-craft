@@ -12,6 +12,7 @@ import type {
   DeliveryVerification,
   EditPreview,
   FolderInspection,
+  FreqSepSoloView,
   HealthReport,
   LutAsset,
   PhotoCullAnalysis,
@@ -272,6 +273,7 @@ export interface PreviewEditsOptions {
   cropRect?: PreviewCropRect;
   fullResolutionRoi?: boolean;
   untrimmedFraming?: boolean;
+  freqSepView?: FreqSepSoloView;
   signal?: AbortSignal;
 }
 
@@ -293,6 +295,7 @@ export function previewEdits(
       crop_rect: opts.cropRect,
       full_resolution_roi: opts.fullResolutionRoi ?? false,
       untrimmed_framing: opts.untrimmedFraming ?? false,
+      freq_sep_view: opts.freqSepView ?? "composite",
     }),
   });
 }
