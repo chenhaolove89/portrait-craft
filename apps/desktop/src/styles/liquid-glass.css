@@ -1,0 +1,457 @@
+/* ============================================================================
+   PortraitCraft — Dark Liquid Glass Design System
+   1. Color-Neutral Darkroom Stage (#0D0E10, CIELAB a*=0, b*=0) — zero tint bias
+   2. 90% Cool Platinum Neutrals + 10% Restrained Champagne Gold (#D6B88D)
+   3. Anti-Double-Blur Windows/Tauri2 Architecture: backdrop-filter strictly on
+      3-4 macroscopic floating Chrome containers only (L1/L2); never on inner cards (L3)
+   4. Full Material Preferences (Liquid / Frosted / Solid) & A11y Fallbacks
+   ============================================================================ */
+
+:root {
+  color-scheme: dark;
+
+  /* ── L0: Zero-Chroma Neutral Darkroom Stage ──────────────────────────────── */
+  --pc-stage-bg: #0d0e10;
+  --pc-stage-elevated: #141518;
+  --pc-stage-surface: #1a1b1f;
+  --pc-stage-hover: #222429;
+  --pc-stage-vignette: radial-gradient(
+    circle at 50% 44%,
+    rgba(255, 255, 255, 0.02) 0%,
+    rgba(0, 0, 0, 0) 68%
+  );
+  --pc-photo-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.72),
+    0 8px 20px rgba(0, 0, 0, 0.48),
+    0 0 0 1px rgba(255, 255, 255, 0.065);
+
+  /* ── L1: Floating Glass Chrome (Sidebars, Filmstrip Dock, Assistant Drawer) ─ */
+  --pc-glass-l1-bg: rgba(19, 20, 23, 0.78);
+  --pc-glass-l1-blur: blur(24px) saturate(120%);
+  --pc-glass-l1-border: rgba(255, 255, 255, 0.088);
+  --pc-glass-l1-rim:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.36);
+  --pc-glass-l1-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.56),
+    0 2px 8px rgba(0, 0, 0, 0.32);
+
+  /* ── L2: Elevated Floating Pill Chrome (Topbar, Canvas Tool Pill, Dialogs) ── */
+  --pc-glass-l2-bg: rgba(24, 26, 30, 0.72);
+  --pc-glass-l2-blur: blur(28px) saturate(135%);
+  --pc-glass-l2-border: rgba(255, 255, 255, 0.13);
+  --pc-glass-l2-rim:
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+  --pc-glass-l2-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.58),
+    0 2px 6px rgba(0, 0, 0, 0.36);
+
+  /* ── L3: Inner Lightweight Surfaces (NEVER apply backdrop-filter here) ────── */
+  --pc-card-bg: rgba(255, 255, 255, 0.038);
+  --pc-card-hover: rgba(255, 255, 255, 0.068);
+  --pc-card-active: rgba(214, 184, 141, 0.105);
+  --pc-card-border: rgba(255, 255, 255, 0.068);
+  --pc-card-rim: inset 0 1px 0 rgba(255, 255, 255, 0.075);
+
+  /* ── Bevel Rim Gradient Stops (upper-left catch light -> lower-right bounce) ─ */
+  --pc-rim-1: rgba(255, 255, 255, 0.28);
+  --pc-rim-2: rgba(255, 255, 255, 0.05);
+  --pc-rim-3: rgba(255, 255, 255, 0.14);
+
+  /* ── Opaque Fallback Surface (No backdrop-filter / Reduced Transparency) ── */
+  --pc-glass-thick-l1: rgba(20, 21, 24, 0.96);
+  --pc-glass-thick-l2: rgba(24, 25, 29, 0.97);
+
+  /* ── Typography & Palette: 90% Cool Platinum + 10% Restrained Champagne ──── */
+  --pc-text-primary: rgba(244, 245, 248, 0.94);
+  --pc-text-secondary: rgba(212, 215, 222, 0.72);
+  --pc-text-muted: rgba(182, 186, 196, 0.56);
+  --pc-platinum: #eceef2;
+  --pc-platinum-soft: rgba(236, 238, 242, 0.11);
+  --pc-platinum-border: rgba(236, 238, 242, 0.22);
+
+  --pc-accent: #d6b88d;
+  --pc-accent-bright: #e6cca3;
+  --pc-accent-soft: rgba(214, 184, 141, 0.14);
+  --pc-accent-border: rgba(214, 184, 141, 0.36);
+  --pc-accent-glow: rgba(214, 184, 141, 0.24);
+  --pc-accent-ink: #16120b;
+
+  /* Desaturated semantic indicators (never neon/oversaturated next to portraits) */
+  --pc-ok: #64c49c;
+  --pc-warn: #d8a962;
+  --pc-err: #e07a7f;
+  --pc-hairline: rgba(255, 255, 255, 0.062);
+  --pc-separator: rgba(255, 255, 255, 0.088);
+
+  /* ── Radii, Spacing & Motion ─────────────────────────────────────────────── */
+  --pc-radius-panel: 16px;
+  --pc-radius-card: 11px;
+  --pc-radius-ctrl: 8px;
+  --pc-radius-pill: 999px;
+  --pc-noise-opacity: 0.024;
+  --pc-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --pc-ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+  --pc-dur-fast: 140ms;
+  --pc-dur-smooth: 240ms;
+
+  --pc-font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
+    system-ui, sans-serif;
+  --pc-font-mono: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+
+  /* Legacy CSS Variable Aliases (keep all existing component stylesheets neutral) */
+  --bg-root: var(--pc-stage-bg);
+  --bg-panel: var(--pc-stage-elevated);
+  --bg-rail: var(--pc-stage-bg);
+  --bg-card: var(--pc-stage-surface);
+  --bg-elevated: var(--pc-stage-hover);
+  --bg-hover: #2a2c32;
+  --canvas: var(--pc-stage-bg);
+  --border: var(--pc-hairline);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text-main: var(--pc-text-primary);
+  --text-secondary: var(--pc-text-secondary);
+  --text-muted: var(--pc-text-muted);
+  --accent: var(--pc-accent);
+  --accent-hover: var(--pc-accent-bright);
+  --accent-soft: var(--pc-accent-soft);
+  --accent-border: var(--pc-accent-border);
+  --accent-ink: var(--pc-accent-ink);
+  --cobalt: #94a3bd;
+  --cobalt-soft: rgba(148, 163, 189, 0.14);
+  --cobalt-border: rgba(148, 163, 189, 0.28);
+  --slider-track: rgba(255, 255, 255, 0.14);
+  --slider-fill: var(--pc-accent);
+  --ok: var(--pc-ok);
+  --warn: var(--pc-warn);
+  --err: var(--pc-err);
+}
+
+/* ── Material Preference: Frosted (Low GPU blur, zero SVG noise) ───────────── */
+:root[data-glass-material="frosted"] {
+  --pc-glass-l1-bg: rgba(20, 21, 24, 0.86);
+  --pc-glass-l1-blur: blur(12px) saturate(110%);
+  --pc-glass-l2-bg: rgba(24, 25, 29, 0.82);
+  --pc-glass-l2-blur: blur(14px) saturate(115%);
+  --pc-noise-opacity: 0;
+}
+
+/* ── Material Preference: Solid Darkroom (Zero blur, max responsiveness) ─────── */
+:root[data-glass-material="solid"] {
+  --pc-glass-l1-bg: var(--pc-glass-thick-l1);
+  --pc-glass-l1-blur: none;
+  --pc-glass-l1-border: rgba(255, 255, 255, 0.09);
+  --pc-glass-l2-bg: var(--pc-glass-thick-l2);
+  --pc-glass-l2-blur: none;
+  --pc-glass-l2-border: rgba(255, 255, 255, 0.11);
+  --pc-noise-opacity: 0;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --pc-glass-l1-bg: var(--pc-glass-thick-l1);
+    --pc-glass-l1-blur: none;
+    --pc-glass-l2-bg: var(--pc-glass-thick-l2);
+    --pc-glass-l2-blur: none;
+    --pc-noise-opacity: 0;
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --pc-glass-l1-bg: var(--pc-glass-thick-l1);
+    --pc-glass-l1-blur: none;
+    --pc-glass-l2-bg: var(--pc-glass-thick-l2);
+    --pc-glass-l2-blur: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ── Macroscopic Floating Glass Primitives (L1 & L2 ONLY) ───────────────────── */
+.pc-glass-l1 {
+  position: relative;
+  isolation: isolate;
+  contain: layout style;
+  background: var(--pc-glass-l1-bg);
+  -webkit-backdrop-filter: var(--pc-glass-l1-blur);
+  backdrop-filter: var(--pc-glass-l1-blur);
+  border: 1px solid var(--pc-glass-l1-border);
+  box-shadow: var(--pc-glass-l1-rim), var(--pc-glass-l1-shadow);
+}
+
+.pc-glass-l2 {
+  position: relative;
+  isolation: isolate;
+  contain: layout style;
+  background: var(--pc-glass-l2-bg);
+  -webkit-backdrop-filter: var(--pc-glass-l2-blur);
+  backdrop-filter: var(--pc-glass-l2-blur);
+  border: 1px solid var(--pc-glass-l2-border);
+  box-shadow: var(--pc-glass-l2-rim), var(--pc-glass-l2-shadow);
+}
+
+/* Uneven 1px Bevel Rim (brighter upper-left, softer sides, warm lower-right) */
+.pc-glass-l1::before,
+.pc-glass-l2::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    135deg,
+    var(--pc-rim-1) 0%,
+    var(--pc-rim-2) 45%,
+    var(--pc-rim-3) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+}
+
+/* Subtle micro-grain noise to prevent 8-bit dark banding */
+.pc-glass-l1::after,
+.pc-glass-l2::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: var(--pc-noise-opacity);
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 128 128' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+.pc-glass-l1 > *,
+.pc-glass-l2 > * {
+  position: relative;
+  z-index: 2;
+}
+
+/* ── Precision 2px Optical Range Slider (shared across all panels) ─────────── */
+.pc-optical-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  font-size: 12px;
+  color: var(--pc-text-secondary);
+}
+
+.pc-optical-range.is-active {
+  color: var(--pc-text-primary);
+}
+
+.pc-optical-range .range-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.pc-optical-range .range-label-wrap > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--pc-dur-fast) var(--pc-ease-out);
+}
+
+.pc-optical-range:hover .range-label-wrap > span {
+  color: var(--pc-text-primary);
+}
+
+.pc-optical-range output {
+  min-width: 36px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--pc-text-muted);
+  cursor: pointer;
+  transition: color var(--pc-dur-fast) var(--pc-ease-out),
+    background-color var(--pc-dur-fast) var(--pc-ease-out);
+}
+
+.pc-optical-range output:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--pc-accent-bright);
+}
+
+.pc-optical-range output.active-value {
+  color: var(--pc-text-primary);
+  font-weight: 600;
+}
+
+.pc-optical-range.is-modified output.active-value {
+  color: var(--pc-accent-bright);
+}
+
+.pc-slider-track-wrap {
+  position: relative;
+  grid-column: 1 / -1;
+  height: 20px;
+  display: flex;
+  align-items: center;
+}
+
+.pc-slider-zero-tick {
+  position: absolute;
+  top: 50%;
+  width: 1px;
+  height: 7px;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 255, 255, 0.24);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.pc-optical-range input[type="range"] {
+  --track-size: 2px;
+  --thumb-size: 12px;
+  --track-bg: rgba(255, 255, 255, 0.14);
+  --track-fill: var(--pc-accent);
+
+  position: relative;
+  z-index: 2;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pc-optical-range input[type="range"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.42;
+}
+
+.pc-optical-range input[type="range"]::-webkit-slider-runnable-track {
+  height: var(--track-size);
+  border-radius: 999px;
+  border: 0;
+  background: linear-gradient(
+    to right,
+    var(--track-bg) 0% var(--fill-start, 0%),
+    var(--track-fill) var(--fill-start, 0%) var(--fill-end, 0%),
+    var(--track-bg) var(--fill-end, 0%) 100%
+  );
+}
+
+.pc-optical-range input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  margin-top: calc((var(--track-size) - var(--thumb-size)) / 2);
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 35% 30%,
+    #ffffff 0%,
+    #e4e7ee 68%,
+    #b9bfcc 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.65),
+    0 0 0 0 var(--pc-accent-glow);
+  transition: transform 120ms var(--pc-ease-out),
+    box-shadow 120ms var(--pc-ease-out);
+}
+
+.pc-optical-range input[type="range"]:hover:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.16);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.72),
+    0 0 0 4px var(--pc-accent-glow);
+}
+
+.pc-optical-range input[type="range"]:active:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.22);
+  background: radial-gradient(
+    circle at 35% 30%,
+    #ffffff 0%,
+    var(--pc-accent-bright) 75%,
+    var(--pc-accent) 100%
+  );
+}
+
+.pc-optical-range input[type="range"]::-moz-range-track {
+  height: var(--track-size);
+  border-radius: 999px;
+  border: 0;
+  background: linear-gradient(
+    to right,
+    var(--track-bg) 0% var(--fill-start, 0%),
+    var(--track-fill) var(--fill-start, 0%) var(--fill-end, 0%),
+    var(--track-bg) var(--fill-end, 0%) 100%
+  );
+}
+
+.pc-optical-range input[type="range"]::-moz-range-thumb {
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  border-radius: 50%;
+  background: #eceef2;
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.65);
+  transition: transform 120ms var(--pc-ease-out),
+    box-shadow 120ms var(--pc-ease-out);
+}
+
+.pc-optical-range input[type="range"]:hover:not(:disabled)::-moz-range-thumb {
+  transform: scale(1.16);
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.72),
+    0 0 0 4px var(--pc-accent-glow);
+}
+
+.pc-optical-range input[type="range"]:focus-visible {
+  outline: 2px solid var(--pc-accent);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+@media (forced-colors: active) {
+  .pc-optical-range input[type="range"]::-webkit-slider-runnable-track {
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+  .pc-optical-range input[type="range"]::-webkit-slider-thumb {
+    background: Highlight;
+    border-color: HighlightText;
+  }
+  .pc-optical-range input[type="range"]::-moz-range-track {
+    background: CanvasText;
+    border: 1px solid CanvasText;
+  }
+  .pc-optical-range input[type="range"]::-moz-range-thumb {
+    background: Highlight;
+    border-color: HighlightText;
+  }
+}

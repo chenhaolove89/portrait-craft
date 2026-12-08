@@ -50,7 +50,7 @@ export function RecipeSyncDialog({
   return (
     <dialog
       ref={dialog}
-      className="recipe-sync-dialog"
+      className="recipe-sync-dialog pc-glass-dialog"
       aria-labelledby="sync-title"
       {...({ closedby: "any" } as Record<string, unknown>)}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
@@ -129,8 +129,8 @@ export function RecipeSyncDialog({
         </div>
 
         <div className="sync-dialog-actions">
-          <button type="button" className="btn btn-secondary" disabled={busy} onClick={onClose}>取消</button>
-          <button type="submit" className="btn btn-secondary" disabled={!canSubmit}>
+          <button type="button" className="btn btn-glass" disabled={busy} onClick={onClose}>取消</button>
+          <button type="submit" className="btn btn-glass" disabled={!canSubmit}>
             {busy ? "正在匹配人物…" : `同步到 ${targetCount} 张`}
           </button>
           <button
@@ -139,7 +139,7 @@ export function RecipeSyncDialog({
             disabled={!canSubmit}
             onClick={() => { if (canSubmit) onSync(fields, true, runOptions); }}
           >
-            <Upload size={14} /> {busy ? "正在处理…" : "同步并送入批量导出"}
+            <Upload size={14} aria-hidden="true" /> {busy ? "正在处理…" : "同步并送入批量导出"}
           </button>
         </div>
       </form>

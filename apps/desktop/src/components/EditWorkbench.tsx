@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 import {
   Copy,
   Lock,
@@ -9,13 +9,14 @@ import {
   Upload,
 } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
-import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../services/recipes";
+import { clearFaceStrengthField, clearFaceStrengths, localizePresetName, setFaceStrength } from "../services/recipes";
 import type { EditHistoryEntry } from "../services/workspace";
 import { LocalBrushControls } from "./LocalBrushControls";
 import type { LocalEditorState } from "./LocalBrushControls";
 import { ManualRepairControls } from "./ManualRepairControls";
 import type { ManualRepairActions } from "./ManualRepairControls";
 import { LutLibrary } from "./LutLibrary";
+import { OpticalSlider } from "./OpticalSlider";
 import type {
   ColorAdjustments,
   DetailAdjustments,
@@ -43,17 +44,22 @@ type RangeSpec<K> = {
   step?: number;
   scale?: number;
   defaultValue?: number;
-  badge?: string;
+  hint?: string;
 };
 
 type PortraitField = keyof FaceRetouchOverrides | "warmth_shift" | "shadow_lift";
 
+function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): string {
+  if (!preset) return localizePresetName(fallbackName, fallbackName);
+  return localizePresetName(preset.name, preset.display_name);
+}
+
 const SKIN_WHITENING_SPECS: RangeSpec<PortraitField>[] = [
-  { field: "skin_whitening", label: "自适应美白", min: 0, max: 1, badge: "ITA" },
-  { field: "skin_tone_unify", label: "局部肤色统一", min: 0, max: 1, badge: "匀肤" },
-  { field: "neutral_gray", label: "中性灰匀肤", min: 0, max: 1, badge: "高质" },
-  { field: "body_skin_tone", label: "全身肤色统一", min: 0, max: 1, badge: "联动" },
-  { field: "blemish_removal", label: "祛瑕疵", min: 0, max: 1 },
+  { field: "skin_whitening", label: "自适应美白", min: 0, max: 1, hint: "基于 ITA° 与 L* 肤色诊断的自适应提亮" },
+  { field: "skin_tone_unify", label: "局部肤色统一", min: 0, max: 1, hint: "温和匀净斑驳肤色与色块" },
+  { field: "neutral_gray", label: "中性灰匀肤", min: 0, max: 1, hint: "商业级保留毛孔微结构光影匀肤" },
+  { field: "body_skin_tone", label: "全身肤色统一", min: 0, max: 1, hint: "头颈与裸露肢体肤色联动对齐" },
+  { field: "blemish_removal", label: "智能祛瑕疵", min: 0, max: 1 },
   { field: "skin_smoothing", label: "纹理磨皮", min: 0, max: 1 },
   { field: "preserve_texture", label: "保留皮肤纹理", min: 0.72, max: 1, defaultValue: 0.92 },
   { field: "body_skin_smoothing", label: "身体磨皮", min: 0, max: 1 },
@@ -66,19 +72,19 @@ const SKIN_GLOBAL_TONE_SPECS: RangeSpec<PortraitField>[] = [
 ];
 
 const WRINKLE_MAKEUP_SPECS: RangeSpec<PortraitField>[] = [
-  { field: "eye_bag_removal", label: "眼袋与黑眼圈", min: 0, max: 1, badge: "专项" },
-  { field: "fine_wrinkle_removal", label: "祛细纹与笑纹", min: 0, max: 1, badge: "精修" },
-  { field: "nasolabial_fold", label: "淡化法令纹", min: 0, max: 1, badge: "专项" },
-  { field: "smile_line_sculpt", label: "括号纹与面中塑形", min: 0, max: 1, badge: "精修" },
-  { field: "shine_removal", label: "祛油光", min: 0, max: 1, badge: "专项" },
+  { field: "eye_bag_removal", label: "眼袋与黑眼圈", min: 0, max: 1 },
+  { field: "fine_wrinkle_removal", label: "祛细纹与笑纹", min: 0, max: 1 },
+  { field: "nasolabial_fold", label: "淡化法令纹", min: 0, max: 1 },
+  { field: "smile_line_sculpt", label: "括号纹与面中塑形", min: 0, max: 1 },
+  { field: "shine_removal", label: "祛油光", min: 0, max: 1 },
   { field: "under_eye_cleanup", label: "提亮眼下", min: 0, max: 1 },
   { field: "dodge_burn", label: "面部立体光影", min: 0, max: 1 },
   { field: "eye_white", label: "提亮眼白", min: 0, max: 1 },
   { field: "teeth_whitening", label: "牙齿提亮", min: 0, max: 1 },
   { field: "lip_color", label: "自然润唇", min: 0, max: 1 },
   { field: "eyebrow_detail", label: "眉毛清晰度", min: 0, max: 1 },
-  { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1, badge: "身体" },
-  { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, badge: "护印" },
+  { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1 },
+  { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, hint: "保护印花与织物纹路" },
 ];
 
 const FACIAL_DETAILS: { field: keyof FacialDetailSettings; label: string }[] = [
@@ -135,14 +141,14 @@ const DETAIL: RangeSpec<keyof DetailAdjustments>[] = [
 ];
 
 const HUES: { key: Hue; label: string; color: string }[] = [
-  { key: "red", label: "红", color: "#ea5b56" },
-  { key: "orange", label: "橙", color: "#ee964b" },
-  { key: "yellow", label: "黄", color: "#e8ca46" },
-  { key: "green", label: "绿", color: "#5fbe6d" },
-  { key: "aqua", label: "青", color: "#43c1c1" },
-  { key: "blue", label: "蓝", color: "#5b89ec" },
-  { key: "purple", label: "紫", color: "#9c74e0" },
-  { key: "magenta", label: "洋红", color: "#d56ea9" },
+  { key: "red", label: "红", color: "#d66864" },
+  { key: "orange", label: "橙", color: "#da9256" },
+  { key: "yellow", label: "黄", color: "#d2ba55" },
+  { key: "green", label: "绿", color: "#68b574" },
+  { key: "aqua", label: "青", color: "#52b4b4" },
+  { key: "blue", label: "蓝", color: "#688fd8" },
+  { key: "purple", label: "紫", color: "#9c7bd2" },
+  { key: "magenta", label: "洋红", color: "#c974a4" },
 ];
 
 const CURVE_LABELS = ["黑场", "阴影", "中间调", "高光", "白场"];
@@ -202,91 +208,6 @@ function FaceAvatar({
   );
 }
 
-function Range({
-  label,
-  value,
-  min,
-  max,
-  step = 0.01,
-  scale = 100,
-  disabled = false,
-  defaultValue = 0,
-  badge,
-  onChange,
-  onResetDefault,
-}: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  scale?: number;
-  disabled?: boolean;
-  defaultValue?: number;
-  badge?: string;
-  onChange: (value: number) => void;
-  onResetDefault?: () => void;
-}) {
-  const clampedDefault = Math.max(min, Math.min(max, defaultValue));
-  const span = Math.max(1e-6, max - min);
-  const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
-  const bipolar = min < 0 && max > 0;
-  const zeroPct = bipolar ? ((0 - min) / span) * 100 : 0;
-  const fillStart = bipolar ? Math.min(zeroPct, pct) : 0;
-  const fillEnd = bipolar ? Math.max(zeroPct, pct) : pct;
-  const modifiedFromDefault = Math.abs(value - clampedDefault) > step * 0.45;
-  const active = Math.abs(value - (bipolar ? 0 : clampedDefault)) > step * 0.45 || modifiedFromDefault;
-  const formatted = (value * scale).toFixed(scale === 1 && step < 1 ? 2 : 0);
-  const defaultFormatted = (clampedDefault * scale).toFixed(scale === 1 && step < 1 ? 2 : 0);
-
-  const handleReset = () => {
-    if (disabled) return;
-    if (onResetDefault) onResetDefault();
-    else if (Math.abs(value - clampedDefault) > 1e-6) onChange(clampedDefault);
-  };
-
-  const sliderStyle = {
-    "--fill-start": `${fillStart}%`,
-    "--fill-end": `${fillEnd}%`,
-  } as CSSProperties;
-
-  return (
-    <div
-      className={`edit-range ${active ? "is-active" : ""} ${modifiedFromDefault ? "is-modified" : ""}`}
-      title={`双击名称或点击圆点恢复预设默认值 (${defaultFormatted})`}
-    >
-      <span className="range-label-wrap" onDoubleClick={handleReset}>
-        <span>{label}</span>
-        {badge && <em className="range-badge" data-badge={badge}>{badge}</em>}
-        {modifiedFromDefault && !disabled && (
-          <button
-            type="button"
-            className="range-reset-dot"
-            aria-label={`恢复 ${label} 默认值`}
-            title={`恢复默认值 (${defaultFormatted})`}
-            onClick={handleReset}
-            onDoubleClick={handleReset}
-          />
-        )}
-      </span>
-      <output className={modifiedFromDefault ? "active-value" : undefined} onDoubleClick={handleReset}>
-        {bipolar && value > 0 ? `+${formatted}` : formatted}
-      </output>
-      <input
-        type="range"
-        aria-label={label}
-        min={min}
-        max={max}
-        step={step}
-        value={value}
-        disabled={disabled}
-        style={sliderStyle}
-        onChange={(event) => onChange(Number(event.target.value))}
-      />
-    </div>
-  );
-}
-
 interface EditWorkbenchProps {
   recipe: WorkbenchRecipe;
   presetDefaults: WorkbenchRecipe;
@@ -322,6 +243,7 @@ interface EditWorkbenchProps {
   syncAvailableCount: number;
   onOpenSync: () => void;
   onGoDelivery: () => void;
+  brushFocusRequest?: number;
 }
 
 export function EditWorkbench({
@@ -359,12 +281,23 @@ export function EditWorkbench({
   syncAvailableCount,
   onOpenSync,
   onGoDelivery,
+  brushFocusRequest = 0,
 }: EditWorkbenchProps) {
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
   const [scope, setScope] = useState<ColorScope>("color");
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const gradeDetailsRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    if (brushFocusRequest <= 0) return;
+    setGradeTab("brushFrame");
+    if (gradeDetailsRef.current) {
+      gradeDetailsRef.current.open = true;
+      gradeDetailsRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }, [brushFocusRequest]);
 
   const prevLocalSyncRef = useRef({
     inBrushTab: gradeTab === "brushFrame",
@@ -420,7 +353,7 @@ export function EditWorkbench({
 
   const colorSliders = (specs: RangeSpec<NumberField<ColorAdjustments>>[]) =>
     specs.map(({ field, ...range }) => (
-      <Range
+      <OpticalSlider
         key={field}
         {...range}
         defaultValue={defaultColor[field]}
@@ -485,7 +418,7 @@ export function EditWorkbench({
       const defaultVal = Math.min(boundedMax, portraitDefault(field));
       const val = Math.min(boundedMax, portraitValue(field));
       return (
-        <Range
+        <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
@@ -505,18 +438,25 @@ export function EditWorkbench({
   }, [faceDiagnostics]);
 
   const activeDiagnostic = selectedFace !== null ? diagMap.get(selectedFace) : faceDiagnostics[0];
+  const activePresetTitle = getPresetTitle(activePresetMeta, recipe.preset);
 
   return (
-    <section className="edit-workbench accordion-workbench" aria-label="商业精修面板">
+    <section className="edit-workbench accordion-workbench" aria-label="人像精修控制台">
       <div className="adjustments-head">
         <div className="section-header-row">
           <div className="inspector-heading-group">
             <h2 className="inspector-title">人像精修台</h2>
-            <span className="preset-badge-pill">{activePresetMeta?.display_name ?? recipe.preset}</span>
+            <span className="preset-badge-pill">{activePresetTitle}</span>
           </div>
           <div className="edit-history-actions">
-            <button type="button" className="icon-tool-btn" onClick={onReset} title="重置当前预设全部参数" aria-label="重置全部参数">
-              <RotateCcw size={14} />
+            <button
+              type="button"
+              className="icon-tool-btn"
+              onClick={onReset}
+              title="重置当前预设全部参数"
+              aria-label="重置全部参数"
+            >
+              <RotateCcw size={14} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -535,11 +475,11 @@ export function EditWorkbench({
       </div>
 
       <div className="adjustments-content" ref={scrollRef}>
-        {/* 1. 一键预设与风格 */}
-        <details className="edit-details studio-card workbench-preset" open>
+        {/* 风格预设 */}
+        <details className="edit-details panel-section workbench-preset" open>
           <summary>
-            <span className="summary-title-text">1. 一键预设与风格</span>
-            <small>{activePresetMeta?.display_name ?? recipe.preset}</small>
+            <span className="summary-title-text">风格预设</span>
+            <small>{activePresetTitle}</small>
           </summary>
           <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
             {([
@@ -563,25 +503,28 @@ export function EditWorkbench({
             {filteredPresets.map((preset) => {
               const tier = classifyPresetTier(preset);
               const thumbUrl = presetThumbnails?.[preset.name];
+              const isCurrent = recipe.preset === preset.name;
+              const title = getPresetTitle(preset);
               return (
                 <button
                   type="button"
                   key={preset.name}
-                  className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${recipe.preset === preset.name ? "active" : ""}`}
-                  aria-pressed={recipe.preset === preset.name}
-                  title={preset.description}
+                  className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
+                  aria-pressed={isCurrent}
+                  title={`${title} (${preset.display_name}) · ${preset.description}`}
                   onClick={() => onSelectPreset(preset.name)}
                 >
                   <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={`${preset.display_name} 实时预览`} className="preset-thumb-img" />
+                      <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
                     ) : (
                       <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
                     )}
-                    <em className="preset-tier-tag">{tier.label}</em>
-                  </span>
-                  <span className="preset-tile-info">
-                    <strong>{preset.display_name}</strong>
+                    <span className="preset-active-dot" aria-hidden="true" />
+                    <span className="preset-caption">
+                      <strong className="preset-name">{title}</strong>
+                      <span className="preset-tier-sub">{tier.label}</span>
+                    </span>
                   </span>
                 </button>
               );
@@ -590,11 +533,11 @@ export function EditWorkbench({
           {presetLibraryControls}
         </details>
 
-        {/* 2. 人脸快捷切换栏 */}
-        <details className="edit-details studio-card face-switcher-card" open>
+        {/* 人脸识别与肤色锚定 */}
+        <details className="edit-details panel-section face-switcher-card" open>
           <summary>
-            <span className="summary-title-text">2. 人脸快捷切换</span>
-            <small>{faceRegions.length ? `${faceRegions.length} 张人脸` : "待检测"}</small>
+            <span className="summary-title-text">人脸识别与肤色锚定</span>
+            <small className="tnum">{faceRegions.length ? `${faceRegions.length} 张人脸` : "待检测"}</small>
           </summary>
 
           <div className="face-card-strip" role="group" aria-label="人物精修对象选择">
@@ -604,11 +547,12 @@ export function EditWorkbench({
               aria-pressed={selectedFace === null}
               onClick={() => onSelectFace(null)}
             >
-              <span className="face-avatar-box face-avatar-all"><Sparkles size={16} /></span>
+              <span className="face-avatar-box face-avatar-all"><Sparkles size={15} aria-hidden="true" /></span>
               <span className="face-card-meta">
                 <strong>全部人物</strong>
-                <small>全局联调</small>
+                <small>多脸肤色联动保护</small>
               </span>
+              <span className="face-scope-tag">全局</span>
             </button>
 
             {faceRegions.map((region) => {
@@ -624,8 +568,8 @@ export function EditWorkbench({
                 >
                   <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
                   <span className="face-card-meta">
-                    <strong>人物 {region.face_index + 1} {hasOverride ? "· 独立" : ""}</strong>
-                    <small>{diag ? `ITA ${diag.ita_deg}° · L* ${diag.l_med}` : "肤色采样就绪"}</small>
+                    <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
+                    <small className="tnum">{diag ? `ITA ${diag.ita_deg}° · L* ${diag.l_med}` : "肤色采样就绪"}</small>
                   </span>
                 </button>
               );
@@ -638,15 +582,15 @@ export function EditWorkbench({
                 <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
                 <strong>{activeDiagnostic.whitening_hint}</strong>
               </div>
-              <span className="ita-banner-metrics">
-                L* {activeDiagnostic.l_med} · ITA {activeDiagnostic.ita_deg}° · 美白系数 {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
+              <span className="ita-banner-metrics tnum">
+                ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
               </span>
             </div>
           )}
 
           {selectedFace !== null && currentFaceEdit && (
             <div className="face-override-actions">
-              <span className="person-hint">当前滑块仅针对人物 {selectedFace + 1} 生效</span>
+              <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
               <button
                 type="button"
                 className="link-btn"
@@ -658,11 +602,11 @@ export function EditWorkbench({
           )}
         </details>
 
-        {/* 3. 皮肤与自适应美白 */}
-        <details className="edit-details studio-card" open>
+        {/* 皮肤与自适应美白 */}
+        <details className="edit-details panel-section" open>
           <summary>
-            <span className="summary-title-text">3. 皮肤与自适应美白</span>
-            <small>ITA 智能匀肤</small>
+            <span className="summary-title-text">皮肤与自适应美白</span>
+            <small>双击复位</small>
           </summary>
           <div className="slider-stack">
             {renderPortraitSpecs(SKIN_WHITENING_SPECS)}
@@ -675,11 +619,11 @@ export function EditWorkbench({
           </div>
         </details>
 
-        {/* 4. 祛纹、护妆与细节 */}
-        <details className="edit-details studio-card" open>
+        {/* 祛纹、护妆与细节 */}
+        <details className="edit-details panel-section" open>
           <summary>
-            <span className="summary-title-text">4. 祛纹、护妆与细节</span>
-            <small>护眼/酒窝/护妆</small>
+            <span className="summary-title-text">祛纹、护妆与细节</span>
+            <small>护眼 · 酒窝</small>
           </summary>
           <div className="slider-stack">
             {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
@@ -694,7 +638,7 @@ export function EditWorkbench({
                     />
                     <span>{label}</span>
                   </label>
-                  <Range
+                  <OpticalSlider
                     label={`${label}强度`}
                     min={0}
                     max={1}
@@ -709,24 +653,24 @@ export function EditWorkbench({
           </div>
         </details>
 
-        {/* 5. 五官与脸型美型 */}
-        <details className="edit-details studio-card">
+        {/* 五官与体态塑形 */}
+        <details className="edit-details panel-section">
           <summary>
-            <span className="summary-title-text">5. 五官与脸型美型</span>
+            <span className="summary-title-text">五官与体态塑形</span>
             <small className={geometryAvailable ? "tag-unlocked" : "tag-locked"}>
-              {geometryAvailable ? <><Unlock size={11} /> 成人已解锁</> : <><Lock size={11} /> 护童保护中</>}
+              {geometryAvailable ? <><Unlock size={11} aria-hidden="true" /> 已解锁</> : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
             </small>
           </summary>
           <div className="slider-stack">
             {!geometryAvailable && (
               <div className="child-safe-guard-box">
-                <p className="person-hint">当前预设启用了 child_safe 保护锁，严格禁止面部与体型液化。成人照片可切换预设解锁：</p>
+                <p className="person-hint">当前预设启用了 child_safe 保护锁，禁止面部与体型液化。成人照片可切换预设解锁：</p>
                 <div className="guard-switch-btns">
-                  <button type="button" className="btn btn-secondary btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
-                    切换 Studio Portrait
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
+                    切换「影棚高定」
                   </button>
-                  <button type="button" className="btn btn-secondary btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
-                    切换 Commercial Glamour
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
+                    切换「商业旗舰」
                   </button>
                 </div>
               </div>
@@ -769,10 +713,10 @@ export function EditWorkbench({
           </div>
         </details>
 
-        {/* 6. 调色、局部蒙版与批量导出 */}
-        <details className="edit-details studio-card">
+        {/* 光影调色与局部笔刷 */}
+        <details ref={gradeDetailsRef} className="edit-details panel-section">
           <summary>
-            <span className="summary-title-text">6. 调色、局部蒙版与导出</span>
+            <span className="summary-title-text">光影调色与局部笔刷</span>
             <small>HSL · 仿色 · 画笔</small>
           </summary>
           <div className="slider-stack">
@@ -842,7 +786,7 @@ export function EditWorkbench({
             {gradeTab === "tone" && (
               <div className="slider-stack">
                 {scope === "background" && (
-                  <Range
+                  <OpticalSlider
                     label="景深背景虚化"
                     min={0}
                     max={1}
@@ -858,7 +802,7 @@ export function EditWorkbench({
                   <div className="slider-stack">
                     {colorSliders(LEVELS)}
                     {CURVE_LABELS.map((label, index) => (
-                      <Range
+                      <OpticalSlider
                         key={label}
                         label={`曲线 · ${label}`}
                         min={0}
@@ -879,7 +823,7 @@ export function EditWorkbench({
                     <summary>画质细节（清晰/锐化/降噪/颗粒）</summary>
                     <div className="slider-stack">
                       {DETAIL.map(({ field, ...range }) => (
-                        <Range
+                        <OpticalSlider
                           key={field}
                           {...range}
                           defaultValue={defaultSettings.detail[field]}
@@ -910,7 +854,7 @@ export function EditWorkbench({
                     />
                   ))}
                 </div>
-                <Range
+                <OpticalSlider
                   label="色相 (°)"
                   min={-45}
                   max={45}
@@ -920,7 +864,7 @@ export function EditWorkbench({
                   value={band.hue}
                   onChange={(value) => updateBand("hue", value)}
                 />
-                <Range
+                <OpticalSlider
                   label="饱和度"
                   min={-1}
                   max={1}
@@ -928,7 +872,7 @@ export function EditWorkbench({
                   value={band.saturation}
                   onChange={(value) => updateBand("saturation", value)}
                 />
-                <Range
+                <OpticalSlider
                   label="明度"
                   min={-1}
                   max={1}
@@ -936,7 +880,7 @@ export function EditWorkbench({
                   value={band.lightness}
                   onChange={(value) => updateBand("lightness", value)}
                 />
-                <Range
+                <OpticalSlider
                   label="饱和度上限"
                   min={0}
                   max={1}
@@ -1018,15 +962,15 @@ export function EditWorkbench({
       <footer className="workbench-dock-footer">
         <button
           type="button"
-          className="btn btn-secondary"
+          className="btn btn-glass"
           disabled={syncAvailableCount < 1}
           title={syncAvailableCount > 0 ? `同步当前参数到其余 ${syncAvailableCount} 张照片` : "在底部胶片带多选或导入多张照片后可用"}
           onClick={onOpenSync}
         >
-          <Copy size={14} /> 同步参数{syncAvailableCount > 0 ? ` (${syncAvailableCount})` : ""}
+          <Copy size={14} aria-hidden="true" /> 同步参数{syncAvailableCount > 0 ? ` (${syncAvailableCount})` : ""}
         </button>
         <button type="button" className="btn btn-primary" onClick={onGoDelivery}>
-          <Upload size={14} /> 批量导出成片
+          <Upload size={14} aria-hidden="true" /> 导出成片
         </button>
       </footer>
     </section>
@@ -1100,7 +1044,7 @@ export function ExportSettings({
         )}
       </div>
       {recipe.export_format === "jpg" && (
-        <Range
+        <OpticalSlider
           label="JPEG 质量"
           value={recipe.export_quality}
           min={1}

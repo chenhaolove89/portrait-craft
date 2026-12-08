@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import type { CSSProperties } from "react";
 import { deleteLutAsset, importLutAsset, listLutAssets } from "../services/client";
 import { readCubeFile, resolveLutSelection } from "../services/lutAssets";
 import type { LutSettings } from "../types/api";
+import { OpticalSlider } from "./OpticalSlider";
 
 export function LutLibrary({
   settings,
@@ -75,7 +75,7 @@ export function LutLibrary({
 
   return (
     <details className="edit-details lut-library" open>
-      <summary>3D LUT <span>{assets.length}</span></summary>
+      <summary>3D LUT <span className="tnum">{assets.length}</span></summary>
       <div className="lut-controls">
         <div className="lut-actions">
           <button type="button" className="link-btn" disabled={busy} onClick={() => fileInput.current?.click()}>
@@ -108,14 +108,18 @@ export function LutLibrary({
           </select>
         </label>
         {settings && (
-          <label className={`edit-range ${settings.strength > 0 ? "is-active" : ""}`}>
-            <span className="range-label-wrap"><span>LUT 强度</span></span>
-            <output className={settings.strength > 0 ? "active-value" : undefined}>{Math.round(settings.strength * 100)}%</output>
-            <input aria-label="LUT strength" type="range" min="0" max="1" step="0.01"
-              value={settings.strength} disabled={busy}
-              style={{ "--fill-start": "0%", "--fill-end": `${Math.round(settings.strength * 100)}%` } as CSSProperties}
-              onChange={(event) => onChange({ ...settings, strength: Number(event.target.value) }, "LUT strength")} />
-          </label>
+          <OpticalSlider
+            label="LUT 强度"
+            ariaLabel="LUT strength"
+            min={0}
+            max={1}
+            step={0.01}
+            defaultValue={1}
+            suffix="%"
+            disabled={busy}
+            value={settings.strength}
+            onChange={(val) => onChange({ ...settings, strength: val }, "LUT strength")}
+          />
         )}
         {selectedMissing && (
           <div className="person-hint text-warn" role="alert">

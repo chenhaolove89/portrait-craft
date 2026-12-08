@@ -18,7 +18,7 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
   return (
     <dialog
       ref={dialogRef}
-      className="shortcuts-dialog"
+      className="shortcuts-dialog pc-glass-dialog"
       aria-labelledby="shortcuts-title"
       {...({ closedby: "any" } as Record<string, unknown>)}
       onCancel={(event) => {
@@ -34,12 +34,12 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
           </div>
           <button
             type="button"
-            className="btn btn-secondary btn-icon"
+            className="btn btn-glass btn-icon"
             aria-label="关闭快捷键面板"
             autoFocus
             onClick={onClose}
           >
-            <X size={15} />
+            <X size={15} aria-hidden="true" />
           </button>
         </header>
 
@@ -68,7 +68,7 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
 
         <footer className="shortcuts-footer">
           <span>提示：随时按 <kbd>?</kbd> 打开或关闭本速查面板</span>
-          <button type="button" className="btn btn-primary" onClick={onClose}>
+          <button type="button" className="btn btn-glass-accent" onClick={onClose}>
             知道了
           </button>
         </footer>

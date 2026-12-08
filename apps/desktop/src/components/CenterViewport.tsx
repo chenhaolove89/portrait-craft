@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
-import { Eye, Hand, Image as ImageIcon, MoveHorizontal, RefreshCw, ScanFace, Users, Zap } from "lucide-react";
+import {
+  Brush,
+  Columns2,
+  Eye,
+  Hand,
+  Image as ImageIcon,
+  MoveHorizontal,
+  RefreshCw,
+  ScanFace,
+  SplitSquareHorizontal,
+  WandSparkles,
+  X,
+  Zap,
+} from "lucide-react";
 import { getPreviewUrl } from "../services/client";
 import { parseDroppedUriList } from "../services/fileDrop";
 import { resolveBrushCanvasActive } from "../services/local";
@@ -53,11 +66,11 @@ interface CenterViewportProps {
   onPickCloneSource: (source: SourcePoint) => void;
   selectedFace: number | null;
   onSelectFace: (faceIndex: number) => void;
+  onQuickToolAction?: (kind: "hand" | "heal" | "local") => void;
 }
 
 const VIEWS = [
   ["after", "效果"],
-  ["before", "原图"],
   ["split", "卷帘"],
   ["compare", "双屏"],
 ] as const;
@@ -90,10 +103,12 @@ export function CenterViewport({
   onPickCloneSource,
   selectedFace,
   onSelectFace,
+  onQuickToolAction,
 }: CenterViewportProps) {
-  const [view, setView] = useState<(typeof VIEWS)[number][0]>("after");
+  const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
   const [wipePercent, setWipePercent] = useState(50);
   const [showFaceOverlay, setShowFaceOverlay] = useState(true);
+  const [panToolLocked, setPanToolLocked] = useState(false);
   const [customScale, setCustomScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
@@ -161,7 +176,10 @@ export function CenterViewport({
     (!mask || !!basePreview?.faces) && (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool) setView("after");
+    if (localActive || tool) {
+      setView("after");
+      setPanToolLocked(false);
+    }
   }, [localActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
@@ -213,7 +231,6 @@ export function CenterViewport({
   const showingBefore = !basePreview || effectiveView === "before";
   const comparing = !!basePreview && effectiveView === "compare";
   const splitting = !!basePreview && effectiveView === "split";
-  const filename = sourcePath.split(/[\\/]/).pop() || sourcePath;
 
   const fallbackSource = sourcePath ? getPreviewUrl(sourcePath) : null;
   const baseBeforeSrc = basePreview?.before ?? fallbackSource;
@@ -244,7 +261,7 @@ export function CenterViewport({
   }
 
   function handleSplitPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (panKeyActive) return;
+    if (panKeyActive || panToolLocked) return;
     draggingSplit.current = true;
     event.currentTarget.setPointerCapture(event.pointerId);
     updateWipeFromClientX(event.clientX);
@@ -266,7 +283,8 @@ export function CenterViewport({
   function handlePaneWheel(event: ReactWheelEvent<HTMLDivElement>) {
     if (!sourcePath || !basePreview) return;
     event.preventDefault();
-    const rect = event.currentTarget.getBoundingClientRect();
+    const boundsNode = primaryPaneRef.current ?? event.currentTarget;
+    const rect = boundsNode.getBoundingClientRect();
     const pointerX = event.clientX - (rect.left + rect.width * 0.5);
     const pointerY = event.clientY - (rect.top + rect.height * 0.5);
     const factor = Math.exp(-event.deltaY * 0.0014);
@@ -286,14 +304,15 @@ export function CenterViewport({
     }
   }
 
-  const canDragPan = panKeyActive || (zoomMode !== "fit" && !localActive && !repairActive);
+  const effectivePanActive = panKeyActive || panToolLocked;
+  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive);
 
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
     const target = event.target as HTMLElement;
-    if (target.closest("button, .split-divider")) return;
+    if (target.closest("button, .split-divider, .floating-canvas-pill")) return;
     if (!canDragPan && event.button !== 1) return;
-    if (splitting && !panKeyActive && event.button === 0) return;
+    if (splitting && !effectivePanActive && event.button === 0) return;
     event.preventDefault();
     panDragRef.current = {
       startX: event.clientX,
@@ -341,6 +360,11 @@ export function CenterViewport({
 
   const zoomPercent = Math.round(effectiveScale * 100);
   const showOverlayControls = previewReady && !comparing && !showingBefore && !!basePreview;
+  const activeBrushLabel = repairActive
+    ? ({ heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
+    : localActive
+      ? `局部蒙版 · ${localLayer?.name ?? "图层"}`
+      : null;
 
   function renderLayerStack(kind: "before" | "after") {
     const baseSrc = kind === "before" ? baseBeforeSrc : baseAfterSrc;
@@ -383,133 +407,6 @@ export function CenterViewport({
       }}
       onDrop={handleDrop}
     >
-      <header className="viewer-toolbar">
-        <div className="viewer-file" title={sourcePath}>
-          <strong>{filename || "未选中照片"}</strong>
-          <div className="viewer-meta-chips">
-            {basePreview && <span className="meta-pill">{basePreview.source_size.join(" × ")}</span>}
-            {basePreview && basePreview.faces > 0 && (
-              <span className="meta-pill meta-pill-accent">
-                <Users size={11} aria-hidden="true" />{basePreview.faces} 人
-              </span>
-            )}
-            {basePreview && (
-              <span
-                className={`meta-pill roi-status-pill ${highResActive ? (roiReady ? "is-hd" : "is-loading") : ""}`}
-                title={highResActive ? "当前处于原生像素 ROI 渲染，毛孔与妆容和导出一致" : "适应屏幕全局预览"}
-              >
-                <span className="roi-dot" aria-hidden="true" />
-                {highResActive ? (roiReady ? "1:1 原生高清" : "高清渲染中") : "适应全局"}
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="viewer-tools">
-          <div className="workbench-segments" role="group" aria-label="对比视图">
-            {VIEWS.map(([key, label]) => (
-              <button
-                type="button"
-                key={key}
-                aria-pressed={(basePreview ? view : "before") === key}
-                disabled={
-                  !sourcePath ||
-                  (!basePreview && key !== "before") ||
-                  ((localActive || repairActive) && (key === "split" || key === "compare"))
-                }
-                onClick={() => setView(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {basePreview && view !== "before" && (
-            <button
-              type="button"
-              className={`btn btn-secondary hold-compare-btn ${holdingBefore ? "active" : ""}`}
-              title="按住快速对比原图 (快捷键 \ )"
-              aria-label="按住对比原图"
-              onPointerDown={() => onHoldingBefore(true)}
-              onPointerUp={() => onHoldingBefore(false)}
-              onPointerLeave={() => onHoldingBefore(false)}
-              onPointerCancel={() => onHoldingBefore(false)}
-            >
-              <Eye size={13} /><span>对比原图</span>
-            </button>
-          )}
-
-          <div className="workbench-segments zoom-tools" role="group" aria-label="画布缩放">
-            <button
-              type="button"
-              aria-pressed={zoomMode === "fit"}
-              disabled={!basePreview}
-              title="适应屏幕 (快捷键 0)"
-              onClick={() => {
-                onZoomMode("fit");
-                setPan({ x: 0, y: 0 });
-              }}
-            >
-              适应
-            </button>
-            <button
-              type="button"
-              aria-pressed={zoomMode === "100"}
-              disabled={!basePreview}
-              title="100% 原生像素高清 ROI (快捷键 1)"
-              onClick={() => onZoomMode("100")}
-            >
-              100%
-            </button>
-            <button
-              type="button"
-              aria-pressed={zoomMode === "200"}
-              disabled={!basePreview}
-              title="200% 超清局部检视 (快捷键 2)"
-              onClick={() => onZoomMode("200")}
-            >
-              200%
-            </button>
-            {(zoomMode === "fit" || zoomMode === "custom") && (
-              <span className="zoom-readout" aria-label="当前缩放倍率">{zoomPercent}%</span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className={`btn btn-secondary btn-icon ${showFaceOverlay ? "is-toggled" : ""}`}
-            aria-pressed={showFaceOverlay}
-            title="显示 / 隐藏人脸选区悬浮标记"
-            aria-label="人脸定位框开关"
-            disabled={!basePreview?.face_regions.length}
-            onClick={() => setShowFaceOverlay((v) => !v)}
-          >
-            <ScanFace size={14} />
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-secondary live-toggle"
-            aria-pressed={livePreview}
-            title="参数变动后自动刷新"
-            onClick={() => onLivePreview(!livePreview)}
-          >
-            <Zap size={13} /><span>实时</span>
-          </button>
-
-          <button
-            type="button"
-            className={`btn btn-secondary btn-icon ${previewBusy ? "is-spinning" : ""}`}
-            aria-label="刷新预览"
-            title="刷新预览"
-            disabled={!sourcePath || previewBusy}
-            onClick={onPreview}
-          >
-            <RefreshCw size={14} />
-          </button>
-        </div>
-      </header>
-
       {sourcePath ? (
         <div
           className={`viewer-stage ${comparing ? "comparing" : ""} ${canDragPan ? "can-pan" : ""} ${isPanning ? "is-panning" : ""}`}
@@ -532,7 +429,6 @@ export function CenterViewport({
           )}
 
           <div
-            ref={attachPrimaryPane}
             className="viewer-pane viewer-pane-linked"
             onWheel={handlePaneWheel}
             onPointerDown={handlePanePointerDown}
@@ -540,6 +436,7 @@ export function CenterViewport({
             onPointerUp={handlePanePointerUp}
             onPointerCancel={handlePanePointerUp}
           >
+            <div ref={attachPrimaryPane} className="viewer-safe-bounds" aria-hidden="true" />
             {comparing && <span className="viewer-image-label viewer-label-after">精修 · {zoomPercent}%</span>}
             {splitting && basePreview ? (
               <div
@@ -583,7 +480,7 @@ export function CenterViewport({
               </div>
             ) : (
               <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
-                {holdingBefore && <span className="viewer-image-label">原图</span>}
+                {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
                 {showOverlayControls && basePreview && (
                   <>
@@ -602,7 +499,7 @@ export function CenterViewport({
                       opacity={repairActive ? 1 : localLayer?.opacity}
                       brush={repairActive ? repairEditor.brush : localEditorState.brush}
                       active={resolveBrushCanvasActive({
-                        panKeyActive,
+                        panKeyActive: effectivePanActive,
                         isPanning,
                         repairActive,
                         canRepair,
@@ -621,7 +518,7 @@ export function CenterViewport({
                     {showFaceOverlay && !localActive && !repairActive && basePreview.face_regions.map((region) => (
                       <div
                         key={region.face_index}
-                        className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""}`}
+                        className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""} ${selectedFace !== null && selectedFace !== region.face_index ? "is-dimmed" : ""}`}
                         style={{
                           left: `${region.x * 100}%`,
                           top: `${region.y * 100}%`,
@@ -629,6 +526,10 @@ export function CenterViewport({
                           height: `${region.height * 100}%`,
                         }}
                       >
+                        <span className="face-corner tl" aria-hidden="true" />
+                        <span className="face-corner tr" aria-hidden="true" />
+                        <span className="face-corner bl" aria-hidden="true" />
+                        <span className="face-corner br" aria-hidden="true" />
                         <button
                           type="button"
                           className={`face-marker ${selectedFace === region.face_index ? "active" : ""}`}
@@ -647,7 +548,7 @@ export function CenterViewport({
             )}
           </div>
 
-          {panKeyActive && (
+          {effectivePanActive && (
             <div className="viewer-pan-hint" role="status">
               <Hand size={13} aria-hidden="true" /> 抓手模式 · 拖动平移画布
             </div>
@@ -659,10 +560,203 @@ export function CenterViewport({
               <span>{previewBusy ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…") : "参数已更新，待刷新"}</span>
             </div>
           )}
+
+          {activeBrushLabel && (
+            <div className="viewer-brush-pill pc-glass-l2" role="status">
+              <span>{activeBrushLabel}</span>
+              {onQuickToolAction && (
+                <button
+                  type="button"
+                  className="pill-close-btn"
+                  aria-label="退出画笔模式回到抓手"
+                  title="退出画笔模式"
+                  onClick={() => onQuickToolAction("hand")}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* ── 画布底部居中悬浮毛玻璃工具胶囊 ── */}
+          <div className="floating-canvas-pill pc-glass-l2" role="toolbar" aria-label="画布悬浮工具栏">
+            <div className="pill-group" role="group" aria-label="画布缩放">
+              <button
+                type="button"
+                className={`pill-btn ${zoomMode === "fit" ? "active" : ""}`}
+                aria-pressed={zoomMode === "fit"}
+                disabled={!basePreview}
+                title="适应屏幕 (快捷键 0)"
+                onClick={() => {
+                  onZoomMode("fit");
+                  setPan({ x: 0, y: 0 });
+                }}
+              >
+                适应
+              </button>
+              <button
+                type="button"
+                className={`pill-btn tnum ${zoomMode === "100" ? "active" : ""}`}
+                aria-pressed={zoomMode === "100"}
+                disabled={!basePreview}
+                title="100% 原生像素高清 ROI (快捷键 1)"
+                onClick={() => onZoomMode("100")}
+              >
+                100%
+              </button>
+              <button
+                type="button"
+                className={`pill-btn tnum ${zoomMode === "200" ? "active" : ""}`}
+                aria-pressed={zoomMode === "200"}
+                disabled={!basePreview}
+                title="200% 超清局部检视 (快捷键 2)"
+                onClick={() => onZoomMode("200")}
+              >
+                200%
+              </button>
+              {(zoomMode === "fit" || zoomMode === "custom") && (
+                <span className="pill-zoom-readout tnum" aria-label="当前缩放倍率">{zoomPercent}%</span>
+              )}
+            </div>
+
+            <span className="pill-divider" aria-hidden="true" />
+
+            <div className="pill-group" role="group" aria-label="比对模式">
+              <button
+                type="button"
+                className={`pill-btn ${(basePreview ? view : "before") === "after" ? "active" : ""}`}
+                aria-pressed={(basePreview ? view : "before") === "after"}
+                disabled={!sourcePath || !basePreview}
+                onClick={() => setView("after")}
+              >
+                效果
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${view === "split" ? "active" : ""}`}
+                aria-pressed={view === "split"}
+                disabled={!sourcePath || !basePreview || localActive || repairActive}
+                title="开启可拖动卷帘分屏对比"
+                onClick={() => setView((v) => (v === "split" ? "after" : "split"))}
+              >
+                <SplitSquareHorizontal size={13} aria-hidden="true" />
+                <span>卷帘</span>
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${view === "compare" ? "active" : ""}`}
+                aria-pressed={view === "compare"}
+                disabled={!sourcePath || !basePreview || localActive || repairActive}
+                title="左右双屏联动对比"
+                onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
+              >
+                <Columns2 size={13} aria-hidden="true" />
+                <span>双屏</span>
+              </button>
+              {basePreview && view !== "before" && (
+                <button
+                  type="button"
+                  className={`pill-btn hold-orig-btn ${holdingBefore ? "accent-active" : ""}`}
+                  title="按住快速查看原图 (快捷键 \ )"
+                  aria-label="按住看原图"
+                  onPointerDown={() => onHoldingBefore(true)}
+                  onPointerUp={() => onHoldingBefore(false)}
+                  onPointerLeave={() => onHoldingBefore(false)}
+                  onPointerCancel={() => onHoldingBefore(false)}
+                >
+                  <Eye size={13} aria-hidden="true" />
+                  <span>原图</span>
+                </button>
+              )}
+            </div>
+
+            <span className="pill-divider" aria-hidden="true" />
+
+            <div className="pill-group" role="group" aria-label="画布工具">
+              <button
+                type="button"
+                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && zoomMode !== "fit") ? "active" : ""}`}
+                aria-pressed={panToolLocked}
+                title="抓手平移（长按 Space 或放大后拖动）"
+                aria-label="抓手平移"
+                onClick={() => {
+                  if (repairActive || localActive) {
+                    onQuickToolAction?.("hand");
+                    setPanToolLocked(true);
+                  } else {
+                    setPanToolLocked((locked) => !locked);
+                  }
+                }}
+              >
+                <Hand size={14} aria-hidden="true" />
+              </button>
+              {onQuickToolAction && (
+                <>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${repairActive ? "accent-active" : ""}`}
+                    aria-pressed={repairActive}
+                    title="修复画笔 / 克隆 / 蒙版修正"
+                    aria-label="修复画笔"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(repairActive ? "hand" : "heal");
+                    }}
+                  >
+                    <WandSparkles size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${localActive ? "accent-active" : ""}`}
+                    aria-pressed={localActive}
+                    title="局部调整蒙版画笔"
+                    aria-label="局部蒙版"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(localActive ? "hand" : "local");
+                    }}
+                  >
+                    <Brush size={14} aria-hidden="true" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className={`pill-btn pill-icon-btn ${showFaceOverlay ? "active" : ""}`}
+                aria-pressed={showFaceOverlay}
+                title="显示 / 隐藏人物四角取景标"
+                aria-label="人脸取景标开关"
+                disabled={!basePreview?.face_regions.length}
+                onClick={() => setShowFaceOverlay((v) => !v)}
+              >
+                <ScanFace size={14} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`pill-btn pill-icon-btn ${livePreview ? "accent-active" : ""}`}
+                aria-pressed={livePreview}
+                title="参数变动后自动刷新预览"
+                aria-label="实时预览"
+                onClick={() => onLivePreview(!livePreview)}
+              >
+                <Zap size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={`pill-btn pill-icon-btn ${previewBusy ? "is-spinning" : ""}`}
+                aria-label="刷新预览"
+                title="立即刷新渲染"
+                disabled={!sourcePath || previewBusy}
+                onClick={onPreview}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+              </button>
+            </div>
+          </div>
         </div>
       ) : (
         <div className="library-empty">
-          <div className="empty-icon-ring"><ImageIcon size={26} /></div>
+          <div className="empty-icon-ring"><ImageIcon size={26} aria-hidden="true" /></div>
           <p>将照片或文件夹拖入此处，或在图库点击任意照片开始精修</p>
         </div>
       )}
@@ -670,7 +764,7 @@ export function CenterViewport({
       {(domDragOver || isDraggingOver) && (
         <div className="canvas-drop-overlay" aria-live="polite">
           <div className="canvas-drop-card">
-            <ImageIcon size={28} />
+            <ImageIcon size={28} aria-hidden="true" />
             <strong>松开立即导入照片 / 文件夹</strong>
             <small>自动加载至底部胶片带 · 绝不修改任何原图文件</small>
           </div>

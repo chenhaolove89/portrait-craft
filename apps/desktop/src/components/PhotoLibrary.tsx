@@ -580,20 +580,20 @@ export function PhotoLibrary({
             </select>
             <button
               type="button"
-              className="btn btn-accent btn-xs"
+              className="btn btn-glass btn-xs"
               disabled={!hasAiResults || aiAnalyzing || !onApplyAiStrategy}
               onClick={onApplyAiStrategy}
             >
-              <Award size={13} /> 一键采纳建议
+              <Award size={13} aria-hidden="true" /> 一键采纳建议
             </button>
             {canUndoAi && (
               <button
                 type="button"
-                className="btn btn-secondary btn-xs"
+                className="btn btn-glass btn-xs"
                 onClick={onUndoAiApply}
                 title="完整恢复采纳 AI 建议前的手动标片状态"
               >
-                <Undo2 size={13} /> 撤销 AI 标记
+                <Undo2 size={13} aria-hidden="true" /> 撤销 AI 标记
               </button>
             )}
           </div>
@@ -601,32 +601,32 @@ export function PhotoLibrary({
           {selectedPaths.size >= 2 && onMergeSelectedToBurst && (
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-glass btn-xs"
               onClick={onMergeSelectedToBurst}
               title="将当前选中的多张照片手动合并为一个连拍组"
             >
-              <Merge size={13} /> 合并为连拍组 ({selectedPaths.size})
+              <Merge size={13} aria-hidden="true" /> 合并为连拍组 ({selectedPaths.size})
             </button>
           )}
           {hasCustomGrouping && onResetManualGroups && (
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-glass btn-xs"
               onClick={onResetManualGroups}
               title="撤销手工拆合，恢复 AI 自动连拍分组"
             >
-              <RotateCcw size={12} /> 重置分组
+              <RotateCcw size={12} aria-hidden="true" /> 重置分组
             </button>
           )}
 
           <button
             type="button"
-            className="btn btn-secondary btn-xs cull-send-edit-btn"
+            className="btn btn-glass-accent btn-xs cull-send-edit-btn"
             disabled={kept === 0 || !onSendKeptToEdit}
             onClick={onSendKeptToEdit}
             title="筛选留片并进入精修台胶片带开始精修"
           >
-            <SlidersHorizontal size={13} /> 将留片送入精修台 ({kept})
+            <SlidersHorizontal size={13} aria-hidden="true" /> 将留片送入精修台 ({kept})
           </button>
         </div>
 
@@ -764,6 +764,7 @@ export function PhotoLibrary({
                         </div>
                         <div className="compare-eye-crop">
                           <img
+                            key={`${candidate.path}::${face.face_index}::${face.eye_crop_box.join(",")}`}
                             src={getEyeCropUrl(candidate.path, face.eye_crop_box, 320)}
                             alt={`${candidate.filename} ${face.label} 眼部对比`}
                             loading="lazy"
@@ -785,17 +786,17 @@ export function PhotoLibrary({
                 <footer className="cull-compare-actions">
                   <button
                     type="button"
-                    className={`btn btn-xs ${entry.flag === "keep" ? "btn-primary" : "btn-secondary"}`}
+                    className={`btn btn-xs ${entry.flag === "keep" ? "btn-glass-accent" : "btn-glass"}`}
                     onClick={() => onCull(candidate.path, { flag: entry.flag === "keep" ? "none" : "keep" })}
                   >
-                    <Check size={12} /> 留片
+                    <Check size={12} aria-hidden="true" /> 留片
                   </button>
                   <button
                     type="button"
-                    className={`btn btn-xs ${entry.flag === "reject" ? "btn-danger-soft" : "btn-secondary"}`}
+                    className={`btn btn-xs ${entry.flag === "reject" ? "btn-danger-soft" : "btn-glass"}`}
                     onClick={() => onCull(candidate.path, { flag: entry.flag === "reject" ? "none" : "reject" })}
                   >
-                    <X size={12} /> 弃片
+                    <X size={12} aria-hidden="true" /> 弃片
                   </button>
                   {groupForCandidate && groupForCandidate.best_path !== candidate.path && onSetManualBest && (
                     <button
