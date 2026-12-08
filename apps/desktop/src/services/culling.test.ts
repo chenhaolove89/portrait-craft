@@ -452,5 +452,31 @@ describe("photo culling", () => {
     // 7. Filtered burst compare selection picks a visible group member when champion is excluded
     expect(resolveBurstCompareSelection("b1.jpg", ["b2.jpg", "b3.jpg"])).toBe("b2.jpg");
     expect(resolveBurstCompareSelection("b1.jpg", ["b1.jpg", "b2.jpg"])).toBe("b1.jpg");
+
+    // 8. Restored snapshots constrain analysis to paths and pruned groups promote top visible candidate
+    expect(
+      resolveCullAnalyzeTarget({
+        importScope: "folder",
+        inspectionFolder: "D:\\ShootA",
+        inputDir: "D:\\ShootA",
+        recursive: false,
+        paths: ["D:\\ShootA\\one.jpg"],
+        constrainToPaths: true,
+      }),
+    ).toEqual({ paths: ["D:\\ShootA\\one.jpg"] });
+
+    const prunedView = buildEffectiveCullView(
+      [{ path: "p2.jpg", filename: "p2.jpg" }, { path: "p3.jpg", filename: "p3.jpg" }],
+      baseGroups,
+      {
+        "p1.jpg": { ...mkAnalysis("p1.jpg", false), overall_score: 92, burst_role: "recommended_best", recommended_flag: "keep" },
+        "p2.jpg": { ...mkAnalysis("p2.jpg", false), overall_score: 84, burst_role: "backup", recommended_flag: "none" },
+        "p3.jpg": { ...mkAnalysis("p3.jpg", false), overall_score: 88, burst_role: "backup", recommended_flag: "none" },
+      },
+      EMPTY_MANUAL_OVERRIDES,
+    );
+    expect(prunedView.groups[0].best_path).toBe("p3.jpg");
+    expect(prunedView.aiByPath["p3.jpg"].burst_role).toBe("recommended_best");
+    expect(prunedView.aiByPath["p3.jpg"].recommended_flag).toBe("keep");
   });
 });

@@ -276,9 +276,10 @@ export function resolveCullAnalyzeTarget(params: {
   inputDir?: string;
   recursive: boolean;
   paths: readonly string[];
+  constrainToPaths?: boolean;
 }): { folder: string; recursive: boolean } | { paths: string[] } {
   const folder = params.inspectionFolder || params.inputDir || "";
-  if (params.importScope === "folder" && folder) {
+  if (!params.constrainToPaths && params.importScope === "folder" && folder) {
     return { folder, recursive: params.recursive };
   }
   return { paths: [...params.paths] };
@@ -416,10 +417,22 @@ export function buildEffectiveCullView(
 
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
     const forced = overrides.forcedBestByGroup[group.group_id];
+    const originalBestVisible = group.photo_paths.includes(group.best_path);
+    const pickVisibleHealthyBest = (): string => {
+      const sortedVisible = [...group.photo_paths].sort(
+        (a, b) => (nextAiByPath[b]?.overall_score ?? 0) - (nextAiByPath[a]?.overall_score ?? 0),
+      );
+      const healthy = sortedVisible.find((p) => {
+        const entry = nextAiByPath[p];
+        return entry && !dismissedPaths.has(p) && !entry.has_closed_eye && !entry.has_blurry_eye;
+      });
+      return healthy ?? sortedVisible[0];
+    };
     const bestPath = forced && group.photo_paths.includes(forced)
       ? forced
-      : (group.photo_paths.includes(group.best_path) ? group.best_path : group.photo_paths[0]);
+      : (originalBestVisible ? group.best_path : pickVisibleHealthyBest());
     const isManualBest = Boolean(forced && group.photo_paths.includes(forced));
+    const needsChampionReconcile = Boolean(overrides.customGroups || !originalBestVisible);
     if (isManualBest) {
       manualBestPaths.add(bestPath);
     }
@@ -435,7 +448,7 @@ export function buildEffectiveCullView(
       const rank = idx + 1;
       const existing = nextAiByPath[p];
       if (!existing) {
-        if (isManualBest || overrides.customGroups) {
+        if (isManualBest || needsChampionReconcile) {
           nextAiByPath[p] = makeManualAnalysisPlaceholder(p, group.group_id, rank, p === bestPath);
         }
         return;
@@ -455,7 +468,7 @@ export function buildEffectiveCullView(
         };
       } else if (
         p === bestPath
-        && overrides.customGroups
+        && needsChampionReconcile
         && !isDismissed
         && !existing.has_closed_eye
         && !existing.has_blurry_eye

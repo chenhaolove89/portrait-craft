@@ -451,6 +451,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [culling, setCulling] = useState(loadCulling);
   const cullingRef = useRef(culling);
   cullingRef.current = culling;
+  const activeInspectionFolderRef = useRef("");
+  const restoredSnapshotScopeRef = useRef(false);
+  activeInspectionFolderRef.current = inspection?.folder ?? "";
   const [cullFilter, setCullFilter] = useState<CullFilter>("all");
   const [libraryViewMode, setLibraryViewMode] = useState<LibraryViewMode>("burst");
   const [cullReport, setCullReport] = useState<CullAnalyzeReport | null>(null);
@@ -803,6 +806,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setRecursive(includeSubfolders);
       setImportScope("folder");
       setImportedPaths([]);
+      restoredSnapshotScopeRef.current = false;
       setInspection(res);
       setCullFilter("all");
       cullAbortRef.current?.abort();
@@ -844,6 +848,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setRecursive(false);
       setImportScope("paths");
       setImportedPaths(cleaned);
+      restoredSnapshotScopeRef.current = false;
       setInspection(res);
       setCullFilter("all");
       cullAbortRef.current?.abort();
@@ -946,6 +951,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     cullAbortRef.current?.abort();
     const controller = new AbortController();
     cullAbortRef.current = controller;
+    const requestInspectionVersion = inspectionVersion.current;
     setAiAnalyzing(true);
     setAiProgress({ completed: 0, total: images.length, currentFile: images[0]?.filename ?? null });
     setEditorFeedback(null);
@@ -957,11 +963,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           inputDir,
           recursive,
           paths: images.map((img) => img.path),
+          constrainToPaths: restoredSnapshotScopeRef.current,
         }),
         signal: controller.signal,
         onProgress: (progress) => setAiProgress(progress),
       });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || requestInspectionVersion !== inspectionVersion.current) return;
       setCullReport(report);
       setManualOverrides(EMPTY_MANUAL_OVERRIDES);
       setLibraryViewMode((currentMode) => (currentMode === "grid" ? "burst" : currentMode));
@@ -976,7 +983,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         + (report.summary.blurry_count ? `，检出 ${report.summary.blurry_count} 张跑焦` : ""),
       );
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || requestInspectionVersion !== inspectionVersion.current) return;
       setEditorFeedback(`AI 智能选片失败：${error instanceof Error ? error.message : "请确认后端在线"}`);
     } finally {
       if (cullAbortRef.current === controller) {
@@ -1485,14 +1492,21 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const handleTetherCapture = useCallback(async (capture: TetherCapture, directory: string) => {
     const requestId = ++inspectionVersion.current;
+    cullAbortRef.current?.abort();
     try {
       const result = await inspectFolder(directory);
       if (requestId !== inspectionVersion.current) return;
+      const switchedFolder = activeInspectionFolderRef.current !== result.folder;
       setImportScope("folder");
       setImportedPaths([]);
+      restoredSnapshotScopeRef.current = false;
       setInputDir(result.folder);
       setRecursive(false);
-      setCullReport((current) => (current && current.target !== result.folder ? null : current));
+      if (switchedFolder) {
+        setCullReport(null);
+        setAiUndoSnapshot(null);
+        setManualOverrides(EMPTY_MANUAL_OVERRIDES);
+      }
       setInspection(result);
       setPreviewPath(capture.imported_path);
       discardPreview();
@@ -1507,13 +1521,20 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     tetherSocketRef.current?.close();
     if (session.captured_count > 0) {
       const requestId = ++inspectionVersion.current;
+      cullAbortRef.current?.abort();
       void inspectFolder(session.session_dir).then((result) => {
         if (requestId === inspectionVersion.current) {
+          const switchedFolder = activeInspectionFolderRef.current !== result.folder;
           setImportScope("folder");
           setImportedPaths([]);
+          restoredSnapshotScopeRef.current = false;
           setInputDir(result.folder);
           setRecursive(false);
-          setCullReport((current) => (current && current.target !== result.folder ? null : current));
+          if (switchedFolder) {
+            setCullReport(null);
+            setAiUndoSnapshot(null);
+            setManualOverrides(EMPTY_MANUAL_OVERRIDES);
+          }
           setInspection(result);
         }
       }).catch(() => {
@@ -1708,6 +1729,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     const requestId = ++inspectionVersion.current;
     const scope = snapshotRestoreScope(snapshot);
     restoredPreviewPending.current = true;
+    restoredSnapshotScopeRef.current = true;
     setImportScope(scope.importScope);
     setImportedPaths(scope.importedPaths);
     setInputDir(snapshot.input_dir);
