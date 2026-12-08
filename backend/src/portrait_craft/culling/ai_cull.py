@@ -1926,7 +1926,8 @@ class SmartCullService:
         recursive: bool = False,
         max_images: int | None = None,
     ) -> CullAnalyzeJobStatus:
-        _, files = self._collect_targets(
+        _, files = await asyncio.to_thread(
+            self._collect_targets,
             folder=folder,
             paths=paths,
             recursive=recursive,
@@ -2135,19 +2136,23 @@ class SmartCullService:
         overwrite_manual: bool = False,
     ) -> CullApplyResponse:
         if analyses:
-            # Re-validate every path supplied by caller against PathGuard
-            validated_analyses: list[PhotoCullAnalysis] = []
-            for item in analyses:
-                resolved = self.path_guard.validate_readable_path(
-                    item.path, must_exist=True, expect_dir=False
-                )
-                validated_analyses.append(item.model_copy(update={"path": str(resolved)}))
-            target_analyses = validated_analyses
+            # Re-validate every path supplied by caller against PathGuard off the event loop
+            def _validate_analyses() -> list[PhotoCullAnalysis]:
+                validated: list[PhotoCullAnalysis] = []
+                for item in analyses:
+                    resolved = self.path_guard.validate_readable_path(
+                        item.path, must_exist=True, expect_dir=False
+                    )
+                    validated.append(item.model_copy(update={"path": str(resolved)}))
+                return validated
+
+            target_analyses = await asyncio.to_thread(_validate_analyses)
         else:
             report = await self.analyze(folder=folder, paths=paths, recursive=recursive)
             target_analyses = report.photos
 
-        return compute_apply_decisions(
+        return await asyncio.to_thread(
+            compute_apply_decisions,
             target_analyses,
             strategy=strategy,
             current_culling=current_culling,

@@ -970,13 +970,25 @@ def test_raw_decoding_runs_off_asyncio_event_loop(tmp_path: Path) -> None:
 
     orig_extract = ai_cull._extract_raw_preview_and_exif
     call_threads: list[int] = []
+    collect_threads: list[int] = []
 
     def tracked_extract(raw_path: Path) -> tuple[Image.Image | None, datetime | None]:
         call_threads.append(threading.get_ident())
         return orig_extract(raw_path)
 
+    svc = SmartCullService(
+        path_guard=PathGuard([tmp_path], [tmp_path]),
+        face_analyzer=_SyntheticCullFaceAnalyzer({}),
+    )
+    orig_collect = svc._collect_targets
+
+    def tracked_collect(**kwargs: object) -> tuple[str, list[Path]]:
+        collect_threads.append(threading.get_ident())
+        return orig_collect(**kwargs)  # type: ignore[arg-type]
+
     mp = pytest.MonkeyPatch()
     mp.setattr(ai_cull, "_extract_raw_preview_and_exif", tracked_extract)
+    mp.setattr(svc, "_collect_targets", tracked_collect)
     try:
         async def _verify() -> int:
             loop_tid = threading.get_ident()
@@ -984,12 +996,19 @@ def test_raw_decoding_runs_off_asyncio_event_loop(tmp_path: Path) -> None:
             crop_src = await ai_cull._decode_native_source_for_crop(cr3_path)
             assert rgb.shape[:2] == (480, 640)
             assert crop_src.size == (640, 480)
+            job = await svc.start_job(paths=[str(cr3_path)])
+            while job.status in {"queued", "running"}:
+                await asyncio.sleep(0.01)
+                job = svc.get_job(job.job_id)
+            assert job.status == "completed"
             return loop_tid
 
         loop_thread_id = asyncio.run(_verify())
     finally:
         mp.undo()
 
-    assert len(call_threads) == 2
+    assert len(call_threads) >= 2
     assert all(tid != loop_thread_id for tid in call_threads)
+    assert len(collect_threads) >= 2
+    assert all(tid != loop_thread_id for tid in collect_threads)
 

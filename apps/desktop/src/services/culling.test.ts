@@ -11,6 +11,7 @@ import {
   mergeUndoSnapshot,
   reconcilePendingAiDecisions,
   resolveBurstCompareCandidates,
+  resolveBurstCompareSelection,
   resolveCullAnalyzeTarget,
   resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
@@ -447,5 +448,9 @@ describe("photo culling", () => {
         paths: ["D:\\Imports\\ShootA\\one.jpg"],
       }),
     ).toEqual({ paths: ["D:\\Imports\\ShootA\\one.jpg"] });
+
+    // 7. Filtered burst compare selection picks a visible group member when champion is excluded
+    expect(resolveBurstCompareSelection("b1.jpg", ["b2.jpg", "b3.jpg"])).toBe("b2.jpg");
+    expect(resolveBurstCompareSelection("b1.jpg", ["b1.jpg", "b2.jpg"])).toBe("b1.jpg");
   });
 });

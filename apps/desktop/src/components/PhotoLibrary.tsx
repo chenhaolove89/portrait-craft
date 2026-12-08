@@ -30,6 +30,7 @@ import {
   filterLibrary,
   getCulling,
   resolveBurstCompareCandidates,
+  resolveBurstCompareSelection,
 } from "../services/culling";
 import type {
   CullColorLabel,
@@ -851,11 +852,17 @@ export function PhotoLibrary({
                       type="button"
                       className="btn btn-secondary btn-xs"
                       onClick={() => {
-                        onSelect(group.best_path || items[0].path, {
-                          ctrlKey: false,
-                          metaKey: false,
-                          shiftKey: false,
-                        });
+                        const compareTarget = resolveBurstCompareSelection(
+                          group.best_path,
+                          items.map((img) => img.path),
+                        );
+                        if (compareTarget) {
+                          onSelect(compareTarget, {
+                            ctrlKey: false,
+                            metaKey: false,
+                            shiftKey: false,
+                          });
+                        }
                         onViewMode?.("compare");
                       }}
                     >

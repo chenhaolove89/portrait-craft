@@ -262,6 +262,14 @@ export function resolveVisibleLibraryTarget(
   return visiblePaths.includes(previewSource) ? previewSource : visiblePaths[0];
 }
 
+export function resolveBurstCompareSelection(
+  groupBestPath: string,
+  visibleGroupPaths: readonly string[],
+): string {
+  if (!visibleGroupPaths.length) return "";
+  return visibleGroupPaths.includes(groupBestPath) ? groupBestPath : visibleGroupPaths[0];
+}
+
 export function resolveCullAnalyzeTarget(params: {
   importScope: "folder" | "paths";
   inspectionFolder?: string | null;
