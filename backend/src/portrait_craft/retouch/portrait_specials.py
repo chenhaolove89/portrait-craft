@@ -91,14 +91,15 @@ def remove_facial_shine(
     local_c = weighted_blur(chroma, skin_weight, broad_sigma)
 
     excess_l = light - local_l
-    excess_threshold = max(5.2, min(11.5, 1.45 * max(2.2, skin_l_mad)))
-    absolute_floor = max(skin_l_med + 7.0, skin_l_p75 + 1.5, 80.0)
+    excess_threshold = max(4.6, min(11.0, 1.38 * max(2.2, skin_l_mad)))
+    absolute_floor = max(skin_l_med + 6.5, skin_l_p75 + 1.2, 78.0)
 
-    # Target bleached greasy shine (low chroma or L > 84), exempting natural 3D nose/canthus highlights.
-    peak_weight = smoothstep(excess_l, excess_threshold * 0.65, excess_threshold * 1.95)
-    bright_weight = smoothstep(light, absolute_floor - 4.5, absolute_floor + 8.5)
-    desat_ratio = np.clip((local_c - chroma) / max(4.0, skin_c_med * 0.42), 0.0, 1.0)
-    chroma_or_hot = np.maximum(0.28 + 0.72 * desat_ratio, smoothstep(light, 83.0, 94.0))
+    # Target bleached greasy shine (low chroma or hot specular peak); preserve natural skin-toned
+    # 3D nose-bridge ridges while releasing genuinely desaturated/overblown nose-tip oil hotspots.
+    peak_weight = smoothstep(excess_l, excess_threshold * 0.62, excess_threshold * 1.85)
+    bright_weight = smoothstep(light, absolute_floor - 4.5, absolute_floor + 8.0)
+    desat_ratio = np.clip((local_c - chroma) / max(3.5, skin_c_med * 0.38), 0.0, 1.0)
+    chroma_or_hot = np.maximum(0.28 + 0.72 * desat_ratio, smoothstep(light, 82.0, 93.0))
 
     shine_mask = skin_weight * peak_weight * bright_weight * chroma_or_hot
     nose_hi = (
@@ -106,7 +107,17 @@ def remove_facial_shine(
         if nose_highlight_mask is not None
         else nose_highlight_guard(landmarks, image.shape[:2], face_width)
     )
-    shine_mask *= 1.0 - 0.84 * nose_hi
+    # Release nose-tip protection proportionally when the highlight is bleached white oil glare.
+    specular_oil_override = np.clip(
+        np.maximum(
+            smoothstep(desat_ratio, 0.16, 0.46),
+            smoothstep(excess_l, 10.5, 17.5) * smoothstep(light, 80.5, 88.0),
+        ),
+        0.0,
+        1.0,
+    )
+    effective_nose_guard = nose_hi * (1.0 - 0.88 * specular_oil_override)
+    shine_mask *= 1.0 - 0.84 * effective_nose_guard
     shine_mask = cv2.GaussianBlur(shine_mask, (0, 0), max(0.8, face_scale * 0.012)) * skin_weight
     if float(shine_mask.max()) < 0.01:
         return image.copy()
@@ -122,10 +133,11 @@ def remove_facial_shine(
     l_low = _normalized_l_low(light, skin_weight, fine_sigma)
     l_high = light - l_low
 
-    target_l = np.minimum(l_low, np.maximum(ref_l + 3.0, l_low - 18.0))
-    alpha = np.clip(shine_mask * float(np.clip(strength, 0.0, 1.0)) * 0.85, 0.0, 0.85)
+    target_l = np.minimum(l_low, np.maximum(ref_l + 2.4, l_low - 19.0))
+    alpha = np.clip(shine_mask * float(np.clip(strength, 0.0, 1.0)) * 0.88, 0.0, 0.88)
     new_l = np.clip(l_low + (target_l - l_low) * alpha + l_high, 0.0, 100.0)
-    chroma_alpha = alpha * 0.68
+    # Restore rich warm surrounding skin chroma strongly across bleached white oil glare.
+    chroma_alpha = np.clip(alpha * (0.76 + 0.18 * desat_ratio), 0.0, 0.92)
     new_a = red + (ref_a - red) * chroma_alpha
     new_b = yellow + (ref_b - yellow) * chroma_alpha
 

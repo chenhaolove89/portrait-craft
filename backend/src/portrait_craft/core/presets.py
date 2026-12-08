@@ -47,10 +47,13 @@ def _detail_pack(
     *,
     outer_enabled: bool = False,
     outer_strength: float = 0.0,
+    catchlight_enabled: bool = False,
+    catchlight_strength: float = 0.10,
 ) -> FacialDetailSettings:
     return FacialDetailSettings(
         flyaway_removal=FacialDetailModule(enabled=True, strength=flyaway_strength),
         outer_flyaway_removal=FacialDetailModule(enabled=outer_enabled, strength=outer_strength),
+        catchlight=FacialDetailModule(enabled=catchlight_enabled, strength=catchlight_strength),
     )
 
 BUILTIN_PRESETS: dict[str, PresetConfig] = {
@@ -281,7 +284,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             underarm_cleanup=0.52,
             clothing_dewrinkle=0.36,
             blemish_removal=0.60,
-            shine_removal=0.50,
+            shine_removal=0.68,
             eye_bag_removal=0.58,
             nasolabial_fold=0.42,
             fine_wrinkle_removal=0.50,
@@ -292,9 +295,10 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             highlight_recovery=0.16,
             shadow_lift=0.22,
             preserve_texture=0.93,
-            eye_white=0.14,
-            eyebrow_detail=0.12,
+            eye_white=0.34,
+            eyebrow_detail=0.14,
             lip_color=0.26,
+            eye_size=0.18,
             jaw_slim=0.34,
             cheekbone_slim=0.22,
             smooth_face_contour=0.56,
@@ -327,7 +331,13 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 preserve_background=92.0,
             ),
             detail=DetailAdjustments(sharpening=0.03, noise_reduction=0.06, clarity=-0.04),
-            facial_details=_detail_pack(0.18, outer_enabled=True, outer_strength=0.62),
+            facial_details=_detail_pack(
+                0.18,
+                outer_enabled=True,
+                outer_strength=0.62,
+                catchlight_enabled=True,
+                catchlight_strength=0.42,
+            ),
         ),
     ),
 }

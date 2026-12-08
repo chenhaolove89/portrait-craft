@@ -9,9 +9,11 @@ import numpy as np
 from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
+    FACEMESH_LEFT_IRIS,
     FACEMESH_LIPS,
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_EYEBROW,
+    FACEMESH_RIGHT_IRIS,
 )
 from numpy.typing import NDArray
 
@@ -19,7 +21,10 @@ from portrait_craft.core.models import RetouchStrengths
 from portrait_craft.retouch.face import Landmarks, RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
-EYE_CONNECTIONS = (FACEMESH_LEFT_EYE, FACEMESH_RIGHT_EYE)
+EYE_SPECS = (
+    (FACEMESH_LEFT_EYE, 473, FACEMESH_LEFT_IRIS),
+    (FACEMESH_RIGHT_EYE, 468, FACEMESH_RIGHT_IRIS),
+)
 BROW_CONNECTIONS = (FACEMESH_LEFT_EYEBROW, FACEMESH_RIGHT_EYEBROW)
 LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
 
@@ -86,7 +91,9 @@ def apply_facial_features(
     lab = rgb_to_lab(image)
     light, red, yellow = lab.transpose(2, 0, 1)
     eye_alpha = np.zeros(shape, dtype=np.float32)
-    for connections in EYE_CONNECTIONS:
+    x = np.arange(shape[1], dtype=np.float32)[None, :]
+    y = np.arange(shape[0], dtype=np.float32)[:, None]
+    for connections, iris_center_idx, iris_conns in EYE_SPECS:
         points = _points(landmarks, connections)
         left, top = np.min(points, axis=0)
         right, bottom = np.max(points, axis=0)
@@ -94,16 +101,30 @@ def apply_facial_features(
         if width < 4 or height < 2:
             continue
         region = _region_mask(shape, points)
-        x = np.arange(shape[1], dtype=np.float32)[None, :]
-        y = np.arange(shape[0], dtype=np.float32)[:, None]
-        dx = (x - (left + right) / 2) / max(2.0, width * 0.24)
-        dy = (y - (top + bottom) / 2) / max(2.0, height * 0.65)
-        iris_guard = smoothstep(np.sqrt(dx * dx + dy * dy), 0.65, 1.15)
-        white = region * iris_guard * smoothstep(light, 42, 72)
-        white *= 1.0 - smoothstep(np.abs(red), 6, 16)
-        white *= 1.0 - smoothstep(np.abs(yellow), 8, 22)
+        iris_indices = sorted({pt for edge in iris_conns for pt in edge})
+        use_iris_lm = len(landmarks) > max(iris_center_idx, *iris_indices)
+        if use_iris_lm:
+            ic = landmarks[iris_center_idx]
+            ir = float(np.median(np.linalg.norm(landmarks[iris_indices] - ic, axis=1)))
+            # Guard against collapsed synthetic iris points sitting outside eye bounds.
+            use_iris_lm = (
+                ir >= max(1.5, width * 0.10)
+                and left - 2.0 <= float(ic[0]) <= right + 2.0
+                and top - 2.0 <= float(ic[1]) <= bottom + 2.0
+            )
+        if use_iris_lm:
+            dist_iris = np.hypot(x - float(ic[0]), y - float(ic[1]))
+            iris_guard = smoothstep(dist_iris, ir * 1.02, ir * 1.24)
+        else:
+            dx = (x - (left + right) / 2) / max(2.0, width * 0.24)
+            dy = (y - (top + bottom) / 2) / max(2.0, height * 0.65)
+            iris_guard = smoothstep(np.sqrt(dx * dx + dy * dy), 0.65, 1.15)
+        # Allow backlit / glass-shaded sclera (L* down to ~26) while strictly protecting dark lashes/iris.
+        white = region * iris_guard * smoothstep(light, 24.0, 56.0)
+        white *= 1.0 - smoothstep(np.abs(red), 8.5, 19.0)
+        white *= 1.0 - smoothstep(np.abs(yellow), 10.0, 24.0)
         eye_alpha = np.maximum(eye_alpha, white)
-    eye_alpha *= 0.55 * strengths.eye_white
+    eye_alpha *= 0.62 * strengths.eye_white
 
     lip_region, inner_mouth = _mouth_regions(shape, landmarks)
     teeth_alpha = inner_mouth * smoothstep(light, 45, 72)
@@ -138,9 +159,9 @@ def apply_facial_features(
     brow_alpha *= 1.0 - smoothstep(light, 32, 65)
     brow_alpha *= 0.45 * strengths.eyebrow_detail
 
-    light += (94.0 - light) * eye_alpha
-    red *= 1.0 - 0.55 * eye_alpha
-    yellow *= 1.0 - 0.65 * eye_alpha
+    light += np.minimum(20.0, (93.0 - light) * 0.68) * eye_alpha
+    red *= 1.0 - 0.58 * eye_alpha
+    yellow *= 1.0 - 0.68 * eye_alpha
     light += (96.0 - light) * teeth_alpha
     red *= 1.0 - 0.60 * teeth_alpha
     yellow *= 1.0 - 0.80 * teeth_alpha

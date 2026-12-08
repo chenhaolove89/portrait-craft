@@ -271,12 +271,17 @@ def test_catchlight_uses_matching_iris_centers_and_does_not_brighten_sclera() ->
 
 @pytest.mark.parametrize("preset_name", [preset.name for preset in list_presets()])
 def test_presets_keep_detail_pack_conservative(preset_name: str) -> None:
-    details = get_preset(preset_name).adjustments.facial_details
+    preset = get_preset(preset_name)
+    details = preset.adjustments.facial_details
     assert details.flyaway_removal.strength <= 0.18
     assert details.teeth_whitening.enabled is False
     assert details.teeth_whitening.strength <= 0.16
-    assert details.catchlight.enabled is False
-    assert details.catchlight.strength <= 0.12
+    if preset.name == "commercial_portrait":
+        assert details.catchlight.enabled is True
+        assert 0.20 <= details.catchlight.strength <= 0.55
+    else:
+        assert details.catchlight.enabled is False
+        assert details.catchlight.strength <= 0.12
 
 
 def test_cli_detail_options_are_independent_and_preserve_unspecified_values() -> None:

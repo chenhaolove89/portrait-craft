@@ -1174,7 +1174,44 @@ class LocalRetouchEngine:
                     ai_dx = np.zeros((ah, aw), dtype=np.float32)
                     ai_dy = np.zeros((ah, aw), dtype=np.float32)
                     ai_affected = np.zeros((ah, aw), dtype=np.float32)
+                has_face_parsing = bool(
+                    self.vision_suite is not None
+                    and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
+                )
+                ox_img, oy_img = image_origin
                 for face, strengths, _ in face_plans:
+                    rigid_protect: NDArray[np.float32] | None = None
+                    if has_face_parsing and self.vision_suite is not None:
+                        px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, (full_h, full_w))
+                        lx0, ly0 = px0 - ox_img, py0 - oy_img
+                        lx1, ly1 = px1 - ox_img, py1 - oy_img
+                        if lx0 >= 0 and ly0 >= 0 and lx1 <= image.shape[1] and ly1 <= image.shape[0] and lx1 > lx0 and ly1 > ly0:
+                            sub_img = image[ly0:ly1, lx0:lx1]
+                            sub_u8 = (
+                                sub_img
+                                if sub_img.dtype == np.uint8
+                                else np.rint(np.clip(sub_img, 0.0, 1.0) * 255.0).astype(np.uint8)
+                            )
+                            parsed_g = self.vision_suite.predict_face_parsing_for_crop(sub_u8)
+                            if parsed_g is not None and float(parsed_g.eyeglass_frame.max()) > 0.25:
+                                # Shield rigid eyeglass rims from bending during eye_size / contour warps.
+                                pad_r = max(3, min(18, round(face.face_height * 0.014)))
+                                rim_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_r * 2 + 1, pad_r * 2 + 1))
+                                rim_hard = (parsed_g.eyeglass_frame > 0.25).astype(np.uint8) * 255
+                                rim_soft = (
+                                    cv2.GaussianBlur(cv2.dilate(rim_hard, rim_k), (0, 0), max(1.5, pad_r * 0.65)).astype(
+                                        np.float32
+                                    )
+                                    / 255.0
+                                )
+                                rigid_protect = np.zeros(ai_dx.shape, dtype=np.float32)
+                                ix0, iy0 = max(px0, ai_bounds[0]), max(py0, ai_bounds[1])
+                                ix1, iy1 = min(px1, ai_bounds[2]), min(py1, ai_bounds[3])
+                                if ix1 > ix0 and iy1 > iy0:
+                                    rigid_protect[
+                                        iy0 - ai_bounds[1] : iy1 - ai_bounds[1],
+                                        ix0 - ai_bounds[0] : ix1 - ai_bounds[0],
+                                    ] = rim_soft[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
                     accumulate_face_reshape_displacement(
                         ai_dx,
                         ai_dy,
@@ -1182,6 +1219,7 @@ class LocalRetouchEngine:
                         face.landmarks,
                         strengths,
                         offset=(ai_bounds[0], ai_bounds[1]),
+                        rigid_protect_mask=rigid_protect,
                     )
 
         manual_strokes = preset.adjustments.liquify_strokes

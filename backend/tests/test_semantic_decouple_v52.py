@@ -337,3 +337,78 @@ def test_shadow_lift_anchors_pure_blacks_while_softening_shaded_skin() -> None:
     graded = provider.color_grade_precision(WorkingImage(swatch), preset).rgb
     assert float(graded[:16].max()) < 0.005
     assert float(graded[16:].mean() - swatch[16:].mean()) > 0.025
+
+
+def test_optical_catchlight_boosts_specular_and_crescent_without_fogging_pupil() -> None:
+    from portrait_craft.retouch.facial_details import enhance_catchlights
+
+    image, landmarks = _textured_face_image(400, seed=811)
+    # Place 478 iris landmarks on both eyes with dark pupil core, medium brown iris, and small catchlight
+    for c_idx, ring_start, (cx, cy) in ((468, 469, (146, 174)), (473, 474, (254, 174))):
+        landmarks[c_idx] = (float(cx), float(cy))
+        for k, (dx, dy) in enumerate(((10, 0), (0, -10), (-10, 0), (0, 10))):
+            landmarks[ring_start + k] = (float(cx + dx), float(cy + dy))
+        cv2.circle(image, (cx, cy), 10, (72, 52, 42), -1)  # brown iris
+        cv2.circle(image, (cx, cy), 3, (18, 16, 15), -1)   # dark pupil core
+        cv2.circle(image, (cx - 4, cy - 3), 2, (165, 162, 158), -1)  # subdued catchlight
+
+    res = enhance_catchlights(image, landmarks, enabled=True, strength=0.55)
+    assert res.candidates == 2
+    lab_before = rgb_to_lab(image)
+    lab_after = rgb_to_lab(res.image)
+    # Catchlight pixel must get significantly brighter
+    assert float(lab_after[171, 142, 0]) > float(lab_before[171, 142, 0]) + 8.0
+    # Lower crescent mid-iris must brighten for glass-like translucency
+    assert float(lab_after[180, 146, 0]) > float(lab_before[180, 146, 0]) + 1.5
+    # Dark pupil center must NOT be fogged lighter than original (anti-cataract)
+    assert float(lab_after[174, 146, 0]) <= float(lab_before[174, 146, 0]) + 0.5
+
+
+def test_nose_tip_bleached_oil_shine_is_removed_while_natural_bridge_survives() -> None:
+    from portrait_craft.retouch.portrait_specials import remove_facial_shine
+
+    image, landmarks = _textured_face_image(400, seed=812)
+    landmarks[6] = (200.0, 168.0)
+    landmarks[197] = (200.0, 184.0)
+    landmarks[195] = (200.0, 198.0)
+    landmarks[5] = (200.0, 210.0)
+    landmarks[4] = (200.0, 222.0)  # nose tip
+    landmarks[1] = (200.0, 230.0)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+
+    # Paint a bleached desaturated white oil glare blob directly on the nose tip (landmark 4)
+    yy, xx = np.mgrid[0:400, 0:400].astype(np.float32)
+    blob = np.exp(-((xx - 200.0) ** 2 + (yy - 222.0) ** 2) / (2 * 9.0**2))
+    noisy = image.astype(np.float32)
+    noisy = noisy * (1.0 - blob[..., None] * 0.82) + np.array([248.0, 246.0, 244.0]) * (blob[..., None] * 0.82)
+    shiny = np.rint(np.clip(noisy, 0, 255)).astype(np.uint8)
+
+    cleaned = remove_facial_shine(shiny, face.skin_mask, landmarks, strength=0.72)
+    lab_in = rgb_to_lab(shiny)
+    lab_out = rgb_to_lab(cleaned)
+    # Bleached oil hotspot on nose tip must lose glare luminance AND recover warm skin chroma
+    assert float(lab_out[222, 200, 0]) < float(lab_in[222, 200, 0]) - 5.0
+    c_in = float(np.hypot(lab_in[222, 200, 1], lab_in[222, 200, 2]))
+    c_out = float(np.hypot(lab_out[222, 200, 1], lab_out[222, 200, 2]))
+    assert c_out > c_in + 3.5
+
+
+def test_rigid_protect_mask_freezes_eyeglass_rim_during_eye_enlargement() -> None:
+    from portrait_craft.core.models import RetouchStrengths
+    from portrait_craft.retouch.geometry import accumulate_face_reshape_displacement
+
+    _, landmarks = _textured_face_image(400, seed=813)
+    dx = np.zeros((400, 400), dtype=np.float32)
+    dy = np.zeros((400, 400), dtype=np.float32)
+    aff = np.zeros((400, 400), dtype=np.float32)
+    rigid = np.zeros((400, 400), dtype=np.float32)
+    rigid[156:162, 120:172] = 1.0  # rigid eyeglass top rim directly above right eye
+    accumulate_face_reshape_displacement(
+        dx, dy, aff, landmarks,
+        RetouchStrengths(eye_size=0.4, allow_face_reshape=True),
+        rigid_protect_mask=rigid,
+    )
+    # Zero displacement on rigid rim, nonzero natural eye enlargement inside eye aperture
+    assert float(np.max(np.abs(dx[156:162, 120:172]))) < 1e-5
+    assert float(np.max(np.abs(dy[156:162, 120:172]))) < 1e-5
+    assert float(np.max(np.abs(dy[166:182, 134:158]))) > 0.3

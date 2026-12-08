@@ -637,7 +637,7 @@ def enhance_catchlights(
     enabled: bool,
     strength: float,
 ) -> FacialDetailResult:
-    """Add small positive-only luminance detail inside existing iris/pupil regions."""
+    """Four-layer optical eye brightening inside visible iris regions (specular, crescent glow, limbal ring, clarity)."""
     if not enabled or strength <= 0:
         return _empty_result(image)
     specifications = (
@@ -652,25 +652,93 @@ def enhance_catchlights(
     if not regions:
         return _empty_result(image)
 
-    luma = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    enhanced_luma = luma.copy()
-    combined_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+    from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+    s = float(np.clip(strength, 0.0, 1.0))
+    lab = rgb_to_lab(image)
+    light, a_ch, b_ch = lab[:, :, 0].copy(), lab[:, :, 1].copy(), lab[:, :, 2].copy()
+    orig_l = lab[:, :, 0]
+    h, w = image.shape[:2]
+    combined_mask = np.zeros((h, w), dtype=np.uint8)
     affected = 0
-    for iris, _, radius in regions:
-        local_mean = cv2.GaussianBlur(luma, (0, 0), max(0.8, radius * 0.42))
-        positive_detail = np.maximum(0.0, luma - local_mean)
-        soft_iris = cv2.GaussianBlur(iris, (0, 0), max(0.45, radius * 0.16))
-        soft_iris = cv2.bitwise_and(soft_iris, iris)
+
+    for iris, (cx, cy), radius in regions:
+        r_f = max(2.0, float(radius))
+        pad = int(np.ceil(r_f * 1.45)) + 4
+        x0, y0 = max(0, cx - pad), max(0, cy - pad)
+        x1, y1 = min(w, cx + pad + 1), min(h, cy + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        iris_crop = iris[y0:y1, x0:x1]
+        iris_bool = iris_crop > 0
+        if int(np.count_nonzero(iris_bool)) < 4:
+            continue
+
+        soft_iris = cv2.GaussianBlur(iris_crop, (0, 0), max(0.45, r_f * 0.14))
+        soft_iris = cv2.bitwise_and(soft_iris, iris_crop)
         alpha = soft_iris.astype(np.float32) / 255.0
-        lift = strength * (7.0 * (1.0 - luma / 255.0) + positive_detail * 0.16)
-        lift = np.minimum(lift * alpha, np.maximum(0.0, 244.0 - luma))
-        enhanced_luma += lift
-        combined_mask = cv2.max(combined_mask, soft_iris)
+
+        l_sub = orig_l[y0:y1, x0:x1]
+        a_sub = a_ch[y0:y1, x0:x1]
+        b_sub = b_ch[y0:y1, x0:x1]
+
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        dy_n = (yy - float(cy)) / r_f
+        dx_n = (xx - float(cx)) / r_f
+        r_norm = np.hypot(dx_n, dy_n)
+
+        iris_l_vals = l_sub[iris_bool]
+        l_p55 = float(np.percentile(iris_l_vals, 55))
+        local_mean = cv2.GaussianBlur(l_sub, (0, 0), max(0.8, r_f * 0.42))
+        pos_detail = np.maximum(0.0, l_sub - local_mean)
+
+        # 1) Specular catchlight focus: boost native high-contrast reflections without fogging dark pupils.
+        spec_gate = np.clip(
+            smoothstep(l_sub - l_p55, 4.0, 20.0) * 0.85
+            + smoothstep(pos_detail, 2.0, 10.0) * 0.78,
+            0.0,
+            1.0,
+        )
+        catch_lift = (22.0 + 1.45 * np.minimum(pos_detail, 18.0)) * spec_gate * s
+        # Keep existing specular highlight strictly non-decreasing and crystalline white.
+        catch_lift = np.minimum(catch_lift, np.maximum(0.0, 95.0 - l_sub))
+
+        # 2) Crescent iris clarity: luminous amber-glass refraction across lower mid-iris ring.
+        mid_ring = smoothstep(r_norm, 0.24, 0.42) * (1.0 - smoothstep(r_norm, 0.72, 0.90))
+        lower_arc = smoothstep(dy_n, -0.22, 0.45)
+        mid_luma = smoothstep(l_sub, 8.0, 22.0) * (1.0 - smoothstep(l_sub, 66.0, 84.0))
+        iris_glow = 13.5 * mid_ring * (0.30 + 0.70 * lower_arc) * mid_luma * (1.0 - spec_gate) * s
+
+        # 3) Limbal ring & pupil-core depth anchor: preserve crisp dark iris contrast (anti-cataract).
+        limbal = smoothstep(r_norm, 0.74, 0.92) * (1.0 - smoothstep(r_norm, 0.95, 1.06))
+        pupil_core = 1.0 - smoothstep(r_norm, 0.16, 0.34)
+        depth_lock = -(
+            (8.0 * limbal + 5.5 * pupil_core)
+            * (1.0 - spec_gate)
+            * smoothstep(l_sub, 6.0, 28.0)
+            * s
+        )
+
+        # 4) Fine iris fiber micro-clarity.
+        iris_fine = np.clip(l_sub - cv2.GaussianBlur(l_sub, (0, 0), max(0.6, r_f * 0.14)), -8.0, 8.0)
+        clarity_delta = iris_fine * 0.48 * s * (1.0 - 0.55 * spec_gate)
+
+        delta_l = (catch_lift + iris_glow + depth_lock + clarity_delta) * alpha
+        new_l = np.clip(l_sub + delta_l, 0.0, 100.0)
+        # Keep pure specular catchlights crisp white while subtly enriching warm amber iris midtones.
+        spec_desat = 0.48 * spec_gate * smoothstep(new_l, 52.0, 80.0) * s * alpha
+        amber_boost = 0.14 * mid_ring * (0.30 + 0.70 * lower_arc) * mid_luma * (1.0 - spec_gate) * s * alpha
+        new_a = a_sub * (1.0 - spec_desat) + np.clip(a_sub, 0.0, 12.0) * amber_boost
+        new_b = b_sub * (1.0 - spec_desat) + np.clip(b_sub + 2.5, 0.0, 16.0) * amber_boost
+
+        light[y0:y1, x0:x1] = np.where(soft_iris > 0, new_l, light[y0:y1, x0:x1])
+        a_ch[y0:y1, x0:x1] = np.where(soft_iris > 0, new_a, a_ch[y0:y1, x0:x1])
+        b_ch[y0:y1, x0:x1] = np.where(soft_iris > 0, new_b, b_ch[y0:y1, x0:x1])
+        combined_mask[y0:y1, x0:x1] = cv2.max(combined_mask[y0:y1, x0:x1], soft_iris)
         affected += 1
 
-    scale = enhanced_luma / np.maximum(luma, 1.0)
+    converted = lab_to_rgb(np.stack((light, a_ch, b_ch), axis=-1))
     output = image.copy()
     changed = combined_mask > 0
-    adjusted = np.clip(image.astype(np.float32) * scale[:, :, None], 0, 255)
-    output[changed] = np.rint(adjusted[changed]).astype(np.uint8)
+    output[changed] = converted[changed]
     return FacialDetailResult(image=output, mask=combined_mask, candidates=affected)

@@ -442,6 +442,7 @@ def accumulate_face_reshape_displacement(
     strengths: RetouchStrengths,
     *,
     offset: tuple[int, int] = (0, 0),
+    rigid_protect_mask: NDArray[np.float32] | None = None,
 ) -> None:
     """Accumulate bounded local face geometry relative inverse displacements (dx, dy) in-place."""
     if not strengths.allow_face_reshape or face_geometry_strength(strengths) <= 0:
@@ -583,7 +584,7 @@ def accumulate_face_reshape_displacement(
         map_y += (y_grid - center_y) * inv_factor
         local_affected = np.maximum(local_affected, weight * scale_allow)
 
-    # 2. Eye size
+    # 2. Eye size (naturally vertical-biased aperture enlargement keeping compact radii away from rims)
     if strengths.eye_size != 0:
         for ecx, ecy, eye_width, eye_height in eye_centers:
             local_affected = _scale_region(
@@ -591,9 +592,9 @@ def accumulate_face_reshape_displacement(
                 map_y,
                 local_affected,
                 center=(ecx, ecy),
-                radii=(eye_width * 1.25, max(eye_height * 1.8, eye_width * 0.65)),
-                scale_x=1.0 + 0.18 * strengths.eye_size,
-                scale_y=1.0 + 0.18 * strengths.eye_size,
+                radii=(eye_width * 1.08, max(eye_height * 1.52, eye_width * 0.54)),
+                scale_x=1.0 + 0.13 * strengths.eye_size,
+                scale_y=1.0 + 0.22 * strengths.eye_size,
             )
 
     # 3. Eye distance (rigid flat-top horizontal shift keeps pupils perfectly circular)
@@ -880,8 +881,15 @@ def accumulate_face_reshape_displacement(
         np.arange(width, dtype=np.float32),
         np.arange(height, dtype=np.float32),
     )
-    dx += map_x - base_x
-    dy += map_y - base_y
+    rel_dx = map_x - base_x
+    rel_dy = map_y - base_y
+    if rigid_protect_mask is not None and rigid_protect_mask.shape == (height, width):
+        rigid_allow = np.clip(1.0 - rigid_protect_mask, 0.0, 1.0)
+        rel_dx *= rigid_allow
+        rel_dy *= rigid_allow
+        local_affected *= rigid_allow
+    dx += rel_dx
+    dy += rel_dy
     np.maximum(affected, local_affected, out=affected)
 
 
