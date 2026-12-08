@@ -42,16 +42,30 @@ def detect_image_format(path: Path) -> str | None:
     return None
 
 
-def _open_with_fallback(path: Path) -> Image.Image:
+_MAX_CV_FALLBACK_BYTES = 64 * 1024 * 1024
+
+
+def _open_with_fallback(path: Path, *, max_fallback_bytes: int = _MAX_CV_FALLBACK_BYTES) -> Image.Image:
     ensure_heif_registered()
     try:
         with Image.open(path) as opened:
             opened.load()
             return opened.copy()
-    except (UnidentifiedImageError, OSError):
+    except (UnidentifiedImageError, OSError) as exc:
+        file_size = path.stat().st_size
+        if file_size > max_fallback_bytes:
+            raise ValueError(
+                f"Malformed image {path.name} ({file_size:,} bytes) exceeds safe fallback limit ({max_fallback_bytes:,} bytes)."
+            ) from exc
         if is_heif(path):
             return open_heif(path).to_pillow()
-        raw = cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        with path.open("rb") as fh:
+            payload = fh.read(max_fallback_bytes + 1)
+        if len(payload) > max_fallback_bytes:
+            raise ValueError(
+                f"Malformed image {path.name} exceeds safe fallback limit ({max_fallback_bytes:,} bytes)."
+            ) from exc
+        raw = cv2.imdecode(np.frombuffer(payload, dtype=np.uint8), cv2.IMREAD_COLOR)
         if raw is None:
             raise
         return Image.fromarray(cv2.cvtColor(raw, cv2.COLOR_BGR2RGB), mode="RGB")

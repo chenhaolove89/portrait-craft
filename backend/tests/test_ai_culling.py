@@ -1012,3 +1012,29 @@ def test_raw_decoding_runs_off_asyncio_event_loop(tmp_path: Path) -> None:
     assert len(collect_threads) >= 2
     assert all(tid != loop_thread_id for tid in collect_threads)
 
+
+def test_malformed_raster_fallback_enforces_byte_budget(tmp_path: Path) -> None:
+    import pytest
+
+    from portrait_craft.culling import ai_cull
+
+    malformed_jpg = tmp_path / "malformed_huge.jpg"
+    malformed_jpg.write_bytes(b"NOT_A_VALID_JPEG_HEADER_" * 1024)
+
+    mp = pytest.MonkeyPatch()
+
+    def _forbid_fromfile(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("unbounded np.fromfile() must not be used on malformed raster fallback")
+
+    mp.setattr(np, "fromfile", _forbid_fromfile)
+    mp.setattr(ai_cull, "_MAX_RASTER_FALLBACK_BYTES", 2048)
+    try:
+        with pytest.raises(ValueError, match="safe culling size budget"):
+            ai_cull._read_bounded_raster_rgb(malformed_jpg)
+
+        svc = SmartCullService(path_guard=PathGuard([tmp_path], [tmp_path]))
+        with pytest.raises(ValueError, match="safe culling size budget"):
+            asyncio.run(svc.render_eye_crop(str(malformed_jpg), x=0.1, y=0.1, w=0.2, h=0.2))
+    finally:
+        mp.undo()
+

@@ -57,6 +57,8 @@ _NATURAL_NUM_RE = re.compile(r"(\d+)")
 # Bounded resolution / memory budgets for commercial high-megapixel & multi-face photos
 _MAX_SOURCE_IMAGE_PIXELS = 160_000_000
 _MAX_LOSSLESS_SOURCE_PIXELS = 50_000_000
+_MAX_RASTER_FILE_BYTES = 192 * 1024 * 1024
+_MAX_RASTER_FALLBACK_BYTES = 64 * 1024 * 1024
 _MAX_RAW_FILE_BYTES = 256 * 1024 * 1024
 _MAX_RAW_PREVIEW_BYTES = 32 * 1024 * 1024
 _RAW_SCAN_CHUNK_BYTES = 1024 * 1024
@@ -486,9 +488,23 @@ def _enforce_raster_pixel_budget(pw: int, ph: int, fmt: str) -> None:
         )
 
 
+def _bounded_open_raster_fallback(path: Path) -> Image.Image:
+    file_size = path.stat().st_size
+    if file_size > _MAX_RASTER_FALLBACK_BYTES:
+        raise ValueError(
+            f"Malformed raster {path.name} ({file_size:,} bytes) exceeds safe culling size budget ({_MAX_RASTER_FALLBACK_BYTES:,} bytes)."
+        )
+    return _open_with_fallback(path, max_fallback_bytes=_MAX_RASTER_FALLBACK_BYTES)
+
+
 def _read_bounded_raster_rgb(path: Path, *, max_edge: int = _MAX_CULL_WORK_EDGE) -> Image.Image:
-    """Decode raster images within strict pixel, bit-depth, and working-resolution budgets."""
+    """Decode raster images within strict file-size, pixel, bit-depth, and resolution budgets."""
     ensure_heif_registered()
+    file_size = path.stat().st_size
+    if file_size > _MAX_RASTER_FILE_BYTES:
+        raise ValueError(
+            f"Raster file {path.name} ({file_size:,} bytes) exceeds safe culling size budget ({_MAX_RASTER_FILE_BYTES:,} bytes)."
+        )
     try:
         with Image.open(path) as probe:
             pw, ph = probe.size
@@ -518,7 +534,7 @@ def _read_bounded_raster_rgb(path: Path, *, max_edge: int = _MAX_CULL_WORK_EDGE)
     except Image.DecompressionBombError as exc:
         raise ValueError("Image pixel dimensions exceed safe decompression budget.") from exc
     except (OSError, UnidentifiedImageError):
-        opened = _open_with_fallback(path)
+        opened = _bounded_open_raster_fallback(path)
 
     ow, oh = opened.size
     _enforce_raster_pixel_budget(ow, oh, (opened.format or "").upper())
@@ -1625,6 +1641,11 @@ def _crop_native_raster_region(
 ) -> Image.Image:
     """Crop a bounded-resolution ROI before full-frame color conversion or output scaling."""
     ensure_heif_registered()
+    file_size = path.stat().st_size
+    if file_size > _MAX_RASTER_FILE_BYTES:
+        raise ValueError(
+            f"Raster file {path.name} ({file_size:,} bytes) exceeds safe culling size budget ({_MAX_RASTER_FILE_BYTES:,} bytes)."
+        )
 
     def _crop_opened(opened: Image.Image) -> Image.Image:
         raw_w, raw_h = opened.size
@@ -1673,7 +1694,7 @@ def _crop_native_raster_region(
     except Image.DecompressionBombError as exc:
         raise ValueError("Image pixel dimensions exceed safe decompression budget.") from exc
     except (OSError, UnidentifiedImageError):
-        fallback = _open_with_fallback(path)
+        fallback = _bounded_open_raster_fallback(path)
         return _crop_opened(fallback)
 
 
