@@ -1,5 +1,39 @@
 export type ComputeMode = "local" | "cloud" | "hybrid";
 
+export type LipstickShade = "bean_paste" | "peach" | "crimson" | "brick_red";
+export type BlushShade = "peach" | "rose" | "apricot" | "berry";
+export type WatermarkPosition =
+  | "top_left"
+  | "top_center"
+  | "top_right"
+  | "middle_left"
+  | "center"
+  | "middle_right"
+  | "bottom_left"
+  | "bottom_center"
+  | "bottom_right"
+  | "tile";
+
+export interface WatermarkSettings {
+  enabled: boolean;
+  kind: "text" | "logo";
+  text: string;
+  logo_path: string | null;
+  font_scale: number;
+  color: string;
+  opacity: number;
+  position: WatermarkPosition;
+  margin_ratio: number;
+  rotation: number;
+}
+
+export interface FilenameTemplate {
+  enabled: boolean;
+  pattern: string;
+  seq_start: number;
+  date_str?: string | null;
+}
+
 export interface RetouchStrengths {
   skin_smoothing: number;
   neutral_gray: number;
@@ -26,6 +60,18 @@ export interface RetouchStrengths {
   nose_width: number;
   mouth_width: number;
   jaw_slim: number;
+  cheekbone_slim?: number;
+  chin_length?: number;
+  face_scale?: number;
+  smile_lift?: number;
+  hairline_height?: number;
+  eye_distance?: number;
+  lipstick?: number;
+  lipstick_shade?: LipstickShade;
+  blush?: number;
+  blush_shade?: BlushShade;
+  eyeshadow?: number;
+  contour?: number;
   body_skin_smoothing: number;
   body_skin_evenness: number;
   underarm_cleanup: number;
@@ -131,7 +177,7 @@ export interface RepairStroke extends Omit<BrushStroke, "mode"> {
   engine?: "auto" | "ai" | "cv";
 }
 
-export type PortraitMask = "skin" | "hairline";
+export type PortraitMask = "skin" | "hairline" | "protect";
 
 export type LocalMaskType = "brush" | "linear_gradient" | "radial_gradient";
 
@@ -166,6 +212,18 @@ export interface ManualLiquifyStroke {
   mode: ManualLiquifyMode;
   radius: number;
   strength: number;
+  points: SourcePoint[];
+}
+
+export type DodgeBurnMode = "dodge" | "burn";
+export type DodgeBurnRange = "midtones" | "shadows" | "highlights";
+
+export interface DodgeBurnStroke {
+  mode: DodgeBurnMode;
+  radius: number;
+  feather: number;
+  flow: number;
+  range: DodgeBurnRange;
   points: SourcePoint[];
 }
 
@@ -212,6 +270,7 @@ export interface EditSettings {
   local_adjustments: LocalAdjustment[];
   repairs: RepairStroke[];
   mask_corrections: Record<PortraitMask, BrushStroke[]>;
+  dodge_burn_strokes?: DodgeBurnStroke[];
   liquify_strokes?: ManualLiquifyStroke[];
   liquify_freeze_strokes?: BrushStroke[];
 }
@@ -239,6 +298,18 @@ export interface FaceRetouchOverrides {
   nose_width?: number;
   mouth_width?: number;
   jaw_slim?: number;
+  cheekbone_slim?: number;
+  chin_length?: number;
+  face_scale?: number;
+  smile_lift?: number;
+  hairline_height?: number;
+  eye_distance?: number;
+  lipstick?: number;
+  lipstick_shade?: LipstickShade;
+  blush?: number;
+  blush_shade?: BlushShade;
+  eyeshadow?: number;
+  contour?: number;
   body_skin_smoothing?: number;
   body_skin_evenness?: number;
   underarm_cleanup?: number;
@@ -344,6 +415,8 @@ export interface WorkbenchRecipe {
   create_psd: boolean;
   create_proof: boolean;
   color_match: ColorMatchSettings | null;
+  watermark?: WatermarkSettings;
+  filename_template?: FilenameTemplate;
 }
 
 export interface EditPreview {
@@ -381,6 +454,8 @@ export interface PresetConfig {
   export_max_edge?: number | null;
   create_psd: boolean;
   create_proof: boolean;
+  watermark?: WatermarkSettings;
+  filename_template?: FilenameTemplate;
   recommended_compute: ComputeMode;
 }
 

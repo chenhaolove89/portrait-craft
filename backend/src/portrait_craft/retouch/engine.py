@@ -30,7 +30,7 @@ from portrait_craft.retouch.body import (
     body_processing_requested,
     build_body_geometry_warp,
 )
-from portrait_craft.retouch.brush import correct_mask
+from portrait_craft.retouch.brush import correct_mask, exclude_protect_mask, render_protect_mask
 from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
 from portrait_craft.retouch.face import (
     FACE_OVAL,
@@ -48,7 +48,10 @@ from portrait_craft.retouch.facial_details import (
     whiten_teeth,
 )
 from portrait_craft.retouch.features import apply_facial_features
-from portrait_craft.retouch.geometry import accumulate_face_reshape_displacement
+from portrait_craft.retouch.geometry import (
+    accumulate_face_reshape_displacement,
+    face_geometry_strength,
+)
 from portrait_craft.retouch.identity import apply_session_tone_consistency
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
@@ -58,6 +61,7 @@ from portrait_craft.retouch.liquify import (
     compose_inverse_displacements,
 )
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
+from portrait_craft.retouch.makeup import apply_manual_makeup
 from portrait_craft.retouch.portrait_specials import (
     reduce_eye_bags,
     remove_facial_shine,
@@ -172,6 +176,18 @@ def _face_cache_key(
         s.nose_width,
         s.mouth_width,
         s.jaw_slim,
+        s.cheekbone_slim,
+        s.chin_length,
+        s.face_scale,
+        s.smile_lift,
+        s.hairline_height,
+        s.eye_distance,
+        s.lipstick,
+        s.lipstick_shade,
+        s.blush,
+        s.blush_shade,
+        s.eyeshadow,
+        s.contour,
         s.allow_face_reshape,
         s.underarm_cleanup,
         s.clothing_dewrinkle,
@@ -185,6 +201,7 @@ def _face_cache_key(
         details.catchlight.strength,
         tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.skin),
         tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.hairline),
+        tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.protect),
     )
 
 
@@ -565,7 +582,12 @@ class LocalRetouchEngine:
                 mask,
                 face_parsing=crop_parsing,
             )
-            working_mask = guards.working_skin_mask
+            protect_float = render_protect_mask(
+                corrections.protect, source_size, crop.shape[:2], (cx0, cy0),
+            )
+            working_mask = exclude_protect_mask(
+                guards.working_skin_mask, corrections.protect, source_size, (cx0, cy0),
+            )
             face_width = effective_face_width(local_landmarks, working_mask)
             makeup_guard = detect_makeup_and_contour_mask(
                 rgb_to_lab(crop),
@@ -587,8 +609,9 @@ class LocalRetouchEngine:
             )
             if mask_preview is not None and in_roi:
                 target, destination = mask_preview
-                area = destination[cy0:cy1, cx0:cx1]
-                np.maximum(area, working_mask if target == "skin" else flyaways.mask, out=area)
+                if target in ("skin", "hairline"):
+                    area = destination[cy0:cy1, cx0:cx1]
+                    np.maximum(area, working_mask if target == "skin" else flyaways.mask, out=area)
             flyaway_candidates += flyaways.candidates
             crop = flyaways.image
             blemishes = remove_blemishes(
@@ -681,6 +704,15 @@ class LocalRetouchEngine:
                     child_safe=preset.child_safe,
                 )
             crop = apply_facial_features(crop, local_landmarks, strengths)
+            crop = apply_manual_makeup(
+                crop,
+                local_landmarks,
+                working_mask,
+                strengths,
+                face_width=face_width,
+                face_parsing=crop_parsing,
+                protect_mask=protect_float if corrections.protect else None,
+            )
             teeth = whiten_teeth(
                 crop,
                 local_landmarks,
@@ -700,6 +732,16 @@ class LocalRetouchEngine:
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = crop.copy()
             output[cy0:cy1, cx0:cx1] = crop
+
+        if mask_preview is not None and mask_preview[0] == "protect" and corrections.protect:
+            full_protect = render_protect_mask(
+                corrections.protect, source_size, source.shape[:2], (0, 0),
+            )
+            np.maximum(
+                mask_preview[1],
+                np.rint(full_protect * 255.0).astype(np.uint8),
+                out=mask_preview[1],
+            )
 
         if (
             details.outer_flyaway_removal.enabled
@@ -790,16 +832,23 @@ class LocalRetouchEngine:
             ),
             default=0.0,
         )
+        makeup_opacity = max(
+            (
+                max(
+                    strengths.lipstick,
+                    strengths.blush,
+                    strengths.eyeshadow,
+                    strengths.contour,
+                )
+                for strengths, _ in resolved
+            ),
+            default=0.0,
+        )
         reshape_opacity = 0.0
         if apply_geometry and not preset.child_safe:
             reshape_opacity = max(
                 (
-                    max(
-                        abs(strengths.eye_size),
-                        abs(strengths.nose_width),
-                        abs(strengths.mouth_width),
-                        strengths.jaw_slim,
-                    )
+                    face_geometry_strength(strengths)
                     for strengths, _ in resolved
                     if strengths.allow_face_reshape
                 ),
@@ -900,13 +949,23 @@ class LocalRetouchEngine:
                 ),
             ),
             LayerPlan(
+                name="Manual Makeup & Contour",
+                kind="facial_features",
+                opacity=round(makeup_opacity, 2),
+                visible=has_faces and makeup_opacity > 0,
+                notes=(
+                    "Texture-preserving lipstick, blush, eyelid shading and nose/cheek contour "
+                    "using Soft Light & Multiply with lip-crease and eye-lash guards"
+                ),
+            ),
+            LayerPlan(
                 name="Opt-in Facial Geometry",
                 kind="face_reshape",
                 opacity=round(reshape_opacity, 2),
                 visible=has_faces and reshape_opacity > 0,
                 notes=(
-                    "Bounded local eye, nose, mouth and jaw inverse warps; "
-                    "adult preset and explicit permission required"
+                    "Single-remap local eye, nose, mouth, jaw, cheekbone, chin, face-scale, "
+                    "smile-lift, hairline and eye-distance warps; adult preset required"
                 ),
             ),
             LayerPlan(
@@ -1043,12 +1102,7 @@ class LocalRetouchEngine:
                     strengths = strengths.model_copy(update=local_overrides.model_dump(exclude_none=True))
                 if not strengths.allow_face_reshape:
                     continue
-                op = max(
-                    abs(strengths.eye_size),
-                    abs(strengths.nose_width),
-                    abs(strengths.mouth_width),
-                    strengths.jaw_slim,
-                )
+                op = face_geometry_strength(strengths)
                 if op <= 0:
                     continue
                 face_reshape_opacity = max(face_reshape_opacity, op)

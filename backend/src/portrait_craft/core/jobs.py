@@ -37,6 +37,7 @@ from portrait_craft.core.pipeline import (
 )
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathGuard
+from portrait_craft.core.watermark import deduplicate_stem, render_export_stem
 from portrait_craft.retouch.color_match import PreparedColorMatch
 from portrait_craft.retouch.identity import (
     build_session_tone_targets,
@@ -91,6 +92,8 @@ class JobManager:
         self,
         raw_paths: list[str],
         output_dir_raw: str,
+        *,
+        allow_duplicate_stems: bool = False,
     ) -> tuple[list[Path], Path]:
         """Validate explicit input paths, formats, and colliding output stems."""
         sources: list[Path] = []
@@ -102,7 +105,7 @@ class JobManager:
                 resolved_out = output_dir
             if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                 raise ValueError(f"Unsupported image format: {source.suffix}")
-            if source.stem.casefold() in destinations:
+            if not allow_duplicate_stems and source.stem.casefold() in destinations:
                 raise ValueError(
                     f"Duplicate output filename stem '{source.stem}'. "
                     "Choose files with unique names to prevent overwriting exports and proofs."
@@ -125,12 +128,16 @@ class JobManager:
             export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
+            watermark=request.watermark,
+            filename_template=request.filename_template,
         )
         self.pipeline.validate_export_preset(preset)
 
         if request.input_paths is not None:
             image_paths, dst_dir = self._validate_explicit_image_paths(
-                request.input_paths, request.output_dir,
+                request.input_paths,
+                request.output_dir,
+                allow_duplicate_stems=preset.filename_template.enabled,
             )
             src_dir: Path | None = None
             input_target = f"{len(image_paths)} explicitly imported photos"
@@ -146,8 +153,14 @@ class JobManager:
         if request.max_images is not None:
             image_paths = image_paths[: request.max_images]
         edits = preset.adjustments
-        if len(image_paths) > 1 and (edits.repairs or edits.mask_corrections.skin or edits.mask_corrections.hairline):
-            raise ValueError("Individual repairs and mask corrections require a recipe for each photo.")
+        if len(image_paths) > 1 and (
+            edits.repairs
+            or edits.mask_corrections.skin
+            or edits.mask_corrections.hairline
+            or edits.mask_corrections.protect
+            or edits.dodge_burn_strokes
+        ):
+            raise ValueError("Individual repairs, dodge/burn, and mask corrections require a recipe for each photo.")
         color_match = await self._prepare_color_match(request.color_match)
 
         return self._enqueue(
@@ -164,9 +177,13 @@ class JobManager:
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
+        any_template_enabled = any(
+            item.recipe.filename_template.enabled for item in request.items
+        )
         sources, output_dir = self._validate_explicit_image_paths(
             [item.input_path for item in request.items],
             request.output_dir,
+            allow_duplicate_stems=any_template_enabled,
         )
         prepared: list[PreparedDeliveryItem] = []
         for source, item in zip(sources, request.items, strict=True):
@@ -183,6 +200,8 @@ class JobManager:
                 export_max_edge=recipe.export_max_edge,
                 create_psd=recipe.create_psd,
                 create_proof=recipe.create_proof,
+                watermark=recipe.watermark,
+                filename_template=recipe.filename_template,
             )
             # Resolve missing assets and incompatible depth settings before starting a job.
             self.pipeline.validate_export_preset(preset)
@@ -246,6 +265,8 @@ class JobManager:
             export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
+            watermark=request.watermark,
+            filename_template=request.filename_template,
         )
         self.pipeline.validate_export_preset(preset)
         color_match = await self._prepare_color_match(request.color_match)
@@ -482,6 +503,7 @@ class JobManager:
                 whitening_strength=avg_whiten,
                 strength=session_tone_strength,
             )
+        used_stems: set[str] = set()
         for index, item in enumerate(items):
             if job_id in self._cancelled:
                 job.status = "cancelled"
@@ -499,6 +521,19 @@ class JobManager:
                 manifest.items[index].source_size_bytes = size
                 manifest.items[index].source_sha256 = original_digest
                 color_match = await self._prepare_color_match(item.request.recipe.color_match)
+                tpl = item.preset.filename_template
+                raw_stem = (
+                    render_export_stem(
+                        tpl,
+                        orig_stem=item.source_path.stem,
+                        seq=tpl.seq_start + index,
+                        preset_name=item.preset.name,
+                        rating=item.request.rating,
+                    )
+                    if tpl.enabled
+                    else item.source_path.stem
+                )
+                resolved_stem = deduplicate_stem(raw_stem, used_stems) if tpl.enabled else raw_stem
                 result = await self.pipeline.process_image(
                     source_path=item.source_path,
                     output_dir=output_dir,
@@ -506,6 +541,7 @@ class JobManager:
                     compute_mode=compute_mode,
                     color_match=color_match,
                     session_tone_targets=session_targets.get(str(item.source_path)),
+                    output_stem_override=resolved_stem,
                 )
                 if await file_fingerprint(item.source_path) != (size, original_digest):
                     raise ValueError("Source changed during delivery; its outputs are not certified.")
@@ -584,6 +620,7 @@ class JobManager:
                 strength=session_tone_strength,
             )
 
+        used_stems_by_dir: dict[Path, set[str]] = {}
         for idx, img_path in enumerate(image_paths):
             if job_id in self._cancelled:
                 job.status = "cancelled"
@@ -601,6 +638,18 @@ class JobManager:
                 item_output_dir = output_dir
                 if source_root is not None:
                     item_output_dir = output_dir / img_path.parent.relative_to(source_root)
+                tpl = preset.filename_template
+                resolved_stem: str | None = None
+                if tpl.enabled:
+                    used_set = used_stems_by_dir.setdefault(item_output_dir, set())
+                    raw_stem = render_export_stem(
+                        tpl,
+                        orig_stem=img_path.stem,
+                        seq=tpl.seq_start + idx,
+                        preset_name=preset.name,
+                        rating=0,
+                    )
+                    resolved_stem = deduplicate_stem(raw_stem, used_set)
                 result = await self.pipeline.process_image(
                     source_path=img_path,
                     output_dir=item_output_dir,
@@ -608,6 +657,7 @@ class JobManager:
                     compute_mode=compute_mode,
                     color_match=color_match,
                     session_tone_targets=session_targets.get(str(img_path)),
+                    output_stem_override=resolved_stem,
                 )
                 job.results[idx] = result
                 job.succeeded_images += 1

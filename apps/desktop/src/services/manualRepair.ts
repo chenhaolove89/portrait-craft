@@ -11,14 +11,16 @@ export interface RepairEditorState {
 }
 
 export function maskForTool(tool: RepairTool | null): PortraitMask | undefined {
-  return tool === "skin" || tool === "hairline" ? tool : undefined;
+  return tool === "skin" || tool === "hairline" || tool === "protect" ? tool : undefined;
 }
 
 export function hasManualEdits(settings: EditSettings): boolean {
   return !!(
     settings.repairs?.length ||
-    settings.mask_corrections?.skin.length ||
-    settings.mask_corrections?.hairline.length ||
+    settings.mask_corrections?.skin?.length ||
+    settings.mask_corrections?.hairline?.length ||
+    settings.mask_corrections?.protect?.length ||
+    settings.dodge_burn_strokes?.length ||
     settings.liquify_strokes?.length ||
     settings.liquify_freeze_strokes?.length
   );
@@ -28,7 +30,8 @@ export function withoutManualEdits(settings: EditSettings): EditSettings {
   return {
     ...settings,
     repairs: [],
-    mask_corrections: { skin: [], hairline: [] },
+    mask_corrections: { skin: [], hairline: [], protect: [] },
+    dodge_burn_strokes: [],
     liquify_strokes: [],
     liquify_freeze_strokes: [],
   };

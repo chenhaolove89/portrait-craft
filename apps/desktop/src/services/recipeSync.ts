@@ -189,17 +189,21 @@ const SKIN_WHITENING_GROUP_KEYS = [
 const WRINKLE_DETAIL_GROUP_KEYS = [
   "shine_removal", "eye_bag_removal", "nasolabial_fold", "fine_wrinkle_removal", "smile_line_sculpt",
   "under_eye_cleanup", "dodge_burn", "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
+  "lipstick", "lipstick_shade", "blush", "blush_shade", "eyeshadow", "contour",
   "underarm_cleanup", "clothing_dewrinkle",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const RESHAPE_GROUP_KEYS = [
   "allow_face_reshape", "eye_size", "nose_width", "mouth_width", "jaw_slim",
+  "cheekbone_slim", "chin_length", "face_scale", "smile_lift", "hairline_height", "eye_distance",
   "allow_body_reshape", "head_scale", "shoulder_width", "waist_slim", "arm_slim", "hip_width", "leg_slim", "leg_length",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const PORTRAIT_KEYS = [
   "blemish_removal", "shine_removal", "eye_bag_removal", "nasolabial_fold",
   "fine_wrinkle_removal", "smile_line_sculpt",
   "neutral_gray", "skin_smoothing", "preserve_texture", "under_eye_cleanup", "dodge_burn",
-  "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail", "body_skin_smoothing", "body_skin_evenness",
+  "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
+  "lipstick", "lipstick_shade", "blush", "blush_shade", "eyeshadow", "contour",
+  "body_skin_smoothing", "body_skin_evenness",
   "underarm_cleanup", "clothing_dewrinkle",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 

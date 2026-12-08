@@ -2,15 +2,21 @@ import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
 import type {
+  BlushShade,
   BrushStroke,
   ColorAdjustments,
+  DodgeBurnStroke,
   EditSettings,
   FaceRetouchOverrides,
   FacialDetailSettings,
+  FilenameTemplate,
+  LipstickShade,
   ManualLiquifyStroke,
   PresetConfig,
   SourcePoint,
   ToneCurve,
+  WatermarkPosition,
+  WatermarkSettings,
   WorkbenchRecipe,
 } from "../types/api";
 
@@ -125,6 +131,135 @@ function normalizeManualLiquifyStrokes(value: unknown): ManualLiquifyStroke[] {
   }).slice(0, 128);
 }
 
+const VALID_LIPSTICK_SHADES: readonly LipstickShade[] = ["bean_paste", "peach", "crimson", "brick_red"];
+const VALID_BLUSH_SHADES: readonly BlushShade[] = ["peach", "rose", "apricot", "berry"];
+const VALID_WATERMARK_POSITIONS: readonly WatermarkPosition[] = [
+  "top_left", "top_center", "top_right",
+  "middle_left", "center", "middle_right",
+  "bottom_left", "bottom_center", "bottom_right",
+  "tile",
+];
+
+export function defaultWatermarkSettings(): WatermarkSettings {
+  return {
+    enabled: false,
+    kind: "text",
+    text: "© PortraitCraft Studio",
+    logo_path: null,
+    font_scale: 0.036,
+    color: "#FFFFFF",
+    opacity: 0.45,
+    position: "bottom_right",
+    margin_ratio: 0.04,
+    rotation: 0,
+  };
+}
+
+export function defaultFilenameTemplate(): FilenameTemplate {
+  return {
+    enabled: false,
+    pattern: "{orig}",
+    seq_start: 1,
+    date_str: null,
+  };
+}
+
+function normalizeWatermark(value: unknown): WatermarkSettings {
+  const base = defaultWatermarkSettings();
+  const rec = record(value);
+  if (!rec) return base;
+  const color = typeof rec.color === "string" && /^#[0-9A-Fa-f]{6}$/.test(rec.color)
+    ? rec.color.toUpperCase()
+    : base.color;
+  const position = typeof rec.position === "string" &&
+    (VALID_WATERMARK_POSITIONS as readonly string[]).includes(rec.position)
+    ? (rec.position as WatermarkPosition)
+    : base.position;
+  const rawLogo = typeof rec.logo_path === "string" ? rec.logo_path.trim() : "";
+  const logo_path = rawLogo && !isNetworkOrDevicePath(rawLogo) ? rawLogo.slice(0, 4096) : null;
+  return {
+    enabled: rec.enabled === true,
+    kind: rec.kind === "logo" ? "logo" : "text",
+    text: typeof rec.text === "string" ? rec.text.slice(0, 120) : base.text,
+    logo_path,
+    font_scale: typeof rec.font_scale === "number" && Number.isFinite(rec.font_scale)
+      ? Math.max(0.01, Math.min(0.18, rec.font_scale))
+      : base.font_scale,
+    color,
+    opacity: typeof rec.opacity === "number" && Number.isFinite(rec.opacity)
+      ? Math.max(0, Math.min(1, rec.opacity))
+      : base.opacity,
+    position,
+    margin_ratio: typeof rec.margin_ratio === "number" && Number.isFinite(rec.margin_ratio)
+      ? Math.max(0, Math.min(0.25, rec.margin_ratio))
+      : base.margin_ratio,
+    rotation: typeof rec.rotation === "number" && Number.isFinite(rec.rotation)
+      ? Math.max(-180, Math.min(180, rec.rotation))
+      : base.rotation,
+  };
+}
+
+function normalizeFilenameTemplate(value: unknown): FilenameTemplate {
+  const base = defaultFilenameTemplate();
+  const rec = record(value);
+  if (!rec) return base;
+  const pattern = typeof rec.pattern === "string" && rec.pattern.trim()
+    ? rec.pattern.slice(0, 160)
+    : base.pattern;
+  const seq_start = typeof rec.seq_start === "number" && Number.isFinite(rec.seq_start)
+    ? Math.max(0, Math.min(999999, Math.floor(rec.seq_start)))
+    : base.seq_start;
+  const date_str = typeof rec.date_str === "string" && /^\d{8}$/.test(rec.date_str)
+    ? rec.date_str
+    : null;
+  return {
+    enabled: rec.enabled === true,
+    pattern,
+    seq_start,
+    date_str,
+  };
+}
+
+function normalizeDodgeBurnStrokes(value: unknown): DodgeBurnStroke[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): DodgeBurnStroke[] => {
+    const rec = record(item);
+    if (!rec || !Array.isArray(rec.points) || rec.points.length < 1 || rec.points.length > 256) return [];
+    const points = rec.points.filter(
+      (pt): pt is SourcePoint =>
+        Array.isArray(pt) &&
+        pt.length === 2 &&
+        typeof pt[0] === "number" &&
+        Number.isFinite(pt[0]) &&
+        pt[0] >= 0 &&
+        pt[0] <= 1 &&
+        typeof pt[1] === "number" &&
+        Number.isFinite(pt[1]) &&
+        pt[1] >= 0 &&
+        pt[1] <= 1,
+    );
+    if (!points.length || points.length !== rec.points.length) return [];
+    const radius = typeof rec.radius === "number" && Number.isFinite(rec.radius)
+      ? Math.max(0.002, Math.min(0.35, rec.radius))
+      : 0.04;
+    const feather = typeof rec.feather === "number" && Number.isFinite(rec.feather)
+      ? Math.max(0, Math.min(1, rec.feather))
+      : 0.65;
+    const flow = typeof rec.flow === "number" && Number.isFinite(rec.flow)
+      ? Math.max(0.001, Math.min(1, rec.flow))
+      : 0.35;
+    const range = rec.range === "shadows" || rec.range === "highlights" ? rec.range : "midtones";
+    return [{
+      mode: rec.mode === "burn" ? "burn" : "dodge",
+      radius,
+      feather,
+      flow,
+      range,
+      points: points.map((p): SourcePoint => [p[0], p[1]]),
+    }];
+  }).slice(0, 128);
+}
+
 function normalizeFreezeStrokes(value: unknown): BrushStroke[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item): BrushStroke[] => {
@@ -203,7 +338,8 @@ function neutralEdits(): EditSettings {
     framing: normalizeFraming(null),
     local_adjustments: [],
     repairs: [],
-    mask_corrections: { skin: [], hairline: [] },
+    mask_corrections: { skin: [], hairline: [], protect: [] },
+    dodge_burn_strokes: [],
     liquify_strokes: [],
     liquify_freeze_strokes: [],
   };
@@ -228,6 +364,8 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
     create_psd: preset.create_psd,
     create_proof: preset.create_proof,
     color_match: null,
+    watermark: preset.watermark ? structuredClone(preset.watermark) : defaultWatermarkSettings(),
+    filename_template: preset.filename_template ? structuredClone(preset.filename_template) : defaultFilenameTemplate(),
   });
 }
 
@@ -253,6 +391,26 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       nose_width: recipe.strength_overrides.nose_width ?? 0,
       mouth_width: recipe.strength_overrides.mouth_width ?? 0,
       jaw_slim: recipe.strength_overrides.jaw_slim ?? 0,
+      cheekbone_slim: recipe.strength_overrides.cheekbone_slim ?? 0,
+      chin_length: recipe.strength_overrides.chin_length ?? 0,
+      face_scale: recipe.strength_overrides.face_scale ?? 0,
+      smile_lift: recipe.strength_overrides.smile_lift ?? 0,
+      hairline_height: recipe.strength_overrides.hairline_height ?? 0,
+      eye_distance: recipe.strength_overrides.eye_distance ?? 0,
+      lipstick: recipe.strength_overrides.lipstick ?? 0,
+      lipstick_shade: (VALID_LIPSTICK_SHADES as readonly string[]).includes(
+        String(recipe.strength_overrides.lipstick_shade ?? ""),
+      )
+        ? recipe.strength_overrides.lipstick_shade
+        : "bean_paste",
+      blush: recipe.strength_overrides.blush ?? 0,
+      blush_shade: (VALID_BLUSH_SHADES as readonly string[]).includes(
+        String(recipe.strength_overrides.blush_shade ?? ""),
+      )
+        ? recipe.strength_overrides.blush_shade
+        : "peach",
+      eyeshadow: recipe.strength_overrides.eyeshadow ?? 0,
+      contour: recipe.strength_overrides.contour ?? 0,
       body_skin_smoothing: recipe.strength_overrides.body_skin_smoothing ?? 0,
       body_skin_evenness: recipe.strength_overrides.body_skin_evenness ?? 0,
       underarm_cleanup: recipe.strength_overrides.underarm_cleanup ?? 0,
@@ -314,7 +472,9 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       mask_corrections: {
         skin: recipe.adjustments.mask_corrections?.skin ?? [],
         hairline: recipe.adjustments.mask_corrections?.hairline ?? [],
+        protect: normalizeFreezeStrokes(recipe.adjustments.mask_corrections?.protect),
       },
+      dodge_burn_strokes: normalizeDodgeBurnStrokes(recipe.adjustments.dodge_burn_strokes),
       liquify_strokes: normalizeManualLiquifyStrokes(recipe.adjustments.liquify_strokes),
       liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
     },
@@ -324,14 +484,16 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)
         ? recipe.color_match
         : null,
+    watermark: normalizeWatermark(recipe.watermark),
+    filename_template: normalizeFilenameTemplate(recipe.filename_template),
   };
 }
 
-export function setFaceStrength(
+export function setFaceStrength<K extends keyof FaceRetouchOverrides>(
   recipe: WorkbenchRecipe,
   faceIndex: number,
-  field: keyof FaceRetouchOverrides,
-  value: number,
+  field: K,
+  value: NonNullable<FaceRetouchOverrides[K]>,
 ): WorkbenchRecipe {
   const current = recipe.face_edits.find((edit) => edit.face_index === faceIndex)?.overrides ?? {};
   const faceEdits = recipe.face_edits.filter((edit) => edit.face_index !== faceIndex);

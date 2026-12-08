@@ -93,7 +93,7 @@ class RepairStroke(BrushPath):
         return self
 
 
-PortraitMask = Literal["skin", "hairline"]
+PortraitMask = Literal["skin", "hairline", "protect"]
 
 
 class MaskCorrections(BaseModel):
@@ -101,6 +101,7 @@ class MaskCorrections(BaseModel):
 
     skin: list[BrushStroke] = Field(default_factory=list, max_length=64)
     hairline: list[BrushStroke] = Field(default_factory=list, max_length=64)
+    protect: list[BrushStroke] = Field(default_factory=list, max_length=64)
 
 
 class LinearGradientMask(BaseModel):
@@ -143,6 +144,17 @@ class ManualLiquifyStroke(BaseModel):
     mode: Literal["push", "reconstruct"] = "push"
     radius: float = Field(0.06, ge=0.004, le=0.35, allow_inf_nan=False)
     strength: float = Field(0.45, gt=0.0, le=1.0, allow_inf_nan=False)
+    points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
+
+
+class DodgeBurnStroke(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["dodge", "burn"] = "dodge"
+    radius: float = Field(0.04, ge=0.002, le=0.35, allow_inf_nan=False)
+    feather: Unit = 0.65
+    flow: float = Field(0.35, gt=0.0, le=1.0, allow_inf_nan=False)
+    range: Literal["midtones", "shadows", "highlights"] = "midtones"
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
 
 
@@ -217,6 +229,7 @@ class EditSettings(BaseModel):
     local_adjustments: list[LocalAdjustment] = Field(default_factory=list, max_length=8)
     repairs: list[RepairStroke] = Field(default_factory=list, max_length=64)
     mask_corrections: MaskCorrections = Field(default_factory=MaskCorrections)
+    dodge_burn_strokes: list[DodgeBurnStroke] = Field(default_factory=list, max_length=128)
     liquify_strokes: list[ManualLiquifyStroke] = Field(default_factory=list, max_length=128)
     liquify_freeze_strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
 

@@ -16,8 +16,10 @@ from portrait_craft.core.models import (
     ComputeMode,
     ExportRecipe,
     FaceEdit,
+    FilenameTemplate,
     PresetConfig,
     RetouchStrengths,
+    WatermarkSettings,
 )
 
 CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35
@@ -316,7 +318,7 @@ def get_preset(name: str) -> PresetConfig:
 
 def resolve_preset(
     name: str,
-    overrides: dict[str, float | bool] | None = None,
+    overrides: dict[str, float | bool | str] | None = None,
     *,
     adjustments: EditSettings | None = None,
     face_edits: list[FaceEdit] | None = None,
@@ -327,6 +329,8 @@ def resolve_preset(
     export_max_edge: int | None = None,
     create_psd: bool | None = None,
     create_proof: bool | None = None,
+    watermark: WatermarkSettings | None = None,
+    filename_template: FilenameTemplate | None = None,
 ) -> PresetConfig:
     """Resolve a preset with validated overrides while enforcing child-safe invariants."""
     preset = get_preset(name)
@@ -416,5 +420,9 @@ def resolve_preset(
         updates["create_psd"] = create_psd
     if create_proof is not None:
         updates["create_proof"] = create_proof
+    if watermark is not None:
+        updates["watermark"] = watermark
+    if filename_template is not None:
+        updates["filename_template"] = filename_template
 
     return preset.model_copy(update=updates)

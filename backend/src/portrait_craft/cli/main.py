@@ -19,6 +19,8 @@ from portrait_craft.core.models import (
     ColorMatchSettings,
     ComputeMode,
     ExportRecipe,
+    FilenameTemplate,
+    WatermarkSettings,
 )
 from portrait_craft.core.original_storage import LocalOriginalStore, S3OriginalStore
 from portrait_craft.core.presets import get_preset, parse_export_recipe
@@ -198,6 +200,14 @@ def batch(
         float | None,
         typer.Option("--catchlight-strength", min=0.0, max=1.0),
     ] = None,
+    watermark_text: Annotated[
+        str | None,
+        typer.Option("--watermark-text", help="Enable text watermark with custom copy"),
+    ] = None,
+    filename_pattern: Annotated[
+        str | None,
+        typer.Option("--filename-pattern", help="Enable batch naming pattern, e.g. {date}_{preset}_{seq:03}_{orig}"),
+    ] = None,
 ) -> None:
     """Run a non-destructive batch retouching job from the terminal."""
 
@@ -246,6 +256,16 @@ def batch(
                 catchlight=catchlight,
                 catchlight_strength=catchlight_strength,
             )
+        watermark = saved.watermark
+        if watermark_text is not None:
+            watermark = WatermarkSettings(
+                **{**watermark.model_dump(), "enabled": bool(watermark_text.strip()), "kind": "text", "text": watermark_text.strip() or watermark.text}
+            )
+        filename_template = saved.filename_template
+        if filename_pattern is not None:
+            filename_template = FilenameTemplate(
+                **{**filename_template.model_dump(), "enabled": bool(filename_pattern.strip()), "pattern": filename_pattern.strip() or "{orig}"}
+            )
         req = BatchRequest(
             input_dir=str(input_dir),
             output_dir=str(destination),
@@ -262,6 +282,8 @@ def batch(
             create_psd=psd if psd is not None else saved.create_psd,
             create_proof=proof if proof is not None else saved.create_proof,
             color_match=color_match if reference else saved.color_match,
+            watermark=watermark,
+            filename_template=filename_template,
             recursive=recursive,
             session_tone_consistency=session_tone_consistency,
             session_tone_strength=session_tone_strength,

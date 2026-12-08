@@ -1,4 +1,4 @@
-import { Cpu, Eraser, ScanFace, Stamp, WandSparkles } from "lucide-react";
+import { Cpu, Eraser, ScanFace, ShieldCheck, Stamp, Undo2, WandSparkles } from "lucide-react";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState, RepairTool } from "../services/manualRepair";
 import type { EditSettings } from "../types/api";
@@ -7,6 +7,7 @@ import { OpticalSlider } from "./OpticalSlider";
 export interface ManualRepairActions {
   state: RepairEditorState;
   onState: (patch: Partial<RepairEditorState>) => void;
+  onUndo?: () => void;
   onClear: () => void;
 }
 
@@ -20,6 +21,7 @@ interface ManualRepairControlsProps extends ManualRepairActions {
 }
 
 const TOOLS = [
+  { value: "protect", label: "护痣保护", Icon: ShieldCheck },
   { value: "heal", label: "修复瑕疵", Icon: WandSparkles },
   { value: "clone", label: "仿制图章", Icon: Stamp },
   { value: "skin", label: "皮肤蒙版", Icon: ScanFace },
@@ -29,6 +31,7 @@ const TOOLS = [
 export function ManualRepairControls({
   state,
   onState,
+  onUndo,
   onClear,
   settings,
   previewReady,
@@ -41,16 +44,18 @@ export function ManualRepairControls({
   const healEngine = state.healEngine ?? "auto";
   const mask = maskForTool(tool);
   const count = mask
-    ? settings.mask_corrections[mask].length
+    ? (settings.mask_corrections[mask]?.length ?? 0)
     : settings.repairs.filter((stroke) => stroke.kind === tool).length;
   const atLimit = (mask ? count : settings.repairs.length) >= 64;
   const selectTool = (next: RepairTool) => onState({
     tool: tool === next ? null : next,
     brush: { ...brush, mode: "paint" },
+    ...(next === "protect" ? { showMask: true } : {}),
   });
   let instruction: string | null = null;
   if (!previewReady) instruction = "请先生成预览。";
-  else if (mask && faceCount === 0) instruction = "检测到人脸后可编辑此蒙版。";
+  else if (mask && mask !== "protect" && faceCount === 0) instruction = "检测到人脸后可编辑此蒙版。";
+  else if (tool === "protect") instruction = "涂抹酒窝、美人痣、贴纸、眼妆或胡茬，绿色保护区彻底免疫 AI 误修。";
   else if (tool === "hairline" &&
     (!settings.facial_details.flyaway_removal.enabled || !settings.facial_details.flyaway_removal.strength))
     instruction = "请先在「祛纹、护妆与细节」中启用祛额前碎发。";
@@ -140,7 +145,16 @@ export function ManualRepairControls({
         />
       ))}
       {instruction && <p className="person-hint" role="status">{instruction}</p>}
-      <button type="button" className="btn btn-glass btn-xs" disabled={!count} onClick={onClear}>清空当前笔刷</button>
+      <div className="repair-footer-actions">
+        {onUndo && (
+          <button type="button" className="btn btn-glass btn-xs" disabled={!count} onClick={onUndo}>
+            <Undo2 size={12} aria-hidden="true" /> 单笔撤销
+          </button>
+        )}
+        <button type="button" className="btn btn-glass btn-xs" disabled={!count} onClick={onClear}>
+          清空当前笔刷 ({count})
+        </button>
+      </div>
     </div>
   );
 }
