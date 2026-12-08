@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
-import type { CSSProperties } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Sparkles, X } from "lucide-react";
 import { isNetworkOrDevicePath } from "../services/recipes";
 import type { ColorMatchSettings, WorkbenchRecipe } from "../types/api";
+import { OpticalSlider } from "./OpticalSlider";
 
 interface ColorMatchPanelProps {
   recipe: WorkbenchRecipe;
@@ -20,10 +20,6 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
   useEffect(() => {
     setDraftPath(match?.reference_path ?? "");
     setPathError(null);
-  }, [match?.reference_path]);
-
-  useEffect(() => {
-    setDraftPath(match?.reference_path ?? "");
   }, [match?.reference_path]);
 
   const update = (patch: Partial<ColorMatchSettings>, label = "AI 参考仿色") => {
@@ -102,30 +98,30 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
                 applyPath(draftPath);
               }
             }}
-            placeholder="D:\Photos\Shoot\final-reference.jpg"
+            placeholder="D:\Photos\Shoot\final-reference.jpg…"
           />
         </label>
         {isTauri() && (
           <button
             type="button"
-            className="btn btn-secondary btn-icon"
+            className="btn btn-glass btn-icon"
             title="浏览参考图"
             aria-label="浏览参考图"
             disabled={picking}
             onClick={() => void pickReferenceFile()}
           >
-            <FolderOpen size={14} />
+            <FolderOpen size={14} aria-hidden="true" />
           </button>
         )}
         {draftPath && (
           <button
             type="button"
-            className="btn btn-secondary btn-icon"
+            className="btn btn-glass btn-icon"
             title="清除参考图"
             aria-label="清除参考图"
             onClick={() => applyPath("")}
           >
-            <X size={14} />
+            <X size={14} aria-hidden="true" />
           </button>
         )}
       </div>
@@ -133,11 +129,11 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
       <div className="color-match-actions-row">
         <button
           type="button"
-          className="btn btn-secondary btn-xs"
+          className="btn btn-glass btn-xs"
           disabled={!draftPath.trim() || draftPath.trim() === match?.reference_path}
           onClick={() => applyPath(draftPath)}
         >
-          <Sparkles size={12} /> 载入并实时预览
+          <Sparkles size={12} aria-hidden="true" /> 载入并实时预览
         </button>
         <span className={pathError ? "hint-error" : "empty-muted"} role={pathError ? "alert" : undefined}>
           {pathError ?? (match?.reference_path ? "已在实时画布与导出链路中同步生效" : "设置后按回车或点击载入即可实时预览")}
@@ -146,20 +142,16 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
 
       {match && (
         <>
-          <label className={`edit-range ${match.strength > 0 ? "is-active" : ""}`}>
-            <span className="range-label-wrap"><span>仿色强度</span></span>
-            <output className={match.strength > 0 ? "active-value" : undefined}>{Math.round(match.strength * 100)}%</output>
-            <input
-              type="range"
-              aria-label="仿色强度"
-              min={0}
-              max={1}
-              step={0.05}
-              value={match.strength}
-              style={{ "--fill-start": "0%", "--fill-end": `${Math.round(match.strength * 100)}%` } as CSSProperties}
-              onChange={(event) => update({ strength: Number(event.target.value) }, "仿色强度")}
-            />
-          </label>
+          <OpticalSlider
+            label="仿色强度"
+            min={0}
+            max={1}
+            step={0.05}
+            defaultValue={0.75}
+            suffix="%"
+            value={match.strength}
+            onChange={(val) => update({ strength: val }, "仿色强度")}
+          />
           <div className="edit-checks">
             <label>
               <input

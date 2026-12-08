@@ -1,4 +1,3 @@
-import type { CSSProperties } from "react";
 import { Brush, Eraser, Eye, EyeOff, Plus, Trash2 } from "lucide-react";
 import { createLocalLayer, updateLocalLayer } from "../services/local";
 import type {
@@ -6,6 +5,7 @@ import type {
   EditSettings,
   LocalToneAdjustments,
 } from "../types/api";
+import { OpticalSlider } from "./OpticalSlider";
 
 export interface LocalEditorState {
   layerId: string | null;
@@ -57,8 +57,8 @@ export function LocalBrushControls({
             {layers.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.strokes.length})</option>)}
           </select>
         </label>
-        <button type="button" className="btn btn-secondary btn-icon" title="新增局部图层"
-          aria-label="新增局部图层" disabled={layers.length >= 8} onClick={addLayer}><Plus size={15} /></button>
+        <button type="button" className="btn btn-glass btn-icon" title="新增局部图层"
+          aria-label="新增局部图层" disabled={layers.length >= 8} onClick={addLayer}><Plus size={15} aria-hidden="true" /></button>
       </div>
       <div className="person-hint">
         {previewReady
@@ -67,36 +67,62 @@ export function LocalBrushControls({
       </div>
       <div className="edit-tabs" role="group" aria-label="局部笔刷模式">
         <button type="button" aria-pressed={state.brush.mode === "paint"} disabled={!layer || !previewReady}
-          onClick={() => onState({ toolActive: true, brush: { ...state.brush, mode: "paint" } })}><Brush size={12} /> 画笔</button>
+          onClick={() => onState({ toolActive: true, brush: { ...state.brush, mode: "paint" } })}><Brush size={12} aria-hidden="true" /> 画笔</button>
         <button type="button" aria-pressed={state.brush.mode === "erase"} disabled={!layer || !previewReady}
-          onClick={() => onState({ toolActive: true, brush: { ...state.brush, mode: "erase" } })}><Eraser size={12} /> 橡皮</button>
+          onClick={() => onState({ toolActive: true, brush: { ...state.brush, mode: "erase" } })}><Eraser size={12} aria-hidden="true" /> 橡皮</button>
         <button type="button" aria-pressed={state.toolActive} disabled={!layer || !previewReady}
           onClick={() => onState({ toolActive: !state.toolActive })}>{state.toolActive ? "绘制中" : "开始绘制"}</button>
       </div>
       <fieldset className="local-fieldset" disabled={!layer}>
-        <label className="edit-range is-active"><span className="range-label-wrap"><span>画笔大小</span></span><output className="active-value">{Math.round(state.brush.size * 100)}</output>
-          <input aria-label="画笔大小" type="range" min={0.005} max={0.35} step={0.005} value={state.brush.size}
-            style={{ "--fill-start": "0%", "--fill-end": `${((state.brush.size - 0.005) / (0.35 - 0.005)) * 100}%` } as CSSProperties}
-            onChange={(event) => onState({ brush: { ...state.brush, size: Number(event.target.value) } })} /></label>
-        <label className="edit-range is-active"><span className="range-label-wrap"><span>羽化</span></span><output className="active-value">{Math.round(state.brush.feather * 100)}</output>
-          <input aria-label="画笔羽化" type="range" min={0} max={1} step={0.01} value={state.brush.feather}
-            style={{ "--fill-start": "0%", "--fill-end": `${state.brush.feather * 100}%` } as CSSProperties}
-            onChange={(event) => onState({ brush: { ...state.brush, feather: Number(event.target.value) } })} /></label>
-        <label className="edit-range is-active"><span className="range-label-wrap"><span>流量</span></span><output className="active-value">{Math.round(state.brush.flow * 100)}</output>
-          <input aria-label="笔刷流量" type="range" min={0.05} max={1} step={0.01} value={state.brush.flow}
-            style={{ "--fill-start": "0%", "--fill-end": `${((state.brush.flow - 0.05) / 0.95) * 100}%` } as CSSProperties}
-            onChange={(event) => onState({ brush: { ...state.brush, flow: Number(event.target.value) } })} /></label>
-        <label className="edit-range is-active"><span className="range-label-wrap"><span>图层不透明度</span></span><output className="active-value">{Math.round((layer?.opacity ?? 1) * 100)}</output>
-          <input aria-label="图层不透明度" type="range" min={0} max={1} step={0.01} value={layer?.opacity ?? 1}
-            style={{ "--fill-start": "0%", "--fill-end": `${(layer?.opacity ?? 1) * 100}%` } as CSSProperties}
-            onChange={(event) => update("图层不透明度", (current) => ({ ...current, opacity: Number(event.target.value) }))} /></label>
+        <OpticalSlider
+          label="画笔大小"
+          min={0.005}
+          max={0.35}
+          step={0.005}
+          defaultValue={0.08}
+          value={state.brush.size}
+          disabled={!layer}
+          onChange={(val) => onState({ brush: { ...state.brush, size: val } })}
+        />
+        <OpticalSlider
+          label="羽化"
+          ariaLabel="画笔羽化"
+          min={0}
+          max={1}
+          step={0.01}
+          defaultValue={0.5}
+          value={state.brush.feather}
+          disabled={!layer}
+          onChange={(val) => onState({ brush: { ...state.brush, feather: val } })}
+        />
+        <OpticalSlider
+          label="流量"
+          ariaLabel="笔刷流量"
+          min={0.05}
+          max={1}
+          step={0.01}
+          defaultValue={0.7}
+          value={state.brush.flow}
+          disabled={!layer}
+          onChange={(val) => onState({ brush: { ...state.brush, flow: val } })}
+        />
+        <OpticalSlider
+          label="图层不透明度"
+          min={0}
+          max={1}
+          step={0.01}
+          defaultValue={1}
+          value={layer?.opacity ?? 1}
+          disabled={!layer}
+          onChange={(val) => update("图层不透明度", (current) => ({ ...current, opacity: val }))}
+        />
       </fieldset>
       {layer && (
         <>
           <div className="local-layer-actions">
             <button type="button" className="link-btn icon-link"
               onClick={() => update(layer.visible ? "隐藏局部图层" : "显示局部图层", (current) => ({ ...current, visible: !current.visible }))}>
-              {layer.visible ? <Eye size={13} /> : <EyeOff size={13} />} {layer.visible ? "可见" : "已隐藏"}
+              {layer.visible ? <Eye size={13} aria-hidden="true" /> : <EyeOff size={13} aria-hidden="true" />} {layer.visible ? "可见" : "已隐藏"}
             </button>
             <label className="inline-check"><input type="checkbox" checked={state.showMask}
               onChange={(event) => onState({ showMask: event.target.checked })} /> 显示蒙版</label>
@@ -106,28 +132,27 @@ export function LocalBrushControls({
               onClick={() => {
                 onChange({ ...settings, local_adjustments: layers.filter((item) => item.id !== layer.id) }, "删除局部图层");
                 onState({ layerId: null, toolActive: false });
-              }}><Trash2 size={12} /> 删除</button>
+              }}><Trash2 size={12} aria-hidden="true" /> 删除</button>
           </div>
           {TONE.map(({ field, label, scale = 100 }) => {
             const min = field === "exposure" ? -4 : -1;
             const max = field === "exposure" ? 4 : 1;
-            const value = layer.adjustments[field];
-            const pct = ((value - min) / (max - min)) * 100;
-            const fillStart = Math.min(50, pct);
-            const fillEnd = Math.max(50, pct);
-            const active = Math.abs(value) > 1e-4;
+            const step = field === "exposure" ? 0.05 : 0.01;
             return (
-              <label className={`edit-range ${active ? "is-active" : ""}`} key={field}>
-                <span className="range-label-wrap"><span>{label}</span></span>
-                <output className={active ? "active-value" : undefined}>{(value * scale).toFixed(scale === 1 ? 2 : 0)}</output>
-                <input aria-label={`局部${label}`} type="range" min={min}
-                  max={max} step={field === "exposure" ? 0.05 : 0.01}
-                  value={value}
-                  style={{ "--fill-start": `${fillStart}%`, "--fill-end": `${fillEnd}%` } as CSSProperties}
-                  onChange={(event) => update(`局部${label}`, (current) => ({
-                    ...current, adjustments: { ...current.adjustments, [field]: Number(event.target.value) },
-                  }))} />
-              </label>
+              <OpticalSlider
+                key={field}
+                label={label}
+                ariaLabel={`局部${label}`}
+                min={min}
+                max={max}
+                step={step}
+                scale={scale}
+                defaultValue={0}
+                value={layer.adjustments[field]}
+                onChange={(val) => update(`局部${label}`, (current) => ({
+                  ...current, adjustments: { ...current.adjustments, [field]: val },
+                }))}
+              />
             );
           })}
           {layer.strokes.length >= 64 && <div className="person-hint text-warn">该图层已满。新增图层可继续绘制。</div>}

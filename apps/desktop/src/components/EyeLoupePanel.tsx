@@ -113,18 +113,18 @@ export function EyeLoupePanel({
               disabled={analyzing}
               onClick={onRunAiCull}
             >
-              <Sparkles size={13} />
+              <Sparkles size={13} aria-hidden="true" />
               <span>{analyzing ? "正在分析图库…" : "开始 AI 智能选片"}</span>
             </button>
           )}
           {canSplit && (
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-glass btn-xs"
               onClick={onSplitFromGroup}
               title="将当前照片从连拍组拆分为独立单拍"
             >
-              <Scissors size={12} /> 拆分为独立组
+              <Scissors size={12} aria-hidden="true" /> 拆分为独立组
             </button>
           )}
         </div>
@@ -190,41 +190,41 @@ export function EyeLoupePanel({
         {onSetManualBest && analysis.burst_role !== "recommended_best" && (
           <button
             type="button"
-            className="btn btn-accent btn-xs"
+            className="btn btn-platinum btn-xs"
             onClick={onSetManualBest}
             title="忽略 AI 排序，强制将此照片设为组内最佳"
           >
-            <Crown size={12} /> 设为组内最佳
+            <Crown size={12} aria-hidden="true" /> 设为组内最佳
           </button>
         )}
         {!isAiDismissed && onDismissAi && (analysis.tags.length > 0 || analysis.has_closed_eye || analysis.has_blurry_eye || analysis.recommended_flag !== "none") && (
           <button
             type="button"
-            className="btn btn-secondary btn-xs"
+            className="btn btn-glass btn-xs"
             onClick={onDismissAi}
             title="取消当前照片的 AI 推荐及警告标签，改由人工判断"
           >
-            <Eraser size={12} /> 取消 AI 标签
+            <Eraser size={12} aria-hidden="true" /> 取消 AI 标签
           </button>
         )}
         {isAiDismissed && onRestoreAi && (
           <button
             type="button"
-            className="btn btn-secondary btn-xs"
+            className="btn btn-glass btn-xs"
             onClick={onRestoreAi}
             title="恢复 AI 原先分析的推荐标签"
           >
-            <RotateCcw size={12} /> 恢复 AI 判定
+            <RotateCcw size={12} aria-hidden="true" /> 恢复 AI 判定
           </button>
         )}
         {canSplit && (
           <button
             type="button"
-            className="btn btn-secondary btn-xs"
+            className="btn btn-glass btn-xs"
             onClick={onSplitFromGroup}
             title="将此照片从连拍组拆分为独立单拍"
           >
-            <Scissors size={12} /> 拆分为独立组
+            <Scissors size={12} aria-hidden="true" /> 拆分为独立组
           </button>
         )}
       </div>

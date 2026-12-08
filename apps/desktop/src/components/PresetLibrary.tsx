@@ -140,7 +140,7 @@ export function PresetLibrary({
             ? `（已清除 ${clearedNonPortableRefs} 项不可用的跨机参考图路径，请在仿色面板重新选择本地参考图）`
             : ""),
         );
-        if (additions.length === 1) onApply(additions[0].recipe, `Preset: ${additions[0].name}`);
+        if (additions.length === 1) onApply(additions[0].recipe, `预设：${additions[0].name}`);
       }
       if (problems.length) {
         setError(`已跳过 ${problems.length} 项：${problems[0]}`);
@@ -237,7 +237,7 @@ export function PresetLibrary({
                 <div className="saved-preset-main">
                   <button type="button" className="saved-preset-apply" onClick={() => {
                     setSelected(item.id);
-                    onApply(item.recipe, `Preset: ${item.name}`);
+                    onApply(item.recipe, `预设：${item.name}`);
                   }}>
                     {item.thumbnail ? <img src={item.thumbnail} alt="" className="preset-thumbnail" />
                       : <span className="preset-thumbnail preset-thumbnail-empty">{item.name.slice(0, 1).toUpperCase()}</span>}

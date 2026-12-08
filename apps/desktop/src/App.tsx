@@ -67,8 +67,16 @@ import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
-import { fromPreset } from "./services/recipes";
-import { updateLocalLayer } from "./services/local";
+import { fromPreset, localizePresetName } from "./services/recipes";
+import { createLocalLayer, updateLocalLayer } from "./services/local";
+import {
+  applyGlassMaterialToDocument,
+  loadGlassMaterial,
+  prefersReducedTransparency,
+  resolveEffectiveGlassMaterial,
+  storeGlassMaterial,
+} from "./services/glassMaterial";
+import type { GlassMaterialMode } from "./services/glassMaterial";
 import { hasManualEdits, maskForTool, withoutManualEdits } from "./services/manualRepair";
 import type { RepairEditorState } from "./services/manualRepair";
 import {
@@ -498,6 +506,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [panKeyActive, setPanKeyActive] = useState(false);
   const [filmstripCollapsed, setFilmstripCollapsed] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [glassMaterial, setGlassMaterial] = useState<GlassMaterialMode>(() => loadGlassMaterial());
+  const [reducedTransparency, setReducedTransparency] = useState<boolean>(() => prefersReducedTransparency());
+  const [brushFocusRequest, setBrushFocusRequest] = useState(0);
   const [draggingWindow, setDraggingWindow] = useState(false);
   const [localEditorState, setLocalEditorState] = useState<LocalEditorState>({
     layerId: null,
@@ -609,7 +620,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           setPresets(loaded);
           const ctx = hydrateContextRef.current;
           if (!ctx.initialWorkspace && !loaded.some((preset) => preset.name === ctx.preset)) {
-            ctx.commit(fromPreset(loaded[0]), `Preset: ${loaded[0].display_name}`);
+            ctx.commit(fromPreset(loaded[0]), `预设：${localizePresetName(loaded[0].name, loaded[0].display_name)}`);
           }
         }
       })
@@ -724,6 +735,29 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setLocalEditorState((current) => ({ ...current, ...patch }));
   }, []);
 
+  const effectiveGlassMaterial = resolveEffectiveGlassMaterial(glassMaterial, reducedTransparency);
+
+  useEffect(() => {
+    applyGlassMaterialToDocument(effectiveGlassMaterial, reducedTransparency);
+  }, [effectiveGlassMaterial, reducedTransparency]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-transparency: reduce)");
+    const update = () => setReducedTransparency(mq.matches);
+    update();
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", update);
+      return () => mq.removeEventListener("change", update);
+    }
+    return undefined;
+  }, []);
+
+  const handleChangeGlassMaterial = useCallback((nextMode: GlassMaterialMode) => {
+    setGlassMaterial(nextMode);
+    storeGlassMaterial(nextMode);
+  }, []);
+
   const updateRepairEditor = (patch: Partial<RepairEditorState>) => {
     setRepairEditor((current) => ({ ...current, ...patch }));
   };
@@ -759,7 +793,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const selectPreset = (name: string) => {
     const selected = presets.find((preset) => preset.name === name);
-    if (selected) changeRecipe(fromPreset(selected), `Preset: ${selected.display_name}`);
+    if (selected) changeRecipe(fromPreset(selected), `预设：${localizePresetName(selected.name, selected.display_name)}`);
   };
 
   const focusPhoto = (path: string) => {
@@ -1863,27 +1897,75 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
     : undefined;
   const headerColorLabel = recipe.color_match?.reference_path ? "仿色激活 · sRGB" : headerResolutionLabel ? "sRGB 16-bit" : undefined;
+  const headerFacesCount = activePreview?.faces ?? faceRegions.length ?? 0;
+  const isHighZoom = zoomMode === "100" || zoomMode === "200";
+  const roiStatusTone: "idle" | "hd" | "loading" = activePreview?.full_resolution_roi
+    ? "hd"
+    : previewBusy && isHighZoom
+      ? "loading"
+      : "idle";
+  const roiStatusLabel = activePreview?.full_resolution_roi
+    ? "1:1 原生高清"
+    : previewBusy && isHighZoom
+      ? "高清渲染中"
+      : activePreview
+        ? "适应全局"
+        : undefined;
+
+  const handleQuickToolAction = useCallback((kind: "hand" | "heal" | "local") => {
+    if (kind === "hand") {
+      setRepairEditor((current) => ({ ...current, tool: null }));
+      setLocalEditorState((current) => ({ ...current, toolActive: false }));
+      return;
+    }
+    if (kind === "heal") {
+      setLocalEditorState((current) => ({ ...current, toolActive: false }));
+      setRepairEditor((current) => ({
+        ...current,
+        tool: "heal",
+        brush: { ...current.brush, mode: "paint" },
+      }));
+      setBrushFocusRequest((n) => n + 1);
+      return;
+    }
+    setRepairEditor((current) => ({ ...current, tool: null }));
+    const existingLayers = recipe.adjustments.local_adjustments;
+    const targetLayer = existingLayers.find((layer) => layer.id === localEditorState.layerId) ?? existingLayers[0];
+    if (targetLayer) {
+      setLocalEditorState((current) => ({ ...current, layerId: targetLayer.id, toolActive: true, showMask: true }));
+    } else {
+      const created = createLocalLayer(crypto.randomUUID(), existingLayers.length);
+      commit({ ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: [created] } }, "新建局部调整");
+      setLocalEditorState((current) => ({ ...current, layerId: created.id, toolActive: true, showMask: true }));
+    }
+    setBrushFocusRequest((n) => n + 1);
+  }, [commit, localEditorState.layerId, recipe]);
 
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
     <div className="photo-group-actions" aria-label="所选照片操作">
-      <span aria-live="polite">已选 <strong>{selectedPaths.size}</strong> 张</span>
-      <button type="button" className="btn btn-secondary" disabled={!selectedPhoto || !syncTargets.length}
+      <span className="tnum" aria-live="polite">已选 <strong>{selectedPaths.size}</strong> 张</span>
+      <button type="button" className="btn btn-glass btn-xs" disabled={!selectedPhoto || !syncTargets.length}
         onClick={() => setSyncScope({ sourcePath: previewSource, targets: syncTargets })}>
-        <Copy size={14} /> 同步参数
+        <Copy size={13} aria-hidden="true" /> 同步参数
       </button>
-      {canUndoSync && <button type="button" className="btn btn-secondary" onClick={undoLastSync}>
-        <Undo2 size={14} /> 撤销上次同步
+      {canUndoSync && <button type="button" className="btn btn-glass btn-xs" onClick={undoLastSync}>
+        <Undo2 size={13} aria-hidden="true" /> 撤销上次同步
       </button>}
-      <button type="button" className="btn btn-secondary" disabled={!selectedPaths.size}
+      <button type="button" className="btn btn-glass btn-xs" disabled={!selectedPaths.size}
         onClick={() => { setDeliveryRule("selected"); setMode("delivery"); }}>
-        <Upload size={14} /> 导出选中
+        <Upload size={13} aria-hidden="true" /> 导出选中
       </button>
     </div>
   );
 
   return (
-    <div className="studio-workbench">
+    <div
+      className="studio-workbench"
+      data-mode={mode}
+      data-filmstrip-collapsed={filmstripCollapsed ? "true" : "false"}
+      data-glass-material={effectiveGlassMaterial}
+    >
       <WorkbenchHeader
         mode={mode}
         onMode={setMode}
@@ -1897,6 +1979,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         currentFileLabel={headerFileLabel}
         resolutionLabel={headerResolutionLabel}
         colorSpaceLabel={headerColorLabel}
+        facesCount={headerFacesCount}
+        roiStatusLabel={roiStatusLabel}
+        roiStatusTone={roiStatusTone}
         canUndo={canUndo}
         canRedo={canRedo}
         onUndo={undo}
@@ -1907,22 +1992,19 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         onOpenFiles={(paths) => void handleInspectPaths(paths)}
         onOpenFolder={(folder) => void handleInspect(folder, recursive)}
         onNotice={setEditorFeedback}
+        glassMaterial={glassMaterial}
+        effectiveGlassMaterial={effectiveGlassMaterial}
+        reducedTransparency={reducedTransparency}
+        onChangeGlassMaterial={handleChangeGlassMaterial}
         action={mode === "library" ? (
-          <button type="button" className="btn btn-primary" disabled={!selectedPhoto}
-            onClick={() => setMode("edit")}>精修当前 <ArrowRight size={16} /></button>
-        ) : mode === "edit" ? (
-          <button type="button" className="btn btn-primary" onClick={() => {
-            if (selectedPaths.size > 1) setDeliveryRule("selected");
-            setMode("delivery");
-          }}>
-            <Upload size={15} /> 导出成片
-          </button>
-        ) : (
-          <button type="button" className="btn btn-primary" disabled={!previewSource || !canExport || isSubmitting}
+          <button type="button" className="btn btn-platinum btn-xs" disabled={!selectedPhoto}
+            onClick={() => setMode("edit")}>精修当前 <ArrowRight size={14} aria-hidden="true" /></button>
+        ) : mode === "delivery" ? (
+          <button type="button" className="btn btn-glass btn-xs" disabled={!previewSource || !canExport || isSubmitting}
             onClick={() => void handleDelivery([{
               input_path: previewSource, recipe, rating: selectedCulling.rating, flag: selectedCulling.flag,
-            }])}><Upload size={15} /> 导出当前</button>
-        )}
+            }])}><Upload size={13} aria-hidden="true" /> 导出当前</button>
+        ) : undefined}
       />
 
       {visibleNotice && <div className="workbench-notice">
@@ -2008,6 +2090,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onPickCloneSource={(source: SourcePoint) => updateRepairEditor({ cloneSource: source })}
               selectedFace={selectedFace}
               onSelectFace={setSelectedFace}
+              onQuickToolAction={handleQuickToolAction}
             />
             {mode === "edit" && <>
               {groupActions}
@@ -2048,7 +2131,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           </div>
         </main>
 
-        <aside className="workbench-inspector">
+        <aside className="workbench-inspector pc-glass-l1">
           <div className="inspector-page" hidden={mode !== "library"}>
             <GalleryInspector
               inputDir={inputDir}
@@ -2134,6 +2217,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                 if (selectedPaths.size > 1) setDeliveryRule("selected");
                 setMode("delivery");
               }}
+              brushFocusRequest={brushFocusRequest}
             />
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>
@@ -2158,7 +2242,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         onSync={(fields, enqueue, opts) => void applyPhotoSync(fields, enqueue, opts)}
       />}
       {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
-      <div id="workbench-assistant" className="workbench-assistant" hidden={!assistantOpen}>
+      <div id="workbench-assistant" className="workbench-assistant pc-glass-l1" hidden={!assistantOpen}>
         <RightAgentDrawer health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}
           inputPath={previewSource} recipe={recipe} onPrepareEdit={prepareAgentEdit} onApplyEdit={applyAgentEdit} />
       </div>

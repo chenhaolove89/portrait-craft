@@ -5,10 +5,12 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
+  Check,
   CheckCircle2,
   Cloud,
   Copy,
   Cpu,
+  Droplets,
   FileImage,
   FolderOpen,
   Keyboard,
@@ -24,6 +26,11 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import {
+  GLASS_MATERIAL_OPTIONS,
+  getGlassMaterialOption,
+} from "../services/glassMaterial";
+import type { GlassMaterialMode } from "../services/glassMaterial";
 import { ExportSettings } from "./EditWorkbench";
 import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
@@ -57,6 +64,9 @@ interface WorkbenchHeaderProps {
   currentFileLabel?: string;
   resolutionLabel?: string;
   colorSpaceLabel?: string;
+  facesCount?: number;
+  roiStatusLabel?: string;
+  roiStatusTone?: "idle" | "hd" | "loading";
   canUndo: boolean;
   canRedo: boolean;
   onUndo: () => void;
@@ -67,7 +77,11 @@ interface WorkbenchHeaderProps {
   onOpenFiles: (paths: string[]) => void;
   onOpenFolder: (folder: string) => void;
   onNotice: (message: string) => void;
-  action: ReactNode;
+  glassMaterial: GlassMaterialMode;
+  effectiveGlassMaterial: GlassMaterialMode;
+  reducedTransparency: boolean;
+  onChangeGlassMaterial: (mode: GlassMaterialMode) => void;
+  action?: ReactNode;
 }
 
 export function WorkbenchHeader({
@@ -83,6 +97,9 @@ export function WorkbenchHeader({
   currentFileLabel,
   resolutionLabel,
   colorSpaceLabel,
+  facesCount = 0,
+  roiStatusLabel,
+  roiStatusTone = "idle",
   canUndo,
   canRedo,
   onUndo,
@@ -93,13 +110,19 @@ export function WorkbenchHeader({
   onOpenFiles,
   onOpenFolder,
   onNotice,
+  glassMaterial,
+  effectiveGlassMaterial,
+  reducedTransparency,
+  onChangeGlassMaterial,
   action,
 }: WorkbenchHeaderProps) {
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
   const [quickOpenKind, setQuickOpenKind] = useState<"files" | "folder" | null>(null);
   const [quickInput, setQuickInput] = useState("");
+  const [materialMenuOpen, setMaterialMenuOpen] = useState(false);
   const healthDialogRef = useRef<HTMLDialogElement>(null);
   const quickDialogRef = useRef<HTMLDialogElement>(null);
+  const materialMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const node = healthDialogRef.current;
@@ -114,6 +137,24 @@ export function WorkbenchHeader({
     if (quickOpenKind && !node.open) node.showModal();
     if (!quickOpenKind && node.open) node.close();
   }, [quickOpenKind]);
+
+  useEffect(() => {
+    if (!materialMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (materialMenuRef.current && !materialMenuRef.current.contains(event.target as Node)) {
+        setMaterialMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMaterialMenuOpen(false);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [materialMenuOpen]);
 
   async function handlePickFiles() {
     if (isTauri()) {
@@ -163,9 +204,11 @@ export function WorkbenchHeader({
     localCompute.clothing_segmentation === false ? "selfie_multiclass_256x256.tflite" : null,
   ].filter(Boolean) as string[];
 
+  const activeMaterialOption = getGlassMaterialOption(effectiveGlassMaterial);
+
   return (
     <>
-      <header className="workbench-header">
+      <header className="workbench-header pc-glass-l2">
         <div className="workbench-header-left">
           <button
             type="button"
@@ -173,16 +216,16 @@ export function WorkbenchHeader({
             onClick={() => setHealthDialogOpen(true)}
             title={offline ? "引擎未连接 · 点击查看诊断" : "查看引擎与模型健康状态"}
           >
-            <span className="workbench-mark"><Layers size={16} aria-hidden="true" /></span>
-            <span className="brand-name">Portrait <strong>Craft</strong></span>
-            <span className="brand-tier">STUDIO</span>
+            <span className="workbench-mark"><Layers size={15} aria-hidden="true" /></span>
+            <span className="brand-name" translate="no">Portrait<strong>Craft</strong></span>
+            <span className="brand-tier" translate="no">STUDIO</span>
             <span
               className={`header-dot ${offline ? "offline" : missingLocalModels.length ? "warn" : "online"}`}
               aria-hidden="true"
             />
           </button>
 
-          <nav className="workbench-nav" aria-label="工作区">
+          <nav className="workbench-nav" aria-label="工作模式">
             {MODES.map(([key, label, Icon]) => (
               <button
                 type="button"
@@ -190,7 +233,7 @@ export function WorkbenchHeader({
                 aria-current={mode === key ? "page" : undefined}
                 onClick={() => onMode(key)}
               >
-                <Icon size={14} aria-hidden="true" />
+                <Icon size={13} aria-hidden="true" />
                 <span>{label}</span>
               </button>
             ))}
@@ -199,19 +242,19 @@ export function WorkbenchHeader({
           <div className="header-quick-open" role="group" aria-label="快速导入">
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-glass btn-xs"
               onClick={() => void handlePickFiles()}
               title="打开单张或多张人像文件"
             >
-              <FileImage size={13} /><span>打开文件</span>
+              <FileImage size={13} aria-hidden="true" /><span>打开文件</span>
             </button>
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-glass btn-xs"
               onClick={() => void handlePickFolder()}
               title="打开整个拍摄文件夹"
             >
-              <FolderOpen size={13} /><span>打开文件夹</span>
+              <FolderOpen size={13} aria-hidden="true" /><span>打开文件夹</span>
             </button>
           </div>
         </div>
@@ -220,8 +263,21 @@ export function WorkbenchHeader({
           {currentFileLabel ? (
             <div className="header-file-meta" title={currentFileLabel}>
               <span className="header-file-name">{currentFileLabel}</span>
-              {resolutionLabel && <span className="header-meta-badge">{resolutionLabel}</span>}
-              {colorSpaceLabel && <span className="header-meta-badge subtle">{colorSpaceLabel}</span>}
+              {resolutionLabel && <span className="header-meta-sep" aria-hidden="true" />}
+              {resolutionLabel && <span className="header-meta-item tnum">{resolutionLabel}</span>}
+              {colorSpaceLabel && <span className="header-meta-sep" aria-hidden="true" />}
+              {colorSpaceLabel && <span className="header-meta-item">{colorSpaceLabel}</span>}
+              {facesCount > 0 && <span className="header-meta-sep header-meta-extra" aria-hidden="true" />}
+              {facesCount > 0 && <span className="header-meta-item header-meta-extra tnum">{facesCount} 人</span>}
+              {roiStatusLabel && mode === "edit" && (
+                <>
+                  <span className="header-meta-sep header-meta-extra" aria-hidden="true" />
+                  <span className={`header-roi-badge tone-${roiStatusTone}`}>
+                    <span className="roi-dot" aria-hidden="true" />
+                    {roiStatusLabel}
+                  </span>
+                </>
+              )}
             </div>
           ) : (
             <span className="header-file-empty">拖入照片或文件夹即可开始精修</span>
@@ -240,11 +296,11 @@ export function WorkbenchHeader({
           ) : pendingJobs > 0 && mode !== "delivery" ? (
             <button
               type="button"
-              className="btn btn-secondary btn-xs job-shortcut"
+              className="btn btn-glass btn-xs job-shortcut"
               onClick={() => onMode("delivery")}
               title="查看导出队列"
             >
-              <Workflow size={13} /><span>{pendingJobs} 进行中</span>
+              <Workflow size={13} aria-hidden="true" /><span>{pendingJobs} 进行中</span>
             </button>
           ) : null}
 
@@ -252,23 +308,23 @@ export function WorkbenchHeader({
             <div className="header-history-group" role="group" aria-label="撤销与重做">
               <button
                 type="button"
-                className="btn btn-secondary btn-icon"
+                className="btn btn-glass btn-icon"
                 disabled={!canUndo}
                 onClick={onUndo}
                 title="撤销 (Ctrl+Z)"
                 aria-label="撤销"
               >
-                <Undo2 size={14} />
+                <Undo2 size={14} aria-hidden="true" />
               </button>
               <button
                 type="button"
-                className="btn btn-secondary btn-icon"
+                className="btn btn-glass btn-icon"
                 disabled={!canRedo}
                 onClick={onRedo}
                 title="重做 (Ctrl+Y)"
                 aria-label="重做"
               >
-                <Redo2 size={14} />
+                <Redo2 size={14} aria-hidden="true" />
               </button>
             </div>
           )}
@@ -276,33 +332,83 @@ export function WorkbenchHeader({
           {mode === "edit" && onOpenSync && (
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-glass btn-xs"
               disabled={syncCount < 1}
               onClick={onOpenSync}
               title={syncCount > 0 ? `同步当前参数到选中的 ${syncCount} 张照片` : "在胶片带 Ctrl/Shift 多选照片后可同步参数"}
             >
-              <Copy size={13} /><span>同步{syncCount > 0 ? ` (${syncCount})` : ""}</span>
+              <Copy size={13} aria-hidden="true" /><span>同步{syncCount > 0 ? ` (${syncCount})` : ""}</span>
             </button>
           )}
 
+          <div className="glass-material-picker" ref={materialMenuRef}>
+            <button
+              type="button"
+              className={`btn btn-glass btn-xs material-trigger ${materialMenuOpen ? "is-open" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={materialMenuOpen}
+              aria-label={`界面材质：${activeMaterialOption.shortLabel}`}
+              title={`切换界面材质 · 当前：${activeMaterialOption.label}`}
+              onClick={() => setMaterialMenuOpen((open) => !open)}
+            >
+              <Droplets size={13} aria-hidden="true" />
+              <span className="material-trigger-label">{activeMaterialOption.shortLabel}</span>
+            </button>
+
+            {materialMenuOpen && (
+              <div className="glass-material-menu pc-glass-l2" role="menu" aria-label="界面材质偏好">
+                <div className="glass-material-menu-head">
+                  <span>工作台材质质感</span>
+                  {reducedTransparency && <small>已跟随系统降透明</small>}
+                </div>
+                {GLASS_MATERIAL_OPTIONS.map((option) => {
+                  const selected = glassMaterial === option.mode;
+                  const effectiveSelected = effectiveGlassMaterial === option.mode;
+                  return (
+                    <button
+                      key={option.mode}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      data-glass-choice={option.mode}
+                      className={`glass-material-option ${effectiveSelected ? "is-active" : ""}`}
+                      onClick={() => {
+                        onChangeGlassMaterial(option.mode);
+                        setMaterialMenuOpen(false);
+                      }}
+                    >
+                      <span className="glass-material-check" aria-hidden="true">
+                        {selected && <Check size={12} />}
+                      </span>
+                      <span className="glass-material-copy">
+                        <strong>{option.label}</strong>
+                        <small>{option.description}</small>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
-            className="btn btn-secondary btn-icon"
+            className="btn btn-glass btn-icon"
             onClick={onOpenShortcuts}
             title="快捷键速查 (?)"
             aria-label="快捷键速查"
           >
-            <Keyboard size={14} />
+            <Keyboard size={14} aria-hidden="true" />
           </button>
 
           <button
             type="button"
-            className="btn btn-secondary btn-xs assistant-toggle"
+            className="btn btn-glass btn-xs assistant-toggle"
             aria-pressed={assistantOpen}
             aria-controls="workbench-assistant"
             onClick={onToggleAssistant}
           >
-            <Sparkles size={13} /><span>AI 助手</span>
+            <Sparkles size={13} aria-hidden="true" /><span>AI 助手</span>
           </button>
 
           {action}
@@ -312,7 +418,7 @@ export function WorkbenchHeader({
       {healthDialogOpen && (
         <dialog
           ref={healthDialogRef}
-          className="health-dialog"
+          className="health-dialog pc-glass-dialog"
           aria-labelledby="health-dialog-title"
           {...({ closedby: "any" } as Record<string, unknown>)}
           onCancel={(event) => { event.preventDefault(); setHealthDialogOpen(false); }}
@@ -325,11 +431,11 @@ export function WorkbenchHeader({
               </div>
               <button
                 type="button"
-                className="btn btn-secondary btn-icon"
+                className="btn btn-glass btn-icon"
                 onClick={() => setHealthDialogOpen(false)}
                 aria-label="关闭诊断窗口"
               >
-                <X size={15} />
+                <X size={15} aria-hidden="true" />
               </button>
             </header>
 
@@ -345,7 +451,7 @@ export function WorkbenchHeader({
             ) : health ? (
               <div className="health-grid">
                 <div className="health-summary-row">
-                  <span className="health-badge is-ok"><CheckCircle2 size={13} /> API v{health.version} 在线</span>
+                  <span className="health-badge is-ok"><CheckCircle2 size={13} aria-hidden="true" /> API v{health.version} 在线</span>
                   <span className="health-badge">{health.mcp.tool_count} 个 MCP 工具已挂载</span>
                 </div>
 
@@ -376,10 +482,10 @@ export function WorkbenchHeader({
             )}
 
             <footer className="health-dialog-footer">
-              <button type="button" className="btn btn-secondary" onClick={onRefreshHealth}>
-                <RefreshCw size={14} /> 重新自检
+              <button type="button" className="btn btn-glass" onClick={onRefreshHealth}>
+                <RefreshCw size={14} aria-hidden="true" /> 重新自检
               </button>
-              <button type="button" className="btn btn-primary" onClick={() => setHealthDialogOpen(false)}>
+              <button type="button" className="btn btn-platinum" onClick={() => setHealthDialogOpen(false)}>
                 关闭
               </button>
             </footer>
@@ -390,7 +496,7 @@ export function WorkbenchHeader({
       {quickOpenKind && (
         <dialog
           ref={quickDialogRef}
-          className="quick-open-dialog"
+          className="quick-open-dialog pc-glass-dialog"
           aria-labelledby="quick-open-title"
           {...({ closedby: "any" } as Record<string, unknown>)}
           onCancel={(event) => { event.preventDefault(); setQuickOpenKind(null); }}
@@ -419,11 +525,11 @@ export function WorkbenchHeader({
               </h1>
               <button
                 type="button"
-                className="btn btn-secondary btn-icon"
+                className="btn btn-glass btn-icon"
                 onClick={() => setQuickOpenKind(null)}
                 aria-label="关闭窗口"
               >
-                <X size={15} />
+                <X size={15} aria-hidden="true" />
               </button>
             </header>
             <label className="field">
@@ -432,7 +538,7 @@ export function WorkbenchHeader({
                 <input
                   type="text"
                   value={quickInput}
-                  placeholder="例如：D:\Photos\PortraitSession"
+                  placeholder="D:\Photos\PortraitSession…"
                   onChange={(event) => setQuickInput(event.target.value)}
                   autoFocus
                 />
@@ -440,14 +546,14 @@ export function WorkbenchHeader({
                 <textarea
                   rows={4}
                   value={quickInput}
-                  placeholder="每行粘贴一个本机照片路径"
+                  placeholder="每行粘贴一个本机照片路径…"
                   onChange={(event) => setQuickInput(event.target.value)}
                   autoFocus
                 />
               )}
             </label>
             <footer className="health-dialog-footer">
-              <button type="button" className="btn btn-secondary" onClick={() => setQuickOpenKind(null)}>
+              <button type="button" className="btn btn-glass" onClick={() => setQuickOpenKind(null)}>
                 取消
               </button>
               <button type="submit" className="btn btn-primary" disabled={!quickInput.trim()}>
@@ -492,9 +598,9 @@ function FolderField({ label, value, placeholder, disabled, onChange, onNotice }
         <input type="text" value={value} title={value} placeholder={placeholder} disabled={disabled || choosing}
           onChange={(event) => onChange(event.target.value)} />
       </label>
-      {isTauri() && <button type="button" className="btn btn-secondary btn-icon"
+      {isTauri() && <button type="button" className="btn btn-glass btn-icon"
         title={`浏览${label}`} aria-label={`浏览${label}`} disabled={disabled || choosing}
-        onClick={() => void pickFolder()}><FolderOpen size={15} /></button>}
+        onClick={() => void pickFolder()}><FolderOpen size={15} aria-hidden="true" /></button>}
     </div>
   );
 }
@@ -546,23 +652,25 @@ export function GalleryInspector({
   return (
     <div className="inspector-stack">
       {photo && (
-        <EyeLoupePanel
-          photoPath={photo.path}
-          filename={photo.filename}
-          analysis={analysis}
-          group={burstGroup}
-          analyzing={aiAnalyzing}
-          isManualBest={isManualBest}
-          isAiDismissed={isAiDismissed}
-          onRunAiCull={onRunAiCull}
-          onSetManualBest={onSetManualBest}
-          onDismissAi={onDismissAi}
-          onRestoreAi={onRestoreAi}
-          onSplitFromGroup={onSplitFromGroup}
-        />
+        <div className="panel-section">
+          <EyeLoupePanel
+            photoPath={photo.path}
+            filename={photo.filename}
+            analysis={analysis}
+            group={burstGroup}
+            analyzing={aiAnalyzing}
+            isManualBest={isManualBest}
+            isAiDismissed={isAiDismissed}
+            onRunAiCull={onRunAiCull}
+            onSetManualBest={onSetManualBest}
+            onDismissAi={onDismissAi}
+            onRestoreAi={onRestoreAi}
+            onSplitFromGroup={onSplitFromGroup}
+          />
+        </div>
       )}
       {photo && (
-        <details className="inspector-card inspector-details gallery-selection" open={!analysis}>
+        <details className="panel-section inspector-details gallery-selection" open={!analysis}>
           <summary>
             <span>当前照片预览</span>
             <span className="gallery-selection-summary-name">{photo.filename}</span>
@@ -571,26 +679,26 @@ export function GalleryInspector({
           <div className="gallery-selection-name" title={photo.path}>{photo.filename}</div>
         </details>
       )}
-      <details className="inspector-card inspector-details" open={!photo}>
+      <details className="panel-section inspector-details" open={!photo}>
         <summary>导入照片</summary>
         <form className="folder-form" onSubmit={(event) => {
           event.preventDefault();
           onInspect(path, subfolders);
         }}>
-          <FolderField label="照片文件夹" value={path} placeholder="输入或粘贴文件夹路径"
+          <FolderField label="照片文件夹" value={path} placeholder="输入或粘贴文件夹路径…"
             onChange={setPath} onNotice={onNotice} disabled={inspecting} />
           <div className="folder-actions">
             <label className="inline-check">
               <input type="checkbox" checked={subfolders} disabled={inspecting}
                 onChange={(event) => setSubfolders(event.target.checked)} /> 包含子文件夹
             </label>
-            <button type="submit" className="btn btn-accent" disabled={!path.trim() || inspecting}>
-              <FolderOpen size={14} />{inspecting ? "正在载入…" : "载入图库"}
+            <button type="submit" className="btn btn-platinum" disabled={!path.trim() || inspecting}>
+              <FolderOpen size={14} aria-hidden="true" />{inspecting ? "正在载入…" : "载入图库"}
             </button>
           </div>
         </form>
       </details>
-      <div className="inspector-card inspector-details">{children}</div>
+      <div className="panel-section inspector-details">{children}</div>
     </div>
   );
 }
@@ -617,20 +725,22 @@ export function DeliveryInspector({
 }: DeliveryInspectorProps) {
   return (
     <div className="inspector-stack">
-      <section className="inspector-card">
-        <h2 className="inspector-title">导出设置</h2>
-        <FolderField label="导出文件夹" value={outputDir} placeholder="输入或粘贴导出路径"
+      <section className="panel-section">
+        <div className="section-header-row">
+          <h2 className="inspector-title">导出设置</h2>
+        </div>
+        <FolderField label="导出文件夹" value={outputDir} placeholder="输入或粘贴导出路径…"
           onChange={onOutputDir} onNotice={onNotice} />
         <ExportSettings recipe={recipe} onChange={onRecipe} />
       </section>
 
-      <details className="inspector-card inspector-details" open>
+      <details className="panel-section inspector-details" open>
         <summary>算力与批量处理</summary>
         <div className="compute-toggle" role="group" aria-label="计算方式">
           <button type="button" className={`compute-btn ${computeMode === "local" ? "active" : ""}`}
-            aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={14} /> 本机引擎</button>
+            aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={14} aria-hidden="true" /> 本机引擎</button>
           <button type="button" className={`compute-btn ${computeMode === "cloud" ? "active" : ""}`}
-            aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} /> 云端节点</button>
+            aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} aria-hidden="true" /> 云端节点</button>
         </div>
         {onSessionToneConsistency && (
           <label className="geometry-toggle delivery-consistency-toggle">
@@ -642,8 +752,8 @@ export function DeliveryInspector({
             同场次肤色一致（跨图人物肤色对齐）
           </label>
         )}
-        <button type="button" className="btn btn-secondary btn-run" disabled={!canRunBatch || isSubmitting}
-          onClick={onRunBatch}><Upload size={14} />批量应用当前参数</button>
+        <button type="button" className="btn btn-primary btn-run" disabled={!canRunBatch || isSubmitting}
+          onClick={onRunBatch}><Upload size={14} aria-hidden="true" />批量导出成片</button>
       </details>
     </div>
   );

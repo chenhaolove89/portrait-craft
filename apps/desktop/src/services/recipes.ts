@@ -10,6 +10,23 @@ import type {
 } from "../types/api";
 
 const STORAGE_KEY = "portrait-craft.recipes.v1";
+
+export const PRESET_ZH_LABELS: Record<string, string> = {
+  commercial_portrait: "商业旗舰",
+  studio_portrait: "影棚高定",
+  vivid_portrait: "通透鲜活",
+  cool_glow_portrait: "清透冷白",
+  natural_portrait: "原生质感",
+  natural_family: "自然居家",
+  child_safe: "幼童柔护",
+  backlit_warm: "暖阳逆光",
+};
+
+export function localizePresetName(name?: string | null, displayName?: string | null): string {
+  if (name && PRESET_ZH_LABELS[name]) return PRESET_ZH_LABELS[name];
+  if (displayName && PRESET_ZH_LABELS[displayName]) return PRESET_ZH_LABELS[displayName];
+  return displayName || name || "";
+}
 const FALLBACK_FLYAWAY: Record<string, number | undefined> = {
   backlit_warm: 0.16,
   child_safe: 0.1,

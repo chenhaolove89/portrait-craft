@@ -46,50 +46,53 @@ export function Filmstrip({
   if (images.length < 1) return null;
 
   return (
-    <section className={`workbench-filmstrip ${collapsed ? "is-collapsed" : ""}`} aria-label="底部照片列表">
+    <section
+      className={`workbench-filmstrip pc-glass-l1 ${collapsed ? "is-collapsed" : ""}`}
+      aria-label="底部胶片缩略带"
+    >
       <div className="filmstrip-bar">
         <div className="filmstrip-controls">
           <button
             type="button"
-            className="btn btn-secondary btn-icon"
+            className="btn btn-glass btn-icon"
             title="上一张 (←)"
             aria-label="上一张"
             disabled={images.length <= 1}
             onClick={() => previous && onNavigate(previous.path)}
           >
-            <ChevronLeft size={16} />
+            <ChevronLeft size={15} aria-hidden="true" />
           </button>
-          <span className="filmstrip-counter" aria-live="polite">
+          <span className="filmstrip-counter tnum" aria-live="polite">
             {index < 0 ? `${images.length} 张` : `${index + 1} / ${images.length}`}
           </span>
           <button
             type="button"
-            className="btn btn-secondary btn-icon"
+            className="btn btn-glass btn-icon"
             title="下一张 (→)"
             aria-label="下一张"
             disabled={images.length <= 1}
             onClick={() => next && onNavigate(next.path)}
           >
-            <ChevronRight size={16} />
+            <ChevronRight size={15} aria-hidden="true" />
           </button>
         </div>
 
         <div className="filmstrip-meta-actions">
           {selectedPaths.size > 1 && (
-            <span className="filmstrip-sel-badge">已选 {selectedPaths.size} 张</span>
+            <span className="filmstrip-sel-badge tnum">已选 {selectedPaths.size} 张</span>
           )}
-          <button type="button" className="link-btn" onClick={onSelectAll} title="全选胶片带照片 (Ctrl+A)">
+          <button type="button" className="btn btn-glass btn-xs" onClick={onSelectAll} title="全选胶片带照片 (Ctrl+A)">
             全选 ({images.length})
           </button>
           <button
             type="button"
-            className="btn btn-secondary btn-xs filmstrip-collapse-btn"
+            className="btn btn-glass btn-xs filmstrip-collapse-btn"
             aria-expanded={!collapsed}
             onClick={onToggleCollapse}
             title={collapsed ? "展开胶片带" : "收起胶片带以最大化画布"}
           >
-            {collapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-            <span>{collapsed ? "展开胶片带" : "收起"}</span>
+            {collapsed ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+            <span>{collapsed ? "展开胶片" : "收起"}</span>
           </button>
         </div>
       </div>
@@ -122,13 +125,13 @@ export function Filmstrip({
                     </span>
                   )}
                   {rating > 0 && (
-                    <span className="strip-rating-badge" aria-label={`${rating} 星`}>
+                    <span className="strip-rating-badge tnum" aria-label={`${rating} 星`}>
                       <Star size={9} fill="currentColor" aria-hidden="true" />{rating}
                     </span>
                   )}
                   {flag !== "none" && (
                     <span className={`flag-badge flag-${flag}`}>
-                      {flag === "keep" ? <Check size={10} /> : <X size={10} />}
+                      {flag === "keep" ? <Check size={10} aria-hidden="true" /> : <X size={10} aria-hidden="true" />}
                     </span>
                   )}
                 </div>

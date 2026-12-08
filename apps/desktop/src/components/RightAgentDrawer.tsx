@@ -143,7 +143,7 @@ export function RightAgentDrawer({
     <aside className="panel panel-right">
       <div className="panel-header">
         <div className="brand-title">
-          <Bot size={17} className="accent-icon" />
+          <Bot size={17} className="accent-icon" aria-hidden="true" />
           <span>修图助手</span>
         </div>
         <span className={`badge ${connected ? "badge-ok" : "badge-offline"}`}>
@@ -270,7 +270,7 @@ export function RightAgentDrawer({
           aria-label="给修图助手的消息" placeholder="输入修图需求"
         />
         <button type="submit" className="btn btn-primary btn-icon" title="发送" aria-label="发送">
-          <Send size={15} />
+          <Send size={15} aria-hidden="true" />
         </button>
       </form>
     </aside>

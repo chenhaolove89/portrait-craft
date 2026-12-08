@@ -1,20 +1,6 @@
 :root {
   color-scheme: dark;
-  --bg-root: #0f1116;
-  --bg-panel: #14171e;
-  --bg-card: #1a1e27;
-  --bg-elevated: #232835;
-  --border: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --text-main: #f3f5fa;
-  --text-muted: #8f99ad;
-  --accent: #f0b86c;
-  --accent-hover: #f7cb88;
-  --cobalt: #5c8dff;
-  --ok: #34d399;
-  --warn: #fbbf24;
-  --err: #f87171;
-  font-family: "Inter", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  font-family: var(--pc-font-sans, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
 }
 
 * {
@@ -42,13 +28,13 @@ body,
   flex-direction: column;
   height: 100vh;
   overflow: hidden;
-  border-right: 1px solid var(--border);
-  background: var(--bg-panel);
+  border-right: 1px solid var(--pc-hairline);
+  background: transparent;
 }
 
 .panel-right {
   border-right: none;
-  border-left: 1px solid var(--border);
+  border-left: 1px solid var(--pc-hairline);
 }
 
 .panel-header {
@@ -56,7 +42,7 @@ body,
   align-items: center;
   justify-content: space-between;
   padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--pc-hairline);
 }
 
 .brand-title {
@@ -190,19 +176,12 @@ body,
 .edit-range {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: baseline;
-  gap: 3px 8px;
-  font-size: 11px;
+  align-items: center;
+  gap: 2px 8px;
+  font-size: 12px;
 }
 
-.edit-range output { font-variant-numeric: tabular-nums; color: var(--text-muted); }
-.edit-range input[type="range"] {
-  grid-column: 1 / -1;
-  width: 100%;
-  margin: 0;
-  height: 15px;
-  accent-color: var(--accent);
-}
+.edit-range output { font-variant-numeric: tabular-nums; color: var(--pc-text-muted); }
 
 .edit-details {
   border-top: 1px solid var(--border);
@@ -262,9 +241,10 @@ body,
 .section-card {
   margin: 10px 12px 0;
   padding: 12px;
-  border-radius: 10px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--pc-card-bg);
+  border: 1px solid var(--pc-card-border);
+  box-shadow: var(--pc-card-rim);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -274,11 +254,9 @@ body,
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--text-muted);
+  color: var(--pc-text-secondary);
 }
 
 .section-header-row {
@@ -308,7 +286,8 @@ input[type="text"] {
   padding: 7px 9px;
   border-radius: 7px;
   font-size: 12px;
-  outline: none;
+  outline: 2px solid transparent;
+  outline-offset: 2px;
 }
 
 input[type="text"]:focus {
@@ -335,18 +314,18 @@ input[type="text"]:focus {
 }
 
 .btn-primary {
-  background: var(--accent);
-  color: #120d08;
+  background: linear-gradient(180deg, #e6cca3 0%, #cfaf80 100%);
+  color: var(--pc-accent-ink);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  filter: brightness(1.05);
 }
 
 .btn-secondary {
-  background: var(--bg-elevated);
-  border-color: var(--border);
-  color: var(--text-main);
+  background: var(--pc-card-bg);
+  border-color: var(--pc-card-border);
+  color: var(--pc-text-primary);
 }
 
 .btn-accent {
@@ -668,21 +647,22 @@ input[type="text"]:focus {
 .chat-user {
   align-self: flex-end;
   max-width: 85%;
-  background: rgba(217, 138, 78, 0.16);
-  border: 1px solid rgba(217, 138, 78, 0.35);
+  background: var(--pc-accent-soft);
+  border: 1px solid var(--pc-accent-border);
 }
 
 .chat-assistant {
   align-self: flex-start;
   max-width: 92%;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
+  background: var(--pc-card-bg);
+  border: 1px solid var(--pc-card-border);
+  box-shadow: var(--pc-card-rim);
 }
 
 .chat-tool {
   align-self: stretch;
-  background: var(--bg-root);
-  border: 1px solid var(--border);
+  background: rgba(13, 14, 16, 0.55);
+  border: 1px solid var(--pc-hairline);
 }
 
 .tool-card-title {
@@ -706,8 +686,8 @@ input[type="text"]:focus {
   display: flex;
   gap: 6px;
   padding: 10px 12px;
-  border-top: 1px solid var(--border);
-  background: var(--bg-panel);
+  border-top: 1px solid var(--pc-hairline);
+  background: rgba(13, 14, 16, 0.42);
 }
 
 .empty-muted {
