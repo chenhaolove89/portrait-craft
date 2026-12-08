@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -28,32 +28,58 @@ interface EyeLoupePanelProps {
   onSplitFromGroup?: () => void;
 }
 
-function EyeCropPreview({
+export function buildEyeCropKey(photoPath: string, face: Pick<FaceCullMetrics, "face_index" | "eye_crop_box">): string {
+  return `${photoPath}::${face.face_index}::${face.eye_crop_box.join(",")}`;
+}
+
+function isSamePhotoPath(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  const normalize = (value: string) => value.trim().replace(/\\/g, "/").toLowerCase();
+  return normalize(a) === normalize(b);
+}
+
+export function EyeCropPreview({
   photoPath,
   face,
 }: {
   photoPath: string;
   face: FaceCullMetrics;
 }) {
-  const [failed, setFailed] = useState(false);
   const src = getEyeCropUrl(photoPath, face.eye_crop_box, 360);
-  useEffect(() => setFailed(false), [src]);
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const loaded = loadedSrc === src;
+  const failed = failedSrc === src;
 
   if (failed) {
     return (
-      <div className="eye-loupe-crop-fallback">
+      <div key={src} className="eye-loupe-crop-fallback">
         <Eye size={16} />
         <span>眼部原像素裁图暂不可用</span>
       </div>
     );
   }
   return (
-    <img
-      src={src}
-      alt={`${face.label} 眼部 100% 特写`}
-      loading="eager"
-      onError={() => setFailed(true)}
-    />
+    <>
+      {!loaded && (
+        <div className="eye-crop-loading" role="status" aria-label="正在加载 100% 眼部特写">
+          <span className="eye-crop-shimmer" aria-hidden="true" />
+          <span>载入 100% 眼部特写…</span>
+        </div>
+      )}
+      <img
+        key={src}
+        src={src}
+        data-photo-path={photoPath}
+        data-loaded={loaded ? "true" : "false"}
+        className={`eye-crop-img ${loaded ? "is-loaded" : "is-loading"}`}
+        alt={`${face.label} 眼部 100% 特写`}
+        loading="eager"
+        decoding="async"
+        onLoad={() => setLoadedSrc(src)}
+        onError={() => setFailedSrc(src)}
+      />
+    </>
   );
 }
 
@@ -92,8 +118,9 @@ export function EyeLoupePanel({
   if (!photoPath) return null;
 
   const canSplit = Boolean(group && group.photo_paths.length > 1 && onSplitFromGroup);
+  const matchedAnalysis = analysis && isSamePhotoPath(analysis.path, photoPath) ? analysis : undefined;
 
-  if (!analysis) {
+  if (!matchedAnalysis) {
     return (
       <section className="inspector-card eye-loupe-card" aria-label="人物眼部 100% 检视与 AI 诊断">
         <div className="eye-loupe-head">
@@ -132,15 +159,15 @@ export function EyeLoupePanel({
     );
   }
 
-  const tone = scoreTone(analysis.overall_score);
+  const tone = scoreTone(matchedAnalysis.overall_score);
   const groupTotal = group?.photo_paths.length ?? 1;
   const roleLabel = isManualBest
     ? "手工最佳"
     : isAiDismissed
       ? "已取消 AI 标签"
-      : analysis.burst_role === "recommended_best"
+      : matchedAnalysis.burst_role === "recommended_best"
         ? "组内最佳"
-        : analysis.burst_role === "reject_candidate"
+        : matchedAnalysis.burst_role === "reject_candidate"
           ? "建议弃片"
           : "优质备选";
 
@@ -151,22 +178,22 @@ export function EyeLoupePanel({
           <Eye size={15} className="accent-icon" aria-hidden="true" />
           <span>眼部 100% 检视与诊断</span>
         </h2>
-        <span className={`loupe-role-chip role-${analysis.burst_role}`}>
-          {group?.is_burst ? `${group.label} · #${analysis.burst_rank}/${groupTotal}` : "单拍"} · {roleLabel}
+        <span className={`loupe-role-chip role-${matchedAnalysis.burst_role}`}>
+          {group?.is_burst ? `${group.label} · #${matchedAnalysis.burst_rank}/${groupTotal}` : "单拍"} · {roleLabel}
         </span>
       </div>
 
       <div className="loupe-score-hero">
         <div className={`loupe-score-ring tone-${tone}`}>
-          <strong>{Math.round(analysis.overall_score)}</strong>
+          <strong>{Math.round(matchedAnalysis.overall_score)}</strong>
           <span>AI 综合</span>
         </div>
         <div className="loupe-score-summary">
-          <div className="loupe-filename" title={photoPath}>{filename || analysis.filename}</div>
-          <p className="loupe-reason">{analysis.recommendation_reason}</p>
-          {analysis.tags.length > 0 && (
+          <div className="loupe-filename" title={photoPath}>{filename || matchedAnalysis.filename}</div>
+          <p className="loupe-reason">{matchedAnalysis.recommendation_reason}</p>
+          {matchedAnalysis.tags.length > 0 && (
             <div className="loupe-tags">
-              {analysis.tags.map((tag) => (
+              {matchedAnalysis.tags.map((tag) => (
                 <span
                   key={tag}
                   className={`loupe-tag ${
@@ -187,17 +214,17 @@ export function EyeLoupePanel({
 
       {/* Human takeover override controls */}
       <div className="loupe-manual-actions" role="group" aria-label="人工接管与覆盖">
-        {onSetManualBest && analysis.burst_role !== "recommended_best" && (
+        {onSetManualBest && matchedAnalysis.burst_role !== "recommended_best" && (
           <button
             type="button"
-            className="btn btn-platinum btn-xs"
+            className="btn btn-glass-accent btn-xs"
             onClick={onSetManualBest}
             title="忽略 AI 排序，强制将此照片设为组内最佳"
           >
             <Crown size={12} aria-hidden="true" /> 设为组内最佳
           </button>
         )}
-        {!isAiDismissed && onDismissAi && (analysis.tags.length > 0 || analysis.has_closed_eye || analysis.has_blurry_eye || analysis.recommended_flag !== "none") && (
+        {!isAiDismissed && onDismissAi && (matchedAnalysis.tags.length > 0 || matchedAnalysis.has_closed_eye || matchedAnalysis.has_blurry_eye || matchedAnalysis.recommended_flag !== "none") && (
           <button
             type="button"
             className="btn btn-glass btn-xs"
@@ -231,10 +258,10 @@ export function EyeLoupePanel({
 
       <div className="loupe-breakdown" aria-label="分项评分">
         {[
-          { label: "睁眼度", val: analysis.eye_open_score },
-          { label: "眼部锐度", val: analysis.focus_score },
-          { label: "表情自然", val: analysis.expression_score },
-          { label: "曝光构图", val: analysis.exposure_composition_score },
+          { label: "睁眼度", val: matchedAnalysis.eye_open_score },
+          { label: "眼部锐度", val: matchedAnalysis.focus_score },
+          { label: "表情自然", val: matchedAnalysis.expression_score },
+          { label: "曝光构图", val: matchedAnalysis.exposure_composition_score },
         ].map((item) => (
           <div key={item.label} className="loupe-metric-row">
             <span>{item.label}</span>
@@ -249,16 +276,16 @@ export function EyeLoupePanel({
         ))}
       </div>
 
-      {analysis.faces.length === 0 ? (
+      {matchedAnalysis.faces.length === 0 ? (
         <div className="eye-loupe-no-face">
           <Focus size={14} />
-          <span>未检测到前景清晰人脸，已启用画面中心主体锐度评估（{Math.round(analysis.focus_score)} 分）。</span>
+          <span>未检测到前景清晰人脸，已启用画面中心主体锐度评估（{Math.round(matchedAnalysis.focus_score)} 分）。</span>
         </div>
       ) : (
         <div className="eye-loupe-faces">
-          {analysis.faces.map((face) => (
+          {matchedAnalysis.faces.map((face) => (
             <article
-              key={face.face_index}
+              key={`${photoPath}::${face.face_index}`}
               className={`eye-face-card ${
                 face.eye_status === "closed"
                   ? "is-closed"
@@ -281,7 +308,11 @@ export function EyeLoupePanel({
               </header>
 
               <div className="eye-crop-frame">
-                <EyeCropPreview photoPath={photoPath} face={face} />
+                <EyeCropPreview
+                  key={buildEyeCropKey(photoPath, face)}
+                  photoPath={photoPath}
+                  face={face}
+                />
                 <span className="eye-crop-badge">100% 原生眼部</span>
               </div>
 

@@ -621,7 +621,7 @@ export function PhotoLibrary({
 
           <button
             type="button"
-            className="btn btn-platinum btn-xs cull-send-edit-btn"
+            className="btn btn-glass-accent btn-xs cull-send-edit-btn"
             disabled={kept === 0 || !onSendKeptToEdit}
             onClick={onSendKeptToEdit}
             title="筛选留片并进入精修台胶片带开始精修"
@@ -764,6 +764,7 @@ export function PhotoLibrary({
                         </div>
                         <div className="compare-eye-crop">
                           <img
+                            key={`${candidate.path}::${face.face_index}::${face.eye_crop_box.join(",")}`}
                             src={getEyeCropUrl(candidate.path, face.eye_crop_box, 320)}
                             alt={`${candidate.filename} ${face.label} 眼部对比`}
                             loading="lazy"
@@ -785,7 +786,7 @@ export function PhotoLibrary({
                 <footer className="cull-compare-actions">
                   <button
                     type="button"
-                    className={`btn btn-xs ${entry.flag === "keep" ? "btn-platinum" : "btn-glass"}`}
+                    className={`btn btn-xs ${entry.flag === "keep" ? "btn-glass-accent" : "btn-glass"}`}
                     onClick={() => onCull(candidate.path, { flag: entry.flag === "keep" ? "none" : "keep" })}
                   >
                     <Check size={12} aria-hidden="true" /> 留片

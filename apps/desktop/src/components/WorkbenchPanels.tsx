@@ -485,7 +485,7 @@ export function WorkbenchHeader({
               <button type="button" className="btn btn-glass" onClick={onRefreshHealth}>
                 <RefreshCw size={14} aria-hidden="true" /> 重新自检
               </button>
-              <button type="button" className="btn btn-platinum" onClick={() => setHealthDialogOpen(false)}>
+              <button type="button" className="btn btn-glass-accent" onClick={() => setHealthDialogOpen(false)}>
                 关闭
               </button>
             </footer>
@@ -692,7 +692,7 @@ export function GalleryInspector({
               <input type="checkbox" checked={subfolders} disabled={inspecting}
                 onChange={(event) => setSubfolders(event.target.checked)} /> 包含子文件夹
             </label>
-            <button type="submit" className="btn btn-platinum" disabled={!path.trim() || inspecting}>
+            <button type="submit" className="btn btn-glass-accent" disabled={!path.trim() || inspecting}>
               <FolderOpen size={14} aria-hidden="true" />{inspecting ? "正在载入…" : "载入图库"}
             </button>
           </div>

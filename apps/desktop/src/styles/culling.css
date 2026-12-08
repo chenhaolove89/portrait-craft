@@ -962,6 +962,50 @@
   height: 100%;
   object-fit: contain;
   display: block;
+  transition: opacity 0.16s ease;
+}
+
+.eye-crop-frame img.is-loading {
+  opacity: 0;
+  position: absolute;
+  inset: 0;
+}
+
+.eye-crop-frame img.is-loaded {
+  opacity: 1;
+}
+
+.eye-crop-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: rgba(242, 243, 245, 0.56);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+}
+
+.eye-crop-shimmer {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(214, 184, 141, 0.25);
+  border-top-color: rgba(214, 184, 141, 0.85);
+  animation: eyeSpin 0.8s linear infinite;
+}
+
+@keyframes eyeSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .eye-crop-shimmer {
+    animation: none;
+  }
+  .eye-crop-frame img {
+    transition: none;
+  }
 }
 
 .eye-crop-badge {

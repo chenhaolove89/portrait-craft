@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { BurstGroup, CullAnalyzeReport, FolderInspection, PhotoCullAnalysis } from "../types/api";
-import { EyeLoupePanel } from "./EyeLoupePanel";
+import { EyeLoupePanel, buildEyeCropKey } from "./EyeLoupePanel";
 import { PhotoLibrary } from "./PhotoLibrary";
 
 function sampleAnalysis(path: string, overrides: Partial<PhotoCullAnalysis> = {}): PhotoCullAnalysis {
@@ -200,5 +200,35 @@ describe("Smart Culling library views and Eye Loupe panel", () => {
     expect(loupeHtml).toContain("设为组内最佳");
     expect(loupeHtml).toContain("取消 AI 标签");
     expect(loupeHtml).toContain("拆分为独立组");
+    expect(loupeHtml).toContain("btn-glass-accent");
+    expect(loupeHtml).not.toContain("btn-platinum");
+    expect(loupeHtml).toContain('class="eye-crop-img is-loading"');
+    expect(loupeHtml).toContain('data-loaded="false"');
+    expect(loupeHtml).toContain("载入 100% 眼部特写");
+  });
+
+  it("resets EyeLoupePanel crop key and blocks stale analysis when photoPath switches", () => {
+    const key1 = buildEyeCropKey(images[0].path, a1.faces[0]);
+    const key2 = buildEyeCropKey(images[1].path, a2.faces[0]);
+    expect(key1).not.toBe(key2);
+
+    const htmlShot1 = renderToStaticMarkup(
+      <EyeLoupePanel photoPath={images[0].path} filename="shot_1.jpg" analysis={a1} group={group} />,
+    );
+    const htmlShot2 = renderToStaticMarkup(
+      <EyeLoupePanel photoPath={images[1].path} filename="shot_2.jpg" analysis={a2} group={group} />,
+    );
+    expect(htmlShot1).toContain("shot_1.jpg");
+    expect(htmlShot1).not.toContain("shot_2.jpg");
+    expect(htmlShot2).toContain("shot_2.jpg");
+    expect(htmlShot2).not.toContain("shot_1.jpg");
+    expect(htmlShot2).toContain("is-loading");
+
+    // When photoPath changes before async analysis matches, stale photo-1 eyes must not render
+    const staleHtml = renderToStaticMarkup(
+      <EyeLoupePanel photoPath={images[1].path} filename="shot_2.jpg" analysis={a1} group={group} />,
+    );
+    expect(staleHtml).toContain("尚未对当前照片执行 AI 智能选片");
+    expect(staleHtml).not.toContain(encodeURIComponent(images[0].path));
   });
 });

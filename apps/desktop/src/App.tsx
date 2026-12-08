@@ -1997,7 +1997,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         reducedTransparency={reducedTransparency}
         onChangeGlassMaterial={handleChangeGlassMaterial}
         action={mode === "library" ? (
-          <button type="button" className="btn btn-platinum btn-xs" disabled={!selectedPhoto}
+          <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
             onClick={() => setMode("edit")}>精修当前 <ArrowRight size={14} aria-hidden="true" /></button>
         ) : mode === "delivery" ? (
           <button type="button" className="btn btn-glass btn-xs" disabled={!previewSource || !canExport || isSubmitting}
