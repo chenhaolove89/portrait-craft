@@ -174,7 +174,8 @@ export interface RecipeSyncBatch {
 }
 
 const TONE_KEYS = [
-  "contrast", "highlights", "shadows", "whites", "blacks", "black_point", "white_point", "gamma", "curve",
+  "contrast", "highlights", "shadows", "whites", "blacks", "black_point", "white_point", "gamma",
+  "curve", "curve_red", "curve_green", "curve_blue",
 ] as const satisfies readonly (keyof ColorAdjustments)[];
 const COLOR_KEYS = [
   "temperature", "tint", "vibrance", "saturation", "hsl",
@@ -312,6 +313,11 @@ export function syncRecipeFields(
         }
         patches.detail = copyValues(before.detail, from.detail, ["clarity", "sharpening", "noise_reduction", "grain"],
           expectedAdjustments?.detail);
+        for (const extraKey of ["dehaze", "vignette_amount", "vignette_midpoint", "vignette_feather"] as const) {
+          if (!expectedAdjustments || before[extraKey] === expectedAdjustments[extraKey]) {
+            if (from[extraKey] !== undefined) patches[extraKey] = from[extraKey];
+          }
+        }
         if (!expected || equalValue(target.color_match, expected.color_match)) {
           colorMatch = source.color_match ? { ...source.color_match } : null;
         }

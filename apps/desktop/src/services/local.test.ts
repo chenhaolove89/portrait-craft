@@ -103,5 +103,27 @@ describe("local adjustment recipes", () => {
     expect(resolveBrushCanvasActive({ ...base, isPanning: true })).toBe(false);
     expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true })).toBe(true);
     expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true, panKeyActive: true })).toBe(false);
+    expect(resolveBrushCanvasActive({ ...base, repairActive: false, localActive: true, localMaskType: "linear_gradient" })).toBe(false);
+  });
+
+  it("creates and normalizes linear_gradient, radial_gradient, and invert local layers", () => {
+    const linear = createLocalLayer("lin-1", 0, "linear_gradient");
+    const radial = createLocalLayer("rad-1", 1, "radial_gradient");
+    expect(linear.mask_type).toBe("linear_gradient");
+    expect(linear.linear_gradient?.start).toEqual([0.5, 0.15]);
+    expect(radial.mask_type).toBe("radial_gradient");
+    expect(radial.radial_gradient?.radii).toEqual([0.28, 0.35]);
+
+    const normalized = normalizeLocalLayers([
+      { ...linear, invert: true, linear_gradient: { start: [0.2, 0.1], end: [0.8, 0.9] } },
+      { ...radial, invert: true, radial_gradient: { center: [0.4, 0.6], radii: [0.25, 0.4], angle: 45, feather: 0.7 } },
+      { id: "legacy-id", adjustments: { exposure: 0.2 }, strokes: [] },
+    ]);
+    expect(normalized).toHaveLength(3);
+    expect(normalized[0].invert).toBe(true);
+    expect(normalized[0].linear_gradient?.end).toEqual([0.8, 0.9]);
+    expect(normalized[1].radial_gradient?.angle).toBe(45);
+    expect(normalized[2].mask_type).toBe("brush");
+    expect(normalized[2].invert).toBe(false);
   });
 });

@@ -1,15 +1,22 @@
-"""Apply the same tone, color, and detail adjustments in preview and export."""
+"""Apply the same tone, color, curve, dehaze, vignette, and detail adjustments in preview and export."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
+from functools import lru_cache
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from portrait_craft.core.edit_settings import ColorAdjustments, DetailAdjustments, EditSettings
+from portrait_craft.core.edit_settings import (
+    ColorAdjustments,
+    DetailAdjustments,
+    EditSettings,
+    ToneCurvePoints,
+)
 from portrait_craft.core.luts import CubeLUT, apply_lut_float
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.tonal_math import (
@@ -22,11 +29,77 @@ from portrait_craft.retouch.tonal_math import (
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
-_CURVE_INPUT = np.linspace(0.0, 1.0, 5, dtype=np.float32)
+_IDENTITY_CURVE: ToneCurvePoints = (0.0, 0.25, 0.5, 0.75, 1.0)
+_CURVE_LUT_SIZE = 4096
+_CURVE_LUT_X = np.linspace(0.0, 1.0, _CURVE_LUT_SIZE, dtype=np.float32)
 _HUE_RANGES = {
     "red": (0, 31), "orange": (30, 31), "yellow": (59, 35), "green": (120, 55),
     "aqua": (180, 39), "blue": (226, 42), "purple": (276, 37), "magenta": (323, 39),
 }
+
+
+def _is_identity_curve(curve: ToneCurvePoints) -> bool:
+    return all(abs(a - b) <= 1e-6 for a, b in zip(curve, _IDENTITY_CURVE, strict=True))
+
+
+@lru_cache(maxsize=128)
+def _pchip_curve_lut(curve: ToneCurvePoints) -> NDArray[np.float32] | None:
+    """Build a C1 monotonic piecewise-cubic Hermite LUT over [0, 1] without overshoot."""
+    if _is_identity_curve(curve):
+        return None
+    y = np.asarray(curve, dtype=np.float64)
+    h = 0.25
+    d = np.diff(y) / h
+    m = np.zeros(5, dtype=np.float64)
+    for k in range(1, 4):
+        if d[k - 1] * d[k] > 0.0:
+            m[k] = 2.0 * d[k - 1] * d[k] / (d[k - 1] + d[k])
+
+    def _endpoint_slope(d0: float, d1: float) -> float:
+        val = 1.5 * d0 - 0.5 * d1
+        if val * d0 <= 0.0:
+            return 0.0
+        if d0 * d1 <= 0.0 and abs(val) > 3.0 * abs(d0):
+            return 3.0 * d0
+        return val
+
+    m[0] = _endpoint_slope(d[0], d[1])
+    m[4] = _endpoint_slope(d[3], d[2])
+
+    x_grid = np.linspace(0.0, 1.0, _CURVE_LUT_SIZE, dtype=np.float64)
+    seg = np.minimum(3, np.floor(x_grid / h).astype(np.int32))
+    t = (x_grid - seg * h) / h
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + t
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    y_lut = h00 * y[seg] + h10 * h * m[seg] + h01 * y[seg + 1] + h11 * h * m[seg + 1]
+    return np.clip(y_lut, 0.0, 1.0).astype(np.float32)
+
+
+def _apply_channel_curves(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
+    luts = (
+        _pchip_curve_lut(settings.curve_red),
+        _pchip_curve_lut(settings.curve_green),
+        _pchip_curve_lut(settings.curve_blue),
+    )
+    if all(lut is None for lut in luts):
+        return image
+    if image.dtype == np.float32:
+        out = image.copy()
+        for ch, lut in enumerate(luts):
+            if lut is not None:
+                out[:, :, ch] = np.interp(out[:, :, ch], _CURVE_LUT_X, lut).astype(np.float32)
+        return out
+    out = image.copy()
+    x_u8 = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+    for ch, lut in enumerate(luts):
+        if lut is not None:
+            table_u8 = np.rint(np.interp(x_u8, _CURVE_LUT_X, lut) * 255.0).astype(np.uint8)
+            out[:, :, ch] = table_u8[out[:, :, ch]]
+    return out
 
 
 def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDArray[np.float32]:
@@ -41,7 +114,9 @@ def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDAr
     level += 0.17 * settings.whites * smoothstep(level, 0.71, 1.0)
     normalized = np.clip((level - settings.black_point) / (settings.white_point - settings.black_point), 0, 1)
     normalized = normalized ** (1 / settings.gamma)
-    return (np.interp(normalized, _CURVE_INPUT, settings.curve) * 100).astype(np.float32)
+    lut = _pchip_curve_lut(settings.curve)
+    curved = normalized if lut is None else np.interp(normalized, _CURVE_LUT_X, lut)
+    return (curved * 100).astype(np.float32)
 
 
 def _adjust_hsl(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
@@ -92,8 +167,194 @@ def _adjust_color(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
         tile = from_lab(lab)
         if settings.hsl or settings.vibrance or settings.saturation:
             tile = _adjust_hsl(tile, settings)
+        tile = _apply_channel_curves(tile, settings)
         output[top : top + 192] = tile
     return output
+
+
+def estimate_atmospheric_light(image: RGBImage) -> tuple[float, float, float]:
+    """Estimate portrait-safe atmospheric airlight RGB in [0, 1] from dark channel top pixels."""
+    arr = image if image.dtype == np.float32 else (image.astype(np.float32) / 255.0)
+    h, w = arr.shape[:2]
+    max_side = max(h, w)
+    if max_side > 256:
+        scale = 256.0 / max_side
+        small = cv2.resize(
+            arr,
+            (max(1, round(w * scale)), max(1, round(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = arr
+    dark = np.min(small, axis=2)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    dark_eroded = cv2.erode(dark, kernel)
+    flat_dark = dark_eroded.ravel()
+    flat_rgb = small.reshape(-1, 3)
+    n_top = max(1, min(flat_dark.size, int(math.ceil(flat_dark.size * 0.003))))
+    top_idx = np.argpartition(flat_dark, -n_top)[-n_top:]
+    candidates = flat_rgb[top_idx]
+    luma_rank = np.sum(candidates, axis=1)
+    brightest = candidates[luma_rank >= np.percentile(luma_rank, 60)]
+    if len(brightest) == 0:
+        brightest = candidates
+    raw = np.median(brightest, axis=0)
+    clamped = np.clip(raw, 0.70, 0.98)
+    mean_val = float(np.mean(clamped))
+    balanced = 0.65 * clamped + 0.35 * mean_val
+    return float(balanced[0]), float(balanced[1]), float(balanced[2])
+
+
+def _apply_dehaze(
+    rgb: RGBImage,
+    dehaze_percent: float,
+    *,
+    atmospheric_light: tuple[float, float, float] | None = None,
+    reference_size: tuple[int, int] | None = None,
+) -> RGBImage:
+    amount = float(np.clip(dehaze_percent / 100.0, -1.0, 1.0))
+    if abs(amount) < 1e-4:
+        return rgb
+    floating = rgb.dtype == np.float32
+    arr = rgb if floating else (rgb.astype(np.float32) / 255.0)
+    air = np.array(
+        atmospheric_light if atmospheric_light is not None else estimate_atmospheric_light(arr),
+        dtype=np.float32,
+    )
+    h, w = arr.shape[:2]
+    ref_w, ref_h = reference_size if reference_size is not None else (w, h)
+    luma = (0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]).astype(np.float32)
+
+    if amount > 0:
+        norm = arr / np.maximum(air, 0.15)[None, None, :]
+        dark = np.min(norm, axis=2)
+        k_size = max(3, min(19, int(round(min(ref_w, ref_h) * 0.008)) | 1))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k_size, k_size))
+        dark_eroded = cv2.erode(dark, kernel)
+        omega = 0.68 * amount
+        raw_t = np.clip(1.0 - omega * dark_eroded, 0.05, 1.0).astype(np.float32)
+        radius = max(8, min(32, k_size * 2))
+        if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+            t_smooth = cv2.ximgproc.guidedFilter(
+                guide=luma, src=raw_t, radius=radius, eps=1e-3,
+            )
+        else:
+            t_smooth = cv2.GaussianBlur(raw_t, (0, 0), max(2.0, radius * 0.5))
+        t_safe = np.maximum(t_smooth, 0.28).astype(np.float32)
+        recovered = (arr - air[None, None, :]) / t_safe[:, :, None] + air[None, None, :]
+        # Soft shadow toe & highlight protection to avoid crushed blacks or color clipping
+        recovered = np.where(recovered < 0.06, 0.06 * np.tanh(np.maximum(0.0, recovered) / 0.06), recovered)
+        recovered = np.clip(recovered, 0.0, 1.0)
+        # Guard excessive saturation boost in portraits
+        src_chroma = np.max(arr, axis=2) - np.min(arr, axis=2)
+        rec_chroma = np.max(recovered, axis=2) - np.min(recovered, axis=2)
+        rec_luma = (
+            0.2126 * recovered[:, :, 0]
+            + 0.7152 * recovered[:, :, 1]
+            + 0.0722 * recovered[:, :, 2]
+        )[..., None]
+        chroma_scale = np.minimum(1.0, (src_chroma * 1.38 + 0.04) / np.maximum(rec_chroma, 1e-4))[..., None]
+        recovered = rec_luma + (recovered - rec_luma) * chroma_scale
+        mix = 0.85 * amount
+        out = np.clip(arr * (1.0 - mix) + recovered * mix, 0.0, 1.0).astype(np.float32)
+    else:
+        haze = (-amount) * 0.52
+        sigma = max(4.0, min(48.0, min(ref_w, ref_h) * 0.02))
+        glow = cv2.GaussianBlur(arr, (0, 0), sigma, borderType=cv2.BORDER_REFLECT101)
+        air_soft = np.maximum(air, 0.84)[None, None, :]
+        veil = 0.65 * air_soft + 0.35 * glow
+        out = np.clip(arr * (1.0 - haze * 0.65) + veil * (haze * 0.65), 0.0, 1.0).astype(np.float32)
+
+    if floating:
+        return out
+    return np.rint(out * 255.0).astype(np.uint8)
+
+
+def apply_vignette(
+    rgb: RGBImage,
+    settings: EditSettings,
+    *,
+    full_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
+) -> RGBImage:
+    """Apply post-crop radial vignette centered on full framed canvas (ROI-consistent)."""
+    amount = float(np.clip(settings.vignette_amount / 100.0, -1.0, 1.0))
+    if abs(amount) < 1e-4:
+        return rgb
+    floating = rgb.dtype == np.float32
+    arr = rgb if floating else (rgb.astype(np.float32) / 255.0)
+    h, w = arr.shape[:2]
+    fw, fh = full_size if full_size is not None else (w, h)
+    ox, oy = origin
+
+    cx = max(0.0, (fw - 1) * 0.5)
+    cy = max(0.0, (fh - 1) * 0.5)
+    rx = max(1.0, fw * 0.5)
+    ry = max(1.0, fh * 0.5)
+
+    xs = (ox + np.arange(w, dtype=np.float32))[None, :]
+    ys = (oy + np.arange(h, dtype=np.float32))[:, None]
+    dist = (np.sqrt(((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2) / math.sqrt(2.0)).astype(np.float32)
+
+    midpoint = float(np.clip(settings.vignette_midpoint / 100.0, 0.0, 1.0))
+    feather = float(np.clip(settings.vignette_feather / 100.0, 0.0, 1.0))
+    r_mid = 0.18 + 0.72 * midpoint
+    soft = 0.10 + 0.70 * feather
+    weight = smoothstep(dist, r_mid - soft * 0.5, r_mid + soft * 0.5)
+
+    if amount < 0:
+        gain = np.power(2.0, amount * 2.4 * weight)[..., None]
+        linear = np.power(np.clip(arr, 0.0, 1.0), 2.2) * gain
+        out = np.power(np.clip(linear, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
+    else:
+        lift = (amount * 0.65 * weight)[..., None]
+        out = np.clip(arr + (1.0 - arr) * lift, 0.0, 1.0).astype(np.float32)
+
+    if floating:
+        return out
+    return np.rint(out * 255.0).astype(np.uint8)
+
+
+def solve_white_balance_for_patch(
+    patch_rgb: NDArray[np.float32],
+    base_color: ColorAdjustments,
+) -> tuple[float, float]:
+    """Solve (temperature, tint) in [-1, 1] that neutralizes the median color of `patch_rgb`."""
+    if patch_rgb.ndim != 3 or patch_rgb.shape[2] != 3 or patch_rgb.size == 0:
+        return float(base_color.temperature), float(base_color.tint)
+    median_rgb = np.median(patch_rgb.reshape(-1, 3), axis=0).astype(np.float32)
+    tiny = median_rgb.reshape(1, 1, 3)
+
+    # First evaluate the sample without temperature/tint offset (preserving exposure/tone/curve/HSL)
+    neutral_wb = base_color.model_copy(update={"temperature": 0.0, "tint": 0.0})
+    graded = _adjust_color(tiny, neutral_wb) if neutral_wb != _NEUTRAL_COLOR else tiny
+    lab = rgb_to_lab_float(graded)
+    light = float(lab[0, 0, 0])
+    a_val = float(lab[0, 0, 1])
+    b_val = float(lab[0, 0, 2])
+    weight = float(smoothstep(np.array([light], dtype=np.float32), 2.0, 22.0)[0]) * (
+        1.0 - 0.50 * float(smoothstep(np.array([light], dtype=np.float32), 90.0, 100.0)[0])
+    )
+    eff_w = max(0.15, weight)
+    temp = float(np.clip(-b_val / (20.0 * eff_w), -1.0, 1.0))
+    tint = float(np.clip((-a_val / eff_w - 2.5 * temp) / 10.0, -1.0, 1.0))
+
+    # Refine once if HSL or channel curves are active so the final output is neutral gray
+    if base_color.hsl or base_color.vibrance or base_color.saturation or any(
+        not _is_identity_curve(c) for c in (base_color.curve_red, base_color.curve_green, base_color.curve_blue)
+    ):
+        for _ in range(3):
+            probe = base_color.model_copy(update={"temperature": temp, "tint": tint})
+            probe_rgb = _adjust_color(tiny, probe)
+            probe_lab = rgb_to_lab_float(probe_rgb)
+            pa = float(probe_lab[0, 0, 1])
+            pb = float(probe_lab[0, 0, 2])
+            if abs(pa) < 0.2 and abs(pb) < 0.2:
+                break
+            temp = float(np.clip(temp - 0.7 * pb / (20.0 * eff_w), -1.0, 1.0))
+            tint = float(np.clip(tint - 0.7 * (pa / eff_w + 2.5 * (-0.7 * pb / (20.0 * eff_w))) / 10.0, -1.0, 1.0))
+
+    return round(temp, 4), round(tint, 4)
 
 
 def _adjust_detail(
@@ -200,6 +461,8 @@ def _apply_adjustment_array(
     *,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
+    atmospheric_light: tuple[float, float, float] | None = None,
+    apply_post_crop_vignette: bool = True,
 ) -> np.ndarray:
     graded = _adjust_color(rgb, settings.color)
     matte: NDArray[np.float32] | None = None
@@ -242,6 +505,14 @@ def _apply_adjustment_array(
             settings.background_blur,
             reference_size=reference_size,
         )
+    if abs(settings.dehaze) > 1e-4:
+        graded = _apply_dehaze(
+            graded,
+            settings.dehaze,
+            atmospheric_light=atmospheric_light,
+            reference_size=reference_size,
+        )
+
     from portrait_craft.retouch.local_masks import apply_local_adjustments
 
     detailed = _adjust_detail(
@@ -250,20 +521,25 @@ def _apply_adjustment_array(
         reference_size=reference_size,
         origin=origin,
     )
-    return apply_local_adjustments(
+    localized = apply_local_adjustments(
         detailed,
         settings.local_adjustments,
         full_size=reference_size,
         origin=origin,
     )
+    if apply_post_crop_vignette and abs(settings.vignette_amount) > 1e-4:
+        return apply_vignette(localized, settings, full_size=reference_size, origin=origin)
+    return localized
 
 
-def _is_neutral(settings: EditSettings) -> bool:
+def _is_neutral(settings: EditSettings, *, include_vignette: bool = True) -> bool:
     return (
         settings.color == settings.subject == settings.background == settings.clothing == _NEUTRAL_COLOR
         and settings.background_blur == 0
         and (settings.lut is None or settings.lut.strength == 0)
         and settings.detail == _NEUTRAL_DETAIL
+        and abs(settings.dehaze) <= 1e-4
+        and (not include_vignette or abs(settings.vignette_amount) <= 1e-4)
         and not settings.local_adjustments
     )
 
@@ -275,12 +551,22 @@ def apply_adjustments(
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     lut: CubeLUT | None = None,
+    atmospheric_light: tuple[float, float, float] | None = None,
+    apply_post_crop_vignette: bool = True,
 ) -> Image.Image:
-    if _is_neutral(settings):
+    if _is_neutral(settings, include_vignette=apply_post_crop_vignette):
         return image
     rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
     return Image.fromarray(
-        _apply_adjustment_array(rgb, settings, subject_matte, clothing_matte, lut)
+        _apply_adjustment_array(
+            rgb,
+            settings,
+            subject_matte,
+            clothing_matte,
+            lut,
+            atmospheric_light=atmospheric_light,
+            apply_post_crop_vignette=apply_post_crop_vignette,
+        )
     )
 
 
@@ -293,9 +579,11 @@ def apply_adjustments_float(
     lut: CubeLUT | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
+    atmospheric_light: tuple[float, float, float] | None = None,
+    apply_post_crop_vignette: bool = True,
 ) -> NDArray[np.float32]:
     """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
-    if _is_neutral(settings):
+    if _is_neutral(settings, include_vignette=apply_post_crop_vignette):
         return image
     return _apply_adjustment_array(
         image,
@@ -305,4 +593,6 @@ def apply_adjustments_float(
         lut,
         reference_size=reference_size,
         origin=origin,
+        atmospheric_light=atmospheric_light,
+        apply_post_crop_vignette=apply_post_crop_vignette,
     ).astype(np.float32)

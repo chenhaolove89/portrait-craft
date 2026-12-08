@@ -1,11 +1,16 @@
+import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
 import type {
+  BrushStroke,
   ColorAdjustments,
   EditSettings,
   FaceRetouchOverrides,
   FacialDetailSettings,
+  ManualLiquifyStroke,
   PresetConfig,
+  SourcePoint,
+  ToneCurve,
   WorkbenchRecipe,
 } from "../types/api";
 
@@ -59,11 +64,115 @@ export type PresetExportEntry = Pick<
   SavedRecipe, "name" | "category" | "favorite" | "thumbnail" | "recipe"
 >;
 
+const DEFAULT_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
+
+function normalizeCurve(curve?: unknown): ToneCurve {
+  if (
+    Array.isArray(curve) &&
+    curve.length === 5 &&
+    curve.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1)
+  ) {
+    return [curve[0], curve[1], curve[2], curve[3], curve[4]];
+  }
+  return [...DEFAULT_CURVE];
+}
+
+function normalizeColor(color?: Partial<ColorAdjustments> | null): ColorAdjustments {
+  const base = neutralColor();
+  if (!color) return base;
+  return {
+    ...base,
+    ...color,
+    curve: normalizeCurve(color.curve),
+    curve_red: normalizeCurve(color.curve_red),
+    curve_green: normalizeCurve(color.curve_green),
+    curve_blue: normalizeCurve(color.curve_blue),
+    hsl: color.hsl ?? {},
+  };
+}
+
+function normalizeManualLiquifyStrokes(value: unknown): ManualLiquifyStroke[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): ManualLiquifyStroke[] => {
+    const rec = record(item);
+    if (!rec || !Array.isArray(rec.points) || rec.points.length < 1 || rec.points.length > 256) return [];
+    const points = rec.points.filter(
+      (pt): pt is SourcePoint =>
+        Array.isArray(pt) &&
+        pt.length === 2 &&
+        typeof pt[0] === "number" &&
+        Number.isFinite(pt[0]) &&
+        pt[0] >= 0 &&
+        pt[0] <= 1 &&
+        typeof pt[1] === "number" &&
+        Number.isFinite(pt[1]) &&
+        pt[1] >= 0 &&
+        pt[1] <= 1,
+    );
+    if (!points.length || points.length !== rec.points.length) return [];
+    const radius = typeof rec.radius === "number" && Number.isFinite(rec.radius)
+      ? Math.max(0.004, Math.min(0.35, rec.radius))
+      : 0.06;
+    const strength = typeof rec.strength === "number" && Number.isFinite(rec.strength)
+      ? Math.max(0.001, Math.min(1, rec.strength))
+      : 0.45;
+    return [{
+      mode: rec.mode === "reconstruct" ? "reconstruct" : "push",
+      radius,
+      strength,
+      points: points.map((p): SourcePoint => [p[0], p[1]]),
+    }];
+  }).slice(0, 128);
+}
+
+function normalizeFreezeStrokes(value: unknown): BrushStroke[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item): BrushStroke[] => {
+    const rec = record(item);
+    if (!rec || !Array.isArray(rec.points) || rec.points.length < 1 || rec.points.length > 1024) return [];
+    const points = rec.points.filter(
+      (pt): pt is SourcePoint =>
+        Array.isArray(pt) &&
+        pt.length === 2 &&
+        typeof pt[0] === "number" &&
+        Number.isFinite(pt[0]) &&
+        pt[0] >= 0 &&
+        pt[0] <= 1 &&
+        typeof pt[1] === "number" &&
+        Number.isFinite(pt[1]) &&
+        pt[1] >= 0 &&
+        pt[1] <= 1,
+    );
+    if (!points.length || points.length !== rec.points.length) return [];
+    const size = typeof rec.size === "number" && Number.isFinite(rec.size)
+      ? Math.max(0.002, Math.min(0.5, rec.size))
+      : 0.06;
+    const feather = typeof rec.feather === "number" && Number.isFinite(rec.feather)
+      ? Math.max(0, Math.min(1, rec.feather))
+      : 0.4;
+    const flow = typeof rec.flow === "number" && Number.isFinite(rec.flow)
+      ? Math.max(0.001, Math.min(1, rec.flow))
+      : 0.85;
+    return [{
+      mode: rec.mode === "erase" ? "erase" : "paint",
+      size,
+      feather,
+      flow,
+      points: points.map((p): SourcePoint => [p[0], p[1]]),
+    }];
+  }).slice(0, 64);
+}
+
 function neutralColor(): ColorAdjustments {
   return {
     exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0,
     temperature: 0, tint: 0, vibrance: 0, saturation: 0,
-    black_point: 0, white_point: 1, gamma: 1, curve: [0, 0.25, 0.5, 0.75, 1], hsl: {},
+    black_point: 0, white_point: 1, gamma: 1,
+    curve: [...DEFAULT_CURVE],
+    curve_red: [...DEFAULT_CURVE],
+    curve_green: [...DEFAULT_CURVE],
+    curve_blue: [...DEFAULT_CURVE],
+    hsl: {},
   };
 }
 
@@ -81,11 +190,17 @@ function neutralEdits(): EditSettings {
     color: neutralColor(), subject: neutralColor(), background: neutralColor(),
     background_blur: 0, clothing: neutralColor(), lut: null,
     detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
+    dehaze: 0,
+    vignette_amount: 0,
+    vignette_midpoint: 50,
+    vignette_feather: 50,
     facial_details: neutralFacialDetails(),
-    framing: { rotation: 0, flip_horizontal: false, aspect_ratio: "original" },
+    framing: normalizeFraming(null),
     local_adjustments: [],
     repairs: [],
     mask_corrections: { skin: [], hairline: [] },
+    liquify_strokes: [],
+    liquify_freeze_strokes: [],
   };
 }
 
@@ -150,19 +265,37 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     face_edits: recipe.face_edits ?? [],
     adjustments: {
       ...recipe.adjustments,
+      color: normalizeColor(recipe.adjustments.color),
+      subject: normalizeColor(recipe.adjustments.subject),
+      background: normalizeColor(recipe.adjustments.background),
       background_blur: recipe.adjustments.background_blur ?? 0,
-      clothing: { ...neutralColor(), ...recipe.adjustments.clothing },
+      clothing: normalizeColor(recipe.adjustments.clothing),
       lut: recipe.adjustments.lut ?? null,
+      dehaze: typeof recipe.adjustments.dehaze === "number" && Number.isFinite(recipe.adjustments.dehaze)
+        ? Math.max(-100, Math.min(100, recipe.adjustments.dehaze))
+        : 0,
+      vignette_amount: typeof recipe.adjustments.vignette_amount === "number" && Number.isFinite(recipe.adjustments.vignette_amount)
+        ? Math.max(-100, Math.min(100, recipe.adjustments.vignette_amount))
+        : 0,
+      vignette_midpoint: typeof recipe.adjustments.vignette_midpoint === "number" && Number.isFinite(recipe.adjustments.vignette_midpoint)
+        ? Math.max(0, Math.min(100, recipe.adjustments.vignette_midpoint))
+        : 50,
+      vignette_feather: typeof recipe.adjustments.vignette_feather === "number" && Number.isFinite(recipe.adjustments.vignette_feather)
+        ? Math.max(0, Math.min(100, recipe.adjustments.vignette_feather))
+        : 50,
       facial_details: {
         ...neutralFacialDetails(),
         ...recipe.adjustments.facial_details,
       },
+      framing: normalizeFraming(recipe.adjustments.framing),
       local_adjustments: normalizeLocalLayers(recipe.adjustments.local_adjustments),
       repairs: recipe.adjustments.repairs ?? [],
       mask_corrections: {
         skin: recipe.adjustments.mask_corrections?.skin ?? [],
         hairline: recipe.adjustments.mask_corrections?.hairline ?? [],
       },
+      liquify_strokes: normalizeManualLiquifyStrokes(recipe.adjustments.liquify_strokes),
+      liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
     },
     export_bit_depth: recipe.export_bit_depth ?? 8,
     tiff_compression: recipe.tiff_compression ?? "none",

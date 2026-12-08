@@ -195,6 +195,24 @@ class EditPreviewRequest(EditRecipe):
     color_match: ColorMatchSettings | None = None
     crop_rect: PreviewCropRect | None = None
     full_resolution_roi: bool = False
+    untrimmed_framing: bool = False
+
+
+class SampleWhiteBalanceRequest(EditRecipe):
+    input_path: str
+    point: tuple[
+        float,
+        float,
+    ]
+    space: Literal["source", "framed"] = "source"
+    color_match: ColorMatchSettings | None = None
+
+    @model_validator(mode="after")
+    def validate_point(self) -> SampleWhiteBalanceRequest:
+        px, py = self.point
+        if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0):
+            raise ValueError("Sample point coordinates must be normalized within [0, 1].")
+        return self
 
 
 class PreviewFaceRegion(BaseModel):

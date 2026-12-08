@@ -97,4 +97,15 @@ describe("retoucher keyboard shortcuts", () => {
     const typingCtx = { isEditingText: true, isRangeSlider: false, hasModalOpen: false, mode: "library" as const };
     expect(resolveLibraryKeyDown({ key: "p", code: "KeyP", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, typingCtx)).toBeNull();
   });
+
+  it("resolves P0 manual tooling shortcuts C, L, I, [, ], Enter, and Escape", () => {
+    const editCtx = extractShortcutContext({ tagName: "DIV" } as unknown as EventTarget, false, "edit");
+    expect(resolveEditorKeyDown({ key: "c", code: "KeyC", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "tool", tool: "crop" });
+    expect(resolveEditorKeyDown({ key: "l", code: "KeyL", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "tool", tool: "liquify" });
+    expect(resolveEditorKeyDown({ key: "i", code: "KeyI", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "tool", tool: "eyedropper" });
+    expect(resolveEditorKeyDown({ key: "[", code: "BracketLeft", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "brush_size", delta: -1 });
+    expect(resolveEditorKeyDown({ key: "]", code: "BracketRight", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "brush_size", delta: 1 });
+    expect(resolveEditorKeyDown({ key: "Escape", code: "Escape", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "cancel_active_tool" });
+    expect(resolveEditorKeyDown({ key: "Enter", code: "Enter", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, editCtx)).toEqual({ type: "confirm_active_tool" });
+  });
 });

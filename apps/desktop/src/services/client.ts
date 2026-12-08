@@ -20,8 +20,10 @@ import type {
   PreviewCropRect,
   SessionFaceIdentity,
   SessionIdentitiesResponse,
+  SourcePoint,
   TetherSession,
   TetherUpdate,
+  WhiteBalanceSampleResponse,
   WorkbenchRecipe,
   PortraitMask,
 } from "../types/api";
@@ -260,6 +262,7 @@ export interface PreviewEditsOptions {
   portraitMask?: PortraitMask;
   cropRect?: PreviewCropRect;
   fullResolutionRoi?: boolean;
+  untrimmedFraming?: boolean;
   signal?: AbortSignal;
 }
 
@@ -279,6 +282,26 @@ export function previewEdits(
       portrait_mask: opts.portraitMask,
       crop_rect: opts.cropRect,
       full_resolution_roi: opts.fullResolutionRoi ?? false,
+      untrimmed_framing: opts.untrimmedFraming ?? false,
+    }),
+  });
+}
+
+export function sampleWhiteBalance(
+  inputPath: string,
+  recipe: WorkbenchRecipe,
+  point: SourcePoint,
+  space: "source" | "framed" = "framed",
+  signal?: AbortSignal,
+): Promise<WhiteBalanceSampleResponse> {
+  return requestJson<WhiteBalanceSampleResponse>("/edit/sample-white-balance", {
+    method: "POST",
+    signal,
+    body: JSON.stringify({
+      ...recipe,
+      input_path: inputPath,
+      point,
+      space,
     }),
   });
 }

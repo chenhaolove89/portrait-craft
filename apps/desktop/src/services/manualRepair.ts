@@ -14,10 +14,21 @@ export function maskForTool(tool: RepairTool | null): PortraitMask | undefined {
 }
 
 export function hasManualEdits(settings: EditSettings): boolean {
-  return !!(settings.repairs?.length || settings.mask_corrections?.skin.length ||
-    settings.mask_corrections?.hairline.length);
+  return !!(
+    settings.repairs?.length ||
+    settings.mask_corrections?.skin.length ||
+    settings.mask_corrections?.hairline.length ||
+    settings.liquify_strokes?.length ||
+    settings.liquify_freeze_strokes?.length
+  );
 }
 
 export function withoutManualEdits(settings: EditSettings): EditSettings {
-  return { ...settings, repairs: [], mask_corrections: { skin: [], hairline: [] } };
+  return {
+    ...settings,
+    repairs: [],
+    mask_corrections: { skin: [], hairline: [] },
+    liquify_strokes: [],
+    liquify_freeze_strokes: [],
+  };
 }

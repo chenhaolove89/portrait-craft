@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { EditSettings, WorkbenchRecipe } from "../types/api";
 import { clearFaceStrengthField, clearFaceStrengths, normalizeRecipe, setFaceStrength } from "./recipes";
+import { withoutManualEdits } from "./manualRepair";
 import { makeRecipe } from "./testFixtures";
 
 describe("per-person recipes", () => {
@@ -120,5 +121,27 @@ describe("per-person recipes", () => {
     expect(migrated.strength_overrides.underarm_cleanup).toBe(0);
     expect(migrated.strength_overrides.clothing_dewrinkle).toBe(0);
     expect(migrated.adjustments.facial_details.outer_flyaway_removal).toEqual({ enabled: false, strength: 0.16 });
+  });
+
+  it("normalizes P0 curve channels, dehaze/vignette, framing fields, and strips manual liquify from presets", () => {
+    const legacy = makeRecipe();
+    const migrated = normalizeRecipe({
+      ...legacy,
+      adjustments: {
+        ...legacy.adjustments,
+        dehaze: 35,
+        vignette_amount: -40,
+        liquify_strokes: [{ mode: "push", radius: 0.08, strength: 0.5, points: [[0.4, 0.5], [0.45, 0.5]] }],
+        liquify_freeze_strokes: [{ mode: "paint", size: 0.1, feather: 0.4, flow: 0.9, points: [[0.2, 0.2]] }],
+      },
+    });
+    expect(migrated.adjustments.color.curve_red).toEqual([0, 0.25, 0.5, 0.75, 1]);
+    expect(migrated.adjustments.vignette_midpoint).toBe(50);
+    expect(migrated.adjustments.framing.flip_vertical).toBe(false);
+    expect(migrated.adjustments.liquify_strokes).toHaveLength(1);
+
+    const cleanForPreset = withoutManualEdits(migrated.adjustments);
+    expect(cleanForPreset.liquify_strokes).toEqual([]);
+    expect(cleanForPreset.liquify_freeze_strokes).toEqual([]);
   });
 });

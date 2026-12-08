@@ -108,17 +108,54 @@ class WorkingImage:
             array = np.rot90(array, -frame.settings.rotation // 90)
         if frame.settings.flip_horizontal:
             array = np.fliplr(array)
-        left, top, right, bottom = frame.box
-        return WorkingImage(np.ascontiguousarray(array[top:bottom, left:right]))
+        if frame.settings.flip_vertical:
+            array = np.flipud(array)
+        if not frame.has_warp:
+            left, top, right, bottom = frame.box
+            return WorkingImage(np.ascontiguousarray(array[top:bottom, left:right]))
+        warped = cv2.warpPerspective(
+            np.ascontiguousarray(array),
+            frame.inv_homography,
+            frame.framed_size_wh,
+            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        return WorkingImage(np.ascontiguousarray(np.clip(warped, 0.0, 1.0).astype(np.float32)))
 
     def framed_oriented_only(self, frame: Frame) -> WorkingImage:
-        """Apply rotation and horizontal flip without center-aspect cropping (for pre-cropped ROIs)."""
+        """Apply rotation and horizontal/vertical flip without cropping or warp (for pre-cropped ROIs)."""
         array = self.rgb
         if frame.settings.rotation:
             array = np.rot90(array, -frame.settings.rotation // 90)
         if frame.settings.flip_horizontal:
             array = np.fliplr(array)
+        if frame.settings.flip_vertical:
+            array = np.flipud(array)
         return WorkingImage(np.ascontiguousarray(array))
+
+    def framed_roi(
+        self,
+        frame: Frame,
+        framed_box: tuple[int, int, int, int],
+        source_patch_box: tuple[int, int, int, int],
+    ) -> WorkingImage:
+        """Apply orientation and exact ROI sub-homography to a pre-cropped float32 patch."""
+        oriented = self.framed_oriented_only(frame)
+        if not frame.has_warp:
+            return oriented
+        ox0_act, oy0_act, _, _ = frame._oriented_box_from_source(source_patch_box)
+        fx0, fy0, fx1, fy1 = framed_box
+        t_src = np.array([[1.0, 0.0, -float(ox0_act)], [0.0, 1.0, -float(oy0_act)], [0.0, 0.0, 1.0]])
+        t_dst = np.array([[1.0, 0.0, float(fx0)], [0.0, 1.0, float(fy0)], [0.0, 0.0, 1.0]])
+        m_roi_f2o = t_src @ frame.inv_homography @ t_dst
+        warped = cv2.warpPerspective(
+            oriented.rgb,
+            m_roi_f2o,
+            (max(1, fx1 - fx0), max(1, fy1 - fy0)),
+            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        return WorkingImage(np.ascontiguousarray(np.clip(warped, 0.0, 1.0).astype(np.float32)))
 
 
 def read_working_srgb(path: Path) -> WorkingImage:

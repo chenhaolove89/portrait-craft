@@ -24,6 +24,7 @@ from portrait_craft.retouch.body import (
     apply_body_retouch,
     body_geometry_strength,
     body_processing_requested,
+    build_body_geometry_warp,
 )
 from portrait_craft.retouch.brush import correct_mask
 from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
@@ -43,10 +44,15 @@ from portrait_craft.retouch.facial_details import (
     whiten_teeth,
 )
 from portrait_craft.retouch.features import apply_facial_features
-from portrait_craft.retouch.geometry import apply_face_reshape
+from portrait_craft.retouch.geometry import accumulate_face_reshape_displacement
 from portrait_craft.retouch.identity import apply_session_tone_consistency
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
+from portrait_craft.retouch.liquify import (
+    apply_displacement_single_remap,
+    build_manual_liquify_displacement,
+    compose_inverse_displacements,
+)
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.portrait_specials import (
     reduce_eye_bags,
@@ -648,49 +654,23 @@ class LocalRetouchEngine:
             if mask_preview is not None and mask_preview[0] == "hairline":
                 np.maximum(mask_preview[1], outer_res.mask, out=mask_preview[1])
 
-        if apply_geometry and not preset.child_safe:
-            if body_geom_requested:
-                if resolved_bodies is None:
-                    resolved_bodies = self.analyze_bodies(source)
-                else:
-                    resolved_bodies = sorted(resolved_bodies, key=lambda body: body.center_x)
-                if not associations:
-                    associations = associate_bodies_to_faces(resolved_bodies, faces)
-                geom_result = apply_body_retouch(
-                    output,
-                    resolved_bodies,
-                    associations,
-                    faces,
-                    preset.strengths,
-                    overrides,
-                    geometry_allowed=True,
-                    skin_allowed=False,
-                )
-                output = geom_result.image
+        if apply_geometry:
+            output, reshaped_bodies, _, _ = self.apply_combined_geometry_array(
+                output,
+                preset,
+                faces,
+                bodies=resolved_bodies,
+                associations=associations,
+                roi_bounds=roi_bounds,
+                image_origin=(0, 0),
+                full_size=source_size,
+            )
+            if reshaped_bodies > 0:
                 body_result = BodyRetouchResult(
                     output,
                     skin_poses=body_result.skin_poses,
-                    reshaped_poses=geom_result.reshaped_poses,
+                    reshaped_poses=reshaped_bodies,
                 )
-            for face_index, face in enumerate(faces):
-                strengths = resolved[face_index][0]
-                if not strengths.allow_face_reshape:
-                    continue
-                if not (
-                    strengths.eye_size
-                    or strengths.nose_width
-                    or strengths.mouth_width
-                    or strengths.jaw_slim
-                ):
-                    continue
-                cx0, cy0, cx1, cy1 = all_face_bounds[face_index]
-                if cx1 <= cx0 or cy1 <= cy0:
-                    continue
-                if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
-                    continue
-                local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
-                crop = output[cy0:cy1, cx0:cx1].copy()
-                output[cy0:cy1, cx0:cx1] = apply_face_reshape(crop, local_landmarks, strengths)
 
         has_faces = bool(faces)
         texture_keep = min(
@@ -863,6 +843,16 @@ class LocalRetouchEngine:
                 ),
             ),
             LayerPlan(
+                name="Manual Liquify & Freeze",
+                kind="face_reshape",
+                opacity=1.0,
+                visible=bool(preset.adjustments.liquify_strokes),
+                notes=(
+                    f"{len(preset.adjustments.liquify_strokes)} manual liquify stroke(s), "
+                    f"{len(preset.adjustments.liquify_freeze_strokes)} freeze mask stroke(s)"
+                ),
+            ),
+            LayerPlan(
                 name="Hairline & Outer Stray Hair Cleanup",
                 kind="retouch_detail",
                 opacity=max(
@@ -912,6 +902,210 @@ class LocalRetouchEngine:
             blemish_candidates=candidate_count,
         )
 
+    def apply_combined_geometry_array(
+        self,
+        image: NDArray[np.uint8] | NDArray[np.float32],
+        preset: PresetConfig,
+        faces: list[AnalyzedFace],
+        *,
+        bodies: list[BodyPose] | None = None,
+        associations: dict[int, int] | None = None,
+        roi_bounds: tuple[int, int, int, int] | None = None,
+        image_origin: tuple[int, int] = (0, 0),
+        full_size: tuple[int, int] | None = None,
+    ) -> tuple[NDArray[np.uint8] | NDArray[np.float32], int, float, float]:
+        """Compose body, facial, and manual liquify warps into a single cv2.remap pass."""
+        full_w, full_h = full_size if full_size is not None else (image.shape[1], image.shape[0])
+        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+        local_strengths = [
+            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            for local in overrides.values()
+        ]
+        reshaped_bodies = 0
+        body_reshape_opacity = 0.0
+        face_reshape_opacity = 0.0
+
+        ai_dx: NDArray[np.float32] | None = None
+        ai_dy: NDArray[np.float32] | None = None
+        ai_affected: NDArray[np.float32] | None = None
+        ai_bounds: tuple[int, int, int, int] = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
+
+        if not preset.child_safe:
+            body_reshape_opacity = max(
+                (
+                    body_geometry_strength(s)
+                    for s in [preset.strengths, *local_strengths]
+                    if s.allow_body_reshape
+                ),
+                default=0.0,
+            )
+            if body_reshape_opacity > 0:
+                if bodies is None:
+                    analysis_img = (
+                        image if image.dtype == np.uint8 else np.rint(np.clip(image, 0, 1) * 255).astype(np.uint8)
+                    )
+                    resolved_bodies = self.analyze_bodies(analysis_img)
+                else:
+                    resolved_bodies = sorted(bodies, key=lambda body: body.center_x)
+                resolved_assoc = associations if associations else associate_bodies_to_faces(resolved_bodies, faces)
+                ai_dx = np.zeros((full_h, full_w), dtype=np.float32)
+                ai_dy = np.zeros((full_h, full_w), dtype=np.float32)
+                ai_affected = np.zeros((full_h, full_w), dtype=np.float32)
+                ai_bounds = (0, 0, full_w, full_h)
+                for body_index, pose in enumerate(resolved_bodies):
+                    strengths = preset.strengths
+                    local_ov = overrides.get(resolved_assoc.get(body_index, -1))
+                    if local_ov is not None:
+                        vals = local_ov.model_dump(exclude_none=True)
+                        vals.pop("allow_face_reshape", None)
+                        strengths = strengths.model_copy(update=vals)
+                    built = build_body_geometry_warp((full_h, full_w), pose, strengths)
+                    if built is not None:
+                        bdx, bdy, baff = built
+                        ai_dx += bdx
+                        ai_dy += bdy
+                        np.maximum(ai_affected, baff, out=ai_affected)
+                        if np.any(baff > 0.0001):
+                            reshaped_bodies += 1
+
+            face_plans: list[tuple[AnalyzedFace, RetouchStrengths, tuple[int, int, int, int]]] = []
+            for face_index, face in enumerate(faces):
+                local_overrides = overrides.get(face_index)
+                strengths = preset.strengths
+                if local_overrides is not None:
+                    strengths = strengths.model_copy(update=local_overrides.model_dump(exclude_none=True))
+                if not strengths.allow_face_reshape:
+                    continue
+                op = max(
+                    abs(strengths.eye_size),
+                    abs(strengths.nose_width),
+                    abs(strengths.mouth_width),
+                    strengths.jaw_slim,
+                )
+                if op <= 0:
+                    continue
+                face_reshape_opacity = max(face_reshape_opacity, op)
+                cx0, cy0, cx1, cy1 = face_crop_bounds(face, (full_h, full_w))
+                if cx1 <= cx0 or cy1 <= cy0:
+                    continue
+                if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
+                    continue
+                face_plans.append((face, strengths, (cx0, cy0, cx1, cy1)))
+
+            if face_plans:
+                if ai_dx is None:
+                    if roi_bounds is not None:
+                        ai_bounds = roi_bounds
+                    else:
+                        ai_bounds = (
+                            min(b[0] for _, _, b in face_plans),
+                            min(b[1] for _, _, b in face_plans),
+                            max(b[2] for _, _, b in face_plans),
+                            max(b[3] for _, _, b in face_plans),
+                        )
+                    ah = ai_bounds[3] - ai_bounds[1]
+                    aw = ai_bounds[2] - ai_bounds[0]
+                    ai_dx = np.zeros((ah, aw), dtype=np.float32)
+                    ai_dy = np.zeros((ah, aw), dtype=np.float32)
+                    ai_affected = np.zeros((ah, aw), dtype=np.float32)
+                for face, strengths, _ in face_plans:
+                    accumulate_face_reshape_displacement(
+                        ai_dx,
+                        ai_dy,
+                        ai_affected,
+                        face.landmarks,
+                        strengths,
+                        offset=(ai_bounds[0], ai_bounds[1]),
+                    )
+
+        manual_strokes = preset.adjustments.liquify_strokes
+        man_patch = (
+            build_manual_liquify_displacement(
+                (full_w, full_h),
+                manual_strokes,
+                preset.adjustments.liquify_freeze_strokes,
+                roi_bounds=roi_bounds,
+            )
+            if manual_strokes
+            else None
+        )
+
+        if ai_dx is None and man_patch is None:
+            return image, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
+
+        ox, oy = image_origin
+        if ai_dx is not None and man_patch is None:
+            local_bounds = (
+                ai_bounds[0] - ox,
+                ai_bounds[1] - oy,
+                ai_bounds[2] - ox,
+                ai_bounds[3] - oy,
+            )
+            warped = apply_displacement_single_remap(
+                image, ai_dx, ai_dy, ai_affected, bounds=local_bounds,
+            )
+            return warped, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
+
+        if ai_dx is None and man_patch is not None:
+            local_bounds = (
+                man_patch.bounds[0] - ox,
+                man_patch.bounds[1] - oy,
+                man_patch.bounds[2] - ox,
+                man_patch.bounds[3] - oy,
+            )
+            warped = apply_displacement_single_remap(
+                image, man_patch.dx, man_patch.dy, man_patch.affected, bounds=local_bounds,
+            )
+            return warped, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
+
+        assert ai_dx is not None and ai_dy is not None and ai_affected is not None and man_patch is not None
+        # Union bounding box of AI warp and manual liquify in full-image coordinates
+        ux0 = min(ai_bounds[0], man_patch.bounds[0])
+        uy0 = min(ai_bounds[1], man_patch.bounds[1])
+        ux1 = max(ai_bounds[2], man_patch.bounds[2])
+        uy1 = max(ai_bounds[3], man_patch.bounds[3])
+        if roi_bounds is not None:
+            ux0, uy0, ux1, uy1 = roi_bounds
+        uw, uh = ux1 - ux0, uy1 - uy0
+        full_ai_dx = np.zeros((uh, uw), dtype=np.float32)
+        full_ai_dy = np.zeros((uh, uw), dtype=np.float32)
+        full_ai_aff = np.zeros((uh, uw), dtype=np.float32)
+
+        ax0, ay0 = max(ux0, ai_bounds[0]), max(uy0, ai_bounds[1])
+        ax1, ay1 = min(ux1, ai_bounds[2]), min(uy1, ai_bounds[3])
+        if ax1 > ax0 and ay1 > ay0:
+            full_ai_dx[ay0 - uy0:ay1 - uy0, ax0 - ux0:ax1 - ux0] = ai_dx[
+                ay0 - ai_bounds[1]:ay1 - ai_bounds[1], ax0 - ai_bounds[0]:ax1 - ai_bounds[0]
+            ]
+            full_ai_dy[ay0 - uy0:ay1 - uy0, ax0 - ux0:ax1 - ux0] = ai_dy[
+                ay0 - ai_bounds[1]:ay1 - ai_bounds[1], ax0 - ai_bounds[0]:ax1 - ai_bounds[0]
+            ]
+            full_ai_aff[ay0 - uy0:ay1 - uy0, ax0 - ux0:ax1 - ux0] = ai_affected[
+                ay0 - ai_bounds[1]:ay1 - ai_bounds[1], ax0 - ai_bounds[0]:ax1 - ai_bounds[0]
+            ]
+
+        full_man_dx = np.zeros((uh, uw), dtype=np.float32)
+        full_man_dy = np.zeros((uh, uw), dtype=np.float32)
+        full_man_aff = np.zeros((uh, uw), dtype=np.float32)
+        mx0, my0 = max(ux0, man_patch.bounds[0]), max(uy0, man_patch.bounds[1])
+        mx1, my1 = min(ux1, man_patch.bounds[2]), min(uy1, man_patch.bounds[3])
+        if mx1 > mx0 and my1 > my0:
+            full_man_dx[my0 - uy0:my1 - uy0, mx0 - ux0:mx1 - ux0] = man_patch.dx[
+                my0 - man_patch.bounds[1]:my1 - man_patch.bounds[1], mx0 - man_patch.bounds[0]:mx1 - man_patch.bounds[0]
+            ]
+            full_man_dy[my0 - uy0:my1 - uy0, mx0 - ux0:mx1 - ux0] = man_patch.dy[
+                my0 - man_patch.bounds[1]:my1 - man_patch.bounds[1], mx0 - man_patch.bounds[0]:mx1 - man_patch.bounds[0]
+            ]
+            full_man_aff[my0 - uy0:my1 - uy0, mx0 - ux0:mx1 - ux0] = man_patch.affected[
+                my0 - man_patch.bounds[1]:my1 - man_patch.bounds[1], mx0 - man_patch.bounds[0]:mx1 - man_patch.bounds[0]
+            ]
+
+        total_dx, total_dy = compose_inverse_displacements(full_ai_dx, full_ai_dy, full_man_dx, full_man_dy)
+        total_aff = np.maximum(full_ai_aff, full_man_aff)
+        local_bounds = (ux0 - ox, uy0 - oy, ux1 - ox, uy1 - oy)
+        warped = apply_displacement_single_remap(image, total_dx, total_dy, total_aff, bounds=local_bounds)
+        return warped, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
+
     def apply_geometry_pass(
         self,
         image: Image.Image,
@@ -922,71 +1116,21 @@ class LocalRetouchEngine:
         bodies: list[BodyPose] | None = None,
         roi_bounds: tuple[int, int, int, int] | None = None,
     ) -> tuple[Image.Image, int, float, float]:
-        """Apply bounded body/face geometry warps on already-retouched pixels."""
+        """Apply bounded body/face geometry warps and manual liquify on already-retouched pixels."""
         rgb_image = image.convert("RGB")
-        if preset.child_safe:
+        if preset.child_safe and not preset.adjustments.liquify_strokes:
             return rgb_image, 0, 0.0, 0.0
-        output = np.asarray(rgb_image, dtype=np.uint8).copy()
+        output = np.asarray(rgb_image, dtype=np.uint8)
         if faces is None:
             faces = self.restore_faces(output, face_summary)
         faces = sorted(faces, key=lambda face: (face.bounds[0] + face.bounds[2]) / 2)
-        overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
-        local_strengths = [
-            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
-            for local in overrides.values()
-        ]
-        reshaped_bodies = 0
-        body_reshape_opacity = max(
-            (
-                body_geometry_strength(s)
-                for s in [preset.strengths, *local_strengths]
-                if s.allow_body_reshape
-            ),
-            default=0.0,
+        warped, reshaped_bodies, body_op, face_op = self.apply_combined_geometry_array(
+            output,
+            preset,
+            faces,
+            bodies=bodies,
+            roi_bounds=roi_bounds,
+            image_origin=(0, 0),
+            full_size=(output.shape[1], output.shape[0]),
         )
-        if body_reshape_opacity > 0:
-            resolved_bodies = self.analyze_bodies(output) if bodies is None else sorted(
-                bodies,
-                key=lambda body: body.center_x,
-            )
-            associations = associate_bodies_to_faces(resolved_bodies, faces)
-            body_result = apply_body_retouch(
-                output,
-                resolved_bodies,
-                associations,
-                faces,
-                preset.strengths,
-                overrides,
-                geometry_allowed=True,
-                skin_allowed=False,
-            )
-            output = body_result.image
-            reshaped_bodies = body_result.reshaped_poses
-
-        face_reshape_opacity = 0.0
-        for face_index, face in enumerate(faces):
-            local_overrides = overrides.get(face_index)
-            strengths = preset.strengths
-            if local_overrides is not None:
-                strengths = strengths.model_copy(
-                    update=local_overrides.model_dump(exclude_none=True),
-                )
-            if not strengths.allow_face_reshape:
-                continue
-            face_reshape_opacity = max(
-                face_reshape_opacity,
-                abs(strengths.eye_size),
-                abs(strengths.nose_width),
-                abs(strengths.mouth_width),
-                strengths.jaw_slim,
-            )
-            cx0, cy0, cx1, cy1 = face_crop_bounds(face, output.shape)
-            if cx1 <= cx0 or cy1 <= cy0:
-                continue
-            if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
-                continue
-            local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
-            crop = output[cy0:cy1, cx0:cx1].copy()
-            output[cy0:cy1, cx0:cx1] = apply_face_reshape(crop, local_landmarks, strengths)
-
-        return Image.fromarray(output, mode="RGB"), reshaped_bodies, body_reshape_opacity, face_reshape_opacity
+        return Image.fromarray(warped, mode="RGB"), reshaped_bodies, body_op, face_op

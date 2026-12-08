@@ -1,0 +1,424 @@
+import { useMemo, useRef, useState } from "react";
+import type { CSSProperties, PointerEvent as ReactPointerEvent } from "react";
+import {
+  Check,
+  FlipHorizontal2,
+  FlipVertical2,
+  RotateCcw,
+  RotateCw,
+  X,
+} from "lucide-react";
+import { aspectRatioValue, frameTransform, normalizeFraming, resolveNormalizedCropBox } from "../services/framing";
+import type { AspectRatio, Framing } from "../types/api";
+import { OpticalSlider } from "./OpticalSlider";
+
+export interface CropStraightenOverlayProps {
+  sourceSize: [number, number];
+  draftFraming: Framing;
+  onDraftChange: (framing: Framing) => void;
+}
+
+export interface CropFloatingBarProps {
+  sourceSize: [number, number];
+  draftFraming: Framing;
+  onDraftChange: (framing: Framing) => void;
+  onConfirm: () => void;
+  onCancel: () => void;
+  onReset: () => void;
+}
+
+type HandleKind =
+  | "move"
+  | "nw" | "n" | "ne"
+  | "e" | "se" | "s" | "sw" | "w";
+
+const ASPECT_OPTIONS: Array<{ value: AspectRatio; label: string }> = [
+  { value: "free", label: "自由比例" },
+  { value: "original", label: "原始比例" },
+  { value: "1:1", label: "1:1" },
+  { value: "4:5", label: "4:5" },
+  { value: "3:4", label: "3:4" },
+  { value: "2:3", label: "2:3" },
+  { value: "3:2", label: "3:2" },
+  { value: "4:3", label: "4:3" },
+  { value: "16:9", label: "16:9" },
+];
+
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+const MIN_SIZE = 0.04;
+
+export function CropStraightenOverlay({
+  sourceSize,
+  draftFraming,
+  onDraftChange,
+}: CropStraightenOverlayProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const normalized = useMemo(() => normalizeFraming(draftFraming), [draftFraming]);
+  const [draggingHandle, setDraggingHandle] = useState<HandleKind | null>(null);
+
+  const untrimmedSafeSize = useMemo<[number, number]>(() => {
+    const t = frameTransform(sourceSize, { ...normalized, aspect_ratio: "free", crop_box: null });
+    return [t.cropWidth, t.cropHeight];
+  }, [normalized, sourceSize]);
+
+  const cropBox = useMemo<[number, number, number, number]>(
+    () => resolveNormalizedCropBox(sourceSize, normalized),
+    [normalized, sourceSize],
+  );
+
+  const safeNormAspect = useMemo(() => {
+    const pxRatio = aspectRatioValue(
+      normalized.aspect_ratio,
+      untrimmedSafeSize[0],
+      untrimmedSafeSize[1],
+    );
+    if (pxRatio === null) return null;
+    const safeRatio = untrimmedSafeSize[0] / Math.max(1, untrimmedSafeSize[1]);
+    return pxRatio / safeRatio;
+  }, [normalized.aspect_ratio, untrimmedSafeSize]);
+
+  const dragStateRef = useRef<{
+    kind: HandleKind;
+    startClientX: number;
+    startClientY: number;
+    origBox: [number, number, number, number];
+  } | null>(null);
+
+  function startDrag(kind: HandleKind, event: ReactPointerEvent<HTMLElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    dragStateRef.current = {
+      kind,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      origBox: [...cropBox] as [number, number, number, number],
+    };
+    setDraggingHandle(kind);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
+    const drag = dragStateRef.current;
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!drag || !rect || rect.width <= 0 || rect.height <= 0) return;
+
+    const dx = (event.clientX - drag.startClientX) / rect.width;
+    const dy = (event.clientY - drag.startClientY) / rect.height;
+    let [x1, y1, x2, y2] = drag.origBox;
+
+    if (drag.kind === "move") {
+      const w = x2 - x1;
+      const h = y2 - y1;
+      const nx1 = Math.max(0, Math.min(1 - w, x1 + dx));
+      const ny1 = Math.max(0, Math.min(1 - h, y1 + dy));
+      onDraftChange({ ...normalized, crop_box: [nx1, ny1, nx1 + w, ny1 + h] });
+      return;
+    }
+
+    if (drag.kind.includes("w")) x1 = Math.min(x2 - MIN_SIZE, clamp01(x1 + dx));
+    if (drag.kind.includes("e")) x2 = Math.max(x1 + MIN_SIZE, clamp01(x2 + dx));
+    if (drag.kind.includes("n")) y1 = Math.min(y2 - MIN_SIZE, clamp01(y1 + dy));
+    if (drag.kind.includes("s")) y2 = Math.max(y1 + MIN_SIZE, clamp01(y2 + dy));
+
+    if (safeNormAspect !== null) {
+      const anchorLeft = drag.kind.includes("w");
+      const anchorTop = drag.kind.includes("n");
+      const driveByWidth =
+        drag.kind === "w" ||
+        drag.kind === "e" ||
+        ((drag.kind.length === 2) && Math.abs(dx) >= Math.abs(dy));
+
+      let w = x2 - x1;
+      let h = y2 - y1;
+      if (driveByWidth) {
+        h = w / safeNormAspect;
+        const maxH = anchorTop ? y2 : 1 - y1;
+        if (h > maxH) {
+          h = maxH;
+          w = h * safeNormAspect;
+        }
+        if (anchorTop) y1 = y2 - h;
+        else y2 = y1 + h;
+        if (anchorLeft) x1 = x2 - w;
+        else x2 = x1 + w;
+      } else {
+        w = h * safeNormAspect;
+        const maxW = anchorLeft ? x2 : 1 - x1;
+        if (w > maxW) {
+          w = maxW;
+          h = w / safeNormAspect;
+        }
+        if (anchorLeft) x1 = x2 - w;
+        else x2 = x1 + w;
+        if (anchorTop) y1 = y2 - h;
+        else y2 = y1 + h;
+      }
+      if (x2 - x1 < MIN_SIZE || y2 - y1 < MIN_SIZE) return;
+    }
+
+    const round4 = (n: number) => Math.round(n * 10000) / 10000;
+    onDraftChange({
+      ...normalized,
+      crop_box: [round4(x1), round4(y1), round4(x2), round4(y2)],
+    });
+  }
+
+  function endDrag(event: ReactPointerEvent<HTMLElement>) {
+    if (!dragStateRef.current) return;
+    dragStateRef.current = null;
+    setDraggingHandle(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  const boxStyle: CSSProperties = {
+    left: `${cropBox[0] * 100}%`,
+    top: `${cropBox[1] * 100}%`,
+    width: `${(cropBox[2] - cropBox[0]) * 100}%`,
+    height: `${(cropBox[3] - cropBox[1]) * 100}%`,
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={`crop-overlay-stage ${draggingHandle ? "is-dragging" : ""}`}
+      aria-label="九宫格裁切框"
+    >
+      <div
+        className="crop-frame-box"
+        style={boxStyle}
+        onPointerDown={(event) => startDrag("move", event)}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+      >
+        <div className="crop-thirds-grid" aria-hidden="true">
+          <span className="crop-grid-v crop-grid-v1" />
+          <span className="crop-grid-v crop-grid-v2" />
+          <span className="crop-grid-h crop-grid-h1" />
+          <span className="crop-grid-h crop-grid-h2" />
+        </div>
+        {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map((handle) => (
+          <button
+            key={handle}
+            type="button"
+            className={`crop-handle crop-handle-${handle}`}
+            aria-label={`拖拽${handle}控制点调整裁切框`}
+            onPointerDown={(event) => startDrag(handle, event)}
+            onPointerMove={handlePointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function CropFloatingBar({
+  sourceSize,
+  draftFraming,
+  onDraftChange,
+  onConfirm,
+  onCancel,
+  onReset,
+}: CropFloatingBarProps) {
+  const normalized = useMemo(() => normalizeFraming(draftFraming), [draftFraming]);
+  const [rulerDragging, setRulerDragging] = useState(false);
+
+  const rulerDragRef = useRef<{
+    startClientX: number;
+    startAngle: number;
+  } | null>(null);
+
+  const cropBox = useMemo<[number, number, number, number]>(
+    () => resolveNormalizedCropBox(sourceSize, normalized),
+    [normalized, sourceSize],
+  );
+
+  function applyAspectChange(nextRatio: AspectRatio) {
+    if (nextRatio === "free") {
+      onDraftChange({ ...normalized, aspect_ratio: "free", crop_box: cropBox });
+      return;
+    }
+    const base = { ...normalized, aspect_ratio: nextRatio, crop_box: null as [number, number, number, number] | null };
+    const newBox = resolveNormalizedCropBox(sourceSize, base);
+    onDraftChange({ ...base, crop_box: newBox });
+  }
+
+  function handleRulerPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    rulerDragRef.current = {
+      startClientX: event.clientX,
+      startAngle: normalized.straighten_angle ?? 0,
+    };
+    setRulerDragging(true);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handleRulerPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
+    const drag = rulerDragRef.current;
+    if (!drag) return;
+    const deltaDeg = -(event.clientX - drag.startClientX) * 0.16;
+    const nextAngle = Math.round(Math.max(-45, Math.min(45, drag.startAngle + deltaDeg)) * 10) / 10;
+    onDraftChange({ ...normalized, straighten_angle: nextAngle });
+  }
+
+  function handleRulerPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!rulerDragRef.current) return;
+    rulerDragRef.current = null;
+    setRulerDragging(false);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  const straighten = normalized.straighten_angle ?? 0;
+
+  return (
+    <div
+      className="crop-floating-bar pc-glass-l2"
+      role="region"
+      aria-label="构图裁切与透视校正栏"
+      onPointerDown={(event) => event.stopPropagation()}
+    >
+      <div className="crop-ruler-row">
+        <div
+          className={`crop-angle-ruler ${rulerDragging ? "is-dragging" : ""}`}
+          role="slider"
+          tabIndex={0}
+          aria-label="任意角度拉直"
+          aria-valuemin={-45}
+          aria-valuemax={45}
+          aria-valuenow={straighten}
+          title="左右拖动刻度尺微调拉直角度，双击归零"
+          onPointerDown={handleRulerPointerDown}
+          onPointerMove={handleRulerPointerMove}
+          onPointerUp={handleRulerPointerUp}
+          onPointerCancel={handleRulerPointerUp}
+          onDoubleClick={() => onDraftChange({ ...normalized, straighten_angle: 0 })}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              event.preventDefault();
+              event.stopPropagation();
+              const step = event.shiftKey ? 1 : 0.2;
+              const next = Math.max(-45, Math.min(45, straighten + (event.key === "ArrowRight" ? step : -step)));
+              onDraftChange({ ...normalized, straighten_angle: Math.round(next * 10) / 10 });
+            }
+          }}
+        >
+          <div
+            className="crop-ruler-ticks"
+            style={{ transform: `translateX(${-straighten * 3}px)` }}
+            aria-hidden="true"
+          >
+            {Array.from({ length: 37 }, (_, i) => {
+              const deg = (i - 18) * 2.5;
+              const major = i % 2 === 0;
+              return (
+                <span key={deg} className={`crop-tick ${major ? "major" : ""} ${deg === 0 ? "zero" : ""}`} />
+              );
+            })}
+          </div>
+          <span className="crop-ruler-needle" aria-hidden="true" />
+        </div>
+        <span className="crop-angle-readout tnum">{straighten.toFixed(1)}°</span>
+      </div>
+
+      <div className="crop-controls-row">
+        <select
+          aria-label="裁切比例"
+          className="crop-ratio-select"
+          value={normalized.aspect_ratio}
+          onChange={(event) => applyAspectChange(event.target.value as AspectRatio)}
+        >
+          {ASPECT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>{opt.label}</option>
+          ))}
+        </select>
+
+        <div className="crop-transform-btns">
+          <button
+            type="button"
+            className="pill-btn pill-icon-btn"
+            title="逆时针旋转 90°"
+            aria-label="逆时针旋转 90 度"
+            onClick={() => onDraftChange({
+              ...normalized,
+              rotation: ((normalized.rotation + 270) % 360) as Framing["rotation"],
+            })}
+          >
+            <RotateCcw size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="pill-btn pill-icon-btn"
+            title="顺时针旋转 90°"
+            aria-label="顺时针旋转 90 度"
+            onClick={() => onDraftChange({
+              ...normalized,
+              rotation: ((normalized.rotation + 90) % 360) as Framing["rotation"],
+            })}
+          >
+            <RotateCw size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`pill-btn pill-icon-btn ${normalized.flip_horizontal ? "active" : ""}`}
+            aria-pressed={normalized.flip_horizontal}
+            title="水平翻转"
+            aria-label="水平翻转"
+            onClick={() => onDraftChange({ ...normalized, flip_horizontal: !normalized.flip_horizontal })}
+          >
+            <FlipHorizontal2 size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`pill-btn pill-icon-btn ${normalized.flip_vertical ? "active" : ""}`}
+            aria-pressed={normalized.flip_vertical}
+            title="垂直翻转"
+            aria-label="垂直翻转"
+            onClick={() => onDraftChange({ ...normalized, flip_vertical: !normalized.flip_vertical })}
+          >
+            <FlipVertical2 size={13} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="crop-persp-mini">
+          <OpticalSlider
+            label="水平透视"
+            min={-100}
+            max={100}
+            step={1}
+            scale={1}
+            defaultValue={0}
+            value={normalized.perspective_horizontal ?? 0}
+            onChange={(val) => onDraftChange({ ...normalized, perspective_horizontal: Math.round(val) })}
+          />
+          <OpticalSlider
+            label="垂直透视"
+            min={-100}
+            max={100}
+            step={1}
+            scale={1}
+            defaultValue={0}
+            value={normalized.perspective_vertical ?? 0}
+            onChange={(val) => onDraftChange({ ...normalized, perspective_vertical: Math.round(val) })}
+          />
+        </div>
+
+        <div className="crop-action-btns">
+          <button type="button" className="btn btn-glass btn-xs" onClick={onReset}>重置</button>
+          <button type="button" className="btn btn-glass btn-xs" aria-label="取消裁切" onClick={onCancel}>
+            <X size={13} aria-hidden="true" />
+          </button>
+          <button type="button" className="btn btn-accent btn-xs" aria-label="确认裁切" onClick={onConfirm}>
+            <Check size={13} aria-hidden="true" /> 确认
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

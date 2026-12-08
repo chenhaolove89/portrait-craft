@@ -18,6 +18,7 @@ import { TetherPanel } from "./components/TetherPanel";
 import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./components/WorkbenchPanels";
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
+import type { LiquifyEditorState } from "./components/LiquifyCanvas";
 import type { LocalEditorState } from "./components/LocalBrushControls";
 import {
   analyzeCulling,
@@ -34,6 +35,7 @@ import {
   listTetherSessions,
   openInPhotoCraft,
   previewEdits,
+  sampleWhiteBalance,
   submitBatchJob,
   submitDeliveryJob,
   startTetherSession,
@@ -67,6 +69,7 @@ import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
+import { normalizeFraming } from "./services/framing";
 import { fromPreset, localizePresetName } from "./services/recipes";
 import { createLocalLayer, updateLocalLayer } from "./services/local";
 import {
@@ -113,6 +116,8 @@ import type {
   FolderInspection,
   HealthReport,
   Framing,
+  LocalAdjustment,
+  ManualLiquifyStroke,
   PhotoCullAnalysis,
   PresetConfig,
   PreviewCropRect,
@@ -141,8 +146,8 @@ function cleanFolderPath(path: string): string {
 }
 
 function manualRenderKey(recipe: WorkbenchRecipe): string {
-  const { repairs, mask_corrections, local_adjustments } = recipe.adjustments;
-  return JSON.stringify([repairs, mask_corrections, local_adjustments]);
+  const { repairs, mask_corrections, local_adjustments, liquify_strokes, liquify_freeze_strokes } = recipe.adjustments;
+  return JSON.stringify([repairs, mask_corrections, local_adjustments, liquify_strokes, liquify_freeze_strokes]);
 }
 
 const ZERO_FEATURE_BODY_STRENGTHS: Pick<
@@ -520,6 +525,16 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     tool: null, brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
     cloneSource: null, showMask: true,
   });
+  const [cropMode, setCropMode] = useState(false);
+  const [draftFraming, setDraftFraming] = useState<Framing | null>(null);
+  const [liquifyState, setLiquifyState] = useState<LiquifyEditorState>({
+    active: false,
+    mode: "push",
+    radius: 0.06,
+    strength: 0.45,
+    showFreezeMask: true,
+  });
+  const [wbEyedropperActive, setWbEyedropperActive] = useState(false);
   const [faceRegions, setFaceRegions] = useState<FaceRegion[]>([]);
   const [faceDiagnostics, setFaceDiagnostics] = useState<FaceDiagnostic[]>([]);
   const [bodyFaceIndices, setBodyFaceIndices] = useState<Array<number | null>>([]);
@@ -693,6 +708,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setAgentPreview(null);
     setShowClothingMask(false);
     setZoomMode("fit");
+    setCropMode(false);
+    setDraftFraming(null);
+    setWbEyedropperActive(false);
   }, []);
 
   const handleSharedChange = useCallback((path: string) => {
@@ -730,6 +748,146 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       },
     }, stroke.mode === "erase" ? "Erase local mask" : "Paint local mask", false);
   }, [commit, recipe]);
+
+  const handleLocalUpdateLayer = useCallback((updatedLayer: LocalAdjustment, doCommit: boolean, label: string) => {
+    if (!doCommit) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        local_adjustments: updateLocalLayer(
+          recipe.adjustments.local_adjustments,
+          updatedLayer.id,
+          () => updatedLayer,
+        ),
+      },
+    }, label);
+  }, [commit, recipe]);
+
+  const updateLiquifyState = useCallback((patch: Partial<LiquifyEditorState>) => {
+    setLiquifyState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const handleLiquifyStroke = useCallback((stroke: ManualLiquifyStroke) => {
+    const existing = recipe.adjustments.liquify_strokes ?? [];
+    if (existing.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_strokes: [...existing, stroke],
+      },
+    }, stroke.mode === "reconstruct" ? "液化重建笔刷" : "手工液化推拉", false);
+  }, [commit, recipe]);
+
+  const handleFreezeStroke = useCallback((stroke: BrushStroke) => {
+    const existing = recipe.adjustments.liquify_freeze_strokes ?? [];
+    if (existing.length >= 64) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_freeze_strokes: [...existing, stroke],
+      },
+    }, stroke.mode === "erase" ? "擦除液化冻结区" : "绘制液化冻结保护", false);
+  }, [commit, recipe]);
+
+  const handleUndoLiquify = useCallback(() => {
+    const existing = recipe.adjustments.liquify_strokes ?? [];
+    if (!existing.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_strokes: existing.slice(0, -1),
+      },
+    }, "撤销上一笔液化", false);
+  }, [commit, recipe]);
+
+  const handleUndoFreeze = useCallback(() => {
+    const existing = recipe.adjustments.liquify_freeze_strokes ?? [];
+    if (!existing.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_freeze_strokes: existing.slice(0, -1),
+      },
+    }, "撤销上一笔冻结蒙版", false);
+  }, [commit, recipe]);
+
+  const handleClearLiquify = useCallback(() => {
+    if (!recipe.adjustments.liquify_strokes?.length) return;
+    commit({
+      ...recipe,
+      adjustments: { ...recipe.adjustments, liquify_strokes: [] },
+    }, "清空手工液化", false);
+  }, [commit, recipe]);
+
+  const handleClearFreeze = useCallback(() => {
+    if (!recipe.adjustments.liquify_freeze_strokes?.length) return;
+    commit({
+      ...recipe,
+      adjustments: { ...recipe.adjustments, liquify_freeze_strokes: [] },
+    }, "清空液化冻结蒙版", false);
+  }, [commit, recipe]);
+
+  const enterCropMode = useCallback(() => {
+    setRepairEditor((current) => ({ ...current, tool: null }));
+    setLocalEditorState((current) => ({ ...current, toolActive: false }));
+    setLiquifyState((current) => ({ ...current, active: false }));
+    setWbEyedropperActive(false);
+    setDraftFraming(normalizeFraming(recipe.adjustments.framing));
+    setZoomMode("fit");
+    setCropMode(true);
+  }, [recipe.adjustments.framing]);
+
+  const confirmCropMode = useCallback(() => {
+    if (draftFraming) {
+      commit({
+        ...recipe,
+        adjustments: {
+          ...recipe.adjustments,
+          framing: normalizeFraming(draftFraming),
+        },
+      }, "构图裁切与透视校正");
+    }
+    setCropMode(false);
+    setDraftFraming(null);
+  }, [commit, draftFraming, recipe]);
+
+  const cancelCropMode = useCallback(() => {
+    setCropMode(false);
+    setDraftFraming(null);
+  }, []);
+
+  const resetDraftCrop = useCallback(() => {
+    setDraftFraming(normalizeFraming(null));
+  }, []);
+
+  const handleSampleWhiteBalance = useCallback(async (point: SourcePoint) => {
+    if (!previewSource) return;
+    setWbEyedropperActive(false);
+    try {
+      const sample = await sampleWhiteBalance(previewSource, recipe, point, "framed");
+      commit({
+        ...recipe,
+        adjustments: {
+          ...recipe.adjustments,
+          color: {
+            ...recipe.adjustments.color,
+            temperature: sample.temperature,
+            tint: sample.tint,
+          },
+        },
+      }, "白平衡吸管校准");
+      setEditorFeedback(
+        `白平衡已校准 · 色温 ${Math.round(sample.temperature * 100)} / 色调 ${Math.round(sample.tint * 100)}`,
+      );
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "白平衡采样失败，请重试。");
+    }
+  }, [commit, previewSource, recipe]);
 
   const updateLocalEditorState = useCallback((patch: Partial<LocalEditorState>) => {
     setLocalEditorState((current) => ({ ...current, ...patch }));
@@ -1300,6 +1458,74 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           event.preventDefault();
           setZoomMode(action.mode);
           break;
+        case "tool":
+          event.preventDefault();
+          if (action.tool === "crop") {
+            if (cropMode) confirmCropMode();
+            else enterCropMode();
+          } else if (action.tool === "liquify") {
+            setCropMode(false);
+            setDraftFraming(null);
+            setWbEyedropperActive(false);
+            setRepairEditor((current) => ({ ...current, tool: null }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLiquifyState((current) => ({ ...current, active: !current.active }));
+          } else if (action.tool === "eyedropper") {
+            setCropMode(false);
+            setDraftFraming(null);
+            setLiquifyState((current) => ({ ...current, active: false }));
+            setRepairEditor((current) => ({ ...current, tool: null }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setWbEyedropperActive((active) => !active);
+          }
+          break;
+        case "brush_size":
+          event.preventDefault();
+          if (liquifyState.active) {
+            setLiquifyState((current) => ({
+              ...current,
+              radius: Math.round(Math.max(0.008, Math.min(0.28, current.radius + action.delta * 0.01)) * 1000) / 1000,
+            }));
+          } else if (repairEditor.tool) {
+            setRepairEditor((current) => ({
+              ...current,
+              brush: {
+                ...current.brush,
+                size: Math.round(Math.max(0.005, Math.min(0.35, current.brush.size + action.delta * 0.005)) * 1000) / 1000,
+              },
+            }));
+          } else if (localEditorState.toolActive) {
+            setLocalEditorState((current) => ({
+              ...current,
+              brush: {
+                ...current.brush,
+                size: Math.round(Math.max(0.005, Math.min(0.35, current.brush.size + action.delta * 0.01)) * 1000) / 1000,
+              },
+            }));
+          }
+          break;
+        case "cancel_active_tool":
+          if (cropMode) {
+            event.preventDefault();
+            cancelCropMode();
+          } else if (liquifyState.active) {
+            event.preventDefault();
+            setLiquifyState((current) => ({ ...current, active: false }));
+          } else if (wbEyedropperActive) {
+            event.preventDefault();
+            setWbEyedropperActive(false);
+          } else if (repairEditor.tool || localEditorState.toolActive) {
+            event.preventDefault();
+            setRepairEditor((current) => ({ ...current, tool: null }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+          }
+          break;
+        case "confirm_active_tool":
+          if (cropMode) {
+            event.preventDefault();
+            confirmCropMode();
+          }
+          break;
         case "navigate": {
           if (visiblePaths.length <= 1) return;
           event.preventDefault();
@@ -1336,9 +1562,27 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [canRedo, canUndo, culling, discardPreview, handleCull, mode, previewSource, redo, shortcutsOpen, syncScope, undo, visiblePaths]);
+  }, [cancelCropMode, canRedo, canUndo, confirmCropMode, cropMode, culling, discardPreview, enterCropMode, handleCull, liquifyState.active, localEditorState.toolActive, mode, previewSource, redo, repairEditor.tool, shortcutsOpen, syncScope, undo, visiblePaths, wbEyedropperActive]);
 
-  const renderKey = useMemo(() => recipeRenderKey(recipe), [recipe]);
+  const effectivePreviewRecipe = useMemo(() => {
+    if (!cropMode || !draftFraming) return recipe;
+    return {
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        framing: {
+          ...draftFraming,
+          aspect_ratio: "free" as const,
+          crop_box: null,
+        },
+      },
+    };
+  }, [cropMode, draftFraming, recipe]);
+
+  const renderKey = useMemo(
+    () => (cropMode ? JSON.stringify([recipeRenderKey(effectivePreviewRecipe), "untrimmed"]) : recipeRenderKey(recipe)),
+    [cropMode, effectivePreviewRecipe, recipe],
+  );
   const manualKey = useMemo(() => manualRenderKey(recipe), [recipe]);
   const maskTarget = maskForTool(repairEditor.tool);
   const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, maskTarget]),
@@ -1364,13 +1608,14 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setAgentPreview(null);
     setPreviewError(null);
     try {
-      const preview = await previewEdits(previewSource, recipe, {
+      const preview = await previewEdits(previewSource, effectivePreviewRecipe, {
         portraitMask: maskTarget,
+        untrimmedFraming: cropMode,
         signal: controller.signal,
       });
       if (requestId === previewVersion.current) {
         renderedPreview.current = {
-          path: previewSource, key: renderKey, manualKey, framing: recipe.adjustments.framing,
+          path: previewSource, key: renderKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
         };
         setFitPreview(preview);
         setEditPreview(preview);
@@ -1389,10 +1634,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [manualKey, maskTarget, previewSource, recipe, renderKey, requestKey]);
+  }, [cropMode, effectivePreviewRecipe, manualKey, maskTarget, previewSource, renderKey, requestKey]);
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
-    if (mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
+    if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
     roiAbortRef.current?.abort();
     const controller = new AbortController();
     roiAbortRef.current = controller;
@@ -1426,14 +1671,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
+    const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
     if (mode !== "edit" || !health || healthError || !previewSource || stagedPreview ||
-      previewBusy || previewCurrent || (!livePreview && !brushPending)) return;
+      previewBusy || previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
       if (requestedPreview.current !== requestKey) void handlePreview();
-    }, brushPending ? 70 : 360);
+    }, cropMode ? 120 : brushPending ? 70 : 360);
     return () => window.clearTimeout(timer);
-  }, [brushPending, handlePreview, health, healthError, livePreview, mode, previewBusy,
-    previewCurrent, previewSource, requestKey, stagedPreview]);
+  }, [brushPending, cropMode, handlePreview, health, healthError, livePreview, mode, previewBusy,
+    previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
 
   useEffect(() => {
     if (mode !== "edit" || !health || healthError || !previewSource) {
@@ -1912,13 +2158,41 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         ? "适应全局"
         : undefined;
 
-  const handleQuickToolAction = useCallback((kind: "hand" | "heal" | "local") => {
+  const handleQuickToolAction = useCallback((kind: "hand" | "heal" | "local" | "crop" | "liquify" | "eyedropper") => {
     if (kind === "hand") {
+      if (cropMode) confirmCropMode();
       setRepairEditor((current) => ({ ...current, tool: null }));
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
+      setLiquifyState((current) => ({ ...current, active: false }));
+      setWbEyedropperActive(false);
+      return;
+    }
+    if (kind === "crop") {
+      if (cropMode) confirmCropMode();
+      else enterCropMode();
+      return;
+    }
+    if (kind === "liquify") {
+      if (cropMode) { setCropMode(false); setDraftFraming(null); }
+      setWbEyedropperActive(false);
+      setRepairEditor((current) => ({ ...current, tool: null }));
+      setLocalEditorState((current) => ({ ...current, toolActive: false }));
+      setLiquifyState((current) => ({ ...current, active: true }));
+      setBrushFocusRequest((n) => n + 1);
+      return;
+    }
+    if (kind === "eyedropper") {
+      if (cropMode) { setCropMode(false); setDraftFraming(null); }
+      setLiquifyState((current) => ({ ...current, active: false }));
+      setRepairEditor((current) => ({ ...current, tool: null }));
+      setLocalEditorState((current) => ({ ...current, toolActive: false }));
+      setWbEyedropperActive((active) => !active);
       return;
     }
     if (kind === "heal") {
+      if (cropMode) { setCropMode(false); setDraftFraming(null); }
+      setLiquifyState((current) => ({ ...current, active: false }));
+      setWbEyedropperActive(false);
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setRepairEditor((current) => ({
         ...current,
@@ -1928,6 +2202,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setBrushFocusRequest((n) => n + 1);
       return;
     }
+    if (cropMode) { setCropMode(false); setDraftFraming(null); }
+    setLiquifyState((current) => ({ ...current, active: false }));
+    setWbEyedropperActive(false);
     setRepairEditor((current) => ({ ...current, tool: null }));
     const existingLayers = recipe.adjustments.local_adjustments;
     const targetLayer = existingLayers.find((layer) => layer.id === localEditorState.layerId) ?? existingLayers[0];
@@ -1939,7 +2216,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setLocalEditorState((current) => ({ ...current, layerId: created.id, toolActive: true, showMask: true }));
     }
     setBrushFocusRequest((n) => n + 1);
-  }, [commit, localEditorState.layerId, recipe]);
+  }, [commit, confirmCropMode, cropMode, enterCropMode, localEditorState.layerId, recipe]);
 
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
@@ -2091,6 +2368,18 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               selectedFace={selectedFace}
               onSelectFace={setSelectedFace}
               onQuickToolAction={handleQuickToolAction}
+              cropMode={cropMode}
+              draftFraming={draftFraming ?? recipe.adjustments.framing}
+              onDraftFramingChange={setDraftFraming}
+              onConfirmCrop={confirmCropMode}
+              onCancelCrop={cancelCropMode}
+              onResetCrop={resetDraftCrop}
+              liquifyState={liquifyState}
+              onLiquifyStroke={handleLiquifyStroke}
+              onFreezeStroke={handleFreezeStroke}
+              onLocalUpdateLayer={handleLocalUpdateLayer}
+              wbEyedropperActive={wbEyedropperActive}
+              onSampleWhiteBalance={(pt) => void handleSampleWhiteBalance(pt)}
             />
             {mode === "edit" && <>
               {groupActions}
@@ -2218,6 +2507,25 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                 setMode("delivery");
               }}
               brushFocusRequest={brushFocusRequest}
+              wbEyedropperActive={wbEyedropperActive}
+              onToggleWbEyedropper={() => handleQuickToolAction("eyedropper")}
+              cropMode={cropMode}
+              onToggleCropMode={() => handleQuickToolAction("crop")}
+              liquifyState={liquifyState}
+              onLiquifyState={(patch) => {
+                if (patch.active) {
+                  setCropMode(false);
+                  setDraftFraming(null);
+                  setWbEyedropperActive(false);
+                  setRepairEditor((current) => ({ ...current, tool: null }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false }));
+                }
+                updateLiquifyState(patch);
+              }}
+              onUndoLiquify={handleUndoLiquify}
+              onUndoFreeze={handleUndoFreeze}
+              onClearLiquify={handleClearLiquify}
+              onClearFreeze={handleClearFreeze}
             />
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>

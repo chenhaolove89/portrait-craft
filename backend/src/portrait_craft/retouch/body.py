@@ -429,22 +429,22 @@ class _BodyWarp:
         return result
 
 
-def apply_body_geometry(
-    image: RGBImage,
+def build_body_geometry_warp(
+    shape: tuple[int, ...],
     pose: BodyPose,
     strengths: RetouchStrengths,
-) -> RGBImage:
-    """Bound local proportions; no anatomy synthesis, identity inference or free liquify."""
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]] | None:
+    """Build relative inverse displacement (dx, dy, affected) for one body pose."""
     if not strengths.allow_body_reshape or body_geometry_strength(strengths) <= 0:
-        return image.copy()
-    person_weight = _person_weight(pose, image.shape)
+        return None
+    person_weight = _person_weight(pose, shape)
     if not np.any(person_weight):
-        return image.copy()
+        return None
     shoulders = _points(pose, (11, 12))
     hips = _points(pose, (23, 24))
     if shoulders is None or hips is None:
-        return image.copy()
-    warp = _BodyWarp(image.shape, person_weight)
+        return None
+    warp = _BodyWarp(shape, person_weight)
     shoulder_center = np.mean(shoulders, axis=0)
     hip_center = np.mean(hips, axis=0)
     shoulder_width = max(8.0, float(np.linalg.norm(shoulders[1] - shoulders[0])))
@@ -455,7 +455,7 @@ def apply_body_geometry(
         neck_distance = float(shoulder_center[1] - nose[1])
         center = (float(nose[0]), float(nose[1] + neck_distance * 0.18))
         radius_y = max(shoulder_width * 0.48, neck_distance * 0.92)
-        y = np.arange(image.shape[0], dtype=np.float32)[:, None]
+        y = np.arange(shape[0], dtype=np.float32)[:, None]
         head_zone = 1.0 - smoothstep(
             y,
             float(shoulder_center[1]) - radius_y * 0.20,
@@ -492,7 +492,41 @@ def apply_body_geometry(
             warp.slim_limb(points, strength, leg=leg)
         if leg and strengths.leg_length != 0:
             warp.lengthen_leg(points, strengths.leg_length)
-    return warp.render(image)
+
+    height, width = shape[:2]
+    base_x, base_y = np.meshgrid(
+        np.arange(width, dtype=np.float32),
+        np.arange(height, dtype=np.float32),
+    )
+    return warp.map_x - base_x, warp.map_y - base_y, warp.affected
+
+
+def apply_body_geometry(
+    image: RGBImage,
+    pose: BodyPose,
+    strengths: RetouchStrengths,
+) -> RGBImage:
+    """Bound local proportions; no anatomy synthesis, identity inference or free liquify."""
+    built = build_body_geometry_warp(image.shape, pose, strengths)
+    if built is None:
+        return image.copy()
+    dx, dy, affected = built
+    height, width = image.shape[:2]
+    base_x, base_y = np.meshgrid(
+        np.arange(width, dtype=np.float32),
+        np.arange(height, dtype=np.float32),
+    )
+    warped = cv2.remap(
+        image,
+        base_x + dx,
+        base_y + dy,
+        interpolation=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+    result = image.copy()
+    changed = affected > 0.0001
+    result[changed] = warped[changed]
+    return result
 
 
 def apply_body_retouch(

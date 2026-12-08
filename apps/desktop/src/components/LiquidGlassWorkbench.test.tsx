@@ -1,9 +1,13 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { CenterViewport } from "./CenterViewport";
+import { CropFloatingBar, CropStraightenOverlay } from "./CropStraightenOverlay";
 import { EditWorkbench } from "./EditWorkbench";
+import { LocalBrushControls } from "./LocalBrushControls";
+import { ManualLiquifyControls } from "./ManualLiquifyControls";
 import { RecipeSyncDialog } from "./RecipeSyncDialog";
 import { ShortcutsDialog } from "./ShortcutsDialog";
+import { ToneCurveEditor, evaluatePchipCurve } from "./ToneCurveEditor";
 import { WorkbenchHeader } from "./WorkbenchPanels";
 import { fromPreset } from "../services/recipes";
 import type { EditPreview, PresetConfig } from "../types/api";
@@ -257,5 +261,173 @@ describe("Liquid Glass UI architecture and controls", () => {
 
     expect(syncHtml).toContain("recipe-sync-dialog pc-glass-dialog");
     expect(shortcutsHtml).toContain("shortcuts-dialog pc-glass-dialog");
+  });
+
+  it("renders P0 manual tooling controls cleanly inside Liquid Glass tokens", () => {
+    const recipe = fromPreset(SAMPLE_PRESET);
+    const wbHtml = renderToStaticMarkup(
+      <EditWorkbench
+        recipe={recipe}
+        presetDefaults={recipe}
+        presets={[SAMPLE_PRESET]}
+        onSelectPreset={vi.fn()}
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        historyEntries={[]}
+        historyIndex={0}
+        onHistorySelect={vi.fn()}
+        presetLibraryControls={<div />}
+        colorMatchControls={<div />}
+        faceRegions={[]}
+        bodyFaceIndices={[]}
+        bodyToneAvailable={false}
+        selectedFace={null}
+        geometryAvailable
+        onSelectFace={vi.fn()}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          showMask: true,
+          brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+        }}
+        onLocalEditorState={vi.fn()}
+        onLocalSettings={vi.fn()}
+        manualRepair={{
+          state: { tool: null, brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 }, cloneSource: null, showMask: true },
+          onState: vi.fn(),
+          onClear: vi.fn(),
+        }}
+        previewReady
+        clothingCoverage={null}
+        clothingMaskAvailable={false}
+        showClothingMask={false}
+        onShowClothingMask={vi.fn()}
+        syncAvailableCount={1}
+        onOpenSync={vi.fn()}
+        onGoDelivery={vi.fn()}
+        wbEyedropperActive={false}
+        onToggleWbEyedropper={vi.fn()}
+        cropMode={false}
+        onToggleCropMode={vi.fn()}
+        liquifyState={{ active: false, mode: "push", radius: 0.06, strength: 0.45, showFreezeMask: true }}
+        onLiquifyState={vi.fn()}
+      />,
+    );
+
+    expect(wbHtml).toContain("白平衡吸管");
+    expect(wbHtml).toContain("去雾与暗角");
+    expect(wbHtml).toContain("暗角强度");
+    expect(wbHtml).toContain("RGB");
+    expect(wbHtml).toContain("色阶与 RGB 四通道曲线");
+
+    const liquifyHtml = renderToStaticMarkup(
+      <ManualLiquifyControls
+        settings={recipe.adjustments}
+        state={{ active: true, mode: "push", radius: 0.06, strength: 0.45, showFreezeMask: true }}
+        previewReady
+        onState={vi.fn()}
+        onUndoLiquify={vi.fn()}
+        onUndoFreeze={vi.fn()}
+        onClearLiquify={vi.fn()}
+        onClearFreeze={vi.fn()}
+      />,
+    );
+    expect(liquifyHtml).toContain("冻结保护");
+    expect(liquifyHtml).toContain("重建");
+
+    const viewportHtml = renderToStaticMarkup(
+      <CenterViewport
+        sourcePath="D:/photo.jpg"
+        editPreview={{
+          before: "data:image/jpeg;base64,AA==",
+          after: "data:image/jpeg;base64,AA==",
+          histogram: [],
+          faces: 0,
+          face_regions: [],
+          bodies: 0,
+          body_face_indices: [],
+          source_size: [1000, 800],
+          clothing_coverage: null,
+          clothing_mask: null,
+        }}
+        fitPreview={null}
+        renderedFraming={recipe.adjustments.framing}
+        previewBusy={false}
+        previewCurrent
+        previewReady
+        livePreview
+        onLivePreview={vi.fn()}
+        onPreview={vi.fn()}
+        zoomMode="fit"
+        onZoomMode={vi.fn()}
+        holdingBefore={false}
+        onHoldingBefore={vi.fn()}
+        panKeyActive={false}
+        onRequestRoi={vi.fn()}
+        onDropFiles={vi.fn()}
+        recipe={recipe}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          showMask: true,
+          brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+        }}
+        showClothingMask={false}
+        onLocalStroke={vi.fn()}
+        repairEditor={{
+          tool: null,
+          brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
+          cloneSource: null,
+          showMask: true,
+        }}
+        onRepairStroke={vi.fn()}
+        onPickCloneSource={vi.fn()}
+        selectedFace={null}
+        onSelectFace={vi.fn()}
+        onQuickToolAction={vi.fn()}
+      />,
+    );
+    expect(viewportHtml).toContain("裁切拉直");
+    expect(viewportHtml).toContain("手工液化");
+    expect(viewportHtml).toContain("白平衡吸管");
+
+    const curvePts = evaluatePchipCurve([0, 0.25, 0.75, 0.85, 1], 16);
+    expect(curvePts).toHaveLength(17);
+    expect(curvePts[0][1]).toBeCloseTo(0, 5);
+    expect(curvePts[16][1]).toBeCloseTo(1, 5);
+
+    const curveHtml = renderToStaticMarkup(
+      <ToneCurveEditor color={recipe.adjustments.color} defaultColor={recipe.adjustments.color} onChange={vi.fn()} />,
+    );
+    expect(curveHtml).toContain("tone-curve-editor");
+
+    const cropOverlayHtml = renderToStaticMarkup(
+      <CropStraightenOverlay sourceSize={[1200, 900]} draftFraming={recipe.adjustments.framing} onDraftChange={vi.fn()} />,
+    );
+    const cropBarHtml = renderToStaticMarkup(
+      <CropFloatingBar
+        sourceSize={[1200, 900]}
+        draftFraming={recipe.adjustments.framing}
+        onDraftChange={vi.fn()}
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+        onReset={vi.fn()}
+      />,
+    );
+    expect(cropOverlayHtml).toContain("crop-thirds-grid");
+    expect(cropBarHtml).toContain("crop-floating-bar pc-glass-l2");
+    expect(cropBarHtml).toContain("水平透视");
+
+    const localHtml = renderToStaticMarkup(
+      <LocalBrushControls
+        settings={recipe.adjustments}
+        state={{ layerId: null, toolActive: false, showMask: true, brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 } }}
+        onState={vi.fn()}
+        onChange={vi.fn()}
+        previewReady
+      />,
+    );
+    expect(localHtml).toContain("新增线性渐变图层");
+    expect(localHtml).toContain("新增径向渐变图层");
   });
 });
