@@ -116,11 +116,38 @@ class LandmarkSkinMaskBuilder:
         points[:, 0] = np.clip(points[:, 0], 0, width - 1)
         points[:, 1] = np.clip(points[:, 1], 0, height - 1)
         oval_points = np.rint(points[list(FACE_OVAL)]).astype(np.int32)
-        x, y, w, h = cv2.boundingRect(oval_points)
+        ox, oy, ow, oh = cv2.boundingRect(oval_points)
+        # On 3/4 profile faces, MediaPipe's ear-to-chin FACE_OVAL ring can recede behind the
+        # far-side cheek/brow/nose silhouette due to 3D self-occlusion. Unioning with the 2D
+        # convex hull of valid interior FaceMesh points restores the visible far-side skin so
+        # whitening/toning never leaves a sharp vertical mask edge across the eye/cheek.
+        mesh_pts = points[: min(len(points), 468)]
+        margin_x = max(8.0, ow * 0.35)
+        margin_y = max(8.0, oh * 0.25)
+        valid_mesh = (
+            ((mesh_pts[:, 0] > 0.5) | (mesh_pts[:, 1] > 0.5))
+            & (mesh_pts[:, 0] >= ox - margin_x)
+            & (mesh_pts[:, 0] <= ox + ow + margin_x)
+            & (mesh_pts[:, 1] >= oy - margin_y)
+            & (mesh_pts[:, 1] <= oy + oh + margin_y)
+        )
+        hull_points: NDArray[np.int32] | None = None
+        if int(np.count_nonzero(valid_mesh)) >= 3:
+            hull_points = cv2.convexHull(np.rint(mesh_pts[valid_mesh]).astype(np.int32))
+            hx, hy, hw, hh = cv2.boundingRect(hull_points)
+            x0 = min(ox, hx)
+            y0 = min(oy, hy)
+            x1 = max(ox + ow, hx + hw)
+            y1 = max(oy + oh, hy + hh)
+            x, y, w, h = x0, y0, x1 - x0, y1 - y0
+        else:
+            x, y, w, h = ox, oy, ow, oh
         bounds = (x, y, x + w, y + h)
 
         oval = np.zeros((height, width), dtype=np.uint8)
         cv2.fillPoly(oval, [oval_points], 255)
+        if hull_points is not None:
+            cv2.fillConvexPoly(oval, hull_points, 255)
         feather = max(1.0, h * 0.012)
         soft_oval = cv2.GaussianBlur(oval, (0, 0), feather).astype(np.float32) / 255.0
 
