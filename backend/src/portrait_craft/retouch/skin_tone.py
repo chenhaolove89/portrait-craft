@@ -184,14 +184,14 @@ def adaptive_whitening_gains(
     # Multi-face collaborative brightening for subjects standing in darker/shadowed half of frame,
     # gently closing the luminance gap while keeping 3D facial depth & natural warm hue intact.
     if group_target_l is not None and metrics.l_med < group_target_l - 1.2:
-        group_gap = min(11.0, group_target_l - metrics.l_med)
-        coop_strength = max(strength, float(min(1.0, max(0.0, unify_strength))) * 0.65)
+        group_gap = min(12.0, group_target_l - metrics.l_med)
+        coop_strength = max(strength, float(min(1.0, max(0.0, unify_strength))) * 0.78)
         coop_guard = deep_protect * (1.0 - 0.85 * already_fair)
-        group_lift = group_gap * 0.28 * coop_guard * coop_strength
-        base_lift = min(5.8, base_lift + group_lift)
-        group_yellow = max(0.0, metrics.b_med - 13.2)
-        delta_b -= min(1.1, group_yellow * 0.22) * coop_guard * coop_strength
-        delta_a += 0.32 * rosy_room * coop_guard * coop_strength
+        group_lift = group_gap * 0.52 * coop_guard * coop_strength
+        base_lift = min(7.2, base_lift + group_lift)
+        group_yellow = max(0.0, metrics.b_med - 13.4)
+        delta_b -= min(1.0, group_yellow * 0.20) * coop_guard * coop_strength
+        delta_a += 0.42 * rosy_room * coop_guard * coop_strength
 
     return gain_factor, base_lift, delta_a, delta_b
 
@@ -459,7 +459,11 @@ def apply_adaptive_skin_tone(
             highlight_headroom = 1.0 - smoothstep(out_l_low, 79.0, 93.0)
             dark_floor = smoothstep(out_l_low, 16.0, 32.0)
             fine_crease_keep = 1.0 - 0.58 * smoothstep(-l_high, 1.5, 4.5)
-            tone_lift = target_lift * (0.88 + 0.18 * shadow_room) * highlight_headroom * dark_floor * fine_crease_keep
+            is_backlit_member = group_target_l is not None and metrics.l_med < group_target_l - 1.5
+            shadow_wrap = 0.34 if is_backlit_member else 0.18
+            tone_lift = (
+                target_lift * (0.88 + shadow_wrap * shadow_room) * highlight_headroom * dark_floor * fine_crease_keep
+            )
             # Slightly restrain brightening directly over vivid eye shadow so pigment stays rich.
             tone_lift *= 1.0 - 0.35 * guard.eyeshadow_mask
             out_l_low = np.clip(out_l_low + tone_lift, 0.0, 100.0)

@@ -471,3 +471,21 @@ def test_sticker_detector_rejects_smooth_nose_oil_hotspot_while_guarding_crisp_s
     st = _detect_sticker_mask(out_img, rgb_to_lab(out_img), face.skin_mask, 248.0)
     assert int(st[220, 200]) == 0
     assert int(st[210, 132]) > 200
+
+
+def test_multiface_backlit_convergence_closes_gap_while_protecting_deep_skin() -> None:
+    from portrait_craft.retouch.skin_tone import compute_group_skin_tone_target
+
+    backlit = SkinToneMetrics(l_med=69.5, a_med=10.8, b_med=12.1, ita_deg=58.2)
+    bright = SkinToneMetrics(l_med=76.7, a_med=12.0, b_med=11.4, ita_deg=66.9)
+    deep = SkinToneMetrics(l_med=42.0, a_med=14.0, b_med=18.0, ita_deg=-24.0)
+
+    target = compute_group_skin_tone_target([backlit, bright])
+    assert target is not None
+    _, solo_lift, _, _ = adaptive_whitening_gains(backlit, 0.50, unify_strength=0.68)
+    _, coop_lift, _, _ = adaptive_whitening_gains(backlit, 0.50, group_target_l=target, unify_strength=0.68)
+    # Backlit group member gets meaningful collaborative lift toward the bright partner
+    assert coop_lift >= solo_lift + 1.5
+    # Deep skin tones (ITA < 20) remain authentically protected even when grouped with bright faces
+    _, deep_lift, _, _ = adaptive_whitening_gains(deep, 0.50, group_target_l=target, unify_strength=0.68)
+    assert deep_lift < 1.2

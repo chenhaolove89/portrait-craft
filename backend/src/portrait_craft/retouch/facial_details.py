@@ -691,23 +691,25 @@ def enhance_catchlights(
         l_p55 = float(np.percentile(iris_l_vals, 55))
         local_mean = cv2.GaussianBlur(l_sub, (0, 0), max(0.8, r_f * 0.42))
         pos_detail = np.maximum(0.0, l_sub - local_mean)
+        # Adapt gently for backlit or lens-shaded irises whose native reflectance is dimmer.
+        dim_iris_boost = 1.0 + 0.36 * float(smoothstep(np.array([34.0 - l_p55], dtype=np.float32), 0.0, 18.0)[0])
 
         # 1) Specular catchlight focus: boost native high-contrast reflections without fogging dark pupils.
         spec_gate = np.clip(
-            smoothstep(l_sub - l_p55, 4.0, 20.0) * 0.85
-            + smoothstep(pos_detail, 2.0, 10.0) * 0.78,
+            smoothstep(l_sub - l_p55, 3.0, 18.0) * 0.88
+            + smoothstep(pos_detail, 1.5, 8.8) * 0.80,
             0.0,
             1.0,
         )
-        catch_lift = (22.0 + 1.45 * np.minimum(pos_detail, 18.0)) * spec_gate * s
+        catch_lift = (24.0 + 1.55 * np.minimum(pos_detail, 18.0)) * spec_gate * s * dim_iris_boost
         # Keep existing specular highlight strictly non-decreasing and crystalline white.
         catch_lift = np.minimum(catch_lift, np.maximum(0.0, 95.0 - l_sub))
 
         # 2) Crescent iris clarity: luminous amber-glass refraction across lower mid-iris ring.
         mid_ring = smoothstep(r_norm, 0.24, 0.42) * (1.0 - smoothstep(r_norm, 0.72, 0.90))
         lower_arc = smoothstep(dy_n, -0.22, 0.45)
-        mid_luma = smoothstep(l_sub, 8.0, 22.0) * (1.0 - smoothstep(l_sub, 66.0, 84.0))
-        iris_glow = 13.5 * mid_ring * (0.30 + 0.70 * lower_arc) * mid_luma * (1.0 - spec_gate) * s
+        mid_luma = smoothstep(l_sub, 7.0, 20.0) * (1.0 - smoothstep(l_sub, 66.0, 84.0))
+        iris_glow = 15.0 * mid_ring * (0.32 + 0.68 * lower_arc) * mid_luma * (1.0 - spec_gate) * s * dim_iris_boost
 
         # 3) Limbal ring & pupil-core depth anchor: preserve crisp dark iris contrast (anti-cataract).
         limbal = smoothstep(r_norm, 0.74, 0.92) * (1.0 - smoothstep(r_norm, 0.95, 1.06))

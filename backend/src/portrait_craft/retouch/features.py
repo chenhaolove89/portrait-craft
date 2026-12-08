@@ -27,6 +27,14 @@ EYE_SPECS = (
 )
 BROW_CONNECTIONS = (FACEMESH_LEFT_EYEBROW, FACEMESH_RIGHT_EYEBROW)
 LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
+_OUTER_LIP_RING = (
+    61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291,
+    375, 321, 405, 314, 17, 84, 181, 91, 146,
+)
+_INNER_LIP_RING = (
+    78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308,
+    324, 318, 402, 317, 14, 87, 178, 88, 95,
+)
 
 
 def _points(landmarks: Landmarks, connections: Iterable[tuple[int, int]]) -> NDArray[np.float32]:
@@ -54,13 +62,43 @@ def _mouth_regions(
     landmarks: Landmarks,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     points = landmarks[LIP_POINTS]
-    lips = _region_mask(shape, points, feather=0.8)
-    inner = np.zeros(shape, dtype=np.uint8)
     left, top = np.min(points, axis=0)
     right, bottom = np.max(points, axis=0)
     width, height = float(right - left), float(bottom - top)
     if width < 4 or height < 2:
-        return lips, inner.astype(np.float32)
+        lips = _region_mask(shape, points, feather=0.8)
+        return lips, np.zeros(shape, dtype=np.float32)
+
+    # Prefer exact Cupid's-bow outer/inner lip contour rings when geometrically valid (real FaceMesh);
+    # fall back cleanly to hull + inner ellipse on simplified synthetic landmark tests where lip
+    # indices are placed monotonically around a single ellipse.
+    outer_pts = np.rint(landmarks[list(_OUTER_LIP_RING)]).astype(np.int32)
+    inner_pts = np.rint(landmarks[list(_INNER_LIP_RING)]).astype(np.int32)
+    hull_m = np.zeros(shape, dtype=np.uint8)
+    hull_pts = np.rint(points).astype(np.int32)
+    if len(np.unique(hull_pts, axis=0)) >= 3:
+        cv2.fillConvexPoly(hull_m, cv2.convexHull(hull_pts), 255)
+    hull_area = int(np.count_nonzero(hull_m))
+    outer_m = np.zeros(shape, dtype=np.uint8)
+    if len(np.unique(outer_pts, axis=0)) >= 8:
+        cv2.fillPoly(outer_m, [outer_pts], 255)
+    outer_area = int(np.count_nonzero(outer_m))
+    inner_m = np.zeros(shape, dtype=np.uint8)
+    if len(np.unique(inner_pts, axis=0)) >= 6:
+        cv2.fillPoly(inner_m, [inner_pts], 255)
+    inner_area = int(np.count_nonzero(inner_m))
+
+    if hull_area >= 16 and outer_area >= int(hull_area * 0.62) and inner_area <= int(outer_area * 0.60):
+        if inner_area < max(4, int(outer_area * 0.04)):
+            center = (round((left + right) / 2), round((top + bottom) / 2))
+            axes = (max(1, round(width * 0.32)), max(1, round(height * 0.22)))
+            cv2.ellipse(inner_m, center, axes, 0, 0, 360, 255, -1)
+        lips = cv2.GaussianBlur(outer_m, (0, 0), max(0.65, width * 0.012)).astype(np.float32) / 255.0
+        inner_soft = cv2.GaussianBlur(inner_m, (0, 0), 0.55).astype(np.float32) / 255.0
+        return np.clip(lips - inner_soft, 0.0, 1.0), inner_soft
+
+    lips = _region_mask(shape, points, feather=0.8)
+    inner = np.zeros(shape, dtype=np.uint8)
     center = (round((left + right) / 2), round((top + bottom) / 2))
     axes = (max(1, round(width * 0.32)), max(1, round(height * 0.22)))
     cv2.ellipse(inner, center, axes, 0, 0, 360, 255, -1)
@@ -165,11 +203,11 @@ def apply_facial_features(
     light += (96.0 - light) * teeth_alpha
     red *= 1.0 - 0.60 * teeth_alpha
     yellow *= 1.0 - 0.80 * teeth_alpha
-    red += 16.5 * lip_alpha
-    yellow += 3.2 * lip_alpha
+    red += 18.5 * lip_alpha
+    yellow += 3.6 * lip_alpha
     # Keep lips luminous & hydrated instead of dulling them, with subtle lower-lip plump highlight
     # while restoring 100% of native high-frequency lip crease texture.
-    lip_lift = (1.6 * lip_alpha + 4.8 * lip_gloss * strengths.lip_color) * (1.0 - smoothstep(lip_l_low, 72.0, 88.0))
+    lip_lift = (1.9 * lip_alpha + 5.6 * lip_gloss * strengths.lip_color) * (1.0 - smoothstep(lip_l_low, 72.0, 88.0))
     light[:] = np.where(lip_alpha > 0.0001, np.clip(lip_l_low + lip_lift + lip_l_high, 0.0, 100.0), light)
     brow_detail = light - cv2.GaussianBlur(light, (0, 0), 1.0)
     light += brow_detail * brow_alpha - 2.0 * brow_alpha
