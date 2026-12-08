@@ -378,12 +378,39 @@ def solve_white_balance_for_patch(
     return round(temp, 4), round(tint, 4)
 
 
+def _build_skin_protect_mask(
+    faces: Sequence[AnalyzedFace] | None,
+    shape: tuple[int, int],
+    origin: tuple[int, int] = (0, 0),
+) -> NDArray[np.float32] | None:
+    """Slice and union face skin masks (already excluding eyes, brows, lips) for the active tile."""
+    if not faces:
+        return None
+    h, w = shape
+    ox, oy = origin
+    combined: NDArray[np.uint8] | None = None
+    for face in faces:
+        mask = face.skin_mask
+        mh, mw = mask.shape[:2]
+        if mh == h and mw == w and ox == 0 and oy == 0:
+            crop = mask
+        elif ox >= 0 and oy >= 0 and oy + h <= mh and ox + w <= mw:
+            crop = mask[oy : oy + h, ox : ox + w]
+        else:
+            continue
+        combined = crop.copy() if combined is None else np.maximum(combined, crop)
+    if combined is None or not np.any(combined):
+        return None
+    return combined.astype(np.float32) * (1.0 / 255.0)
+
+
 def _adjust_detail(
     image: RGBImage,
     settings: DetailAdjustments,
     *,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
+    skin_protect_mask: NDArray[np.float32] | None = None,
 ) -> RGBImage:
     if settings == _NEUTRAL_DETAIL:
         return image
@@ -398,11 +425,22 @@ def _adjust_detail(
     if settings.clarity:
         radius = max(2.0, min(ref_h, ref_w) * 0.004)
         local = cv2.GaussianBlur(light, (0, 0), radius)
-        light += settings.clarity * 0.55 * np.clip(light - local, -15.0, 15.0)
+        clarity_delta = settings.clarity * 0.55 * np.clip(light - local, -15.0, 15.0)
+        if settings.clarity > 0 and skin_protect_mask is not None:
+            # Protect smooth facial skin from harsh positive clarity while preserving negative soft-glow.
+            clarity_delta = clarity_delta * (1.0 - 0.60 * np.clip(skin_protect_mask, 0.0, 1.0))
+        light += clarity_delta
     if settings.sharpening:
         soft = cv2.GaussianBlur(light, (0, 0), 0.95)
         fine = np.clip(light - soft, -7, 7)
-        light += settings.sharpening * fine * smoothstep(np.abs(fine), 0.35, 2.0)
+        edge_gate = smoothstep(np.abs(fine), 0.35, 2.0)
+        if skin_protect_mask is not None:
+            # Suppress micro-pore sharpening over AI-segmented facial skin (keeping velvety softness)
+            # while applying full crispness to eyes, brows, lashes, lips, hair, and macro edges.
+            skin_damp = 1.0 - 0.78 * np.clip(skin_protect_mask, 0.0, 1.0)
+            macro_edge = smoothstep(np.abs(fine), 3.2, 6.2)
+            edge_gate = edge_gate * np.maximum(skin_damp, macro_edge * 0.65)
+        light += settings.sharpening * fine * edge_gate
     if settings.grain:
         if reference_size is not None and (ref_w, ref_h) != (image.shape[1], image.shape[0]):
             full_grain = np.random.default_rng(42).standard_normal((ref_h, ref_w), dtype=np.float32)
@@ -707,11 +745,17 @@ def _apply_adjustment_array(
         local_layers_need_subject_matte,
     )
 
+    skin_protect_mask = (
+        _build_skin_protect_mask(faces, graded.shape[:2], origin=origin)
+        if faces and (settings.detail.sharpening > 0 or settings.detail.clarity > 0)
+        else None
+    )
     detailed = _adjust_detail(
         graded,
         settings.detail,
         reference_size=reference_size,
         origin=origin,
+        skin_protect_mask=skin_protect_mask,
     )
     if local_layers_need_subject_matte(settings.local_adjustments) and matte is None:
         if analysis_view is None:

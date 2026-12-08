@@ -489,3 +489,79 @@ def test_multiface_backlit_convergence_closes_gap_while_protecting_deep_skin() -
     # Deep skin tones (ITA < 20) remain authentically protected even when grouped with bright faces
     _, deep_lift, _, _ = adaptive_whitening_gains(deep, 0.50, group_target_l=target, unify_strength=0.68)
     assert deep_lift < 1.2
+
+
+def test_skin_aware_detail_sharpening_protects_skin_while_sharpening_features_and_matches_roi() -> None:
+    from portrait_craft.core.edit_settings import DetailAdjustments, EditSettings
+    from portrait_craft.retouch.adjustments import apply_adjustments_float
+
+    image, landmarks = _textured_face_image(360, seed=901)
+    # Add fine realistic micro-pores on the cheek and crisp dark lashes/pupil lines around eye
+    rng = np.random.default_rng(901)
+    micro = rng.normal(0.0, 4.0, (360, 360)).astype(np.float32)
+    arr = np.clip(image.astype(np.float32) + micro[:, :, None], 0.0, 255.0).astype(np.uint8)
+    # Place clear eye/lash stripe outside skin_mask (left eye center ~ (136, 154))
+    cv2.line(arr, (118, 152), (154, 152), (24, 18, 18), 2)
+    cv2.circle(arr, (136, 155), 7, (30, 22, 20), -1)
+
+    face = LandmarkSkinMaskBuilder().build(arr.shape, landmarks)
+    # Verify eye region is excluded from skin_mask while cheek is inside skin_mask
+    assert int(face.skin_mask[154, 136]) < 40
+    assert int(face.skin_mask[215, 135]) > 200
+
+    src_f = arr.astype(np.float32) / 255.0
+    settings = EditSettings(detail=DetailAdjustments(sharpening=0.60))
+
+    def zero_matte(x: np.ndarray) -> np.ndarray:
+        return np.ones(x.shape[:2], dtype=np.float32)
+
+    unprotected = apply_adjustments_float(src_f, settings, zero_matte, faces=None)
+    protected = apply_adjustments_float(src_f, settings, zero_matte, faces=[face])
+
+    # Neutral slider remains exact no-op
+    neutral = apply_adjustments_float(src_f, EditSettings(), zero_matte, faces=[face])
+    assert neutral is src_f
+
+    cheek_diff_unprot = float(np.mean(np.abs(unprotected[200:235, 120:155] - src_f[200:235, 120:155])))
+    cheek_diff_prot = float(np.mean(np.abs(protected[200:235, 120:155] - src_f[200:235, 120:155])))
+    eye_diff_unprot = float(np.mean(np.abs(unprotected[146:164, 120:154] - src_f[146:164, 120:154])))
+    eye_diff_prot = float(np.mean(np.abs(protected[146:164, 120:154] - src_f[146:164, 120:154])))
+
+    # Cheek skin sharpening is strongly suppressed (>= 60% reduction) while eyes retain >= 90% sharpness
+    assert cheek_diff_unprot > 0.002
+    assert cheek_diff_prot < cheek_diff_unprot * 0.40
+    assert eye_diff_prot >= eye_diff_unprot * 0.90
+
+    # ROI crop with origin matches full-frame center interior seamlessly
+    ox, oy, rw, rh = 80, 100, 180, 180
+    roi_out = apply_adjustments_float(
+        src_f[oy : oy + rh, ox : ox + rw],
+        settings,
+        zero_matte,
+        faces=[face],
+        reference_size=(360, 360),
+        origin=(ox, oy),
+    )
+    interior_err = float(
+        np.max(np.abs(roi_out[12:-12, 12:-12] - protected[oy + 12 : oy + rh - 12, ox + 12 : ox + rw - 12]))
+    )
+    assert interior_err < 1e-4
+
+
+def test_catchlight_highlight_ceiling_prevents_clipped_white() -> None:
+    from portrait_craft.retouch.facial_details import enhance_catchlights
+
+    image, landmarks = _textured_face_image(400, seed=905)
+    # Place 478 iris landmarks with an already bright native catchlight inside left iris
+    eye_cx, eye_cy = 146, 174
+    landmarks[468] = (float(eye_cx), float(eye_cy))
+    for k, (dx, dy) in enumerate(((10, 0), (0, -10), (-10, 0), (0, 10))):
+        landmarks[469 + k] = (float(eye_cx + dx), float(eye_cy + dy))
+    cv2.circle(image, (eye_cx, eye_cy), 10, (48, 36, 32), -1)
+    cv2.circle(image, (eye_cx - 3, eye_cy - 3), 3, (220, 218, 215), -1)
+
+    res = enhance_catchlights(image, landmarks, enabled=True, strength=1.0)
+    lab = rgb_to_lab(res.image)
+    iris_patch = lab[eye_cy - 10 : eye_cy + 11, eye_cx - 10 : eye_cx + 11, 0]
+    assert float(np.max(iris_patch)) <= 92.8
+    assert res.candidates >= 1

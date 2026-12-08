@@ -322,9 +322,11 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 vibrance=0.11,
             ),
             background=ColorAdjustments(
-                exposure=-0.10,
-                highlights=-0.18,
-                contrast=-0.03,
+                exposure=-0.08,
+                contrast=0.05,
+                highlights=-0.22,
+                blacks=-0.03,
+                vibrance=0.08,
             ),
             relight=RelightSettings(
                 preset="soft_fill",
@@ -333,7 +335,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 shadow_lift=22.0,
                 preserve_background=92.0,
             ),
-            detail=DetailAdjustments(sharpening=0.03, noise_reduction=0.06, clarity=-0.04),
+            detail=DetailAdjustments(sharpening=0.10, noise_reduction=0.06, clarity=-0.04),
             facial_details=_detail_pack(
                 0.18,
                 outer_enabled=True,

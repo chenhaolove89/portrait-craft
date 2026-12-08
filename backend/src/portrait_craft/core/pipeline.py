@@ -1906,6 +1906,8 @@ class RetouchPipeline:
             if (
                 relight_is_active(preset.adjustments.relight)
                 or face_restore_is_active(preset.adjustments.restore)
+                or preset.adjustments.detail.sharpening > 0
+                or preset.adjustments.detail.clarity > 0
             )
             else None,
             lut=lut,
@@ -2009,6 +2011,8 @@ class RetouchPipeline:
             if resolved_faces is None and (
                 relight_is_active(preset.adjustments.relight)
                 or face_restore_is_active(preset.adjustments.restore)
+                or preset.adjustments.detail.sharpening > 0
+                or preset.adjustments.detail.clarity > 0
             ):
                 resolved_faces = effective_provider.engine.restore_faces(
                     np.asarray(base.to_image(), dtype=np.uint8), faces,
@@ -2052,6 +2056,8 @@ class RetouchPipeline:
             if resolved_faces is None and (
                 relight_is_active(preset.adjustments.relight)
                 or face_restore_is_active(preset.adjustments.restore)
+                or preset.adjustments.detail.sharpening > 0
+                or preset.adjustments.detail.clarity > 0
             ):
                 resolved_faces = self.local_compute.engine.restore_faces(
                     np.asarray(view, dtype=np.uint8), faces,
@@ -2276,6 +2282,7 @@ class RetouchPipeline:
                             if thumb_clothing is not None
                             else None
                         ),
+                        faces=scaled_faces,
                         lut=self._selected_lut(preset_cfg),
                     )
                 )

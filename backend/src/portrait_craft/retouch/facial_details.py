@@ -702,8 +702,8 @@ def enhance_catchlights(
             1.0,
         )
         catch_lift = (24.0 + 1.55 * np.minimum(pos_detail, 18.0)) * spec_gate * s * dim_iris_boost
-        # Keep existing specular highlight strictly non-decreasing and crystalline white.
-        catch_lift = np.minimum(catch_lift, np.maximum(0.0, 95.0 - l_sub))
+        # Keep existing specular highlight strictly non-decreasing with a crystalline (non-clipped) ceiling.
+        catch_lift = np.minimum(catch_lift, np.maximum(0.0, 91.5 - l_sub))
 
         # 2) Crescent iris clarity: luminous amber-glass refraction across lower mid-iris ring.
         mid_ring = smoothstep(r_norm, 0.24, 0.42) * (1.0 - smoothstep(r_norm, 0.72, 0.90))
@@ -721,9 +721,14 @@ def enhance_catchlights(
             * s
         )
 
-        # 4) Fine iris fiber micro-clarity.
+        # 4) Fine iris fiber micro-clarity (taper positive boost near catchlight ceiling).
         iris_fine = np.clip(l_sub - cv2.GaussianBlur(l_sub, (0, 0), max(0.6, r_f * 0.14)), -8.0, 8.0)
         clarity_delta = iris_fine * 0.48 * s * (1.0 - 0.55 * spec_gate)
+        clarity_delta = np.where(
+            clarity_delta > 0.0,
+            clarity_delta * (1.0 - smoothstep(l_sub + catch_lift, 82.0, 91.5)),
+            clarity_delta,
+        )
 
         delta_l = (catch_lift + iris_glow + depth_lock + clarity_delta) * alpha
         new_l = np.clip(l_sub + delta_l, 0.0, 100.0)
