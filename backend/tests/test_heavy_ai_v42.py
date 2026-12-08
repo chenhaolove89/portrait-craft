@@ -600,7 +600,7 @@ def test_pipeline_and_preview_accept_relight_restore_and_face_restore_layers(
         ),
     )
     preset = resolve_preset(
-        "commercial_portrait",
+        "natural_family",
         adjustments=adjustments,
         create_psd=False,
         create_proof=False,
