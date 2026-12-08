@@ -115,16 +115,16 @@ class SessionIdentitiesRequest(BaseModel):
 
 class CullAnalyzeRequest(BaseModel):
     folder: str | None = Field(default=None, max_length=4096)
-    paths: list[str] | None = Field(default=None, max_length=2000)
+    paths: list[str] | None = Field(default=None, max_length=10000)
     recursive: bool = False
-    max_images: int | None = Field(default=None, ge=1, le=2000)
+    max_images: int | None = Field(default=None, ge=1, le=10000)
     async_mode: bool = False
 
 
 class CullApplyRequest(BaseModel):
     analyses: list[PhotoCullAnalysis] | None = Field(default=None, max_length=2000)
     folder: str | None = Field(default=None, max_length=4096)
-    paths: list[str] | None = Field(default=None, max_length=2000)
+    paths: list[str] | None = Field(default=None, max_length=10000)
     recursive: bool = False
     strategy: CullStrategy = "best_per_burst"
     current_culling: dict[str, CullingDecisionSnapshot] | None = None

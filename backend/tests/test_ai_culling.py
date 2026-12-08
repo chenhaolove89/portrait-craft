@@ -885,3 +885,71 @@ def test_source_preview_preserves_16bit_grayscale_tonality(tmp_path: Path) -> No
     mean_luma = float(np.mean(np.asarray(thumb)))
     assert 95.0 <= mean_luma <= 165.0
 
+
+def test_culling_16bit_tonality_concurrent_eye_crop_and_lossless_budget(tmp_path: Path) -> None:
+    import pytest
+
+    from portrait_craft.culling import ai_cull
+
+    gray16 = np.full((320, 480), 32768, dtype=np.uint16)
+    png16_path = tmp_path / "midtone_cull_16bit.png"
+    ok, encoded = cv2.imencode(".png", gray16)
+    assert ok
+    png16_path.write_bytes(encoded.tobytes())
+
+    decoded_rgb = ai_cull._read_bounded_raster_rgb(png16_path, max_edge=320)
+    assert max(decoded_rgb.size) == 320
+    assert 95.0 <= float(np.mean(np.asarray(decoded_rgb))) <= 165.0
+
+    # Concurrent 8x eye-crop requests on the same photo serialize/share source decode once
+    decode_calls = 0
+    orig_decode = ai_cull._decode_native_source_for_crop
+
+    async def tracked_decode(path: Path, *, darktable: object | None = None) -> Image.Image:
+        nonlocal decode_calls
+        decode_calls += 1
+        return await orig_decode(path, darktable=darktable)  # type: ignore[arg-type]
+
+    svc = SmartCullService(path_guard=PathGuard([tmp_path], [tmp_path]))
+    mp = pytest.MonkeyPatch()
+    mp.setattr(ai_cull, "_decode_native_source_for_crop", tracked_decode)
+    try:
+        async def _run_8_crops() -> list[bytes]:
+            return await asyncio.gather(
+                *[
+                    svc.render_eye_crop(
+                        str(png16_path),
+                        x=0.10 + i * 0.05,
+                        y=0.20,
+                        w=0.15,
+                        h=0.15,
+                        max_edge=128,
+                    )
+                    for i in range(8)
+                ]
+            )
+
+        crops = asyncio.run(_run_8_crops())
+        assert len(crops) == 8
+        assert decode_calls == 1
+        for raw in crops:
+            with Image.open(BytesIO(raw)) as out_im:
+                assert 95.0 <= float(np.mean(np.asarray(out_im))) <= 165.0
+
+        # Non-JPEG lossless rasters exceeding _MAX_LOSSLESS_SOURCE_PIXELS fail before decoding pixels
+        svc_fresh = SmartCullService(path_guard=PathGuard([tmp_path], [tmp_path]))
+        mp.setattr(ai_cull, "_MAX_LOSSLESS_SOURCE_PIXELS", 100_000)
+        with pytest.raises(ValueError, match="safe culling pixel limit"):
+            asyncio.run(
+                svc_fresh.render_eye_crop(
+                    str(png16_path),
+                    x=0.1,
+                    y=0.1,
+                    w=0.2,
+                    h=0.2,
+                    max_edge=128,
+                )
+            )
+    finally:
+        mp.undo()
+

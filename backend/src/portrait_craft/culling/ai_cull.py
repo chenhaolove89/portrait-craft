@@ -32,6 +32,7 @@ from portrait_craft.core.color import (
     _open_with_fallback,
     ensure_heif_registered,
 )
+from portrait_craft.core.precision import read_working_srgb
 from portrait_craft.core.security import PathGuard
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer, Landmarks, RGBImage
 
@@ -55,16 +56,19 @@ _NATURAL_NUM_RE = re.compile(r"(\d+)")
 
 # Bounded resolution / memory budgets for commercial high-megapixel & multi-face photos
 _MAX_SOURCE_IMAGE_PIXELS = 160_000_000
+_MAX_LOSSLESS_SOURCE_PIXELS = 50_000_000
 _MAX_RAW_FILE_BYTES = 256 * 1024 * 1024
 _MAX_RAW_PREVIEW_BYTES = 32 * 1024 * 1024
 _RAW_SCAN_CHUNK_BYTES = 1024 * 1024
 _MAX_CULL_WORK_EDGE = 3840
+_MAX_EYE_CROP_DECODE_EDGE = 6144
 _CULL_DETECTION_MAX_EDGE = 1600
 _CULL_TINY_FACE_MAX_EDGE = 2400
 _ROI_SHARPNESS_MAX_EDGE = 480
 _CENTER_FALLBACK_MAX_EDGE = 960
 _MAX_CROP_SOURCE_CACHE_ITEMS = 4
 _MAX_CROP_SOURCE_CACHE_PIXELS = 25_000_000
+_MAX_CROP_SOURCE_CACHE_BYTES = 96 * 1024 * 1024
 
 _ORIENTATION_TO_TRANSPOSE: dict[int, Image.Transpose] = {
     2: Image.Transpose.FLIP_LEFT_RIGHT,
@@ -453,17 +457,48 @@ def _resize_pil_max_edge(im: Image.Image, max_edge: int) -> Image.Image:
     return resized
 
 
+def _is_high_bit_depth_raster(path: Path, opened: Image.Image) -> bool:
+    """Detect >8-bit raster files (e.g. 16-bit grayscale/RGB PNG/TIFF) before lossy 8-bit conversion."""
+    if opened.mode in {"I", "I;16", "I;16L", "I;16B", "I;16N", "F"}:
+        return True
+    fmt = (opened.format or "").upper()
+    if fmt == "PNG":
+        with contextlib.suppress(OSError), path.open("rb") as fh:
+            hdr = fh.read(26)
+            if len(hdr) >= 26 and hdr[:8] == b"\x89PNG\r\n\x1a\n":
+                return hdr[24] > 8
+    elif fmt == "TIFF":
+        with contextlib.suppress(Exception), tifffile.TiffFile(path) as tif:
+            if tif.pages:
+                page0 = tif.pages[0]
+                page_dtype = getattr(page0, "dtype", None)
+                if getattr(page0, "bitspersample", 8) > 8 or getattr(page_dtype, "itemsize", 1) > 1:
+                    return True
+    return False
+
+
+def _enforce_raster_pixel_budget(pw: int, ph: int, fmt: str) -> None:
+    pixels = pw * ph
+    limit = _MAX_SOURCE_IMAGE_PIXELS if fmt in {"JPEG", "MPO"} else _MAX_LOSSLESS_SOURCE_PIXELS
+    if pixels > limit:
+        raise ValueError(
+            f"Image dimensions ({pw}x{ph}) exceed safe culling pixel limit ({limit:,} px)."
+        )
+
+
 def _read_bounded_raster_rgb(path: Path, *, max_edge: int = _MAX_CULL_WORK_EDGE) -> Image.Image:
-    """Decode raster images within strict pixel & working-resolution memory budgets."""
+    """Decode raster images within strict pixel, bit-depth, and working-resolution budgets."""
     ensure_heif_registered()
     try:
         with Image.open(path) as probe:
             pw, ph = probe.size
-            if pw * ph > _MAX_SOURCE_IMAGE_PIXELS:
-                raise ValueError(
-                    f"Image dimensions ({pw}x{ph}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
-                )
             fmt = (probe.format or "").upper()
+            _enforce_raster_pixel_budget(pw, ph, fmt)
+            if _is_high_bit_depth_raster(path, probe):
+                working = read_working_srgb(path)
+                if max(pw, ph) > max_edge:
+                    working = working.resized(max_edge)
+                return working.to_image()
             if fmt in {"JPEG", "MPO"} and max(pw, ph) > max_edge:
                 probe.draft("RGB", (max_edge, max_edge))
                 probe.load()
@@ -486,10 +521,12 @@ def _read_bounded_raster_rgb(path: Path, *, max_edge: int = _MAX_CULL_WORK_EDGE)
         opened = _open_with_fallback(path)
 
     ow, oh = opened.size
-    if ow * oh > _MAX_SOURCE_IMAGE_PIXELS:
-        raise ValueError(
-            f"Image dimensions ({ow}x{oh}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
-        )
+    _enforce_raster_pixel_budget(ow, oh, (opened.format or "").upper())
+    if _is_high_bit_depth_raster(path, opened):
+        working = read_working_srgb(path)
+        if max(ow, oh) > max_edge:
+            working = working.resized(max_edge)
+        return working.to_image()
     if max(ow, oh) > max_edge:
         icc = opened.info.get("icc_profile")
         exif_bytes = opened.info.get("exif")
@@ -1569,15 +1606,27 @@ def _crop_native_raster_region(
     w: float,
     h: float,
 ) -> Image.Image:
-    """Crop a native-resolution ROI before color conversion or downsampling."""
+    """Crop a bounded-resolution ROI before full-frame color conversion or output scaling."""
     ensure_heif_registered()
 
     def _crop_opened(opened: Image.Image) -> Image.Image:
         raw_w, raw_h = opened.size
-        if raw_w * raw_h > _MAX_SOURCE_IMAGE_PIXELS:
-            raise ValueError(
-                f"Image dimensions ({raw_w}x{raw_h}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
-            )
+        fmt = (opened.format or "").upper()
+        _enforce_raster_pixel_budget(raw_w, raw_h, fmt)
+        if _is_high_bit_depth_raster(path, opened):
+            working = read_working_srgb(path)
+            if max(raw_w, raw_h) > _MAX_EYE_CROP_DECODE_EDGE:
+                working = working.resized(_MAX_EYE_CROP_DECODE_EDGE)
+            rgb_img = working.to_image()
+            rw, rh = rgb_img.size
+            px0, py0, px1, py1 = _map_display_norm_box_to_raw_pixels(rw, rh, 1, x, y, w, h)
+            return rgb_img.crop((px0, py0, px1, py1))
+
+        if fmt in {"JPEG", "MPO"} and max(raw_w, raw_h) > _MAX_EYE_CROP_DECODE_EDGE:
+            opened.draft("RGB", (_MAX_EYE_CROP_DECODE_EDGE, _MAX_EYE_CROP_DECODE_EDGE))
+            opened.load()
+            raw_w, raw_h = opened.size
+
         exif = opened.getexif()
         orientation = int(exif.get(274, 1) or 1)
         icc = opened.info.get("icc_profile")
@@ -1632,22 +1681,26 @@ async def _decode_native_source_for_crop(
     *,
     darktable: DarktableAdapter | None = None,
 ) -> Image.Image:
-    """Decode full-resolution source PIL image (within safe pixel limits) for loupe cropping."""
+    """Decode bounded high-res source PIL image within safe pixel/depth budgets for loupe cropping."""
     ext = path.suffix.lower()
     if ext in _SUPPORTED_RAW:
         preview, _ = _extract_raw_preview_and_exif(path)
         if preview is not None and max(preview.size) >= 640:
-            return preview
+            return _resize_pil_max_edge(preview, _MAX_EYE_CROP_DECODE_EDGE)
         if darktable is not None and darktable.discover_cli() is not None:
             with TemporaryDirectory(prefix="portrait-craft-cull-raw-") as tmpdir:
                 out_tif = Path(tmpdir) / f"{path.stem}.tif"
                 developed = await darktable.develop_to_tiff(path, out_tif)
-                return await asyncio.to_thread(_read_bounded_raster_rgb, developed, max_edge=100_000)
+                return await asyncio.to_thread(
+                    _read_bounded_raster_rgb, developed, max_edge=_MAX_EYE_CROP_DECODE_EDGE
+                )
         if preview is not None:
-            return preview
+            return _resize_pil_max_edge(preview, _MAX_EYE_CROP_DECODE_EDGE)
         raise ValueError(f"Unable to decode RAW preview for {path.name}")
 
-    return await asyncio.to_thread(_read_bounded_raster_rgb, path, max_edge=100_000)
+    return await asyncio.to_thread(
+        _read_bounded_raster_rgb, path, max_edge=_MAX_EYE_CROP_DECODE_EDGE
+    )
 
 
 class SmartCullService:
@@ -1665,14 +1718,29 @@ class SmartCullService:
         self._injected_analyzer = face_analyzer
         self._analyzer_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._crop_decode_locks: dict[int, asyncio.Lock] = {}
         self._jobs_lock = threading.Lock()
         self._analysis_cache: OrderedDict[tuple[str, int, int], tuple[PhotoCullAnalysis, _VisualSignature]] = (
             OrderedDict()
         )
         self._crop_source_cache: OrderedDict[tuple[str, int, int], Image.Image] = OrderedDict()
+        self._crop_source_cache_bytes = 0
         self._eye_crop_cache: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
         self._jobs: dict[str, CullAnalyzeJobStatus] = {}
         self._background_tasks: set[asyncio.Task[None]] = set()
+
+    def _get_crop_decode_lock(self) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        with self._cache_lock:
+            lock = self._crop_decode_locks.get(loop_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._crop_decode_locks[loop_id] = lock
+                if len(self._crop_decode_locks) > 16:
+                    oldest_key = next(iter(self._crop_decode_locks))
+                    if oldest_key != loop_id:
+                        self._crop_decode_locks.pop(oldest_key, None)
+            return lock
 
     def _get_face_analyzer(self) -> FaceAnalyzer:
         if self._injected_analyzer is not None:
@@ -1970,6 +2038,26 @@ class SmartCullService:
             )
             return _finalize_crop_bytes(img.crop((px0, py0, px1, py1)), max_edge, fmt)
 
+        def _store_crop_source(img: Image.Image) -> None:
+            est_bytes = img.size[0] * img.size[1] * 3
+            if est_bytes > _MAX_CROP_SOURCE_CACHE_BYTES:
+                return
+            with self._cache_lock:
+                prev = self._crop_source_cache.pop(src_key, None)
+                if prev is not None:
+                    self._crop_source_cache_bytes -= prev.size[0] * prev.size[1] * 3
+                self._crop_source_cache[src_key] = img
+                self._crop_source_cache_bytes += est_bytes
+                self._crop_source_cache.move_to_end(src_key)
+                while (
+                    len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS
+                    or self._crop_source_cache_bytes > _MAX_CROP_SOURCE_CACHE_BYTES
+                ):
+                    _, evicted = self._crop_source_cache.popitem(last=False)
+                    self._crop_source_cache_bytes = max(
+                        0, self._crop_source_cache_bytes - evicted.size[0] * evicted.size[1] * 3
+                    )
+
         src_key = (str(resolved), stat.st_mtime_ns, stat.st_size)
         with self._cache_lock:
             source_img = self._crop_source_cache.get(src_key)
@@ -1979,42 +2067,42 @@ class SmartCullService:
         if source_img is not None:
             encoded = await asyncio.to_thread(_crop_and_encode_pil, source_img)
         else:
-            is_raw = resolved.suffix.lower() in _SUPPORTED_RAW
-            if not is_raw:
-                # Inspect native raster dimensions first: cache modest photos (<=25MP), direct-crop huge photos
-                probe_pixels: int | None = None
-                ensure_heif_registered()
-                with contextlib.suppress(Exception), Image.open(resolved) as probe:
-                    pw, ph = probe.size
-                    if pw * ph > _MAX_SOURCE_IMAGE_PIXELS:
-                        raise ValueError(
-                            f"Image dimensions ({pw}x{ph}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
-                        )
-                    probe_pixels = pw * ph
-
-                if probe_pixels is not None and probe_pixels <= _MAX_CROP_SOURCE_CACHE_PIXELS:
-                    native_img = await _decode_native_source_for_crop(resolved, darktable=self.darktable)
-                    with self._cache_lock:
-                        self._crop_source_cache[src_key] = native_img
+            # Serialize miss decoding (prevent N concurrent requests from decoding N huge rasters)
+            async with self._get_crop_decode_lock():
+                with self._cache_lock:
+                    source_img = self._crop_source_cache.get(src_key)
+                    if source_img is not None:
                         self._crop_source_cache.move_to_end(src_key)
-                        while len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS:
-                            self._crop_source_cache.popitem(last=False)
+
+                if source_img is not None:
+                    encoded = await asyncio.to_thread(_crop_and_encode_pil, source_img)
+                elif resolved.suffix.lower() in _SUPPORTED_RAW:
+                    native_img = await _decode_native_source_for_crop(
+                        resolved, darktable=self.darktable
+                    )
+                    if native_img.size[0] * native_img.size[1] <= _MAX_CROP_SOURCE_CACHE_PIXELS:
+                        _store_crop_source(native_img)
                     encoded = await asyncio.to_thread(_crop_and_encode_pil, native_img)
                 else:
-                    def _direct_crop() -> bytes:
-                        region = _crop_native_raster_region(resolved, x, y, w, h)
-                        return _finalize_crop_bytes(region, max_edge, fmt)
+                    probe_pixels: int | None = None
+                    ensure_heif_registered()
+                    with contextlib.suppress(OSError, UnidentifiedImageError), Image.open(resolved) as probe:
+                        pw, ph = probe.size
+                        _enforce_raster_pixel_budget(pw, ph, (probe.format or "").upper())
+                        probe_pixels = pw * ph
 
-                    encoded = await asyncio.to_thread(_direct_crop)
-            else:
-                native_img = await _decode_native_source_for_crop(resolved, darktable=self.darktable)
-                if native_img.size[0] * native_img.size[1] <= _MAX_CROP_SOURCE_CACHE_PIXELS:
-                    with self._cache_lock:
-                        self._crop_source_cache[src_key] = native_img
-                        self._crop_source_cache.move_to_end(src_key)
-                        while len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS:
-                            self._crop_source_cache.popitem(last=False)
-                encoded = await asyncio.to_thread(_crop_and_encode_pil, native_img)
+                    if probe_pixels is not None and probe_pixels <= _MAX_CROP_SOURCE_CACHE_PIXELS:
+                        native_img = await _decode_native_source_for_crop(
+                            resolved, darktable=self.darktable
+                        )
+                        _store_crop_source(native_img)
+                        encoded = await asyncio.to_thread(_crop_and_encode_pil, native_img)
+                    else:
+                        def _direct_crop() -> bytes:
+                            region = _crop_native_raster_region(resolved, x, y, w, h)
+                            return _finalize_crop_bytes(region, max_edge, fmt)
+
+                        encoded = await asyncio.to_thread(_direct_crop)
 
         with self._cache_lock:
             self._eye_crop_cache[crop_key] = encoded

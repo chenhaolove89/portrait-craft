@@ -950,7 +950,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setEditorFeedback(null);
     try {
       const report = await analyzeCulling({
-        paths: images.map((img) => img.path),
+        ...(importScope === "folder" && inputDir
+          ? { folder: inputDir, recursive }
+          : { paths: images.map((img) => img.path) }),
         signal: controller.signal,
         onProgress: (progress) => setAiProgress(progress),
       });
@@ -977,7 +979,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         setAiProgress(null);
       }
     }
-  }, [aiAnalyzing, images, previewSource]);
+  }, [aiAnalyzing, images, importScope, inputDir, previewSource, recursive]);
 
   const handleApplyAiStrategy = useCallback(async () => {
     const currentImagePaths = new Set((images ?? []).map((img) => img.path));

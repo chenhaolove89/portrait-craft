@@ -404,7 +404,9 @@ export async function analyzeCulling(options: AnalyzeCullingOptions): Promise<Cu
   return status.report;
 }
 
-export function applyCullingStrategy(params: {
+export const MAX_CULL_APPLY_BATCH = 2000;
+
+export async function applyCullingStrategy(params: {
   analyses?: PhotoCullAnalysis[];
   folder?: string;
   paths?: string[];
@@ -414,6 +416,38 @@ export function applyCullingStrategy(params: {
   scoreThreshold?: number;
   overwriteManual?: boolean;
 }): Promise<CullApplyResponse> {
+  if (params.analyses && params.analyses.length > MAX_CULL_APPLY_BATCH) {
+    const merged: CullApplyResponse = {
+      strategy: params.strategy,
+      updated: {},
+      previous_snapshot: {},
+      applied_count: 0,
+      kept_count: 0,
+      rejected_count: 0,
+    };
+    for (let offset = 0; offset < params.analyses.length; offset += MAX_CULL_APPLY_BATCH) {
+      const batch = params.analyses.slice(offset, offset + MAX_CULL_APPLY_BATCH);
+      const batchCulling: Record<string, CullingDecisionSnapshot> | undefined = params.currentCulling
+        ? Object.fromEntries(
+            batch
+              .map((item) => [item.path, params.currentCulling?.[item.path]] as const)
+              .filter((entry): entry is [string, CullingDecisionSnapshot] => Boolean(entry[1])),
+          )
+        : undefined;
+      const partial = await applyCullingStrategy({
+        ...params,
+        analyses: batch,
+        currentCulling: batchCulling,
+      });
+      Object.assign(merged.updated, partial.updated);
+      Object.assign(merged.previous_snapshot, partial.previous_snapshot);
+      merged.applied_count += partial.applied_count;
+      merged.kept_count += partial.kept_count;
+      merged.rejected_count += partial.rejected_count;
+    }
+    return merged;
+  }
+
   return requestJson<CullApplyResponse>("/api/culling/apply", {
     method: "POST",
     body: JSON.stringify({
