@@ -262,6 +262,20 @@ export function resolveVisibleLibraryTarget(
   return visiblePaths.includes(previewSource) ? previewSource : visiblePaths[0];
 }
 
+export function resolveCullAnalyzeTarget(params: {
+  importScope: "folder" | "paths";
+  inspectionFolder?: string | null;
+  inputDir?: string;
+  recursive: boolean;
+  paths: readonly string[];
+}): { folder: string; recursive: boolean } | { paths: string[] } {
+  const folder = params.inspectionFolder || params.inputDir || "";
+  if (params.importScope === "folder" && folder) {
+    return { folder, recursive: params.recursive };
+  }
+  return { paths: [...params.paths] };
+}
+
 function sliceWindowContaining<T extends { path: string }>(
   items: readonly T[],
   targetPath: string,

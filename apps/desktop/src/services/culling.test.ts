@@ -11,6 +11,7 @@ import {
   mergeUndoSnapshot,
   reconcilePendingAiDecisions,
   resolveBurstCompareCandidates,
+  resolveCullAnalyzeTarget,
   resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
@@ -426,5 +427,25 @@ describe("photo culling", () => {
     expect(reconciled.skippedConcurrentCount).toBe(1);
     expect(reconciled.safeUpdates).toEqual({ "p2.jpg": { flag: "keep", rating: 4 } });
     expect(reconciled.safePrevious).toEqual({ "p2.jpg": { flag: "none", rating: 0 } });
+
+    // 6. Culling analysis target prefers the active inspection folder (e.g. after tether redirect)
+    expect(
+      resolveCullAnalyzeTarget({
+        importScope: "folder",
+        inspectionFolder: "D:\\Tether\\SessionB",
+        inputDir: "D:\\Imports\\ShootA",
+        recursive: false,
+        paths: ["D:\\Tether\\SessionB\\cap_1.jpg"],
+      }),
+    ).toEqual({ folder: "D:\\Tether\\SessionB", recursive: false });
+    expect(
+      resolveCullAnalyzeTarget({
+        importScope: "paths",
+        inspectionFolder: "D:\\Imports\\ShootA",
+        inputDir: "D:\\Imports\\ShootA",
+        recursive: true,
+        paths: ["D:\\Imports\\ShootA\\one.jpg"],
+      }),
+    ).toEqual({ paths: ["D:\\Imports\\ShootA\\one.jpg"] });
   });
 });

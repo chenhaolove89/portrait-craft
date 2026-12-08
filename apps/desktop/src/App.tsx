@@ -50,6 +50,7 @@ import {
   mergePathsIntoBurstGroup,
   mergeUndoSnapshot,
   reconcilePendingAiDecisions,
+  resolveCullAnalyzeTarget,
   resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
@@ -950,9 +951,13 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setEditorFeedback(null);
     try {
       const report = await analyzeCulling({
-        ...(importScope === "folder" && inputDir
-          ? { folder: inputDir, recursive }
-          : { paths: images.map((img) => img.path) }),
+        ...resolveCullAnalyzeTarget({
+          importScope,
+          inspectionFolder: inspection?.folder,
+          inputDir,
+          recursive,
+          paths: images.map((img) => img.path),
+        }),
         signal: controller.signal,
         onProgress: (progress) => setAiProgress(progress),
       });
@@ -979,7 +984,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         setAiProgress(null);
       }
     }
-  }, [aiAnalyzing, images, importScope, inputDir, previewSource, recursive]);
+  }, [aiAnalyzing, images, importScope, inputDir, inspection?.folder, previewSource, recursive]);
 
   const handleApplyAiStrategy = useCallback(async () => {
     const currentImagePaths = new Set((images ?? []).map((img) => img.path));
@@ -1485,6 +1490,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (requestId !== inspectionVersion.current) return;
       setImportScope("folder");
       setImportedPaths([]);
+      setInputDir(result.folder);
+      setRecursive(false);
+      setCullReport((current) => (current && current.target !== result.folder ? null : current));
       setInspection(result);
       setPreviewPath(capture.imported_path);
       discardPreview();
@@ -1503,6 +1511,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         if (requestId === inspectionVersion.current) {
           setImportScope("folder");
           setImportedPaths([]);
+          setInputDir(result.folder);
+          setRecursive(false);
+          setCullReport((current) => (current && current.target !== result.folder ? null : current));
           setInspection(result);
         }
       }).catch(() => {
