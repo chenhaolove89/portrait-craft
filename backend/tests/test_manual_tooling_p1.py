@@ -226,18 +226,23 @@ def test_protect_brush_blocks_ai_skin_whitening_and_blemish_edits() -> None:
     summary = engine.summarize([face], src_arr.shape, provider="local")
 
     # Strong whitening + smoothing + blemish removal without protect brush alters the cheek spot
-    base_preset = get_preset("commercial_portrait").model_copy(deep=True)
+    base_preset = get_preset("studio_portrait").model_copy(deep=True)
     base_preset.strengths = base_preset.strengths.model_copy(
         update={
             "skin_smoothing": 0.9,
             "blemish_removal": 0.95,
             "skin_whitening": 0.9,
             "skin_tone_unify": 0.9,
+            "body_skin_smoothing": 0.0,
+            "body_skin_evenness": 0.0,
+            "underarm_cleanup": 0.0,
+            "clothing_dewrinkle": 0.0,
+            "body_skin_tone": 0.0,
             "allow_face_reshape": False,
         }
     )
     unprotected = np.asarray(
-        engine.retouch(Image.fromarray(src_arr), base_preset, summary, faces=[face]).image,
+        engine.retouch(Image.fromarray(src_arr), base_preset, summary, faces=[face], bodies=[]).image,
         dtype=np.float32,
     )
     unprotected_delta = float(np.mean(np.abs(unprotected[by - 4 : by + 5, bx - 4 : bx + 5] - src_arr[by - 4 : by + 5, bx - 4 : bx + 5])))
@@ -257,6 +262,7 @@ def test_protect_brush_blocks_ai_skin_whitening_and_blemish_edits() -> None:
             protected_preset,
             summary,
             faces=[face],
+            bodies=[],
             mask_preview=("protect", mask_canvas),
         ).image,
         dtype=np.float32,
