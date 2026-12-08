@@ -1,12 +1,27 @@
 import type {
   BrushStroke,
+  LinearGradientMask,
   LocalAdjustment,
+  LocalMaskType,
   LocalToneAdjustments,
+  RadialGradientMask,
   SourcePoint,
 } from "../types/api";
 
 const TONE_DEFAULTS: LocalToneAdjustments = {
   exposure: 0, contrast: 0, highlights: 0, shadows: 0, temperature: 0, tint: 0, saturation: 0,
+};
+
+export const DEFAULT_LINEAR_GRADIENT: LinearGradientMask = {
+  start: [0.5, 0.15],
+  end: [0.5, 0.65],
+};
+
+export const DEFAULT_RADIAL_GRADIENT: RadialGradientMask = {
+  center: [0.5, 0.45],
+  radii: [0.28, 0.35],
+  angle: 0,
+  feather: 0.5,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,6 +54,35 @@ function normalizeStroke(value: unknown): BrushStroke | null {
   };
 }
 
+function normalizeLinearGradient(value: unknown): LinearGradientMask {
+  if (!isRecord(value)) return { start: [...DEFAULT_LINEAR_GRADIENT.start], end: [...DEFAULT_LINEAR_GRADIENT.end] };
+  return {
+    start: isPoint(value.start) ? [value.start[0], value.start[1]] : [...DEFAULT_LINEAR_GRADIENT.start],
+    end: isPoint(value.end) ? [value.end[0], value.end[1]] : [...DEFAULT_LINEAR_GRADIENT.end],
+  };
+}
+
+function normalizeRadialGradient(value: unknown): RadialGradientMask {
+  if (!isRecord(value)) {
+    return {
+      center: [...DEFAULT_RADIAL_GRADIENT.center],
+      radii: [...DEFAULT_RADIAL_GRADIENT.radii],
+      angle: DEFAULT_RADIAL_GRADIENT.angle,
+      feather: DEFAULT_RADIAL_GRADIENT.feather,
+    };
+  }
+  const rawRadii = Array.isArray(value.radii) && value.radii.length === 2 ? value.radii : DEFAULT_RADIAL_GRADIENT.radii;
+  return {
+    center: isPoint(value.center) ? [value.center[0], value.center[1]] : [...DEFAULT_RADIAL_GRADIENT.center],
+    radii: [
+      bounded(rawRadii[0], DEFAULT_RADIAL_GRADIENT.radii[0], 0.01, 2),
+      bounded(rawRadii[1], DEFAULT_RADIAL_GRADIENT.radii[1], 0.01, 2),
+    ],
+    angle: bounded(value.angle, 0, -180, 180),
+    feather: bounded(value.feather, 0.5, 0, 1),
+  };
+}
+
 export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
@@ -47,12 +91,18 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
       !/^[A-Za-z0-9_-]{1,64}$/.test(candidate.id) || seen.has(candidate.id)) return [];
     seen.add(candidate.id);
     const adjustments = isRecord(candidate.adjustments) ? candidate.adjustments : {};
+    const maskType: LocalMaskType =
+      candidate.mask_type === "linear_gradient" || candidate.mask_type === "radial_gradient"
+        ? candidate.mask_type
+        : "brush";
     return [{
       id: candidate.id,
       name: typeof candidate.name === "string" && candidate.name.trim()
         ? candidate.name.slice(0, 80) : "Local adjustment",
       visible: candidate.visible !== false,
       opacity: bounded(candidate.opacity, 1, 0, 1),
+      mask_type: maskType,
+      invert: candidate.invert === true,
       adjustments: {
         exposure: bounded(adjustments.exposure, 0, -4, 4),
         contrast: bounded(adjustments.contrast, 0, -1, 1),
@@ -65,14 +115,65 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
       strokes: Array.isArray(candidate.strokes)
         ? candidate.strokes.map(normalizeStroke).filter((stroke): stroke is BrushStroke => !!stroke).slice(0, 64)
         : [],
+      linear_gradient: maskType === "linear_gradient" || candidate.linear_gradient
+        ? normalizeLinearGradient(candidate.linear_gradient)
+        : null,
+      radial_gradient: maskType === "radial_gradient" || candidate.radial_gradient
+        ? normalizeRadialGradient(candidate.radial_gradient)
+        : null,
     }];
   }).slice(0, 8);
 }
 
-export function createLocalLayer(id: string, index: number): LocalAdjustment {
+export function createLocalLayer(
+  id: string,
+  index: number,
+  maskType: LocalMaskType = "brush",
+): LocalAdjustment {
+  if (maskType === "linear_gradient") {
+    return {
+      id,
+      name: `线性渐变 ${index + 1}`,
+      visible: true,
+      opacity: 1,
+      mask_type: "linear_gradient",
+      invert: false,
+      adjustments: { ...TONE_DEFAULTS, exposure: -0.45 },
+      strokes: [],
+      linear_gradient: { start: [...DEFAULT_LINEAR_GRADIENT.start], end: [...DEFAULT_LINEAR_GRADIENT.end] },
+      radial_gradient: null,
+    };
+  }
+  if (maskType === "radial_gradient") {
+    return {
+      id,
+      name: `径向渐变 ${index + 1}`,
+      visible: true,
+      opacity: 1,
+      mask_type: "radial_gradient",
+      invert: false,
+      adjustments: { ...TONE_DEFAULTS, exposure: 0.4 },
+      strokes: [],
+      linear_gradient: null,
+      radial_gradient: {
+        center: [...DEFAULT_RADIAL_GRADIENT.center],
+        radii: [...DEFAULT_RADIAL_GRADIENT.radii],
+        angle: DEFAULT_RADIAL_GRADIENT.angle,
+        feather: DEFAULT_RADIAL_GRADIENT.feather,
+      },
+    };
+  }
   return {
-    id, name: `Local ${index + 1}`, visible: true, opacity: 1,
-    adjustments: { ...TONE_DEFAULTS, exposure: 0.5 }, strokes: [],
+    id,
+    name: `Local ${index + 1}`,
+    visible: true,
+    opacity: 1,
+    mask_type: "brush",
+    invert: false,
+    adjustments: { ...TONE_DEFAULTS, exposure: 0.5 },
+    strokes: [],
+    linear_gradient: null,
+    radial_gradient: null,
   };
 }
 
@@ -139,8 +240,10 @@ export function resolveBrushCanvasActive(params: {
   localActive: boolean;
   localLayerVisible: boolean;
   localStrokeCount: number;
+  localMaskType?: LocalMaskType;
 }): boolean {
   if (params.panKeyActive || params.isPanning) return false;
   if (params.repairActive) return params.canRepair;
+  if (params.localMaskType && params.localMaskType !== "brush") return false;
   return params.localActive && params.localLayerVisible && params.localStrokeCount < 64;
 }

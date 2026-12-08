@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { brushDisplaySize, frameGeometry, toFramedPoint, toSourcePoint } from "./framing";
+import {
+  brushDisplaySize,
+  frameGeometry,
+  frameTransform,
+  resolveNormalizedCropBox,
+  toFramedPoint,
+  toSourcePoint,
+} from "./framing";
 import type { Framing, SourcePoint } from "../types/api";
 
 const source: [number, number] = [800, 600];
@@ -15,6 +22,29 @@ describe("source-space brush framing", () => {
           expect(toSourcePoint(framed, source, framing)[1]).toBeCloseTo(point[1], 10);
         }
       }
+    }
+  });
+
+  it("round-trips points through vertical flip, straighten angle, perspective warp, and free crop_box", () => {
+    const framing: Framing = {
+      rotation: 90,
+      flip_horizontal: true,
+      flip_vertical: true,
+      straighten_angle: 14.5,
+      perspective_horizontal: 28,
+      perspective_vertical: -32,
+      aspect_ratio: "free",
+      crop_box: [0.12, 0.14, 0.88, 0.9],
+    };
+    const transform = frameTransform(source, framing);
+    expect(transform.hasWarp).toBe(true);
+    expect(transform.cropWidth).toBeGreaterThan(50);
+    expect(resolveNormalizedCropBox(source, framing)).toEqual([0.12, 0.14, 0.88, 0.9]);
+    for (const point of [[0.42, 0.48], [0.55, 0.61]] as SourcePoint[]) {
+      const framed = toFramedPoint(point, source, framing);
+      const back = toSourcePoint(framed, source, framing);
+      expect(back[0]).toBeCloseTo(point[0], 3);
+      expect(back[1]).toBeCloseTo(point[1], 3);
     }
   });
 

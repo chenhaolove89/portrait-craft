@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -59,7 +59,13 @@ from portrait_craft.core.precision import (
 from portrait_craft.core.presets import get_preset
 from portrait_craft.core.presets import list_presets as core_list_presets
 from portrait_craft.core.security import PathGuard, PathSecurityError, is_network_or_device_path
-from portrait_craft.retouch.adjustments import apply_adjustments, apply_adjustments_float
+from portrait_craft.retouch.adjustments import (
+    apply_adjustments,
+    apply_adjustments_float,
+    apply_vignette,
+    estimate_atmospheric_light,
+    solve_white_balance_for_patch,
+)
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
     apply_body_retouch,
@@ -81,6 +87,8 @@ from portrait_craft.retouch.identity import (
     remap_session_tone_targets,
 )
 from portrait_craft.retouch.lighting import estimate_background_luma
+from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
+from portrait_craft.retouch.local_masks import layer_has_active_mask
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.pose import BodyPose, associate_bodies_to_faces
 from portrait_craft.retouch.skin_tone import (
@@ -290,16 +298,26 @@ def build_facial_detail_proof(
 
 
 def _local_layers(preset: PresetConfig) -> list[LayerPlan]:
-    return [
-        LayerPlan(
-            name=layer.name,
-            kind="local_adjustment",
-            opacity=layer.opacity,
-            notes=f"{len(layer.strokes)} source-space brush strokes with feather and flow",
+    plans: list[LayerPlan] = []
+    for layer in preset.adjustments.local_adjustments:
+        if not layer_has_active_mask(layer):
+            continue
+        inv_tag = " (inverted)" if layer.invert else ""
+        if layer.mask_type == "linear_gradient":
+            notes = f"Source-space linear gradient mask{inv_tag}"
+        elif layer.mask_type == "radial_gradient":
+            notes = f"Source-space radial gradient mask{inv_tag}"
+        else:
+            notes = f"{len(layer.strokes)} source-space brush strokes with feather and flow{inv_tag}"
+        plans.append(
+            LayerPlan(
+                name=layer.name,
+                kind="local_adjustment",
+                opacity=layer.opacity,
+                notes=notes,
+            )
         )
-        for layer in preset.adjustments.local_adjustments
-        if layer.visible and layer.strokes
-    ]
+    return plans
 
 
 def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
@@ -391,6 +409,7 @@ class _PreviewCacheEntry:
     clothing_geometry_key: tuple[Any, ...] | None = None
     pre_subject_matte: NDArray[np.float32] | None = None
     pre_clothing_matte: SemanticMatte | None = None
+    atmospheric_light: tuple[float, float, float] | None = None
 
 
 @dataclass(slots=True)
@@ -415,6 +434,7 @@ class _FullResCacheEntry:
     pre_subject_matte: NDArray[np.float32] | None = None
     pre_clothing_matte: SemanticMatte | None = None
     body_skin_small: NDArray[np.float32] | None = None
+    atmospheric_light: tuple[float, float, float] | None = None
 
 
 def _compute_face_metrics(array: RGBImage, faces: list[AnalyzedFace]) -> list[SkinToneMetrics]:
@@ -524,10 +544,16 @@ def _roi_halo_pixels(preset: PresetConfig, source_size: tuple[int, int]) -> int:
         halo = max(halo, int(math.ceil(radius * 3.5)) + 8)
     if detail.sharpening > 0 or detail.noise_reduction > 0:
         halo = max(halo, 16)
-    return min(320, halo)
+    if abs(preset.adjustments.dehaze) > 1e-4:
+        halo = max(halo, min(80, max(24, int(math.ceil(min(w, h) * 0.02)))))
+    if preset.adjustments.liquify_strokes:
+        halo = max(halo, estimate_liquify_roi_halo(preset.adjustments.liquify_strokes, source_size))
+    return min(480, halo)
 
 
 def _geometry_is_active(preset: PresetConfig) -> bool:
+    if preset.adjustments.liquify_strokes:
+        return True
     if preset.child_safe:
         return False
     strengths_list = [
@@ -575,6 +601,14 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         )
         for edit in preset.face_edits
     )
+    manual_liquify = tuple(
+        (st.mode, st.radius, st.strength, tuple(st.points))
+        for st in preset.adjustments.liquify_strokes
+    )
+    manual_freeze = tuple(
+        (st.mode, st.size, st.feather, st.flow, tuple(st.points))
+        for st in preset.adjustments.liquify_freeze_strokes
+    )
     return (
         preset.child_safe,
         s.allow_liquify,
@@ -592,6 +626,8 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         s.leg_slim,
         s.leg_length,
         face_warps,
+        manual_liquify,
+        manual_freeze,
     )
 
 
@@ -965,6 +1001,9 @@ class RetouchPipeline:
         else:
             pre_clothing = None
 
+        if abs(preset.adjustments.dehaze) > 1e-4 and entry.atmospheric_light is None:
+            entry.atmospheric_light = estimate_atmospheric_light(before.rgb)
+
         edited, _ = await self._render_precision(
             self.local_compute,
             before,
@@ -977,6 +1016,8 @@ class RetouchPipeline:
             clothing_matte_fn=cached_clothing_matte if clothing_results is not None else None,
             precomputed_subject_matte=pre_subject,
             precomputed_clothing_matte=pre_clothing,
+            atmospheric_light=entry.atmospheric_light,
+            apply_post_crop_vignette=False,
         )
         stat = source.stat()
         preset_sig = preset.model_dump_json()
@@ -1027,9 +1068,19 @@ class RetouchPipeline:
                     )
                 )
         diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
+        framed_after = edited.framed(frame)
+        if abs(preset.adjustments.vignette_amount) > 1e-4:
+            framed_after = WorkingImage(
+                apply_vignette(
+                    framed_after.rgb,
+                    preset.adjustments,
+                    full_size=framed_after.size,
+                    origin=(0, 0),
+                )
+            )
         return PreviewRender(
             before=framed_before,
-            after=edited.framed(frame).to_image(),
+            after=framed_after.to_image(),
             faces=faces.faces_detected,
             face_regions=regions,
             bodies=faces.bodies_detected,
@@ -1245,8 +1296,13 @@ class RetouchPipeline:
             tuple((e.face_index, e.overrides.model_dump_json()) for e in preset.face_edits),
             preset.adjustments.facial_details.model_dump_json(),
             preset.adjustments.mask_corrections.model_dump_json(),
+            tuple((st.mode, st.radius, st.strength, tuple(st.points)) for st in preset.adjustments.liquify_strokes),
+            tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in preset.adjustments.liquify_freeze_strokes),
         )
         lut = self._selected_lut(preset)
+        if abs(preset.adjustments.dehaze) > 1e-4 and entry.atmospheric_light is None:
+            entry.atmospheric_light = estimate_atmospheric_light(entry.before.rgb)
+        airlight = entry.atmospheric_light
         source_stats: ReinhardSourceStats | None = None
         if (
             color_match is not None
@@ -1267,6 +1323,8 @@ class RetouchPipeline:
                     preset,
                     fit_entry.face_summary,
                     analyzed_faces=fit_entry.analyzed_faces,
+                    atmospheric_light=airlight,
+                    apply_post_crop_vignette=False,
                 )
                 whole_view = fit_edited.to_image()
                 with self._preview_cache_lock:
@@ -1345,6 +1403,8 @@ class RetouchPipeline:
                     lut=lut,
                     reference_size=native_size,
                     origin=(bx0, by0),
+                    atmospheric_light=airlight,
+                    apply_post_crop_vignette=False,
                 )
             )
             if color_match is not None and color_match.settings.strength > 0:
@@ -1414,8 +1474,20 @@ class RetouchPipeline:
             np.ascontiguousarray(adjusted.rgb[sy0 - cy0:sy1 - cy0, sx0 - cx0:sx1 - cx0]),
         )
         inner_before = WorkingImage(np.ascontiguousarray(entry.before.rgb[sy0:sy1, sx0:sx1]))
-        framed_after_img = inner_after.framed_oriented_only(frame).to_image()
-        framed_before_img = inner_before.framed_oriented_only(frame).to_image()
+        framed_after = inner_after.framed_roi(frame, (fx0, fy0, fx1, fy1), (sx0, sy0, sx1, sy1))
+        if abs(preset.adjustments.vignette_amount) > 1e-4:
+            framed_after = WorkingImage(
+                apply_vignette(
+                    framed_after.rgb,
+                    preset.adjustments,
+                    full_size=framed_size,
+                    origin=(fx0, fy0),
+                )
+            )
+        framed_after_img = framed_after.to_image()
+        framed_before_img = inner_before.framed_roi(
+            frame, (fx0, fy0, fx1, fy1), (sx0, sy0, sx1, sy1),
+        ).to_image()
 
         regions: list[PreviewFaceRegion] = []
         fw, fh = framed_size
@@ -1478,6 +1550,20 @@ class RetouchPipeline:
                     notes="Global and masked color adjustments with image detail controls",
                 ),
             ]
+        if abs(preset.adjustments.vignette_amount) > 1e-4:
+            layers = [
+                *layers,
+                LayerPlan(
+                    name="Post-Crop Vignette",
+                    kind="color_grade",
+                    opacity=round(abs(preset.adjustments.vignette_amount) / 100.0, 2),
+                    notes=(
+                        f"amount={preset.adjustments.vignette_amount:g}, "
+                        f"midpoint={preset.adjustments.vignette_midpoint:g}, "
+                        f"feather={preset.adjustments.vignette_feather:g}"
+                    ),
+                ),
+            ]
         return adjusted, [*layers, *_semantic_layers(preset), *_local_layers(preset)]
 
     async def _render_precision(
@@ -1497,6 +1583,8 @@ class RetouchPipeline:
         precomputed_subject_matte: NDArray[np.float32] | None = None,
         precomputed_clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
+        atmospheric_light: tuple[float, float, float] | None = None,
+        apply_post_crop_vignette: bool = True,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
@@ -1535,6 +1623,8 @@ class RetouchPipeline:
                     subject_matte,
                     clothing_matte=clothing_matte,
                     lut=lut,
+                    atmospheric_light=atmospheric_light,
+                    apply_post_crop_vignette=apply_post_crop_vignette,
                 )
             )
             adjustments_changed = adjusted.rgb is not graded.rgb
@@ -1562,6 +1652,8 @@ class RetouchPipeline:
                 subject_matte,
                 clothing_matte=clothing_matte,
                 lut=lut,
+                atmospheric_light=atmospheric_light,
+                apply_post_crop_vignette=apply_post_crop_vignette,
             )
             adjusted = base.apply_8bit_edit(view, adjusted_view)
             adjustments_changed = adjusted_view is not graded_view
@@ -1574,7 +1666,68 @@ class RetouchPipeline:
                     notes="Floating-point global and masked color/detail adjustments",
                 ),
             ]
+        if abs(preset.adjustments.vignette_amount) > 1e-4:
+            layers = [
+                *layers,
+                LayerPlan(
+                    name="Post-Crop Vignette",
+                    kind="color_grade",
+                    opacity=round(abs(preset.adjustments.vignette_amount) / 100.0, 2),
+                    notes=(
+                        f"amount={preset.adjustments.vignette_amount:g}, "
+                        f"midpoint={preset.adjustments.vignette_midpoint:g}, "
+                        f"feather={preset.adjustments.vignette_feather:g}"
+                    ),
+                ),
+            ]
         return adjusted, [*layers, *_semantic_layers(preset), *_local_layers(preset)]
+
+    async def sample_white_balance(
+        self,
+        path: str,
+        preset: PresetConfig,
+        point: tuple[float, float],
+        *,
+        space: Literal["source", "framed"] = "source",
+    ) -> dict[str, Any]:
+        """Sample a small patch at `point` and solve neutral (temperature, tint) offsets."""
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        entry = await self._get_or_build_preview_entry(source)
+        if space == "framed":
+            frame = Frame.create(entry.before.size, preset.adjustments.framing)
+            nx, ny = frame.framed_to_source_norm(point[0], point[1])
+        else:
+            nx = max(0.0, min(1.0, float(point[0])))
+            ny = max(0.0, min(1.0, float(point[1])))
+
+        w, h = entry.before.size
+        px = round(nx * max(1, w - 1))
+        py = round(ny * max(1, h - 1))
+        radius = max(2, min(12, round(min(w, h) * 0.005)))
+        x0, x1 = max(0, px - radius), min(w, px + radius + 1)
+        y0, y1 = max(0, py - radius), min(h, py + radius + 1)
+
+        if preset.look == "vivid":
+            from portrait_craft.retouch.look import apply_vivid_grade_float
+
+            matte = self.local_compute.subject_masker.matte(np.asarray(entry.view, dtype=np.uint8))
+            graded_patch = apply_vivid_grade_float(
+                entry.before.rgb[y0:y1, x0:x1], matte[y0:y1, x0:x1],
+            )
+        else:
+            patch_img = WorkingImage(entry.before.rgb[y0:y1, x0:x1].copy())
+            graded_patch = self.local_compute.color_grade_precision(patch_img, preset).rgb
+
+        temp, tint = solve_white_balance_for_patch(graded_patch, preset.adjustments.color)
+        med = np.median(graded_patch.reshape(-1, 3), axis=0)
+        return {
+            "temperature": temp,
+            "tint": tint,
+            "source_point": [round(nx, 4), round(ny, 4)],
+            "sample_rgb": [round(float(v), 4) for v in med],
+        }
 
     async def render_preset_thumbnails(
         self,
@@ -1841,6 +1994,11 @@ class RetouchPipeline:
             face_summary.subject_regions,
             base_image.size,
         )
+        export_airlight = (
+            estimate_atmospheric_light(base_image.rgb)
+            if abs(preset.adjustments.dehaze) > 1e-4
+            else None
+        )
         graded_image, layers = await self._render_precision(
             provider,
             base_image,
@@ -1850,6 +2008,8 @@ class RetouchPipeline:
             capture_retouch_stage=retouch_stage_holder if want_psd else None,
             capture_gray_canvas=gray_canvas_holder if want_psd else None,
             session_tone_targets=aligned_session_targets,
+            atmospheric_light=export_airlight,
+            apply_post_crop_vignette=False,
         )
         for layer in layers:
             if layer.kind == "body_skin_tone" and not layer.visible:
@@ -1905,6 +2065,15 @@ class RetouchPipeline:
         ):
             warnings.append("No reliable clothing region detected; clothing adjustments may have no visible effect")
         framed_export = graded_image.framed(frame)
+        if abs(preset.adjustments.vignette_amount) > 1e-4:
+            framed_export = WorkingImage(
+                apply_vignette(
+                    framed_export.rgb,
+                    preset.adjustments,
+                    full_size=framed_export.size,
+                    origin=(0, 0),
+                )
+            )
         export_image = framed_export.resized(preset.export_max_edge)
 
         # Stage 5: Export, Before/After Proof, and PhotoCraft Layered PSD assembly
@@ -1961,12 +2130,12 @@ class RetouchPipeline:
             if self.photocraft.discover_cli() is not None:
                 base_png = work_dir / f"{stem}_base.png"
                 retouch_png = work_dir / f"{stem}_retouch.png"
-                base_image.to_image().save(base_png, format="PNG", icc_profile=SRGB_ICC)
-                graded_image.to_image().save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
+                base_image.framed(frame).to_image().save(base_png, format="PNG", icc_profile=SRGB_ICC)
+                framed_export.to_image().save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
                 stage_artifacts: list[PsdLayerArtifact] = []
                 if retouch_stage_holder:
                     retouch_stage_png = work_dir / f"{stem}_retouch_stage.png"
-                    retouch_stage_holder[0].to_image().save(
+                    retouch_stage_holder[0].framed(frame).to_image().save(
                         retouch_stage_png, format="PNG", icc_profile=SRGB_ICC,
                     )
                     stage_artifacts.append(
@@ -1980,7 +2149,7 @@ class RetouchPipeline:
                     )
                 if gray_canvas_holder:
                     gray_png = work_dir / f"{stem}_neutral_gray.png"
-                    Image.fromarray(gray_canvas_holder[0], mode="RGB").save(
+                    frame.apply(Image.fromarray(gray_canvas_holder[0], mode="RGB")).save(
                         gray_png, format="PNG", icc_profile=SRGB_ICC,
                     )
                     stage_artifacts.append(

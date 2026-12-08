@@ -2,21 +2,28 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Copy,
+  Crop,
   Lock,
+  Pipette,
   RotateCcw,
   Sparkles,
   Unlock,
   Upload,
 } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
+import type { LocalBrushSyncState } from "../services/local";
+import { normalizeFraming } from "../services/framing";
 import { clearFaceStrengthField, clearFaceStrengths, localizePresetName, setFaceStrength } from "../services/recipes";
 import type { EditHistoryEntry } from "../services/workspace";
+import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalBrushControls } from "./LocalBrushControls";
 import type { LocalEditorState } from "./LocalBrushControls";
+import { ManualLiquifyControls } from "./ManualLiquifyControls";
 import { ManualRepairControls } from "./ManualRepairControls";
 import type { ManualRepairActions } from "./ManualRepairControls";
 import { LutLibrary } from "./LutLibrary";
 import { OpticalSlider } from "./OpticalSlider";
+import { ToneCurveEditor } from "./ToneCurveEditor";
 import type {
   ColorAdjustments,
   DetailAdjustments,
@@ -35,7 +42,7 @@ import type {
 type ColorScope = "color" | "subject" | "background" | "clothing";
 type GradeTab = "tone" | "regions" | "lutMatch" | "brushFrame";
 type PresetTierFilter = "all" | "natural" | "studio" | "flagship" | "child";
-type NumberField<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T];
+type NumberField<T> = { [K in keyof T]-?: T[K] extends number ? K : never }[keyof T];
 type RangeSpec<K> = {
   field: K;
   label: string;
@@ -151,8 +158,14 @@ const HUES: { key: Hue; label: string; color: string }[] = [
   { key: "magenta", label: "洋红", color: "#c974a4" },
 ];
 
-const CURVE_LABELS = ["黑场", "阴影", "中间调", "高光", "白场"];
-const ASPECT_RATIOS: Framing["aspect_ratio"][] = ["original", "1:1", "3:2", "2:3", "4:3", "3:4", "4:5", "16:9"];
+const ASPECT_RATIOS: Framing["aspect_ratio"][] = ["free", "original", "1:1", "3:2", "2:3", "4:3", "3:4", "4:5", "16:9"];
+const DEFAULT_LIQUIFY_STATE: LiquifyEditorState = {
+  active: false,
+  mode: "push",
+  radius: 0.06,
+  strength: 0.45,
+  showFreezeMask: true,
+};
 
 export function classifyPresetTier(preset: PresetConfig): { id: Exclude<PresetTierFilter, "all">; label: string } {
   if (preset.name === "commercial_portrait") return { id: "flagship", label: "商业旗舰" };
@@ -244,6 +257,16 @@ interface EditWorkbenchProps {
   onOpenSync: () => void;
   onGoDelivery: () => void;
   brushFocusRequest?: number;
+  wbEyedropperActive?: boolean;
+  onToggleWbEyedropper?: () => void;
+  cropMode?: boolean;
+  onToggleCropMode?: () => void;
+  liquifyState?: LiquifyEditorState;
+  onLiquifyState?: (patch: Partial<LiquifyEditorState>) => void;
+  onUndoLiquify?: () => void;
+  onUndoFreeze?: () => void;
+  onClearLiquify?: () => void;
+  onClearFreeze?: () => void;
 }
 
 export function EditWorkbench({
@@ -282,6 +305,16 @@ export function EditWorkbench({
   onOpenSync,
   onGoDelivery,
   brushFocusRequest = 0,
+  wbEyedropperActive = false,
+  onToggleWbEyedropper,
+  cropMode = false,
+  onToggleCropMode,
+  liquifyState = DEFAULT_LIQUIFY_STATE,
+  onLiquifyState,
+  onUndoLiquify,
+  onUndoFreeze,
+  onClearLiquify,
+  onClearFreeze,
 }: EditWorkbenchProps) {
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
@@ -299,7 +332,7 @@ export function EditWorkbench({
     }
   }, [brushFocusRequest]);
 
-  const prevLocalSyncRef = useRef({
+  const prevLocalSyncRef = useRef<LocalBrushSyncState>({
     inBrushTab: gradeTab === "brushFrame",
     layerId: localEditorState.layerId,
     repairTool: manualRepair.state.tool,
@@ -310,14 +343,14 @@ export function EditWorkbench({
     const next = {
       inBrushTab: gradeTab === "brushFrame",
       layerId: localEditorState.layerId,
-      repairTool: manualRepair.state.tool,
+      repairTool: manualRepair.state.tool ?? (liquifyState.active ? "liquify" : null) ?? (cropMode ? "crop" : null),
     };
     prevLocalSyncRef.current = next;
     const desired = resolveLocalBrushToolActive(prev, next, localEditorState.toolActive);
     if (desired !== undefined && desired !== localEditorState.toolActive) {
       onLocalEditorState({ toolActive: desired });
     }
-  }, [gradeTab, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
+  }, [cropMode, gradeTab, liquifyState.active, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
 
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
@@ -796,28 +829,94 @@ export function EditWorkbench({
                   />
                 )}
                 {colorSliders(TONE)}
+                {scope === "color" && onToggleWbEyedropper && (
+                  <div className="wb-eyedropper-row">
+                    <span className="wb-eyedropper-label">白平衡基准</span>
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${wbEyedropperActive ? "btn-accent" : "btn-glass"}`}
+                      aria-pressed={wbEyedropperActive}
+                      disabled={!previewReady}
+                      title="点击画面中的中性灰或白色区域校准色温与色调 (快捷键 I)"
+                      onClick={onToggleWbEyedropper}
+                    >
+                      <Pipette size={12} aria-hidden="true" />
+                      {wbEyedropperActive ? "请在画布点选灰/白点…" : "白平衡吸管"}
+                    </button>
+                  </div>
+                )}
                 {colorSliders(COLOR)}
                 <details className="edit-subdetails">
-                  <summary>色阶与 5 点影调曲线</summary>
+                  <summary>色阶与 RGB 四通道曲线</summary>
                   <div className="slider-stack">
+                    <ToneCurveEditor
+                      color={color}
+                      defaultColor={defaultColor}
+                      histogram={scope === "color" ? histogram : undefined}
+                      onChange={updateColor}
+                    />
                     {colorSliders(LEVELS)}
-                    {CURVE_LABELS.map((label, index) => (
-                      <OpticalSlider
-                        key={label}
-                        label={`曲线 · ${label}`}
-                        min={0}
-                        max={1}
-                        defaultValue={defaultColor.curve[index]}
-                        value={color.curve[index]}
-                        onChange={(value) => {
-                          const curve = [...color.curve] as ColorAdjustments["curve"];
-                          curve[index] = value;
-                          updateColor({ curve }, `影调曲线 ${label}`);
-                        }}
-                      />
-                    ))}
                   </div>
                 </details>
+                {scope === "color" && (
+                  <details className="edit-subdetails">
+                    <summary>去雾与暗角（Vignette & Dehaze）</summary>
+                    <div className="slider-stack">
+                      <OpticalSlider
+                        label="去雾 (Dehaze)"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        scale={1}
+                        defaultValue={defaultSettings.dehaze ?? 0}
+                        value={settings.dehaze ?? 0}
+                        onChange={(value) => onChange({
+                          ...recipe,
+                          adjustments: { ...settings, dehaze: Math.round(value) },
+                        }, "全局去雾")}
+                      />
+                      <OpticalSlider
+                        label="暗角强度"
+                        min={-100}
+                        max={100}
+                        step={1}
+                        scale={1}
+                        defaultValue={defaultSettings.vignette_amount ?? 0}
+                        value={settings.vignette_amount ?? 0}
+                        onChange={(value) => onChange({
+                          ...recipe,
+                          adjustments: { ...settings, vignette_amount: Math.round(value) },
+                        }, "暗角强度")}
+                      />
+                      <OpticalSlider
+                        label="暗角中点"
+                        min={0}
+                        max={100}
+                        step={1}
+                        scale={1}
+                        defaultValue={defaultSettings.vignette_midpoint ?? 50}
+                        value={settings.vignette_midpoint ?? 50}
+                        onChange={(value) => onChange({
+                          ...recipe,
+                          adjustments: { ...settings, vignette_midpoint: Math.round(value) },
+                        }, "暗角中点")}
+                      />
+                      <OpticalSlider
+                        label="暗角羽化"
+                        min={0}
+                        max={100}
+                        step={1}
+                        scale={1}
+                        defaultValue={defaultSettings.vignette_feather ?? 50}
+                        value={settings.vignette_feather ?? 50}
+                        onChange={(value) => onChange({
+                          ...recipe,
+                          adjustments: { ...settings, vignette_feather: Math.round(value) },
+                        }, "暗角羽化")}
+                      />
+                    </div>
+                  </details>
+                )}
                 {scope === "color" && (
                   <details className="edit-subdetails">
                     <summary>画质细节（清晰/锐化/降噪/颗粒）</summary>
@@ -911,6 +1010,21 @@ export function EditWorkbench({
                   onChange={onLocalSettings}
                   previewReady={previewReady}
                 />
+                {onLiquifyState && (
+                  <>
+                    <div className="edit-subdivider">手工液化推拉与冻结保护</div>
+                    <ManualLiquifyControls
+                      settings={settings}
+                      state={liquifyState}
+                      previewReady={previewReady}
+                      onState={onLiquifyState}
+                      onUndoLiquify={onUndoLiquify ?? (() => undefined)}
+                      onUndoFreeze={onUndoFreeze ?? (() => undefined)}
+                      onClearLiquify={onClearLiquify ?? (() => undefined)}
+                      onClearFreeze={onClearFreeze ?? (() => undefined)}
+                    />
+                  </>
+                )}
                 <div className="edit-subdivider">手动修复 / 克隆 / 蒙版修正</div>
                 <ManualRepairControls
                   {...manualRepair}
@@ -918,17 +1032,32 @@ export function EditWorkbench({
                   previewReady={previewReady}
                   faceCount={faceRegions.length}
                 />
-                <div className="edit-subdivider">构图裁切与旋转</div>
+                <div className="edit-subdivider framing-header-row">
+                  <span>构图裁切、拉直与透视校正</span>
+                  {onToggleCropMode && (
+                    <button
+                      type="button"
+                      className={`btn btn-xs ${cropMode ? "btn-accent" : "btn-glass"}`}
+                      aria-pressed={cropMode}
+                      disabled={!previewReady}
+                      onClick={onToggleCropMode}
+                    >
+                      <Crop size={12} aria-hidden="true" /> {cropMode ? "完成裁切" : "画布裁切"}
+                    </button>
+                  )}
+                </div>
                 <div className="edit-fields">
                   <label className="field">
                     <span>裁剪比例</span>
                     <select
                       aria-label="裁剪比例"
                       value={settings.framing.aspect_ratio}
-                      onChange={(event) => updateFraming({ aspect_ratio: event.target.value as Framing["aspect_ratio"] })}
+                      onChange={(event) => updateFraming({ aspect_ratio: event.target.value as Framing["aspect_ratio"] }, "调整裁剪比例")}
                     >
                       {ASPECT_RATIOS.map((ratio) => (
-                        <option key={ratio} value={ratio}>{ratio === "original" ? "原始比例" : ratio}</option>
+                        <option key={ratio} value={ratio}>
+                          {ratio === "original" ? "原始比例" : ratio === "free" ? "自由比例" : ratio}
+                        </option>
                       ))}
                     </select>
                   </label>
@@ -937,22 +1066,70 @@ export function EditWorkbench({
                     <select
                       aria-label="旋转"
                       value={settings.framing.rotation}
-                      onChange={(event) => updateFraming({ rotation: Number(event.target.value) as Framing["rotation"] })}
+                      onChange={(event) => updateFraming({ rotation: Number(event.target.value) as Framing["rotation"] }, "旋转画面")}
                     >
                       {[0, 90, 180, 270].map((angle) => <option key={angle} value={angle}>{angle}°</option>)}
                     </select>
                   </label>
                 </div>
-                <div className="edit-checks">
+                <div className="edit-checks framing-flips-row">
                   <label>
                     <input
                       type="checkbox"
                       checked={settings.framing.flip_horizontal}
-                      onChange={(event) => updateFraming({ flip_horizontal: event.target.checked })}
+                      onChange={(event) => updateFraming({ flip_horizontal: event.target.checked }, "水平镜像翻转")}
                     />
-                    水平镜像翻转
+                    水平镜像
                   </label>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={settings.framing.flip_vertical === true}
+                      onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, "垂直镜像翻转")}
+                    />
+                    垂直镜像
+                  </label>
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() => onChange({
+                      ...recipe,
+                      adjustments: { ...settings, framing: normalizeFraming(defaultSettings.framing) },
+                    }, "重置构图裁切")}
+                  >
+                    重置构图
+                  </button>
                 </div>
+                <OpticalSlider
+                  label="精细拉直 (°)"
+                  min={-45}
+                  max={45}
+                  step={0.1}
+                  scale={1}
+                  defaultValue={defaultSettings.framing.straighten_angle ?? 0}
+                  value={settings.framing.straighten_angle ?? 0}
+                  onChange={(value) => updateFraming({ straighten_angle: Math.round(value * 10) / 10 }, "精细拉直")}
+                />
+                <OpticalSlider
+                  label="水平梯形透视"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={defaultSettings.framing.perspective_horizontal ?? 0}
+                  value={settings.framing.perspective_horizontal ?? 0}
+                  onChange={(value) => updateFraming({ perspective_horizontal: Math.round(value) }, "水平透视校正")}
+                />
+                <OpticalSlider
+                  label="垂直梯形透视"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={defaultSettings.framing.perspective_vertical ?? 0}
+                  value={settings.framing.perspective_vertical ?? 0}
+                  onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, "垂直透视校正")}
+                />
               </div>
             )}
           </div>

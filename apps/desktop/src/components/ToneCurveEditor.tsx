@@ -1,0 +1,281 @@
+import { useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import { RotateCcw } from "lucide-react";
+import type { ColorAdjustments, ToneCurve } from "../types/api";
+
+export type CurveChannel = "rgb" | "red" | "green" | "blue";
+
+interface ToneCurveEditorProps {
+  color: ColorAdjustments;
+  defaultColor: ColorAdjustments;
+  histogram?: number[];
+  onChange: (patch: Partial<ColorAdjustments>, label: string) => void;
+}
+
+const DEFAULT_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
+const KNOT_X = [0, 0.25, 0.5, 0.75, 1] as const;
+const KNOT_LABELS = ["黑场", "阴影", "中间调", "高光", "白场"] as const;
+
+const CHANNELS: Array<{
+  key: CurveChannel;
+  field: "curve" | "curve_red" | "curve_green" | "curve_blue";
+  label: string;
+  stroke: string;
+}> = [
+  { key: "rgb", field: "curve", label: "RGB", stroke: "#eceef2" },
+  { key: "red", field: "curve_red", label: "红", stroke: "#e07874" },
+  { key: "green", field: "curve_green", label: "绿", stroke: "#6bc284" },
+  { key: "blue", field: "curve_blue", label: "蓝", stroke: "#6c9be0" },
+];
+
+/** Evaluate Fritsch-Carlson monotone cubic interpolation matching backend adjustments._pchip_curve_lut. */
+export function evaluatePchipCurve(curve: ToneCurve, samples = 64): Array<[number, number]> {
+  const xs = KNOT_X;
+  const ys = curve;
+  const n = 5;
+  const h = 0.25;
+  const deltas = [
+    (ys[1] - ys[0]) / h,
+    (ys[2] - ys[1]) / h,
+    (ys[3] - ys[2]) / h,
+    (ys[4] - ys[3]) / h,
+  ];
+  const d = [deltas[0], 0, 0, 0, deltas[3]];
+
+  for (let i = 1; i < n - 1; i += 1) {
+    if (deltas[i - 1] * deltas[i] > 0) {
+      d[i] = (2 * deltas[i - 1] * deltas[i]) / (deltas[i - 1] + deltas[i]);
+    } else {
+      d[i] = 0;
+    }
+  }
+
+  for (let k = 0; k < n - 1; k += 1) {
+    const dk = deltas[k];
+    if (Math.abs(dk) < 1e-12) {
+      d[k] = 0;
+      d[k + 1] = 0;
+    } else {
+      const a = d[k] / dk;
+      const b = d[k + 1] / dk;
+      const norm2 = a * a + b * b;
+      if (norm2 > 9) {
+        const tau = 3 / Math.sqrt(norm2);
+        d[k] = tau * a * dk;
+        d[k + 1] = tau * b * dk;
+      }
+    }
+  }
+
+  const pts: Array<[number, number]> = [];
+  for (let s = 0; s <= samples; s += 1) {
+    const x = s / samples;
+    const seg = Math.min(3, Math.floor(x / h));
+    const t = Math.max(0, Math.min(1, (x - xs[seg]) / h));
+    const t2 = t * t;
+    const t3 = t2 * t;
+    const h00 = 2 * t3 - 3 * t2 + 1;
+    const h10 = t3 - 2 * t2 + t;
+    const h01 = -2 * t3 + 3 * t2;
+    const h11 = t3 - t2;
+    const y = h00 * ys[seg] + h10 * h * d[seg] + h01 * ys[seg + 1] + h11 * h * d[seg + 1];
+    pts.push([x, Math.max(0, Math.min(1, y))]);
+  }
+  return pts;
+}
+
+export function ToneCurveEditor({
+  color,
+  defaultColor,
+  histogram,
+  onChange,
+}: ToneCurveEditorProps) {
+  const [channel, setChannel] = useState<CurveChannel>("rgb");
+  const [activeKnot, setActiveKnot] = useState<number | null>(null);
+  const [draftCurve, setDraftCurve] = useState<ToneCurve | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+
+  const channelMeta = CHANNELS.find((item) => item.key === channel) ?? CHANNELS[0];
+  const savedCurve = (color[channelMeta.field] ?? DEFAULT_CURVE) as ToneCurve;
+  const defaultChannelCurve = (defaultColor[channelMeta.field] ?? DEFAULT_CURVE) as ToneCurve;
+  const currentCurve = draftCurve ?? savedCurve;
+
+  const isDirty = (meta: (typeof CHANNELS)[number]) => {
+    const cur = (color[meta.field] ?? DEFAULT_CURVE) as ToneCurve;
+    const def = (defaultColor[meta.field] ?? DEFAULT_CURVE) as ToneCurve;
+    return cur.some((v, idx) => Math.abs(v - def[idx]) > 0.002);
+  };
+
+  const curvePath = useMemo(() => {
+    const samples = evaluatePchipCurve(currentCurve, 64);
+    return samples
+      .map(([x, y], index) => {
+        const px = (x * 200).toFixed(2);
+        const py = ((1 - y) * 200).toFixed(2);
+        return `${index === 0 ? "M" : "L"}${px},${py}`;
+      })
+      .join(" ");
+  }, [currentCurve]);
+
+  const histogramPath = useMemo(() => {
+    if (!histogram || histogram.length < 4) return "";
+    const maxVal = Math.max(1e-5, ...histogram);
+    const step = 200 / (histogram.length - 1);
+    const pts = histogram.map((val, i) => `${(i * step).toFixed(1)},${(200 - (val / maxVal) * 188).toFixed(1)}`);
+    return `M0,200 L${pts.join(" L")} L200,200 Z`;
+  }, [histogram]);
+
+  function clientYToValue(clientY: number): number {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || rect.height <= 0) return 0.5;
+    const normY = 1 - (clientY - rect.top) / rect.height;
+    return Math.round(Math.max(0, Math.min(1, normY)) * 1000) / 1000;
+  }
+
+  function handleKnotPointerDown(index: number, event: ReactPointerEvent<SVGCircleElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    setActiveKnot(index);
+    setDraftCurve([...savedCurve] as ToneCurve);
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handleSvgPointerMove(event: ReactPointerEvent<SVGSVGElement>) {
+    if (activeKnot === null) return;
+    const val = clientYToValue(event.clientY);
+    setDraftCurve((prev) => {
+      const next = [...(prev ?? savedCurve)] as ToneCurve;
+      next[activeKnot] = val;
+      return next;
+    });
+  }
+
+  function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
+    if (activeKnot === null) return;
+    const finalVal = clientYToValue(event.clientY);
+    const next = [...(draftCurve ?? savedCurve)] as ToneCurve;
+    next[activeKnot] = finalVal;
+    const label = `${channelMeta.label}曲线 · ${KNOT_LABELS[activeKnot]}`;
+    setActiveKnot(null);
+    setDraftCurve(null);
+    onChange({ [channelMeta.field]: next }, label);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function resetCurrentChannel() {
+    setDraftCurve(null);
+    setActiveKnot(null);
+    onChange({ [channelMeta.field]: [...defaultChannelCurve] as ToneCurve }, `重置${channelMeta.label}曲线`);
+  }
+
+  return (
+    <div className="tone-curve-editor">
+      <div className="tone-curve-head">
+        <div className="tone-curve-channels" role="tablist" aria-label="RGB 曲线通道">
+          {CHANNELS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="tab"
+              aria-selected={channel === item.key}
+              className={`curve-channel-btn ${channel === item.key ? "active" : ""} ${isDirty(item) ? "is-dirty" : ""}`}
+              style={{ "--channel-color": item.stroke } as React.CSSProperties}
+              onClick={() => setChannel(item.key)}
+            >
+              <span className="curve-channel-dot" aria-hidden="true" />
+              {item.label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="link-btn curve-reset-btn"
+          aria-label={`重置${channelMeta.label}曲线`}
+          title={`重置${channelMeta.label}通道曲线`}
+          disabled={!isDirty(channelMeta)}
+          onClick={resetCurrentChannel}
+        >
+          <RotateCcw size={12} aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="tone-curve-canvas-wrap">
+        <svg
+          ref={svgRef}
+          viewBox="0 0 200 200"
+          className="tone-curve-svg"
+          role="application"
+          aria-label={`${channelMeta.label} 影调曲线编辑器`}
+          onPointerMove={handleSvgPointerMove}
+          onPointerUp={handleSvgPointerUp}
+          onPointerCancel={handleSvgPointerUp}
+        >
+          {histogramPath && <path d={histogramPath} className="tone-curve-hist" />}
+          <g className="tone-curve-grid" aria-hidden="true">
+            <line x1="50" y1="0" x2="50" y2="200" />
+            <line x1="100" y1="0" x2="100" y2="200" />
+            <line x1="150" y1="0" x2="150" y2="200" />
+            <line x1="0" y1="50" x2="200" y2="50" />
+            <line x1="0" y1="100" x2="200" y2="100" />
+            <line x1="0" y1="150" x2="200" y2="150" />
+          </g>
+          <line x1="0" y1="200" x2="200" y2="0" className="tone-curve-baseline" aria-hidden="true" />
+          <path
+            d={curvePath}
+            fill="none"
+            stroke={channelMeta.stroke}
+            strokeWidth="2"
+            strokeLinecap="round"
+          />
+          {KNOT_X.map((kx, index) => {
+            const cx = kx * 200;
+            const cy = (1 - currentCurve[index]) * 200;
+            const isActive = activeKnot === index;
+            return (
+              <circle
+                key={KNOT_LABELS[index]}
+                cx={cx}
+                cy={cy}
+                r={isActive ? 6.5 : 5}
+                className={`tone-curve-knot ${isActive ? "active" : ""}`}
+                fill={isActive ? "var(--pc-accent)" : "#14161a"}
+                stroke={channelMeta.stroke}
+                strokeWidth="2"
+                role="slider"
+                tabIndex={0}
+                aria-label={`${channelMeta.label}曲线 ${KNOT_LABELS[index]}`}
+                aria-valuemin={0}
+                aria-valuemax={1}
+                aria-valuenow={Math.round(currentCurve[index] * 100) / 100}
+                onPointerDown={(event) => handleKnotPointerDown(index, event)}
+                onDoubleClick={(event) => {
+                  event.stopPropagation();
+                  const next = [...savedCurve] as ToneCurve;
+                  next[index] = defaultChannelCurve[index];
+                  onChange({ [channelMeta.field]: next }, `重置 ${channelMeta.label} ${KNOT_LABELS[index]}`);
+                }}
+                onKeyDown={(event) => {
+                  const delta = event.key === "ArrowUp" ? 0.02 : event.key === "ArrowDown" ? -0.02 : 0;
+                  if (!delta) return;
+                  event.preventDefault();
+                  const next = [...savedCurve] as ToneCurve;
+                  next[index] = Math.round(Math.max(0, Math.min(1, next[index] + delta)) * 1000) / 1000;
+                  onChange({ [channelMeta.field]: next }, `${channelMeta.label}曲线 · ${KNOT_LABELS[index]}`);
+                }}
+              />
+            );
+          })}
+        </svg>
+        <div className="tone-curve-readout tnum">
+          {KNOT_LABELS.map((label, idx) => (
+            <span key={label} className={activeKnot === idx ? "active" : ""}>
+              <em>{label.slice(0, 1)}</em> {Math.round(currentCurve[idx] * 255)}
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

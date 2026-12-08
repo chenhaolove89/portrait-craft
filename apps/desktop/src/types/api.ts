@@ -51,6 +51,8 @@ export interface HueBand {
   saturation_limit: number;
 }
 
+export type AspectRatio = "free" | "original" | "1:1" | "3:2" | "2:3" | "4:3" | "3:4" | "4:5" | "16:9";
+
 export interface ColorAdjustments {
   exposure: number;
   contrast: number;
@@ -66,6 +68,9 @@ export interface ColorAdjustments {
   white_point: number;
   gamma: number;
   curve: ToneCurve;
+  curve_red?: ToneCurve;
+  curve_green?: ToneCurve;
+  curve_blue?: ToneCurve;
   hsl: Partial<Record<Hue, HueBand>>;
 }
 
@@ -91,7 +96,12 @@ export interface FacialDetailSettings {
 export interface Framing {
   rotation: 0 | 90 | 180 | 270;
   flip_horizontal: boolean;
-  aspect_ratio: "original" | "1:1" | "3:2" | "2:3" | "4:3" | "3:4" | "4:5" | "16:9";
+  flip_vertical?: boolean;
+  straighten_angle?: number;
+  perspective_horizontal?: number;
+  perspective_vertical?: number;
+  aspect_ratio: AspectRatio;
+  crop_box?: [number, number, number, number] | null;
 }
 
 export interface LocalToneAdjustments {
@@ -122,13 +132,47 @@ export interface RepairStroke extends Omit<BrushStroke, "mode"> {
 
 export type PortraitMask = "skin" | "hairline";
 
+export type LocalMaskType = "brush" | "linear_gradient" | "radial_gradient";
+
+export interface LinearGradientMask {
+  start: SourcePoint;
+  end: SourcePoint;
+}
+
+export interface RadialGradientMask {
+  center: SourcePoint;
+  radii: [number, number];
+  angle: number;
+  feather: number;
+}
+
 export interface LocalAdjustment {
   id: string;
   name: string;
   visible: boolean;
   opacity: number;
+  mask_type?: LocalMaskType;
+  invert?: boolean;
   adjustments: LocalToneAdjustments;
   strokes: BrushStroke[];
+  linear_gradient?: LinearGradientMask | null;
+  radial_gradient?: RadialGradientMask | null;
+}
+
+export type ManualLiquifyMode = "push" | "reconstruct";
+
+export interface ManualLiquifyStroke {
+  mode: ManualLiquifyMode;
+  radius: number;
+  strength: number;
+  points: SourcePoint[];
+}
+
+export interface WhiteBalanceSampleResponse {
+  temperature: number;
+  tint: number;
+  source_point: SourcePoint;
+  sample_rgb: [number, number, number];
 }
 
 export interface LutSettings {
@@ -154,11 +198,17 @@ export interface EditSettings {
   clothing: ColorAdjustments;
   lut: LutSettings | null;
   detail: DetailAdjustments;
+  dehaze?: number;
+  vignette_amount?: number;
+  vignette_midpoint?: number;
+  vignette_feather?: number;
   facial_details: FacialDetailSettings;
   framing: Framing;
   local_adjustments: LocalAdjustment[];
   repairs: RepairStroke[];
   mask_corrections: Record<PortraitMask, BrushStroke[]>;
+  liquify_strokes?: ManualLiquifyStroke[];
+  liquify_freeze_strokes?: BrushStroke[];
 }
 
 export interface FaceRetouchOverrides {

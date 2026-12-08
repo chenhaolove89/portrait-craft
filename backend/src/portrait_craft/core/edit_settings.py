@@ -8,7 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Signed = Annotated[float, Field(ge=-1, le=1, allow_inf_nan=False)]
 Unit = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+PercentSigned = Annotated[float, Field(ge=-100, le=100, allow_inf_nan=False)]
+PercentUnit = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
 Hue = Literal["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"]
+AspectRatio = Literal["free", "original", "1:1", "3:2", "2:3", "4:3", "3:4", "4:5", "16:9"]
+ToneCurvePoints = tuple[Unit, Unit, Unit, Unit, Unit]
 
 
 class HueBand(BaseModel):
@@ -36,7 +40,10 @@ class ColorAdjustments(BaseModel):
     black_point: Annotated[float, Field(ge=0, le=0.45, allow_inf_nan=False)] = 0
     white_point: Annotated[float, Field(ge=0.55, le=1, allow_inf_nan=False)] = 1
     gamma: Annotated[float, Field(ge=0.5, le=2, allow_inf_nan=False)] = 1
-    curve: tuple[Unit, Unit, Unit, Unit, Unit] = (0, 0.25, 0.5, 0.75, 1)
+    curve: ToneCurvePoints = (0, 0.25, 0.5, 0.75, 1)
+    curve_red: ToneCurvePoints = (0, 0.25, 0.5, 0.75, 1)
+    curve_green: ToneCurvePoints = (0, 0.25, 0.5, 0.75, 1)
+    curve_blue: ToneCurvePoints = (0, 0.25, 0.5, 0.75, 1)
     hsl: dict[Hue, HueBand] = Field(default_factory=dict)
 
 
@@ -95,6 +102,25 @@ class MaskCorrections(BaseModel):
     hairline: list[BrushStroke] = Field(default_factory=list, max_length=64)
 
 
+class LinearGradientMask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    start: tuple[Unit, Unit] = (0.5, 0.15)
+    end: tuple[Unit, Unit] = (0.5, 0.65)
+
+
+class RadialGradientMask(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    center: tuple[Unit, Unit] = (0.5, 0.45)
+    radii: tuple[
+        Annotated[float, Field(ge=0.01, le=2.0, allow_inf_nan=False)],
+        Annotated[float, Field(ge=0.01, le=2.0, allow_inf_nan=False)],
+    ] = (0.28, 0.35)
+    angle: float = Field(0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
+    feather: Unit = 0.5
+
+
 class LocalAdjustment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -102,8 +128,21 @@ class LocalAdjustment(BaseModel):
     name: str = Field(default="Local adjustment", min_length=1, max_length=80)
     visible: bool = True
     opacity: Unit = 1
+    mask_type: Literal["brush", "linear_gradient", "radial_gradient"] = "brush"
+    invert: bool = False
     adjustments: LocalToneAdjustments = Field(default_factory=LocalToneAdjustments)
     strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
+    linear_gradient: LinearGradientMask | None = None
+    radial_gradient: RadialGradientMask | None = None
+
+
+class ManualLiquifyStroke(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["push", "reconstruct"] = "push"
+    radius: float = Field(0.06, ge=0.004, le=0.35, allow_inf_nan=False)
+    strength: float = Field(0.45, gt=0.0, le=1.0, allow_inf_nan=False)
+    points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
 
 
 class FacialDetailModule(BaseModel):
@@ -131,7 +170,20 @@ class Framing(BaseModel):
 
     rotation: Literal[0, 90, 180, 270] = 0
     flip_horizontal: bool = False
-    aspect_ratio: Literal["original", "1:1", "3:2", "2:3", "4:3", "3:4", "4:5", "16:9"] = "original"
+    flip_vertical: bool = False
+    straighten_angle: float = Field(0.0, ge=-45.0, le=45.0, allow_inf_nan=False)
+    perspective_horizontal: PercentSigned = 0.0
+    perspective_vertical: PercentSigned = 0.0
+    aspect_ratio: AspectRatio = "original"
+    crop_box: list[Unit] | None = Field(default=None, min_length=4, max_length=4)
+
+    @model_validator(mode="after")
+    def validate_crop_box(self) -> Framing:
+        if self.crop_box is not None:
+            x1, y1, x2, y2 = self.crop_box
+            if x2 - x1 < 0.02 or y2 - y1 < 0.02:
+                raise ValueError("crop_box must satisfy x2 - x1 >= 0.02 and y2 - y1 >= 0.02.")
+        return self
 
 
 class LutSettings(BaseModel):
@@ -151,11 +203,17 @@ class EditSettings(BaseModel):
     clothing: ColorAdjustments = Field(default_factory=ColorAdjustments)
     lut: LutSettings | None = None
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
+    dehaze: PercentSigned = 0.0
+    vignette_amount: PercentSigned = 0.0
+    vignette_midpoint: PercentUnit = 50.0
+    vignette_feather: PercentUnit = 50.0
     facial_details: FacialDetailSettings = Field(default_factory=FacialDetailSettings)
     framing: Framing = Field(default_factory=Framing)
     local_adjustments: list[LocalAdjustment] = Field(default_factory=list, max_length=8)
     repairs: list[RepairStroke] = Field(default_factory=list, max_length=64)
     mask_corrections: MaskCorrections = Field(default_factory=MaskCorrections)
+    liquify_strokes: list[ManualLiquifyStroke] = Field(default_factory=list, max_length=128)
+    liquify_freeze_strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
 
     @model_validator(mode="after")
     def unique_local_adjustment_ids(self) -> EditSettings:

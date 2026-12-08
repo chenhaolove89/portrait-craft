@@ -35,6 +35,7 @@ from portrait_craft.core.models import (
     DeliveryVerification,
     EditPreviewRequest,
     ExportRecipe,
+    SampleWhiteBalanceRequest,
     SingleRetouchRequest,
     TetherRequest,
     TetherSession,
@@ -449,6 +450,18 @@ def create_app(
                 adjustments=request.adjustments,
                 face_edits=request.face_edits,
             )
+            if request.untrimmed_framing:
+                preset = preset.model_copy(
+                    update={
+                        "adjustments": preset.adjustments.model_copy(
+                            update={
+                                "framing": preset.adjustments.framing.model_copy(
+                                    update={"crop_box": None, "aspect_ratio": "free"}
+                                )
+                            }
+                        )
+                    }
+                )
             preview = await deps.pipeline.render_preview_details(
                 request.input_path,
                 preset,
@@ -482,6 +495,29 @@ def create_app(
             "portrait_mask": _encoded_mask(preview.portrait_mask),
             "portrait_mask_target": request.portrait_mask,
         }
+
+    @api.post("/edit/sample-white-balance")
+    @api.post("/api/edit/sample-white-balance")
+    async def sample_white_balance(request: SampleWhiteBalanceRequest) -> dict[str, Any]:
+        try:
+            preset = resolve_preset(
+                request.preset,
+                request.strength_overrides,
+                adjustments=request.adjustments,
+                face_edits=request.face_edits,
+            )
+            return await deps.pipeline.sample_white_balance(
+                request.input_path,
+                preset,
+                request.point,
+                space=request.space,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.post("/edit/recipe", response_model=ExportRecipe)
     async def validate_recipe(request: ExportRecipe) -> ExportRecipe:

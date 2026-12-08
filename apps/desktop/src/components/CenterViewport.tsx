@@ -3,14 +3,17 @@ import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, Wheel
 import {
   Brush,
   Columns2,
+  Crop,
   Eye,
   Hand,
   Image as ImageIcon,
   MoveHorizontal,
+  Pipette,
   RefreshCw,
   ScanFace,
   SplitSquareHorizontal,
   WandSparkles,
+  Waves,
   X,
   Zap,
 } from "lucide-react";
@@ -31,10 +34,16 @@ import type {
   BrushStroke,
   EditPreview,
   Framing,
+  LocalAdjustment,
+  ManualLiquifyStroke,
   PreviewCropRect,
   SourcePoint,
   WorkbenchRecipe,
 } from "../types/api";
+import { CropFloatingBar, CropStraightenOverlay } from "./CropStraightenOverlay";
+import { LiquifyCanvas } from "./LiquifyCanvas";
+import type { LiquifyEditorState } from "./LiquifyCanvas";
+import { LocalGradientOverlay } from "./LocalGradientOverlay";
 import { LocalMaskCanvas } from "./LocalMaskCanvas";
 import type { LocalEditorState } from "./LocalBrushControls";
 
@@ -66,7 +75,19 @@ interface CenterViewportProps {
   onPickCloneSource: (source: SourcePoint) => void;
   selectedFace: number | null;
   onSelectFace: (faceIndex: number) => void;
-  onQuickToolAction?: (kind: "hand" | "heal" | "local") => void;
+  onQuickToolAction?: (kind: "hand" | "heal" | "local" | "crop" | "liquify" | "eyedropper") => void;
+  cropMode?: boolean;
+  draftFraming?: Framing;
+  onDraftFramingChange?: (framing: Framing) => void;
+  onConfirmCrop?: () => void;
+  onCancelCrop?: () => void;
+  onResetCrop?: () => void;
+  liquifyState?: LiquifyEditorState;
+  onLiquifyStroke?: (stroke: ManualLiquifyStroke) => void;
+  onFreezeStroke?: (stroke: BrushStroke) => void;
+  onLocalUpdateLayer?: (layer: LocalAdjustment, commit: boolean, label: string) => void;
+  wbEyedropperActive?: boolean;
+  onSampleWhiteBalance?: (point: SourcePoint) => void;
 }
 
 const VIEWS = [
@@ -104,6 +125,18 @@ export function CenterViewport({
   selectedFace,
   onSelectFace,
   onQuickToolAction,
+  cropMode = false,
+  draftFraming,
+  onDraftFramingChange,
+  onConfirmCrop,
+  onCancelCrop,
+  onResetCrop,
+  liquifyState,
+  onLiquifyStroke,
+  onFreezeStroke,
+  onLocalUpdateLayer,
+  wbEyedropperActive = false,
+  onSampleWhiteBalance,
 }: CenterViewportProps) {
   const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
   const [wipePercent, setWipePercent] = useState(50);
@@ -165,9 +198,13 @@ export function CenterViewport({
 
   const { tool } = repairEditor;
   const localLayer = recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId);
-  const localActive = localEditorState.toolActive && !!localLayer;
+  const localMaskType = localLayer?.mask_type ?? "brush";
+  const localActive = localEditorState.toolActive && !!localLayer && !cropMode && !liquifyState?.active && !wbEyedropperActive;
   const mask = maskForTool(tool);
-  const repairActive = tool !== null;
+  const repairActive = tool !== null && !cropMode && !liquifyState?.active && !wbEyedropperActive;
+  const cropActive = Boolean(cropMode && draftFraming && onDraftFramingChange && onConfirmCrop && onCancelCrop && onResetCrop);
+  const liquifyActive = Boolean(liquifyState?.active && !cropActive && !wbEyedropperActive);
+  const eyedropperActive = Boolean(wbEyedropperActive && !cropActive);
   const hairline = recipe.adjustments.facial_details.flyaway_removal;
   const repairCount = mask
     ? recipe.adjustments.mask_corrections[mask].length
@@ -176,11 +213,11 @@ export function CenterViewport({
     (!mask || !!basePreview?.faces) && (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool) {
+    if (localActive || tool || cropActive || liquifyActive || eyedropperActive) {
       setView("after");
       setPanToolLocked(false);
     }
-  }, [localActive, tool]);
+  }, [cropActive, eyedropperActive, liquifyActive, localActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
   const effectiveScale = useMemo(
@@ -305,12 +342,12 @@ export function CenterViewport({
   }
 
   const effectivePanActive = panKeyActive || panToolLocked;
-  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive);
+  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !eyedropperActive);
 
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
     const target = event.target as HTMLElement;
-    if (target.closest("button, .split-divider, .floating-canvas-pill")) return;
+    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar, .crop-overlay-stage, .local-gradient-overlay")) return;
     if (!canDragPan && event.button !== 1) return;
     if (splitting && !effectivePanActive && event.button === 0) return;
     event.preventDefault();
@@ -360,11 +397,23 @@ export function CenterViewport({
 
   const zoomPercent = Math.round(effectiveScale * 100);
   const showOverlayControls = previewReady && !comparing && !showingBefore && !!basePreview;
-  const activeBrushLabel = repairActive
-    ? ({ heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
-    : localActive
-      ? `局部蒙版 · ${localLayer?.name ?? "图层"}`
-      : null;
+  const liquifyModeLabel: Record<string, string> = {
+    push: "推拉刷",
+    reconstruct: "重建刷",
+    freeze_paint: "冻结保护",
+    freeze_erase: "擦除冻结",
+  };
+  const activeBrushLabel = cropActive
+    ? null
+    : eyedropperActive
+      ? "白平衡吸管 · 请点击画面中性灰或白色区域"
+      : liquifyActive && liquifyState
+        ? `手工液化 · ${liquifyModeLabel[liquifyState.mode] ?? "推拉"}`
+        : repairActive
+          ? ({ heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
+          : localActive
+            ? `局部调整 · ${localLayer?.name ?? "图层"}`
+            : null;
 
   function renderLayerStack(kind: "before" | "after") {
     const baseSrc = kind === "before" ? baseBeforeSrc : baseAfterSrc;
@@ -482,40 +531,87 @@ export function CenterViewport({
               <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
                 {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
-                {showOverlayControls && basePreview && (
+                {cropActive && basePreview && draftFraming && onDraftFramingChange && (
+                  <CropStraightenOverlay
+                    sourceSize={basePreview.source_size}
+                    draftFraming={draftFraming}
+                    onDraftChange={onDraftFramingChange}
+                  />
+                )}
+                {eyedropperActive && onSampleWhiteBalance && (
+                  <div
+                    className="wb-eyedropper-overlay"
+                    role="button"
+                    tabIndex={0}
+                    aria-label="白平衡吸管取点区域"
+                    onPointerDown={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      if (rect.width <= 0 || rect.height <= 0) return;
+                      const nx = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+                      const ny = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+                      onSampleWhiteBalance([Math.round(nx * 10000) / 10000, Math.round(ny * 10000) / 10000]);
+                    }}
+                  />
+                )}
+                {showOverlayControls && basePreview && !cropActive && !eyedropperActive && (
                   <>
-                    {showClothingMask && !repairActive && basePreview.clothing_mask && (
+                    {showClothingMask && !repairActive && !liquifyActive && basePreview.clothing_mask && (
                       <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
                     )}
-                    {mask && repairEditor.showMask &&
+                    {mask && repairEditor.showMask && !liquifyActive &&
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
-                    <LocalMaskCanvas
-                      key={tool ?? localLayer?.id ?? "local"}
-                      preview={basePreview}
-                      framing={renderedFraming}
-                      strokes={!repairActive && localLayer?.visible ? localLayer.strokes : undefined}
-                      opacity={repairActive ? 1 : localLayer?.opacity}
-                      brush={repairActive ? repairEditor.brush : localEditorState.brush}
-                      active={resolveBrushCanvasActive({
-                        panKeyActive: effectivePanActive,
-                        isPanning,
-                        repairActive,
-                        canRepair,
-                        localActive,
-                        localLayerVisible: !!localLayer?.visible,
-                        localStrokeCount: localLayer?.strokes.length ?? 0,
-                      })}
-                      showMask={repairActive ? repairEditor.showMask : localEditorState.showMask}
-                      cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
-                      onPickSource={tool === "clone" ? onPickCloneSource : undefined}
-                      label={repairActive ? "手动修复画布" : "局部蒙版画布"}
-                      onStroke={repairActive ? onRepairStroke : (stroke) => {
-                        if (localLayer) onLocalStroke(localLayer.id, stroke);
-                      }}
-                    />
-                    {showFaceOverlay && !localActive && !repairActive && basePreview.face_regions.map((region) => (
+                    {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
+                      <LiquifyCanvas
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        liquifyStrokes={recipe.adjustments.liquify_strokes ?? []}
+                        freezeStrokes={recipe.adjustments.liquify_freeze_strokes ?? []}
+                        state={liquifyState}
+                        suspended={effectivePanActive || isPanning}
+                        onLiquifyStroke={onLiquifyStroke}
+                        onFreezeStroke={onFreezeStroke}
+                      />
+                    ) : !repairActive && localActive && localLayer && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
+                      <LocalGradientOverlay
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        layer={localLayer}
+                        showMask={localEditorState.showMask}
+                        suspended={effectivePanActive || isPanning}
+                        onUpdateLayer={onLocalUpdateLayer}
+                      />
+                    ) : (
+                      <LocalMaskCanvas
+                        key={tool ?? localLayer?.id ?? "local"}
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        strokes={!repairActive && localLayer?.visible ? localLayer.strokes : undefined}
+                        opacity={repairActive ? 1 : localLayer?.opacity}
+                        brush={repairActive ? repairEditor.brush : localEditorState.brush}
+                        active={resolveBrushCanvasActive({
+                          panKeyActive: effectivePanActive,
+                          isPanning,
+                          repairActive,
+                          canRepair,
+                          localActive,
+                          localLayerVisible: !!localLayer?.visible,
+                          localStrokeCount: localLayer?.strokes.length ?? 0,
+                          localMaskType,
+                        })}
+                        showMask={repairActive ? repairEditor.showMask : localEditorState.showMask}
+                        cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
+                        onPickSource={tool === "clone" ? onPickCloneSource : undefined}
+                        label={repairActive ? "手动修复画布" : "局部蒙版画布"}
+                        onStroke={repairActive ? onRepairStroke : (stroke) => {
+                          if (localLayer) onLocalStroke(localLayer.id, stroke);
+                        }}
+                      />
+                    )}
+                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && basePreview.face_regions.map((region) => (
                       <div
                         key={region.face_index}
                         className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""} ${selectedFace !== null && selectedFace !== region.face_index ? "is-dimmed" : ""}`}
@@ -578,6 +674,17 @@ export function CenterViewport({
             </div>
           )}
 
+          {cropActive && basePreview && draftFraming && onDraftFramingChange && onConfirmCrop && onCancelCrop && onResetCrop && (
+            <CropFloatingBar
+              sourceSize={basePreview.source_size}
+              draftFraming={draftFraming}
+              onDraftChange={onDraftFramingChange}
+              onConfirm={onConfirmCrop}
+              onCancel={onCancelCrop}
+              onReset={onResetCrop}
+            />
+          )}
+
           {/* ── 画布底部居中悬浮毛玻璃工具胶囊 ── */}
           <div className="floating-canvas-pill pc-glass-l2" role="toolbar" aria-label="画布悬浮工具栏">
             <div className="pill-group" role="group" aria-label="画布缩放">
@@ -635,7 +742,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "split" ? "active" : ""}`}
                 aria-pressed={view === "split"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || eyedropperActive}
                 title="开启可拖动卷帘分屏对比"
                 onClick={() => setView((v) => (v === "split" ? "after" : "split"))}
               >
@@ -646,7 +753,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "compare" ? "active" : ""}`}
                 aria-pressed={view === "compare"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || eyedropperActive}
                 title="左右双屏联动对比"
                 onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
               >
@@ -675,12 +782,12 @@ export function CenterViewport({
             <div className="pill-group" role="group" aria-label="画布工具">
               <button
                 type="button"
-                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && zoomMode !== "fit") ? "active" : ""}`}
+                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && !cropActive && !liquifyActive && !eyedropperActive && zoomMode !== "fit") ? "active" : ""}`}
                 aria-pressed={panToolLocked}
                 title="抓手平移（长按 Space 或放大后拖动）"
                 aria-label="抓手平移"
                 onClick={() => {
-                  if (repairActive || localActive) {
+                  if (repairActive || localActive || cropActive || liquifyActive || eyedropperActive) {
                     onQuickToolAction?.("hand");
                     setPanToolLocked(true);
                   } else {
@@ -692,6 +799,34 @@ export function CenterViewport({
               </button>
               {onQuickToolAction && (
                 <>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${cropActive ? "accent-active" : ""}`}
+                    aria-pressed={cropActive}
+                    disabled={!basePreview}
+                    title="构图裁切、任意拉直与透视校正 (快捷键 C)"
+                    aria-label="裁切拉直"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(cropActive ? "hand" : "crop");
+                    }}
+                  >
+                    <Crop size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${liquifyActive ? "accent-active" : ""}`}
+                    aria-pressed={liquifyActive}
+                    disabled={!basePreview}
+                    title="画布手工液化推拉与冻结保护 (快捷键 L)"
+                    aria-label="手工液化"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(liquifyActive ? "hand" : "liquify");
+                    }}
+                  >
+                    <Waves size={14} aria-hidden="true" />
+                  </button>
                   <button
                     type="button"
                     className={`pill-btn pill-icon-btn ${repairActive ? "accent-active" : ""}`}
@@ -709,7 +844,7 @@ export function CenterViewport({
                     type="button"
                     className={`pill-btn pill-icon-btn ${localActive ? "accent-active" : ""}`}
                     aria-pressed={localActive}
-                    title="局部调整蒙版画笔"
+                    title="局部调整蒙版（画笔 / 线性 / 径向）"
                     aria-label="局部蒙版"
                     onClick={() => {
                       setPanToolLocked(false);
@@ -717,6 +852,20 @@ export function CenterViewport({
                     }}
                   >
                     <Brush size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${eyedropperActive ? "accent-active" : ""}`}
+                    aria-pressed={eyedropperActive}
+                    disabled={!basePreview}
+                    title="白平衡吸管取点 (快捷键 I)"
+                    aria-label="白平衡吸管"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(eyedropperActive ? "hand" : "eyedropper");
+                    }}
+                  >
+                    <Pipette size={14} aria-hidden="true" />
                   </button>
                 </>
               )}

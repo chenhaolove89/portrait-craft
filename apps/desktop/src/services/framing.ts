@@ -1,4 +1,4 @@
-import type { Framing, SourcePoint } from "../types/api";
+import type { AspectRatio, Framing, SourcePoint } from "../types/api";
 
 export interface FrameGeometry {
   width: number;
@@ -9,24 +9,318 @@ export interface FrameGeometry {
   cropHeight: number;
 }
 
+export interface FrameTransform extends FrameGeometry {
+  safeBox: [number, number, number, number];
+  hasWarp: boolean;
+  homography: number[];
+  invHomography: number[];
+}
+
 const clamp = (value: number) => Math.max(0, Math.min(1, value));
 
-export function frameGeometry([sourceWidth, sourceHeight]: [number, number], settings: Framing): FrameGeometry {
-  const rotated = settings.rotation === 90 || settings.rotation === 270;
+export function normalizeFraming(framing?: Partial<Framing> | null): Framing {
+  const rotation = framing?.rotation === 90 || framing?.rotation === 180 || framing?.rotation === 270
+    ? framing.rotation
+    : 0;
+  const aspectRatio: AspectRatio =
+    framing?.aspect_ratio === "free" ||
+    framing?.aspect_ratio === "1:1" ||
+    framing?.aspect_ratio === "3:2" ||
+    framing?.aspect_ratio === "2:3" ||
+    framing?.aspect_ratio === "4:3" ||
+    framing?.aspect_ratio === "3:4" ||
+    framing?.aspect_ratio === "4:5" ||
+    framing?.aspect_ratio === "16:9"
+      ? framing.aspect_ratio
+      : "original";
+  const rawCrop = framing?.crop_box;
+  let cropBox: [number, number, number, number] | null = null;
+  if (
+    Array.isArray(rawCrop) &&
+    rawCrop.length === 4 &&
+    rawCrop.every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1) &&
+    rawCrop[2] - rawCrop[0] >= 0.02 &&
+    rawCrop[3] - rawCrop[1] >= 0.02
+  ) {
+    cropBox = [rawCrop[0], rawCrop[1], rawCrop[2], rawCrop[3]];
+  }
+  const num = (v: unknown, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : 0;
+  return {
+    rotation,
+    flip_horizontal: framing?.flip_horizontal === true,
+    flip_vertical: framing?.flip_vertical === true,
+    straighten_angle: num(framing?.straighten_angle, -45, 45),
+    perspective_horizontal: num(framing?.perspective_horizontal, -100, 100),
+    perspective_vertical: num(framing?.perspective_vertical, -100, 100),
+    aspect_ratio: aspectRatio,
+    crop_box: cropBox,
+  };
+}
+
+export function aspectRatioValue(
+  aspectRatio: AspectRatio,
+  baseWidth: number,
+  baseHeight: number,
+): number | null {
+  if (aspectRatio === "free") return null;
+  if (aspectRatio === "original") return baseWidth / Math.max(1e-6, baseHeight);
+  const [x, y] = aspectRatio.split(":").map(Number);
+  return x / y;
+}
+
+function mul3(a: number[], b: number[]): number[] {
+  const out = new Array<number>(9).fill(0);
+  for (let r = 0; r < 3; r += 1) {
+    for (let c = 0; c < 3; c += 1) {
+      out[r * 3 + c] =
+        a[r * 3] * b[c] +
+        a[r * 3 + 1] * b[3 + c] +
+        a[r * 3 + 2] * b[6 + c];
+    }
+  }
+  return out;
+}
+
+function inv3(m: number[]): number[] {
+  const [a, b, c, d, e, f, g, h, i] = m;
+  const A = e * i - f * h;
+  const B = -(d * i - f * g);
+  const C = d * h - e * g;
+  const D = -(b * i - c * h);
+  const E = a * i - c * g;
+  const F = -(a * h - b * g);
+  const G = b * f - c * e;
+  const H = -(a * f - c * d);
+  const I = a * e - b * d;
+  const det = a * A + b * B + c * C;
+  if (Math.abs(det) < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const invDet = 1 / det;
+  return [
+    A * invDet, D * invDet, G * invDet,
+    B * invDet, E * invDet, H * invDet,
+    C * invDet, F * invDet, I * invDet,
+  ];
+}
+
+function projectPoint(h: number[], x: number, y: number): [number, number] {
+  const z = h[6] * x + h[7] * y + h[8];
+  const safeZ = Math.abs(z) < 1e-12 ? (z >= 0 ? 1e-12 : -1e-12) : z;
+  return [(h[0] * x + h[1] * y + h[2]) / safeZ, (h[3] * x + h[4] * y + h[5]) / safeZ];
+}
+
+function translation3(tx: number, ty: number): number[] {
+  return [1, 0, tx, 0, 1, ty, 0, 0, 1];
+}
+
+function buildRectificationHomography(
+  ow: number,
+  oh: number,
+  straightenAngle: number,
+  perspectiveHorizontal: number,
+  perspectiveVertical: number,
+): number[] {
+  const cx = ow * 0.5;
+  const cy = oh * 0.5;
+  const focal = 1.65 * Math.max(ow, oh);
+  const k = [focal, 0, cx, 0, focal, cy, 0, 0, 1];
+  const kInv = [1 / focal, 0, -cx / focal, 0, 1 / focal, -cy / focal, 0, 0, 1];
+
+  const pitch = (perspectiveVertical * 0.22 * Math.PI) / 180;
+  const yaw = (perspectiveHorizontal * 0.22 * Math.PI) / 180;
+  const roll = (straightenAngle * Math.PI) / 180;
+
+  const cosP = Math.cos(pitch);
+  const sinP = Math.sin(pitch);
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  const cosR = Math.cos(roll);
+  const sinR = Math.sin(roll);
+
+  const rx = [1, 0, 0, 0, cosP, -sinP, 0, sinP, cosP];
+  const ry = [cosY, 0, sinY, 0, 1, 0, -sinY, 0, cosY];
+  const hPersp = mul3(mul3(k, mul3(ry, rx)), kInv);
+  const [px, py] = projectPoint(hPersp, cx, cy);
+  const tCenter = translation3(cx - px, cy - py);
+  const hRoll = [
+    cosR, -sinR, cx * (1 - cosR) + cy * sinR,
+    sinR, cosR, cy * (1 - cosR) - cx * sinR,
+    0, 0, 1,
+  ];
+  return mul3(hRoll, mul3(tCenter, hPersp));
+}
+
+function computeSafeInscribedBox(
+  ow: number,
+  oh: number,
+  hO2R: number[],
+): [number, number, number, number] {
+  const eps = Math.min(ow, oh) > 4 ? 0.5 : 0;
+  const quad: [number, number][] = [
+    projectPoint(hO2R, eps, eps),
+    projectPoint(hO2R, ow - eps, eps),
+    projectPoint(hO2R, ow - eps, oh - eps),
+    projectPoint(hO2R, eps, oh - eps),
+  ];
+  const cx = ow * 0.5;
+  const cy = oh * 0.5;
+  const halfW = ow * 0.5;
+  const halfH = oh * 0.5;
+
+  const lines: Array<[number, number, number]> = [];
+  for (let idx = 0; idx < 4; idx += 1) {
+    const [x1, y1] = quad[idx];
+    const [x2, y2] = quad[(idx + 1) % 4];
+    let a = y1 - y2;
+    let b = x2 - x1;
+    let c = x1 * y2 - x2 * y1;
+    if (a * cx + b * cy + c < 0) {
+      a = -a;
+      b = -b;
+      c = -c;
+    }
+    lines.push([a, b, c]);
+  }
+
+  let sMax = 1.0;
+  for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
+    const dx = sx * halfW;
+    const dy = sy * halfH;
+    for (const [a, b, c] of lines) {
+      const centerVal = a * cx + b * cy + c;
+      const slope = a * dx + b * dy;
+      if (slope < -1e-12) {
+        sMax = Math.min(sMax, Math.max(0, centerVal) / -slope);
+      }
+    }
+  }
+  const sSafe = Math.max(0.05, Math.min(1.0, sMax * 0.9985));
+  return [
+    cx - sSafe * halfW,
+    cy - sSafe * halfH,
+    cx + sSafe * halfW,
+    cy + sSafe * halfH,
+  ];
+}
+
+export function frameTransform(
+  [sourceWidth, sourceHeight]: [number, number],
+  settings: Framing,
+): FrameTransform {
+  const f = normalizeFraming(settings);
+  const rotated = f.rotation === 90 || f.rotation === 270;
   const width = rotated ? sourceHeight : sourceWidth;
   const height = rotated ? sourceWidth : sourceHeight;
-  let cropWidth = width;
-  let cropHeight = height;
-  if (settings.aspect_ratio !== "original") {
-    const [x, y] = settings.aspect_ratio.split(":").map(Number);
-    cropWidth = Math.max(1, Math.min(width, Math.round(height * x / y)));
-    cropHeight = Math.max(1, Math.min(height, Math.round(width * y / x)));
+  const straighten = f.straighten_angle ?? 0;
+  const perspH = f.perspective_horizontal ?? 0;
+  const perspV = f.perspective_vertical ?? 0;
+  const hasWarp =
+    Math.abs(straighten) > 1e-4 || Math.abs(perspH) > 1e-4 || Math.abs(perspV) > 1e-4;
+
+  const hO2R = hasWarp
+    ? buildRectificationHomography(width, height, straighten, perspH, perspV)
+    : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  const safeBox: [number, number, number, number] = hasWarp
+    ? computeSafeInscribedBox(width, height, hO2R)
+    : [0, 0, width, height];
+
+  const [sx0, sy0, sx1, sy1] = safeBox;
+  const safeW = Math.max(1, sx1 - sx0);
+  const safeH = Math.max(1, sy1 - sy0);
+  const targetRatio = aspectRatioValue(f.aspect_ratio, width, height);
+
+  if (!f.crop_box && !hasWarp) {
+    let cropWidth = width;
+    let cropHeight = height;
+    if (f.aspect_ratio !== "original" && f.aspect_ratio !== "free") {
+      const [x, y] = f.aspect_ratio.split(":").map(Number);
+      cropWidth = Math.max(1, Math.min(width, Math.round((height * x) / y)));
+      cropHeight = Math.max(1, Math.min(height, Math.round((width * y) / x)));
+    }
+    const left = Math.floor((width - cropWidth) / 2);
+    const top = Math.floor((height - cropHeight) / 2);
+    return {
+      width,
+      height,
+      left,
+      top,
+      cropWidth,
+      cropHeight,
+      safeBox,
+      hasWarp: false,
+      homography: translation3(left === 0 ? 0 : -left, top === 0 ? 0 : -top),
+      invHomography: translation3(left, top),
+    };
   }
+
+  let rx0 = f.crop_box ? sx0 + f.crop_box[0] * safeW : sx0;
+  let ry0 = f.crop_box ? sy0 + f.crop_box[1] * safeH : sy0;
+  let rx1 = f.crop_box ? sx0 + f.crop_box[2] * safeW : sx1;
+  let ry1 = f.crop_box ? sy0 + f.crop_box[3] * safeH : sy1;
+  let rw = Math.max(1, rx1 - rx0);
+  let rh = Math.max(1, ry1 - ry0);
+
+  if (targetRatio !== null) {
+    const curRatio = rw / rh;
+    if (Math.abs(curRatio - targetRatio) / Math.max(1e-6, targetRatio) > 1e-3) {
+      const rcx = (rx0 + rx1) * 0.5;
+      const rcy = (ry0 + ry1) * 0.5;
+      const cw = Math.min(rw, rh * targetRatio);
+      const ch = Math.min(rh, rw / targetRatio);
+      rx0 = rcx - cw * 0.5;
+      rx1 = rcx + cw * 0.5;
+      ry0 = rcy - ch * 0.5;
+      ry1 = rcy + ch * 0.5;
+      rw = Math.max(1, rx1 - rx0);
+      rh = Math.max(1, ry1 - ry0);
+    }
+  }
+
+  if (!hasWarp) {
+    const left = Math.max(0, Math.min(width - 1, Math.round(rx0)));
+    const top = Math.max(0, Math.min(height - 1, Math.round(ry0)));
+    const cropWidth = Math.max(1, Math.min(width - left, Math.round(rw)));
+    const cropHeight = Math.max(1, Math.min(height - top, Math.round(rh)));
+    return {
+      width,
+      height,
+      left,
+      top,
+      cropWidth,
+      cropHeight,
+      safeBox,
+      hasWarp: false,
+      homography: translation3(left === 0 ? 0 : -left, top === 0 ? 0 : -top),
+      invHomography: translation3(left, top),
+    };
+  }
+
+  const outW = Math.max(1, Math.round(rw));
+  const outH = Math.max(1, Math.round(rh));
+  const sxScale = outW / rw;
+  const syScale = outH / rh;
+  const tCrop = [sxScale, 0, -rx0 * sxScale, 0, syScale, -ry0 * syScale, 0, 0, 1];
+  const hO2F = mul3(tCrop, hO2R);
   return {
-    width, height, cropWidth, cropHeight,
-    left: Math.floor((width - cropWidth) / 2),
-    top: Math.floor((height - cropHeight) / 2),
+    width,
+    height,
+    left: Math.max(0, Math.min(width - 1, Math.floor(rx0))),
+    top: Math.max(0, Math.min(height - 1, Math.floor(ry0))),
+    cropWidth: outW,
+    cropHeight: outH,
+    safeBox,
+    hasWarp: true,
+    homography: hO2F,
+    invHomography: inv3(hO2F),
   };
+}
+
+export function frameGeometry(
+  sourceSize: [number, number],
+  settings: Framing,
+): FrameGeometry {
+  const { width, height, left, top, cropWidth, cropHeight } = frameTransform(sourceSize, settings);
+  return { width, height, left, top, cropWidth, cropHeight };
 }
 
 /** Convert a displayed, framed point into normalized original-image coordinates. */
@@ -36,12 +330,16 @@ export function toSourcePoint(
   settings: Framing,
 ): SourcePoint {
   const [width, height] = sourceSize;
-  const frame = frameGeometry(sourceSize, settings);
-  // Match Pillow's transposed pixel centres and the backend's (size - 1) rasterization.
-  let x = frame.left + clamp(point[0]) * Math.max(1, frame.cropWidth - 1);
-  let y = frame.top + clamp(point[1]) * Math.max(1, frame.cropHeight - 1);
-  if (settings.flip_horizontal) x = frame.width - 1 - x;
-  switch (settings.rotation) {
+  const f = normalizeFraming(settings);
+  const frame = frameTransform(sourceSize, f);
+  const fx = clamp(point[0]) * Math.max(1, frame.cropWidth - 1);
+  const fy = clamp(point[1]) * Math.max(1, frame.cropHeight - 1);
+  let [x, y] = frame.hasWarp
+    ? projectPoint(frame.invHomography, fx, fy)
+    : [frame.left + fx, frame.top + fy];
+  if (f.flip_vertical) y = frame.height - 1 - y;
+  if (f.flip_horizontal) x = frame.width - 1 - x;
+  switch (f.rotation) {
     case 90: [x, y] = [y, height - 1 - x]; break;
     case 180: [x, y] = [width - 1 - x, height - 1 - y]; break;
     case 270: [x, y] = [width - 1 - y, x]; break;
@@ -56,19 +354,58 @@ export function toFramedPoint(
   settings: Framing,
 ): SourcePoint {
   const [width, height] = sourceSize;
-  const frame = frameGeometry(sourceSize, settings);
+  const f = normalizeFraming(settings);
+  const frame = frameTransform(sourceSize, f);
   let x = clamp(point[0]) * Math.max(1, width - 1);
   let y = clamp(point[1]) * Math.max(1, height - 1);
-  switch (settings.rotation) {
+  switch (f.rotation) {
     case 90: [x, y] = [height - 1 - y, x]; break;
     case 180: [x, y] = [width - 1 - x, height - 1 - y]; break;
     case 270: [x, y] = [y, width - 1 - x]; break;
   }
-  if (settings.flip_horizontal) x = frame.width - 1 - x;
+  if (f.flip_horizontal) x = frame.width - 1 - x;
+  if (f.flip_vertical) y = frame.height - 1 - y;
+  if (!frame.hasWarp) {
+    return [
+      clamp((x - frame.left) / Math.max(1, frame.cropWidth - 1)),
+      clamp((y - frame.top) / Math.max(1, frame.cropHeight - 1)),
+    ];
+  }
+  const [fx, fy] = projectPoint(frame.homography, x, y);
   return [
-    clamp((x - frame.left) / Math.max(1, frame.cropWidth - 1)),
-    clamp((y - frame.top) / Math.max(1, frame.cropHeight - 1)),
+    clamp(fx / Math.max(1, frame.cropWidth - 1)),
+    clamp(fy / Math.max(1, frame.cropHeight - 1)),
   ];
+}
+
+/** Return the active crop_box inside the untrimmed safe_box normalized to [0..1]. */
+export function resolveNormalizedCropBox(
+  sourceSize: [number, number],
+  settings: Framing,
+): [number, number, number, number] {
+  const f = normalizeFraming(settings);
+  if (f.crop_box) return f.crop_box;
+  const rotated = f.rotation === 90 || f.rotation === 270;
+  const ow = rotated ? sourceSize[1] : sourceSize[0];
+  const oh = rotated ? sourceSize[0] : sourceSize[1];
+  const ratio = aspectRatioValue(f.aspect_ratio, ow, oh);
+  if (ratio === null || f.aspect_ratio === "original") return [0, 0, 1, 1];
+  const untrimmed = frameTransform(sourceSize, {
+    ...f,
+    aspect_ratio: "free",
+    crop_box: null,
+  });
+  const sw = Math.max(1, untrimmed.safeBox[2] - untrimmed.safeBox[0]);
+  const sh = Math.max(1, untrimmed.safeBox[3] - untrimmed.safeBox[1]);
+  const currentRatio = sw / sh;
+  if (currentRatio > ratio) {
+    const nw = ratio / currentRatio;
+    const margin = (1 - nw) * 0.5;
+    return [margin, 0, 1 - margin, 1];
+  }
+  const nh = currentRatio / ratio;
+  const margin = (1 - nh) * 0.5;
+  return [0, margin, 1, 1 - margin];
 }
 
 export function brushDisplaySize(

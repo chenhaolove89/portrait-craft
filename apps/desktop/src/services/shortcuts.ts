@@ -84,7 +84,11 @@ export type WorkbenchShortcutAction =
   | { type: "navigate"; delta: -1 | 1 }
   | { type: "toggle_shortcuts_help" }
   | { type: "hold_before_start" }
-  | { type: "hold_pan_start" };
+  | { type: "hold_pan_start" }
+  | { type: "brush_size"; delta: -1 | 1 }
+  | { type: "tool"; tool: "crop" | "liquify" | "eyedropper" }
+  | { type: "cancel_active_tool" }
+  | { type: "confirm_active_tool" };
 
 export type LibraryShortcutAction =
   | { type: "toggle_shortcuts_help" }
@@ -155,6 +159,22 @@ export function resolveEditorKeyDown(
     if (event.key === "0") return { type: "zoom", mode: "fit" };
     if (event.key === "1") return { type: "zoom", mode: "100" };
     if (event.key === "2") return { type: "zoom", mode: "200" };
+    const lower = event.key.toLowerCase();
+    if (lower === "c") return { type: "tool", tool: "crop" };
+    if (lower === "l") return { type: "tool", tool: "liquify" };
+    if (lower === "i") return { type: "tool", tool: "eyedropper" };
+  }
+  if ((event.key === "[" || event.code === "BracketLeft") && !event.altKey) {
+    return { type: "brush_size", delta: -1 };
+  }
+  if ((event.key === "]" || event.code === "BracketRight") && !event.altKey) {
+    return { type: "brush_size", delta: 1 };
+  }
+  if (event.key === "Escape") {
+    return { type: "cancel_active_tool" };
+  }
+  if (event.key === "Enter" && !ctx.isInteractiveControl && !ctx.isRangeSlider) {
+    return { type: "confirm_active_tool" };
   }
   if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !ctx.isRangeSlider) {
     return { type: "navigate", delta: event.key === "ArrowLeft" ? -1 : 1 };
@@ -172,6 +192,10 @@ export const SHORTCUT_GROUPS = [
       { keys: ["0"], desc: "适应屏幕全局预览" },
       { keys: ["1"], desc: "切换 100% 原生高清 ROI" },
       { keys: ["2"], desc: "切换 200% 超清像素检视" },
+      { keys: ["C"], desc: "进入 / 退出裁切与拉直工具" },
+      { keys: ["L"], desc: "进入 / 退出手工液化工具" },
+      { keys: ["I"], desc: "开启 / 关闭白平衡吸管取点" },
+      { keys: ["[" , "]"], desc: "缩小 / 放大液化或局部画笔半径" },
     ],
   },
   {
