@@ -201,6 +201,15 @@ class LocalComputeProvider(ComputeProvider):
         predicted = self.vision_suite.predict_depth(image, source_sha256=source_sha256)
         return predicted[0] if predicted is not None else None
 
+    def surface_normals(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> NDArray[np.float32] | None:
+        predicted = self.vision_suite.predict_surface_normals(image, source_sha256=source_sha256)
+        return predicted[0] if predicted is not None else None
+
     async def healthcheck(self) -> dict[str, Any]:
         module_root = Path(mp.__file__).resolve().parent
         model_paths = (

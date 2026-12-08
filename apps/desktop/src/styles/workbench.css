@@ -4406,3 +4406,72 @@
   text-overflow: ellipsis;
   text-align: right;
 }
+
+/* v4.2 Heavy AI Relight, Tiled Restoration & CodeFormer Panels */
+.ai-model-tag.noncommercial {
+  border-color: rgba(235, 168, 92, 0.38);
+  background: rgba(235, 168, 92, 0.12);
+  color: #f0c286;
+}
+
+.ai-v42-box {
+  display: grid;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--pc-hairline);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.ai-v42-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--pc-text-secondary);
+}
+
+.ai-v42-head .ai-mini-badge {
+  cursor: pointer;
+  background-color: transparent;
+}
+
+.ai-relight-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ai-relight-pills .btn {
+  justify-content: center;
+  padding-inline: 6px;
+}
+
+.ai-restore-mode-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, 1fr);
+  gap: 5px;
+}
+
+.ai-restore-mode-row .btn {
+  justify-content: center;
+  padding-inline: 6px;
+}
+
+.ai-v42-divider {
+  height: 1px;
+  background: var(--pc-hairline);
+  margin: 2px 0;
+}
+
+.ai-v42-hint {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(214, 184, 141, 0.24);
+  background: rgba(214, 184, 141, 0.07);
+  color: var(--pc-text-secondary);
+  font-size: 10.5px;
+  line-height: 1.45;
+}

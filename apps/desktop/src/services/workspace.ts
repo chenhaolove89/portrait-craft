@@ -151,6 +151,39 @@ export interface WorkspaceStorageResult {
   characters: number;
 }
 
+function isDefaultRelight(value: WorkbenchRecipe["adjustments"]["relight"]): boolean {
+  if (!value) return true;
+  return (
+    value.preset === "none" &&
+    value.strength === 0 &&
+    value.warmth === 0 &&
+    value.shadow_lift === 0 &&
+    value.preserve_background === 85
+  );
+}
+
+function isDefaultRestore(value: WorkbenchRecipe["adjustments"]["restore"]): boolean {
+  if (!value) return true;
+  return (
+    value.mode === "off" &&
+    value.strength === 0 &&
+    value.detail_preserve === 35 &&
+    !value.face_restore_enabled &&
+    value.face_restore_fidelity === 0.8 &&
+    value.face_restore_strength === 65
+  );
+}
+
+function compactRecipeForStorage(recipe: WorkbenchRecipe): WorkbenchRecipe {
+  const dropRelight = isDefaultRelight(recipe.adjustments.relight);
+  const dropRestore = isDefaultRestore(recipe.adjustments.restore);
+  if (!dropRelight && !dropRestore) return recipe;
+  const adjustments = { ...recipe.adjustments };
+  if (dropRelight) delete adjustments.relight;
+  if (dropRestore) delete adjustments.restore;
+  return { ...recipe, adjustments };
+}
+
 export function storeWorkspace(
   workspace: PersistedWorkspace,
   characterBudget = MAX_WORKSPACE_CHARACTERS,
@@ -160,7 +193,10 @@ export function storeWorkspace(
     .sort(([, left], [, right]) => right.updated_at.localeCompare(left.updated_at))
     .slice(0, MAX_STORED_IMAGES);
   const histories: Record<string, ImageEditHistory> = Object.fromEntries(recentImages.map(([path, history]) => {
-    const entries = history.entries.slice(-MAX_STORED_ENTRIES);
+    const entries = history.entries.slice(-MAX_STORED_ENTRIES).map((entry) => ({
+      ...entry,
+      recipe: compactRecipeForStorage(entry.recipe),
+    }));
     const dropped = history.entries.length - entries.length;
     return [path, {
       ...history,
@@ -168,7 +204,8 @@ export function storeWorkspace(
       index: Math.max(0, Math.min(history.index - dropped, entries.length - 1)),
     }];
   }));
-  const serialize = () => JSON.stringify({ ...workspace, histories });
+  const activeRecipe = compactRecipeForStorage(workspace.active_recipe);
+  const serialize = () => JSON.stringify({ ...workspace, active_recipe: activeRecipe, histories });
   let serialized = serialize();
   let trimmed = Object.keys(workspace.histories).length > recentImages.length;
   if (serialized.length > budget) {

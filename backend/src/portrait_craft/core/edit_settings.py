@@ -206,6 +206,38 @@ class LutSettings(BaseModel):
     strength: Unit = 1
 
 
+RelightPreset = Literal[
+    "none",
+    "studio_left",
+    "studio_right",
+    "top_rim",
+    "warm_sunset",
+    "soft_fill",
+]
+RestoreMode = Literal["off", "denoise", "deblur"]
+
+
+class RelightSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preset: RelightPreset = "none"
+    strength: PercentUnit = 0.0
+    warmth: PercentSigned = 0.0
+    shadow_lift: PercentUnit = 0.0
+    preserve_background: PercentUnit = 85.0
+
+
+class RestoreSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: RestoreMode = "off"
+    strength: PercentUnit = 0.0
+    detail_preserve: PercentUnit = 35.0
+    face_restore_enabled: bool = False
+    face_restore_fidelity: Annotated[float, Field(ge=0.65, le=0.95, allow_inf_nan=False)] = 0.80
+    face_restore_strength: PercentUnit = 65.0
+
+
 class EditSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -220,6 +252,8 @@ class EditSettings(BaseModel):
     clothing: ColorAdjustments = Field(default_factory=ColorAdjustments)
     lut: LutSettings | None = None
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
+    relight: RelightSettings = Field(default_factory=RelightSettings)
+    restore: RestoreSettings = Field(default_factory=RestoreSettings)
     dehaze: PercentSigned = 0.0
     vignette_amount: PercentSigned = 0.0
     vignette_midpoint: PercentUnit = 50.0

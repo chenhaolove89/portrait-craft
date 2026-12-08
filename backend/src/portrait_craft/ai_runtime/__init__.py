@@ -2,6 +2,7 @@
 
 from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
 from portrait_craft.ai_runtime.hardware import (
+    ALL_CAPABILITY_SLOTS,
     CapabilitySlot,
     GPUDeviceInfo,
     HardwareProfiler,
@@ -28,8 +29,14 @@ from portrait_craft.ai_runtime.pool import (
     ModelPool,
     PoolStats,
 )
+from portrait_craft.ai_runtime.tiled import (
+    make_cosine_blend_window,
+    run_tiled_rgb_inference,
+    select_adaptive_tile_size,
+)
 
 __all__ = [
+    "ALL_CAPABILITY_SLOTS",
     "AssetMapCache",
     "CapabilitySlot",
     "DownloadProgress",
@@ -51,4 +58,7 @@ __all__ = [
     "build_tier_profiles",
     "compute_array_sha256",
     "load_builtin_manifest",
+    "make_cosine_blend_window",
+    "run_tiled_rgb_inference",
+    "select_adaptive_tile_size",
 ]

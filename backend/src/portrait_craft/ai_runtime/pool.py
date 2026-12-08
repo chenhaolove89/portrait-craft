@@ -193,6 +193,14 @@ class ModelPool:
         with self._lock:
             return sum(item.est_vram_mb for item in self._sessions.values())
 
+    @property
+    def available_vram_mb(self) -> int:
+        with self._lock:
+            if self.vram_budget_mb <= 0:
+                return 0
+            used = sum(item.est_vram_mb for item in self._sessions.values())
+            return max(0, self.vram_budget_mb - used)
+
     def _evict_oldest_locked(self) -> bool:
         if not self._sessions:
             return False
@@ -339,13 +347,15 @@ class ModelPool:
             return None
 
         primary_id = candidates[0][0].id
-        tile_steps = [t for t in (initial_tile_size, 768, 512) if t <= initial_tile_size]
+        tile_steps = [
+            t for t in (initial_tile_size, 1024, 768, 512, 384, 256) if t <= initial_tile_size
+        ]
         dedup_tiles: list[int] = []
         for t in tile_steps:
             if t not in dedup_tiles:
                 dedup_tiles.append(t)
         if not dedup_tiles:
-            dedup_tiles = [512]
+            dedup_tiles = [512, 384, 256]
 
         for idx, (spec, model_path) in enumerate(candidates):
             model_lock = self._lock_for(spec.id)

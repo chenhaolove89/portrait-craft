@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from portrait_craft.ai_runtime.cache import AssetMapCache
 from portrait_craft.ai_runtime.hardware import (
+    ALL_CAPABILITY_SLOTS,
     TIER_ORDER,
     CapabilitySlot,
     HardwareProfiler,
@@ -269,9 +270,17 @@ class ModelManager:
         snap = self.snapshot
         pool_stats = self.pool.status()
         loaded_ids = {m["model_id"] for m in pool_stats.loaded_models}
+        fallback_labels: dict[CapabilitySlot, str] = {
+            "matte": "v3-mediapipe-opencv",
+            "face_parsing": "v3-mediapipe-opencv",
+            "depth": "v3-mediapipe-opencv",
+            "inpaint": "v3-mediapipe-opencv",
+            "relight": "v4-depth-physics-relight",
+            "restore": "v3-guided-denoise",
+            "face_restore": "v3-unsharp-preserve",
+        }
         states: dict[CapabilitySlot, dict[str, Any]] = {}
-        slots: tuple[CapabilitySlot, ...] = ("matte", "face_parsing", "depth", "inpaint")
-        for slot in slots:
+        for slot in ALL_CAPABILITY_SLOTS:
             override_id = self._config.slot_overrides.get(slot)
             target_id = override_id or snap.active_profile.recommended_models.get(slot)
             candidates = self.resolve_slot_candidates(slot)
@@ -284,7 +293,7 @@ class ModelManager:
                 "active_model_name": active_spec.name if active_spec else None,
                 "installed": active_spec is not None,
                 "loaded_in_vram": bool(active_spec and active_spec.id in loaded_ids),
-                "fallback_engine": "v3-mediapipe-opencv",
+                "fallback_engine": fallback_labels[slot],
             }
         return states
 

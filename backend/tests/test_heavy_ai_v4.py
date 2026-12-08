@@ -727,7 +727,15 @@ def test_api_acceleration_and_model_center_endpoints(tmp_path: Path, monkeypatch
         assert r_acc.status_code == 200
         data = r_acc.json()
         assert data["hardware"]["effective_tier"] in {"lite", "standard", "pro", "ultra"}
-        assert set(data["slots"]) == {"matte", "face_parsing", "depth", "inpaint"}
+        assert {
+            "matte",
+            "face_parsing",
+            "depth",
+            "inpaint",
+            "relight",
+            "restore",
+            "face_restore",
+        }.issubset(set(data["slots"]))
 
         # Switch tier override to lite and verify persistence across POST
         r_set = client.post("/api/system/acceleration", json={"tier_override": "lite"})

@@ -96,6 +96,8 @@ from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
 from portrait_craft.retouch.local_masks import layer_has_active_mask
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.pose import BodyPose, associate_bodies_to_faces
+from portrait_craft.retouch.relight import relight_is_active
+from portrait_craft.retouch.restore import face_restore_is_active, restore_is_active
 from portrait_craft.retouch.skin_tone import (
     SkinToneMetrics,
     adaptive_whitening_gains,
@@ -352,6 +354,30 @@ def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
             opacity=preset.adjustments.background_blur,
             notes=blur_notes,
         ))
+    if relight_is_active(preset.adjustments.relight):
+        rl = preset.adjustments.relight
+        layers.append(LayerPlan(
+            name=f"Low-Frequency Relight ({rl.preset})",
+            kind="relight",
+            opacity=round(max(rl.strength, rl.shadow_lift) / 100.0, 2),
+            notes="Low-frequency illumination ratio & gentle warmth field; 100% native high-freq detail preserved",
+        ))
+    if restore_is_active(preset.adjustments.restore):
+        rs = preset.adjustments.restore
+        layers.append(LayerPlan(
+            name="AI Tiled Deblur" if rs.mode == "deblur" else "AI Tiled High-ISO Denoise",
+            kind="restore",
+            opacity=round(rs.strength / 100.0, 2),
+            notes="Adaptive cosine-feathered tiled restoration with micro-texture preservation",
+        ))
+    if face_restore_is_active(preset.adjustments.restore):
+        rs = preset.adjustments.restore
+        layers.append(LayerPlan(
+            name="CodeFormer Face Rescue",
+            kind="face_restore",
+            opacity=round(rs.face_restore_strength / 100.0, 2),
+            notes=f"5-point aligned on-demand face rescue (fidelity w={rs.face_restore_fidelity:.2f})",
+        ))
     return layers
 
 
@@ -426,6 +452,8 @@ class _PreviewCacheEntry:
     pre_clothing_matte: SemanticMatte | None = None
     depth_map: NDArray[np.float32] | None = None
     depth_geometry_key: tuple[Any, ...] | None = None
+    surface_normals: NDArray[np.float32] | None = None
+    surface_normals_geometry_key: tuple[Any, ...] | None = None
     source_sha256: str | None = None
     atmospheric_light: tuple[float, float, float] | None = None
 
@@ -453,6 +481,8 @@ class _FullResCacheEntry:
     pre_clothing_matte: SemanticMatte | None = None
     depth_map: NDArray[np.float32] | None = None
     depth_geometry_key: tuple[Any, ...] | None = None
+    surface_normals: NDArray[np.float32] | None = None
+    surface_normals_geometry_key: tuple[Any, ...] | None = None
     source_sha256: str | None = None
     body_skin_small: NDArray[np.float32] | None = None
     atmospheric_light: tuple[float, float, float] | None = None
@@ -1068,6 +1098,17 @@ class RetouchPipeline:
                 entry.depth_geometry_key = geometry_key
             return entry.depth_map
 
+        def cached_surface_normals(image: RGBImage) -> NDArray[np.float32] | None:
+            if (
+                entry.surface_normals is None
+                or entry.surface_normals.shape[:2] != image.shape[:2]
+                or entry.surface_normals_geometry_key != geometry_key
+            ):
+                sha = entry.source_sha256 if not _geometry_is_active(preset) else None
+                entry.surface_normals = self.local_compute.surface_normals(image, source_sha256=sha)
+                entry.surface_normals_geometry_key = geometry_key
+            return entry.surface_normals
+
         def cached_clothing_matte(image: RGBImage) -> NDArray[np.float32]:
             if (
                 entry.clothing_matte is None
@@ -1115,6 +1156,8 @@ class RetouchPipeline:
             subject_matte_fn=cached_subject_matte,
             clothing_matte_fn=cached_clothing_matte if clothing_results is not None else None,
             depth_map_fn=cached_depth_map,
+            surface_normals_fn=cached_surface_normals,
+            source_sha256=entry.source_sha256 if not _geometry_is_active(preset) else None,
             precomputed_subject_matte=pre_subject,
             precomputed_clothing_matte=pre_clothing,
             atmospheric_light=entry.atmospheric_light,
@@ -1295,6 +1338,19 @@ class RetouchPipeline:
                 )
                 entry.depth_geometry_key = geometry_key
             return entry.depth_map
+
+        def cached_surface_normals_full() -> NDArray[np.float32] | None:
+            if (
+                entry.surface_normals is None
+                or entry.surface_normals.shape[:2] != (h, w)
+                or entry.surface_normals_geometry_key != geometry_key
+            ):
+                sha = entry.source_sha256 if not geometry_active else None
+                entry.surface_normals = self.local_compute.surface_normals(
+                    _segmentation_source_full(), source_sha256=sha,
+                )
+                entry.surface_normals_geometry_key = geometry_key
+            return entry.surface_normals
 
         def cached_clothing_matte_full() -> SemanticMatte:
             if (
@@ -1530,6 +1586,16 @@ class RetouchPipeline:
                             else None
                         )
                     ),
+                    surface_normals=(
+                        lambda _img: (
+                            n[by0:by1, bx0:bx1]
+                            if (n := cached_surface_normals_full()) is not None
+                            else None
+                        )
+                    ),
+                    vision_suite=self.local_compute.vision_suite,
+                    faces=entry.analyzed_faces,
+                    full_source_u8=_segmentation_source_full(),
                     lut=lut,
                     reference_size=native_size,
                     origin=(bx0, by0),
@@ -1670,6 +1736,16 @@ class RetouchPipeline:
             self.local_compute.subject_masker.matte,
             clothing_matte=self._clothing_matte(preset, clothing_results),
             depth_map=self.local_compute.depth_map,
+            surface_normals=self.local_compute.surface_normals,
+            vision_suite=self.local_compute.vision_suite,
+            faces=self.local_compute.engine.restore_faces(
+                np.asarray(graded.convert("RGB"), dtype=np.uint8), faces,
+            )
+            if (
+                relight_is_active(preset.adjustments.relight)
+                or face_restore_is_active(preset.adjustments.restore)
+            )
+            else None,
             lut=lut,
         )
         if adjusted is not graded:
@@ -1710,6 +1786,8 @@ class RetouchPipeline:
         subject_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
         clothing_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
         depth_map_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+        surface_normals_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+        source_sha256: str | None = None,
         capture_retouch_stage: list[WorkingImage] | None = None,
         capture_gray_canvas: list[RGBImage] | None = None,
         precomputed_subject_matte: NDArray[np.float32] | None = None,
@@ -1721,6 +1799,7 @@ class RetouchPipeline:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
         depth_map = depth_map_fn or self.local_compute.depth_map
+        surface_normals = surface_normals_fn or self.local_compute.surface_normals
         lut = self._selected_lut(preset)
         effective_provider = (
             provider.local
@@ -1749,6 +1828,14 @@ class RetouchPipeline:
                 graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
             else:
                 graded = effective_provider.color_grade_precision(retouched, preset)
+            resolved_faces = analyzed_faces
+            if resolved_faces is None and (
+                relight_is_active(preset.adjustments.relight)
+                or face_restore_is_active(preset.adjustments.restore)
+            ):
+                resolved_faces = effective_provider.engine.restore_faces(
+                    np.asarray(base.to_image(), dtype=np.uint8), faces,
+                )
             adjusted = WorkingImage(
                 apply_adjustments_float(
                     graded.rgb,
@@ -1756,6 +1843,10 @@ class RetouchPipeline:
                     subject_matte,
                     clothing_matte=clothing_matte,
                     depth_map=depth_map,
+                    surface_normals=surface_normals,
+                    vision_suite=effective_provider.vision_suite,
+                    faces=resolved_faces,
+                    source_sha256=source_sha256,
                     lut=lut,
                     atmospheric_light=atmospheric_light,
                     apply_post_crop_vignette=apply_post_crop_vignette,
@@ -1780,12 +1871,24 @@ class RetouchPipeline:
                 capture_retouch_stage.append(base.apply_8bit_edit(view, retouched))
             graded_view = await effective_provider.color_grade(retouched, preset)
             graded = base.apply_8bit_edit(view, graded_view)
+            resolved_faces = analyzed_faces
+            if resolved_faces is None and (
+                relight_is_active(preset.adjustments.relight)
+                or face_restore_is_active(preset.adjustments.restore)
+            ):
+                resolved_faces = self.local_compute.engine.restore_faces(
+                    np.asarray(view, dtype=np.uint8), faces,
+                )
             adjusted_view = apply_adjustments(
                 graded_view,
                 preset.adjustments,
                 subject_matte,
                 clothing_matte=clothing_matte,
                 depth_map=depth_map,
+                surface_normals=surface_normals,
+                vision_suite=self.local_compute.vision_suite,
+                faces=resolved_faces,
+                source_sha256=source_sha256,
                 lut=lut,
                 atmospheric_light=atmospheric_light,
                 apply_post_crop_vignette=apply_post_crop_vignette,
