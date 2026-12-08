@@ -60,6 +60,16 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 常驻" },
 ];
 
+const SLOT_ORDER: readonly CapabilitySlot[] = [
+  "matte",
+  "face_parsing",
+  "depth",
+  "inpaint",
+  "relight",
+  "restore",
+  "face_restore",
+];
+
 const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
   matte: {
     title: "BiRefNet 发丝抠图",
@@ -80,6 +90,21 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
     title: "LaMa / MI-GAN 结构消除",
     subtitle: "大尺度上下文补全与质感修复",
     fallback: "OpenCV 纹理补全",
+  },
+  relight: {
+    title: "AI 低频重打光 (3D 法线)",
+    subtitle: "MoGe-2 / Sapiens 3D 法线驱动低频光照比值场，100% 保留毛孔",
+    fallback: "Depth V2 物理法线重打光",
+  },
+  restore: {
+    title: "AI 分块去噪 / 去模糊",
+    subtitle: "SCUNet / NAFNet 动态分块重叠羽化，防 8G 爆显存",
+    fallback: "高频保真引导降噪",
+  },
+  face_restore: {
+    title: "CodeFormer 糊片人脸挽救",
+    subtitle: "按需开启（高保真 w 防换脸，S-Lab 非商用许可）",
+    fallback: "温和轮廓清晰度恢复",
   },
 };
 
@@ -473,13 +498,14 @@ export function AIModelCenterDialog({
           <section className="ai-slots-section" aria-label="能力槽位路由矩阵">
             <div className="ai-section-head">
               <span className="ai-section-title">
-                <Layers size={13} aria-hidden="true" /> 四大重型 AI 能力槽位（支持单项混搭）
+                <Layers size={13} aria-hidden="true" /> 七大重型 AI 能力槽位（支持单项混搭）
               </span>
             </div>
             <div className="ai-slots-grid">
-              {(["matte", "face_parsing", "depth", "inpaint"] as const).map((slot) => {
+              {SLOT_ORDER.map((slot) => {
                 const meta = SLOT_META[slot];
                 const state = slots[slot];
+                if (!state) return null;
                 const slotModels = models.filter((m) => m.slot === slot);
                 const selectedOverride = activeAccel?.runtime_config.slot_overrides[slot] ?? "";
                 return (
@@ -537,6 +563,9 @@ export function AIModelCenterDialog({
                   ["face_parsing", "五官解析"],
                   ["depth", "3D 景深"],
                   ["inpaint", "结构消除"],
+                  ["relight", "低频重打光"],
+                  ["restore", "去噪去模糊"],
+                  ["face_restore", "糊片挽救"],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -583,6 +612,11 @@ export function AIModelCenterDialog({
                       )}
                       {model.loaded_in_vram && (
                         <span className="ai-model-tag resident">VRAM 驻留</span>
+                      )}
+                      {!model.commercial_ok && (
+                        <span className="ai-model-tag noncommercial" title="上游原始模型为非商用开源协议，仅供个人学习与研究">
+                          非商用协议
+                        </span>
                       )}
                     </div>
                     <p className="ai-model-desc">{model.description}</p>

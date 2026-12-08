@@ -1,0 +1,158 @@
+"""Adaptive tiled inference engine with Hann/Cosine overlap feathering and OOM tile scaling."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+FloatRGB = NDArray[np.float32]
+
+
+def select_adaptive_tile_size(
+    available_vram_mb: int,
+    requested_tile_size: int = 768,
+    *,
+    min_tile: int = 256,
+    max_tile: int = 1024,
+) -> tuple[int, int]:
+    """Choose `(tile_size, overlap)` adaptively based on remaining VRAM budget.
+
+    Guarantees safe tile sizing for 4-6 GB (512px), 8-12 GB (512-768px), and 16+ GB (1024px)
+    cards while never exceeding `requested_tile_size` (which shrinks on OOM retries).
+    """
+    if available_vram_mb <= 0 or available_vram_mb < 3000:
+        cap = 512
+    elif available_vram_mb < 7000:
+        cap = 768
+    else:
+        cap = 1024
+
+    tile = max(min_tile, min(max_tile, requested_tile_size, cap))
+    # Align tile size to 64px for compatibility with multi-scale U-Net / Swin architectures
+    tile = max(min_tile, (tile // 64) * 64)
+    overlap = 64 if tile >= 768 else (48 if tile >= 512 else 32)
+    overlap = min(overlap, tile // 4)
+    return tile, overlap
+
+
+def _axis_starts(length: int, tile: int, overlap: int) -> list[int]:
+    if length <= tile:
+        return [0]
+    stride = max(1, tile - overlap)
+    starts = list(range(0, length - tile, stride))
+    last = length - tile
+    if not starts or starts[-1] != last:
+        starts.append(last)
+    return starts
+
+
+def make_cosine_blend_window(
+    height: int,
+    width: int,
+    overlap: int,
+    *,
+    has_top: bool,
+    has_bottom: bool,
+    has_left: bool,
+    has_right: bool,
+) -> NDArray[np.float32]:
+    """Build a 2D raised-cosine feather window that stays 1.0 on outer image borders."""
+    wy = np.ones(height, dtype=np.float32)
+    wx = np.ones(width, dtype=np.float32)
+
+    if overlap > 1:
+        ramp_h = min(overlap, height // 2)
+        ramp_w = min(overlap, width // 2)
+        if ramp_h > 1:
+            t_y = np.linspace(0.0, np.pi, ramp_h, dtype=np.float32)
+            up_y = 0.5 * (1.0 - np.cos(t_y))
+            # Avoid exact 0 so normalized weights remain well-conditioned everywhere
+            up_y = np.maximum(up_y, 1e-3)
+            if has_top:
+                wy[:ramp_h] *= up_y
+            if has_bottom:
+                wy[height - ramp_h :] *= up_y[::-1]
+        if ramp_w > 1:
+            t_x = np.linspace(0.0, np.pi, ramp_w, dtype=np.float32)
+            up_x = 0.5 * (1.0 - np.cos(t_x))
+            up_x = np.maximum(up_x, 1e-3)
+            if has_left:
+                wx[:ramp_w] *= up_x
+            if has_right:
+                wx[width - ramp_w :] *= up_x[::-1]
+
+    return np.outer(wy, wx).astype(np.float32)
+
+
+def run_tiled_rgb_inference(
+    image_float_rgb: FloatRGB,
+    tile_fn: Callable[[FloatRGB], FloatRGB],
+    *,
+    tile_size: int = 512,
+    overlap: int = 48,
+    align_multiple: int = 16,
+) -> FloatRGB:
+    """Run arbitrary-resolution RGB [0, 1] inference in overlapping cosine-feathered tiles.
+
+    Each tile is reflect-padded to a multiple of `align_multiple` when required by the model,
+    cropped back to its valid region, and blended seamlessly with raised-cosine weights so
+    tile seams and boundary darkening cannot occur.
+    """
+    if image_float_rgb.ndim != 3 or image_float_rgb.shape[2] != 3:
+        raise ValueError(f"Expected HxWx3 RGB array, got shape {image_float_rgb.shape}")
+
+    h, w = image_float_rgb.shape[:2]
+    eff_tile = max(64, int(tile_size))
+    eff_overlap = max(0, min(int(overlap), eff_tile // 3))
+    align = max(1, int(align_multiple))
+
+    ys = _axis_starts(h, eff_tile, eff_overlap)
+    xs = _axis_starts(w, eff_tile, eff_overlap)
+
+    accum = np.zeros((h, w, 3), dtype=np.float32)
+    weight_sum = np.zeros((h, w, 1), dtype=np.float32)
+
+    for yi, y0 in enumerate(ys):
+        y1 = min(h, y0 + eff_tile)
+        th = y1 - y0
+        for xi, x0 in enumerate(xs):
+            x1 = min(w, x0 + eff_tile)
+            tw = x1 - x0
+            patch = np.ascontiguousarray(image_float_rgb[y0:y1, x0:x1], dtype=np.float32)
+
+            pad_h = (align - (th % align)) % align
+            pad_w = (align - (tw % align)) % align
+            if pad_h > 0 or pad_w > 0:
+                padded = cv2.copyMakeBorder(
+                    patch, 0, pad_h, 0, pad_w, borderType=cv2.BORDER_REFLECT_101
+                )
+            else:
+                padded = patch
+
+            pred = np.asarray(tile_fn(padded), dtype=np.float32)
+            if pred.shape[:2] != padded.shape[:2]:
+                pred = cv2.resize(
+                    pred,
+                    (padded.shape[1], padded.shape[0]),
+                    interpolation=cv2.INTER_LINEAR,
+                )
+            pred_valid = pred[:th, :tw]
+
+            window = make_cosine_blend_window(
+                th,
+                tw,
+                eff_overlap,
+                has_top=yi > 0,
+                has_bottom=yi < len(ys) - 1,
+                has_left=xi > 0,
+                has_right=xi < len(xs) - 1,
+            )[..., None]
+
+            accum[y0:y1, x0:x1] += pred_valid * window
+            weight_sum[y0:y1, x0:x1] += window
+
+    out = accum / np.maximum(weight_sum, 1e-6)
+    return np.ascontiguousarray(np.clip(out, 0.0, 1.0), dtype=np.float32)

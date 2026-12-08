@@ -13,6 +13,10 @@ import type {
   LipstickShade,
   ManualLiquifyStroke,
   PresetConfig,
+  RelightPreset,
+  RelightSettings,
+  RestoreMode,
+  RestoreSettings,
   SourcePoint,
   ToneCurve,
   WatermarkPosition,
@@ -320,6 +324,74 @@ function neutralFacialDetails(): FacialDetailSettings {
   };
 }
 
+const VALID_RELIGHT_PRESETS: readonly RelightPreset[] = [
+  "none",
+  "studio_left",
+  "studio_right",
+  "top_rim",
+  "warm_sunset",
+  "soft_fill",
+];
+const VALID_RESTORE_MODES: readonly RestoreMode[] = ["off", "denoise", "deblur"];
+
+export function defaultRelightSettings(): RelightSettings {
+  return {
+    preset: "none",
+    strength: 0,
+    warmth: 0,
+    shadow_lift: 0,
+    preserve_background: 85,
+  };
+}
+
+export function defaultRestoreSettings(): RestoreSettings {
+  return {
+    mode: "off",
+    strength: 0,
+    detail_preserve: 35,
+    face_restore_enabled: false,
+    face_restore_fidelity: 0.8,
+    face_restore_strength: 65,
+  };
+}
+
+function normalizeRelight(value: unknown): RelightSettings {
+  const base = defaultRelightSettings();
+  const rec = record(value);
+  if (!rec) return base;
+  const preset = typeof rec.preset === "string" && (VALID_RELIGHT_PRESETS as readonly string[]).includes(rec.preset)
+    ? (rec.preset as RelightPreset)
+    : base.preset;
+  const clampPct = (v: unknown, fallback: number, min = 0, max = 100) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return {
+    preset,
+    strength: clampPct(rec.strength, base.strength, 0, 100),
+    warmth: clampPct(rec.warmth, base.warmth, -100, 100),
+    shadow_lift: clampPct(rec.shadow_lift, base.shadow_lift, 0, 100),
+    preserve_background: clampPct(rec.preserve_background, base.preserve_background, 0, 100),
+  };
+}
+
+function normalizeRestore(value: unknown): RestoreSettings {
+  const base = defaultRestoreSettings();
+  const rec = record(value);
+  if (!rec) return base;
+  const mode = typeof rec.mode === "string" && (VALID_RESTORE_MODES as readonly string[]).includes(rec.mode)
+    ? (rec.mode as RestoreMode)
+    : base.mode;
+  const clamp = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return {
+    mode,
+    strength: clamp(rec.strength, base.strength, 0, 100),
+    detail_preserve: clamp(rec.detail_preserve, base.detail_preserve, 0, 100),
+    face_restore_enabled: rec.face_restore_enabled === true,
+    face_restore_fidelity: Math.round(clamp(rec.face_restore_fidelity, base.face_restore_fidelity, 0.65, 0.95) * 100) / 100,
+    face_restore_strength: clamp(rec.face_restore_strength, base.face_restore_strength, 0, 100),
+  };
+}
+
 function neutralEdits(): EditSettings {
   return {
     color: neutralColor(), subject: neutralColor(), background: neutralColor(),
@@ -330,6 +402,8 @@ function neutralEdits(): EditSettings {
     depth_aperture: 0.65,
     clothing: neutralColor(), lut: null,
     detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
+    relight: defaultRelightSettings(),
+    restore: defaultRestoreSettings(),
     dehaze: 0,
     vignette_amount: 0,
     vignette_midpoint: 50,
@@ -450,6 +524,8 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
           : 0.65,
       clothing: normalizeColor(recipe.adjustments.clothing),
       lut: recipe.adjustments.lut ?? null,
+      relight: normalizeRelight(recipe.adjustments.relight),
+      restore: normalizeRestore(recipe.adjustments.restore),
       dehaze: typeof recipe.adjustments.dehaze === "number" && Number.isFinite(recipe.adjustments.dehaze)
         ? Math.max(-100, Math.min(100, recipe.adjustments.dehaze))
         : 0,

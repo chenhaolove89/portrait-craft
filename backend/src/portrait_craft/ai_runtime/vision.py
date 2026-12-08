@@ -14,6 +14,10 @@ from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
 from portrait_craft.ai_runtime.pool import LoadedSession
+from portrait_craft.ai_runtime.tiled import (
+    run_tiled_rgb_inference,
+    select_adaptive_tile_size,
+)
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
 
 FloatMap = NDArray[np.float32]
@@ -518,6 +522,318 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         return res.value, res.model_id
+
+    def predict_surface_normals(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> tuple[NDArray[np.float32], str] | None:
+        """Predict per-pixel unit surface normal map (H, W, 3) in [-1, 1] for low-freq relighting."""
+        candidates = self.manager.resolve_slot_candidates("relight")
+        if not candidates:
+            return None
+
+        sha = source_sha256 or compute_array_sha256(image)
+        primary_id = candidates[0][0].id
+        h, w = image.shape[:2]
+        cached = self.manager.map_cache.get(sha, "relight", primary_id, f"{h}x{w}")
+        if cached is not None and "normals" in cached:
+            return cached["normals"].astype(np.float32), primary_id
+
+        snap = self.manager.snapshot
+
+        def _run_normals(loaded: LoadedSession, tile_size: int) -> NDArray[np.float32]:
+            spec = self.manager.catalog.get(loaded.model_id)
+            assert spec is not None
+            inputs = loaded.session.get_inputs()
+            input_meta = inputs[0]
+            dtype = _input_numpy_dtype(input_meta)
+            style = str(spec.preprocess.get("pipeline_style", "moge_normal"))
+
+            shape = getattr(input_meta, "shape", None)
+            if (
+                isinstance(shape, (list, tuple))
+                and len(shape) >= 4
+                and isinstance(shape[2], int)
+                and isinstance(shape[3], int)
+                and shape[2] >= 128
+                and shape[3] >= 128
+            ):
+                th, tw = shape[2], shape[3]
+            else:
+                base = min(spec.input_size, max(392, tile_size))
+                mult = 14 if style == "moge_normal" else 32
+                th = tw = max(256, (base // mult) * mult)
+
+            if spec.preprocess.get("normalize") == "imagenet":
+                mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
+                std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
+                tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
+            else:
+                interp = cv2.INTER_AREA if (h > th or w > tw) else cv2.INTER_CUBIC
+                resized = cv2.resize(image, (tw, th), interpolation=interp)
+                arr = resized.astype(np.float32).transpose(2, 0, 1)[None, ...] / 255.0
+                tensor = np.ascontiguousarray(arr.astype(dtype))
+
+            feeds: dict[str, Any] = {input_meta.name: tensor}
+            for extra in inputs[1:]:
+                ename = extra.name.lower()
+                if "token" in ename:
+                    edtype = np.int64 if "int64" in str(extra.type).lower() else np.int32
+                    feeds[extra.name] = np.array(1200, dtype=edtype)
+                elif "fov" in ename:
+                    feeds[extra.name] = np.array([50.0], dtype=_input_numpy_dtype(extra))
+
+            outputs = loaded.session.run(None, feeds)
+            out_metas = loaded.session.get_outputs() if hasattr(loaded.session, "get_outputs") else []
+            chosen: NDArray[np.float32] | None = None
+            for idx, out in enumerate(outputs):
+                name = str(getattr(out_metas[idx], "name", "")).lower() if idx < len(out_metas) else ""
+                if "normal" in name:
+                    chosen = np.asarray(out, dtype=np.float32)
+                    break
+            if chosen is None:
+                for out in outputs:
+                    arr = np.asarray(out, dtype=np.float32)
+                    if arr.ndim == 4 and (arr.shape[1] == 3 or arr.shape[-1] == 3):
+                        chosen = arr
+                        break
+            if chosen is None:
+                chosen = np.asarray(outputs[0], dtype=np.float32)
+
+            arr = chosen.squeeze()
+            if arr.ndim == 4:
+                arr = arr[0]
+            if arr.ndim != 3:
+                raise ValueError(f"Unexpected normal map output shape: {arr.shape}")
+            if arr.shape[0] == 3 and arr.shape[2] != 3:
+                arr = arr.transpose(1, 2, 0)
+            arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+            # Some normal models output [0, 1] encoded normals; remap if strictly non-negative
+            if float(arr.min()) >= -0.02 and float(arr.max()) <= 1.05 and float(arr[:, :, 0].mean()) > 0.25:
+                arr = arr * 2.0 - 1.0
+
+            # Normalize to unit length with +Z facing camera
+            norm_len = np.sqrt(np.sum(arr * arr, axis=2, keepdims=True))
+            arr = arr / np.maximum(norm_len, 1e-5)
+            if float(np.median(arr[:, :, 2])) < 0.0:
+                arr[:, :, 2] = -arr[:, :, 2]
+            resized_n = cv2.resize(arr, (w, h), interpolation=cv2.INTER_LINEAR)
+            r_len = np.sqrt(np.sum(resized_n * resized_n, axis=2, keepdims=True))
+            return np.ascontiguousarray(resized_n / np.maximum(r_len, 1e-5), dtype=np.float32)
+
+        res = self.manager.pool.run_with_oom_guard(
+            candidates,
+            _run_normals,
+            providers=self._providers(),
+            initial_tile_size=snap.active_profile.tile_size,
+        )
+        if res is None:
+            return None
+        normals = res.value
+        self.manager.map_cache.put(
+            sha, "relight", res.model_id, {"normals": normals.astype(np.float16)}, f"{h}x{w}",
+        )
+        return normals, res.model_id
+
+    def restore_image_tiled(
+        self,
+        image_float_rgb: NDArray[np.float32],
+        *,
+        mode: Literal["denoise", "deblur"] = "denoise",
+        source_sha256: str | None = None,
+    ) -> tuple[NDArray[np.float32], str, int] | None:
+        """Run adaptive cosine-feathered tiled denoising/deblurring with OOM tile shrinking."""
+        all_candidates = self.manager.resolve_slot_candidates("restore")
+        if not all_candidates:
+            return None
+
+        # Prioritize models matching requested task (`deblur` vs `denoise`), preserving override first
+        override_id = self.manager.config.slot_overrides.get("restore")
+        if mode == "deblur":
+            matching = [c for c in all_candidates if c[0].preprocess.get("task") == "deblur"]
+            others = [c for c in all_candidates if c not in matching]
+            candidates = (
+                [c for c in all_candidates if c[0].id == override_id]
+                + [c for c in matching if c[0].id != override_id]
+                + [c for c in others if c[0].id != override_id]
+            )
+        else:
+            matching = [c for c in all_candidates if c[0].preprocess.get("task", "denoise") == "denoise"]
+            others = [c for c in all_candidates if c not in matching]
+            candidates = (
+                [c for c in all_candidates if c[0].id == override_id]
+                + [c for c in matching if c[0].id != override_id]
+                + [c for c in others if c[0].id != override_id]
+            )
+
+        sha = source_sha256 or compute_array_sha256(image_float_rgb)
+        primary_id = candidates[0][0].id
+        h, w = image_float_rgb.shape[:2]
+        cached = self.manager.map_cache.get(sha, "restore", primary_id, f"{mode}_{h}x{w}")
+        if cached is not None and "restored_u8" in cached:
+            restored = cached["restored_u8"].astype(np.float32) / 255.0
+            return restored, primary_id, self.manager.snapshot.active_profile.tile_size
+
+        snap = self.manager.snapshot
+
+        def _run_tiled(loaded: LoadedSession, requested_tile: int) -> NDArray[np.float32]:
+            spec = self.manager.catalog.get(loaded.model_id)
+            assert spec is not None
+            input_meta = loaded.session.get_inputs()[0]
+            dtype = _input_numpy_dtype(input_meta)
+            align = int(spec.preprocess.get("align_multiple", 16))
+            avail_mb = self.manager.pool.available_vram_mb + loaded.est_vram_mb
+            tile_sz, overlap = select_adaptive_tile_size(
+                avail_mb,
+                requested_tile,
+                min_tile=max(256, align * 4),
+                max_tile=1024,
+            )
+            shape = getattr(input_meta, "shape", None)
+            fixed_hw = (
+                (int(shape[2]), int(shape[3]))
+                if (
+                    isinstance(shape, (list, tuple))
+                    and len(shape) >= 4
+                    and isinstance(shape[2], int)
+                    and isinstance(shape[3], int)
+                    and shape[2] >= 128
+                    and shape[3] >= 128
+                )
+                else None
+            )
+            if fixed_hw is not None:
+                tile_sz = min(tile_sz, fixed_hw[0], fixed_hw[1])
+                overlap = min(overlap, tile_sz // 4)
+
+            def _infer_tile(patch_float: NDArray[np.float32]) -> NDArray[np.float32]:
+                ph, pw = patch_float.shape[:2]
+                work = patch_float
+                if fixed_hw is not None and (ph, pw) != fixed_hw:
+                    work = cv2.resize(patch_float, (fixed_hw[1], fixed_hw[0]), interpolation=cv2.INTER_LINEAR)
+                nchw = np.ascontiguousarray(work.transpose(2, 0, 1)[None, ...].astype(dtype))
+                out_raw = np.asarray(loaded.session.run(None, {input_meta.name: nchw})[0], dtype=np.float32)
+                if out_raw.ndim == 4:
+                    out_raw = out_raw[0]
+                pred = out_raw.transpose(1, 2, 0) if out_raw.shape[0] == 3 else out_raw
+                if float(pred.max()) > 2.0:
+                    pred = pred / 255.0
+                pred = np.clip(pred, 0.0, 1.0).astype(np.float32)
+                if pred.shape[:2] != (ph, pw):
+                    pred = cv2.resize(pred, (pw, ph), interpolation=cv2.INTER_CUBIC)
+                return pred
+
+            return run_tiled_rgb_inference(
+                image_float_rgb,
+                _infer_tile,
+                tile_size=tile_sz,
+                overlap=overlap,
+                align_multiple=align,
+            )
+
+        res = self.manager.pool.run_with_oom_guard(
+            candidates,
+            _run_tiled,
+            providers=self._providers(),
+            initial_tile_size=snap.active_profile.tile_size,
+        )
+        if res is None:
+            return None
+        restored_f32 = res.value
+        restored_u8 = np.rint(np.clip(restored_f32, 0.0, 1.0) * 255.0).astype(np.uint8)
+        self.manager.map_cache.put(
+            sha, "restore", res.model_id, {"restored_u8": restored_u8}, f"{mode}_{h}x{w}",
+        )
+        return restored_f32, res.model_id, res.tile_size
+
+    def restore_face_crop(
+        self,
+        aligned_face_rgb: RGBImage,
+        *,
+        fidelity_w: float = 0.80,
+        crop_sha256: str | None = None,
+    ) -> tuple[RGBImage, str] | None:
+        """Restore one 512x512 aligned face crop via CodeFormer ONNX with high-fidelity weight `w`."""
+        candidates = self.manager.resolve_slot_candidates("face_restore")
+        if not candidates or aligned_face_rgb.size == 0:
+            return None
+
+        w_clamped = float(np.clip(fidelity_w, 0.65, 0.95))
+        sha = crop_sha256 or compute_array_sha256(aligned_face_rgb)
+        primary_id = candidates[0][0].id
+        variant = f"w{int(round(w_clamped * 100))}"
+        cached = self.manager.map_cache.get(sha, "face_restore", primary_id, variant)
+        if cached is not None and "face_u8" in cached:
+            return cached["face_u8"].astype(np.uint8), primary_id
+
+        snap = self.manager.snapshot
+
+        def _run_codeformer(loaded: LoadedSession, _tile: int) -> RGBImage:
+            spec = self.manager.catalog.get(loaded.model_id)
+            assert spec is not None
+            inputs = loaded.session.get_inputs()
+            img_meta = inputs[0]
+            dtype = _input_numpy_dtype(img_meta)
+            th, tw = _resolve_hw(img_meta, spec.input_size, multiple_of=64)
+            resized = (
+                aligned_face_rgb
+                if aligned_face_rgb.shape[:2] == (th, tw)
+                else cv2.resize(aligned_face_rgb, (tw, th), interpolation=cv2.INTER_CUBIC)
+            )
+            arr = resized.astype(np.float32) / 255.0
+            if spec.preprocess.get("range", "neg1_1") == "neg1_1":
+                arr = (arr - 0.5) / 0.5
+            tensor = np.ascontiguousarray(arr.transpose(2, 0, 1)[None, ...].astype(dtype))
+            feeds: dict[str, Any] = {img_meta.name: tensor}
+
+            # Optional second scalar input `w` (fidelity weight) in CodeFormer exports
+            if len(inputs) >= 2:
+                w_meta = inputs[1]
+                w_type_str = str(getattr(w_meta, "type", "tensor(double)")).lower()
+                if "double" in w_type_str or "float64" in w_type_str:
+                    w_dtype: Any = np.float64
+                elif "float16" in w_type_str:
+                    w_dtype = np.float16
+                else:
+                    w_dtype = np.float32
+                w_shape = getattr(w_meta, "shape", None)
+                if isinstance(w_shape, (list, tuple)) and len(w_shape) == 0:
+                    feeds[w_meta.name] = np.array(w_clamped, dtype=w_dtype)
+                elif isinstance(w_shape, (list, tuple)) and len(w_shape) == 1:
+                    feeds[w_meta.name] = np.array([w_clamped], dtype=w_dtype)
+                else:
+                    feeds[w_meta.name] = np.array(w_clamped, dtype=w_dtype)
+
+            out_raw = np.asarray(loaded.session.run(None, feeds)[0], dtype=np.float32)
+            if out_raw.ndim == 4:
+                out_raw = out_raw[0]
+            pred = out_raw.transpose(1, 2, 0) if out_raw.shape[0] == 3 else out_raw
+            if float(pred.min()) < -0.05:
+                pred = (pred * 0.5 + 0.5) * 255.0
+            elif float(pred.max()) <= 1.5:
+                pred = pred * 255.0
+            pred_u8 = np.rint(np.clip(pred, 0.0, 255.0)).astype(np.uint8)
+            if pred_u8.shape[:2] != aligned_face_rgb.shape[:2]:
+                pred_u8 = cv2.resize(
+                    pred_u8,
+                    (aligned_face_rgb.shape[1], aligned_face_rgb.shape[0]),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+            return pred_u8
+
+        res = self.manager.pool.run_with_oom_guard(
+            candidates,
+            _run_codeformer,
+            providers=self._providers(),
+            initial_tile_size=snap.active_profile.tile_size,
+        )
+        if res is None:
+            return None
+        face_u8 = res.value
+        self.manager.map_cache.put(sha, "face_restore", res.model_id, {"face_u8": face_u8}, variant)
+        return face_u8, res.model_id
 
     def precompute_image_assets(
         self,

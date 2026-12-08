@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AIModelCenterDialog } from "./AIModelCenterDialog";
+import { EditWorkbench } from "./EditWorkbench";
 import { ManualRepairControls } from "./ManualRepairControls";
 import { WorkbenchHeader } from "./WorkbenchPanels";
 import {
@@ -39,6 +40,9 @@ function buildAcceleration(): AccelerationStatus {
       face_parsing: "segformer-b5-face-parsing-fp16",
       depth: "depth-anything-v2-base-fp16",
       inpaint: "lama-inpaint-large",
+      relight: "moge-2-vits-normal",
+      restore: "scunet-psnr-denoise",
+      face_restore: "codeformer-fp16",
     },
   };
   return {
@@ -128,6 +132,36 @@ function buildAcceleration(): AccelerationStatus {
         loaded_in_vram: false,
         fallback_engine: "v3-mediapipe-opencv",
       },
+      relight: {
+        slot: "relight",
+        target_model_id: "moge-2-vits-normal",
+        override_model_id: null,
+        active_model_id: "moge-2-vits-normal",
+        active_model_name: "MoGe-2 ViT-S 3D 表面法线",
+        installed: true,
+        loaded_in_vram: false,
+        fallback_engine: "v4-depth-physics-relight",
+      },
+      restore: {
+        slot: "restore",
+        target_model_id: "scunet-psnr-denoise",
+        override_model_id: null,
+        active_model_id: "scunet-psnr-denoise",
+        active_model_name: "SCUNet-PSNR 高保真去噪",
+        installed: true,
+        loaded_in_vram: false,
+        fallback_engine: "v3-guided-denoise",
+      },
+      face_restore: {
+        slot: "face_restore",
+        target_model_id: "codeformer-fp16",
+        override_model_id: null,
+        active_model_id: "codeformer-fp16",
+        active_model_name: "CodeFormer 人脸挽救 (FP16)",
+        installed: true,
+        loaded_in_vram: false,
+        fallback_engine: "v3-unsharp-preserve",
+      },
     },
     pool: {
       vram_budget_mb: 5632,
@@ -178,6 +212,10 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("T2");
     expect(html).toContain("T3");
     expect(html).toContain("回退 v3");
+    expect(html).toContain("七大重型 AI 能力槽位");
+    expect(html).toContain("AI 低频重打光 (3D 法线)");
+    expect(html).toContain("AI 分块去噪 / 去模糊");
+    expect(html).toContain("CodeFormer 糊片人脸挽救");
   });
 
   it("renders AI tier chip inside WorkbenchHeader without breaking Dark Glass header constraints", () => {
@@ -294,5 +332,113 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
       "DELETE /api/models/birefnet-portrait-fp16",
       "POST /api/edit/precompute",
     ]);
+  });
+
+  it("normalizes v4.2 relight & restore recipe fields safely and renders Dark Glass v4.2 workbench panels", () => {
+    const base = makeRecipe();
+    expect(base.adjustments.relight?.preset).toBe("none");
+    expect(base.adjustments.relight?.strength).toBe(0);
+    expect(base.adjustments.restore?.mode).toBe("off");
+    expect(base.adjustments.restore?.face_restore_enabled).toBe(false);
+    expect(base.adjustments.restore?.face_restore_fidelity).toBe(0.8);
+
+    const clamped = normalizeRecipe({
+      ...base,
+      adjustments: {
+        ...base.adjustments,
+        relight: {
+          preset: "warm_sunset",
+          strength: 140,
+          warmth: -180,
+          shadow_lift: -20,
+          preserve_background: 120,
+        },
+        restore: {
+          mode: "denoise",
+          strength: 130,
+          detail_preserve: -10,
+          face_restore_enabled: true,
+          face_restore_fidelity: 0.4,
+          face_restore_strength: 150,
+        },
+      },
+    });
+    expect(clamped.adjustments.relight).toEqual({
+      preset: "warm_sunset",
+      strength: 100,
+      warmth: -100,
+      shadow_lift: 0,
+      preserve_background: 100,
+    });
+    expect(clamped.adjustments.restore).toEqual({
+      mode: "denoise",
+      strength: 100,
+      detail_preserve: 0,
+      face_restore_enabled: true,
+      face_restore_fidelity: 0.65,
+      face_restore_strength: 100,
+    });
+
+    const accel = buildAcceleration();
+    const html = renderToStaticMarkup(
+      <EditWorkbench
+        recipe={clamped}
+        presetDefaults={base}
+        presets={[]}
+        onSelectPreset={() => undefined}
+        onChange={() => undefined}
+        onReset={() => undefined}
+        historyEntries={[]}
+        historyIndex={0}
+        onHistorySelect={() => undefined}
+        presetLibraryControls={null}
+        colorMatchControls={null}
+        faceRegions={[]}
+        bodyFaceIndices={[]}
+        bodyToneAvailable={false}
+        selectedFace={null}
+        geometryAvailable={false}
+        onSelectFace={() => undefined}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+          showMask: false,
+        }}
+        onLocalEditorState={() => undefined}
+        onLocalSettings={() => undefined}
+        manualRepair={{
+          state: {
+            tool: null,
+            brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
+            cloneSource: null,
+            showMask: false,
+            healEngine: "auto",
+          },
+          onState: () => undefined,
+          onClear: () => undefined,
+          onUndo: () => undefined,
+        }}
+        previewReady
+        clothingCoverage={null}
+        clothingMaskAvailable={false}
+        showClothingMask={false}
+        onShowClothingMask={() => undefined}
+        syncAvailableCount={0}
+        onOpenSync={() => undefined}
+        onGoDelivery={() => undefined}
+        acceleration={accel}
+      />,
+    );
+
+    expect(html).toContain("AI 低频重打光（100% 保留毛孔）");
+    expect(html).toContain("左侧棚拍");
+    expect(html).toContain("暖金夕阳");
+    expect(html).toContain("背景隔离保护");
+    expect(html).toContain("AI 高保真画质挽救（去噪 / 糊片）");
+    expect(html).toContain("AI 高保真去噪");
+    expect(html).toContain("糊片 / 微信低清人脸挽救");
+    expect(html).toContain("高保真防换脸权重 (w)");
+    expect(html).toContain("CodeFormer 就绪");
   });
 });

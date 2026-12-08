@@ -14,7 +14,24 @@ from pydantic import BaseModel, Field
 
 HardwareTier = Literal["lite", "standard", "pro", "ultra"]
 TierMode = Literal["auto", "lite", "standard", "pro", "ultra"]
-CapabilitySlot = Literal["matte", "face_parsing", "depth", "inpaint"]
+CapabilitySlot = Literal[
+    "matte",
+    "face_parsing",
+    "depth",
+    "inpaint",
+    "relight",
+    "restore",
+    "face_restore",
+]
+ALL_CAPABILITY_SLOTS: tuple[CapabilitySlot, ...] = (
+    "matte",
+    "face_parsing",
+    "depth",
+    "inpaint",
+    "relight",
+    "restore",
+    "face_restore",
+)
 
 TIER_ORDER: tuple[HardwareTier, ...] = ("lite", "standard", "pro", "ultra")
 TIER_CODE_MAP: dict[HardwareTier, Literal["T0", "T1", "T2", "T3"]] = {
@@ -395,7 +412,7 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
             tier="lite",
             tier_code="T0",
             label="T0 · 轻量兼容档 (Lite)",
-            summary="无独显 / 核显 / < 4 GB VRAM：CPU + MediaPipe v3 底座，可选轻量 INT8 深度与 MI-GAN 修复。",
+            summary="无独显 / 核显 / < 4 GB VRAM：CPU + MediaPipe v3 底座，可选轻量 INT8 深度、MI-GAN 修复与物理低频重打光。",
             vram_budget_mb=512,
             max_loaded_models=1,
             keep_resident=False,
@@ -405,13 +422,16 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
                 "face_parsing": None,
                 "depth": "depth-anything-v2-small-int8",
                 "inpaint": "migan-inpaint-512",
+                "relight": None,
+                "restore": None,
+                "face_restore": None,
             },
         ),
         "standard": TierProfile(
             tier="standard",
             tier_code="T1",
             label="T1 · 均衡标准档 (Standard)",
-            summary="4 ~ 6 GB VRAM：显存上限 ≤ 3.2 GB 严格串行 LRU，BiRefNet-lite + BiSeNet + Depth Small + MI-GAN。",
+            summary="4 ~ 6 GB VRAM：显存上限 ≤ 3.2 GB 严格串行 LRU，BiRefNet-lite + BiSeNet + Depth Small + MI-GAN + SCUNet 分块去噪 + CodeFormer FP16。",
             vram_budget_mb=3276,
             max_loaded_models=1,
             keep_resident=False,
@@ -421,13 +441,16 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
                 "face_parsing": "bisenet-face-parsing",
                 "depth": "depth-anything-v2-small-fp16",
                 "inpaint": "migan-inpaint-512",
+                "relight": "moge-2-vits-normal",
+                "restore": "scunet-psnr-denoise",
+                "face_restore": "codeformer-fp16",
             },
         ),
         "pro": TierProfile(
             tier="pro",
             tier_code="T2",
             label="T2 · 专业高画质档 (Pro)",
-            summary="8 ~ 12 GB VRAM（8G 上限 ≤ 5.5 GB / 12G 上限 ≤ 8.5 GB）：BiRefNet-portrait + SegFormer 19类 + Depth Base + LaMa-Large。",
+            summary="8 ~ 12 GB VRAM（8G 上限 ≤ 5.5 GB / 12G 上限 ≤ 8.5 GB）：全 7 槽位就绪（BiRefNet + SegFormer + Depth + LaMa + MoGe-2 重打光 + SCUNet/NAFNet 分块去噪 + CodeFormer FP16）。",
             vram_budget_mb=pro_budget,
             max_loaded_models=3 if vram >= 10240 else 2,
             keep_resident=False,
@@ -437,13 +460,16 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
                 "face_parsing": "segformer-b5-face-parsing-fp16",
                 "depth": "depth-anything-v2-base-fp16",
                 "inpaint": "lama-inpaint-large",
+                "relight": "moge-2-vits-normal",
+                "restore": "scunet-psnr-denoise",
+                "face_restore": "codeformer-fp16",
             },
         ),
         "ultra": TierProfile(
             tier="ultra",
             tier_code="T3",
             label="T3 · 旗舰满血档 (Ultra)",
-            summary="16 ~ 24 GB+ VRAM：核心模型常驻零切换耗时，BiRefNet-HR + SegFormer-B5 + Depth Large + LaMa-Large。",
+            summary="16 ~ 24 GB+ VRAM：核心模型常驻零切换，BiRefNet-HR + SegFormer-B5 + Depth Large + LaMa + Sapiens 法线重打光 + NAFNet-64 分块去噪 + CodeFormer FP32。",
             vram_budget_mb=ultra_budget,
             max_loaded_models=6,
             keep_resident=True,
@@ -453,6 +479,9 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
                 "face_parsing": "segformer-b5-face-parsing-fp16",
                 "depth": "depth-anything-v2-large-fp16",
                 "inpaint": "lama-inpaint-large",
+                "relight": "sapiens-normal-03b-fp16",
+                "restore": "nafnet-sidd-width64",
+                "face_restore": "codeformer-fp32",
             },
         ),
     }

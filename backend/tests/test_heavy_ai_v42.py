@@ -1,0 +1,562 @@
+"""Unit & integration tests for Desktop Heavy AI Engine v4.2 (GPU-free CI safe)."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from portrait_craft.ai_runtime.hardware import (
+    ALL_CAPABILITY_SLOTS,
+    GPUDeviceInfo,
+    HardwareProfiler,
+)
+from portrait_craft.ai_runtime.manager import ModelManager, ModelSecurityError
+from portrait_craft.ai_runtime.manifest import ModelCatalog, ModelSpec, load_builtin_manifest
+from portrait_craft.ai_runtime.pool import ModelPool
+from portrait_craft.ai_runtime.tiled import (
+    make_cosine_blend_window,
+    run_tiled_rgb_inference,
+    select_adaptive_tile_size,
+)
+from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+from portrait_craft.api.app import create_app
+from portrait_craft.core.edit_settings import EditSettings, RelightSettings, RestoreSettings
+from portrait_craft.retouch.adjustments import apply_adjustments_float
+from portrait_craft.retouch.face import AnalyzedFace
+from portrait_craft.retouch.relight import (
+    apply_low_frequency_relight,
+    estimate_normals_from_depth,
+    measure_high_freq_preservation,
+)
+from portrait_craft.retouch.restore import apply_ai_restore, apply_face_restore
+from portrait_craft.runtime import create_container
+
+
+class _FakeIO:
+    def __init__(self, name: str, shape: list[int | str], type_str: str = "tensor(float)") -> None:
+        self.name = name
+        self.shape = shape
+        self.type = type_str
+
+
+class _FakeV42Session:
+    """In-memory mock ONNX session for relight (normals), restore (tiled), and face_restore (CodeFormer)."""
+
+    def __init__(
+        self,
+        model_path: Path,
+        providers: list[str] | tuple[str, ...],
+        *,
+        oom_above_tile: int | None = None,
+    ) -> None:
+        self.model_path = model_path
+        self.providers = list(providers)
+        self.oom_above_tile = oom_above_tile
+        self.last_feeds: dict[str, Any] = {}
+        self.tile_shapes: list[tuple[int, int]] = []
+        name = str(model_path).lower()
+
+        if "moge" in name or "sapiens" in name or "normal" in name:
+            self.kind = "relight"
+            self._inputs = [
+                _FakeIO("image", ["batch", 3, "h", "w"], "tensor(float)"),
+                _FakeIO("num_tokens", [], "tensor(int64)"),
+            ]
+            self._outputs = [
+                _FakeIO("points", [1, "h", "w", 3], "tensor(float)"),
+                _FakeIO("normal", [1, "h", "w", 3], "tensor(float)"),
+            ]
+        elif "codeformer" in name:
+            self.kind = "face_restore"
+            self._inputs = [
+                _FakeIO("x", [1, 3, 512, 512], "tensor(float16)"),
+                _FakeIO("w", [], "tensor(double)"),
+            ]
+            self._outputs = [_FakeIO("y", [1, 3, 512, 512], "tensor(float16)")]
+        else:
+            self.kind = "restore"
+            self._inputs = [_FakeIO("input", ["b", 3, "h", "w"], "tensor(float)")]
+            self._outputs = [_FakeIO("output", ["b", 3, "h", "w"], "tensor(float)")]
+
+    def get_inputs(self) -> list[_FakeIO]:
+        return self._inputs
+
+    def get_outputs(self) -> list[_FakeIO]:
+        return self._outputs
+
+    def get_providers(self) -> list[str]:
+        return self.providers
+
+    def run(self, _output_names: None, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+        self.last_feeds = feeds
+        if self.kind == "relight":
+            img = feeds[self._inputs[0].name]
+            _, _, h, w = img.shape
+            xs = np.linspace(-0.7, 0.7, w, dtype=np.float32)[None, :]
+            ys = np.linspace(-0.5, 0.5, h, dtype=np.float32)[:, None]
+            nx = np.broadcast_to(xs, (h, w))
+            ny = np.broadcast_to(ys, (h, w))
+            nz = -np.sqrt(np.maximum(0.2, 1.0 - 0.5 * (nx * nx + ny * ny)))
+            normal = np.stack([nx, ny, nz], axis=-1)[None, ...]
+            points = np.zeros_like(normal)
+            return [points, normal]
+
+        if self.kind == "face_restore":
+            x = feeds["x"].astype(np.float32)  # [-1, 1]
+            w_val = float(feeds["w"])
+            # Mild detail contrast boost scaled inversely with fidelity_w
+            boost = 1.0 + (1.0 - w_val) * 0.45
+            y = np.clip(x * boost, -1.0, 1.0).astype(np.float16)
+            return [y]
+
+        # restore: simulate smooth denoising & optional OOM above tile threshold
+        inp = feeds["input"]
+        _, _, h, w = inp.shape
+        self.tile_shapes.append((h, w))
+        if self.oom_above_tile is not None and max(h, w) > self.oom_above_tile:
+            raise RuntimeError("CUDA out of memory: BFCArena failed to allocate tile buffer")
+        rgb = inp[0].transpose(1, 2, 0).astype(np.float32)
+        denoised = cv2.GaussianBlur(rgb, (0, 0), 1.0, borderType=cv2.BORDER_REFLECT101)
+        return [denoised.transpose(2, 0, 1)[None, ...].astype(np.float32)]
+
+    def close(self) -> None:
+        return None
+
+
+def _make_synthetic_portrait(h: int = 256, w: int = 256) -> tuple[np.ndarray, AnalyzedFace, np.ndarray]:
+    """Build a crisp textured synthetic portrait with pores/grid detail and valid face landmarks."""
+    rng = np.random.default_rng(20261208)
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    bg = np.stack(
+        [
+            np.full((h, w), 0.22, dtype=np.float32),
+            np.full((h, w), 0.26, dtype=np.float32),
+            np.full((h, w), 0.34, dtype=np.float32),
+        ],
+        axis=-1,
+    )
+    cx, cy = w * 0.5, h * 0.48
+    rx, ry = w * 0.24, h * 0.30
+    dist = np.sqrt(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2)
+    matte = np.clip(1.0 - np.clip((dist - 0.85) / 0.22, 0.0, 1.0), 0.0, 1.0).astype(np.float32)
+
+    # Skin base + deterministic fine pore/lash high-frequency texture
+    skin_base = np.array([0.74, 0.58, 0.49], dtype=np.float32)[None, None, :]
+    pores = (
+        0.025 * np.sin(xx * 1.45) * np.cos(yy * 1.45)
+        + rng.normal(0.0, 0.015, size=(h, w)).astype(np.float32)
+    )
+    subject = np.clip(skin_base + pores[:, :, None], 0.05, 0.95)
+    img_f = bg * (1.0 - matte[:, :, None]) + subject * matte[:, :, None]
+    img_u8 = np.rint(np.clip(img_f, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    # Construct 478-point landmark array with canonical 5 points placed accurately
+    landmarks = np.zeros((478, 2), dtype=np.float32)
+    x0, y0, x1, y1 = int(cx - rx), int(cy - ry), int(cx + rx), int(cy + ry)
+    landmarks[:, 0] = cx
+    landmarks[:, 1] = cy
+    for idx in (33, 133, 159, 145):
+        landmarks[idx] = [cx - rx * 0.34, cy - ry * 0.16]
+    for idx in (362, 263, 386, 374):
+        landmarks[idx] = [cx + rx * 0.34, cy - ry * 0.16]
+    landmarks[1] = [cx, cy + ry * 0.08]
+    landmarks[61] = [cx - rx * 0.28, cy + ry * 0.38]
+    landmarks[291] = [cx + rx * 0.28, cy + ry * 0.38]
+
+    skin_mask = (matte > 0.5).astype(np.uint8) * 255
+    face = AnalyzedFace(
+        bounds=(x0, y0, x1, y1),
+        landmarks=landmarks,
+        skin_mask=skin_mask,
+    )
+    return img_u8, face, matte
+
+
+def _install_fake_models(tmp_path: Path, model_ids: list[str]) -> tuple[ModelManager, ModelCatalog]:
+    base = load_builtin_manifest()
+    specs: list[ModelSpec] = []
+    for spec in base.models:
+        payload = f"FAKE-V42-{spec.id}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        specs.append(
+            spec.model_copy(
+                update={
+                    "sha256": digest,
+                    "size_bytes": len(payload),
+                    "size_mb": 0.1,
+                }
+            )
+        )
+    catalog = ModelCatalog(version=base.version, models=specs)
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (32768, 20000),
+        ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
+        gpu_probe=lambda _ram, _p: GPUDeviceInfo(
+            name="NVIDIA GeForce RTX 2080",
+            vendor="nvidia",
+            vram_total_mb=8192,
+            vram_free_mb=7200,
+            discrete=True,
+            compute_capability="7.5",
+            fp16_supported=True,
+            backend="cuda",
+        ),
+    )
+    mgr = ModelManager(
+        models_dir=tmp_path / "models",
+        cache_dir=tmp_path / "cache",
+        profiler=profiler,
+        catalog=catalog,
+    )
+    for mid in model_ids:
+        spec = catalog.get(mid)
+        assert spec is not None
+        path = mgr.resolve_model_path(spec)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"FAKE-V42-{spec.id}".encode())
+    return mgr, catalog
+
+
+# ---------------------------------------------------------------------------
+# 1. Manifest, Security & 7-Slot Routing Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v42_manifest_registers_all_seven_slots_with_valid_licenses_and_hashes() -> None:
+    catalog = load_builtin_manifest()
+    slots_present = {m.slot for m in catalog.models}
+    assert set(ALL_CAPABILITY_SLOTS).issubset(slots_present)
+
+    cf = catalog.get("codeformer-fp16")
+    assert cf is not None
+    assert cf.slot == "face_restore"
+    assert cf.commercial_ok is False
+    assert "S-Lab" in cf.license
+
+    scunet = catalog.get("scunet-psnr-denoise")
+    assert scunet is not None and scunet.slot == "restore" and scunet.commercial_ok is True
+
+    nafnet = catalog.get("nafnet-sidd-width64")
+    assert nafnet is not None and nafnet.slot == "restore" and nafnet.commercial_ok is True
+
+    moge = catalog.get("moge-2-vits-normal")
+    assert moge is not None and moge.slot == "relight" and moge.commercial_ok is True
+
+    # Reject unregistered model ID & SSRF host attempts
+    with pytest.raises(ValueError, match="allowlist"):
+        ModelSpec(
+            id="evil-model",
+            name="Evil",
+            slot="restore",
+            tier="pro",
+            min_vram_gb=2.0,
+            est_vram_mb=500,
+            size_mb=10.0,
+            size_bytes=1024,
+            license="MIT",
+            sha256="a" * 64,
+            url="https://127.0.0.1/evil.onnx",
+            filename="evil.onnx",
+            input_size=512,
+        )
+
+
+def test_edit_settings_v42_defaults_off_and_backward_compatible() -> None:
+    # Legacy JSON payload without relight / restore deserializes cleanly with both disabled
+    legacy = EditSettings.model_validate({"background_blur": 0.25})
+    assert legacy.relight.preset == "none"
+    assert legacy.relight.strength == 0.0
+    assert legacy.restore.mode == "off"
+    assert legacy.restore.face_restore_enabled is False
+    assert legacy.restore.face_restore_fidelity == pytest.approx(0.80)
+
+    # Guardrail bounds on fidelity_w (0.65..0.95)
+    with pytest.raises(ValueError):
+        RestoreSettings(face_restore_fidelity=0.40)
+    with pytest.raises(ValueError):
+        RestoreSettings(face_restore_fidelity=1.0)
+
+
+# ---------------------------------------------------------------------------
+# 2. Adaptive Tiled Cosine-Feather Inference & OOM Tile Shrink Tests
+# ---------------------------------------------------------------------------
+
+
+def test_adaptive_tiled_inference_is_seamless_and_handles_odd_dimensions() -> None:
+    # Adaptive VRAM sizing
+    assert select_adaptive_tile_size(2000, 1024)[0] == 512
+    assert select_adaptive_tile_size(5200, 1024)[0] == 768
+    assert select_adaptive_tile_size(12000, 1024)[0] == 1024
+
+    # Outer border stays 1.0 on cosine window
+    win = make_cosine_blend_window(
+        128, 128, 32, has_top=False, has_bottom=True, has_left=False, has_right=True,
+    )
+    assert float(win[0, 0]) == pytest.approx(1.0)
+    assert float(win[-1, -1]) < 0.05
+
+    # Odd non-aligned dimensions (423 x 371) with identity tile function -> zero seam error
+    rng = np.random.default_rng(7)
+    src = rng.uniform(0.05, 0.95, size=(371, 423, 3)).astype(np.float32)
+    seen_shapes: list[tuple[int, int]] = []
+
+    def _identity_tile(patch: np.ndarray) -> np.ndarray:
+        seen_shapes.append(patch.shape[:2])
+        assert patch.shape[0] % 64 == 0 and patch.shape[1] % 64 == 0
+        return patch
+
+    out = run_tiled_rgb_inference(src, _identity_tile, tile_size=192, overlap=32, align_multiple=64)
+    assert out.shape == src.shape
+    assert len(seen_shapes) >= 4
+    assert float(np.max(np.abs(out - src))) < 1e-5
+
+
+def test_tiled_restore_oom_circuit_breaker_shrinks_tile_and_recovers(tmp_path: Path) -> None:
+    mgr, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
+    created_sessions: list[_FakeV42Session] = []
+
+    def _oom_factory(path: Path, providers: list[str] | tuple[str, ...]) -> _FakeV42Session:
+        sess = _FakeV42Session(path, providers, oom_above_tile=512)
+        created_sessions.append(sess)
+        return sess
+
+    mgr.pool = ModelPool(
+        vram_budget_mb=5632,
+        max_loaded_models=2,
+        session_factory=_oom_factory,  # type: ignore[arg-type]
+    )
+    suite = HeavyAIVisionSuite(mgr)
+
+    # Image larger than 512 triggers tile=768 first -> CUDA OOM -> automatic shrink to tile=512 -> succeeds!
+    noisy = np.random.default_rng(11).uniform(0.2, 0.8, size=(600, 620, 3)).astype(np.float32)
+    res = suite.restore_image_tiled(noisy, mode="denoise")
+    assert res is not None
+    restored, model_id, used_tile = res
+    assert model_id == "scunet-psnr-denoise"
+    assert used_tile == 512
+    assert restored.shape == noisy.shape
+    assert mgr.pool.status().oom_events >= 1
+    # Noise variance reduced without producing NaN
+    assert float(np.std(restored)) < float(np.std(noisy))
+
+
+# ---------------------------------------------------------------------------
+# 3. Low-Frequency Portrait Relight: 100% High-Frequency Pore Preservation
+# ---------------------------------------------------------------------------
+
+
+def test_low_frequency_relight_preserves_high_frequency_pores_and_respects_directions(
+    tmp_path: Path,
+) -> None:
+    img_u8, face, matte = _make_synthetic_portrait(256, 256)
+    depth = np.clip(matte * 0.85 + 0.10, 0.0, 1.0).astype(np.float32)
+
+    # Studio Left vs Studio Right directional asymmetry
+    left_out = apply_low_frequency_relight(
+        img_u8,
+        RelightSettings(preset="studio_left", strength=75.0, warmth=0.0, shadow_lift=15.0, preserve_background=95.0),
+        subject_matte=matte,
+        depth_map=depth,
+        face_boxes=[face.bounds],
+    )
+    right_out = apply_low_frequency_relight(
+        img_u8,
+        RelightSettings(preset="studio_right", strength=75.0, warmth=0.0, shadow_lift=15.0, preserve_background=95.0),
+        subject_matte=matte,
+        depth_map=depth,
+        face_boxes=[face.bounds],
+    )
+
+    # Left half of subject should be brighter under studio_left than studio_right
+    subj_left = (matte > 0.7) & (np.arange(256)[None, :] < 128)
+    subj_right = (matte > 0.7) & (np.arange(256)[None, :] >= 128)
+    assert float(left_out[subj_left].mean()) > float(right_out[subj_left].mean()) + 3.0
+    assert float(right_out[subj_right].mean()) > float(left_out[subj_right].mean()) + 3.0
+
+    # Background strictly protected when preserve_background=95
+    bg_region = matte < 0.05
+    bg_mae = float(np.mean(np.abs(left_out[bg_region].astype(np.float32) - img_u8[bg_region].astype(np.float32))))
+    assert bg_mae < 2.5
+
+    # CORE FIDELITY IRON LAW: high-frequency micro-texture correlation >= 0.985 (zero face-swap / zero plastic blur)
+    metrics = measure_high_freq_preservation(img_u8, left_out, mask=matte)
+    assert metrics["hf_correlation"] >= 0.985, f"High-frequency pore detail degraded: {metrics}"
+
+    # Warm sunset shifts subject warmer (+R / -B relative to studio_left)
+    sunset_out = apply_low_frequency_relight(
+        img_u8,
+        RelightSettings(preset="warm_sunset", strength=70.0, warmth=35.0, preserve_background=90.0),
+        subject_matte=matte,
+        depth_map=depth,
+        face_boxes=[face.bounds],
+    )
+    sunset_rb = float(sunset_out[matte > 0.7, 0].mean() - sunset_out[matte > 0.7, 2].mean())
+    orig_rb = float(img_u8[matte > 0.7, 0].mean() - img_u8[matte > 0.7, 2].mean())
+    assert sunset_rb > orig_rb + 6.0
+
+    # Neural normal prediction via mock MoGe-2 ONNX caches cleanly
+    mgr, _ = _install_fake_models(tmp_path, ["moge-2-vits-normal"])
+    mgr.pool = ModelPool(
+        vram_budget_mb=5632,
+        max_loaded_models=2,
+        session_factory=lambda p, prov: _FakeV42Session(p, prov),  # type: ignore[arg-type]
+    )
+    suite = HeavyAIVisionSuite(mgr)
+    pred = suite.predict_surface_normals(img_u8)
+    assert pred is not None
+    normals, mid = pred
+    assert mid == "moge-2-vits-normal"
+    assert normals.shape == (256, 256, 3)
+    assert float(np.median(normals[:, :, 2])) > 0.0
+
+    # Depth fallback normals are unit-length
+    d_normals = estimate_normals_from_depth(depth)
+    lengths = np.sqrt(np.sum(d_normals * d_normals, axis=-1))
+    assert float(np.max(np.abs(lengths - 1.0))) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# 4. CodeFormer High-Fidelity Face Rescue, ROI Parity & Graceful T0 Fallback
+# ---------------------------------------------------------------------------
+
+
+def test_codeformer_face_restore_respects_fidelity_w_and_roi_parity(tmp_path: Path) -> None:
+    img_u8, face, matte = _make_synthetic_portrait(320, 320)
+    mgr, _ = _install_fake_models(tmp_path, ["codeformer-fp16"])
+    sessions: list[_FakeV42Session] = []
+
+    def _cf_factory(p: Path, prov: list[str] | tuple[str, ...]) -> _FakeV42Session:
+        s = _FakeV42Session(p, prov)
+        sessions.append(s)
+        return s
+
+    mgr.pool = ModelPool(
+        vram_budget_mb=5632,
+        max_loaded_models=2,
+        session_factory=_cf_factory,  # type: ignore[arg-type]
+    )
+    suite = HeavyAIVisionSuite(mgr)
+
+    # Disabled by default -> returns exact input untouched
+    off_out, off_backend = apply_face_restore(
+        img_u8,
+        RestoreSettings(face_restore_enabled=False),
+        [face],
+        vision_suite=suite,
+    )
+    assert off_backend == "off"
+    assert np.array_equal(off_out, img_u8)
+
+    # Enabled with fidelity w=0.82 -> feeds exact scalar `w` to CodeFormer & leaves background untouched
+    cfg = RestoreSettings(
+        face_restore_enabled=True,
+        face_restore_fidelity=0.82,
+        face_restore_strength=70.0,
+    )
+    full_f32 = img_u8.astype(np.float32) / 255.0
+    full_out, backend = apply_face_restore(full_f32, cfg, [face], vision_suite=suite)
+    assert backend == "codeformer-fp16"
+    assert sessions and float(sessions[0].last_feeds["w"]) == pytest.approx(0.82)
+
+    # Corners far outside face ellipse are 100% untouched
+    assert float(np.max(np.abs(full_out[:20, :20] - full_f32[:20, :20]))) < 1e-6
+
+    # ROI crop parity: rendering a 1:1 ROI box must match slicing the full-resolution output!
+    bx0, by0, bx1, by1 = 60, 50, 260, 270
+    roi_out, roi_backend = apply_face_restore(
+        full_f32[by0:by1, bx0:bx1],
+        cfg,
+        [face],
+        vision_suite=suite,
+        origin=(bx0, by0),
+        full_source_u8=img_u8,
+    )
+    assert roi_backend == "codeformer-fp16"
+    mae = float(np.mean(np.abs(roi_out - full_out[by0:by1, bx0:bx1])))
+    assert mae < 1e-5, f"ROI vs full-frame face_restore mismatch MAE={mae}"
+
+
+def test_graceful_t0_fallback_without_any_onnx_weights(tmp_path: Path) -> None:
+    img_u8, face, matte = _make_synthetic_portrait(192, 192)
+    # Empty models dir -> no ONNX files installed
+    mgr, _ = _install_fake_models(tmp_path, [])
+    suite = HeavyAIVisionSuite(mgr)
+
+    noisy = np.clip(
+        img_u8.astype(np.float32) / 255.0
+        + np.random.default_rng(3).normal(0.0, 0.04, size=img_u8.shape).astype(np.float32),
+        0.0,
+        1.0,
+    )
+    denoised, d_backend = apply_ai_restore(
+        noisy,
+        RestoreSettings(mode="denoise", strength=70.0, detail_preserve=30.0),
+        vision_suite=suite,
+    )
+    assert d_backend == "v3-guided-denoise"
+    assert denoised.shape == noisy.shape
+
+    rescued, f_backend = apply_face_restore(
+        noisy,
+        RestoreSettings(face_restore_enabled=True, face_restore_fidelity=0.80, face_restore_strength=60.0),
+        [face],
+        vision_suite=suite,
+    )
+    assert f_backend == "v3-unsharp-preserve"
+    assert rescued.shape == noisy.shape
+
+    # Combined adjustments float pipeline with all v4.2 features enabled runs cleanly with zero ONNX
+    settings = EditSettings(
+        relight=RelightSettings(preset="soft_fill", strength=50.0, shadow_lift=25.0),
+        restore=RestoreSettings(
+            mode="denoise",
+            strength=55.0,
+            face_restore_enabled=True,
+            face_restore_fidelity=0.85,
+            face_restore_strength=50.0,
+        ),
+    )
+    combined = apply_adjustments_float(
+        noisy,
+        settings,
+        lambda _im: matte,
+        depth_map=lambda _im: matte,
+        surface_normals=lambda _im: None,
+        vision_suite=suite,
+        faces=[face],
+    )
+    assert combined.shape == noisy.shape
+    assert np.all(np.isfinite(combined))
+
+
+def test_api_models_and_acceleration_expose_all_seven_v42_slots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PORTRAIT_CRAFT_MODELS_DIR", str(tmp_path / "models"))
+    out_dir = tmp_path / "exports"
+    container = create_container(read_roots=[tmp_path], write_roots=[out_dir])
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.get("/api/models")
+        assert resp.status_code == 200
+        payload = resp.json()
+        slots = payload["acceleration"]["slots"]
+        for slot in ALL_CAPABILITY_SLOTS:
+            assert slot in slots, f"Missing slot {slot} in /api/models acceleration status"
+        model_ids = {m["id"] for m in payload["models"]}
+        assert {
+            "moge-2-vits-normal",
+            "scunet-psnr-denoise",
+            "nafnet-sidd-width64",
+            "codeformer-fp16",
+        }.issubset(model_ids)
+
+        # Security check: downloading an unregistered model id returns 422
+        bad = client.post("/api/models/download", json={"model_id": "nonexistent_evil_model"})
+        assert bad.status_code == 422
+        with pytest.raises(ModelSecurityError):
+            container.local_compute.model_manager.verify_model("nonexistent_evil_model")

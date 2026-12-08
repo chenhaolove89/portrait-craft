@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -18,7 +19,14 @@ from portrait_craft.core.edit_settings import (
     ToneCurvePoints,
 )
 from portrait_craft.core.luts import CubeLUT, apply_lut_float
-from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.relight import apply_low_frequency_relight, relight_is_active
+from portrait_craft.retouch.restore import (
+    apply_ai_restore,
+    apply_face_restore,
+    face_restore_is_active,
+    restore_is_active,
+)
 from portrait_craft.retouch.tonal_math import (
     lab_to_rgb,
     lab_to_rgb_float,
@@ -26,6 +34,9 @@ from portrait_craft.retouch.tonal_math import (
     rgb_to_lab_float,
     smoothstep,
 )
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
@@ -558,36 +569,61 @@ def _apply_adjustment_array(
     lut: CubeLUT | None,
     *,
     depth_map: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    surface_normals: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    vision_suite: HeavyAIVisionSuite | None = None,
+    faces: Sequence[AnalyzedFace] | None = None,
+    full_source_u8: RGBImage | None = None,
+    source_sha256: str | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     atmospheric_light: tuple[float, float, float] | None = None,
     apply_post_crop_vignette: bool = True,
 ) -> np.ndarray:
-    graded = _adjust_color(rgb, settings.color)
+    working = rgb
+    # 1. Pre-grade AI tiled restoration (denoise/deblur) & on-demand CodeFormer face rescue
+    if restore_is_active(settings.restore):
+        working, _ = apply_ai_restore(
+            working,
+            settings.restore,
+            vision_suite=vision_suite,
+            source_sha256=source_sha256,
+        )
+    if face_restore_is_active(settings.restore) and faces:
+        working, _ = apply_face_restore(
+            working,
+            settings.restore,
+            faces,
+            vision_suite=vision_suite,
+            origin=origin,
+            full_source_u8=full_source_u8,
+        )
+
+    graded = _adjust_color(working, settings.color)
     matte: NDArray[np.float32] | None = None
+    resolved_depth: NDArray[np.float32] | None = None
     analysis_view: RGBImage | None = None
     if settings.subject != _NEUTRAL_COLOR or settings.background != _NEUTRAL_COLOR:
-        analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+        analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         matte = subject_matte(analysis_view)
         foreground = _adjust_color(graded, settings.subject)
         backdrop = _adjust_color(graded, settings.background)
         blended = np.empty_like(graded)
-        for top in range(0, rgb.shape[0], 192):
+        for top in range(0, working.shape[0], 192):
             alpha = matte[top : top + 192, :, None]
             fg, bg = foreground[top : top + 192], backdrop[top : top + 192]
             mixed = fg * alpha + bg * (1 - alpha)
             blended[top : top + 192] = (
-                mixed if rgb.dtype == np.float32 else np.rint(mixed).astype(np.uint8)
+                mixed if working.dtype == np.float32 else np.rint(mixed).astype(np.uint8)
             )
         graded = blended
     if settings.clothing != _NEUTRAL_COLOR and clothing_matte is not None:
         if analysis_view is None:
-            analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         graded = _adjust_clothing(graded, settings.clothing, clothing_matte(analysis_view))
     if settings.lut is not None and settings.lut.strength > 0:
         if lut is None:
             raise ValueError("A validated 3D LUT is required for the selected creative look.")
-        if rgb.dtype == np.float32:
+        if working.dtype == np.float32:
             graded = apply_lut_float(graded, lut, settings.lut.strength)
         else:
             graded = np.rint(
@@ -596,12 +632,11 @@ def _apply_adjustment_array(
     if settings.background_blur > 0:
         if matte is None:
             if analysis_view is None:
-                analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
-        resolved_depth: NDArray[np.float32] | None = None
         if settings.background_blur_mode == "depth_3d" and depth_map is not None:
             if analysis_view is None:
-                analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
             resolved_depth = depth_map(analysis_view)
         if resolved_depth is not None and resolved_depth.shape == graded.shape[:2]:
             graded = _blur_background_depth_3d(
@@ -629,6 +664,26 @@ def _apply_adjustment_array(
             reference_size=reference_size,
         )
 
+    if relight_is_active(settings.relight):
+        if analysis_view is None:
+            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
+        if matte is None:
+            matte = subject_matte(analysis_view)
+        if resolved_depth is None and depth_map is not None:
+            resolved_depth = depth_map(analysis_view)
+        normals = surface_normals(analysis_view) if surface_normals is not None else None
+        face_boxes = [face.bounds for face in faces] if faces else None
+        graded = apply_low_frequency_relight(
+            graded,
+            settings.relight,
+            subject_matte=matte,
+            depth_map=resolved_depth,
+            surface_normals=normals,
+            face_boxes=face_boxes,
+            reference_size=reference_size,
+            origin=origin,
+        )
+
     from portrait_craft.retouch.local_masks import apply_local_adjustments
 
     detailed = _adjust_detail(
@@ -654,6 +709,9 @@ def _is_neutral(settings: EditSettings, *, include_vignette: bool = True) -> boo
         and settings.background_blur == 0
         and (settings.lut is None or settings.lut.strength == 0)
         and settings.detail == _NEUTRAL_DETAIL
+        and not relight_is_active(settings.relight)
+        and not restore_is_active(settings.restore)
+        and not face_restore_is_active(settings.restore)
         and abs(settings.dehaze) <= 1e-4
         and (not include_vignette or abs(settings.vignette_amount) <= 1e-4)
         and not settings.local_adjustments
@@ -667,6 +725,10 @@ def apply_adjustments(
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     depth_map: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    surface_normals: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    vision_suite: HeavyAIVisionSuite | None = None,
+    faces: Sequence[AnalyzedFace] | None = None,
+    source_sha256: str | None = None,
     lut: CubeLUT | None = None,
     atmospheric_light: tuple[float, float, float] | None = None,
     apply_post_crop_vignette: bool = True,
@@ -682,6 +744,10 @@ def apply_adjustments(
             clothing_matte,
             lut,
             depth_map=depth_map,
+            surface_normals=surface_normals,
+            vision_suite=vision_suite,
+            faces=faces,
+            source_sha256=source_sha256,
             atmospheric_light=atmospheric_light,
             apply_post_crop_vignette=apply_post_crop_vignette,
         )
@@ -695,6 +761,11 @@ def apply_adjustments_float(
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     depth_map: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    surface_normals: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    vision_suite: HeavyAIVisionSuite | None = None,
+    faces: Sequence[AnalyzedFace] | None = None,
+    full_source_u8: RGBImage | None = None,
+    source_sha256: str | None = None,
     lut: CubeLUT | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
@@ -711,6 +782,11 @@ def apply_adjustments_float(
         clothing_matte,
         lut,
         depth_map=depth_map,
+        surface_normals=surface_normals,
+        vision_suite=vision_suite,
+        faces=faces,
+        full_source_u8=full_source_u8,
+        source_sha256=source_sha256,
         reference_size=reference_size,
         origin=origin,
         atmospheric_light=atmospheric_light,

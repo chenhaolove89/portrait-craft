@@ -127,6 +127,33 @@ export interface DetailAdjustments {
   grain: number;
 }
 
+export type RelightPreset =
+  | "none"
+  | "studio_left"
+  | "studio_right"
+  | "top_rim"
+  | "warm_sunset"
+  | "soft_fill";
+
+export interface RelightSettings {
+  preset: RelightPreset;
+  strength: number;
+  warmth: number;
+  shadow_lift: number;
+  preserve_background: number;
+}
+
+export type RestoreMode = "off" | "denoise" | "deblur";
+
+export interface RestoreSettings {
+  mode: RestoreMode;
+  strength: number;
+  detail_preserve: number;
+  face_restore_enabled: boolean;
+  face_restore_fidelity: number;
+  face_restore_strength: number;
+}
+
 export interface FacialDetailModule {
   enabled: boolean;
   strength: number;
@@ -261,6 +288,8 @@ export interface EditSettings {
   clothing: ColorAdjustments;
   lut: LutSettings | null;
   detail: DetailAdjustments;
+  relight?: RelightSettings;
+  restore?: RestoreSettings;
   dehaze?: number;
   vignette_amount?: number;
   vignette_midpoint?: number;
@@ -760,7 +789,14 @@ export interface CullApplyResponse {
 
 export type HardwareTier = "lite" | "standard" | "pro" | "ultra";
 export type TierMode = "auto" | HardwareTier;
-export type CapabilitySlot = "matte" | "face_parsing" | "depth" | "inpaint";
+export type CapabilitySlot =
+  | "matte"
+  | "face_parsing"
+  | "depth"
+  | "inpaint"
+  | "relight"
+  | "restore"
+  | "face_restore";
 
 export interface GPUDeviceInfo {
   name: string;
