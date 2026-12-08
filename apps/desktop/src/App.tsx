@@ -74,7 +74,18 @@ import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
 import { normalizeFraming } from "./services/framing";
 import { fromPreset, localizePresetName } from "./services/recipes";
-import { createLocalLayer, updateLocalLayer } from "./services/local";
+import { createLocalLayer, defaultRangeMask, updateLocalLayer } from "./services/local";
+import {
+  createVirtualCopy,
+  deleteVirtualCopy,
+  ensurePhotoVirtualCopies,
+  loadVirtualCopies,
+  renameVirtualCopy,
+  saveVirtualCopies,
+  switchVirtualCopy,
+  syncActiveVirtualCopyRecipe,
+} from "./services/virtualCopies";
+import type { VirtualCopiesStore } from "./services/virtualCopies";
 import {
   applyGlassMaterialToDocument,
   loadGlassMaterial,
@@ -575,6 +586,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     showOverlay: true,
   });
   const [wbEyedropperActive, setWbEyedropperActive] = useState(false);
+  const [clippingWarning, setClippingWarning] = useState(false);
+  const [referencePath, setReferencePath] = useState<string | null>(null);
+  const [virtualCopiesStore, setVirtualCopiesStore] = useState<VirtualCopiesStore>(() => loadVirtualCopies());
   const [faceRegions, setFaceRegions] = useState<FaceRegion[]>([]);
   const [faceDiagnostics, setFaceDiagnostics] = useState<FaceDiagnostic[]>([]);
   const [bodyFaceIndices, setBodyFaceIndices] = useState<Array<number | null>>([]);
@@ -1570,6 +1584,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           event.preventDefault();
           setZoomMode(action.mode);
           break;
+        case "toggle_clipping_warning":
+          event.preventDefault();
+          setClippingWarning((enabled) => !enabled);
+          break;
         case "tool":
           event.preventDefault();
           if (action.tool === "crop") {
@@ -1639,7 +1657,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           } else if (repairEditor.tool || localEditorState.toolActive) {
             event.preventDefault();
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
           }
           break;
         case "confirm_active_tool":
@@ -1707,14 +1725,29 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   );
   const manualKey = useMemo(() => manualRenderKey(recipe), [recipe]);
   const maskTarget = maskForTool(repairEditor.tool);
-  const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, maskTarget]),
-    [previewSource, renderKey, maskTarget]);
+  const activeLocalLayer = useMemo(
+    () => recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId),
+    [localEditorState.layerId, recipe.adjustments.local_adjustments],
+  );
+  const localMaskTargetId = useMemo(() => {
+    if (!localEditorState.toolActive || !localEditorState.showMask || !activeLocalLayer) return undefined;
+    const isCompositeOrSemantic =
+      (activeLocalLayer.mask_type && activeLocalLayer.mask_type !== "brush") ||
+      (activeLocalLayer.range_mask && activeLocalLayer.range_mask.mode !== "none");
+    return isCompositeOrSemantic ? activeLocalLayer.id : undefined;
+  }, [activeLocalLayer, localEditorState.showMask, localEditorState.toolActive]);
+  const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, maskTarget, localMaskTargetId]),
+    [localMaskTargetId, maskTarget, previewSource, renderKey]);
   const rendered = renderedPreview.current;
   const activePreview = rendered?.path === previewSource ? editPreview : null;
   const activeFitPreview = rendered?.path === previewSource ? fitPreview : null;
   const maskPending = isPreviewMaskPending(maskTarget, activePreview, activeFitPreview);
-  const previewCurrent = !!activePreview && rendered?.key === renderKey && !maskPending;
-  const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending);
+  const localMaskPending = Boolean(
+    localMaskTargetId &&
+    (activeFitPreview?.local_mask_layer_id !== localMaskTargetId || !activeFitPreview?.local_mask),
+  );
+  const previewCurrent = !!activePreview && rendered?.key === renderKey && !maskPending && !localMaskPending;
+  const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
 
@@ -1732,6 +1765,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     try {
       const preview = await previewEdits(previewSource, effectivePreviewRecipe, {
         portraitMask: maskTarget,
+        localMaskLayerId: localMaskTargetId,
         untrimmedFraming: cropMode,
         signal: controller.signal,
       });
@@ -1756,7 +1790,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [cropMode, effectivePreviewRecipe, manualKey, maskTarget, previewSource, renderKey, requestKey]);
+  }, [cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, previewSource, renderKey, requestKey]);
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
     if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
@@ -2261,6 +2295,72 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }
 
+  const activePhotoCopies = useMemo(() => {
+    if (!previewSource) return null;
+    return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, recipe);
+  }, [previewSource, recipe, virtualCopiesStore]);
+
+  useEffect(() => {
+    saveVirtualCopies(virtualCopiesStore);
+  }, [virtualCopiesStore]);
+
+  useEffect(() => {
+    if (!previewSource) return;
+    setVirtualCopiesStore((current) => syncActiveVirtualCopyRecipe(current, previewSource, recipe));
+  }, [previewSource, recipe]);
+
+  const handleCreateVirtualCopy = useCallback(() => {
+    if (!previewSource) return;
+    const { store, created } = createVirtualCopy(virtualCopiesStore, previewSource, recipe);
+    setVirtualCopiesStore(store);
+    setEditorFeedback(`已创建虚拟副本「${created.name}」（轻量配方快照，不复制原片）。`);
+  }, [previewSource, recipe, virtualCopiesStore]);
+
+  const handleSelectVirtualCopy = useCallback((copyId: string) => {
+    if (!previewSource) return;
+    const { store, recipe: targetRecipe, target } = switchVirtualCopy(
+      virtualCopiesStore,
+      previewSource,
+      recipe,
+      copyId,
+    );
+    if (!targetRecipe || !target) return;
+    setVirtualCopiesStore(store);
+    commit(targetRecipe, `切换虚拟副本 · ${target.name}`);
+  }, [commit, previewSource, recipe, virtualCopiesStore]);
+
+  const handleRenameVirtualCopy = useCallback((copyId: string, name: string) => {
+    if (!previewSource) return;
+    setVirtualCopiesStore((current) => renameVirtualCopy(current, previewSource, copyId, name));
+  }, [previewSource]);
+
+  const handleDeleteVirtualCopy = useCallback((copyId: string) => {
+    if (!previewSource) return;
+    const { store, nextRecipe } = deleteVirtualCopy(virtualCopiesStore, previewSource, copyId);
+    setVirtualCopiesStore(store);
+    if (nextRecipe) {
+      commit(nextRecipe, "删除虚拟副本并切回保留方案");
+    }
+  }, [commit, previewSource, virtualCopiesStore]);
+
+  const handlePickRangeColor = useCallback((rgb: [number, number, number]) => {
+    const layerId = localEditorState.layerId;
+    if (!layerId) return;
+    const nextLayers = updateLocalLayer(recipe.adjustments.local_adjustments, layerId, (layer) => ({
+      ...layer,
+      range_mask: {
+        ...(layer.range_mask ?? defaultRangeMask()),
+        mode: "color",
+        target_rgb: rgb,
+      },
+    }));
+    commit(
+      { ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: nextLayers } },
+      "颜色范围吸管取色",
+    );
+    setLocalEditorState((current) => ({ ...current, colorRangePicker: false, showMask: true }));
+  }, [commit, localEditorState.layerId, recipe]);
+
   const headerFileLabel = previewSource ? (previewSource.split(/[\\/]/).pop() || previewSource) : undefined;
   const headerResolutionLabel = activePreview?.source_size
     ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
@@ -2537,6 +2637,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onLocalUpdateLayer={handleLocalUpdateLayer}
               wbEyedropperActive={wbEyedropperActive}
               onSampleWhiteBalance={(pt) => void handleSampleWhiteBalance(pt)}
+              clippingWarning={clippingWarning}
+              onToggleClippingWarning={() => setClippingWarning((enabled) => !enabled)}
+              referencePath={referencePath}
+              onChangeReferencePath={setReferencePath}
+              onPickRangeColor={handlePickRangeColor}
+              onNotice={setEditorFeedback}
             />
             {mode === "edit" && <>
               {groupActions}
@@ -2705,6 +2811,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onClearDodgeBurn={handleClearDodgeBurn}
               acceleration={acceleration}
               onOpenModelCenter={() => setAiModelCenterOpen(true)}
+              virtualCopies={activePhotoCopies?.copies}
+              activeVirtualCopyId={activePhotoCopies?.activeId}
+              onCreateVirtualCopy={handleCreateVirtualCopy}
+              onSelectVirtualCopy={handleSelectVirtualCopy}
+              onRenameVirtualCopy={handleRenameVirtualCopy}
+              onDeleteVirtualCopy={handleDeleteVirtualCopy}
             />
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>

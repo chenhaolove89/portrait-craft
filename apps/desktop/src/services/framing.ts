@@ -12,6 +12,9 @@ export interface FrameGeometry {
 export interface FrameTransform extends FrameGeometry {
   safeBox: [number, number, number, number];
   hasWarp: boolean;
+  hasDistortion: boolean;
+  k1: number;
+  k2: number;
   homography: number[];
   invHomography: number[];
 }
@@ -53,6 +56,7 @@ export function normalizeFraming(framing?: Partial<Framing> | null): Framing {
     straighten_angle: num(framing?.straighten_angle, -45, 45),
     perspective_horizontal: num(framing?.perspective_horizontal, -100, 100),
     perspective_vertical: num(framing?.perspective_vertical, -100, 100),
+    lens_distortion: num(framing?.lens_distortion, -100, 100),
     aspect_ratio: aspectRatio,
     crop_box: cropBox,
   };
@@ -203,6 +207,101 @@ function computeSafeInscribedBox(
   ];
 }
 
+function lensDistortionCoeffs(lensDistortion: number): [number, number] {
+  const d = Math.max(-1, Math.min(1, lensDistortion / 100));
+  const k1 = -0.34 * d;
+  const k2 = 0.08 * k1 * Math.abs(k1);
+  return [k1, k2];
+}
+
+function undistortedToOrientedPoint(
+  ux: number,
+  uy: number,
+  ow: number,
+  oh: number,
+  k1: number,
+  k2: number,
+): [number, number] {
+  const cx = (ow - 1) * 0.5;
+  const cy = (oh - 1) * 0.5;
+  const rNorm = Math.max(1, Math.hypot(ow * 0.5, oh * 0.5));
+  const dx = ux - cx;
+  const dy = uy - cy;
+  const r2 = (dx / rNorm) ** 2 + (dy / rNorm) ** 2;
+  const factor = 1 + k1 * r2 + k2 * r2 * r2;
+  return [cx + dx * factor, cy + dy * factor];
+}
+
+function orientedToUndistortedPoint(
+  ox: number,
+  oy: number,
+  ow: number,
+  oh: number,
+  k1: number,
+  k2: number,
+): [number, number] {
+  const cx = (ow - 1) * 0.5;
+  const cy = (oh - 1) * 0.5;
+  const rNorm = Math.max(1, Math.hypot(ow * 0.5, oh * 0.5));
+  const dxSrc = (ox - cx) / rNorm;
+  const dySrc = (oy - cy) / rNorm;
+  const rSrc = Math.hypot(dxSrc, dySrc);
+  if (rSrc < 1e-8) return [ox, oy];
+  let r = rSrc;
+  for (let i = 0; i < 7; i += 1) {
+    const r2 = r * r;
+    const f = r * (1 + k1 * r2 + k2 * r2 * r2) - rSrc;
+    const df = 1 + 3 * k1 * r2 + 5 * k2 * r2 * r2;
+    if (Math.abs(df) < 1e-6) break;
+    r = Math.max(0, r - f / df);
+  }
+  const ratio = r / rSrc;
+  return [cx + (ox - cx) * ratio, cy + (oy - cy) * ratio];
+}
+
+function computeSafeBoxWithDistortion(
+  ow: number,
+  oh: number,
+  hR2O: number[],
+  k1: number,
+  k2: number,
+): [number, number, number, number] {
+  const cx = ow * 0.5;
+  const cy = oh * 0.5;
+  const halfW = ow * 0.5;
+  const halfH = oh * 0.5;
+  const eps = Math.min(ow, oh) > 4 ? 0.5 : 0;
+  const samples: Array<[number, number]> = [];
+  for (let i = 0; i <= 16; i += 1) {
+    const t = -1 + (2 * i) / 16;
+    samples.push([t, -1], [1, t], [t, 1], [-1, t]);
+  }
+  const fits = (scale: number) => {
+    for (const [u, v] of samples) {
+      const rx = cx + u * scale * halfW;
+      const ry = cy + v * scale * halfH;
+      const [ux, uy] = projectPoint(hR2O, rx, ry);
+      const [ox, oy] = undistortedToOrientedPoint(ux, uy, ow, oh, k1, k2);
+      if (ox < eps || ox > ow - 1 - eps || oy < eps || oy > oh - 1 - eps) {
+        return false;
+      }
+    }
+    return true;
+  };
+  let sSafe = 1;
+  if (!fits(1)) {
+    let lo = 0.05;
+    let hi = 1;
+    for (let i = 0; i < 22; i += 1) {
+      const mid = 0.5 * (lo + hi);
+      if (fits(mid)) lo = mid;
+      else hi = mid;
+    }
+    sSafe = Math.max(0.05, Math.min(1, lo * 0.998));
+  }
+  return [cx - sSafe * halfW, cy - sSafe * halfH, cx + sSafe * halfW, cy + sSafe * halfH];
+}
+
 export function frameTransform(
   [sourceWidth, sourceHeight]: [number, number],
   settings: Framing,
@@ -214,15 +313,21 @@ export function frameTransform(
   const straighten = f.straighten_angle ?? 0;
   const perspH = f.perspective_horizontal ?? 0;
   const perspV = f.perspective_vertical ?? 0;
-  const hasWarp =
+  const distortion = f.lens_distortion ?? 0;
+  const hasPerspective =
     Math.abs(straighten) > 1e-4 || Math.abs(perspH) > 1e-4 || Math.abs(perspV) > 1e-4;
+  const hasDistortion = Math.abs(distortion) > 1e-4;
+  const [k1, k2] = hasDistortion ? lensDistortionCoeffs(distortion) : [0, 0];
+  const hasWarp = hasPerspective || hasDistortion;
 
-  const hO2R = hasWarp
+  const hO2R = hasPerspective
     ? buildRectificationHomography(width, height, straighten, perspH, perspV)
     : [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  const safeBox: [number, number, number, number] = hasWarp
-    ? computeSafeInscribedBox(width, height, hO2R)
-    : [0, 0, width, height];
+  const safeBox: [number, number, number, number] = hasDistortion
+    ? computeSafeBoxWithDistortion(width, height, inv3(hO2R), k1, k2)
+    : hasPerspective
+      ? computeSafeInscribedBox(width, height, hO2R)
+      : [0, 0, width, height];
 
   const [sx0, sy0, sx1, sy1] = safeBox;
   const safeW = Math.max(1, sx1 - sx0);
@@ -248,6 +353,9 @@ export function frameTransform(
       cropHeight,
       safeBox,
       hasWarp: false,
+      hasDistortion: false,
+      k1: 0,
+      k2: 0,
       homography: translation3(left === 0 ? 0 : -left, top === 0 ? 0 : -top),
       invHomography: translation3(left, top),
     };
@@ -290,6 +398,9 @@ export function frameTransform(
       cropHeight,
       safeBox,
       hasWarp: false,
+      hasDistortion: false,
+      k1: 0,
+      k2: 0,
       homography: translation3(left === 0 ? 0 : -left, top === 0 ? 0 : -top),
       invHomography: translation3(left, top),
     };
@@ -310,6 +421,9 @@ export function frameTransform(
     cropHeight: outH,
     safeBox,
     hasWarp: true,
+    hasDistortion,
+    k1,
+    k2,
     homography: hO2F,
     invHomography: inv3(hO2F),
   };
@@ -337,6 +451,9 @@ export function toSourcePoint(
   let [x, y] = frame.hasWarp
     ? projectPoint(frame.invHomography, fx, fy)
     : [frame.left + fx, frame.top + fy];
+  if (frame.hasDistortion) {
+    [x, y] = undistortedToOrientedPoint(x, y, frame.width, frame.height, frame.k1, frame.k2);
+  }
   if (f.flip_vertical) y = frame.height - 1 - y;
   if (f.flip_horizontal) x = frame.width - 1 - x;
   switch (f.rotation) {
@@ -370,6 +487,9 @@ export function toFramedPoint(
       clamp((x - frame.left) / Math.max(1, frame.cropWidth - 1)),
       clamp((y - frame.top) / Math.max(1, frame.cropHeight - 1)),
     ];
+  }
+  if (frame.hasDistortion) {
+    [x, y] = orientedToUndistortedPoint(x, y, frame.width, frame.height, frame.k1, frame.k2);
   }
   const [fx, fy] = projectPoint(frame.homography, x, y);
   return [

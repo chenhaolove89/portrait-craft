@@ -5,6 +5,8 @@ import type {
   LocalMaskType,
   LocalToneAdjustments,
   RadialGradientMask,
+  RangeMaskMode,
+  RangeMaskSettings,
   SourcePoint,
 } from "../types/api";
 
@@ -83,6 +85,47 @@ function normalizeRadialGradient(value: unknown): RadialGradientMask {
   };
 }
 
+export const DEFAULT_RANGE_MASK: RangeMaskSettings = {
+  mode: "none",
+  min_luma: 0,
+  max_luma: 100,
+  target_rgb: [0.5, 0.5, 0.5],
+  tolerance: 35,
+  smoothness: 25,
+};
+
+export function defaultRangeMask(): RangeMaskSettings {
+  return {
+    ...DEFAULT_RANGE_MASK,
+    target_rgb: [...DEFAULT_RANGE_MASK.target_rgb],
+  };
+}
+
+function normalizeRangeMask(value: unknown): RangeMaskSettings {
+  const base = defaultRangeMask();
+  if (!isRecord(value)) return base;
+  const mode: RangeMaskMode =
+    value.mode === "luminance" || value.mode === "color" ? value.mode : "none";
+  const minLuma = bounded(value.min_luma, base.min_luma, 0, 100);
+  const maxLuma = Math.max(minLuma, bounded(value.max_luma, base.max_luma, 0, 100));
+  const rawRgb = Array.isArray(value.target_rgb) && value.target_rgb.length === 3
+    ? value.target_rgb
+    : base.target_rgb;
+  const targetRgb: [number, number, number] = [
+    bounded(rawRgb[0], 0.5, 0, 1),
+    bounded(rawRgb[1], 0.5, 0, 1),
+    bounded(rawRgb[2], 0.5, 0, 1),
+  ];
+  return {
+    mode,
+    min_luma: minLuma,
+    max_luma: maxLuma,
+    target_rgb: targetRgb,
+    tolerance: bounded(value.tolerance, base.tolerance, 0, 100),
+    smoothness: bounded(value.smoothness, base.smoothness, 0, 100),
+  };
+}
+
 export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
@@ -92,7 +135,10 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
     seen.add(candidate.id);
     const adjustments = isRecord(candidate.adjustments) ? candidate.adjustments : {};
     const maskType: LocalMaskType =
-      candidate.mask_type === "linear_gradient" || candidate.mask_type === "radial_gradient"
+      candidate.mask_type === "linear_gradient" ||
+      candidate.mask_type === "radial_gradient" ||
+      candidate.mask_type === "subject" ||
+      candidate.mask_type === "background"
         ? candidate.mask_type
         : "brush";
     return [{
@@ -121,6 +167,7 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
       radial_gradient: maskType === "radial_gradient" || candidate.radial_gradient
         ? normalizeRadialGradient(candidate.radial_gradient)
         : null,
+      range_mask: normalizeRangeMask(candidate.range_mask),
     }];
   }).slice(0, 8);
 }
@@ -142,6 +189,7 @@ export function createLocalLayer(
       strokes: [],
       linear_gradient: { start: [...DEFAULT_LINEAR_GRADIENT.start], end: [...DEFAULT_LINEAR_GRADIENT.end] },
       radial_gradient: null,
+      range_mask: defaultRangeMask(),
     };
   }
   if (maskType === "radial_gradient") {
@@ -161,6 +209,37 @@ export function createLocalLayer(
         angle: DEFAULT_RADIAL_GRADIENT.angle,
         feather: DEFAULT_RADIAL_GRADIENT.feather,
       },
+      range_mask: defaultRangeMask(),
+    };
+  }
+  if (maskType === "subject") {
+    return {
+      id,
+      name: `主体蒙版 ${index + 1}`,
+      visible: true,
+      opacity: 1,
+      mask_type: "subject",
+      invert: false,
+      adjustments: { ...TONE_DEFAULTS, exposure: 0.25 },
+      strokes: [],
+      linear_gradient: null,
+      radial_gradient: null,
+      range_mask: defaultRangeMask(),
+    };
+  }
+  if (maskType === "background") {
+    return {
+      id,
+      name: `背景蒙版 ${index + 1}`,
+      visible: true,
+      opacity: 1,
+      mask_type: "background",
+      invert: false,
+      adjustments: { ...TONE_DEFAULTS, exposure: -0.35 },
+      strokes: [],
+      linear_gradient: null,
+      radial_gradient: null,
+      range_mask: defaultRangeMask(),
     };
   }
   return {
@@ -174,6 +253,7 @@ export function createLocalLayer(
     strokes: [],
     linear_gradient: null,
     radial_gradient: null,
+    range_mask: defaultRangeMask(),
   };
 }
 
@@ -241,9 +321,10 @@ export function resolveBrushCanvasActive(params: {
   localLayerVisible: boolean;
   localStrokeCount: number;
   localMaskType?: LocalMaskType;
+  brushRefineMode?: boolean;
 }): boolean {
   if (params.panKeyActive || params.isPanning) return false;
   if (params.repairActive) return params.canRepair;
-  if (params.localMaskType && params.localMaskType !== "brush") return false;
+  if (params.localMaskType && params.localMaskType !== "brush" && !params.brushRefineMode) return false;
   return params.localActive && params.localLayerVisible && params.localStrokeCount < 64;
 }

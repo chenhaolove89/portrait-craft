@@ -268,6 +268,7 @@ export function verifyDelivery(jobId: string): Promise<DeliveryVerification> {
 
 export interface PreviewEditsOptions {
   portraitMask?: PortraitMask;
+  localMaskLayerId?: string;
   cropRect?: PreviewCropRect;
   fullResolutionRoi?: boolean;
   untrimmedFraming?: boolean;
@@ -288,6 +289,7 @@ export function previewEdits(
       ...recipe,
       input_path: inputPath,
       portrait_mask: opts.portraitMask,
+      local_mask_layer_id: opts.localMaskLayerId,
       crop_rect: opts.cropRect,
       full_resolution_roi: opts.fullResolutionRoi ?? false,
       untrimmed_framing: opts.untrimmedFraming ?? false,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import cv2
 import numpy as np
@@ -140,6 +141,114 @@ def _safe_inscribed_box(
     )
 
 
+def _lens_distortion_coeffs(lens_distortion: float) -> tuple[float, float]:
+    """Map lens_distortion (-100..+100) to Brown-Conrady radial coefficients (k1, k2)."""
+    d = float(np.clip(lens_distortion / 100.0, -1.0, 1.0))
+    k1 = -0.34 * d
+    k2 = 0.08 * k1 * abs(k1)
+    return k1, k2
+
+
+def _undistorted_to_oriented_xy(
+    ux: NDArray[np.float64] | float,
+    uy: NDArray[np.float64] | float,
+    ow: int,
+    oh: int,
+    k1: float,
+    k2: float,
+) -> tuple[Any, Any]:
+    """Inverse Brown-Conrady radial distortion: undistorted coords -> oriented source coords."""
+    cx = (ow - 1) * 0.5
+    cy = (oh - 1) * 0.5
+    r_norm = max(1.0, math.hypot(ow * 0.5, oh * 0.5))
+    dx = ux - cx
+    dy = uy - cy
+    r2 = (dx / r_norm) ** 2 + (dy / r_norm) ** 2
+    factor = 1.0 + k1 * r2 + k2 * r2 * r2
+    return cx + dx * factor, cy + dy * factor
+
+
+def _oriented_to_undistorted_point(
+    ox: float,
+    oy: float,
+    ow: int,
+    oh: int,
+    k1: float,
+    k2: float,
+) -> tuple[float, float]:
+    """Forward radial undistortion via fixed-point Newton iteration (sub-1e-5 px accuracy)."""
+    cx = (ow - 1) * 0.5
+    cy = (oh - 1) * 0.5
+    r_norm = max(1.0, math.hypot(ow * 0.5, oh * 0.5))
+    dx_src = (ox - cx) / r_norm
+    dy_src = (oy - cy) / r_norm
+    r_src = math.hypot(dx_src, dy_src)
+    if r_src < 1e-8:
+        return ox, oy
+    r = r_src
+    for _ in range(7):
+        r2 = r * r
+        f = r * (1.0 + k1 * r2 + k2 * r2 * r2) - r_src
+        df = 1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r2 * r2
+        if abs(df) < 1e-6:
+            break
+        r = max(0.0, r - f / df)
+    ratio = r / r_src
+    return cx + (ox - cx) * ratio, cy + (oy - cy) * ratio
+
+
+def _safe_inscribed_box_with_distortion(
+    ow: int,
+    oh: int,
+    h_r2o: NDArray[np.float64],
+    k1: float,
+    k2: float,
+) -> tuple[float, float, float, float]:
+    """Binary-search largest centered aspect-preserving box that maps strictly inside [0, ow)x[0, oh)."""
+    cx = ow * 0.5
+    cy = oh * 0.5
+    half_w = ow * 0.5
+    half_h = oh * 0.5
+    eps = 0.5 if min(ow, oh) > 4 else 0.0
+    t_samples = np.linspace(-1.0, 1.0, 17, dtype=np.float64)
+    border_u = np.concatenate([t_samples, np.ones_like(t_samples), t_samples, -np.ones_like(t_samples)])
+    border_v = np.concatenate([-np.ones_like(t_samples), t_samples, np.ones_like(t_samples), t_samples])
+
+    def _fits(scale: float) -> bool:
+        rx = cx + border_u * (scale * half_w)
+        ry = cy + border_v * (scale * half_h)
+        denom = h_r2o[2, 0] * rx + h_r2o[2, 1] * ry + h_r2o[2, 2]
+        if np.any(np.abs(denom) < 1e-9):
+            return False
+        ux = (h_r2o[0, 0] * rx + h_r2o[0, 1] * ry + h_r2o[0, 2]) / denom
+        uy = (h_r2o[1, 0] * rx + h_r2o[1, 1] * ry + h_r2o[1, 2]) / denom
+        ox, oy = _undistorted_to_oriented_xy(ux, uy, ow, oh, k1, k2)
+        return bool(
+            np.all(ox >= eps)
+            and np.all(ox <= ow - 1.0 - eps)
+            and np.all(oy >= eps)
+            and np.all(oy <= oh - 1.0 - eps)
+        )
+
+    lo, hi = 0.05, 1.0
+    if _fits(1.0):
+        s_safe = 1.0
+    else:
+        for _ in range(22):
+            mid = 0.5 * (lo + hi)
+            if _fits(mid):
+                lo = mid
+            else:
+                hi = mid
+        s_safe = max(0.05, min(1.0, lo * 0.998))
+    return (
+        cx - s_safe * half_w,
+        cy - s_safe * half_h,
+        cx + s_safe * half_w,
+        cy + s_safe * half_h,
+    )
+
+
 @dataclass(frozen=True)
 class Frame:
     size: tuple[int, int]
@@ -148,6 +257,9 @@ class Frame:
     box: tuple[int, int, int, int]
     framed_size_wh: tuple[int, int]
     has_warp: bool
+    has_distortion: bool
+    distortion_k1: float
+    distortion_k2: float
     homography: NDArray[np.float64]
     inv_homography: NDArray[np.float64]
     safe_box: tuple[float, float, float, float]
@@ -155,13 +267,16 @@ class Frame:
     @classmethod
     def create(cls, size: tuple[int, int], settings: Framing) -> Frame:
         width, height = size[::-1] if settings.rotation in (90, 270) else size
-        has_warp = (
+        has_perspective = (
             abs(settings.straighten_angle) > 1e-4
             or abs(settings.perspective_horizontal) > 1e-4
             or abs(settings.perspective_vertical) > 1e-4
         )
+        has_distortion = abs(settings.lens_distortion) > 1e-4
+        k1, k2 = _lens_distortion_coeffs(settings.lens_distortion) if has_distortion else (0.0, 0.0)
+        has_warp = has_perspective or has_distortion
 
-        if has_warp:
+        if has_perspective:
             h_o2r = _build_rectification_homography(
                 width,
                 height,
@@ -169,9 +284,15 @@ class Frame:
                 settings.perspective_horizontal,
                 settings.perspective_vertical,
             )
-            safe_box = _safe_inscribed_box(width, height, h_o2r)
         else:
             h_o2r = np.eye(3, dtype=np.float64)
+
+        if has_distortion:
+            h_r2o = np.linalg.inv(h_o2r)
+            safe_box = _safe_inscribed_box_with_distortion(width, height, h_r2o, k1, k2)
+        elif has_perspective:
+            safe_box = _safe_inscribed_box(width, height, h_o2r)
+        else:
             safe_box = (0.0, 0.0, float(width), float(height))
 
         sx0, sy0, sx1, sy1 = safe_box
@@ -196,6 +317,9 @@ class Frame:
                 box=box,
                 framed_size_wh=(crop_width, crop_height),
                 has_warp=False,
+                has_distortion=False,
+                distortion_k1=0.0,
+                distortion_k2=0.0,
                 homography=h_o2f,
                 inv_homography=h_f2o,
                 safe_box=safe_box,
@@ -238,6 +362,9 @@ class Frame:
                 box=box,
                 framed_size_wh=(crop_w, crop_h),
                 has_warp=False,
+                has_distortion=False,
+                distortion_k1=0.0,
+                distortion_k2=0.0,
                 homography=h_o2f,
                 inv_homography=h_f2o,
                 safe_box=safe_box,
@@ -270,9 +397,72 @@ class Frame:
             box=int_box,
             framed_size_wh=(out_w, out_h),
             has_warp=True,
+            has_distortion=has_distortion,
+            distortion_k1=k1,
+            distortion_k2=k2,
             homography=h_o2f,
             inv_homography=h_f2o,
             safe_box=safe_box,
+        )
+
+    def build_remap_grids(
+        self,
+        framed_box: tuple[int, int, int, int],
+        oriented_offset: tuple[int, int] = (0, 0),
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        """Build exact single-pass inverse remap grids (map_x, map_y) for full or ROI warps."""
+        fx0, fy0, fx1, fy1 = framed_box
+        out_w = max(1, fx1 - fx0)
+        out_h = max(1, fy1 - fy0)
+        xs = np.arange(fx0, fx0 + out_w, dtype=np.float64)[None, :]
+        ys = np.arange(fy0, fy0 + out_h, dtype=np.float64)[:, None]
+        h = self.inv_homography
+        denom = h[2, 0] * xs + h[2, 1] * ys + h[2, 2]
+        ux = (h[0, 0] * xs + h[0, 1] * ys + h[0, 2]) / denom
+        uy = (h[1, 0] * xs + h[1, 1] * ys + h[1, 2]) / denom
+        if self.has_distortion:
+            ow, oh = self.oriented_size
+            ox, oy = _undistorted_to_oriented_xy(
+                ux, uy, ow, oh, self.distortion_k1, self.distortion_k2,
+            )
+        else:
+            ox, oy = ux, uy
+        ox0_act, oy0_act = oriented_offset
+        return (
+            (ox - float(ox0_act)).astype(np.float32),
+            (oy - float(oy0_act)).astype(np.float32),
+        )
+
+    def _remap_array(
+        self,
+        arr: NDArray[Any],
+        framed_box: tuple[int, int, int, int],
+        oriented_offset: tuple[int, int] = (0, 0),
+    ) -> NDArray[Any]:
+        fx0, fy0, fx1, fy1 = framed_box
+        out_size = (max(1, fx1 - fx0), max(1, fy1 - fy0))
+        if not self.has_distortion:
+            ox0_act, oy0_act = oriented_offset
+            if ox0_act == 0 and oy0_act == 0 and fx0 == 0 and fy0 == 0:
+                mat = self.inv_homography
+            else:
+                t_src = _translation(-float(ox0_act), -float(oy0_act))
+                t_dst = _translation(float(fx0), float(fy0))
+                mat = t_src @ self.inv_homography @ t_dst
+            return cv2.warpPerspective(
+                arr,
+                mat,
+                out_size,
+                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REFLECT_101,
+            )
+        map_x, map_y = self.build_remap_grids(framed_box, oriented_offset=oriented_offset)
+        return cv2.remap(
+            arr,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REFLECT_101,
         )
 
     def apply(self, image: Image.Image) -> Image.Image:
@@ -282,13 +472,8 @@ class Frame:
                 return oriented.crop(self.box)
             return oriented
         arr = np.ascontiguousarray(np.asarray(oriented))
-        warped = cv2.warpPerspective(
-            arr,
-            self.inv_homography,
-            self.framed_size_wh,
-            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_REFLECT_101,
-        )
+        fw, fh = self.framed_size_wh
+        warped = self._remap_array(arr, (0, 0, fw, fh))
         return Image.fromarray(warped, mode=oriented.mode)
 
     def apply_oriented_only(self, image: Image.Image) -> Image.Image:
@@ -307,23 +492,13 @@ class Frame:
         framed_box: tuple[int, int, int, int],
         source_patch_box: tuple[int, int, int, int],
     ) -> Image.Image:
-        """Apply oriented transform + exact ROI sub-homography to a pre-cropped source patch."""
+        """Apply oriented transform + exact ROI single-pass inverse remap to a pre-cropped source patch."""
         oriented = self.apply_oriented_only(patch)
         if not self.has_warp:
             return oriented
         ox0_act, oy0_act, _, _ = self._oriented_box_from_source(source_patch_box)
-        fx0, fy0, fx1, fy1 = framed_box
-        t_src = _translation(-float(ox0_act), -float(oy0_act))
-        t_dst = _translation(float(fx0), float(fy0))
-        m_roi_f2o = t_src @ self.inv_homography @ t_dst
         arr = np.ascontiguousarray(np.asarray(oriented))
-        warped = cv2.warpPerspective(
-            arr,
-            m_roi_f2o,
-            (max(1, fx1 - fx0), max(1, fy1 - fy0)),
-            flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-            borderMode=cv2.BORDER_REFLECT_101,
-        )
+        warped = self._remap_array(arr, framed_box, oriented_offset=(ox0_act, oy0_act))
         return Image.fromarray(warped, mode=oriented.mode)
 
     @property
@@ -366,12 +541,31 @@ class Frame:
         if not self.has_warp:
             f_left, f_top, _, _ = self.box
             ox0, oy0, ox1, oy1 = f_left + fx0, f_top + fy0, f_left + fx1, f_top + fy1
-        else:
+        elif not self.has_distortion:
             projected = _project_points(
                 self.inv_homography,
                 [(float(fx0), float(fy0)), (float(fx1), float(fy0)), (float(fx1), float(fy1)), (float(fx0), float(fy1))],
             )
             pad = 6
+            ox0 = max(0, min(ow - 1, math.floor(min(x for x, _ in projected)) - pad))
+            oy0 = max(0, min(oh - 1, math.floor(min(y for _, y in projected)) - pad))
+            ox1 = max(ox0 + 1, min(ow, math.ceil(max(x for x, _ in projected)) + pad))
+            oy1 = max(oy0 + 1, min(oh, math.ceil(max(y for _, y in projected)) + pad))
+        else:
+            xs = np.linspace(float(fx0), float(fx1), 9, dtype=np.float64)
+            ys = np.linspace(float(fy0), float(fy1), 9, dtype=np.float64)
+            samples = (
+                [(float(x), float(fy0)) for x in xs]
+                + [(float(fx1), float(y)) for y in ys]
+                + [(float(x), float(fy1)) for x in xs]
+                + [(float(fx0), float(y)) for y in ys]
+            )
+            undist = _project_points(self.inv_homography, samples)
+            projected = [
+                _undistorted_to_oriented_xy(ux, uy, ow, oh, self.distortion_k1, self.distortion_k2)
+                for ux, uy in undist
+            ]
+            pad = 8
             ox0 = max(0, min(ow - 1, math.floor(min(x for x, _ in projected)) - pad))
             oy0 = max(0, min(oh - 1, math.floor(min(y for _, y in projected)) - pad))
             ox1 = max(ox0 + 1, min(ow, math.ceil(max(x for x, _ in projected)) + pad))
@@ -420,6 +614,11 @@ class Frame:
         if not self.has_warp:
             f_left, f_top, _, _ = self.box
             return ox - f_left, oy - f_top
+        if self.has_distortion:
+            ow, oh = self.oriented_size
+            ox, oy = _oriented_to_undistorted_point(
+                ox, oy, ow, oh, self.distortion_k1, self.distortion_k2,
+            )
         proj = self.homography @ np.array([ox, oy, 1.0], dtype=np.float64)
         return float(proj[0] / proj[2]), float(proj[1] / proj[2])
 
@@ -433,8 +632,15 @@ class Frame:
             ox, oy = f_left + fx, f_top + fy
         else:
             proj = self.inv_homography @ np.array([fx, fy, 1.0], dtype=np.float64)
-            ox = float(proj[0] / proj[2])
-            oy = float(proj[1] / proj[2])
+            ux = float(proj[0] / proj[2])
+            uy = float(proj[1] / proj[2])
+            if self.has_distortion:
+                ow, oh = self.oriented_size
+                ox, oy = _undistorted_to_oriented_xy(
+                    ux, uy, ow, oh, self.distortion_k1, self.distortion_k2,
+                )
+            else:
+                ox, oy = ux, uy
 
         ow, oh = self.oriented_size
         if self.settings.flip_vertical:

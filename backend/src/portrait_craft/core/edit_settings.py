@@ -47,6 +47,55 @@ class ColorAdjustments(BaseModel):
     hsl: dict[Hue, HueBand] = Field(default_factory=dict)
 
 
+class ColorWheelSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hue: float = Field(0.0, ge=0.0, le=360.0, allow_inf_nan=False)
+    saturation: PercentUnit = 0.0
+    luminance: PercentSigned = 0.0
+
+
+class ColorGradingSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shadows: ColorWheelSettings = Field(default_factory=ColorWheelSettings)
+    midtones: ColorWheelSettings = Field(default_factory=ColorWheelSettings)
+    highlights: ColorWheelSettings = Field(default_factory=ColorWheelSettings)
+    blending: PercentUnit = 50.0
+    balance: PercentSigned = 0.0
+
+
+class CameraCalibrationSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shadow_tint: PercentSigned = 0.0
+    red_hue: PercentSigned = 0.0
+    red_saturation: PercentSigned = 0.0
+    green_hue: PercentSigned = 0.0
+    green_saturation: PercentSigned = 0.0
+    blue_hue: PercentSigned = 0.0
+    blue_saturation: PercentSigned = 0.0
+
+
+class DefringeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    purple_amount: PercentUnit = 0.0
+    purple_hue_low: float = Field(265.0, ge=0.0, le=360.0, allow_inf_nan=False)
+    purple_hue_high: float = Field(335.0, ge=0.0, le=360.0, allow_inf_nan=False)
+    green_amount: PercentUnit = 0.0
+    green_hue_low: float = Field(85.0, ge=0.0, le=360.0, allow_inf_nan=False)
+    green_hue_high: float = Field(165.0, ge=0.0, le=360.0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def validate_hue_bounds(self) -> DefringeSettings:
+        if self.purple_hue_low > self.purple_hue_high:
+            raise ValueError("purple_hue_low must be <= purple_hue_high.")
+        if self.green_hue_low > self.green_hue_high:
+            raise ValueError("green_hue_low must be <= green_hue_high.")
+        return self
+
+
 class DetailAdjustments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -123,6 +172,23 @@ class RadialGradientMask(BaseModel):
     feather: Unit = 0.5
 
 
+class RangeMaskSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["none", "luminance", "color"] = "none"
+    min_luma: PercentUnit = 0.0
+    max_luma: PercentUnit = 100.0
+    target_rgb: tuple[Unit, Unit, Unit] = (0.5, 0.5, 0.5)
+    tolerance: PercentUnit = 35.0
+    smoothness: PercentUnit = 25.0
+
+    @model_validator(mode="after")
+    def validate_luma_range(self) -> RangeMaskSettings:
+        if self.min_luma > self.max_luma:
+            raise ValueError("Range mask min_luma must be <= max_luma.")
+        return self
+
+
 class LocalAdjustment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -130,12 +196,13 @@ class LocalAdjustment(BaseModel):
     name: str = Field(default="Local adjustment", min_length=1, max_length=80)
     visible: bool = True
     opacity: Unit = 1
-    mask_type: Literal["brush", "linear_gradient", "radial_gradient"] = "brush"
+    mask_type: Literal["brush", "linear_gradient", "radial_gradient", "subject", "background"] = "brush"
     invert: bool = False
     adjustments: LocalToneAdjustments = Field(default_factory=LocalToneAdjustments)
     strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
     linear_gradient: LinearGradientMask | None = None
     radial_gradient: RadialGradientMask | None = None
+    range_mask: RangeMaskSettings = Field(default_factory=RangeMaskSettings)
 
 
 class ManualLiquifyStroke(BaseModel):
@@ -187,6 +254,7 @@ class Framing(BaseModel):
     straighten_angle: float = Field(0.0, ge=-45.0, le=45.0, allow_inf_nan=False)
     perspective_horizontal: PercentSigned = 0.0
     perspective_vertical: PercentSigned = 0.0
+    lens_distortion: PercentSigned = 0.0
     aspect_ratio: AspectRatio = "original"
     crop_box: list[Unit] | None = Field(default=None, min_length=4, max_length=4)
 
@@ -242,6 +310,9 @@ class EditSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     color: ColorAdjustments = Field(default_factory=ColorAdjustments)
+    color_grading: ColorGradingSettings = Field(default_factory=ColorGradingSettings)
+    camera_calibration: CameraCalibrationSettings = Field(default_factory=CameraCalibrationSettings)
+    defringe: DefringeSettings = Field(default_factory=DefringeSettings)
     subject: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background_blur: Unit = 0

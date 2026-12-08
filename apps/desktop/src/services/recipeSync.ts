@@ -330,6 +330,15 @@ export function syncRecipeFields(
             if (from[extraKey] !== undefined) patches[extraKey] = from[extraKey];
           }
         }
+        if (!expectedAdjustments || equalValue(before.color_grading, expectedAdjustments.color_grading)) {
+          if (from.color_grading) patches.color_grading = structuredClone(from.color_grading);
+        }
+        if (!expectedAdjustments || equalValue(before.camera_calibration, expectedAdjustments.camera_calibration)) {
+          if (from.camera_calibration) patches.camera_calibration = structuredClone(from.camera_calibration);
+        }
+        if (!expectedAdjustments || equalValue(before.defringe, expectedAdjustments.defringe)) {
+          if (from.defringe) patches.defringe = structuredClone(from.defringe);
+        }
         if (!expected || equalValue(target.color_match, expected.color_match)) {
           colorMatch = source.color_match ? { ...source.color_match } : null;
         }

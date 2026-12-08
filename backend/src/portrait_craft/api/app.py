@@ -616,6 +616,7 @@ def create_app(
                 request.input_path,
                 preset,
                 portrait_mask=request.portrait_mask,
+                local_mask_layer_id=request.local_mask_layer_id,
                 color_match_settings=request.color_match,
                 crop_rect=request.crop_rect,
                 full_resolution_roi=request.full_resolution_roi,
@@ -644,6 +645,8 @@ def create_app(
             "clothing_mask": _encoded_mask(preview.clothing_mask),
             "portrait_mask": _encoded_mask(preview.portrait_mask),
             "portrait_mask_target": request.portrait_mask,
+            "local_mask": _encoded_mask(preview.local_mask),
+            "local_mask_layer_id": request.local_mask_layer_id,
         }
 
     @api.post("/edit/sample-white-balance")
@@ -860,13 +863,9 @@ def create_app(
         max_edge: int | None = Query(default=None, ge=64, le=2400),
     ) -> Response:
         try:
-            resolved = deps.path_guard.resolve_safe(path)
-            if deps.path_guard.read_roots or deps.path_guard.write_roots:
-                allowed = [*deps.path_guard.read_roots, *deps.path_guard.write_roots]
-                if not any(resolved == root or resolved.is_relative_to(root) for root in allowed):
-                    raise PathSecurityError(f"Preview path '{resolved}' outside allowed roots.")
-            if not resolved.is_file():
-                raise FileNotFoundError(f"File not found: {resolved}")
+            resolved = deps.path_guard.validate_readable_path(
+                path, must_exist=True, expect_dir=False,
+            )
             detected_format = detect_image_format(resolved)
             if (
                 max_edge is not None

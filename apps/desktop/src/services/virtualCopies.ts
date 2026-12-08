@@ -1,0 +1,231 @@
+import { normalizeRecipe } from "./recipes";
+import type { WorkbenchRecipe } from "../types/api";
+
+const STORAGE_KEY = "portrait-craft.virtual-copies.v1";
+const MAX_COPIES_PER_PHOTO = 12;
+const MAX_STORED_PHOTOS = 64;
+
+export interface VirtualCopy {
+  id: string;
+  name: string;
+  isOriginal: boolean;
+  createdAt: string;
+  updatedAt: string;
+  recipe: WorkbenchRecipe;
+}
+
+export interface PhotoVirtualCopiesState {
+  activeId: string;
+  copies: VirtualCopy[];
+}
+
+export type VirtualCopiesStore = Record<string, PhotoVirtualCopiesState>;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+export function loadVirtualCopies(): VirtualCopiesStore {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") as unknown;
+    if (!isRecord(parsed)) return {};
+    const store: VirtualCopiesStore = {};
+    for (const [path, entry] of Object.entries(parsed)) {
+      if (!isRecord(entry) || !Array.isArray(entry.copies)) continue;
+      const copies = entry.copies.flatMap((raw): VirtualCopy[] => {
+        if (!isRecord(raw) || typeof raw.id !== "string" || typeof raw.name !== "string" || !isRecord(raw.recipe)) {
+          return [];
+        }
+        try {
+          const normalized = normalizeRecipe(raw.recipe as unknown as WorkbenchRecipe);
+          return [{
+            id: raw.id.slice(0, 64),
+            name: raw.name.trim().slice(0, 48) || "方案",
+            isOriginal: raw.isOriginal === true,
+            createdAt: typeof raw.createdAt === "string" ? raw.createdAt : new Date().toISOString(),
+            updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
+            recipe: normalized,
+          }];
+        } catch {
+          return [];
+        }
+      }).slice(0, MAX_COPIES_PER_PHOTO);
+      if (!copies.length) continue;
+      const activeId = typeof entry.activeId === "string" && copies.some((c) => c.id === entry.activeId)
+        ? entry.activeId
+        : copies[0].id;
+      store[path] = { activeId, copies };
+    }
+    return store;
+  } catch {
+    return {};
+  }
+}
+
+export function saveVirtualCopies(store: VirtualCopiesStore): void {
+  try {
+    const entries = Object.entries(store).slice(-MAX_STORED_PHOTOS);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore storage quota errors cleanly so editing is never interrupted.
+  }
+}
+
+export function ensurePhotoVirtualCopies(
+  store: VirtualCopiesStore,
+  photoPath: string,
+  currentRecipe: WorkbenchRecipe,
+): PhotoVirtualCopiesState {
+  const existing = store[photoPath];
+  if (existing && existing.copies.length > 0) {
+    return existing;
+  }
+  const now = new Date().toISOString();
+  const baseId = "master";
+  return {
+    activeId: baseId,
+    copies: [
+      {
+        id: baseId,
+        name: "原方案",
+        isOriginal: true,
+        createdAt: now,
+        updatedAt: now,
+        recipe: structuredClone(currentRecipe),
+      },
+    ],
+  };
+}
+
+export function createVirtualCopy(
+  store: VirtualCopiesStore,
+  photoPath: string,
+  currentRecipe: WorkbenchRecipe,
+  customName?: string,
+): { store: VirtualCopiesStore; created: VirtualCopy } {
+  const base = ensurePhotoVirtualCopies(store, photoPath, currentRecipe);
+  const now = new Date().toISOString();
+  // Persist current edits on the currently active copy before branching a new copy.
+  const syncedCopies = base.copies.map((copy) =>
+    copy.id === base.activeId
+      ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
+      : copy,
+  );
+  const nextIndex = syncedCopies.length;
+  const letter = String.fromCharCode(64 + Math.min(26, nextIndex)); // A, B, C...
+  const name = customName?.trim().slice(0, 48) || `副本 ${letter}`;
+  const created: VirtualCopy = {
+    id: `vc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+    name,
+    isOriginal: false,
+    createdAt: now,
+    updatedAt: now,
+    recipe: structuredClone(currentRecipe),
+  };
+  const nextCopies = [...syncedCopies, created].slice(0, MAX_COPIES_PER_PHOTO);
+  return {
+    store: {
+      ...store,
+      [photoPath]: {
+        activeId: created.id,
+        copies: nextCopies,
+      },
+    },
+    created,
+  };
+}
+
+export function switchVirtualCopy(
+  store: VirtualCopiesStore,
+  photoPath: string,
+  currentRecipe: WorkbenchRecipe,
+  targetCopyId: string,
+): { store: VirtualCopiesStore; recipe: WorkbenchRecipe | null; target: VirtualCopy | null } {
+  const base = ensurePhotoVirtualCopies(store, photoPath, currentRecipe);
+  const target = base.copies.find((copy) => copy.id === targetCopyId) ?? null;
+  if (!target) return { store, recipe: null, target: null };
+  const now = new Date().toISOString();
+  const syncedCopies = base.copies.map((copy) =>
+    copy.id === base.activeId
+      ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
+      : copy,
+  );
+  const nextTarget = syncedCopies.find((copy) => copy.id === targetCopyId) ?? target;
+  return {
+    store: {
+      ...store,
+      [photoPath]: {
+        activeId: nextTarget.id,
+        copies: syncedCopies,
+      },
+    },
+    recipe: structuredClone(nextTarget.recipe),
+    target: nextTarget,
+  };
+}
+
+export function syncActiveVirtualCopyRecipe(
+  store: VirtualCopiesStore,
+  photoPath: string,
+  currentRecipe: WorkbenchRecipe,
+): VirtualCopiesStore {
+  const existing = store[photoPath];
+  if (!existing) return store;
+  const now = new Date().toISOString();
+  return {
+    ...store,
+    [photoPath]: {
+      ...existing,
+      copies: existing.copies.map((copy) =>
+        copy.id === existing.activeId
+          ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
+          : copy,
+      ),
+    },
+  };
+}
+
+export function renameVirtualCopy(
+  store: VirtualCopiesStore,
+  photoPath: string,
+  copyId: string,
+  nextName: string,
+): VirtualCopiesStore {
+  const existing = store[photoPath];
+  const cleaned = nextName.trim().slice(0, 48);
+  if (!existing || !cleaned) return store;
+  return {
+    ...store,
+    [photoPath]: {
+      ...existing,
+      copies: existing.copies.map((copy) =>
+        copy.id === copyId ? { ...copy, name: cleaned, updatedAt: new Date().toISOString() } : copy,
+      ),
+    },
+  };
+}
+
+export function deleteVirtualCopy(
+  store: VirtualCopiesStore,
+  photoPath: string,
+  copyId: string,
+): { store: VirtualCopiesStore; nextRecipe: WorkbenchRecipe | null } {
+  const existing = store[photoPath];
+  if (!existing || existing.copies.length <= 1) {
+    return { store, nextRecipe: null };
+  }
+  const remaining = existing.copies.filter((copy) => copy.id !== copyId);
+  if (!remaining.length) return { store, nextRecipe: null };
+  const removedActive = existing.activeId === copyId;
+  const nextActive = removedActive ? remaining[0] : existing.copies.find((c) => c.id === existing.activeId) ?? remaining[0];
+  return {
+    store: {
+      ...store,
+      [photoPath]: {
+        activeId: nextActive.id,
+        copies: remaining,
+      },
+    },
+    nextRecipe: removedActive ? structuredClone(nextActive.recipe) : null,
+  };
+}

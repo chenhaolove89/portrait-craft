@@ -20,6 +20,14 @@ from portrait_craft.core.edit_settings import (
 )
 from portrait_craft.core.luts import CubeLUT, apply_lut_float
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.pro_color import (
+    apply_camera_calibration,
+    apply_color_grading,
+    apply_defringe,
+    camera_calibration_is_active,
+    color_grading_is_active,
+    defringe_is_active,
+)
 from portrait_craft.retouch.relight import apply_low_frequency_relight, relight_is_active
 from portrait_craft.retouch.restore import (
     apply_ai_restore,
@@ -598,7 +606,15 @@ def _apply_adjustment_array(
             full_source_u8=full_source_u8,
         )
 
+    # 2. Optical defringe (high-contrast edge CA removal) & Camera Calibration (front of color pipeline)
+    if defringe_is_active(settings.defringe):
+        working = apply_defringe(working, settings.defringe)
+    if camera_calibration_is_active(settings.camera_calibration):
+        working = apply_camera_calibration(working, settings.camera_calibration)
+
     graded = _adjust_color(working, settings.color)
+    if color_grading_is_active(settings.color_grading):
+        graded = apply_color_grading(graded, settings.color_grading)
     matte: NDArray[np.float32] | None = None
     resolved_depth: NDArray[np.float32] | None = None
     analysis_view: RGBImage | None = None
@@ -684,7 +700,10 @@ def _apply_adjustment_array(
             origin=origin,
         )
 
-    from portrait_craft.retouch.local_masks import apply_local_adjustments
+    from portrait_craft.retouch.local_masks import (
+        apply_local_adjustments,
+        local_layers_need_subject_matte,
+    )
 
     detailed = _adjust_detail(
         graded,
@@ -692,11 +711,16 @@ def _apply_adjustment_array(
         reference_size=reference_size,
         origin=origin,
     )
+    if local_layers_need_subject_matte(settings.local_adjustments) and matte is None:
+        if analysis_view is None:
+            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
+        matte = subject_matte(analysis_view)
     localized = apply_local_adjustments(
         detailed,
         settings.local_adjustments,
         full_size=reference_size,
         origin=origin,
+        subject_matte=matte,
     )
     if apply_post_crop_vignette and abs(settings.vignette_amount) > 1e-4:
         return apply_vignette(localized, settings, full_size=reference_size, origin=origin)
@@ -706,6 +730,9 @@ def _apply_adjustment_array(
 def _is_neutral(settings: EditSettings, *, include_vignette: bool = True) -> bool:
     return (
         settings.color == settings.subject == settings.background == settings.clothing == _NEUTRAL_COLOR
+        and not color_grading_is_active(settings.color_grading)
+        and not camera_calibration_is_active(settings.camera_calibration)
+        and not defringe_is_active(settings.defringe)
         and settings.background_blur == 0
         and (settings.lut is None or settings.lut.strength == 0)
         and settings.detail == _NEUTRAL_DETAIL
