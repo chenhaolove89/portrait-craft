@@ -460,11 +460,18 @@ def _nasolabial_curves(
 
             outer_pts = landmarks[list(outer_idx)]
             arc_top = outer_pts[1] + right_axis * (side_sign * face_width * 0.03)
-            arc_mid = corner + right_axis * (side_sign * face_width * 0.105)
-            arc_mid_outer = corner + right_axis * (side_sign * face_width * 0.165) - down_axis * (nose_mouth_dist * 0.04)
-            arc_low = corner + right_axis * (side_sign * face_width * 0.085) + down_axis * (nose_mouth_dist * 0.24)
-            arc_marionette = corner + right_axis * (side_sign * face_width * 0.045) + down_axis * (nose_mouth_dist * 0.28)
+            arc_mid = corner + right_axis * (side_sign * face_width * 0.095)
+            arc_mid_outer = corner + right_axis * (side_sign * face_width * 0.165) - down_axis * (nose_mouth_dist * 0.03)
+            arc_low = corner + right_axis * (side_sign * face_width * 0.090) + down_axis * (nose_mouth_dist * 0.25)
+            arc_marionette = corner + right_axis * (side_sign * face_width * 0.048) + down_axis * (nose_mouth_dist * 0.30)
             bracket_curves.append(np.stack((arc_top, arc_mid, arc_low, arc_marionette), axis=0).astype(np.float32))
+            # Dedicated diagonal marionette & outer-bracket shadow sweep (6..24mm outside mouth corner)
+            marionette_top = corner + right_axis * (side_sign * face_width * 0.062) - down_axis * (nose_mouth_dist * 0.02)
+            marionette_mid = corner + right_axis * (side_sign * face_width * 0.072) + down_axis * (nose_mouth_dist * 0.14)
+            marionette_bot = corner + right_axis * (side_sign * face_width * 0.056) + down_axis * (nose_mouth_dist * 0.28)
+            bracket_curves.append(
+                np.stack((marionette_top, marionette_mid, marionette_bot), axis=0).astype(np.float32)
+            )
             outer_lower_valid = (
                 float(np.dot(outer_pts[4] - pts[0], down_axis)) > nose_mouth_dist * 0.20
                 and float(np.dot(outer_pts[4] - lip_center, right_axis) * side_sign) > face_width * 0.08
@@ -550,16 +557,36 @@ def soften_nasolabial_folds(
         np.float32
     ) / 255.0
 
-    # Softly taper the 0..3% zone right around the extreme mouth-corner commissures so dark corner tips blend smoothly.
+    # Directional protection lobe for the tight 2..5mm youthful smile pocket hugging each mouth corner,
+    # keeping that subtle natural smile tuck crisp while allowing 6..24mm outer laugh brackets to be cleared.
     lip_center = np.mean(lip_pts, axis=0)
     lip_proj = (lip_pts - lip_center) @ right_axis
     corner_raw = np.zeros(shape, dtype=np.uint8)
-    corner_r = max(2, int(round(face_width * 0.022)))
-    for corner_pt in (lip_pts[int(np.argmin(lip_proj))], lip_pts[int(np.argmax(lip_proj))]):
-        cv2.circle(corner_raw, (int(round(float(corner_pt[0]))), int(round(float(corner_pt[1])))), corner_r, 255, -1)
-    corner_soft = cv2.GaussianBlur(corner_raw, (0, 0), max(1.5, face_width * 0.016)).astype(np.float32) / 255.0
+    angle_deg = float(np.degrees(np.arctan2(right_axis[1], right_axis[0])))
+    corner_rx = max(2, int(round(face_width * 0.025)))
+    corner_ry = max(2, int(round(face_width * 0.019)))
+    for corner_pt, side_sign in (
+        (lip_pts[int(np.argmin(lip_proj))], -1.0),
+        (lip_pts[int(np.argmax(lip_proj))], 1.0),
+    ):
+        pocket_pt = (
+            corner_pt
+            + right_axis * (side_sign * face_width * 0.014)
+            - down_axis * (face_width * 0.004)
+        )
+        cv2.ellipse(
+            corner_raw,
+            (int(round(float(pocket_pt[0]))), int(round(float(pocket_pt[1])))),
+            (corner_rx, corner_ry),
+            angle_deg,
+            0,
+            360,
+            255,
+            -1,
+        )
+    corner_soft = cv2.GaussianBlur(corner_raw, (0, 0), max(1.2, face_width * 0.012)).astype(np.float32) / 255.0
 
-    lip_guard = np.clip(1.0 - np.maximum(lip_feather, corner_soft * 0.78), 0.0, 1.0)
+    lip_guard = np.clip(1.0 - np.maximum(lip_feather, corner_soft * 0.86), 0.0, 1.0)
     nose_guard = 1.0 - (np.clip(anatomy_protect_map, 0.0, 1.0) * 0.90 if anatomy_protect_map is not None else 0.0)
 
     skin_weight = skin_mask.astype(np.float32) / 255.0
@@ -569,7 +596,7 @@ def soften_nasolabial_folds(
         else np.ones(shape, dtype=np.float32)
     )
     combined_corridor = np.clip(
-        np.maximum(primary_soft * eff_naso * 0.62, bracket_soft * eff_smile),
+        np.maximum(primary_soft * eff_naso * 0.72, bracket_soft * eff_smile),
         0.0,
         1.0,
     ) * lip_guard * nose_guard * dimple_att
@@ -577,14 +604,14 @@ def soften_nasolabial_folds(
         return image.copy()
 
     # Stage 1: Multi-band valley lifting and crease removal inside weighted corridors (dims primary folds
-    # ~50-66% to retain natural facial musculature while clearing outer brackets ~72-82% and sparing dimples).
+    # ~58-72% while deeply clearing 6..24mm outer laugh brackets & marionette shadows and sparing tight smile pockets).
     naso_presence = min(1.0, eff_naso * 4.0)
     smile_presence = min(1.0, eff_smile * 4.0)
     midface_weighted = midface_soft * (1.0 - np.clip(primary_soft * 1.35, 0.0, 1.0) * (1.0 - naso_presence))
     active_zone = np.clip(
         np.maximum(
-            np.maximum(primary_soft * naso_presence, bracket_soft * smile_presence) * 1.15,
-            midface_weighted * smile_presence * 0.75,
+            np.maximum(primary_soft * naso_presence, bracket_soft * smile_presence) * 1.18,
+            midface_weighted * smile_presence * 0.82,
         )
         * lip_guard
         * nose_guard
@@ -593,7 +620,7 @@ def soften_nasolabial_folds(
         1.0,
     )
     valley_corridor = np.clip(
-        np.maximum(primary_soft * eff_naso * 0.58, bracket_soft * eff_smile),
+        np.maximum(primary_soft * eff_naso * 0.68, bracket_soft * eff_smile),
         0.0,
         1.0,
     ) * lip_guard * nose_guard * dimple_att
@@ -601,9 +628,9 @@ def soften_nasolabial_folds(
         image,
         skin_mask,
         face_width=face_width,
-        smooth_mid_strength=max(eff_naso, eff_smile) * 0.10,
+        smooth_mid_strength=max(eff_naso, eff_smile) * 0.38,
         wrinkle_strength=min(eff_naso, eff_smile),
-        preserve_texture=0.95,
+        preserve_texture=0.92,
         active_region_mask=active_zone,
         wrinkle_zone_map=combined_corridor,
         valley_lift_map=valley_corridor,
@@ -611,16 +638,17 @@ def soften_nasolabial_folds(
         dimple_protect_map=dimple_protect_map,
         makeup_protect_map=makeup_protect_map,
         mid_face_lift_map=midface_weighted * lip_guard * nose_guard * dimple_att,
-        mid_face_lift_strength=eff_smile * 0.50,
+        mid_face_lift_strength=eff_smile * 0.56,
+        strict_ridge_gate=False,
     )
 
-    # Stage 2: Reference-cheek deficit fill capping structural nasolabial softening at ~56% and brackets ~78%.
-    stage2_primary = primary_soft * eff_naso * 0.56
-    stage2_bracket = bracket_soft * 0.95 * eff_smile * 0.78
+    # Stage 2: Reference-cheek deficit fill smoothing grayish perioral brackets & marionette troughs (~84-88%).
+    stage2_primary = primary_soft * eff_naso * 0.66
+    stage2_bracket = bracket_soft * eff_smile * 0.88
     stage2_corridor = np.clip(np.maximum(stage2_primary, stage2_bracket), 0.0, 1.0)
     region = stage2_corridor * skin_weight * lip_guard * nose_guard * dimple_att
     presence_region = np.clip(
-        np.maximum(primary_soft * eff_naso, bracket_soft * 0.95 * eff_smile),
+        np.maximum(primary_soft * eff_naso, bracket_soft * eff_smile),
         0.0,
         1.0,
     ) * skin_weight * lip_guard * nose_guard * dimple_att
@@ -632,11 +660,11 @@ def soften_nasolabial_folds(
     l_high = light - l_low
 
     surround_weight = np.clip(
-        skin_weight * (1.0 - np.clip(np.maximum(primary_soft, bracket_soft) * 0.90, 0.0, 0.90)),
+        skin_weight * (1.0 - np.clip(np.maximum(primary_soft, bracket_soft) * 0.92, 0.0, 0.92)),
         0.0,
         1.0,
     ) * dimple_att
-    surround_sigma = max(3.5, face_width * 0.056)
+    surround_sigma = max(4.0, face_width * 0.072)
     surround_l = weighted_blur(l_low, surround_weight, surround_sigma)
     surround_a = weighted_blur(red, surround_weight, surround_sigma)
     surround_b = weighted_blur(yellow, surround_weight, surround_sigma)
@@ -645,8 +673,8 @@ def soften_nasolabial_folds(
     lift_l = crease_deficit * region
     lift_l = np.minimum(lift_l, np.maximum(0.0, 93.0 - light))
 
-    crease_gate = smoothstep(crease_deficit, 0.8, 4.8)
-    chroma_alpha = presence_region * crease_gate * 0.36
+    crease_gate = smoothstep(crease_deficit, 0.5, 4.2)
+    chroma_alpha = presence_region * crease_gate * 0.58
 
     new_l = np.clip(l_low + lift_l + l_high, 0.0, 100.0)
     new_a = red + np.clip(surround_a - red, -7.0, 7.0) * chroma_alpha

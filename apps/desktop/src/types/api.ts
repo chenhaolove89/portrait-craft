@@ -61,6 +61,7 @@ export interface RetouchStrengths {
   mouth_width: number;
   jaw_slim: number;
   cheekbone_slim?: number;
+  smooth_face_contour?: number;
   chin_length?: number;
   face_scale?: number;
   smile_lift?: number;
@@ -410,6 +411,7 @@ export interface FaceRetouchOverrides {
   mouth_width?: number;
   jaw_slim?: number;
   cheekbone_slim?: number;
+  smooth_face_contour?: number;
   chin_length?: number;
   face_scale?: number;
   smile_lift?: number;

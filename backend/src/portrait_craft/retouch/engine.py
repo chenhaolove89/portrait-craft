@@ -79,6 +79,8 @@ from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards, effective_face_width
 from portrait_craft.retouch.skin_tone import (
     apply_adaptive_skin_tone,
+    compute_group_skin_tone_target,
+    compute_ita_metrics,
     detect_makeup_and_contour_mask,
 )
 from portrait_craft.retouch.tonal_math import rgb_to_lab
@@ -98,6 +100,17 @@ def face_crop_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[
     x0, y0, x1, y1 = face.bounds
     pad_x = round((x1 - x0) * 0.14)
     pad_y = round((y1 - y0) * 0.14)
+    return (
+        max(0, x0 - pad_x), max(0, y0 - pad_y),
+        min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
+    )
+
+
+def face_geometry_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Expanded crop box ensuring wide smooth outer contour falloff never clips."""
+    x0, y0, x1, y1 = face.bounds
+    pad_x = round((x1 - x0) * 0.34)
+    pad_y = round((y1 - y0) * 0.22)
     return (
         max(0, x0 - pad_x), max(0, y0 - pad_y),
         min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
@@ -132,6 +145,7 @@ def _face_cache_key(
     use_detail_teeth: bool,
     background_luma: float,
     session_target: SessionToneTarget | None = None,
+    group_target_l: float | None = None,
 ) -> tuple[object, ...]:
     s = strengths
     details = preset.adjustments.facial_details
@@ -154,6 +168,7 @@ def _face_cache_key(
         round(background_luma, 4),
         use_detail_teeth,
         target_sig,
+        round(group_target_l, 2) if group_target_l is not None else None,
         s.skin_smoothing,
         s.skin_whitening,
         s.skin_tone_unify,
@@ -177,6 +192,7 @@ def _face_cache_key(
         s.mouth_width,
         s.jaw_slim,
         s.cheekbone_slim,
+        s.smooth_face_contour,
         s.chin_length,
         s.face_scale,
         s.smile_lift,
@@ -503,6 +519,18 @@ class LocalRetouchEngine:
         tone_target_by_face = {
             t.face_index: t for t in (session_tone_targets or ())
         }
+        group_target_l: float | None = None
+        if len(faces) >= 2 and not preset.child_safe:
+            pre_metrics = []
+            for face_item, bounds_item in zip(faces, all_face_bounds, strict=True):
+                bx0, by0, bx1, by1 = bounds_item
+                if bx1 <= bx0 or by1 <= by0:
+                    continue
+                crop_pre = source[by0:by1, bx0:bx1]
+                mask_pre = face_item.skin_mask[by0:by1, bx0:bx1]
+                if np.any(mask_pre > 80):
+                    pre_metrics.append(compute_ita_metrics(rgb_to_lab(crop_pre), mask_pre))
+            group_target_l = compute_group_skin_tone_target(pre_metrics)
         resolved: list[tuple[RetouchStrengths, float]] = []
         for face_index, face in enumerate(faces):
             local_overrides = overrides.get(face_index)
@@ -548,6 +576,7 @@ class LocalRetouchEngine:
                         use_detail_teeth,
                         background_luma,
                         session_target=session_target,
+                        group_target_l=group_target_l,
                     ),
                     False,
                     body_skin_sig,
@@ -683,6 +712,7 @@ class LocalRetouchEngine:
                     unify_strength=eff_unify,
                     makeup_guard=makeup_guard,
                     apply_makeup_vibrance=apply_vibrance,
+                    group_target_l=group_target_l,
                 )
             if vivid:
                 crop = apply_vivid_face_light(crop, local_landmarks, working_mask, strengths)
@@ -1106,7 +1136,7 @@ class LocalRetouchEngine:
                 if op <= 0:
                     continue
                 face_reshape_opacity = max(face_reshape_opacity, op)
-                cx0, cy0, cx1, cy1 = face_crop_bounds(face, (full_h, full_w))
+                cx0, cy0, cx1, cy1 = face_geometry_bounds(face, (full_h, full_w))
                 if cx1 <= cx0 or cy1 <= cy0:
                     continue
                 if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):

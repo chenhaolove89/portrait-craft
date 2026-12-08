@@ -219,7 +219,7 @@ describe("P1 Manual Tooling & Delivery UI", () => {
       />,
     );
 
-    for (const label of ["瘦颧骨", "下巴长短", "整体小脸", "微笑唇角", "发际线高低", "眼距微调"]) {
+    for (const label of ["流畅轮廓", "瘦颧骨", "下巴长短", "整体小脸", "微笑唇角", "发际线高低", "眼距微调"]) {
       expect(html).toContain(label);
     }
     for (const label of ["手调彩妆与立体修容", "唇色增强", "温柔豆沙", "复古正红", "腮红提气色", "蜜桃元气", "眼影加深立体", "立体修容 / 鼻影高光"]) {
@@ -275,5 +275,25 @@ describe("P1 Manual Tooling & Delivery UI", () => {
     );
     expect(plan.items[0]?.recipe.watermark?.enabled).toBe(true);
     expect(plan.items[0]?.recipe.filename_template?.enabled).toBe(true);
+  });
+
+  it("supports v5 smooth_face_contour backward compatibility, adult sync, and child-safe zeroing", () => {
+    const base = fromPreset(ADULT_STUDIO_PRESET);
+    const legacy = structuredClone(base) as unknown as Record<string, unknown>;
+    delete (legacy.strength_overrides as Record<string, unknown>).smooth_face_contour;
+    const normalized = normalizeRecipe(legacy as unknown as typeof base);
+    expect(normalized.strength_overrides.smooth_face_contour).toBe(0);
+
+    const source = fromPreset(ADULT_STUDIO_PRESET);
+    source.strength_overrides.smooth_face_contour = 0.56;
+    const adultTarget = fromPreset(ADULT_STUDIO_PRESET);
+    const syncedAdult = syncRecipeFields(adultTarget, source, ["reshape"]);
+    expect(syncedAdult.strength_overrides.smooth_face_contour).toBe(0.56);
+
+    const childTarget = makeRecipe();
+    childTarget.preset = "child_safe";
+    const syncedChild = syncRecipeFields(childTarget, source, ["reshape"]);
+    expect(syncedChild.strength_overrides.smooth_face_contour).toBe(0);
+    expect(syncedChild.strength_overrides.allow_face_reshape).toBe(false);
   });
 });

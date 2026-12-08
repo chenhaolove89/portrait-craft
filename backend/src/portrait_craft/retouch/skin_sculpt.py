@@ -892,7 +892,7 @@ def detect_dimple_mask(
         best_bowl = np.where(mask_better, bowl, best_bowl)
         best_iso = np.where(mask_better, iso_ratio, best_iso)
 
-    cand = roi_valid & (best_bowl > 0.38) & (best_iso >= 0.30) & (dip >= 1.6) & (dip <= 20.0)
+    cand = roi_valid & (best_bowl > 0.65) & (best_iso >= 0.40) & (dip >= 2.8) & (dip <= 20.0)
     if not np.any(cand):
         return empty
 
@@ -908,16 +908,21 @@ def detect_dimple_mask(
             continue
         comp = labels == label
         peak_dip = float(np.max(dip[comp]))
-        if not (2.0 <= peak_dip <= 19.5):
+        if not (4.2 <= peak_dip <= 19.5):
             continue
         pts = np.column_stack(np.where(comp))[:, ::-1].astype(np.float32)
         (_, (w_rot, h_rot), _) = cv2.minAreaRect(pts)
         minor = max(1.0, float(min(w_rot, h_rot)))
         major = float(max(w_rot, h_rot))
-        if (major / minor) >= 2.4:
+        if (major / minor) >= 1.95:
             continue
         mean_iso = float(np.mean(best_iso[comp]))
-        if mean_iso < 0.30:
+        if mean_iso < 0.42:
+            continue
+        # Reject diffuse mouth-corner laugh-bracket shadows below the lip line unless deeply spherical.
+        comp_center = np.mean(pts, axis=0)
+        comp_down_from_lip = float(np.dot(comp_center - lip_center, down_axis))
+        if comp_down_from_lip > face_width * 0.02 and (peak_dip < 5.5 or mean_iso < 0.48):
             continue
         ring = (cv2.dilate(comp.astype(np.uint8), edge_kernel) > 0) & (~comp)
         p90_edge_grad = float(np.percentile(grad_mag[ring], 90)) if np.any(ring) else 0.0
@@ -1029,6 +1034,7 @@ def sculpt_skin_bands(
     makeup_protect_map: FloatMap | None = None,
     mid_face_lift_map: FloatMap | None = None,
     mid_face_lift_strength: float = 0.0,
+    strict_ridge_gate: bool = True,
 ) -> RGBImage:
     """Decompose skin into H / M_fine / M_struct / L bands for localized or global crease sculpting.
 
@@ -1127,12 +1133,16 @@ def sculpt_skin_bands(
     )
     anat_prot = np.clip(np.maximum(anat_prot, feature_keep), 0.0, 1.0)
 
-    # Within localized corridors (nasolabial / under-eye), keep Band H & M_fine pore attenuation strictly
-    # anchored on detected linear ridges while letting M_struct continue lifting broad shadows/bags cleanly.
+    # Within localized corridors (nasolabial / under-eye), keep Band H & M_fine pore attenuation
+    # anchored on detected linear ridges when strict_ridge_gate=True; for broader perioral shadow/bracket
+    # corridors (strict_ridge_gate=False), allow softer grayish folds to be sculpted cleanly too.
     local_valley = valley_w
     local_zone = zone_w
     if active_region_mask is not None:
-        ridge_gate = 0.02 + 0.98 * smoothstep(ridge_map, 0.22, 0.56)
+        if strict_ridge_gate:
+            ridge_gate = 0.02 + 0.98 * smoothstep(ridge_map, 0.22, 0.56)
+        else:
+            ridge_gate = 0.46 + 0.54 * smoothstep(ridge_map, 0.14, 0.48)
         local_valley = valley_w * ridge_gate
         local_zone = zone_w * ridge_gate
 
@@ -1144,7 +1154,7 @@ def sculpt_skin_bands(
         0.97,
     ) * (1.0 - 0.97 * anat_prot) * (1.0 - 0.88 * dimple_prot)
 
-    # --- Band H: Preserve isotropic micro-pores outside wrinkles; clamp linear crease grooves ---
+    # --- Band H: Preserve fine micro-pores cleanly (no reverse noise amplification > 100%) ---
     clean_non_ridge = core & (ridge_map < 0.20)
     sample_pool = band_h_l[clean_non_ridge] if int(np.count_nonzero(clean_non_ridge)) >= 32 else band_h_l[core]
     mad_h = float(np.median(np.abs(sample_pool - float(np.median(sample_pool)))))
@@ -1157,30 +1167,44 @@ def sculpt_skin_bands(
     direct_ridge_damp = np.clip(erase_w * (0.35 + 0.65 * ridge_map) * 0.88, 0.0, 0.94)
     new_neg = (neg_val - excess_neg * clamp_ratio) * (1.0 - direct_ridge_damp)
 
-    pore_active = np.clip(np.maximum(erase_w * 0.85, np.maximum(local_valley * 0.36, s_mid * 0.14)), 0.0, 1.0)
+    pore_active = np.clip(
+        np.maximum(erase_w * 0.85, np.maximum(local_valley * 0.40, s_mid * 0.85)),
+        0.0,
+        1.0,
+    )
     eff_tex_keep = 1.0 - (1.0 - tex_keep) * pore_active
     new_h_l = np.where(band_h_l < 0.0, -new_neg * eff_tex_keep, band_h_l * eff_tex_keep)
 
+    # Strictly bounded micro-grain infill ONLY where deep linear creases were heavily suppressed,
+    # never amplifying healthy skin HF_std above source noise floor.
     suppressed_amount = np.maximum(0.0, new_h_l - band_h_l)
-    if tau_h > 0.55 and float(np.max(suppressed_amount)) > 0.30:
+    if tau_h > 0.65 and float(np.max(suppressed_amount)) > 0.85:
         seed = int(round(face_width * 17.0) + shape[0] * 31 + shape[1] * 97)
         grain = _band_limited_pore_grain(shape, sigma_h, seed)
-        fill_weight = smoothstep(suppressed_amount, 0.30, 1.8) * np.clip(erase_w, 0.0, 1.0) * eff_tex_keep
-        new_h_l += grain * (tau_h * 0.72) * fill_weight
+        fill_weight = (
+            smoothstep(suppressed_amount, 0.85, 2.6)
+            * smoothstep(erase_w, 0.42, 0.85)
+            * eff_tex_keep
+        )
+        new_h_l = np.clip(
+            new_h_l + grain * (tau_h * 0.24) * fill_weight,
+            -np.maximum(np.abs(band_h_l), tau_h * 1.2),
+            np.maximum(np.abs(band_h_l), tau_h * 1.2),
+        )
 
-    # --- Band M_fine: Smooth blemishes/creases while keeping crisp healthy cheek relief (~80-93% HF_std) ---
+    # --- Band M_fine: Creamy mid-frequency smoothing removing rough bumps & grayish patchiness ---
     damp_protect = np.clip((1.0 - 0.96 * anat_prot) * (1.0 - 0.86 * dimple_prot), 0.04, 1.0)
-    fine_texture_room = 0.44 + 0.56 * np.clip(ridge_map * 1.40 + zone_w * 0.85, 0.0, 1.0)
+    fine_texture_room = 0.70 + 0.30 * np.clip(ridge_map * 1.35 + zone_w * 0.85, 0.0, 1.0)
     eff_mid_fine = s_mid * fine_texture_room
     att_fine_neg = np.clip(
-        (0.54 * eff_mid_fine + 0.84 * local_valley + 0.55 * erase_w) * damp_protect,
+        (0.68 * eff_mid_fine + 0.86 * local_valley + 0.58 * erase_w) * damp_protect,
         0.0,
-        0.95,
+        0.96,
     )
     att_fine_pos = np.clip(
-        (0.36 * eff_mid_fine + 0.40 * local_valley) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
+        (0.48 * eff_mid_fine + 0.44 * local_valley) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
         0.0,
-        0.74,
+        0.78,
     )
     new_m_fine_l = np.where(
         m_fine_l < 0.0,
@@ -1189,24 +1213,24 @@ def sculpt_skin_bands(
     )
     # Decouple chroma from luma wrinkle smoothing and strictly shield blush/eyeshadow regions.
     chroma_protect = damp_protect * (1.0 - np.clip(makeup_prot * 1.25, 0.0, 1.0))
-    att_fine_chroma = np.clip((0.18 * eff_mid_fine + 0.32 * local_valley) * chroma_protect, 0.0, 0.44)
+    att_fine_chroma = np.clip((0.30 * eff_mid_fine + 0.42 * local_valley) * chroma_protect, 0.0, 0.56)
     new_m_fine_a = m_fine_a * (1.0 - att_fine_chroma)
     new_m_fine_b = m_fine_b * (1.0 - att_fine_chroma)
 
     # --- Band M_struct: Preserve 3D cheek/nose relief; lift broad mottle patches, deep folds & frame shadows ---
-    contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 6.5, 13.5) * (1.0 - np.clip(valley_w * 1.15, 0.0, 1.0))
+    contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 7.2, 14.5) * (1.0 - np.clip(valley_w * 1.15, 0.0, 1.0))
     att_struct_neg = np.clip(
-        (0.76 * s_mid * contour_guard + 0.88 * valley_w + 0.42 * s_wrinkle * ridge_map) * damp_protect,
+        (0.80 * s_mid * contour_guard + 0.90 * valley_w + 0.46 * s_wrinkle * ridge_map) * damp_protect,
         0.0,
-        0.92,
+        0.94,
     )
-    att_struct_pos = np.clip(0.54 * s_mid * contour_guard * damp_protect, 0.0, 0.58) * (1.0 - 0.75 * aegyo_prot)
+    att_struct_pos = np.clip(0.56 * s_mid * contour_guard * damp_protect, 0.0, 0.60) * (1.0 - 0.75 * aegyo_prot)
     new_m_struct_l = np.where(
         m_struct_l < 0.0,
         m_struct_l * (1.0 - att_struct_neg),
         m_struct_l * (1.0 - att_struct_pos),
     )
-    att_struct_chroma = np.clip((0.14 * s_mid * contour_guard + 0.26 * valley_w) * chroma_protect, 0.0, 0.36)
+    att_struct_chroma = np.clip((0.28 * s_mid * contour_guard + 0.38 * valley_w) * chroma_protect, 0.0, 0.48)
     new_m_struct_a = m_struct_a * (1.0 - att_struct_chroma)
     new_m_struct_b = m_struct_b * (1.0 - att_struct_chroma)
 

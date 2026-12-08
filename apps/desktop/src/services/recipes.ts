@@ -675,6 +675,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       mouth_width: recipe.strength_overrides.mouth_width ?? 0,
       jaw_slim: recipe.strength_overrides.jaw_slim ?? 0,
       cheekbone_slim: recipe.strength_overrides.cheekbone_slim ?? 0,
+      smooth_face_contour: recipe.strength_overrides.smooth_face_contour ?? 0,
       chin_length: recipe.strength_overrides.chin_length ?? 0,
       face_scale: recipe.strength_overrides.face_scale ?? 0,
       smile_lift: recipe.strength_overrides.smile_lift ?? 0,

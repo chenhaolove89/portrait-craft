@@ -40,6 +40,7 @@ from portrait_craft.retouch.engine import (
     _boxes_overlap,
     corrected_face_skin,
     face_crop_bounds,
+    face_geometry_bounds,
 )
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
 from portrait_craft.retouch.geometry import face_geometry_strength
@@ -689,7 +690,7 @@ class LocalComputeProvider(ComputeProvider):
                     continue
                 if face_geometry_strength(strengths) <= 0:
                     continue
-                cx0, cy0, cx1, cy1 = face_crop_bounds(face, cleaned_arr.shape)
+                cx0, cy0, cx1, cy1 = face_geometry_bounds(face, cleaned_arr.shape)
                 if cx1 <= cx0 or cy1 <= cy0 or not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
                     continue
                 if cx0 >= rx0 and cy0 >= ry0 and cx1 <= rx1 and cy1 <= ry1:
