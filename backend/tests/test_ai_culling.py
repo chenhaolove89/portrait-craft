@@ -854,3 +854,34 @@ def test_raw_fallback_preview_scan_is_size_bounded(tmp_path: Path) -> None:
     finally:
         mp.undo()
 
+    # RAW container orientation=6 applies to scanned fallback JPEGs lacking EXIF orientation
+    import tifffile
+
+    rot_dng = tmp_path / "rotated_fallback.dng"
+    tifffile.imwrite(
+        rot_dng,
+        np.zeros((16, 16), dtype=np.uint16),
+        photometric="minisblack",
+        extratags=[("Orientation", "H", 1, 6, False)],
+    )
+    # Append untagged >25KB landscape JPEG (width=640, height=480); orientation=6 -> (480, 640)
+    with rot_dng.open("ab") as fh:
+        fh.write(valid_jpeg)
+    rot_preview, _ = ai_cull._extract_raw_preview_and_exif(rot_dng)
+    assert rot_preview is not None
+    assert rot_preview.size == (480, 640)
+
+
+def test_source_preview_preserves_16bit_grayscale_tonality(tmp_path: Path) -> None:
+    gray16 = np.full((320, 480), 32768, dtype=np.uint16)
+    png16_path = tmp_path / "midtone_16bit.png"
+    ok, encoded = cv2.imencode(".png", gray16)
+    assert ok
+    png16_path.write_bytes(encoded.tobytes())
+
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    thumb = asyncio.run(container.pipeline.source_preview(png16_path, max_edge=320))
+    assert max(thumb.size) == 320
+    mean_luma = float(np.mean(np.asarray(thumb)))
+    assert 95.0 <= mean_luma <= 165.0
+

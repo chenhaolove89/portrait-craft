@@ -49,6 +49,7 @@ import {
   loadCulling,
   mergePathsIntoBurstGroup,
   mergeUndoSnapshot,
+  reconcilePendingAiDecisions,
   resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
@@ -447,6 +448,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [presets, setPresets] = useState<PresetConfig[]>(FALLBACK_PRESETS);
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
   const [culling, setCulling] = useState(loadCulling);
+  const cullingRef = useRef(culling);
+  cullingRef.current = culling;
   const [cullFilter, setCullFilter] = useState<CullFilter>("all");
   const [libraryViewMode, setLibraryViewMode] = useState<LibraryViewMode>("burst");
   const [cullReport, setCullReport] = useState<CullAnalyzeReport | null>(null);
@@ -985,8 +988,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setEditorFeedback("当前没有可应用 AI 策略的照片（已取消 AI 推荐标签的照片将保持人工判断）。");
       return;
     }
+    const requestInspectionVersion = inspectionVersion.current;
     const paths = activeAnalyses.map((p) => p.path);
-    const currentSnapshots = toCullingDecisionSnapshots(culling, paths);
+    const currentSnapshots = toCullingDecisionSnapshots(cullingRef.current, paths);
     try {
       const applied = await applyCullingStrategy({
         analyses: activeAnalyses,
@@ -995,19 +999,43 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         scoreThreshold: aiStrategy === "keep_above_score" ? 80 : 75,
         overwriteManual: false,
       });
-      setAiUndoSnapshot((current) => mergeUndoSnapshot(current, applied.previous_snapshot));
-      if (applied.applied_count === 0) {
-        setEditorFeedback("当前所有可应用照片均已有标记，未覆盖现有结果（保留原“撤销 AI 标记”记录）。");
+      if (requestInspectionVersion !== inspectionVersion.current) {
         return;
       }
-      setCulling((current) => applyAiDecisions(current, applied.updated));
+      const reconciled = reconcilePendingAiDecisions(
+        cullingRef.current,
+        currentSnapshots,
+        applied.updated,
+        applied.previous_snapshot,
+      );
+      setAiUndoSnapshot((current) => mergeUndoSnapshot(current, reconciled.safePrevious));
+      const safeEntries = Object.values(reconciled.safeUpdates);
+      if (safeEntries.length === 0) {
+        setEditorFeedback(
+          reconciled.skippedConcurrentCount > 0
+            ? "检测到您在采纳期间已手工修改相关照片，已完整保留您的最新标记。"
+            : "当前所有可应用照片均已有标记，未覆盖现有结果（保留原“撤销 AI 标记”记录）。",
+        );
+        return;
+      }
+      setCulling((current) => {
+        const inner = reconcilePendingAiDecisions(
+          current,
+          currentSnapshots,
+          reconciled.safeUpdates,
+          reconciled.safePrevious,
+        );
+        return applyAiDecisions(current, inner.safeUpdates);
+      });
+      const safeKept = safeEntries.filter((item) => item.flag === "keep").length;
+      const safeRejected = safeEntries.filter((item) => item.flag === "reject").length;
       setEditorFeedback(
-        `已采纳 AI 策略：保留 ${applied.kept_count} 张 · 淘汰 ${applied.rejected_count} 张（已自动保留您的手工标记，可点击“撤销 AI 标记”还原）`,
+        `已采纳 AI 策略：保留 ${safeKept} 张 · 淘汰 ${safeRejected} 张（已自动保留您的手工标记，可点击“撤销 AI 标记”还原）`,
       );
     } catch (error) {
       setEditorFeedback(`采纳 AI 选片建议失败：${error instanceof Error ? error.message : "请重试"}`);
     }
-  }, [aiByPath, aiStrategy, culling, dismissedAiPaths, images]);
+  }, [aiByPath, aiStrategy, dismissedAiPaths, images]);
 
   const handleSetManualBest = useCallback((groupId: string, path: string) => {
     setManualOverrides((cur) => {

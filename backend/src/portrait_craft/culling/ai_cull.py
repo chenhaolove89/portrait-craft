@@ -292,16 +292,21 @@ def _decode_embedded_jpeg_bytes(
         return img_rgb, captured
 
 
-def _scan_bounded_raw_jpeg_preview(raw_path: Path) -> Image.Image | None:
+def _scan_bounded_raw_jpeg_preview(
+    raw_path: Path,
+    *,
+    captured: datetime | None = None,
+    orientation: int = 1,
+) -> tuple[Image.Image | None, datetime | None]:
     """Stream RAW file in fixed chunks to find the largest bounded embedded JPEG."""
-    best_img: Image.Image | None = None
+    best_cand: bytes | None = None
     best_area = 0
     buf = bytearray()
     attempts = 0
     max_attempts = 32
 
     def _consume_ready_candidates(*, final: bool) -> None:
-        nonlocal best_img, best_area, attempts
+        nonlocal best_cand, best_area, attempts
         while attempts < max_attempts:
             start = buf.find(b"\xff\xd8\xff")
             if start < 0:
@@ -334,11 +339,11 @@ def _scan_bounded_raw_jpeg_preview(raw_path: Path) -> Image.Image | None:
                 cand = bytes(buf[:cand_len])
                 try:
                     with Image.open(BytesIO(cand)) as cand_im:
+                        cand_im.load()
                         w, h = cand_im.size
                         if w * h <= _MAX_SOURCE_IMAGE_PIXELS and w * h > best_area:
-                            cand_im.load()
                             best_area = w * h
-                            best_img = ImageOps.exif_transpose(cand_im).convert("RGB")
+                            best_cand = cand
                 except Exception:
                     pass
             del buf[:3]
@@ -352,7 +357,11 @@ def _scan_bounded_raw_jpeg_preview(raw_path: Path) -> Image.Image | None:
             _consume_ready_candidates(final=False)
         _consume_ready_candidates(final=True)
 
-    return best_img
+    if best_cand is not None:
+        return _decode_embedded_jpeg_bytes(
+            best_cand, captured=captured, orientation=orientation
+        )
+    return None, captured
 
 
 def _extract_raw_preview_and_exif(
@@ -416,7 +425,9 @@ def _extract_raw_preview_and_exif(
 
     # Streamed fallback for non-TIFF RAW containers (e.g. CR3/RAF/ORF) without whole-file read_bytes()
     with contextlib.suppress(OSError):
-        return _scan_bounded_raw_jpeg_preview(raw_path), captured
+        return _scan_bounded_raw_jpeg_preview(
+            raw_path, captured=captured, orientation=orientation
+        )
 
     return None, captured
 

@@ -111,8 +111,8 @@ def read_srgb(path: Path) -> Image.Image:
     return _convert_opened_to_srgb(_open_with_fallback(path))
 
 
-def read_srgb_thumbnail(path: Path, max_edge: int) -> Image.Image:
-    """Decode an sRGB thumbnail quickly using DCT draft scaling for JPEG/MPO sources."""
+def read_srgb_thumbnail(path: Path, max_edge: int) -> Image.Image | None:
+    """Decode an 8-bit JPEG/MPO sRGB thumbnail quickly via DCT draft scaling, or None otherwise."""
     ensure_heif_registered()
     if max_edge <= 1200 and path.suffix.lower() in {".jpg", ".jpeg"}:
         try:
@@ -123,4 +123,4 @@ def read_srgb_thumbnail(path: Path, max_edge: int) -> Image.Image:
                     return _convert_opened_to_srgb(opened.copy())
         except Exception:
             pass
-    return read_srgb(path)
+    return None

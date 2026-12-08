@@ -9,6 +9,7 @@ import {
   loadCulling,
   mergePathsIntoBurstGroup,
   mergeUndoSnapshot,
+  reconcilePendingAiDecisions,
   resolveBurstCompareCandidates,
   resolveVisibleLibraryTarget,
   restoreCullingSnapshot,
@@ -403,5 +404,27 @@ describe("photo culling", () => {
     );
     expect(projectBView.groups).toEqual([]);
     expect(Object.keys(projectBView.aiByPath)).toEqual([]);
+
+    // 5. Concurrent manual edits made while applyCullingStrategy is in flight are preserved
+    const submitted = toCullingDecisionSnapshots(
+      updateCulling({}, "p2.jpg", { flag: "none", rating: 0 }),
+      ["p1.jpg", "p2.jpg"],
+    );
+    const latestAfterUserEditedP1 = updateCulling({}, "p1.jpg", { flag: "reject", rating: 1 });
+    const reconciled = reconcilePendingAiDecisions(
+      latestAfterUserEditedP1,
+      submitted,
+      {
+        "p1.jpg": { flag: "keep", rating: 5 },
+        "p2.jpg": { flag: "keep", rating: 4 },
+      },
+      {
+        "p1.jpg": { flag: "none", rating: 0 },
+        "p2.jpg": { flag: "none", rating: 0 },
+      },
+    );
+    expect(reconciled.skippedConcurrentCount).toBe(1);
+    expect(reconciled.safeUpdates).toEqual({ "p2.jpg": { flag: "keep", rating: 4 } });
+    expect(reconciled.safePrevious).toEqual({ "p2.jpg": { flag: "none", rating: 0 } });
   });
 });

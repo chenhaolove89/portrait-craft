@@ -857,13 +857,17 @@ class RetouchPipeline:
                 )
         else:
             def _decode_raster_thumb() -> Image.Image:
-                img = read_srgb_thumbnail(source, max_edge)
-                if max(img.size) <= max_edge:
-                    return img
-                scale = max_edge / max(img.size)
-                dims = tuple(max(1, round(side * scale)) for side in img.size)
-                arr = cv2.resize(np.asarray(img, dtype=np.uint8), dims, interpolation=cv2.INTER_AREA)
-                return Image.fromarray(arr, mode="RGB")
+                fast_img = read_srgb_thumbnail(source, max_edge)
+                if fast_img is not None:
+                    if max(fast_img.size) <= max_edge:
+                        return fast_img
+                    scale = max_edge / max(fast_img.size)
+                    dims = tuple(max(1, round(side * scale)) for side in fast_img.size)
+                    arr = cv2.resize(
+                        np.asarray(fast_img, dtype=np.uint8), dims, interpolation=cv2.INTER_AREA
+                    )
+                    return Image.fromarray(arr, mode="RGB")
+                return read_working_srgb(source).resized(max_edge).to_image()
 
             result = await asyncio.to_thread(_decode_raster_thumb)
 

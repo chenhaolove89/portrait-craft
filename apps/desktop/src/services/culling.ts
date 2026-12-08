@@ -222,6 +222,38 @@ export function mergeUndoSnapshot(
   return merged;
 }
 
+/**
+ * Filter AI strategy updates against the latest client culling state so manual
+ * flag/rating edits made while the request was in flight are never overwritten.
+ */
+export function reconcilePendingAiDecisions(
+  latestCulling: CullingState,
+  submittedSnapshots: Record<string, CullingDecisionSnapshot>,
+  appliedUpdated: Record<string, CullingDecisionSnapshot>,
+  appliedPrevious: Record<string, CullingDecisionSnapshot>,
+): {
+  safeUpdates: Record<string, CullingDecisionSnapshot>;
+  safePrevious: Record<string, CullingDecisionSnapshot>;
+  skippedConcurrentCount: number;
+} {
+  const safeUpdates: Record<string, CullingDecisionSnapshot> = {};
+  const safePrevious: Record<string, CullingDecisionSnapshot> = {};
+  let skippedConcurrentCount = 0;
+
+  for (const [path, nextDecision] of Object.entries(appliedUpdated)) {
+    const current = getCulling(latestCulling, path);
+    const submitted = submittedSnapshots[path] ?? { flag: "none", rating: 0 };
+    if (current.flag !== submitted.flag || current.rating !== submitted.rating) {
+      skippedConcurrentCount += 1;
+      continue;
+    }
+    safeUpdates[path] = nextDecision;
+    safePrevious[path] = appliedPrevious[path] ?? submitted;
+  }
+
+  return { safeUpdates, safePrevious, skippedConcurrentCount };
+}
+
 export function resolveVisibleLibraryTarget(
   previewSource: string,
   visiblePaths: readonly string[],
