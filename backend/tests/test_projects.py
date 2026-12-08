@@ -56,6 +56,7 @@ def _payload(first: Path, second: Path, *, exposure: float = 0.7, note: str = "I
                 "source_path": str(first),
                 "rating": 5,
                 "flag": "keep",
+                "color_label": "red",
                 "comment": "Keep the natural skin texture.",
                 "recipe": {
                     "preset": "natural_family",
@@ -75,6 +76,7 @@ def _payload(first: Path, second: Path, *, exposure: float = 0.7, note: str = "I
             {
                 "source_path": str(second),
                 "flag": "reject",
+                "color_label": "purple",
                 "comment": "Eyes closed",
                 "recipe": {"adjustments": {"color": {"exposure": -0.25}}},
             },
@@ -115,8 +117,10 @@ def test_project_snapshots_are_immutable_and_survive_a_restart(tmp_path: Path) -
         layer = plan["snapshot"]["images"][0]["recipe"]["adjustments"]["local_adjustments"][0]
         assert layer["strokes"][0]["points"] == [[0.25, 0.25], [0.5, 0.5]]
         assert plan["snapshot"]["images"][0]["rating"] == 5
+        assert plan["snapshot"]["images"][0]["color_label"] == "red"
         assert plan["snapshot"]["images"][0]["comment"] == "Keep the natural skin texture."
         assert plan["snapshot"]["images"][1]["flag"] == "reject"
+        assert plan["snapshot"]["images"][1]["color_label"] == "purple"
         assert all(check["status"] == "unchanged" for check in plan["checks"])
         assert client.post("/projects/missing/versions/missing/restore").status_code == 404
         with TestClient(client.app, client=("203.0.113.20", 50000)) as remote:
@@ -138,6 +142,8 @@ def test_project_snapshots_are_immutable_and_survive_a_restart(tmp_path: Path) -
         assert response.status_code == 200
         assert response.json()["snapshot"]["note"] == "Initial grade"
         assert response.json()["can_restore"] is True
+        assert response.json()["snapshot"]["images"][0]["color_label"] == "red"
+        assert response.json()["snapshot"]["images"][1]["color_label"] == "purple"
     assert {path: path.read_bytes() for path in original_bytes} == original_bytes
     assert hashlib.sha256(first.read_bytes()).hexdigest() == plan["snapshot"]["images"][0]["source_sha256"]
 

@@ -43,6 +43,7 @@ export function collectProjectImages(params: {
       recipe: structuredClone(history?.entries[history.index]?.recipe ?? fallbackRecipe),
       rating: selection?.rating ?? 0,
       flag: selection?.flag ?? "none",
+      color_label: selection?.color_label ?? "none",
       comment: selection?.comment ?? "",
     };
   });
@@ -66,10 +67,12 @@ export function mergeProjectCulling(
   const restored = { ...current };
   for (const image of snapshot.images) {
     delete restored[image.source_path];
-    if (image.rating || image.flag !== "none" || image.comment) {
+    const colorLabel = image.color_label && image.color_label !== "none" ? image.color_label : "none";
+    if (image.rating || image.flag !== "none" || colorLabel !== "none" || image.comment) {
       restored[image.source_path] = {
         rating: image.rating as 0 | 1 | 2 | 3 | 4 | 5,
         flag: image.flag,
+        ...(colorLabel !== "none" ? { color_label: colorLabel } : {}),
         ...(image.comment ? { comment: image.comment } : {}),
         updated_at: snapshot.created_at,
       };
