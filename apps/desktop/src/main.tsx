@@ -6,6 +6,7 @@ import { openWorkbench } from "./services/desktopWorkspace";
 import { initializeNativeBackend } from "./services/client";
 import "./styles/studio.css";
 import "./styles/workbench.css";
+import "./styles/culling.css";
 
 const shareToken = window.location.pathname.startsWith("/share/")
   ? window.location.pathname.slice("/share/".length).replace(/\/$/, "")

@@ -16,7 +16,7 @@ function image(recipe = makeRecipe(0.7)): ProjectImageSnapshot {
   return {
     source_path: "D:\\Photos\\one.jpg", filename: "one.jpg",
     source_size_bytes: 100, source_sha256: "a".repeat(64),
-    rating: 5, flag: "keep", comment: "保留自然肤质", recipe,
+    rating: 5, flag: "keep", color_label: "red", comment: "保留自然肤质", recipe,
   };
 }
 
@@ -49,8 +49,8 @@ describe("project version snapshots", () => {
       },
       fallbackRecipe: makeRecipe(0.25),
       culling: {
-        "D:\\Photos\\one.jpg": { rating: 5, flag: "keep", comment: "客户意见", updated_at: "now" },
-        "D:\\Photos\\two.jpg": { rating: 4, flag: "none", updated_at: "now" },
+        "D:\\Photos\\one.jpg": { rating: 5, flag: "keep", color_label: "green", comment: "客户意见", updated_at: "now" },
+        "D:\\Photos\\two.jpg": { rating: 4, flag: "none", color_label: "blue", updated_at: "now" },
       },
     });
     expect(result.map((item) => item.source_path)).toEqual([
@@ -58,9 +58,12 @@ describe("project version snapshots", () => {
     ]);
     expect(result[0].recipe.adjustments.color.exposure).toBe(0.8);
     expect(result[0].recipe.adjustments.local_adjustments[0].strokes[0].points).toEqual([[0.2, 0.4]]);
+    expect(result[0].color_label).toBe("green");
     expect(result[0].comment).toBe("客户意见");
     expect(result[1].recipe.adjustments.color.exposure).toBe(0.25);
     expect(result[1].rating).toBe(4);
+    expect(result[1].color_label).toBe("blue");
+    expect(result[2].color_label).toBe("none");
     expect(result[2].comment).toBe("");
   });
 
@@ -69,8 +72,9 @@ describe("project version snapshots", () => {
     second.source_path = "D:\\Photos\\two.ARW";
     second.filename = "two.ARW";
     second.rating = 0;
-    second.flag = "reject";
-    second.comment = "排除闭眼";
+    second.flag = "none";
+    second.color_label = "purple";
+    second.comment = "";
     const saved = snapshot([image(), second]);
     const histories = mergeProjectHistories({ "D:\\Other\\old.jpg": createHistory(makeRecipe(1)) }, saved);
     expect(Object.keys(histories)).toEqual(["D:\\Other\\old.jpg", image().source_path, second.source_path]);
@@ -81,8 +85,8 @@ describe("project version snapshots", () => {
       "D:\\Other\\old.jpg": { rating: 3, flag: "keep", updated_at: "old" },
     }, saved);
     expect(culling["D:\\Other\\old.jpg"].rating).toBe(3);
-    expect(culling[image().source_path]).toMatchObject({ rating: 5, flag: "keep", comment: "保留自然肤质" });
-    expect(culling[second.source_path]).toMatchObject({ rating: 0, flag: "reject", comment: "排除闭眼" });
+    expect(culling[image().source_path]).toMatchObject({ rating: 5, flag: "keep", color_label: "red", comment: "保留自然肤质" });
+    expect(culling[second.source_path]).toMatchObject({ rating: 0, flag: "none", color_label: "purple" });
     const inspection = inspectionFromSnapshot(saved, {
       folder: "D:\\Photos", exists: true, total_files: 3, supported_images: 3,
       raw_count: 1, raster_count: 2,

@@ -1,12 +1,14 @@
 import type { ComputeMode, WorkbenchRecipe } from "./api";
 
 export type ProjectCullFlag = "none" | "keep" | "reject";
+export type ProjectCullColorLabel = "none" | "red" | "yellow" | "green" | "blue" | "purple";
 
 export interface ProjectImageInput {
   source_path: string;
   recipe: WorkbenchRecipe;
   rating: number;
   flag: ProjectCullFlag;
+  color_label?: ProjectCullColorLabel;
   comment: string;
 }
 

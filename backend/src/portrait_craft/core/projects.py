@@ -168,6 +168,7 @@ class ProjectStore:
                 recipe=recipe,
                 rating=item.rating,
                 flag=item.flag,
+                color_label=item.color_label,
                 comment=item.comment.strip(),
                 filename=source.name,
                 source_size_bytes=size,

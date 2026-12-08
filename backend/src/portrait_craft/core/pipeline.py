@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import threading
 import time
@@ -32,7 +33,7 @@ from portrait_craft.compute.local_provider import (
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
 )
-from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.color import SRGB_ICC, read_srgb, read_srgb_thumbnail
 from portrait_craft.core.edit_settings import ColorAdjustments, PortraitMask
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.luts import CubeLUT, LutLibrary
@@ -620,6 +621,7 @@ class RetouchPipeline:
         self._color_match_cache: OrderedDict[tuple[str, int, int, bool, bool], ColorMatchTransform] = OrderedDict()
         self._fit_graded_cache: OrderedDict[tuple[str, str], Image.Image] = OrderedDict()
         self._preset_thumb_cache: OrderedDict[tuple[Any, ...], dict[str, str]] = OrderedDict()
+        self._source_thumb_cache: OrderedDict[tuple[str, int, int, int], Image.Image] = OrderedDict()
         self._preview_cache_lock = threading.Lock()
 
     def clear_preview_cache(self) -> None:
@@ -629,6 +631,7 @@ class RetouchPipeline:
             self._color_match_cache.clear()
             self._fit_graded_cache.clear()
             self._preset_thumb_cache.clear()
+            self._source_thumb_cache.clear()
 
     async def _get_or_build_preview_entry(self, source: Path) -> _PreviewCacheEntry:
         stat = source.stat()
@@ -837,9 +840,44 @@ class RetouchPipeline:
             raise ValueError(f"Unsupported image format: {source.suffix}")
         if not 64 <= max_edge <= 2400:
             raise ValueError("Preview long edge must be between 64 and 2400 pixels.")
-        with TemporaryDirectory(prefix="portrait-craft-source-preview-") as directory:
-            working_path, _ = await self._stage_raw_decode(source, Path(directory))
-            return read_working_srgb(working_path).resized(max_edge).to_image()
+
+        stat = source.stat()
+        cache_key = (str(source), stat.st_mtime_ns, stat.st_size, max_edge)
+        with self._preview_cache_lock:
+            cached = self._source_thumb_cache.get(cache_key)
+            if cached is not None:
+                self._source_thumb_cache.move_to_end(cache_key)
+                return cached
+
+        if source.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
+            with TemporaryDirectory(prefix="portrait-craft-source-preview-") as directory:
+                working_path, _ = await self._stage_raw_decode(source, Path(directory))
+                result = await asyncio.to_thread(
+                    lambda: read_working_srgb(working_path).resized(max_edge).to_image()
+                )
+        else:
+            def _decode_raster_thumb() -> Image.Image:
+                fast_img = read_srgb_thumbnail(source, max_edge)
+                if fast_img is not None:
+                    if max(fast_img.size) <= max_edge:
+                        return fast_img
+                    scale = max_edge / max(fast_img.size)
+                    dims = tuple(max(1, round(side * scale)) for side in fast_img.size)
+                    arr = cv2.resize(
+                        np.asarray(fast_img, dtype=np.uint8), dims, interpolation=cv2.INTER_AREA
+                    )
+                    return Image.fromarray(arr, mode="RGB")
+                return read_working_srgb(source).resized(max_edge).to_image()
+
+            result = await asyncio.to_thread(_decode_raster_thumb)
+
+        if max_edge <= 1200:
+            with self._preview_cache_lock:
+                self._source_thumb_cache[cache_key] = result
+                self._source_thumb_cache.move_to_end(cache_key)
+                while len(self._source_thumb_cache) > 128:
+                    self._source_thumb_cache.popitem(last=False)
+        return result
 
     async def render_preview(
         self,

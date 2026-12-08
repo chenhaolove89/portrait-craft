@@ -23,6 +23,7 @@ from portrait_craft.core.pipeline import (
 )
 from portrait_craft.core.presets import list_presets as core_list_presets
 from portrait_craft.core.security import PathGuard
+from portrait_craft.culling.ai_cull import CullStrategy, SmartCullService
 
 
 class PortraitTools:
@@ -35,11 +36,13 @@ class PortraitTools:
         photocraft: PhotoCraftAdapter,
         path_guard: PathGuard,
         lut_library: LutLibrary | None = None,
+        culling: SmartCullService | None = None,
     ) -> None:
         self.job_manager = job_manager
         self.photocraft = photocraft
         self.path_guard = path_guard
         self.lut_library = lut_library
+        self.culling = culling or SmartCullService(path_guard=path_guard)
 
     async def inspect_folder(self, folder: str, recursive: bool = False) -> dict[str, Any]:
         """Inspect a folder read-only and return RAW/raster counts and file list."""
@@ -172,6 +175,33 @@ class PortraitTools:
             "requires_confirmation": True,
         }
 
+    async def smart_cull(
+        self,
+        folder: str | None = None,
+        paths: list[str] | None = None,
+        recursive: bool = False,
+        apply_recommendations: bool = False,
+        strategy: CullStrategy = "best_per_burst",
+        score_threshold: float = 75.0,
+        max_images: int | None = None,
+    ) -> dict[str, Any]:
+        """Run AI Smart Culling (eye openness, focus, expression, burst grouping & best pick)."""
+        report = await self.culling.analyze(
+            folder=folder,
+            paths=paths,
+            recursive=recursive,
+            max_images=max_images,
+        )
+        payload: dict[str, Any] = report.model_dump(mode="json")
+        if apply_recommendations:
+            applied = await self.culling.apply_strategy(
+                analyses=report.photos,
+                strategy=strategy,
+                score_threshold=score_threshold,
+            )
+            payload["applied"] = applied.model_dump(mode="json")
+        return payload
+
     def openai_tool_schemas(self) -> list[dict[str, Any]]:
         """Return OpenAI-compatible function-calling schemas for the native agent loop."""
         return [
@@ -294,6 +324,38 @@ class PortraitTools:
                     },
                 },
             },
+            {
+                "type": "function",
+                "function": {
+                    "name": "smart_cull",
+                    "description": (
+                        "Analyze a portrait folder or image paths for eye openness, eye-targeted focus, "
+                        "expression quality, burst grouping, and best-pick culling recommendations."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folder": {"type": "string"},
+                            "paths": {"type": "array", "items": {"type": "string"}},
+                            "recursive": {"type": "boolean", "default": False},
+                            "apply_recommendations": {"type": "boolean", "default": False},
+                            "strategy": {
+                                "type": "string",
+                                "enum": [
+                                    "best_per_burst",
+                                    "strict",
+                                    "balanced",
+                                    "keep_above_score",
+                                    "reject_blinks_and_blur",
+                                ],
+                                "default": "best_per_burst",
+                            },
+                            "score_threshold": {"type": "number", "default": 75.0},
+                            "max_images": {"type": "integer"},
+                        },
+                    },
+                },
+            },
         ]
 
     async def dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -306,6 +368,7 @@ class PortraitTools:
             "get_job_status": self.get_job_status,
             "retouch_single": self.retouch_single,
             "open_in_editor": self.open_in_editor,
+            "smart_cull": self.smart_cull,
         }
         handler = handlers.get(name)
         if handler is None:

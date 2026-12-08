@@ -23,6 +23,7 @@ from portrait_craft.core.projects import ProjectStore
 from portrait_craft.core.review_shares import ReviewShareStore
 from portrait_craft.core.security import PathGuard
 from portrait_craft.core.tether import TetherManager
+from portrait_craft.culling.ai_cull import SmartCullService
 
 
 @dataclass
@@ -42,6 +43,7 @@ class AppContainer:
     tether_manager: TetherManager
     review_shares: ReviewShareStore
     projects: ProjectStore
+    culling: SmartCullService
     tools: PortraitTools
     agent_runner: AgentRunner
     collaboration: CollaborationStore | None = None
@@ -96,11 +98,22 @@ def create_container(
         pipeline=pipeline,
         lut_library=lut_library,
     )
+    culling_analyzer = (
+        local_provider.engine.face_analyzer
+        if local_compute is not None and local_provider.engine.face_analyzer.name != "mediapipe-facemesh-478"
+        else None
+    )
+    culling = SmartCullService(
+        path_guard=guard,
+        darktable=dt_adapter,
+        face_analyzer=culling_analyzer,
+    )
     tools = PortraitTools(
         job_manager=job_manager,
         photocraft=pc_adapter,
         path_guard=guard,
         lut_library=lut_library,
+        culling=culling,
     )
     agent_runner = AgentRunner(tools=tools)
 
@@ -118,6 +131,7 @@ def create_container(
         tether_manager=tether_manager,
         review_shares=review_shares,
         projects=projects,
+        culling=culling,
         tools=tools,
         agent_runner=agent_runner,
         collaboration=CollaborationStore(

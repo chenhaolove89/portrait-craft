@@ -3,12 +3,18 @@ import type {
   AgentEvent,
   BatchJobStatus,
   ComputeMode,
+  CullAnalyzeJobStatus,
+  CullAnalyzeReport,
+  CullApplyResponse,
+  CullingDecisionSnapshot,
+  CullStrategy,
   DeliveryItem,
   DeliveryVerification,
   EditPreview,
   FolderInspection,
   HealthReport,
   LutAsset,
+  PhotoCullAnalysis,
   PresetConfig,
   PresetThumbnailsResponse,
   PreviewCropRect,
@@ -324,6 +330,137 @@ export function openInPhotoCraft(
 export function getPreviewUrl(filePath: string, maxEdge?: number): string {
   const size = maxEdge === undefined ? "" : `&max_edge=${maxEdge}`;
   return `${getApiBaseUrl()}/files/preview?path=${encodeURIComponent(filePath)}${size}`;
+}
+
+export function getEyeCropUrl(
+  filePath: string,
+  box: readonly [number, number, number, number],
+  maxEdge = 360,
+): string {
+  const [x, y, w, h] = box;
+  return (
+    `${getApiBaseUrl()}/api/culling/eye-crop?path=${encodeURIComponent(filePath)}`
+    + `&x=${x}&y=${y}&w=${w}&h=${h}&max_edge=${maxEdge}`
+  );
+}
+
+export interface AnalyzeCullingOptions {
+  folder?: string;
+  paths?: string[];
+  recursive?: boolean;
+  maxImages?: number;
+  asyncMode?: boolean;
+  onProgress?: (progress: { completed: number; total: number; currentFile: string | null }) => void;
+  signal?: AbortSignal;
+}
+
+export async function analyzeCulling(options: AnalyzeCullingOptions): Promise<CullAnalyzeReport> {
+  const useAsync = options.asyncMode ?? Boolean(options.onProgress);
+  const res = await requestJson<CullAnalyzeReport | CullAnalyzeJobStatus>("/api/culling/analyze", {
+    method: "POST",
+    signal: options.signal,
+    body: JSON.stringify({
+      folder: options.folder,
+      paths: options.paths,
+      recursive: options.recursive ?? false,
+      max_images: options.maxImages,
+      async_mode: useAsync,
+    }),
+  });
+
+  if ("photos" in res && "groups" in res) {
+    return res;
+  }
+
+  let status = res;
+  options.onProgress?.({
+    completed: status.completed,
+    total: status.total,
+    currentFile: status.current_file,
+  });
+
+  while (status.status !== "completed") {
+    if (status.status === "failed") {
+      throw new Error(status.error || "AI 智能选片分析失败");
+    }
+    if (options.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    status = await requestJson<CullAnalyzeJobStatus>(
+      `/api/culling/jobs/${encodeURIComponent(status.job_id)}`,
+      { signal: options.signal },
+    );
+    options.onProgress?.({
+      completed: status.completed,
+      total: status.total,
+      currentFile: status.current_file,
+    });
+  }
+
+  if (!status.report) {
+    throw new Error("AI 智能选片结果为空");
+  }
+  return status.report;
+}
+
+export const MAX_CULL_APPLY_BATCH = 2000;
+
+export async function applyCullingStrategy(params: {
+  analyses?: PhotoCullAnalysis[];
+  folder?: string;
+  paths?: string[];
+  recursive?: boolean;
+  strategy: CullStrategy;
+  currentCulling?: Record<string, CullingDecisionSnapshot>;
+  scoreThreshold?: number;
+  overwriteManual?: boolean;
+}): Promise<CullApplyResponse> {
+  if (params.analyses && params.analyses.length > MAX_CULL_APPLY_BATCH) {
+    const merged: CullApplyResponse = {
+      strategy: params.strategy,
+      updated: {},
+      previous_snapshot: {},
+      applied_count: 0,
+      kept_count: 0,
+      rejected_count: 0,
+    };
+    for (let offset = 0; offset < params.analyses.length; offset += MAX_CULL_APPLY_BATCH) {
+      const batch = params.analyses.slice(offset, offset + MAX_CULL_APPLY_BATCH);
+      const batchCulling: Record<string, CullingDecisionSnapshot> | undefined = params.currentCulling
+        ? Object.fromEntries(
+            batch
+              .map((item) => [item.path, params.currentCulling?.[item.path]] as const)
+              .filter((entry): entry is [string, CullingDecisionSnapshot] => Boolean(entry[1])),
+          )
+        : undefined;
+      const partial = await applyCullingStrategy({
+        ...params,
+        analyses: batch,
+        currentCulling: batchCulling,
+      });
+      Object.assign(merged.updated, partial.updated);
+      Object.assign(merged.previous_snapshot, partial.previous_snapshot);
+      merged.applied_count += partial.applied_count;
+      merged.kept_count += partial.kept_count;
+      merged.rejected_count += partial.rejected_count;
+    }
+    return merged;
+  }
+
+  return requestJson<CullApplyResponse>("/api/culling/apply", {
+    method: "POST",
+    body: JSON.stringify({
+      analyses: params.analyses,
+      folder: params.folder,
+      paths: params.paths,
+      recursive: params.recursive ?? false,
+      strategy: params.strategy,
+      current_culling: params.currentCulling,
+      score_threshold: params.scoreThreshold ?? 75,
+      overwrite_manual: params.overwriteManual ?? false,
+    }),
+  });
 }
 
 export function connectJobWebSocket(

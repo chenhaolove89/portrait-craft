@@ -17,7 +17,7 @@ Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）�
                                           v                       v (stdio / http)
 +-----------------------------------------+--+         +----------+---------+
 |           backend: FastAPI App             |         | backend: FastMCP   |
-|  app.py + collaboration.py + AgentRunner   |         | server.py (7 tools)|
+|  app.py + collaboration.py + AgentRunner   |         | server.py (8 tools)|
 +-----------------------------------------+--+         +----------+---------+
                                           |                       |
                                           +-----------+-----------+
@@ -25,7 +25,7 @@ Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）�
 +------------------------------------------------------------------------------------+
 |                        Unified Tool Registry (`PortraitTools`)                     |
 |  inspect_folder | list_presets | prepare_edit | retouch_batch | get_job_status     |
-|  retouch_single | open_in_editor                                                   |
+|  retouch_single | open_in_editor | smart_cull                                      |
 +-----------------------------------------------------+------------------------------+
                                                       v
 +------------------------------------------------------------------------------------+
@@ -58,18 +58,19 @@ Portrait Craft 由 `backend/`（Python 3.12 计算、Web API 与 MCP 引擎）�
 | `core/` | `pipeline.py`, `jobs.py`, `benchmark.py`, `luts.py`, `edit_intents.py` | 18 类 `LayerPlan` 渲染管线、Fit 与 **100%/200% 原生分辨率 ROI 高清预览**及 **内置预设真实缩略图** LRU 缓存（保持导出一致的 `face_width` 与全图 `ReinhardSourceStats`）、预览实时 `color_match`、人像 $\text{ITA}^\circ$ 与 `person_id` 诊断摘要（`FaceDiagnostic`）、支持 `session_tone_consistency` 跨图同人肤色拉齐的批量/交付队列、客观量化基准测试 `run_benchmark` 与基线防退化对比、`.cube` 3D LUT 本地资产库、中英文离线意图解析。 |
 | `core/` | `delivery.py`, `tether.py`, `projects.py`, `review_shares.py` | SHA-256 交付清单生成与逐文件完整性校验、联机拍摄热文件夹监控（稳定轮询 + 解码验证 + 哈希防损导入）、项目快照保存与恢复、客户协同选片分享链接。 |
 | `core/` | `collaboration.py`, `original_storage.py`, `security.py` | SQLite（WAL）多账号与项目权限（owner/editor/viewer）、基于文件 SHA-256 的原图指纹匹配、本地私有目录与 S3 兼容存储（`boto3`）、`PathGuard` 原图防覆写与读写白名单边界、`X-Review-Admin-Token` 与 WebSocket 鉴权。 |
+| `culling/` | `ai_cull.py` | **AI 智能选片引擎**：复用 MediaPipe 478 点进行姿态补偿睁眼/闭眼（EAR + 瞳孔对比度）识别、原图眼部 ROI 定向锐度评估（Tenengrad + 拉普拉斯，不误杀浅景深虚化背景）、微笑/张嘴/虹膜视线检查、EXIF+dHash/pHash+色度直方图+人脸布局连拍分组及组内冠军优选、`/api/culling/eye-crop` 原像素 100% 眼部裁图、`apply_strategy` 完整可撤销快照、兼容 RAW 内嵌预览与伪装后缀 HEIC。 |
 | `retouch/` | `face.py`, `skin.py`, `skin_sculpt.py`, `portrait_specials.py`, `skin_layers.py` | MediaPipe 478 点人脸检测（优先全图稳健框结合分块重检小脸）、`skin_sculpt.py` 人脸尺度自适应多频段分解（保留微毛孔、`M_fine` 祛细纹与橘皮、`M_struct` 非对称暗沟提拉、眼下贴纸/黑框镜架/真痣/鼻梁护盾）、自动小瑕疵祛除、专项人像精修（频域祛油光、眼袋/泪沟/鱼尾纹、鼻唇沟+嘴角外侧括号笑纹走廊）、原生分辨率中性灰匀肤（`Soft Light`）与全身肤色统一。 |
 | `retouch/` | `inpaint.py`, `matting.py`, `facial_details.py`, `lighting.py`, `look.py` | 纹理保留修补 `texture_preserving_inpaint` + 可选 ONNX LaMa 钩子、可选 ONNX BiRefNet/MODNet 抠图钩子、保守细节包（肤内及跨背景外轮廓飞散碎发 `outer_flyaway_removal`、可见牙齿提亮、已有眼神光增强）、头歪斜角自适应眼下提亮、`vivid` 前景感知立体修容与背景冷调。 |
 | `retouch/` | `features.py`, `geometry.py`, `body.py`, `pose.py`, `clothing.py`, `identity.py` | 眼白/润唇/眉毛清晰度、面部液化与五官塑形、MediaPipe Pose 身体磨皮/匀肤/美体塑形与 `underarm_cleanup` 腋下暗影柔化、Selfie Multiclass 衣物分割与印花保护型 `clothing_dewrinkle` 去褶、纯本地跨图人物身份聚类与同场次肤色一致性对齐 `identity.py`。 |
 | `retouch/` | `adjustments.py`, `color_match.py`, `local_masks.py`, `manual_repair.py`, `brush.py` | 全局/主体/背景/衣物四分区调色（白平衡、曝光、黑/白点、伽马、5 点曲线、8 色相 HSL、背景虚化）、3D LUT、局部画笔蒙版（随构图旋转裁剪同步）、手工修复/克隆画笔、参考图 LAB Reinhard（可选直方图匹配、肤色保护、主体/背景分区仿色 `region_match`）。 |
 | `adapters/` | `photocraft.py`, `darktable.py`, `lightcraft.py` | `photocraft-cli` 多阶段非破坏 PSD 合成（含独立人像精修层、50% 灰柔光 `SoftLight` 层、最终调色层）与 GUI 启动；`darktable-cli` 16-bit RGB TIFF RAW 解码；LightCraft 预留探测。 |
-| `api/` / `mcp_server/` / `agent/` / `cli/` | `app.py`, `collaboration.py`, `server.py`, `runner.py`, `tools.py`, `main.py` | FastAPI + WebSocket（含 `POST /edit/preview` ROI/仿色预览、`POST /presets/thumbnails` 实图预设缩略图、`POST /session/identities` 跨图身份聚类、`POST /inspect/paths` 多文件/文件夹混载、`/jobs`, `/ws/jobs/{id}`, `/ws/tether/{id}`, `/ws/agent`, `/ws/collaboration/...`）、7 个 FastMCP 工具、OpenAI 兼容或离线工具路由 Agent、Typer CLI（`doctor`, `inspect`, `batch`, `benchmark`, `serve`, `mcp`）。 |
+| `api/` / `mcp_server/` / `agent/` / `cli/` | `app.py`, `collaboration.py`, `server.py`, `runner.py`, `tools.py`, `main.py` | FastAPI + WebSocket（含 `POST /api/culling/analyze`、`GET /api/culling/jobs/{id}`、`GET /api/culling/eye-crop`、`POST /api/culling/apply`、`POST /edit/preview` ROI/仿色预览、`POST /presets/thumbnails` 实图预设缩略图、`POST /session/identities` 跨图身份聚类、`POST /inspect/paths` 多文件/文件夹混载、`/jobs`, `/ws/jobs/{id}`, `/ws/tether/{id}`, `/ws/agent`, `/ws/collaboration/...`）、8 个 FastMCP 工具（含 `smart_cull`）、OpenAI 兼容或离线工具路由 Agent、Typer CLI（`doctor`, `inspect`, `cull`, `batch`, `benchmark`, `serve`, `mcp`）。 |
 | `skin_training/` | `prepare.py`, `data.py`, `model.py`, `train.py`, `evaluate.py`, `workspace.py` | 离线成对数据对齐、11.8 万参数残差 U-Net 训练、原生分辨率指标评估（RGB MAE / SSIM / Gradient MAE / Centered Chroma MAE）与人工合成瑕疵鲁棒性验证。 |
 
 ### 2.2 Desktop (`apps/desktop/`)
 
 - **三段式暗色商业精修工作台**（`App.tsx` + `WorkbenchPanels.tsx` + `EditWorkbench.tsx` + `CenterViewport.tsx` + `Filmstrip.tsx` + `ShortcutsDialog.tsx`）：
-  - **图库（Library）**：目录扫描或**直接拖入单张/多张照片及文件夹**导入（`inspectPaths`，支持递归与伴随 RAW 标记）、星级与留片/弃片标记、Ctrl/Cmd/Shift/`Ctrl+A` 多选、5 大商业参数分类同步弹窗（`RecipeSyncDialog.tsx`，支持「**按人物身份匹配单人参数**」、「**同场次肤色一致**」、「同步并送入批量导出」及撤销上次同步）、联机热文件夹、客户协同选片页管理、项目快照、多人协作面板。
+  - **图库（Library）**：目录扫描或**直接拖入单张/多张照片及文件夹**导入（`inspectPaths`，支持递归与伴随 RAW 标记）、**AI 智能选片工作台**（连拍分组视图 / 全部平铺 / 组内 2–4 张并排眼部对比视图、AI 推荐/闭眼/跑焦快捷筛选胶囊与 5 色标筛选、一键采纳策略与撤销、右侧**人物眼部 100% 检视与 AI 诊断面板**及一键**将留片送入精修台**）、**完整手工接管**（随时覆盖 AI 判定强设“组内最佳”、取消/恢复 AI 标签、多选“合并为连拍组”或“拆分为独立组”、星标/留片/弃片/5 色标与 `P`/`X`/`U`/`1–5`/`6–0`/`←`/`→` 极速键盘选片）、Ctrl/Cmd/Shift/`Ctrl+A` 多选、5 大商业参数分类同步弹窗（`RecipeSyncDialog.tsx`，支持「**按人物身份匹配单人参数**」、「**同场次肤色一致**」、「同步并送入批量导出」及撤销上次同步）、联机热文件夹、客户协同选片页管理、项目快照、多人协作面板。
   - **精修（Edit）**：中性灰 `#141518` 画布、顶栏快速打开与引擎/模型健康诊断弹窗、原图 / 效果 / **卷帘拖拽对比** / 双屏联动对比、按住 `\` 瞬时对比原图、指针中心滚轮缩放 & `Space+拖拽` 平移、**100%/200% 原生分辨率 ROI 所见即所得预览**（含状态脉冲灯与实时参考仿色）、**实时当前照片预设缩略图卡片**（异步生成、带安全加载占位）、**自动裁剪人脸头像切换卡片 + $\text{ITA}^\circ$ / $L_{\text{med}}^*$ / 身份标签诊断横幅**、可折叠底部胶片带（已精修与星标角标）；右侧 6 大专业手风琴精修区（预设与 4 档筛选、人脸切换、皮肤美白、祛纹护妆与外轮廓碎发、五官/身体美型与 `underarm_cleanup` / `clothing_dewrinkle`、`child_safe` 保护锁与解锁引导、分区调色 / HSL / LUT / 仿色 / 局部画笔 / 修复 / 构图）、`?` 快捷键速查与滑块双击/琥珀圆点一键恢复当前预设默认值。
   - **交付（Delivery）**：支持「批量应用当前参数」与「按选片各自参数导出」、可选「**同场次肤色一致**」跨图肤色对齐、8/16-bit PNG/TIFF（None/LZW/Deflate）或 JPEG、参考图仿色（含肤色保护、直方图匹配与主体/背景分区仿色）、PhotoCraft 多图层 PSD 导出与一键在 PhotoCraft 中打开、SHA-256 交付清单完整性校验（`DeliveryJobs.tsx` / `DeliveryPanel.tsx`）；后续商业扩展计划见 [商业对标与路线图](commercial-benchmark-roadmap.md)。
 
@@ -138,6 +139,9 @@ uv run portrait-craft mcp --read-root D:\Photos --write-root D:\Exports
 
 # 5. 运行可量化客观基准评测与基线防退化检验（支持 --session-tone-consistency）
 uv run portrait-craft benchmark D:\Photos\Shoot --preset commercial_portrait --session-tone-consistency --json --output D:\Exports\benchmark.json
+
+# 6. 运行 AI 智能选片（支持目录/多路径、闭眼与眼部锐度评估、连拍分组与策略应用）
+uv run portrait-craft cull D:\Photos\Shoot --apply --strategy best_per_burst --json --output D:\Exports\culling_report.json
 ```
 
 ### 4.2 桌面前端与 Tauri（Node >= 20 + Rust）
