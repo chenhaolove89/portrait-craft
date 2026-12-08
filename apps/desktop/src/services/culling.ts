@@ -198,6 +198,46 @@ export function restoreCullingSnapshot(
   return applyAiDecisions(state, snapshot, now);
 }
 
+/**
+ * Preserve the earliest undo snapshot across repeated/incremental AI strategy applies.
+ * Empty `incoming` never clears an existing undo snapshot.
+ */
+export function mergeUndoSnapshot(
+  existing: Record<string, CullingDecisionSnapshot> | null,
+  incoming: Record<string, CullingDecisionSnapshot>,
+): Record<string, CullingDecisionSnapshot> | null {
+  const incomingEntries = Object.entries(incoming);
+  if (incomingEntries.length === 0) {
+    return existing;
+  }
+  if (!existing) {
+    return { ...incoming };
+  }
+  const merged: Record<string, CullingDecisionSnapshot> = { ...existing };
+  for (const [path, snap] of incomingEntries) {
+    if (!(path in merged)) {
+      merged[path] = snap;
+    }
+  }
+  return merged;
+}
+
+function sliceWindowContaining<T extends { path: string }>(
+  items: readonly T[],
+  targetPath: string,
+  maxItems: number,
+): T[] {
+  if (items.length <= maxItems) {
+    return [...items];
+  }
+  const idx = items.findIndex((item) => item.path === targetPath);
+  if (idx < 0) {
+    return items.slice(0, maxItems);
+  }
+  const start = idx < maxItems ? 0 : Math.min(idx - maxItems + 1, items.length - maxItems);
+  return items.slice(start, start + maxItems);
+}
+
 export function resolveBurstCompareCandidates<T extends { path: string }>(
   visibleImages: readonly T[],
   currentPath: string,
@@ -214,7 +254,7 @@ export function resolveBurstCompareCandidates<T extends { path: string }>(
       .map((p) => byPath.get(p))
       .filter((item): item is T => Boolean(item));
     if (inGroup.length > 1) {
-      return inGroup.slice(0, maxCandidates);
+      return sliceWindowContaining(inGroup, currentPath, maxCandidates);
     }
   }
   const firstMultiGroup = groups.find(
@@ -227,9 +267,7 @@ export function resolveBurstCompareCandidates<T extends { path: string }>(
       .slice(0, maxCandidates);
   }
 
-  const idx = Math.max(0, visibleImages.findIndex((img) => img.path === currentPath));
-  const start = Math.max(0, Math.min(idx, visibleImages.length - maxCandidates));
-  return visibleImages.slice(start, start + maxCandidates);
+  return sliceWindowContaining(visibleImages, currentPath, maxCandidates);
 }
 
 function makeManualAnalysisPlaceholder(path: string, groupId: string, rank: number, isBest: boolean): PhotoCullAnalysis {
@@ -252,6 +290,7 @@ function makeManualAnalysisPlaceholder(path: string, groupId: string, rank: numb
     has_closed_eye: false,
     has_blurry_eye: false,
     has_awkward_mouth: false,
+    manual_best: isBest,
     burst_group_id: groupId,
     burst_rank: rank,
     burst_role: isBest ? "recommended_best" : "backup",
@@ -303,6 +342,7 @@ export function buildEffectiveCullView(
         has_closed_eye: false,
         has_blurry_eye: false,
         has_awkward_mouth: false,
+        manual_best: false,
         closed_eye_faces: [],
         blurry_eye_faces: [],
         awkward_mouth_faces: [],
@@ -346,6 +386,7 @@ export function buildEffectiveCullView(
       if (p === bestPath && isManualBest) {
         nextAiByPath[p] = {
           ...existing,
+          manual_best: true,
           burst_group_id: group.group_id,
           burst_rank: 1,
           burst_role: "recommended_best",
@@ -362,6 +403,7 @@ export function buildEffectiveCullView(
       ) {
         nextAiByPath[p] = {
           ...existing,
+          manual_best: false,
           burst_group_id: group.group_id,
           burst_rank: 1,
           burst_role: "recommended_best",
@@ -374,6 +416,7 @@ export function buildEffectiveCullView(
       } else if (p !== bestPath && existing.burst_role === "recommended_best") {
         nextAiByPath[p] = {
           ...existing,
+          manual_best: false,
           burst_group_id: group.group_id,
           burst_rank: rank,
           burst_role: "backup",
@@ -384,6 +427,7 @@ export function buildEffectiveCullView(
       } else if (p === bestPath && isDismissed && !isManualBest) {
         nextAiByPath[p] = {
           ...existing,
+          manual_best: false,
           burst_group_id: group.group_id,
           burst_rank: rank,
           burst_role: "backup",
@@ -392,6 +436,7 @@ export function buildEffectiveCullView(
       } else {
         nextAiByPath[p] = {
           ...existing,
+          manual_best: false,
           burst_group_id: group.group_id,
           burst_rank: rank,
         };

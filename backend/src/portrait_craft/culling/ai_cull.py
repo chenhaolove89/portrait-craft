@@ -22,10 +22,15 @@ import cv2
 import numpy as np
 import tifffile
 from numpy.typing import NDArray
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
 from portrait_craft.adapters.darktable import DarktableAdapter
-from portrait_craft.core.color import SRGB_ICC, ensure_heif_registered, read_srgb
+from portrait_craft.core.color import (
+    SRGB_ICC,
+    _convert_opened_to_srgb,
+    _open_with_fallback,
+    ensure_heif_registered,
+)
 from portrait_craft.core.security import PathGuard
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer, Landmarks, RGBImage
 
@@ -46,6 +51,15 @@ _SUPPORTED_IMAGE = _SUPPORTED_RAW | _SUPPORTED_RASTER
 
 _EXIF_DT_FMT = "%Y:%m:%d %H:%M:%S"
 _NATURAL_NUM_RE = re.compile(r"(\d+)")
+
+# Bounded resolution / memory budgets for commercial high-megapixel & multi-face photos
+_MAX_SOURCE_IMAGE_PIXELS = 160_000_000
+_MAX_CULL_WORK_EDGE = 3840
+_CULL_DETECTION_MAX_EDGE = 1600
+_CULL_TINY_FACE_MAX_EDGE = 2400
+_ROI_SHARPNESS_MAX_EDGE = 480
+_CENTER_FALLBACK_MAX_EDGE = 960
+_MAX_CROP_SOURCE_CACHE_ITEMS = 4
 
 # MediaPipe 468/478 landmark indices for EAR, gaze, pose, and mouth expressions
 _RIGHT_EYE_6 = (33, 133, 160, 144, 158, 153)
@@ -108,6 +122,7 @@ class PhotoCullAnalysis(BaseModel):
     has_closed_eye: bool = False
     has_blurry_eye: bool = False
     has_awkward_mouth: bool = False
+    manual_best: bool = False
     burst_group_id: str = "group_1"
     burst_rank: int = 1
     burst_role: BurstRole = "recommended_best"
@@ -337,29 +352,87 @@ def _read_raster_exif_timestamp(path: Path) -> datetime | None:
     return None
 
 
+def _resize_pil_max_edge(im: Image.Image, max_edge: int) -> Image.Image:
+    w, h = im.size
+    if max(w, h) <= max_edge:
+        return im
+    resized = im.copy()
+    resized.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    return resized
+
+
+def _read_bounded_raster_rgb(path: Path, *, max_edge: int = _MAX_CULL_WORK_EDGE) -> Image.Image:
+    """Decode raster images within strict pixel & working-resolution memory budgets."""
+    ensure_heif_registered()
+    try:
+        with Image.open(path) as probe:
+            pw, ph = probe.size
+            if pw * ph > _MAX_SOURCE_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Image dimensions ({pw}x{ph}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
+                )
+            fmt = (probe.format or "").upper()
+            if fmt in {"JPEG", "MPO"} and max(pw, ph) > max_edge:
+                probe.draft("RGB", (max_edge, max_edge))
+                probe.load()
+                converted = _convert_opened_to_srgb(probe.copy())
+                return _resize_pil_max_edge(converted, max_edge)
+            icc = probe.info.get("icc_profile")
+            exif_bytes = probe.info.get("exif")
+            if max(pw, ph) > max_edge:
+                probe.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            else:
+                probe.load()
+            opened = probe.copy()
+            if icc:
+                opened.info["icc_profile"] = icc
+            if exif_bytes:
+                opened.info["exif"] = exif_bytes
+    except Image.DecompressionBombError as exc:
+        raise ValueError("Image pixel dimensions exceed safe decompression budget.") from exc
+    except (OSError, UnidentifiedImageError):
+        opened = _open_with_fallback(path)
+
+    ow, oh = opened.size
+    if ow * oh > _MAX_SOURCE_IMAGE_PIXELS:
+        raise ValueError(
+            f"Image dimensions ({ow}x{oh}) exceed safe culling pixel limit ({_MAX_SOURCE_IMAGE_PIXELS:,} px)."
+        )
+    if max(ow, oh) > max_edge:
+        icc = opened.info.get("icc_profile")
+        exif_bytes = opened.info.get("exif")
+        opened.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+        if icc:
+            opened.info["icc_profile"] = icc
+        if exif_bytes:
+            opened.info["exif"] = exif_bytes
+    return _resize_pil_max_edge(_convert_opened_to_srgb(opened), max_edge)
+
+
 async def _decode_source_for_culling(
     path: Path,
     *,
     darktable: DarktableAdapter | None = None,
+    max_edge: int = _MAX_CULL_WORK_EDGE,
 ) -> tuple[RGBImage, datetime | None]:
-    """Decode any supported image (JPEG/PNG/HEIC/RAW) read-only into full/preview RGB."""
+    """Decode any supported image (JPEG/PNG/HEIC/RAW) read-only into bounded-res RGB."""
     ext = path.suffix.lower()
     if ext in _SUPPORTED_RAW:
         preview, captured = _extract_raw_preview_and_exif(path)
         if preview is not None and max(preview.size) >= 640:
-            return np.asarray(preview, dtype=np.uint8), captured
+            return np.asarray(_resize_pil_max_edge(preview, max_edge), dtype=np.uint8), captured
         if darktable is not None and darktable.discover_cli() is not None:
             with TemporaryDirectory(prefix="portrait-craft-cull-raw-") as tmpdir:
                 out_tif = Path(tmpdir) / f"{path.stem}.tif"
                 developed = await darktable.develop_to_tiff(path, out_tif)
-                img = await asyncio.to_thread(read_srgb, developed)
+                img = await asyncio.to_thread(_read_bounded_raster_rgb, developed, max_edge=max_edge)
                 return np.asarray(img, dtype=np.uint8), captured
         if preview is not None:
-            return np.asarray(preview, dtype=np.uint8), captured
+            return np.asarray(_resize_pil_max_edge(preview, max_edge), dtype=np.uint8), captured
         raise ValueError(f"Unable to decode RAW preview for {path.name}")
 
     captured = await asyncio.to_thread(_read_raster_exif_timestamp, path)
-    img = await asyncio.to_thread(read_srgb, path)
+    img = await asyncio.to_thread(_read_bounded_raster_rgb, path, max_edge=max_edge)
     return np.asarray(img, dtype=np.uint8), captured
 
 
@@ -437,12 +510,42 @@ def _combined_eyes_crop_box(
     return (round(cx0, 5), round(cy0, 5), round(max(0.02, cx1 - cx0), 5), round(max(0.015, cy1 - cy0), 5))
 
 
+def _extract_roi_gray_f32(
+    rgb: RGBImage,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    *,
+    max_edge: int = _ROI_SHARPNESS_MAX_EDGE,
+) -> NDArray[np.float32]:
+    """Convert only a bounded local ROI crop to float32 luma (avoids full-frame allocation)."""
+    h, w = rgb.shape[:2]
+    cx0 = max(0, min(w, x0))
+    cy0 = max(0, min(h, y0))
+    cx1 = max(cx0, min(w, x1))
+    cy1 = max(cy0, min(h, y1))
+    roi = rgb[cy0:cy1, cx0:cx1]
+    rh, rw = roi.shape[:2]
+    if rh <= 0 or rw <= 0:
+        return np.empty((0, 0), dtype=np.float32)
+    max_dim = max(rh, rw)
+    if max_dim > max_edge:
+        scale = max_edge / float(max_dim)
+        roi = cv2.resize(
+            roi,
+            (max(1, round(rw * scale)), max(1, round(rh * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+
 def _compute_pupil_contrast(
-    gray: NDArray[np.float32],
+    rgb: RGBImage,
     landmarks: Landmarks,
     indices: tuple[int, ...],
 ) -> float:
-    h, w = gray.shape[:2]
+    h, w = rgb.shape[:2]
     pts = landmarks[list(indices)]
     x0 = max(0, int(math.floor(float(np.min(pts[:, 0])))))
     x1 = min(w, int(math.ceil(float(np.max(pts[:, 0])))) + 1)
@@ -450,13 +553,19 @@ def _compute_pupil_contrast(
     y1 = min(h, int(math.ceil(float(np.max(pts[:, 1])))) + 1)
     if x1 - x0 < 5 or y1 - y0 < 3:
         return 0.0
-    patch = gray[y0:y1, x0:x1]
     # Expand vertically to compare pupil/eyelid contrast inside socket vs nearby lid skin
     pad_y = max(2, (x1 - x0) // 4)
     sy0 = max(0, y0 - pad_y)
     sy1 = min(h, y1 + pad_y)
-    socket = gray[sy0:sy1, x0:x1]
-    if socket.size < 12 or patch.size < 6:
+    socket = _extract_roi_gray_f32(rgb, x0, sy0, x1, sy1, max_edge=_ROI_SHARPNESS_MAX_EDGE)
+    sh, sw = socket.shape[:2]
+    if sh <= 0 or sw <= 0 or socket.size < 12:
+        return 0.0
+    span_y = max(1, sy1 - sy0)
+    ry0 = max(0, min(sh - 1, int(math.floor((y0 - sy0) * sh / span_y))))
+    ry1 = max(ry0 + 1, min(sh, int(math.ceil((y1 - sy0) * sh / span_y))))
+    patch = socket[ry0:ry1, :]
+    if patch.size < 6:
         return 0.0
     p10 = float(np.percentile(patch, 12))
     p90 = float(np.percentile(socket, 88))
@@ -504,19 +613,19 @@ def _patch_sharpness_score(patch_gray: NDArray[np.float32]) -> float:
 
 
 def _compute_eye_sharpness_from_boxes(
-    full_gray: NDArray[np.float32],
+    rgb: RGBImage,
     left_box: tuple[float, float, float, float],
     right_box: tuple[float, float, float, float],
     yaw_deg: float,
 ) -> float:
-    h, w = full_gray.shape[:2]
+    h, w = rgb.shape[:2]
 
     def crop(box: tuple[float, float, float, float]) -> NDArray[np.float32]:
         x0 = max(0, int(math.floor(box[0] * w)))
         y0 = max(0, int(math.floor(box[1] * h)))
         x1 = min(w, int(math.ceil((box[0] + box[2]) * w)))
         y1 = min(h, int(math.ceil((box[1] + box[3]) * h)))
-        return full_gray[y0:y1, x0:x1]
+        return _extract_roi_gray_f32(rgb, x0, y0, x1, y1, max_edge=_ROI_SHARPNESS_MAX_EDGE)
 
     s_left = _patch_sharpness_score(crop(left_box))
     s_right = _patch_sharpness_score(crop(right_box))
@@ -526,14 +635,15 @@ def _compute_eye_sharpness_from_boxes(
     return round(0.60 * max(s_left, s_right) + 0.40 * min(s_left, s_right), 1)
 
 
-def _compute_center_subject_sharpness(full_gray: NDArray[np.float32]) -> float:
-    """Fallback sharpness on the central subject region when no faces are detected."""
-    h, w = full_gray.shape[:2]
+def _compute_center_subject_sharpness_and_luma(rgb: RGBImage) -> tuple[float, float]:
+    """Bounded fallback sharpness and mean luma on central subject region when no faces exist."""
+    h, w = rgb.shape[:2]
     y0, y1 = int(h * 0.22), int(h * 0.78)
     x0, x1 = int(w * 0.22), int(w * 0.78)
-    roi = full_gray[y0:y1, x0:x1]
+    roi = _extract_roi_gray_f32(rgb, x0, y0, x1, y1, max_edge=_CENTER_FALLBACK_MAX_EDGE)
     if roi.size < 64:
-        return 50.0
+        return 50.0, 128.0
+    mean_luma = float(np.mean(roi))
     # Divide into 3x3 blocks and take top-3 sharpest blocks (ignores bokeh corners)
     blocks: list[float] = []
     bh, bw = max(16, roi.shape[0] // 3), max(16, roi.shape[1] // 3)
@@ -543,10 +653,10 @@ def _compute_center_subject_sharpness(full_gray: NDArray[np.float32]) -> float:
             if patch.shape[0] >= 12 and patch.shape[1] >= 12:
                 blocks.append(_patch_sharpness_score(patch))
     if not blocks:
-        return _patch_sharpness_score(roi)
+        return _patch_sharpness_score(roi), mean_luma
     blocks.sort(reverse=True)
     top = blocks[: max(1, min(3, len(blocks)))]
-    return round(float(sum(top) / len(top)), 1)
+    return round(float(sum(top) / len(top)), 1), mean_luma
 
 
 def _compute_expression_and_gaze(
@@ -622,19 +732,26 @@ def _compute_expression_and_gaze(
     return smile_score, mouth_open_ratio, awkward_mouth, gaze_score
 
 
-def _compute_face_exposure_and_clipping(
-    rgb: RGBImage,
-    face: AnalyzedFace,
+def _compute_face_exposure_and_clipping_from_det(
+    det_rgb: RGBImage,
+    det_face: AnalyzedFace,
 ) -> tuple[float, float, bool]:
-    h, w = rgb.shape[:2]
-    x0, y0, x1, y1 = face.bounds
-    skin_mask = face.skin_mask[y0:y1, x0:x1] > 96
-    face_rgb = rgb[y0:y1, x0:x1]
-    if np.any(skin_mask):
-        pixels = face_rgb[skin_mask]
+    dh, dw = det_rgb.shape[:2]
+    x0 = max(0, min(dw, det_face.bounds[0]))
+    y0 = max(0, min(dh, det_face.bounds[1]))
+    x1 = max(x0, min(dw, det_face.bounds[2]))
+    y1 = max(y0, min(dh, det_face.bounds[3]))
+    face_rgb = det_rgb[y0:y1, x0:x1]
+    skin_patch = det_face.skin_mask[y0:y1, x0:x1]
+    if skin_patch.shape[:2] == face_rgb.shape[:2] and face_rgb.size > 0:
+        skin_mask = skin_patch > 96
+        pixels = face_rgb[skin_mask] if np.any(skin_mask) else face_rgb.reshape(-1, 3)
     elif face_rgb.size > 0:
         pixels = face_rgb.reshape(-1, 3)
     else:
+        return 0.0, 0.0, False
+
+    if pixels.size == 0:
         return 0.0, 0.0, False
 
     max_ch = np.max(pixels, axis=1)
@@ -642,15 +759,28 @@ def _compute_face_exposure_and_clipping(
     over_ratio = float(np.mean((max_ch >= 251) | (luma >= 245)))
     under_ratio = float(np.mean(luma <= 26))
 
-    oval = face.landmarks[list(FACE_OVAL)]
-    margin = max(2.0, min(w, h) * 0.008)
+    oval = det_face.landmarks[list(FACE_OVAL)]
+    margin = max(2.0, min(dw, dh) * 0.008)
     edge_clipped = bool(
         float(np.min(oval[:, 0])) <= margin
         or float(np.min(oval[:, 1])) <= margin
-        or float(np.max(oval[:, 0])) >= w - 1 - margin
-        or float(np.max(oval[:, 1])) >= h - 1 - margin
+        or float(np.max(oval[:, 0])) >= dw - 1 - margin
+        or float(np.max(oval[:, 1])) >= dh - 1 - margin
     )
     return round(over_ratio, 3), round(under_ratio, 3), edge_clipped
+
+
+def _resize_rgb_max_edge(rgb: RGBImage, max_edge: int) -> RGBImage:
+    h, w = rgb.shape[:2]
+    max_side = max(h, w)
+    if max_side <= max_edge:
+        return rgb
+    scale = max_edge / float(max_side)
+    return cv2.resize(
+        rgb,
+        (max(1, round(w * scale)), max(1, round(h * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
 
 
 def analyze_photo_array(
@@ -662,54 +792,51 @@ def analyze_photo_array(
     is_raw: bool = False,
     cached: bool = False,
 ) -> tuple[PhotoCullAnalysis, _VisualSignature]:
-    """Analyze one decoded image for eye openness, eye-targeted focus, expression, and burst sig."""
+    """Analyze one decoded image using bounded detection views and local eye ROIs."""
     t0 = time.perf_counter()
     h, w = rgb.shape[:2]
 
-    # Run 478-landmark detection on a fast 1600px view; fallback to full analyzer only if 0 faces
-    max_side = max(h, w)
-    if max_side > 1600:
-        scale = 1600.0 / float(max_side)
-        small = cv2.resize(
-            rgb,
-            (max(1, round(w * scale)), max(1, round(h * scale))),
-            interpolation=cv2.INTER_AREA,
+    # Always run 478-landmark detection on bounded downsampled views (<=1600px, retry <=2400px)
+    # Never resize per-face skin masks back to full native (w, h) or allocate full-frame float32 gray.
+    det_img = _resize_rgb_max_edge(rgb, _CULL_DETECTION_MAX_EDGE)
+    det_faces = face_analyzer.analyze(det_img)
+    need_retry = (
+        max(h, w) > _CULL_DETECTION_MAX_EDGE
+        and (
+            not det_faces
+            or max((f.bounds[2] - f.bounds[0]) / float(max(1, det_img.shape[1])) for f in det_faces) < 0.11
         )
-        faces_small = face_analyzer.analyze(small)
-        if faces_small:
-            # Map landmarks & bounds back to native resolution
-            inv = np.array([w / float(small.shape[1]), h / float(small.shape[0])], dtype=np.float32)
-            # Check if faces are very small (< 11% image width) -> rescan full image for tiny group faces
-            max_fw = max((f.bounds[2] - f.bounds[0]) / float(small.shape[1]) for f in faces_small)
-            if max_fw < 0.11:
-                analyzed_faces = face_analyzer.analyze(rgb)
-            else:
-                analyzed_faces = []
-                for f in faces_small:
-                    lm = f.landmarks * inv
-                    bx0 = max(0, int(round(f.bounds[0] * inv[0])))
-                    by0 = max(0, int(round(f.bounds[1] * inv[1])))
-                    bx1 = min(w, int(round(f.bounds[2] * inv[0])))
-                    by1 = min(h, int(round(f.bounds[3] * inv[1])))
-                    mask = cv2.resize(f.skin_mask, (w, h), interpolation=cv2.INTER_LINEAR)
-                    analyzed_faces.append(AnalyzedFace(landmarks=lm, skin_mask=mask, bounds=(bx0, by0, bx1, by1)))
-        else:
-            analyzed_faces = face_analyzer.analyze(rgb)
-    else:
-        analyzed_faces = face_analyzer.analyze(rgb)
+    )
+    if need_retry:
+        retry_img = _resize_rgb_max_edge(rgb, _CULL_TINY_FACE_MAX_EDGE)
+        retry_faces = face_analyzer.analyze(retry_img)
+        if retry_faces or not det_faces:
+            det_img = retry_img
+            det_faces = retry_faces
+
+    dh, dw = det_img.shape[:2]
+    inv = np.array([w / float(max(1, dw)), h / float(max(1, dh))], dtype=np.float32)
+
+    prepared_faces: list[tuple[Landmarks, tuple[int, int, int, int], AnalyzedFace]] = []
+    for f in det_faces:
+        lm_native = f.landmarks * inv
+        bx0 = max(0, int(round(f.bounds[0] * inv[0])))
+        by0 = max(0, int(round(f.bounds[1] * inv[1])))
+        bx1 = min(w, int(round(f.bounds[2] * inv[0])))
+        by1 = min(h, int(round(f.bounds[3] * inv[1])))
+        prepared_faces.append((lm_native, (bx0, by0, bx1, by1), f))
 
     # Sort faces left-to-right (and largest first if nearly aligned) for deterministic labeling
-    analyzed_faces.sort(key=lambda f: (round((f.bounds[0] + f.bounds[2]) * 0.5 / max(1, w), 2), -(f.bounds[2] - f.bounds[0])))
-
-    full_gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    prepared_faces.sort(
+        key=lambda item: (round((item[1][0] + item[1][2]) * 0.5 / max(1, w), 2), -(item[1][2] - item[1][0]))
+    )
 
     face_metrics: list[FaceCullMetrics] = []
     closed_faces: list[int] = []
     blurry_faces: list[int] = []
     awkward_faces: list[int] = []
 
-    for idx, face in enumerate(analyzed_faces):
-        lm = face.landmarks
+    for idx, (lm, face_bounds, det_face) in enumerate(prepared_faces):
         yaw_deg, pitch_deg = _estimate_head_pose(lm)
         cos_yaw = max(0.55, math.cos(math.radians(min(55.0, abs(yaw_deg)))))
 
@@ -727,15 +854,15 @@ def analyze_photo_array(
         else:
             ear_effective = round(0.5 * (ear_right + ear_left), 3)
 
-        c_right = _compute_pupil_contrast(full_gray, lm, _RIGHT_EYE_RING)
-        c_left = _compute_pupil_contrast(full_gray, lm, _LEFT_EYE_RING)
+        c_right = _compute_pupil_contrast(rgb, lm, _RIGHT_EYE_RING)
+        c_left = _compute_pupil_contrast(rgb, lm, _LEFT_EYE_RING)
         pupil_contrast = round(0.5 * (c_right + c_left), 3)
 
         left_box = _eye_bbox_norm(lm, _LEFT_EYE_RING, w, h)
         right_box = _eye_bbox_norm(lm, _RIGHT_EYE_RING, w, h)
         eye_crop_box = _combined_eyes_crop_box(left_box, right_box)
 
-        eye_sharpness = _compute_eye_sharpness_from_boxes(full_gray, left_box, right_box, yaw_deg)
+        eye_sharpness = _compute_eye_sharpness_from_boxes(rgb, left_box, right_box, yaw_deg)
         if eye_sharpness >= 58.0:
             focus_status: FocusStatus = "sharp"
         elif eye_sharpness >= 36.0:
@@ -759,7 +886,9 @@ def analyze_photo_array(
             eye_status = "open"
 
         _, _, _, gaze_score = _compute_expression_and_gaze(lm, yaw_deg, eye_status)
-        over_ratio, under_ratio, edge_clipped = _compute_face_exposure_and_clipping(rgb, face)
+        over_ratio, under_ratio, edge_clipped = _compute_face_exposure_and_clipping_from_det(
+            det_img, det_face
+        )
 
         # Face sub-scores
         if eye_status == "open":
@@ -810,7 +939,7 @@ def analyze_photo_array(
         if edge_clipped:
             issues.append("构图截断")
 
-        fx0, fy0, fx1, fy1 = face.bounds
+        fx0, fy0, fx1, fy1 = face_bounds
         face_box = [
             round(_clamp01(fx0 / max(1, w)), 5),
             round(_clamp01(fy0 / max(1, h)), 5),
@@ -886,10 +1015,9 @@ def analyze_photo_array(
         ]
         exposure_comp_score = _clamp100(sum(expo_vals) / len(expo_vals))
     else:
-        focus_score = _compute_center_subject_sharpness(full_gray)
+        focus_score, luma = _compute_center_subject_sharpness_and_luma(rgb)
         eye_open_score = 72.0
         expression_score = 68.0
-        luma = np.mean(full_gray)
         exposure_comp_score = _clamp100(92.0 - abs(luma - 128.0) * 0.35)
 
     overall = (
@@ -1241,7 +1369,11 @@ def compute_apply_decisions(
         new_flag: Literal["none", "keep", "reject"] = "none"
         new_rating = item.recommended_rating
 
-        if strategy == "best_per_burst":
+        if item.manual_best:
+            # Unconditionally honor photographer's explicit "set as group champion" choice
+            new_flag = "keep"
+            new_rating = max(4, item.recommended_rating)
+        elif strategy == "best_per_burst":
             if item.burst_role == "recommended_best" and not item.has_closed_eye:
                 new_flag = "keep"
             elif item.burst_role == "reject_candidate":
@@ -1619,12 +1751,16 @@ class SmartCullService:
                 self._crop_source_cache.move_to_end(src_key)
 
         if source_img is None:
-            rgb, _ = await _decode_source_for_culling(resolved, darktable=self.darktable)
+            rgb, _ = await _decode_source_for_culling(
+                resolved,
+                darktable=self.darktable,
+                max_edge=_MAX_CULL_WORK_EDGE,
+            )
             source_img = Image.fromarray(rgb, mode="RGB")
             with self._cache_lock:
                 self._crop_source_cache[src_key] = source_img
                 self._crop_source_cache.move_to_end(src_key)
-                while len(self._crop_source_cache) > 6:
+                while len(self._crop_source_cache) > _MAX_CROP_SOURCE_CACHE_ITEMS:
                     self._crop_source_cache.popitem(last=False)
 
         img_w, img_h = source_img.size

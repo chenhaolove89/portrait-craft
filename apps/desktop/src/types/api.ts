@@ -561,6 +561,7 @@ export interface PhotoCullAnalysis {
   has_closed_eye: boolean;
   has_blurry_eye: boolean;
   has_awkward_mouth: boolean;
+  manual_best?: boolean;
   burst_group_id: string;
   burst_rank: number;
   burst_role: BurstRole;

@@ -604,3 +604,143 @@ def test_culling_analyze_blocks_symlink_escape_inside_allowed_folder(
     finally:
         mp.undo()
 
+
+def test_manual_best_overrides_closed_eye_and_strict_strategies() -> None:
+    from portrait_craft.culling.ai_cull import CullingDecisionSnapshot, PhotoCullAnalysis
+
+    forced_blink_champ = PhotoCullAnalysis(
+        path="manual_champ_blink.jpg",
+        filename="manual_champ_blink.jpg",
+        overall_score=46.0,
+        eye_open_score=14.0,
+        focus_score=82.0,
+        expression_score=74.0,
+        exposure_composition_score=88.0,
+        face_count=1,
+        closed_eye_faces=[0],
+        has_closed_eye=True,
+        has_blurry_eye=True,
+        manual_best=True,
+        burst_group_id="g1",
+        burst_rank=1,
+        burst_role="recommended_best",
+        recommended_flag="keep",
+        recommended_rating=3,
+    )
+    demoted_healthy = PhotoCullAnalysis(
+        path="demoted_healthy.jpg",
+        filename="demoted_healthy.jpg",
+        overall_score=86.0,
+        eye_open_score=94.0,
+        focus_score=88.0,
+        expression_score=84.0,
+        exposure_composition_score=90.0,
+        face_count=1,
+        has_closed_eye=False,
+        manual_best=False,
+        burst_group_id="g1",
+        burst_rank=2,
+        burst_role="backup",
+        recommended_flag="none",
+        recommended_rating=4,
+    )
+
+    for strategy in ("best_per_burst", "strict", "balanced", "keep_above_score", "reject_blinks_and_blur"):
+        res = compute_apply_decisions(
+            [forced_blink_champ, demoted_healthy],
+            strategy=strategy,  # type: ignore[arg-type]
+            current_culling={
+                "manual_champ_blink.jpg": CullingDecisionSnapshot(flag="none", rating=0),
+                "demoted_healthy.jpg": CullingDecisionSnapshot(flag="none", rating=0),
+            },
+            score_threshold=85.0,
+            overwrite_manual=False,
+        )
+        assert res.updated["manual_champ_blink.jpg"].flag == "keep", strategy
+        assert res.updated["manual_champ_blink.jpg"].rating >= 4, strategy
+        assert res.kept_count >= 1
+
+
+def test_culling_high_res_multi_face_bounded_memory_and_decode_budget(tmp_path: Path) -> None:
+    import tracemalloc
+
+    import pytest
+
+    from portrait_craft.culling import ai_cull
+
+    # Construct an ~80MP frame (10000 x 8000) with 8 tiny group faces (<11% width each)
+    h, w = 8000, 10000
+    rgb = np.full((h, w, 3), 120, dtype=np.uint8)
+
+    class _Group8TinyFaceAnalyzer(FaceAnalyzer):
+        def __init__(self) -> None:
+            self.seen_shapes: list[tuple[int, int]] = []
+
+        def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+            ih, iw = image.shape[:2]
+            self.seen_shapes.append((iw, ih))
+            faces: list[AnalyzedFace] = []
+            for idx in range(8):
+                cx = 0.08 + idx * 0.12
+                spec = _SyntheticFaceSpec(cx, 0.48, 0.08, 0.18, eye_open_ratio=0.33, smile_lift=0.05)
+                lm = _build_478_landmarks(iw, ih, spec)
+                mask = np.zeros((ih, iw), dtype=np.uint8)
+                x0 = max(0, int((cx - 0.04) * iw))
+                y0 = max(0, int((0.48 - 0.09) * ih))
+                x1 = min(iw, int((cx + 0.04) * iw))
+                y1 = min(ih, int((0.48 + 0.09) * ih))
+                mask[y0:y1, x0:x1] = 255
+                faces.append(AnalyzedFace(landmarks=lm, skin_mask=mask, bounds=(x0, y0, x1, y1)))
+            return faces
+
+    analyzer = _Group8TinyFaceAnalyzer()
+    orig_resize = ai_cull.cv2.resize
+    orig_cvt_color = ai_cull.cv2.cvtColor
+    max_resize_dst_pixels = 0
+    max_cvt_pixels = 0
+
+    def spy_resize(src: np.ndarray, dsize: tuple[int, int], *args: object, **kwargs: object) -> np.ndarray:
+        nonlocal max_resize_dst_pixels
+        max_resize_dst_pixels = max(max_resize_dst_pixels, int(dsize[0]) * int(dsize[1]))
+        return orig_resize(src, dsize, *args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_cvt_color(src: np.ndarray, code: int, *args: object, **kwargs: object) -> np.ndarray:
+        nonlocal max_cvt_pixels
+        sh, sw = src.shape[:2]
+        max_cvt_pixels = max(max_cvt_pixels, sh * sw)
+        return orig_cvt_color(src, code, *args, **kwargs)  # type: ignore[arg-type]
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(ai_cull.cv2, "resize", spy_resize)
+    mp.setattr(ai_cull.cv2, "cvtColor", spy_cvt_color)
+    tracemalloc.start()
+    try:
+        analysis, _sig = analyze_photo_array("group_80mp.jpg", rgb, analyzer)
+        _current, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        mp.undo()
+
+    assert analysis.face_count == 8
+    # Detector never runs on >2400px view even when tiny faces trigger the high-res retry pass
+    assert all(max(sw, sh) <= 2400 for sw, sh in analyzer.seen_shapes)
+    # Never resizes skin_mask back to 80MP (w, h) or runs cvtColor on an 80MP full frame
+    assert max_resize_dst_pixels <= 2400 * 2400
+    assert max_cvt_pixels <= 2400 * 2400
+    # Extra working heap during 80MP 8-face analysis stays strictly bounded (far below >1.1 GiB OOM)
+    assert peak_bytes < 96 * 1024 * 1024
+
+    # Raster decode caps oversized images to bounded working edge and rejects bomb-scale dimensions
+    big_jpg = tmp_path / "oversized_5000px.jpg"
+    Image.new("RGB", (5000, 3200), (140, 130, 120)).save(big_jpg, quality=80)
+    decoded = ai_cull._read_bounded_raster_rgb(big_jpg, max_edge=2048)
+    assert max(decoded.size) <= 2048
+
+    mp2 = pytest.MonkeyPatch()
+    mp2.setattr(ai_cull, "_MAX_SOURCE_IMAGE_PIXELS", 4_000_000)
+    try:
+        with pytest.raises(ValueError, match="safe culling pixel limit"):
+            ai_cull._read_bounded_raster_rgb(big_jpg)
+    finally:
+        mp2.undo()
+

@@ -48,6 +48,7 @@ import {
   getCulling,
   loadCulling,
   mergePathsIntoBurstGroup,
+  mergeUndoSnapshot,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
   storeCulling,
@@ -969,7 +970,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [aiAnalyzing, images, previewSource]);
 
   const handleApplyAiStrategy = useCallback(async () => {
-    const activeAnalyses = Object.values(aiByPath).filter((p) => !dismissedAiPaths.has(p.path));
+    const activeAnalyses = Object.values(aiByPath).filter((p) => p.manual_best || !dismissedAiPaths.has(p.path));
     if (!activeAnalyses.length) {
       setEditorFeedback("当前没有可应用 AI 策略的照片（已取消 AI 推荐标签的照片将保持人工判断）。");
       return;
@@ -984,7 +985,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         scoreThreshold: aiStrategy === "keep_above_score" ? 80 : 75,
         overwriteManual: false,
       });
-      setAiUndoSnapshot(applied.previous_snapshot);
+      setAiUndoSnapshot((current) => mergeUndoSnapshot(current, applied.previous_snapshot));
+      if (applied.applied_count === 0) {
+        setEditorFeedback("当前所有可应用照片均已有标记，未覆盖现有结果（保留原“撤销 AI 标记”记录）。");
+        return;
+      }
       setCulling((current) => applyAiDecisions(current, applied.updated));
       setEditorFeedback(
         `已采纳 AI 策略：保留 ${applied.kept_count} 张 · 淘汰 ${applied.rejected_count} 张（已自动保留您的手工标记，可点击“撤销 AI 标记”还原）`,
@@ -995,10 +1000,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [aiByPath, aiStrategy, culling, dismissedAiPaths]);
 
   const handleSetManualBest = useCallback((groupId: string, path: string) => {
-    setManualOverrides((cur) => ({
-      ...cur,
-      forcedBestByGroup: { ...cur.forcedBestByGroup, [groupId]: path },
-    }));
+    setManualOverrides((cur) => {
+      const nextDismissed = { ...cur.dismissedAiPaths };
+      delete nextDismissed[path];
+      return {
+        ...cur,
+        dismissedAiPaths: nextDismissed,
+        forcedBestByGroup: { ...cur.forcedBestByGroup, [groupId]: path },
+      };
+    });
     const name = path.split(/[\\/]/).pop() ?? path;
     setEditorFeedback(`已手工将 ${name} 设为组内最佳。`);
   }, []);

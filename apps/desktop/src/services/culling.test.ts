@@ -8,6 +8,7 @@ import {
   getCulling,
   loadCulling,
   mergePathsIntoBurstGroup,
+  mergeUndoSnapshot,
   resolveBurstCompareCandidates,
   restoreCullingSnapshot,
   splitPathFromBurstGroup,
@@ -293,5 +294,99 @@ describe("photo culling", () => {
 
     const split = splitPathFromBurstGroup(libImgs, merged, baseAi, third);
     expect(split.every((g) => g.photo_paths.length === 1)).toBe(true);
+  });
+
+  it("propagates manual_best flag, slides 4-slot compare window to active photo, and preserves undo snapshot on repeat apply", () => {
+    const baseGroups: BurstGroup[] = [
+      {
+        group_id: "burst_long",
+        label: "6张连拍组",
+        photo_paths: ["p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "p5.jpg", "p6.jpg"],
+        best_path: "p1.jpg",
+        backup_paths: ["p2.jpg", "p3.jpg", "p4.jpg", "p5.jpg"],
+        reject_paths: ["p6.jpg"],
+        reason: "AI 冠军",
+        avg_score: 80,
+        is_burst: true,
+      },
+    ];
+    const mkAnalysis = (path: string, hasClosed = false): PhotoCullAnalysis => ({
+      path,
+      filename: path,
+      is_raw: false,
+      width: 1200,
+      height: 800,
+      captured_at: null,
+      overall_score: hasClosed ? 42 : 85,
+      eye_open_score: hasClosed ? 10 : 92,
+      focus_score: 86,
+      expression_score: 82,
+      exposure_composition_score: 88,
+      face_count: 1,
+      closed_eye_faces: hasClosed ? [0] : [],
+      blurry_eye_faces: [],
+      awkward_mouth_faces: [],
+      has_closed_eye: hasClosed,
+      has_blurry_eye: false,
+      has_awkward_mouth: false,
+      burst_group_id: "burst_long",
+      burst_rank: hasClosed ? 6 : 1,
+      burst_role: hasClosed ? "reject_candidate" : (path === "p1.jpg" ? "recommended_best" : "backup"),
+      recommended_flag: path === "p1.jpg" ? "keep" : (hasClosed ? "reject" : "none"),
+      recommended_rating: path === "p1.jpg" ? 5 : 3,
+      recommendation_reason: "",
+      tags: [],
+      faces: [],
+      cached: false,
+      duration_ms: 4,
+    });
+    const longImages = ["p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg", "p5.jpg", "p6.jpg"].map((path) => ({ path, filename: path }));
+    const longAi: Record<string, PhotoCullAnalysis> = {
+      "p1.jpg": mkAnalysis("p1.jpg", false),
+      "p2.jpg": mkAnalysis("p2.jpg", false),
+      "p3.jpg": mkAnalysis("p3.jpg", false),
+      "p4.jpg": mkAnalysis("p4.jpg", false),
+      "p5.jpg": mkAnalysis("p5.jpg", false),
+      "p6.jpg": mkAnalysis("p6.jpg", true),
+    };
+
+    // 1. Forced manual best on a blink photo carries manual_best=true and demotes others cleanly
+    const overridden = buildEffectiveCullView(longImages, baseGroups, longAi, {
+      ...EMPTY_MANUAL_OVERRIDES,
+      forcedBestByGroup: { burst_long: "p6.jpg" },
+    });
+    expect(overridden.aiByPath["p6.jpg"].manual_best).toBe(true);
+    expect(overridden.aiByPath["p6.jpg"].burst_role).toBe("recommended_best");
+    expect(overridden.aiByPath["p1.jpg"].manual_best).toBe(false);
+    expect(overridden.aiByPath["p1.jpg"].burst_role).toBe("backup");
+
+    // 2. Compare window always includes active 5th / 6th photo when burst > 4 shots
+    expect(
+      resolveBurstCompareCandidates(longImages, "p2.jpg", overridden.groups, overridden.aiByPath, 4).map((x) => x.path),
+    ).toEqual(["p1.jpg", "p2.jpg", "p3.jpg", "p4.jpg"]);
+    expect(
+      resolveBurstCompareCandidates(longImages, "p5.jpg", overridden.groups, overridden.aiByPath, 4).map((x) => x.path),
+    ).toEqual(["p2.jpg", "p3.jpg", "p4.jpg", "p5.jpg"]);
+    expect(
+      resolveBurstCompareCandidates(longImages, "p6.jpg", overridden.groups, overridden.aiByPath, 4).map((x) => x.path),
+    ).toEqual(["p3.jpg", "p4.jpg", "p5.jpg", "p6.jpg"]);
+
+    // 3. Repeated or incremental AI apply never wipes or overwrites original undo snapshot
+    const snap1 = mergeUndoSnapshot(null, {
+      "p1.jpg": { flag: "none", rating: 0 },
+      "p2.jpg": { flag: "none", rating: 0 },
+    });
+    const snapRepeatEmpty = mergeUndoSnapshot(snap1, {});
+    expect(snapRepeatEmpty).toEqual(snap1);
+
+    const snapIncremental = mergeUndoSnapshot(snapRepeatEmpty, {
+      "p1.jpg": { flag: "keep", rating: 5 },
+      "p3.jpg": { flag: "none", rating: 2 },
+    });
+    expect(snapIncremental).toEqual({
+      "p1.jpg": { flag: "none", rating: 0 },
+      "p2.jpg": { flag: "none", rating: 0 },
+      "p3.jpg": { flag: "none", rating: 2 },
+    });
   });
 });
