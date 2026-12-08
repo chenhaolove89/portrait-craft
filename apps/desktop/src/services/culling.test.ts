@@ -478,5 +478,57 @@ describe("photo culling", () => {
     expect(prunedView.groups[0].best_path).toBe("p3.jpg");
     expect(prunedView.aiByPath["p3.jpg"].burst_role).toBe("recommended_best");
     expect(prunedView.aiByPath["p3.jpg"].recommended_flag).toBe("keep");
+
+    // 9. Splitting or moving a burst's champion out re-ranks healthy replacement over closed-eye photo
+    const abcImages = [
+      { path: "a_champ.jpg", filename: "a_champ.jpg" },
+      { path: "b_blink.jpg", filename: "b_blink.jpg" },
+      { path: "c_backup.jpg", filename: "c_backup.jpg" },
+      { path: "d_other.jpg", filename: "d_other.jpg" },
+    ];
+    const abcGroups: BurstGroup[] = [
+      {
+        group_id: "g_abc",
+        label: "3张连拍",
+        photo_paths: ["a_champ.jpg", "b_blink.jpg", "c_backup.jpg"],
+        best_path: "a_champ.jpg",
+        backup_paths: ["c_backup.jpg"],
+        reject_paths: ["b_blink.jpg"],
+        reason: "",
+        avg_score: 72,
+        is_burst: true,
+      },
+      {
+        group_id: "g_d",
+        label: "单拍",
+        photo_paths: ["d_other.jpg"],
+        best_path: "d_other.jpg",
+        backup_paths: [],
+        reject_paths: [],
+        reason: "",
+        avg_score: 78,
+        is_burst: false,
+      },
+    ];
+    const abcAi: Record<string, PhotoCullAnalysis> = {
+      "a_champ.jpg": { ...mkAnalysis("a_champ.jpg", false), overall_score: 92, burst_group_id: "g_abc", burst_role: "recommended_best", recommended_flag: "keep" },
+      "b_blink.jpg": { ...mkAnalysis("b_blink.jpg", true), overall_score: 48, burst_group_id: "g_abc", burst_role: "reject_candidate", recommended_flag: "reject" },
+      "c_backup.jpg": { ...mkAnalysis("c_backup.jpg", false), overall_score: 84, burst_group_id: "g_abc", burst_role: "backup", recommended_flag: "none" },
+      "d_other.jpg": { ...mkAnalysis("d_other.jpg", false), overall_score: 78, burst_group_id: "g_d", burst_role: "recommended_best", recommended_flag: "keep" },
+    };
+
+    const afterSplitChamp = splitPathFromBurstGroup(abcImages, abcGroups, abcAi, "a_champ.jpg");
+    const splitView = buildEffectiveCullView(abcImages, abcGroups, abcAi, {
+      ...EMPTY_MANUAL_OVERRIDES,
+      customGroups: afterSplitChamp,
+    });
+    const remainingBurst = splitView.groups.find((g) => g.group_id === "g_abc");
+    expect(remainingBurst?.best_path).toBe("c_backup.jpg");
+    expect(splitView.aiByPath["c_backup.jpg"].burst_role).toBe("recommended_best");
+    expect(splitView.aiByPath["b_blink.jpg"].burst_role).toBe("reject_candidate");
+
+    const afterMoveChamp = mergePathsIntoBurstGroup(abcImages, abcGroups, abcAi, new Set(["a_champ.jpg", "d_other.jpg"]));
+    const movedLeftover = afterMoveChamp.find((g) => g.group_id === "g_abc");
+    expect(movedLeftover?.best_path).toBe("c_backup.jpg");
   });
 });

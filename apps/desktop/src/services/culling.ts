@@ -367,6 +367,24 @@ function makeManualAnalysisPlaceholder(path: string, groupId: string, rank: numb
   };
 }
 
+function pickBestPhotoPath(
+  photoPaths: readonly string[],
+  aiByPath: Record<string, PhotoCullAnalysis>,
+  dismissedPaths?: ReadonlySet<string>,
+): string {
+  const rankTier = (p: string): number => {
+    if (dismissedPaths?.has(p)) return 0;
+    const entry = aiByPath[p];
+    if (!entry) return 1;
+    return !entry.has_closed_eye && !entry.has_blurry_eye ? 2 : 0;
+  };
+  return [...photoPaths].sort((a, b) => {
+    const tierDiff = rankTier(b) - rankTier(a);
+    if (tierDiff !== 0) return tierDiff;
+    return (aiByPath[b]?.overall_score ?? 0) - (aiByPath[a]?.overall_score ?? 0);
+  })[0];
+}
+
 export function buildEffectiveCullView(
   images: readonly { path: string; filename: string }[],
   baseGroups: readonly BurstGroup[],
@@ -418,19 +436,11 @@ export function buildEffectiveCullView(
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
     const forced = overrides.forcedBestByGroup[group.group_id];
     const originalBestVisible = group.photo_paths.includes(group.best_path);
-    const pickVisibleHealthyBest = (): string => {
-      const sortedVisible = [...group.photo_paths].sort(
-        (a, b) => (nextAiByPath[b]?.overall_score ?? 0) - (nextAiByPath[a]?.overall_score ?? 0),
-      );
-      const healthy = sortedVisible.find((p) => {
-        const entry = nextAiByPath[p];
-        return entry && !dismissedPaths.has(p) && !entry.has_closed_eye && !entry.has_blurry_eye;
-      });
-      return healthy ?? sortedVisible[0];
-    };
     const bestPath = forced && group.photo_paths.includes(forced)
       ? forced
-      : (originalBestVisible ? group.best_path : pickVisibleHealthyBest());
+      : (originalBestVisible
+        ? group.best_path
+        : pickBestPhotoPath(group.photo_paths, nextAiByPath, dismissedPaths));
     const isManualBest = Boolean(forced && group.photo_paths.includes(forced));
     const needsChampionReconcile = Boolean(overrides.customGroups || !originalBestVisible);
     if (isManualBest) {
@@ -576,7 +586,7 @@ export function mergePathsIntoBurstGroup(
   for (const g of base) {
     const kept = g.photo_paths.filter((p) => !selectedSet.has(p));
     if (!kept.length) continue;
-    const best = kept.includes(g.best_path) ? g.best_path : kept[0];
+    const best = kept.includes(g.best_path) ? g.best_path : pickBestPhotoPath(kept, aiByPath);
     remainingGroups.push({
       ...g,
       photo_paths: kept,
@@ -586,14 +596,7 @@ export function mergePathsIntoBurstGroup(
     });
   }
 
-  const bestCandidate = [...orderedSelected].sort((a, b) => {
-    const aa = aiByPath[a];
-    const bb = aiByPath[b];
-    const okA = aa && !aa.has_closed_eye && !aa.has_blurry_eye ? 1 : 0;
-    const okB = bb && !bb.has_closed_eye && !bb.has_blurry_eye ? 1 : 0;
-    if (okB !== okA) return okB - okA;
-    return (bb?.overall_score ?? 0) - (aa?.overall_score ?? 0);
-  })[0];
+  const bestCandidate = pickBestPhotoPath(orderedSelected, aiByPath);
   const avgScore = orderedSelected.reduce((acc, p) => acc + (aiByPath[p]?.overall_score ?? 75), 0)
     / orderedSelected.length;
   const newGroup: BurstGroup = {
@@ -630,7 +633,7 @@ export function splitPathFromBurstGroup(
       continue;
     }
     const rest = g.photo_paths.filter((p) => p !== targetPath);
-    const restBest = rest.includes(g.best_path) ? g.best_path : rest[0];
+    const restBest = rest.includes(g.best_path) ? g.best_path : pickBestPhotoPath(rest, aiByPath);
     result.push({
       ...g,
       photo_paths: rest,
