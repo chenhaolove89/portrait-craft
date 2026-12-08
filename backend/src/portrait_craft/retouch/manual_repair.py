@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -21,10 +22,18 @@ FloatImage = NDArray[np.float32]
 CloneSampleProvider = Callable[[Bounds, int], FloatImage]
 
 
-def _heal_context(bounds: Bounds) -> tuple[int, float]:
+def _heal_context(
+    bounds: Bounds,
+    *,
+    engine_mode: Literal["auto", "ai", "cv"] = "auto",
+    ai_available: bool = False,
+) -> tuple[int, float]:
     stroke_span = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
     inpaint_radius = float(np.clip(stroke_span * 0.28, 3.0, 14.0))
-    context = max(10, min(32, int(round(inpaint_radius * 2.2))))
+    if (engine_mode == "ai" or (engine_mode == "auto" and stroke_span >= 36)) and ai_available:
+        context = max(48, min(220, int(round(stroke_span * 1.65))))
+    else:
+        context = max(10, min(32, int(round(inpaint_radius * 2.2))))
     return context, inpaint_radius
 
 
@@ -35,13 +44,15 @@ def _heal(
     flow: float,
     *,
     inpainter: OptionalOnnxLamaInpainter | None = None,
+    engine_mode: Literal["auto", "ai", "cv"] = "auto",
 ) -> None:
     left, top, right, bottom = bounds
     hole = (alpha >= 0.20).astype(np.uint8)
     if not np.any(hole):
         return
     height, width = rgb.shape[:2]
-    context, inpaint_radius = _heal_context(bounds)
+    ai_ready = inpainter is not None and inpainter.available
+    context, inpaint_radius = _heal_context(bounds, engine_mode=engine_mode, ai_available=ai_ready)
     x0, y0 = max(0, left - context), max(0, top - context)
     x1, y1 = min(width, right + context), min(height, bottom + context)
     patch = rgb[y0:y1, x0:x1]
@@ -53,7 +64,7 @@ def _heal(
         return
     pixels = np.rint(patch * 255.0).astype(np.uint8)
     if inpainter is not None:
-        healed = inpainter.inpaint(pixels, mask, inpaint_radius)
+        healed = inpainter.inpaint(pixels, mask, inpaint_radius, engine_mode=engine_mode)
     else:
         healed = texture_preserving_inpaint(pixels, mask, inpaint_radius)
     delta = (healed[rows, cols].astype(np.float32) - pixels[rows, cols].astype(np.float32)) / 255.0
@@ -157,7 +168,10 @@ def apply_repairs(
             ix1, iy1 = min(fr, ox + width), min(fb, oy + height)
             if ix1 <= ix0 or iy1 <= iy0:
                 continue
-            context, _ = _heal_context(full_bounds)
+            ai_ready = inpainter is not None and inpainter.available
+            context, _ = _heal_context(
+                full_bounds, engine_mode=stroke.engine, ai_available=ai_ready,
+            )
             need_box = (
                 max(0, fl - context),
                 max(0, ft - context),
@@ -170,7 +184,14 @@ def apply_repairs(
                 raster = rasterize_brush(stroke, (src_w, src_h), full_bounds)
                 if raster is not None:
                     _, alpha = raster
-                    _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
+                    _heal(
+                        edited,
+                        local_bounds,
+                        alpha,
+                        stroke.flow,
+                        inpainter=inpainter,
+                        engine_mode=stroke.engine,
+                    )
             elif sample_provider is not None:
                 raster = rasterize_brush(stroke, (src_w, src_h), full_bounds)
                 if raster is None:
@@ -189,6 +210,7 @@ def apply_repairs(
                     full_alpha,
                     stroke.flow,
                     inpainter=inpainter,
+                    engine_mode=stroke.engine,
                 )
                 edited[iy0 - oy:iy1 - oy, ix0 - ox:ix1 - ox] = work_patch[
                     iy0 - ny0:iy1 - ny0, ix0 - nx0:ix1 - nx0
@@ -198,7 +220,14 @@ def apply_repairs(
                 if raster is not None:
                     bounds, alpha = raster
                     local_bounds = (bounds[0] - ox, bounds[1] - oy, bounds[2] - ox, bounds[3] - oy)
-                    _heal(edited, local_bounds, alpha, stroke.flow, inpainter=inpainter)
+                    _heal(
+                        edited,
+                        local_bounds,
+                        alpha,
+                        stroke.flow,
+                        inpainter=inpainter,
+                        engine_mode=stroke.engine,
+                    )
             continue
 
         raster = rasterize_brush_region(stroke, (src_w, src_h), region)

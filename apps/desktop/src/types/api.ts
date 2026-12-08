@@ -128,6 +128,7 @@ export type BrushSettings = Omit<BrushStroke, "points">;
 export interface RepairStroke extends Omit<BrushStroke, "mode"> {
   kind: "heal" | "clone";
   source?: SourcePoint | null;
+  engine?: "auto" | "ai" | "cv";
 }
 
 export type PortraitMask = "skin" | "hairline";
@@ -195,6 +196,10 @@ export interface EditSettings {
   subject: ColorAdjustments;
   background: ColorAdjustments;
   background_blur: number;
+  background_blur_mode?: "gaussian_2d" | "depth_3d";
+  depth_focal_plane?: number;
+  depth_auto_focus?: boolean;
+  depth_aperture?: number;
   clothing: ColorAdjustments;
   lut: LutSettings | null;
   detail: DetailAdjustments;
@@ -676,4 +681,157 @@ export interface CullApplyResponse {
   applied_count: number;
   kept_count: number;
   rejected_count: number;
+}
+
+export type HardwareTier = "lite" | "standard" | "pro" | "ultra";
+export type TierMode = "auto" | HardwareTier;
+export type CapabilitySlot = "matte" | "face_parsing" | "depth" | "inpaint";
+
+export interface GPUDeviceInfo {
+  name: string;
+  vendor: "nvidia" | "amd" | "intel" | "apple" | "cpu" | "unknown";
+  vram_total_mb: number;
+  vram_free_mb: number;
+  discrete: boolean;
+  compute_capability: string | null;
+  fp16_supported: boolean;
+  bf16_supported: boolean;
+  backend: "cuda" | "directml" | "coreml" | "cpu";
+}
+
+export interface TierProfile {
+  tier: HardwareTier;
+  tier_code: "T0" | "T1" | "T2" | "T3";
+  label: string;
+  summary: string;
+  vram_budget_mb: number;
+  max_loaded_models: number;
+  keep_resident: boolean;
+  tile_size: number;
+  recommended_models: Record<CapabilitySlot, string | null>;
+}
+
+export interface HardwareSnapshot {
+  os_name: string;
+  arch: string;
+  cpu_count: number;
+  ram_total_mb: number;
+  ram_available_mb: number;
+  gpu: GPUDeviceInfo;
+  ort_available: boolean;
+  ort_version: string | null;
+  available_providers: string[];
+  selected_provider: string;
+  recommended_tier: HardwareTier;
+  effective_tier: HardwareTier;
+  tier_override: TierMode;
+  active_profile: TierProfile;
+  profiles: Record<HardwareTier, TierProfile>;
+}
+
+export interface SlotStatus {
+  slot: CapabilitySlot;
+  target_model_id: string | null;
+  override_model_id: string | null;
+  active_model_id: string | null;
+  active_model_name: string | null;
+  installed: boolean;
+  loaded_in_vram: boolean;
+  fallback_engine: string;
+}
+
+export interface PoolStats {
+  vram_budget_mb: number;
+  used_vram_mb: number;
+  max_loaded_models: number;
+  keep_resident: boolean;
+  idle_unload_seconds: number;
+  loaded_count: number;
+  loaded_models: Array<{
+    model_id: string;
+    slot: CapabilitySlot;
+    tier: HardwareTier;
+    est_vram_mb: number;
+    provider: string;
+    use_count: number;
+    idle_seconds: number;
+  }>;
+  oom_events: number;
+  evictions: number;
+  last_fallback_reason: string | null;
+}
+
+export interface DownloadProgress {
+  model_id: string;
+  status: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  progress: number;
+  error: string | null;
+  verified_sha256: string | null;
+}
+
+export interface AIModelSpec {
+  id: string;
+  name: string;
+  slot: CapabilitySlot;
+  tier: HardwareTier;
+  recommended_tiers: HardwareTier[];
+  min_vram_gb: number;
+  est_vram_mb: number;
+  size_mb: number;
+  size_bytes: number;
+  license: string;
+  commercial_ok: boolean;
+  sha256: string;
+  url: string;
+  filename: string;
+  runtime: "onnx";
+  input_size: number;
+  precision: "fp16" | "fp32" | "int8";
+  description: string;
+  installed: boolean;
+  disk_bytes: number;
+  local_path: string | null;
+  loaded_in_vram: boolean;
+  recommended_for_current_tier: boolean;
+  active_for_slot: boolean;
+  download: DownloadProgress | null;
+}
+
+export interface RuntimeAccelerationConfig {
+  tier_override: TierMode;
+  slot_overrides: Partial<Record<CapabilitySlot, string | null>>;
+  idle_unload_seconds: number;
+}
+
+export interface AccelerationStatus {
+  hardware: HardwareSnapshot;
+  runtime_config: RuntimeAccelerationConfig;
+  models_dir: string;
+  slots: Record<CapabilitySlot, SlotStatus>;
+  pool: PoolStats;
+  map_cache: {
+    entries: number;
+    max_entries: number;
+    disk_bytes: number;
+    max_disk_bytes: number;
+    cache_dir: string;
+  };
+}
+
+export interface ModelsListResponse {
+  models: AIModelSpec[];
+  acceleration: AccelerationStatus;
+}
+
+export interface UnloadVramResponse {
+  unloaded: number;
+  pool: PoolStats;
+}
+
+export interface PrecomputeResponse {
+  input_path: string;
+  precomputed: Record<string, unknown>;
+  pool: PoolStats;
 }

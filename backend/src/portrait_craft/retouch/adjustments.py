@@ -452,6 +452,104 @@ def _blur_background(
     return output
 
 
+def _blur_background_depth_3d(
+    rgb: RGBImage,
+    matte: NDArray[np.float32],
+    depth_map: NDArray[np.float32],
+    amount: float,
+    *,
+    focal_plane: float = 0.78,
+    auto_focus: bool = True,
+    aperture: float = 0.65,
+    reference_size: tuple[int, int] | None = None,
+) -> RGBImage:
+    """Progressive 3D optical bokeh with focal plane control and foreground anti-bleed."""
+    if matte.shape != rgb.shape[:2] or depth_map.shape != rgb.shape[:2]:
+        raise ValueError("Person matte and depth map must match the source dimensions.")
+    if not np.all(np.isfinite(matte)) or not np.all(np.isfinite(depth_map)):
+        raise ValueError("Person matte and depth map must contain finite values.")
+
+    height, width = rgb.shape[:2]
+    ref_w, ref_h = reference_size if reference_size is not None else (width, height)
+    max_sigma = min(80.0, max(1.2, min(ref_h, ref_w) * 0.018 * amount))
+    sigmas = (
+        0.0,
+        max(0.6, max_sigma * 0.22),
+        max(1.0, max_sigma * 0.45),
+        max(1.5, max_sigma * 0.72),
+        max(2.0, max_sigma),
+    )
+
+    if auto_focus and np.any(matte >= 0.65):
+        focal = float(np.median(depth_map[matte >= 0.65]))
+    else:
+        focal = float(np.clip(focal_plane, 0.0, 1.0))
+
+    rear_diff = np.maximum(0.0, focal - depth_map) / max(0.18, focal)
+    front_diff = (
+        np.maximum(0.0, depth_map - focal - 0.14) / max(0.20, 1.0 - focal)
+    ) * 0.45
+    aperture_gain = 0.55 + 1.15 * float(np.clip(aperture, 0.0, 1.0))
+    raw_coc = np.clip(np.maximum(rear_diff, front_diff) * aperture_gain, 0.0, 1.0).astype(np.float32)
+    raw_coc = cv2.GaussianBlur(raw_coc, (0, 0), 1.6)
+
+    matte_clipped = np.clip(matte, 0.0, 1.0).astype(np.float32)
+    bg_support = np.clip(1.0 - matte_clipped, 0.0, 1.0)
+    coc = raw_coc * bg_support
+    level_map = np.clip(coc * 4.0, 0.0, 4.0)
+
+    padding = max(10, int(np.ceil(max_sigma * 3.5)))
+    floating = rgb.dtype == np.float32
+    output = rgb.copy()
+
+    for top in range(0, height, 384):
+        bottom = min(height, top + 384)
+        pad_top, pad_bottom = max(0, top - padding), min(height, bottom + padding)
+        for left in range(0, width, 384):
+            right = min(width, left + 384)
+            pad_left, pad_right = max(0, left - padding), min(width, right + padding)
+
+            y0, x0 = top - pad_top, left - pad_left
+            th, tw = bottom - top, right - left
+            tile_matte = matte_clipped[top:bottom, left:right]
+            if float(tile_matte.min()) >= 0.999:
+                continue
+
+            padded_rgb = rgb[pad_top:pad_bottom, pad_left:pad_right].astype(np.float32)
+            padded_w = np.clip(1.0 - matte_clipped[pad_top:pad_bottom, pad_left:pad_right], 0.02, 1.0)
+            weighted_src = padded_rgb * padded_w[:, :, None]
+
+            levels: list[NDArray[np.float32]] = [
+                padded_rgb[y0 : y0 + th, x0 : x0 + tw],
+            ]
+            for sig in sigmas[1:]:
+                num = cv2.GaussianBlur(
+                    weighted_src, (0, 0), sigmaX=sig, sigmaY=sig,
+                    borderType=cv2.BORDER_REFLECT101,
+                )
+                den = cv2.GaussianBlur(
+                    padded_w, (0, 0), sigmaX=sig, sigmaY=sig,
+                    borderType=cv2.BORDER_REFLECT101,
+                )
+                norm = num / np.maximum(den[:, :, None], 1e-4)
+                levels.append(norm[y0 : y0 + th, x0 : x0 + tw])
+
+            tile_lvl = level_map[top:bottom, left:right]
+            idx_low = np.minimum(3, np.floor(tile_lvl).astype(np.int32))
+            frac = (tile_lvl - idx_low)[:, :, None]
+            stack = np.stack(levels, axis=0)
+            yy, xx = np.ogrid[:th, :tw]
+            blur_tile = stack[idx_low, yy, xx] * (1.0 - frac) + stack[idx_low + 1, yy, xx] * frac
+
+            src_tile = levels[0]
+            alpha = tile_matte[:, :, None]
+            mixed = src_tile * alpha + blur_tile * (1.0 - alpha)
+            output[top:bottom, left:right] = (
+                mixed if floating else np.rint(np.clip(mixed, 0.0, 255.0)).astype(np.uint8)
+            )
+    return output
+
+
 def _apply_adjustment_array(
     rgb: np.ndarray,
     settings: EditSettings,
@@ -459,6 +557,7 @@ def _apply_adjustment_array(
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None,
     lut: CubeLUT | None,
     *,
+    depth_map: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     atmospheric_light: tuple[float, float, float] | None = None,
@@ -499,12 +598,29 @@ def _apply_adjustment_array(
             if analysis_view is None:
                 analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
-        graded = _blur_background(
-            graded,
-            matte,
-            settings.background_blur,
-            reference_size=reference_size,
-        )
+        resolved_depth: NDArray[np.float32] | None = None
+        if settings.background_blur_mode == "depth_3d" and depth_map is not None:
+            if analysis_view is None:
+                analysis_view = rgb if rgb.dtype == np.uint8 else np.rint(rgb * 255).astype(np.uint8)
+            resolved_depth = depth_map(analysis_view)
+        if resolved_depth is not None and resolved_depth.shape == graded.shape[:2]:
+            graded = _blur_background_depth_3d(
+                graded,
+                matte,
+                resolved_depth,
+                settings.background_blur,
+                focal_plane=settings.depth_focal_plane,
+                auto_focus=settings.depth_auto_focus,
+                aperture=settings.depth_aperture,
+                reference_size=reference_size,
+            )
+        else:
+            graded = _blur_background(
+                graded,
+                matte,
+                settings.background_blur,
+                reference_size=reference_size,
+            )
     if abs(settings.dehaze) > 1e-4:
         graded = _apply_dehaze(
             graded,
@@ -550,6 +666,7 @@ def apply_adjustments(
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    depth_map: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     lut: CubeLUT | None = None,
     atmospheric_light: tuple[float, float, float] | None = None,
     apply_post_crop_vignette: bool = True,
@@ -564,6 +681,7 @@ def apply_adjustments(
             subject_matte,
             clothing_matte,
             lut,
+            depth_map=depth_map,
             atmospheric_light=atmospheric_light,
             apply_post_crop_vignette=apply_post_crop_vignette,
         )
@@ -576,6 +694,7 @@ def apply_adjustments_float(
     subject_matte: Callable[[RGBImage], NDArray[np.float32]],
     *,
     clothing_matte: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
+    depth_map: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
     lut: CubeLUT | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
@@ -591,6 +710,7 @@ def apply_adjustments_float(
         subject_matte,
         clothing_matte,
         lut,
+        depth_map=depth_map,
         reference_size=reference_size,
         origin=origin,
         atmospheric_light=atmospheric_light,

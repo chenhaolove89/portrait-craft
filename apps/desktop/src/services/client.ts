@@ -26,6 +26,14 @@ import type {
   WhiteBalanceSampleResponse,
   WorkbenchRecipe,
   PortraitMask,
+  AccelerationStatus,
+  CapabilitySlot,
+  DownloadProgress,
+  HardwareTier,
+  ModelsListResponse,
+  PrecomputeResponse,
+  TierMode,
+  UnloadVramResponse,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
 
@@ -564,4 +572,72 @@ export function connectAgentWebSocket(handlers: {
   ws.onerror = () => handlers.onError?.();
   ws.onclose = () => handlers.onClose?.();
   return ws;
+}
+
+export function fetchAccelerationStatus(): Promise<AccelerationStatus> {
+  return requestJson<AccelerationStatus>("/api/system/acceleration");
+}
+
+export function updateAccelerationConfig(payload: {
+  tier_override?: TierMode;
+  slot_overrides?: Partial<Record<CapabilitySlot, string | null>>;
+  clear_slot_overrides?: boolean;
+}): Promise<AccelerationStatus> {
+  return requestJson<AccelerationStatus>("/api/system/acceleration", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function unloadVramModels(modelId?: string): Promise<UnloadVramResponse> {
+  return requestJson<UnloadVramResponse>("/api/system/acceleration/unload", {
+    method: "POST",
+    body: JSON.stringify(modelId ? { model_id: modelId } : {}),
+  });
+}
+
+export function fetchAIModels(): Promise<ModelsListResponse> {
+  return requestJson<ModelsListResponse>("/api/models");
+}
+
+export function downloadAIModel(modelId: string, force = false): Promise<DownloadProgress> {
+  return requestJson<DownloadProgress>("/api/models/download", {
+    method: "POST",
+    body: JSON.stringify({ model_id: modelId, force }),
+  });
+}
+
+export function installRecommendedPack(tier?: HardwareTier): Promise<{ tasks: DownloadProgress[] }> {
+  return requestJson<{ tasks: DownloadProgress[] }>("/api/models/install-recommended", {
+    method: "POST",
+    body: JSON.stringify(tier ? { tier } : {}),
+  });
+}
+
+export function verifyAIModel(modelId: string): Promise<{
+  model_id: string;
+  installed: boolean;
+  verified: boolean;
+  expected_sha256?: string;
+  actual_sha256?: string;
+  size_bytes?: number;
+  reason?: string;
+}> {
+  return requestJson(`/api/models/${encodeURIComponent(modelId)}/verify`, {
+    method: "POST",
+  });
+}
+
+export function deleteAIModel(modelId: string): Promise<{ model_id: string; deleted: boolean }> {
+  return requestJson<{ model_id: string; deleted: boolean }>(
+    `/api/models/${encodeURIComponent(modelId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function precomputeEditMaps(inputPath: string): Promise<PrecomputeResponse> {
+  return requestJson<PrecomputeResponse>("/api/edit/precompute", {
+    method: "POST",
+    body: JSON.stringify({ input_path: inputPath }),
+  });
 }

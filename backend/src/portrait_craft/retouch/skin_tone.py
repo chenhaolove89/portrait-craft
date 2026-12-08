@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -23,6 +24,9 @@ from portrait_craft.retouch.skin_sculpt import (
     weighted_blur,
 )
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps
 
 FloatMap = NDArray[np.float32]
 
@@ -148,6 +152,8 @@ def detect_makeup_and_contour_mask(
     landmarks: Landmarks | None,
     skin_mask: Mask,
     face_width: float,
+    *,
+    face_parsing: FaceParsingMaps | None = None,
 ) -> MakeupAndContourGuard:
     """Detect existing warm eye shadow, cheek blush, and 3D nose bridge highlight/contour bands."""
     shape = lab.shape[:2]
@@ -224,6 +230,12 @@ def detect_makeup_and_contour_mask(
     blush_mask = np.clip(blush_zone_soft * blush_pigment * skin_weight * 1.2, 0.0, 1.0)
 
     makeup_mask = np.clip(np.maximum(eyeshadow_mask, blush_mask), 0.0, 1.0)
+    if face_parsing is not None and face_parsing.makeup_protect.shape == shape:
+        makeup_mask = np.clip(
+            np.maximum(makeup_mask, face_parsing.makeup_protect),
+            0.0,
+            1.0,
+        ).astype(np.float32)
 
     # 3) 3D nose bridge highlight spine + nose tip glow + bilateral nose-contour shadow bands.
     bridge_raw = np.zeros(shape, dtype=np.uint8)

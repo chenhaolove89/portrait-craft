@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   Copy,
+  Cpu,
   Crop,
   Lock,
   Pipette,
@@ -25,6 +26,7 @@ import { LutLibrary } from "./LutLibrary";
 import { OpticalSlider } from "./OpticalSlider";
 import { ToneCurveEditor } from "./ToneCurveEditor";
 import type {
+  AccelerationStatus,
   ColorAdjustments,
   DetailAdjustments,
   EditSettings,
@@ -267,6 +269,8 @@ interface EditWorkbenchProps {
   onUndoFreeze?: () => void;
   onClearLiquify?: () => void;
   onClearFreeze?: () => void;
+  acceleration?: AccelerationStatus | null;
+  onOpenModelCenter?: () => void;
 }
 
 export function EditWorkbench({
@@ -315,6 +319,8 @@ export function EditWorkbench({
   onUndoFreeze,
   onClearLiquify,
   onClearFreeze,
+  acceleration = null,
+  onOpenModelCenter,
 }: EditWorkbenchProps) {
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
@@ -819,14 +825,111 @@ export function EditWorkbench({
             {gradeTab === "tone" && (
               <div className="slider-stack">
                 {scope === "background" && (
-                  <OpticalSlider
-                    label="景深背景虚化"
-                    min={0}
-                    max={1}
-                    defaultValue={defaultSettings.background_blur}
-                    value={settings.background_blur}
-                    onChange={(value) => onChange({ ...recipe, adjustments: { ...settings, background_blur: value } }, "背景虚化")}
-                  />
+                  <>
+                    <OpticalSlider
+                      label="景深背景虚化"
+                      min={0}
+                      max={1}
+                      defaultValue={defaultSettings.background_blur}
+                      value={settings.background_blur}
+                      onChange={(value) => onChange({ ...recipe, adjustments: { ...settings, background_blur: value } }, "背景虚化")}
+                    />
+                    <div className="ai-depth-panel">
+                      <div className="ai-depth-panel-head">
+                        <span className="ai-depth-panel-title">
+                          <Cpu size={12} aria-hidden="true" /> 3D 景深引擎
+                        </span>
+                        {acceleration?.slots?.depth?.installed ? (
+                          <span className="ai-mini-badge ready">
+                            {acceleration.slots.depth.active_model_name || "3D 深度图就绪"}
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="link-btn ai-inline-link"
+                            onClick={onOpenModelCenter}
+                          >
+                            安装 Depth V2 3D 散景
+                          </button>
+                        )}
+                      </div>
+                      <div className="edit-tabs ai-engine-mode-tabs" role="group" aria-label="背景虚化模式">
+                        <button
+                          type="button"
+                          aria-pressed={(settings.background_blur_mode ?? "depth_3d") === "depth_3d"}
+                          onClick={() =>
+                            onChange(
+                              { ...recipe, adjustments: { ...settings, background_blur_mode: "depth_3d" } },
+                              "切换 3D 光学景深",
+                            )
+                          }
+                        >
+                          3D 光学景深
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={settings.background_blur_mode === "gaussian_2d"}
+                          onClick={() =>
+                            onChange(
+                              { ...recipe, adjustments: { ...settings, background_blur_mode: "gaussian_2d" } },
+                              "切换 2D 保护虚化",
+                            )
+                          }
+                        >
+                          2D 保护虚化
+                        </button>
+                      </div>
+                      {(settings.background_blur_mode ?? "depth_3d") === "depth_3d" && (
+                        <>
+                          <label className="field-check ai-depth-autofocus">
+                            <input
+                              type="checkbox"
+                              checked={settings.depth_auto_focus ?? true}
+                              onChange={(event) =>
+                                onChange(
+                                  {
+                                    ...recipe,
+                                    adjustments: { ...settings, depth_auto_focus: event.target.checked },
+                                  },
+                                  event.target.checked ? "开启自动追焦主体" : "改为手动焦平面",
+                                )
+                              }
+                            />
+                            <span>自动追焦人像主体（关可手调焦平面）</span>
+                          </label>
+                          <OpticalSlider
+                            label="焦平面深度"
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            defaultValue={0.78}
+                            disabled={settings.depth_auto_focus ?? true}
+                            value={settings.depth_focal_plane ?? 0.78}
+                            onChange={(value) =>
+                              onChange(
+                                { ...recipe, adjustments: { ...settings, depth_focal_plane: value } },
+                                "调整焦平面深度",
+                              )
+                            }
+                          />
+                          <OpticalSlider
+                            label="光圈渐进散景"
+                            min={0}
+                            max={1}
+                            step={0.01}
+                            defaultValue={0.65}
+                            value={settings.depth_aperture ?? 0.65}
+                            onChange={(value) =>
+                              onChange(
+                                { ...recipe, adjustments: { ...settings, depth_aperture: value } },
+                                "调整光圈渐进强度",
+                              )
+                            }
+                          />
+                        </>
+                      )}
+                    </div>
+                  </>
                 )}
                 {colorSliders(TONE)}
                 {scope === "color" && onToggleWbEyedropper && (
@@ -1031,6 +1134,9 @@ export function EditWorkbench({
                   settings={settings}
                   previewReady={previewReady}
                   faceCount={faceRegions.length}
+                  aiInpaintAvailable={Boolean(acceleration?.slots?.inpaint?.installed)}
+                  aiInpaintModelName={acceleration?.slots?.inpaint?.active_model_name ?? null}
+                  onOpenModelCenter={onOpenModelCenter}
                 />
                 <div className="edit-subdivider framing-header-row">
                   <span>构图裁切、拉直与透视校正</span>

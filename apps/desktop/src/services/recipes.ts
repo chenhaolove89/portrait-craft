@@ -188,7 +188,12 @@ function neutralFacialDetails(): FacialDetailSettings {
 function neutralEdits(): EditSettings {
   return {
     color: neutralColor(), subject: neutralColor(), background: neutralColor(),
-    background_blur: 0, clothing: neutralColor(), lut: null,
+    background_blur: 0,
+    background_blur_mode: "depth_3d",
+    depth_focal_plane: 0.78,
+    depth_auto_focus: true,
+    depth_aperture: 0.65,
+    clothing: neutralColor(), lut: null,
     detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
     dehaze: 0,
     vignette_amount: 0,
@@ -269,6 +274,22 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       subject: normalizeColor(recipe.adjustments.subject),
       background: normalizeColor(recipe.adjustments.background),
       background_blur: recipe.adjustments.background_blur ?? 0,
+      background_blur_mode:
+        recipe.adjustments.background_blur_mode === "gaussian_2d" ? "gaussian_2d" : "depth_3d",
+      depth_focal_plane:
+        typeof recipe.adjustments.depth_focal_plane === "number"
+        && Number.isFinite(recipe.adjustments.depth_focal_plane)
+          ? Math.max(0, Math.min(1, recipe.adjustments.depth_focal_plane))
+          : 0.78,
+      depth_auto_focus:
+        typeof recipe.adjustments.depth_auto_focus === "boolean"
+          ? recipe.adjustments.depth_auto_focus
+          : true,
+      depth_aperture:
+        typeof recipe.adjustments.depth_aperture === "number"
+        && Number.isFinite(recipe.adjustments.depth_aperture)
+          ? Math.max(0, Math.min(1, recipe.adjustments.depth_aperture))
+          : 0.65,
       clothing: normalizeColor(recipe.adjustments.clothing),
       lut: recipe.adjustments.lut ?? null,
       dehaze: typeof recipe.adjustments.dehaze === "number" && Number.isFinite(recipe.adjustments.dehaze)

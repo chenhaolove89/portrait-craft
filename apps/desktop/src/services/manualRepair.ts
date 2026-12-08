@@ -7,6 +7,7 @@ export interface RepairEditorState {
   brush: BrushSettings;
   cloneSource: SourcePoint | null;
   showMask: boolean;
+  healEngine?: "auto" | "ai" | "cv";
 }
 
 export function maskForTool(tool: RepairTool | null): PortraitMask | undefined {

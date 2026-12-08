@@ -1,9 +1,10 @@
-"""Soft local person masks with optional ONNX high-res matting hook (BiRefNet/MODNet)."""
+"""Soft local person masks with v4 BiRefNet ONNX matting and MediaPipe fallback."""
 
 from __future__ import annotations
 
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -15,23 +16,51 @@ from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.matting import OptionalOnnxMattingSegmenter
 from portrait_craft.retouch.mediapipe_runtime import load_solution
 
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+
 
 class MediaPipeSubjectMasker:
-    """Keep the bundled person-segmentation graph ready, delegating to ONNX matting when present."""
+    """Subject matting prioritizing v4 BiRefNet via ModelPool, with MediaPipe fallback."""
 
-    def __init__(self, *, onnx_manifest: Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        onnx_manifest: Path | None = None,
+        vision_suite: HeavyAIVisionSuite | None = None,
+    ) -> None:
         self._graph: SolutionBase | None = None
         self._lock = threading.Lock()
         self._onnx_matting = OptionalOnnxMattingSegmenter(onnx_manifest)
+        self._vision_suite = vision_suite
+        self._last_backend: str | None = None
 
     @property
     def backend_name(self) -> str:
+        if self._vision_suite is not None and self._vision_suite.manager.resolve_slot_candidates("matte"):
+            active = self._vision_suite.manager.resolve_slot_candidates("matte")[0][0].id
+            return f"onnx-birefnet:{active}"
         return "onnx-matting" if self._onnx_matting.available else "mediapipe-selfie-guided"
 
-    def matte(self, image: RGBImage) -> NDArray[np.float32]:
+    def matte(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> NDArray[np.float32]:
+        if self._vision_suite is not None:
+            predicted = self._vision_suite.predict_matte(image, source_sha256=source_sha256)
+            if predicted is not None:
+                alpha, model_id = predicted
+                self._last_backend = model_id
+                return alpha
+
         onnx_matte = self._onnx_matting.matte(image)
         if onnx_matte is not None:
+            self._last_backend = "onnx-matting-hook"
             return onnx_matte
+
+        self._last_backend = "mediapipe-selfie-guided"
         height, width = image.shape[:2]
         scale = min(1.0, 768 / max(height, width))
         size = (max(1, round(width * scale)), max(1, round(height * scale)))

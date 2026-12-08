@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
+import { AIModelCenterDialog } from "./components/AIModelCenterDialog";
 import { CenterViewport } from "./components/CenterViewport";
 import { CollaborationPanel } from "./components/CollaborationPanel";
 import { ColorMatchPanel } from "./components/ColorMatchPanel";
@@ -25,6 +26,7 @@ import {
   applyCullingStrategy,
   connectJobWebSocket,
   connectTetherWebSocket,
+  fetchAccelerationStatus,
   fetchHealth,
   fetchPresets,
   fetchPresetThumbnails,
@@ -101,6 +103,7 @@ import {
 } from "./services/projectSnapshots";
 import type { ProjectRestoreResult } from "./types/project";
 import type {
+  AccelerationStatus,
   BatchJobStatus,
   BrushStroke,
   ComputeMode,
@@ -511,6 +514,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [panKeyActive, setPanKeyActive] = useState(false);
   const [filmstripCollapsed, setFilmstripCollapsed] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [aiModelCenterOpen, setAiModelCenterOpen] = useState(false);
+  const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(null);
   const [glassMaterial, setGlassMaterial] = useState<GlassMaterialMode>(() => loadGlassMaterial());
   const [reducedTransparency, setReducedTransparency] = useState<boolean>(() => prefersReducedTransparency());
   const [brushFocusRequest, setBrushFocusRequest] = useState(0);
@@ -523,7 +528,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   });
   const [repairEditor, setRepairEditor] = useState<RepairEditorState>({
     tool: null, brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
-    cloneSource: null, showMask: true,
+    cloneSource: null, showMask: true, healEngine: "auto",
   });
   const [cropMode, setCropMode] = useState(false);
   const [draftFraming, setDraftFraming] = useState<Framing | null>(null);
@@ -649,6 +654,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       })
       .catch(() => {
         // ignore initial offline state
+      });
+    void fetchAccelerationStatus()
+      .then((status) => setAcceleration(status))
+      .catch(() => {
+        // ignore offline acceleration probe
       });
   }, []);
 
@@ -933,7 +943,13 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (adjustments.repairs.length >= 64 || (tool === "clone" && !cloneSource)) return;
       const { size, feather, flow, points } = stroke;
       const repairs = [...adjustments.repairs, {
-        kind: tool, size, feather, flow, points, source: tool === "clone" ? cloneSource : null,
+        kind: tool,
+        size,
+        feather,
+        flow,
+        points,
+        source: tool === "clone" ? cloneSource : null,
+        engine: tool === "heal" ? (repairEditor.healEngine ?? "auto") : undefined,
       }];
       commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tool === "heal" ? "Heal stroke" : "Clone stroke", false);
     }
@@ -2273,6 +2289,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         effectiveGlassMaterial={effectiveGlassMaterial}
         reducedTransparency={reducedTransparency}
         onChangeGlassMaterial={handleChangeGlassMaterial}
+        acceleration={acceleration}
+        onOpenModelCenter={() => setAiModelCenterOpen(true)}
         action={mode === "library" ? (
           <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
             onClick={() => setMode("edit")}>精修当前 <ArrowRight size={14} aria-hidden="true" /></button>
@@ -2526,6 +2544,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onUndoFreeze={handleUndoFreeze}
               onClearLiquify={handleClearLiquify}
               onClearFreeze={handleClearFreeze}
+              acceleration={acceleration}
+              onOpenModelCenter={() => setAiModelCenterOpen(true)}
             />
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>
@@ -2550,6 +2570,13 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         onSync={(fields, enqueue, opts) => void applyPhotoSync(fields, enqueue, opts)}
       />}
       {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
+      <AIModelCenterDialog
+        open={aiModelCenterOpen}
+        onClose={() => setAiModelCenterOpen(false)}
+        acceleration={acceleration}
+        onAccelerationChange={setAcceleration}
+        onNotice={setEditorFeedback}
+      />
       <div id="workbench-assistant" className="workbench-assistant pc-glass-l1" hidden={!assistantOpen}>
         <RightAgentDrawer health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}
           inputPath={previewSource} recipe={recipe} onPrepareEdit={prepareAgentEdit} onApplyEdit={applyAgentEdit} />

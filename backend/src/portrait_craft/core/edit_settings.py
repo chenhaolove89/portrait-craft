@@ -84,6 +84,7 @@ class BrushStroke(BrushPath):
 class RepairStroke(BrushPath):
     kind: Literal["heal", "clone"]
     source: tuple[Unit, Unit] | None = None
+    engine: Literal["auto", "ai", "cv"] = "auto"
 
     @model_validator(mode="after")
     def clone_has_source(self) -> RepairStroke:
@@ -200,6 +201,10 @@ class EditSettings(BaseModel):
     subject: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background_blur: Unit = 0
+    background_blur_mode: Literal["gaussian_2d", "depth_3d"] = "depth_3d"
+    depth_focal_plane: Unit = 0.78
+    depth_auto_focus: bool = True
+    depth_aperture: Unit = 0.65
     clothing: ColorAdjustments = Field(default_factory=ColorAdjustments)
     lut: LutSettings | None = None
     detail: DetailAdjustments = Field(default_factory=DetailAdjustments)
