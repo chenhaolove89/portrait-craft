@@ -530,5 +530,34 @@ describe("photo culling", () => {
     const afterMoveChamp = mergePathsIntoBurstGroup(abcImages, abcGroups, abcAi, new Set(["a_champ.jpg", "d_other.jpg"]));
     const movedLeftover = afterMoveChamp.find((g) => g.group_id === "g_abc");
     expect(movedLeftover?.best_path).toBe("c_backup.jpg");
+
+    // 10. Batch applyAiDecisions / restoreCullingSnapshot runs in O(N) without per-entry state copies
+    const initialLabeled = updateCulling({}, "D:\\Bulk\\photo_0.jpg", { color_label: "red", comment: "keep raw" });
+    const bulkUpdates: Record<string, { flag: "keep" | "reject"; rating: number }> = {};
+    const bulkRestore: Record<string, { flag: "none"; rating: number }> = {};
+    for (let i = 0; i < 5000; i += 1) {
+      const p = `D:\\Bulk\\photo_${i}.jpg`;
+      bulkUpdates[p] = { flag: i % 2 === 0 ? "keep" : "reject", rating: i % 2 === 0 ? 5 : 1 };
+      bulkRestore[p] = { flag: "none", rating: 0 };
+    }
+    const t0 = performance.now();
+    const bulkApplied = applyAiDecisions(initialLabeled, bulkUpdates, "2026-12-08T00:00:00.000Z");
+    const bulkUndone = restoreCullingSnapshot(bulkApplied, bulkRestore, "2026-12-08T00:01:00.000Z");
+    const elapsedMs = performance.now() - t0;
+
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(bulkApplied["D:\\Bulk\\photo_0.jpg"]).toMatchObject({
+      flag: "keep",
+      rating: 5,
+      color_label: "red",
+      comment: "keep raw",
+    });
+    expect(bulkUndone["D:\\Bulk\\photo_0.jpg"]).toMatchObject({
+      flag: "none",
+      rating: 0,
+      color_label: "red",
+      comment: "keep raw",
+    });
+    expect(bulkUndone["D:\\Bulk\\photo_1.jpg"]).toBeUndefined();
   });
 });

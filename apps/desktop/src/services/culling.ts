@@ -69,6 +69,32 @@ export function getCulling(state: CullingState, path: string): ImageCulling {
   return state[path] ?? EMPTY_ENTRY;
 }
 
+function applyPatchToTarget(
+  target: CullingState,
+  path: string,
+  patch: CullingPatch,
+  now: string,
+): void {
+  if (!path) return;
+  const current = getCulling(target, path);
+  const rating = patch.rating ?? current.rating;
+  const flag = patch.flag ?? current.flag;
+  const rawColor = patch.color_label ?? current.color_label ?? "none";
+  const colorLabel: CullColorLabel = VALID_COLOR_LABELS.has(rawColor) ? rawColor : "none";
+  const comment = (patch.comment ?? current.comment ?? "").trim().slice(0, 2000);
+  if (rating === 0 && flag === "none" && colorLabel === "none" && !comment) {
+    delete target[path];
+    return;
+  }
+  target[path] = {
+    rating,
+    flag,
+    ...(colorLabel !== "none" ? { color_label: colorLabel } : {}),
+    ...(comment ? { comment } : {}),
+    updated_at: now,
+  };
+}
+
 export function updateCulling(
   state: CullingState,
   path: string,
@@ -76,24 +102,8 @@ export function updateCulling(
   now = new Date().toISOString(),
 ): CullingState {
   if (!path) return state;
-  const current = getCulling(state, path);
-  const rating = patch.rating ?? current.rating;
-  const flag = patch.flag ?? current.flag;
-  const rawColor = patch.color_label ?? current.color_label ?? "none";
-  const colorLabel: CullColorLabel = VALID_COLOR_LABELS.has(rawColor) ? rawColor : "none";
-  const comment = (patch.comment ?? current.comment ?? "").trim().slice(0, 2000);
   const next = { ...state };
-  if (rating === 0 && flag === "none" && colorLabel === "none" && !comment) {
-    delete next[path];
-  } else {
-    next[path] = {
-      rating,
-      flag,
-      ...(colorLabel !== "none" ? { color_label: colorLabel } : {}),
-      ...(comment ? { comment } : {}),
-      updated_at: now,
-    };
-  }
+  applyPatchToTarget(next, path, patch, now);
   return next;
 }
 
@@ -182,10 +192,11 @@ export function applyAiDecisions(
   updates: Record<string, CullingDecisionSnapshot>,
   now = new Date().toISOString(),
 ): CullingState {
-  let next = { ...state };
+  const next = { ...state };
   for (const [path, patch] of Object.entries(updates)) {
+    if (!path) continue;
     const clampedRating = Math.max(0, Math.min(5, Math.round(patch.rating))) as CullRating;
-    next = updateCulling(next, path, { flag: patch.flag, rating: clampedRating }, now);
+    applyPatchToTarget(next, path, { flag: patch.flag, rating: clampedRating }, now);
   }
   return next;
 }
