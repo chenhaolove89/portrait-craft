@@ -1,0 +1,658 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  Cpu,
+  Download,
+  HardDrive,
+  Layers,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  deleteAIModel,
+  downloadAIModel,
+  fetchAIModels,
+  installRecommendedPack,
+  unloadVramModels,
+  updateAccelerationConfig,
+  verifyAIModel,
+} from "../services/client";
+import type {
+  AccelerationStatus,
+  AIModelSpec,
+  CapabilitySlot,
+  HardwareTier,
+  TierMode,
+} from "../types/api";
+
+export interface AIModelCenterLoaders {
+  fetchModels?: typeof fetchAIModels;
+  updateConfig?: typeof updateAccelerationConfig;
+  unloadVram?: typeof unloadVramModels;
+  downloadModel?: typeof downloadAIModel;
+  installRecommended?: typeof installRecommendedPack;
+  verifyModel?: typeof verifyAIModel;
+  deleteModel?: typeof deleteAIModel;
+}
+
+export interface AIModelCenterDialogProps {
+  open: boolean;
+  onClose: () => void;
+  acceleration?: AccelerationStatus | null;
+  onAccelerationChange?: (next: AccelerationStatus) => void;
+  onNotice?: (message: string) => void;
+  loaders?: AIModelCenterLoaders;
+}
+
+const TIER_OPTIONS: ReadonlyArray<{
+  value: TierMode;
+  code: string;
+  label: string;
+  hint: string;
+}> = [
+  { value: "auto", code: "AUTO", label: "自动推荐", hint: "按硬件自动匹配" },
+  { value: "lite", code: "T0", label: "轻量兼容", hint: "<4GB 核显/CPU" },
+  { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
+  { value: "pro", code: "T2", label: "专业高画质", hint: "8~12GB 独显" },
+  { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 常驻" },
+];
+
+const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
+  matte: {
+    title: "BiRefNet 发丝抠图",
+    subtitle: "高精度前景 Alpha Matte 与背景隔离",
+    fallback: "MediaPipe v3",
+  },
+  face_parsing: {
+    title: "19 类精密五官解析",
+    subtitle: "皮肤/眼镜框/唇妆/耳饰/颈部分离保护",
+    fallback: "FaceMesh v3",
+  },
+  depth: {
+    title: "Depth V2 3D 景深",
+    subtitle: "近实远虚连续弥散圆光学散景",
+    fallback: "2D 前景保护虚化",
+  },
+  inpaint: {
+    title: "LaMa / MI-GAN 结构消除",
+    subtitle: "大尺度上下文补全与质感修复",
+    fallback: "OpenCV 纹理补全",
+  },
+};
+
+const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
+  lite: "T0 轻量",
+  standard: "T1 标准",
+  pro: "T2 专业",
+  ultra: "T3 旗舰",
+};
+
+const BACKEND_LABELS: Record<string, string> = {
+  cuda: "NVIDIA CUDA",
+  directml: "DirectML GPU",
+  coreml: "Apple CoreML",
+  cpu: "CPU 推理",
+};
+
+function formatMb(mb: number): string {
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(1)} GB`;
+  }
+  return `${Math.round(mb)} MB`;
+}
+
+export function AIModelCenterDialog({
+  open,
+  onClose,
+  acceleration: externalAcceleration = null,
+  onAccelerationChange,
+  onNotice,
+  loaders,
+}: AIModelCenterDialogProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const [models, setModels] = useState<AIModelSpec[]>([]);
+  const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(externalAcceleration);
+  const [loading, setLoading] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [slotFilter, setSlotFilter] = useState<"all" | CapabilitySlot>("all");
+  const [verifiedMap, setVerifiedMap] = useState<Record<string, boolean>>({});
+
+  const api = useMemo(
+    () => ({
+      fetchModels: loaders?.fetchModels ?? fetchAIModels,
+      updateConfig: loaders?.updateConfig ?? updateAccelerationConfig,
+      unloadVram: loaders?.unloadVram ?? unloadVramModels,
+      downloadModel: loaders?.downloadModel ?? downloadAIModel,
+      installRecommended: loaders?.installRecommended ?? installRecommendedPack,
+      verifyModel: loaders?.verifyModel ?? verifyAIModel,
+      deleteModel: loaders?.deleteModel ?? deleteAIModel,
+    }),
+    [loaders],
+  );
+
+  useEffect(() => {
+    if (externalAcceleration && !acceleration) {
+      setAcceleration(externalAcceleration);
+    }
+  }, [externalAcceleration, acceleration]);
+
+  const refresh = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const data = await api.fetchModels();
+        setModels(data.models);
+        setAcceleration(data.acceleration);
+        onAccelerationChange?.(data.acceleration);
+        setError(null);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "无法读取本地 AI 引擎状态");
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [api, onAccelerationChange],
+  );
+
+  useEffect(() => {
+    const node = dialogRef.current;
+    if (!node) return;
+    if (open && !node.open) {
+      node.showModal();
+      void refresh();
+    } else if (!open && node.open) {
+      node.close();
+    }
+  }, [open, refresh]);
+
+  const hasActiveDownloads = useMemo(
+    () =>
+      models.some((m) =>
+        m.download && ["queued", "downloading", "verifying"].includes(m.download.status),
+      ),
+    [models],
+  );
+
+  useEffect(() => {
+    if (!open || !hasActiveDownloads) return undefined;
+    const timer = window.setInterval(() => {
+      void refresh(true);
+    }, 700);
+    return () => window.clearInterval(timer);
+  }, [open, hasActiveDownloads, refresh]);
+
+  const activeAccel = acceleration ?? externalAcceleration;
+  const hw = activeAccel?.hardware;
+  const pool = activeAccel?.pool;
+  const slots = activeAccel?.slots;
+
+  const filteredModels = useMemo(
+    () => (slotFilter === "all" ? models : models.filter((m) => m.slot === slotFilter)),
+    [models, slotFilter],
+  );
+
+  const recommendedModels = useMemo(
+    () => models.filter((m) => m.recommended_for_current_tier),
+    [models],
+  );
+
+  const missingRecommendedCount = useMemo(
+    () => recommendedModels.filter((m) => !m.installed).length,
+    [recommendedModels],
+  );
+
+  const handleTierChange = async (tierOverride: TierMode) => {
+    setBusyAction(`tier:${tierOverride}`);
+    try {
+      const next = await api.updateConfig({ tier_override: tierOverride });
+      setAcceleration(next);
+      onAccelerationChange?.(next);
+      await refresh(true);
+      onNotice?.(
+        tierOverride === "auto"
+          ? `已切换为自动档位 (${TIER_BADGE_LABELS[next.hardware.effective_tier]})`
+          : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换硬件档位失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSlotOverride = async (slot: CapabilitySlot, modelId: string | null) => {
+    setBusyAction(`slot:${slot}`);
+    try {
+      const next = await api.updateConfig({
+        slot_overrides: { [slot]: modelId },
+      });
+      setAcceleration(next);
+      onAccelerationChange?.(next);
+      await refresh(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换槽位模型失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUnloadAll = async () => {
+    setBusyAction("unload");
+    try {
+      const res = await api.unloadVram();
+      await refresh(true);
+      onNotice?.(res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "释放显存失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleInstallRecommended = async () => {
+    setBusyAction("pack");
+    try {
+      const res = await api.installRecommended(hw?.effective_tier);
+      await refresh(true);
+      onNotice?.(`已开始安装当前档位推荐模型包 (${res.tasks.length} 项)`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "一键下载推荐包失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadModel = async (model: AIModelSpec) => {
+    setBusyAction(`dl:${model.id}`);
+    try {
+      await api.downloadModel(model.id);
+      await refresh(true);
+      onNotice?.(`已开始下载 ${model.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `下载 ${model.name} 失败`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVerifyModel = async (model: AIModelSpec) => {
+    setBusyAction(`verify:${model.id}`);
+    try {
+      const res = await api.verifyModel(model.id);
+      setVerifiedMap((prev) => ({ ...prev, [model.id]: res.verified }));
+      onNotice?.(res.verified ? `${model.name} SHA-256 校验通过` : `${model.name} SHA-256 校验不匹配`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "校验模型失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteModel = async (model: AIModelSpec) => {
+    setBusyAction(`del:${model.id}`);
+    try {
+      await api.deleteModel(model.id);
+      setVerifiedMap((prev) => {
+        const next = { ...prev };
+        delete next[model.id];
+        return next;
+      });
+      await refresh(true);
+      onNotice?.(`已移除本地模型 ${model.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "删除模型失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const vramRatio =
+    pool && pool.vram_budget_mb > 0
+      ? Math.min(1, pool.used_vram_mb / pool.vram_budget_mb)
+      : 0;
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="pc-glass-dialog ai-model-center-dialog"
+      aria-labelledby="ai-center-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) onClose();
+      }}
+    >
+      <div className="ai-center-shell">
+        <header className="ai-center-header">
+          <div className="ai-center-title-wrap">
+            <Cpu size={17} aria-hidden="true" />
+            <div>
+              <h2 id="ai-center-title">本地重型 AI 引擎与模型中心</h2>
+              <p className="ai-center-subtitle">
+                T0~T3 全硬件显存自适应调度 · 本地离线推理 · SHA-256 白名单校验
+              </p>
+            </div>
+          </div>
+          <div className="ai-center-header-actions">
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={() => void refresh()}
+              disabled={loading}
+              title="重新探测硬件与本地模型目录"
+            >
+              <RefreshCw size={13} aria-hidden="true" /> 刷新
+            </button>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={onClose}
+              aria-label="关闭模型中心"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        {error && (
+          <div className="ai-center-error" role="alert">
+            <span>{error}</span>
+          </div>
+        )}
+
+        {hw && pool && (
+          <section className="ai-hardware-card" aria-label="硬件加速与显存池状态">
+            <div className="ai-hardware-top">
+              <div className="ai-gpu-identity">
+                <div className="ai-gpu-name-row">
+                  <strong>{hw.gpu.name}</strong>
+                  <span className="ai-tier-badge recommended">
+                    推荐 {TIER_BADGE_LABELS[hw.recommended_tier]}
+                  </span>
+                  <span className="ai-tier-badge active">
+                    当前 {hw.active_profile.label}
+                  </span>
+                </div>
+                <div className="ai-gpu-meta">
+                  <span>后端：{BACKEND_LABELS[hw.gpu.backend] ?? hw.selected_provider}</span>
+                  <span>
+                    物理显存：
+                    {hw.gpu.vram_total_mb > 0 ? formatMb(hw.gpu.vram_total_mb) : "共享内存"}
+                  </span>
+                  <span>
+                    系统内存：{formatMb(hw.ram_available_mb)} / {formatMb(hw.ram_total_mb)}
+                  </span>
+                  <span>精度：{hw.gpu.fp16_supported ? "FP16 加速" : "FP32 / INT8"}</span>
+                </div>
+              </div>
+              <div className="ai-hardware-cta">
+                <button
+                  type="button"
+                  className="btn btn-accent btn-xs"
+                  disabled={busyAction !== null || missingRecommendedCount === 0}
+                  onClick={() => void handleInstallRecommended()}
+                >
+                  <Download size={13} aria-hidden="true" />
+                  {missingRecommendedCount > 0
+                    ? `一键下载 ${hw.active_profile.tier_code} 推荐包 (${missingRecommendedCount})`
+                    : `${hw.active_profile.tier_code} 推荐包已就绪`}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-glass btn-xs"
+                  disabled={busyAction !== null || pool.loaded_count === 0}
+                  onClick={() => void handleUnloadAll()}
+                >
+                  释放显存 ({pool.loaded_count})
+                </button>
+              </div>
+            </div>
+
+            <div className="ai-vram-meter">
+              <div className="ai-vram-meter-row">
+                <span>
+                  ONNX LRU 显存池：{pool.used_vram_mb} MB /{" "}
+                  {pool.vram_budget_mb > 0 ? `${pool.vram_budget_mb} MB 预算上限` : "CPU 兼容模式"}
+                </span>
+                <span>
+                  {pool.keep_resident
+                    ? "旗舰常驻模式 · 零切换开销"
+                    : `空闲 ${Math.round(pool.idle_unload_seconds)}s 自动卸载 · 最大 ${pool.max_loaded_models} 会话`}
+                </span>
+              </div>
+              <div className="ai-progress-track">
+                <div
+                  className="ai-progress-fill"
+                  style={{ width: `${Math.round(vramRatio * 100)}%` }}
+                />
+              </div>
+              {pool.last_fallback_reason && (
+                <p className="ai-fallback-note">
+                  OOM 自愈熔断记录 ({pool.oom_events} 次)：{pool.last_fallback_reason}
+                </p>
+              )}
+            </div>
+          </section>
+        )}
+
+        <section className="ai-tier-section" aria-label="硬件运行档位切换">
+          <div className="ai-section-head">
+            <span className="ai-section-title">运行档位策略</span>
+            <span className="ai-section-caption">
+              未安装某档权重或显存不足时，将自动无缝降级至可用模型或工程 v3 引擎
+            </span>
+          </div>
+          <div className="ai-tier-pills" role="group" aria-label="AI 引擎性能档位">
+            {TIER_OPTIONS.map((opt) => {
+              const selected = (activeAccel?.runtime_config.tier_override ?? "auto") === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`ai-tier-pill ${selected ? "selected" : ""}`}
+                  aria-pressed={selected}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleTierChange(opt.value)}
+                >
+                  <span className="ai-tier-pill-code">{opt.code}</span>
+                  <span className="ai-tier-pill-name">{opt.label}</span>
+                  <span className="ai-tier-pill-hint">{opt.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {slots && (
+          <section className="ai-slots-section" aria-label="能力槽位路由矩阵">
+            <div className="ai-section-head">
+              <span className="ai-section-title">
+                <Layers size={13} aria-hidden="true" /> 四大重型 AI 能力槽位（支持单项混搭）
+              </span>
+            </div>
+            <div className="ai-slots-grid">
+              {(["matte", "face_parsing", "depth", "inpaint"] as const).map((slot) => {
+                const meta = SLOT_META[slot];
+                const state = slots[slot];
+                const slotModels = models.filter((m) => m.slot === slot);
+                const selectedOverride = activeAccel?.runtime_config.slot_overrides[slot] ?? "";
+                return (
+                  <div key={slot} className="ai-slot-card">
+                    <div className="ai-slot-head">
+                      <strong>{meta.title}</strong>
+                      <span className={`ai-slot-dot ${state.installed ? "ready" : "fallback"}`}>
+                        {state.loaded_in_vram
+                          ? "显存驻留"
+                          : state.installed
+                            ? "本地就绪"
+                            : "回退 v3"}
+                      </span>
+                    </div>
+                    <p className="ai-slot-sub">{meta.subtitle}</p>
+                    <div className="ai-slot-active">
+                      当前生效：
+                      <span>
+                        {state.active_model_name ?? `${meta.fallback}（未安装对应 ONNX）`}
+                      </span>
+                    </div>
+                    <select
+                      aria-label={`${meta.title}模型选择`}
+                      className="ai-slot-select"
+                      value={selectedOverride}
+                      disabled={busyAction !== null}
+                      onChange={(e) =>
+                        void handleSlotOverride(slot, e.target.value ? e.target.value : null)
+                      }
+                    >
+                      <option value="">随当前档位自动推荐</option>
+                      {slotModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.installed ? "已安装" : `${m.size_mb.toFixed(0)} MB 未下载`})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        <section className="ai-catalog-section" aria-label="开源 ONNX 模型清单">
+          <div className="ai-catalog-header">
+            <span className="ai-section-title">
+              <HardDrive size={13} aria-hidden="true" /> 模型仓库（本地受控目录）
+            </span>
+            <div className="ai-filter-tabs" role="group" aria-label="模型槽位筛选">
+              {(
+                [
+                  ["all", "全部模型"],
+                  ["matte", "发丝抠图"],
+                  ["face_parsing", "五官解析"],
+                  ["depth", "3D 景深"],
+                  ["inpaint", "结构消除"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`ai-filter-tab ${slotFilter === key ? "active" : ""}`}
+                  aria-pressed={slotFilter === key}
+                  onClick={() => setSlotFilter(key)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {activeAccel?.models_dir && (
+            <p className="ai-models-path" title={activeAccel.models_dir}>
+              本地存储位置：{activeAccel.models_dir}
+            </p>
+          )}
+
+          <div className="ai-catalog-list">
+            {filteredModels.map((model) => {
+              const dl = model.download;
+              const isDownloading =
+                dl !== null && ["queued", "downloading", "verifying"].includes(dl.status);
+              const pct = dl ? Math.round(dl.progress * 100) : 0;
+              const verifiedFlag = verifiedMap[model.id];
+              return (
+                <article key={model.id} className="ai-model-row">
+                  <div className="ai-model-info">
+                    <div className="ai-model-title-row">
+                      <strong>{model.name}</strong>
+                      <span className="ai-model-tag">{TIER_BADGE_LABELS[model.tier]}</span>
+                      <span className="ai-model-tag">{model.precision.toUpperCase()}</span>
+                      <span className="ai-model-tag">{model.size_mb.toFixed(0)} MB</span>
+                      {model.est_vram_mb > 0 && (
+                        <span className="ai-model-tag">~{model.est_vram_mb} MB VRAM</span>
+                      )}
+                      {model.recommended_for_current_tier && (
+                        <span className="ai-model-tag recommended">
+                          <Sparkles size={10} aria-hidden="true" /> 当前推荐
+                        </span>
+                      )}
+                      {model.loaded_in_vram && (
+                        <span className="ai-model-tag resident">VRAM 驻留</span>
+                      )}
+                    </div>
+                    <p className="ai-model-desc">{model.description}</p>
+                    <div className="ai-model-foot">
+                      <span>协议：{model.license}</span>
+                      <span>
+                        SHA-256：{model.sha256.slice(0, 12)}…{model.sha256.slice(-6)}
+                      </span>
+                      {verifiedFlag === true && (
+                        <span className="ai-verified-ok">
+                          <CheckCircle2 size={11} aria-hidden="true" /> 完整性已校验
+                        </span>
+                      )}
+                      {dl?.status === "failed" && dl.error && (
+                        <span className="ai-dl-error">下载失败：{dl.error}</span>
+                      )}
+                    </div>
+                    {isDownloading && dl && (
+                      <div className="ai-dl-progress">
+                        <div className="ai-progress-track">
+                          <div className="ai-progress-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                        <span>
+                          {dl.status === "verifying"
+                            ? "正在校验 SHA-256…"
+                            : `${pct}% (${(dl.downloaded_bytes / (1024 * 1024)).toFixed(1)} / ${(dl.total_bytes / (1024 * 1024)).toFixed(1)} MB)`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  <div className="ai-model-actions">
+                    {model.installed ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleVerifyModel(model)}
+                        >
+                          <ShieldCheck size={12} aria-hidden="true" /> 校验
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleDeleteModel(model)}
+                        >
+                          <Trash2 size={12} aria-hidden="true" /> 删除
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`btn btn-xs ${
+                          model.recommended_for_current_tier ? "btn-accent" : "btn-glass"
+                        }`}
+                        disabled={busyAction !== null || isDownloading}
+                        onClick={() => void handleDownloadModel(model)}
+                      >
+                        <Download size={12} aria-hidden="true" />
+                        {isDownloading ? `${pct}%` : "下载"}
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+    </dialog>
+  );
+}

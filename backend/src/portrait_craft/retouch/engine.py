@@ -5,11 +5,15 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps, HeavyAIVisionSuite
 
 from portrait_craft.core.edit_settings import BrushStroke, PortraitMask
 from portrait_craft.core.models import (
@@ -184,18 +188,61 @@ def _face_cache_key(
     )
 
 
+def _slice_face_parsing(
+    parsed: FaceParsingMaps,
+    parse_box: tuple[int, int, int, int],
+    crop_box: tuple[int, int, int, int],
+) -> FaceParsingMaps | None:
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps
+
+    px0, py0, px1, py1 = parse_box
+    cx0, cy0, cx1, cy1 = crop_box
+    ch, cw = cy1 - cy0, cx1 - cx0
+    if ch <= 0 or cw <= 0:
+        return None
+    ix0, iy0 = max(px0, cx0), max(py0, cy0)
+    ix1, iy1 = min(px1, cx1), min(py1, cy1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return None
+
+    def _align(arr: NDArray[Any], *, is_u8: bool = False) -> NDArray[Any]:
+        out = np.zeros((ch, cw), dtype=np.uint8 if is_u8 else np.float32)
+        out[iy0 - cy0 : iy1 - cy0, ix0 - cx0 : ix1 - cx0] = arr[
+            iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0
+        ]
+        return out
+
+    return FaceParsingMaps(
+        classes_19=_align(parsed.classes_19, is_u8=True),
+        skin=_align(parsed.skin),
+        eyeglass_region=_align(parsed.eyeglass_region),
+        eyeglass_frame=_align(parsed.eyeglass_frame),
+        hair=_align(parsed.hair),
+        makeup_protect=_align(parsed.makeup_protect),
+        lips_and_brows=_align(parsed.lips_and_brows),
+        earrings=_align(parsed.earrings),
+        neck=_align(parsed.neck),
+        neck_jewelry=_align(parsed.neck_jewelry),
+        clothing=_align(parsed.clothing),
+        hat=_align(parsed.hat),
+        model_id=parsed.model_id,
+    )
+
+
 class LocalRetouchEngine:
-    """Runs all portrait understanding and retouching stages on local CPU resources."""
+    """Runs all portrait understanding and retouching stages on local CPU/GPU resources."""
 
     def __init__(
         self,
         face_analyzer: FaceAnalyzer | None = None,
         body_analyzer: BodyAnalyzer | None = None,
         inpainter: OptionalOnnxLamaInpainter | None = None,
+        vision_suite: HeavyAIVisionSuite | None = None,
     ) -> None:
         self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer()
         self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer()
         self.inpainter = inpainter
+        self.vision_suite = vision_suite
 
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
         return sorted(
@@ -496,16 +543,36 @@ class LocalRetouchEngine:
             crop = output[cy0:cy1, cx0:cx1].copy()
             mask = face.skin_mask[cy0:cy1, cx0:cx1]
             local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+            crop_parsing: FaceParsingMaps | None = None
+            if self.vision_suite is not None and self.vision_suite.manager.resolve_slot_candidates("face_parsing"):
+                px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
+                if px1 > px0 and py1 > py0:
+                    parsed_wide = self.vision_suite.predict_face_parsing_for_crop(
+                        source[py0:py1, px0:px1],
+                    )
+                    if parsed_wide is not None:
+                        crop_parsing = _slice_face_parsing(
+                            parsed_wide, (px0, py0, px1, py1), (cx0, cy0, cx1, cy1),
+                        )
             if vivid:
                 mask = vivid_skin_mask(crop, mask, local_landmarks)
             mask = corrected_face_skin(
                 mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
             )
-            guards = build_accessory_guards(crop, local_landmarks, mask)
+            guards = build_accessory_guards(
+                crop,
+                local_landmarks,
+                mask,
+                face_parsing=crop_parsing,
+            )
             working_mask = guards.working_skin_mask
             face_width = effective_face_width(local_landmarks, working_mask)
             makeup_guard = detect_makeup_and_contour_mask(
-                rgb_to_lab(crop), local_landmarks, working_mask, face_width,
+                rgb_to_lab(crop),
+                local_landmarks,
+                working_mask,
+                face_width,
+                face_parsing=crop_parsing,
             )
 
             flyaways = remove_flyaways(

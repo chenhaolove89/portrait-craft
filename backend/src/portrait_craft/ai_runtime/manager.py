@@ -1,0 +1,572 @@
+"""Secure manifest-driven AI model center, runtime config, and download manager."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import ipaddress
+import json
+import os
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+from pydantic import BaseModel, Field
+
+from portrait_craft.ai_runtime.cache import AssetMapCache
+from portrait_craft.ai_runtime.hardware import (
+    TIER_ORDER,
+    CapabilitySlot,
+    HardwareProfiler,
+    HardwareSnapshot,
+    HardwareTier,
+    TierMode,
+)
+from portrait_craft.ai_runtime.manifest import (
+    ALLOWED_DOWNLOAD_HOSTS,
+    ModelCatalog,
+    ModelSpec,
+    load_builtin_manifest,
+)
+from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
+
+
+class ModelSecurityError(ValueError):
+    """Raised when a model request violates manifest allowlist or path-safety rules."""
+
+
+class RuntimeConfig(BaseModel):
+    """Persisted user runtime configuration for hardware tier and per-slot overrides."""
+
+    tier_override: TierMode = "auto"
+    slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
+    idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
+
+
+class DownloadProgress(BaseModel):
+    """Real-time progress state for a single model download."""
+
+    model_id: str
+    status: LiteralStatus = "idle"
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    progress: float = 0.0
+    error: str | None = None
+    verified_sha256: str | None = None
+
+
+LiteralStatus = str  # "idle" | "queued" | "downloading" | "verifying" | "completed" | "failed" | "cancelled"
+
+
+def default_models_root() -> Path:
+    """Resolve safe user-local directory for downloaded weights (never inside Git repo)."""
+    override = os.environ.get("PORTRAIT_CRAFT_MODELS_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return (Path(local_app_data) / "PortraitCraft" / "models").resolve()
+    xdg_data = os.environ.get("XDG_DATA_HOME")
+    if xdg_data:
+        return (Path(xdg_data) / "PortraitCraft" / "models").resolve()
+    return (Path.home() / ".local" / "share" / "PortraitCraft" / "models").resolve()
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+class ModelManager:
+    """Coordinates hardware profiling, model downloads, runtime config, pool, and cache."""
+
+    def __init__(
+        self,
+        *,
+        models_dir: Path | None = None,
+        cache_dir: Path | None = None,
+        profiler: HardwareProfiler | None = None,
+        catalog: ModelCatalog | None = None,
+        pool: ModelPool | None = None,
+        map_cache: AssetMapCache | None = None,
+        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        allow_custom_url_hosts: set[str] | None = None,
+    ) -> None:
+        self.models_dir = (models_dir or default_models_root()).resolve()
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        resolved_cache = (cache_dir or (self.models_dir.parent / "cache")).resolve()
+        self.profiler = profiler or HardwareProfiler()
+        self.catalog = catalog or load_builtin_manifest()
+        self._config_path = self.models_dir / "ai_runtime_config.json"
+        self._config = self._load_config()
+        self._snapshot_lock = threading.Lock()
+        self._snapshot = self.profiler.profile(tier_override=self._config.tier_override)
+        active = self._snapshot.active_profile
+        self.pool = pool or ModelPool(
+            vram_budget_mb=active.vram_budget_mb,
+            max_loaded_models=active.max_loaded_models,
+            keep_resident=active.keep_resident,
+            idle_unload_seconds=self._config.idle_unload_seconds,
+        )
+        self.map_cache = map_cache or AssetMapCache(cache_dir=resolved_cache)
+        self._http_client_factory = http_client_factory
+        self._allowed_hosts = frozenset(
+            ALLOWED_DOWNLOAD_HOSTS | {h.lower() for h in (allow_custom_url_hosts or set())}
+        )
+        self._download_lock = threading.Lock()
+        self._downloads: dict[str, DownloadProgress] = {}
+        self._download_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _load_config(self) -> RuntimeConfig:
+        if self._config_path.is_file():
+            try:
+                raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+                return RuntimeConfig.model_validate(raw)
+            except (OSError, ValueError):
+                pass
+        return RuntimeConfig()
+
+    def _save_config(self) -> None:
+        self._config_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._config_path.with_suffix(".tmp.json")
+        tmp.write_text(self._config.model_dump_json(indent=2), encoding="utf-8")
+        os.replace(tmp, self._config_path)
+
+    def refresh_hardware(self) -> HardwareSnapshot:
+        with self._snapshot_lock:
+            self._snapshot = self.profiler.profile(tier_override=self._config.tier_override)
+            active = self._snapshot.active_profile
+            self.pool.configure(
+                vram_budget_mb=active.vram_budget_mb,
+                max_loaded_models=active.max_loaded_models,
+                keep_resident=active.keep_resident,
+            )
+            return self._snapshot
+
+    @property
+    def snapshot(self) -> HardwareSnapshot:
+        with self._snapshot_lock:
+            return self._snapshot
+
+    @property
+    def config(self) -> RuntimeConfig:
+        return self._config
+
+    def _validate_model_id(self, model_id: str) -> ModelSpec:
+        spec = self.catalog.get(model_id)
+        if spec is None:
+            raise ModelSecurityError(
+                f"Model '{model_id}' is not registered in models_manifest.json."
+            )
+        parsed = urlparse(spec.url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in self._allowed_hosts:
+            raise ModelSecurityError(f"Blocked unapproved model download host: {host!r}")
+        return spec
+
+    def resolve_model_path(self, spec: ModelSpec) -> Path:
+        """Resolve local model file path strictly within `self.models_dir`."""
+        model_root = (self.models_dir / spec.id).resolve()
+        if not model_root.is_relative_to(self.models_dir):
+            raise ModelSecurityError(f"Path traversal detected for model id '{spec.id}'.")
+        target = (model_root / spec.filename).resolve()
+        if not target.is_relative_to(model_root):
+            raise ModelSecurityError(f"Path traversal detected for filename '{spec.filename}'.")
+        return target
+
+    def is_installed(self, model_id: str) -> bool:
+        spec = self.catalog.get(model_id)
+        if spec is None:
+            return False
+        path = self.resolve_model_path(spec)
+        return path.is_file() and path.stat().st_size > 0
+
+    def installed_path(self, model_id: str) -> Path | None:
+        spec = self.catalog.get(model_id)
+        if spec is None:
+            return None
+        path = self.resolve_model_path(spec)
+        return path if path.is_file() and path.stat().st_size > 0 else None
+
+    def set_runtime_config(
+        self,
+        *,
+        tier_override: TierMode | None = None,
+        slot_overrides: dict[CapabilitySlot, str | None] | None = None,
+        clear_slot_overrides: bool = False,
+    ) -> HardwareSnapshot:
+        update_data: dict[str, Any] = {}
+        if tier_override is not None:
+            update_data["tier_override"] = tier_override
+        if clear_slot_overrides:
+            update_data["slot_overrides"] = {}
+        elif slot_overrides is not None:
+            merged = dict(self._config.slot_overrides)
+            for slot, mid in slot_overrides.items():
+                if mid is None or mid == "auto":
+                    merged.pop(slot, None)
+                else:
+                    spec = self._validate_model_id(mid)
+                    if spec.slot != slot:
+                        raise ModelSecurityError(
+                            f"Model '{mid}' belongs to slot '{spec.slot}', not '{slot}'."
+                        )
+                    merged[slot] = mid
+            update_data["slot_overrides"] = merged
+        self._config = self._config.model_copy(update=update_data)
+        self._save_config()
+        return self.refresh_hardware()
+
+    def resolve_slot_candidates(self, slot: CapabilitySlot) -> list[tuple[ModelSpec, Path]]:
+        """Return ordered `(ModelSpec, path)` fallback chain for a capability slot.
+
+        1. Explicit user slot override (if set & installed)
+        2. Active tier recommended model (if installed)
+        3. Lower tiers descending (`T3 -> T2 -> T1 -> T0`) any installed model in the slot
+        """
+        snap = self.snapshot
+        ordered_ids: list[str] = []
+        override_id = self._config.slot_overrides.get(slot)
+        if override_id:
+            ordered_ids.append(override_id)
+
+        active_rec = snap.active_profile.recommended_models.get(slot)
+        if active_rec and active_rec not in ordered_ids:
+            ordered_ids.append(active_rec)
+
+        for tier in tier_downgrade_order(snap.effective_tier):
+            rec = snap.profiles[tier].recommended_models.get(slot)
+            if rec and rec not in ordered_ids:
+                ordered_ids.append(rec)
+
+        # Also allow any other installed model in the same slot as last-resort ONNX fallback.
+        for spec in self.catalog.for_slot(slot):
+            if spec.id not in ordered_ids:
+                ordered_ids.append(spec.id)
+
+        candidates: list[tuple[ModelSpec, Path]] = []
+        for mid in ordered_ids:
+            spec = self.catalog.get(mid)
+            if spec is None:
+                continue
+            path = self.installed_path(mid)
+            if path is not None:
+                candidates.append((spec, path))
+        return candidates
+
+    def active_slot_states(self) -> dict[CapabilitySlot, dict[str, Any]]:
+        snap = self.snapshot
+        pool_stats = self.pool.status()
+        loaded_ids = {m["model_id"] for m in pool_stats.loaded_models}
+        states: dict[CapabilitySlot, dict[str, Any]] = {}
+        slots: tuple[CapabilitySlot, ...] = ("matte", "face_parsing", "depth", "inpaint")
+        for slot in slots:
+            override_id = self._config.slot_overrides.get(slot)
+            target_id = override_id or snap.active_profile.recommended_models.get(slot)
+            candidates = self.resolve_slot_candidates(slot)
+            active_spec = candidates[0][0] if candidates else None
+            states[slot] = {
+                "slot": slot,
+                "target_model_id": target_id,
+                "override_model_id": override_id,
+                "active_model_id": active_spec.id if active_spec else None,
+                "active_model_name": active_spec.name if active_spec else None,
+                "installed": active_spec is not None,
+                "loaded_in_vram": bool(active_spec and active_spec.id in loaded_ids),
+                "fallback_engine": "v3-mediapipe-opencv",
+            }
+        return states
+
+    def verify_model(self, model_id: str) -> dict[str, Any]:
+        spec = self._validate_model_id(model_id)
+        path = self.resolve_model_path(spec)
+        if not path.is_file():
+            return {"model_id": model_id, "installed": False, "verified": False, "reason": "not_installed"}
+        actual = _sha256_file(path)
+        verified = actual == spec.sha256
+        return {
+            "model_id": model_id,
+            "installed": True,
+            "verified": verified,
+            "expected_sha256": spec.sha256,
+            "actual_sha256": actual,
+            "size_bytes": path.stat().st_size,
+        }
+
+    def delete_model(self, model_id: str) -> dict[str, Any]:
+        spec = self._validate_model_id(model_id)
+        self.pool.unload(spec.id)
+        target = self.resolve_model_path(spec)
+        deleted = False
+        if target.is_file():
+            target.unlink()
+            deleted = True
+        part = target.with_suffix(target.suffix + ".part")
+        if part.is_file():
+            part.unlink()
+        model_dir = target.parent
+        if model_dir.is_dir() and not any(model_dir.iterdir()):
+            model_dir.rmdir()
+        with self._download_lock:
+            self._downloads.pop(model_id, None)
+        return {"model_id": model_id, "deleted": deleted}
+
+    async def download_model(
+        self,
+        model_id: str,
+        *,
+        force: bool = False,
+    ) -> DownloadProgress:
+        """Download a manifest-registered model with Range resume + mandatory SHA-256 check."""
+        spec = self._validate_model_id(model_id)
+        target = self.resolve_model_path(spec)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        part_path = target.with_suffix(target.suffix + ".part")
+
+        if target.is_file() and not force:
+            digest = await asyncio.to_thread(_sha256_file, target)
+            if digest == spec.sha256:
+                done = DownloadProgress(
+                    model_id=model_id,
+                    status="completed",
+                    downloaded_bytes=target.stat().st_size,
+                    total_bytes=target.stat().st_size,
+                    progress=1.0,
+                    verified_sha256=digest,
+                )
+                with self._download_lock:
+                    self._downloads[model_id] = done
+                return done
+
+        if force and target.is_file():
+            self.pool.unload(model_id)
+            target.unlink()
+
+        resume_from = part_path.stat().st_size if part_path.is_file() else 0
+        progress = DownloadProgress(
+            model_id=model_id,
+            status="downloading",
+            downloaded_bytes=resume_from,
+            total_bytes=spec.size_bytes,
+            progress=round(min(0.99, resume_from / max(1, spec.size_bytes)), 4),
+        )
+        with self._download_lock:
+            self._downloads[model_id] = progress
+
+        def _make_client() -> httpx.AsyncClient:
+            if self._http_client_factory is not None:
+                return self._http_client_factory()
+            return httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0),
+            )
+
+        try:
+            async with _make_client() as client:
+                headers: dict[str, str] = {}
+                if resume_from > 0:
+                    headers["Range"] = f"bytes={resume_from}-"
+                async with client.stream("GET", spec.url, headers=headers) as resp:
+                    if resp.status_code == 416 and part_path.is_file():
+                        # Already complete in .part; fall through to verify
+                        pass
+                    else:
+                        if resp.status_code not in (200, 206):
+                            resp.raise_for_status()
+                        # Verify redirect destination stayed on public HTTPS host
+                        final_url = str(resp.url)
+                        parsed_final = urlparse(final_url)
+                        final_host = (parsed_final.hostname or "").strip("[]").lower()
+                        if parsed_final.scheme != "https" or not final_host or final_host == "localhost":
+                            raise ModelSecurityError(f"Insecure redirect blocked: {final_url}")
+                        try:
+                            ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(final_host)
+                        except ValueError:
+                            ip_obj = None
+                        if ip_obj is not None and (
+                            ip_obj.is_private
+                            or ip_obj.is_loopback
+                            or ip_obj.is_link_local
+                            or ip_obj.is_reserved
+                            or ip_obj.is_multicast
+                        ):
+                            raise ModelSecurityError(
+                                f"Private/loopback redirect blocked: {final_url}"
+                            )
+
+                        if resp.status_code == 200 and resume_from > 0:
+                            resume_from = 0
+                            part_path.unlink(missing_ok=True)
+                        content_len = resp.headers.get("content-length")
+                        total = (
+                            (resume_from + int(content_len))
+                            if content_len and content_len.isdigit()
+                            else spec.size_bytes
+                        )
+                        mode = "ab" if resp.status_code == 206 and resume_from > 0 else "wb"
+                        written = resume_from
+                        last_ui_update = time.monotonic()
+                        with part_path.open(mode) as handle:
+                            async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                                if not chunk:
+                                    continue
+                                handle.write(chunk)
+                                written += len(chunk)
+                                now = time.monotonic()
+                                if now - last_ui_update >= 0.1 or written >= total:
+                                    last_ui_update = now
+                                    with self._download_lock:
+                                        self._downloads[model_id] = DownloadProgress(
+                                            model_id=model_id,
+                                            status="downloading",
+                                            downloaded_bytes=written,
+                                            total_bytes=total,
+                                            progress=round(min(0.99, written / max(1, total)), 4),
+                                        )
+
+            with self._download_lock:
+                self._downloads[model_id] = DownloadProgress(
+                    model_id=model_id,
+                    status="verifying",
+                    downloaded_bytes=part_path.stat().st_size if part_path.is_file() else 0,
+                    total_bytes=spec.size_bytes,
+                    progress=0.99,
+                )
+
+            actual_sha = await asyncio.to_thread(_sha256_file, part_path)
+            if actual_sha != spec.sha256:
+                part_path.unlink(missing_ok=True)
+                raise ValueError(
+                    f"SHA-256 mismatch for '{model_id}': expected {spec.sha256}, got {actual_sha}"
+                )
+
+            os.replace(part_path, target)
+            done = DownloadProgress(
+                model_id=model_id,
+                status="completed",
+                downloaded_bytes=target.stat().st_size,
+                total_bytes=target.stat().st_size,
+                progress=1.0,
+                verified_sha256=actual_sha,
+            )
+            with self._download_lock:
+                self._downloads[model_id] = done
+            return done
+        except Exception as exc:
+            failed = DownloadProgress(
+                model_id=model_id,
+                status="failed",
+                downloaded_bytes=part_path.stat().st_size if part_path.is_file() else 0,
+                total_bytes=spec.size_bytes,
+                progress=0.0,
+                error=str(exc),
+            )
+            with self._download_lock:
+                self._downloads[model_id] = failed
+            raise
+
+    def start_download_task(self, model_id: str, *, force: bool = False) -> DownloadProgress:
+        """Schedule an asynchronous download task if not already running."""
+        spec = self._validate_model_id(model_id)
+        with self._download_lock:
+            existing_task = self._download_tasks.get(model_id)
+            if existing_task is not None and not existing_task.done():
+                return self._downloads.get(
+                    model_id,
+                    DownloadProgress(model_id=model_id, status="downloading", total_bytes=spec.size_bytes),
+                )
+            initial = DownloadProgress(
+                model_id=model_id,
+                status="queued",
+                downloaded_bytes=0,
+                total_bytes=spec.size_bytes,
+                progress=0.0,
+            )
+            self._downloads[model_id] = initial
+
+            async def _runner() -> None:
+                with contextlib.suppress(Exception):
+                    # Error state is already recorded on self._downloads[model_id]
+                    await self.download_model(model_id, force=force)
+
+            self._download_tasks[model_id] = asyncio.create_task(_runner())
+            return initial
+
+    def install_recommended_pack(self, tier: HardwareTier | None = None) -> list[DownloadProgress]:
+        """Queue downloads for all uninstalled models recommended for the target tier."""
+        snap = self.snapshot
+        chosen_tier: HardwareTier = tier or snap.effective_tier
+        if chosen_tier not in TIER_ORDER:
+            raise ModelSecurityError(f"Invalid tier: {chosen_tier!r}")
+        profile = snap.profiles[chosen_tier]
+        queued: list[DownloadProgress] = []
+        for model_id in profile.recommended_models.values():
+            if not model_id:
+                continue
+            if self.is_installed(model_id):
+                spec = self.catalog.get(model_id)
+                assert spec is not None
+                queued.append(
+                    DownloadProgress(
+                        model_id=model_id,
+                        status="completed",
+                        downloaded_bytes=spec.size_bytes,
+                        total_bytes=spec.size_bytes,
+                        progress=1.0,
+                        verified_sha256=spec.sha256,
+                    )
+                )
+                continue
+            queued.append(self.start_download_task(model_id))
+        return queued
+
+    def list_models_status(self) -> list[dict[str, Any]]:
+        snap = self.snapshot
+        pool_stats = self.pool.status()
+        loaded_ids = {item["model_id"] for item in pool_stats.loaded_models}
+        active_slots = self.active_slot_states()
+        out: list[dict[str, Any]] = []
+        with self._download_lock:
+            dl_copy = {k: v.model_dump(mode="json") for k, v in self._downloads.items()}
+        for spec in self.catalog.models:
+            path = self.resolve_model_path(spec)
+            installed = path.is_file() and path.stat().st_size > 0
+            disk_bytes = path.stat().st_size if installed else 0
+            dl = dl_copy.get(spec.id)
+            out.append(
+                {
+                    **spec.model_dump(mode="json"),
+                    "installed": installed,
+                    "disk_bytes": disk_bytes,
+                    "local_path": str(path) if installed else None,
+                    "loaded_in_vram": spec.id in loaded_ids,
+                    "recommended_for_current_tier": (
+                        snap.active_profile.recommended_models.get(spec.slot) == spec.id
+                    ),
+                    "active_for_slot": active_slots[spec.slot]["active_model_id"] == spec.id,
+                    "download": dl,
+                }
+            )
+        return out
+
+    def acceleration_status(self) -> dict[str, Any]:
+        snap = self.snapshot
+        return {
+            "hardware": snap.model_dump(mode="json"),
+            "runtime_config": self._config.model_dump(mode="json"),
+            "models_dir": str(self.models_dir),
+            "slots": self.active_slot_states(),
+            "pool": self.pool.status().model_dump(mode="json"),
+            "map_cache": self.map_cache.stats(),
+        }

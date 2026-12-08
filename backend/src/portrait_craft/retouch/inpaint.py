@@ -5,13 +5,16 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import Mask, RGBImage
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 
 def _healthy_ring(mask: Mask, radius: int, valid_mask: Mask | None = None) -> Mask:
@@ -87,10 +90,16 @@ def texture_preserving_inpaint(
 
 
 class OptionalOnnxLamaInpainter:
-    """Optional local LaMa ONNX runner discovered via LocalModelHooks (`lama_inpaint.json`)."""
+    """Optional local LaMa / MI-GAN ONNX runner backed by v4 ModelPool or manifest hook."""
 
-    def __init__(self, manifest_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        manifest_path: Path | None = None,
+        *,
+        vision_suite: HeavyAIVisionSuite | None = None,
+    ) -> None:
         self.manifest_path = manifest_path
+        self._vision_suite = vision_suite
         self._session: Any | None = None
         self._input_size: int = 512
         self._lock = threading.Lock()
@@ -119,6 +128,8 @@ class OptionalOnnxLamaInpainter:
 
     @property
     def available(self) -> bool:
+        if self._vision_suite is not None and self._vision_suite.manager.resolve_slot_candidates("inpaint"):
+            return True
         with self._lock:
             if self._checked:
                 return self._available
@@ -138,6 +149,14 @@ class OptionalOnnxLamaInpainter:
                 self._available = False
             return self._available
 
+    @property
+    def active_model_id(self) -> str | None:
+        if self._vision_suite is not None:
+            candidates = self._vision_suite.manager.resolve_slot_candidates("inpaint")
+            if candidates:
+                return candidates[0][0].id
+        return "onnx-lama-hook" if self._available else None
+
     def inpaint(
         self,
         image: RGBImage,
@@ -145,9 +164,14 @@ class OptionalOnnxLamaInpainter:
         radius: float,
         *,
         reference_mask: Mask | None = None,
+        engine_mode: Literal["auto", "ai", "cv"] = "auto",
     ) -> RGBImage:
-        """Run LaMa ONNX when installed; otherwise fall back to texture-preserving inpainting."""
-        if not self.available or self._session is None:
+        """Run v4 LaMa/MI-GAN ONNX when active; otherwise fall back to texture-preserving CV."""
+        if engine_mode != "cv" and self._vision_suite is not None:
+            result = self._vision_suite.inpaint_roi(image, mask, engine_mode=engine_mode)
+            if result is not None:
+                return result[0]
+        if engine_mode == "cv" or not self.available or self._session is None:
             return texture_preserving_inpaint(
                 image, mask, radius, reference_mask=reference_mask,
             )

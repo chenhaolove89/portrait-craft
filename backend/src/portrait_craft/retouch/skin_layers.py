@@ -188,6 +188,7 @@ def match_body_skin_tones(
     roi_bounds: tuple[int, int, int, int] | None = None,
     poses_override: list | None = None,
     body_skin_override: FloatMask | None = None,
+    neck_mask_override: FloatMask | None = None,
 ) -> int:
     """Match exposed body skin to the associated person's face, at native pixel precision."""
     full_h, full_w = source.shape[:2]
@@ -219,6 +220,13 @@ def match_body_skin_tones(
     else:
         thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
         semantic = segmenter.matte(thumbnail, include_body_skin=True).body_skin
+    if neck_mask_override is not None:
+        neck_small = (
+            neck_mask_override
+            if neck_mask_override.shape[:2] == (height, width)
+            else cv2.resize(neck_mask_override, (width, height), interpolation=cv2.INTER_LINEAR)
+        )
+        semantic = np.clip(neck_small, 0.0, 1.0) if semantic is None else np.maximum(semantic, np.clip(neck_small, 0.0, 1.0))
     if semantic is None or not np.any(semantic >= 0.3):
         return 0
 

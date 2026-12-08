@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -17,6 +18,9 @@ from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps
 
 FloatMap = NDArray[np.float32]
 
@@ -674,6 +678,7 @@ def build_accessory_guards(
     skin_mask: Mask,
     *,
     face_width: float | None = None,
+    face_parsing: FaceParsingMaps | None = None,
 ) -> FacialAccessoryMasks:
     """Exclude perimeter hair, nostrils, eyeglasses and stickers from skin edits while keeping lens skin."""
     height, width = image.shape[:2]
@@ -700,6 +705,43 @@ def build_accessory_guards(
     else:
         frame_mask = empty_u8
         shadow_mask = empty_f
+
+    parsing_makeup_prot: FloatMap | None = None
+    if face_parsing is not None and face_parsing.skin.shape == (height, width):
+        # Integrate 19-class semantic parsing to strictly exclude hair, hats, earrings,
+        # necklaces, and eyeglass frames while shielding lips/brows from bleed.
+        parsed_excl = np.clip(
+            np.maximum.reduce(
+                [
+                    face_parsing.hair,
+                    face_parsing.hat,
+                    face_parsing.earrings,
+                    face_parsing.neck_jewelry,
+                    face_parsing.lips_and_brows,
+                ]
+            ),
+            0.0,
+            1.0,
+        )
+        clean_base = np.rint(
+            np.clip((clean_base.astype(np.float32) / 255.0) * (1.0 - parsed_excl * 0.95), 0.0, 1.0) * 255.0
+        ).astype(np.uint8)
+        if float(face_parsing.eyeglass_frame.max()) > 0.05:
+            parsed_frame_u8 = np.rint(np.clip(face_parsing.eyeglass_frame, 0.0, 1.0) * 255.0).astype(np.uint8)
+            frame_mask = np.maximum(frame_mask, parsed_frame_u8)
+            anatomy_prot = np.clip(np.maximum(anatomy_prot, face_parsing.eyeglass_frame * 0.96), 0.0, 1.0)
+        if float(face_parsing.eyeglass_region.max()) > 0.35:
+            shadow_mask = np.clip(
+                np.maximum(shadow_mask, face_parsing.eyeglass_region * (1.0 - face_parsing.eyeglass_frame) * 0.55),
+                0.0,
+                0.92,
+            )
+        anatomy_prot = np.clip(
+            np.maximum(anatomy_prot, face_parsing.lips_and_brows * 0.92),
+            0.0,
+            1.0,
+        )
+        parsing_makeup_prot = np.clip(face_parsing.makeup_protect, 0.0, 1.0).astype(np.float32)
 
     guard = np.maximum(
         sticker.astype(np.float32) / 255.0,
@@ -739,6 +781,7 @@ def build_accessory_guards(
         anatomy_protect_mask=anatomy_prot,
         dimple_protect_mask=dimple_mask,
         nose_highlight_mask=nose_hi_mask,
+        makeup_protect_mask=parsing_makeup_prot,
     )
 
 

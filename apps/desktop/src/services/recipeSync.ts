@@ -294,6 +294,10 @@ export function syncRecipeFields(
         patches[field] = copyValues(before[field], from[field], ALL_COLOR_KEYS, expectedAdjustments?.[field]);
         if (field === "background" && (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur)) {
           patches.background_blur = from.background_blur;
+          patches.background_blur_mode = from.background_blur_mode;
+          patches.depth_focal_plane = from.depth_focal_plane;
+          patches.depth_auto_focus = from.depth_auto_focus;
+          patches.depth_aperture = from.depth_aperture;
         }
         break;
       case "detail":
@@ -307,6 +311,10 @@ export function syncRecipeFields(
         }
         if (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur) {
           patches.background_blur = from.background_blur;
+          patches.background_blur_mode = from.background_blur_mode;
+          patches.depth_focal_plane = from.depth_focal_plane;
+          patches.depth_auto_focus = from.depth_auto_focus;
+          patches.depth_aperture = from.depth_aperture;
         }
         if (!expectedAdjustments || equalValue(before.lut, expectedAdjustments.lut)) {
           patches.lut = from.lut ? { ...from.lut } : null;

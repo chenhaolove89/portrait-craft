@@ -35,6 +35,7 @@ import { ExportSettings } from "./EditWorkbench";
 import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
 import type {
+  AccelerationStatus,
   BurstGroup,
   ComputeMode,
   FolderInspection,
@@ -81,6 +82,8 @@ interface WorkbenchHeaderProps {
   effectiveGlassMaterial: GlassMaterialMode;
   reducedTransparency: boolean;
   onChangeGlassMaterial: (mode: GlassMaterialMode) => void;
+  acceleration?: AccelerationStatus | null;
+  onOpenModelCenter?: () => void;
   action?: ReactNode;
 }
 
@@ -114,6 +117,8 @@ export function WorkbenchHeader({
   effectiveGlassMaterial,
   reducedTransparency,
   onChangeGlassMaterial,
+  acceleration = null,
+  onOpenModelCenter,
   action,
 }: WorkbenchHeaderProps) {
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
@@ -393,6 +398,24 @@ export function WorkbenchHeader({
 
           <button
             type="button"
+            className="btn btn-glass btn-xs ai-engine-header-btn"
+            onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
+            title={
+              acceleration
+                ? `AI 引擎档位：${acceleration.hardware.active_profile.tier_code} (${acceleration.hardware.gpu.name})`
+                : "打开本地重型 AI 引擎与模型中心"
+            }
+          >
+            <Cpu size={13} aria-hidden="true" />
+            <span>
+              {acceleration
+                ? `AI ${acceleration.hardware.active_profile.tier_code}`
+                : "AI 模型中心"}
+            </span>
+          </button>
+
+          <button
+            type="button"
             className="btn btn-glass btn-icon"
             onClick={onOpenShortcuts}
             title="快捷键速查 (?)"
@@ -482,6 +505,18 @@ export function WorkbenchHeader({
             )}
 
             <footer className="health-dialog-footer">
+              {onOpenModelCenter && (
+                <button
+                  type="button"
+                  className="btn btn-glass"
+                  onClick={() => {
+                    setHealthDialogOpen(false);
+                    onOpenModelCenter();
+                  }}
+                >
+                  <Cpu size={14} aria-hidden="true" /> AI 引擎与模型中心
+                </button>
+              )}
               <button type="button" className="btn btn-glass" onClick={onRefreshHealth}>
                 <RefreshCw size={14} aria-hidden="true" /> 重新自检
               </button>

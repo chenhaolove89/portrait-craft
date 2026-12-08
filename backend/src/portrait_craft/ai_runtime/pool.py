@@ -1,0 +1,427 @@
+"""VRAM-budgeted LRU ONNX session pool with 180s idle eviction and OOM circuit breaker."""
+
+from __future__ import annotations
+
+import contextlib
+import gc
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from portrait_craft.ai_runtime.hardware import TIER_ORDER, CapabilitySlot, HardwareTier
+from portrait_craft.ai_runtime.manifest import ModelSpec
+
+
+class ModelOomError(RuntimeError):
+    """Raised when session creation or inference exhausts device or host memory."""
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """Detect CUDA / DirectML / host memory allocation errors across runtimes."""
+    if isinstance(exc, (MemoryError, ModelOomError)):
+        return True
+    msg = str(exc).lower()
+    keywords = (
+        "out of memory",
+        "cuda_error_out_of_memory",
+        "cuda out of memory",
+        "failed to allocate",
+        "bfcarena",
+        "oom",
+        "not enough memory",
+        "insufficient memory",
+        "dml",
+        "device removed",
+        "0x887a0005",
+    )
+    return any(tok in msg for tok in keywords)
+
+
+@dataclass(slots=True)
+class LoadedSession:
+    """Active inference session tracked inside ModelPool."""
+
+    model_id: str
+    slot: CapabilitySlot
+    tier: HardwareTier
+    est_vram_mb: int
+    provider: str
+    model_path: Path
+    session: Any
+    loaded_at: float
+    last_used_at: float
+    use_count: int = 0
+
+
+class PoolStats(BaseModel):
+    """Serializable snapshot of current VRAM pool usage and fallback telemetry."""
+
+    vram_budget_mb: int
+    used_vram_mb: int
+    max_loaded_models: int
+    keep_resident: bool
+    idle_unload_seconds: float
+    loaded_count: int
+    loaded_models: list[dict[str, Any]]
+    oom_events: int = 0
+    evictions: int = 0
+    last_fallback_reason: str | None = None
+
+
+SessionFactory = Callable[[Path, Sequence[str]], Any]
+
+
+def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> Any:
+    """Create an ONNX Runtime InferenceSession with graceful CPU fallback."""
+    import onnxruntime as ort  # type: ignore[import-not-found]
+
+    preload = getattr(ort, "preload_dlls", None)
+    if callable(preload):
+        with contextlib.suppress(Exception):
+            preload()
+    available = ort.get_available_providers()
+    selected = [p for p in providers if p in available]
+    if "CPUExecutionProvider" in available and "CPUExecutionProvider" not in selected:
+        selected.append("CPUExecutionProvider")
+    opts = ort.SessionOptions()
+    opts.enable_mem_pattern = True
+    opts.enable_cpu_mem_arena = True
+    # Prevent verbose stdout noise in FastAPI/desktop runtime.
+    opts.log_severity_level = 3
+    configured_providers: list[Any] = []
+    for prov in selected:
+        if prov == "CUDAExecutionProvider":
+            configured_providers.append(
+                ("CUDAExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})
+            )
+        else:
+            configured_providers.append(prov)
+    try:
+        return ort.InferenceSession(
+            str(model_path), sess_options=opts, providers=configured_providers or None
+        )
+    except Exception:
+        return ort.InferenceSession(
+            str(model_path), sess_options=opts, providers=selected or None
+        )
+
+
+def session_active_provider(session: Any, requested: Sequence[str]) -> str:
+    try:
+        actual = list(session.get_providers())
+        if actual:
+            return str(actual[0])
+    except Exception:
+        pass
+    return str(requested[0]) if requested else "CPUExecutionProvider"
+
+
+def _close_session(entry: LoadedSession) -> None:
+    sess = entry.session
+    entry.session = None
+    close_fn = getattr(sess, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+    del sess
+
+
+@dataclass(slots=True)
+class PoolExecutionResult:
+    value: Any
+    model_id: str
+    provider: str
+    tile_size: int
+    downgraded_from: str | None = None
+
+
+class ModelPool:
+    """Manages ONNX session lifecycle with VRAM budget LRU and OOM auto-downgrade."""
+
+    def __init__(
+        self,
+        *,
+        vram_budget_mb: int = 5120,
+        max_loaded_models: int = 3,
+        keep_resident: bool = False,
+        idle_unload_seconds: float = 180.0,
+        session_factory: SessionFactory | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.vram_budget_mb = max(0, vram_budget_mb)
+        self.max_loaded_models = max(1, max_loaded_models)
+        self.keep_resident = keep_resident
+        self.idle_unload_seconds = max(5.0, float(idle_unload_seconds))
+        self._session_factory = session_factory or default_onnx_session_factory
+        self._clock = clock or time.monotonic
+        self._lock = threading.RLock()
+        self._sessions: OrderedDict[str, LoadedSession] = OrderedDict()
+        self._oom_events = 0
+        self._evictions = 0
+        self._last_fallback_reason: str | None = None
+        self._model_locks: dict[str, threading.Lock] = {}
+
+    def _lock_for(self, model_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._model_locks.get(model_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._model_locks[model_id] = lock
+            return lock
+
+    def configure(
+        self,
+        *,
+        vram_budget_mb: int,
+        max_loaded_models: int,
+        keep_resident: bool,
+    ) -> None:
+        with self._lock:
+            self.vram_budget_mb = max(0, vram_budget_mb)
+            self.max_loaded_models = max(1, max_loaded_models)
+            self.keep_resident = keep_resident
+            self._enforce_budget_locked(required_mb=0)
+
+    @property
+    def used_vram_mb(self) -> int:
+        with self._lock:
+            return sum(item.est_vram_mb for item in self._sessions.values())
+
+    def _evict_oldest_locked(self) -> bool:
+        if not self._sessions:
+            return False
+        _, evicted = self._sessions.popitem(last=False)
+        _close_session(evicted)
+        self._evictions += 1
+        return True
+
+    def _enforce_budget_locked(self, *, required_mb: int, reserve_slot: bool = False) -> None:
+        target_slots = self.max_loaded_models - (1 if reserve_slot else 0)
+        target_slots = max(0, target_slots)
+        evicted_any = False
+        while self._sessions and (
+            len(self._sessions) > target_slots
+            or (
+                self.vram_budget_mb > 0
+                and sum(s.est_vram_mb for s in self._sessions.values()) + required_mb
+                > self.vram_budget_mb
+            )
+        ):
+            evicted_any = self._evict_oldest_locked() or evicted_any
+        if evicted_any:
+            gc.collect()
+
+    def evict_idle(self, *, force: bool = False) -> list[str]:
+        """Unload sessions unused for longer than `idle_unload_seconds`."""
+        now = self._clock()
+        evicted_ids: list[str] = []
+        with self._lock:
+            if self.keep_resident and not force:
+                return []
+            stale = [
+                model_id
+                for model_id, item in self._sessions.items()
+                if now - item.last_used_at >= self.idle_unload_seconds
+            ]
+            for model_id in stale:
+                item = self._sessions.pop(model_id)
+                _close_session(item)
+                self._evictions += 1
+                evicted_ids.append(model_id)
+            if evicted_ids:
+                gc.collect()
+        return evicted_ids
+
+    def unload(self, model_id: str) -> bool:
+        with self._lock:
+            item = self._sessions.pop(model_id, None)
+            if item is None:
+                return False
+            _close_session(item)
+            self._evictions += 1
+            gc.collect()
+            return True
+
+    def unload_all(self) -> int:
+        with self._lock:
+            count = len(self._sessions)
+            for item in self._sessions.values():
+                _close_session(item)
+            self._sessions.clear()
+            if count:
+                self._evictions += count
+                gc.collect()
+            return count
+
+    def acquire(
+        self,
+        spec: ModelSpec,
+        model_path: Path,
+        *,
+        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
+        force_provider: str | None = None,
+    ) -> LoadedSession:
+        """Load or reuse an inference session while enforcing LRU & VRAM budget."""
+        requested = [force_provider] if force_provider else list(providers)
+        now = self._clock()
+        with self._lock:
+            self.evict_idle()
+            existing = self._sessions.get(spec.id)
+            if existing is not None:
+                same_path = existing.model_path == model_path
+                same_provider = force_provider is None or existing.provider == force_provider
+                if same_path and same_provider:
+                    existing.last_used_at = now
+                    existing.use_count += 1
+                    self._sessions.move_to_end(spec.id)
+                    return existing
+                self.unload(spec.id)
+
+            est_mb = 0 if (requested == ["CPUExecutionProvider"]) else spec.est_vram_mb
+            self._enforce_budget_locked(required_mb=est_mb, reserve_slot=True)
+
+            try:
+                sess = self._session_factory(model_path, requested)
+            except Exception as exc:
+                if is_oom_error(exc):
+                    self._oom_events += 1
+                    self.unload_all()
+                    try:
+                        sess = self._session_factory(model_path, requested)
+                    except Exception as retry_exc:
+                        raise ModelOomError(
+                            f"Model '{spec.id}' exhausted memory during session load: {retry_exc}"
+                        ) from retry_exc
+                else:
+                    raise
+
+            actual_provider = session_active_provider(sess, requested)
+            loaded = LoadedSession(
+                model_id=spec.id,
+                slot=spec.slot,
+                tier=spec.tier,
+                est_vram_mb=0 if actual_provider == "CPUExecutionProvider" else spec.est_vram_mb,
+                provider=actual_provider,
+                model_path=model_path,
+                session=sess,
+                loaded_at=now,
+                last_used_at=now,
+                use_count=1,
+            )
+            self._sessions[spec.id] = loaded
+            self._sessions.move_to_end(spec.id)
+            return loaded
+
+    def run_with_oom_guard(
+        self,
+        candidates: Sequence[tuple[ModelSpec, Path]],
+        runner: Callable[[LoadedSession, int], Any],
+        *,
+        providers: Sequence[str],
+        initial_tile_size: int = 768,
+    ) -> PoolExecutionResult | None:
+        """Execute inference with automatic cache eviction, smaller-tile retry, and tier downgrade.
+
+        Order of recovery on OOM:
+        1. Evict all other cached VRAM sessions + gc.collect()
+        2. Shrink tile_size (e.g. 1024 -> 768 -> 512)
+        3. Retry on CPUExecutionProvider for the same model if GPU allocation failed
+        4. Downgrade through candidate chain (T3 -> T2 -> T1 -> T0)
+        5. Return None cleanly so caller falls back to v3 MediaPipe/OpenCV without crashing
+        """
+        if not candidates:
+            return None
+
+        primary_id = candidates[0][0].id
+        tile_steps = [t for t in (initial_tile_size, 768, 512) if t <= initial_tile_size]
+        dedup_tiles: list[int] = []
+        for t in tile_steps:
+            if t not in dedup_tiles:
+                dedup_tiles.append(t)
+        if not dedup_tiles:
+            dedup_tiles = [512]
+
+        for idx, (spec, model_path) in enumerate(candidates):
+            model_lock = self._lock_for(spec.id)
+            provider_attempts: list[Sequence[str]] = [providers]
+            if (
+                "CPUExecutionProvider" not in providers
+                or providers[0] != "CPUExecutionProvider"
+            ):
+                provider_attempts.append(("CPUExecutionProvider",))
+
+            for attempt_providers in provider_attempts:
+                force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
+                for tile in dedup_tiles:
+                    try:
+                        with model_lock:
+                            loaded = self.acquire(
+                                spec,
+                                model_path,
+                                providers=attempt_providers,
+                                force_provider="CPUExecutionProvider" if force_cpu else None,
+                            )
+                            value = runner(loaded, tile)
+                            with self._lock:
+                                loaded.last_used_at = self._clock()
+                            return PoolExecutionResult(
+                                value=value,
+                                model_id=spec.id,
+                                provider=loaded.provider,
+                                tile_size=tile,
+                                downgraded_from=primary_id if idx > 0 or force_cpu else None,
+                            )
+                    except Exception as exc:
+                        if is_oom_error(exc):
+                            with self._lock:
+                                self._oom_events += 1
+                                self._last_fallback_reason = (
+                                    f"OOM on {spec.id} (tile={tile}, providers={list(attempt_providers)}): {exc}"
+                                )
+                                self.unload_all()
+                            continue
+                        with self._lock:
+                            self._last_fallback_reason = f"Inference error on {spec.id}: {exc}"
+                        break
+        return None
+
+    def status(self) -> PoolStats:
+        now = self._clock()
+        with self._lock:
+            self.evict_idle()
+            loaded_items = [
+                {
+                    "model_id": item.model_id,
+                    "slot": item.slot,
+                    "tier": item.tier,
+                    "est_vram_mb": item.est_vram_mb,
+                    "provider": item.provider,
+                    "use_count": item.use_count,
+                    "idle_seconds": round(max(0.0, now - item.last_used_at), 1),
+                }
+                for item in self._sessions.values()
+            ]
+            return PoolStats(
+                vram_budget_mb=self.vram_budget_mb,
+                used_vram_mb=sum(item.est_vram_mb for item in self._sessions.values()),
+                max_loaded_models=self.max_loaded_models,
+                keep_resident=self.keep_resident,
+                idle_unload_seconds=self.idle_unload_seconds,
+                loaded_count=len(loaded_items),
+                loaded_models=loaded_items,
+                oom_events=self._oom_events,
+                evictions=self._evictions,
+                last_fallback_reason=self._last_fallback_reason,
+            )
+
+
+def tier_downgrade_order(start_tier: HardwareTier) -> list[HardwareTier]:
+    """Return tier sequence descending from `start_tier` down to `lite` (T0)."""
+    idx = TIER_ORDER.index(start_tier)
+    return list(reversed(TIER_ORDER[: idx + 1]))

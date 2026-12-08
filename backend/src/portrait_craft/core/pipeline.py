@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import math
 import threading
 import time
@@ -22,6 +24,7 @@ from PIL import Image, ImageDraw
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter, PsdLayerArtifact
+from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.compute.base import (
     ComputeProvider,
     ComputeRegistry,
@@ -336,11 +339,16 @@ def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
             notes="Locally managed .cube asset with tiled trilinear sRGB interpolation",
         ))
     if preset.adjustments.background_blur > 0:
+        blur_notes = (
+            "Depth-guided 3D progressive optical bokeh with foreground occlusion protection"
+            if preset.adjustments.background_blur_mode == "depth_3d"
+            else "Overlapping-tile Gaussian blur outside the protected person matte"
+        )
         layers.append(LayerPlan(
             name="Protected Background Blur",
             kind="background_blur",
             opacity=preset.adjustments.background_blur,
-            notes="Overlapping-tile Gaussian blur outside the protected person matte",
+            notes=blur_notes,
         ))
     return layers
 
@@ -409,6 +417,9 @@ class _PreviewCacheEntry:
     clothing_geometry_key: tuple[Any, ...] | None = None
     pre_subject_matte: NDArray[np.float32] | None = None
     pre_clothing_matte: SemanticMatte | None = None
+    depth_map: NDArray[np.float32] | None = None
+    depth_geometry_key: tuple[Any, ...] | None = None
+    source_sha256: str | None = None
     atmospheric_light: tuple[float, float, float] | None = None
 
 
@@ -433,6 +444,9 @@ class _FullResCacheEntry:
     clothing_geometry_key: tuple[Any, ...] | None = None
     pre_subject_matte: NDArray[np.float32] | None = None
     pre_clothing_matte: SemanticMatte | None = None
+    depth_map: NDArray[np.float32] | None = None
+    depth_geometry_key: tuple[Any, ...] | None = None
+    source_sha256: str | None = None
     body_skin_small: NDArray[np.float32] | None = None
     atmospheric_light: tuple[float, float, float] | None = None
 
@@ -536,7 +550,8 @@ def _roi_halo_pixels(preset: PresetConfig, source_size: tuple[int, int]) -> int:
     w, h = source_size
     halo = 0
     if preset.adjustments.background_blur > 0:
-        sigma = min(80.0, max(0.35, min(w, h) * 0.015 * preset.adjustments.background_blur))
+        scale = 0.018 if preset.adjustments.background_blur_mode == "depth_3d" else 0.015
+        sigma = min(80.0, max(1.2, min(w, h) * scale * preset.adjustments.background_blur))
         halo = max(halo, int(math.ceil(sigma * 3.5)) + 12)
     detail = preset.adjustments.detail
     if detail.clarity != 0:
@@ -631,6 +646,23 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
     )
 
 
+def _invoke_subject_matte(
+    masker: Any,
+    image: RGBImage,
+    *,
+    source_sha256: str | None = None,
+) -> NDArray[np.float32]:
+    """Pass `source_sha256` only when the injected masker accepts that keyword argument."""
+    if source_sha256 is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            params = inspect.signature(masker.matte).parameters
+            if "source_sha256" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return masker.matte(image, source_sha256=source_sha256)
+    return masker.matte(image)
+
+
 class RetouchPipeline:
     """Executes non-destructive staged retouching from RAW/raster through PSD/export."""
 
@@ -659,6 +691,7 @@ class RetouchPipeline:
         self._preset_thumb_cache: OrderedDict[tuple[Any, ...], dict[str, str]] = OrderedDict()
         self._source_thumb_cache: OrderedDict[tuple[str, int, int, int], Image.Image] = OrderedDict()
         self._preview_cache_lock = threading.Lock()
+        self._precompute_tasks: dict[str, asyncio.Task[Any]] = {}
 
     def clear_preview_cache(self) -> None:
         with self._preview_cache_lock:
@@ -668,6 +701,36 @@ class RetouchPipeline:
             self._fit_graded_cache.clear()
             self._preset_thumb_cache.clear()
             self._source_thumb_cache.clear()
+
+    def _schedule_precompute(
+        self,
+        cache_key_str: str,
+        image: RGBImage,
+        faces: list[AnalyzedFace],
+        source_sha256: str,
+    ) -> None:
+        mgr = self.local_compute.model_manager
+        has_any_model = any(
+            mgr.resolve_slot_candidates(slot)
+            for slot in ("matte", "face_parsing", "depth")
+        )
+        if not has_any_model:
+            return
+        existing = self._precompute_tasks.get(cache_key_str)
+        if existing is not None and not existing.done():
+            return
+
+        async def _run() -> None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    self.local_compute.vision_suite.precompute_image_assets,
+                    image,
+                    faces,
+                    source_sha256=source_sha256,
+                )
+
+        with contextlib.suppress(RuntimeError):
+            self._precompute_tasks[cache_key_str] = asyncio.create_task(_run())
 
     async def _get_or_build_preview_entry(self, source: Path) -> _PreviewCacheEntry:
         stat = source.stat()
@@ -699,6 +762,7 @@ class RetouchPipeline:
             bodies=bodies,
         )
         base_face_metrics = _compute_face_metrics(array, analyzed_faces)
+        array_sha = compute_array_sha256(array)
         entry = _PreviewCacheEntry(
             before=before,
             view=view,
@@ -706,7 +770,9 @@ class RetouchPipeline:
             face_summary=face_summary,
             analyzed_faces=analyzed_faces,
             base_face_metrics=base_face_metrics,
+            source_sha256=array_sha,
         )
+        self._schedule_precompute(f"preview:{source}:{stat.st_mtime_ns}", array, analyzed_faces, array_sha)
         if self._preview_cache_size > 0:
             with self._preview_cache_lock:
                 self._preview_cache[key] = entry
@@ -743,6 +809,7 @@ class RetouchPipeline:
         )
         bg_luma = estimate_background_luma(array) if analyzed_faces else 0.0
         base_face_metrics = _compute_face_metrics(array, analyzed_faces)
+        array_sha = compute_array_sha256(array)
         entry = _FullResCacheEntry(
             before=before,
             view=view,
@@ -752,6 +819,7 @@ class RetouchPipeline:
             bodies=bodies,
             background_luma=bg_luma,
             base_face_metrics=base_face_metrics,
+            source_sha256=array_sha,
         )
         with self._preview_cache_lock:
             self._fullres_cache[key] = entry
@@ -964,9 +1032,23 @@ class RetouchPipeline:
                 or entry.subject_matte.shape != image.shape[:2]
                 or entry.subject_geometry_key != geometry_key
             ):
-                entry.subject_matte = self.local_compute.subject_masker.matte(image)
+                sha = entry.source_sha256 if not _geometry_is_active(preset) else None
+                entry.subject_matte = _invoke_subject_matte(
+                    self.local_compute.subject_masker, image, source_sha256=sha,
+                )
                 entry.subject_geometry_key = geometry_key
             return entry.subject_matte
+
+        def cached_depth_map(image: RGBImage) -> NDArray[np.float32] | None:
+            if (
+                entry.depth_map is None
+                or entry.depth_map.shape != image.shape[:2]
+                or entry.depth_geometry_key != geometry_key
+            ):
+                sha = entry.source_sha256 if not _geometry_is_active(preset) else None
+                entry.depth_map = self.local_compute.depth_map(image, source_sha256=sha)
+                entry.depth_geometry_key = geometry_key
+            return entry.depth_map
 
         def cached_clothing_matte(image: RGBImage) -> NDArray[np.float32]:
             if (
@@ -1014,6 +1096,7 @@ class RetouchPipeline:
             analyzed_faces=entry.analyzed_faces,
             subject_matte_fn=cached_subject_matte,
             clothing_matte_fn=cached_clothing_matte if clothing_results is not None else None,
+            depth_map_fn=cached_depth_map,
             precomputed_subject_matte=pre_subject,
             precomputed_clothing_matte=pre_clothing,
             atmospheric_light=entry.atmospheric_light,
@@ -1173,9 +1256,27 @@ class RetouchPipeline:
                 ):
                     entry.subject_matte = entry.pre_subject_matte
                 else:
-                    entry.subject_matte = self.local_compute.subject_masker.matte(_segmentation_source_full())
+                    sha = entry.source_sha256 if not geometry_active else None
+                    entry.subject_matte = _invoke_subject_matte(
+                        self.local_compute.subject_masker,
+                        _segmentation_source_full(),
+                        source_sha256=sha,
+                    )
                 entry.subject_geometry_key = geometry_key
             return entry.subject_matte
+
+        def cached_depth_map_full() -> NDArray[np.float32] | None:
+            if (
+                entry.depth_map is None
+                or entry.depth_map.shape != (h, w)
+                or entry.depth_geometry_key != geometry_key
+            ):
+                sha = entry.source_sha256 if not geometry_active else None
+                entry.depth_map = self.local_compute.depth_map(
+                    _segmentation_source_full(), source_sha256=sha,
+                )
+                entry.depth_geometry_key = geometry_key
+            return entry.depth_map
 
         def cached_clothing_matte_full() -> SemanticMatte:
             if (
@@ -1400,6 +1501,13 @@ class RetouchPipeline:
                         (lambda _img: cached_clothing_matte_full().clothing[by0:by1, bx0:bx1])
                         if clothing_results is not None else None
                     ),
+                    depth_map=(
+                        lambda _img: (
+                            d[by0:by1, bx0:bx1]
+                            if (d := cached_depth_map_full()) is not None
+                            else None
+                        )
+                    ),
                     lut=lut,
                     reference_size=native_size,
                     origin=(bx0, by0),
@@ -1539,6 +1647,7 @@ class RetouchPipeline:
             preset.adjustments,
             self.local_compute.subject_masker.matte,
             clothing_matte=self._clothing_matte(preset, clothing_results),
+            depth_map=self.local_compute.depth_map,
             lut=lut,
         )
         if adjusted is not graded:
@@ -1578,6 +1687,7 @@ class RetouchPipeline:
         analyzed_faces: list[AnalyzedFace] | None = None,
         subject_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
         clothing_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
+        depth_map_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
         capture_retouch_stage: list[WorkingImage] | None = None,
         capture_gray_canvas: list[RGBImage] | None = None,
         precomputed_subject_matte: NDArray[np.float32] | None = None,
@@ -1588,6 +1698,7 @@ class RetouchPipeline:
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
+        depth_map = depth_map_fn or self.local_compute.depth_map
         lut = self._selected_lut(preset)
         effective_provider = (
             provider.local
@@ -1622,6 +1733,7 @@ class RetouchPipeline:
                     preset.adjustments,
                     subject_matte,
                     clothing_matte=clothing_matte,
+                    depth_map=depth_map,
                     lut=lut,
                     atmospheric_light=atmospheric_light,
                     apply_post_crop_vignette=apply_post_crop_vignette,
@@ -1651,6 +1763,7 @@ class RetouchPipeline:
                 preset.adjustments,
                 subject_matte,
                 clothing_matte=clothing_matte,
+                depth_map=depth_map,
                 lut=lut,
                 atmospheric_light=atmospheric_light,
                 apply_post_crop_vignette=apply_post_crop_vignette,

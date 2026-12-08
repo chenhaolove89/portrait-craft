@@ -1,4 +1,4 @@
-import { Eraser, ScanFace, Stamp, WandSparkles } from "lucide-react";
+import { Cpu, Eraser, ScanFace, Stamp, WandSparkles } from "lucide-react";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState, RepairTool } from "../services/manualRepair";
 import type { EditSettings } from "../types/api";
@@ -14,6 +14,9 @@ interface ManualRepairControlsProps extends ManualRepairActions {
   settings: EditSettings;
   previewReady: boolean;
   faceCount: number;
+  aiInpaintAvailable?: boolean;
+  aiInpaintModelName?: string | null;
+  onOpenModelCenter?: () => void;
 }
 
 const TOOLS = [
@@ -24,9 +27,18 @@ const TOOLS = [
 ] as const;
 
 export function ManualRepairControls({
-  state, onState, onClear, settings, previewReady, faceCount,
+  state,
+  onState,
+  onClear,
+  settings,
+  previewReady,
+  faceCount,
+  aiInpaintAvailable = false,
+  aiInpaintModelName = null,
+  onOpenModelCenter,
 }: ManualRepairControlsProps) {
   const { brush, tool } = state;
+  const healEngine = state.healEngine ?? "auto";
   const mask = maskForTool(tool);
   const count = mask
     ? settings.mask_corrections[mask].length
@@ -54,6 +66,45 @@ export function ManualRepairControls({
           </button>
         ))}
       </div>
+      {(tool === "heal" || tool === null) && (
+        <div className="ai-repair-engine-box">
+          <div className="ai-repair-engine-head">
+            <span className="ai-repair-engine-label">
+              <Cpu size={12} aria-hidden="true" /> AI 结构消除 (LaMa)
+            </span>
+            <span className={`ai-mini-badge ${aiInpaintAvailable ? "ready" : "fallback"}`}>
+              {aiInpaintAvailable ? (aiInpaintModelName || "LaMa 就绪") : "未下载 · 回退 CV"}
+            </span>
+          </div>
+          <div className="edit-tabs ai-engine-mode-tabs" role="group" aria-label="修复引擎模式">
+            {(
+              [
+                ["auto", "智能自适应"],
+                ["ai", "AI 结构消除"],
+                ["cv", "经典纹理"],
+              ] as const
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={healEngine === mode}
+                onClick={() => onState({ healEngine: mode })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {!aiInpaintAvailable && onOpenModelCenter && (
+            <button
+              type="button"
+              className="link-btn ai-inline-link"
+              onClick={onOpenModelCenter}
+            >
+              前往 AI 模型中心下载 LaMa / MI-GAN 结构修复模型
+            </button>
+          )}
+        </div>
+      )}
       {mask && (
         <div className="edit-tabs" role="group" aria-label="蒙版笔刷模式">
           <button type="button" aria-pressed={brush.mode === "paint"}

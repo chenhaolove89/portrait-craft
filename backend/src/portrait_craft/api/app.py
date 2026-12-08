@@ -18,9 +18,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image
 from pillow_heif import is_supported as is_heif
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft import __version__
+from portrait_craft.ai_runtime.hardware import CapabilitySlot, HardwareTier, TierMode
+from portrait_craft.ai_runtime.manager import ModelSecurityError
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
@@ -138,6 +140,39 @@ class SourceFingerprint(BaseModel):
     filename: str
     source_size_bytes: int
     source_sha256: str
+
+
+class AccelerationConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tier_override: TierMode | None = None
+    slot_overrides: dict[CapabilitySlot, str | None] | None = None
+    clear_slot_overrides: bool = False
+
+
+class ModelDownloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+    force: bool = False
+
+
+class InstallRecommendedPackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tier: HardwareTier | None = None
+
+
+class UnloadModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str | None = Field(default=None, min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+
+class PrecomputeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_path: str = Field(min_length=1, max_length=4096)
 
 
 def _encoded_preview(image: Image.Image) -> str:
@@ -404,6 +439,121 @@ def create_app(
                 "tool_count": len(deps.tools.openai_tool_schemas()),
             },
         }
+
+    @api.get("/system/acceleration")
+    @api.get("/api/system/acceleration")
+    async def get_system_acceleration() -> dict[str, Any]:
+        deps.local_compute.model_manager.refresh_hardware()
+        return deps.local_compute.model_manager.acceleration_status()
+
+    @api.post("/system/acceleration")
+    @api.post("/api/system/acceleration")
+    async def update_system_acceleration(payload: AccelerationConfigRequest) -> dict[str, Any]:
+        try:
+            deps.local_compute.model_manager.set_runtime_config(
+                tier_override=payload.tier_override,
+                slot_overrides=payload.slot_overrides,
+                clear_slot_overrides=payload.clear_slot_overrides,
+            )
+            deps.pipeline.clear_preview_cache()
+            return deps.local_compute.model_manager.acceleration_status()
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/system/acceleration/unload")
+    @api.post("/api/system/acceleration/unload")
+    async def unload_vram_models(payload: UnloadModelRequest | None = None) -> dict[str, Any]:
+        mgr = deps.local_compute.model_manager
+        if payload and payload.model_id:
+            unloaded = 1 if mgr.pool.unload(payload.model_id) else 0
+        else:
+            unloaded = mgr.pool.unload_all()
+        return {
+            "unloaded": unloaded,
+            "pool": mgr.pool.status().model_dump(mode="json"),
+        }
+
+    @api.get("/models")
+    @api.get("/api/models")
+    async def list_ai_models() -> dict[str, Any]:
+        mgr = deps.local_compute.model_manager
+        return {
+            "models": mgr.list_models_status(),
+            "acceleration": mgr.acceleration_status(),
+        }
+
+    @api.post("/models/download", status_code=202)
+    @api.post("/api/models/download", status_code=202)
+    async def download_ai_model(payload: ModelDownloadRequest) -> dict[str, Any]:
+        try:
+            progress = deps.local_compute.model_manager.start_download_task(
+                payload.model_id,
+                force=payload.force,
+            )
+            return progress.model_dump(mode="json")
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/models/install-recommended", status_code=202)
+    @api.post("/api/models/install-recommended", status_code=202)
+    async def install_recommended_ai_pack(
+        payload: InstallRecommendedPackRequest | None = None,
+    ) -> dict[str, Any]:
+        try:
+            tasks = deps.local_compute.model_manager.install_recommended_pack(
+                payload.tier if payload else None,
+            )
+            return {"tasks": [item.model_dump(mode="json") for item in tasks]}
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/models/{model_id}/verify")
+    @api.post("/api/models/{model_id}/verify")
+    async def verify_ai_model(model_id: str) -> dict[str, Any]:
+        try:
+            return deps.local_compute.model_manager.verify_model(model_id)
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.delete("/models/{model_id}")
+    @api.delete("/api/models/{model_id}")
+    async def delete_ai_model(model_id: str) -> dict[str, Any]:
+        try:
+            res = deps.local_compute.model_manager.delete_model(model_id)
+            deps.pipeline.clear_preview_cache()
+            return res
+        except ModelSecurityError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/edit/precompute")
+    @api.post("/api/edit/precompute")
+    async def precompute_edit_maps(payload: PrecomputeRequest) -> dict[str, Any]:
+        try:
+            source = deps.path_guard.validate_readable_path(
+                payload.input_path, must_exist=True, expect_dir=False,
+            )
+            entry = await deps.pipeline._get_or_build_preview_entry(source)
+            import numpy as np
+
+            arr = np.asarray(entry.view, dtype=np.uint8)
+            sha = entry.source_sha256
+            summary = await asyncio.to_thread(
+                deps.local_compute.vision_suite.precompute_image_assets,
+                arr,
+                entry.analyzed_faces,
+                source_sha256=sha,
+            )
+            return {
+                "input_path": str(source),
+                "precomputed": summary,
+                "pool": deps.local_compute.model_manager.pool.status().model_dump(mode="json"),
+            }
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.get("/presets")
     async def get_presets() -> dict[str, Any]:

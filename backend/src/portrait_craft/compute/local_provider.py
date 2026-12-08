@@ -15,6 +15,8 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.compute.base import ComputeProvider
 from portrait_craft.core.color import read_srgb
 from portrait_craft.core.models import (
@@ -159,21 +161,40 @@ class LocalComputeProvider(ComputeProvider):
         self,
         model_hooks: LocalModelHooks | None = None,
         *,
+        model_manager: ModelManager | None = None,
         face_analyzer: FaceAnalyzer | None = None,
         body_analyzer: BodyAnalyzer | None = None,
         clothing_segmenter: ClothingSegmenter | None = None,
     ) -> None:
         self.model_hooks = model_hooks or LocalModelHooks.from_env()
-        self.inpainter = OptionalOnnxLamaInpainter(self.model_hooks.manifest_path("inpaint"))
+        self.model_manager = model_manager or ModelManager(
+            models_dir=self.model_hooks.models_dir,
+        )
+        self.vision_suite = HeavyAIVisionSuite(self.model_manager)
+        self.inpainter = OptionalOnnxLamaInpainter(
+            self.model_hooks.manifest_path("inpaint"),
+            vision_suite=self.vision_suite,
+        )
         self.engine = LocalRetouchEngine(
             face_analyzer=face_analyzer,
             body_analyzer=body_analyzer,
             inpainter=self.inpainter,
+            vision_suite=self.vision_suite,
         )
         self.subject_masker = MediaPipeSubjectMasker(
             onnx_manifest=self.model_hooks.manifest_path("matting"),
+            vision_suite=self.vision_suite,
         )
         self.clothing_segmenter = clothing_segmenter or MediaPipeClothingSegmenter()
+
+    def depth_map(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> NDArray[np.float32] | None:
+        predicted = self.vision_suite.predict_depth(image, source_sha256=source_sha256)
+        return predicted[0] if predicted is not None else None
 
     async def healthcheck(self) -> dict[str, Any]:
         module_root = Path(mp.__file__).resolve().parent
@@ -210,13 +231,18 @@ class LocalComputeProvider(ComputeProvider):
             else 0,
             "subject_segmentation": subject_segmentation,
             "subject_matting_backend": self.subject_masker.backend_name,
-            "inpaint_backend": "onnx-lama" if self.inpainter.available else "texture-preserving-cv",
+            "inpaint_backend": (
+                f"onnx-{self.inpainter.active_model_id}"
+                if self.inpainter.available and self.inpainter.active_model_id
+                else "texture-preserving-cv"
+            ),
             "clothing_segmentation": self.clothing_segmenter.available,
             "clothing_classes": ["background", "hair", "body-skin", "face-skin", "clothes", "others"],
             "models_dir": str(self.model_hooks.models_dir)
             if self.model_hooks.models_dir
             else None,
             "ml_hooks": self.model_hooks.inspect_available(),
+            "ai_runtime": self.model_manager.acceleration_status(),
         }
 
     @property
@@ -389,12 +415,31 @@ class LocalComputeProvider(ComputeProvider):
 
         if tone_max:
             models_ready = self.body_pose_available and self.clothing_segmenter.available
+            neck_mask_override: np.ndarray | None = None
+            if (
+                faces
+                and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
+            ):
+                neck_full = np.zeros((full_h, full_w), dtype=np.float32)
+                has_neck = False
+                for face in faces:
+                    px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
+                    if px1 > px0 and py1 > py0:
+                        parsed = self.vision_suite.predict_face_parsing_for_crop(source[py0:py1, px0:px1])
+                        if parsed is not None and float(parsed.neck.max()) > 0.15:
+                            neck_full[py0:py1, px0:px1] = np.maximum(
+                                neck_full[py0:py1, px0:px1], parsed.neck,
+                            )
+                            has_neck = True
+                if has_neck:
+                    neck_mask_override = neck_full
             tone_count = match_body_skin_tones(
                 output, tone_source, faces, [value * strength_limit for value in tone_strengths],
                 self.engine.body_analyzer, self.clothing_segmenter,
                 roi_bounds=roi_bounds,
                 poses_override=bodies,
                 body_skin_override=body_skin_override,
+                neck_mask_override=neck_mask_override,
             ) if models_ready else 0
             layers.append(LayerPlan(
                 name="Face-to-Body Skin Tone", kind="body_skin_tone", opacity=tone_max,
