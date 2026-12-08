@@ -6,7 +6,10 @@ import contextlib
 import hashlib
 import os
 import re
+import tempfile
 import threading
+import zipfile
+import zlib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -98,8 +101,12 @@ class AssetMapCache:
                     with self._lock:
                         self._hits += 1
                     return {k: v.copy() for k, v in arrays.items()}
-            except (OSError, ValueError):
-                pass
+                with contextlib.suppress(OSError):
+                    disk_path.unlink(missing_ok=True)
+            except (OSError, ValueError, EOFError, zipfile.BadZipFile, zlib.error):
+                # Self-heal corrupted or partially written .npz cache entries.
+                with contextlib.suppress(OSError):
+                    disk_path.unlink(missing_ok=True)
 
         with self._lock:
             self._misses += 1
@@ -121,14 +128,26 @@ class AssetMapCache:
         disk_path = self._disk_path(key)
         if disk_path is not None and self.max_disk_bytes > 0:
             disk_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = disk_path.with_suffix(".tmp.npz")
+            tmp_path: Path | None = None
             try:
-                np.savez_compressed(tmp_path, **copied)
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=disk_path.parent,
+                    prefix=f".{key}.",
+                    suffix=".tmp.npz",
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    np.savez_compressed(tmp_file, **copied)
+                    tmp_file.flush()
+                    os.fsync(tmp_file.fileno())
                 os.replace(tmp_path, disk_path)
+                tmp_path = None
                 self._prune_disk_cache(disk_path.parent)
             except OSError:
-                if tmp_path.exists():
-                    tmp_path.unlink(missing_ok=True)
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
         return key
 
     def _insert_memory(self, key: str, arrays: dict[str, NDArray[Any]]) -> None:
@@ -160,7 +179,7 @@ class AssetMapCache:
         files: list[tuple[float, int, Path]] = []
         total = 0
         for item in maps_dir.iterdir():
-            if item.is_file() and item.suffix == ".npz":
+            if item.is_file() and item.suffix == ".npz" and not item.name.startswith("."):
                 try:
                     stat = item.stat()
                 except OSError:

@@ -221,6 +221,9 @@ class LayerPlan(BaseModel):
         "clothing_color",
         "creative_lut",
         "background_blur",
+        "relight",
+        "restore",
+        "face_restore",
         "local_adjustment",
     ]
     blend_mode: str = "Normal"

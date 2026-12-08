@@ -560,3 +560,125 @@ def test_api_models_and_acceleration_expose_all_seven_v42_slots(tmp_path: Path, 
         assert bad.status_code == 422
         with pytest.raises(ModelSecurityError):
             container.local_compute.model_manager.verify_model("nonexistent_evil_model")
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression Tests: LayerPlan v4.2 Kinds & Corrupted Disk Cache Self-Heal
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_and_preview_accept_relight_restore_and_face_restore_layers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enabling relight, restore, and face_restore must pass LayerPlan validation in preview & export."""
+    import asyncio
+
+    from PIL import Image
+
+    from portrait_craft.core.models import ComputeMode
+    from portrait_craft.core.presets import resolve_preset
+
+    monkeypatch.setenv("PORTRAIT_CRAFT_MODELS_DIR", str(tmp_path / "models"))
+    src_dir = tmp_path / "input"
+    out_dir = tmp_path / "output"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    img_u8, _face, _matte = _make_synthetic_portrait(192, 192)
+    src_path = src_dir / "portrait_v42.jpg"
+    Image.fromarray(img_u8).save(src_path, format="JPEG", quality=92)
+
+    container = create_container(read_roots=[src_dir], write_roots=[out_dir])
+    adjustments = EditSettings(
+        relight=RelightSettings(preset="soft_fill", strength=25.0, shadow_lift=12.0),
+        restore=RestoreSettings(
+            mode="denoise",
+            strength=35.0,
+            detail_preserve=45.0,
+            face_restore_enabled=True,
+            face_restore_fidelity=0.82,
+            face_restore_strength=50.0,
+        ),
+    )
+    preset = resolve_preset(
+        "commercial_portrait",
+        adjustments=adjustments,
+        create_psd=False,
+        create_proof=False,
+    )
+
+    before_img, after_img, _faces, _regions = asyncio.run(
+        container.pipeline.render_preview(str(src_path), preset)
+    )
+    assert before_img.size == after_img.size
+    assert after_img.size[0] > 0
+
+    result = asyncio.run(
+        container.pipeline.process_image(
+            source_path=src_path,
+            output_dir=out_dir,
+            preset=preset,
+            compute_mode=ComputeMode.LOCAL,
+        )
+    )
+    assert result.status == "succeeded"
+    assert result.output_export_path is not None and Path(result.output_export_path).is_file()
+    layer_kinds = {layer.kind for layer in result.layers}
+    assert {"relight", "restore", "face_restore"}.issubset(layer_kinds)
+
+
+def test_asset_map_cache_self_heals_corrupted_npz_and_writes_atomically(tmp_path: Path) -> None:
+    """Corrupted .npz (BadZipFile CRC-32 / zlib error) must self-heal as cache miss instead of 500."""
+    import zipfile
+    import zlib
+
+    from portrait_craft.ai_runtime.cache import AssetMapCache
+
+    cache = AssetMapCache(cache_dir=tmp_path / "cache")
+    sha = "a" * 64
+    key = cache.make_key(sha, "depth", "depth-anything-v2-base-fp16", "256x256")
+    disk_path = cache._disk_path(key)
+    assert disk_path is not None
+    disk_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Atomic write leaves no lingering .tmp.npz files
+    valid_arr = np.linspace(0.0, 1.0, 256, dtype=np.float32).reshape(16, 16)
+    cache.put(sha, "depth", "depth-anything-v2-base-fp16", {"depth": valid_arr}, variant="256x256")
+    assert disk_path.is_file()
+    assert not list(disk_path.parent.glob("*.tmp.npz"))
+
+    # 2. Corrupt deflate payload bytes -> triggers zlib.error / BadZipFile -> self-heals & unlinks
+    cache.clear(include_disk=False)
+    raw_bytes = bytearray(disk_path.read_bytes())
+    assert len(raw_bytes) > 64
+    for offset in range(len(raw_bytes) // 3, len(raw_bytes) // 3 + 16):
+        raw_bytes[offset] ^= 0xFF
+    disk_path.write_bytes(bytes(raw_bytes))
+
+    with (
+        pytest.raises((zipfile.BadZipFile, zlib.error, OSError, ValueError, EOFError)),
+        np.load(disk_path, allow_pickle=False) as loaded,
+    ):
+        _ = [np.array(loaded[name], copy=True) for name in loaded.files]
+
+    assert cache.get(sha, "depth", "depth-anything-v2-base-fp16", "256x256") is None
+    assert not disk_path.exists()
+
+    # 3. Uncompressed .npz with flipped payload byte -> triggers zipfile.BadZipFile (Bad CRC-32)
+    np.savez(disk_path, depth=valid_arr)
+    stored_bytes = bytearray(disk_path.read_bytes())
+    stored_bytes[len(stored_bytes) // 2] ^= 0xFF
+    disk_path.write_bytes(bytes(stored_bytes))
+
+    with pytest.raises(zipfile.BadZipFile), np.load(disk_path, allow_pickle=False) as loaded:
+        _ = np.array(loaded["depth"], copy=True)
+
+    assert cache.get(sha, "depth", "depth-anything-v2-base-fp16", "256x256") is None
+    assert not disk_path.exists()
+
+    # 4. Subsequent put() + cold disk get() succeeds cleanly
+    cache.put(sha, "depth", "depth-anything-v2-base-fp16", {"depth": valid_arr}, variant="256x256")
+    cache.clear(include_disk=False)
+    recovered = cache.get(sha, "depth", "depth-anything-v2-base-fp16", "256x256")
+    assert recovered is not None
+    np.testing.assert_allclose(recovered["depth"], valid_arr)
+

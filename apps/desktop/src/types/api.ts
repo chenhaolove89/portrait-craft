@@ -592,6 +592,9 @@ export interface LayerPlan {
     | "clothing_color"
     | "creative_lut"
     | "background_blur"
+    | "relight"
+    | "restore"
+    | "face_restore"
     | "local_adjustment";
   blend_mode: string;
   opacity: number;
