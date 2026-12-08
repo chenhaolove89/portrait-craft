@@ -115,6 +115,22 @@ def apply_facial_features(
     lip_alpha *= 1.0 - smoothstep(light, 78, 95)
     lip_alpha *= 0.55 * strengths.lip_color
 
+    # Separate fine lip-crease high frequency so lip color & gloss preserve 100% native lip texture.
+    lip_l_low = cv2.GaussianBlur(light, (0, 0), 1.4)
+    lip_l_high = light - lip_l_low
+    lip_pts = landmarks[LIP_POINTS]
+    lip_left, lip_top = np.min(lip_pts, axis=0)
+    lip_right, lip_bottom = np.max(lip_pts, axis=0)
+    lip_w = max(4.0, float(lip_right - lip_left))
+    lip_h = max(2.0, float(lip_bottom - lip_top))
+    lip_cx = float((lip_left + lip_right) * 0.5)
+    lower_lip_cy = float(lip_top + lip_h * 0.72)
+    yy_lip, xx_lip = np.mgrid[0 : shape[0], 0 : shape[1]].astype(np.float32)
+    gloss_r2 = ((xx_lip - lip_cx) / max(2.0, lip_w * 0.28)) ** 2 + (
+        (yy_lip - lower_lip_cy) / max(1.5, lip_h * 0.22)
+    ) ** 2
+    lip_gloss = np.exp(-0.5 * gloss_r2 * 2.2).astype(np.float32) * lip_region * smoothstep(lip_l_low, 36.0, 62.0)
+
     brow_alpha = np.zeros(shape, dtype=np.float32)
     for connections in BROW_CONNECTIONS:
         region = _region_mask(shape, _points(landmarks, connections), feather=0.8)
@@ -128,9 +144,12 @@ def apply_facial_features(
     light += (96.0 - light) * teeth_alpha
     red *= 1.0 - 0.60 * teeth_alpha
     yellow *= 1.0 - 0.80 * teeth_alpha
-    red += 18.0 * lip_alpha
-    yellow += 5.0 * lip_alpha
-    light -= 2.0 * lip_alpha
+    red += 16.5 * lip_alpha
+    yellow += 3.2 * lip_alpha
+    # Keep lips luminous & hydrated instead of dulling them, with subtle lower-lip plump highlight
+    # while restoring 100% of native high-frequency lip crease texture.
+    lip_lift = (1.6 * lip_alpha + 4.8 * lip_gloss * strengths.lip_color) * (1.0 - smoothstep(lip_l_low, 72.0, 88.0))
+    light[:] = np.where(lip_alpha > 0.0001, np.clip(lip_l_low + lip_lift + lip_l_high, 0.0, 100.0), light)
     brow_detail = light - cv2.GaussianBlur(light, (0, 0), 1.0)
     light += brow_detail * brow_alpha - 2.0 * brow_alpha
 

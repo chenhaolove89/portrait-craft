@@ -265,33 +265,39 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
         name="commercial_portrait",
         display_name="Commercial Glamour",
         description=(
-            "Flagship commercial finish: ITA-adaptive whitening & tone unification, graduated wrinkle "
-            "sculpting with dimple & makeup guards, natural jawline slimming, and crisp 80%+ pore grain."
+            "Flagship commercial finish: multi-face collaborative ITA brightening, creamy mid-frequency "
+            "skin polish with 80%+ micro-pores, perioral bracket clearing with tight smile-pocket guard, "
+            "golden oval contour smoothing, natural smile lift, and hydrated lip luster."
         ),
         strengths=RetouchStrengths(
-            skin_smoothing=0.36,
-            neutral_gray=0.56,
-            skin_whitening=0.74,
-            skin_tone_unify=0.84,
+            skin_smoothing=0.41,
+            neutral_gray=0.58,
+            skin_whitening=0.78,
+            skin_tone_unify=0.86,
             body_skin_tone=0.88,
-            body_skin_smoothing=0.34,
-            body_skin_evenness=0.48,
-            underarm_cleanup=0.52,
+            body_skin_smoothing=0.36,
+            body_skin_evenness=0.50,
+            underarm_cleanup=0.54,
             clothing_dewrinkle=0.38,
-            blemish_removal=0.60,
+            blemish_removal=0.62,
             shine_removal=0.54,
-            eye_bag_removal=0.76,
-            nasolabial_fold=0.74,
+            eye_bag_removal=0.78,
+            nasolabial_fold=0.78,
             fine_wrinkle_removal=0.90,
-            smile_line_sculpt=0.84,
+            smile_line_sculpt=0.88,
             under_eye_cleanup=0.38,
             dodge_burn=0.38,
-            warmth_shift=0.06,
-            highlight_recovery=0.26,
+            warmth_shift=0.05,
+            highlight_recovery=0.24,
             shadow_lift=0.26,
-            preserve_texture=0.95,
-            lip_color=0.16,
-            jaw_slim=0.46,
+            preserve_texture=0.89,
+            eye_white=0.14,
+            eyebrow_detail=0.12,
+            lip_color=0.28,
+            jaw_slim=0.34,
+            cheekbone_slim=0.22,
+            smooth_face_contour=0.56,
+            smile_lift=0.32,
             allow_liquify=False,
             allow_face_reshape=True,
         ),
@@ -372,6 +378,8 @@ def resolve_preset(
                 f"Preset '{preset.name}' enforces skin_whitening <= "
                 f"{CHILD_SAFE_MAX_WHITENING}."
             )
+        if strengths.smooth_face_contour > 0.0:
+            strengths = strengths.model_copy(update={"smooth_face_contour": 0.0})
 
     updates: dict[str, object] = {"strengths": strengths}
     if face_edits is not None:

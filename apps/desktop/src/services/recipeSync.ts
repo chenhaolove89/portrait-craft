@@ -14,6 +14,7 @@ const CHILD_SAFE_STRENGTH_KEYS = [
   "allow_liquify",
   "allow_face_reshape",
   "allow_body_reshape",
+  "smooth_face_contour",
   "skin_smoothing",
   "fine_wrinkle_removal",
   "smile_line_sculpt",
@@ -89,6 +90,7 @@ function enforceChildSafeConstraints(
     strengthOverrides.allow_liquify ||
     strengthOverrides.allow_face_reshape ||
     strengthOverrides.allow_body_reshape ||
+    (strengthOverrides.smooth_face_contour ?? 0) !== 0 ||
     clampedSmoothing !== strengthOverrides.skin_smoothing ||
     clampedWrinkle !== strengthOverrides.fine_wrinkle_removal ||
     clampedSmile !== strengthOverrides.smile_line_sculpt ||
@@ -99,6 +101,7 @@ function enforceChildSafeConstraints(
       allow_liquify: false,
       allow_face_reshape: false,
       allow_body_reshape: false,
+      smooth_face_contour: 0,
       skin_smoothing: clampedSmoothing,
       fine_wrinkle_removal: clampedWrinkle,
       smile_line_sculpt: clampedSmile,
@@ -194,7 +197,7 @@ const WRINKLE_DETAIL_GROUP_KEYS = [
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const RESHAPE_GROUP_KEYS = [
   "allow_face_reshape", "eye_size", "nose_width", "mouth_width", "jaw_slim",
-  "cheekbone_slim", "chin_length", "face_scale", "smile_lift", "hairline_height", "eye_distance",
+  "cheekbone_slim", "smooth_face_contour", "chin_length", "face_scale", "smile_lift", "hairline_height", "eye_distance",
   "allow_body_reshape", "head_scale", "shoulder_width", "waist_slim", "arm_slim", "hip_width", "leg_slim", "leg_length",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const PORTRAIT_KEYS = [

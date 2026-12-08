@@ -145,6 +145,7 @@ const FACE_RESHAPE_SPECS: RangeSpec<PortraitField>[] = [
   { field: "nose_width", label: "鼻翼宽窄", min: -1, max: 1 },
   { field: "mouth_width", label: "嘴部宽窄", min: -1, max: 1 },
   { field: "smile_lift", label: "微笑唇角", min: 0, max: 1, hint: "自然轻提嘴角不露假齿" },
+  { field: "smooth_face_contour", label: "流畅轮廓", min: 0, max: 1, hint: "抚平颧弓外凸与下颌拐角，塑造流畅鹅蛋弧线" },
   { field: "jaw_slim", label: "下颌收窄", min: 0, max: 1 },
   { field: "cheekbone_slim", label: "瘦颧骨", min: 0, max: 1, hint: "柔和内收两侧颧弓" },
   { field: "chin_length", label: "下巴长短", min: -1, max: 1 },
