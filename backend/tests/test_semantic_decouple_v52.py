@@ -412,3 +412,62 @@ def test_rigid_protect_mask_freezes_eyeglass_rim_during_eye_enlargement() -> Non
     assert float(np.max(np.abs(dx[156:162, 120:172]))) < 1e-5
     assert float(np.max(np.abs(dy[156:162, 120:172]))) < 1e-5
     assert float(np.max(np.abs(dy[166:182, 134:158]))) > 0.3
+
+
+def test_luminous_lab_blush_and_yaw_aware_3d_contour_preserve_brightness_and_frames() -> None:
+    from portrait_craft.core.models import RetouchStrengths
+    from portrait_craft.retouch.makeup import apply_manual_makeup
+
+    image, landmarks = _textured_face_image(400, seed=821)
+    # Place cheek, nose-bridge, glabella, chin & jaw landmarks cleanly
+    landmarks[234] = (76.0, 200.0)
+    landmarks[454] = (324.0, 200.0)
+    landmarks[9] = (200.0, 146.0)
+    landmarks[168] = (200.0, 166.0)
+    landmarks[6] = (200.0, 178.0)
+    landmarks[197] = (200.0, 192.0)
+    landmarks[195] = (200.0, 206.0)
+    landmarks[5] = (200.0, 218.0)
+    landmarks[4] = (200.0, 228.0)
+    landmarks[152] = (200.0, 344.0)
+    for idx, pt in zip((50, 118, 123, 205, 187), ((136, 212), (144, 204), (124, 214), (154, 224), (132, 232)), strict=True):
+        landmarks[idx] = pt
+    for idx, pt in zip((280, 347, 352, 425, 411), ((264, 212), (256, 204), (276, 214), (246, 224), (268, 232)), strict=True):
+        landmarks[idx] = pt
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+
+    blushed = apply_manual_makeup(
+        image, landmarks, face.skin_mask, RetouchStrengths(blush=0.5, blush_shade="peach"), face_width=248.0
+    )
+    lab_in = rgb_to_lab(image)
+    lab_bl = rgb_to_lab(blushed)
+    # Translucent cream peach blush enriches cheek warmth (+a*) without muddying luminance (dL > -1.0)
+    assert float(lab_bl[214, 140, 1]) > float(lab_in[214, 140, 1]) + 1.0
+    assert float(lab_bl[214, 140, 0]) >= float(lab_in[214, 140, 0]) - 1.0
+
+    contoured = apply_manual_makeup(
+        image, landmarks, face.skin_mask, RetouchStrengths(contour=0.6), face_width=248.0
+    )
+    lab_ct = rgb_to_lab(contoured)
+    # Nose bridge lifts while nose sides gently sculpt darker for 3D ridge definition
+    assert float(lab_ct[194, 200, 0]) > float(lab_in[194, 200, 0]) + 0.8
+    assert float(lab_ct[194, 186, 0]) < float(lab_in[194, 186, 0]) - 0.5
+
+
+def test_sticker_detector_rejects_smooth_nose_oil_hotspot_while_guarding_crisp_sequin() -> None:
+    from portrait_craft.retouch.skin_sculpt import _detect_sticker_mask
+
+    image, landmarks = _textured_face_image(400, seed=825)
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    yy, xx = np.mgrid[0:400, 0:400].astype(np.float32)
+    # Smooth Gaussian oil glare hotspot on nose tip (must NOT be misclassified as sticker)
+    glare = np.exp(-((xx - 200.0) ** 2 + (yy - 220.0) ** 2) / (2 * 10.0**2))
+    arr = image.astype(np.float32)
+    arr = arr * (1.0 - glare[..., None] * 0.85) + np.array([250.0, 248.0, 246.0]) * (glare[..., None] * 0.85)
+    out_img = np.rint(np.clip(arr, 0, 255)).astype(np.uint8)
+    # Crisp physical white sequin sticker on cheek (MUST be protected)
+    cv2.circle(out_img, (132, 210), 6, (250, 250, 252), -1)
+
+    st = _detect_sticker_mask(out_img, rgb_to_lab(out_img), face.skin_mask, 248.0)
+    assert int(st[220, 200]) == 0
+    assert int(st[210, 132]) > 200

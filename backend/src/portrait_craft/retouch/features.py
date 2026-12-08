@@ -124,7 +124,7 @@ def apply_facial_features(
         white *= 1.0 - smoothstep(np.abs(red), 8.5, 19.0)
         white *= 1.0 - smoothstep(np.abs(yellow), 10.0, 24.0)
         eye_alpha = np.maximum(eye_alpha, white)
-    eye_alpha *= 0.62 * strengths.eye_white
+    eye_alpha *= 0.78 * strengths.eye_white
 
     lip_region, inner_mouth = _mouth_regions(shape, landmarks)
     teeth_alpha = inner_mouth * smoothstep(light, 45, 72)

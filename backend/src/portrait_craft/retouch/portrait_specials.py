@@ -110,20 +110,20 @@ def remove_facial_shine(
     # Release nose-tip protection proportionally when the highlight is bleached white oil glare.
     specular_oil_override = np.clip(
         np.maximum(
-            smoothstep(desat_ratio, 0.16, 0.46),
-            smoothstep(excess_l, 10.5, 17.5) * smoothstep(light, 80.5, 88.0),
+            smoothstep(desat_ratio, 0.14, 0.42),
+            smoothstep(excess_l, 9.5, 16.5) * smoothstep(light, 79.5, 87.0),
         ),
         0.0,
         1.0,
     )
-    effective_nose_guard = nose_hi * (1.0 - 0.88 * specular_oil_override)
+    effective_nose_guard = nose_hi * (1.0 - 0.92 * specular_oil_override)
     shine_mask *= 1.0 - 0.84 * effective_nose_guard
     shine_mask = cv2.GaussianBlur(shine_mask, (0, 0), max(0.8, face_scale * 0.012)) * skin_weight
     if float(shine_mask.max()) < 0.01:
         return image.copy()
 
-    non_shiny = np.clip(skin_weight * (1.0 - np.clip(shine_mask * 2.5, 0.0, 1.0)), 0.0, 1.0)
-    ref_sigma = max(5.0, face_scale * 0.085)
+    non_shiny = np.clip(skin_weight * (1.0 - np.clip(shine_mask * 2.8, 0.0, 1.0)), 0.0, 1.0)
+    ref_sigma = max(6.0, face_scale * 0.11)
     ref_l = weighted_blur(light, non_shiny, ref_sigma)
     ref_a = weighted_blur(red, non_shiny, ref_sigma)
     ref_b = weighted_blur(yellow, non_shiny, ref_sigma)
@@ -133,11 +133,14 @@ def remove_facial_shine(
     l_low = _normalized_l_low(light, skin_weight, fine_sigma)
     l_high = light - l_low
 
-    target_l = np.minimum(l_low, np.maximum(ref_l + 2.4, l_low - 19.0))
-    alpha = np.clip(shine_mask * float(np.clip(strength, 0.0, 1.0)) * 0.88, 0.0, 0.88)
-    new_l = np.clip(l_low + (target_l - l_low) * alpha + l_high, 0.0, 100.0)
+    target_l = np.minimum(l_low, np.maximum(ref_l + 1.2, l_low - 24.0))
+    alpha = np.clip(shine_mask * float(np.clip(strength, 0.0, 1.0)) * 0.92, 0.0, 0.92)
+    # Tame positive specular pin-glare spikes inside greasy cores while keeping 100% of dark micro-pores.
+    pos_spike_damp = np.clip(alpha * (0.45 + 0.48 * desat_ratio), 0.0, 0.88)
+    l_high_matte = np.where(l_high > 0.0, l_high * (1.0 - pos_spike_damp), l_high)
+    new_l = np.clip(l_low + (target_l - l_low) * alpha + l_high_matte, 0.0, 100.0)
     # Restore rich warm surrounding skin chroma strongly across bleached white oil glare.
-    chroma_alpha = np.clip(alpha * (0.76 + 0.18 * desat_ratio), 0.0, 0.92)
+    chroma_alpha = np.clip(alpha * (0.80 + 0.18 * desat_ratio), 0.0, 0.94)
     new_a = red + (ref_a - red) * chroma_alpha
     new_b = yellow + (ref_b - yellow) * chroma_alpha
 

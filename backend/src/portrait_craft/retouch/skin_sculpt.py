@@ -524,8 +524,11 @@ def _detect_sticker_mask(
         if not np.any(ring):
             continue
         peak_diff = float(np.max(roi_diff[roi_comp > 0]))
+        p50_grad = float(np.median(roi_grad[ring]))
         p85_grad = float(np.percentile(roi_grad[ring], 85))
-        if p85_grad > 5.2 and (p85_grad / max(peak_diff, 1.0)) > 0.17:
+        # Physical stickers/sequins have crisp 360-degree borders (high median & p85 edge gradient),
+        # whereas smooth specular skin oil hotspots (e.g. nose tip) fall off gradually (p85 < 10).
+        if (p50_grad > 5.8 or (p50_grad > 4.6 and p85_grad > 11.0)) and (p85_grad / max(peak_diff, 1.0)) > 0.17:
             # Solid-fill exterior contours so decal centers never become hollow skin targets.
             contours, _ = cv2.findContours(roi_comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             filled = np.zeros_like(roi_comp)

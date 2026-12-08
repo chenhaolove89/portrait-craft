@@ -16,7 +16,8 @@ from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
 from portrait_craft.retouch.face import Landmarks, Mask, RGBImage
-from portrait_craft.retouch.tonal_math import smoothstep
+from portrait_craft.retouch.skin_sculpt import face_axes
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import FaceParsingMaps
@@ -55,12 +56,31 @@ _LIPSTICK_SHADES: dict[str, tuple[float, float, float]] = {
     "brick_red": (0.67, 0.21, 0.16),
 }
 
-_BLUSH_SHADES: dict[str, tuple[float, float, float]] = {
-    "peach": (0.93, 0.56, 0.49),
-    "rose": (0.89, 0.46, 0.57),
-    "apricot": (0.94, 0.62, 0.43),
-    "berry": (0.76, 0.35, 0.48),
+_BLUSH_LAB_DELTAS: dict[str, tuple[float, float, float]] = {
+    # (delta_L, delta_a, delta_b) for luminous translucent cream blush (never muddies bright skin)
+    "peach": (-0.35, 7.6, 3.8),
+    "rose": (-0.45, 9.2, 0.8),
+    "apricot": (-0.30, 6.4, 5.4),
+    "berry": (-0.75, 8.8, -1.6),
 }
+
+
+def _yaw_side_visibility(
+    landmarks: Landmarks,
+    right_axis: NDArray[np.float32],
+    face_width: float,
+) -> tuple[float, float]:
+    """Return (viewer_left_vis, viewer_right_vis) in [0.15, 1.0] so 3/4 profile contour stays anatomical."""
+    nose_x = float(landmarks[4] @ right_axis)
+    oval_x = landmarks[[234, 454]] @ right_axis
+    left_span = max(1.0, nose_x - float(oval_x[0]))
+    right_span = max(1.0, float(oval_x[1]) - nose_x)
+    ratio = (left_span - right_span) / max(1.0, left_span + right_span)
+    # ratio > 0 means viewer-left cheek is nearer & viewer-right is far side
+    left_vis = float(np.clip(1.0 - max(0.0, -ratio - 0.14) * 2.4, 0.15, 1.0))
+    right_vis = float(np.clip(1.0 - max(0.0, ratio - 0.14) * 2.4, 0.15, 1.0))
+    del face_width
+    return left_vis, right_vis
 
 
 def _soft_light_blend(base: NDArray[np.float32], blend: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -126,24 +146,30 @@ def _blush_mask(
     h, w = shape
     mask = np.zeros((h, w), dtype=np.float32)
     y_grid, x_grid = np.mgrid[0:h, 0:w].astype(np.float32)
+    right_axis, down_axis, _ = face_axes(landmarks)
+    roll_rad = float(np.arctan2(right_axis[1], right_axis[0]))
+    left_vis, right_vis = _yaw_side_visibility(landmarks, right_axis, face_width)
 
-    for idx, cheek_indices in enumerate((_LEFT_CHEEK_PTS, _RIGHT_CHEEK_PTS)):
+    for idx, (cheek_indices, vis) in enumerate(((_LEFT_CHEEK_PTS, left_vis), (_RIGHT_CHEEK_PTS, right_vis))):
         pts = landmarks[list(cheek_indices)]
-        cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
-        rx = max(6.0, face_width * 0.145)
-        ry = max(5.0, face_width * 0.105)
-        angle = np.deg2rad(-16.0 if idx == 0 else 16.0)
+        # Anchor blush high on the apple of the cheek, rotated cleanly with head roll.
+        center = np.mean(pts, axis=0) - down_axis * (face_width * 0.018)
+        cx, cy = float(center[0]), float(center[1])
+        rx = max(6.0, face_width * 0.155)
+        ry = max(5.0, face_width * 0.115)
+        angle = roll_rad + np.deg2rad(-14.0 if idx == 0 else 14.0)
         cos_a, sin_a = float(np.cos(angle)), float(np.sin(angle))
         dx = x_grid - cx
         dy = y_grid - cy
         u = (dx * cos_a + dy * sin_a) / rx
         v = (-dx * sin_a + dy * cos_a) / ry
-        ellipse = np.exp(-0.5 * (u * u + v * v) * 2.1).astype(np.float32)
-        ellipse *= 1.0 - smoothstep(np.sqrt(u * u + v * v), 0.75, 1.45)
+        r = np.sqrt(u * u + v * v)
+        ellipse = np.exp(-0.5 * (u * u + v * v) * 2.0).astype(np.float32)
+        ellipse *= (1.0 - smoothstep(r, 0.72, 1.45)) * vis
         mask = np.maximum(mask, ellipse)
 
     # Strictly restrict blush to skin mask with gentle feather
-    soft_skin = cv2.GaussianBlur(skin_float, (0, 0), max(1.0, face_width * 0.012))
+    soft_skin = cv2.GaussianBlur(skin_float, (0, 0), max(1.0, face_width * 0.014))
     return np.clip(mask * soft_skin, 0.0, 1.0)
 
 
@@ -200,66 +226,93 @@ def _contour_offset(
     skin_float: FloatMask,
     face_width: float,
 ) -> FloatMask:
-    """Build signed neutral-gray sculpting field (+highlight T-zone/nose bridge, -shadow nose sides & hollow)."""
+    """Build roll- & yaw-aligned 3D sculpting field (+T-zone/bridge/apple-cheek/chin, -nose sides & jaw hollow)."""
     h, w = shape
     highlight = np.zeros((h, w), dtype=np.float32)
     shadow = np.zeros((h, w), dtype=np.float32)
+    right_axis, down_axis, _ = face_axes(landmarks)
+    roll_deg = float(np.degrees(np.arctan2(right_axis[1], right_axis[0])))
+    left_vis, right_vis = _yaw_side_visibility(landmarks, right_axis, face_width)
 
-    # 1. Nose bridge highlight line
-    bridge_pts = np.rint(landmarks[list(_NOSE_BRIDGE_PTS)]).astype(np.int32)
-    bridge_thick = max(2, int(round(face_width * 0.032)))
-    cv2.polylines(highlight, [bridge_pts], False, 1.0, thickness=bridge_thick, lineType=cv2.LINE_AA)
+    # 1. Slender 3D nose bridge highlight ridge (stop short of oily nose tip ball)
+    bridge_pts = np.rint(landmarks[list(_NOSE_BRIDGE_PTS[:-1])]).astype(np.int32)
+    bridge_thick = max(2, int(round(face_width * 0.026)))
+    cv2.polylines(highlight, [bridge_pts], False, 0.85, thickness=bridge_thick, lineType=cv2.LINE_AA)
 
-    # Forehead T-zone soft highlight
-    t_center = (
-        int(round(float(landmarks[9, 0]))),
-        int(round(float(landmarks[9, 1] - face_width * 0.13))),
-    )
+    # Forehead glabella & chin point subtle 3D highlights (aligned to face down_axis)
+    t_pt = landmarks[9] - down_axis * (face_width * 0.13)
     cv2.ellipse(
         highlight,
-        t_center,
-        (max(3, int(round(face_width * 0.11))), max(2, int(round(face_width * 0.065)))),
-        0,
+        (int(round(float(t_pt[0]))), int(round(float(t_pt[1])))),
+        (max(3, int(round(face_width * 0.105))), max(2, int(round(face_width * 0.060)))),
+        roll_deg,
         0,
         360,
-        0.55,
+        0.52,
         -1,
         lineType=cv2.LINE_AA,
     )
+    chin_pt = landmarks[152] - down_axis * (face_width * 0.065)
+    cv2.ellipse(
+        highlight,
+        (int(round(float(chin_pt[0]))), int(round(float(chin_pt[1])))),
+        (max(3, int(round(face_width * 0.068))), max(2, int(round(face_width * 0.042)))),
+        roll_deg,
+        0,
+        360,
+        0.46,
+        -1,
+        lineType=cv2.LINE_AA,
+    )
+    # Soft apple-cheek high-point glow (sculpted studio bounce light)
+    for cheek_idx, vis in ((_LEFT_CHEEK_PTS, left_vis), (_RIGHT_CHEEK_PTS, right_vis)):
+        c_pt = np.mean(landmarks[list(cheek_idx)], axis=0) - down_axis * (face_width * 0.032)
+        cv2.ellipse(
+            highlight,
+            (int(round(float(c_pt[0]))), int(round(float(c_pt[1])))),
+            (max(3, int(round(face_width * 0.088))), max(2, int(round(face_width * 0.058)))),
+            roll_deg,
+            0,
+            360,
+            float(0.45 * vis),
+            -1,
+            lineType=cv2.LINE_AA,
+        )
 
-    # 2. Nose side shadows (offset left & right of bridge)
-    side_shift = max(2.5, face_width * 0.056)
-    side_thick = max(2, int(round(face_width * 0.034)))
-    for sign in (-1.0, 1.0):
-        shifted = landmarks[list(_NOSE_BRIDGE_PTS)].copy()
-        shifted[:, 0] += sign * side_shift
+    # 2. Nose side shadows along roll-aligned `right_axis`, attenuated on far side of 3/4 yaw
+    side_shift = max(3.0, face_width * 0.068)
+    side_thick = max(2, int(round(face_width * 0.028)))
+    for sign, vis in ((-1.0, left_vis), (1.0, right_vis)):
+        shifted = landmarks[list(_NOSE_BRIDGE_PTS)].copy() + (right_axis[None, :] * (sign * side_shift))
         cv2.polylines(
             shadow,
             [np.rint(shifted).astype(np.int32)],
             False,
-            0.85,
+            float(0.80 * vis),
             thickness=side_thick,
             lineType=cv2.LINE_AA,
         )
 
-    # 3. Sub-cheekbone hollow shadows (under cheekbone toward jaw)
-    for cheek_pts in ((137, 215, 172), (366, 435, 397)):
+    # 3. Sub-cheekbone & jaw-edge shadows (yaw-weighted so 3/4 profile far edge stays clean)
+    for cheek_pts, vis in (((137, 215, 172), left_vis), ((366, 435, 397), right_vis)):
         pts = np.rint(landmarks[list(cheek_pts)]).astype(np.int32)
         cv2.polylines(
             shadow,
             [pts],
             False,
-            0.70,
-            thickness=max(3, int(round(face_width * 0.065))),
+            float(0.68 * vis),
+            thickness=max(3, int(round(face_width * 0.062))),
             lineType=cv2.LINE_AA,
         )
 
-    sigma_hi = max(2.0, face_width * 0.028)
-    sigma_sh = max(2.5, face_width * 0.036)
+    sigma_hi = max(2.0, face_width * 0.024)
+    sigma_sh = max(2.4, face_width * 0.028)
     hi_soft = cv2.GaussianBlur(highlight, (0, 0), sigma_hi)
     sh_soft = cv2.GaussianBlur(shadow, (0, 0), sigma_sh)
-    soft_skin = cv2.GaussianBlur(skin_float, (0, 0), max(1.0, face_width * 0.012))
-    return np.clip((hi_soft * 0.19 - sh_soft * 0.21) * soft_skin, -0.26, 0.24)
+    # Prevent bilateral nose-side shadow tails from overlapping across the central bridge ridge.
+    sh_clean = sh_soft * (1.0 - np.clip(hi_soft * 1.45, 0.0, 0.92))
+    soft_skin = cv2.GaussianBlur(skin_float, (0, 0), max(1.0, face_width * 0.014))
+    return np.clip((hi_soft * 0.24 - sh_clean * 0.19) * soft_skin, -0.24, 0.24)
 
 
 def apply_manual_makeup(
@@ -284,6 +337,8 @@ def apply_manual_makeup(
         if protect_mask is not None and protect_mask.shape == shape
         else np.ones(shape, dtype=np.float32)
     )
+    if face_parsing is not None and face_parsing.eyeglass_frame.shape == shape:
+        guard = guard * (1.0 - smoothstep(face_parsing.eyeglass_frame, 0.15, 0.55))
 
     # 1. Lipstick (Multiply + Soft Light with original lip high-frequency crease & specular retention)
     if strengths.lipstick > 0.0:
@@ -307,17 +362,21 @@ def apply_manual_makeup(
             eff_alpha = (lip_alpha * specular_preserve * (0.58 * strengths.lipstick))[..., None]
             rgb = rgb * (1.0 - eff_alpha) + tinted * eff_alpha
 
-    # 2. Blush (soft feathered Multiply + Soft Light on apple cheeks)
+    # 2. Blush (luminous Lab-space translucent cheek tint preserving pores & highlight brightness)
     if strengths.blush > 0.0:
         blush_alpha = _blush_mask(shape, landmarks, skin_float, face_width) * guard
         if float(blush_alpha.max()) > 1e-4:
-            shade = np.array(
-                _BLUSH_SHADES.get(strengths.blush_shade, _BLUSH_SHADES["peach"]),
-                dtype=np.float32,
-            )[None, None, :]
-            blended = 0.55 * (rgb * shade) + 0.45 * _soft_light_blend(rgb, np.broadcast_to(shade, rgb.shape))
-            eff_alpha = (blush_alpha * (0.30 * strengths.blush))[..., None]
-            rgb = rgb * (1.0 - eff_alpha) + blended * eff_alpha
+            dl_s, da_s, db_s = _BLUSH_LAB_DELTAS.get(strengths.blush_shade, _BLUSH_LAB_DELTAS["peach"])
+            u8_curr = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+            lab_b = rgb_to_lab(u8_curr)
+            l_b = lab_b[:, :, 0]
+            # Protect dark lashes/hair edges & preserve peak specular luster
+            luma_gate = smoothstep(l_b, 26.0, 44.0) * (1.0 - 0.35 * smoothstep(l_b, 84.0, 96.0))
+            eff_b = blush_alpha * luma_gate * float(np.clip(strengths.blush, 0.0, 1.0)) * 0.72
+            lab_b[:, :, 0] = np.clip(l_b + dl_s * eff_b, 0.0, 100.0)
+            lab_b[:, :, 1] = lab_b[:, :, 1] + da_s * eff_b
+            lab_b[:, :, 2] = lab_b[:, :, 2] + db_s * eff_b
+            rgb = lab_to_rgb(lab_b).astype(np.float32) / 255.0
 
     # 3. Eyeshadow (warm taupe-brown dimensional lid shading, eyes & lashes excluded)
     if strengths.eyeshadow > 0.0:
@@ -328,7 +387,7 @@ def apply_manual_makeup(
             eff_alpha = (shadow_alpha * (0.38 * strengths.eyeshadow))[..., None]
             rgb = rgb * (1.0 - eff_alpha) + shaded * eff_alpha
 
-    # 4. Facial Contour & Nose Highlight (luma-preserving Soft Light sculpting)
+    # 4. Facial Contour & 3D Highlight (warm-balanced Soft Light sculpting, never dull gray)
     if strengths.contour > 0.0:
         offset = _contour_offset(shape, landmarks, skin_float, face_width) * guard * strengths.contour
         if float(np.max(np.abs(offset))) > 1e-5:
@@ -343,5 +402,9 @@ def apply_manual_makeup(
             delta = signed * response
             delta = np.clip(delta, -rgb.min(axis=2), 1.0 - rgb.max(axis=2))
             rgb = np.clip(rgb + delta[..., None], 0.0, 1.0)
+            # Keep contour shadows softly warm-taupe rather than muddy cool gray.
+            neg_warm = np.maximum(0.0, -delta) * 0.22
+            rgb[:, :, 0] = np.clip(rgb[:, :, 0] + neg_warm * 0.45, 0.0, 1.0)
+            rgb[:, :, 2] = np.clip(rgb[:, :, 2] - neg_warm * 0.55, 0.0, 1.0)
 
     return np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
