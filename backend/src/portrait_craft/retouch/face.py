@@ -151,9 +151,10 @@ class LandmarkSkinMaskBuilder:
         feather = max(1.0, h * 0.012)
         soft_oval = cv2.GaussianBlur(oval, (0, 0), feather).astype(np.float32) / 255.0
 
-        # The upper oval follows the hairline; fade it out before forehead skin begins.
-        hairline_start = y + h * 0.045
-        hairline_end = y + h * 0.16
+        # The upper oval approaches the hairline; keep a tight soft top taper so forehead skin
+        # isn't harshly sliced off while still keeping the hairline edge strictly protected.
+        hairline_start = y + h * 0.032
+        hairline_end = y + h * 0.095
         rows = np.arange(height, dtype=np.float32)[:, None]
         hairline_weight = np.clip(
             (rows - hairline_start) / max(1.0, hairline_end - hairline_start),

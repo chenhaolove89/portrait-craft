@@ -1959,7 +1959,18 @@ class RetouchPipeline:
         apply_post_crop_vignette: bool = True,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
-        subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
+        raw_subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
+        cached_matte_holder: list[NDArray[np.float32]] = (
+            [precomputed_subject_matte] if precomputed_subject_matte is not None else []
+        )
+
+        def subject_matte(arr: RGBImage) -> NDArray[np.float32]:
+            if cached_matte_holder and cached_matte_holder[0].shape == arr.shape[:2]:
+                return cached_matte_holder[0]
+            computed = raw_subject_matte(arr)
+            cached_matte_holder[:] = [computed]
+            return computed
+
         depth_map = depth_map_fn or self.local_compute.depth_map
         surface_normals = surface_normals_fn or self.local_compute.surface_normals
         lut = self._selected_lut(preset)
@@ -1969,6 +1980,10 @@ class RetouchPipeline:
             else provider
         )
         if isinstance(effective_provider, LocalComputeProvider):
+            resolved_precomputed_matte = precomputed_subject_matte
+            outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
+            if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
+                resolved_precomputed_matte = subject_matte(np.asarray(base.to_image(), dtype=np.uint8))
             retouched, layers = effective_provider.retouch_precision(
                 base,
                 preset,
@@ -1976,7 +1991,7 @@ class RetouchPipeline:
                 faces=analyzed_faces,
                 mask_preview=mask_preview,
                 capture_gray_canvas=capture_gray_canvas,
-                subject_matte=precomputed_subject_matte,
+                subject_matte=resolved_precomputed_matte,
                 clothing_matte=precomputed_clothing_matte,
                 session_tone_targets=session_tone_targets,
             )

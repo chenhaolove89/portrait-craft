@@ -320,16 +320,30 @@ def reduce_eye_bags(
         return image.copy()
 
     # Stage 1: Multi-band asymmetric smoothing & valley clamp strictly inside under-eye / crow's-feet zone.
+    # Keep eyeglass-lens shadow boost tightly localized to the tear-trough crease so clear lenses
+    # never turn into bright white patches contrasting against adjacent skin.
     sculpt_zone = np.maximum(wrinkle_zone * eff_wrinkle, trough_zone * eff_bag * 0.78)
-    valley_zone = np.maximum(trough_zone * eff_bag * 0.85, wrinkle_zone * eff_wrinkle * 0.96)
-    shadow_extra = (
-        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(eff_bag, eff_wrinkle) * 0.85
-        if eyeglass_shadow_mask is not None
-        else np.zeros(shape, dtype=np.float32)
-    )
-    valley_zone = np.maximum(valley_zone, shadow_extra)
+    valley_zone = np.maximum(trough_zone * eff_bag * 0.84, wrinkle_zone * eff_wrinkle * 0.92)
+    shadow_extra = np.zeros(shape, dtype=np.float32)
+    if eyeglass_shadow_mask is not None and float(eyeglass_shadow_mask.max()) > 0.02:
+        # Restrict lens crease support strictly to a soft band around the lower orbital trough;
+        # `sculpt_skin_bands(strict_ridge_gate=True)` then lifts only genuine linear dark creases
+        # without ever bleaching smooth flat lens skin into a white patch.
+        under_eye_envelope = cv2.GaussianBlur(
+            (np.maximum(trough_zone, wrinkle_zone) > 0.06).astype(np.float32),
+            (0, 0),
+            max(2.0, face_width * 0.024),
+        )
+        shadow_extra = (
+            np.clip(eyeglass_shadow_mask, 0.0, 1.0)
+            * np.clip(under_eye_envelope * 1.4, 0.0, 1.0)
+            * max(eff_bag, eff_wrinkle)
+            * 0.82
+        )
+        valley_zone = np.maximum(valley_zone, shadow_extra)
+        sculpt_zone = np.maximum(sculpt_zone, shadow_extra * 0.72)
     active_zone = np.clip(
-        np.maximum(np.maximum(trough_zone, wrinkle_zone) * 1.25, shadow_extra),
+        np.maximum(np.maximum(trough_zone, wrinkle_zone) * 1.20, shadow_extra),
         0.0,
         1.0,
     )
@@ -403,11 +417,11 @@ def reduce_eye_bags(
         if makeup_protect_map is not None:
             warm_eyeshadow = np.maximum(warm_eyeshadow, np.clip(makeup_protect_map, 0.0, 1.0))
 
-        raw_lift = (shadow_deficit * 0.42 + crease_dip * 0.72) * region * eff_bag * aegyo_att
+        raw_lift = (shadow_deficit * 0.36 + crease_dip * 0.66) * region * eff_bag * aegyo_att
         raw_lift *= 1.0 - 0.55 * warm_eyeshadow
-        # Smooth saturation prevents painted crescent patches inside naturally deep eye sockets.
-        lift_l = 11.5 * np.tanh(raw_lift / 11.5)
-        lift_l = np.minimum(lift_l, np.maximum(0.0, 91.5 - out_l))
+        # Smooth saturation prevents painted bright crescents inside orbital sockets or behind lenses.
+        lift_l = 8.5 * np.tanh(raw_lift / 8.5)
+        lift_l = np.minimum(lift_l, np.maximum(0.0, 90.0 - out_l))
         out_l = np.clip((out_l - l_high) + lift_l + l_high, 0.0, 100.0)
 
         chroma_alpha = region * (0.20 + 0.60 * shadow_gate) * eff_bag * 0.52 * (1.0 - 0.96 * warm_eyeshadow)
@@ -642,9 +656,10 @@ def soften_nasolabial_folds(
         strict_ridge_gate=False,
     )
 
-    # Stage 2: Reference-cheek deficit fill smoothing grayish perioral brackets & marionette troughs (~84-88%).
-    stage2_primary = primary_soft * eff_naso * 0.66
-    stage2_bracket = bracket_soft * eff_smile * 0.88
+    # Stage 2: Localized crease-deficit fill targeting genuine dark laugh brackets & marionette grooves
+    # without bleaching broad natural perioral curvature into flat white patches.
+    stage2_primary = primary_soft * eff_naso * 0.58
+    stage2_bracket = bracket_soft * eff_smile * 0.78
     stage2_corridor = np.clip(np.maximum(stage2_primary, stage2_bracket), 0.0, 1.0)
     region = stage2_corridor * skin_weight * lip_guard * nose_guard * dimple_att
     presence_region = np.clip(
@@ -660,21 +675,22 @@ def soften_nasolabial_folds(
     l_high = light - l_low
 
     surround_weight = np.clip(
-        skin_weight * (1.0 - np.clip(np.maximum(primary_soft, bracket_soft) * 0.92, 0.0, 0.92)),
+        skin_weight * (1.0 - np.clip(np.maximum(primary_soft, bracket_soft) * 0.88, 0.0, 0.88)),
         0.0,
         1.0,
     ) * dimple_att
-    surround_sigma = max(4.0, face_width * 0.072)
+    surround_sigma = max(3.5, face_width * 0.052)
     surround_l = weighted_blur(l_low, surround_weight, surround_sigma)
     surround_a = weighted_blur(red, surround_weight, surround_sigma)
     surround_b = weighted_blur(yellow, surround_weight, surround_sigma)
 
-    crease_deficit = np.clip(surround_l - l_low, 0.0, 22.0)
-    lift_l = crease_deficit * region
-    lift_l = np.minimum(lift_l, np.maximum(0.0, 93.0 - light))
+    crease_deficit = np.clip(surround_l - l_low, 0.0, 18.0)
+    crease_gate = smoothstep(crease_deficit, 0.7, 3.8)
+    raw_lift = crease_deficit * region * (0.42 + 0.58 * crease_gate)
+    lift_l = 7.2 * np.tanh(raw_lift / 7.2)
+    lift_l = np.minimum(lift_l, np.maximum(0.0, 90.5 - light))
 
-    crease_gate = smoothstep(crease_deficit, 0.5, 4.2)
-    chroma_alpha = presence_region * crease_gate * 0.58
+    chroma_alpha = presence_region * crease_gate * 0.48
 
     new_l = np.clip(l_low + lift_l + l_high, 0.0, 100.0)
     new_a = red + np.clip(surround_a - red, -7.0, 7.0) * chroma_alpha

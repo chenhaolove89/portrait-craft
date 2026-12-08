@@ -89,9 +89,11 @@ def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> 
     selected = [p for p in providers if p in available]
     if "CPUExecutionProvider" in available and "CPUExecutionProvider" not in selected:
         selected.append("CPUExecutionProvider")
+    cpu_only = not selected or selected[0] == "CPUExecutionProvider"
     opts = ort.SessionOptions()
-    opts.enable_mem_pattern = True
-    opts.enable_cpu_mem_arena = True
+    # Avoid permanent multi-GB BFC CPU arena hoarding across heavy models on CPU-only hosts.
+    opts.enable_mem_pattern = not cpu_only
+    opts.enable_cpu_mem_arena = not cpu_only
     # Prevent verbose stdout noise in FastAPI/desktop runtime.
     opts.log_severity_level = 3
     configured_providers: list[Any] = []

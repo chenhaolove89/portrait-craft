@@ -145,19 +145,17 @@ def smooth_skin(
         return image.copy()
 
     resolved_w = face_width if face_width is not None else effective_face_width(None, skin_mask)
-    valley_map = (
-        np.clip(eyeglass_shadow_mask, 0.0, 1.0) * max(eff_smooth, eff_wrinkle)
-        if eyeglass_shadow_mask is not None
-        else None
-    )
+    # Keep skin smoothing focused purely on mid/high-frequency texture balance; do not inject
+    # broad eyeglass shadow brightening here (which created patchy white halos inside lenses).
+    del eyeglass_shadow_mask
     return sculpt_skin_bands(
         image,
         skin_mask,
         face_width=resolved_w,
-        smooth_mid_strength=float(np.clip(eff_smooth * 0.90, 0.0, 0.90)),
+        smooth_mid_strength=float(np.clip(eff_smooth * 0.85, 0.0, 0.85)),
         wrinkle_strength=eff_wrinkle,
         preserve_texture=float(np.clip(preserve_texture, 0.72, 1.0)),
-        valley_lift_map=valley_map,
+        valley_lift_map=None,
         anatomy_protect_map=anatomy_protect_map,
         dimple_protect_map=dimple_protect_map,
         makeup_protect_map=makeup_protect_map,

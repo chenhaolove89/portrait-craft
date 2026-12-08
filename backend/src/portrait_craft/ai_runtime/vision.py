@@ -110,6 +110,8 @@ class FaceParsingMaps:
     clothing: FloatMap
     hat: FloatMap
     model_id: str
+    eyes: FloatMap | None = None
+    ears: FloatMap | None = None
 
 
 def _input_numpy_dtype(input_meta: Any) -> np.dtype[Any]:
@@ -183,10 +185,11 @@ def _build_face_parsing_maps(
         )
 
     classes_19 = np.argmax(canonical_probs, axis=0).astype(np.uint8)
-    skin = np.clip(canonical_probs[1] + canonical_probs[2] * 0.85, 0.0, 1.0).astype(np.float32)
+    skin = np.clip(canonical_probs[1] + canonical_probs[2] * 0.96, 0.0, 1.0).astype(np.float32)
     eye_g = np.clip(canonical_probs[3], 0.0, 1.0).astype(np.float32)
     eyes = np.clip(canonical_probs[4] + canonical_probs[5], 0.0, 1.0).astype(np.float32)
     brows = np.clip(canonical_probs[6] + canonical_probs[7], 0.0, 1.0).astype(np.float32)
+    ears = np.clip(canonical_probs[8] + canonical_probs[9], 0.0, 1.0).astype(np.float32)
     mouth_lips = np.clip(
         canonical_probs[10] + canonical_probs[11] + canonical_probs[12], 0.0, 1.0,
     ).astype(np.float32)
@@ -197,21 +200,130 @@ def _build_face_parsing_maps(
     neck = np.clip(canonical_probs[17], 0.0, 1.0).astype(np.float32)
     clothing = np.clip(canonical_probs[18], 0.0, 1.0).astype(np.float32)
 
-    # Separate opaque eyeglass frames from transparent lens skin so rims are strictly protected
-    # against bleed without locking under-eye skin inside clear lenses.
-    gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) * 0.25
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) * 0.25
-    edge = np.hypot(gx, gy)
+    # Separate ONLY slender opaque eyeglass rims / nose-pads from transparent lens skin.
+    # Broad shadows inside lenses (backlit cheek, orbital socket) must NEVER be classified as
+    # frames — use morphological black-hat + fat-blob stripping instead of global brightness cuts.
     region_mask = eye_g > 0.28
     eyeglass_frame = np.zeros((h, w), dtype=np.float32)
     if np.any(region_mask):
-        local_l_med = float(np.median(gray[skin > 0.45])) if np.any(skin > 0.45) else float(np.median(gray))
-        dark_rim = np.clip((local_l_med - gray - 18.0) / 48.0, 0.0, 1.0)
-        edge_rim = np.clip((edge - 7.5) / 18.0, 0.0, 1.0)
-        raw_frame = np.maximum(dark_rim, edge_rim) * np.clip((eye_g - 0.20) / 0.45, 0.0, 1.0)
-        eyeglass_frame = cv2.GaussianBlur(raw_frame, (0, 0), 0.9)
-        eyeglass_frame = np.clip(eyeglass_frame, 0.0, 1.0).astype(np.float32)
+        lab_u8 = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2LAB)
+        l_ch = lab_u8[:, :, 0].astype(np.float32)
+        a_rel = lab_u8[:, :, 1].astype(np.float32) - 128.0
+        b_rel = lab_u8[:, :, 2].astype(np.float32) - 128.0
+        chroma = np.hypot(a_rel, b_rel)
+
+        skin_ref_mask = (skin > 0.55) & (eye_g < 0.15)
+        if int(np.count_nonzero(skin_ref_mask)) < 32:
+            skin_ref_mask = skin > 0.45
+        if np.any(skin_ref_mask):
+            ref_l = float(np.median(l_ch[skin_ref_mask]))
+            ref_c = float(np.median(chroma[skin_ref_mask]))
+        else:
+            ref_l = float(np.median(l_ch))
+            ref_c = float(np.median(chroma))
+
+        min_dim = min(h, w)
+        # Maximum physical rim half-thickness (~1.6% of crop minor axis); thicker dark regions
+        # inside lenses are broad facial shadows rather than slender frames.
+        max_rim_r = max(2, min(14, round(min_dim * 0.016)))
+        close_r = max(4, min(28, round(max_rim_r * 2.1)))
+        if min_dim >= 256:
+            half_l = cv2.resize(lab_u8[:, :, 0], (max(1, w // 2), max(1, h // 2)), interpolation=cv2.INTER_AREA)
+            half_r = max(2, round(close_r * 0.5))
+            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (half_r * 2 + 1, half_r * 2 + 1))
+            env_small = cv2.morphologyEx(half_l, cv2.MORPH_CLOSE, close_k)
+            local_l_env = cv2.resize(env_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        else:
+            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
+            local_l_env = cv2.morphologyEx(lab_u8[:, :, 0], cv2.MORPH_CLOSE, close_k).astype(np.float32)
+
+        blackhat = np.maximum(0.0, local_l_env - l_ch)
+        eg_zone = eye_g > 0.20
+
+        # Protect eyeball + tight upper/lower lash crease from being misclassified as eyeglass rim.
+        eye_pad_r = max(2, min(14, round(min_dim * 0.014)))
+        eye_pad_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (eye_pad_r * 2 + 1, eye_pad_r * 2 + 1))
+        eye_core_excl = cv2.dilate((eyes > 0.30).astype(np.uint8) * 255, eye_pad_k) > 0
+
+        # Physical eyeglass rims, bridges, and nose pads live strictly along the perimeter ring
+        # of `eye_g`; deep inside the lens interior, dark areas are shaded cheek/orbital skin,
+        # never an opaque frame.
+        eg_bin = (eye_g > 0.35).astype(np.uint8) * 255
+        band_r = max(2, min(14, round(min_dim * 0.018)))
+        band_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (band_r * 2 + 1, band_r * 2 + 1))
+        outer_band = (cv2.dilate(eg_bin, band_k) > 0) & (cv2.erode(eg_bin, band_k) == 0)
+
+        ring_in_r = max(3, min(20, round(max_rim_r * 1.45)))
+        ring_in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_in_r * 2 + 1, ring_in_r * 2 + 1))
+        rim_ring = (cv2.dilate(eg_bin, band_k) > 0) & (cv2.erode(eg_bin, ring_in_k) == 0)
+
+        gx = cv2.Sobel(l_ch, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+        gy = cv2.Sobel(l_ch, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+        edge = np.hypot(gx, gy)
+
+        # 1) Slender dark rims & nose pads: strictly truly opaque dark neutral pixels along `rim_ring`
+        #    so broad backlit cheek shadows inside lens edges (L_u8 ~ 50..90) can never leak in.
+        dark_slender = (
+            eg_zone
+            & rim_ring
+            & (~eye_core_excl)
+            & (
+                (
+                    (blackhat > 42.0)
+                    & (l_ch < min(78.0, ref_l * 0.48))
+                    & (chroma < min(9.5, max(7.0, ref_c * 0.50)))
+                )
+                | (
+                    (l_ch < min(50.0, ref_l * 0.31))
+                    & (chroma < min(8.5, max(6.0, ref_c * 0.45)))
+                )
+            )
+        )
+        # Strip broad shaded cheek/socket blobs thicker than a physical frame rim, expanding the
+        # rejection back across the soft shadow skirt while preserving genuinely jet-black rim cores.
+        blob_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max_rim_r * 2 + 1, max_rim_r * 2 + 1))
+        fat_blobs = cv2.morphologyEx(dark_slender.astype(np.uint8) * 255, cv2.MORPH_OPEN, blob_k)
+        if np.any(fat_blobs):
+            skirt_r = max(2, round(max_rim_r * 0.9))
+            skirt_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (skirt_r * 2 + 1, skirt_r * 2 + 1))
+            shadow_skirt = cv2.dilate(fat_blobs, skirt_k) > 0
+            jet_black_rim = outer_band & (l_ch < min(36.0, ref_l * 0.22)) & (chroma < 6.5)
+            dark_slender = dark_slender & ((~shadow_skirt) | jet_black_rim)
+
+        # 2) Metallic / glossy thin rims strictly along the outer perimeter band of eye_g.
+        metal_rim = outer_band & (~eye_core_excl) & (edge > 14.0) & (chroma < min(10.0, max(7.0, ref_c * 0.52)))
+
+        frame_cand = (dark_slender | metal_rim).astype(np.uint8)
+        # Topological rim ownership: real frames, bridges, temples, and nose pads connect to the
+        # outer perimeter band of `eye_g` (never isolated skin creases floating mid-lens under eyes).
+        rim_anchor_r = max(3, min(18, round(min_dim * 0.022)))
+        rim_anchor_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (rim_anchor_r * 2 + 1, rim_anchor_r * 2 + 1))
+        rim_anchor = cv2.dilate(outer_band.astype(np.uint8), rim_anchor_k) > 0
+
+        min_comp_area = max(12, int(round((min_dim * 0.008) ** 2)))
+        cnt, lbls, stats, _ = cv2.connectedComponentsWithStats(frame_cand, connectivity=8)
+        clean_frame = np.zeros((h, w), dtype=np.uint8)
+        for lb in range(1, cnt):
+            area = int(stats[lb, cv2.CC_STAT_AREA])
+            bw = int(stats[lb, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lb, cv2.CC_STAT_HEIGHT])
+            if area < min_comp_area or max(bw, bh) < max(5, round(min_dim * 0.025)):
+                continue
+            # Reject compact solid patches (e.g. sticker or shadow pocket) unless clearly slender/open
+            if bw * bh > 0 and (area / float(bw * bh)) > 0.72 and max(bw, bh) < round(min_dim * 0.09):
+                continue
+            comp = lbls == lb
+            if not np.any(comp & rim_anchor):
+                continue
+            clean_frame[comp] = 255
+
+        if np.any(clean_frame):
+            pad_f = max(1, min(3, round(min_dim * 0.0022)))
+            fk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_f * 2 + 1, pad_f * 2 + 1))
+            frame_dil = cv2.dilate(clean_frame, fk).astype(np.float32) / 255.0
+            raw_frame = frame_dil * np.clip((eye_g - 0.12) / 0.35, 0.0, 1.0)
+            eyeglass_frame = cv2.GaussianBlur(raw_frame, (0, 0), max(0.8, min_dim * 0.0014))
+            eyeglass_frame = np.clip(eyeglass_frame, 0.0, 1.0).astype(np.float32)
 
     # Protect lips, brows, eyelashes, and outer eye corners from makeup washout.
     pad_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -235,6 +347,8 @@ def _build_face_parsing_maps(
         clothing=clothing,
         hat=hat,
         model_id=model_id,
+        eyes=eyes,
+        ears=ears,
     )
 
 

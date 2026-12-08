@@ -38,6 +38,7 @@ from portrait_craft.retouch.engine import (
     LocalRetouchEngine,
     MaskPreview,
     _boxes_overlap,
+    _slice_face_parsing,
     corrected_face_skin,
     face_crop_bounds,
     face_geometry_bounds,
@@ -59,6 +60,7 @@ from portrait_craft.retouch.skin_layers import (
 )
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards
 from portrait_craft.retouch.subject import MediaPipeSubjectMasker
+from portrait_craft.retouch.tonal_math import smoothstep
 
 
 @dataclass(slots=True)
@@ -339,6 +341,7 @@ class LocalComputeProvider(ComputeProvider):
         cleaned_full_image: Image.Image | None = None,
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
+        parsing_source: RGBImage | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         gray_strengths = []
@@ -364,6 +367,20 @@ class LocalComputeProvider(ComputeProvider):
             if roi_bounds is not None
             else set()
         )
+        # Reuse cached SegFormer-B5 face parsing from original unretouched pixels (0ms cache hit).
+        parse_img = parsing_source if parsing_source is not None else source
+        has_face_parsing = bool(
+            faces and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
+        )
+        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] = {}
+        if has_face_parsing:
+            for face_index, face in enumerate(faces):
+                px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, parse_img.shape)
+                if px1 > px0 and py1 > py0:
+                    parsed_wide = self.vision_suite.predict_face_parsing_for_crop(parse_img[py0:py1, px0:px1])
+                    if parsed_wide is not None:
+                        parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_wide)
+
         tone_source = source
         gray_count = 0
         gray_crops: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = []
@@ -377,10 +394,7 @@ class LocalComputeProvider(ComputeProvider):
             region = np.s_[top:bottom, left:right]
             origin = (left, top)
             local_landmarks = face.landmarks - np.asarray(origin, dtype=np.float32)
-            mask = corrected_face_skin(
-                face.skin_mask[region], local_landmarks,
-                preset.adjustments.mask_corrections.skin, (full_w, full_h), origin,
-            )
+            raw_mask = face.skin_mask[region]
             if roi_bounds is None:
                 crop = output[region]
             elif (
@@ -400,7 +414,18 @@ class LocalComputeProvider(ComputeProvider):
             else:
                 crop = source[region].astype(np.float32) / 255.0
             crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
-            working_mask = build_accessory_guards(crop_u8, local_landmarks, mask).working_skin_mask
+            crop_parsing = None
+            if face_index in parsed_by_face:
+                pbox, parsed_wide = parsed_by_face[face_index]
+                crop_parsing = _slice_face_parsing(parsed_wide, pbox, (left, top, right, bottom))
+            working_mask = build_accessory_guards(
+                crop_u8, local_landmarks, raw_mask, face_parsing=crop_parsing,
+            ).working_skin_mask
+            if preset.adjustments.mask_corrections.skin:
+                working_mask = corrected_face_skin(
+                    working_mask, local_landmarks,
+                    preset.adjustments.mask_corrections.skin, (full_w, full_h), origin,
+                )
             working_mask = exclude_protect_mask(
                 working_mask,
                 preset.adjustments.mask_corrections.protect,
@@ -436,31 +461,17 @@ class LocalComputeProvider(ComputeProvider):
 
         if tone_max:
             models_ready = self.body_pose_available and self.clothing_segmenter.available
-            neck_mask_override: np.ndarray | None = None
-            if (
-                faces
-                and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
-            ):
-                neck_full = np.zeros((full_h, full_w), dtype=np.float32)
-                has_neck = False
-                for face in faces:
-                    px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
-                    if px1 > px0 and py1 > py0:
-                        parsed = self.vision_suite.predict_face_parsing_for_crop(source[py0:py1, px0:px1])
-                        if parsed is not None and float(parsed.neck.max()) > 0.15:
-                            neck_full[py0:py1, px0:px1] = np.maximum(
-                                neck_full[py0:py1, px0:px1], parsed.neck,
-                            )
-                            has_neck = True
-                if has_neck:
-                    neck_mask_override = neck_full
+            per_face_neck_masks: dict[int, tuple[tuple[int, int, int, int], np.ndarray]] = {}
+            for face_index, (pbox, parsed_wide) in parsed_by_face.items():
+                if float(parsed_wide.neck.max()) > 0.15:
+                    per_face_neck_masks[face_index] = (pbox, parsed_wide.neck)
             tone_count = match_body_skin_tones(
                 output, tone_source, faces, [value * strength_limit for value in tone_strengths],
                 self.engine.body_analyzer, self.clothing_segmenter,
                 roi_bounds=roi_bounds,
                 poses_override=bodies,
                 body_skin_override=body_skin_override,
-                neck_mask_override=neck_mask_override,
+                per_face_neck_masks=per_face_neck_masks or None,
             ) if models_ready else 0
             layers.append(LayerPlan(
                 name="Face-to-Body Skin Tone", kind="body_skin_tone", opacity=tone_max,
@@ -557,6 +568,7 @@ class LocalComputeProvider(ComputeProvider):
                 cleaned_full_image=result.image if active_roi is not None else None,
                 bodies=bodies,
                 body_skin_override=body_skin_override,
+                parsing_source=source,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if defer_geometry:
@@ -711,6 +723,7 @@ class LocalComputeProvider(ComputeProvider):
                         cleaned_full_image=cleaned_full,
                         bodies=bodies,
                         body_skin_override=body_skin_override,
+                        parsing_source=np.asarray(view_full, dtype=np.uint8),
                     )
                 cross_faces.append((box, face_f.rgb))
 
@@ -760,9 +773,16 @@ class LocalComputeProvider(ComputeProvider):
         arr = image.rgb.copy()
         strengths = preset.strengths
         if strengths.shadow_lift > 0:
-            arr += np.clip(1.0 - arr * 2.0, 0.0, 1.0) * (strengths.shadow_lift * 0.12)
+            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            # Anchor pure blacks (hair, pupils, black rims) at 0 while softly wrapping shaded skin.
+            shadow_bell = (
+                smoothstep(luma, 0.025, 0.16) * (1.0 - smoothstep(luma, 0.34, 0.70))
+            )[..., None]
+            arr += shadow_bell * (strengths.shadow_lift * 0.14)
         if strengths.highlight_recovery > 0:
-            arr -= np.maximum(0.0, arr - 0.70) * (strengths.highlight_recovery * 0.35)
+            over = np.maximum(0.0, arr - 0.68)
+            roll = smoothstep(arr, 0.68, 0.96)
+            arr -= over * roll * (strengths.highlight_recovery * 0.38)
         if strengths.warmth_shift != 0:
             warmth = strengths.warmth_shift
             arr[:, :, 0] += warmth * 0.06
@@ -784,12 +804,16 @@ class LocalComputeProvider(ComputeProvider):
         strengths = preset.strengths
 
         if strengths.shadow_lift > 0:
-            shadow_weight = np.clip(1.0 - arr * 2.0, 0.0, 1.0)
-            arr = arr + shadow_weight * (strengths.shadow_lift * 0.12)
+            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            shadow_bell = (
+                smoothstep(luma, 0.025, 0.16) * (1.0 - smoothstep(luma, 0.34, 0.70))
+            )[..., None]
+            arr = arr + shadow_bell * (strengths.shadow_lift * 0.14)
 
         if strengths.highlight_recovery > 0:
-            over = np.maximum(0.0, arr - 0.70)
-            arr = arr - over * (strengths.highlight_recovery * 0.35)
+            over = np.maximum(0.0, arr - 0.68)
+            roll = smoothstep(arr, 0.68, 0.96)
+            arr = arr - over * roll * (strengths.highlight_recovery * 0.38)
 
         if strengths.warmth_shift != 0:
             warmth = strengths.warmth_shift

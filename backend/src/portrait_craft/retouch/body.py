@@ -12,6 +12,7 @@ from portrait_craft.core.models import FaceRetouchOverrides, RetouchStrengths
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
 from portrait_craft.retouch.pose import LEFT_ARM, LEFT_LEG, RIGHT_ARM, RIGHT_LEG, BodyPose
 from portrait_craft.retouch.skin import smooth_skin
+from portrait_craft.retouch.skin_sculpt import _fast_gaussian_blur
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
 
@@ -104,21 +105,35 @@ def build_body_skin_mask(
 
     if not np.any(anatomical) or pose.segmentation is None:
         return np.zeros(image.shape[:2], dtype=np.uint8)
-    light, red, yellow = rgb_to_lab(image).transpose(2, 0, 1)
+    bx, by, bw, bh = cv2.boundingRect(anatomical)
+    feather = max(0.8, min(4.0, shoulder_width * 0.018))
+    pad = max(4, int(np.ceil(feather * 3.0)))
+    x0, y0 = max(0, bx - pad), max(0, by - pad)
+    x1, y1 = min(image.shape[1], bx + bw + pad), min(image.shape[0], by + bh + pad)
+    light, red, yellow = rgb_to_lab(image[y0:y1, x0:x1]).transpose(2, 0, 1)
     if face is not None and np.any(face.skin_mask > 210):
-        reference_red = float(np.median(red[face.skin_mask > 210]))
-        reference_yellow = float(np.median(yellow[face.skin_mask > 210]))
-        chroma_distance = np.hypot(red - reference_red, yellow - reference_yellow)
-        skin_color = 1.0 - smoothstep(chroma_distance, 17.0, 39.0)
+        fx0, fy0, fx1, fy1 = face.bounds
+        fx0, fy0 = max(0, fx0), max(0, fy0)
+        fx1, fy1 = min(image.shape[1], fx1), min(image.shape[0], fy1)
+        f_mask = face.skin_mask[fy0:fy1, fx0:fx1] > 210
+        if np.any(f_mask):
+            f_lab = rgb_to_lab(image[fy0:fy1, fx0:fx1])
+            reference_red = float(np.median(f_lab[:, :, 1][f_mask]))
+            reference_yellow = float(np.median(f_lab[:, :, 2][f_mask]))
+            chroma_distance = np.hypot(red - reference_red, yellow - reference_yellow)
+            skin_color = 1.0 - smoothstep(chroma_distance, 17.0, 39.0)
+        else:
+            skin_color = smoothstep(red, -1.0, 7.0) * smoothstep(yellow, 0.0, 9.0)
     else:
         skin_color = smoothstep(red, -1.0, 7.0) * smoothstep(yellow, 0.0, 9.0)
     skin_color *= smoothstep(light, 8.0, 26.0)
     skin_color *= 1.0 - smoothstep(light, 96.0, 100.0)
-    matte = smoothstep(pose.segmentation.astype(np.float32), 0.20, 0.78)
-    feather = max(0.8, min(4.0, shoulder_width * 0.018))
-    anatomical_soft = cv2.GaussianBlur(anatomical, (0, 0), feather).astype(np.float32) / 255.0
+    matte = smoothstep(pose.segmentation[y0:y1, x0:x1].astype(np.float32), 0.20, 0.78)
+    anatomical_soft = cv2.GaussianBlur(anatomical[y0:y1, x0:x1], (0, 0), feather).astype(np.float32) / 255.0
     alpha = anatomical_soft * matte * skin_color
-    return np.rint(np.clip(alpha, 0.0, 1.0) * 255).astype(np.uint8)
+    out = np.zeros(image.shape[:2], dtype=np.uint8)
+    out[y0:y1, x0:x1] = np.rint(np.clip(alpha, 0.0, 1.0) * 255).astype(np.uint8)
+    return out
 
 
 def apply_body_skin(
@@ -132,33 +147,44 @@ def apply_body_skin(
     if not np.any(mask) or max(strengths.body_skin_smoothing, strengths.body_skin_evenness) <= 0:
         return image.copy(), False
     result = image
+    bx, by, bw, bh = cv2.boundingRect(mask)
+    if bw <= 0 or bh <= 0:
+        return image.copy(), False
     if strengths.body_skin_evenness > 0:
-        lab = rgb_to_lab(result)
-        _, _, width, _ = cv2.boundingRect(mask)
-        local_light = cv2.GaussianBlur(lab[:, :, 0], (0, 0), max(2.0, width * 0.045))
-        alpha = mask.astype(np.float32) / 255.0 * strengths.body_skin_evenness * 0.48
+        sigma_even = max(2.0, bw * 0.045)
+        pad_e = max(8, min(128, int(np.ceil(sigma_even * 2.5))))
+        ex0, ey0 = max(0, bx - pad_e), max(0, by - pad_e)
+        ex1, ey1 = min(result.shape[1], bx + bw + pad_e), min(result.shape[0], by + bh + pad_e)
+        lab = rgb_to_lab(result[ey0:ey1, ex0:ex1])
+        local_light = _fast_gaussian_blur(lab[:, :, 0], sigma_even)
+        mask_crop = mask[ey0:ey1, ex0:ex1]
+        alpha = mask_crop.astype(np.float32) / 255.0 * strengths.body_skin_evenness * 0.48
         lab[:, :, 0] += (local_light - lab[:, :, 0]) * alpha
         converted = lab_to_rgb(lab)
-        changed = mask > 0
+        changed = mask_crop > 0
         result = result.copy()
-        result[changed] = converted[changed]
+        result[ey0:ey1, ex0:ex1][changed] = converted[changed]
     if strengths.body_skin_smoothing > 0:
-        bx, by, bw, bh = cv2.boundingRect(mask)
-        if bw > 0 and bh > 0:
-            pad = max(12, min(48, round(min(bw, bh) * 0.08)))
-            x0 = max(0, bx - pad)
-            y0 = max(0, by - pad)
-            x1 = min(result.shape[1], bx + bw + pad)
-            y1 = min(result.shape[0], by + bh + pad)
-            smoothed_crop = smooth_skin(
-                result[y0:y1, x0:x1],
-                mask[y0:y1, x0:x1],
-                strength=min(0.5, strengths.body_skin_smoothing * 0.70),
-                preserve_texture=max(0.94, strengths.preserve_texture),
-            )
-            if result is image:
-                result = result.copy()
-            result[y0:y1, x0:x1] = smoothed_crop
+        pad = max(12, min(48, round(min(bw, bh) * 0.08)))
+        x0 = max(0, bx - pad)
+        y0 = max(0, by - pad)
+        x1 = min(result.shape[1], bx + bw + pad)
+        y1 = min(result.shape[0], by + bh + pad)
+        ref_skin_w = (
+            max(48.0, float(face.face_height * 0.82))
+            if face is not None
+            else max(48.0, min(640.0, float(min(bw, bh) * 0.50)))
+        )
+        smoothed_crop = smooth_skin(
+            result[y0:y1, x0:x1],
+            mask[y0:y1, x0:x1],
+            strength=min(0.5, strengths.body_skin_smoothing * 0.70),
+            preserve_texture=max(0.94, strengths.preserve_texture),
+            face_width=ref_skin_w,
+        )
+        if result is image:
+            result = result.copy()
+        result[y0:y1, x0:x1] = smoothed_crop
     return result, True
 
 
@@ -257,22 +283,25 @@ def apply_underarm_cleanup(
     light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
 
     if face is not None and np.any(face.skin_mask > 210):
-        face_lab = rgb_to_lab(image)
-        ref_a_face = float(np.median(face_lab[:, :, 1][face.skin_mask > 210]))
-        ref_b_face = float(np.median(face_lab[:, :, 2][face.skin_mask > 210]))
-        chroma_dist = np.hypot(red - ref_a_face, yellow - ref_b_face)
-        skin_chroma = 1.0 - smoothstep(chroma_dist, 18.0, 40.0)
+        fx0, fy0, fx1, fy1 = face.bounds
+        fx0, fy0 = max(0, fx0), max(0, fy0)
+        fx1, fy1 = min(width, fx1), min(height, fy1)
+        f_mask = face.skin_mask[fy0:fy1, fx0:fx1] > 210
+        if np.any(f_mask):
+            face_lab = rgb_to_lab(image[fy0:fy1, fx0:fx1])
+            ref_a_face = float(np.median(face_lab[:, :, 1][f_mask]))
+            ref_b_face = float(np.median(face_lab[:, :, 2][f_mask]))
+            chroma_dist = np.hypot(red - ref_a_face, yellow - ref_b_face)
+            skin_chroma = 1.0 - smoothstep(chroma_dist, 18.0, 40.0)
+        else:
+            skin_chroma = smoothstep(red, -2.0, 6.0) * smoothstep(yellow, -1.0, 8.0)
     else:
         skin_chroma = smoothstep(red, -2.0, 6.0) * smoothstep(yellow, -1.0, 8.0)
 
     skin_gate = matte_crop * cloth_excl * skin_chroma * smoothstep(light, 7.0, 22.0)
-    axilla_soft = (
-        cv2.GaussianBlur(
-            axilla_raw[y0:y1, x0:x1],
-            (0, 0),
-            max(2.0, shoulder_width * 0.045),
-        ).astype(np.float32)
-        / 255.0
+    axilla_soft = _fast_gaussian_blur(
+        axilla_raw[y0:y1, x0:x1].astype(np.float32) / 255.0,
+        max(2.0, shoulder_width * 0.045),
     )
     weight = axilla_soft * skin_gate
     if float(weight.max()) < 0.05:
@@ -290,8 +319,8 @@ def apply_underarm_cleanup(
 
     sigma_fine = max(1.0, min(10.0, shoulder_width * 0.009))
     sigma_mid = max(2.2, min(26.0, shoulder_width * 0.028))
-    l_fine = cv2.GaussianBlur(light, (0, 0), sigma_fine)
-    l_low = cv2.GaussianBlur(l_fine, (0, 0), sigma_mid)
+    l_fine = _fast_gaussian_blur(light, sigma_fine)
+    l_low = _fast_gaussian_blur(l_fine, sigma_mid)
     l_high = light - l_fine
 
     shadow_deficit = np.maximum(0.0, ref_l - l_low)

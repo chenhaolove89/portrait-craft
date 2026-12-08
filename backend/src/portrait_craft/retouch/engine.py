@@ -97,12 +97,16 @@ MaskPreview = tuple[PortraitMask, Mask]
 
 
 def face_crop_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
+    """Expanded face crop covering full forehead up to hairline and visible ears."""
     x0, y0, x1, y1 = face.bounds
-    pad_x = round((x1 - x0) * 0.14)
-    pad_y = round((y1 - y0) * 0.14)
+    fw = x1 - x0
+    fh = y1 - y0
+    pad_x = round(fw * 0.22)
+    pad_top = round(fh * 0.30)
+    pad_bottom = round(fh * 0.16)
     return (
-        max(0, x0 - pad_x), max(0, y0 - pad_y),
-        min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
+        max(0, x0 - pad_x), max(0, y0 - pad_top),
+        min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_bottom),
     )
 
 
@@ -259,6 +263,8 @@ def _slice_face_parsing(
         clothing=_align(parsed.clothing),
         hat=_align(parsed.hat),
         model_id=parsed.model_id,
+        eyes=_align(parsed.eyes) if parsed.eyes is not None else None,
+        ears=_align(parsed.ears) if parsed.ears is not None else None,
     )
 
 
@@ -602,26 +608,35 @@ class LocalRetouchEngine:
                         )
             if vivid:
                 mask = vivid_skin_mask(crop, mask, local_landmarks)
-            mask = corrected_face_skin(
-                mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
-            )
             guards = build_accessory_guards(
                 crop,
                 local_landmarks,
                 mask,
                 face_parsing=crop_parsing,
             )
+            raw_tone_mask = guards.tone_skin_mask if guards.tone_skin_mask is not None else guards.working_skin_mask
+            raw_working_mask = guards.working_skin_mask
+            if corrections.skin:
+                raw_tone_mask = corrected_face_skin(
+                    raw_tone_mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
+                )
+                raw_working_mask = corrected_face_skin(
+                    raw_working_mask, local_landmarks, corrections.skin, source_size, (cx0, cy0),
+                )
             protect_float = render_protect_mask(
                 corrections.protect, source_size, crop.shape[:2], (cx0, cy0),
             )
             working_mask = exclude_protect_mask(
-                guards.working_skin_mask, corrections.protect, source_size, (cx0, cy0),
+                raw_working_mask, corrections.protect, source_size, (cx0, cy0),
             )
-            face_width = effective_face_width(local_landmarks, working_mask)
+            tone_mask = exclude_protect_mask(
+                raw_tone_mask, corrections.protect, source_size, (cx0, cy0),
+            )
+            face_width = effective_face_width(local_landmarks, tone_mask)
             makeup_guard = detect_makeup_and_contour_mask(
                 rgb_to_lab(crop),
                 local_landmarks,
-                working_mask,
+                tone_mask,
                 face_width,
                 face_parsing=crop_parsing,
             )
@@ -640,7 +655,7 @@ class LocalRetouchEngine:
                 target, destination = mask_preview
                 if target in ("skin", "hairline"):
                     area = destination[cy0:cy1, cx0:cx1]
-                    np.maximum(area, working_mask if target == "skin" else flyaways.mask, out=area)
+                    np.maximum(area, tone_mask if target == "skin" else flyaways.mask, out=area)
             flyaway_candidates += flyaways.candidates
             crop = flyaways.image
             blemishes = remove_blemishes(
@@ -707,7 +722,7 @@ class LocalRetouchEngine:
                 crop = apply_adaptive_skin_tone(
                     crop,
                     local_landmarks,
-                    working_mask,
+                    tone_mask,
                     whitening_strength=eff_whiten,
                     unify_strength=eff_unify,
                     makeup_guard=makeup_guard,
@@ -715,12 +730,12 @@ class LocalRetouchEngine:
                     group_target_l=group_target_l,
                 )
             if vivid:
-                crop = apply_vivid_face_light(crop, local_landmarks, working_mask, strengths)
+                crop = apply_vivid_face_light(crop, local_landmarks, tone_mask, strengths)
             else:
                 crop = apply_local_lighting(
                     crop,
                     local_landmarks,
-                    working_mask,
+                    tone_mask,
                     under_eye_strength=strengths.under_eye_cleanup,
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
@@ -728,7 +743,7 @@ class LocalRetouchEngine:
             if session_target is not None:
                 crop = apply_session_tone_consistency(
                     crop,
-                    working_mask,
+                    tone_mask,
                     session_target,
                     makeup_protect_map=makeup_guard.makeup_mask,
                     child_safe=preset.child_safe,

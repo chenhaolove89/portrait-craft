@@ -51,7 +51,12 @@ _DXY_KERNEL = np.array([[-0.25, 0.0, 0.25], [0.0, 0.0, 0.0], [0.25, 0.0, -0.25]]
 
 @dataclass(slots=True)
 class FacialAccessoryMasks:
-    """Refined skin mask excluding hair, nostrils, eyeglasses and stickers while keeping lens skin."""
+    """Dual-track semantic skin masks separating texture sculpting from continuous tone adjustments.
+
+    - `working_skin_mask`: texture/wrinkle sculpting mask protecting double-eyelid creases & aegyo-sal.
+    - `tone_skin_mask`: continuous full-face tone/brightening mask covering upper forehead up to
+      hairline, upper eyelids, clear eyeglass lens skin, and soft ears without tonal cutout holes.
+    """
 
     working_skin_mask: Mask
     eyeglass_frame_mask: Mask
@@ -61,6 +66,7 @@ class FacialAccessoryMasks:
     dimple_protect_mask: FloatMap | None = None
     nose_highlight_mask: FloatMap | None = None
     makeup_protect_mask: FloatMap | None = None
+    tone_skin_mask: Mask | None = None
 
 
 def face_axes(landmarks: Landmarks) -> tuple[NDArray[np.float32], NDArray[np.float32], float]:
@@ -99,12 +105,27 @@ def effective_face_width(landmarks: Landmarks | None, skin_mask: Mask) -> float:
     return 64.0
 
 
+def _fast_gaussian_blur(values: FloatMap, sigma: float) -> FloatMap:
+    """Scale-invariant low-pass Gaussian blur avoiding O(H*W*sigma) stalls on huge high-res kernels."""
+    if sigma <= 0.1:
+        return values.copy()
+    h, w = values.shape[:2]
+    if sigma <= 8.0 or min(h, w) < 24:
+        return cv2.GaussianBlur(values, (0, 0), sigma)
+    scale = max(0.0625, 6.0 / sigma)
+    sw = max(8, int(round(w * scale)))
+    sh = max(8, int(round(h * scale)))
+    small = cv2.resize(values, (sw, sh), interpolation=cv2.INTER_AREA)
+    blurred = cv2.GaussianBlur(small, (0, 0), sigma * scale)
+    return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 def weighted_blur(values: FloatMap, weights: FloatMap, sigma: float) -> FloatMap:
     """Normalized Gaussian convolution preventing unmasked features from bleeding into skin."""
     if sigma <= 0.1:
         return values.copy()
-    total = cv2.GaussianBlur(weights, (0, 0), sigma)
-    weighted = cv2.GaussianBlur(values * weights, (0, 0), sigma)
+    total = _fast_gaussian_blur(weights, sigma)
+    weighted = _fast_gaussian_blur(values * weights, sigma)
     return weighted / np.maximum(total, 1e-5)
 
 
@@ -123,8 +144,8 @@ def _normalized_gauss(
     """Normalized Gaussian convolution that avoids dark border bleeding and low-support overshoot."""
     if sigma <= 0.1:
         return values.copy()
-    total = cv2.GaussianBlur(valid_weight, (0, 0), sigma)
-    weighted = cv2.GaussianBlur(values * valid_weight, (0, 0), sigma)
+    total = _fast_gaussian_blur(valid_weight, sigma)
+    weighted = _fast_gaussian_blur(values * valid_weight, sigma)
     return np.where(total > 0.04, weighted / np.maximum(total, 1e-4), fallback)
 
 
@@ -146,13 +167,22 @@ def _exclude_boundary_hair_and_nostrils(
     landmarks: Landmarks | None,
     skin_mask: Mask,
     face_width: float,
-) -> tuple[Mask, FloatMap]:
-    """Strip dark perimeter hair/collar intrusion and build crisp nose/philtrum structure guards."""
+) -> tuple[Mask, FloatMap, FloatMap, FloatMap]:
+    """Strip dark perimeter hair/nostrils/lashes/lips and separate eyelid structure guard from tone mask.
+
+    Returns `(tone_clean, lid_structure_guard, compact_feature_excl, anatomy_prot)` where:
+    - `tone_clean` excludes perimeter hair, nostrils, tight eyeballs/lashes, and vermilion lips while
+      keeping upper-eyelid & aegyo-sal skin intact so brightening never punches tonal cutout holes.
+    - `lid_structure_guard` holds the upper-eyelid double-crease fan & aegyo-sal ridge for texture
+      sculpting (`working_skin_mask`) only.
+    - `compact_feature_excl` holds tight eyeball/lash/vermilion/nostril exclusions so additive
+      FaceParsing skin union still strictly protects eyes, lashes, nostrils, and lips.
+    """
     height, width = lab.shape[:2]
     empty_prot = np.zeros((height, width), dtype=np.float32)
     core = skin_mask > 160
     if int(np.count_nonzero(core)) < 32:
-        return skin_mask.copy(), empty_prot
+        return skin_mask.copy(), empty_prot, empty_prot, empty_prot
 
     light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
     skin_l_med = float(np.median(light[core]))
@@ -161,6 +191,7 @@ def _exclude_boundary_hair_and_nostrils(
 
     # 1) Strip dark non-skin perimeter hair/shadow intrusion connected to outer mask border.
     cleaned = skin_mask.copy()
+    compact_excl = np.zeros((height, width), dtype=np.float32)
     outer_border = skin_mask == 0
     edge_dist_r = max(4, round(face_width * 0.085))
     edge_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_dist_r * 2 + 1, edge_dist_r * 2 + 1))
@@ -205,7 +236,7 @@ def _exclude_boundary_hair_and_nostrils(
             ).astype(np.uint8)
 
     if landmarks is None or not _synthetic_landmarks_valid(landmarks, face_width):
-        return cleaned, empty_prot
+        return cleaned, empty_prot, compact_excl, empty_prot
 
     # 2) Protect nostrils and nose alar rim / nose bridge / philtrum structure from flattening.
     nostril_hull = cv2.convexHull(np.rint(landmarks[list(_NOSTRIL_ZONE_INDICES)]).astype(np.int32))
@@ -215,9 +246,10 @@ def _exclude_boundary_hair_and_nostrils(
     if np.any(nostrils):
         nk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         nostril_soft = cv2.GaussianBlur(cv2.dilate(nostrils.astype(np.uint8) * 255, nk), (0, 0), 1.0)
+        nostril_f = nostril_soft.astype(np.float32) / 255.0
+        compact_excl = np.maximum(compact_excl, nostril_f)
         cleaned = np.rint(
-            np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - nostril_soft.astype(np.float32) / 255.0), 0.0, 1.0)
-            * 255.0
+            np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - nostril_f), 0.0, 1.0) * 255.0
         ).astype(np.uint8)
 
     # Structural protection map (soft 0..1) preserves 3D nose rim, nose bridge, philtrum,
@@ -282,7 +314,7 @@ def _exclude_boundary_hair_and_nostrils(
         orbital_hard = np.maximum(orbital_hard, cv2.dilate(hull_mask, hull_k))
 
         # Protect the entire upper eyelid & hooded eye socket spanning from eyelashes up to the eyebrow,
-        # so double eyelids, outer hooded folds, and inner-socket contours never flatten.
+        # so double eyelids, outer hooded folds, and inner-socket contours never flatten during sculpting.
         brow_pts = landmarks[list(brow_idx)]
         brow_spread = float(np.linalg.norm(brow_pts.max(axis=0) - brow_pts.min(axis=0)))
         max_brow_dist = float(np.max(np.linalg.norm(brow_pts - eye_center, axis=1)))
@@ -343,7 +375,7 @@ def _exclude_boundary_hair_and_nostrils(
 
     prot_soft = cv2.GaussianBlur(prot, (0, 0), max(1.3, face_width * 0.010)).astype(np.float32) / 255.0
 
-    # Strongly shield expanded eye corners, squinting dark palpebral fissures, upper-eyelid creases, and tight lash roots.
+    # Strongly shield expanded eye corners, squinting dark palpebral fissures, and tight lash roots.
     lash_roi = np.zeros((height, width), dtype=np.uint8)
     for eye_idx in (_RIGHT_EYE_INDICES, _LEFT_EYE_INDICES):
         eye_hull = cv2.convexHull(np.rint(landmarks[list(eye_idx)]).astype(np.int32))
@@ -354,22 +386,26 @@ def _exclude_boundary_hair_and_nostrils(
     dark_lashes = lash_band & (light < min(48.0, skin_l_med - 11.0))
 
     orbital_soft = cv2.GaussianBlur(orbital_hard, (0, 0), max(0.8, face_width * 0.003)).astype(np.float32) / 255.0
-    # Attenuate working mask smoothly across the upper-eyelid fan & tight lash/aegyo-sal rim so double eyelids stay crisp.
-    orbit_guard = np.maximum(
-        orbital_soft,
-        np.maximum(
-            (upper_fan_soft.astype(np.float32) / 255.0) * 0.94,
-            (aegyo_band_soft.astype(np.float32) / 255.0) * 0.42,
-        ),
-    )
+    compact_orbit_guard = orbital_soft.copy()
     if np.any(dark_lashes):
         mk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         lash_feather = max(1.4, face_width * 0.0040)
         dark_soft = cv2.GaussianBlur(cv2.dilate(dark_lashes.astype(np.uint8) * 255, mk), (0, 0), lash_feather)
-        orbit_guard = np.maximum(orbit_guard, dark_soft.astype(np.float32) / 255.0)
+        compact_orbit_guard = np.maximum(compact_orbit_guard, dark_soft.astype(np.float32) / 255.0)
 
+    # Keep upper-eyelid & aegyo-sal guard separate so tone/brightening stays seamless across the eyelids.
+    lid_structure_guard = np.clip(
+        np.maximum(
+            (upper_fan_soft.astype(np.float32) / 255.0) * 0.94,
+            (aegyo_band_soft.astype(np.float32) / 255.0) * 0.42,
+        ),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    compact_excl = np.maximum(compact_excl, np.clip(compact_orbit_guard, 0.0, 1.0))
     cleaned = np.rint(
-        np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - np.clip(orbit_guard, 0.0, 1.0)), 0.0, 1.0)
+        np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - np.clip(compact_orbit_guard, 0.0, 1.0)), 0.0, 1.0)
         * 255.0
     ).astype(np.uint8)
 
@@ -395,12 +431,13 @@ def _exclude_boundary_hair_and_nostrils(
             (0, 0),
             max(1.2, face_width * 0.0045),
         )
+        lip_excl_f = lip_excl.astype(np.float32) / 255.0
+        compact_excl = np.maximum(compact_excl, lip_excl_f)
         cleaned = np.rint(
-            np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - lip_excl.astype(np.float32) / 255.0), 0.0, 1.0)
-            * 255.0
+            np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - lip_excl_f), 0.0, 1.0) * 255.0
         ).astype(np.uint8)
 
-    return cleaned, np.clip(prot_soft, 0.0, 1.0)
+    return cleaned, lid_structure_guard, np.clip(compact_excl, 0.0, 1.0), np.clip(prot_soft, 0.0, 1.0)
 
 
 def _detect_sticker_mask(
@@ -454,7 +491,13 @@ def _detect_sticker_mask(
         & (light > max(76.0, skin_l_med + 9.0))
         & ((l_excess > 10.5) | ((bg_chroma - cur_chroma > max(5.0, skin_c_med * 0.35)) & (l_excess > 5.0)))
     ) | pure_white_core
-    vivid_cand = (skin_mask > 20) & (chroma_diff > 24.0) & (grad_mag > 5.5)
+    # Colorful non-skin decals must be crisp-edged and distinct from dark reddish skin blemishes.
+    vivid_cand = (
+        (skin_mask > 20)
+        & (chroma_diff > 34.0)
+        & (grad_mag > 8.0)
+        & (light >= bg_lab[:, :, 0] - 8.0)
+    )
     candidates = bright_cand | vivid_cand
     if not np.any(candidates):
         return np.zeros((height, width), dtype=np.uint8)
@@ -672,6 +715,112 @@ def _detect_eyeglass_masks(
     return frame_soft, shadow_zone
 
 
+def _connected_face_parsing_skin(
+    face_parsing: FaceParsingMaps,
+    seed_mask: Mask,
+    landmarks: Landmarks | None,
+    face_width: float,
+) -> FloatMap:
+    """Build an additive, neighbor-isolated full-face semantic skin map from 19-class FaceParsing.
+
+    Uses connected-component ownership anchored on `seed_mask` so full forehead (up to hairline),
+    clear eyeglass lens skin, and profile cheeks are recovered 100% seamlessly while adjacent faces
+    in tight group portraits (separated by hair or background) are never bled into.
+    """
+    height, width = seed_mask.shape[:2]
+    parsed_frame = np.clip(face_parsing.eyeglass_frame, 0.0, 1.0)
+    parsed_lens_skin = np.clip(face_parsing.eyeglass_region * (1.0 - np.clip(parsed_frame * 1.15, 0.0, 1.0)), 0.0, 1.0)
+    parsed_eyes = (
+        np.clip(face_parsing.eyes, 0.0, 1.0)
+        if face_parsing.eyes is not None and face_parsing.eyes.shape == (height, width)
+        else np.zeros((height, width), dtype=np.float32)
+    )
+    parsed_ears = (
+        np.clip(face_parsing.ears, 0.0, 1.0)
+        if face_parsing.ears is not None and face_parsing.ears.shape == (height, width)
+        else np.zeros((height, width), dtype=np.float32)
+    )
+    parsed_excl = np.clip(
+        np.maximum.reduce(
+            [
+                face_parsing.hair,
+                face_parsing.hat,
+                face_parsing.earrings,
+                face_parsing.neck_jewelry,
+                face_parsing.lips_and_brows,
+                parsed_eyes,
+                face_parsing.clothing,
+            ]
+        ),
+        0.0,
+        1.0,
+    )
+
+    # Core facial skin + clear lens skin (excluding neck & non-skin classes)
+    cand_skin = np.clip(
+        np.maximum(face_parsing.skin, parsed_lens_skin) * (1.0 - parsed_excl * 0.96) * (1.0 - face_parsing.neck * 0.92),
+        0.0,
+        1.0,
+    )
+
+    # Spatial ownership envelope prevents bleeding into a touching neighbor's face in group photos.
+    envelope = np.ones((height, width), dtype=np.float32)
+    ear_envelope = np.zeros((height, width), dtype=np.float32)
+    if landmarks is not None and len(landmarks) >= max(FACE_OVAL) + 1:
+        oval_pts = landmarks[list(FACE_OVAL)]
+        ox0 = float(oval_pts[:, 0].min())
+        ox1 = float(oval_pts[:, 0].max())
+        oy0 = float(oval_pts[:, 1].min())
+        oy1 = float(oval_pts[:, 1].max())
+        ow = max(16.0, ox1 - ox0)
+        oh = max(16.0, oy1 - oy0)
+        ey0 = max(0, int(round(oy0 - oh * 0.48)))
+        ey1 = min(height, int(round(oy1 + oh * 0.08)))
+        ex0 = max(0, int(round(ox0 - ow * 0.28)))
+        ex1 = min(width, int(round(ox1 + ow * 0.28)))
+        envelope[:] = 0.0
+        envelope[ey0:ey1, ex0:ex1] = 1.0
+        # Ears belong to this subject only along left/right mid-face bands adjacent to FACE_OVAL
+        ear_y0 = max(0, int(round(oy0 + oh * 0.14)))
+        ear_y1 = min(height, int(round(oy1 - oh * 0.05)))
+        ear_x0 = max(0, int(round(ox0 - ow * 0.24)))
+        ear_x1 = min(width, int(round(ox1 + ow * 0.24)))
+        ear_envelope[ear_y0:ear_y1, ear_x0:ear_x1] = 1.0
+
+    cand_bin = (cand_skin > 0.22) & (envelope > 0.5)
+    seed_core = seed_mask > 110
+    kept_skin = np.zeros((height, width), dtype=np.float32)
+    if np.any(cand_bin) and np.any(seed_core):
+        cnt, lbls, _, _ = cv2.connectedComponentsWithStats(cand_bin.astype(np.uint8), connectivity=8)
+        # Dilate seed slightly so thin eyeglass bridges or hairline gaps don't disconnect upper forehead
+        bridge_r = max(2, round(face_width * 0.015))
+        bridge_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (bridge_r * 2 + 1, bridge_r * 2 + 1))
+        seed_reach = cv2.dilate(seed_core.astype(np.uint8), bridge_k) > 0
+        owned = np.zeros((height, width), dtype=np.uint8)
+        for lb in range(1, cnt):
+            comp = lbls == lb
+            if np.any(comp & seed_reach):
+                owned[comp] = 255
+        if np.any(owned):
+            owned_soft = cv2.GaussianBlur(
+                owned.astype(np.float32) / 255.0,
+                (0, 0),
+                max(0.8, min(3.0, face_width * 0.004)),
+            )
+            kept_skin = cand_skin * np.clip(owned_soft * 1.15, 0.0, 1.0)
+    elif np.any(cand_bin):
+        kept_skin = cand_skin * envelope
+
+    # Gently include the subject's visible ears so skin tone stays continuous around cheeks/hairline
+    if float(parsed_ears.max()) > 0.15 and np.any(ear_envelope > 0.5):
+        ear_clean = parsed_ears * ear_envelope * (1.0 - parsed_excl * 0.96) * (1.0 - face_parsing.neck * 0.85) * 0.85
+        kept_skin = np.maximum(kept_skin, ear_clean)
+
+    feather_sigma = max(0.75, min(2.4, face_width * 0.0032))
+    kept_skin = cv2.GaussianBlur(kept_skin, (0, 0), feather_sigma)
+    return np.clip(kept_skin * (1.0 - parsed_excl * 0.96), 0.0, 1.0).astype(np.float32)
+
+
 def build_accessory_guards(
     image: RGBImage,
     landmarks: Landmarks | None,
@@ -680,7 +829,7 @@ def build_accessory_guards(
     face_width: float | None = None,
     face_parsing: FaceParsingMaps | None = None,
 ) -> FacialAccessoryMasks:
-    """Exclude perimeter hair, nostrils, eyeglasses and stickers from skin edits while keeping lens skin."""
+    """Build dual-track tone & texture skin masks excluding hair, nostrils, frames and stickers."""
     height, width = image.shape[:2]
     empty_u8 = np.zeros((height, width), dtype=np.uint8)
     empty_f = np.zeros((height, width), dtype=np.float32)
@@ -691,14 +840,17 @@ def build_accessory_guards(
             eyeglass_shadow_mask=empty_f,
             sticker_mask=empty_u8,
             anatomy_protect_mask=empty_f,
+            tone_skin_mask=skin_mask.copy(),
         )
 
     resolved_w = face_width if face_width is not None else effective_face_width(landmarks, skin_mask)
     lab = rgb_to_lab(image)
-    clean_base, anatomy_prot = _exclude_boundary_hair_and_nostrils(lab, landmarks, skin_mask, resolved_w)
-    sticker = _detect_sticker_mask(image, lab, clean_base, resolved_w)
+    tone_base, lid_structure_guard, compact_feature_excl, anatomy_prot = _exclude_boundary_hair_and_nostrils(
+        lab, landmarks, skin_mask, resolved_w,
+    )
+    sticker = _detect_sticker_mask(image, lab, tone_base, resolved_w)
     if landmarks is not None and len(landmarks) >= max(FACE_OVAL) + 1:
-        frame_mask, shadow_mask = _detect_eyeglass_masks(lab, landmarks, clean_base, resolved_w)
+        frame_mask, shadow_mask = _detect_eyeglass_masks(lab, landmarks, tone_base, resolved_w)
         if np.any(frame_mask > 20):
             frame_buffer = cv2.GaussianBlur(frame_mask, (0, 0), max(1.2, resolved_w * 0.0038)).astype(np.float32) / 255.0
             anatomy_prot = np.clip(np.maximum(anatomy_prot, frame_buffer * 0.96), 0.0, 1.0)
@@ -708,8 +860,14 @@ def build_accessory_guards(
 
     parsing_makeup_prot: FloatMap | None = None
     if face_parsing is not None and face_parsing.skin.shape == (height, width):
-        # Integrate 19-class semantic parsing to strictly exclude hair, hats, earrings,
-        # necklaces, and eyeglass frames while shielding lips/brows from bleed.
+        # Integrate 19-class semantic parsing BOTH additively (recover full forehead up to hairline,
+        # clear lens skin, and soft ears) and subtractively (strictly exclude hair, hats, earrings,
+        # necklaces, eyeballs, lips/brows, and slender physical eyeglass frames).
+        parsed_eyes = (
+            face_parsing.eyes
+            if face_parsing.eyes is not None and face_parsing.eyes.shape == (height, width)
+            else empty_f
+        )
         parsed_excl = np.clip(
             np.maximum.reduce(
                 [
@@ -718,23 +876,31 @@ def build_accessory_guards(
                     face_parsing.earrings,
                     face_parsing.neck_jewelry,
                     face_parsing.lips_and_brows,
+                    parsed_eyes,
                 ]
             ),
             0.0,
             1.0,
         )
-        clean_base = np.rint(
-            np.clip((clean_base.astype(np.float32) / 255.0) * (1.0 - parsed_excl * 0.95), 0.0, 1.0) * 255.0
-        ).astype(np.uint8)
+        parsed_skin_union = _connected_face_parsing_skin(face_parsing, skin_mask, landmarks, resolved_w)
+        # Re-apply compact landmark eye/lash/nostril/lip protection on top of the additive union
+        parsed_skin_union *= 1.0 - compact_feature_excl
+        tone_f = np.maximum(
+            (tone_base.astype(np.float32) / 255.0) * (1.0 - parsed_excl * 0.95),
+            parsed_skin_union,
+        )
+        tone_base = np.rint(np.clip(tone_f, 0.0, 1.0) * 255.0).astype(np.uint8)
+
         if float(face_parsing.eyeglass_frame.max()) > 0.05:
             parsed_frame_u8 = np.rint(np.clip(face_parsing.eyeglass_frame, 0.0, 1.0) * 255.0).astype(np.uint8)
             frame_mask = np.maximum(frame_mask, parsed_frame_u8)
             anatomy_prot = np.clip(np.maximum(anatomy_prot, face_parsing.eyeglass_frame * 0.96), 0.0, 1.0)
         if float(face_parsing.eyeglass_region.max()) > 0.35:
+            # Keep shadow_mask gentle and strictly exclude detected slender frames
             shadow_mask = np.clip(
-                np.maximum(shadow_mask, face_parsing.eyeglass_region * (1.0 - face_parsing.eyeglass_frame) * 0.55),
+                np.maximum(shadow_mask * 0.65, face_parsing.eyeglass_region * (1.0 - face_parsing.eyeglass_frame) * 0.35),
                 0.0,
-                0.92,
+                0.65,
             )
         anatomy_prot = np.clip(
             np.maximum(anatomy_prot, face_parsing.lips_and_brows * 0.92),
@@ -748,10 +914,10 @@ def build_accessory_guards(
         np.clip(frame_mask.astype(np.float32) / 230.0, 0.0, 1.0),
     )
     # Shield only compact ultra-dark moles inside skin without touching broad backlit shadows.
-    core = clean_base > 140
+    core = tone_base > 140
     if np.any(core):
         skin_l_med = float(np.median(lab[:, :, 0][core]))
-        ultra_dark = (clean_base > 10) & (lab[:, :, 0] < min(24.0, skin_l_med - 36.0))
+        ultra_dark = (tone_base > 10) & (lab[:, :, 0] < min(24.0, skin_l_med - 36.0))
         if np.any(ultra_dark):
             cnt, lbls, st, _ = cv2.connectedComponentsWithStats(ultra_dark.astype(np.uint8), connectivity=8)
             max_mole_area = max(12, int(round((resolved_w * 0.035) ** 2)))
@@ -765,9 +931,15 @@ def build_accessory_guards(
                     cv2.dilate(moles, mk), (0, 0), 0.7
                 ).astype(np.float32) / 255.0
                 guard = np.maximum(guard, dark_soft)
-    working = np.rint(np.clip((clean_base.astype(np.float32) / 255.0) * (1.0 - guard), 0.0, 1.0) * 255.0).astype(
+
+    tone_mask = np.rint(np.clip((tone_base.astype(np.float32) / 255.0) * (1.0 - guard), 0.0, 1.0) * 255.0).astype(
         np.uint8
     )
+    # Texture/wrinkle sculpting mask additionally shields double-eyelid creases & aegyo-sal ridge.
+    working = np.rint(
+        np.clip((tone_mask.astype(np.float32) / 255.0) * (1.0 - lid_structure_guard), 0.0, 1.0) * 255.0
+    ).astype(np.uint8)
+
     clean_w = working.astype(np.float32) / 255.0
     l_fill_dimple = infill_masked_channel(lab[:, :, 0], np.maximum(clean_w, 1e-4), max(2.0, resolved_w * 0.012))
     dimple_mask = detect_dimple_mask(l_fill_dimple, landmarks, clean_w, resolved_w)
@@ -782,6 +954,7 @@ def build_accessory_guards(
         dimple_protect_mask=dimple_mask,
         nose_highlight_mask=nose_hi_mask,
         makeup_protect_mask=parsing_makeup_prot,
+        tone_skin_mask=tone_mask,
     )
 
 
@@ -1192,19 +1365,19 @@ def sculpt_skin_bands(
             np.maximum(np.abs(band_h_l), tau_h * 1.2),
         )
 
-    # --- Band M_fine: Creamy mid-frequency smoothing removing rough bumps & grayish patchiness ---
+    # --- Band M_fine: Smooth mid-frequency bumps & patchiness without flattening micro-relief ---
     damp_protect = np.clip((1.0 - 0.96 * anat_prot) * (1.0 - 0.86 * dimple_prot), 0.04, 1.0)
-    fine_texture_room = 0.70 + 0.30 * np.clip(ridge_map * 1.35 + zone_w * 0.85, 0.0, 1.0)
+    fine_texture_room = 0.68 + 0.32 * np.clip(ridge_map * 1.35 + zone_w * 0.85, 0.0, 1.0)
     eff_mid_fine = s_mid * fine_texture_room
     att_fine_neg = np.clip(
-        (0.68 * eff_mid_fine + 0.86 * local_valley + 0.58 * erase_w) * damp_protect,
+        (0.56 * eff_mid_fine + 0.80 * local_valley + 0.56 * erase_w) * damp_protect,
         0.0,
-        0.96,
+        0.92,
     )
     att_fine_pos = np.clip(
-        (0.48 * eff_mid_fine + 0.44 * local_valley) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
+        (0.40 * eff_mid_fine + 0.36 * local_valley) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
         0.0,
-        0.78,
+        0.70,
     )
     new_m_fine_l = np.where(
         m_fine_l < 0.0,
@@ -1213,36 +1386,36 @@ def sculpt_skin_bands(
     )
     # Decouple chroma from luma wrinkle smoothing and strictly shield blush/eyeshadow regions.
     chroma_protect = damp_protect * (1.0 - np.clip(makeup_prot * 1.25, 0.0, 1.0))
-    att_fine_chroma = np.clip((0.30 * eff_mid_fine + 0.42 * local_valley) * chroma_protect, 0.0, 0.56)
+    att_fine_chroma = np.clip((0.28 * eff_mid_fine + 0.36 * local_valley) * chroma_protect, 0.0, 0.50)
     new_m_fine_a = m_fine_a * (1.0 - att_fine_chroma)
     new_m_fine_b = m_fine_b * (1.0 - att_fine_chroma)
 
-    # --- Band M_struct: Preserve 3D cheek/nose relief; lift broad mottle patches, deep folds & frame shadows ---
-    contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 7.2, 14.5) * (1.0 - np.clip(valley_w * 1.15, 0.0, 1.0))
+    # --- Band M_struct: Preserve 3D cheek/jaw/nose shading; target only narrow folds & subtle mottle ---
+    contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 4.2, 10.5) * (1.0 - np.clip(valley_w * 1.05, 0.0, 1.0))
     att_struct_neg = np.clip(
-        (0.80 * s_mid * contour_guard + 0.90 * valley_w + 0.46 * s_wrinkle * ridge_map) * damp_protect,
+        (0.50 * s_mid * contour_guard + 0.78 * valley_w + 0.42 * s_wrinkle * ridge_map) * damp_protect,
         0.0,
-        0.94,
+        0.84,
     )
-    att_struct_pos = np.clip(0.56 * s_mid * contour_guard * damp_protect, 0.0, 0.60) * (1.0 - 0.75 * aegyo_prot)
+    att_struct_pos = np.clip(0.40 * s_mid * contour_guard * damp_protect, 0.0, 0.46) * (1.0 - 0.75 * aegyo_prot)
     new_m_struct_l = np.where(
         m_struct_l < 0.0,
         m_struct_l * (1.0 - att_struct_neg),
         m_struct_l * (1.0 - att_struct_pos),
     )
-    att_struct_chroma = np.clip((0.28 * s_mid * contour_guard + 0.38 * valley_w) * chroma_protect, 0.0, 0.48)
+    att_struct_chroma = np.clip((0.24 * s_mid * contour_guard + 0.34 * valley_w) * chroma_protect, 0.0, 0.44)
     new_m_struct_a = m_struct_a * (1.0 - att_struct_chroma)
     new_m_struct_b = m_struct_b * (1.0 - att_struct_chroma)
 
-    # --- Band L Base: Mid-face & perioral volume lift ---
+    # --- Band L Base: Subtle mid-face & perioral volume lift (restrained so cheeks stay 3D) ---
     lift_base = np.zeros(shape, dtype=np.float32)
     if mid_face_lift_strength > 0.0 and mid_face_lift_map is not None:
         s_lift = float(np.clip(mid_face_lift_strength, 0.0, 1.0))
         zone_lift = np.clip(mid_face_lift_map, 0.0, 1.0) * damp_protect
         skin_l_p75 = float(np.percentile(l_m2[core], 75))
-        shadow_room = smoothstep(skin_l_p75 - l_m2 + 3.0, 0.0, 14.0)
-        headroom = 1.0 - smoothstep(light, 78.0, 92.0)
-        lift_base = (1.4 + 3.0 * shadow_room) * zone_lift * s_lift * headroom
+        shadow_room = smoothstep(skin_l_p75 - l_m2 + 2.0, 0.0, 14.0)
+        headroom = 1.0 - smoothstep(light, 76.0, 90.0)
+        lift_base = (0.75 + 1.65 * shadow_room) * zone_lift * s_lift * headroom
 
     out_l = np.clip(l_m2 + new_m_struct_l + new_m_fine_l + new_h_l + lift_base, 0.0, 100.0)
     # Cap extreme single-pixel lightening so accidental black lashes never turn bright skin-tone.

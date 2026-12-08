@@ -104,7 +104,8 @@ def _lip_mask(
     landmark_lips = np.clip(outer.astype(np.float32) - inner.astype(np.float32), 0.0, 255.0) / 255.0
 
     if face_parsing is not None and face_parsing.classes_19.shape == shape:
-        parsed_lips = ((face_parsing.classes_19 == 12) | (face_parsing.classes_19 == 13)).astype(np.float32)
+        # Canonical 19-class indices: 11 = u_lip, 12 = l_lip (13 is hair!)
+        parsed_lips = ((face_parsing.classes_19 == 11) | (face_parsing.classes_19 == 12)).astype(np.float32)
         if float(parsed_lips.max()) > 0.5:
             # Fuse semantic lip segmentation with landmark inner-mouth exclusion so teeth are never tinted
             inner_f = inner.astype(np.float32) / 255.0

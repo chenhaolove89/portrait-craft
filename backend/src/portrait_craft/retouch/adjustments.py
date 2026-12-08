@@ -127,7 +127,9 @@ def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDAr
     exposed = np.clip(linear * (2**settings.exposure), 0, 1)
     level = np.where(exposed > 0.008856, 1.16 * np.cbrt(exposed) - 0.16, exposed * 9.033)
     level = (level - 0.5) * (2**settings.contrast) + 0.5
-    level += 0.28 * settings.shadows * (1 - smoothstep(level, 0.02, 0.64))
+    # Anchor pure blacks (hair/pupils/rims) when lifting shadows; use `blacks` for black-point shifts.
+    shadow_bell = smoothstep(level, 0.015, 0.14) * (1 - smoothstep(level, 0.12, 0.68))
+    level += 0.32 * settings.shadows * shadow_bell
     level += 0.27 * settings.highlights * smoothstep(level, 0.37, 0.98)
     level += 0.17 * settings.blacks * (1 - smoothstep(level, 0.0, 0.28))
     level += 0.17 * settings.whites * smoothstep(level, 0.71, 1.0)

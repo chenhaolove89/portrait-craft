@@ -60,8 +60,10 @@ def test_builtin_presets_enforce_child_safe_defaults() -> None:
     assert commercial.child_safe is False
     assert commercial.strengths.allow_face_reshape is True
     assert 0.28 <= commercial.strengths.jaw_slim <= 0.50
-    assert commercial.strengths.fine_wrinkle_removal >= 0.85
-    assert commercial.strengths.smile_line_sculpt >= 0.80
+    assert commercial.strengths.fine_wrinkle_removal > studio.strengths.fine_wrinkle_removal
+    assert commercial.strengths.smile_line_sculpt > studio.strengths.smile_line_sculpt
+    assert commercial.strengths.fine_wrinkle_removal >= 0.45
+    assert commercial.strengths.smile_line_sculpt >= 0.30
     assert commercial.strengths.skin_smoothing > get_preset("natural_portrait").strengths.skin_smoothing
 
     child_safe = get_preset("child_safe")

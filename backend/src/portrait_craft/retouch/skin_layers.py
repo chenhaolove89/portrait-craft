@@ -43,14 +43,16 @@ def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
         sample_weights = weights
     side = min(size)
     neighborhood = _skin_mean(luma, sample_weights, max(1.0, side * 0.013))
-    broader = _skin_mean(luma, sample_weights, max(2.2, side * 0.068))
+    broader_mid = _skin_mean(luma, sample_weights, max(2.2, side * 0.068))
+    broader_macro = _skin_mean(luma, sample_weights, max(4.0, side * 0.145))
+    broader = 0.62 * broader_mid + 0.38 * broader_macro
     difference = broader - neighborhood
-    pos_guard = 1.0 - smoothstep(difference, 0.10, 0.26)
+    pos_guard = 1.0 - smoothstep(difference, 0.11, 0.24)
     neg_guard = 1.0 - smoothstep(-difference, 0.06, 0.16)
     shift = np.where(
         difference >= 0.0,
-        np.clip(difference * 2.15, 0.0, 0.16) * pos_guard,
-        np.clip(difference * 1.70, -0.11, 0.0) * neg_guard,
+        np.clip(difference * 1.65, 0.0, 0.115) * pos_guard,
+        np.clip(difference * 1.30, -0.075, 0.0) * neg_guard,
     )
     return 0.5 + shift
 
@@ -106,9 +108,14 @@ def _face_tone_reference(channels: FloatRGB, mask: Mask) -> NDArray[np.float32] 
 
 
 def _body_tone_shift(
-    channels: FloatRGB, weight: FloatMask, reference: NDArray[np.float32], strength: float,
+    channels: FloatRGB,
+    weight: FloatMask,
+    reference: NDArray[np.float32],
+    strength: float,
+    *,
+    trusted_neck_weight: FloatMask | None = None,
 ) -> NDArray[np.float32]:
-    # Align broad body luma and chroma gently toward the face's post-whitening target while
+    # Align broad body/neck luma and chroma smoothly toward the face's post-whitening target while
     # preserving local freckles, limb shading, and micro-pore skin texture.
     sigma = max(2.0, min(weight.shape) * 0.045)
     luma = _skin_mean(channels[:, :, 0], weight, sigma)
@@ -116,14 +123,28 @@ def _body_tone_shift(
     blue = _skin_mean(channels[:, :, 2], weight, sigma)
     drift_chroma = reference[1:] - np.stack((red, blue), axis=2)
     distance = np.linalg.norm(drift_chroma, axis=2)
-    color_guard = 1.0 - smoothstep(distance, 0.10, 0.20)
-    gain = weight * color_guard * strength * np.minimum(1.0, 0.055 / np.maximum(distance, 1e-6))
+    body_guard = 1.0 - smoothstep(distance, 0.11, 0.22)
+    if trusted_neck_weight is not None:
+        neck_guard = 1.0 - smoothstep(distance, 0.16, 0.28)
+        neck_mix = np.clip(trusted_neck_weight, 0.0, 1.0)
+        color_guard = body_guard * (1.0 - neck_mix) + neck_guard * neck_mix
+    else:
+        color_guard = body_guard
+    gain = weight * color_guard * strength * np.minimum(1.0, 0.068 / np.maximum(distance, 1e-6))
     chroma_shift = drift_chroma * gain[..., None]
 
     drift_luma = reference[0] - luma
     has_luma_gap = smoothstep(np.abs(drift_luma), 0.018, 0.045)
-    headroom_guard = (1.0 - smoothstep(channels[:, :, 0], 0.78, 0.93)) * smoothstep(channels[:, :, 0], 0.10, 0.26)
-    luma_shift = np.clip(drift_luma, -0.04, 0.075) * weight * color_guard * strength * 0.62 * headroom_guard * has_luma_gap
+    headroom_guard = (1.0 - smoothstep(channels[:, :, 0], 0.78, 0.93)) * smoothstep(channels[:, :, 0], 0.10, 0.24)
+    luma_shift = (
+        np.clip(drift_luma, -0.045, 0.135)
+        * weight
+        * color_guard
+        * strength
+        * 0.72
+        * headroom_guard
+        * has_luma_gap
+    )
     return np.concatenate((luma_shift[..., None], chroma_shift), axis=2)
 
 
@@ -189,8 +210,9 @@ def match_body_skin_tones(
     poses_override: list | None = None,
     body_skin_override: FloatMask | None = None,
     neck_mask_override: FloatMask | None = None,
+    per_face_neck_masks: dict[int, tuple[tuple[int, int, int, int], FloatMask]] | None = None,
 ) -> int:
-    """Match exposed body skin to the associated person's face, at native pixel precision."""
+    """Match exposed body & neck skin to the associated person's face, at native pixel precision."""
     full_h, full_w = source.shape[:2]
     width, height = _bounded_size(source.shape, 1024)
     to_small = np.array([width / full_w, height / full_h], dtype=np.float32)
@@ -199,8 +221,7 @@ def match_body_skin_tones(
     else:
         thumbnail = cv2.resize(source, (width, height), interpolation=cv2.INTER_AREA)
         poses = sorted(body_analyzer.analyze(thumbnail), key=lambda pose: pose.center_x)
-    if not poses:
-        return 0
+
     scaled_faces = []
     for face in faces:
         x0, y0, x1, y1 = face.bounds
@@ -212,9 +233,41 @@ def match_body_skin_tones(
                 round(x1 * to_small[0]), round(y1 * to_small[1]),
             ),
         ))
-    associations = associate_bodies_to_faces(poses, scaled_faces)
-    if not any(strengths[index] > 0 for index in associations.values()):
+
+    # Project per-face SegFormer neck probabilities onto the 1024 analysis grid so tightly grouped
+    # subjects retain 100% dedicated neck ownership without colliding Pose mattes zeroing them out.
+    small_necks: dict[int, FloatMask] = {}
+    if per_face_neck_masks:
+        for f_idx, (pbox, neck_crop) in per_face_neck_masks.items():
+            if not (0 <= f_idx < len(scaled_faces)) or neck_crop.size == 0:
+                continue
+            px0, py0, px1, py1 = pbox
+            sx0 = max(0, min(width, round(px0 * to_small[0])))
+            sy0 = max(0, min(height, round(py0 * to_small[1])))
+            sx1 = max(0, min(width, round(px1 * to_small[0])))
+            sy1 = max(0, min(height, round(py1 * to_small[1])))
+            if sx1 <= sx0 or sy1 <= sy0:
+                continue
+            canvas = np.zeros((height, width), dtype=np.float32)
+            canvas[sy0:sy1, sx0:sx1] = cv2.resize(
+                np.clip(neck_crop, 0.0, 1.0).astype(np.float32),
+                (sx1 - sx0, sy1 - sy0),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            if float(canvas.max()) >= 0.20:
+                small_necks[f_idx] = canvas
+
+    associations = associate_bodies_to_faces(poses, scaled_faces) if poses else {}
+    face_to_pose: dict[int, int] = {face_idx: pose_idx for pose_idx, face_idx in associations.items()}
+    candidate_face_indices = sorted(
+        {
+            *(f_idx for f_idx in face_to_pose if strengths[f_idx] > 0),
+            *(f_idx for f_idx in small_necks if strengths[f_idx] > 0),
+        }
+    )
+    if not candidate_face_indices:
         return 0
+
     if body_skin_override is not None:
         semantic = body_skin_override
     else:
@@ -227,7 +280,7 @@ def match_body_skin_tones(
             else cv2.resize(neck_mask_override, (width, height), interpolation=cv2.INTER_LINEAR)
         )
         semantic = np.clip(neck_small, 0.0, 1.0) if semantic is None else np.maximum(semantic, np.clip(neck_small, 0.0, 1.0))
-    if semantic is None or not np.any(semantic >= 0.3):
+    if (semantic is None or not np.any(semantic >= 0.3)) and not small_necks:
         return 0
 
     if roi_bounds is None:
@@ -241,26 +294,51 @@ def match_body_skin_tones(
             cv2.COLOR_RGB2YCrCb,
         )
     face_mask = np.maximum.reduce([face.skin_mask for face in scaled_faces])
-    skin = semantic * (1.0 - face_mask.astype(np.float32) / 255.0)
+    non_face = 1.0 - face_mask.astype(np.float32) / 255.0
+    body_skin = (semantic * non_face) if semantic is not None else np.zeros((height, width), dtype=np.float32)
     rx0, ry0, rx1, ry1 = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
     completed = 0
-    for person, face_index in associations.items():
+    for face_index in candidate_face_indices:
         strength = strengths[face_index]
-        matte = poses[person].segmentation
-        if strength <= 0 or matte is None:
+        if strength <= 0:
             continue
         reference = _face_tone_reference(channels, scaled_faces[face_index].skin_mask)
         if reference is None:
             continue
-        weight = skin * smoothstep(matte, 0.50, 0.88)
-        for other, pose in enumerate(poses):
-            if other != person and pose.segmentation is not None:
-                weight *= smoothstep(matte - pose.segmentation, 0.10, 0.38)
+
+        body_weight = np.zeros((height, width), dtype=np.float32)
+        pose_idx = face_to_pose.get(face_index)
+        if pose_idx is not None and poses[pose_idx].segmentation is not None:
+            matte = poses[pose_idx].segmentation
+            assert matte is not None
+            body_weight = body_skin * smoothstep(matte, 0.50, 0.88)
+            for other, pose in enumerate(poses):
+                if other != pose_idx and pose.segmentation is not None:
+                    body_weight *= smoothstep(matte - pose.segmentation, 0.10, 0.38)
+
+        neck_weight = np.zeros((height, width), dtype=np.float32)
+        own_neck = small_necks.get(face_index)
+        if own_neck is not None:
+            # Resolve any direct neck-to-neck overlap smoothly against other subjects' necks only,
+            # never letting overlapping coarse body poses zero out this face's own SegFormer neck.
+            neck_weight = own_neck * non_face
+            for other_face_idx, other_neck in small_necks.items():
+                if other_face_idx != face_index:
+                    neck_weight *= smoothstep(own_neck - other_neck, -0.08, 0.25)
+
+        weight = np.maximum(body_weight, neck_weight)
         x, y, w, h = cv2.boundingRect((weight > 0.005).astype(np.uint8))
         if min(w, h) < 4:
             continue
         selection = np.s_[y:y + h, x:x + w]
-        shift = _body_tone_shift(channels[selection], weight[selection], reference, strength)
+        trusted_neck = neck_weight[selection] if own_neck is not None else None
+        shift = _body_tone_shift(
+            channels[selection],
+            weight[selection],
+            reference,
+            strength,
+            trusted_neck_weight=trusted_neck,
+        )
         left, top = np.floor(np.array([x, y]) / to_small).astype(int)
         right, bottom = np.ceil(np.array([x + w, y + h]) / to_small).astype(int)
         right, bottom = min(right, full_w), min(bottom, full_h)

@@ -160,32 +160,38 @@ def adaptive_whitening_gains(
     )
     gain_factor = float(min(1.0, max(0.16, (1.0 - 0.82 * already_fair) * (0.18 + 0.82 * deep_protect))))
 
-    # Target ideal luminous zone around L*~75.6 while strictly preventing already-bright skin from washing out.
-    l_deficit = min(16.0, max(0.0, 75.6 - metrics.l_med))
-    base_lift = (2.8 + 0.36 * l_deficit) * gain_factor * strength
+    # Target healthy luminous skin around L*~74.8 without turning fair skin into chalky white.
+    l_deficit = min(15.0, max(0.0, 74.8 - metrics.l_med))
+    base_lift = (2.1 + 0.28 * l_deficit) * gain_factor * strength
     if already_fair > 0.55:
-        base_lift = min(base_lift, (0.38 if metrics.l_med >= 75.2 else 0.55) * strength)
+        base_lift = min(base_lift, (0.30 if metrics.l_med >= 75.0 else 0.45) * strength)
 
-    # Gentle anti-yellow shift when b* exceeds balanced peach skin (~11.6), plus healthy rosy vitality.
-    yellow_excess = max(0.0, metrics.b_med - 11.6)
-    delta_b = -min(3.4, yellow_excess * 0.34) * gain_factor * strength
-    rosy_room = min(1.0, max(0.0, (15.2 - metrics.a_med) / 3.8))
-    delta_a = (0.75 + 1.15 * rosy_room) * (0.55 + 0.45 * gain_factor) * strength * (0.35 + 0.65 * deep_protect)
-    # Restore subtle warm rosy vitality on slightly overexposed fair skin so it never looks chalky pale.
+    # Preserve healthy warm peach hue (~b*=13.4): only reduce genuine yellow dullness above 13.4,
+    # and gently restore natural warmth if fair skin is already cool/chalky (b* < 12.2).
+    yellow_excess = max(0.0, metrics.b_med - 13.4)
+    delta_b = -min(2.6, yellow_excess * 0.30) * gain_factor * strength
+    cool_chalk_deficit = max(0.0, 12.4 - metrics.b_med)
+    if cool_chalk_deficit > 0.0 and metrics.l_med >= 66.0:
+        delta_b += min(1.1, cool_chalk_deficit * 0.45) * (0.45 + 0.55 * already_fair) * strength
+
+    rosy_room = min(1.0, max(0.0, (14.8 - metrics.a_med) / 3.8))
+    delta_a = (0.55 + 0.85 * rosy_room) * (0.50 + 0.50 * gain_factor) * strength * (0.35 + 0.65 * deep_protect)
+    # Restore subtle warm peach-rose vitality on already-bright fair skin so it never looks chalky pale.
     if already_fair > 0.60 and metrics.l_med >= 74.5:
-        delta_a = max(delta_a, 1.15 * strength)
-        delta_b = max(delta_b, -0.25 * strength)
+        delta_a = max(delta_a, 0.85 * strength)
+        delta_b = max(delta_b, 0.25 * strength)
 
-    # Multi-face collaborative brightening for subjects standing in darker/shadowed half of frame.
+    # Multi-face collaborative brightening for subjects standing in darker/shadowed half of frame,
+    # gently closing the luminance gap while keeping 3D facial depth & natural warm hue intact.
     if group_target_l is not None and metrics.l_med < group_target_l - 1.2:
-        group_gap = min(12.0, group_target_l - metrics.l_med)
-        coop_strength = max(strength, float(min(1.0, max(0.0, unify_strength))) * 0.75)
+        group_gap = min(11.0, group_target_l - metrics.l_med)
+        coop_strength = max(strength, float(min(1.0, max(0.0, unify_strength))) * 0.65)
         coop_guard = deep_protect * (1.0 - 0.85 * already_fair)
-        group_lift = group_gap * 0.38 * coop_guard * coop_strength
-        base_lift = min(9.4, base_lift + group_lift)
-        group_yellow = max(0.0, metrics.b_med - 10.8)
-        delta_b -= min(1.5, group_yellow * 0.26) * coop_guard * coop_strength
-        delta_a += 0.45 * rosy_room * coop_guard * coop_strength
+        group_lift = group_gap * 0.28 * coop_guard * coop_strength
+        base_lift = min(5.8, base_lift + group_lift)
+        group_yellow = max(0.0, metrics.b_med - 13.2)
+        delta_b -= min(1.1, group_yellow * 0.22) * coop_guard * coop_strength
+        delta_a += 0.32 * rosy_room * coop_guard * coop_strength
 
     return gain_factor, base_lift, delta_a, delta_b
 
@@ -422,15 +428,21 @@ def apply_adaptive_skin_tone(
         out_a_low = out_a_low + np.clip(ref_a_field - out_a_low, -5.5, 4.0) * chroma_even * 0.56
         out_b_low = out_b_low + np.clip(ref_b_field - out_b_low, -8.5, 5.5) * chroma_even * 0.66
 
-        # Even out patchy dark & grayish-dull areas (lower cheek / perioral / under-eye) cleanly.
-        l_dip = np.clip(ref_l_field - l_low, 0.0, 12.0)
-        l_blotch_gate = smoothstep(l_dip, 0.8, 4.6) * (1.0 - smoothstep(l_dip, 12.0, 22.0)) * pure_w
-        out_l_low = out_l_low + l_dip * 0.48 * l_blotch_gate * unify_protect * s_unify
+        # Even out patchy dark & grayish-dull areas subtly while preserving natural 3D face shading.
+        l_dip = np.clip(ref_l_field - l_low, 0.0, 9.0)
+        l_blotch_gate = smoothstep(l_dip, 1.0, 4.8) * (1.0 - smoothstep(l_dip, 9.0, 17.0)) * pure_w
+        out_l_low = out_l_low + l_dip * 0.32 * l_blotch_gate * unify_protect * s_unify
         # Neutralize dull greenish-gray shadow casts (low a* in darker lower cheek / perioral zones).
-        gray_dull = smoothstep(ref_a_field - a_low, 0.6, 2.8) * l_blotch_gate * unify_protect * s_unify
-        out_a_low = out_a_low + np.clip(ref_a_field - out_a_low, 0.0, 3.8) * gray_dull * 0.48
+        gray_dull = (
+            smoothstep(ref_a_field - a_low, 0.5, 2.6)
+            * (0.35 + 0.65 * l_blotch_gate)
+            * pure_w
+            * unify_protect
+            * s_unify
+        )
+        out_a_low = out_a_low + np.clip(ref_a_field - out_a_low, 0.0, 3.6) * gray_dull * 0.48
 
-    # Stage 2: ITA-adaptive face brightening + multi-face collaborative lift + anti-yellow tuning.
+    # Stage 2: ITA-adaptive face brightening + multi-face collaborative lift + warm peach vitality.
     if s_white > 0.0:
         metrics = compute_ita_metrics(lab, clean_skin_mask)
         gain_factor, target_lift, delta_a, delta_b = adaptive_whitening_gains(
@@ -440,16 +452,20 @@ def apply_adaptive_skin_tone(
             unify_strength=s_unify,
         )
         if target_lift > 0.001 or abs(delta_a) > 0.001 or abs(delta_b) > 0.001:
-            shadow_room = smoothstep(metrics.l_med + 5.0 - out_l_low, -4.0, 14.0)
-            highlight_headroom = 1.0 - smoothstep(out_l_low, 77.0, 91.5)
+            # Keep brightening optically proportional across midtones & contours so 3D shading
+            # (jawline, cheek falloff, nose bridge) never collapses into a flat white mask,
+            # while protecting fine dark anatomical creases (e.g. double eyelids) from washing out.
+            shadow_room = smoothstep(metrics.l_med + 4.0 - out_l_low, -4.0, 14.0)
+            highlight_headroom = 1.0 - smoothstep(out_l_low, 79.0, 93.0)
             dark_floor = smoothstep(out_l_low, 16.0, 32.0)
-            tone_lift = target_lift * (0.68 + 0.50 * shadow_room) * highlight_headroom * dark_floor
+            fine_crease_keep = 1.0 - 0.58 * smoothstep(-l_high, 1.5, 4.5)
+            tone_lift = target_lift * (0.88 + 0.18 * shadow_room) * highlight_headroom * dark_floor * fine_crease_keep
             # Slightly restrain brightening directly over vivid eye shadow so pigment stays rich.
-            tone_lift *= 1.0 - 0.38 * guard.eyeshadow_mask
+            tone_lift *= 1.0 - 0.35 * guard.eyeshadow_mask
             out_l_low = np.clip(out_l_low + tone_lift, 0.0, 100.0)
 
             makeup_chroma_keep = 1.0 - 0.85 * guard.makeup_mask
-            rosy_headroom = 0.45 + 0.55 * highlight_headroom
+            rosy_headroom = 0.48 + 0.52 * highlight_headroom
             out_a_low = out_a_low + delta_a * dark_floor * rosy_headroom * (1.0 - 0.70 * guard.eyeshadow_mask)
             out_b_low = out_b_low + delta_b * dark_floor * makeup_chroma_keep
 
