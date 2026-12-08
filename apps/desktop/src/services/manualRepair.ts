@@ -21,6 +21,8 @@ export function hasManualEdits(settings: EditSettings): boolean {
     settings.mask_corrections?.hairline?.length ||
     settings.mask_corrections?.protect?.length ||
     settings.dodge_burn_strokes?.length ||
+    settings.frequency_separation?.low_strokes?.length ||
+    settings.frequency_separation?.high_strokes?.length ||
     settings.liquify_strokes?.length ||
     settings.liquify_freeze_strokes?.length
   );
@@ -32,6 +34,19 @@ export function withoutManualEdits(settings: EditSettings): EditSettings {
     repairs: [],
     mask_corrections: { skin: [], hairline: [], protect: [] },
     dodge_burn_strokes: [],
+    frequency_separation: settings.frequency_separation
+      ? {
+          ...settings.frequency_separation,
+          low_strokes: [],
+          high_strokes: [],
+        }
+      : {
+          method: "median_bilateral",
+          split_radius: 0.008,
+          radius_px: null,
+          low_strokes: [],
+          high_strokes: [],
+        },
     liquify_strokes: [],
     liquify_freeze_strokes: [],
   };

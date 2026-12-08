@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Hand,
   Image as ImageIcon,
+  Layers2,
   MoveHorizontal,
   Pipette,
   RefreshCw,
@@ -45,6 +46,9 @@ import type {
   DodgeBurnStroke,
   EditPreview,
   Framing,
+  FreqSepHighStroke,
+  FreqSepLowStroke,
+  FreqSepSoloView,
   LocalAdjustment,
   ManualLiquifyStroke,
   PreviewCropRect,
@@ -54,6 +58,8 @@ import type {
 import { CropFloatingBar, CropStraightenOverlay } from "./CropStraightenOverlay";
 import { DodgeBurnCanvas } from "./DodgeBurnCanvas";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
+import { FrequencySeparationCanvas } from "./FrequencySeparationCanvas";
+import type { FrequencySeparationEditorState } from "./FrequencySeparationCanvas";
 import { LiquifyCanvas } from "./LiquifyCanvas";
 import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalGradientOverlay } from "./LocalGradientOverlay";
@@ -88,7 +94,7 @@ interface CenterViewportProps {
   onPickCloneSource: (source: SourcePoint) => void;
   selectedFace: number | null;
   onSelectFace: (faceIndex: number) => void;
-  onQuickToolAction?: (kind: "hand" | "heal" | "protect" | "dodge_burn" | "local" | "crop" | "liquify" | "eyedropper") => void;
+  onQuickToolAction?: (kind: "hand" | "heal" | "protect" | "dodge_burn" | "frequency_separation" | "local" | "crop" | "liquify" | "eyedropper") => void;
   cropMode?: boolean;
   draftFraming?: Framing;
   onDraftFramingChange?: (framing: Framing) => void;
@@ -100,6 +106,12 @@ interface CenterViewportProps {
   onFreezeStroke?: (stroke: BrushStroke) => void;
   dodgeBurnState?: DodgeBurnEditorState;
   onDodgeBurnStroke?: (stroke: DodgeBurnStroke) => void;
+  freqSepState?: FrequencySeparationEditorState;
+  onFreqSepLowStroke?: (stroke: FreqSepLowStroke) => void;
+  onFreqSepHighStroke?: (stroke: FreqSepHighStroke) => void;
+  onFreqSepPickCloneSource?: (source: SourcePoint) => void;
+  onFreqSepPickLowSample?: (sample: SourcePoint) => void;
+  onFreqSepSoloView?: (view: FreqSepSoloView) => void;
   onLocalUpdateLayer?: (layer: LocalAdjustment, commit: boolean, label: string) => void;
   wbEyedropperActive?: boolean;
   onSampleWhiteBalance?: (point: SourcePoint) => void;
@@ -158,6 +170,12 @@ export function CenterViewport({
   onFreezeStroke,
   dodgeBurnState,
   onDodgeBurnStroke,
+  freqSepState,
+  onFreqSepLowStroke,
+  onFreqSepHighStroke,
+  onFreqSepPickCloneSource,
+  onFreqSepPickLowSample,
+  onFreqSepSoloView,
   onLocalUpdateLayer,
   wbEyedropperActive = false,
   onSampleWhiteBalance,
@@ -252,9 +270,10 @@ export function CenterViewport({
   const eyedropperActive = Boolean(wbEyedropperActive && !cropActive);
   const liquifyActive = Boolean(liquifyState?.active && !cropActive && !eyedropperActive && !colorRangePickerActive);
   const dodgeBurnActive = Boolean(dodgeBurnState?.active && !cropActive && !eyedropperActive && !liquifyActive && !colorRangePickerActive);
-  const localActive = localEditorState.toolActive && !!localLayer && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive;
+  const freqSepActive = Boolean(freqSepState?.active && !cropActive && !eyedropperActive && !liquifyActive && !dodgeBurnActive && !colorRangePickerActive);
+  const localActive = localEditorState.toolActive && !!localLayer && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive;
   const mask = maskForTool(tool);
-  const repairActive = tool !== null && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive && !colorRangePickerActive;
+  const repairActive = tool !== null && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive && !colorRangePickerActive;
   const hairline = recipe.adjustments.facial_details.flyaway_removal;
   const repairCount = mask
     ? (recipe.adjustments.mask_corrections[mask]?.length ?? 0)
@@ -264,11 +283,11 @@ export function CenterViewport({
     (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive || colorRangePickerActive) {
+    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive) {
       setView((current) => (current === "reference" ? current : "after"));
       setPanToolLocked(false);
     }
-  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, liquifyActive, localActive, tool]);
+  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, freqSepActive, liquifyActive, localActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
   const effectiveScale = useMemo(
@@ -554,7 +573,7 @@ export function CenterViewport({
   }
 
   const effectivePanActive = panKeyActive || panToolLocked;
-  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive);
+  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive);
 
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
@@ -615,6 +634,17 @@ export function CenterViewport({
     freeze_paint: "冻结保护",
     freeze_erase: "擦除冻结",
   };
+  const freqSepToolLabel: Record<string, string> = {
+    mixer_smooth: "低频 · 柔笔匀光影 (Mixer)",
+    low_sample_paint: "低频 · 吸色柔涂",
+    high_clone: "高频 · 克隆图章 (Alt取源)",
+    high_heal: "高频 · 祛瑕疵/碎发",
+  };
+  const freqSepSoloLabel: Record<FreqSepSoloView, string> = {
+    composite: "",
+    low: " · 仅低频检视",
+    high: " · 仅高频纹理 (50%灰)",
+  };
   const activeBrushLabel = cropActive
     ? null
     : colorRangePickerActive
@@ -625,11 +655,13 @@ export function CenterViewport({
           ? `手工液化 · ${liquifyModeLabel[liquifyState.mode] ?? "推拉"}`
           : dodgeBurnActive && dodgeBurnState
             ? `中性灰 · ${dodgeBurnState.mode === "dodge" ? "减淡提亮 (Dodge)" : "加深修容 (Burn)"} · ${{ shadows: "阴影", midtones: "中间调", highlights: "高光" }[dodgeBurnState.range]}`
-            : repairActive
-              ? ({ protect: "护痣 / 护妆保护画笔（AI 免疫区）", heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
-              : localActive
-                ? `局部调整 · ${localLayer?.name ?? "图层"}${localBrushRefine ? (localEditorState.brush.mode === "erase" ? "（笔刷扣除）" : "（笔刷加选）") : ""}`
-                : null;
+            : freqSepActive && freqSepState
+              ? `高低频 · ${freqSepToolLabel[freqSepState.tool] ?? "双层精修"}${freqSepSoloLabel[freqSepState.soloView]}`
+              : repairActive
+                ? ({ protect: "护痣 / 护妆保护画笔（AI 免疫区）", heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
+                : localActive
+                  ? `局部调整 · ${localLayer?.name ?? "图层"}${localBrushRefine ? (localEditorState.brush.mode === "erase" ? "（笔刷扣除）" : "（笔刷加选）") : ""}`
+                  : null;
 
   function renderLayerStack(kind: "before" | "after") {
     const baseSrc = kind === "before" ? baseBeforeSrc : baseAfterSrc;
@@ -920,14 +952,14 @@ export function CenterViewport({
                 )}
                 {showOverlayControls && basePreview && !cropActive && !eyedropperActive && (
                   <>
-                    {showClothingMask && !repairActive && !liquifyActive && !dodgeBurnActive && basePreview.clothing_mask && (
+                    {showClothingMask && !repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && basePreview.clothing_mask && (
                       <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
                     )}
-                    {mask && repairEditor.showMask && !liquifyActive && !dodgeBurnActive &&
+                    {mask && repairEditor.showMask && !liquifyActive && !dodgeBurnActive && !freqSepActive &&
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
-                    {!repairActive && !liquifyActive && !dodgeBurnActive && localActive && localLayer && localEditorState.showMask &&
+                    {!repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && localActive && localLayer && localEditorState.showMask &&
                       basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id && (
                         <img src={basePreview.local_mask} alt="复合局部蒙版预览" className="clothing-mask-overlay" />
                       )}
@@ -950,6 +982,19 @@ export function CenterViewport({
                         state={dodgeBurnState}
                         suspended={effectivePanActive || isPanning}
                         onStroke={onDodgeBurnStroke}
+                      />
+                    ) : freqSepActive && freqSepState && onFreqSepLowStroke && onFreqSepHighStroke && onFreqSepPickCloneSource && onFreqSepPickLowSample ? (
+                      <FrequencySeparationCanvas
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        lowStrokes={recipe.adjustments.frequency_separation?.low_strokes ?? []}
+                        highStrokes={recipe.adjustments.frequency_separation?.high_strokes ?? []}
+                        state={freqSepState}
+                        suspended={effectivePanActive || isPanning}
+                        onLowStroke={onFreqSepLowStroke}
+                        onHighStroke={onFreqSepHighStroke}
+                        onPickCloneSource={onFreqSepPickCloneSource}
+                        onPickLowSample={onFreqSepPickLowSample}
                       />
                     ) : !repairActive && localActive && localLayer && !localBrushRefine && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
                       <LocalGradientOverlay
@@ -997,7 +1042,7 @@ export function CenterViewport({
                         }}
                       />
                     )}
-                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && !dodgeBurnActive && basePreview.face_regions.map((region) => (
+                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && basePreview.face_regions.map((region) => (
                       <div
                         key={region.face_index}
                         className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""} ${selectedFace !== null && selectedFace !== region.face_index ? "is-dimmed" : ""}`}
@@ -1083,6 +1128,16 @@ export function CenterViewport({
           {activeBrushLabel && (
             <div className="viewer-brush-pill pc-glass-l2" role="status">
               <span>{activeBrushLabel}</span>
+              {freqSepState && freqSepState.soloView !== "composite" && onFreqSepSoloView && (
+                <button
+                  type="button"
+                  className="pill-solo-reset-btn"
+                  title="切换回高低频完整合成视图"
+                  onClick={() => onFreqSepSoloView("composite")}
+                >
+                  切回合成
+                </button>
+              )}
               {onQuickToolAction && (
                 <button
                   type="button"
@@ -1094,6 +1149,21 @@ export function CenterViewport({
                   <X size={12} aria-hidden="true" />
                 </button>
               )}
+            </div>
+          )}
+
+          {!activeBrushLabel && freqSepState && freqSepState.soloView !== "composite" && onFreqSepSoloView && (
+            <div className="viewer-brush-pill pc-glass-l2" role="status">
+              <span>
+                {freqSepState.soloView === "low" ? "单频检视 · 仅低频（光影色彩）" : "单频检视 · 仅高频（50% 灰纹理层）"}
+              </span>
+              <button
+                type="button"
+                className="pill-solo-reset-btn"
+                onClick={() => onFreqSepSoloView("composite")}
+              >
+                恢复合成
+              </button>
             </div>
           )}
 
@@ -1165,7 +1235,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "split" ? "active" : ""}`}
                 aria-pressed={view === "split"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
                 title="开启可拖动卷帘分屏对比"
                 onClick={() => setView((v) => (v === "split" ? "after" : "split"))}
               >
@@ -1176,7 +1246,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "compare" ? "active" : ""}`}
                 aria-pressed={view === "compare"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
                 title="左右双屏联动对比"
                 onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
               >
@@ -1216,12 +1286,12 @@ export function CenterViewport({
             <div className="pill-group" role="group" aria-label="画布工具">
               <button
                 type="button"
-                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive && zoomMode !== "fit") ? "active" : ""}`}
+                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive && zoomMode !== "fit") ? "active" : ""}`}
                 aria-pressed={panToolLocked}
                 title="抓手平移（长按 Space 或放大后拖动）"
                 aria-label="抓手平移"
                 onClick={() => {
-                  if (repairActive || localActive || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive) {
+                  if (repairActive || localActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive) {
                     onQuickToolAction?.("hand");
                     setPanToolLocked(true);
                   } else {
@@ -1274,6 +1344,20 @@ export function CenterViewport({
                     }}
                   >
                     <Contrast size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${freqSepActive ? "accent-active" : ""}`}
+                    aria-pressed={freqSepActive}
+                    disabled={!basePreview}
+                    title="手工高低频分离双层画笔 (快捷键 F)"
+                    aria-label="高低频 (F)"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(freqSepActive ? "hand" : "frequency_separation");
+                    }}
+                  >
+                    <Layers2 size={14} aria-hidden="true" />
                   </button>
                   <button
                     type="button"

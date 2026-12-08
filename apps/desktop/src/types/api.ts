@@ -300,6 +300,38 @@ export interface DodgeBurnStroke {
   points: SourcePoint[];
 }
 
+export type FreqSepMethod = "median_bilateral" | "gaussian";
+export type FreqSepLowMode = "mixer_smooth" | "low_sample_paint";
+export type FreqSepHighMode = "high_clone" | "high_heal";
+export type FreqSepToolMode = FreqSepLowMode | FreqSepHighMode;
+export type FreqSepSoloView = "composite" | "low" | "high";
+
+export interface FreqSepLowStroke {
+  mode: FreqSepLowMode;
+  radius: number;
+  feather: number;
+  flow: number;
+  sample_point?: SourcePoint | null;
+  points: SourcePoint[];
+}
+
+export interface FreqSepHighStroke {
+  mode: FreqSepHighMode;
+  radius: number;
+  feather: number;
+  flow: number;
+  source?: SourcePoint | null;
+  points: SourcePoint[];
+}
+
+export interface FrequencySeparationSettings {
+  method: FreqSepMethod;
+  split_radius: number;
+  radius_px?: number | null;
+  low_strokes: FreqSepLowStroke[];
+  high_strokes: FreqSepHighStroke[];
+}
+
 export interface WhiteBalanceSampleResponse {
   temperature: number;
   tint: number;
@@ -349,6 +381,7 @@ export interface EditSettings {
   repairs: RepairStroke[];
   mask_corrections: Record<PortraitMask, BrushStroke[]>;
   dodge_burn_strokes?: DodgeBurnStroke[];
+  frequency_separation?: FrequencySeparationSettings;
   liquify_strokes?: ManualLiquifyStroke[];
   liquify_freeze_strokes?: BrushStroke[];
 }

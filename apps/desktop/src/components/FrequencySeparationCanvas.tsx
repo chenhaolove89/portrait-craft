@@ -1,0 +1,346 @@
+import { useEffect, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import { appendStrokePoint } from "../services/local";
+import type {
+  EditPreview,
+  Framing,
+  FreqSepHighStroke,
+  FreqSepLowStroke,
+  FreqSepSoloView,
+  FreqSepToolMode,
+  SourcePoint,
+} from "../types/api";
+
+export interface FrequencySeparationEditorState {
+  active: boolean;
+  tool: FreqSepToolMode;
+  soloView: FreqSepSoloView;
+  radius: number;
+  feather: number;
+  flow: number;
+  cloneSource: SourcePoint | null;
+  lowSamplePoint: SourcePoint | null;
+  showOverlay: boolean;
+}
+
+export const DEFAULT_FREQ_SEP_STATE: FrequencySeparationEditorState = {
+  active: false,
+  tool: "mixer_smooth",
+  soloView: "composite",
+  radius: 0.042,
+  feather: 0.72,
+  flow: 0.48,
+  cloneSource: null,
+  lowSamplePoint: null,
+  showOverlay: true,
+};
+
+export function isHighFreqTool(tool: FreqSepToolMode): boolean {
+  return tool === "high_clone" || tool === "high_heal";
+}
+
+interface FrequencySeparationCanvasProps {
+  preview: EditPreview;
+  framing: Framing;
+  lowStrokes: readonly FreqSepLowStroke[];
+  highStrokes: readonly FreqSepHighStroke[];
+  state: FrequencySeparationEditorState;
+  suspended: boolean;
+  onLowStroke: (stroke: FreqSepLowStroke) => void;
+  onHighStroke: (stroke: FreqSepHighStroke) => void;
+  onPickCloneSource: (source: SourcePoint) => void;
+  onPickLowSample: (sample: SourcePoint) => void;
+}
+
+type DraftStroke =
+  | { kind: "low"; stroke: FreqSepLowStroke }
+  | { kind: "high"; stroke: FreqSepHighStroke };
+
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+function pointerToNormalized(event: ReactPointerEvent<HTMLCanvasElement>): SourcePoint {
+  const rect = event.currentTarget.getBoundingClientRect();
+  return [
+    clamp01((event.clientX - rect.left) / Math.max(1, rect.width)),
+    clamp01((event.clientY - rect.top) / Math.max(1, rect.height)),
+  ];
+}
+
+function drawFreqSepStroke(
+  ctx: CanvasRenderingContext2D,
+  points: readonly SourcePoint[],
+  radiusNorm: number,
+  feather: number,
+  flow: number,
+  layer: "low" | "high",
+  framing: Framing,
+  preview: EditPreview,
+) {
+  const width = ctx.canvas.width;
+  const height = ctx.canvas.height;
+  const displayRadius = Math.max(
+    2,
+    brushDisplaySize(radiusNorm * 2, preview.source_size, framing, [width, height]) / 2,
+  );
+  // Warm champagne gold for Low-Frequency (color/light), cool platinum-ice for High-Frequency (texture)
+  const rgb = layer === "low" ? "214, 184, 141" : "188, 214, 242";
+  ctx.save();
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = Math.max(0.14, Math.min(0.42, flow * 0.44));
+  for (let i = 0; i < points.length; i += 1) {
+    const a = toFramedPoint(points[i], preview.source_size, framing);
+    const b = toFramedPoint(points[Math.min(i + 1, points.length - 1)], preview.source_size, framing);
+    const ax = a[0] * width;
+    const ay = a[1] * height;
+    const bx = b[0] * width;
+    const by = b[1] * height;
+    const steps = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / Math.max(2, displayRadius * 0.3)));
+    for (let step = 0; step <= steps; step += 1) {
+      const t = step / steps;
+      const x = ax + (bx - ax) * t;
+      const y = ay + (by - ay) * t;
+      const inner = displayRadius * Math.max(0.06, 1 - feather * 0.78);
+      const grad = ctx.createRadialGradient(x, y, inner, x, y, displayRadius);
+      grad.addColorStop(0, `rgba(${rgb}, 0.92)`);
+      grad.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(x, y, displayRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+export function FrequencySeparationCanvas({
+  preview,
+  framing,
+  lowStrokes,
+  highStrokes,
+  state,
+  suspended,
+  onLowStroke,
+  onHighStroke,
+  onPickCloneSource,
+  onPickLowSample,
+}: FrequencySeparationCanvasProps) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const draftRef = useRef<DraftStroke | null>(null);
+  const [draft, setDraft] = useState<DraftStroke | null>(null);
+  const [cursor, setCursor] = useState<[number, number] | null>(null);
+
+  const effectiveActive = state.active && !suspended;
+  const highLayer = isHighFreqTool(state.tool);
+  const atLimit = highLayer ? highStrokes.length >= 128 : lowStrokes.length >= 128;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width || canvas.width || 600));
+    const h = Math.max(1, Math.round(rect.height || canvas.height || 600));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, w, h);
+    if (!state.showOverlay && !draft) return;
+
+    if (state.showOverlay) {
+      for (const item of lowStrokes) {
+        drawFreqSepStroke(ctx, item.points, item.radius, item.feather, item.flow, "low", framing, preview);
+      }
+      for (const item of highStrokes) {
+        drawFreqSepStroke(ctx, item.points, item.radius, item.feather, item.flow, "high", framing, preview);
+      }
+    }
+    if (draft) {
+      drawFreqSepStroke(
+        ctx,
+        draft.stroke.points,
+        draft.stroke.radius,
+        draft.stroke.feather,
+        draft.stroke.flow,
+        draft.kind,
+        framing,
+        preview,
+      );
+    }
+  }, [draft, framing, highStrokes, lowStrokes, preview, state.showOverlay]);
+
+  function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
+    if (!effectiveActive || event.button !== 0 || !event.isPrimary) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const normPt = pointerToNormalized(event);
+    setCursor(normPt);
+    const srcPt = toSourcePoint(normPt, preview.source_size, framing);
+
+    // Alt+Click picks source point for High Clone or Low Sample Paint
+    if (state.tool === "high_clone" && (event.altKey || !state.cloneSource)) {
+      onPickCloneSource(srcPt);
+      return;
+    }
+    if (state.tool === "low_sample_paint" && event.altKey) {
+      onPickLowSample(srcPt);
+      return;
+    }
+    if (atLimit) return;
+
+    const pressure = event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 1;
+    const effFlow = Math.max(0.02, Math.min(1, state.flow * pressure));
+
+    if (state.tool === "high_clone" || state.tool === "high_heal") {
+      const stroke: FreqSepHighStroke = {
+        mode: state.tool,
+        radius: Math.min(0.25, state.radius),
+        feather: state.feather,
+        flow: effFlow,
+        source: state.tool === "high_clone" ? state.cloneSource : null,
+        points: [srcPt],
+      };
+      const next: DraftStroke = { kind: "high", stroke };
+      draftRef.current = next;
+      setDraft(next);
+    } else {
+      const stroke: FreqSepLowStroke = {
+        mode: state.tool,
+        radius: state.radius,
+        feather: state.feather,
+        flow: effFlow,
+        sample_point: state.tool === "low_sample_paint" ? (state.lowSamplePoint ?? srcPt) : null,
+        points: [srcPt],
+      };
+      const next: DraftStroke = { kind: "low", stroke };
+      draftRef.current = next;
+      setDraft(next);
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const normPt = pointerToNormalized(event);
+    setCursor(normPt);
+    const current = draftRef.current;
+    if (!current || !effectiveActive) return;
+    event.preventDefault();
+    const srcPt = toSourcePoint(normPt, preview.source_size, framing);
+    const nextPoints = appendStrokePoint(current.stroke.points, srcPt);
+    if (nextPoints === current.stroke.points) return;
+    const bounded = nextPoints.slice(0, 256);
+    const next: DraftStroke =
+      current.kind === "high"
+        ? { kind: "high", stroke: { ...current.stroke, points: bounded } }
+        : { kind: "low", stroke: { ...current.stroke, points: bounded } };
+    draftRef.current = next;
+    setDraft(next);
+  }
+
+  function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const current = draftRef.current;
+    if (!current) return;
+    draftRef.current = null;
+    setDraft(null);
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    const finalPoints = appendStrokePoint(
+      current.stroke.points,
+      toSourcePoint(pointerToNormalized(event), preview.source_size, framing),
+      true,
+    ).slice(0, 256);
+    if (!effectiveActive || !finalPoints.length) return;
+    if (current.kind === "high") {
+      onHighStroke({ ...current.stroke, points: finalPoints });
+    } else {
+      onLowStroke({ ...current.stroke, points: finalPoints });
+    }
+  }
+
+  const canvasRect = canvasRef.current?.getBoundingClientRect();
+  const displayDiameter = canvasRect && canvasRect.width > 0
+    ? brushDisplaySize(state.radius * 2, preview.source_size, framing, [canvasRect.width, canvasRect.height])
+    : Math.max(16, state.radius * 420);
+
+  const cloneSourceFramed = state.tool === "high_clone" && state.cloneSource
+    ? toFramedPoint(state.cloneSource, preview.source_size, framing)
+    : null;
+  const lowSampleFramed = state.tool === "low_sample_paint" && state.lowSamplePoint
+    ? toFramedPoint(state.lowSamplePoint, preview.source_size, framing)
+    : null;
+
+  const cursorBadge = state.tool === "high_clone"
+    ? "HF"
+    : state.tool === "high_heal"
+      ? "H"
+      : state.tool === "low_sample_paint"
+        ? "LP"
+        : "LF";
+
+  return (
+    <>
+      <canvas
+        ref={canvasRef}
+        className={`freq-sep-canvas ${effectiveActive ? "active" : ""} layer-${highLayer ? "high" : "low"}`}
+        aria-label="画布手工高低频双层精修交互层"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={finishStroke}
+        onPointerCancel={finishStroke}
+        onPointerLeave={() => {
+          if (!draftRef.current) setCursor(null);
+        }}
+      />
+
+      {effectiveActive && cloneSourceFramed && cloneSourceFramed.every((v) => v >= 0 && v <= 1) && (
+        <div
+          className="freq-sep-source-reticle is-high"
+          aria-label="高频克隆纹理源点十字准星"
+          style={{
+            left: `${cloneSourceFramed[0] * 100}%`,
+            top: `${cloneSourceFramed[1] * 100}%`,
+          }}
+        >
+          <span className="reticle-h" aria-hidden="true" />
+          <span className="reticle-v" aria-hidden="true" />
+          <span className="reticle-tag" aria-hidden="true">源</span>
+        </div>
+      )}
+
+      {effectiveActive && lowSampleFramed && lowSampleFramed.every((v) => v >= 0 && v <= 1) && (
+        <div
+          className="freq-sep-source-reticle is-low"
+          aria-label="低频吸色采样点准星"
+          style={{
+            left: `${lowSampleFramed[0] * 100}%`,
+            top: `${lowSampleFramed[1] * 100}%`,
+          }}
+        >
+          <span className="reticle-h" aria-hidden="true" />
+          <span className="reticle-v" aria-hidden="true" />
+          <span className="reticle-tag" aria-hidden="true">色</span>
+        </div>
+      )}
+
+      {effectiveActive && cursor && (
+        <div
+          className={`freq-sep-cursor layer-${highLayer ? "high" : "low"}`}
+          aria-hidden="true"
+          style={{
+            left: `${cursor[0] * 100}%`,
+            top: `${cursor[1] * 100}%`,
+            width: `${Math.max(10, displayDiameter)}px`,
+            height: `${Math.max(10, displayDiameter)}px`,
+          }}
+        >
+          <span className="freq-sep-cursor-tag">{cursorBadge}</span>
+        </div>
+      )}
+    </>
+  );
+}

@@ -35,6 +35,9 @@ import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
 import { ColorGradingWheels } from "./ColorGradingWheels";
 import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
+import { DEFAULT_FREQ_SEP_STATE } from "./FrequencySeparationCanvas";
+import type { FrequencySeparationEditorState } from "./FrequencySeparationCanvas";
+import { FrequencySeparationControls } from "./FrequencySeparationControls";
 import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalBrushControls } from "./LocalBrushControls";
 import type { LocalEditorState } from "./LocalBrushControls";
@@ -60,6 +63,7 @@ import type {
   FacialDetailModule,
   FacialDetailSettings,
   Framing,
+  FrequencySeparationSettings,
   Hue,
   LipstickShade,
   PresetConfig,
@@ -349,6 +353,12 @@ interface EditWorkbenchProps {
   onDodgeBurnState?: (patch: Partial<DodgeBurnEditorState>) => void;
   onUndoDodgeBurn?: () => void;
   onClearDodgeBurn?: () => void;
+  freqSepState?: FrequencySeparationEditorState;
+  onFreqSepState?: (patch: Partial<FrequencySeparationEditorState>) => void;
+  onUpdateFreqSepConfig?: (patch: Partial<Pick<FrequencySeparationSettings, "method" | "split_radius" | "radius_px">>, label: string) => void;
+  onUndoFreqSepLow?: () => void;
+  onUndoFreqSepHigh?: () => void;
+  onClearFreqSep?: () => void;
   acceleration?: AccelerationStatus | null;
   onOpenModelCenter?: () => void;
   virtualCopies?: VirtualCopy[];
@@ -409,6 +419,12 @@ export function EditWorkbench({
   onDodgeBurnState,
   onUndoDodgeBurn,
   onClearDodgeBurn,
+  freqSepState = DEFAULT_FREQ_SEP_STATE,
+  onFreqSepState,
+  onUpdateFreqSepConfig,
+  onUndoFreqSepLow,
+  onUndoFreqSepHigh,
+  onClearFreqSep,
   acceleration = null,
   onOpenModelCenter,
   virtualCopies,
@@ -451,6 +467,7 @@ export function EditWorkbench({
         manualRepair.state.tool
         ?? (liquifyState.active ? "liquify" : null)
         ?? (dodgeBurnState.active ? "dodge_burn" : null)
+        ?? (freqSepState.active ? "frequency_separation" : null)
         ?? (cropMode ? "crop" : null),
     };
     prevLocalSyncRef.current = next;
@@ -458,7 +475,7 @@ export function EditWorkbench({
     if (desired !== undefined && desired !== localEditorState.toolActive) {
       onLocalEditorState({ toolActive: desired });
     }
-  }, [cropMode, dodgeBurnState.active, gradeTab, liquifyState.active, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
+  }, [cropMode, dodgeBurnState.active, freqSepState.active, gradeTab, liquifyState.active, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
 
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
@@ -1998,6 +2015,21 @@ export function EditWorkbench({
                       onUndoFreeze={onUndoFreeze ?? (() => undefined)}
                       onClearLiquify={onClearLiquify ?? (() => undefined)}
                       onClearFreeze={onClearFreeze ?? (() => undefined)}
+                    />
+                  </>
+                )}
+                {onFreqSepState && (
+                  <>
+                    <div className="edit-subdivider">高低频分离双层画笔 (Frequency Separation)</div>
+                    <FrequencySeparationControls
+                      settings={settings}
+                      state={freqSepState}
+                      previewReady={previewReady}
+                      onState={onFreqSepState}
+                      onUpdateConfig={onUpdateFreqSepConfig ?? (() => undefined)}
+                      onUndoLow={onUndoFreqSepLow ?? (() => undefined)}
+                      onUndoHigh={onUndoFreqSepHigh ?? (() => undefined)}
+                      onClearAll={onClearFreqSep ?? (() => undefined)}
                     />
                   </>
                 )}

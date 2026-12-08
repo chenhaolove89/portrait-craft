@@ -20,6 +20,8 @@ import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./componen
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import type { DodgeBurnEditorState } from "./components/DodgeBurnCanvas";
+import { DEFAULT_FREQ_SEP_STATE } from "./components/FrequencySeparationCanvas";
+import type { FrequencySeparationEditorState } from "./components/FrequencySeparationCanvas";
 import type { LiquifyEditorState } from "./components/LiquifyCanvas";
 import type { LocalEditorState } from "./components/LocalBrushControls";
 import {
@@ -73,7 +75,7 @@ import type { PhotoSelection, SelectionModifiers } from "./services/photoSelecti
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
 import { normalizeFraming } from "./services/framing";
-import { fromPreset, localizePresetName } from "./services/recipes";
+import { defaultFrequencySeparation, fromPreset, localizePresetName } from "./services/recipes";
 import { createLocalLayer, defaultRangeMask, updateLocalLayer } from "./services/local";
 import {
   createVirtualCopy,
@@ -130,6 +132,10 @@ import type {
   FaceDiagnostic,
   FaceRegion,
   FolderInspection,
+  FreqSepHighStroke,
+  FreqSepLowStroke,
+  FreqSepSoloView,
+  FrequencySeparationSettings,
   HealthReport,
   Framing,
   LocalAdjustment,
@@ -162,8 +168,8 @@ function cleanFolderPath(path: string): string {
 }
 
 function manualRenderKey(recipe: WorkbenchRecipe): string {
-  const { repairs, mask_corrections, dodge_burn_strokes, local_adjustments, liquify_strokes, liquify_freeze_strokes } = recipe.adjustments;
-  return JSON.stringify([repairs, mask_corrections, dodge_burn_strokes, local_adjustments, liquify_strokes, liquify_freeze_strokes]);
+  const { repairs, mask_corrections, dodge_burn_strokes, frequency_separation, local_adjustments, liquify_strokes, liquify_freeze_strokes } = recipe.adjustments;
+  return JSON.stringify([repairs, mask_corrections, dodge_burn_strokes, frequency_separation, local_adjustments, liquify_strokes, liquify_freeze_strokes]);
 }
 
 const ZERO_FEATURE_BODY_STRENGTHS: Pick<
@@ -585,6 +591,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     flow: 0.35,
     showOverlay: true,
   });
+  const [freqSepState, setFreqSepState] = useState<FrequencySeparationEditorState>(DEFAULT_FREQ_SEP_STATE);
   const [wbEyedropperActive, setWbEyedropperActive] = useState(false);
   const [clippingWarning, setClippingWarning] = useState(false);
   const [referencePath, setReferencePath] = useState<string | null>(null);
@@ -927,11 +934,106 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }, "清空全部中性灰笔刷", false);
   }, [commit, recipe]);
 
+  const updateFreqSepState = useCallback((patch: Partial<FrequencySeparationEditorState>) => {
+    setFreqSepState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const handleUpdateFreqSepConfig = useCallback((
+    patch: Partial<Pick<FrequencySeparationSettings, "method" | "split_radius" | "radius_px">>,
+    label: string,
+  ) => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: { ...current, ...patch },
+      },
+    }, label, true);
+  }, [commit, recipe]);
+
+  const handleFreqSepLowStroke = useCallback((stroke: FreqSepLowStroke) => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (current.low_strokes.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          low_strokes: [...current.low_strokes, stroke],
+        },
+      },
+    }, stroke.mode === "mixer_smooth" ? "高低频·低频柔笔匀光影" : "高低频·低频吸色柔涂", false);
+  }, [commit, recipe]);
+
+  const handleFreqSepHighStroke = useCallback((stroke: FreqSepHighStroke) => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (current.high_strokes.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          high_strokes: [...current.high_strokes, stroke],
+        },
+      },
+    }, stroke.mode === "high_clone" ? "高低频·高频克隆图章" : "高低频·高频祛瑕疵/碎发", false);
+  }, [commit, recipe]);
+
+  const handleUndoFreqSepLow = useCallback(() => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (!current.low_strokes.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          low_strokes: current.low_strokes.slice(0, -1),
+        },
+      },
+    }, "撤销上一笔低频光影", false);
+  }, [commit, recipe]);
+
+  const handleUndoFreqSepHigh = useCallback(() => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (!current.high_strokes.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          high_strokes: current.high_strokes.slice(0, -1),
+        },
+      },
+    }, "撤销上一笔高频纹理", false);
+  }, [commit, recipe]);
+
+  const handleClearFreqSep = useCallback(() => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (!current.low_strokes.length && !current.high_strokes.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          low_strokes: [],
+          high_strokes: [],
+        },
+      },
+    }, "清空全部高低频笔刷", false);
+  }, [commit, recipe]);
+
   const enterCropMode = useCallback(() => {
     setRepairEditor((current) => ({ ...current, tool: null }));
     setLocalEditorState((current) => ({ ...current, toolActive: false }));
     setLiquifyState((current) => ({ ...current, active: false }));
     setDodgeBurnState((current) => ({ ...current, active: false }));
+    setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
     setWbEyedropperActive(false);
     setDraftFraming(normalizeFraming(recipe.adjustments.framing));
     setZoomMode("fit");
@@ -1016,6 +1118,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     if (patch.tool) {
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
       setWbEyedropperActive(false);
     }
     setRepairEditor((current) => ({ ...current, ...patch }));
@@ -1598,14 +1701,30 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             setDraftFraming(null);
             setWbEyedropperActive(false);
             setDodgeBurnState((current) => ({ ...current, active: false }));
+            setFreqSepState((current) => ({ ...current, active: false }));
             setRepairEditor((current) => ({ ...current, tool: null }));
             setLocalEditorState((current) => ({ ...current, toolActive: false }));
             setLiquifyState((current) => ({ ...current, active: !current.active }));
+          } else if (action.tool === "frequency_separation") {
+            setCropMode(false);
+            setDraftFraming(null);
+            setWbEyedropperActive(false);
+            setLiquifyState((current) => ({ ...current, active: false }));
+            setDodgeBurnState((current) => ({ ...current, active: false }));
+            setRepairEditor((current) => ({ ...current, tool: null }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setFreqSepState((current) => ({
+              ...current,
+              active: !current.active,
+              ...(current.active ? { soloView: "composite" as FreqSepSoloView } : {}),
+            }));
+            setBrushFocusRequest((n) => n + 1);
           } else if (action.tool === "eyedropper") {
             setCropMode(false);
             setDraftFraming(null);
             setLiquifyState((current) => ({ ...current, active: false }));
             setDodgeBurnState((current) => ({ ...current, active: false }));
+            setFreqSepState((current) => ({ ...current, active: false }));
             setRepairEditor((current) => ({ ...current, tool: null }));
             setLocalEditorState((current) => ({ ...current, toolActive: false }));
             setWbEyedropperActive((active) => !active);
@@ -1623,6 +1742,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               ...current,
               radius: Math.round(Math.max(0.004, Math.min(0.28, current.radius + action.delta * 0.008)) * 1000) / 1000,
             }));
+          } else if (freqSepState.active) {
+            setFreqSepState((current) => {
+              const maxR = current.tool === "high_clone" || current.tool === "high_heal" ? 0.25 : 0.30;
+              const stepR = current.tool === "high_clone" || current.tool === "high_heal" ? 0.004 : 0.008;
+              return {
+                ...current,
+                radius: Math.round(Math.max(0.004, Math.min(maxR, current.radius + action.delta * stepR)) * 1000) / 1000,
+              };
+            });
           } else if (repairEditor.tool) {
             setRepairEditor((current) => ({
               ...current,
@@ -1651,6 +1779,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           } else if (dodgeBurnState.active) {
             event.preventDefault();
             setDodgeBurnState((current) => ({ ...current, active: false }));
+          } else if (freqSepState.active || freqSepState.soloView !== "composite") {
+            event.preventDefault();
+            setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
           } else if (wbEyedropperActive) {
             event.preventDefault();
             setWbEyedropperActive(false);
@@ -1702,7 +1833,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [cancelCropMode, canRedo, canUndo, confirmCropMode, cropMode, culling, discardPreview, dodgeBurnState.active, enterCropMode, handleCull, liquifyState.active, localEditorState.toolActive, mode, previewSource, redo, repairEditor.tool, shortcutsOpen, syncScope, undo, visiblePaths, wbEyedropperActive]);
+  }, [cancelCropMode, canRedo, canUndo, confirmCropMode, cropMode, culling, discardPreview, dodgeBurnState.active, enterCropMode, freqSepState.active, freqSepState.soloView, handleCull, liquifyState.active, localEditorState.toolActive, mode, previewSource, redo, repairEditor.tool, shortcutsOpen, syncScope, undo, visiblePaths, wbEyedropperActive]);
 
   const effectivePreviewRecipe = useMemo(() => {
     if (!cropMode || !draftFraming) return recipe;
@@ -1719,11 +1850,21 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     };
   }, [cropMode, draftFraming, recipe]);
 
+  const activeFreqSepView: FreqSepSoloView = cropMode ? "composite" : freqSepState.soloView;
   const renderKey = useMemo(
-    () => (cropMode ? JSON.stringify([recipeRenderKey(effectivePreviewRecipe), "untrimmed"]) : recipeRenderKey(recipe)),
-    [cropMode, effectivePreviewRecipe, recipe],
+    () => (
+      cropMode
+        ? JSON.stringify([recipeRenderKey(effectivePreviewRecipe), "untrimmed"])
+        : activeFreqSepView !== "composite"
+          ? JSON.stringify([recipeRenderKey(recipe), `fs_${activeFreqSepView}`])
+          : recipeRenderKey(recipe)
+    ),
+    [activeFreqSepView, cropMode, effectivePreviewRecipe, recipe],
   );
-  const manualKey = useMemo(() => manualRenderKey(recipe), [recipe]);
+  const manualKey = useMemo(
+    () => JSON.stringify([manualRenderKey(recipe), activeFreqSepView]),
+    [activeFreqSepView, recipe],
+  );
   const maskTarget = maskForTool(repairEditor.tool);
   const activeLocalLayer = useMemo(
     () => recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId),
@@ -1767,6 +1908,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         portraitMask: maskTarget,
         localMaskLayerId: localMaskTargetId,
         untrimmedFraming: cropMode,
+        freqSepView: activeFreqSepView,
         signal: controller.signal,
       });
       if (requestId === previewVersion.current) {
@@ -1790,7 +1932,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, previewSource, renderKey, requestKey]);
+  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, previewSource, renderKey, requestKey]);
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
     if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
@@ -1804,6 +1946,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       portraitMask: maskTarget,
       cropRect,
       fullResolutionRoi: true,
+      freqSepView: activeFreqSepView,
       signal: controller.signal,
     })
       .then((roiPreview) => {
@@ -1824,7 +1967,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         if (roiAbortRef.current === controller) roiAbortRef.current = null;
         if (expectedVersion === previewVersion.current) setPreviewBusy(false);
       });
-  }, [health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
+  }, [activeFreqSepView, cropMode, health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
@@ -2381,13 +2524,14 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         ? "适应全局"
         : undefined;
 
-  const handleQuickToolAction = useCallback((kind: "hand" | "heal" | "protect" | "dodge_burn" | "local" | "crop" | "liquify" | "eyedropper") => {
+  const handleQuickToolAction = useCallback((kind: "hand" | "heal" | "protect" | "dodge_burn" | "frequency_separation" | "local" | "crop" | "liquify" | "eyedropper") => {
     if (kind === "hand") {
       if (cropMode) confirmCropMode();
       setRepairEditor((current) => ({ ...current, tool: null }));
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
       setWbEyedropperActive(false);
       return;
     }
@@ -2400,6 +2544,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (cropMode) { setCropMode(false); setDraftFraming(null); }
       setWbEyedropperActive(false);
       setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
       setRepairEditor((current) => ({ ...current, tool: null }));
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setLiquifyState((current) => ({ ...current, active: true }));
@@ -2410,9 +2555,21 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (cropMode) { setCropMode(false); setDraftFraming(null); }
       setWbEyedropperActive(false);
       setLiquifyState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
       setRepairEditor((current) => ({ ...current, tool: null }));
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setDodgeBurnState((current) => ({ ...current, active: true }));
+      setBrushFocusRequest((n) => n + 1);
+      return;
+    }
+    if (kind === "frequency_separation") {
+      if (cropMode) { setCropMode(false); setDraftFraming(null); }
+      setWbEyedropperActive(false);
+      setLiquifyState((current) => ({ ...current, active: false }));
+      setDodgeBurnState((current) => ({ ...current, active: false }));
+      setRepairEditor((current) => ({ ...current, tool: null }));
+      setLocalEditorState((current) => ({ ...current, toolActive: false }));
+      setFreqSepState((current) => ({ ...current, active: true }));
       setBrushFocusRequest((n) => n + 1);
       return;
     }
@@ -2420,6 +2577,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (cropMode) { setCropMode(false); setDraftFraming(null); }
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
       setRepairEditor((current) => ({ ...current, tool: null }));
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setWbEyedropperActive((active) => !active);
@@ -2429,6 +2587,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (cropMode) { setCropMode(false); setDraftFraming(null); }
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
       setWbEyedropperActive(false);
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setRepairEditor((current) => ({
@@ -2444,6 +2603,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       if (cropMode) { setCropMode(false); setDraftFraming(null); }
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
       setWbEyedropperActive(false);
       setLocalEditorState((current) => ({ ...current, toolActive: false }));
       setRepairEditor((current) => ({
@@ -2457,6 +2617,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     if (cropMode) { setCropMode(false); setDraftFraming(null); }
     setLiquifyState((current) => ({ ...current, active: false }));
     setDodgeBurnState((current) => ({ ...current, active: false }));
+    setFreqSepState((current) => ({ ...current, active: false }));
     setWbEyedropperActive(false);
     setRepairEditor((current) => ({ ...current, tool: null }));
     const existingLayers = recipe.adjustments.local_adjustments;
@@ -2634,6 +2795,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onFreezeStroke={handleFreezeStroke}
               dodgeBurnState={dodgeBurnState}
               onDodgeBurnStroke={handleDodgeBurnStroke}
+              freqSepState={freqSepState}
+              onFreqSepLowStroke={handleFreqSepLowStroke}
+              onFreqSepHighStroke={handleFreqSepHighStroke}
+              onFreqSepPickCloneSource={(source: SourcePoint) => updateFreqSepState({ cloneSource: source })}
+              onFreqSepPickLowSample={(sample: SourcePoint) => updateFreqSepState({ lowSamplePoint: sample })}
+              onFreqSepSoloView={(view: FreqSepSoloView) => updateFreqSepState({ soloView: view })}
               onLocalUpdateLayer={handleLocalUpdateLayer}
               wbEyedropperActive={wbEyedropperActive}
               onSampleWhiteBalance={(pt) => void handleSampleWhiteBalance(pt)}
@@ -2786,6 +2953,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                   setDraftFraming(null);
                   setWbEyedropperActive(false);
                   setDodgeBurnState((current) => ({ ...current, active: false }));
+                  setFreqSepState((current) => ({ ...current, active: false }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
                   setLocalEditorState((current) => ({ ...current, toolActive: false }));
                 }
@@ -2802,6 +2970,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                   setDraftFraming(null);
                   setWbEyedropperActive(false);
                   setLiquifyState((current) => ({ ...current, active: false }));
+                  setFreqSepState((current) => ({ ...current, active: false }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
                   setLocalEditorState((current) => ({ ...current, toolActive: false }));
                 }
@@ -2809,6 +2978,23 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               }}
               onUndoDodgeBurn={handleUndoDodgeBurn}
               onClearDodgeBurn={handleClearDodgeBurn}
+              freqSepState={freqSepState}
+              onFreqSepState={(patch) => {
+                if (patch.active) {
+                  setCropMode(false);
+                  setDraftFraming(null);
+                  setWbEyedropperActive(false);
+                  setLiquifyState((current) => ({ ...current, active: false }));
+                  setDodgeBurnState((current) => ({ ...current, active: false }));
+                  setRepairEditor((current) => ({ ...current, tool: null }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false }));
+                }
+                updateFreqSepState(patch);
+              }}
+              onUpdateFreqSepConfig={handleUpdateFreqSepConfig}
+              onUndoFreqSepLow={handleUndoFreqSepLow}
+              onUndoFreqSepHigh={handleUndoFreqSepHigh}
+              onClearFreqSep={handleClearFreqSep}
               acceleration={acceleration}
               onOpenModelCenter={() => setAiModelCenterOpen(true)}
               virtualCopies={activePhotoCopies?.copies}

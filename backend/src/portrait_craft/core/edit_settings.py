@@ -225,6 +225,50 @@ class DodgeBurnStroke(BaseModel):
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
 
 
+FreqSepMethod = Literal["median_bilateral", "gaussian"]
+FreqSepLowMode = Literal["mixer_smooth", "low_sample_paint"]
+FreqSepHighMode = Literal["high_clone", "high_heal"]
+FreqSepSoloView = Literal["composite", "low", "high"]
+
+
+class FreqSepLowStroke(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: FreqSepLowMode = "mixer_smooth"
+    radius: float = Field(0.045, ge=0.002, le=0.35, allow_inf_nan=False)
+    feather: Unit = 0.72
+    flow: float = Field(0.45, gt=0.0, le=1.0, allow_inf_nan=False)
+    sample_point: tuple[Unit, Unit] | None = None
+    points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
+
+
+class FreqSepHighStroke(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: FreqSepHighMode = "high_heal"
+    radius: float = Field(0.018, ge=0.002, le=0.25, allow_inf_nan=False)
+    feather: Unit = 0.45
+    flow: float = Field(0.85, gt=0.0, le=1.0, allow_inf_nan=False)
+    source: tuple[Unit, Unit] | None = None
+    points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def high_clone_has_source(self) -> FreqSepHighStroke:
+        if self.mode == "high_clone" and self.source is None:
+            raise ValueError("A high-frequency clone stroke needs a source point.")
+        return self
+
+
+class FrequencySeparationSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: FreqSepMethod = "median_bilateral"
+    split_radius: float = Field(0.008, ge=0.002, le=0.025, allow_inf_nan=False)
+    radius_px: float | None = Field(default=None, ge=2.0, le=24.0, allow_inf_nan=False)
+    low_strokes: list[FreqSepLowStroke] = Field(default_factory=list, max_length=128)
+    high_strokes: list[FreqSepHighStroke] = Field(default_factory=list, max_length=128)
+
+
 class FacialDetailModule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -335,6 +379,9 @@ class EditSettings(BaseModel):
     repairs: list[RepairStroke] = Field(default_factory=list, max_length=64)
     mask_corrections: MaskCorrections = Field(default_factory=MaskCorrections)
     dodge_burn_strokes: list[DodgeBurnStroke] = Field(default_factory=list, max_length=128)
+    frequency_separation: FrequencySeparationSettings = Field(
+        default_factory=FrequencySeparationSettings,
+    )
     liquify_strokes: list[ManualLiquifyStroke] = Field(default_factory=list, max_length=128)
     liquify_freeze_strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
 
