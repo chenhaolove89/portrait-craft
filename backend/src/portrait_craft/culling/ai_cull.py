@@ -538,6 +538,29 @@ def _read_bounded_raster_rgb(path: Path, *, max_edge: int = _MAX_CULL_WORK_EDGE)
     return _resize_pil_max_edge(_convert_opened_to_srgb(opened), max_edge)
 
 
+async def _decode_raw_bounded_pil(
+    path: Path,
+    *,
+    darktable: DarktableAdapter | None = None,
+    max_edge: int,
+) -> tuple[Image.Image, datetime | None]:
+    """Decode RAW preview/development off the event loop within a bounded max edge."""
+    preview, captured = await asyncio.to_thread(_extract_raw_preview_and_exif, path)
+    if preview is not None and max(preview.size) >= 640:
+        resized = await asyncio.to_thread(_resize_pil_max_edge, preview, max_edge)
+        return resized, captured
+    if darktable is not None and darktable.discover_cli() is not None:
+        with TemporaryDirectory(prefix="portrait-craft-cull-raw-") as tmpdir:
+            out_tif = Path(tmpdir) / f"{path.stem}.tif"
+            developed = await darktable.develop_to_tiff(path, out_tif)
+            img = await asyncio.to_thread(_read_bounded_raster_rgb, developed, max_edge=max_edge)
+            return img, captured
+    if preview is not None:
+        resized = await asyncio.to_thread(_resize_pil_max_edge, preview, max_edge)
+        return resized, captured
+    raise ValueError(f"Unable to decode RAW preview for {path.name}")
+
+
 async def _decode_source_for_culling(
     path: Path,
     *,
@@ -547,22 +570,16 @@ async def _decode_source_for_culling(
     """Decode any supported image (JPEG/PNG/HEIC/RAW) read-only into bounded-res RGB."""
     ext = path.suffix.lower()
     if ext in _SUPPORTED_RAW:
-        preview, captured = _extract_raw_preview_and_exif(path)
-        if preview is not None and max(preview.size) >= 640:
-            return np.asarray(_resize_pil_max_edge(preview, max_edge), dtype=np.uint8), captured
-        if darktable is not None and darktable.discover_cli() is not None:
-            with TemporaryDirectory(prefix="portrait-craft-cull-raw-") as tmpdir:
-                out_tif = Path(tmpdir) / f"{path.stem}.tif"
-                developed = await darktable.develop_to_tiff(path, out_tif)
-                img = await asyncio.to_thread(_read_bounded_raster_rgb, developed, max_edge=max_edge)
-                return np.asarray(img, dtype=np.uint8), captured
-        if preview is not None:
-            return np.asarray(_resize_pil_max_edge(preview, max_edge), dtype=np.uint8), captured
-        raise ValueError(f"Unable to decode RAW preview for {path.name}")
+        img, captured = await _decode_raw_bounded_pil(
+            path, darktable=darktable, max_edge=max_edge
+        )
+        arr = await asyncio.to_thread(np.asarray, img, dtype=np.uint8)
+        return arr, captured
 
     captured = await asyncio.to_thread(_read_raster_exif_timestamp, path)
     img = await asyncio.to_thread(_read_bounded_raster_rgb, path, max_edge=max_edge)
-    return np.asarray(img, dtype=np.uint8), captured
+    arr = await asyncio.to_thread(np.asarray, img, dtype=np.uint8)
+    return arr, captured
 
 
 def _estimate_head_pose(landmarks: Landmarks) -> tuple[float, float]:
@@ -1684,19 +1701,10 @@ async def _decode_native_source_for_crop(
     """Decode bounded high-res source PIL image within safe pixel/depth budgets for loupe cropping."""
     ext = path.suffix.lower()
     if ext in _SUPPORTED_RAW:
-        preview, _ = _extract_raw_preview_and_exif(path)
-        if preview is not None and max(preview.size) >= 640:
-            return _resize_pil_max_edge(preview, _MAX_EYE_CROP_DECODE_EDGE)
-        if darktable is not None and darktable.discover_cli() is not None:
-            with TemporaryDirectory(prefix="portrait-craft-cull-raw-") as tmpdir:
-                out_tif = Path(tmpdir) / f"{path.stem}.tif"
-                developed = await darktable.develop_to_tiff(path, out_tif)
-                return await asyncio.to_thread(
-                    _read_bounded_raster_rgb, developed, max_edge=_MAX_EYE_CROP_DECODE_EDGE
-                )
-        if preview is not None:
-            return _resize_pil_max_edge(preview, _MAX_EYE_CROP_DECODE_EDGE)
-        raise ValueError(f"Unable to decode RAW preview for {path.name}")
+        img, _ = await _decode_raw_bounded_pil(
+            path, darktable=darktable, max_edge=_MAX_EYE_CROP_DECODE_EDGE
+        )
+        return img
 
     return await asyncio.to_thread(
         _read_bounded_raster_rgb, path, max_edge=_MAX_EYE_CROP_DECODE_EDGE
@@ -1867,7 +1875,8 @@ class SmartCullService:
         progress_cb: Any = None,
     ) -> CullAnalyzeReport:
         t0 = time.perf_counter()
-        target_label, files = self._collect_targets(
+        target_label, files = await asyncio.to_thread(
+            self._collect_targets,
             folder=folder,
             paths=paths,
             recursive=recursive,
@@ -1884,7 +1893,9 @@ class SmartCullService:
             analyses.append(analysis)
             signatures[analysis.path] = sig
 
-        ranked_photos, groups = group_and_rank_photos(analyses, signatures)
+        ranked_photos, groups = await asyncio.to_thread(
+            group_and_rank_photos, analyses, signatures
+        )
         summary = CullReportSummary(
             total_photos=len(ranked_photos),
             burst_groups=len(groups),

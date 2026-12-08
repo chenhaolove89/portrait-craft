@@ -953,3 +953,43 @@ def test_culling_16bit_tonality_concurrent_eye_crop_and_lossless_budget(tmp_path
     finally:
         mp.undo()
 
+
+def test_raw_decoding_runs_off_asyncio_event_loop(tmp_path: Path) -> None:
+    import threading
+
+    import pytest
+
+    from portrait_craft.culling import ai_cull
+
+    jpg_buf = BytesIO()
+    noise = np.random.default_rng(11).integers(0, 255, (480, 640, 3), dtype=np.uint8)
+    Image.fromarray(noise, mode="RGB").save(jpg_buf, format="JPEG", quality=92)
+    assert len(jpg_buf.getvalue()) > 25000
+    cr3_path = tmp_path / "async_offload.cr3"
+    cr3_path.write_bytes(b"ftypcrx " + b"\x00" * 30_000 + jpg_buf.getvalue())
+
+    orig_extract = ai_cull._extract_raw_preview_and_exif
+    call_threads: list[int] = []
+
+    def tracked_extract(raw_path: Path) -> tuple[Image.Image | None, datetime | None]:
+        call_threads.append(threading.get_ident())
+        return orig_extract(raw_path)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(ai_cull, "_extract_raw_preview_and_exif", tracked_extract)
+    try:
+        async def _verify() -> int:
+            loop_tid = threading.get_ident()
+            rgb, _ = await ai_cull._decode_source_for_culling(cr3_path)
+            crop_src = await ai_cull._decode_native_source_for_crop(cr3_path)
+            assert rgb.shape[:2] == (480, 640)
+            assert crop_src.size == (640, 480)
+            return loop_tid
+
+        loop_thread_id = asyncio.run(_verify())
+    finally:
+        mp.undo()
+
+    assert len(call_threads) == 2
+    assert all(tid != loop_thread_id for tid in call_threads)
+
