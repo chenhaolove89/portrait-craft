@@ -1351,19 +1351,42 @@ class SmartCullService:
         def _add_file(p: Path) -> None:
             if p.suffix.lower() not in _SUPPORTED_IMAGE:
                 return
-            key = str(p)
+            validated = self.path_guard.validate_readable_path(
+                p, must_exist=True, expect_dir=False
+            )
+            if validated.suffix.lower() not in _SUPPORTED_IMAGE:
+                raise ValueError(f"Unsupported image format: {validated.suffix}")
+            key = str(validated)
             if key not in seen:
                 seen.add(key)
-                collected.append(p)
+                collected.append(validated)
+
+        def _scan_dir(root_dir: Path) -> None:
+            stack = [root_dir]
+            visited_dirs: set[Path] = {root_dir}
+            discovered: list[Path] = []
+            while stack:
+                current = stack.pop()
+                for entry in current.iterdir():
+                    if entry.is_dir():
+                        if recursive:
+                            safe_sub = self.path_guard.validate_readable_path(
+                                entry, must_exist=True, expect_dir=True
+                            )
+                            if safe_sub not in visited_dirs:
+                                visited_dirs.add(safe_sub)
+                                stack.append(safe_sub)
+                    elif entry.is_file():
+                        discovered.append(entry)
+            for item in sorted(discovered, key=lambda p: _natural_sort_key(p.name)):
+                _add_file(item)
 
         if folder:
             resolved_dir = self.path_guard.validate_readable_path(
                 folder, must_exist=True, expect_dir=True
             )
             target_label = str(resolved_dir)
-            iterator = resolved_dir.rglob("*") if recursive else resolved_dir.iterdir()
-            for item in sorted((p for p in iterator if p.is_file()), key=lambda p: _natural_sort_key(p.name)):
-                _add_file(item)
+            _scan_dir(resolved_dir)
 
         if paths:
             for raw in paths:
@@ -1371,12 +1394,7 @@ class SmartCullService:
                 if not target_label:
                     target_label = str(resolved if resolved.is_dir() else resolved.parent)
                 if resolved.is_dir():
-                    iterator = resolved.rglob("*") if recursive else resolved.iterdir()
-                    for item in sorted(
-                        (p for p in iterator if p.is_file()),
-                        key=lambda p: _natural_sort_key(p.name),
-                    ):
-                        _add_file(item)
+                    _scan_dir(resolved)
                 else:
                     if resolved.suffix.lower() not in _SUPPORTED_IMAGE:
                         raise ValueError(f"Unsupported image format: {resolved.suffix}")

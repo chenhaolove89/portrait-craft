@@ -248,6 +248,43 @@ describe("photo culling", () => {
     expect(overridden.dismissedPaths.has(second)).toBe(true);
     expect(overridden.aiByPath[first].burst_role).toBe("backup");
 
+    // Dismissing AI tags on an unmarked reject_candidate removes it from ai_reject filter and demotes burst_role
+    const dismissedReject = buildEffectiveCullView(libImgs, baseGroups, baseAi, {
+      ...EMPTY_MANUAL_OVERRIDES,
+      dismissedAiPaths: { [second]: true },
+    });
+    expect(dismissedReject.aiByPath[second].burst_role).toBe("backup");
+    expect(dismissedReject.aiByPath[second].recommended_flag).toBe("none");
+    expect(filterLibrary(libImgs, {}, "ai_reject", dismissedReject.aiByPath)).toEqual([]);
+
+    // Merging two champions leaves exactly one recommended_best in the merged group
+    const twoChampionsAi: Record<string, PhotoCullAnalysis> = {
+      [first]: { ...baseAi[first], burst_group_id: "g1", burst_role: "recommended_best" },
+      [third]: { ...baseAi[first], path: third, filename: "third.png", overall_score: 79, burst_group_id: "g2", burst_role: "recommended_best" },
+      [second]: { ...baseAi[second], burst_group_id: "g1", burst_role: "backup", has_closed_eye: false, overall_score: 82 },
+    };
+    const twoChampGroups: BurstGroup[] = [
+      { group_id: "g1", label: "组1", photo_paths: [first, second], best_path: first, backup_paths: [second], reject_paths: [], reason: "", avg_score: 85, is_burst: true },
+      { group_id: "g2", label: "组2", photo_paths: [third], best_path: third, backup_paths: [], reject_paths: [], reason: "", avg_score: 79, is_burst: false },
+    ];
+    const mergedChamps = mergePathsIntoBurstGroup(libImgs, twoChampGroups, twoChampionsAi, new Set([first, third]));
+    const mergedView = buildEffectiveCullView(libImgs, baseGroups, twoChampionsAi, {
+      ...EMPTY_MANUAL_OVERRIDES,
+      customGroups: mergedChamps,
+    });
+    expect(mergedView.aiByPath[first].burst_role).toBe("recommended_best");
+    expect(mergedView.aiByPath[third].burst_role).toBe("backup");
+    expect(mergedView.aiByPath[third].recommended_flag).toBe("none");
+
+    // Splitting a healthy backup out promotes it to singleton recommended_best
+    const splitBackupGroups = splitPathFromBurstGroup(libImgs, twoChampGroups, twoChampionsAi, second);
+    const splitView = buildEffectiveCullView(libImgs, baseGroups, twoChampionsAi, {
+      ...EMPTY_MANUAL_OVERRIDES,
+      customGroups: splitBackupGroups,
+    });
+    expect(splitView.aiByPath[second].burst_role).toBe("recommended_best");
+    expect(splitView.aiByPath[second].recommended_flag).toBe("keep");
+
     // Manual merge [second, third] into one burst group, then split third out
     const merged = mergePathsIntoBurstGroup(libImgs, baseGroups, baseAi, new Set([second, third]));
     const customBurst = merged.find((g) => g.photo_paths.length === 2);

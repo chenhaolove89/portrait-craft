@@ -969,8 +969,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [aiAnalyzing, images, previewSource]);
 
   const handleApplyAiStrategy = useCallback(async () => {
-    const activeAnalyses = Object.values(aiByPath);
-    if (!activeAnalyses.length) return;
+    const activeAnalyses = Object.values(aiByPath).filter((p) => !dismissedAiPaths.has(p.path));
+    if (!activeAnalyses.length) {
+      setEditorFeedback("当前没有可应用 AI 策略的照片（已取消 AI 推荐标签的照片将保持人工判断）。");
+      return;
+    }
     const paths = activeAnalyses.map((p) => p.path);
     const currentSnapshots = toCullingDecisionSnapshots(culling, paths);
     try {
@@ -989,7 +992,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     } catch (error) {
       setEditorFeedback(`采纳 AI 选片建议失败：${error instanceof Error ? error.message : "请重试"}`);
     }
-  }, [aiByPath, aiStrategy, culling]);
+  }, [aiByPath, aiStrategy, culling, dismissedAiPaths]);
 
   const handleSetManualBest = useCallback((groupId: string, path: string) => {
     setManualOverrides((cur) => ({

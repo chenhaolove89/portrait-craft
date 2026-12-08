@@ -306,7 +306,9 @@ export function buildEffectiveCullView(
         closed_eye_faces: [],
         blurry_eye_faces: [],
         awkward_mouth_faces: [],
+        burst_role: "backup",
         recommended_flag: "none",
+        recommended_rating: 0,
         tags: [],
         recommendation_reason: "已手工取消 AI 推荐标签",
       };
@@ -340,6 +342,7 @@ export function buildEffectiveCullView(
         return;
       }
 
+      const isDismissed = dismissedPaths.has(p);
       if (p === bestPath && isManualBest) {
         nextAiByPath[p] = {
           ...existing,
@@ -350,14 +353,41 @@ export function buildEffectiveCullView(
           recommendation_reason: "人工已设为组内最佳",
           tags: Array.from(new Set(["人工最佳", ...existing.tags.filter((t) => !t.includes("弃"))])),
         };
-      } else if (p !== bestPath && isManualBest && existing.burst_role === "recommended_best") {
+      } else if (
+        p === bestPath
+        && overrides.customGroups
+        && !isDismissed
+        && !existing.has_closed_eye
+        && !existing.has_blurry_eye
+      ) {
+        nextAiByPath[p] = {
+          ...existing,
+          burst_group_id: group.group_id,
+          burst_rank: 1,
+          burst_role: "recommended_best",
+          recommended_flag: "keep",
+          recommendation_reason:
+            group.photo_paths.length > 1
+              ? `组内合并最佳（总分 ${Math.round(existing.overall_score)}）`
+              : `独立分组最佳（总分 ${Math.round(existing.overall_score)}）`,
+        };
+      } else if (p !== bestPath && existing.burst_role === "recommended_best") {
         nextAiByPath[p] = {
           ...existing,
           burst_group_id: group.group_id,
           burst_rank: rank,
           burst_role: "backup",
           recommended_flag: "none",
-          recommendation_reason: `组内备选（人工已另选最佳）`,
+          recommendation_reason: isManualBest ? "组内备选（人工已另选最佳）" : `组内备选（第 ${rank} 名）`,
+          tags: existing.tags.filter((t) => t !== "人工最佳"),
+        };
+      } else if (p === bestPath && isDismissed && !isManualBest) {
+        nextAiByPath[p] = {
+          ...existing,
+          burst_group_id: group.group_id,
+          burst_rank: rank,
+          burst_role: "backup",
+          recommended_flag: "none",
         };
       } else {
         nextAiByPath[p] = {
@@ -439,9 +469,14 @@ export function mergePathsIntoBurstGroup(
     });
   }
 
-  const bestCandidate = [...orderedSelected].sort(
-    (a, b) => (aiByPath[b]?.overall_score ?? 0) - (aiByPath[a]?.overall_score ?? 0),
-  )[0];
+  const bestCandidate = [...orderedSelected].sort((a, b) => {
+    const aa = aiByPath[a];
+    const bb = aiByPath[b];
+    const okA = aa && !aa.has_closed_eye && !aa.has_blurry_eye ? 1 : 0;
+    const okB = bb && !bb.has_closed_eye && !bb.has_blurry_eye ? 1 : 0;
+    if (okB !== okA) return okB - okA;
+    return (bb?.overall_score ?? 0) - (aa?.overall_score ?? 0);
+  })[0];
   const avgScore = orderedSelected.reduce((acc, p) => acc + (aiByPath[p]?.overall_score ?? 75), 0)
     / orderedSelected.length;
   const newGroup: BurstGroup = {

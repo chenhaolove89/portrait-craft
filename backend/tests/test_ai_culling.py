@@ -568,3 +568,39 @@ def test_burst_grouping_without_exif_and_apply_strategies() -> None:
     assert above.updated["seq_1.jpg"].flag == "keep"
     assert above.updated["seq_3.jpg"].flag == "reject"
 
+
+def test_culling_analyze_blocks_symlink_escape_inside_allowed_folder(
+    tmp_path: Path,
+    monkeypatch: object,
+) -> None:
+    import pytest
+
+    read_root = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    read_root.mkdir()
+    outside.mkdir()
+    outside_secret = outside / "secret.jpg"
+    Image.new("RGB", (64, 64), (120, 120, 120)).save(outside_secret)
+    escape_link = read_root / "escape.jpg"
+    escape_link.write_bytes(b"placeholder")
+
+    orig_resolve = Path.resolve
+
+    def fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self == escape_link:
+            return outside_secret
+        return orig_resolve(self, strict=strict)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(Path, "resolve", fake_resolve)
+    try:
+        container = create_container(read_roots=[read_root], write_roots=[tmp_path / "out"])
+        app = create_app(container=container)
+        with TestClient(app, client=("127.0.0.1", 50000)) as client:
+            resp_folder = client.post("/api/culling/analyze", json={"folder": str(read_root)})
+            assert resp_folder.status_code == 403
+            resp_paths = client.post("/api/culling/analyze", json={"paths": [str(read_root)]})
+            assert resp_paths.status_code == 403
+    finally:
+        mp.undo()
+
