@@ -3,6 +3,7 @@ import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, Wheel
 import {
   Brush,
   Columns2,
+  Contrast,
   Crop,
   Eye,
   Hand,
@@ -11,6 +12,7 @@ import {
   Pipette,
   RefreshCw,
   ScanFace,
+  ShieldCheck,
   SplitSquareHorizontal,
   WandSparkles,
   Waves,
@@ -32,6 +34,7 @@ import {
 import type { ViewportSize, ZoomMode } from "../services/viewport";
 import type {
   BrushStroke,
+  DodgeBurnStroke,
   EditPreview,
   Framing,
   LocalAdjustment,
@@ -41,6 +44,8 @@ import type {
   WorkbenchRecipe,
 } from "../types/api";
 import { CropFloatingBar, CropStraightenOverlay } from "./CropStraightenOverlay";
+import { DodgeBurnCanvas } from "./DodgeBurnCanvas";
+import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
 import { LiquifyCanvas } from "./LiquifyCanvas";
 import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalGradientOverlay } from "./LocalGradientOverlay";
@@ -75,7 +80,7 @@ interface CenterViewportProps {
   onPickCloneSource: (source: SourcePoint) => void;
   selectedFace: number | null;
   onSelectFace: (faceIndex: number) => void;
-  onQuickToolAction?: (kind: "hand" | "heal" | "local" | "crop" | "liquify" | "eyedropper") => void;
+  onQuickToolAction?: (kind: "hand" | "heal" | "protect" | "dodge_burn" | "local" | "crop" | "liquify" | "eyedropper") => void;
   cropMode?: boolean;
   draftFraming?: Framing;
   onDraftFramingChange?: (framing: Framing) => void;
@@ -85,6 +90,8 @@ interface CenterViewportProps {
   liquifyState?: LiquifyEditorState;
   onLiquifyStroke?: (stroke: ManualLiquifyStroke) => void;
   onFreezeStroke?: (stroke: BrushStroke) => void;
+  dodgeBurnState?: DodgeBurnEditorState;
+  onDodgeBurnStroke?: (stroke: DodgeBurnStroke) => void;
   onLocalUpdateLayer?: (layer: LocalAdjustment, commit: boolean, label: string) => void;
   wbEyedropperActive?: boolean;
   onSampleWhiteBalance?: (point: SourcePoint) => void;
@@ -134,6 +141,8 @@ export function CenterViewport({
   liquifyState,
   onLiquifyStroke,
   onFreezeStroke,
+  dodgeBurnState,
+  onDodgeBurnStroke,
   onLocalUpdateLayer,
   wbEyedropperActive = false,
   onSampleWhiteBalance,
@@ -199,25 +208,27 @@ export function CenterViewport({
   const { tool } = repairEditor;
   const localLayer = recipe.adjustments.local_adjustments.find((layer) => layer.id === localEditorState.layerId);
   const localMaskType = localLayer?.mask_type ?? "brush";
-  const localActive = localEditorState.toolActive && !!localLayer && !cropMode && !liquifyState?.active && !wbEyedropperActive;
-  const mask = maskForTool(tool);
-  const repairActive = tool !== null && !cropMode && !liquifyState?.active && !wbEyedropperActive;
   const cropActive = Boolean(cropMode && draftFraming && onDraftFramingChange && onConfirmCrop && onCancelCrop && onResetCrop);
-  const liquifyActive = Boolean(liquifyState?.active && !cropActive && !wbEyedropperActive);
   const eyedropperActive = Boolean(wbEyedropperActive && !cropActive);
+  const liquifyActive = Boolean(liquifyState?.active && !cropActive && !eyedropperActive);
+  const dodgeBurnActive = Boolean(dodgeBurnState?.active && !cropActive && !eyedropperActive && !liquifyActive);
+  const localActive = localEditorState.toolActive && !!localLayer && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive;
+  const mask = maskForTool(tool);
+  const repairActive = tool !== null && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive;
   const hairline = recipe.adjustments.facial_details.flyaway_removal;
   const repairCount = mask
-    ? recipe.adjustments.mask_corrections[mask].length
+    ? (recipe.adjustments.mask_corrections[mask]?.length ?? 0)
     : recipe.adjustments.repairs.length;
   const canRepair = repairActive && repairCount < 64 &&
-    (!mask || !!basePreview?.faces) && (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
+    (!mask || mask === "protect" || !!basePreview?.faces) &&
+    (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool || cropActive || liquifyActive || eyedropperActive) {
+    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive) {
       setView("after");
       setPanToolLocked(false);
     }
-  }, [cropActive, eyedropperActive, liquifyActive, localActive, tool]);
+  }, [cropActive, dodgeBurnActive, eyedropperActive, liquifyActive, localActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
   const effectiveScale = useMemo(
@@ -342,7 +353,7 @@ export function CenterViewport({
   }
 
   const effectivePanActive = panKeyActive || panToolLocked;
-  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !eyedropperActive);
+  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive);
 
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
@@ -409,11 +420,13 @@ export function CenterViewport({
       ? "白平衡吸管 · 请点击画面中性灰或白色区域"
       : liquifyActive && liquifyState
         ? `手工液化 · ${liquifyModeLabel[liquifyState.mode] ?? "推拉"}`
-        : repairActive
-          ? ({ heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
-          : localActive
-            ? `局部调整 · ${localLayer?.name ?? "图层"}`
-            : null;
+        : dodgeBurnActive && dodgeBurnState
+          ? `中性灰 · ${dodgeBurnState.mode === "dodge" ? "减淡提亮 (Dodge)" : "加深修容 (Burn)"} · ${{ shadows: "阴影", midtones: "中间调", highlights: "高光" }[dodgeBurnState.range]}`
+          : repairActive
+            ? ({ protect: "护痣 / 护妆保护画笔（AI 免疫区）", heal: "修复瑕疵", clone: "仿制图章", skin: "皮肤蒙版", hairline: "发际蒙版" }[tool!] ?? "修复工具")
+            : localActive
+              ? `局部调整 · ${localLayer?.name ?? "图层"}`
+              : null;
 
   function renderLayerStack(kind: "before" | "after") {
     const baseSrc = kind === "before" ? baseBeforeSrc : baseAfterSrc;
@@ -557,10 +570,10 @@ export function CenterViewport({
                 )}
                 {showOverlayControls && basePreview && !cropActive && !eyedropperActive && (
                   <>
-                    {showClothingMask && !repairActive && !liquifyActive && basePreview.clothing_mask && (
+                    {showClothingMask && !repairActive && !liquifyActive && !dodgeBurnActive && basePreview.clothing_mask && (
                       <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
                     )}
-                    {mask && repairEditor.showMask && !liquifyActive &&
+                    {mask && repairEditor.showMask && !liquifyActive && !dodgeBurnActive &&
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
@@ -574,6 +587,15 @@ export function CenterViewport({
                         suspended={effectivePanActive || isPanning}
                         onLiquifyStroke={onLiquifyStroke}
                         onFreezeStroke={onFreezeStroke}
+                      />
+                    ) : dodgeBurnActive && dodgeBurnState && onDodgeBurnStroke ? (
+                      <DodgeBurnCanvas
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        strokes={recipe.adjustments.dodge_burn_strokes ?? []}
+                        state={dodgeBurnState}
+                        suspended={effectivePanActive || isPanning}
+                        onStroke={onDodgeBurnStroke}
                       />
                     ) : !repairActive && localActive && localLayer && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
                       <LocalGradientOverlay
@@ -589,7 +611,12 @@ export function CenterViewport({
                         key={tool ?? localLayer?.id ?? "local"}
                         preview={basePreview}
                         framing={renderedFraming}
-                        strokes={!repairActive && localLayer?.visible ? localLayer.strokes : undefined}
+                        strokes={
+                          tool === "protect"
+                            ? (recipe.adjustments.mask_corrections.protect ?? [])
+                            : (!repairActive && localLayer?.visible ? localLayer.strokes : undefined)
+                        }
+                        maskColor={tool === "protect" ? "#48d48a" : "#f0a15c"}
                         opacity={repairActive ? 1 : localLayer?.opacity}
                         brush={repairActive ? repairEditor.brush : localEditorState.brush}
                         active={resolveBrushCanvasActive({
@@ -605,13 +632,13 @@ export function CenterViewport({
                         showMask={repairActive ? repairEditor.showMask : localEditorState.showMask}
                         cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                         onPickSource={tool === "clone" ? onPickCloneSource : undefined}
-                        label={repairActive ? "手动修复画布" : "局部蒙版画布"}
+                        label={tool === "protect" ? "AI 保护画布" : repairActive ? "手动修复画布" : "局部蒙版画布"}
                         onStroke={repairActive ? onRepairStroke : (stroke) => {
                           if (localLayer) onLocalStroke(localLayer.id, stroke);
                         }}
                       />
                     )}
-                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && basePreview.face_regions.map((region) => (
+                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && !dodgeBurnActive && basePreview.face_regions.map((region) => (
                       <div
                         key={region.face_index}
                         className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""} ${selectedFace !== null && selectedFace !== region.face_index ? "is-dimmed" : ""}`}
@@ -742,7 +769,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "split" ? "active" : ""}`}
                 aria-pressed={view === "split"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive}
                 title="开启可拖动卷帘分屏对比"
                 onClick={() => setView((v) => (v === "split" ? "after" : "split"))}
               >
@@ -753,7 +780,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "compare" ? "active" : ""}`}
                 aria-pressed={view === "compare"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive}
                 title="左右双屏联动对比"
                 onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
               >
@@ -782,12 +809,12 @@ export function CenterViewport({
             <div className="pill-group" role="group" aria-label="画布工具">
               <button
                 type="button"
-                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && !cropActive && !liquifyActive && !eyedropperActive && zoomMode !== "fit") ? "active" : ""}`}
+                className={`pill-btn pill-icon-btn ${effectivePanActive || (!repairActive && !localActive && !cropActive && !liquifyActive && !dodgeBurnActive && !eyedropperActive && zoomMode !== "fit") ? "active" : ""}`}
                 aria-pressed={panToolLocked}
                 title="抓手平移（长按 Space 或放大后拖动）"
                 aria-label="抓手平移"
                 onClick={() => {
-                  if (repairActive || localActive || cropActive || liquifyActive || eyedropperActive) {
+                  if (repairActive || localActive || cropActive || liquifyActive || dodgeBurnActive || eyedropperActive) {
                     onQuickToolAction?.("hand");
                     setPanToolLocked(true);
                   } else {
@@ -829,13 +856,41 @@ export function CenterViewport({
                   </button>
                   <button
                     type="button"
-                    className={`pill-btn pill-icon-btn ${repairActive ? "accent-active" : ""}`}
-                    aria-pressed={repairActive}
+                    className={`pill-btn pill-icon-btn ${dodgeBurnActive ? "accent-active" : ""}`}
+                    aria-pressed={dodgeBurnActive}
+                    disabled={!basePreview}
+                    title="手工中性灰加深 / 减淡画笔 (Dodge & Burn)"
+                    aria-label="中性灰加深减淡"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(dodgeBurnActive ? "hand" : "dodge_burn");
+                    }}
+                  >
+                    <Contrast size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${repairActive && tool === "protect" ? "accent-active" : ""}`}
+                    aria-pressed={repairActive && tool === "protect"}
+                    disabled={!basePreview}
+                    title="护痣 / 护妆保护画笔（AI 免疫保护区）"
+                    aria-label="护痣保护画笔"
+                    onClick={() => {
+                      setPanToolLocked(false);
+                      onQuickToolAction(repairActive && tool === "protect" ? "hand" : "protect");
+                    }}
+                  >
+                    <ShieldCheck size={14} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn pill-icon-btn ${repairActive && tool !== "protect" ? "accent-active" : ""}`}
+                    aria-pressed={repairActive && tool !== "protect"}
                     title="修复画笔 / 克隆 / 蒙版修正"
                     aria-label="修复画笔"
                     onClick={() => {
                       setPanToolLocked(false);
-                      onQuickToolAction(repairActive ? "hand" : "heal");
+                      onQuickToolAction(repairActive && tool !== "protect" ? "hand" : "heal");
                     }}
                   >
                     <WandSparkles size={14} aria-hidden="true" />

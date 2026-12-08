@@ -680,6 +680,8 @@ def create_app(
                 export_format=request.export_format,
                 export_bit_depth=request.export_bit_depth,
                 tiff_compression=request.tiff_compression,
+                watermark=request.watermark,
+                filename_template=request.filename_template,
             )
             deps.pipeline.validate_export_preset(preset)
             validated_color_match = request.color_match

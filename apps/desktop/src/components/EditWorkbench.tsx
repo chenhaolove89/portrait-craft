@@ -16,9 +16,11 @@ import type { LocalBrushSyncState } from "../services/local";
 import { normalizeFraming } from "../services/framing";
 import { clearFaceStrengthField, clearFaceStrengths, localizePresetName, setFaceStrength } from "../services/recipes";
 import type { EditHistoryEntry } from "../services/workspace";
+import type { DodgeBurnEditorState } from "./DodgeBurnCanvas";
 import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalBrushControls } from "./LocalBrushControls";
 import type { LocalEditorState } from "./LocalBrushControls";
+import { ManualDodgeBurnControls } from "./ManualDodgeBurnControls";
 import { ManualLiquifyControls } from "./ManualLiquifyControls";
 import { ManualRepairControls } from "./ManualRepairControls";
 import type { ManualRepairActions } from "./ManualRepairControls";
@@ -27,6 +29,7 @@ import { OpticalSlider } from "./OpticalSlider";
 import { ToneCurveEditor } from "./ToneCurveEditor";
 import type {
   AccelerationStatus,
+  BlushShade,
   ColorAdjustments,
   DetailAdjustments,
   EditSettings,
@@ -37,6 +40,7 @@ import type {
   FacialDetailSettings,
   Framing,
   Hue,
+  LipstickShade,
   PresetConfig,
   WorkbenchRecipe,
 } from "../types/api";
@@ -56,7 +60,10 @@ type RangeSpec<K> = {
   hint?: string;
 };
 
-type PortraitField = keyof FaceRetouchOverrides | "warmth_shift" | "shadow_lift";
+type NumericFaceField = {
+  [K in keyof FaceRetouchOverrides]-?: Exclude<FaceRetouchOverrides[K], undefined> extends number ? K : never;
+}[keyof FaceRetouchOverrides];
+type PortraitField = NumericFaceField | "warmth_shift" | "shadow_lift";
 
 function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): string {
   if (!preset) return localizePresetName(fallbackName, fallbackName);
@@ -105,9 +112,29 @@ const FACIAL_DETAILS: { field: keyof FacialDetailSettings; label: string }[] = [
 
 const FACE_RESHAPE_SPECS: RangeSpec<PortraitField>[] = [
   { field: "eye_size", label: "眼睛大小", min: -1, max: 1 },
+  { field: "eye_distance", label: "眼距微调", min: -1, max: 1, hint: "平顶平移保持瞳孔圆度不变形" },
   { field: "nose_width", label: "鼻翼宽窄", min: -1, max: 1 },
   { field: "mouth_width", label: "嘴部宽窄", min: -1, max: 1 },
+  { field: "smile_lift", label: "微笑唇角", min: 0, max: 1, hint: "自然轻提嘴角不露假齿" },
   { field: "jaw_slim", label: "下颌收窄", min: 0, max: 1 },
+  { field: "cheekbone_slim", label: "瘦颧骨", min: 0, max: 1, hint: "柔和内收两侧颧弓" },
+  { field: "chin_length", label: "下巴长短", min: -1, max: 1 },
+  { field: "face_scale", label: "整体小脸", min: -1, max: 1, hint: "克制微调面部整体比例" },
+  { field: "hairline_height", label: "发际线高低", min: -1, max: 1, hint: "负值自然收敛高额头" },
+];
+
+const LIPSTICK_SHADE_OPTIONS: Array<{ id: LipstickShade; label: string; color: string }> = [
+  { id: "bean_paste", label: "温柔豆沙", color: "#bd575e" },
+  { id: "peach", label: "清透蜜桃", color: "#de7366" },
+  { id: "crimson", label: "复古正红", color: "#ba212e" },
+  { id: "brick_red", label: "高级砖红", color: "#ab3629" },
+];
+
+const BLUSH_SHADE_OPTIONS: Array<{ id: BlushShade; label: string; color: string }> = [
+  { id: "peach", label: "蜜桃元气", color: "#ed8f7d" },
+  { id: "rose", label: "玫瑰粉韵", color: "#e37591" },
+  { id: "apricot", label: "暖调杏橘", color: "#f09e6e" },
+  { id: "berry", label: "微醺莓果", color: "#c2597a" },
 ];
 
 const BODY_RESHAPE_SPECS: RangeSpec<PortraitField>[] = [
@@ -167,6 +194,15 @@ const DEFAULT_LIQUIFY_STATE: LiquifyEditorState = {
   radius: 0.06,
   strength: 0.45,
   showFreezeMask: true,
+};
+const DEFAULT_DODGE_BURN_STATE: DodgeBurnEditorState = {
+  active: false,
+  mode: "dodge",
+  range: "midtones",
+  radius: 0.04,
+  feather: 0.65,
+  flow: 0.35,
+  showOverlay: true,
 };
 
 export function classifyPresetTier(preset: PresetConfig): { id: Exclude<PresetTierFilter, "all">; label: string } {
@@ -269,6 +305,10 @@ interface EditWorkbenchProps {
   onUndoFreeze?: () => void;
   onClearLiquify?: () => void;
   onClearFreeze?: () => void;
+  dodgeBurnState?: DodgeBurnEditorState;
+  onDodgeBurnState?: (patch: Partial<DodgeBurnEditorState>) => void;
+  onUndoDodgeBurn?: () => void;
+  onClearDodgeBurn?: () => void;
   acceleration?: AccelerationStatus | null;
   onOpenModelCenter?: () => void;
 }
@@ -319,6 +359,10 @@ export function EditWorkbench({
   onUndoFreeze,
   onClearLiquify,
   onClearFreeze,
+  dodgeBurnState = DEFAULT_DODGE_BURN_STATE,
+  onDodgeBurnState,
+  onUndoDodgeBurn,
+  onClearDodgeBurn,
   acceleration = null,
   onOpenModelCenter,
 }: EditWorkbenchProps) {
@@ -349,14 +393,18 @@ export function EditWorkbench({
     const next = {
       inBrushTab: gradeTab === "brushFrame",
       layerId: localEditorState.layerId,
-      repairTool: manualRepair.state.tool ?? (liquifyState.active ? "liquify" : null) ?? (cropMode ? "crop" : null),
+      repairTool:
+        manualRepair.state.tool
+        ?? (liquifyState.active ? "liquify" : null)
+        ?? (dodgeBurnState.active ? "dodge_burn" : null)
+        ?? (cropMode ? "crop" : null),
     };
     prevLocalSyncRef.current = next;
     const desired = resolveLocalBrushToolActive(prev, next, localEditorState.toolActive);
     if (desired !== undefined && desired !== localEditorState.toolActive) {
       onLocalEditorState({ toolActive: desired });
     }
-  }, [cropMode, gradeTab, liquifyState.active, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
+  }, [cropMode, dodgeBurnState.active, gradeTab, liquifyState.active, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
 
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
@@ -412,18 +460,40 @@ export function EditWorkbench({
     : bodyFaceIndices.includes(selectedFace);
   const bodyToneDisabled = !bodyToneAvailable || (previewReady && !hasBodyToneSubject);
 
-  const portraitValue = (field: PortraitField) => {
+  const portraitValue = (field: PortraitField): number => {
     if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
-      return currentFaceEdit?.overrides[field] ?? recipe.strength_overrides[field];
+      return currentFaceEdit?.overrides[field] ?? recipe.strength_overrides[field] ?? 0;
     }
-    return recipe.strength_overrides[field];
+    return recipe.strength_overrides[field] ?? 0;
   };
 
   const portraitDefault = (field: PortraitField): number => {
     if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
-      return recipe.strength_overrides[field];
+      return recipe.strength_overrides[field] ?? 0;
     }
-    return presetDefaults.strength_overrides[field];
+    return presetDefaults.strength_overrides[field] ?? 0;
+  };
+
+  const currentLipstickShade: LipstickShade =
+    (selectedFace !== null ? currentFaceEdit?.overrides.lipstick_shade : undefined)
+    ?? recipe.strength_overrides.lipstick_shade
+    ?? "bean_paste";
+
+  const currentBlushShade: BlushShade =
+    (selectedFace !== null ? currentFaceEdit?.overrides.blush_shade : undefined)
+    ?? recipe.strength_overrides.blush_shade
+    ?? "peach";
+
+  const updateShade = <K extends "lipstick_shade" | "blush_shade">(
+    field: K,
+    value: NonNullable<FaceRetouchOverrides[K]>,
+    label: string,
+  ) => {
+    if (selectedFace !== null) {
+      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+    } else {
+      onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
+    }
   };
 
   const updatePortrait = (field: PortraitField, value: number, label: string) => {
@@ -689,6 +759,92 @@ export function EditWorkbench({
                 </div>
               ))}
             </div>
+          </div>
+        </details>
+
+        {/* 手调彩妆与立体修容 */}
+        <details className="edit-details panel-section makeup-section">
+          <summary>
+            <span className="summary-title-text">手调彩妆与立体修容</span>
+            <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "保唇纹 · 贴肤"}</small>
+          </summary>
+          <div className="slider-stack">
+            <OpticalSlider
+              label="唇色增强"
+              hint="保留原唇纹与高光不糊成油漆"
+              min={0}
+              max={1}
+              defaultValue={portraitDefault("lipstick")}
+              value={portraitValue("lipstick")}
+              onChange={(val) => updatePortrait("lipstick", val, "唇色增强")}
+              onResetDefault={() => resetPortraitField("lipstick", "唇色增强")}
+            />
+            <div className="makeup-shade-row" role="group" aria-label="唇彩色系">
+              <span className="makeup-shade-label">唇彩色系</span>
+              <div className="makeup-shade-chips">
+                {LIPSTICK_SHADE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`makeup-shade-chip ${currentLipstickShade === opt.id ? "active" : ""}`}
+                    aria-pressed={currentLipstickShade === opt.id}
+                    onClick={() => updateShade("lipstick_shade", opt.id, `唇色 ${opt.label}`)}
+                  >
+                    <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <OpticalSlider
+              label="腮红提气色"
+              hint="苹果肌精准落位羽化过渡"
+              min={0}
+              max={1}
+              defaultValue={portraitDefault("blush")}
+              value={portraitValue("blush")}
+              onChange={(val) => updatePortrait("blush", val, "腮红提气色")}
+              onResetDefault={() => resetPortraitField("blush", "腮红提气色")}
+            />
+            <div className="makeup-shade-row" role="group" aria-label="腮红色系">
+              <span className="makeup-shade-label">腮红色系</span>
+              <div className="makeup-shade-chips">
+                {BLUSH_SHADE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`makeup-shade-chip ${currentBlushShade === opt.id ? "active" : ""}`}
+                    aria-pressed={currentBlushShade === opt.id}
+                    onClick={() => updateShade("blush_shade", opt.id, `腮红 ${opt.label}`)}
+                  >
+                    <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <OpticalSlider
+              label="眼影加深立体"
+              hint="仅沿上眼睑褶皱晕染，不遮睫毛与眼球"
+              min={0}
+              max={1}
+              defaultValue={portraitDefault("eyeshadow")}
+              value={portraitValue("eyeshadow")}
+              onChange={(val) => updatePortrait("eyeshadow", val, "眼影加深立体")}
+              onResetDefault={() => resetPortraitField("eyeshadow", "眼影加深立体")}
+            />
+            <OpticalSlider
+              label="立体修容 / 鼻影高光"
+              hint="柔光提亮鼻梁T区、轻压鼻侧与颧下阴影"
+              min={0}
+              max={1}
+              defaultValue={portraitDefault("contour")}
+              value={portraitValue("contour")}
+              onChange={(val) => updatePortrait("contour", val, "立体修容")}
+              onResetDefault={() => resetPortraitField("contour", "立体修容")}
+            />
           </div>
         </details>
 
@@ -1128,7 +1284,20 @@ export function EditWorkbench({
                     />
                   </>
                 )}
-                <div className="edit-subdivider">手动修复 / 克隆 / 蒙版修正</div>
+                {onDodgeBurnState && (
+                  <>
+                    <div className="edit-subdivider">中性灰加深 / 减淡画笔 (Dodge & Burn)</div>
+                    <ManualDodgeBurnControls
+                      settings={settings}
+                      state={dodgeBurnState}
+                      previewReady={previewReady}
+                      onState={onDodgeBurnState}
+                      onUndo={onUndoDodgeBurn ?? (() => undefined)}
+                      onClear={onClearDodgeBurn ?? (() => undefined)}
+                    />
+                  </>
+                )}
+                <div className="edit-subdivider">保护画笔 / 手动修复 / 克隆 / 蒙版修正</div>
                 <ManualRepairControls
                   {...manualRepair}
                   settings={settings}

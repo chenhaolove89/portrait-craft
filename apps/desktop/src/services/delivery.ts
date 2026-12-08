@@ -71,6 +71,12 @@ export function buildDeliveryPlan(
       // Never leak a mask from another composition into an unedited photo.
       recipe.adjustments = withoutManualEdits({ ...recipe.adjustments, local_adjustments: [] });
     }
+    if (fallback.watermark) {
+      recipe.watermark = structuredClone(fallback.watermark);
+    }
+    if (fallback.filename_template) {
+      recipe.filename_template = structuredClone(fallback.filename_template);
+    }
     return { input_path: image.path, recipe, rating: entry.rating, flag: entry.flag };
   });
   return { items, savedRecipes, defaultRecipes: items.length - savedRecipes };

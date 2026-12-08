@@ -15,6 +15,7 @@ interface LocalMaskCanvasProps {
   framing: Framing;
   strokes?: readonly BrushStroke[];
   opacity?: number;
+  maskColor?: string;
   brush: BrushSettings;
   active: boolean;
   showMask: boolean;
@@ -36,6 +37,7 @@ function paintStroke(
   sourceSize: [number, number],
   framing: Framing,
   opacity: number,
+  maskColor = "#f0a15c",
 ) {
   const size: [number, number] = [context.canvas.width, context.canvas.height];
   const diameter = brushDisplaySize(stroke.size, sourceSize, framing, size);
@@ -45,8 +47,8 @@ function paintStroke(
   });
   context.globalCompositeOperation = stroke.mode === "erase" ? "destination-out" : "source-over";
   context.globalAlpha = stroke.flow * opacity * 0.55;
-  context.strokeStyle = "#f0a15c";
-  context.fillStyle = "#f0a15c";
+  context.strokeStyle = maskColor;
+  context.fillStyle = maskColor;
   context.lineWidth = diameter;
   context.lineCap = "round";
   context.lineJoin = "round";
@@ -63,7 +65,7 @@ function paintStroke(
 }
 
 export function LocalMaskCanvas({
-  preview, framing, strokes, opacity = 1, brush, active, showMask, onStroke,
+  preview, framing, strokes, opacity = 1, maskColor = "#f0a15c", brush, active, showMask, onStroke,
   cloneSource, onPickSource, label = "Local mask painting canvas",
 }: LocalMaskCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -85,7 +87,7 @@ export function LocalMaskCanvas({
       const visibleStrokes = [...(strokes ?? [])];
       if (draft) visibleStrokes.push(draft);
       visibleStrokes.forEach((stroke) => paintStroke(
-        context, stroke, preview.source_size, framing, opacity,
+        context, stroke, preview.source_size, framing, opacity, maskColor,
       ));
       context.filter = "none";
       context.globalAlpha = 1;
@@ -94,7 +96,7 @@ export function LocalMaskCanvas({
     draw();
     image.addEventListener("load", draw);
     return () => image.removeEventListener("load", draw);
-  }, [draft, framing, opacity, preview.source_size, showMask, strokes]);
+  }, [draft, framing, maskColor, opacity, preview.source_size, showMask, strokes]);
 
   const locate = (event: PointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();

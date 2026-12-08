@@ -28,7 +28,12 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
+from portrait_craft.retouch.brush import exclude_protect_mask
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
+from portrait_craft.retouch.dodge_burn import (
+    apply_manual_dodge_burn,
+    merge_manual_offset_into_psd_gray,
+)
 from portrait_craft.retouch.engine import (
     LocalRetouchEngine,
     MaskPreview,
@@ -37,6 +42,7 @@ from portrait_craft.retouch.engine import (
     face_crop_bounds,
 )
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
+from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
 from portrait_craft.retouch.pose import (
@@ -145,8 +151,7 @@ def _geometry_requested(preset: PresetConfig) -> bool:
         for edit in preset.face_edits
     ]
     return any(
-        strengths.allow_face_reshape
-        and (strengths.eye_size or strengths.nose_width or strengths.mouth_width or strengths.jaw_slim)
+        strengths.allow_face_reshape and face_geometry_strength(strengths) > 0
         for strengths in [preset.strengths, *overrides]
     )
 
@@ -280,7 +285,7 @@ class LocalComputeProvider(ComputeProvider):
         *,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
     ) -> tuple[Image.Image, list[LayerPlan]]:
-        if _skin_layers_requested(preset):
+        if _skin_layers_requested(preset) or bool(preset.adjustments.dodge_burn_strokes):
             rendered, layers = self.retouch_precision(
                 WorkingImage.from_image(image),
                 preset,
@@ -386,6 +391,12 @@ class LocalComputeProvider(ComputeProvider):
                 crop = source[region].astype(np.float32) / 255.0
             crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
             working_mask = build_accessory_guards(crop_u8, local_landmarks, mask).working_skin_mask
+            working_mask = exclude_protect_mask(
+                working_mask,
+                preset.adjustments.mask_corrections.protect,
+                (full_w, full_h),
+                origin,
+            )
             eff_strength = strength * strength_limit
             if capture_gray_canvas is not None and in_roi:
                 gray_crops.append(((left, top, right, bottom), working_mask, eff_strength))
@@ -606,6 +617,37 @@ class LocalComputeProvider(ComputeProvider):
         if roi_bounds is not None and active_roi is None:
             rx0, ry0, rx1, ry1 = roi_bounds
             composited = WorkingImage(np.ascontiguousarray(composited.rgb[ry0:ry1, rx0:rx1]))
+        if preset.adjustments.dodge_burn_strokes:
+            db_origin = (roi_bounds[0], roi_bounds[1]) if roi_bounds is not None else (0, 0)
+            db_rgb, manual_offset = apply_manual_dodge_burn(
+                composited.rgb,
+                preset.adjustments.dodge_burn_strokes,
+                full_size=image.size,
+                origin=db_origin,
+            )
+            if manual_offset is not None:
+                composited = WorkingImage(db_rgb)
+                if capture_gray_canvas is not None and roi_bounds is None:
+                    existing_gray = capture_gray_canvas[-1] if capture_gray_canvas else None
+                    merged_gray = merge_manual_offset_into_psd_gray(existing_gray, manual_offset)
+                    if capture_gray_canvas:
+                        capture_gray_canvas[-1] = merged_gray
+                    else:
+                        capture_gray_canvas.append(merged_gray)
+                layers = [
+                    *layers,
+                    LayerPlan(
+                        name="Manual Neutral Gray Dodge & Burn",
+                        kind="dodge_burn",
+                        blend_mode="Soft Light",
+                        opacity=1.0,
+                        visible=True,
+                        notes=(
+                            f"{len(preset.adjustments.dodge_burn_strokes)} manual soft-light "
+                            "dodge/burn strokes composited at native pixel precision"
+                        ),
+                    ),
+                ]
         return composited, layers
 
     def _apply_roi_face_geometry(
@@ -636,12 +678,7 @@ class LocalComputeProvider(ComputeProvider):
                     strengths = strengths.model_copy(update=local_overrides.model_dump(exclude_none=True))
                 if not strengths.allow_face_reshape:
                     continue
-                if not (
-                    strengths.eye_size
-                    or strengths.nose_width
-                    or strengths.mouth_width
-                    or strengths.jaw_slim
-                ):
+                if face_geometry_strength(strengths) <= 0:
                     continue
                 cx0, cy0, cx1, cy1 = face_crop_bounds(face, cleaned_arr.shape)
                 if cx1 <= cx0 or cy1 <= cy0 or not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):

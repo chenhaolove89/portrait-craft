@@ -62,6 +62,7 @@ from portrait_craft.core.precision import (
 from portrait_craft.core.presets import get_preset
 from portrait_craft.core.presets import list_presets as core_list_presets
 from portrait_craft.core.security import PathGuard, PathSecurityError, is_network_or_device_path
+from portrait_craft.core.watermark import apply_watermark, validate_watermark_settings
 from portrait_craft.retouch.adjustments import (
     apply_adjustments,
     apply_adjustments_float,
@@ -84,6 +85,7 @@ from portrait_craft.retouch.color_match import (
 )
 from portrait_craft.retouch.engine import MaskPreview, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.identity import (
     cluster_session_identities,
     extract_photo_identities,
@@ -367,7 +369,12 @@ def _clothing_preview_mask(matte: NDArray[np.float32], frame: Frame) -> Image.Im
 def _portrait_preview_mask(mask: MaskPreview, frame: Frame) -> Image.Image:
     target, pixels = mask
     alpha = frame.apply(Image.fromarray(pixels)).point(lambda value: round(value * 0.6))
-    color = (240, 161, 92) if target == "skin" else (87, 190, 245)
+    if target == "protect":
+        color = (72, 212, 138)
+    elif target == "skin":
+        color = (240, 161, 92)
+    else:
+        color = (87, 190, 245)
     overlay = Image.new("RGBA", alpha.size, color)
     overlay.putalpha(alpha)
     return overlay
@@ -579,9 +586,7 @@ def _geometry_is_active(preset: PresetConfig) -> bool:
         ),
     ]
     for s in strengths_list:
-        if s.allow_face_reshape and (
-            s.eye_size != 0 or s.nose_width != 0 or s.mouth_width != 0 or s.jaw_slim != 0
-        ):
+        if s.allow_face_reshape and face_geometry_strength(s) > 0:
             return True
         if s.allow_body_reshape and (
             s.head_scale != 0
@@ -606,6 +611,12 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
             edit.overrides.nose_width,
             edit.overrides.mouth_width,
             edit.overrides.jaw_slim,
+            edit.overrides.cheekbone_slim,
+            edit.overrides.chin_length,
+            edit.overrides.face_scale,
+            edit.overrides.smile_lift,
+            edit.overrides.hairline_height,
+            edit.overrides.eye_distance,
             edit.overrides.head_scale,
             edit.overrides.shoulder_width,
             edit.overrides.waist_slim,
@@ -633,6 +644,12 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         s.nose_width,
         s.mouth_width,
         s.jaw_slim,
+        s.cheekbone_slim,
+        s.chin_length,
+        s.face_scale,
+        s.smile_lift,
+        s.hairline_height,
+        s.eye_distance,
         s.head_scale,
         s.shoulder_width,
         s.waist_slim,
@@ -916,8 +933,9 @@ class RetouchPipeline:
             raise ValueError("The selected LUT is not installed; import it or choose None.") from exc
 
     def validate_export_preset(self, preset: PresetConfig) -> None:
-        """Validate local LUT assets and depth/format compatibility before starting a job."""
+        """Validate local LUT assets, watermark logo path, and depth/format compatibility."""
         self._selected_lut(preset)
+        validate_watermark_settings(preset.watermark, self.path_guard)
         if preset.export_format == "jpg" and preset.export_bit_depth != 8:
             raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
 
@@ -1397,6 +1415,10 @@ class RetouchPipeline:
             tuple((e.face_index, e.overrides.model_dump_json()) for e in preset.face_edits),
             preset.adjustments.facial_details.model_dump_json(),
             preset.adjustments.mask_corrections.model_dump_json(),
+            tuple(
+                (st.mode, st.radius, st.feather, st.flow, st.range, tuple(st.points))
+                for st in preset.adjustments.dodge_burn_strokes
+            ),
             tuple((st.mode, st.radius, st.strength, tuple(st.points)) for st in preset.adjustments.liquify_strokes),
             tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in preset.adjustments.liquify_freeze_strokes),
         )
@@ -2071,13 +2093,17 @@ class RetouchPipeline:
         color_match: PreparedColorMatch | None = None,
         *,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
+        output_stem_override: str | None = None,
     ) -> ImageTaskResult:
         """Process one portrait image safely without altering the original file."""
         started = time.perf_counter()
         provider = self.compute_registry.get(compute_mode)
         corrections = preset.adjustments.mask_corrections
-        if not isinstance(provider, LocalComputeProvider) and (corrections.skin or corrections.hairline):
+        if not isinstance(provider, LocalComputeProvider) and (
+            corrections.skin or corrections.hairline or corrections.protect
+        ):
             raise ValueError("Portrait mask corrections require Local compute.")
+        validated_logo = validate_watermark_settings(preset.watermark, self.path_guard)
         warnings: list[str] = []
 
         work_dir = output_dir / "_work"
@@ -2188,9 +2214,15 @@ class RetouchPipeline:
                 )
             )
         export_image = framed_export.resized(preset.export_max_edge)
+        if preset.watermark.enabled:
+            export_image = apply_watermark(
+                export_image,
+                preset.watermark,
+                logo_path=validated_logo,
+            )
 
         # Stage 5: Export, Before/After Proof, and PhotoCraft Layered PSD assembly
-        stem = source_path.stem
+        stem = output_stem_override or source_path.stem
         ext = preset.export_format.lower()
         if ext == "jpg" and preset.export_bit_depth != 8:
             raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")

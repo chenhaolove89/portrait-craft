@@ -6,9 +6,52 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from portrait_craft.core.edit_settings import EditSettings, PortraitMask
+
+LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
+BlushShade = Literal["peach", "rose", "apricot", "berry"]
+WatermarkPosition = Literal[
+    "top_left",
+    "top_center",
+    "top_right",
+    "middle_left",
+    "center",
+    "middle_right",
+    "bottom_left",
+    "bottom_center",
+    "bottom_right",
+    "tile",
+]
+
+
+class WatermarkSettings(BaseModel):
+    """Non-destructive export watermark configuration (text or local transparent PNG logo)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    kind: Literal["text", "logo"] = "text"
+    text: str = Field(default="© PortraitCraft Studio", max_length=120)
+    logo_path: str | None = Field(default=None, max_length=4096)
+    font_scale: float = Field(default=0.036, ge=0.01, le=0.18, allow_inf_nan=False)
+    color: str = Field(default="#FFFFFF", pattern=r"^#[0-9A-Fa-f]{6}$")
+    opacity: float = Field(default=0.45, ge=0.0, le=1.0, allow_inf_nan=False)
+    position: WatermarkPosition = "bottom_right"
+    margin_ratio: float = Field(default=0.04, ge=0.0, le=0.25, allow_inf_nan=False)
+    rotation: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
+
+
+class FilenameTemplate(BaseModel):
+    """Composable batch delivery filename template with strict path sanitization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    pattern: str = Field(default="{orig}", min_length=1, max_length=160)
+    seq_start: int = Field(default=1, ge=0, le=999999)
+    date_str: str | None = Field(default=None, pattern=r"^\d{8}$")
 
 
 class ComputeMode(StrEnum):
@@ -47,6 +90,18 @@ class RetouchStrengths(BaseModel):
     nose_width: float = Field(default=0.0, ge=-1.0, le=1.0)
     mouth_width: float = Field(default=0.0, ge=-1.0, le=1.0)
     jaw_slim: float = Field(default=0.0, ge=0.0, le=1.0)
+    cheekbone_slim: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    chin_length: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    face_scale: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    smile_lift: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    hairline_height: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    eye_distance: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    lipstick: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    lipstick_shade: LipstickShade = "bean_paste"
+    blush: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    blush_shade: BlushShade = "peach"
+    eyeshadow: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    contour: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_smoothing: float = Field(default=0.0, ge=0.0, le=1.0)
     body_skin_evenness: float = Field(default=0.0, ge=0.0, le=1.0)
     underarm_cleanup: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -88,6 +143,18 @@ class FaceRetouchOverrides(BaseModel):
     nose_width: float | None = Field(default=None, ge=-1.0, le=1.0)
     mouth_width: float | None = Field(default=None, ge=-1.0, le=1.0)
     jaw_slim: float | None = Field(default=None, ge=0.0, le=1.0)
+    cheekbone_slim: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    chin_length: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    face_scale: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    smile_lift: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    hairline_height: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    eye_distance: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    lipstick: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    lipstick_shade: LipstickShade | None = None
+    blush: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    blush_shade: BlushShade | None = None
+    eyeshadow: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    contour: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
     body_skin_evenness: float | None = Field(default=None, ge=0.0, le=1.0)
     underarm_cleanup: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -126,6 +193,8 @@ class PresetConfig(BaseModel):
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
     create_proof: bool = True
+    watermark: WatermarkSettings = Field(default_factory=WatermarkSettings)
+    filename_template: FilenameTemplate = Field(default_factory=FilenameTemplate)
     recommended_compute: ComputeMode = ComputeMode.LOCAL
 
 
@@ -163,7 +232,7 @@ class EditRecipe(BaseModel):
     """Portable editing parameters used by the desktop and command line."""
 
     preset: str = "natural_family"
-    strength_overrides: dict[str, float | bool] = Field(default_factory=dict)
+    strength_overrides: dict[str, float | bool | str] = Field(default_factory=dict)
     adjustments: EditSettings | None = None
     face_edits: list[FaceEdit] = Field(default_factory=list, max_length=32)
 
@@ -262,6 +331,8 @@ class ExportRecipe(EditRecipe):
     create_psd: bool = True
     create_proof: bool = True
     color_match: ColorMatchSettings | None = None
+    watermark: WatermarkSettings = Field(default_factory=WatermarkSettings)
+    filename_template: FilenameTemplate = Field(default_factory=FilenameTemplate)
 
 
 class BatchRequest(ExportRecipe):

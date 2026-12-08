@@ -117,3 +117,33 @@ def correct_mask(
     alpha = mask.astype(np.float32) / 255.0
     paint_mask(alpha, strokes, size, origin)
     return np.rint(alpha * 255).astype(np.uint8)
+
+
+def render_protect_mask(
+    strokes: list[BrushStroke],
+    size: tuple[int, int],
+    region_shape: tuple[int, int],
+    origin: tuple[int, int] = (0, 0),
+) -> FloatMask:
+    """Render an AI-immunity protection mask in [0, 1] over the requested region."""
+    mask = np.zeros(region_shape, dtype=np.float32)
+    if not strokes:
+        return mask
+    paint_mask(mask, strokes, size, origin)
+    return np.clip(mask, 0.0, 1.0)
+
+
+def exclude_protect_mask(
+    mask: NDArray[np.uint8],
+    strokes: list[BrushStroke],
+    size: tuple[int, int],
+    origin: tuple[int, int] = (0, 0),
+) -> NDArray[np.uint8]:
+    """Softly exclude manually protected areas (dimples, moles, stickers, makeup) from a working mask."""
+    if not strokes:
+        return mask
+    protect = render_protect_mask(strokes, size, mask.shape[:2], origin)
+    if not np.any(protect > 1e-4):
+        return mask
+    attenuated = mask.astype(np.float32) * (1.0 - protect)
+    return np.rint(np.clip(attenuated, 0.0, 255.0)).astype(np.uint8)

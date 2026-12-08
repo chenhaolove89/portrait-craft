@@ -31,6 +31,8 @@ import {
   getGlassMaterialOption,
 } from "../services/glassMaterial";
 import type { GlassMaterialMode } from "../services/glassMaterial";
+import type { FilenamePreviewInput } from "../services/deliveryNaming";
+import { DeliveryWatermarkNamingCard } from "./DeliveryWatermarkNamingCard";
 import { ExportSettings } from "./EditWorkbench";
 import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
@@ -745,6 +747,7 @@ interface DeliveryInspectorProps {
   onComputeMode: (mode: ComputeMode) => void;
   recipe: WorkbenchRecipe;
   onRecipe: (recipe: WorkbenchRecipe, label?: string) => void;
+  previewItems?: readonly FilenamePreviewInput[];
   sessionToneConsistency?: boolean;
   onSessionToneConsistency?: (enabled: boolean) => void;
   canRunBatch: boolean;
@@ -755,6 +758,7 @@ interface DeliveryInspectorProps {
 
 export function DeliveryInspector({
   outputDir, onOutputDir, computeMode, onComputeMode, recipe, onRecipe,
+  previewItems = [],
   sessionToneConsistency = false, onSessionToneConsistency,
   canRunBatch, isSubmitting, onRunBatch, onNotice,
 }: DeliveryInspectorProps) {
@@ -768,6 +772,13 @@ export function DeliveryInspector({
           onChange={onOutputDir} onNotice={onNotice} />
         <ExportSettings recipe={recipe} onChange={onRecipe} />
       </section>
+
+      <DeliveryWatermarkNamingCard
+        recipe={recipe}
+        onRecipe={onRecipe}
+        previewItems={previewItems}
+        onNotice={onNotice}
+      />
 
       <details className="panel-section inspector-details" open>
         <summary>算力与批量处理</summary>
