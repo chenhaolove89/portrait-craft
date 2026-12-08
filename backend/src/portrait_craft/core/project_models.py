@@ -12,6 +12,7 @@ from portrait_craft.core.models import ComputeMode, ExportRecipe
 PROJECT_ID_PATTERN = r"^[a-f0-9]{16}$"
 VERSION_ID_PATTERN = r"^[a-f0-9]{16}$"
 CullFlag = Literal["none", "keep", "reject"]
+CullColorLabel = Literal["none", "red", "yellow", "green", "blue", "purple"]
 
 
 class ProjectImageRequest(BaseModel):
@@ -21,6 +22,7 @@ class ProjectImageRequest(BaseModel):
     recipe: ExportRecipe = Field(default_factory=ExportRecipe)
     rating: int = Field(default=0, ge=0, le=5)
     flag: CullFlag = "none"
+    color_label: CullColorLabel = "none"
     comment: str = Field(default="", max_length=2000)
 
 

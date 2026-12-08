@@ -73,11 +73,17 @@ def _adobe_rgb_to_srgb(image: Image.Image) -> Image.Image:
     return Image.fromarray(np.rint(encoded * 255).astype(np.uint8))
 
 
-def read_srgb(path: Path) -> Image.Image:
-    """Apply the embedded profile, or the Adobe RGB encoding declared by DCF R03."""
-    opened = _open_with_fallback(path)
+def _convert_opened_to_srgb(opened: Image.Image) -> Image.Image:
+    icc = opened.info.get("icc_profile")
+    interop_r03 = False
+    if not icc:
+        try:
+            interop = opened.getexif().get_ifd(ExifTags.IFD.Interop)
+            interop_r03 = interop.get(1) == "R03"
+        except Exception:
+            pass
     image = ImageOps.exif_transpose(opened)
-    if icc := image.info.get("icc_profile"):
+    if icc:
         try:
             source_profile = ImageCms.ImageCmsProfile(BytesIO(icc))
             source = (
@@ -95,10 +101,26 @@ def read_srgb(path: Path) -> Image.Image:
             return image.convert("RGB")
 
     rgb = image.convert("RGB")
-    try:
-        interop = image.getexif().get_ifd(ExifTags.IFD.Interop)
-        if interop.get(1) == "R03":
-            return _adobe_rgb_to_srgb(rgb)
-    except Exception:
-        pass
+    if interop_r03:
+        return _adobe_rgb_to_srgb(rgb)
     return rgb
+
+
+def read_srgb(path: Path) -> Image.Image:
+    """Apply the embedded profile, or the Adobe RGB encoding declared by DCF R03."""
+    return _convert_opened_to_srgb(_open_with_fallback(path))
+
+
+def read_srgb_thumbnail(path: Path, max_edge: int) -> Image.Image:
+    """Decode an sRGB thumbnail quickly using DCT draft scaling for JPEG/MPO sources."""
+    ensure_heif_registered()
+    if max_edge <= 1200 and path.suffix.lower() in {".jpg", ".jpeg"}:
+        try:
+            with Image.open(path) as opened:
+                if (opened.format or "").upper() in {"JPEG", "MPO"}:
+                    opened.draft("RGB", (max_edge * 2, max_edge * 2))
+                    opened.load()
+                    return _convert_opened_to_srgb(opened.copy())
+        except Exception:
+            pass
+    return read_srgb(path)

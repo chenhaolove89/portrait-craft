@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractShortcutContext, resolveEditorKeyDown } from "./shortcuts";
+import { extractShortcutContext, resolveEditorKeyDown, resolveLibraryKeyDown } from "./shortcuts";
 
 describe("retoucher keyboard shortcuts", () => {
   it("resolves canvas zoom, navigation, hold-compare, pan, and help shortcuts in edit mode", () => {
@@ -82,5 +82,19 @@ describe("retoucher keyboard shortcuts", () => {
     const canvasCtx = extractShortcutContext({ tagName: "DIV" } as unknown as EventTarget, false, "edit");
     expect(resolveEditorKeyDown(leftKey, canvasCtx)).toEqual({ type: "navigate", delta: -1 });
     expect(resolveEditorKeyDown(rightKey, canvasCtx)).toEqual({ type: "navigate", delta: 1 });
+  });
+
+  it("resolves P/X/U/1-5 and Arrow navigation shortcuts in library culling mode", () => {
+    const libCtx = extractShortcutContext({ tagName: "DIV" } as unknown as EventTarget, false, "library");
+    expect(resolveLibraryKeyDown({ key: "p", code: "KeyP", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "flag", flag: "keep" });
+    expect(resolveLibraryKeyDown({ key: "X", code: "KeyX", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "flag", flag: "reject" });
+    expect(resolveLibraryKeyDown({ key: "u", code: "KeyU", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "flag", flag: "none" });
+    expect(resolveLibraryKeyDown({ key: "5", code: "Digit5", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "rating", rating: 5 });
+    expect(resolveLibraryKeyDown({ key: "6", code: "Digit6", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "color_label", colorLabel: "red" });
+    expect(resolveLibraryKeyDown({ key: "0", code: "Digit0", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "color_label", colorLabel: "purple" });
+    expect(resolveLibraryKeyDown({ key: "ArrowRight", code: "ArrowRight", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, libCtx)).toEqual({ type: "navigate", delta: 1 });
+
+    const typingCtx = { isEditingText: true, isRangeSlider: false, hasModalOpen: false, mode: "library" as const };
+    expect(resolveLibraryKeyDown({ key: "p", code: "KeyP", ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, repeat: false }, typingCtx)).toBeNull();
   });
 });

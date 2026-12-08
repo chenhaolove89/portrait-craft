@@ -1,9 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BurstGroup, PhotoCullAnalysis } from "../types/api";
 import {
+  applyAiDecisions,
+  buildEffectiveCullView,
+  EMPTY_MANUAL_OVERRIDES,
   filterLibrary,
   getCulling,
   loadCulling,
+  mergePathsIntoBurstGroup,
+  resolveBurstCompareCandidates,
+  restoreCullingSnapshot,
+  splitPathFromBurstGroup,
   storeCulling,
+  toCullingDecisionSnapshots,
   updateCulling,
 } from "./culling";
 
@@ -70,5 +79,182 @@ describe("photo culling", () => {
     expect(loadCulling()).toEqual({ valid: { rating: 5, flag: "reject", updated_at: "now" } });
     localStorage.setItem("portrait-craft.culling.v1", "not-json");
     expect(loadCulling()).toEqual({});
+  });
+
+  it("filters AI smart-cull flags, resolves compare candidates, and restores apply snapshots", () => {
+    const mkAnalysis = (
+      path: string,
+      overrides: Partial<PhotoCullAnalysis>,
+    ): PhotoCullAnalysis => ({
+      path,
+      filename: path.split("\\").pop() ?? path,
+      is_raw: false,
+      width: 1200,
+      height: 800,
+      captured_at: null,
+      overall_score: 85,
+      eye_open_score: 92,
+      focus_score: 88,
+      expression_score: 76,
+      exposure_composition_score: 90,
+      face_count: 1,
+      closed_eye_faces: [],
+      blurry_eye_faces: [],
+      awkward_mouth_faces: [],
+      has_closed_eye: false,
+      has_blurry_eye: false,
+      has_awkward_mouth: false,
+      burst_group_id: "burst_1",
+      burst_rank: 1,
+      burst_role: "recommended_best",
+      recommended_flag: "keep",
+      recommended_rating: 5,
+      recommendation_reason: "最佳",
+      tags: ["全员睁眼"],
+      faces: [],
+      cached: false,
+      duration_ms: 10,
+      ...overrides,
+    });
+
+    const aiByPath: Record<string, PhotoCullAnalysis> = {
+      [first]: mkAnalysis(first, { burst_rank: 1, burst_role: "recommended_best", recommended_flag: "keep" }),
+      [second]: mkAnalysis(second, {
+        burst_rank: 2,
+        burst_role: "reject_candidate",
+        recommended_flag: "reject",
+        has_closed_eye: true,
+        closed_eye_faces: [0],
+      }),
+      [third]: mkAnalysis(third, {
+        burst_group_id: "burst_2",
+        burst_rank: 1,
+        burst_role: "reject_candidate",
+        recommended_flag: "reject",
+        has_blurry_eye: true,
+        blurry_eye_faces: [0],
+      }),
+    };
+    const groups: BurstGroup[] = [
+      {
+        group_id: "burst_1",
+        label: "连拍组 #1",
+        photo_paths: [first, second],
+        best_path: first,
+        backup_paths: [],
+        reject_paths: [second],
+        reason: "组内最佳",
+        avg_score: 70,
+        is_burst: true,
+      },
+    ];
+
+    expect(filterLibrary(images, {}, "ai_keep", aiByPath)).toEqual([{ path: first }]);
+    expect(filterLibrary(images, {}, "ai_closed_eye", aiByPath)).toEqual([{ path: second }]);
+    expect(filterLibrary(images, {}, "ai_blurry", aiByPath)).toEqual([{ path: third }]);
+    expect(filterLibrary(images, {}, "ai_reject", aiByPath)).toEqual([{ path: second }, { path: third }]);
+
+    expect(resolveBurstCompareCandidates(images, second, groups, aiByPath, 4)).toEqual([
+      { path: first },
+      { path: second },
+    ]);
+
+    const initial = updateCulling({}, first, { rating: 3, flag: "none" });
+    const prevSnapshot = toCullingDecisionSnapshots(initial, [first, second]);
+    const applied = applyAiDecisions(initial, {
+      [first]: { flag: "keep", rating: 5 },
+      [second]: { flag: "reject", rating: 1 },
+    });
+    expect(getCulling(applied, first)).toMatchObject({ flag: "keep", rating: 5 });
+    expect(getCulling(applied, second)).toMatchObject({ flag: "reject", rating: 1 });
+
+    const undone = restoreCullingSnapshot(applied, prevSnapshot);
+    expect(getCulling(undone, first)).toMatchObject({ flag: "none", rating: 3 });
+    expect(getCulling(undone, second)).toMatchObject({ flag: "none", rating: 0 });
+  });
+
+  it("supports full manual takeover: color labels, forced best override, dismiss AI tags, merge and split bursts", () => {
+    let state = updateCulling({}, first, { color_label: "red" }, "2026-12-07T00:00:00.000Z");
+    state = updateCulling(state, second, { color_label: "purple" }, "2026-12-07T00:00:00.000Z");
+    expect(filterLibrary(images, state, "color_red")).toEqual([{ path: first }]);
+    expect(filterLibrary(images, state, "color_purple")).toEqual([{ path: second }]);
+
+    storeCulling(state);
+    expect(loadCulling()[first].color_label).toBe("red");
+    const cleared = updateCulling(state, first, { color_label: "none" });
+    expect(cleared[first]).toBeUndefined();
+
+    const baseGroups: BurstGroup[] = [
+      {
+        group_id: "burst_1",
+        label: "连拍组 #1",
+        photo_paths: [first, second],
+        best_path: first,
+        backup_paths: [second],
+        reject_paths: [],
+        reason: "AI 冠军",
+        avg_score: 82,
+        is_burst: true,
+      },
+      {
+        group_id: "burst_2",
+        label: "单拍 #2",
+        photo_paths: [third],
+        best_path: third,
+        backup_paths: [],
+        reject_paths: [],
+        reason: "单拍",
+        avg_score: 75,
+        is_burst: false,
+      },
+    ];
+    const baseAi: Record<string, PhotoCullAnalysis> = {
+      [first]: {
+        path: first, filename: "first.jpg", is_raw: false, width: 1000, height: 800, captured_at: null,
+        overall_score: 88, eye_open_score: 95, focus_score: 88, expression_score: 80, exposure_composition_score: 90,
+        face_count: 1, closed_eye_faces: [], blurry_eye_faces: [], awkward_mouth_faces: [],
+        has_closed_eye: false, has_blurry_eye: false, has_awkward_mouth: false,
+        burst_group_id: "burst_1", burst_rank: 1, burst_role: "recommended_best",
+        recommended_flag: "keep", recommended_rating: 5, recommendation_reason: "AI",
+        tags: ["全员睁眼"], faces: [], cached: false, duration_ms: 5,
+      },
+      [second]: {
+        path: second, filename: "second.arw", is_raw: true, width: 1000, height: 800, captured_at: null,
+        overall_score: 48, eye_open_score: 12, focus_score: 80, expression_score: 70, exposure_composition_score: 90,
+        face_count: 1, closed_eye_faces: [0], blurry_eye_faces: [], awkward_mouth_faces: [],
+        has_closed_eye: true, has_blurry_eye: false, has_awkward_mouth: false,
+        burst_group_id: "burst_1", burst_rank: 2, burst_role: "reject_candidate",
+        recommended_flag: "reject", recommended_rating: 1, recommendation_reason: "闭眼",
+        tags: ["人物1闭眼"], faces: [], cached: false, duration_ms: 5,
+      },
+    };
+
+    const libImgs = [
+      { path: first, filename: "first.jpg" },
+      { path: second, filename: "second.arw" },
+      { path: third, filename: "third.png" },
+    ];
+
+    // Manual override: force second as best & dismiss AI warnings on second
+    const overridden = buildEffectiveCullView(libImgs, baseGroups, baseAi, {
+      ...EMPTY_MANUAL_OVERRIDES,
+      forcedBestByGroup: { burst_1: second },
+      dismissedAiPaths: { [second]: true },
+    });
+    expect(overridden.groups[0].best_path).toBe(second);
+    expect(overridden.aiByPath[second].burst_role).toBe("recommended_best");
+    expect(overridden.aiByPath[second].has_closed_eye).toBe(false);
+    expect(overridden.manualBestPaths.has(second)).toBe(true);
+    expect(overridden.dismissedPaths.has(second)).toBe(true);
+    expect(overridden.aiByPath[first].burst_role).toBe("backup");
+
+    // Manual merge [second, third] into one burst group, then split third out
+    const merged = mergePathsIntoBurstGroup(libImgs, baseGroups, baseAi, new Set([second, third]));
+    const customBurst = merged.find((g) => g.photo_paths.length === 2);
+    expect(customBurst?.photo_paths).toEqual([second, third]);
+    expect(merged.some((g) => g.photo_paths.length === 1 && g.photo_paths[0] === first)).toBe(true);
+
+    const split = splitPathFromBurstGroup(libImgs, merged, baseAi, third);
+    expect(split.every((g) => g.photo_paths.length === 1)).toBe(true);
   });
 });

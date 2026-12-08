@@ -20,6 +20,8 @@ import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import type { LocalEditorState } from "./components/LocalBrushControls";
 import {
+  analyzeCulling,
+  applyCullingStrategy,
   connectJobWebSocket,
   connectTetherWebSocket,
   fetchHealth,
@@ -38,9 +40,22 @@ import {
   stopTetherSession,
   verifyDelivery,
 } from "./services/client";
-import { filterLibrary, getCulling, loadCulling, storeCulling, updateCulling } from "./services/culling";
+import {
+  applyAiDecisions,
+  buildEffectiveCullView,
+  EMPTY_MANUAL_OVERRIDES,
+  filterLibrary,
+  getCulling,
+  loadCulling,
+  mergePathsIntoBurstGroup,
+  restoreCullingSnapshot,
+  splitPathFromBurstGroup,
+  storeCulling,
+  toCullingDecisionSnapshots,
+  updateCulling,
+} from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
-import type { CullFilter, CullingPatch } from "./services/culling";
+import type { CullFilter, CullingPatch, LibraryViewMode, ManualCullOverrides } from "./services/culling";
 import { buildBatchPayload, chunkDeliveryItems, findDuplicateOutputStem } from "./services/delivery";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
@@ -52,7 +67,11 @@ import { fromPreset } from "./services/recipes";
 import { updateLocalLayer } from "./services/local";
 import { hasManualEdits, maskForTool, withoutManualEdits } from "./services/manualRepair";
 import type { RepairEditorState } from "./services/manualRepair";
-import { extractShortcutContext, resolveEditorKeyDown } from "./services/shortcuts";
+import {
+  extractShortcutContext,
+  resolveEditorKeyDown,
+  resolveLibraryKeyDown,
+} from "./services/shortcuts";
 import { isPreviewMaskPending, mergeRoiPreviewMetadata } from "./services/viewport";
 import type { ZoomMode } from "./services/viewport";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
@@ -70,6 +89,9 @@ import type {
   BatchJobStatus,
   BrushStroke,
   ComputeMode,
+  CullAnalyzeReport,
+  CullingDecisionSnapshot,
+  CullStrategy,
   DeliveryItem,
   DeliveryVerification,
   EditPreview,
@@ -79,6 +101,7 @@ import type {
   FolderInspection,
   HealthReport,
   Framing,
+  PhotoCullAnalysis,
   PresetConfig,
   PreviewCropRect,
   RetouchStrengths,
@@ -423,6 +446,18 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
   const [culling, setCulling] = useState(loadCulling);
   const [cullFilter, setCullFilter] = useState<CullFilter>("all");
+  const [libraryViewMode, setLibraryViewMode] = useState<LibraryViewMode>("burst");
+  const [cullReport, setCullReport] = useState<CullAnalyzeReport | null>(null);
+  const [aiAnalyzing, setAiAnalyzing] = useState(false);
+  const [aiProgress, setAiProgress] = useState<{
+    completed: number;
+    total: number;
+    currentFile: string | null;
+  } | null>(null);
+  const [aiStrategy, setAiStrategy] = useState<CullStrategy>("best_per_burst");
+  const [aiUndoSnapshot, setAiUndoSnapshot] = useState<Record<string, CullingDecisionSnapshot> | null>(null);
+  const [manualOverrides, setManualOverrides] = useState<ManualCullOverrides>(EMPTY_MANUAL_OVERRIDES);
+  const cullAbortRef = useRef<AbortController | null>(null);
   const [selection, setSelection] = useState<PhotoSelection | null>(null);
   const [syncScope, setSyncScope] = useState<{ sourcePath: string; targets: string[] } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -486,7 +521,32 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const cullingPersistenceErrorShown = useRef(false);
   const previewSource = previewPath;
   const images = inspection?.images;
-  const filmstrip = useMemo(() => filterLibrary(images ?? [], culling, cullFilter), [images, culling, cullFilter]);
+  const rawAiByPath = useMemo(() => {
+    const map: Record<string, PhotoCullAnalysis> = {};
+    for (const item of cullReport?.photos ?? []) {
+      map[item.path] = item;
+    }
+    return map;
+  }, [cullReport]);
+  const {
+    groups: effectiveGroups,
+    aiByPath,
+    manualBestPaths,
+    dismissedPaths: dismissedAiPaths,
+  } = useMemo(
+    () =>
+      buildEffectiveCullView(
+        images ?? [],
+        cullReport?.groups ?? [],
+        rawAiByPath,
+        manualOverrides,
+      ),
+    [images, cullReport, rawAiByPath, manualOverrides],
+  );
+  const filmstrip = useMemo(
+    () => filterLibrary(images ?? [], culling, cullFilter, aiByPath),
+    [images, culling, cullFilter, aiByPath],
+  );
   const visiblePaths = useMemo(() => filmstrip.map((image) => image.path), [filmstrip]);
   const selectedPaths = useMemo(() => {
     const picked = new Set(selection?.paths ?? [previewSource]);
@@ -733,6 +793,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setImportedPaths([]);
       setInspection(res);
       setCullFilter("all");
+      cullAbortRef.current?.abort();
+      setCullReport(null);
+      setAiUndoSnapshot(null);
+      setManualOverrides(EMPTY_MANUAL_OVERRIDES);
       setSelection(null);
       setSyncScope(null);
       const preserveRestored = restoredPreviewPending.current;
@@ -770,6 +834,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setImportedPaths(cleaned);
       setInspection(res);
       setCullFilter("all");
+      cullAbortRef.current?.abort();
+      setCullReport(null);
+      setAiUndoSnapshot(null);
+      setManualOverrides(EMPTY_MANUAL_OVERRIDES);
       setSelection(null);
       setSyncScope(null);
       const preserveRestored = Boolean(options?.restoring) && restoredPreviewPending.current;
@@ -861,6 +929,136 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setCulling((current) => updateCulling(current, path, patch));
   }, []);
 
+  const handleRunAiCull = useCallback(async () => {
+    if (!images?.length || aiAnalyzing) return;
+    cullAbortRef.current?.abort();
+    const controller = new AbortController();
+    cullAbortRef.current = controller;
+    setAiAnalyzing(true);
+    setAiProgress({ completed: 0, total: images.length, currentFile: images[0]?.filename ?? null });
+    setEditorFeedback(null);
+    try {
+      const report = await analyzeCulling({
+        paths: images.map((img) => img.path),
+        signal: controller.signal,
+        onProgress: (progress) => setAiProgress(progress),
+      });
+      if (controller.signal.aborted) return;
+      setCullReport(report);
+      setManualOverrides(EMPTY_MANUAL_OVERRIDES);
+      setLibraryViewMode((currentMode) => (currentMode === "grid" ? "burst" : currentMode));
+      const bestChampion = report.photos.find((item) => item.burst_role === "recommended_best");
+      if ((!previewSource || !report.photos.some((p) => p.path === previewSource)) && bestChampion) {
+        setPreviewPath(bestChampion.path);
+      }
+      setEditorFeedback(
+        `AI 智能选片完成：共 ${report.summary.total_photos} 张分 ${report.summary.burst_groups} 组`
+        + `，建议留片 ${report.summary.recommended_keep} 张`
+        + (report.summary.closed_eye_count ? `，检出 ${report.summary.closed_eye_count} 张闭眼` : "")
+        + (report.summary.blurry_count ? `，检出 ${report.summary.blurry_count} 张跑焦` : ""),
+      );
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setEditorFeedback(`AI 智能选片失败：${error instanceof Error ? error.message : "请确认后端在线"}`);
+    } finally {
+      if (cullAbortRef.current === controller) {
+        setAiAnalyzing(false);
+        setAiProgress(null);
+      }
+    }
+  }, [aiAnalyzing, images, previewSource]);
+
+  const handleApplyAiStrategy = useCallback(async () => {
+    const activeAnalyses = Object.values(aiByPath);
+    if (!activeAnalyses.length) return;
+    const paths = activeAnalyses.map((p) => p.path);
+    const currentSnapshots = toCullingDecisionSnapshots(culling, paths);
+    try {
+      const applied = await applyCullingStrategy({
+        analyses: activeAnalyses,
+        strategy: aiStrategy,
+        currentCulling: currentSnapshots,
+        scoreThreshold: aiStrategy === "keep_above_score" ? 80 : 75,
+        overwriteManual: false,
+      });
+      setAiUndoSnapshot(applied.previous_snapshot);
+      setCulling((current) => applyAiDecisions(current, applied.updated));
+      setEditorFeedback(
+        `已采纳 AI 策略：保留 ${applied.kept_count} 张 · 淘汰 ${applied.rejected_count} 张（已自动保留您的手工标记，可点击“撤销 AI 标记”还原）`,
+      );
+    } catch (error) {
+      setEditorFeedback(`采纳 AI 选片建议失败：${error instanceof Error ? error.message : "请重试"}`);
+    }
+  }, [aiByPath, aiStrategy, culling]);
+
+  const handleSetManualBest = useCallback((groupId: string, path: string) => {
+    setManualOverrides((cur) => ({
+      ...cur,
+      forcedBestByGroup: { ...cur.forcedBestByGroup, [groupId]: path },
+    }));
+    const name = path.split(/[\\/]/).pop() ?? path;
+    setEditorFeedback(`已手工将 ${name} 设为组内最佳。`);
+  }, []);
+
+  const handleDismissAi = useCallback((path: string) => {
+    setManualOverrides((cur) => ({
+      ...cur,
+      dismissedAiPaths: { ...cur.dismissedAiPaths, [path]: true },
+    }));
+    const name = path.split(/[\\/]/).pop() ?? path;
+    setEditorFeedback(`已取消 ${name} 的 AI 推荐及警告标签。`);
+  }, []);
+
+  const handleRestoreAi = useCallback((path: string) => {
+    setManualOverrides((cur) => {
+      const next = { ...cur.dismissedAiPaths };
+      delete next[path];
+      return { ...cur, dismissedAiPaths: next };
+    });
+  }, []);
+
+  const handleMergeSelectedToBurst = useCallback(() => {
+    if (!images?.length || selectedPaths.size < 2) return;
+    const nextGroups = mergePathsIntoBurstGroup(images, effectiveGroups, aiByPath, selectedPaths);
+    setManualOverrides((cur) => ({ ...cur, customGroups: nextGroups }));
+    setLibraryViewMode("burst");
+    setEditorFeedback(`已将所选 ${selectedPaths.size} 张照片手工合并为连拍组。`);
+  }, [aiByPath, effectiveGroups, images, selectedPaths]);
+
+  const handleSplitFromBurst = useCallback((path: string) => {
+    if (!images?.length) return;
+    const nextGroups = splitPathFromBurstGroup(images, effectiveGroups, aiByPath, path);
+    setManualOverrides((cur) => ({ ...cur, customGroups: nextGroups }));
+    const name = path.split(/[\\/]/).pop() ?? path;
+    setEditorFeedback(`已将 ${name} 从连拍组拆分为独立照片。`);
+  }, [aiByPath, effectiveGroups, images]);
+
+  const handleResetManualGroups = useCallback(() => {
+    setManualOverrides((cur) => ({ ...cur, customGroups: null, forcedBestByGroup: {} }));
+    setEditorFeedback("已重置手工拆合，恢复 AI 自动连拍分组。");
+  }, []);
+
+  const handleUndoAiApply = useCallback(() => {
+    if (!aiUndoSnapshot) return;
+    setCulling((current) => restoreCullingSnapshot(current, aiUndoSnapshot));
+    setAiUndoSnapshot(null);
+    setEditorFeedback("已撤销 AI 批量选片标记，恢复至采纳前状态。");
+  }, [aiUndoSnapshot]);
+
+  const handleSendKeptToEdit = useCallback(() => {
+    const keptImages = (images ?? []).filter((img) => getCulling(culling, img.path).flag === "keep");
+    if (!keptImages.length) {
+      setEditorFeedback("请先标记至少 1 张留片（按 P 键或一键采纳 AI 建议）。");
+      return;
+    }
+    setCullFilter("keep");
+    setSelection(null);
+    const target = keptImages.find((img) => img.path === previewSource) ?? keptImages[0];
+    focusPhoto(target.path);
+    setMode("edit");
+    setEditorFeedback(`已将 ${keptImages.length} 张留片送入精修台胶片带。`);
+  }, [culling, focusPhoto, images, previewSource]);
+
   useEffect(() => {
     try {
       storeCulling(culling);
@@ -931,6 +1129,59 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
       if (inAssistant) return;
       const ctx = extractShortcutContext(target, Boolean(syncScope || shortcutsOpen), mode);
+      if (mode === "library") {
+        const libAction = resolveLibraryKeyDown(event, ctx);
+        if (!libAction) return;
+        switch (libAction.type) {
+          case "toggle_shortcuts_help":
+            event.preventDefault();
+            setShortcutsOpen((open) => !open);
+            break;
+          case "flag": {
+            const targetPath = previewSource || visiblePaths[0];
+            if (!targetPath) return;
+            event.preventDefault();
+            const cur = getCulling(culling, targetPath);
+            const nextFlag = cur.flag === libAction.flag && libAction.flag !== "none" ? "none" : libAction.flag;
+            handleCull(targetPath, { flag: nextFlag });
+            break;
+          }
+          case "rating": {
+            const targetPath = previewSource || visiblePaths[0];
+            if (!targetPath) return;
+            event.preventDefault();
+            const cur = getCulling(culling, targetPath);
+            handleCull(targetPath, { rating: cur.rating === libAction.rating ? 0 : libAction.rating });
+            break;
+          }
+          case "color_label": {
+            const targetPath = previewSource || visiblePaths[0];
+            if (!targetPath) return;
+            event.preventDefault();
+            const cur = getCulling(culling, targetPath);
+            handleCull(targetPath, {
+              color_label: cur.color_label === libAction.colorLabel ? "none" : libAction.colorLabel,
+            });
+            break;
+          }
+          case "navigate": {
+            if (!visiblePaths.length) return;
+            event.preventDefault();
+            const idx = visiblePaths.indexOf(previewSource);
+            const nextIdx = idx < 0
+              ? 0
+              : (idx + libAction.delta + visiblePaths.length) % visiblePaths.length;
+            const nextPath = visiblePaths[nextIdx];
+            if (nextPath && nextPath !== previewSource) {
+              setSelection(null);
+              setPreviewPath(nextPath);
+            }
+            break;
+          }
+        }
+        return;
+      }
+
       const action = resolveEditorKeyDown(event, ctx);
       if (!action) return;
       switch (action.type) {
@@ -986,7 +1237,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [canRedo, canUndo, discardPreview, mode, previewSource, redo, shortcutsOpen, syncScope, undo, visiblePaths]);
+  }, [canRedo, canUndo, culling, discardPreview, handleCull, mode, previewSource, redo, shortcutsOpen, syncScope, undo, visiblePaths]);
 
   const renderKey = useMemo(() => recipeRenderKey(recipe), [recipe]);
   const manualKey = useMemo(() => manualRenderKey(recipe), [recipe]);
@@ -1593,9 +1844,41 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       <div className="workbench-body">
         <main className="workbench-main">
           <div className="workbench-gallery" hidden={mode !== "library"}>
-            <PhotoLibrary images={images ?? []} currentPath={previewSource} selectedPaths={selectedPaths}
-              groupActions={groupActions} culling={culling} filter={cullFilter} onFilter={changeFilter}
-              onCull={handleCull} onSelect={selectPhoto} onEdit={editPhoto} />
+            <PhotoLibrary
+              images={images ?? []}
+              currentPath={previewSource}
+              selectedPaths={selectedPaths}
+              groupActions={groupActions}
+              culling={culling}
+              filter={cullFilter}
+              onFilter={changeFilter}
+              onCull={handleCull}
+              onSelect={selectPhoto}
+              onEdit={editPhoto}
+              viewMode={libraryViewMode}
+              onViewMode={setLibraryViewMode}
+              cullReport={cullReport}
+              effectiveGroups={effectiveGroups}
+              aiByPath={aiByPath}
+              manualBestPaths={manualBestPaths}
+              dismissedAiPaths={dismissedAiPaths}
+              hasCustomGrouping={Boolean(manualOverrides.customGroups)}
+              aiAnalyzing={aiAnalyzing}
+              aiProgress={aiProgress}
+              aiStrategy={aiStrategy}
+              onAiStrategyChange={setAiStrategy}
+              canUndoAi={Boolean(aiUndoSnapshot)}
+              onRunAiCull={() => void handleRunAiCull()}
+              onApplyAiStrategy={() => void handleApplyAiStrategy()}
+              onUndoAiApply={handleUndoAiApply}
+              onSendKeptToEdit={handleSendKeptToEdit}
+              onSetManualBest={handleSetManualBest}
+              onDismissAi={handleDismissAi}
+              onRestoreAi={handleRestoreAi}
+              onMergeSelectedToBurst={handleMergeSelectedToBurst}
+              onSplitFromBurst={handleSplitFromBurst}
+              onResetManualGroups={handleResetManualGroups}
+            />
           </div>
           <div className="workbench-editor" hidden={mode !== "edit"}>
             <CenterViewport
@@ -1677,8 +1960,35 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
         <aside className="workbench-inspector">
           <div className="inspector-page" hidden={mode !== "library"}>
-            <GalleryInspector inputDir={inputDir} recursive={recursive} inspecting={inspecting} photo={selectedPhoto}
-              onInspect={(path, subfolders) => void handleInspect(path, subfolders)} onNotice={setEditorFeedback}>
+            <GalleryInspector
+              inputDir={inputDir}
+              recursive={recursive}
+              inspecting={inspecting}
+              photo={selectedPhoto}
+              analysis={previewSource ? aiByPath[previewSource] : undefined}
+              burstGroup={
+                previewSource
+                  ? effectiveGroups.find((g) => g.photo_paths.includes(previewSource))
+                  : undefined
+              }
+              aiAnalyzing={aiAnalyzing}
+              isManualBest={Boolean(previewSource && manualBestPaths.has(previewSource))}
+              isAiDismissed={Boolean(previewSource && dismissedAiPaths.has(previewSource))}
+              onRunAiCull={() => void handleRunAiCull()}
+              onSetManualBest={
+                previewSource
+                  ? () => {
+                      const g = effectiveGroups.find((grp) => grp.photo_paths.includes(previewSource));
+                      if (g) handleSetManualBest(g.group_id, previewSource);
+                    }
+                  : undefined
+              }
+              onDismissAi={previewSource ? () => handleDismissAi(previewSource) : undefined}
+              onRestoreAi={previewSource ? () => handleRestoreAi(previewSource) : undefined}
+              onSplitFromGroup={previewSource ? () => handleSplitFromBurst(previewSource) : undefined}
+              onInspect={(path, subfolders) => void handleInspect(path, subfolders)}
+              onNotice={setEditorFeedback}
+            >
               <TetherPanel inputDir={inputDir} outputDir={outputDir} session={tetherSession} isStarting={tetherStarting}
                 onStart={(watchDir, sessionDir, recursiveWatch) =>
                   void handleStartTether(watchDir, sessionDir, recursiveWatch)} onStop={() => void handleStopTether()} />

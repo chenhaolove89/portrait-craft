@@ -11,7 +11,7 @@ import secrets
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -70,6 +70,12 @@ from portrait_craft.core.security import (
     resolve_admin_token_requirement,
 )
 from portrait_craft.core.tether import TetherNotFoundError
+from portrait_craft.culling.ai_cull import (
+    CullApplyResponse,
+    CullingDecisionSnapshot,
+    CullStrategy,
+    PhotoCullAnalysis,
+)
 from portrait_craft.runtime import AppContainer, create_container
 
 
@@ -105,6 +111,25 @@ class PresetThumbnailsRequest(BaseModel):
 class SessionIdentitiesRequest(BaseModel):
     paths: list[str] = Field(min_length=1, max_length=500)
     similarity_threshold: float = Field(default=0.72, ge=0.2, le=0.98)
+
+
+class CullAnalyzeRequest(BaseModel):
+    folder: str | None = Field(default=None, max_length=4096)
+    paths: list[str] | None = Field(default=None, max_length=2000)
+    recursive: bool = False
+    max_images: int | None = Field(default=None, ge=1, le=2000)
+    async_mode: bool = False
+
+
+class CullApplyRequest(BaseModel):
+    analyses: list[PhotoCullAnalysis] | None = Field(default=None, max_length=2000)
+    folder: str | None = Field(default=None, max_length=4096)
+    paths: list[str] | None = Field(default=None, max_length=2000)
+    recursive: bool = False
+    strategy: CullStrategy = "best_per_burst"
+    current_culling: dict[str, CullingDecisionSnapshot] | None = None
+    score_threshold: float = Field(default=75.0, ge=0.0, le=100.0)
+    overwrite_manual: bool = False
 
 
 class SourceFingerprint(BaseModel):
@@ -674,6 +699,108 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="Unable to decode this image preview.") from exc
+
+    @api.post("/culling/analyze")
+    @api.post("/api/culling/analyze")
+    async def culling_analyze(payload: CullAnalyzeRequest) -> Response:
+        if not payload.folder and not payload.paths:
+            raise HTTPException(
+                status_code=422,
+                detail="Provide either 'folder' or 'paths' for smart culling.",
+            )
+        try:
+            if payload.async_mode:
+                job = await deps.culling.start_job(
+                    folder=payload.folder,
+                    paths=payload.paths,
+                    recursive=payload.recursive,
+                    max_images=payload.max_images,
+                )
+                return JSONResponse(job.model_dump(mode="json"), status_code=202)
+            report = await deps.culling.analyze(
+                folder=payload.folder,
+                paths=payload.paths,
+                recursive=payload.recursive,
+                max_images=payload.max_images,
+            )
+            return JSONResponse(report.model_dump(mode="json"), status_code=200)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, NotADirectoryError, IsADirectoryError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/culling/jobs/{job_id}")
+    @api.get("/api/culling/jobs/{job_id}")
+    async def culling_job_status(job_id: str) -> dict[str, Any]:
+        try:
+            return deps.culling.get_job(job_id).model_dump(mode="json")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.get("/culling/eye-crop")
+    @api.get("/api/culling/eye-crop")
+    async def culling_eye_crop(
+        path: str = Query(..., min_length=1, max_length=4096),
+        x: float = Query(..., ge=0.0, lt=1.0),
+        y: float = Query(..., ge=0.0, lt=1.0),
+        w: float = Query(..., ge=0.005, le=1.0),
+        h: float = Query(..., ge=0.005, le=1.0),
+        max_edge: int = Query(default=360, ge=64, le=720),
+        fmt: Literal["jpeg", "webp"] = Query(default="jpeg"),
+    ) -> Response:
+        try:
+            data = await deps.culling.render_eye_crop(
+                path,
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                max_edge=max_edge,
+                fmt=fmt,
+            )
+            media = "image/webp" if fmt == "webp" else "image/jpeg"
+            return Response(
+                data,
+                media_type=media,
+                headers={
+                    "Cache-Control": "private, max-age=300",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/culling/apply", response_model=CullApplyResponse)
+    @api.post("/api/culling/apply", response_model=CullApplyResponse)
+    async def culling_apply(payload: CullApplyRequest) -> CullApplyResponse:
+        if not payload.analyses and not payload.folder and not payload.paths:
+            raise HTTPException(
+                status_code=422,
+                detail="Provide 'analyses', 'folder', or 'paths' to apply culling decisions.",
+            )
+        try:
+            return await deps.culling.apply_strategy(
+                analyses=payload.analyses,
+                folder=payload.folder,
+                paths=payload.paths,
+                recursive=payload.recursive,
+                strategy=payload.strategy,
+                current_culling=payload.current_culling,
+                score_threshold=payload.score_threshold,
+                overwrite_manual=payload.overwrite_manual,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, NotADirectoryError, IsADirectoryError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.post("/editor/open")
     async def open_editor(payload: OpenEditorRequest) -> dict[str, Any]:

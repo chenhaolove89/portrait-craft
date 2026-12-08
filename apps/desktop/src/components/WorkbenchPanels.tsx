@@ -25,8 +25,16 @@ import {
   X,
 } from "lucide-react";
 import { ExportSettings } from "./EditWorkbench";
+import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
-import type { ComputeMode, FolderInspection, HealthReport, WorkbenchRecipe } from "../types/api";
+import type {
+  BurstGroup,
+  ComputeMode,
+  FolderInspection,
+  HealthReport,
+  PhotoCullAnalysis,
+  WorkbenchRecipe,
+} from "../types/api";
 
 export type WorkbenchMode = "library" | "edit" | "delivery";
 
@@ -496,13 +504,39 @@ interface GalleryInspectorProps {
   recursive: boolean;
   inspecting: boolean;
   photo?: FolderInspection["images"][number];
+  analysis?: PhotoCullAnalysis;
+  burstGroup?: BurstGroup;
+  aiAnalyzing?: boolean;
+  isManualBest?: boolean;
+  isAiDismissed?: boolean;
+  onRunAiCull?: () => void;
+  onSetManualBest?: () => void;
+  onDismissAi?: () => void;
+  onRestoreAi?: () => void;
+  onSplitFromGroup?: () => void;
   onInspect: (path: string, recursive: boolean) => void;
   onNotice: (message: string) => void;
   children: ReactNode;
 }
 
 export function GalleryInspector({
-  inputDir, recursive, inspecting, photo, onInspect, onNotice, children,
+  inputDir,
+  recursive,
+  inspecting,
+  photo,
+  analysis,
+  burstGroup,
+  aiAnalyzing = false,
+  isManualBest = false,
+  isAiDismissed = false,
+  onRunAiCull,
+  onSetManualBest,
+  onDismissAi,
+  onRestoreAi,
+  onSplitFromGroup,
+  onInspect,
+  onNotice,
+  children,
 }: GalleryInspectorProps) {
   const [path, setPath] = useState(inputDir);
   const [subfolders, setSubfolders] = useState(recursive);
@@ -511,8 +545,34 @@ export function GalleryInspector({
 
   return (
     <div className="inspector-stack">
-      <section className="inspector-card">
-        <h2 className="inspector-title">导入照片</h2>
+      {photo && (
+        <EyeLoupePanel
+          photoPath={photo.path}
+          filename={photo.filename}
+          analysis={analysis}
+          group={burstGroup}
+          analyzing={aiAnalyzing}
+          isManualBest={isManualBest}
+          isAiDismissed={isAiDismissed}
+          onRunAiCull={onRunAiCull}
+          onSetManualBest={onSetManualBest}
+          onDismissAi={onDismissAi}
+          onRestoreAi={onRestoreAi}
+          onSplitFromGroup={onSplitFromGroup}
+        />
+      )}
+      {photo && (
+        <details className="inspector-card inspector-details gallery-selection" open={!analysis}>
+          <summary>
+            <span>当前照片预览</span>
+            <span className="gallery-selection-summary-name">{photo.filename}</span>
+          </summary>
+          <div className="gallery-selection-photo"><PhotoThumbnail path={photo.path} edge={640} /></div>
+          <div className="gallery-selection-name" title={photo.path}>{photo.filename}</div>
+        </details>
+      )}
+      <details className="inspector-card inspector-details" open={!photo}>
+        <summary>导入照片</summary>
         <form className="folder-form" onSubmit={(event) => {
           event.preventDefault();
           onInspect(path, subfolders);
@@ -529,13 +589,7 @@ export function GalleryInspector({
             </button>
           </div>
         </form>
-      </section>
-      {photo && (
-        <section className="inspector-card gallery-selection">
-          <div className="gallery-selection-photo"><PhotoThumbnail path={photo.path} edge={640} /></div>
-          <div className="gallery-selection-name" title={photo.path}>{photo.filename}</div>
-        </section>
-      )}
+      </details>
       <div className="inspector-card inspector-details">{children}</div>
     </div>
   );

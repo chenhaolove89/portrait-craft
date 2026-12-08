@@ -27,6 +27,7 @@ from portrait_craft.core.security import (
     is_loopback_host,
     resolve_admin_token_requirement,
 )
+from portrait_craft.culling.ai_cull import CullStrategy
 from portrait_craft.mcp_server.server import run_mcp_server
 from portrait_craft.runtime import create_container
 
@@ -504,3 +505,103 @@ def mcp(
         read_roots=read_root,
         write_roots=write_root,
     )
+
+
+@app.command()
+def cull(
+    targets: Annotated[
+        list[Path],
+        typer.Argument(help="Read-only folder or image file paths to analyze"),
+    ],
+    apply: Annotated[
+        bool,
+        typer.Option("--apply/--no-apply", help="Compute keep/reject/rating decisions by strategy"),
+    ] = False,
+    strategy: Annotated[
+        Literal[
+            "best_per_burst",
+            "strict",
+            "balanced",
+            "keep_above_score",
+            "reject_blinks_and_blur",
+        ],
+        typer.Option("--strategy", help="Culling selection strategy"),
+    ] = "best_per_burst",
+    threshold: Annotated[
+        float,
+        typer.Option("--threshold", min=0.0, max=100.0, help="Score threshold for strict/keep_above_score"),
+    ] = 75.0,
+    recursive: Annotated[bool, typer.Option("--recursive", help="Scan subfolders")] = False,
+    max_images: Annotated[int | None, typer.Option("--max-images", min=1)] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Print full JSON culling report")] = False,
+    output: Annotated[Path | None, typer.Option("--output", "-o", help="Save JSON culling report")] = None,
+    read_root: Annotated[
+        list[Path] | None,
+        typer.Option("--read-root", help="Optional allowed read root(s)"),
+    ] = None,
+    write_root: Annotated[
+        list[Path] | None,
+        typer.Option("--write-root", help="Optional allowed write root(s)"),
+    ] = None,
+) -> None:
+    """Run AI Smart Culling (eye openness, focus sharpness, burst grouping & best pick)."""
+    chosen_strategy: CullStrategy = strategy
+
+    async def _run() -> dict[str, object]:
+        container = create_container(read_roots=read_root, write_roots=write_root)
+        if len(targets) == 1 and targets[0].expanduser().resolve(strict=False).is_dir():
+            report = await container.culling.analyze(
+                folder=str(targets[0]),
+                recursive=recursive,
+                max_images=max_images,
+            )
+        else:
+            report = await container.culling.analyze(
+                paths=[str(p) for p in targets],
+                recursive=recursive,
+                max_images=max_images,
+            )
+        payload = report.model_dump(mode="json")
+        if apply:
+            applied = await container.culling.apply_strategy(
+                analyses=report.photos,
+                strategy=chosen_strategy,
+                score_threshold=threshold,
+            )
+            payload["applied"] = applied.model_dump(mode="json")
+        if output is not None:
+            resolved_out = container.path_guard.validate_write_path(output)
+            container.path_guard.assert_target_not_source(
+                resolved_out,
+                [Path(item.path) for item in report.photos],
+            )
+            resolved_out.parent.mkdir(parents=True, exist_ok=True)
+            resolved_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+    try:
+        payload = asyncio.run(_run())
+    except (PathSecurityError, FileNotFoundError, ValueError, OSError) as exc:
+        typer.echo(f"Smart culling error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    summary = payload["summary"]
+    typer.echo(
+        f"Smart Culling: photos={summary['total_photos']} groups={summary['burst_groups']} "
+        f"keep={summary['recommended_keep']} reject={summary['recommended_reject']} "
+        f"closed_eyes={summary['closed_eye_count']} blurry={summary['blurry_count']} "
+        f"avg_score={summary['avg_score']} ({payload['duration_ms']:.1f}ms)"
+    )
+    for group in payload["groups"]:
+        best_name = Path(group["best_path"]).name
+        typer.echo(f"  [{group['label']}] {len(group['photo_paths'])}张 · 冠军={best_name} · {group['reason']}")
+    for photo in payload["photos"]:
+        typer.echo(
+            f"    - {photo['filename']}: score={photo['overall_score']} "
+            f"[{photo['burst_role']} -> {photo['recommended_flag']} {photo['recommended_rating']}★] "
+            f"tags={photo['tags']}"
+        )

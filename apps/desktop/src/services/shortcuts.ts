@@ -1,3 +1,5 @@
+import type { CullColorLabel } from "./culling";
+
 export interface ShortcutContext {
   isEditingText: boolean;
   isRangeSlider: boolean;
@@ -84,6 +86,52 @@ export type WorkbenchShortcutAction =
   | { type: "hold_before_start" }
   | { type: "hold_pan_start" };
 
+export type LibraryShortcutAction =
+  | { type: "toggle_shortcuts_help" }
+  | { type: "navigate"; delta: -1 | 1 }
+  | { type: "flag"; flag: "keep" | "reject" | "none" }
+  | { type: "rating"; rating: 1 | 2 | 3 | 4 | 5 }
+  | { type: "color_label"; colorLabel: Exclude<CullColorLabel, "none"> };
+
+const COLOR_SHORTCUTS: Record<string, Exclude<CullColorLabel, "none">> = {
+  "6": "red",
+  "7": "yellow",
+  "8": "green",
+  "9": "blue",
+  "0": "purple",
+};
+
+export function resolveLibraryKeyDown(
+  event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat">,
+  ctx: ShortcutContext,
+): LibraryShortcutAction | null {
+  if (ctx.isEditingText) return null;
+  if (event.key === "?" || (event.shiftKey && event.code === "Slash")) {
+    if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+      return { type: "toggle_shortcuts_help" };
+    }
+  }
+  if (ctx.hasModalOpen || ctx.mode !== "library") return null;
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+
+  const lower = event.key.toLowerCase();
+  if (!event.repeat) {
+    if (lower === "p") return { type: "flag", flag: "keep" };
+    if (lower === "x") return { type: "flag", flag: "reject" };
+    if (lower === "u") return { type: "flag", flag: "none" };
+    if (!event.shiftKey && ["1", "2", "3", "4", "5"].includes(event.key)) {
+      return { type: "rating", rating: Number(event.key) as 1 | 2 | 3 | 4 | 5 };
+    }
+    if (!event.shiftKey && event.key in COLOR_SHORTCUTS) {
+      return { type: "color_label", colorLabel: COLOR_SHORTCUTS[event.key] };
+    }
+  }
+  if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && !ctx.isRangeSlider) {
+    return { type: "navigate", delta: event.key === "ArrowLeft" ? -1 : 1 };
+  }
+  return null;
+}
+
 export function resolveEditorKeyDown(
   event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "repeat">,
   ctx: ShortcutContext,
@@ -129,9 +177,14 @@ export const SHORTCUT_GROUPS = [
   {
     title: "选片与精修",
     items: [
-      { keys: ["←", "→"], desc: "在胶片带快速切换上一张 / 下一张" },
+      { keys: ["P"], desc: "图库中快速标为留片（再次按下取消）" },
+      { keys: ["X"], desc: "图库中快速标为弃片（再次按下取消）" },
+      { keys: ["U"], desc: "图库中快速取消留片 / 弃片标记" },
+      { keys: ["1–5"], desc: "图库中为当前照片评 1 至 5 星" },
+      { keys: ["6–0"], desc: "图库中快速切换红/黄/绿/蓝/紫色标" },
+      { keys: ["←", "→"], desc: "快速切换上一张 / 下一张照片" },
       { keys: ["双击名称 / 圆点"], desc: "一键恢复该参数的当前预设默认值" },
-      { keys: ["Ctrl", "A"], desc: "全选当前可见胶片照片" },
+      { keys: ["Ctrl", "A"], desc: "全选当前可见照片" },
       { keys: ["Ctrl", "Z"], desc: "撤销上一步调节" },
       { keys: ["Ctrl", "Shift", "Z"], desc: "重做调节（或 Ctrl+Y）" },
       { keys: ["?"], desc: "打开 / 关闭快捷键速查" },

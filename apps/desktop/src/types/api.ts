@@ -504,3 +504,125 @@ export interface AgentEvent {
   session_id: string | null;
   timestamp: string;
 }
+
+export type EyeStatus = "open" | "squint" | "closed";
+export type FocusStatus = "sharp" | "soft" | "blurry";
+export type BurstRole = "recommended_best" | "backup" | "reject_candidate";
+export type CullStrategy =
+  | "best_per_burst"
+  | "reject_blinks_and_blur"
+  | "keep_above_score"
+  | "balanced"
+  | "strict";
+
+export interface FaceCullMetrics {
+  face_index: number;
+  label: string;
+  face_box: [number, number, number, number];
+  eye_crop_box: [number, number, number, number];
+  left_eye_box: [number, number, number, number];
+  right_eye_box: [number, number, number, number];
+  ear_left: number;
+  ear_right: number;
+  ear_effective: number;
+  eye_status: EyeStatus;
+  pupil_contrast: number;
+  eye_sharpness: number;
+  focus_status: FocusStatus;
+  smile_score: number;
+  mouth_open_ratio: number;
+  awkward_mouth: boolean;
+  gaze_score: number;
+  overexposed_ratio: number;
+  underexposed_ratio: number;
+  edge_clipped: boolean;
+  yaw_deg: number;
+  pitch_deg: number;
+  face_score: number;
+  issues: string[];
+}
+
+export interface PhotoCullAnalysis {
+  path: string;
+  filename: string;
+  is_raw: boolean;
+  width: number;
+  height: number;
+  captured_at: string | null;
+  overall_score: number;
+  eye_open_score: number;
+  focus_score: number;
+  expression_score: number;
+  exposure_composition_score: number;
+  face_count: number;
+  closed_eye_faces: number[];
+  blurry_eye_faces: number[];
+  awkward_mouth_faces: number[];
+  has_closed_eye: boolean;
+  has_blurry_eye: boolean;
+  has_awkward_mouth: boolean;
+  burst_group_id: string;
+  burst_rank: number;
+  burst_role: BurstRole;
+  recommended_flag: "keep" | "reject" | "none";
+  recommended_rating: number;
+  recommendation_reason: string;
+  tags: string[];
+  faces: FaceCullMetrics[];
+  cached: boolean;
+  duration_ms: number;
+}
+
+export interface BurstGroup {
+  group_id: string;
+  label: string;
+  photo_paths: string[];
+  best_path: string;
+  backup_paths: string[];
+  reject_paths: string[];
+  reason: string;
+  avg_score: number;
+  is_burst: boolean;
+}
+
+export interface CullReportSummary {
+  total_photos: number;
+  burst_groups: number;
+  recommended_keep: number;
+  recommended_reject: number;
+  closed_eye_count: number;
+  blurry_count: number;
+  avg_score: number;
+}
+
+export interface CullAnalyzeReport {
+  target: string;
+  photos: PhotoCullAnalysis[];
+  groups: BurstGroup[];
+  summary: CullReportSummary;
+  duration_ms: number;
+}
+
+export interface CullAnalyzeJobStatus {
+  job_id: string;
+  status: "queued" | "running" | "completed" | "failed";
+  completed: number;
+  total: number;
+  current_file: string | null;
+  error: string | null;
+  report: CullAnalyzeReport | null;
+}
+
+export interface CullingDecisionSnapshot {
+  flag: "none" | "keep" | "reject";
+  rating: number;
+}
+
+export interface CullApplyResponse {
+  strategy: string;
+  updated: Record<string, CullingDecisionSnapshot>;
+  previous_snapshot: Record<string, CullingDecisionSnapshot>;
+  applied_count: number;
+  kept_count: number;
+  rejected_count: number;
+}

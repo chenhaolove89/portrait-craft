@@ -9,6 +9,7 @@ from typing import Any, Literal
 from mcp.server.fastmcp import FastMCP
 
 from portrait_craft.agent.tools import PortraitTools
+from portrait_craft.culling.ai_cull import CullStrategy
 from portrait_craft.runtime import create_container
 
 
@@ -111,6 +112,27 @@ def create_mcp_server(
     async def open_in_editor(path: str) -> dict[str, Any]:
         """Open a generated PSD or image export in the local PhotoCraft desktop editor."""
         return await tools.open_in_editor(path=path)
+
+    @mcp.tool()
+    async def smart_cull(
+        folder: str | None = None,
+        paths: list[str] | None = None,
+        recursive: bool = False,
+        apply_recommendations: bool = False,
+        strategy: CullStrategy = "best_per_burst",
+        score_threshold: float = 75.0,
+        max_images: int | None = None,
+    ) -> dict[str, Any]:
+        """Run AI Smart Culling (eye openness, eye focus, burst grouping & best-pick ranking)."""
+        return await tools.smart_cull(
+            folder=folder,
+            paths=paths,
+            recursive=recursive,
+            apply_recommendations=apply_recommendations,
+            strategy=strategy,
+            score_threshold=score_threshold,
+            max_images=max_images,
+        )
 
     return mcp
 
