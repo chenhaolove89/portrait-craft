@@ -612,16 +612,132 @@ def build_body_geometry_warp(
     return warp.map_x - base_x, warp.map_y - base_y, warp.affected
 
 
+def render_background_locked_warp(
+    image: NDArray[np.uint8] | NDArray[np.float32],
+    dx: NDArray[np.float32],
+    dy: NDArray[np.float32],
+    affected: NDArray[np.float32],
+    person_matte: NDArray[np.float32],
+    *,
+    bounds: tuple[int, int, int, int] | None = None,
+) -> NDArray[np.uint8] | NDArray[np.float32]:
+    """Composite a body geometry warp with background pixels 100% locked against bending.
+
+    - Foreground subject pixels are warped cleanly along (dx, dy) without background halo bleed.
+    - Pure background pixels outside the subject remain bit-for-bit stationary (no bent railings/doorframes).
+    - Narrow disocclusion crescents exposed by slimming are filled smoothly from stationary background pixels.
+    """
+    if not np.any(affected > 1e-4):
+        return image.copy()
+
+    h, w = image.shape[:2]
+    bx0, by0, bx1, by1 = bounds if bounds is not None else (0, 0, w, h)
+    # Tighten computation to the active affected bounding box with displacement margin
+    ys, xs = np.nonzero(affected > 1e-4)
+    if ys.size == 0:
+        return image.copy()
+    max_shift = int(np.ceil(max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))), 0.0))) + 8
+    ax0 = max(bx0, bx0 + int(xs.min()) - max_shift)
+    ay0 = max(by0, by0 + int(ys.min()) - max_shift)
+    ax1 = min(bx1, bx0 + int(xs.max()) + 1 + max_shift)
+    ay1 = min(by1, by0 + int(ys.max()) + 1 + max_shift)
+    if ax1 <= ax0 or ay1 <= ay0:
+        return image.copy()
+
+    floating = image.dtype == np.float32
+    roi_src = image[ay0:ay1, ax0:ax1]
+    roi_f = roi_src.astype(np.float32) if floating else (roi_src.astype(np.float32) * np.float32(1.0 / 255.0))
+    matte_roi = np.clip(person_matte[ay0:ay1, ax0:ax1].astype(np.float32), 0.0, 1.0)
+    dx_roi = dx[ay0 - by0 : ay1 - by0, ax0 - bx0 : ax1 - bx0]
+    dy_roi = dy[ay0 - by0 : ay1 - by0, ax0 - bx0 : ax1 - bx0]
+    aff_roi = affected[ay0 - by0 : ay1 - by0, ax0 - bx0 : ax1 - bx0]
+
+    rh, rw = roi_f.shape[:2]
+    grid_x, grid_y = np.meshgrid(
+        np.arange(rw, dtype=np.float32),
+        np.arange(rh, dtype=np.float32),
+    )
+    map_x = grid_x + dx_roi
+    map_y = grid_y + dy_roi
+
+    # Clean foreground alpha & its warped silhouette
+    fg_alpha = smoothstep(matte_roi, 0.22, 0.78)
+    warped_fg_alpha = np.clip(
+        cv2.remap(fg_alpha, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    # Extend foreground colors slightly across the silhouette edge before remapping so
+    # shrinking limbs/waist never pull dark/colored background halo pixels inside the subject.
+    fg_support = smoothstep(matte_roi, 0.48, 0.86)
+    bleed_sig = 3.2
+    bleed_den = cv2.GaussianBlur(fg_support, (0, 0), bleed_sig)
+    bleed_num = cv2.GaussianBlur(roi_f * fg_support[:, :, None], (0, 0), bleed_sig)
+    fg_clean = np.where(
+        (fg_support[:, :, None] > 0.75) | (bleed_den[:, :, None] < 0.03),
+        roi_f,
+        bleed_num / np.maximum(bleed_den[:, :, None], 1e-4),
+    ).astype(np.float32)
+    warped_fg = np.clip(
+        cv2.remap(fg_clean, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+    # Lock stationary background; fill narrow disocclusion crescents strictly from PURE stationary
+    # background pixels (fg_alpha <= 0.05) so old body colors never ghost into the slimmed contour.
+    bg_filled = roi_f.copy()
+    disocc = (fg_alpha > 0.04) & (warped_fg_alpha < 0.96) & (aff_roi > 1e-4)
+    if np.any(disocc):
+        dys, dxs = np.nonzero(disocc)
+        bg_pad = 18
+        gx0, gy0 = max(0, int(dxs.min()) - bg_pad), max(0, int(dys.min()) - bg_pad)
+        gx1, gy1 = min(rw, int(dxs.max()) + 1 + bg_pad), min(rh, int(dys.max()) + 1 + bg_pad)
+        sub_fg = fg_alpha[gy0:gy1, gx0:gx1]
+        sub_roi = roi_f[gy0:gy1, gx0:gx1]
+        # Mask the entire original subject silhouette inside the tight disocclusion window so
+        # cv2.inpaint extends ONLY stationary pure-background pixels inward into the revealed strip.
+        dil_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        inpaint_mask = cv2.dilate((sub_fg > 0.05).astype(np.uint8) * 255, dil_k)
+        # Keep pure-background pixels outside the subject completely locked
+        if np.any(inpaint_mask) and np.any(inpaint_mask == 0):
+            sub_u8 = np.rint(np.clip(sub_roi, 0.0, 1.0) * 255.0).astype(np.uint8)
+            inpainted_u8 = cv2.inpaint(sub_u8, inpaint_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+            inpainted_f = inpainted_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            # Only apply background fill inside the original subject envelope; exterior stays bit-exact!
+            fill_w = smoothstep(sub_fg, 0.02, 0.14)
+            bg_filled[gy0:gy1, gx0:gx1] = (
+                sub_roi * (1.0 - fill_w[:, :, None]) + inpainted_f * fill_w[:, :, None]
+            )
+
+    # Composite warped foreground cleanly onto locked + gap-filled background
+    comp = bg_filled * (1.0 - warped_fg_alpha[:, :, None]) + warped_fg * warped_fg_alpha[:, :, None]
+    active_change = (aff_roi > 1e-4) & ((fg_alpha > 0.02) | (warped_fg_alpha > 0.02))
+    out_roi = np.where(active_change[:, :, None], comp, roi_f)
+
+    result = image.copy()
+    if floating:
+        result[ay0:ay1, ax0:ax1] = np.clip(out_roi, 0.0, 1.0).astype(np.float32)
+    else:
+        result[ay0:ay1, ax0:ax1] = np.rint(np.clip(out_roi, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return result
+
+
 def apply_body_geometry(
     image: RGBImage,
     pose: BodyPose,
     strengths: RetouchStrengths,
 ) -> RGBImage:
-    """Bound local proportions; no anatomy synthesis, identity inference or free liquify."""
+    """Bound local proportions with background-locked layered compositing; no anatomy synthesis."""
     built = build_body_geometry_warp(image.shape, pose, strengths)
     if built is None:
         return image.copy()
     dx, dy, affected = built
+    if pose.segmentation is not None and pose.segmentation.shape == image.shape[:2]:
+        return render_background_locked_warp(
+            image, dx, dy, affected, pose.segmentation,
+        )
     height, width = image.shape[:2]
     base_x, base_y = np.meshgrid(
         np.arange(width, dtype=np.float32),
@@ -661,7 +777,7 @@ def apply_body_retouch(
         strengths = global_strengths
         local = overrides.get(associations.get(body_index, -1))
         if local is not None:
-            values = local.model_dump(exclude_none=True)
+            values = local.strength_updates()
             values.pop("allow_face_reshape", None)
             strengths = strengths.model_copy(update=values)
         if not geometry_allowed:

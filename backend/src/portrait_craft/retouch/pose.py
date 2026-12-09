@@ -73,7 +73,7 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
         self,
         *,
         model_path: Path | None = None,
-        max_poses: int = 5,
+        max_poses: int = 12,
         detection_max_side: int = 1280,
         min_detection_confidence: float = 0.55,
     ) -> None:

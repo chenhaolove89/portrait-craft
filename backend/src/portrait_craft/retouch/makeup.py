@@ -457,8 +457,13 @@ def apply_manual_makeup(
             u8_curr = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
             lab_b = rgb_to_lab(u8_curr)
             l_b = lab_b[:, :, 0]
+            # Adapt dark-edge guard to the face's own skin luminance so deep skin tones retain natural blush
+            skin_core_b = skin_float > 0.55
+            skin_l_med = float(np.median(l_b[skin_core_b])) if np.any(skin_core_b) else 62.0
+            dark_lo = min(26.0, max(8.0, skin_l_med * 0.40))
+            dark_hi = min(44.0, max(16.0, skin_l_med * 0.68))
             # Protect dark lashes/hair edges & preserve peak specular luster
-            luma_gate = smoothstep(l_b, 26.0, 44.0) * (1.0 - 0.35 * smoothstep(l_b, 84.0, 96.0))
+            luma_gate = smoothstep(l_b, dark_lo, dark_hi) * (1.0 - 0.35 * smoothstep(l_b, 84.0, 96.0))
             eff_b = blush_alpha * luma_gate * float(np.clip(strengths.blush, 0.0, 1.0)) * 0.72
             lab_b[:, :, 0] = np.clip(l_b + dl_s * eff_b, 0.0, 100.0)
             lab_b[:, :, 1] = lab_b[:, :, 1] + da_s * eff_b

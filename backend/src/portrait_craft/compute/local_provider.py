@@ -42,10 +42,12 @@ from portrait_craft.retouch.engine import (
     corrected_face_skin,
     face_crop_bounds,
     face_geometry_bounds,
+    warp_analyzed_faces,
 )
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer, RGBImage
 from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
+from portrait_craft.retouch.liquify import DisplacementPatch, warp_mask_by_displacement
 from portrait_craft.retouch.look import apply_vivid_grade, apply_vivid_grade_float
 from portrait_craft.retouch.pose import (
     BodyAnalyzer,
@@ -127,7 +129,7 @@ def _body_geometry_requested(preset: PresetConfig) -> bool:
     if preset.child_safe:
         return False
     overrides = [
-        preset.strengths.model_copy(update=edit.overrides.model_dump(exclude_none=True))
+        preset.strengths.model_copy(update=edit.overrides.strength_updates())
         for edit in preset.face_edits
     ]
     for strengths in [preset.strengths, *overrides]:
@@ -150,7 +152,7 @@ def _geometry_requested(preset: PresetConfig) -> bool:
     if _body_geometry_requested(preset):
         return True
     overrides = [
-        preset.strengths.model_copy(update=edit.overrides.model_dump(exclude_none=True))
+        preset.strengths.model_copy(update=edit.overrides.strength_updates())
         for edit in preset.face_edits
     ]
     return any(
@@ -512,6 +514,7 @@ class LocalComputeProvider(ComputeProvider):
         subject_matte: NDArray[np.float32] | None = None,
         clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
+        capture_geometry_outputs: dict[str, Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = source_view or image.to_image()
         source = np.asarray(view, dtype=np.uint8)
@@ -585,7 +588,10 @@ class LocalComputeProvider(ComputeProvider):
                 working_mask_by_face=result.working_mask_by_face,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
+        if capture_geometry_outputs is not None:
+            capture_geometry_outputs["parsed_by_face"] = result.parsed_by_face
         if defer_geometry:
+            displacement_capture: list[DisplacementPatch] = []
             if active_roi is not None:
                 composited, face_op = self._apply_roi_face_geometry(
                     composited,
@@ -598,6 +604,7 @@ class LocalComputeProvider(ComputeProvider):
                     bodies=bodies,
                     body_skin_override=body_skin_override,
                     parsed_by_face=result.parsed_by_face,
+                    demographics_by_face=result.demographics_by_face,
                 )
                 reshaped_bodies = 0
                 body_op = 0.0
@@ -614,9 +621,19 @@ class LocalComputeProvider(ComputeProvider):
                         image_origin=(0, 0),
                         full_size=composited.size,
                         parsed_by_face=result.parsed_by_face,
+                        displacement_out=displacement_capture if capture_geometry_outputs is not None else None,
+                        demographics_by_face=result.demographics_by_face,
                     )
                 )
                 composited = WorkingImage(np.ascontiguousarray(warped_rgb))
+                if capture_geometry_outputs is not None and displacement_capture:
+                    patch = displacement_capture[-1]
+                    capture_geometry_outputs["displacement_patch"] = patch
+                    capture_geometry_outputs["warped_faces"] = warp_analyzed_faces(resolved_faces, patch)
+                    if resolved_subject_matte is not None and resolved_subject_matte.shape == composited.rgb.shape[:2]:
+                        capture_geometry_outputs["warped_subject_matte"] = warp_mask_by_displacement(
+                            resolved_subject_matte, patch
+                        )
             updated_layers: list[LayerPlan] = []
             for layer in layers:
                 if layer.kind == "body_reshape":
@@ -693,6 +710,7 @@ class LocalComputeProvider(ComputeProvider):
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
+        demographics_by_face: dict[int, Any] | None = None,
     ) -> tuple[WorkingImage, float]:
         """Apply bounded face geometry warps & manual liquify in a single float32 remap."""
         rx0, ry0, rx1, ry1 = roi_bounds
@@ -706,7 +724,7 @@ class LocalComputeProvider(ComputeProvider):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
                 if local_overrides is not None:
-                    strengths = strengths.model_copy(update=local_overrides.model_dump(exclude_none=True))
+                    strengths = strengths.model_copy(update=local_overrides.strength_updates())
                 if not strengths.allow_face_reshape:
                     continue
                 if face_geometry_strength(strengths) <= 0:
@@ -756,6 +774,7 @@ class LocalComputeProvider(ComputeProvider):
                 image_origin=(ex0, ey0),
                 full_size=base_full.size,
                 parsed_by_face=parsed_by_face,
+                demographics_by_face=demographics_by_face,
             )
             return WorkingImage(
                 np.ascontiguousarray(warped_ext[ry0 - ey0:ry1 - ey0, rx0 - ex0:rx1 - ex0]),
@@ -770,6 +789,7 @@ class LocalComputeProvider(ComputeProvider):
             image_origin=(rx0, ry0),
             full_size=base_full.size,
             parsed_by_face=parsed_by_face,
+            demographics_by_face=demographics_by_face,
         )
         return WorkingImage(np.ascontiguousarray(warped_roi)), face_op
 

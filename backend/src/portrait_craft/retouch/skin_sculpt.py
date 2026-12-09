@@ -197,10 +197,12 @@ def _exclude_boundary_hair_and_nostrils(
     edge_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_dist_r * 2 + 1, edge_dist_r * 2 + 1))
     near_outer = cv2.dilate(outer_border.astype(np.uint8), edge_k) > 0
     chroma_dist = np.hypot(red - skin_a_med, yellow - skin_b_med)
-    # Exclude only true dark hair/collar intrusions touching outer boundary, leaving backlit skin intact.
+    # Exclude only true dark hair/collar intrusions touching outer boundary, leaving backlit & deep skin intact.
+    dark_cut = min(26.0, skin_l_med * 0.38)
+    dark_chroma_cut = min(32.0, skin_l_med * 0.46)
     non_skin_dark = (skin_mask > 10) & (
-        (light < min(26.0, skin_l_med * 0.38))
-        | ((light < min(32.0, skin_l_med * 0.46)) & (chroma_dist > 26.0))
+        ((light < dark_cut) & ((skin_l_med - light) > max(12.0, skin_l_med * 0.42)))
+        | ((light < dark_chroma_cut) & ((skin_l_med - light) > max(10.0, skin_l_med * 0.36)) & (chroma_dist > 26.0))
     )
     if landmarks is not None and len(landmarks) >= max(FACE_OVAL) + 1:
         right_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
@@ -600,17 +602,32 @@ def _detect_eyeglass_masks(
     light = lab[:, :, 0]
     chroma = np.hypot(lab[:, :, 1], lab[:, :, 2])
     cheek_ref_l = float(np.median(light[cheek_sample]))
+    cheek_ref_a = float(np.median(lab[:, :, 1][cheek_sample]))
+    cheek_ref_b = float(np.median(lab[:, :, 2][cheek_sample]))
     cheek_ref_c = float(np.median(chroma[cheek_sample]))
     gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
     gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
     grad_mag = np.hypot(gx, gy)
+    color_dist_cheek = np.hypot(lab[:, :, 1] - cheek_ref_a, lab[:, :, 2] - cheek_ref_b)
 
     dark_cand = (
         seed_roi
         & (skin_mask > 20)
         & (~near_outer)
-        & (light < min(31.0, cheek_ref_l * 0.46))
-        & ((cheek_ref_l - light) > 25.0)
+        & (
+            (
+                (light < min(31.0, cheek_ref_l * 0.46))
+                & ((cheek_ref_l - light) > max(14.0, min(25.0, cheek_ref_l * 0.38)))
+            )
+            | (
+                # Colored, gold-wire, or clear-acrylic crisp rims inside orbital zone
+                (grad_mag > 12.5)
+                & (
+                    (color_dist_cheek > 20.0)
+                    | ((light > cheek_ref_l + 18.0) & (grad_mag > 14.5))
+                )
+            )
+        )
     )
     if not np.any(dark_cand):
         return empty_mask, empty_shadow

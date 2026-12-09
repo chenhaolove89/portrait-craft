@@ -92,14 +92,19 @@ def remove_facial_shine(
 
     excess_l = light - local_l
     excess_threshold = max(4.6, min(11.0, 1.38 * max(2.2, skin_l_mad)))
-    absolute_floor = max(skin_l_med + 6.5, skin_l_p75 + 1.2, 78.0)
+    # Adapt shine luminance floor to the face's own melanin depth so deep skin tones
+    # (L* ~ 30..50) also get clean specular oil control instead of being blocked by a fair-skin 78.0 floor.
+    adapt_floor = min(78.0, max(34.0, skin_l_med + 9.5))
+    absolute_floor = max(skin_l_med + 6.5, skin_l_p75 + 1.2, adapt_floor)
 
     # Target bleached greasy shine (low chroma or hot specular peak); preserve natural skin-toned
     # 3D nose-bridge ridges while releasing genuinely desaturated/overblown nose-tip oil hotspots.
     peak_weight = smoothstep(excess_l, excess_threshold * 0.62, excess_threshold * 1.85)
     bright_weight = smoothstep(light, absolute_floor - 4.5, absolute_floor + 8.0)
     desat_ratio = np.clip((local_c - chroma) / max(3.5, skin_c_med * 0.38), 0.0, 1.0)
-    chroma_or_hot = np.maximum(0.28 + 0.72 * desat_ratio, smoothstep(light, 82.0, 93.0))
+    hot_lo = min(82.0, max(42.0, skin_l_med + 14.0))
+    hot_hi = min(93.0, max(54.0, skin_l_med + 25.0))
+    chroma_or_hot = np.maximum(0.28 + 0.72 * desat_ratio, smoothstep(light, hot_lo, hot_hi))
 
     shine_mask = skin_weight * peak_weight * bright_weight * chroma_or_hot
     nose_hi = (
@@ -108,10 +113,12 @@ def remove_facial_shine(
         else nose_highlight_guard(landmarks, image.shape[:2], face_width)
     )
     # Release nose-tip protection proportionally when the highlight is bleached white oil glare.
+    nose_oil_lo = min(79.5, max(38.0, skin_l_med + 11.0))
+    nose_oil_hi = min(87.0, max(48.0, skin_l_med + 19.0))
     specular_oil_override = np.clip(
         np.maximum(
             smoothstep(desat_ratio, 0.14, 0.42),
-            smoothstep(excess_l, 9.5, 16.5) * smoothstep(light, 79.5, 87.0),
+            smoothstep(excess_l, 9.5, 16.5) * smoothstep(light, nose_oil_lo, nose_oil_hi),
         ),
         0.0,
         1.0,

@@ -217,10 +217,15 @@ def _build_face_parsing_maps(
             skin_ref_mask = skin > 0.45
         if np.any(skin_ref_mask):
             ref_l = float(np.median(l_ch[skin_ref_mask]))
+            ref_a = float(np.median(a_rel[skin_ref_mask]))
+            ref_b = float(np.median(b_rel[skin_ref_mask]))
             ref_c = float(np.median(chroma[skin_ref_mask]))
         else:
             ref_l = float(np.median(l_ch))
+            ref_a = float(np.median(a_rel))
+            ref_b = float(np.median(b_rel))
             ref_c = float(np.median(chroma))
+        color_dist_skin = np.hypot(a_rel - ref_a, b_rel - ref_b)
 
         min_dim = min(h, w)
         # Maximum physical rim half-thickness (~1.6% of crop minor axis); thicker dark regions
@@ -290,10 +295,20 @@ def _build_face_parsing_maps(
             jet_black_rim = outer_band & (l_ch < min(36.0, ref_l * 0.22)) & (chroma < 6.5)
             dark_slender = dark_slender & ((~shadow_skirt) | jet_black_rim)
 
-        # 2) Metallic / glossy thin rims strictly along the outer perimeter band of eye_g.
+        # 2) Metallic, colored (gold/rose-gold/tortoise/plastic), and clear-acrylic thin rims
+        #    strictly along the outer perimeter band of `eye_g` without assuming frames are black.
         metal_rim = outer_band & (~eye_core_excl) & (edge > 14.0) & (chroma < min(10.0, max(7.0, ref_c * 0.52)))
+        colored_or_clear_rim = (
+            outer_band
+            & (~eye_core_excl)
+            & (
+                ((edge > 12.5) & (color_dist_skin > 16.0))
+                | ((edge > 10.5) & (l_ch > ref_l + 20.0))
+                | (edge > 17.5)
+            )
+        )
 
-        frame_cand = (dark_slender | metal_rim).astype(np.uint8)
+        frame_cand = (dark_slender | metal_rim | colored_or_clear_rim).astype(np.uint8)
         # Topological rim ownership: real frames, bridges, temples, and nose pads connect to the
         # outer perimeter band of `eye_g` (never isolated skin creases floating mid-lens under eyes).
         rim_anchor_r = max(3, min(18, round(min_dim * 0.022)))
@@ -305,6 +320,8 @@ def _build_face_parsing_maps(
         clean_frame = np.zeros((h, w), dtype=np.uint8)
         for lb in range(1, cnt):
             area = int(stats[lb, cv2.CC_STAT_AREA])
+            bx = int(stats[lb, cv2.CC_STAT_LEFT])
+            by = int(stats[lb, cv2.CC_STAT_TOP])
             bw = int(stats[lb, cv2.CC_STAT_WIDTH])
             bh = int(stats[lb, cv2.CC_STAT_HEIGHT])
             if area < min_comp_area or max(bw, bh) < max(5, round(min_dim * 0.025)):
@@ -312,10 +329,10 @@ def _build_face_parsing_maps(
             # Reject compact solid patches (e.g. sticker or shadow pocket) unless clearly slender/open
             if bw * bh > 0 and (area / float(bw * bh)) > 0.72 and max(bw, bh) < round(min_dim * 0.09):
                 continue
-            comp = lbls == lb
-            if not np.any(comp & rim_anchor):
+            sub_comp = lbls[by : by + bh, bx : bx + bw] == lb
+            if not np.any(sub_comp & rim_anchor[by : by + bh, bx : bx + bw]):
                 continue
-            clean_frame[comp] = 255
+            clean_frame[by : by + bh, bx : bx + bw][sub_comp] = 255
 
         if np.any(clean_frame):
             pad_f = max(1, min(3, round(min_dim * 0.0022)))

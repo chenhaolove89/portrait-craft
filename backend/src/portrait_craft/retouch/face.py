@@ -197,7 +197,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
     def __init__(
         self,
         *,
-        max_faces: int = 5,
+        max_faces: int = 16,
         detection_max_side: int = 1024,
         min_detection_confidence: float = 0.5,
         refine_landmarks: bool = True,

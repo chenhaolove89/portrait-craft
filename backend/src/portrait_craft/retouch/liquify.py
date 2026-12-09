@@ -308,6 +308,53 @@ def apply_displacement_single_remap(
     return result
 
 
+def warp_mask_by_displacement(
+    mask: NDArray[np.uint8] | NDArray[np.float32],
+    patch: DisplacementPatch,
+) -> NDArray[np.uint8] | NDArray[np.float32]:
+    """Synchronize a 2D float32 [0,1] or uint8 [0,255] mask with a geometry DisplacementPatch (no cubic ringing)."""
+    if not np.any(patch.affected > 1e-4):
+        return mask.copy()
+    h, w = mask.shape[:2]
+    bx0, by0, bx1, by1 = patch.bounds
+    # Clip bounds defensively to mask dimensions
+    ix0, iy0 = max(0, bx0), max(0, by0)
+    ix1, iy1 = min(w, bx1), min(h, by1)
+    if ix1 <= ix0 or iy1 <= iy0:
+        return mask.copy()
+    dx = patch.dx[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
+    dy = patch.dy[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
+    aff = patch.affected[iy0 - by0 : iy1 - by0, ix0 - bx0 : ix1 - bx0]
+    if not np.any(aff > 1e-4):
+        return mask.copy()
+
+    pw, ph = ix1 - ix0, iy1 - iy0
+    max_shift = int(math.ceil(max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))), 0.0))) + 4
+    rx0 = max(0, ix0 - max_shift)
+    ry0 = max(0, iy0 - max_shift)
+    rx1 = min(w, ix1 + max_shift)
+    ry1 = min(h, iy1 + max_shift)
+    grid_x, grid_y = np.meshgrid(
+        np.arange(ix0 - rx0, ix0 - rx0 + pw, dtype=np.float32),
+        np.arange(iy0 - ry0, iy0 - ry0 + ph, dtype=np.float32),
+    )
+    warped = cv2.remap(
+        mask[ry0:ry1, rx0:rx1],
+        grid_x + dx,
+        grid_y + dy,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    result = mask.copy()
+    changed = aff > 1e-4
+    sub = result[iy0:iy1, ix0:ix1]
+    if mask.dtype == np.float32:
+        sub[changed] = np.clip(warped[changed], 0.0, 1.0)
+    else:
+        sub[changed] = np.clip(warped[changed], 0, 255).astype(mask.dtype)
+    return result
+
+
 def compose_inverse_displacements(
     first_dx: FloatField,
     first_dy: FloatField,

@@ -13,6 +13,7 @@ from portrait_craft.core.edit_settings import EditSettings, FreqSepSoloView, Por
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
 LipstickFinish = Literal["satin", "matte", "gloss"]
 BlushShade = Literal["peach", "rose", "apricot", "berry"]
+SubjectRoleOverride = Literal["auto", "child", "female", "male", "senior"]
 WatermarkPosition = Literal[
     "top_left",
     "top_center",
@@ -126,6 +127,7 @@ class RetouchStrengths(BaseModel):
     allow_liquify: bool = Field(default=False)
     allow_face_reshape: bool = Field(default=False)
     allow_body_reshape: bool = Field(default=False)
+    auto_subject_adaptation: bool = Field(default=False)
 
 
 class FaceRetouchOverrides(BaseModel):
@@ -185,6 +187,11 @@ class FaceRetouchOverrides(BaseModel):
     hip_width: float | None = Field(default=None, ge=-1.0, le=1.0)
     leg_slim: float | None = Field(default=None, ge=0.0, le=1.0)
     leg_length: float | None = Field(default=None, ge=-1.0, le=1.0)
+    subject_role_override: SubjectRoleOverride | None = None
+
+    def strength_updates(self) -> dict[str, Any]:
+        """Return only non-None fields that belong on RetouchStrengths."""
+        return self.model_dump(exclude_none=True, exclude={"subject_role_override"})
 
 
 class FaceEdit(BaseModel):

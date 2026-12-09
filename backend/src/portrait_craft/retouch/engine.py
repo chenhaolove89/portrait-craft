@@ -29,12 +29,18 @@ from portrait_craft.retouch.body import (
     body_geometry_strength,
     body_processing_requested,
     build_body_geometry_warp,
+    render_background_locked_warp,
 )
 from portrait_craft.retouch.brush import correct_mask, exclude_protect_mask, render_protect_mask
 from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
 from portrait_craft.retouch.commercial_specials import (
     refine_chin_and_neck,
     remove_eyeglass_glare,
+)
+from portrait_craft.retouch.demographics import (
+    FaceDemographics,
+    adapt_strengths_for_demographics,
+    estimate_face_demographics,
 )
 from portrait_craft.retouch.face import (
     FACE_OVAL,
@@ -61,9 +67,11 @@ from portrait_craft.retouch.identity import apply_session_tone_consistency
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
 from portrait_craft.retouch.liquify import (
+    DisplacementPatch,
     apply_displacement_single_remap,
     build_manual_liquify_displacement,
     compose_inverse_displacements,
+    warp_mask_by_displacement,
 )
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.makeup import apply_manual_makeup
@@ -100,6 +108,7 @@ class EngineResult:
         default_factory=dict
     )
     working_mask_by_face: dict[int, Mask] = field(default_factory=dict)
+    demographics_by_face: dict[int, FaceDemographics] = field(default_factory=dict)
 
 
 MaskPreview = tuple[PortraitMask, Mask]
@@ -226,6 +235,7 @@ def _face_cache_key(
         s.aegyo_sal,
         s.contour,
         s.allow_face_reshape,
+        s.auto_subject_adaptation,
         s.underarm_cleanup,
         s.clothing_dewrinkle,
         details.flyaway_removal.enabled,
@@ -394,7 +404,7 @@ class LocalRetouchEngine:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         faces = sorted(faces, key=lambda face: (face.bounds[0] + face.bounds[2]) / 2)
         local_strengths = [
-            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            preset.strengths.model_copy(update=local.strength_updates())
             for local in overrides.values()
         ]
         body_requested = body_processing_requested(preset.strengths) or any(
@@ -503,6 +513,7 @@ class LocalRetouchEngine:
         catchlight_eyes = 0
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = {}
         working_mask_by_face: dict[int, Mask] = {}
+        demographics_by_face: dict[int, FaceDemographics] = {}
         background_luma = (
             background_luma_override
             if background_luma_override is not None
@@ -560,10 +571,29 @@ class LocalRetouchEngine:
         for face_index, face in enumerate(faces):
             local_overrides = overrides.get(face_index)
             strengths = preset.strengths
+            explicit_keys: set[str] = set()
+            role_override = None
             if local_overrides is not None:
-                strengths = strengths.model_copy(
-                    update=local_overrides.model_dump(exclude_none=True),
-                )
+                ov_dict = local_overrides.model_dump(exclude_none=True)
+                role_override = ov_dict.pop("subject_role_override", None)
+                explicit_keys = set(ov_dict.keys())
+                if ov_dict:
+                    strengths = strengths.model_copy(update=ov_dict)
+            face_demo: FaceDemographics | None = None
+            if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
+                face_demo = estimate_face_demographics(source, face, role_override=role_override)
+                demographics_by_face[face_index] = face_demo
+                if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
+                    eff_for_adapt = (
+                        strengths
+                        if strengths.auto_subject_adaptation
+                        else strengths.model_copy(update={"auto_subject_adaptation": True})
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        eff_for_adapt,
+                        face_demo,
+                        explicit_override_keys=explicit_keys,
+                    )
             face_light_strength = max(strengths.dodge_burn, strengths.shadow_lift)
             if local_overrides is not None and local_overrides.dodge_burn is not None:
                 # The person-specific face-light slider replaces both local light controls.
@@ -650,6 +680,11 @@ class LocalRetouchEngine:
             working_mask = exclude_protect_mask(
                 raw_working_mask, corrections.protect, source_size, (cx0, cy0),
             )
+            if face_demo is not None and face_demo.facial_hair_mask is not None:
+                stubble_crop = face_demo.facial_hair_mask[cy0:cy1, cx0:cx1]
+                working_mask = np.rint(
+                    working_mask.astype(np.float32) * (1.0 - np.clip(stubble_crop * 0.88, 0.0, 0.88))
+                ).astype(np.uint8)
             tone_mask = exclude_protect_mask(
                 raw_tone_mask, corrections.protect, source_size, (cx0, cy0),
             )
@@ -902,6 +937,8 @@ class LocalRetouchEngine:
                 roi_bounds=roi_bounds,
                 image_origin=(0, 0),
                 full_size=source_size,
+                parsed_by_face=parsed_by_face,
+                demographics_by_face=demographics_by_face,
             )
             if reshaped_bodies > 0:
                 body_result = BodyRetouchResult(
@@ -1158,6 +1195,7 @@ class LocalRetouchEngine:
             blemish_candidates=candidate_count,
             parsed_by_face=parsed_by_face,
             working_mask_by_face=working_mask_by_face,
+            demographics_by_face=demographics_by_face,
         )
 
     def apply_combined_geometry_array(
@@ -1172,12 +1210,14 @@ class LocalRetouchEngine:
         image_origin: tuple[int, int] = (0, 0),
         full_size: tuple[int, int] | None = None,
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] | None = None,
+        displacement_out: list[DisplacementPatch] | None = None,
+        demographics_by_face: dict[int, FaceDemographics] | None = None,
     ) -> tuple[NDArray[np.uint8] | NDArray[np.float32], int, float, float]:
         """Compose body, facial, and manual liquify warps into a single cv2.remap pass."""
         full_w, full_h = full_size if full_size is not None else (image.shape[1], image.shape[0])
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         local_strengths = [
-            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            preset.strengths.model_copy(update=local.strength_updates())
             for local in overrides.values()
         ]
         reshaped_bodies = 0
@@ -1188,6 +1228,7 @@ class LocalRetouchEngine:
         ai_dy: NDArray[np.float32] | None = None
         ai_affected: NDArray[np.float32] | None = None
         ai_bounds: tuple[int, int, int, int] = roi_bounds if roi_bounds is not None else (0, 0, full_w, full_h)
+        body_person_matte: NDArray[np.float32] | None = None
 
         if not preset.child_safe:
             body_reshape_opacity = max(
@@ -1215,7 +1256,7 @@ class LocalRetouchEngine:
                     strengths = preset.strengths
                     local_ov = overrides.get(resolved_assoc.get(body_index, -1))
                     if local_ov is not None:
-                        vals = local_ov.model_dump(exclude_none=True)
+                        vals = local_ov.strength_updates()
                         vals.pop("allow_face_reshape", None)
                         strengths = strengths.model_copy(update=vals)
                     built = build_body_geometry_warp((full_h, full_w), pose, strengths)
@@ -1226,13 +1267,45 @@ class LocalRetouchEngine:
                         np.maximum(ai_affected, baff, out=ai_affected)
                         if np.any(baff > 0.0001):
                             reshaped_bodies += 1
+                            if pose.segmentation is not None and pose.segmentation.shape == (full_h, full_w):
+                                if body_person_matte is None:
+                                    body_person_matte = pose.segmentation.astype(np.float32).copy()
+                                else:
+                                    np.maximum(body_person_matte, pose.segmentation.astype(np.float32), out=body_person_matte)
 
             face_plans: list[tuple[int, AnalyzedFace, RetouchStrengths, tuple[int, int, int, int]]] = []
             for face_index, face in enumerate(faces):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
+                explicit_keys: set[str] = set()
+                role_override = None
                 if local_overrides is not None:
-                    strengths = strengths.model_copy(update=local_overrides.model_dump(exclude_none=True))
+                    ov_dict = local_overrides.model_dump(exclude_none=True)
+                    role_override = ov_dict.pop("subject_role_override", None)
+                    explicit_keys = set(ov_dict.keys())
+                    if ov_dict:
+                        strengths = strengths.model_copy(update=ov_dict)
+                if demographics_by_face is not None and face_index in demographics_by_face:
+                    eff_for_adapt = (
+                        strengths
+                        if strengths.auto_subject_adaptation
+                        else strengths.model_copy(update={"auto_subject_adaptation": True})
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        eff_for_adapt,
+                        demographics_by_face[face_index],
+                        explicit_override_keys=explicit_keys,
+                    )
+                elif role_override is not None and role_override != "auto":
+                    demo = FaceDemographics(
+                        age_group="child" if role_override == "child" else ("senior" if role_override == "senior" else "adult"),
+                        gender_hint="male" if role_override == "male" else ("female" if role_override == "female" else "neutral"),
+                    )
+                    strengths = adapt_strengths_for_demographics(
+                        strengths.model_copy(update={"auto_subject_adaptation": True}),
+                        demo,
+                        explicit_override_keys=explicit_keys,
+                    )
                 if not strengths.allow_face_reshape:
                     continue
                 op = face_geometry_strength(strengths)
@@ -1337,9 +1410,21 @@ class LocalRetouchEngine:
                 ai_bounds[2] - ox,
                 ai_bounds[3] - oy,
             )
-            warped = apply_displacement_single_remap(
-                image, ai_dx, ai_dy, ai_affected, bounds=local_bounds,
-            )
+            if displacement_out is not None:
+                displacement_out.append(DisplacementPatch(bounds=ai_bounds, dx=ai_dx, dy=ai_dy, affected=ai_affected))
+            if (
+                reshaped_bodies > 0
+                and body_person_matte is not None
+                and body_person_matte.shape == image.shape[:2]
+                and local_bounds == (0, 0, image.shape[1], image.shape[0])
+            ):
+                warped = render_background_locked_warp(
+                    image, ai_dx, ai_dy, ai_affected, body_person_matte, bounds=local_bounds,
+                )
+            else:
+                warped = apply_displacement_single_remap(
+                    image, ai_dx, ai_dy, ai_affected, bounds=local_bounds,
+                )
             return warped, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
 
         if ai_dx is None and man_patch is not None:
@@ -1349,6 +1434,8 @@ class LocalRetouchEngine:
                 man_patch.bounds[2] - ox,
                 man_patch.bounds[3] - oy,
             )
+            if displacement_out is not None:
+                displacement_out.append(man_patch)
             warped = apply_displacement_single_remap(
                 image, man_patch.dx, man_patch.dy, man_patch.affected, bounds=local_bounds,
             )
@@ -1398,6 +1485,10 @@ class LocalRetouchEngine:
 
         total_dx, total_dy = compose_inverse_displacements(full_ai_dx, full_ai_dy, full_man_dx, full_man_dy)
         total_aff = np.maximum(full_ai_aff, full_man_aff)
+        if displacement_out is not None:
+            displacement_out.append(
+                DisplacementPatch(bounds=(ux0, uy0, ux1, uy1), dx=total_dx, dy=total_dy, affected=total_aff)
+            )
         local_bounds = (ux0 - ox, uy0 - oy, ux1 - ox, uy1 - oy)
         warped = apply_displacement_single_remap(image, total_dx, total_dy, total_aff, bounds=local_bounds)
         return warped, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
@@ -1432,3 +1523,23 @@ class LocalRetouchEngine:
             parsed_by_face=parsed_by_face,
         )
         return Image.fromarray(warped, mode="RGB"), reshaped_bodies, body_op, face_op
+
+
+def warp_analyzed_faces(
+    faces: list[AnalyzedFace],
+    patch: DisplacementPatch,
+) -> list[AnalyzedFace]:
+    """Warp each face's skin_mask and bounds with the exact inverse geometry displacement field."""
+    warped_faces: list[AnalyzedFace] = []
+    for face in faces:
+        new_mask = warp_mask_by_displacement(face.skin_mask, patch)
+        bx, by, bw, bh = cv2.boundingRect((new_mask > 24).astype(np.uint8))
+        new_bounds = (bx, by, bx + bw, by + bh) if bw > 0 and bh > 0 else face.bounds
+        warped_faces.append(
+            AnalyzedFace(
+                landmarks=face.landmarks.copy(),
+                skin_mask=new_mask,
+                bounds=new_bounds,
+            )
+        )
+    return warped_faces

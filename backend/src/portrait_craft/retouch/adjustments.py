@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -697,10 +697,12 @@ def _apply_adjustment_array(
     origin: tuple[int, int] = (0, 0),
     atmospheric_light: tuple[float, float, float] | None = None,
     apply_post_crop_vignette: bool = True,
+    skip_restore: bool = False,
+    parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
 ) -> np.ndarray:
     working = rgb
     # 1. Pre-grade AI tiled restoration (denoise/deblur) & on-demand CodeFormer face rescue
-    if restore_is_active(settings.restore):
+    if not skip_restore and restore_is_active(settings.restore):
         working, _ = apply_ai_restore(
             working,
             settings.restore,
@@ -715,6 +717,7 @@ def _apply_adjustment_array(
             vision_suite=vision_suite,
             origin=origin,
             full_source_u8=full_source_u8,
+            parsed_by_face=parsed_by_face,
         )
 
     # 2. Optical defringe (high-contrast edge CA removal) & Camera Calibration (front of color pipeline)
@@ -857,7 +860,12 @@ def _apply_adjustment_array(
     return localized
 
 
-def _is_neutral(settings: EditSettings, *, include_vignette: bool = True) -> bool:
+def _is_neutral(
+    settings: EditSettings,
+    *,
+    include_vignette: bool = True,
+    include_restore: bool = True,
+) -> bool:
     return (
         settings.color == settings.subject == settings.background == settings.clothing == _NEUTRAL_COLOR
         and not color_grading_is_active(settings.color_grading)
@@ -868,7 +876,7 @@ def _is_neutral(settings: EditSettings, *, include_vignette: bool = True) -> boo
         and (settings.lut is None or settings.lut.strength == 0)
         and settings.detail == _NEUTRAL_DETAIL
         and not relight_is_active(settings.relight)
-        and not restore_is_active(settings.restore)
+        and (not include_restore or not restore_is_active(settings.restore))
         and not face_restore_is_active(settings.restore)
         and abs(settings.dehaze) <= 1e-4
         and (not include_vignette or abs(settings.vignette_amount) <= 1e-4)
@@ -890,8 +898,10 @@ def apply_adjustments(
     lut: CubeLUT | None = None,
     atmospheric_light: tuple[float, float, float] | None = None,
     apply_post_crop_vignette: bool = True,
+    skip_restore: bool = False,
+    parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
 ) -> Image.Image:
-    if _is_neutral(settings, include_vignette=apply_post_crop_vignette):
+    if _is_neutral(settings, include_vignette=apply_post_crop_vignette, include_restore=not skip_restore):
         return image
     rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
     return Image.fromarray(
@@ -908,6 +918,8 @@ def apply_adjustments(
             source_sha256=source_sha256,
             atmospheric_light=atmospheric_light,
             apply_post_crop_vignette=apply_post_crop_vignette,
+            skip_restore=skip_restore,
+            parsed_by_face=parsed_by_face,
         )
     )
 
@@ -929,9 +941,11 @@ def apply_adjustments_float(
     origin: tuple[int, int] = (0, 0),
     atmospheric_light: tuple[float, float, float] | None = None,
     apply_post_crop_vignette: bool = True,
+    skip_restore: bool = False,
+    parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
 ) -> NDArray[np.float32]:
     """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
-    if _is_neutral(settings, include_vignette=apply_post_crop_vignette):
+    if _is_neutral(settings, include_vignette=apply_post_crop_vignette, include_restore=not skip_restore):
         return image
     return _apply_adjustment_array(
         image,
@@ -949,4 +963,6 @@ def apply_adjustments_float(
         origin=origin,
         atmospheric_light=atmospheric_light,
         apply_post_crop_vignette=apply_post_crop_vignette,
+        skip_restore=skip_restore,
+        parsed_by_face=parsed_by_face,
     ).astype(np.float32)

@@ -112,7 +112,11 @@ from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.pose import BodyPose, associate_bodies_to_faces
 from portrait_craft.retouch.pro_color import defringe_is_active
 from portrait_craft.retouch.relight import relight_is_active
-from portrait_craft.retouch.restore import face_restore_is_active, restore_is_active
+from portrait_craft.retouch.restore import (
+    apply_ai_restore,
+    face_restore_is_active,
+    restore_is_active,
+)
 from portrait_craft.retouch.skin_tone import (
     SkinToneMetrics,
     adaptive_whitening_gains,
@@ -659,7 +663,7 @@ def _geometry_is_active(preset: PresetConfig) -> bool:
     strengths_list = [
         preset.strengths,
         *(
-            preset.strengths.model_copy(update=edit.overrides.model_dump(exclude_none=True))
+            preset.strengths.model_copy(update=edit.overrides.strength_updates())
             for edit in preset.face_edits
         ),
     ]
@@ -1468,7 +1472,7 @@ class RetouchPipeline:
 
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         local_strengths = [
-            preset.strengths.model_copy(update=local.model_dump(exclude_none=True))
+            preset.strengths.model_copy(update=local.strength_updates())
             for local in overrides.values()
         ]
         body_requested = body_processing_requested(preset.strengths) or any(
@@ -1984,12 +1988,28 @@ class RetouchPipeline:
         )
         if isinstance(effective_provider, LocalComputeProvider):
             def _run_local_precision() -> tuple[WorkingImage, list[LayerPlan], bool]:
+                # Run high-ISO tiled denoise/deblur BEFORE portrait skin/blemish retouching
+                # so sensor grain never triggers false blemish detections or pollutes wrinkle maps.
+                working_base = base
+                pre_restored = False
+                if restore_is_active(preset.adjustments.restore):
+                    restored_rgb, _ = apply_ai_restore(
+                        base.rgb,
+                        preset.adjustments.restore,
+                        vision_suite=effective_provider.vision_suite,
+                        source_sha256=source_sha256,
+                    )
+                    working_base = WorkingImage(np.ascontiguousarray(restored_rgb, dtype=np.float32))
+                    pre_restored = True
+
                 resolved_precomputed_matte = precomputed_subject_matte
                 outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
                 if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
-                    resolved_precomputed_matte = subject_matte(np.asarray(base.to_image(), dtype=np.uint8))
+                    resolved_precomputed_matte = subject_matte(np.asarray(working_base.to_image(), dtype=np.uint8))
+
+                geom_outputs: dict[str, Any] = {}
                 retouched, layers_local = effective_provider.retouch_precision(
-                    base,
+                    working_base,
                     preset,
                     faces,
                     faces=analyzed_faces,
@@ -1999,7 +2019,17 @@ class RetouchPipeline:
                     subject_matte=resolved_precomputed_matte,
                     clothing_matte=precomputed_clothing_matte,
                     session_tone_targets=session_tone_targets,
+                    capture_geometry_outputs=geom_outputs,
                 )
+                if "warped_subject_matte" in geom_outputs:
+                    cached_matte_holder[:] = [geom_outputs["warped_subject_matte"]]
+                elif "displacement_patch" in geom_outputs and cached_matte_holder:
+                    from portrait_craft.retouch.liquify import warp_mask_by_displacement
+
+                    cached_matte_holder[:] = [
+                        warp_mask_by_displacement(cached_matte_holder[0], geom_outputs["displacement_patch"])
+                    ]
+
                 if capture_retouch_stage is not None:
                     capture_retouch_stage.append(retouched)
                 if preset.look == "vivid" and subject_matte_fn is not None:
@@ -2010,7 +2040,7 @@ class RetouchPipeline:
                     graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
                 else:
                     graded = effective_provider.color_grade_precision(retouched, preset)
-                resolved_faces = analyzed_faces
+                resolved_faces = geom_outputs.get("warped_faces", analyzed_faces)
                 if resolved_faces is None and (
                     relight_is_active(preset.adjustments.relight)
                     or face_restore_is_active(preset.adjustments.restore)
@@ -2018,7 +2048,7 @@ class RetouchPipeline:
                     or preset.adjustments.detail.clarity > 0
                 ):
                     resolved_faces = effective_provider.engine.restore_faces(
-                        np.asarray(base.to_image(), dtype=np.uint8), faces,
+                        np.asarray(working_base.to_image(), dtype=np.uint8), faces,
                     )
                 adjusted_local = WorkingImage(
                     apply_adjustments_float(
@@ -2034,9 +2064,11 @@ class RetouchPipeline:
                         lut=lut,
                         atmospheric_light=atmospheric_light,
                         apply_post_crop_vignette=apply_post_crop_vignette,
+                        skip_restore=pre_restored,
+                        parsed_by_face=geom_outputs.get("parsed_by_face"),
                     )
                 )
-                return adjusted_local, layers_local, adjusted_local.rgb is not graded.rgb
+                return adjusted_local, layers_local, (adjusted_local.rgb is not graded.rgb) or pre_restored
 
             adjusted, layers, adjustments_changed = await asyncio.to_thread(_run_local_precision)
         else:

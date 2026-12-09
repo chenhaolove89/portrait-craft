@@ -118,13 +118,19 @@ def compute_group_skin_tone_target(
 
     In group portraits where one person stands in backlight or side-shadow (e.g. L*=68 vs L*=76),
     returns a clamped reference brightness toward which dimmer faces gently converge without
-    over-exposing already bright faces.
+    over-exposing already bright faces or whitewashing natural multi-ethnic skin-tone differences.
     """
     if len(face_metrics) < 2:
         return None
-    valid_l = [m.l_med for m in face_metrics if m.l_med >= 46.0]
-    if len(valid_l) < 2:
+    # Guard against pulling naturally deep/brown skin tones toward fair-skinned companions
+    # in diverse multi-ethnic group shots (ITA spread > 28 deg indicates distinct natural complexions).
+    eligible = [m for m in face_metrics if m.l_med >= 46.0 and m.ita_deg >= 20.0]
+    if len(eligible) < 2:
         return None
+    itas = [m.ita_deg for m in eligible]
+    if (max(itas) - min(itas)) > 28.0:
+        return None
+    valid_l = [m.l_med for m in eligible]
     spread = max(valid_l) - min(valid_l)
     if spread < 1.2:
         return None

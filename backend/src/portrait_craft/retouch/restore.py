@@ -14,7 +14,7 @@ from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb_float, rgb_to_lab_float
 
 if TYPE_CHECKING:
-    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps, HeavyAIVisionSuite
 
 FloatRGB = NDArray[np.float32]
 
@@ -225,6 +225,7 @@ def apply_face_restore(
     vision_suite: HeavyAIVisionSuite | None = None,
     origin: tuple[int, int] = (0, 0),
     full_source_u8: RGBImage | None = None,
+    parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] | None = None,
 ) -> tuple[FloatRGB | RGBImage, str]:
     """On-demand CodeFormer face restoration with 5-point alignment, high-fidelity `w`, and ROI parity.
 
@@ -253,7 +254,7 @@ def apply_face_restore(
     used_backend = "v3-unsharp-preserve"
     restored_any = False
 
-    for face in faces:
+    for face_index, face in enumerate(faces):
         fx0, fy0, fx1, fy1 = face.bounds
         fw = max(1, fx1 - fx0)
         fh = max(1, fy1 - fy0)
@@ -323,6 +324,27 @@ def apply_face_restore(
             flags=cv2.INTER_LINEAR,
             borderMode=cv2.BORDER_CONSTANT,
         )
+
+        # Occlusion-aware protection: shield rigid eyeglass frames and foreground hair/bangs
+        # from CodeFormer re-synthesis using cached FaceParsing maps when available.
+        if parsed_by_face is not None and face_index in parsed_by_face:
+            (px0, py0, px1, py1), parsed_map = parsed_by_face[face_index]
+            ix0, iy0 = max(px0, ox), max(py0, oy)
+            ix1, iy1 = min(px1, ox + w), min(py1, oy + h)
+            if ix1 > ix0 and iy1 > iy0:
+                occ_crop = np.clip(
+                    np.maximum(parsed_map.eyeglass_frame, parsed_map.hair * 0.92),
+                    0.0,
+                    1.0,
+                ).astype(np.float32)
+                if float(occ_crop.max()) > 0.05:
+                    pad_r = max(1, min(8, round(max(fw, fh) * 0.010)))
+                    occ_soft = cv2.GaussianBlur(occ_crop, (0, 0), float(pad_r))
+                    occ_roi = np.zeros((h, w), dtype=np.float32)
+                    occ_roi[iy0 - oy : iy1 - oy, ix0 - ox : ix1 - ox] = occ_soft[
+                        iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0
+                    ]
+                    warped_mask = warped_mask * (1.0 - np.clip(occ_roi * 0.95, 0.0, 0.95))
 
         alpha = np.clip(warped_mask * strength, 0.0, 1.0)[..., None]
         work = work * (1.0 - alpha) + warped_face * alpha
