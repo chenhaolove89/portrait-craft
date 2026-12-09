@@ -62,6 +62,11 @@ from portrait_craft.retouch.freq_sep import (
     resolve_split_radius_px,
     split_frequency_layers,
 )
+from portrait_craft.retouch.local_masks import (
+    local_layers_need_dehaze,
+    local_layers_need_semantic_context,
+    local_layers_need_subject_matte,
+)
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.pose import associate_bodies_to_faces
 
@@ -181,26 +186,34 @@ async def render_fullres_roi_preview(
             entry.surface_normals_geometry_key = geometry_key
         return entry.surface_normals
 
-    def cached_clothing_matte_full() -> SemanticMatte:
+    def cached_clothing_matte_full(*, include_body_skin: bool = False) -> SemanticMatte:
         if (
             entry.clothing_matte is None
             or entry.clothing_matte.clothing.shape != (h, w)
             or entry.clothing_geometry_key != geometry_key
+            or (include_body_skin and entry.clothing_matte.body_skin is None)
         ):
             if (
                 not geometry_active
                 and entry.pre_clothing_matte is not None
                 and entry.pre_clothing_matte.clothing.shape == (h, w)
+                and (not include_body_skin or entry.pre_clothing_matte.body_skin is not None)
             ):
                 entry.clothing_matte = entry.pre_clothing_matte
             else:
                 entry.clothing_matte = pipeline.local_compute.clothing_segmenter.matte(
-                    _segmentation_source_full()
+                    _segmentation_source_full(),
+                    include_body_skin=include_body_skin,
                 )
             entry.clothing_geometry_key = geometry_key
         if clothing_results is not None:
             clothing_results.append(entry.clothing_matte)
         return entry.clothing_matte
+
+    def cached_semantic_matte_full(_img: RGBImage) -> SemanticMatte | None:
+        if not pipeline.local_compute.clothing_segmenter.available:
+            return None
+        return cached_clothing_matte_full(include_body_skin=True)
 
     body_tone_needed = preset.strengths.body_skin_tone > 0 or any(
         (e.overrides.body_skin_tone or 0) > 0 for e in preset.face_edits
@@ -289,7 +302,15 @@ async def render_fullres_roi_preview(
         preset.adjustments.facial_details.model_dump_json(),
         preset.adjustments.mask_corrections.model_dump_json(),
         tuple(
-            (st.mode, st.radius, st.feather, st.flow, st.range, tuple(st.points))
+            (
+                st.mode,
+                st.radius,
+                st.feather,
+                st.flow,
+                st.range,
+                tuple(st.points),
+                tuple(st.pressures) if st.pressures is not None else None,
+            )
             for st in preset.adjustments.dodge_burn_strokes
         ),
         tuple(
@@ -297,12 +318,22 @@ async def render_fullres_roi_preview(
             for st in preset.adjustments.liquify_strokes
         ),
         tuple(
-            (st.mode, st.size, st.feather, st.flow, tuple(st.points))
+            (
+                st.mode,
+                st.size,
+                st.feather,
+                st.flow,
+                tuple(st.points),
+                tuple(st.pressures) if st.pressures is not None else None,
+            )
             for st in preset.adjustments.liquify_freeze_strokes
         ),
     )
     lut = pipeline._selected_lut(preset)
-    if abs(preset.adjustments.dehaze) > 1e-4 and entry.atmospheric_light is None:
+    if (
+        abs(preset.adjustments.dehaze) > 1e-4
+        or local_layers_need_dehaze(preset.adjustments.local_adjustments)
+    ) and entry.atmospheric_light is None:
         entry.atmospheric_light = estimate_atmospheric_light(entry.before.rgb)
     airlight = entry.atmospheric_light
     source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None
@@ -415,6 +446,8 @@ async def render_fullres_roi_preview(
         else:
             graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
 
+        local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
+        local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)
         box_adjusted = WorkingImage(
             apply_adjustments_float(
                 graded_box.rgb,
@@ -442,12 +475,16 @@ async def render_fullres_roi_preview(
                 vision_suite=pipeline.local_compute.vision_suite,
                 faces=roi_faces,
                 full_source_u8=_segmentation_source_full(),
+                source_sha256=entry.source_sha256 if not geometry_active else None,
                 lut=lut,
                 reference_size=native_size,
                 origin=(bx0, by0),
                 atmospheric_light=airlight,
                 apply_post_crop_vignette=False,
                 parsed_by_face=roi_parsed,
+                semantic_matte_fn=cached_semantic_matte_full if local_needs_sem else None,
+                subject_matte_full=cached_subject_matte_full() if (local_needs_sem and local_needs_subj) else None,
+                depth_map_full_fn=(lambda _img: cached_depth_map_full()) if local_needs_sem else None,
             )
         )
         if color_match is not None and color_match.settings.strength > 0:

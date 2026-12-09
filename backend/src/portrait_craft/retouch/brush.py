@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
@@ -10,6 +12,96 @@ from portrait_craft.core.edit_settings import BrushPath, BrushStroke
 
 FloatMask = NDArray[np.float32]
 Bounds = tuple[int, int, int, int]
+
+
+def rasterize_pressure_path(
+    local_points: list[tuple[int, int]],
+    shape: tuple[int, int],
+    radius: float,
+    pressures: list[float] | None = None,
+) -> FloatMask:
+    """Rasterize a local-coordinate stroke path with optional per-point tablet pressure.
+
+    When `pressures` is omitted or constant 1.0, executes the exact fast cv2.polylines path
+    for 100% backward compatibility. When stylus pressure varies along the stroke, interpolates
+    spacing smoothly along segments and composites per-dab peak opacity so pen transitions feel
+    continuous without dab stacking artifacts.
+    """
+    h, w = shape
+    canvas = np.zeros((h, w), dtype=np.float32)
+    if not local_points or h <= 0 or w <= 0:
+        return canvas
+
+    has_dynamic_pressure = (
+        pressures is not None
+        and len(pressures) == len(local_points)
+        and min(pressures) < 0.999
+    )
+    if not has_dynamic_pressure:
+        if len(local_points) == 1:
+            cv2.circle(
+                canvas,
+                local_points[0],
+                max(1, round(radius)),
+                1.0,
+                thickness=-1,
+                lineType=cv2.LINE_AA,
+            )
+        else:
+            cv2.polylines(
+                canvas,
+                [np.asarray(local_points, dtype=np.int32)],
+                False,
+                1.0,
+                thickness=max(1, round(radius * 2)),
+                lineType=cv2.LINE_AA,
+            )
+        return canvas
+
+    assert pressures is not None
+    r_eff = max(1.0, float(radius))
+    r_int = int(math.ceil(r_eff))
+    ky, kx = np.ogrid[-r_int : r_int + 1, -r_int : r_int + 1]
+    dist = np.sqrt((kx * kx + ky * ky).astype(np.float32))
+    # 1px anti-aliased disc stamp matching LINE_AA smoothness
+    stamp = np.clip(r_eff + 0.5 - dist, 0.0, 1.0).astype(np.float32)
+
+    def _stamp_dab(cx: float, cy: float, p_val: float) -> None:
+        if p_val <= 1e-4:
+            return
+        ix = round(cx)
+        iy = round(cy)
+        x0, y0 = ix - r_int, iy - r_int
+        x1, y1 = ix + r_int + 1, iy + r_int + 1
+        ox0, oy0 = max(0, x0), max(0, y0)
+        ox1, oy1 = min(w, x1), min(h, y1)
+        if ox1 <= ox0 or oy1 <= oy0:
+            return
+        sub = stamp[oy0 - y0 : oy1 - y0, ox0 - x0 : ox1 - x0] * p_val
+        dst = canvas[oy0:oy1, ox0:ox1]
+        np.maximum(dst, sub, out=dst)
+
+    if len(local_points) == 1:
+        _stamp_dab(
+            float(local_points[0][0]),
+            float(local_points[0][1]),
+            float(np.clip(pressures[0], 0.0, 1.0)),
+        )
+        return canvas
+
+    step = max(1.0, r_eff * 0.24)
+    for idx in range(len(local_points) - 1):
+        x0, y0 = local_points[idx]
+        x1, y1 = local_points[idx + 1]
+        p0 = float(np.clip(pressures[idx], 0.0, 1.0))
+        p1 = float(np.clip(pressures[idx + 1], 0.0, 1.0))
+        seg_len = math.hypot(x1 - x0, y1 - y0)
+        steps = max(1, int(math.ceil(seg_len / step)))
+        start_s = 0 if idx == 0 else 1
+        for s in range(start_s, steps + 1):
+            t = s / steps
+            _stamp_dab(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, p0 + (p1 - p0) * t)
+    return canvas
 
 
 def stroke_bounds(
@@ -43,18 +135,13 @@ def rasterize_brush(
     points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in stroke.points]
     left, top, right, bottom = computed
 
-    canvas = np.zeros((bottom - top, right - left), dtype=np.float32)
     local_points = [(x - left, y - top) for x, y in points]
-    if len(local_points) == 1:
-        cv2.circle(
-            canvas, local_points[0], max(1, round(radius)), 1.0,
-            thickness=-1, lineType=cv2.LINE_AA,
-        )
-    else:
-        cv2.polylines(
-            canvas, [np.asarray(local_points, dtype=np.int32)], False, 1.0,
-            thickness=max(1, round(radius * 2)), lineType=cv2.LINE_AA,
-        )
+    canvas = rasterize_pressure_path(
+        local_points,
+        (bottom - top, right - left),
+        radius,
+        pressures=stroke.pressures,
+    )
     if stroke.feather:
         canvas = cv2.GaussianBlur(
             canvas, (0, 0), max(0.35, radius * stroke.feather * 0.5),

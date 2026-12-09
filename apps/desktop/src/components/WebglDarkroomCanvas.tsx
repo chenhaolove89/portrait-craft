@@ -6,8 +6,10 @@ import type { DarkroomGpuDelta, WebglDarkroomRenderer } from "../services/webglD
 export interface WebglDarkroomCanvasProps {
   baseSrc: string | null;
   semanticMaskSrc?: string | null;
+  localMaskSrc?: string | null;
   delta: DarkroomGpuDelta | null;
   uvRect?: [number, number, number, number];
+  refSize?: [number, number];
   className?: string;
   style?: CSSProperties;
   onActiveChange?: (active: boolean) => void;
@@ -16,8 +18,10 @@ export interface WebglDarkroomCanvasProps {
 export function WebglDarkroomCanvas({
   baseSrc,
   semanticMaskSrc = null,
+  localMaskSrc = null,
   delta,
   uvRect,
+  refSize,
   className = "viewer-photo viewer-webgl-layer",
   style,
   onActiveChange,
@@ -27,10 +31,13 @@ export function WebglDarkroomCanvas({
   const [supported, setSupported] = useState<boolean>(true);
   const [readySrc, setReadySrc] = useState<string | null>(null);
   const [readyMaskSrc, setReadyMaskSrc] = useState<string | null>(null);
+  const [readyLocalMaskSrc, setReadyLocalMaskSrc] = useState<string | null>(null);
   const uv0 = uvRect?.[0] ?? 0;
   const uv1 = uvRect?.[1] ?? 0;
   const uv2 = uvRect?.[2] ?? 1;
   const uv3 = uvRect?.[3] ?? 1;
+  const refW = refSize?.[0];
+  const refH = refSize?.[1];
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -111,8 +118,37 @@ export function WebglDarkroomCanvas({
     };
   }, [semanticMaskSrc, supported]);
 
+  useEffect(() => {
+    if (!supported || !localMaskSrc) {
+      rendererRef.current?.uploadLocalMask(null);
+      setReadyLocalMaskSrc(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled || !rendererRef.current) return;
+      if ((img.naturalWidth || img.width) > 0) {
+        rendererRef.current.uploadLocalMask(img);
+        setReadyLocalMaskSrc(localMaskSrc);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        rendererRef.current?.uploadLocalMask(null);
+        setReadyLocalMaskSrc(null);
+      }
+    };
+    img.src = localMaskSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [localMaskSrc, supported]);
+
   const maskSatisfied = !delta?.needsSemanticMask || Boolean(semanticMaskSrc && readyMaskSrc === semanticMaskSrc);
-  const active = Boolean(supported && delta !== null && baseSrc && readySrc === baseSrc && maskSatisfied);
+  const localMaskSatisfied = !delta?.needsLocalMask || Boolean(localMaskSrc && readyLocalMaskSrc === localMaskSrc);
+  const active = Boolean(supported && delta !== null && baseSrc && readySrc === baseSrc && maskSatisfied && localMaskSatisfied);
 
   useEffect(() => {
     onActiveChange?.(active);
@@ -122,7 +158,11 @@ export function WebglDarkroomCanvas({
     if (!active || !delta || !rendererRef.current) return;
     let rafId = 0;
     const draw = () => {
-      rendererRef.current?.render(delta, [uv0, uv1, uv2, uv3]);
+      rendererRef.current?.render(
+        delta,
+        [uv0, uv1, uv2, uv3],
+        refW && refH ? [refW, refH] : undefined,
+      );
     };
     if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
       rafId = window.requestAnimationFrame(draw);
@@ -130,7 +170,7 @@ export function WebglDarkroomCanvas({
     }
     draw();
     return undefined;
-  }, [active, delta, uv0, uv1, uv2, uv3]);
+  }, [active, delta, refH, refW, uv0, uv1, uv2, uv3]);
 
   if (!supported) return null;
 

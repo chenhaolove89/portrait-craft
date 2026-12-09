@@ -112,9 +112,15 @@ class LocalToneAdjustments(BaseModel):
     contrast: Signed = 0
     highlights: Signed = 0
     shadows: Signed = 0
+    whites: Signed = 0
+    blacks: Signed = 0
     temperature: Signed = 0
     tint: Signed = 0
     saturation: Signed = 0
+    hue_shift: Annotated[float, Field(ge=-180.0, le=180.0, allow_inf_nan=False)] = 0.0
+    clarity: Signed = 0
+    sharpness: Unit = 0
+    dehaze: Signed = 0
 
 
 class BrushPath(BaseModel):
@@ -124,6 +130,13 @@ class BrushPath(BaseModel):
     feather: Unit = 0.5
     flow: float = Field(0.7, gt=0, le=1, allow_inf_nan=False)
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=1024)
+    pressures: list[Unit] | None = Field(default=None, min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def validate_pressures_length(self) -> BrushPath:
+        if self.pressures is not None and len(self.pressures) != len(self.points):
+            raise ValueError("pressures must have the same length as points.")
+        return self
 
 
 class BrushStroke(BrushPath):
@@ -189,6 +202,60 @@ class RangeMaskSettings(BaseModel):
         return self
 
 
+SemanticLocalMaskType = Literal[
+    "face_skin",
+    "body_skin",
+    "hair",
+    "lips",
+    "eyes",
+    "eyebrows",
+    "clothing",
+    "sky",
+]
+LocalMaskType = Literal[
+    "brush",
+    "linear_gradient",
+    "radial_gradient",
+    "subject",
+    "background",
+    "face_skin",
+    "body_skin",
+    "hair",
+    "lips",
+    "eyes",
+    "eyebrows",
+    "clothing",
+    "sky",
+]
+LocalMaskBoolOp = Literal["add", "subtract", "intersect"]
+
+
+class LocalMaskModifier(BaseModel):
+    """Composable boolean modifier (gradient or semantic mask) combined with the base mask."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    op: LocalMaskBoolOp = "subtract"
+    kind: Literal[
+        "linear_gradient",
+        "radial_gradient",
+        "subject",
+        "background",
+        "face_skin",
+        "body_skin",
+        "hair",
+        "lips",
+        "eyes",
+        "eyebrows",
+        "clothing",
+        "sky",
+    ] = "linear_gradient"
+    invert: bool = False
+    feather: Unit = 0.0
+    linear_gradient: LinearGradientMask | None = None
+    radial_gradient: RadialGradientMask | None = None
+
+
 class LocalAdjustment(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -196,12 +263,14 @@ class LocalAdjustment(BaseModel):
     name: str = Field(default="Local adjustment", min_length=1, max_length=80)
     visible: bool = True
     opacity: Unit = 1
-    mask_type: Literal["brush", "linear_gradient", "radial_gradient", "subject", "background"] = "brush"
+    mask_type: LocalMaskType = "brush"
+    feather: Unit = 0.0
     invert: bool = False
     adjustments: LocalToneAdjustments = Field(default_factory=LocalToneAdjustments)
     strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
     linear_gradient: LinearGradientMask | None = None
     radial_gradient: RadialGradientMask | None = None
+    modifiers: list[LocalMaskModifier] = Field(default_factory=list, max_length=8)
     range_mask: RangeMaskSettings = Field(default_factory=RangeMaskSettings)
 
 
@@ -223,6 +292,13 @@ class DodgeBurnStroke(BaseModel):
     flow: float = Field(0.35, gt=0.0, le=1.0, allow_inf_nan=False)
     range: Literal["midtones", "shadows", "highlights"] = "midtones"
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
+    pressures: list[Unit] | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_pressures_length(self) -> DodgeBurnStroke:
+        if self.pressures is not None and len(self.pressures) != len(self.points):
+            raise ValueError("pressures must have the same length as points.")
+        return self
 
 
 FreqSepMethod = Literal["median_bilateral", "gaussian"]
@@ -240,6 +316,13 @@ class FreqSepLowStroke(BaseModel):
     flow: float = Field(0.45, gt=0.0, le=1.0, allow_inf_nan=False)
     sample_point: tuple[Unit, Unit] | None = None
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
+    pressures: list[Unit] | None = Field(default=None, min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_pressures_length(self) -> FreqSepLowStroke:
+        if self.pressures is not None and len(self.pressures) != len(self.points):
+            raise ValueError("pressures must have the same length as points.")
+        return self
 
 
 class FreqSepHighStroke(BaseModel):
@@ -251,11 +334,14 @@ class FreqSepHighStroke(BaseModel):
     flow: float = Field(0.85, gt=0.0, le=1.0, allow_inf_nan=False)
     source: tuple[Unit, Unit] | None = None
     points: list[tuple[Unit, Unit]] = Field(min_length=1, max_length=256)
+    pressures: list[Unit] | None = Field(default=None, min_length=1, max_length=256)
 
     @model_validator(mode="after")
     def high_clone_has_source(self) -> FreqSepHighStroke:
         if self.mode == "high_clone" and self.source is None:
             raise ValueError("A high-frequency clone stroke needs a source point.")
+        if self.pressures is not None and len(self.pressures) != len(self.points):
+            raise ValueError("pressures must have the same length as points.")
         return self
 
 
@@ -329,8 +415,26 @@ RelightPreset = Literal[
     "top_rim",
     "warm_sunset",
     "soft_fill",
+    "custom",
 ]
 RestoreMode = Literal["off", "denoise", "deblur"]
+
+
+class VirtualLightSource(BaseModel):
+    """Interactive 3D studio light source (Key Light or Rim/Fill Light)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    x: Annotated[float, Field(ge=-0.25, le=1.25, allow_inf_nan=False)] = 0.22
+    y: Annotated[float, Field(ge=-0.25, le=1.25, allow_inf_nan=False)] = 0.28
+    z: Annotated[float, Field(ge=0.05, le=1.5, allow_inf_nan=False)] = 0.62
+    intensity: PercentUnit = 55.0
+    cone_angle: Annotated[float, Field(ge=15.0, le=120.0, allow_inf_nan=False)] = 65.0
+    falloff: PercentUnit = 45.0
+    warmth: PercentSigned = 0.0
+    tint: PercentSigned = 0.0
+    color_hex: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
 
 
 class RelightSettings(BaseModel):
@@ -341,6 +445,19 @@ class RelightSettings(BaseModel):
     warmth: PercentSigned = 0.0
     shadow_lift: PercentUnit = 0.0
     preserve_background: PercentUnit = 85.0
+    key_light: VirtualLightSource | None = None
+    rim_light: VirtualLightSource | None = None
+
+    @model_validator(mode="after")
+    def default_custom_strength(self) -> RelightSettings:
+        has_active_light = (
+            self.key_light is not None and self.key_light.enabled and self.key_light.intensity > 0
+        ) or (
+            self.rim_light is not None and self.rim_light.enabled and self.rim_light.intensity > 0
+        )
+        if self.preset == "custom" and "strength" not in self.model_fields_set and has_active_light:
+            self.strength = 100.0
+        return self
 
 
 BackdropReplaceMode = Literal["none", "solid", "studio_gradient"]

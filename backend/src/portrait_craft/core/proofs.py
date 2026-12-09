@@ -108,6 +108,9 @@ def _local_layers(preset: PresetConfig) -> list[LayerPlan]:
             notes = f"BiRefNet/subject matte local mask{stroke_tag}{range_tag}{inv_tag}"
         elif layer.mask_type == "background":
             notes = f"Background matte local mask{stroke_tag}{range_tag}{inv_tag}"
+        elif layer.mask_type in ("face_skin", "body_skin", "hair", "lips", "eyes", "eyebrows", "clothing", "sky"):
+            mod_tag = f" + {len(layer.modifiers)} boolean modifiers" if layer.modifiers else ""
+            notes = f"AI {layer.mask_type} semantic mask{mod_tag}{stroke_tag}{range_tag}{inv_tag}"
         else:
             notes = f"{len(layer.strokes)} source-space brush strokes with feather and flow{range_tag}{inv_tag}"
         plans.append(
@@ -150,11 +153,20 @@ def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
         ))
     if relight_is_active(preset.adjustments.relight):
         rl = preset.adjustments.relight
+        key_int = rl.key_light.intensity if (rl.key_light is not None and rl.key_light.enabled) else 0.0
+        rim_int = rl.rim_light.intensity if (rl.rim_light is not None and rl.rim_light.enabled) else 0.0
+        eff_op = max(rl.strength, rl.shadow_lift, min(rl.strength, max(key_int, rim_int))) / 100.0
+        if rl.preset == "custom" or rl.key_light is not None or rl.rim_light is not None:
+            layer_name = "3D Studio Dual Relight"
+            layer_notes = "Interactive 3D key/rim low-frequency illumination ratio & dual color-gel field; 100% native high-freq detail preserved"
+        else:
+            layer_name = f"Low-Frequency Relight ({rl.preset})"
+            layer_notes = "Low-frequency illumination ratio & gentle warmth field; 100% native high-freq detail preserved"
         layers.append(LayerPlan(
-            name=f"Low-Frequency Relight ({rl.preset})",
+            name=layer_name,
             kind="relight",
-            opacity=round(max(rl.strength, rl.shadow_lift) / 100.0, 2),
-            notes="Low-frequency illumination ratio & gentle warmth field; 100% native high-freq detail preserved",
+            opacity=round(max(0.0, min(1.0, eff_op)), 2),
+            notes=layer_notes,
         ))
     if restore_is_active(preset.adjustments.restore):
         rs = preset.adjustments.restore

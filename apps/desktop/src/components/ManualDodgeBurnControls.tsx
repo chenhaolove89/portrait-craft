@@ -113,6 +113,19 @@ export function ManualDodgeBurnControls({
           disabled={!previewReady}
           onChange={(val) => onState({ flow: val })}
         />
+        <OpticalSlider
+          label="数位板压感灵敏度"
+          min={0}
+          max={1}
+          step={0.05}
+          defaultValue={0.85}
+          scale={100}
+          suffix="%"
+          value={state.pressureSensitivity ?? 0.85}
+          disabled={!previewReady}
+          hint="Wacom/手写笔动态压感控制单步流量与倾角柔化；鼠标绘制自动保持恒定流量"
+          onChange={(val) => onState({ pressureSensitivity: val })}
+        />
       </div>
 
       {strokes.length >= 128 && (

@@ -112,6 +112,8 @@ class FaceParsingMaps:
     model_id: str
     eyes: FloatMap | None = None
     ears: FloatMap | None = None
+    lips: FloatMap | None = None
+    eyebrows: FloatMap | None = None
 
 
 def _input_numpy_dtype(input_meta: Any) -> np.dtype[Any]:
@@ -193,6 +195,7 @@ def _build_face_parsing_maps(
     mouth_lips = np.clip(
         canonical_probs[10] + canonical_probs[11] + canonical_probs[12], 0.0, 1.0,
     ).astype(np.float32)
+    lips_only = np.clip(canonical_probs[11] + canonical_probs[12], 0.0, 1.0).astype(np.float32)
     hair = np.clip(canonical_probs[13], 0.0, 1.0).astype(np.float32)
     hat = np.clip(canonical_probs[14], 0.0, 1.0).astype(np.float32)
     earrings = np.clip(canonical_probs[15], 0.0, 1.0).astype(np.float32)
@@ -366,6 +369,8 @@ def _build_face_parsing_maps(
         model_id=model_id,
         eyes=eyes,
         ears=ears,
+        lips=lips_only,
+        eyebrows=brows,
     )
 
 

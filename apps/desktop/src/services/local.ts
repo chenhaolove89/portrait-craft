@@ -2,17 +2,112 @@ import type {
   BrushStroke,
   LinearGradientMask,
   LocalAdjustment,
+  LocalMaskBoolOp,
+  LocalMaskModifier,
   LocalMaskType,
   LocalToneAdjustments,
   RadialGradientMask,
   RangeMaskMode,
   RangeMaskSettings,
+  SemanticLocalMaskType,
   SourcePoint,
 } from "../types/api";
 
-const TONE_DEFAULTS: LocalToneAdjustments = {
-  exposure: 0, contrast: 0, highlights: 0, shadows: 0, temperature: 0, tint: 0, saturation: 0,
+export const LOCAL_TONE_DEFAULTS: Required<LocalToneAdjustments> = {
+  exposure: 0,
+  contrast: 0,
+  highlights: 0,
+  shadows: 0,
+  whites: 0,
+  blacks: 0,
+  temperature: 0,
+  tint: 0,
+  saturation: 0,
+  hue_shift: 0,
+  clarity: 0,
+  sharpness: 0,
+  dehaze: 0,
 };
+
+export interface SemanticLocalMaskSpec {
+  id: SemanticLocalMaskType;
+  label: string;
+  shortLabel: string;
+  hint: string;
+  defaultAdjustments: Partial<LocalToneAdjustments>;
+}
+
+export const SEMANTIC_LOCAL_MASK_SPECS: ReadonlyArray<SemanticLocalMaskSpec> = [
+  {
+    id: "face_skin",
+    label: "面部皮肤",
+    shortLabel: "面肤",
+    hint: "SegFormer 19类面部皮肤精准分割（自动避开眉眼唇与镜框）",
+    defaultAdjustments: { exposure: 0.15, shadows: 0.1 },
+  },
+  {
+    id: "body_skin",
+    label: "身体皮肤",
+    shortLabel: "体肤",
+    hint: "颈肩、锁骨与四肢裸露皮肤隔离蒙版，轻松统一全身影调",
+    defaultAdjustments: { exposure: 0.15, temperature: 0.04 },
+  },
+  {
+    id: "hair",
+    label: "头发",
+    shortLabel: "头发",
+    hint: "全图长发与额前发丝融合蒙版，提亮发丝质感或压暗发色",
+    defaultAdjustments: { contrast: 0.12, clarity: 0.18 },
+  },
+  {
+    id: "lips",
+    label: "嘴唇",
+    shortLabel: "嘴唇",
+    hint: "精细上下唇轮廓蒙版，独立微调唇色色相、饱和度与立体感",
+    defaultAdjustments: { saturation: 0.18, contrast: 0.08 },
+  },
+  {
+    id: "eyes",
+    label: "虹膜与眼白",
+    shortLabel: "眼眸",
+    hint: "精准双眼虹膜与眼白蒙版，局部提亮眼神并增强虹膜通透清晰度",
+    defaultAdjustments: { exposure: 0.18, clarity: 0.25, sharpness: 0.22 },
+  },
+  {
+    id: "eyebrows",
+    label: "眉毛",
+    shortLabel: "眉毛",
+    hint: "双眉轮廓隔离蒙版，独立压暗加浓或提升眉流清晰度",
+    defaultAdjustments: { contrast: 0.15, blacks: -0.15, clarity: 0.2 },
+  },
+  {
+    id: "clothing",
+    label: "衣物",
+    shortLabel: "衣物",
+    hint: "礼服与服装区域隔离蒙版，独立改色、压高光或增强面料质感",
+    defaultAdjustments: { clarity: 0.16, contrast: 0.1 },
+  },
+  {
+    id: "sky",
+    label: "天空",
+    shortLabel: "天空",
+    hint: "结合 3D 深度与远景先验自动锁定天空，一键去雾压暗增蓝",
+    defaultAdjustments: { exposure: -0.35, dehaze: 0.35, saturation: 0.12 },
+  },
+];
+
+const VALID_SEMANTIC_MASK_SET = new Set<string>(SEMANTIC_LOCAL_MASK_SPECS.map((s) => s.id));
+const VALID_NON_BRUSH_MASK_SET = new Set<string>([
+  "linear_gradient",
+  "radial_gradient",
+  "subject",
+  "background",
+  ...SEMANTIC_LOCAL_MASK_SPECS.map((s) => s.id),
+]);
+
+export function isSemanticLocalMaskType(kind: string | undefined): kind is SemanticLocalMaskType {
+  return typeof kind === "string" && VALID_SEMANTIC_MASK_SET.has(kind);
+}
 
 export const DEFAULT_LINEAR_GRADIENT: LinearGradientMask = {
   start: [0.5, 0.15],
@@ -47,13 +142,18 @@ function normalizeStroke(value: unknown): BrushStroke | null {
   const size = bounded(value.size, 0, 0.002, 0.5);
   const flow = bounded(value.flow, 0, 0.001, 1);
   if (!size || !flow) return null;
-  return {
+  const stroke: BrushStroke = {
     mode: value.mode === "erase" ? "erase" : "paint",
     size,
     feather: bounded(value.feather, 0.5, 0, 1),
     flow,
     points: value.points.map((point): SourcePoint => [point[0], point[1]]),
   };
+  if (Array.isArray(value.pressures) && value.pressures.length === value.points.length) {
+    const pressures = value.pressures.map((p) => bounded(p, 1, 0.05, 1));
+    stroke.pressures = pressures;
+  }
+  return stroke;
 }
 
 function normalizeLinearGradient(value: unknown): LinearGradientMask {
@@ -82,6 +182,24 @@ function normalizeRadialGradient(value: unknown): RadialGradientMask {
     ],
     angle: bounded(value.angle, 0, -180, 180),
     feather: bounded(value.feather, 0.5, 0, 1),
+  };
+}
+
+function normalizeModifier(value: unknown): LocalMaskModifier | null {
+  if (!isRecord(value)) return null;
+  const kind = typeof value.kind === "string" && VALID_NON_BRUSH_MASK_SET.has(value.kind)
+    ? (value.kind as Exclude<LocalMaskType, "brush">)
+    : null;
+  if (!kind) return null;
+  const op: LocalMaskBoolOp =
+    value.op === "add" || value.op === "intersect" ? value.op : "subtract";
+  return {
+    op,
+    kind,
+    invert: value.invert === true,
+    feather: bounded(value.feather, 0, 0, 1),
+    linear_gradient: kind === "linear_gradient" ? normalizeLinearGradient(value.linear_gradient) : null,
+    radial_gradient: kind === "radial_gradient" ? normalizeRadialGradient(value.radial_gradient) : null,
   };
 }
 
@@ -135,12 +253,12 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
     seen.add(candidate.id);
     const adjustments = isRecord(candidate.adjustments) ? candidate.adjustments : {};
     const maskType: LocalMaskType =
-      candidate.mask_type === "linear_gradient" ||
-      candidate.mask_type === "radial_gradient" ||
-      candidate.mask_type === "subject" ||
-      candidate.mask_type === "background"
-        ? candidate.mask_type
+      typeof candidate.mask_type === "string" && VALID_NON_BRUSH_MASK_SET.has(candidate.mask_type)
+        ? (candidate.mask_type as LocalMaskType)
         : "brush";
+    const modifiers = Array.isArray(candidate.modifiers)
+      ? candidate.modifiers.map(normalizeModifier).filter((m): m is LocalMaskModifier => !!m).slice(0, 8)
+      : [];
     return [{
       id: candidate.id,
       name: typeof candidate.name === "string" && candidate.name.trim()
@@ -148,15 +266,22 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
       visible: candidate.visible !== false,
       opacity: bounded(candidate.opacity, 1, 0, 1),
       mask_type: maskType,
+      feather: bounded(candidate.feather, 0, 0, 1),
       invert: candidate.invert === true,
       adjustments: {
         exposure: bounded(adjustments.exposure, 0, -4, 4),
         contrast: bounded(adjustments.contrast, 0, -1, 1),
         highlights: bounded(adjustments.highlights, 0, -1, 1),
         shadows: bounded(adjustments.shadows, 0, -1, 1),
+        whites: bounded(adjustments.whites, 0, -1, 1),
+        blacks: bounded(adjustments.blacks, 0, -1, 1),
         temperature: bounded(adjustments.temperature, 0, -1, 1),
         tint: bounded(adjustments.tint, 0, -1, 1),
         saturation: bounded(adjustments.saturation, 0, -1, 1),
+        hue_shift: bounded(adjustments.hue_shift, 0, -180, 180),
+        clarity: bounded(adjustments.clarity, 0, -1, 1),
+        sharpness: bounded(adjustments.sharpness, 0, 0, 1),
+        dehaze: bounded(adjustments.dehaze, 0, -1, 1),
       },
       strokes: Array.isArray(candidate.strokes)
         ? candidate.strokes.map(normalizeStroke).filter((stroke): stroke is BrushStroke => !!stroke).slice(0, 64)
@@ -167,6 +292,7 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
       radial_gradient: maskType === "radial_gradient" || candidate.radial_gradient
         ? normalizeRadialGradient(candidate.radial_gradient)
         : null,
+      modifiers,
       range_mask: normalizeRangeMask(candidate.range_mask),
     }];
   }).slice(0, 8);
@@ -177,6 +303,24 @@ export function createLocalLayer(
   index: number,
   maskType: LocalMaskType = "brush",
 ): LocalAdjustment {
+  const semanticSpec = SEMANTIC_LOCAL_MASK_SPECS.find((s) => s.id === maskType);
+  if (semanticSpec) {
+    return {
+      id,
+      name: `${semanticSpec.label} ${index + 1}`,
+      visible: true,
+      opacity: 1,
+      mask_type: semanticSpec.id,
+      feather: 0.08,
+      invert: false,
+      adjustments: { ...LOCAL_TONE_DEFAULTS, ...semanticSpec.defaultAdjustments },
+      strokes: [],
+      linear_gradient: null,
+      radial_gradient: null,
+      modifiers: [],
+      range_mask: defaultRangeMask(),
+    };
+  }
   if (maskType === "linear_gradient") {
     return {
       id,
@@ -184,11 +328,13 @@ export function createLocalLayer(
       visible: true,
       opacity: 1,
       mask_type: "linear_gradient",
+      feather: 0,
       invert: false,
-      adjustments: { ...TONE_DEFAULTS, exposure: -0.45 },
+      adjustments: { ...LOCAL_TONE_DEFAULTS, exposure: -0.45 },
       strokes: [],
       linear_gradient: { start: [...DEFAULT_LINEAR_GRADIENT.start], end: [...DEFAULT_LINEAR_GRADIENT.end] },
       radial_gradient: null,
+      modifiers: [],
       range_mask: defaultRangeMask(),
     };
   }
@@ -199,8 +345,9 @@ export function createLocalLayer(
       visible: true,
       opacity: 1,
       mask_type: "radial_gradient",
+      feather: 0,
       invert: false,
-      adjustments: { ...TONE_DEFAULTS, exposure: 0.4 },
+      adjustments: { ...LOCAL_TONE_DEFAULTS, exposure: 0.4 },
       strokes: [],
       linear_gradient: null,
       radial_gradient: {
@@ -209,6 +356,7 @@ export function createLocalLayer(
         angle: DEFAULT_RADIAL_GRADIENT.angle,
         feather: DEFAULT_RADIAL_GRADIENT.feather,
       },
+      modifiers: [],
       range_mask: defaultRangeMask(),
     };
   }
@@ -219,11 +367,13 @@ export function createLocalLayer(
       visible: true,
       opacity: 1,
       mask_type: "subject",
+      feather: 0,
       invert: false,
-      adjustments: { ...TONE_DEFAULTS, exposure: 0.25 },
+      adjustments: { ...LOCAL_TONE_DEFAULTS, exposure: 0.25 },
       strokes: [],
       linear_gradient: null,
       radial_gradient: null,
+      modifiers: [],
       range_mask: defaultRangeMask(),
     };
   }
@@ -234,11 +384,13 @@ export function createLocalLayer(
       visible: true,
       opacity: 1,
       mask_type: "background",
+      feather: 0,
       invert: false,
-      adjustments: { ...TONE_DEFAULTS, exposure: -0.35 },
+      adjustments: { ...LOCAL_TONE_DEFAULTS, exposure: -0.35 },
       strokes: [],
       linear_gradient: null,
       radial_gradient: null,
+      modifiers: [],
       range_mask: defaultRangeMask(),
     };
   }
@@ -248,11 +400,13 @@ export function createLocalLayer(
     visible: true,
     opacity: 1,
     mask_type: "brush",
+    feather: 0,
     invert: false,
-    adjustments: { ...TONE_DEFAULTS, exposure: 0.5 },
+    adjustments: { ...LOCAL_TONE_DEFAULTS, exposure: 0.5 },
     strokes: [],
     linear_gradient: null,
     radial_gradient: null,
+    modifiers: [],
     range_mask: defaultRangeMask(),
   };
 }
@@ -273,7 +427,6 @@ export function appendStrokePoint(points: SourcePoint[], point: SourcePoint, for
     return [...points.filter((_, index) => index % 2 === 0), points[points.length - 1]];
   }
   if (points.length < 1024) return [...points, quantized];
-  // Preserve both ends so the final, possibly sub-threshold pointer sample is retained.
   return [
     ...points.filter((_, index) => index === 0 || index % 2 === 0),
     points[points.length - 1],
@@ -287,10 +440,6 @@ export interface LocalBrushSyncState {
   repairTool: string | null;
 }
 
-/**
- * Determine whether local-mask painting should auto-toggle on tab/layer transitions
- * without overriding an explicit user click to stop painting.
- */
 export function resolveLocalBrushToolActive(
   prev: LocalBrushSyncState,
   next: LocalBrushSyncState,

@@ -2,9 +2,16 @@ import type {
   ColorAdjustments,
   ColorGradingSettings,
   Hue,
+  LocalAdjustment,
+  LocalToneAdjustments,
   ToneCurve,
   WorkbenchRecipe,
 } from "../types/api";
+import {
+  GAUSS5_BILINEAR_OFFSETS,
+  GAUSS5_BILINEAR_WEIGHTS,
+  resolveLocalSpatialSigmas,
+} from "./localSpatialMath";
 import { defaultColorGrading } from "./recipes";
 
 const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
@@ -50,6 +57,20 @@ export interface ColorGradingGpuPack {
   highlights: [number, number, number];
   blending: number;
   balance: number;
+}
+
+export interface LocalLayerGpuDelta {
+  layerId: string;
+  opacity: number;
+  dClarity: number;
+  dSharpness: number;
+  dDehaze: number;
+  dHueShift: number;
+  dExposure: number;
+  dContrast: number;
+  dTemp: number;
+  dTint: number;
+  dSaturation: number;
 }
 
 export interface DarkroomGpuDelta {
@@ -104,13 +125,20 @@ export interface DarkroomGpuDelta {
   hasBackgroundDelta: boolean;
   hasClothingDelta: boolean;
   needsSemanticMask: boolean;
+  localDelta: LocalLayerGpuDelta | null;
+  needsLocalMask: boolean;
 }
 
 export interface WebglDarkroomRenderer {
   readonly supported: boolean;
   uploadBaseImage(source: TexImageSource, width: number, height: number): void;
   uploadSemanticMask(source: TexImageSource | null): void;
-  render(delta: DarkroomGpuDelta, uvRect?: [number, number, number, number]): void;
+  uploadLocalMask(source: TexImageSource | null): void;
+  render(
+    delta: DarkroomGpuDelta,
+    uvRect?: [number, number, number, number],
+    refSize?: [number, number],
+  ): void;
   dispose(): void;
 }
 
@@ -469,6 +497,69 @@ function writeLutRow(dst: Uint8Array, row: number, s: ScopeGpuParams): void {
   }
 }
 
+function localLayerGeometryEqual(a: LocalAdjustment, b: LocalAdjustment): boolean {
+  return (
+    a.id === b.id &&
+    a.visible === b.visible &&
+    (a.mask_type ?? "brush") === (b.mask_type ?? "brush") &&
+    Math.abs((a.feather ?? 0) - (b.feather ?? 0)) <= FLOAT_EPS &&
+    Boolean(a.invert) === Boolean(b.invert) &&
+    JSON.stringify(a.strokes) === JSON.stringify(b.strokes) &&
+    JSON.stringify(a.linear_gradient ?? null) === JSON.stringify(b.linear_gradient ?? null) &&
+    JSON.stringify(a.radial_gradient ?? null) === JSON.stringify(b.radial_gradient ?? null) &&
+    JSON.stringify(a.modifiers ?? []) === JSON.stringify(b.modifiers ?? []) &&
+    JSON.stringify(a.range_mask ?? null) === JSON.stringify(b.range_mask ?? null)
+  );
+}
+
+function resolveSingleLocalLayerGpuDelta(
+  curLayers: LocalAdjustment[],
+  renLayers: LocalAdjustment[],
+  activeMaskLayerId?: string | null,
+): { ok: boolean; delta: LocalLayerGpuDelta | null } {
+  if (JSON.stringify(curLayers) === JSON.stringify(renLayers)) {
+    return { ok: true, delta: null };
+  }
+  if (!activeMaskLayerId || curLayers.length !== renLayers.length) {
+    return { ok: false, delta: null };
+  }
+  let targetDelta: LocalLayerGpuDelta | null = null;
+  for (let i = 0; i < curLayers.length; i += 1) {
+    const c = curLayers[i];
+    const r = renLayers[i];
+    if (JSON.stringify(c) === JSON.stringify(r)) continue;
+    if (c.id !== activeMaskLayerId || !c.visible || !localLayerGeometryEqual(c, r)) {
+      return { ok: false, delta: null };
+    }
+    const ca: LocalToneAdjustments = c.adjustments;
+    const ra: LocalToneAdjustments = r.adjustments;
+    // Highlights/shadows/whites/blacks or opacity changes fall back cleanly to authoritative 16-bit backend
+    if (
+      Math.abs(c.opacity - r.opacity) > FLOAT_EPS ||
+      Math.abs(ca.highlights - ra.highlights) > FLOAT_EPS ||
+      Math.abs(ca.shadows - ra.shadows) > FLOAT_EPS ||
+      Math.abs((ca.whites ?? 0) - (ra.whites ?? 0)) > FLOAT_EPS ||
+      Math.abs((ca.blacks ?? 0) - (ra.blacks ?? 0)) > FLOAT_EPS
+    ) {
+      return { ok: false, delta: null };
+    }
+    targetDelta = {
+      layerId: c.id,
+      opacity: c.opacity,
+      dClarity: (ca.clarity ?? 0) - (ra.clarity ?? 0),
+      dSharpness: (ca.sharpness ?? 0) - (ra.sharpness ?? 0),
+      dDehaze: (ca.dehaze ?? 0) - (ra.dehaze ?? 0),
+      dHueShift: (ca.hue_shift ?? 0) - (ra.hue_shift ?? 0),
+      dExposure: ca.exposure - ra.exposure,
+      dContrast: ca.contrast - ra.contrast,
+      dTemp: ca.temperature - ra.temperature,
+      dTint: ca.tint - ra.tint,
+      dSaturation: ca.saturation - ra.saturation,
+    };
+  }
+  return { ok: true, delta: targetDelta };
+}
+
 function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe): boolean {
   if (current.preset !== rendered.preset) return false;
   if (JSON.stringify(current.strength_overrides) !== JSON.stringify(rendered.strength_overrides)) return false;
@@ -492,7 +583,6 @@ function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe):
   if (JSON.stringify(ca.restore ?? null) !== JSON.stringify(ra.restore ?? null)) return false;
   if (Math.abs((ca.dehaze ?? 0) - (ra.dehaze ?? 0)) > FLOAT_EPS) return false;
   if (JSON.stringify(ca.facial_details) !== JSON.stringify(ra.facial_details)) return false;
-  if (JSON.stringify(ca.local_adjustments) !== JSON.stringify(ra.local_adjustments)) return false;
   if (JSON.stringify(ca.repairs) !== JSON.stringify(ra.repairs)) return false;
   if (JSON.stringify(ca.mask_corrections) !== JSON.stringify(ra.mask_corrections)) return false;
   if (JSON.stringify(ca.dodge_burn_strokes ?? []) !== JSON.stringify(ra.dodge_burn_strokes ?? [])) return false;
@@ -505,16 +595,34 @@ function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe):
 /**
  * Compute GPU shader delta between the live `current` recipe and the recipe baked into
  * the most recently returned backend preview frame (`rendered`).
- * Supports Global tone/curves/WB/Sat/8-HSL, 3-way Color Grading, Vignette, and
- * semantic-masked Subject / Background / Clothing real-time 60fps grading.
+ * Supports Global tone/curves/WB/Sat/8-HSL, 3-way Color Grading, Vignette,
+ * semantic-masked Subject / Background / Clothing real-time 60fps grading, and
+ * scale-normalized local texture/tone delta preview.
  */
 export function computeDarkroomGpuDelta(
   current: WorkbenchRecipe,
   rendered: WorkbenchRecipe | null | undefined,
-  options?: { disabled?: boolean; hasSemanticMask?: boolean },
+  options?: {
+    disabled?: boolean;
+    hasSemanticMask?: boolean;
+    hasLocalMask?: boolean;
+    localMaskLayerId?: string | null;
+  },
 ): DarkroomGpuDelta | null {
   if (!rendered || options?.disabled) return null;
   if (!nonGpuFieldsMatch(current, rendered)) return null;
+
+  const localCheck = resolveSingleLocalLayerGpuDelta(
+    current.adjustments.local_adjustments,
+    rendered.adjustments.local_adjustments,
+    options?.localMaskLayerId,
+  );
+  if (!localCheck.ok) return null;
+  const localDelta = localCheck.delta;
+  const needsLocalMask = localDelta !== null;
+  if (needsLocalMask && !options?.hasLocalMask) {
+    return null;
+  }
 
   const globalScope = computeScopeParams(current.adjustments.color, rendered.adjustments.color);
   const subjectScope = computeScopeParams(current.adjustments.subject, rendered.adjustments.subject);
@@ -549,7 +657,7 @@ export function computeDarkroomGpuDelta(
     ));
 
   const hasAnyGlobal = scopeHasAnyDelta(globalScope);
-  if (!hasAnyGlobal && !hasColorGradingDelta && !hasVignetteDelta && !needsSemanticMask) {
+  if (!hasAnyGlobal && !hasColorGradingDelta && !hasVignetteDelta && !needsSemanticMask && !needsLocalMask) {
     return null;
   }
 
@@ -656,6 +764,8 @@ export function computeDarkroomGpuDelta(
     hasBackgroundDelta,
     hasClothingDelta,
     needsSemanticMask,
+    localDelta,
+    needsLocalMask,
   };
 }
 
@@ -674,7 +784,13 @@ precision highp float;
 uniform sampler2D u_baseTex;
 uniform sampler2D u_lutTex;
 uniform sampler2D u_maskTex;
+uniform sampler2D u_localMaskTex;
 uniform vec4 u_uvRect;
+uniform vec2 u_refSize;
+uniform vec3 u_localSigmas;       // x=claritySigma, y=sharpnessSigma, z=dehazeSigma (ref px)
+uniform vec4 u_localTexParams;    // x=dClarity, y=dSharpness, z=dDehaze, w=dHueShift
+uniform vec4 u_localToneParams;   // x=dExposure, y=dContrast, z=dTemp, w=dTint
+uniform vec2 u_localSatOpacity;   // x=dSat, y=localActiveFlag
 uniform vec2 u_wbDelta;
 uniform vec4 u_satParams;
 uniform vec3 u_oldVig;
@@ -707,6 +823,12 @@ out vec4 fragColor;
 
 const float HUE_CENTERS[8] = float[8](0.0, 30.0, 59.0, 120.0, 180.0, 226.0, 276.0, 323.0);
 const float HUE_WIDTHS[8]  = float[8](31.0, 31.0, 35.0, 55.0, 39.0, 42.0, 37.0, 39.0);
+const float G5_OFFSETS[5] = float[5](
+  ${GAUSS5_BILINEAR_OFFSETS.map((o) => o.toFixed(7)).join(", ")}
+);
+const float G5_WEIGHTS[5] = float[5](
+  ${GAUSS5_BILINEAR_WEIGHTS.map((w) => w.toFixed(7)).join(", ")}
+);
 
 float srgbToLinearChannel(float c) {
   return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
@@ -932,6 +1054,114 @@ vec3 applyVignette(vec3 rgb, vec2 fullUv, vec3 vig) {
   return clamp(rgb + (1.0 - rgb) * lift, 0.0, 1.0);
 }
 
+vec2 stepUvForSigma(float sigmaRefPx) {
+  vec2 fullStepUv = vec2(sigmaRefPx * 0.5) / max(vec2(1.0), u_refSize);
+  return fullStepUv / max(vec2(1e-4), u_uvRect.zw);
+}
+
+float sampleBlurLuma9(vec2 uv, float sigmaRefPx) {
+  vec2 stepUv = stepUvForSigma(sigmaRefPx);
+  float acc = 0.0;
+  for (int j = 0; j < 5; j++) {
+    float wy = G5_WEIGHTS[j];
+    float oy = G5_OFFSETS[j] * stepUv.y;
+    for (int i = 0; i < 5; i++) {
+      float ox = G5_OFFSETS[i] * stepUv.x;
+      vec3 s = texture(u_baseTex, clamp(uv + vec2(ox, oy), 0.0, 1.0)).rgb;
+      acc += srgbToLab(s).x * (G5_WEIGHTS[i] * wy);
+    }
+  }
+  return acc;
+}
+
+float sampleBlurDark9(vec2 uv, float sigmaRefPx, vec3 air) {
+  vec2 stepUv = stepUvForSigma(sigmaRefPx);
+  vec3 invAir = 1.0 / max(air, vec3(0.15));
+  float acc = 0.0;
+  for (int j = 0; j < 5; j++) {
+    float wy = G5_WEIGHTS[j];
+    float oy = G5_OFFSETS[j] * stepUv.y;
+    for (int i = 0; i < 5; i++) {
+      float ox = G5_OFFSETS[i] * stepUv.x;
+      vec3 s = texture(u_baseTex, clamp(uv + vec2(ox, oy), 0.0, 1.0)).rgb * invAir;
+      acc += min(s.r, min(s.g, s.b)) * (G5_WEIGHTS[i] * wy);
+    }
+  }
+  return acc;
+}
+
+vec3 applyLocalLayerDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
+  // Backend _local_preview_mask encodes alpha = mask * 0.56
+  float m = clamp(texture(u_localMaskTex, fullUv).a / 0.56, 0.0, 1.0);
+  if (m <= 1e-4) return rgb;
+  vec3 adj = rgb;
+  // 1) Local tone & WB
+  if (abs(u_localToneParams.x) > 1e-4 || abs(u_localToneParams.y) > 1e-4 ||
+      abs(u_localToneParams.z) > 1e-4 || abs(u_localToneParams.w) > 1e-4) {
+    vec3 lab = srgbToLab(adj);
+    float level = lab.x / 100.0;
+    float lin = (level > 0.08) ? pow((level + 0.16) / 1.16, 3.0) : (lab.x / 903.3);
+    float exposed = clamp(lin * pow(2.0, u_localToneParams.x), 0.0, 1.0);
+    level = (exposed > 0.008856) ? (1.16 * pow(exposed, 1.0 / 3.0) - 0.16) : (exposed * 9.033);
+    level = clamp((level - 0.5) * pow(2.0, u_localToneParams.y) + 0.5, 0.0, 1.0);
+    lab.x = level * 100.0;
+    float w = smoothstep(2.0, 22.0, lab.x) * (1.0 - 0.50 * smoothstep(90.0, 100.0, lab.x));
+    lab.y += (10.0 * u_localToneParams.w + 2.5 * u_localToneParams.z) * w;
+    lab.z += 20.0 * u_localToneParams.z * w;
+    adj = labToSrgb(lab);
+  }
+  // 2) Local saturation & hue_shift
+  if (abs(u_localSatOpacity.x) > 1e-4 || abs(u_localTexParams.w) > 1e-4) {
+    vec3 hls = rgbToHls(adj);
+    float chroma = smoothstep(0.025, 0.14, hls.z);
+    hls.x = mod(hls.x * 360.0 + u_localTexParams.w * chroma, 360.0) / 360.0;
+    if (hls.x < 0.0) hls.x += 1.0;
+    hls.z = clamp(hls.z * max(0.0, 1.0 + u_localSatOpacity.x), 0.0, 1.0);
+    adj = hlsToRgb(hls);
+  }
+  // 3) Scale-normalized local dehaze
+  if (abs(u_localTexParams.z) > 1e-4) {
+    float amt = clamp(u_localTexParams.z, -1.0, 1.0);
+    vec3 air = vec3(0.90, 0.90, 0.90);
+    if (amt > 0.0) {
+      vec3 norm = adj / air;
+      float dCur = min(norm.r, min(norm.g, norm.b));
+      float dSmooth = sampleBlurDark9(uv, u_localSigmas.z, air);
+      float dMix = 0.55 * dSmooth + 0.45 * dCur;
+      float tSafe = max(0.30, 1.0 - 0.65 * amt * dMix);
+      vec3 rec = clamp((adj - air) / tSafe + air, 0.0, 1.0);
+      float srcC = max(adj.r, max(adj.g, adj.b)) - min(adj.r, min(adj.g, adj.b));
+      float recC = max(rec.r, max(rec.g, rec.b)) - min(rec.r, min(rec.g, rec.b));
+      float recL = dot(rec, vec3(0.2126, 0.7152, 0.0722));
+      float cScale = min(1.0, (srcC * 1.38 + 0.04) / max(recC, 1e-4));
+      rec = vec3(recL) + (rec - vec3(recL)) * cScale;
+      adj = mix(adj, rec, 0.82 * amt);
+    } else {
+      float blend = (-amt) * 0.52 * 0.65;
+      adj = mix(adj, vec3(0.90), blend);
+    }
+  }
+  // 4) Scale-normalized local clarity & edge-gated sharpening in CIE Lab L*
+  if (abs(u_localTexParams.x) > 1e-4 || abs(u_localTexParams.y) > 1e-4) {
+    vec3 lab = srgbToLab(adj);
+    float light = lab.x;
+    if (abs(u_localTexParams.x) > 1e-4) {
+      float localL = sampleBlurLuma9(uv, u_localSigmas.x);
+      float guard = smoothstep(3.0, 14.0, light) * (1.0 - 0.35 * smoothstep(86.0, 99.0, light));
+      light = clamp(light + u_localTexParams.x * 0.55 * clamp(light - localL, -15.0, 15.0) * guard, 0.0, 100.0);
+    }
+    if (abs(u_localTexParams.y) > 1e-4) {
+      float softL = sampleBlurLuma9(uv, u_localSigmas.y);
+      float fine = clamp(light - softL, -7.0, 7.0);
+      float gate = smoothstep(0.35, 2.0, abs(fine));
+      light = clamp(light + u_localTexParams.y * fine * gate, 0.0, 100.0);
+    }
+    lab.x = light;
+    adj = labToSrgb(lab);
+  }
+  return mix(rgb, adj, m);
+}
+
 void main() {
   vec3 rgb = texture(u_baseTex, v_uv).rgb;
   vec2 fullUv = u_uvRect.xy + v_uv * u_uvRect.zw;
@@ -1005,6 +1235,10 @@ void main() {
     }
   }
 
+  if (u_localSatOpacity.y > 0.5) {
+    rgb = applyLocalLayerDelta(rgb, v_uv, fullUv);
+  }
+
   if (u_flags.w > 0.5) {
     rgb = applyVignette(rgb, fullUv, u_newVig);
   }
@@ -1070,7 +1304,8 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   const baseTex = gl.createTexture();
   const lutTex = gl.createTexture();
   const maskTex = gl.createTexture();
-  if (!vao || !vbo || !baseTex || !lutTex || !maskTex) {
+  const localMaskTex = gl.createTexture();
+  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex) {
     gl.deleteProgram(program);
     return null;
   }
@@ -1098,18 +1333,28 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   configureTexture(baseTex);
   configureTexture(lutTex);
   configureTexture(maskTex);
+  configureTexture(localMaskTex);
 
-  // Initialize 1x1 fallback zero semantic mask so sampler2D unit 2 is always complete.
+  // Initialize 1x1 fallback zero masks so texture units 2 & 3 are always complete.
   gl.activeTexture(gl.TEXTURE2);
   gl.bindTexture(gl.TEXTURE_2D, maskTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+  gl.activeTexture(gl.TEXTURE3);
+  gl.bindTexture(gl.TEXTURE_2D, localMaskTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
 
   const loc = (name: string) => gl!.getUniformLocation(program, name);
   const uniforms = {
     baseTex: loc("u_baseTex"),
     lutTex: loc("u_lutTex"),
     maskTex: loc("u_maskTex"),
+    localMaskTex: loc("u_localMaskTex"),
     uvRect: loc("u_uvRect"),
+    refSize: loc("u_refSize"),
+    localSigmas: loc("u_localSigmas"),
+    localTexParams: loc("u_localTexParams"),
+    localToneParams: loc("u_localToneParams"),
+    localSatOpacity: loc("u_localSatOpacity"),
     wbDelta: loc("u_wbDelta"),
     satParams: loc("u_satParams"),
     oldVig: loc("u_oldVig"),
@@ -1166,7 +1411,22 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
       }
     },
-    render(delta: DarkroomGpuDelta, uvRect: [number, number, number, number] = [0, 0, 1, 1]) {
+    uploadLocalMask(source: TexImageSource | null) {
+      if (disposed || !gl || gl.isContextLost()) return;
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, localMaskTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      if (source) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
+      }
+    },
+    render(
+      delta: DarkroomGpuDelta,
+      uvRect: [number, number, number, number] = [0, 0, 1, 1],
+      refSize?: [number, number],
+    ) {
       if (disposed || !gl || !hasBase || gl.isContextLost()) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
       gl.useProgram(program);
@@ -1195,7 +1455,31 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.bindTexture(gl.TEXTURE_2D, maskTex);
       gl.uniform1i(uniforms.maskTex, 2);
 
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, localMaskTex);
+      gl.uniform1i(uniforms.localMaskTex, 3);
+
+      const effRefW = Math.max(1, refSize?.[0] ?? canvas.width);
+      const effRefH = Math.max(1, refSize?.[1] ?? canvas.height);
+      const localSigmas = resolveLocalSpatialSigmas(effRefW, effRefH);
       gl.uniform4f(uniforms.uvRect, uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
+      gl.uniform2f(uniforms.refSize, effRefW, effRefH);
+      gl.uniform3f(
+        uniforms.localSigmas,
+        localSigmas.claritySigma,
+        localSigmas.sharpnessSigma,
+        localSigmas.dehazeSigma,
+      );
+      if (delta.localDelta) {
+        const ld = delta.localDelta;
+        gl.uniform4f(uniforms.localTexParams, ld.dClarity, ld.dSharpness, ld.dDehaze, ld.dHueShift);
+        gl.uniform4f(uniforms.localToneParams, ld.dExposure, ld.dContrast, ld.dTemp, ld.dTint);
+        gl.uniform2f(uniforms.localSatOpacity, ld.dSaturation, 1);
+      } else {
+        gl.uniform4f(uniforms.localTexParams, 0, 0, 0, 0);
+        gl.uniform4f(uniforms.localToneParams, 0, 0, 0, 0);
+        gl.uniform2f(uniforms.localSatOpacity, 0, 0);
+      }
       gl.uniform2f(uniforms.wbDelta, delta.dTemp, delta.dTint);
       gl.uniform4f(
         uniforms.satParams,
@@ -1253,6 +1537,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.deleteTexture(baseTex);
       gl.deleteTexture(lutTex);
       gl.deleteTexture(maskTex);
+      gl.deleteTexture(localMaskTex);
       gl.deleteBuffer(vbo);
       gl.deleteVertexArray(vao);
       gl.deleteProgram(program);

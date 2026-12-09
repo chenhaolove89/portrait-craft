@@ -46,6 +46,7 @@ from portrait_craft.retouch.tonal_math import (
 
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+    from portrait_craft.retouch.clothing import SemanticMatte
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
@@ -699,6 +700,9 @@ def _apply_adjustment_array(
     apply_post_crop_vignette: bool = True,
     skip_restore: bool = False,
     parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
+    semantic_matte_fn: Callable[[RGBImage], SemanticMatte | None] | None = None,
+    subject_matte_full: NDArray[np.float32] | None = None,
+    depth_map_full_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
 ) -> np.ndarray:
     working = rgb
     # 1. Pre-grade AI tiled restoration (denoise/deblur) & on-demand CodeFormer face rescue
@@ -829,8 +833,10 @@ def _apply_adjustment_array(
 
     from portrait_craft.retouch.local_masks import (
         apply_local_adjustments,
+        local_layers_need_semantic_context,
         local_layers_need_subject_matte,
     )
+    from portrait_craft.retouch.semantic_masks import SemanticMaskContext
 
     skin_protect_mask = (
         _build_skin_protect_mask(faces, graded.shape[:2], origin=origin)
@@ -848,12 +854,48 @@ def _apply_adjustment_array(
         if analysis_view is None:
             analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         matte = subject_matte(analysis_view)
+
+    semantic_ctx: SemanticMaskContext | None = None
+    if local_layers_need_semantic_context(settings.local_adjustments):
+        if analysis_view is None:
+            analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
+        canvas_wh = (detailed.shape[1], detailed.shape[0])
+        ref_wh = reference_size if reference_size is not None else canvas_wh
+        src_full = full_source_u8 if full_source_u8 is not None else analysis_view
+        subj_full = (
+            subject_matte_full
+            if subject_matte_full is not None
+            else (matte if matte is not None and matte.shape == (ref_wh[1], ref_wh[0]) else None)
+        )
+        depth_full = (
+            resolved_depth
+            if resolved_depth is not None and resolved_depth.shape == (ref_wh[1], ref_wh[0])
+            else None
+        )
+        semantic_ctx = SemanticMaskContext(
+            full_size=ref_wh,
+            origin=origin,
+            crop_size=canvas_wh if reference_size is not None else None,
+            full_source_u8=src_full,
+            subject_matte_full=subj_full,
+            subject_matte_crop=matte,
+            clothing_matte_fn=semantic_matte_fn,
+            depth_map_full=depth_full,
+            depth_map_fn=depth_map_full_fn or depth_map,
+            faces=faces,
+            vision_suite=vision_suite,
+            parsed_by_face=parsed_by_face,
+            source_sha256=source_sha256,
+        )
+
     localized = apply_local_adjustments(
         detailed,
         settings.local_adjustments,
         full_size=reference_size,
         origin=origin,
         subject_matte=matte,
+        semantic_ctx=semantic_ctx,
+        atmospheric_light=atmospheric_light,
     )
     if apply_post_crop_vignette and abs(settings.vignette_amount) > 1e-4:
         return apply_vignette(localized, settings, full_size=reference_size, origin=origin)
@@ -900,6 +942,9 @@ def apply_adjustments(
     apply_post_crop_vignette: bool = True,
     skip_restore: bool = False,
     parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
+    semantic_matte_fn: Callable[[RGBImage], SemanticMatte | None] | None = None,
+    subject_matte_full: NDArray[np.float32] | None = None,
+    depth_map_full_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
 ) -> Image.Image:
     if _is_neutral(settings, include_vignette=apply_post_crop_vignette, include_restore=not skip_restore):
         return image
@@ -920,6 +965,9 @@ def apply_adjustments(
             apply_post_crop_vignette=apply_post_crop_vignette,
             skip_restore=skip_restore,
             parsed_by_face=parsed_by_face,
+            semantic_matte_fn=semantic_matte_fn,
+            subject_matte_full=subject_matte_full,
+            depth_map_full_fn=depth_map_full_fn,
         )
     )
 
@@ -943,6 +991,9 @@ def apply_adjustments_float(
     apply_post_crop_vignette: bool = True,
     skip_restore: bool = False,
     parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
+    semantic_matte_fn: Callable[[RGBImage], SemanticMatte | None] | None = None,
+    subject_matte_full: NDArray[np.float32] | None = None,
+    depth_map_full_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
 ) -> NDArray[np.float32]:
     """Apply the same controls to 0..1 float sRGB without intermediate quantization."""
     if _is_neutral(settings, include_vignette=apply_post_crop_vignette, include_restore=not skip_restore):
@@ -965,4 +1016,7 @@ def apply_adjustments_float(
         apply_post_crop_vignette=apply_post_crop_vignette,
         skip_restore=skip_restore,
         parsed_by_face=parsed_by_face,
+        semantic_matte_fn=semantic_matte_fn,
+        subject_matte_full=subject_matte_full,
+        depth_map_full_fn=depth_map_full_fn,
     ).astype(np.float32)

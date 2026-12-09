@@ -42,7 +42,8 @@ import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
-import { fromPreset, localizePresetName } from "./services/recipes";
+import { presetVirtualLights } from "./services/parameterRegistry";
+import { defaultRelightSettings, fromPreset, localizePresetName } from "./services/recipes";
 import {
   createVirtualCopy,
   deleteVirtualCopy,
@@ -94,6 +95,7 @@ import type {
   HealthReport,
   PresetConfig,
   PreviewCropRect,
+  RelightSettings,
   SessionFaceIdentity,
   SourcePoint,
   WorkbenchRecipe,
@@ -209,6 +211,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const persistenceTrimShown = useRef(false);
   const previewSource = previewPath;
   const [autoPilotBusy, setAutoPilotBusy] = useState(false);
+  const [relightGizmoVisible, setRelightGizmoVisible] = useState(false);
   const images = inspection?.images;
   const clearSelection = useCallback(() => setSelection(null), []);
   const {
@@ -821,11 +824,16 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     [localEditorState.layerId, recipe.adjustments.local_adjustments],
   );
   const localMaskTargetId = useMemo(() => {
-    if (!localEditorState.toolActive || !localEditorState.showMask || !activeLocalLayer) return undefined;
+    if (!localEditorState.toolActive || !activeLocalLayer) return undefined;
     const isCompositeOrSemantic =
       (activeLocalLayer.mask_type && activeLocalLayer.mask_type !== "brush") ||
-      (activeLocalLayer.range_mask && activeLocalLayer.range_mask.mode !== "none");
-    return isCompositeOrSemantic ? activeLocalLayer.id : undefined;
+      (activeLocalLayer.range_mask && activeLocalLayer.range_mask.mode !== "none") ||
+      Boolean(activeLocalLayer.modifiers && activeLocalLayer.modifiers.length > 0);
+    if (localEditorState.showMask && isCompositeOrSemantic) {
+      return activeLocalLayer.id;
+    }
+    const hasRenderableMask = isCompositeOrSemantic || activeLocalLayer.strokes.length > 0;
+    return hasRenderableMask ? activeLocalLayer.id : undefined;
   }, [activeLocalLayer, localEditorState.showMask, localEditorState.toolActive]);
   const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, maskTarget, localMaskTargetId]),
     [localMaskTargetId, maskTarget, previewSource, renderKey]);
@@ -1445,6 +1453,43 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               referencePath={referencePath}
               onChangeReferencePath={setReferencePath}
               onPickRangeColor={handlePickRangeColor}
+              relightGizmoVisible={relightGizmoVisible}
+              onToggleRelightGizmo={(visible) => {
+                if (visible) {
+                  handleQuickToolAction("hand");
+                  const cur = recipe.adjustments.relight ?? defaultRelightSettings();
+                  if (cur.preset === "none") {
+                    const initLights = presetVirtualLights("studio_left");
+                    commit(
+                      {
+                        ...recipe,
+                        adjustments: {
+                          ...recipe.adjustments,
+                          relight: {
+                            ...cur,
+                            preset: "custom",
+                            strength: cur.strength > 0 ? cur.strength : 85,
+                            key_light: initLights.key,
+                            rim_light: initLights.rim,
+                          },
+                        },
+                      },
+                      "开启 3D 双光源画布追光",
+                    );
+                  }
+                }
+                setRelightGizmoVisible(visible);
+              }}
+              onUpdateRelight={(nextRelight: RelightSettings, doCommit: boolean, label: string) => {
+                commit(
+                  {
+                    ...recipe,
+                    adjustments: { ...recipe.adjustments, relight: nextRelight },
+                  },
+                  label,
+                  !doCommit,
+                );
+              }}
               onNotice={setEditorFeedback}
             />
             {mode === "edit" && <>
@@ -1648,6 +1693,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onUndoFreqSepHigh={handleUndoFreqSepHigh}
               onClearFreqSep={handleClearFreqSep}
               acceleration={acceleration}
+              relightGizmoVisible={relightGizmoVisible}
+              onToggleRelightGizmo={(visible) => {
+                if (visible) handleQuickToolAction("hand");
+                setRelightGizmoVisible(visible);
+              }}
               onOpenModelCenter={() => setAiModelCenterOpen(true)}
               virtualCopies={activePhotoCopies?.copies}
               activeVirtualCopyId={activePhotoCopies?.activeId}

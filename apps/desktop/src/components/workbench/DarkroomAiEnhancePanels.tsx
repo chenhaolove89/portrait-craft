@@ -1,16 +1,26 @@
-import { RELIGHT_PRESETS, RESTORE_MODES } from "../../services/parameterRegistry";
+import { useState } from "react";
+import { Sun, Sparkles } from "lucide-react";
+import {
+  presetVirtualLights,
+  RELIGHT_GEL_SWATCHES,
+  RELIGHT_PRESETS,
+  RESTORE_MODES,
+} from "../../services/parameterRegistry";
 import { defaultRelightSettings, defaultRestoreSettings } from "../../services/recipes";
 import { OpticalSlider } from "../OpticalSlider";
 import type {
   AccelerationStatus,
   RelightSettings,
   RestoreSettings,
+  VirtualLightSource,
   WorkbenchRecipe,
 } from "../../types/api";
 
 export interface DarkroomAiEnhancePanelsProps {
   recipe: WorkbenchRecipe;
   acceleration: AccelerationStatus | null;
+  relightGizmoVisible?: boolean;
+  onToggleRelightGizmo?: (visible: boolean) => void;
   onOpenModelCenter?: () => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
 }
@@ -18,9 +28,12 @@ export interface DarkroomAiEnhancePanelsProps {
 export function DarkroomAiEnhancePanels({
   recipe,
   acceleration,
+  relightGizmoVisible = false,
+  onToggleRelightGizmo,
   onOpenModelCenter,
   onChange,
 }: DarkroomAiEnhancePanelsProps) {
+  const [activeLightTab, setActiveLightTab] = useState<"key" | "rim">("key");
   const settings = recipe.adjustments;
 
   const relight: RelightSettings = {
@@ -29,6 +42,13 @@ export function DarkroomAiEnhancePanels({
   };
   const defaultRelight = defaultRelightSettings();
   const relightSlot = acceleration?.slots?.relight;
+  const presetLights = presetVirtualLights(relight.preset);
+  const keyLight: VirtualLightSource = relight.key_light ?? presetLights.key;
+  const rimLight: VirtualLightSource = relight.rim_light ?? presetLights.rim;
+  const currentLight: VirtualLightSource = activeLightTab === "key" ? keyLight : rimLight;
+  const currentLightDefault: VirtualLightSource =
+    activeLightTab === "key" ? presetLights.key : presetLights.rim;
+
   const updateRelight = (patch: Partial<RelightSettings>, label: string) =>
     onChange(
       {
@@ -37,6 +57,24 @@ export function DarkroomAiEnhancePanels({
       },
       label,
     );
+
+  const updateLight = (
+    slot: "key" | "rim",
+    patch: Partial<VirtualLightSource>,
+    label: string,
+  ) => {
+    const nextKey = slot === "key" ? { ...keyLight, ...patch } : { ...keyLight };
+    const nextRim = slot === "rim" ? { ...rimLight, ...patch } : { ...rimLight };
+    updateRelight(
+      {
+        preset: "custom",
+        strength: relight.strength > 0 ? relight.strength : 85,
+        key_light: nextKey,
+        rim_light: nextRim,
+      },
+      label,
+    );
+  };
 
   const restore: RestoreSettings = {
     ...defaultRestoreSettings(),
@@ -54,16 +92,19 @@ export function DarkroomAiEnhancePanels({
       label,
     );
 
+  const isDualInteractive =
+    relight.preset === "custom" || relight.key_light != null || relight.rim_light != null;
+
   return (
     <>
       <details
         className="edit-subdetails ai-v42-panel"
         open={relight.preset !== "none"}
       >
-        <summary>AI 低频重打光（100% 保留毛孔）</summary>
+        <summary>AI 低频重打光（100% 保留毛孔）· 3D 双灯</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
-            <span>低频光照比值场</span>
+            <span>3D 双光源低频追光</span>
             <button
               type="button"
               className={`ai-mini-badge ${relightSlot?.installed ? "ready" : "fallback"}`}
@@ -72,7 +113,7 @@ export function DarkroomAiEnhancePanels({
             >
               {relightSlot?.installed
                 ? `${relightSlot.active_model_name ?? "3D 法线 ONNX"} 就绪`
-                : "Depth 物理法线回退"}
+                : "深度物理法线引擎"}
             </button>
           </div>
           <div className="ai-relight-pills" role="group" aria-label="AI 重打光光位预设">
@@ -87,12 +128,32 @@ export function DarkroomAiEnhancePanels({
                   title={item.hint}
                   onClick={() => {
                     if (item.id === "none") {
-                      updateRelight({ preset: "none", strength: 0 }, "关闭 AI 低频重打光");
+                      onToggleRelightGizmo?.(false);
+                      updateRelight(
+                        { preset: "none", strength: 0, key_light: null, rim_light: null },
+                        "关闭 AI 3D 重打光",
+                      );
+                    } else if (item.id === "custom") {
+                      const initLights = presetVirtualLights(
+                        relight.preset === "none" ? "studio_left" : relight.preset,
+                      );
+                      onToggleRelightGizmo?.(true);
+                      updateRelight(
+                        {
+                          preset: "custom",
+                          strength: relight.strength > 0 ? relight.strength : 85,
+                          key_light: relight.key_light ?? initLights.key,
+                          rim_light: relight.rim_light ?? initLights.rim,
+                        },
+                        "开启 3D 自由双光源追光",
+                      );
                     } else {
                       updateRelight(
                         {
                           preset: item.id,
                           strength: relight.strength > 0 ? relight.strength : 55,
+                          key_light: null,
+                          rim_light: null,
                         },
                         `AI 低频重打光：${item.label}`,
                       );
@@ -104,9 +165,40 @@ export function DarkroomAiEnhancePanels({
               );
             })}
           </div>
+
+          {relight.preset !== "none" && onToggleRelightGizmo && (
+            <div className="relight-gizmo-toggle-row">
+              <button
+                type="button"
+                className={`btn btn-xs ${relightGizmoVisible ? "btn-accent" : "btn-glass"}`}
+                aria-pressed={relightGizmoVisible}
+                onClick={() => {
+                  const nextVisible = !relightGizmoVisible;
+                  onToggleRelightGizmo(nextVisible);
+                  if (nextVisible && !isDualInteractive) {
+                    const initLights = presetVirtualLights(relight.preset);
+                    updateRelight(
+                      {
+                        preset: "custom",
+                        strength: relight.strength > 0 ? relight.strength : 80,
+                        key_light: initLights.key,
+                        rim_light: initLights.rim,
+                      },
+                      "画布显示 3D 双光源追光手柄",
+                    );
+                  }
+                }}
+              >
+                <Sun size={12} aria-hidden="true" />
+                {relightGizmoVisible ? "隐藏画布 3D 追光手柄" : "画布拖拽 3D 光源定位"}
+              </button>
+              <span className="relight-gizmo-tip">拖拽定位 · 滚轮调深度 Z</span>
+            </div>
+          )}
+
           <div className="slider-stack">
             <OpticalSlider
-              label="光效强度"
+              label="总光效强度"
               min={0}
               max={100}
               step={1}
@@ -119,7 +211,7 @@ export function DarkroomAiEnhancePanels({
               }
             />
             <OpticalSlider
-              label="冷暖色温"
+              label="全局冷暖色温"
               min={-100}
               max={100}
               step={1}
@@ -153,7 +245,7 @@ export function DarkroomAiEnhancePanels({
               defaultValue={defaultRelight.preserve_background}
               disabled={relight.preset === "none"}
               value={relight.preserve_background}
-              hint="复用 BiRefNet 发丝抠图与 3D Depth 保护背景不偏光"
+              hint="复用发丝主体抠图与 3D 深度保护背景不偏光"
               onChange={(value) =>
                 updateRelight(
                   { preserve_background: Math.round(value) },
@@ -162,6 +254,185 @@ export function DarkroomAiEnhancePanels({
               }
             />
           </div>
+
+          {relight.preset !== "none" && (
+            <div className="relight-dual-box">
+              <div className="edit-tabs relight-slot-tabs" role="group" aria-label="选择编辑的 3D 虚拟光源">
+                <button
+                  type="button"
+                  aria-pressed={activeLightTab === "key"}
+                  onClick={() => setActiveLightTab("key")}
+                >
+                  <Sun size={12} aria-hidden="true" /> 主光 ({keyLight.enabled ? `${Math.round(keyLight.intensity)}%` : "关"})
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={activeLightTab === "rim"}
+                  onClick={() => setActiveLightTab("rim")}
+                >
+                  <Sparkles size={12} aria-hidden="true" /> 轮廓/辅光 ({rimLight.enabled ? `${Math.round(rimLight.intensity)}%` : "关"})
+                </button>
+              </div>
+
+              <div className="relight-slot-head">
+                <label className="ai-depth-check">
+                  <input
+                    type="checkbox"
+                    checked={currentLight.enabled}
+                    onChange={(event) =>
+                      updateLight(
+                        activeLightTab,
+                        { enabled: event.target.checked },
+                        `${event.target.checked ? "开启" : "关闭"} 3D ${activeLightTab === "key" ? "主光" : "轮廓/辅光"}`,
+                      )
+                    }
+                  />
+                  <span>启用{activeLightTab === "key" ? "主光" : "轮廓 / 辅光"}</span>
+                </label>
+                <span className="relight-coord-chip tnum">
+                  方位 X {Math.round(currentLight.x * 100)}% · Y {Math.round(currentLight.y * 100)}%
+                </span>
+              </div>
+
+              <div className="slider-stack">
+                <OpticalSlider
+                  label={activeLightTab === "key" ? "主光强度" : "轮廓/辅光强度"}
+                  min={0}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.intensity}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.intensity}
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { intensity: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}强度`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="3D 深度 / 仰角 (Z)"
+                  min={0.05}
+                  max={1.5}
+                  step={0.01}
+                  scale={1}
+                  defaultValue={currentLightDefault.z}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.z}
+                  hint="越小越贴近侧逆轮廓光，越大越偏正前方柔光"
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { z: Math.round(value * 100) / 100 },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}深度`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="聚光锥角 (°)"
+                  min={15}
+                  max={120}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.cone_angle}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.cone_angle}
+                  hint="小锥角如束光筒聚光，大锥角如影棚八角柔光箱"
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { cone_angle: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}锥角`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="空间衰减范围"
+                  min={0}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.falloff}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.falloff}
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { falloff: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}空间衰减`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="单灯冷暖色温"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.warmth}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.warmth}
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { warmth: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}色温`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="单灯青 / 洋红色偏"
+                  min={-100}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.tint}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.tint}
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { tint: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}色调`,
+                    )
+                  }
+                />
+              </div>
+
+              <div className="relight-gel-row" role="group" aria-label="棚拍色光片快捷预设">
+                <span className="relight-gel-label">色光片</span>
+                <div className="relight-gel-swatches">
+                  {RELIGHT_GEL_SWATCHES.map((swatch) => {
+                    const active =
+                      (swatch.color === null && !currentLight.color_hex) ||
+                      (swatch.color !== null &&
+                        currentLight.color_hex?.toUpperCase() === swatch.color.toUpperCase());
+                    return (
+                      <button
+                        key={swatch.label}
+                        type="button"
+                        className={`relight-gel-dot ${active ? "active" : ""}`}
+                        aria-label={`色光片：${swatch.label}`}
+                        aria-pressed={active}
+                        disabled={!currentLight.enabled}
+                        title={swatch.label}
+                        style={{ backgroundColor: swatch.preview }}
+                        onClick={() =>
+                          updateLight(
+                            activeLightTab,
+                            { color_hex: swatch.color },
+                            `${activeLightTab === "key" ? "主光" : "轮廓光"}色光片：${swatch.label}`,
+                          )
+                        }
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </details>
 

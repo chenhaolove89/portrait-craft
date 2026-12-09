@@ -1,7 +1,7 @@
 import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
-import { normalizeRetouchStrengths, VALID_CATCHLIGHT_STYLES } from "./parameterRegistry";
+import { normalizeRetouchStrengths, presetVirtualLights, VALID_CATCHLIGHT_STYLES } from "./parameterRegistry";
 import type {
   BackdropReplaceMode,
   BackdropSettings,
@@ -29,6 +29,7 @@ import type {
   RestoreSettings,
   SourcePoint,
   ToneCurve,
+  VirtualLightSource,
   WatermarkPosition,
   WatermarkSettings,
   WorkbenchRecipe,
@@ -234,6 +235,14 @@ function normalizeFilenameTemplate(value: unknown): FilenameTemplate {
   };
 }
 
+function normalizePressures(raw: unknown, expectedLength: number): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length !== expectedLength) return undefined;
+  const list = raw.map((v) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(0.05, Math.min(1, v)) : 1,
+  );
+  return list.some((v) => v < 0.995) ? list : undefined;
+}
+
 function normalizeDodgeBurnStrokes(value: unknown): DodgeBurnStroke[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item): DodgeBurnStroke[] => {
@@ -263,6 +272,7 @@ function normalizeDodgeBurnStrokes(value: unknown): DodgeBurnStroke[] {
       ? Math.max(0.001, Math.min(1, rec.flow))
       : 0.35;
     const range = rec.range === "shadows" || rec.range === "highlights" ? rec.range : "midtones";
+    const pressures = normalizePressures(rec.pressures, points.length);
     return [{
       mode: rec.mode === "burn" ? "burn" : "dodge",
       radius,
@@ -270,6 +280,7 @@ function normalizeDodgeBurnStrokes(value: unknown): DodgeBurnStroke[] {
       flow,
       range,
       points: points.map((p): SourcePoint => [p[0], p[1]]),
+      ...(pressures ? { pressures } : {}),
     }];
   }).slice(0, 128);
 }
@@ -328,6 +339,7 @@ function normalizeFrequencySeparation(value: unknown): FrequencySeparationSettin
       const sample_point = isUnitPoint(s.sample_point)
         ? ([s.sample_point[0], s.sample_point[1]] as SourcePoint)
         : null;
+      const pressures = normalizePressures(s.pressures, points.length);
       return [{
         mode: s.mode === "low_sample_paint" ? "low_sample_paint" : "mixer_smooth",
         radius,
@@ -335,6 +347,7 @@ function normalizeFrequencySeparation(value: unknown): FrequencySeparationSettin
         flow,
         sample_point,
         points: points.map((p): SourcePoint => [p[0], p[1]]),
+        ...(pressures ? { pressures } : {}),
       }];
     }).slice(0, 128)
     : [];
@@ -356,6 +369,7 @@ function normalizeFrequencySeparation(value: unknown): FrequencySeparationSettin
       const flow = typeof s.flow === "number" && Number.isFinite(s.flow)
         ? Math.max(0.001, Math.min(1, s.flow))
         : 0.85;
+      const pressures = normalizePressures(s.pressures, points.length);
       return [{
         mode,
         radius,
@@ -363,6 +377,7 @@ function normalizeFrequencySeparation(value: unknown): FrequencySeparationSettin
         flow,
         source,
         points: points.map((p): SourcePoint => [p[0], p[1]]),
+        ...(pressures ? { pressures } : {}),
       }];
     }).slice(0, 128)
     : [];
@@ -397,12 +412,14 @@ function normalizeFreezeStrokes(value: unknown): BrushStroke[] {
     const flow = typeof rec.flow === "number" && Number.isFinite(rec.flow)
       ? Math.max(0.001, Math.min(1, rec.flow))
       : 0.85;
+    const pressures = normalizePressures(rec.pressures, points.length);
     return [{
       mode: rec.mode === "erase" ? "erase" : "paint",
       size,
       feather,
       flow,
       points: points.map((p): SourcePoint => [p[0], p[1]]),
+      ...(pressures ? { pressures } : {}),
     }];
   }).slice(0, 64);
 }
@@ -437,6 +454,7 @@ const VALID_RELIGHT_PRESETS: readonly RelightPreset[] = [
   "top_rim",
   "warm_sunset",
   "soft_fill",
+  "custom",
 ];
 const VALID_RESTORE_MODES: readonly RestoreMode[] = ["off", "denoise", "deblur"];
 
@@ -497,6 +515,29 @@ function normalizeBackdrop(value: unknown): BackdropSettings {
   };
 }
 
+function normalizeVirtualLight(value: unknown, fallback: VirtualLightSource): VirtualLightSource {
+  const rec = record(value);
+  if (!rec) return { ...fallback };
+  const clamp = (v: unknown, fb: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fb;
+  const color_hex =
+    typeof rec.color_hex === "string" && /^#[0-9A-Fa-f]{6}$/.test(rec.color_hex)
+      ? rec.color_hex.toUpperCase()
+      : null;
+  return {
+    enabled: typeof rec.enabled === "boolean" ? rec.enabled : fallback.enabled,
+    x: Math.round(clamp(rec.x, fallback.x, -0.25, 1.25) * 1000) / 1000,
+    y: Math.round(clamp(rec.y, fallback.y, -0.25, 1.25) * 1000) / 1000,
+    z: Math.round(clamp(rec.z, fallback.z, 0.05, 1.5) * 1000) / 1000,
+    intensity: clamp(rec.intensity, fallback.intensity, 0, 100),
+    cone_angle: clamp(rec.cone_angle, fallback.cone_angle, 15, 120),
+    falloff: clamp(rec.falloff, fallback.falloff, 0, 100),
+    warmth: clamp(rec.warmth, fallback.warmth, -100, 100),
+    tint: clamp(rec.tint, fallback.tint, -100, 100),
+    color_hex,
+  };
+}
+
 function normalizeRelight(value: unknown): RelightSettings {
   const base = defaultRelightSettings();
   const rec = record(value);
@@ -506,13 +547,19 @@ function normalizeRelight(value: unknown): RelightSettings {
     : base.preset;
   const clampPct = (v: unknown, fallback: number, min = 0, max = 100) =>
     typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
-  return {
+  const normalized: RelightSettings = {
     preset,
     strength: clampPct(rec.strength, base.strength, 0, 100),
     warmth: clampPct(rec.warmth, base.warmth, -100, 100),
     shadow_lift: clampPct(rec.shadow_lift, base.shadow_lift, 0, 100),
     preserve_background: clampPct(rec.preserve_background, base.preserve_background, 0, 100),
   };
+  const defaults = presetVirtualLights(preset);
+  if (preset === "custom" || rec.key_light != null || rec.rim_light != null) {
+    normalized.key_light = normalizeVirtualLight(rec.key_light, defaults.key);
+    normalized.rim_light = normalizeVirtualLight(rec.rim_light, defaults.rim);
+  }
+  return normalized;
 }
 
 function normalizeRestore(value: unknown): RestoreSettings {

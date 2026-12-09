@@ -55,6 +55,7 @@ export function useManualCanvasTools({
     toolActive: false,
     showMask: true,
     brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+    pressureSensitivity: 0.85,
   });
   const [repairEditor, setRepairEditor] = useState<RepairEditorState>({
     tool: null,
@@ -62,6 +63,7 @@ export function useManualCanvasTools({
     cloneSource: null,
     showMask: true,
     healEngine: "auto",
+    pressureSensitivity: 0.85,
   });
   const [cropMode, setCropMode] = useState(false);
   const [draftFraming, setDraftFraming] = useState<Framing | null>(null);
@@ -80,6 +82,7 @@ export function useManualCanvasTools({
     feather: 0.65,
     flow: 0.35,
     showOverlay: true,
+    pressureSensitivity: 0.85,
   });
   const [freqSepState, setFreqSepState] = useState<FrequencySeparationEditorState>(DEFAULT_FREQ_SEP_STATE);
   const [wbEyedropperActive, setWbEyedropperActive] = useState(false);

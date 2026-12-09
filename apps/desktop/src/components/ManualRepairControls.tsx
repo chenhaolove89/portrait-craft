@@ -144,6 +144,18 @@ export function ManualRepairControls({
           onChange={(val) => onState({ brush: { ...brush, [field]: val } })}
         />
       ))}
+      <OpticalSlider
+        label="数位板压感灵敏度"
+        min={0}
+        max={1}
+        step={0.05}
+        defaultValue={0.85}
+        scale={100}
+        suffix="%"
+        value={state.pressureSensitivity ?? 0.85}
+        hint="Wacom/手写笔动态压感与倾角映射护痣/消除/图章单步流量，鼠标自动回退定值"
+        onChange={(val) => onState({ pressureSensitivity: val })}
+      />
       {instruction && <p className="person-hint" role="status">{instruction}</p>}
       <div className="repair-footer-actions">
         {onUndo && (

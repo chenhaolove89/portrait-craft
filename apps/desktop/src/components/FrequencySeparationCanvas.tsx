@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
-import { appendStrokePoint } from "../services/local";
+import {
+  appendInterpolatedStrokePoint,
+  compactStrokePressures,
+  resolvePointerDynamics,
+} from "../services/tabletBrush";
 import type {
   EditPreview,
   Framing,
@@ -22,6 +26,7 @@ export interface FrequencySeparationEditorState {
   cloneSource: SourcePoint | null;
   lowSamplePoint: SourcePoint | null;
   showOverlay: boolean;
+  pressureSensitivity?: number;
 }
 
 export const DEFAULT_FREQ_SEP_STATE: FrequencySeparationEditorState = {
@@ -34,6 +39,7 @@ export const DEFAULT_FREQ_SEP_STATE: FrequencySeparationEditorState = {
   cloneSource: null,
   lowSamplePoint: null,
   showOverlay: true,
+  pressureSensitivity: 0.85,
 };
 
 export function isHighFreqTool(tool: FreqSepToolMode): boolean {
@@ -78,6 +84,7 @@ function drawFreqSepStroke(
   layer: "low" | "high",
   framing: Framing,
   preview: EditPreview,
+  pressures?: readonly number[],
 ) {
   const width = ctx.canvas.width;
   const height = ctx.canvas.height;
@@ -87,12 +94,16 @@ function drawFreqSepStroke(
   );
   // Warm champagne gold for Low-Frequency (color/light), cool platinum-ice for High-Frequency (texture)
   const rgb = layer === "low" ? "214, 184, 141" : "188, 214, 242";
+  const baseAlpha = Math.max(0.14, Math.min(0.42, flow * 0.44));
+  const hasPressure = Array.isArray(pressures) && pressures.length === points.length;
   ctx.save();
   ctx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = Math.max(0.14, Math.min(0.42, flow * 0.44));
   for (let i = 0; i < points.length; i += 1) {
+    const nextIdx = Math.min(i + 1, points.length - 1);
     const a = toFramedPoint(points[i], preview.source_size, framing);
-    const b = toFramedPoint(points[Math.min(i + 1, points.length - 1)], preview.source_size, framing);
+    const b = toFramedPoint(points[nextIdx], preview.source_size, framing);
+    const p0 = hasPressure ? pressures[i] : 1;
+    const p1 = hasPressure ? pressures[nextIdx] : 1;
     const ax = a[0] * width;
     const ay = a[1] * height;
     const bx = b[0] * width;
@@ -102,6 +113,8 @@ function drawFreqSepStroke(
       const t = step / steps;
       const x = ax + (bx - ax) * t;
       const y = ay + (by - ay) * t;
+      const p = p0 + (p1 - p0) * t;
+      ctx.globalAlpha = Math.max(0.03, baseAlpha * p);
       const inner = displayRadius * Math.max(0.06, 1 - feather * 0.78);
       const grad = ctx.createRadialGradient(x, y, inner, x, y, displayRadius);
       grad.addColorStop(0, `rgba(${rgb}, 0.92)`);
@@ -129,12 +142,14 @@ export function FrequencySeparationCanvas({
 }: FrequencySeparationCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<DraftStroke | null>(null);
+  const draftPressuresRef = useRef<number[]>([]);
   const [draft, setDraft] = useState<DraftStroke | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
 
   const effectiveActive = state.active && !suspended;
   const highLayer = isHighFreqTool(state.tool);
   const atLimit = highLayer ? highStrokes.length >= 128 : lowStrokes.length >= 128;
+  const sensitivity = state.pressureSensitivity ?? 0.85;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -153,10 +168,14 @@ export function FrequencySeparationCanvas({
 
     if (state.showOverlay) {
       for (const item of lowStrokes) {
-        drawFreqSepStroke(ctx, item.points, item.radius, item.feather, item.flow, "low", framing, preview);
+        drawFreqSepStroke(
+          ctx, item.points, item.radius, item.feather, item.flow, "low", framing, preview, item.pressures,
+        );
       }
       for (const item of highStrokes) {
-        drawFreqSepStroke(ctx, item.points, item.radius, item.feather, item.flow, "high", framing, preview);
+        drawFreqSepStroke(
+          ctx, item.points, item.radius, item.feather, item.flow, "high", framing, preview, item.pressures,
+        );
       }
     }
     if (draft) {
@@ -169,6 +188,7 @@ export function FrequencySeparationCanvas({
         draft.kind,
         framing,
         preview,
+        draft.stroke.pressures,
       );
     }
   }, [draft, framing, highStrokes, lowStrokes, preview, state.showOverlay]);
@@ -192,8 +212,10 @@ export function FrequencySeparationCanvas({
     }
     if (atLimit) return;
 
-    const pressure = event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 1;
-    const effFlow = Math.max(0.02, Math.min(1, state.flow * pressure));
+    const dyn = resolvePointerDynamics(event, sensitivity);
+    const effFlow = Math.max(0.02, Math.min(1, state.flow));
+    const pressures = [dyn.effectivePressure];
+    const compactP = compactStrokePressures(pressures, 1);
 
     if (state.tool === "high_clone" || state.tool === "high_heal") {
       const stroke: FreqSepHighStroke = {
@@ -203,9 +225,11 @@ export function FrequencySeparationCanvas({
         flow: effFlow,
         source: state.tool === "high_clone" ? state.cloneSource : null,
         points: [srcPt],
+        ...(compactP ? { pressures: compactP } : {}),
       };
       const next: DraftStroke = { kind: "high", stroke };
       draftRef.current = next;
+      draftPressuresRef.current = pressures;
       setDraft(next);
     } else {
       const stroke: FreqSepLowStroke = {
@@ -215,9 +239,11 @@ export function FrequencySeparationCanvas({
         flow: effFlow,
         sample_point: state.tool === "low_sample_paint" ? (state.lowSamplePoint ?? srcPt) : null,
         points: [srcPt],
+        ...(compactP ? { pressures: compactP } : {}),
       };
       const next: DraftStroke = { kind: "low", stroke };
       draftRef.current = next;
+      draftPressuresRef.current = pressures;
       setDraft(next);
     }
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -230,13 +256,27 @@ export function FrequencySeparationCanvas({
     if (!current || !effectiveActive) return;
     event.preventDefault();
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const nextPoints = appendStrokePoint(current.stroke.points, srcPt);
-    if (nextPoints === current.stroke.points) return;
-    const bounded = nextPoints.slice(0, 256);
+    const dyn = resolvePointerDynamics(event, sensitivity);
+    const appended = appendInterpolatedStrokePoint(
+      current.stroke.points,
+      draftPressuresRef.current,
+      srcPt,
+      dyn.effectivePressure,
+      { radiusNorm: current.stroke.radius, maxPoints: 256 },
+    );
+    if (!appended.changed) return;
+    draftPressuresRef.current = appended.pressures;
+    const compactP = compactStrokePressures(appended.pressures, appended.points.length);
     const next: DraftStroke =
       current.kind === "high"
-        ? { kind: "high", stroke: { ...current.stroke, points: bounded } }
-        : { kind: "low", stroke: { ...current.stroke, points: bounded } };
+        ? {
+          kind: "high",
+          stroke: { ...current.stroke, points: appended.points, ...(compactP ? { pressures: compactP } : {}) },
+        }
+        : {
+          kind: "low",
+          stroke: { ...current.stroke, points: appended.points, ...(compactP ? { pressures: compactP } : {}) },
+        };
     draftRef.current = next;
     setDraft(next);
   }
@@ -244,21 +284,35 @@ export function FrequencySeparationCanvas({
   function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     const current = draftRef.current;
     if (!current) return;
+    const savedPressures = draftPressuresRef.current;
     draftRef.current = null;
+    draftPressuresRef.current = [];
     setDraft(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const finalPoints = appendStrokePoint(
+    const dyn = resolvePointerDynamics(event, sensitivity);
+    const appended = appendInterpolatedStrokePoint(
       current.stroke.points,
+      savedPressures,
       toSourcePoint(pointerToNormalized(event), preview.source_size, framing),
-      true,
-    ).slice(0, 256);
-    if (!effectiveActive || !finalPoints.length) return;
+      dyn.effectivePressure,
+      { radiusNorm: current.stroke.radius, maxPoints: 256, force: true },
+    );
+    if (!effectiveActive || !appended.points.length) return;
+    const compactP = compactStrokePressures(appended.pressures, appended.points.length);
     if (current.kind === "high") {
-      onHighStroke({ ...current.stroke, points: finalPoints });
+      onHighStroke({
+        ...current.stroke,
+        points: appended.points,
+        ...(compactP ? { pressures: compactP } : {}),
+      });
     } else {
-      onLowStroke({ ...current.stroke, points: finalPoints });
+      onLowStroke({
+        ...current.stroke,
+        points: appended.points,
+        ...(compactP ? { pressures: compactP } : {}),
+      });
     }
   }
 

@@ -122,6 +122,10 @@ from portrait_craft.retouch.engine import MaskPreview
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.identity import remap_session_tone_targets
 from portrait_craft.retouch.lighting import estimate_background_luma
+from portrait_craft.retouch.local_masks import (
+    local_layers_need_dehaze,
+    local_layers_need_semantic_context,
+)
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import (
     apply_ai_restore,
@@ -419,6 +423,14 @@ class RetouchPipeline:
 
         return matte
 
+    def _semantic_matte_resolver(self) -> Callable[[RGBImage], SemanticMatte | None]:
+        def resolve(image: RGBImage) -> SemanticMatte | None:
+            if not self.local_compute.clothing_segmenter.available:
+                return None
+            return self.local_compute.clothing_segmenter.matte(image, include_body_skin=True)
+
+        return resolve
+
     async def source_preview(self, path: str | Path, max_edge: int = 1800) -> Image.Image:
         """Decode a source and resize it without retouching or face analysis."""
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
@@ -559,6 +571,22 @@ class RetouchPipeline:
                 clothing_results.append(entry.clothing_matte)
             return entry.clothing_matte.clothing
 
+        def cached_semantic_matte(image: RGBImage) -> SemanticMatte | None:
+            if not self.local_compute.clothing_segmenter.available:
+                return None
+            if (
+                entry.clothing_matte is None
+                or entry.clothing_matte.clothing.shape != image.shape[:2]
+                or entry.clothing_geometry_key != geometry_key
+                or entry.clothing_matte.body_skin is None
+            ):
+                entry.clothing_matte = self.local_compute.clothing_segmenter.matte(
+                    image,
+                    include_body_skin=True,
+                )
+                entry.clothing_geometry_key = geometry_key
+            return entry.clothing_matte
+
         view_arr = np.asarray(view, dtype=np.uint8)
         if _outer_flyaway_requested(preset):
             if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != view_arr.shape[:2]:
@@ -580,7 +608,10 @@ class RetouchPipeline:
         else:
             pre_clothing = None
 
-        if abs(preset.adjustments.dehaze) > 1e-4 and entry.atmospheric_light is None:
+        if (
+            abs(preset.adjustments.dehaze) > 1e-4
+            or local_layers_need_dehaze(preset.adjustments.local_adjustments)
+        ) and entry.atmospheric_light is None:
             entry.atmospheric_light = estimate_atmospheric_light(before.rgb)
 
         edited, _ = await self._render_precision(
@@ -593,6 +624,7 @@ class RetouchPipeline:
             analyzed_faces=entry.analyzed_faces,
             subject_matte_fn=cached_subject_matte,
             clothing_matte_fn=cached_clothing_matte if clothing_results is not None else None,
+            semantic_matte_fn=cached_semantic_matte,
             depth_map_fn=cached_depth_map,
             surface_normals_fn=cached_surface_normals,
             source_sha256=entry.source_sha256 if not _geometry_is_active(preset) else None,
@@ -661,6 +693,11 @@ class RetouchPipeline:
             edited_rgb=edited.rgb,
             view_arr=view_arr,
             subject_matte_fn=cached_subject_matte,
+            semantic_matte_fn=cached_semantic_matte,
+            depth_map_fn=cached_depth_map,
+            faces=entry.analyzed_faces,
+            vision_suite=self.local_compute.vision_suite,
+            source_sha256=entry.source_sha256 if not _geometry_is_active(preset) else None,
         )
 
         return PreviewRender(
@@ -738,9 +775,11 @@ class RetouchPipeline:
                 or face_restore_is_active(preset.adjustments.restore)
                 or preset.adjustments.detail.sharpening > 0
                 or preset.adjustments.detail.clarity > 0
+                or local_layers_need_semantic_context(preset.adjustments.local_adjustments)
             )
             else None,
             lut=lut,
+            semantic_matte_fn=self._semantic_matte_resolver(),
         )
         return adjusted, append_adjustment_layer_plans(
             layers,
@@ -762,6 +801,7 @@ class RetouchPipeline:
         analyzed_bodies: list[Any] | None = None,
         subject_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
         clothing_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
+        semantic_matte_fn: Callable[[RGBImage], SemanticMatte | None] | None = None,
         depth_map_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
         surface_normals_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
         source_sha256: str | None = None,
@@ -789,6 +829,7 @@ class RetouchPipeline:
 
         depth_map = depth_map_fn or self.local_compute.depth_map
         surface_normals = surface_normals_fn or self.local_compute.surface_normals
+        resolved_semantic_matte_fn = semantic_matte_fn or self._semantic_matte_resolver()
         lut = self._selected_lut(preset)
         effective_provider = (
             provider.local
@@ -882,6 +923,7 @@ class RetouchPipeline:
                     or face_restore_is_active(preset.adjustments.restore)
                     or preset.adjustments.detail.sharpening > 0
                     or preset.adjustments.detail.clarity > 0
+                    or local_layers_need_semantic_context(preset.adjustments.local_adjustments)
                 ):
                     resolved_faces = effective_provider.engine.restore_faces(
                         np.asarray(working_base.to_image(), dtype=np.uint8), faces,
@@ -896,12 +938,14 @@ class RetouchPipeline:
                         surface_normals=surface_normals,
                         vision_suite=effective_provider.vision_suite,
                         faces=resolved_faces,
+                        full_source_u8=np.asarray(working_base.to_image(), dtype=np.uint8),
                         source_sha256=source_sha256,
                         lut=lut,
                         atmospheric_light=atmospheric_light,
                         apply_post_crop_vignette=apply_post_crop_vignette,
                         skip_restore=pre_restored,
                         parsed_by_face=geom_outputs.get("parsed_by_face"),
+                        semantic_matte_fn=resolved_semantic_matte_fn,
                     )
                 )
                 return adjusted_local, layers_local, (adjusted_local.rgb is not graded.rgb) or pre_restored
@@ -927,6 +971,7 @@ class RetouchPipeline:
                 or face_restore_is_active(preset.adjustments.restore)
                 or preset.adjustments.detail.sharpening > 0
                 or preset.adjustments.detail.clarity > 0
+                or local_layers_need_semantic_context(preset.adjustments.local_adjustments)
             ):
                 resolved_faces = self.local_compute.engine.restore_faces(
                     np.asarray(view, dtype=np.uint8), faces,
@@ -944,6 +989,7 @@ class RetouchPipeline:
                 lut=lut,
                 atmospheric_light=atmospheric_light,
                 apply_post_crop_vignette=apply_post_crop_vignette,
+                semantic_matte_fn=resolved_semantic_matte_fn,
             )
             adjusted = base.apply_8bit_edit(view, adjusted_view)
             adjustments_changed = adjusted_view is not graded_view
@@ -1158,7 +1204,10 @@ class RetouchPipeline:
         )
         export_airlight = (
             estimate_atmospheric_light(base_image.rgb)
-            if abs(preset.adjustments.dehaze) > 1e-4
+            if (
+                abs(preset.adjustments.dehaze) > 1e-4
+                or local_layers_need_dehaze(preset.adjustments.local_adjustments)
+            )
             else None
         )
         graded_image, layers = await self._render_precision(

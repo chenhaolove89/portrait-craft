@@ -154,6 +154,8 @@ export interface EditWorkbenchProps {
   onUndoFreqSepHigh?: () => void;
   onClearFreqSep?: () => void;
   acceleration?: AccelerationStatus | null;
+  relightGizmoVisible?: boolean;
+  onToggleRelightGizmo?: (visible: boolean) => void;
   onOpenModelCenter?: () => void;
   virtualCopies?: VirtualCopy[];
   activeVirtualCopyId?: string;
@@ -228,6 +230,8 @@ export function EditWorkbench({
   onUndoFreqSepHigh,
   onClearFreqSep,
   acceleration = null,
+  relightGizmoVisible = false,
+  onToggleRelightGizmo,
   onOpenModelCenter,
   virtualCopies,
   activeVirtualCopyId,
@@ -620,6 +624,8 @@ export function EditWorkbench({
                 inputPath={inputPath}
                 onNotice={onNotice}
                 acceleration={acceleration}
+                relightGizmoVisible={relightGizmoVisible}
+                onToggleRelightGizmo={onToggleRelightGizmo}
                 onOpenModelCenter={onOpenModelCenter}
                 onChange={onChange}
                 updateColor={updateColor}

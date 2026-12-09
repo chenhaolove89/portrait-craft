@@ -250,6 +250,19 @@ export function FrequencySeparationControls({
           disabled={!previewReady}
           onChange={(val) => onState({ flow: val })}
         />
+        <OpticalSlider
+          label="数位板压感灵敏度"
+          min={0}
+          max={1}
+          step={0.05}
+          defaultValue={0.85}
+          scale={100}
+          suffix="%"
+          value={state.pressureSensitivity ?? 0.85}
+          disabled={!previewReady}
+          hint="Wacom/手写笔动态压感控制低频柔笔与高频图章流量；鼠标自动平稳恒定"
+          onChange={(val) => onState({ pressureSensitivity: val })}
+        />
       </div>
 
       {(lowCount >= 128 || highCount >= 128) && (
