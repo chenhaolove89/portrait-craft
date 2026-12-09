@@ -84,8 +84,10 @@ def build_body_skin_mask(
     image: RGBImage,
     pose: BodyPose,
     face: AnalyzedFace | None = None,
+    *,
+    clothing_matte: NDArray[np.float32] | None = None,
 ) -> Mask:
-    """Gate limb capsules by a pose matte and skin chroma, never by face masks."""
+    """Gate limb, hand, and exposed chest/collarbone/back skin by pose matte, clothing exclusion & skin chroma."""
     anatomical = np.zeros(image.shape[:2], dtype=np.uint8)
     shoulder_width = float(
         np.linalg.norm(pose.landmarks[11, :2] - pose.landmarks[12, :2])
@@ -102,6 +104,60 @@ def build_body_skin_mask(
         for start, end in zip(points, points[1:], strict=False):
             radius = max(2.0, shoulder_width * radius_fraction)
             anatomical = cv2.max(anatomical, _capsule(image.shape, start, end, radius))
+
+    # Extend to hands (wrists 15/16 -> fingers 17/19/21 & 18/20/22) for bouquets, chin-resting hands & rings.
+    for wrist_idx, finger_indices in ((15, (17, 19, 21)), (16, (18, 20, 22))):
+        if pose.landmarks[wrist_idx, 2] < 0.35:
+            continue
+        wrist_pt = pose.landmarks[wrist_idx, :2]
+        visible_fingers = [
+            pose.landmarks[idx, :2]
+            for idx in finger_indices
+            if idx < len(pose.landmarks) and pose.landmarks[idx, 2] >= 0.35
+        ]
+        if visible_fingers:
+            hand_r = max(2.0, shoulder_width * 0.085)
+            for fpt in visible_fingers:
+                anatomical = cv2.max(anatomical, _capsule(image.shape, wrist_pt, fpt, hand_r))
+
+    # Extend to exposed décolletage / collarbone / upper-chest & back skin when clothing matte is provided
+    # (safely excludes dresses, gowns, collars, and facial skin while unifying strapless/bridal skin).
+    if (
+        shoulder_width >= 16.0
+        and pose.landmarks[11, 2] >= 0.35
+        and pose.landmarks[12, 2] >= 0.35
+    ):
+        sh_l = pose.landmarks[11, :2]
+        sh_r = pose.landmarks[12, :2]
+        sh_mid = 0.5 * (sh_l + sh_r)
+        sh_vec = sh_r - sh_l
+        sh_unit = sh_vec / max(1e-4, shoulder_width)
+        down_vec = np.array([-sh_unit[1], sh_unit[0]], dtype=np.float32)
+        if down_vec[1] < 0:
+            down_vec = -down_vec
+        has_hips = pose.landmarks[23, 2] >= 0.35 and pose.landmarks[24, 2] >= 0.35
+        if clothing_matte is not None and clothing_matte.shape[:2] == image.shape[:2]:
+            # Full exposed torso envelope (collarbone + chest/back down toward waist/hips); clothing_matte carves garments out.
+            if has_hips:
+                hip_l, hip_r = pose.landmarks[23, :2], pose.landmarks[24, :2]
+            else:
+                hip_l = sh_l + down_vec * (shoulder_width * 1.15)
+                hip_r = sh_r + down_vec * (shoulder_width * 1.15)
+            neck_top = sh_mid - down_vec * (shoulder_width * 0.28)
+            torso_poly = np.array(
+                [
+                    neck_top - sh_unit * (shoulder_width * 0.24),
+                    neck_top + sh_unit * (shoulder_width * 0.24),
+                    sh_r + sh_unit * (shoulder_width * 0.08),
+                    hip_r,
+                    hip_l,
+                    sh_l - sh_unit * (shoulder_width * 0.08),
+                ],
+                dtype=np.float32,
+            )
+            torso_mask = np.zeros(image.shape[:2], dtype=np.uint8)
+            cv2.fillConvexPoly(torso_mask, cv2.convexHull(np.rint(torso_poly).astype(np.int32)), 255)
+            anatomical = cv2.max(anatomical, torso_mask)
 
     if not np.any(anatomical) or pose.segmentation is None:
         return np.zeros(image.shape[:2], dtype=np.uint8)
@@ -131,6 +187,30 @@ def build_body_skin_mask(
     matte = smoothstep(pose.segmentation[y0:y1, x0:x1].astype(np.float32), 0.20, 0.78)
     anatomical_soft = cv2.GaussianBlur(anatomical[y0:y1, x0:x1], (0, 0), feather).astype(np.float32) / 255.0
     alpha = anatomical_soft * matte * skin_color
+    if clothing_matte is not None and clothing_matte.shape[:2] == image.shape[:2]:
+        cloth_excl = smoothstep(clothing_matte[y0:y1, x0:x1].astype(np.float32), 0.18, 0.62)
+        alpha *= 1.0 - cloth_excl
+    if face is not None:
+        face_excl = cv2.GaussianBlur(
+            face.skin_mask[y0:y1, x0:x1].astype(np.float32) / 255.0,
+            (0, 0),
+            max(1.0, feather),
+        )
+        alpha *= 1.0 - np.clip(face_excl * 1.15, 0.0, 1.0)
+    # Guard crisp bright jewelry (pearl necklaces, metallic rings, watches) against smoothing.
+    gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    grad_mag = np.hypot(gx, gy)
+    bright_jewel = smoothstep(light, 84.0, 94.0) * smoothstep(grad_mag, 4.2, 11.0)
+    if float(bright_jewel.max()) > 0.15:
+        jp = max(2, min(8, round(shoulder_width * 0.008)))
+        jk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (jp * 2 + 1, jp * 2 + 1))
+        j_guard = cv2.GaussianBlur(
+            cv2.dilate((bright_jewel > 0.20).astype(np.uint8) * 255, jk),
+            (0, 0),
+            max(1.0, jp * 0.6),
+        ).astype(np.float32) / 255.0
+        alpha *= 1.0 - j_guard
     out = np.zeros(image.shape[:2], dtype=np.uint8)
     out[y0:y1, x0:x1] = np.rint(np.clip(alpha, 0.0, 1.0) * 255).astype(np.uint8)
     return out
@@ -141,9 +221,11 @@ def apply_body_skin(
     pose: BodyPose,
     strengths: RetouchStrengths,
     face: AnalyzedFace | None = None,
+    *,
+    clothing_matte: NDArray[np.float32] | None = None,
 ) -> tuple[RGBImage, bool]:
-    """Even limb skin while preserving fine texture and all unmasked pixels."""
-    mask = build_body_skin_mask(image, pose, face)
+    """Even limb, hand, and exposed torso skin while preserving fine texture and clothing/jewelry."""
+    mask = build_body_skin_mask(image, pose, face, clothing_matte=clothing_matte)
     if not np.any(mask) or max(strengths.body_skin_smoothing, strengths.body_skin_evenness) <= 0:
         return image.copy(), False
     result = image
@@ -592,7 +674,9 @@ def apply_body_retouch(
 
     if skin_allowed:
         for pose, face, strengths in resolved_plans:
-            output, skin_changed = apply_body_skin(output, pose, strengths, face)
+            output, skin_changed = apply_body_skin(
+                output, pose, strengths, face, clothing_matte=clothing_matte,
+            )
             underarm_changed = False
             if strengths.underarm_cleanup > 0:
                 output, underarm_changed = apply_underarm_cleanup(

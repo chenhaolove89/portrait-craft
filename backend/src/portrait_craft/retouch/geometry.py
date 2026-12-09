@@ -48,7 +48,7 @@ NOSE_SHIELD_POINTS: tuple[int, ...] = (
 
 
 def face_geometry_strength(strengths: RetouchStrengths) -> float:
-    """Return maximum active facial geometry magnitude across all 11 facial reshape controls."""
+    """Return maximum active facial geometry magnitude across all facial reshape controls."""
     return max(
         abs(strengths.eye_size),
         abs(strengths.nose_width),
@@ -61,6 +61,7 @@ def face_geometry_strength(strengths: RetouchStrengths) -> float:
         strengths.smile_lift,
         abs(strengths.hairline_height),
         abs(strengths.eye_distance),
+        strengths.double_chin_removal * 0.55,
     )
 
 
@@ -875,6 +876,21 @@ def accumulate_face_reshape_displacement(
         # Positive hairline_height raises hairline (shifts hair up => samples from below, +dy).
         shift_y = float(np.clip(strengths.hairline_height, -1.0, 1.0)) * forehead_h * 0.36
         map_y += weight * shift_y
+        local_affected = np.maximum(local_affected, weight)
+
+    # 11. Subtle submental double-chin contour tuck (upward lift strictly beneath chin line).
+    if strengths.double_chin_removal > 0:
+        chin_x = float(shifted_landmarks[152, 0])
+        chin_y = float(shifted_landmarks[152, 1])
+        sub_h = max(8.0, face_height * 0.18)
+        r_x = np.abs(x_grid - chin_x) / (face_width * 0.42)
+        horiz = 1.0 - smoothstep(r_x, 0.25, 1.0)
+        v_top = smoothstep(y_grid, chin_y - sub_h * 0.08, chin_y + sub_h * 0.30)
+        v_bot = 1.0 - smoothstep(y_grid, chin_y + sub_h * 0.45, chin_y + sub_h * 1.25)
+        weight = horiz * v_top * v_bot * contour_allow
+        tuck_y = float(np.clip(strengths.double_chin_removal, 0.0, 1.0)) * face_height * 0.036
+        # Lifting submental bulge upward => inverse warp samples from lower neck (+tuck_y).
+        map_y += weight * tuck_y
         local_affected = np.maximum(local_affected, weight)
 
     base_x, base_y = np.meshgrid(

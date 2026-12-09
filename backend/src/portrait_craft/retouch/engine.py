@@ -32,6 +32,10 @@ from portrait_craft.retouch.body import (
 )
 from portrait_craft.retouch.brush import correct_mask, exclude_protect_mask, render_protect_mask
 from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
+from portrait_craft.retouch.commercial_specials import (
+    refine_chin_and_neck,
+    remove_eyeglass_glare,
+)
 from portrait_craft.retouch.face import (
     FACE_OVAL,
     AnalyzedFace,
@@ -182,10 +186,13 @@ def _face_cache_key(
         s.skin_tone_unify,
         s.blemish_removal,
         s.shine_removal,
+        s.eyeglass_glare_removal,
         s.eye_bag_removal,
         s.nasolabial_fold,
         s.fine_wrinkle_removal,
         s.smile_line_sculpt,
+        s.double_chin_removal,
+        s.neck_wrinkle_removal,
         s.under_eye_cleanup,
         s.dodge_burn,
         s.warmth_shift,
@@ -666,6 +673,17 @@ class LocalRetouchEngine:
                     np.maximum(area, tone_mask if target == "skin" else flyaways.mask, out=area)
             flyaway_candidates += flyaways.candidates
             crop = flyaways.image
+            special_limit = 0.45 if preset.child_safe else 1.0
+            if strengths.eyeglass_glare_removal > 0:
+                crop = remove_eyeglass_glare(
+                    crop,
+                    local_landmarks,
+                    tone_mask,
+                    strength=strengths.eyeglass_glare_removal * special_limit,
+                    face_parsing=crop_parsing,
+                    eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
+                    sticker_mask=guards.sticker_mask,
+                )
             blemishes = remove_blemishes(
                 crop,
                 working_mask,
@@ -675,7 +693,6 @@ class LocalRetouchEngine:
             )
             candidate_count += blemishes.candidate_count
             crop = blemishes.image
-            special_limit = 0.45 if preset.child_safe else 1.0
             if strengths.shine_removal > 0:
                 crop = remove_facial_shine(
                     crop,
@@ -785,6 +802,44 @@ class LocalRetouchEngine:
             if cache_key is not None and face_crop_cache is not None:
                 face_crop_cache[cache_key] = crop.copy()
             output[cy0:cy1, cx0:cx1] = crop
+
+        # Extended neck & submental region pass (uses wide FaceParsing neck bounds extending down to collarbone).
+        for face_index, face in enumerate(faces):
+            strengths, _ = resolved[face_index]
+            eff_chin = 0.0 if preset.child_safe else strengths.double_chin_removal
+            eff_neck = (
+                min(0.25, strengths.neck_wrinkle_removal)
+                if preset.child_safe
+                else strengths.neck_wrinkle_removal
+            )
+            if eff_chin <= 0.0 and eff_neck <= 0.0:
+                continue
+            if face_index in parsed_by_face:
+                (nx0, ny0, nx1, ny1), neck_parsing = parsed_by_face[face_index]
+            else:
+                fx0, fy0, fx1, fy1 = face.bounds
+                fw, fh = max(1, fx1 - fx0), max(1, fy1 - fy0)
+                nx0 = max(0, fx0 - round(fw * 0.25))
+                ny0 = max(0, fy0 - round(fh * 0.15))
+                nx1 = min(source.shape[1], fx1 + round(fw * 0.25))
+                ny1 = min(source.shape[0], fy1 + round(fh * 0.72))
+                neck_parsing = None
+            if nx1 <= nx0 or ny1 <= ny0:
+                continue
+            if roi_bounds is not None and not _boxes_overlap((nx0, ny0, nx1, ny1), roi_bounds):
+                continue
+            n_crop = output[ny0:ny1, nx0:nx1].copy()
+            n_mask = face.skin_mask[ny0:ny1, nx0:nx1]
+            n_lm = face.landmarks - np.array([nx0, ny0], dtype=np.float32)
+            n_crop = refine_chin_and_neck(
+                n_crop,
+                n_lm,
+                n_mask,
+                double_chin_strength=eff_chin,
+                neck_wrinkle_strength=eff_neck,
+                face_parsing=neck_parsing,
+            )
+            output[ny0:ny1, nx0:nx1] = n_crop
 
         if mask_preview is not None and mask_preview[0] == "protect" and corrections.protect:
             full_protect = render_protect_mask(
