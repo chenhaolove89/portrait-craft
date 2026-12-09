@@ -11,6 +11,7 @@ import {
   Eraser,
   Eye,
   Focus,
+  Grid2x2,
   Image as ImageIcon,
   Layers,
   LayoutGrid,
@@ -47,6 +48,7 @@ import type {
   FolderInspection,
   PhotoCullAnalysis,
 } from "../types/api";
+import { BurstEyeMatrixView } from "./BurstEyeMatrixView";
 
 interface PhotoLibraryProps {
   images: FolderInspection["images"];
@@ -207,6 +209,7 @@ export function PhotoLibrary({
   onResetManualGroups,
 }: PhotoLibraryProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [matrixGroupId, setMatrixGroupId] = useState<string | null>(null);
   const groupsToUse = effectiveGroups ?? cullReport?.groups ?? [];
   const hasGroupStructure = groupsToUse.length > 0;
   const hasAiResults = Boolean(cullReport && cullReport.photos.length > 0);
@@ -563,6 +566,15 @@ export function PhotoLibrary({
             >
               <Columns2 size={13} /> 组内对比
             </button>
+            <button
+              type="button"
+              className={effectiveViewMode === "eye_matrix" ? "active" : ""}
+              aria-pressed={effectiveViewMode === "eye_matrix"}
+              onClick={() => onViewMode?.("eye_matrix")}
+              title="连拍组多人 100% 眼部与表情对齐同屏矩阵对比"
+            >
+              <Grid2x2 size={13} /> 眼部矩阵
+            </button>
           </div>
 
           <div className="cull-apply-group" role="group" aria-label="一键采纳策略">
@@ -703,6 +715,23 @@ export function PhotoLibrary({
           <ImageIcon size={28} />
           <p>{images.length ? "没有符合筛选条件的照片" : "从上方或右侧载入照片文件夹开始智能选片"}</p>
         </div>
+      ) : effectiveViewMode === "eye_matrix" ? (
+        <BurstEyeMatrixView
+          visibleImages={visible}
+          currentPath={currentPath}
+          groups={groupsToUse}
+          aiByPath={aiByPath}
+          culling={culling}
+          manualBestPaths={manualBestPaths}
+          selectedGroupId={matrixGroupId}
+          onSelectGroupId={setMatrixGroupId}
+          onSelect={onSelect}
+          onEdit={onEdit}
+          onCull={onCull}
+          onSetManualBest={onSetManualBest}
+          onRunAiCull={onRunAiCull}
+          aiAnalyzing={aiAnalyzing}
+        />
       ) : effectiveViewMode === "compare" ? (
         <div className="cull-compare-board" aria-label="组内并排对比视图">
           {compareCandidates.map((candidate) => {
@@ -849,26 +878,49 @@ export function PhotoLibrary({
                     {group.reason}
                   </span>
                   {items.length > 1 && (
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-xs"
-                      onClick={() => {
-                        const compareTarget = resolveBurstCompareSelection(
-                          group.best_path,
-                          items.map((img) => img.path),
-                        );
-                        if (compareTarget) {
-                          onSelect(compareTarget, {
-                            ctrlKey: false,
-                            metaKey: false,
-                            shiftKey: false,
-                          });
-                        }
-                        onViewMode?.("compare");
-                      }}
-                    >
-                      <Columns2 size={12} /> 组内对比
-                    </button>
+                    <div className="cull-burst-header-actions">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        onClick={() => {
+                          const compareTarget = resolveBurstCompareSelection(
+                            group.best_path,
+                            items.map((img) => img.path),
+                          );
+                          if (compareTarget) {
+                            onSelect(compareTarget, {
+                              ctrlKey: false,
+                              metaKey: false,
+                              shiftKey: false,
+                            });
+                          }
+                          onViewMode?.("compare");
+                        }}
+                      >
+                        <Columns2 size={12} /> 组内对比
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-glass-accent btn-xs"
+                        onClick={() => {
+                          const compareTarget = resolveBurstCompareSelection(
+                            group.best_path,
+                            items.map((img) => img.path),
+                          );
+                          if (compareTarget) {
+                            onSelect(compareTarget, {
+                              ctrlKey: false,
+                              metaKey: false,
+                              shiftKey: false,
+                            });
+                          }
+                          setMatrixGroupId(group.group_id);
+                          onViewMode?.("eye_matrix");
+                        }}
+                      >
+                        <Grid2x2 size={12} /> 眼部矩阵
+                      </button>
+                    </div>
                   )}
                 </header>
                 {!collapsed && (

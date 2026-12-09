@@ -30,8 +30,14 @@ import {
 } from "./mobileWebgl";
 import { parseLightroomXmp } from "./xmpMobile";
 import {
+  computeAdaptivePreviewMaxEdge,
+  computeNormalizedRoiCropRect,
+} from "./viewportAdaptive";
+import {
   createDefaultColorRecipe,
   createDefaultPortraitStrengths,
+  createDefaultReshapeStrengths,
+  createDefaultSceneAiSettings,
 } from "../types/mobile";
 
 describe("Portrait Craft Mobile pairing & home rig client", () => {
@@ -78,6 +84,70 @@ describe("Portrait Craft Mobile pairing & home rig client", () => {
     expect("backdrop_edge_extend" in payload.strength_overrides).toBe(false);
     expect(payload.adjustments.vignette_amount).toBe(-18);
     expect((payload.adjustments.backdrop as { edge_extend: number }).edge_extend).toBe(0.4);
+
+    // Enabling face/body reshape or high smoothing on a child_safe preset auto-upgrades to studio_portrait.
+    const reshape = createDefaultReshapeStrengths();
+    reshape.jaw_slim = 0.28;
+    reshape.waist_slim = 0.22;
+    const sceneAi = createDefaultSceneAiSettings();
+    sceneAi.relightPreset = "soft_fill";
+    sceneAi.relightStrength = 40;
+    sceneAi.colorMatchRefPath = "D:/inbox/ref.jpg";
+    sceneAi.repairs = [
+      { kind: "heal", size: 0.03, feather: 0.5, flow: 0.85, points: [[0.5, 0.4]], engine: "auto" },
+    ];
+    const upgraded = buildBackendEditPayload(recipe, { ...strengths, skin_smoothing: 0.5 }, {
+      backendPreset: "natural_family",
+      reshape,
+      sceneAi,
+      perFaceOverrides: { 0: { skin_whitening: 0.4, backdrop_edge_extend: 0.5 } },
+    });
+    expect(upgraded.preset).toBe("studio_portrait");
+    expect(upgraded.strength_overrides.allow_face_reshape).toBe(true);
+    expect(upgraded.strength_overrides.allow_body_reshape).toBe(true);
+    expect(upgraded.face_edits).toHaveLength(1);
+    expect("backdrop_edge_extend" in upgraded.face_edits[0].overrides).toBe(false);
+    expect((upgraded.adjustments.relight as { preset: string }).preset).toBe("soft_fill");
+    expect((upgraded.adjustments.repairs as unknown[]).length).toBe(1);
+    expect((upgraded.color_match as { reference_path: string }).reference_path).toBe("D:/inbox/ref.jpg");
+  });
+
+  it("adapts preview resolution to phone screen DPR and computes valid 1:1 ROI crop boxes", () => {
+    const small = computeAdaptivePreviewMaxEdge(360, 640, 1.5);
+    const phone = computeAdaptivePreviewMaxEdge(412, 915, 2.5);
+    const tablet = computeAdaptivePreviewMaxEdge(1024, 1366, 2.0);
+    expect(small).toBeGreaterThanOrEqual(768);
+    expect(small).toBeLessThan(phone);
+    expect(phone).toBeLessThanOrEqual(1600);
+    expect(tablet).toBe(1600);
+
+    expect(
+      computeNormalizedRoiCropRect({
+        zoom: 1.2,
+        panX: 0,
+        panY: 0,
+        stageWidth: 400,
+        stageHeight: 500,
+        mediaWidth: 1200,
+        mediaHeight: 900,
+      }),
+    ).toBeNull();
+
+    const roi = computeNormalizedRoiCropRect({
+      zoom: 2.5,
+      panX: -40,
+      panY: 30,
+      stageWidth: 400,
+      stageHeight: 500,
+      mediaWidth: 1200,
+      mediaHeight: 900,
+    });
+    expect(roi).not.toBeNull();
+    expect(roi!.x).toBeGreaterThanOrEqual(0);
+    expect(roi!.y).toBeGreaterThanOrEqual(0);
+    expect(roi!.x + roi!.width).toBeLessThanOrEqual(1);
+    expect(roi!.y + roi!.height).toBeLessThanOrEqual(1);
+    expect(roi!.width).toBeLessThan(0.65);
   });
 
   it("fails over across candidate URLs in a PCM1 pairing code", async () => {
@@ -449,6 +519,7 @@ describe("Portrait Craft Mobile SSR UI smoke test", () => {
     expect(html).toContain("预设");
     expect(html).toContain("光影");
     expect(html).toContain("色彩");
-    expect(html).toContain("AI 精修");
+    expect(html).toContain("美颜");
+    expect(html).toContain("美型·光效");
   });
 });

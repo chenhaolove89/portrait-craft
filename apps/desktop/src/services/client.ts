@@ -28,8 +28,10 @@ import type {
   PresetConfig,
   PresetThumbnailsResponse,
   PreviewCropRect,
+  PreviewPrefetchResponse,
   SessionFaceIdentity,
   SessionIdentitiesResponse,
+  SocialCardExportResponse,
   SourcePoint,
   TetherSession,
   TetherUpdate,
@@ -311,6 +313,25 @@ export function previewEdits(
       full_resolution_roi: opts.fullResolutionRoi ?? false,
       untrimmed_framing: opts.untrimmedFraming ?? false,
       freq_sep_view: opts.freqSepView ?? "composite",
+    }),
+  });
+}
+
+export function prefetchPreview(
+  inputPath: string,
+  options?: {
+    preset?: string;
+    warmStage1?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<PreviewPrefetchResponse> {
+  return requestJson<PreviewPrefetchResponse>("/api/preview/prefetch", {
+    method: "POST",
+    signal: options?.signal,
+    body: JSON.stringify({
+      input_path: inputPath,
+      ...(options?.preset ? { preset: options.preset } : {}),
+      warm_stage1: options?.warmStage1 ?? false,
     }),
   });
 }
@@ -630,10 +651,45 @@ export function connectJobWebSocket(
   };
 }
 
-export function startTetherSession(watchDir: string, sessionDir: string, recursive: boolean): Promise<TetherSession> {
+export interface TetherStartOptions {
+  autoGrade?: boolean;
+  autoAdvance?: boolean;
+  livePreset?: string | null;
+  liveRecipe?: Pick<WorkbenchRecipe, "preset" | "strength_overrides" | "adjustments" | "face_edits"> | null;
+}
+
+export function startTetherSession(
+  watchDir: string,
+  sessionDir: string,
+  recursive: boolean,
+  options?: TetherStartOptions,
+): Promise<TetherSession> {
   return requestJson<TetherSession>("/tether/sessions", {
     method: "POST",
-    body: JSON.stringify({ watch_dir: watchDir, session_dir: sessionDir, recursive }),
+    body: JSON.stringify({
+      watch_dir: watchDir,
+      session_dir: sessionDir,
+      recursive,
+      auto_grade: options?.autoGrade ?? false,
+      auto_advance: options?.autoAdvance ?? true,
+      ...(options?.livePreset ? { live_preset: options.livePreset } : {}),
+      ...(options?.liveRecipe ? { live_recipe: options.liveRecipe } : {}),
+    }),
+  });
+}
+
+export function updateTetherSessionSettings(
+  sessionId: string,
+  options: TetherStartOptions,
+): Promise<TetherSession> {
+  return requestJson<TetherSession>(`/tether/sessions/${encodeURIComponent(sessionId)}/settings`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      ...(options.autoGrade !== undefined ? { auto_grade: options.autoGrade } : {}),
+      ...(options.autoAdvance !== undefined ? { auto_advance: options.autoAdvance } : {}),
+      ...(options.livePreset !== undefined ? { live_preset: options.livePreset } : {}),
+      ...(options.liveRecipe !== undefined ? { live_recipe: options.liveRecipe } : {}),
+    }),
   });
 }
 
@@ -830,6 +886,28 @@ export function exportIdPhotoSheet(payload: {
       adjustments: recipe.adjustments,
       face_edits: recipe.face_edits,
       color_match: recipe.color_match ?? null,
+    }),
+  });
+}
+
+export function exportSocialCard(payload: {
+  input_path: string;
+  recipe: WorkbenchRecipe;
+  mode: "art_frame" | "before_after";
+  output_dir?: string | null;
+  preview_only?: boolean;
+  preview_max_edge?: number;
+}): Promise<SocialCardExportResponse> {
+  const { recipe } = payload;
+  return requestJson<SocialCardExportResponse>("/api/export/social-card", {
+    method: "POST",
+    body: JSON.stringify({
+      ...recipe,
+      input_path: payload.input_path,
+      mode: payload.mode,
+      output_dir: payload.output_dir ?? null,
+      preview_only: payload.preview_only ?? true,
+      preview_max_edge: payload.preview_max_edge ?? 1200,
     }),
   });
 }

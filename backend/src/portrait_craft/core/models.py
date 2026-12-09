@@ -15,6 +15,9 @@ LipstickFinish = Literal["satin", "matte", "gloss"]
 BlushShade = Literal["peach", "rose", "apricot", "berry"]
 SubjectRoleOverride = Literal["auto", "child", "female", "male", "senior"]
 ExportColorSpace = Literal["srgb", "display_p3", "adobe_rgb"]
+ExportFormat = Literal["jpg", "png", "tiff", "webp"]
+ArtFrameStyle = Literal["none", "gallery_white", "dark_minimal", "film_strip"]
+BeforeAfterLayout = Literal["split_vertical", "side_by_side"]
 WatermarkPosition = Literal[
     "top_left",
     "top_center",
@@ -55,6 +58,23 @@ class FilenameTemplate(BaseModel):
     pattern: str = Field(default="{orig}", min_length=1, max_length=160)
     seq_start: int = Field(default=1, ge=0, le=999999)
     date_str: str | None = Field(default=None, pattern=r"^\d{8}$")
+
+
+class ArtFrameSettings(BaseModel):
+    """Master EXIF gallery border & typography frame applied during social/print export."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    style: ArtFrameStyle = "gallery_white"
+    show_camera: bool = True
+    show_lens: bool = True
+    show_exif_params: bool = True
+    show_date: bool = False
+    custom_title: str = Field(default="", max_length=80)
+    custom_subtitle: str = Field(default="", max_length=120)
+    signature: str = Field(default="", max_length=60)
+    border_scale: float = Field(default=1.0, ge=0.6, le=1.6, allow_inf_nan=False)
 
 
 class ComputeMode(StrEnum):
@@ -247,17 +267,21 @@ class PresetConfig(BaseModel):
     adjustments: EditSettings = Field(default_factory=EditSettings)
     face_edits: list[FaceEdit] = Field(default_factory=list, max_length=32)
     child_safe: bool = True
-    export_format: Literal["jpg", "png", "tiff"] = "jpg"
+    export_format: ExportFormat = "jpg"
     export_bit_depth: Literal[8, 16] = 8
     export_color_space: ExportColorSpace = "srgb"
     preserve_exif: bool = True
     tiff_compression: Literal["none", "lzw", "deflate"] = "none"
     export_quality: int = Field(default=95, ge=1, le=100)
+    webp_lossless: bool = False
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
     create_proof: bool = True
     watermark: WatermarkSettings = Field(default_factory=WatermarkSettings)
     filename_template: FilenameTemplate = Field(default_factory=FilenameTemplate)
+    art_frame: ArtFrameSettings = Field(default_factory=ArtFrameSettings)
+    export_before_after: bool = False
+    before_after_layout: BeforeAfterLayout = "split_vertical"
     recommended_compute: ComputeMode = ComputeMode.LOCAL
 
 
@@ -461,18 +485,22 @@ class SessionToneTarget(BaseModel):
 
 
 class ExportRecipe(EditRecipe):
-    export_format: Literal["jpg", "png", "tiff"] = "jpg"
+    export_format: ExportFormat = "jpg"
     export_bit_depth: Literal[8, 16] = 8
     export_color_space: ExportColorSpace = "srgb"
     preserve_exif: bool = True
     tiff_compression: Literal["none", "lzw", "deflate"] = "none"
     export_quality: int = Field(default=95, ge=1, le=100)
+    webp_lossless: bool = False
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     create_psd: bool = True
     create_proof: bool = True
     color_match: ColorMatchSettings | None = None
     watermark: WatermarkSettings = Field(default_factory=WatermarkSettings)
     filename_template: FilenameTemplate = Field(default_factory=FilenameTemplate)
+    art_frame: ArtFrameSettings = Field(default_factory=ArtFrameSettings)
+    export_before_after: bool = False
+    before_after_layout: BeforeAfterLayout = "split_vertical"
 
 
 class BatchRequest(ExportRecipe):
@@ -541,7 +569,7 @@ class DeliveryRequest(BaseModel):
 class DeliveryFile(BaseModel):
     """Portable output locator and its integrity fingerprint."""
 
-    kind: Literal["export", "psd", "proof", "face_proof"]
+    kind: Literal["export", "psd", "proof", "face_proof", "social_compare"]
     relative_path: str
     size_bytes: int = Field(ge=0)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -582,6 +610,19 @@ class TetherRequest(BaseModel):
     watch_dir: str = Field(min_length=1, max_length=4096)
     session_dir: str = Field(min_length=1, max_length=4096)
     recursive: bool = False
+    auto_grade: bool = False
+    auto_advance: bool = True
+    live_preset: str | None = Field(default=None, max_length=64)
+    live_recipe: EditRecipe | None = None
+
+
+class TetherSettingsUpdate(BaseModel):
+    """Hot-update live auto-grade and auto-advance toggles for an active tether session."""
+
+    auto_grade: bool | None = None
+    auto_advance: bool | None = None
+    live_preset: str | None = Field(default=None, max_length=64)
+    live_recipe: EditRecipe | None = None
 
 
 class TetherCapture(BaseModel):
@@ -593,6 +634,9 @@ class TetherCapture(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     is_raw: bool
     captured_at: datetime
+    auto_graded: bool = False
+    grade_preset: str | None = None
+    preview_warmed: bool = False
 
 
 class TetherSession(BaseModel):
@@ -601,10 +645,35 @@ class TetherSession(BaseModel):
     watch_dir: str
     session_dir: str
     recursive: bool = False
+    auto_grade: bool = False
+    auto_advance: bool = True
+    live_preset: str | None = None
     captured_count: int = 0
     failed_count: int = 0
     last_error: str | None = None
     created_at: datetime
+
+
+class PreviewPrefetchRequest(BaseModel):
+    """Low-priority neighbor prefetch request for filmstrip ±1 instant switching."""
+
+    input_path: str = Field(min_length=1, max_length=4096)
+    preset: str | None = Field(default=None, max_length=64)
+    strength_overrides: dict[str, float | bool | str] | None = None
+    adjustments: EditSettings | None = None
+    face_edits: list[FaceEdit] | None = Field(default=None, max_length=32)
+    warm_stage1: bool = False
+
+
+class PreviewPrefetchResponse(BaseModel):
+    """Outcome of a preemptible neighbor prefetch task."""
+
+    input_path: str
+    warmed: bool
+    cached: bool = False
+    cancelled: bool = False
+    faces: int = 0
+    duration_ms: float = 0.0
 
 
 class TetherUpdate(BaseModel):
@@ -660,6 +729,7 @@ class ImageTaskResult(BaseModel):
     output_psd_path: str | None = None
     output_proof_path: str | None = None
     output_detail_proof_path: str | None = None
+    output_before_after_path: str | None = None
     intermediate_tiff_path: str | None = None
     compute_provider: str | None = None
     color_match_method: str | None = None

@@ -83,6 +83,18 @@ export function buildDeliveryPlan(
     if (fallback.filename_template) {
       recipe.filename_template = structuredClone(fallback.filename_template);
     }
+    if (fallback.art_frame) {
+      recipe.art_frame = structuredClone(fallback.art_frame);
+    }
+    if (fallback.webp_lossless !== undefined) {
+      recipe.webp_lossless = fallback.webp_lossless;
+    }
+    if (fallback.export_before_after !== undefined) {
+      recipe.export_before_after = fallback.export_before_after;
+    }
+    if (fallback.before_after_layout) {
+      recipe.before_after_layout = fallback.before_after_layout;
+    }
     return { input_path: image.path, recipe, rating: entry.rating, flag: entry.flag };
   });
   return { items, savedRecipes, defaultRecipes: items.length - savedRecipes };

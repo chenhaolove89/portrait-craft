@@ -5,6 +5,9 @@ export type LipstickFinish = "satin" | "matte" | "gloss";
 export type BlushShade = "peach" | "rose" | "apricot" | "berry";
 export type SubjectRoleOverride = "auto" | "child" | "female" | "male" | "senior";
 export type ExportColorSpace = "srgb" | "display_p3" | "adobe_rgb";
+export type ExportFormat = "jpg" | "png" | "tiff" | "webp";
+export type ArtFrameStyle = "none" | "gallery_white" | "dark_minimal" | "film_strip";
+export type BeforeAfterLayout = "split_vertical" | "side_by_side";
 export type BackdropReplaceMode = "none" | "solid" | "studio_gradient";
 export type WatermarkPosition =
   | "top_left"
@@ -36,6 +39,19 @@ export interface FilenameTemplate {
   pattern: string;
   seq_start: number;
   date_str?: string | null;
+}
+
+export interface ArtFrameSettings {
+  enabled: boolean;
+  style: ArtFrameStyle;
+  show_camera: boolean;
+  show_lens: boolean;
+  show_exif_params: boolean;
+  show_date: boolean;
+  custom_title: string;
+  custom_subtitle: string;
+  signature: string;
+  border_scale: number;
 }
 
 export interface RetouchStrengths {
@@ -685,18 +701,22 @@ export interface WorkbenchRecipe {
   strength_overrides: RetouchStrengths;
   adjustments: EditSettings;
   face_edits: FaceEdit[];
-  export_format: "jpg" | "png" | "tiff";
+  export_format: ExportFormat;
   export_bit_depth: 8 | 16;
   export_color_space?: ExportColorSpace;
   preserve_exif?: boolean;
   tiff_compression: "none" | "lzw" | "deflate";
   export_quality: number;
+  webp_lossless?: boolean;
   export_max_edge: number | null;
   create_psd: boolean;
   create_proof: boolean;
   color_match: ColorMatchSettings | null;
   watermark?: WatermarkSettings;
   filename_template?: FilenameTemplate;
+  art_frame?: ArtFrameSettings;
+  export_before_after?: boolean;
+  before_after_layout?: BeforeAfterLayout;
 }
 
 export interface PhotoExifSummary {
@@ -769,17 +789,21 @@ export interface PresetConfig {
   adjustments?: EditSettings;
   face_edits?: FaceEdit[];
   child_safe: boolean;
-  export_format: "jpg" | "png" | "tiff";
+  export_format: ExportFormat;
   export_bit_depth?: 8 | 16;
   export_color_space?: ExportColorSpace;
   preserve_exif?: boolean;
   tiff_compression?: "none" | "lzw" | "deflate";
   export_quality: number;
+  webp_lossless?: boolean;
   export_max_edge?: number | null;
   create_psd: boolean;
   create_proof: boolean;
   watermark?: WatermarkSettings;
   filename_template?: FilenameTemplate;
+  art_frame?: ArtFrameSettings;
+  export_before_after?: boolean;
+  before_after_layout?: BeforeAfterLayout;
   recommended_compute: ComputeMode;
 }
 
@@ -830,6 +854,7 @@ export interface ImageTaskResult {
   output_psd_path: string | null;
   output_proof_path: string | null;
   output_detail_proof_path: string | null;
+  output_before_after_path?: string | null;
   intermediate_tiff_path: string | null;
   compute_provider: string | null;
   color_match_method: string | null;
@@ -904,6 +929,9 @@ export interface TetherCapture {
   sha256: string;
   is_raw: boolean;
   captured_at: string;
+  auto_graded?: boolean;
+  grade_preset?: string | null;
+  preview_warmed?: boolean;
 }
 
 export interface TetherSession {
@@ -912,10 +940,32 @@ export interface TetherSession {
   watch_dir: string;
   session_dir: string;
   recursive: boolean;
+  auto_grade?: boolean;
+  auto_advance?: boolean;
+  live_preset?: string | null;
   captured_count: number;
   failed_count: number;
   last_error: string | null;
   created_at: string;
+}
+
+export interface PreviewPrefetchResponse {
+  input_path: string;
+  warmed: boolean;
+  cached: boolean;
+  cancelled: boolean;
+  faces: number;
+  duration_ms: number;
+}
+
+export interface SocialCardExportResponse {
+  preview_data_url: string;
+  output_path?: string | null;
+  width: number;
+  height: number;
+  format: ExportFormat;
+  color_space: ExportColorSpace;
+  has_icc: boolean;
 }
 
 export interface TetherUpdate {

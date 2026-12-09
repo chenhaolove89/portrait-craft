@@ -32,6 +32,7 @@ import {
   precomputeEditMaps,
   previewEdits,
 } from "./services/client";
+import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter } from "./services/culling";
@@ -70,6 +71,7 @@ import { useTetherAndDeliveryJobs } from "./services/useTetherAndDeliveryJobs";
 import { useWorkbenchShortcuts } from "./services/useWorkbenchShortcuts";
 import { isPreviewMaskPending, mergeRoiPreviewMetadata } from "./services/viewport";
 import type { ZoomMode } from "./services/viewport";
+import type { SoftProofMode } from "./services/softProof";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
 import { useEditHistory } from "./services/useEditHistory";
 import { resolveWorkspaceRestoreAction, selectInspectedPreview } from "./services/workspace";
@@ -190,6 +192,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [reducedTransparency, setReducedTransparency] = useState<boolean>(() => prefersReducedTransparency());
   const [draggingWindow, setDraggingWindow] = useState(false);
   const [clippingWarning, setClippingWarning] = useState(false);
+  const [softProofMode, setSoftProofMode] = useState<SoftProofMode>("off");
+  const [gamutWarning, setGamutWarning] = useState(false);
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [virtualCopiesStore, setVirtualCopiesStore] = useState<VirtualCopiesStore>(() => loadVirtualCopies());
   const [faceRegions, setFaceRegions] = useState<FaceRegion[]>([]);
@@ -355,7 +359,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setEditorFeedback,
   });
 
+  const prefetchSchedulerRef = useRef<{ cancelAll: () => void; markWarmed: (path: string) => void; clearCache: () => void } | null>(null);
+
   const discardPreview = useCallback(() => {
+    prefetchSchedulerRef.current?.cancelAll();
     previewVersion.current += 1;
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
@@ -374,6 +381,13 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     resetTransientCanvasTools();
   }, [resetTransientCanvasTools]);
 
+  const handleAutoAdvanceCapture = useCallback((path: string) => {
+    prefetchSchedulerRef.current?.cancelAll();
+    setPreviewPath(path);
+    discardPreview();
+    setMode("edit");
+  }, [discardPreview]);
+
   const {
     jobs,
     setActiveJobId,
@@ -384,8 +398,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setDeliveryVerification,
     tetherSession,
     tetherStarting,
+    tetherLiveConfig,
+    lastTetherCapture,
     hydrateLoadedJobs,
     handleStartTether,
+    handleUpdateTetherLiveConfig,
     handleStopTether,
     handleRunBatch,
     handleDelivery,
@@ -408,7 +425,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     activeInspectionFolderRef,
     restoredSnapshotScopeRef,
     cullAbortRef,
-    onResetAiCullForSwitch: () => resetAiCullState(),
+    onResetAiCullForSwitch: () => {
+      prefetchSchedulerRef.current?.clearCache();
+      resetAiCullState();
+    },
     setImportScope,
     setImportedPaths,
     setInputDir,
@@ -416,6 +436,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setInspection,
     setPreviewPath,
     discardPreview,
+    replaceHistories,
+    onAutoAdvanceCapture: handleAutoAdvanceCapture,
+    onCapturePrefetchWarmed: (path) => prefetchSchedulerRef.current?.markWarmed(path),
     setEditorFeedback,
   });
 
@@ -504,10 +527,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   });
 
   const changeRecipe = useCallback((updated: WorkbenchRecipe, label = "调节") => {
+    prefetchSchedulerRef.current?.cancelAll();
     commit(updated, label);
   }, [commit]);
 
   const changeLocalSettings = useCallback((settings: EditSettings, label = "Local adjustment") => {
+    prefetchSchedulerRef.current?.cancelAll();
     commit({ ...recipe, adjustments: settings }, label);
   }, [commit, recipe]);
 
@@ -852,6 +877,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const handlePreview = useCallback(async () => {
     if (!previewSource) return;
+    prefetchSchedulerRef.current?.cancelAll();
     previewAbortRef.current?.abort();
     roiAbortRef.current?.abort();
     const controller = new AbortController();
@@ -876,6 +902,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         setRenderedRecipeState({ path: previewSource, recipe: effectivePreviewRecipe });
         setFitPreview(preview);
         setEditPreview(preview);
+        prefetchSchedulerRef.current?.markWarmed(previewSource);
         setFaceRegions(preview.face_regions);
         setFaceDiagnostics(preview.face_diagnostics ?? []);
         setBodyFaceIndices(preview.body_face_indices ?? []);
@@ -895,6 +922,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
     if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
+    prefetchSchedulerRef.current?.cancelAll();
     roiAbortRef.current?.abort();
     const controller = new AbortController();
     roiAbortRef.current = controller;
@@ -938,6 +966,17 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     return () => window.clearTimeout(timer);
   }, [brushPending, cropMode, handlePreview, health, healthError, livePreview, mode,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
+
+  prefetchSchedulerRef.current = useNeighborPrefetch({
+    enabled: Boolean(health && !healthError),
+    mode,
+    previewSource,
+    visiblePaths,
+    previewBusy,
+    previewCurrent,
+    cropMode,
+    hasStagedPreview: Boolean(stagedPreview),
+  });
 
   useEffect(() => {
     if (mode !== "edit" || !health || healthError || !previewSource || !previewCurrent || previewBusy) return;
@@ -1450,6 +1489,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onSampleWhiteBalance={(pt) => void handleSampleWhiteBalance(pt)}
               clippingWarning={clippingWarning}
               onToggleClippingWarning={() => setClippingWarning((enabled) => !enabled)}
+              softProofMode={softProofMode}
+              onChangeSoftProofMode={setSoftProofMode}
+              gamutWarning={gamutWarning}
+              onToggleGamutWarning={() => setGamutWarning((enabled) => !enabled)}
               referencePath={referencePath}
               onChangeReferencePath={setReferencePath}
               onPickRangeColor={handlePickRangeColor}
@@ -1566,9 +1609,20 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onInspect={(path, subfolders) => void handleInspect(path, subfolders)}
               onNotice={setEditorFeedback}
             >
-              <TetherPanel inputDir={inputDir} outputDir={outputDir} session={tetherSession} isStarting={tetherStarting}
-                onStart={(watchDir, sessionDir, recursiveWatch) =>
-                  void handleStartTether(watchDir, sessionDir, recursiveWatch)} onStop={() => void handleStopTether()} />
+              <TetherPanel
+                inputDir={inputDir}
+                outputDir={outputDir}
+                session={tetherSession}
+                isStarting={tetherStarting}
+                presets={presets}
+                currentPresetName={recipe.preset}
+                liveConfig={tetherLiveConfig}
+                lastCapture={lastTetherCapture}
+                onUpdateLiveConfig={(patch, opts) => void handleUpdateTetherLiveConfig(patch, opts)}
+                onStart={(watchDir, sessionDir, recursiveWatch, liveOverride) =>
+                  void handleStartTether(watchDir, sessionDir, recursiveWatch, liveOverride)}
+                onStop={() => void handleStopTether()}
+              />
               <ProjectVersionPanel inputDir={inputDir} outputDir={outputDir} computeMode={computeMode}
                 images={images ?? []} culling={culling} histories={histories} fallbackRecipe={recipe}
                 previewPath={previewSource} onRestore={handleRestoreProject} onNotice={setEditorFeedback} />
@@ -1718,6 +1772,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onComputeMode={setComputeMode}
               recipe={recipe}
               onRecipe={changeRecipe}
+              currentPhotoPath={previewSource}
               previewItems={(images ?? []).slice(0, 6).map((img) => {
                 const entry = getCulling(culling, img.path);
                 const hist = histories[img.path];

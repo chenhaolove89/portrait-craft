@@ -1,4 +1,4 @@
-import type { FilenameTemplate } from "../types/api";
+import type { ExportFormat, FilenameTemplate } from "../types/api";
 
 const INVALID_CHARS = /[\\/:*?"<>|\x00-\x1f]/g;
 const SEQ_TOKEN = /\{seq(?::0?([1-8]))?\}/g;
@@ -87,7 +87,7 @@ export function renderExportStem(
 export function previewDeliveryFilenames(
   items: readonly FilenamePreviewInput[],
   template: FilenameTemplate | undefined,
-  exportFormat: "jpg" | "png" | "tiff",
+  exportFormat: ExportFormat,
   options?: { limit?: number; dateStr?: string },
 ): FilenamePreviewItem[] {
   const limit = options?.limit ?? 3;

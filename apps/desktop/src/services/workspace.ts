@@ -56,7 +56,7 @@ function isRecipe(value: unknown): value is WorkbenchRecipe {
     (value.face_edits === undefined || (Array.isArray(value.face_edits) &&
       value.face_edits.every((edit) => isRecord(edit) && Number.isInteger(edit.face_index) &&
         isRecord(edit.overrides)))) &&
-    ["jpg", "png", "tiff"].includes(String(value.export_format)) &&
+    ["jpg", "png", "tiff", "webp"].includes(String(value.export_format)) &&
     typeof value.export_quality === "number" && Number.isFinite(value.export_quality) &&
     (value.export_max_edge === null || typeof value.export_max_edge === "number");
 }

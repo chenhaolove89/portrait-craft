@@ -266,11 +266,15 @@ class JobManager:
             preserve_exif=request.preserve_exif,
             tiff_compression=request.tiff_compression,
             export_quality=request.export_quality,
+            webp_lossless=request.webp_lossless,
             export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
             watermark=request.watermark,
             filename_template=request.filename_template,
+            art_frame=request.art_frame,
+            export_before_after=request.export_before_after,
+            before_after_layout=request.before_after_layout,
         )
         self.pipeline.validate_export_preset(preset)
 
@@ -359,11 +363,15 @@ class JobManager:
                 preserve_exif=recipe.preserve_exif,
                 tiff_compression=recipe.tiff_compression,
                 export_quality=recipe.export_quality,
+                webp_lossless=recipe.webp_lossless,
                 export_max_edge=recipe.export_max_edge,
                 create_psd=recipe.create_psd,
                 create_proof=recipe.create_proof,
                 watermark=recipe.watermark,
                 filename_template=recipe.filename_template,
+                art_frame=recipe.art_frame,
+                export_before_after=recipe.export_before_after,
+                before_after_layout=recipe.before_after_layout,
             )
             # Resolve missing assets and incompatible depth settings before starting a job.
             self.pipeline.validate_export_preset(preset)
@@ -414,11 +422,15 @@ class JobManager:
             preserve_exif=request.preserve_exif,
             tiff_compression=request.tiff_compression,
             export_quality=request.export_quality,
+            webp_lossless=request.webp_lossless,
             export_max_edge=request.export_max_edge,
             create_psd=request.create_psd,
             create_proof=request.create_proof,
             watermark=request.watermark,
             filename_template=request.filename_template,
+            art_frame=request.art_frame,
+            export_before_after=request.export_before_after,
+            before_after_layout=request.before_after_layout,
         )
         self.pipeline.validate_export_preset(preset)
         color_match = await self._prepare_color_match(request.color_match)

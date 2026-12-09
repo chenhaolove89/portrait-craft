@@ -3,8 +3,11 @@ import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
 import { normalizeRetouchStrengths, presetVirtualLights, VALID_CATCHLIGHT_STYLES } from "./parameterRegistry";
 import type {
+  ArtFrameSettings,
+  ArtFrameStyle,
   BackdropReplaceMode,
   BackdropSettings,
+  BeforeAfterLayout,
   BrushStroke,
   CameraCalibrationSettings,
   CatchlightStyle,
@@ -15,6 +18,7 @@ import type {
   DodgeBurnStroke,
   EditSettings,
   ExportColorSpace,
+  ExportFormat,
   FaceRetouchOverrides,
   FacialDetailSettings,
   FilenameTemplate,
@@ -147,6 +151,9 @@ function normalizeManualLiquifyStrokes(value: unknown): ManualLiquifyStroke[] {
 }
 
 const VALID_EXPORT_COLOR_SPACES: readonly ExportColorSpace[] = ["srgb", "display_p3", "adobe_rgb"];
+const VALID_EXPORT_FORMATS: readonly ExportFormat[] = ["jpg", "png", "tiff", "webp"];
+const VALID_ART_FRAME_STYLES: readonly ArtFrameStyle[] = ["none", "gallery_white", "dark_minimal", "film_strip"];
+const VALID_BEFORE_AFTER_LAYOUTS: readonly BeforeAfterLayout[] = ["split_vertical", "side_by_side"];
 const VALID_BACKDROP_MODES: readonly BackdropReplaceMode[] = ["none", "solid", "studio_gradient"];
 const VALID_WATERMARK_POSITIONS: readonly WatermarkPosition[] = [
   "top_left", "top_center", "top_right",
@@ -176,6 +183,45 @@ export function defaultFilenameTemplate(): FilenameTemplate {
     pattern: "{orig}",
     seq_start: 1,
     date_str: null,
+  };
+}
+
+export function defaultArtFrameSettings(): ArtFrameSettings {
+  return {
+    enabled: false,
+    style: "gallery_white",
+    show_camera: true,
+    show_lens: true,
+    show_exif_params: true,
+    show_date: false,
+    custom_title: "",
+    custom_subtitle: "",
+    signature: "",
+    border_scale: 1.0,
+  };
+}
+
+function normalizeArtFrame(value: unknown): ArtFrameSettings {
+  const base = defaultArtFrameSettings();
+  const rec = record(value);
+  if (!rec) return base;
+  const style = typeof rec.style === "string"
+    && (VALID_ART_FRAME_STYLES as readonly string[]).includes(rec.style)
+    ? (rec.style as ArtFrameStyle)
+    : base.style;
+  return {
+    enabled: rec.enabled === true,
+    style,
+    show_camera: rec.show_camera !== false,
+    show_lens: rec.show_lens !== false,
+    show_exif_params: rec.show_exif_params !== false,
+    show_date: rec.show_date === true,
+    custom_title: typeof rec.custom_title === "string" ? rec.custom_title.slice(0, 80) : base.custom_title,
+    custom_subtitle: typeof rec.custom_subtitle === "string" ? rec.custom_subtitle.slice(0, 120) : base.custom_subtitle,
+    signature: typeof rec.signature === "string" ? rec.signature.slice(0, 60) : base.signature,
+    border_scale: typeof rec.border_scale === "number" && Number.isFinite(rec.border_scale)
+      ? Math.max(0.6, Math.min(1.6, rec.border_scale))
+      : base.border_scale,
   };
 }
 
@@ -733,12 +779,16 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
     preserve_exif: preset.preserve_exif ?? true,
     tiff_compression: preset.tiff_compression ?? "none",
     export_quality: preset.export_quality,
+    webp_lossless: preset.webp_lossless ?? false,
     export_max_edge: preset.export_max_edge ?? null,
     create_psd: preset.create_psd,
     create_proof: preset.create_proof,
     color_match: null,
     watermark: preset.watermark ? structuredClone(preset.watermark) : defaultWatermarkSettings(),
     filename_template: preset.filename_template ? structuredClone(preset.filename_template) : defaultFilenameTemplate(),
+    art_frame: preset.art_frame ? structuredClone(preset.art_frame) : defaultArtFrameSettings(),
+    export_before_after: preset.export_before_after ?? false,
+    before_after_layout: preset.before_after_layout ?? "split_vertical",
   });
 }
 
@@ -811,7 +861,12 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       liquify_strokes: normalizeManualLiquifyStrokes(recipe.adjustments.liquify_strokes),
       liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
     },
-    export_bit_depth: recipe.export_bit_depth ?? 8,
+    export_format: (VALID_EXPORT_FORMATS as readonly string[]).includes(String(recipe.export_format ?? ""))
+      ? recipe.export_format
+      : "jpg",
+    export_bit_depth: recipe.export_format === "jpg" || recipe.export_format === "webp"
+      ? 8
+      : (recipe.export_bit_depth ?? 8),
     export_color_space: (VALID_EXPORT_COLOR_SPACES as readonly string[]).includes(
       String(recipe.export_color_space ?? ""),
     )
@@ -819,6 +874,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       : "srgb",
     preserve_exif: recipe.preserve_exif ?? true,
     tiff_compression: recipe.tiff_compression ?? "none",
+    webp_lossless: recipe.webp_lossless === true,
     color_match:
       recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)
         ? {
@@ -828,6 +884,13 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
         : null,
     watermark: normalizeWatermark(recipe.watermark),
     filename_template: normalizeFilenameTemplate(recipe.filename_template),
+    art_frame: normalizeArtFrame(recipe.art_frame),
+    export_before_after: recipe.export_before_after === true,
+    before_after_layout: (VALID_BEFORE_AFTER_LAYOUTS as readonly string[]).includes(
+      String(recipe.before_after_layout ?? ""),
+    )
+      ? recipe.before_after_layout
+      : "split_vertical",
   };
 }
 

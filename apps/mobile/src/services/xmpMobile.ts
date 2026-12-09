@@ -99,7 +99,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     badge: "胶片",
     description: "午后暖调阳光感，温和柔化高光并微提暗部层次。",
     accent: "#f59e0b",
-    backendPreset: "warm_editorial",
+    backendPreset: "backlit_warm",
     color: {
       exposure: 0.12,
       contrast: 0.1,
@@ -128,7 +128,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     badge: "棚拍",
     description: "精准中性白平衡与立体对比度，配合家里工作站一键精修。",
     accent: "#a855f7",
-    backendPreset: "studio_commercial",
+    backendPreset: "studio_portrait",
     color: {
       exposure: 0.04,
       contrast: 0.16,

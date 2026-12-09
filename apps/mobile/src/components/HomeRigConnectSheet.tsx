@@ -18,6 +18,7 @@ import type {
   MobilePhotoSource,
   RemoteFolderImage,
   RemoteTetherSession,
+  UploadBandwidthMode,
 } from "../types/mobile";
 
 interface HomeRigConnectSheetProps {
@@ -26,11 +27,13 @@ interface HomeRigConnectSheetProps {
   connection: HomeRigConnection;
   computeSource: MobileComputeSource;
   currentPhoto: MobilePhotoSource | null;
+  uploadMode: UploadBandwidthMode;
+  onChangeUploadMode: (mode: UploadBandwidthMode) => void;
   onConnectPairingCode: (code: string) => Promise<void>;
   onConnectManual: (url: string, token: string) => Promise<void>;
   onDisconnect: () => void;
   onSwitchComputeSource: (source: MobileComputeSource) => void;
-  onUploadCurrentPhoto: () => Promise<void>;
+  onUploadCurrentPhoto: (forceOriginalRaw?: boolean) => Promise<void>;
   onBrowseHomeFolder: (folder: string) => Promise<RemoteFolderImage[]>;
   onSelectRemoteImage: (img: RemoteFolderImage) => Promise<void>;
   activeTether: RemoteTetherSession | null;
@@ -44,6 +47,8 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   connection,
   computeSource,
   currentPhoto,
+  uploadMode,
+  onChangeUploadMode,
   onConnectPairingCode,
   onConnectManual,
   onDisconnect,
@@ -94,11 +99,15 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
     }
   };
 
-  const handleUploadClick = async () => {
+  const handleUploadClick = async (forceOriginalRaw = false) => {
     setErrorText(null);
-    setBusyText("正在上传原图至家里电脑暂存区并唤醒 AI 管线…");
+    setBusyText(
+      forceOriginalRaw
+        ? "正在补传完整原始 RAW 到家里电脑…"
+        : "正在上传图片至家里电脑并唤醒 AI 管线…",
+    );
     try {
-      await onUploadCurrentPhoto();
+      await onUploadCurrentPhoto(forceOriginalRaw);
       onClose();
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -308,14 +317,32 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                   <UploadCloud size={16} />
                   <strong>模式 A：把当前手机照片发回家里精修</strong>
                 </div>
+                <div className="pc-segment">
+                  <button
+                    type="button"
+                    className={uploadMode === "smart_preview" ? "is-active" : ""}
+                    onClick={() => onChangeUploadMode("smart_preview")}
+                  >
+                    <span>外景省流 (RAW 先传1MB预览)</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={uploadMode === "original_raw" ? "is-active" : ""}
+                    onClick={() => onChangeUploadMode("original_raw")}
+                  >
+                    <span>Wi-Fi 直传原始 RAW</span>
+                  </button>
+                </div>
                 <p>
-                  上传到家里电脑的 <code>_mobile_remote/inbox</code>，不覆盖任何原片，由家中显卡跑完人像 AI 精修后再回传低流量 WebP 预览。
+                  {uploadMode === "smart_preview"
+                    ? "外景省流：.ARW 先传 1MB 高清预览秒修看效果，最后满血导出时再自动补传 25MB 原始 RAW。"
+                    : "Wi-Fi 原片：直接传完整未压缩原片到家里电脑 _mobile_remote/inbox，一步满血精修。"}
                 </p>
                 <button
                   type="button"
                   className="pc-btn pc-btn-accent"
                   disabled={Boolean(busyText) || !currentPhoto?.localFile}
-                  onClick={handleUploadClick}
+                  onClick={() => handleUploadClick(false)}
                 >
                   <UploadCloud size={16} />
                   <span>
@@ -324,6 +351,19 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                       : "请先在手机相册选一张照片"}
                   </span>
                 </button>
+                {currentPhoto?.isRaw &&
+                  currentPhoto.localFile &&
+                  currentPhoto.remotePath &&
+                  !currentPhoto.uploadedFullRaw && (
+                    <button
+                      type="button"
+                      className="pc-btn pc-btn-secondary pc-btn-sm"
+                      disabled={Boolean(busyText)}
+                      onClick={() => handleUploadClick(true)}
+                    >
+                      <span>补传完整原始 RAW（用于 16-bit 满血出片）</span>
+                    </button>
+                  )}
               </div>
 
               {/* Workflow B: Browse home workstation folders */}

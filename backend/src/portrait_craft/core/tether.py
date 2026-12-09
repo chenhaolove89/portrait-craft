@@ -14,9 +14,12 @@ from uuid import uuid4
 
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.models import (
+    EditRecipe,
+    PresetConfig,
     TetherCapture,
     TetherRequest,
     TetherSession,
+    TetherSettingsUpdate,
     TetherUpdate,
 )
 from portrait_craft.core.pipeline import (
@@ -24,6 +27,7 @@ from portrait_craft.core.pipeline import (
     SUPPORTED_RAW_EXTENSIONS,
     RetouchPipeline,
 )
+from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathGuard
 
 
@@ -41,6 +45,7 @@ class _Candidate:
 @dataclass(slots=True)
 class _Session:
     snapshot: TetherSession
+    live_recipe: EditRecipe | None = None
     task: asyncio.Task[None] | None = None
     subscribers: set[asyncio.Queue[TetherUpdate]] = field(default_factory=set)
     audit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -97,12 +102,23 @@ class TetherManager:
                 raise ValueError("This watch directory already belongs to an active session.")
         session_id = uuid4().hex[:12]
         now = datetime.now(UTC)
+        resolved_live_preset = (
+            request.live_recipe.preset
+            if request.live_recipe is not None
+            else request.live_preset
+        )
+        # Validate live recipe/preset upfront so invalid presets fail fast before watching starts.
+        if request.auto_grade or resolved_live_preset is not None or request.live_recipe is not None:
+            self._resolve_live_preset(request.live_recipe, resolved_live_preset)
         snapshot = TetherSession(
             session_id=session_id,
             status="watching",
             watch_dir=str(watch_dir),
             session_dir=str(session_dir),
             recursive=request.recursive,
+            auto_grade=request.auto_grade,
+            auto_advance=request.auto_advance,
+            live_preset=resolved_live_preset,
             created_at=now,
         )
         session_dir.mkdir(parents=True, exist_ok=True)
@@ -117,12 +133,68 @@ class TetherManager:
         self._audit_paths[session_id] = audit
         # Existing images are a baseline, not silently imported as new camera captures.
         self._seen[session_id] = set(self._image_paths(snapshot))
-        session = _Session(snapshot=snapshot)
+        session = _Session(
+            snapshot=snapshot,
+            live_recipe=request.live_recipe.model_copy(deep=True) if request.live_recipe else None,
+        )
         self._sessions[session_id] = session
         session.task = asyncio.create_task(
             self._watch(session_id), name=f"portrait-craft-tether-{session_id}",
         )
         return snapshot.model_copy(deep=True)
+
+    @staticmethod
+    def _resolve_live_preset(
+        live_recipe: EditRecipe | None,
+        live_preset: str | None,
+    ) -> PresetConfig:
+        if live_recipe is not None:
+            return resolve_preset(
+                live_recipe.preset,
+                live_recipe.strength_overrides,
+                adjustments=live_recipe.adjustments,
+                face_edits=live_recipe.face_edits,
+            )
+        return resolve_preset(live_preset or "natural_portrait")
+
+    async def update_settings(
+        self,
+        session_id: str,
+        payload: TetherSettingsUpdate,
+    ) -> TetherSession:
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise TetherNotFoundError(f"Unknown tether session: {session_id}")
+        next_auto_grade = (
+            payload.auto_grade if payload.auto_grade is not None else session.snapshot.auto_grade
+        )
+        next_auto_advance = (
+            payload.auto_advance if payload.auto_advance is not None else session.snapshot.auto_advance
+        )
+        next_live_recipe = session.live_recipe
+        next_live_preset = session.snapshot.live_preset
+        if payload.live_recipe is not None:
+            next_live_recipe = payload.live_recipe.model_copy(deep=True)
+            next_live_preset = next_live_recipe.preset
+        elif payload.live_preset is not None:
+            next_live_recipe = None
+            next_live_preset = payload.live_preset or None
+        if next_auto_grade or next_live_preset is not None or next_live_recipe is not None:
+            self._resolve_live_preset(next_live_recipe, next_live_preset)
+
+        async with session.audit_lock:
+            next_snapshot = session.snapshot.model_copy(
+                update={
+                    "auto_grade": next_auto_grade,
+                    "auto_advance": next_auto_advance,
+                    "live_preset": next_live_preset,
+                }
+            )
+            session.live_recipe = next_live_recipe
+            await asyncio.to_thread(self._audit, session, None, None, next_snapshot)
+            session.snapshot = next_snapshot
+        self._emit(session, "session", message="Updated tether live-grade settings.")
+        return session.snapshot.model_copy(deep=True)
 
     async def stop_session(self, session_id: str) -> TetherSession:
         session = self._sessions.get(session_id)
@@ -280,6 +352,31 @@ class TetherManager:
             ):
                 target.unlink(missing_ok=True)
                 raise OSError("Imported capture hash does not match its source.")
+            auto_graded = False
+            grade_preset_name: str | None = None
+            preview_warmed = False
+            if session.snapshot.auto_grade:
+                try:
+                    live_preset_cfg = self._resolve_live_preset(
+                        session.live_recipe,
+                        session.snapshot.live_preset,
+                    )
+                    # Warm first-frame Stage-1 fit decode + face analysis + graded cache
+                    # before broadcasting the capture so the canvas displays it instantly.
+                    await self.pipeline.render_preview_details(str(target), live_preset_cfg)
+                    auto_graded = True
+                    grade_preset_name = live_preset_cfg.name
+                    preview_warmed = True
+                except Exception:
+                    auto_graded = False
+                    preview_warmed = False
+            else:
+                try:
+                    warm_info = await self.pipeline.prefetch_preview(str(target))
+                    preview_warmed = bool(warm_info.get("warmed"))
+                except Exception:
+                    preview_warmed = False
+
             capture = TetherCapture(
                 capture_id=capture_id,
                 filename=validated.name,
@@ -289,6 +386,9 @@ class TetherManager:
                 sha256=source_digest,
                 is_raw=validated.suffix.lower() in SUPPORTED_RAW_EXTENSIONS,
                 captured_at=datetime.now(UTC),
+                auto_graded=auto_graded,
+                grade_preset=grade_preset_name,
+                preview_warmed=preview_warmed,
             )
             # Persist the audit file before advancing the visible session counters.
             async with session.audit_lock:

@@ -45,7 +45,7 @@ async def file_fingerprint(path: Path) -> tuple[int, str]:
 async def delivered_file(
     output_dir: Path,
     path: Path,
-    kind: Literal["export", "psd", "proof", "face_proof"],
+    kind: Literal["export", "psd", "proof", "face_proof", "social_compare"],
     sources: list[Path],
     path_guard: PathGuard,
 ) -> DeliveryFile:
@@ -68,6 +68,7 @@ async def result_files(
         ("psd", result.output_psd_path),
         ("proof", result.output_proof_path),
         ("face_proof", result.output_detail_proof_path),
+        ("social_compare", result.output_before_after_path),
     )
     return [
         await delivered_file(output_dir, Path(value), kind, sources, path_guard)
