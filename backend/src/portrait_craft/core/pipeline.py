@@ -32,8 +32,10 @@ from portrait_craft.compute.local_provider import (
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
 )
+from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.color import SRGB_ICC
 from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
+from portrait_craft.core.exif_meta import extract_photo_exif_summary
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.inspect import (
     SUPPORTED_IMAGE_EXTENSIONS,
@@ -185,6 +187,8 @@ class RetouchPipeline:
         self._disk_thumb_cache = DiskThumbnailCache()
         self._preview_cache_lock = threading.Lock()
         self._precompute_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._foreground_generation = 0
+        self._prefetch_lock = asyncio.Lock()
 
     def _can_decode_raw_in_memory(self, source_path: Path) -> bool:
         if source_path.suffix.lower() not in SUPPORTED_RAW_EXTENSIONS:
@@ -404,8 +408,9 @@ class RetouchPipeline:
         """Validate local LUT assets, watermark logo path, and depth/format compatibility."""
         self._selected_lut(preset)
         validate_watermark_settings(preset.watermark, self.path_guard)
-        if preset.export_format == "jpg" and preset.export_bit_depth != 8:
-            raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
+        if preset.export_format in {"jpg", "webp"} and preset.export_bit_depth != 8:
+            label = "JPEG" if preset.export_format == "jpg" else "WebP"
+            raise ValueError(f"{label} supports only 8-bit export; select 16-bit PNG or TIFF instead.")
 
     def _clothing_matte(
         self,
@@ -486,6 +491,137 @@ class RetouchPipeline:
         preview = await self.render_preview_details(path, preset)
         return preview.before, preview.after, preview.faces, preview.face_regions
 
+    async def prefetch_preview(
+        self,
+        path: str | Path,
+        *,
+        preset: PresetConfig | None = None,
+        warm_stage1: bool = False,
+    ) -> dict[str, Any]:
+        """Low-priority, single-concurrency, preemptible neighbor prefetch for filmstrip ±1 switching."""
+        started = time.perf_counter()
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        stat = source.stat()
+        key = (str(source), stat.st_mtime_ns, stat.st_size)
+        if self._preview_cache_size > 0:
+            with self._preview_cache_lock:
+                cached = self._preview_cache.get(key)
+                if cached is not None:
+                    self._preview_cache.move_to_end(key)
+                    return {
+                        "input_path": str(source),
+                        "warmed": True,
+                        "cached": True,
+                        "cancelled": False,
+                        "faces": cached.face_summary.faces_detected,
+                        "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                    }
+
+        start_gen = self._foreground_generation
+        async with self._prefetch_lock:
+            if self._foreground_generation != start_gen:
+                return {
+                    "input_path": str(source),
+                    "warmed": False,
+                    "cached": False,
+                    "cancelled": True,
+                    "faces": 0,
+                    "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+            if self._preview_cache_size > 0:
+                with self._preview_cache_lock:
+                    cached = self._preview_cache.get(key)
+                    if cached is not None:
+                        self._preview_cache.move_to_end(key)
+                        return {
+                            "input_path": str(source),
+                            "warmed": True,
+                            "cached": True,
+                            "cancelled": False,
+                            "faces": cached.face_summary.faces_detected,
+                            "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                        }
+
+            decoded = await self._load_source_working_srgb(source)
+            if self._foreground_generation != start_gen:
+                return {
+                    "input_path": str(source),
+                    "warmed": False,
+                    "cached": False,
+                    "cancelled": True,
+                    "faces": 0,
+                    "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+
+            def _build_entry() -> _PreviewCacheEntry:
+                native_size = decoded.size
+                before = decoded.resized(_PREVIEW_MAX_EDGE)
+                view = before.to_image()
+                array = np.asarray(view, dtype=np.uint8)
+                analyzed_faces = self.local_compute.engine.analyze(array)
+                bodies = (
+                    self.local_compute.engine.analyze_bodies(array)
+                    if self.local_compute.body_pose_available
+                    else []
+                )
+                face_summary = self.local_compute.engine.summarize(
+                    analyzed_faces,
+                    array.shape,
+                    provider=self.local_compute.name,
+                    bodies=bodies,
+                )
+                base_face_metrics = _compute_face_metrics(array, analyzed_faces)
+                array_sha = compute_array_sha256(array)
+                return _PreviewCacheEntry(
+                    before=before,
+                    view=view,
+                    native_size=native_size,
+                    face_summary=face_summary,
+                    analyzed_faces=analyzed_faces,
+                    base_face_metrics=base_face_metrics,
+                    source_sha256=array_sha,
+                )
+
+            entry = await asyncio.to_thread(_build_entry)
+            if self._foreground_generation != start_gen:
+                return {
+                    "input_path": str(source),
+                    "warmed": False,
+                    "cached": False,
+                    "cancelled": True,
+                    "faces": entry.face_summary.faces_detected,
+                    "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+                }
+            if self._preview_cache_size > 0:
+                with self._preview_cache_lock:
+                    self._preview_cache[key] = entry
+                    self._preview_cache.move_to_end(key)
+                    while len(self._preview_cache) > self._preview_cache_size:
+                        self._preview_cache.popitem(last=False)
+            if warm_stage1 and preset is not None and self._foreground_generation == start_gen:
+                with contextlib.suppress(Exception):
+                    await self._render_precision(
+                        self.local_compute,
+                        WorkingImage(entry.before.rgb.copy()),
+                        preset,
+                        entry.face_summary,
+                        None,
+                        None,
+                        analyzed_faces=entry.analyzed_faces,
+                        apply_post_crop_vignette=False,
+                        stage1_cache_entry=entry,
+                    )
+            return {
+                "input_path": str(source),
+                "warmed": True,
+                "cached": False,
+                "cancelled": False,
+                "faces": entry.face_summary.faces_detected,
+                "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            }
+
     async def render_preview_details(
         self,
         path: str,
@@ -498,6 +634,7 @@ class RetouchPipeline:
         full_resolution_roi: bool = False,
         freq_sep_view: FreqSepSoloView = "composite",
     ) -> PreviewRender:
+        self._foreground_generation += 1
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
@@ -1280,11 +1417,19 @@ class RetouchPipeline:
                 preset.watermark,
                 logo_path=validated_logo,
             )
+        exif_summary = (
+            extract_photo_exif_summary(source_path)
+            if (preset.art_frame.enabled or preset.export_before_after)
+            else None
+        )
+        if preset.art_frame.enabled and preset.art_frame.style != "none":
+            export_image = apply_art_frame(export_image, exif_summary, preset.art_frame)
 
         stem = output_stem_override or source_path.stem
         ext = preset.export_format.lower()
-        if ext == "jpg" and preset.export_bit_depth != 8:
-            raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
+        if ext in {"jpg", "webp"} and preset.export_bit_depth != 8:
+            label = "JPEG" if ext == "jpg" else "WebP"
+            raise ValueError(f"{label} supports only 8-bit export; select 16-bit PNG or TIFF instead.")
         export_path = self.path_guard.assert_target_not_source(
             exports_dir / f"{stem}.{ext}",
             [source_path],
@@ -1296,10 +1441,38 @@ class RetouchPipeline:
             export_format=ext,
             bit_depth=preset.export_bit_depth,
             quality=preset.export_quality,
+            lossless=preset.webp_lossless,
             compression=preset.tiff_compression,
             export_color_space=preset.export_color_space,
             exif_bytes=source_exif,
         )
+
+        before_after_path: Path | None = None
+        if preset.export_before_after:
+            before_for_promo = base_image.framed(frame).resized(preset.export_max_edge)
+            after_for_promo = framed_export.resized(preset.export_max_edge)
+            promo_working = build_before_after_promo(
+                before_for_promo,
+                after_for_promo,
+                layout=preset.before_after_layout,
+                exif_summary=exif_summary,
+                signature=preset.art_frame.signature,
+            )
+            before_after_path = self.path_guard.assert_target_not_source(
+                exports_dir / f"{stem}_compare.{ext}",
+                [source_path],
+            )
+            save_working_image(
+                promo_working,
+                before_after_path,
+                export_format=ext,
+                bit_depth=preset.export_bit_depth,
+                quality=preset.export_quality,
+                lossless=preset.webp_lossless,
+                compression=preset.tiff_compression,
+                export_color_space=preset.export_color_space,
+                exif_bytes=source_exif,
+            )
 
         proof_path: Path | None = None
         detail_proof_path: Path | None = None
@@ -1358,6 +1531,7 @@ class RetouchPipeline:
             output_psd_path=str(psd_path) if psd_path else None,
             output_proof_path=str(proof_path) if proof_path else None,
             output_detail_proof_path=str(detail_proof_path) if detail_proof_path else None,
+            output_before_after_path=str(before_after_path) if before_after_path else None,
             intermediate_tiff_path=str(intermediate_tiff) if intermediate_tiff else None,
             compute_provider=provider.name,
             color_match_method=color_match.settings.method if color_match else None,

@@ -452,6 +452,7 @@ def save_working_image(
     export_format: str,
     bit_depth: int = 8,
     quality: int = 95,
+    lossless: bool = False,
     compression: str = "none",
     export_color_space: str = "srgb",
     exif_bytes: bytes | None = None,
@@ -475,6 +476,21 @@ def save_working_image(
         if exif_bytes:
             save_kwargs["exif"] = exif_bytes
         out_img.save(path, **save_kwargs)
+        return
+    if export_format == "webp":
+        if bit_depth != 8:
+            raise ValueError("WebP supports only 8-bit export; select 16-bit PNG or TIFF instead.")
+        out_img = Image.fromarray(np.rint(np.clip(export_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
+        webp_kwargs: dict[str, Any] = {
+            "format": "WEBP",
+            "quality": int(quality),
+            "lossless": bool(lossless),
+            "method": 4,
+            "icc_profile": icc_bytes,
+        }
+        if exif_bytes:
+            webp_kwargs["exif"] = exif_bytes
+        out_img.save(path, **webp_kwargs)
         return
     if bit_depth not in {8, 16}:
         raise ValueError("PNG and TIFF export support 8 or 16 bits per channel.")

@@ -15,6 +15,7 @@ from portrait_craft.core.edit_settings import (
     RelightSettings,
 )
 from portrait_craft.core.models import (
+    ArtFrameSettings,
     ComputeMode,
     ExportRecipe,
     FaceEdit,
@@ -391,11 +392,15 @@ def resolve_preset(
     preserve_exif: bool | None = None,
     tiff_compression: str | None = None,
     export_quality: int | None = None,
+    webp_lossless: bool | None = None,
     export_max_edge: int | None = None,
     create_psd: bool | None = None,
     create_proof: bool | None = None,
     watermark: WatermarkSettings | None = None,
     filename_template: FilenameTemplate | None = None,
+    art_frame: ArtFrameSettings | None = None,
+    export_before_after: bool | None = None,
+    before_after_layout: str | None = None,
 ) -> PresetConfig:
     """Resolve a preset with validated overrides while enforcing child-safe invariants."""
     preset = get_preset(name)
@@ -485,6 +490,8 @@ def resolve_preset(
         updates["tiff_compression"] = tiff_compression
     if export_quality is not None:
         updates["export_quality"] = export_quality
+    if webp_lossless is not None:
+        updates["webp_lossless"] = webp_lossless
     if export_max_edge is not None:
         updates["export_max_edge"] = export_max_edge
     if create_psd is not None:
@@ -495,5 +502,11 @@ def resolve_preset(
         updates["watermark"] = watermark
     if filename_template is not None:
         updates["filename_template"] = filename_template
+    if art_frame is not None:
+        updates["art_frame"] = art_frame
+    if export_before_after is not None:
+        updates["export_before_after"] = export_before_after
+    if before_after_layout is not None:
+        updates["before_after_layout"] = before_after_layout
 
     return preset.model_copy(update=updates)

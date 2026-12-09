@@ -1,5 +1,5 @@
 import { OpticalSlider } from "../OpticalSlider";
-import type { ExportColorSpace, WorkbenchRecipe } from "../../types/api";
+import type { ExportColorSpace, ExportFormat, WorkbenchRecipe } from "../../types/api";
 
 export interface ExportSettingsProps {
   recipe: WorkbenchRecipe;
@@ -7,20 +7,29 @@ export interface ExportSettingsProps {
 }
 
 export function ExportSettings({ recipe, onChange }: ExportSettingsProps) {
+  const is8BitOnly = recipe.export_format === "jpg" || recipe.export_format === "webp";
+  const isWebp = recipe.export_format === "webp";
+  const webpLossless = recipe.webp_lossless === true;
+
   return (
     <div className="export-settings">
       <div className="edit-fields">
         <label className="field">
           <span>文件格式</span>
           <select
+            aria-label="文件格式"
             value={recipe.export_format}
-            onChange={(event) => onChange({
-              ...recipe,
-              export_format: event.target.value as WorkbenchRecipe["export_format"],
-              export_bit_depth: event.target.value === "jpg" ? 8 : recipe.export_bit_depth,
-            }, "文件格式")}
+            onChange={(event) => {
+              const nextFmt = event.target.value as ExportFormat;
+              onChange({
+                ...recipe,
+                export_format: nextFmt,
+                export_bit_depth: nextFmt === "jpg" || nextFmt === "webp" ? 8 : recipe.export_bit_depth,
+              }, "文件格式");
+            }}
           >
             <option value="jpg">JPEG 8-bit</option>
+            <option value="webp">WebP 8-bit（高画质 · 含 ICC）</option>
             <option value="png">PNG</option>
             <option value="tiff">TIFF</option>
           </select>
@@ -38,7 +47,7 @@ export function ExportSettings({ recipe, onChange }: ExportSettingsProps) {
             {[1080, 1920, 2560, 3840, 6000].map((size) => <option key={size} value={size}>{size} px</option>)}
           </select>
         </label>
-        {recipe.export_format !== "jpg" && (
+        {!is8BitOnly && (
           <label className="field">
             <span>位深</span>
             <select
@@ -85,18 +94,33 @@ export function ExportSettings({ recipe, onChange }: ExportSettingsProps) {
           </select>
         </label>
       </div>
-      {recipe.export_format === "jpg" && (
+
+      {isWebp && (
+        <div className="webp-export-options">
+          <label className="geometry-toggle">
+            <input
+              type="checkbox"
+              checked={webpLossless}
+              onChange={(event) => onChange({ ...recipe, webp_lossless: event.target.checked }, "WebP 无损模式")}
+            />
+            WebP 无损压缩（像素级零损 · 自动嵌入目标 ICC & EXIF）
+          </label>
+        </div>
+      )}
+
+      {(recipe.export_format === "jpg" || (isWebp && !webpLossless)) && (
         <OpticalSlider
-          label="JPEG 质量"
+          label={isWebp ? "WebP 质量" : "JPEG 质量"}
           value={recipe.export_quality}
           min={1}
           max={100}
           step={1}
           scale={1}
           defaultValue={95}
-          onChange={(value) => onChange({ ...recipe, export_quality: value }, "JPEG 质量")}
+          onChange={(value) => onChange({ ...recipe, export_quality: value }, isWebp ? "WebP 质量" : "JPEG 质量")}
         />
       )}
+
       <div className="edit-checks">
         <label>
           <input

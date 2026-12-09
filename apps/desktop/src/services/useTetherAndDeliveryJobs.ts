@@ -12,9 +12,10 @@ import {
   stopTetherSession,
   submitBatchJob,
   submitDeliveryJob,
+  updateTetherSessionSettings,
   verifyDelivery,
 } from "./client";
-import type { JobSocketHandle } from "./client";
+import type { JobSocketHandle, TetherStartOptions } from "./client";
 import {
   buildBatchPayload,
   chunkDeliveryItems,
@@ -22,7 +23,9 @@ import {
   resolveChunkedDeliverySessionContext,
 } from "./delivery";
 import type { ImportScope } from "./delivery";
-import { hasManualEdits } from "./manualRepair";
+import { hasManualEdits, withoutManualEdits } from "./manualRepair";
+import { fromPreset, localizePresetName } from "./recipes";
+import type { ImageEditHistory } from "./workspace";
 import type {
   BatchJobStatus,
   ComputeMode,
@@ -62,7 +65,16 @@ export interface UseTetherAndDeliveryJobsParams {
   setInspection: (inspection: FolderInspection) => void;
   setPreviewPath: (path: string) => void;
   discardPreview: () => void;
+  replaceHistories?: (updater: (current: Record<string, ImageEditHistory>) => Record<string, ImageEditHistory>) => void;
+  onAutoAdvanceCapture?: (path: string) => void;
+  onCapturePrefetchWarmed?: (path: string) => void;
   setEditorFeedback: (message: string | null) => void;
+}
+
+export interface TetherLiveConfig {
+  autoGrade: boolean;
+  autoAdvance: boolean;
+  gradeSource: "current_recipe" | string;
 }
 
 export function useTetherAndDeliveryJobs({
@@ -88,6 +100,9 @@ export function useTetherAndDeliveryJobs({
   setInspection,
   setPreviewPath,
   discardPreview,
+  replaceHistories,
+  onAutoAdvanceCapture,
+  onCapturePrefetchWarmed,
   setEditorFeedback,
 }: UseTetherAndDeliveryJobsParams) {
   const [jobs, setJobs] = useState<BatchJobStatus[]>([]);
@@ -96,9 +111,71 @@ export function useTetherAndDeliveryJobs({
   const [deliveryVerification, setDeliveryVerification] = useState<DeliveryVerification | null>(null);
   const [tetherSession, setTetherSession] = useState<TetherSession | null>(null);
   const [tetherStarting, setTetherStarting] = useState(false);
+  const [tetherLiveConfig, setTetherLiveConfig] = useState<TetherLiveConfig>({
+    autoGrade: true,
+    autoAdvance: true,
+    gradeSource: "current_recipe",
+  });
+  const [lastTetherCapture, setLastTetherCapture] = useState<TetherCapture | null>(null);
   const jobSocketsRef = useRef<Record<string, JobSocketHandle>>({});
   const tetherSocketRef = useRef<WebSocket | null>(null);
   const seenTetherCapturesRef = useRef(new Set<string>());
+  const tetherLiveConfigRef = useRef(tetherLiveConfig);
+  tetherLiveConfigRef.current = tetherLiveConfig;
+  const lockedTetherRecipeRef = useRef<WorkbenchRecipe | null>(null);
+  const recipeRef = useRef(recipe);
+  recipeRef.current = recipe;
+  const presetsRef = useRef(presets);
+  presetsRef.current = presets;
+
+  const sanitizeLiveRecipe = useCallback((source: WorkbenchRecipe): WorkbenchRecipe => {
+    const cloned = structuredClone(source);
+    cloned.adjustments = withoutManualEdits({ ...cloned.adjustments, local_adjustments: [] });
+    cloned.face_edits = [];
+    return cloned;
+  }, []);
+
+  const resolveLiveGradeRecipe = useCallback((config: TetherLiveConfig): WorkbenchRecipe => {
+    if (config.gradeSource === "current_recipe") {
+      return sanitizeLiveRecipe(lockedTetherRecipeRef.current ?? recipeRef.current);
+    }
+    const found = presetsRef.current.find((preset) => preset.name === config.gradeSource);
+    if (found) {
+      return sanitizeLiveRecipe(fromPreset(found));
+    }
+    return sanitizeLiveRecipe(recipeRef.current);
+  }, [sanitizeLiveRecipe]);
+
+  const toTetherStartOptions = useCallback((config: TetherLiveConfig): TetherStartOptions => {
+    if (!config.autoGrade) {
+      return {
+        autoGrade: false,
+        autoAdvance: config.autoAdvance,
+        livePreset: null,
+        liveRecipe: null,
+      };
+    }
+    if (config.gradeSource === "current_recipe") {
+      const targetRecipe = resolveLiveGradeRecipe(config);
+      return {
+        autoGrade: true,
+        autoAdvance: config.autoAdvance,
+        livePreset: targetRecipe.preset,
+        liveRecipe: {
+          preset: targetRecipe.preset,
+          strength_overrides: targetRecipe.strength_overrides,
+          adjustments: targetRecipe.adjustments,
+          face_edits: [],
+        },
+      };
+    }
+    return {
+      autoGrade: true,
+      autoAdvance: config.autoAdvance,
+      livePreset: config.gradeSource,
+      liveRecipe: null,
+    };
+  }, [resolveLiveGradeRecipe]);
 
   useEffect(() => () => {
     Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
@@ -121,9 +198,11 @@ export function useTetherAndDeliveryJobs({
     });
   }, []);
 
-  const handleTetherCapture = useCallback(async (capture: TetherCapture, directory: string) => {
+  const handleTetherCapture = useCallback(async (capture: TetherCapture, sessionSnapshot: TetherSession) => {
+    const directory = sessionSnapshot.session_dir;
     const requestId = ++inspectionVersionRef.current;
     cullAbortRef.current?.abort();
+    setLastTetherCapture(capture);
     try {
       const result = await inspectFolder(directory);
       if (requestId !== inspectionVersionRef.current) return;
@@ -137,9 +216,55 @@ export function useTetherAndDeliveryJobs({
         onResetAiCullForSwitch();
       }
       setInspection(result);
-      setPreviewPath(capture.imported_path);
-      discardPreview();
-      setEditorFeedback(`Captured and verified: ${capture.filename}. Camera files were not changed.`);
+
+      const liveConfig = tetherLiveConfigRef.current;
+      const autoGradeEnabled = liveConfig.autoGrade || Boolean(capture.auto_graded);
+      const autoAdvanceEnabled = liveConfig.autoAdvance;
+
+      if (autoGradeEnabled && replaceHistories) {
+        const seeded = resolveLiveGradeRecipe(liveConfig);
+        const presetLabel = localizePresetName(
+          capture.grade_preset ?? seeded.preset,
+          capture.grade_preset ?? seeded.preset,
+        );
+        const now = new Date().toISOString();
+        replaceHistories((current) => ({
+          ...current,
+          [capture.imported_path]: {
+            entries: [{
+              id: `tether-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              label: `联机即拍即修 · ${presetLabel}`,
+              created_at: now,
+              recipe: structuredClone(seeded),
+            }],
+            index: 0,
+            updated_at: now,
+          },
+        }));
+      }
+      if (capture.preview_warmed) {
+        onCapturePrefetchWarmed?.(capture.imported_path);
+      }
+
+      if (autoAdvanceEnabled) {
+        if (onAutoAdvanceCapture) {
+          onAutoAdvanceCapture(capture.imported_path);
+        } else {
+          setPreviewPath(capture.imported_path);
+          discardPreview();
+        }
+        setEditorFeedback(
+          autoGradeEnabled
+            ? `联机新片已入库并自动精修上屏：${capture.filename}（相机原片只读保护）。`
+            : `联机新片已校验入库并自动上屏：${capture.filename}（相机原片未修改）。`,
+        );
+      } else {
+        setEditorFeedback(
+          autoGradeEnabled
+            ? `联机新片已静默入库并套用精修配方：${capture.filename}（未打断当前画布）。`
+            : `联机新片已静默入库：${capture.filename}（自动上屏已关闭，未打断当前精修）。`,
+        );
+      }
     } catch (err) {
       setEditorFeedback(err instanceof Error ? err.message : "Unable to load the imported capture");
     }
@@ -148,7 +273,11 @@ export function useTetherAndDeliveryJobs({
     cullAbortRef,
     discardPreview,
     inspectionVersionRef,
+    onAutoAdvanceCapture,
+    onCapturePrefetchWarmed,
     onResetAiCullForSwitch,
+    replaceHistories,
+    resolveLiveGradeRecipe,
     restoredSnapshotScopeRef,
     setEditorFeedback,
     setImportScope,
@@ -186,7 +315,7 @@ export function useTetherAndDeliveryJobs({
       setTetherSession(update.session);
       if (update.capture && !seenTetherCapturesRef.current.has(update.capture.capture_id)) {
         seenTetherCapturesRef.current.add(update.capture.capture_id);
-        void handleTetherCapture(update.capture, update.session.session_dir);
+        void handleTetherCapture(update.capture, update.session);
       } else if (update.event_type === "error") {
         setEditorFeedback(update.message);
       }
@@ -221,9 +350,18 @@ export function useTetherAndDeliveryJobs({
     });
   }, [attachTether]);
 
-  const handleStartTether = async (watchDir: string, sessionDir: string, recursiveWatch: boolean) => {
+  const handleStartTether = async (
+    watchDir: string,
+    sessionDir: string,
+    recursiveWatch: boolean,
+    liveOverride?: Partial<TetherLiveConfig>,
+  ) => {
     setTetherStarting(true);
     setEditorFeedback(null);
+    const nextConfig: TetherLiveConfig = { ...tetherLiveConfigRef.current, ...liveOverride };
+    setTetherLiveConfig(nextConfig);
+    tetherLiveConfigRef.current = nextConfig;
+    lockedTetherRecipeRef.current = sanitizeLiveRecipe(recipeRef.current);
     try {
       if (tetherSession?.status === "error") {
         const sessions = await listTetherSessions();
@@ -233,12 +371,43 @@ export function useTetherAndDeliveryJobs({
           return;
         }
       }
-      const session = await startTetherSession(watchDir, sessionDir, recursiveWatch);
+      const session = await startTetherSession(
+        watchDir,
+        sessionDir,
+        recursiveWatch,
+        toTetherStartOptions(nextConfig),
+      );
       attachTether(session);
     } catch (err) {
       setEditorFeedback(err instanceof Error ? err.message : "Unable to start tethered capture");
     } finally {
       setTetherStarting(false);
+    }
+  };
+
+  const handleUpdateTetherLiveConfig = async (
+    patch: Partial<TetherLiveConfig>,
+    options?: { relockCurrentRecipe?: boolean },
+  ) => {
+    const nextConfig: TetherLiveConfig = { ...tetherLiveConfigRef.current, ...patch };
+    setTetherLiveConfig(nextConfig);
+    tetherLiveConfigRef.current = nextConfig;
+    if (options?.relockCurrentRecipe || patch.gradeSource === "current_recipe") {
+      lockedTetherRecipeRef.current = sanitizeLiveRecipe(recipeRef.current);
+    }
+    if (tetherSession?.status === "watching") {
+      try {
+        const updated = await updateTetherSessionSettings(
+          tetherSession.session_id,
+          toTetherStartOptions(nextConfig),
+        );
+        setTetherSession(updated);
+        if (options?.relockCurrentRecipe) {
+          setEditorFeedback("已将当前精修配方重新锁定为联机自动套用配方。");
+        }
+      } catch (err) {
+        setEditorFeedback(err instanceof Error ? err.message : "更新联机即拍即修配置失败");
+      }
     }
   };
 
@@ -309,15 +478,17 @@ export function useTetherAndDeliveryJobs({
     setDeliveryVerification(null);
     const {
       export_format, export_bit_depth, export_color_space, preserve_exif, tiff_compression,
-      export_quality, export_max_edge, create_psd, create_proof, watermark, filename_template,
+      export_quality, webp_lossless, export_max_edge, create_psd, create_proof, watermark,
+      filename_template, art_frame, export_before_after, before_after_layout,
     } = recipe;
     try {
       const preparedItems = items.map((item) => ({
         ...item,
         recipe: {
           ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
-          tiff_compression, export_quality, export_max_edge, create_psd, create_proof, watermark,
-          filename_template,
+          tiff_compression, export_quality, webp_lossless, export_max_edge, create_psd,
+          create_proof, watermark, filename_template, art_frame, export_before_after,
+          before_after_layout,
         },
       }));
       const duplicateStem = filename_template?.enabled ? null : findDuplicateOutputStem(preparedItems);
@@ -410,8 +581,11 @@ export function useTetherAndDeliveryJobs({
     setDeliveryVerification,
     tetherSession,
     tetherStarting,
+    tetherLiveConfig,
+    lastTetherCapture,
     hydrateLoadedJobs,
     handleStartTether,
+    handleUpdateTetherLiveConfig,
     handleStopTether,
     handleRunBatch,
     handleDelivery,

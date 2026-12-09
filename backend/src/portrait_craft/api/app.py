@@ -25,6 +25,7 @@ from portrait_craft.ai_runtime.hardware import CapabilitySlot, HardwareTier, Tie
 from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityError
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
+from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.exif_meta import compute_rgb_histogram_256, extract_photo_exif_summary
@@ -50,12 +51,16 @@ from portrait_craft.core.models import (
     EditPreviewRequest,
     EditRecipe,
     ExportRecipe,
+    PreviewPrefetchRequest,
+    PreviewPrefetchResponse,
     SampleWhiteBalanceRequest,
     SingleRetouchRequest,
     TetherRequest,
     TetherSession,
+    TetherSettingsUpdate,
 )
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_RAW_EXTENSIONS
+from portrait_craft.core.precision import WorkingImage, extract_source_exif, save_working_image
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
     ProjectRestoreResult,
@@ -230,6 +235,16 @@ class IdPhotoExportSheetRequest(EditRecipe):
     cut_guides: bool = True
     export_format: IdPhotoExportFormat = "jpg"
     color_match: ColorMatchSettings | None = None
+
+
+class SocialCardExportRequest(ExportRecipe):
+    """Preview or export a Master EXIF Art Frame or Before/After social promo card."""
+
+    input_path: str = Field(min_length=1, max_length=4096)
+    mode: Literal["art_frame", "before_after"] = "art_frame"
+    output_dir: str | None = Field(default=None, max_length=4096)
+    preview_only: bool = True
+    preview_max_edge: int = Field(default=1200, ge=320, le=2400)
 
 
 def _encoded_preview(image: Image.Image) -> str:
@@ -758,6 +773,33 @@ def create_app(
             "local_mask_layer_id": request.local_mask_layer_id,
         }
 
+    @api.post("/preview/prefetch", response_model=PreviewPrefetchResponse)
+    @api.post("/api/preview/prefetch", response_model=PreviewPrefetchResponse)
+    async def preview_prefetch(payload: PreviewPrefetchRequest) -> PreviewPrefetchResponse:
+        try:
+            preset = (
+                resolve_preset(
+                    payload.preset,
+                    payload.strength_overrides,
+                    adjustments=payload.adjustments,
+                    face_edits=payload.face_edits,
+                )
+                if payload.warm_stage1 and payload.preset
+                else None
+            )
+            result = await deps.pipeline.prefetch_preview(
+                payload.input_path,
+                preset=preset,
+                warm_stage1=payload.warm_stage1,
+            )
+            return PreviewPrefetchResponse.model_validate(result)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @api.post("/edit/lens-profile")
     @api.post("/api/edit/lens-profile")
     async def edit_lens_profile(payload: AutoPilotRequest) -> dict[str, Any]:
@@ -825,9 +867,16 @@ def create_app(
                 face_edits=request.face_edits,
                 export_format=request.export_format,
                 export_bit_depth=request.export_bit_depth,
+                export_color_space=request.export_color_space,
+                preserve_exif=request.preserve_exif,
                 tiff_compression=request.tiff_compression,
+                export_quality=request.export_quality,
+                webp_lossless=request.webp_lossless,
                 watermark=request.watermark,
                 filename_template=request.filename_template,
+                art_frame=request.art_frame,
+                export_before_after=request.export_before_after,
+                before_after_layout=request.before_after_layout,
             )
             deps.pipeline.validate_export_preset(preset)
             validated_color_match = request.color_match
@@ -920,6 +969,112 @@ def create_app(
                 cut_guides=payload.cut_guides,
                 export_format=payload.export_format,
             )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/export/social-card")
+    @api.post("/api/export/social-card")
+    async def export_social_card(payload: SocialCardExportRequest) -> dict[str, Any]:
+        try:
+            preset = resolve_preset(
+                payload.preset,
+                payload.strength_overrides,
+                adjustments=payload.adjustments,
+                face_edits=payload.face_edits,
+                export_format=payload.export_format,
+                export_bit_depth=payload.export_bit_depth,
+                export_color_space=payload.export_color_space,
+                preserve_exif=payload.preserve_exif,
+                tiff_compression=payload.tiff_compression,
+                export_quality=payload.export_quality,
+                webp_lossless=payload.webp_lossless,
+                export_max_edge=payload.export_max_edge,
+                watermark=payload.watermark,
+                filename_template=payload.filename_template,
+                art_frame=payload.art_frame,
+                export_before_after=payload.export_before_after,
+                before_after_layout=payload.before_after_layout,
+            )
+            deps.pipeline.validate_export_preset(preset)
+            preview = await deps.pipeline.render_preview_details(
+                payload.input_path,
+                preset,
+                color_match_settings=payload.color_match,
+            )
+            source = deps.path_guard.validate_readable_path(
+                payload.input_path, must_exist=True, expect_dir=False,
+            )
+            exif_summary = await asyncio.to_thread(extract_photo_exif_summary, source)
+            after_working = WorkingImage.from_image(preview.after)
+            if payload.mode == "before_after":
+                before_working = WorkingImage.from_image(preview.before)
+                card_working = await asyncio.to_thread(
+                    build_before_after_promo,
+                    before_working,
+                    after_working,
+                    layout=preset.before_after_layout,
+                    exif_summary=exif_summary,
+                    signature=preset.art_frame.signature,
+                )
+            else:
+                effective_frame = preset.art_frame.model_copy(
+                    update={
+                        "enabled": True,
+                        "style": "gallery_white" if preset.art_frame.style == "none" else preset.art_frame.style,
+                    }
+                )
+                card_working = await asyncio.to_thread(
+                    apply_art_frame,
+                    after_working,
+                    exif_summary,
+                    effective_frame,
+                )
+
+            output_path_str: str | None = None
+            has_icc = True
+            if not payload.preview_only and payload.output_dir and payload.output_dir.strip():
+                _, dst_dir = deps.path_guard.ensure_non_destructive_file(
+                    payload.input_path, payload.output_dir,
+                )
+                exports_dir = dst_dir / "exports"
+                exports_dir.mkdir(parents=True, exist_ok=True)
+                ext = preset.export_format.lower()
+                suffix = "compare" if payload.mode == "before_after" else f"frame_{preset.art_frame.style}"
+                out_path = deps.path_guard.assert_target_not_source(
+                    exports_dir / f"{source.stem}_{suffix}.{ext}",
+                    [source],
+                )
+                source_exif = extract_source_exif(source) if preset.preserve_exif else None
+                await asyncio.to_thread(
+                    save_working_image,
+                    card_working,
+                    out_path,
+                    export_format=ext,
+                    bit_depth=preset.export_bit_depth,
+                    quality=preset.export_quality,
+                    lossless=preset.webp_lossless,
+                    compression=preset.tiff_compression,
+                    export_color_space=preset.export_color_space,
+                    exif_bytes=source_exif,
+                )
+                output_path_str = str(out_path)
+                with Image.open(out_path) as written:
+                    has_icc = bool(written.info.get("icc_profile"))
+
+            preview_card = card_working.resized(payload.preview_max_edge).to_image()
+            return {
+                "preview_data_url": _encoded_preview(preview_card),
+                "output_path": output_path_str,
+                "width": card_working.size[0],
+                "height": card_working.size[1],
+                "format": preset.export_format,
+                "color_space": preset.export_color_space,
+                "has_icc": has_icc,
+            }
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -1066,6 +1221,18 @@ def create_app(
             return deps.tether_manager.get_session(session_id)
         except TetherNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.patch("/tether/sessions/{session_id}/settings", response_model=TetherSession)
+    async def update_tether_settings(
+        session_id: str,
+        payload: TetherSettingsUpdate,
+    ) -> TetherSession:
+        try:
+            return await deps.tether_manager.update_settings(session_id, payload)
+        except TetherNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.delete("/tether/sessions/{session_id}", response_model=TetherSession)
     async def stop_tether_session(session_id: str) -> TetherSession:

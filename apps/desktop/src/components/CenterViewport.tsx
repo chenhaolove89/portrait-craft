@@ -14,7 +14,9 @@ import {
   Hand,
   Image as ImageIcon,
   Layers2,
+  MonitorCheck,
   MoveHorizontal,
+  Palette,
   Pipette,
   RefreshCw,
   ScanFace,
@@ -29,6 +31,8 @@ import {
 import { getPreviewUrl } from "../services/client";
 import { analyzeClippingPixels, formatSignedLab, srgbToLab } from "../services/colorMath";
 import type { ClippingStats, PixelReadout } from "../services/colorMath";
+import { renderSoftProofPixels, SOFT_PROOF_LABELS } from "../services/softProof";
+import type { SoftProofMode, SoftProofStats } from "../services/softProof";
 import { parseDroppedUriList } from "../services/fileDrop";
 import { resolveBrushCanvasActive } from "../services/local";
 import { computeDarkroomGpuDelta } from "../services/webglDarkroom";
@@ -123,6 +127,10 @@ interface CenterViewportProps {
   onSampleWhiteBalance?: (point: SourcePoint) => void;
   clippingWarning?: boolean;
   onToggleClippingWarning?: () => void;
+  softProofMode?: SoftProofMode;
+  onChangeSoftProofMode?: (mode: SoftProofMode) => void;
+  gamutWarning?: boolean;
+  onToggleGamutWarning?: () => void;
   referencePath?: string | null;
   onChangeReferencePath?: (path: string | null) => void;
   onPickRangeColor?: (rgb: [number, number, number]) => void;
@@ -191,6 +199,10 @@ export function CenterViewport({
   onSampleWhiteBalance,
   clippingWarning = false,
   onToggleClippingWarning,
+  softProofMode = "off",
+  onChangeSoftProofMode,
+  gamutWarning = false,
+  onToggleGamutWarning,
   referencePath = null,
   onChangeReferencePath,
   onPickRangeColor,
@@ -214,12 +226,14 @@ export function CenterViewport({
   const [paneSize, setPaneSize] = useState<ViewportSize>({ width: 900, height: 640 });
   const [pixelReadout, setPixelReadout] = useState<PixelReadout | null>(null);
   const [clippingStats, setClippingStats] = useState<ClippingStats | null>(null);
+  const [softProofStats, setSoftProofStats] = useState<SoftProofStats | null>(null);
   const [sampleVersion, setSampleVersion] = useState(0);
   const [gpuLiveActive, setGpuLiveActive] = useState(false);
 
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleImageDataRef = useRef<ImageData | null>(null);
   const clippingCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const softProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
   const primaryPaneRef = useRef<HTMLDivElement | null>(null);
@@ -443,6 +457,33 @@ export function CenterViewport({
     ctx.putImageData(out, 0, 0);
     setClippingStats(stats);
   }, [clippingWarning, sampleVersion]);
+
+  const softProofActive = softProofMode !== "off" || gamutWarning;
+
+  // Paint ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
+  useEffect(() => {
+    const overlay = softProofCanvasRef.current;
+    const srcData = sampleImageDataRef.current;
+    if (!softProofActive || !overlay || !srcData) {
+      if (overlay) {
+        const ctx = overlay.getContext("2d");
+        ctx?.clearRect(0, 0, overlay.width, overlay.height);
+      }
+      if (!softProofActive) setSoftProofStats(null);
+      return;
+    }
+    overlay.width = srcData.width;
+    overlay.height = srcData.height;
+    const ctx = overlay.getContext("2d");
+    if (!ctx) return;
+    const out = ctx.createImageData(srcData.width, srcData.height);
+    const stats = renderSoftProofPixels(srcData.data, out.data, {
+      mode: softProofMode,
+      gamutWarning,
+    });
+    ctx.putImageData(out, 0, 0);
+    setSoftProofStats(stats);
+  }, [gamutWarning, sampleVersion, softProofActive, softProofMode]);
 
   const samplePixelAtNormalized = useCallback((nx: number, ny: number): PixelReadout | null => {
     const imgData = sampleImageDataRef.current;
@@ -939,6 +980,13 @@ export function CenterViewport({
                 onPointerLeave={() => setPixelReadout(null)}
               >
                 {renderLayerStack("after")}
+                {softProofActive && (
+                  <canvas
+                    ref={softProofCanvasRef}
+                    className="viewer-softproof-canvas"
+                    aria-label="ICC 软打样与超色域警告层"
+                  />
+                )}
                 {clippingWarning && (
                   <canvas
                     ref={clippingCanvasRef}
@@ -984,6 +1032,13 @@ export function CenterViewport({
               >
                 {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
+                {softProofActive && (
+                  <canvas
+                    ref={softProofCanvasRef}
+                    className="viewer-softproof-canvas"
+                    aria-label="ICC 软打样与超色域警告层"
+                  />
+                )}
                 {clippingWarning && (
                   <canvas
                     ref={clippingCanvasRef}
@@ -1178,9 +1233,9 @@ export function CenterViewport({
             )}
           </div>
 
-          {/* ── 画布顶部悬浮像素读数仪（RGB + CIE Lab）与死白死黑警示徽标 ── */}
-          {(pixelReadout || clippingWarning) && (
-            <div className="viewer-hud-readout pc-glass-l2" role="status" aria-label="像素色彩与曝光检视仪">
+          {/* ── 画布顶部悬浮像素读数仪（RGB + CIE Lab）、软打样与死白死黑警示徽标 ── */}
+          {(pixelReadout || clippingWarning || softProofActive) && (
+            <div className="viewer-hud-readout pc-glass-l2" role="status" aria-label="像素色彩、软打样与曝光检视仪">
               {pixelReadout ? (
                 <div className="hud-color-metrics tnum">
                   <span
@@ -1200,6 +1255,22 @@ export function CenterViewport({
                 <div className="hud-color-metrics hud-placeholder">
                   <span>悬停画面读取 RGB / CIE Lab</span>
                 </div>
+              )}
+              {softProofActive && (
+                <>
+                  <span className="hud-sep" aria-hidden="true" />
+                  <span className="hud-softproof-legend tnum" aria-label="ICC 软打样与超色域统计">
+                    <span className="softproof-chip">
+                      {softProofMode === "off" ? "sRGB 色域检测" : SOFT_PROOF_LABELS[softProofMode]}
+                    </span>
+                    {gamutWarning && (
+                      <span className="hud-gamut-stat">
+                        <span className="clip-dot clip-gamut" aria-hidden="true" />
+                        超色域 {softProofStats ? `${softProofStats.outOfGamutPct.toFixed(1)}%` : "0.0%"}
+                      </span>
+                    )}
+                  </span>
+                </>
               )}
               {clippingWarning && (
                 <>
@@ -1539,6 +1610,37 @@ export function CenterViewport({
                     </button>
                   )}
                 </>
+              )}
+              {onChangeSoftProofMode && (
+                <button
+                  type="button"
+                  className={`pill-btn ${softProofMode !== "off" ? "accent-active" : ""}`}
+                  aria-pressed={softProofMode !== "off"}
+                  disabled={!basePreview}
+                  title="循环切换 ICC 软打样模拟（关闭 / sRGB / Display P3）"
+                  aria-label="ICC 软打样模拟"
+                  onClick={() => {
+                    const next: SoftProofMode =
+                      softProofMode === "off" ? "srgb" : softProofMode === "srgb" ? "display_p3" : "off";
+                    onChangeSoftProofMode(next);
+                  }}
+                >
+                  <MonitorCheck size={13} aria-hidden="true" />
+                  <span>{softProofMode === "off" ? "软打样" : softProofMode === "srgb" ? "sRGB" : "P3"}</span>
+                </button>
+              )}
+              {onToggleGamutWarning && (
+                <button
+                  type="button"
+                  className={`pill-btn pill-icon-btn ${gamutWarning ? "gamut-active" : ""}`}
+                  aria-pressed={gamutWarning}
+                  disabled={!basePreview}
+                  title="超目标色域荧光高亮警告（标出超出 sRGB 色域的高饱和唇色/霓虹区）"
+                  aria-label="超色域荧光警告"
+                  onClick={onToggleGamutWarning}
+                >
+                  <Palette size={14} aria-hidden="true" />
+                </button>
               )}
               {onToggleClippingWarning && (
                 <button

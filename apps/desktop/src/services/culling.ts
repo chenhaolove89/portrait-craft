@@ -1,4 +1,4 @@
-import type { BurstGroup, CullingDecisionSnapshot, PhotoCullAnalysis } from "../types/api";
+import type { BurstGroup, CullingDecisionSnapshot, FaceCullMetrics, PhotoCullAnalysis } from "../types/api";
 
 export type CullFlag = "none" | "keep" | "reject";
 export type CullRating = 0 | 1 | 2 | 3 | 4 | 5;
@@ -19,7 +19,7 @@ export type CullFilter =
   | "color_green"
   | "color_blue"
   | "color_purple";
-export type LibraryViewMode = "burst" | "grid" | "compare";
+export type LibraryViewMode = "burst" | "grid" | "compare" | "eye_matrix";
 
 export const CULL_COLOR_LABELS: ReadonlyArray<{
   value: Exclude<CullColorLabel, "none">;
@@ -342,6 +342,192 @@ export function resolveBurstCompareCandidates<T extends { path: string }>(
   }
 
   return sliceWindowContaining(visibleImages, currentPath, maxCandidates);
+}
+
+export interface BurstEyeMatrixColumn<T extends { path: string; filename: string } = { path: string; filename: string }> {
+  image: T;
+  analysis?: PhotoCullAnalysis;
+  culling: ImageCulling;
+  isBest: boolean;
+  isManualBest: boolean;
+  allClear: boolean;
+  closedEyeCount: number;
+  blurryEyeCount: number;
+  awkwardMouthCount: number;
+  avgSharpness: number;
+  avgSmile: number;
+}
+
+export interface BurstEyeMatrixRow {
+  slotIndex: number;
+  personLabel: string;
+  cells: Array<{
+    photoPath: string;
+    face: FaceCullMetrics | null;
+    isRowBest: boolean;
+  }>;
+  closedCount: number;
+  sharpCount: number;
+}
+
+export interface BurstEyeMatrixModel<T extends { path: string; filename: string } = { path: string; filename: string }> {
+  activeGroup: BurstGroup | null;
+  availableGroups: BurstGroup[];
+  columns: BurstEyeMatrixColumn<T>[];
+  rows: BurstEyeMatrixRow[];
+}
+
+function personSlotLetter(slotIndex: number): string {
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  return slotIndex < letters.length ? `人物 ${letters[slotIndex]}` : `人物 #${slotIndex + 1}`;
+}
+
+export function normalizeSmilePercent(score: number): number {
+  if (!Number.isFinite(score) || score <= 0) return 0;
+  const pct = score <= 1 ? score * 100 : score;
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+function faceQualityRank(face: FaceCullMetrics): number {
+  const openBonus = face.eye_status === "open" ? 100 : face.eye_status === "squint" ? 40 : -120;
+  const focusBonus = face.focus_status === "sharp" ? 60 : face.focus_status === "soft" ? 15 : -80;
+  const mouthPenalty = face.awkward_mouth ? -25 : 0;
+  return openBonus + focusBonus + mouthPenalty + face.eye_sharpness * 0.45 + normalizeSmilePercent(face.smile_score) * 0.2;
+}
+
+/**
+ * Build a Photo-column × Person-row 100% eye/expression matrix for a burst group.
+ */
+export function buildBurstEyeMatrix<T extends { path: string; filename: string }>(
+  visibleImages: readonly T[],
+  currentPath: string,
+  groups: readonly BurstGroup[],
+  aiByPath: Record<string, PhotoCullAnalysis>,
+  culling: CullingState,
+  options?: {
+    groupId?: string | null;
+    maxColumns?: number;
+    manualBestPaths?: ReadonlySet<string>;
+  },
+): BurstEyeMatrixModel<T> {
+  const maxCols = Math.max(2, Math.min(8, options?.maxColumns ?? 6));
+  const byPath = new Map(visibleImages.map((img) => [img.path, img]));
+  const availableGroups = groups.filter(
+    (g) => g.photo_paths.some((p) => byPath.has(p)),
+  );
+
+  let activeGroup: BurstGroup | null = null;
+  if (options?.groupId) {
+    activeGroup = availableGroups.find((g) => g.group_id === options.groupId) ?? null;
+  }
+  if (!activeGroup && currentPath) {
+    activeGroup = availableGroups.find((g) => g.photo_paths.includes(currentPath)) ?? null;
+  }
+  if (!activeGroup) {
+    activeGroup = availableGroups.find((g) => g.photo_paths.length > 1) ?? availableGroups[0] ?? null;
+  }
+
+  let candidateImages: T[];
+  if (activeGroup) {
+    const inGroup = activeGroup.photo_paths
+      .map((p) => byPath.get(p))
+      .filter((item): item is T => Boolean(item));
+    candidateImages = inGroup.length > 0
+      ? sliceWindowContaining(inGroup, currentPath, maxCols)
+      : sliceWindowContaining(visibleImages, currentPath, maxCols);
+  } else {
+    candidateImages = sliceWindowContaining(visibleImages, currentPath, maxCols);
+  }
+
+  const columns: BurstEyeMatrixColumn<T>[] = candidateImages.map((image) => {
+    const analysis = aiByPath[image.path];
+    const faces = analysis?.faces ?? [];
+    const closedEyeCount = faces.filter((f) => f.eye_status === "closed").length;
+    const blurryEyeCount = faces.filter((f) => f.focus_status === "blurry").length;
+    const awkwardMouthCount = faces.filter((f) => f.awkward_mouth).length;
+    const avgSharpness = faces.length > 0
+      ? faces.reduce((sum, f) => sum + f.eye_sharpness, 0) / faces.length
+      : (analysis?.focus_score ?? 0);
+    const avgSmile = faces.length > 0
+      ? faces.reduce((sum, f) => sum + normalizeSmilePercent(f.smile_score), 0) / faces.length
+      : 0;
+    const isManualBest = Boolean(options?.manualBestPaths?.has(image.path));
+    const isBest = Boolean(
+      (activeGroup && activeGroup.best_path === image.path)
+      || analysis?.burst_role === "recommended_best"
+      || isManualBest,
+    );
+    return {
+      image,
+      analysis,
+      culling: getCulling(culling, image.path),
+      isBest,
+      isManualBest,
+      allClear: faces.length > 0 && closedEyeCount === 0 && blurryEyeCount === 0,
+      closedEyeCount,
+      blurryEyeCount,
+      awkwardMouthCount,
+      avgSharpness: Math.round(avgSharpness),
+      avgSmile: Math.round(avgSmile),
+    };
+  });
+
+  // Sort faces within each photo left-to-right so multi-person slots align across burst frames.
+  const alignedFacesByPath = new Map<string, FaceCullMetrics[]>();
+  let maxFaceSlots = 0;
+  for (const col of columns) {
+    const sortedFaces = [...(col.analysis?.faces ?? [])].sort((a, b) => {
+      const ax = a.face_box?.[0] ?? a.eye_crop_box?.[0] ?? a.face_index;
+      const bx = b.face_box?.[0] ?? b.eye_crop_box?.[0] ?? b.face_index;
+      return ax - bx;
+    });
+    alignedFacesByPath.set(col.image.path, sortedFaces);
+    if (sortedFaces.length > maxFaceSlots) {
+      maxFaceSlots = sortedFaces.length;
+    }
+  }
+
+  const rows: BurstEyeMatrixRow[] = [];
+  for (let slot = 0; slot < maxFaceSlots; slot += 1) {
+    let bestPath: string | null = null;
+    let bestRank = -Infinity;
+    let closedCount = 0;
+    let sharpCount = 0;
+    let detectedLabel: string | null = null;
+
+    const rawCells = columns.map((col) => {
+      const face = alignedFacesByPath.get(col.image.path)?.[slot] ?? null;
+      if (face) {
+        if (!detectedLabel && face.label) detectedLabel = face.label;
+        if (face.eye_status === "closed") closedCount += 1;
+        if (face.focus_status === "sharp") sharpCount += 1;
+        const rank = faceQualityRank(face);
+        if (rank > bestRank) {
+          bestRank = rank;
+          bestPath = col.image.path;
+        }
+      }
+      return { photoPath: col.image.path, face };
+    });
+
+    rows.push({
+      slotIndex: slot,
+      personLabel: maxFaceSlots > 1 ? personSlotLetter(slot) : (detectedLabel || "人物 A"),
+      cells: rawCells.map((cell) => ({
+        ...cell,
+        isRowBest: Boolean(cell.face && bestPath === cell.photoPath && cell.face.eye_status !== "closed"),
+      })),
+      closedCount,
+      sharpCount,
+    });
+  }
+
+  return {
+    activeGroup,
+    availableGroups,
+    columns,
+    rows,
+  };
 }
 
 function makeManualAnalysisPlaceholder(path: string, groupId: string, rank: number, isBest: boolean): PhotoCullAnalysis {

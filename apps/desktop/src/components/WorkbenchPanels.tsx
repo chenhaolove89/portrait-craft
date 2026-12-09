@@ -41,6 +41,7 @@ import {
   shouldRunStartupUpdateCheck,
 } from "../services/updater";
 import type { FilenamePreviewInput } from "../services/deliveryNaming";
+import { DeliveryArtFrameCard } from "./DeliveryArtFrameCard";
 import { DeliveryWatermarkNamingCard } from "./DeliveryWatermarkNamingCard";
 import { ExportSettings } from "./EditWorkbench";
 import { EyeLoupePanel } from "./EyeLoupePanel";
@@ -902,6 +903,7 @@ interface DeliveryInspectorProps {
   onComputeMode: (mode: ComputeMode) => void;
   recipe: WorkbenchRecipe;
   onRecipe: (recipe: WorkbenchRecipe, label?: string) => void;
+  currentPhotoPath?: string;
   previewItems?: readonly FilenamePreviewInput[];
   sessionToneConsistency?: boolean;
   onSessionToneConsistency?: (enabled: boolean) => void;
@@ -915,6 +917,7 @@ interface DeliveryInspectorProps {
 
 export function DeliveryInspector({
   outputDir, onOutputDir, computeMode, onComputeMode, recipe, onRecipe,
+  currentPhotoPath = "",
   previewItems = [],
   sessionToneConsistency = false, onSessionToneConsistency,
   sessionExposureWbSync = false, onSessionExposureWbSync,
@@ -930,6 +933,14 @@ export function DeliveryInspector({
           onChange={onOutputDir} onNotice={onNotice} />
         <ExportSettings recipe={recipe} onChange={onRecipe} />
       </section>
+
+      <DeliveryArtFrameCard
+        recipe={recipe}
+        onRecipe={onRecipe}
+        currentPhotoPath={currentPhotoPath}
+        outputDir={outputDir}
+        onNotice={onNotice}
+      />
 
       <DeliveryWatermarkNamingCard
         recipe={recipe}
