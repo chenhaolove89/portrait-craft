@@ -13,6 +13,7 @@ from portrait_craft.core.edit_settings import EditSettings, FreqSepSoloView, Por
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
 LipstickFinish = Literal["satin", "matte", "gloss"]
 BlushShade = Literal["peach", "rose", "apricot", "berry"]
+ContactLensShade = Literal["natural", "amber_brown", "cool_ash", "black_tea"]
 SubjectRoleOverride = Literal["auto", "child", "female", "male", "senior"]
 ExportColorSpace = Literal["srgb", "display_p3", "adobe_rgb"]
 ExportFormat = Literal["jpg", "png", "tiff", "webp"]
@@ -129,6 +130,7 @@ class RetouchStrengths(BaseModel):
     smile_lift: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     hairline_height: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
     hair_part_fill: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    hairline_fluff_fill: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     hair_shine: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     white_hair_darken: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     hair_root_touchup: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -145,11 +147,17 @@ class RetouchStrengths(BaseModel):
     eyeshadow: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     aegyo_sal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     contour: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    eyebrow_fill: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    iris_clarity: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    contact_lens_tint: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    contact_lens_shade: ContactLensShade = "natural"
+    dewy_skin_highlight: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_smoothing: float = Field(default=0.0, ge=0.0, le=1.0)
     body_skin_evenness: float = Field(default=0.0, ge=0.0, le=1.0)
     hand_beautify: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     underarm_cleanup: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     clothing_dewrinkle: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    clothing_lint_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     head_scale: float = Field(default=0.0, ge=-1.0, le=1.0)
     shoulder_width: float = Field(default=0.0, ge=-1.0, le=1.0)
     waist_slim: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -209,6 +217,7 @@ class FaceRetouchOverrides(BaseModel):
     smile_lift: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     hairline_height: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     hair_part_fill: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    hairline_fluff_fill: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     hair_shine: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     white_hair_darken: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     hair_root_touchup: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -225,11 +234,17 @@ class FaceRetouchOverrides(BaseModel):
     eyeshadow: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     aegyo_sal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     contour: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    eyebrow_fill: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    iris_clarity: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    contact_lens_tint: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    contact_lens_shade: ContactLensShade | None = None
+    dewy_skin_highlight: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
     body_skin_evenness: float | None = Field(default=None, ge=0.0, le=1.0)
     hand_beautify: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     underarm_cleanup: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     clothing_dewrinkle: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    clothing_lint_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     head_scale: float | None = Field(default=None, ge=-1.0, le=1.0)
     shoulder_width: float | None = Field(default=None, ge=-1.0, le=1.0)
     waist_slim: float | None = Field(default=None, ge=0.0, le=1.0)

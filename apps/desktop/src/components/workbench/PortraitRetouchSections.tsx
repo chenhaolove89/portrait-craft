@@ -6,6 +6,8 @@ import {
   BLUSH_SHADE_OPTIONS,
   CATCHLIGHT_STYLE_OPTIONS,
   CHILD_SAFE_MAX_BY_FIELD,
+  CLOTHING_RETOUCH_SPECS,
+  CONTACT_LENS_SHADE_OPTIONS,
   FACE_RESHAPE_SPECS,
   FACIAL_DETAILS,
   LIPSTICK_FINISH_OPTIONS,
@@ -22,6 +24,7 @@ import { OpticalSlider } from "../OpticalSlider";
 import type {
   BlushShade,
   CatchlightStyle,
+  ContactLensShade,
   FaceDiagnostic,
   FaceRegion,
   FaceRetouchOverrides,
@@ -182,7 +185,12 @@ export function PortraitRetouchSections({
     ?? recipe.strength_overrides.blush_shade
     ?? "peach";
 
-  const updateShade = <K extends "lipstick_shade" | "lipstick_finish" | "blush_shade">(
+  const currentContactLensShade: ContactLensShade =
+    (selectedFace !== null ? currentFaceEdit?.overrides.contact_lens_shade : undefined)
+    ?? recipe.strength_overrides.contact_lens_shade
+    ?? "natural";
+
+  const updateShade = <K extends "lipstick_shade" | "lipstick_finish" | "blush_shade" | "contact_lens_shade">(
     field: K,
     value: NonNullable<FaceRetouchOverrides[K]>,
     label: string,
@@ -430,7 +438,7 @@ export function PortraitRetouchSections({
       <details className="edit-details panel-section makeup-section">
         <summary>
           <span className="summary-title-text">手调彩妆与立体修容</span>
-          <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "保唇纹 · 贴肤"}</small>
+          <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "高定妆容 · 护瞳"}</small>
         </summary>
         <div className="slider-stack">
           {MAKEUP_STRENGTH_SPECS.map((spec) => {
@@ -504,9 +512,39 @@ export function PortraitRetouchSections({
                     </div>
                   </div>
                 )}
+                {spec.field === "contact_lens_tint" && (
+                  <div className="makeup-shade-row" role="group" aria-label="美瞳色系">
+                    <span className="makeup-shade-label">美瞳色系</span>
+                    <div className="makeup-shade-chips">
+                      {CONTACT_LENS_SHADE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`makeup-shade-chip ${currentContactLensShade === opt.id ? "active" : ""}`}
+                          aria-pressed={currentContactLensShade === opt.id}
+                          onClick={() => updateShade("contact_lens_shade", opt.id, `美瞳 ${opt.label}`)}
+                        >
+                          <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </Fragment>
             );
           })}
+        </div>
+      </details>
+
+      {/* 服饰精修与去毛屑 */}
+      <details className="edit-details panel-section clothing-section">
+        <summary>
+          <span className="summary-title-text">服饰精修与去毛屑</span>
+          <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "护条纹 · 护珠宝"}</small>
+        </summary>
+        <div className="slider-stack">
+          {renderPortraitSpecs(CLOTHING_RETOUCH_SPECS)}
         </div>
       </details>
 

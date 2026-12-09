@@ -115,6 +115,12 @@ def _clothing_dewrinkle_requested(preset: PresetConfig) -> bool:
     )
 
 
+def _clothing_lint_requested(preset: PresetConfig) -> bool:
+    return bool(preset.strengths.clothing_lint_removal) or any(
+        edit.overrides.clothing_lint_removal for edit in preset.face_edits
+    )
+
+
 def _underarm_cleanup_requested(preset: PresetConfig) -> bool:
     return bool(
         preset.strengths.underarm_cleanup
@@ -312,7 +318,11 @@ class LocalComputeProvider(ComputeProvider):
         )
         clothing_matte = (
             self.clothing_segmenter.matte(source).clothing
-            if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+            if (
+                _clothing_dewrinkle_requested(preset)
+                or _clothing_lint_requested(preset)
+                or _underarm_cleanup_requested(preset)
+            )
             and self.clothing_segmenter.available
             else None
         )
@@ -526,7 +536,11 @@ class LocalComputeProvider(ComputeProvider):
             if clothing_matte is not None
             else (
                 self.clothing_segmenter.matte(source).clothing
-                if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+                if (
+                    _clothing_dewrinkle_requested(preset)
+                    or _clothing_lint_requested(preset)
+                    or _underarm_cleanup_requested(preset)
+                )
                 and self.clothing_segmenter.available
                 else None
             )

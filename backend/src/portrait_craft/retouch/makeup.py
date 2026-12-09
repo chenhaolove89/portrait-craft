@@ -15,6 +15,11 @@ from mediapipe.python.solutions.face_mesh_connections import (
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
+from portrait_craft.retouch.couture_makeup import (
+    apply_dewy_skin_highlight,
+    apply_eyebrow_fill,
+    apply_iris_clarity_and_lens,
+)
 from portrait_craft.retouch.face import Landmarks, Mask, RGBImage
 from portrait_craft.retouch.skin_sculpt import face_axes
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
@@ -477,10 +482,28 @@ def apply_manual_makeup(
     protect_mask: FloatMask | None = None,
     child_safe: bool = False,
 ) -> RGBImage:
-    """Apply lip wrinkle repair, lipstick, blush, eyeshadow, aegyo-sal, and facial contour preserving pores."""
+    """Apply lip wrinkle repair, lipstick, blush, eyeshadow, aegyo-sal, contour, and couture H1 makeup."""
     eff_aegyo = 0.0 if child_safe else float(strengths.aegyo_sal)
     eff_lip_smooth = min(0.25, float(strengths.lip_wrinkle_smooth)) if child_safe else float(strengths.lip_wrinkle_smooth)
-    if max(eff_lip_smooth, strengths.lipstick, strengths.blush, strengths.eyeshadow, strengths.contour, eff_aegyo) <= 0.0:
+    eff_brow_fill = 0.0 if child_safe else float(strengths.eyebrow_fill)
+    eff_iris_clarity = min(0.25, float(strengths.iris_clarity)) if child_safe else float(strengths.iris_clarity)
+    eff_lens_tint = 0.0 if child_safe else float(strengths.contact_lens_tint)
+    eff_dewy = 0.0 if child_safe else float(strengths.dewy_skin_highlight)
+    if (
+        max(
+            eff_lip_smooth,
+            strengths.lipstick,
+            strengths.blush,
+            strengths.eyeshadow,
+            strengths.contour,
+            eff_aegyo,
+            eff_brow_fill,
+            eff_iris_clarity,
+            eff_lens_tint,
+            eff_dewy,
+        )
+        <= 0.0
+    ):
         return image.copy()
 
     shape = image.shape[:2]
@@ -611,5 +634,48 @@ def apply_manual_makeup(
             neg_warm = np.maximum(0.0, -delta) * 0.22
             rgb[:, :, 0] = np.clip(rgb[:, :, 0] + neg_warm * 0.45, 0.0, 1.0)
             rgb[:, :, 2] = np.clip(rgb[:, :, 2] - neg_warm * 0.55, 0.0, 1.0)
+
+    # 6. Route H1 Couture Makeup: dewy specular highlights (pure low-freq RGB), eyebrow fill & iris/lens (Lab).
+    if eff_dewy > 0.0:
+        rgb = apply_dewy_skin_highlight(
+            rgb,
+            landmarks,
+            skin_float,
+            face_width,
+            eff_dewy,
+            guard,
+        )
+
+    if max(eff_brow_fill, eff_iris_clarity, eff_lens_tint) > 0.0:
+        u8_pre = np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+        lab_c = rgb_to_lab(u8_pre)
+        lab_before = lab_c.copy()
+        if eff_brow_fill > 0.0:
+            apply_eyebrow_fill(
+                lab_c,
+                landmarks,
+                face_width,
+                eff_brow_fill,
+                guard,
+                face_parsing=face_parsing,
+            )
+        if eff_iris_clarity > 0.0 or eff_lens_tint > 0.0:
+            apply_iris_clarity_and_lens(
+                lab_c,
+                landmarks,
+                face_width,
+                iris_clarity=eff_iris_clarity,
+                contact_lens_tint=eff_lens_tint,
+                contact_lens_shade=strengths.contact_lens_shade,
+                guard=guard,
+            )
+        # Convert only pixels actually touched by H1 so untouched/protected pixels have strict zero rounding drift.
+        changed = np.max(np.abs(lab_c - lab_before), axis=2) > 1e-4
+        if np.any(changed):
+            converted_u8 = lab_to_rgb(lab_c)
+            out_u8 = u8_pre.copy()
+            out_u8[changed] = converted_u8[changed]
+            return out_u8
+        return u8_pre
 
     return np.rint(np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
