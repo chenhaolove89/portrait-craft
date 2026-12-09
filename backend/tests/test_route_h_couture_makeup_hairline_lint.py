@@ -355,30 +355,30 @@ def test_h3_hairline_fluff_fill_softens_m_corners_without_hard_edge_or_forehead_
     edge_ys = np.where((col_l[:-1] < 80.0) & (col_l[1:] > 120.0))[0]
     assert len(edge_ys) >= 1
     ey = int(edge_ys[0]) + 1
-    band_before = img[ey : ey + 7, temple_x - 8 : temple_x + 8].astype(np.float32)
-    band_after = out[ey : ey + 7, temple_x - 8 : temple_x + 8].astype(np.float32)
-    assert float(band_after.mean()) < float(band_before.mean()) - 3.0
+    band_before = img[ey : ey + 5, temple_x - 8 : temple_x + 8].astype(np.float32)
+    band_after = out[ey : ey + 5, temple_x - 8 : temple_x + 8].astype(np.float32)
+    assert float(band_after.mean()) < float(band_before.mean()) - 2.5
     # Must NEVER paint a harsh solid black wig border: stays softly translucent
     assert float(band_after.mean()) > 85.0
 
-    # 3. Clean lower/mid center forehead skin AND open temple skin well outside the narrow hairline band
-    # must remain strictly untouched (0 wood-grain/ripple pollution on open smooth temple skin!)
+    # 3. Clean lower/mid center forehead skin AND open temple skin >=10 px outside the narrow hairline edge
+    # must remain strictly untouched (0 diagonal streaks / wood-grain pollution on open smooth temple skin!)
     mid_y = int(round(lm[10][1] + fw * 0.24))
     clean_patch_diff = int(
         np.max(np.abs(out[mid_y : mid_y + 12, cx - 12 : cx + 12].astype(np.int32) - img[mid_y : mid_y + 12, cx - 12 : cx + 12].astype(np.int32)))
     )
     assert clean_patch_diff == 0
 
-    open_temple_y0 = ey + 28
+    open_temple_y0 = ey + 10
     open_temple_y1 = open_temple_y0 + 16
     open_temple_diff = np.abs(
         out[open_temple_y0:open_temple_y1, temple_x - 10 : temple_x + 10].astype(np.int32)
         - img[open_temple_y0:open_temple_y1, temple_x - 10 : temple_x + 10].astype(np.int32)
     )
-    assert int(open_temple_diff.max()) == 0, f"Open temple skin polluted by hairline ripples: max_diff={open_temple_diff.max()}"
+    assert int(open_temple_diff.max()) == 0, f"Open temple skin polluted by hairline streaks: max_diff={open_temple_diff.max()}"
 
     # Hairline delta must be strictly one-sided dark convergence (never alternating bright wave crests)
-    band_signed = out[ey : ey + 10, temple_x - 8 : temple_x + 8].astype(np.float32).mean(axis=2) - img[ey : ey + 10, temple_x - 8 : temple_x + 8].astype(np.float32).mean(axis=2)
+    band_signed = out[ey : ey + 8, temple_x - 8 : temple_x + 8].astype(np.float32).mean(axis=2) - img[ey : ey + 8, temple_x - 8 : temple_x + 8].astype(np.float32).mean(axis=2)
     assert float(np.percentile(band_signed, 98)) <= 1.2, f"Detected alternating bright wood-grain waves on hairline: p98={np.percentile(band_signed, 98):.2f}"
 
     # 4. Manual protect brush must guarantee strict 0.0 modification on hairline
@@ -386,6 +386,93 @@ def test_h3_hairline_fluff_fill_softens_m_corners_without_hard_edge_or_forehead_
     protect[ey - 4 : ey + 10, temple_x - 12 : temple_x + 12] = 1.0
     out_prot = refine_hair(img, lm, skin_mask, hairline_fluff_fill_strength=0.85, protect_mask=protect)
     assert np.array_equal(out_prot[ey : ey + 6, temple_x - 8 : temple_x + 8], img[ey : ey + 6, temple_x - 8 : temple_x + 8])
+
+
+def test_h3_rejects_shaded_temple_skin_isolated_stray_hair_and_ambiguous_face_parsing() -> None:
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps
+
+    img, lm, skin_mask = _build_synthetic_face(512)
+    cx = int(round(lm[10][0]))
+    fw = float(np.linalg.norm(lm[454] - lm[234]))
+    temple_x = int(round(cx - fw * 0.28))
+    col_l = img[:, temple_x].mean(axis=1)
+    ey = int(np.where((col_l[:-1] < 80.0) & (col_l[1:] > 120.0))[0][0]) + 1
+
+    # 1. Paint a smooth shaded temple-skin patch (~12 L* darker than mid-forehead) + isolated stray hair
+    # well below the real hairline edge -> fallback branch must NEVER misclassify either as hair_solid!
+    img_shaded = img.copy()
+    shade_y0, shade_y1 = ey + 16, ey + 44
+    shade_x0, shade_x1 = temple_x - 14, temple_x + 14
+    img_shaded[shade_y0:shade_y1, shade_x0:shade_x1] = np.clip(
+        img_shaded[shade_y0:shade_y1, shade_x0:shade_x1].astype(np.float32) * 0.80,
+        0,
+        255,
+    ).astype(np.uint8)
+    # Isolated 1-px dark stray hair strand across bare right temple skin
+    stray_x0, stray_x1 = int(round(cx + fw * 0.16)), int(round(cx + fw * 0.36))
+    stray_y = ey + 26
+    cv2.line(img_shaded, (stray_x0, stray_y), (stray_x1, stray_y + 4), (26, 22, 20), 1)
+
+    out_fallback = refine_hair(img_shaded, lm, skin_mask, hairline_fluff_fill_strength=0.90)
+    shade_diff = int(
+        np.max(
+            np.abs(
+                out_fallback[shade_y0:shade_y1, shade_x0:shade_x1].astype(np.int32)
+                - img_shaded[shade_y0:shade_y1, shade_x0:shade_x1].astype(np.int32)
+            )
+        )
+    )
+    assert shade_diff == 0, f"Shaded smooth temple skin was misclassified as hair: max_diff={shade_diff}"
+    stray_diff = int(
+        np.max(
+            np.abs(
+                out_fallback[stray_y - 3 : stray_y + 8, stray_x0:stray_x1].astype(np.int32)
+                - img_shaded[stray_y - 3 : stray_y + 8, stray_x0:stray_x1].astype(np.int32)
+            )
+        )
+    )
+    assert stray_diff == 0, f"Isolated stray hair on forehead was halo-painted: max_diff={stray_diff}"
+
+    # 2. With FaceParsingMaps: ambiguous temple skin (hair=0.50, skin=0.60) must be strictly rejected
+    # from hair_solid (requires hair >= 0.55 AND skin < 0.48).
+    h, w = img.shape[:2]
+    z = np.zeros((h, w), dtype=np.float32)
+    fp_hair = (img.mean(axis=2) < 70.0).astype(np.float32)
+    fp_skin = (skin_mask > 128).astype(np.float32)
+    # Inject ambiguous shaded temple region with hair=0.50 & skin=0.60
+    fp_hair[shade_y0:shade_y1, shade_x0:shade_x1] = 0.50
+    fp_skin[shade_y0:shade_y1, shade_x0:shade_x1] = 0.60
+    fp = FaceParsingMaps(
+        classes_19=np.zeros((h, w), dtype=np.uint8),
+        skin=fp_skin,
+        eyeglass_region=z,
+        eyeglass_frame=z,
+        hair=fp_hair,
+        makeup_protect=z,
+        lips_and_brows=z,
+        earrings=z,
+        neck=z,
+        neck_jewelry=z,
+        clothing=z,
+        hat=z,
+        model_id="test",
+    )
+    out_fp = refine_hair(
+        img_shaded,
+        lm,
+        skin_mask,
+        hairline_fluff_fill_strength=0.90,
+        face_parsing=fp,
+    )
+    fp_shade_diff = int(
+        np.max(
+            np.abs(
+                out_fp[shade_y0:shade_y1, shade_x0:shade_x1].astype(np.int32)
+                - img_shaded[shade_y0:shade_y1, shade_x0:shade_x1].astype(np.int32)
+            )
+        )
+    )
+    assert fp_shade_diff == 0, f"Ambiguous FaceParsing temple skin was stained: max_diff={fp_shade_diff}"
 
 
 def test_route_h_demographics_child_and_male_safety() -> None:

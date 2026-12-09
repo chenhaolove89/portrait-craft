@@ -99,6 +99,70 @@ _RIGHT_BROW_TOP_IDX: tuple[int, ...] = (70, 63, 105, 66, 107)
 _LEFT_BROW_TOP_IDX: tuple[int, ...] = (336, 296, 334, 293, 300)
 
 
+def _estimate_local_hair_tangent_angle(
+    roi_l: FloatMap,
+    border_mask: NDArray[np.bool_],
+    fallback_angle: float,
+) -> float:
+    """Measure the true dominant hairline/strand tangent angle via structure tensor on real hair border pixels."""
+    if int(np.count_nonzero(border_mask)) < 20:
+        return fallback_angle
+    gx = cv2.Sobel(roi_l, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(roi_l, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    jxx = float(np.mean((gx * gx)[border_mask]))
+    jyy = float(np.mean((gy * gy)[border_mask]))
+    jxy = float(np.mean((gx * gy)[border_mask]))
+    trace = jxx + jyy
+    if trace < 4.0:
+        return fallback_angle
+    coherency = float(np.hypot(jxx - jyy, 2.0 * jxy)) / (trace + 1e-4)
+    if coherency < 0.14:
+        return fallback_angle
+    # Dominant gradient normal is 0.5 * atan2(2*jxy, jxx - jyy); strand/hairline tangent is perpendicular (+pi/2).
+    grad_ang = 0.5 * float(np.arctan2(2.0 * jxy, jxx - jyy))
+    return grad_ang + float(np.pi * 0.5)
+
+
+def _filter_main_hair_components(
+    hair_solid_u8: NDArray[np.uint8],
+    d_rel: FloatMap,
+    face_width: float,
+) -> NDArray[np.bool_]:
+    """Keep only true main hair masses connected to upper/side hairline crown; reject shadow-skin blobs & stray hairs."""
+    rh, rw = hair_solid_u8.shape
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(hair_solid_u8, connectivity=8)
+    if num_labels <= 1:
+        return np.zeros((rh, rw), dtype=np.bool_)
+
+    min_area = max(48, int(round(face_width * face_width * 0.0012)))
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    max_area = int(areas.max()) if len(areas) > 0 else 0
+    if max_area < min_area:
+        return np.zeros((rh, rw), dtype=np.bool_)
+
+    keep = np.zeros((rh, rw), dtype=np.bool_)
+    for lbl in range(1, num_labels):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < min_area:
+            continue
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        touches_crown_border = (
+            by <= 2
+            or ((bx <= 2 or bx + bw >= rw - 2) and by < int(rh * 0.72))
+        )
+        cx_i = int(np.clip(round(float(centroids[lbl, 0])), 0, rw - 1))
+        cy_i = int(np.clip(round(float(centroids[lbl, 1])), 0, rh - 1))
+        upper_main_mass = (
+            float(d_rel[cy_i, cx_i]) <= face_width * 0.02
+            and area >= max(min_area, int(max_area * 0.25))
+        )
+        if touches_crown_border or upper_main_mass:
+            keep |= labels == lbl
+    return keep
+
+
 def _sparse_unidirectional_wisps(
     shape: tuple[int, int],
     angle_rad: float,
@@ -106,11 +170,11 @@ def _sparse_unidirectional_wisps(
     sigma_perp: float,
     *,
     seed: int,
-    z_threshold: float = 1.02,
+    z_threshold: float = 1.08,
 ) -> FloatMap:
     """Non-periodic, single-axis, one-sided high-quantile sparse baby-hair wisps in [0, 1].
 
-    Guarantees >=84% of pixels are strictly 0.0 (zero alternating light/dark wood-grain waves).
+    Guarantees >=86% of pixels are strictly 0.0 (zero alternating light/dark wood-grain waves).
     """
     rh, rw = shape
     if rh < 4 or rw < 4:
@@ -121,8 +185,8 @@ def _sparse_unidirectional_wisps(
     stretched = cv2.GaussianBlur(
         noise,
         (0, 0),
-        sigmaX=float(max(2.0, sigma_along)),
-        sigmaY=float(max(0.55, sigma_perp)),
+        sigmaX=float(max(1.6, sigma_along)),
+        sigmaY=float(max(0.50, sigma_perp)),
     )
     center = (diag * 0.5, diag * 0.5)
     rot_m = cv2.getRotationMatrix2D(center, float(-np.degrees(angle_rad)), 1.0)
@@ -154,13 +218,13 @@ def _apply_hairline_fluff_fill(
 ) -> RGBImage:
     """Restrained M-shaped receding hairline corner fluff & scalp micro-transition fill (Route H3).
 
-    Anti-wig-edge invariants:
+    Anti-wig-edge & anti-temple-streak invariants:
     - Strictly zero geometric warping (preserves native facial thirds / bone structure 100%).
-    - Locks tightly onto the narrow M-temple concave band where hair meets upper forehead skin;
-      center clean forehead and brow regions are hard-shielded.
-    - Samples neighboring native hair Lab tone + synthesizes sub-pixel anisotropic baby-hair
-      micro-fluff fading exponentially into native forehead pore texture (zero hard black border,
-      zero muddy gray blotches).
+    - Strictly rejects shaded smooth temple skin and isolated stray hairs from `hair_solid` via
+      semantic skin exclusion (or tight dark-threshold + crown-connected-component filtering).
+    - Focuses on sparse scalp gaps between real hair roots plus a tightly bounded 3..8 px
+      root-adjacent soft edge; root wisps (<= 5 px) follow the measured structure-tensor hair
+      tangent angle and are gated by real local hair-edge gradients (strictly 0 on smooth skin).
     """
     s = float(np.clip(strength, 0.0, 1.0))
     if s <= 0.001 or face_width < 24.0 or len(landmarks) <= 338:
@@ -224,8 +288,14 @@ def _apply_hairline_fluff_fill(
     brow_guard = 1.0 - cv2.GaussianBlur(brow_excl_u8.astype(np.float32) / 255.0, (0, 0), max(2.0, brow_pad * 0.35))
 
     # Obtain unclipped raw hair & skin semantic probability maps along the forehead boundary.
-    if face_parsing is not None and face_parsing.hair.shape == (h, w) and float(face_parsing.hair[y0:y1, x0:x1].max()) > 0.25:
-        raw_hair = np.clip(face_parsing.hair[y0:y1, x0:x1], 0.0, 1.0)
+    has_parsing = (
+        face_parsing is not None
+        and face_parsing.hair.shape == (h, w)
+        and float(face_parsing.hair[y0:y1, x0:x1].max()) > 0.25
+    )
+    if has_parsing and face_parsing is not None:
+        fp_hair = np.clip(face_parsing.hair[y0:y1, x0:x1], 0.0, 1.0)
+        fp_skin = np.clip(face_parsing.skin[y0:y1, x0:x1], 0.0, 1.0)
         excl = np.clip(
             face_parsing.hat[y0:y1, x0:x1] * 1.4
             + face_parsing.eyeglass_frame[y0:y1, x0:x1] * 1.4
@@ -233,15 +303,17 @@ def _apply_hairline_fluff_fill(
             0.0,
             1.0,
         )
-        raw_hair = raw_hair * (1.0 - excl) * brow_guard
+        raw_hair = fp_hair * (1.0 - excl) * brow_guard
         raw_skin = np.clip(
-            np.maximum(face_parsing.skin[y0:y1, x0:x1], sub_skin_u8.astype(np.float32) / 255.0),
+            np.maximum(fp_skin, sub_skin_u8.astype(np.float32) / 255.0),
             0.0,
             1.0,
         )
+        # Strict semantic gate: hair_solid must have high hair prob AND low skin prob (zero shaded-skin false positives).
+        hair_solid_u8 = ((fp_hair >= 0.55) & (fp_skin < 0.48) & (raw_hair >= 0.50)).astype(np.uint8) * 255
     else:
-        # Geometric fallback when SegFormer is absent: detect genuine dark hair along upper forehead/temples
-        # while excluding eyebrows via explicit brow_guard so curved M-temples stay fully captured.
+        # Geometric fallback when SegFormer is absent: strict dark-hair luminance gate + crown connectivity
+        # ensures shaded smooth temple skin (8..16 L* darker than mid-forehead) is NEVER misclassified as hair.
         oval_u8 = np.zeros((rh, rw), dtype=np.uint8)
         local_oval = np.rint(landmarks[list(FACE_OVAL)] - np.array([x0, y0], dtype=np.float32)).astype(np.int32)
         if len(np.unique(local_oval, axis=0)) >= 3:
@@ -250,20 +322,25 @@ def _apply_hairline_fluff_fill(
             sub_skin_u8.astype(np.float32) / 255.0,
             cv2.GaussianBlur(oval_u8.astype(np.float32) / 255.0, (0, 0), max(1.5, face_width * 0.01)),
         )
-        above_lower_face = 1.0 - smoothstep(d_rel, max(face_width * 0.16, brow_min_down * 0.92), max(face_width * 0.26, brow_min_down * 1.18))
-        dark_prob = 1.0 - smoothstep(l_ch, max(20.0, skin_l_med - 22.0), max(34.0, skin_l_med - 8.0))
+        above_lower_face = 1.0 - smoothstep(
+            d_rel,
+            max(face_width * 0.16, brow_min_down * 0.92),
+            max(face_width * 0.26, brow_min_down * 1.18),
+        )
+        dark_thr = min(36.0, skin_l_med - 18.0)
+        dark_prob = 1.0 - smoothstep(l_ch, max(10.0, dark_thr - 12.0), dark_thr)
         raw_hair = np.clip(dark_prob * above_lower_face * brow_guard, 0.0, 1.0)
+        hair_solid_u8 = ((raw_hair >= 0.50) & (l_ch <= dark_thr)).astype(np.uint8) * 255
 
-    # Identify solid native hair roots inside ROI (morphological open removes tiny dark skin moles/specks).
-    hair_solid_u8 = ((raw_hair >= 0.46) & (l_ch <= max(44.0, skin_l_med - 8.0))).astype(np.uint8) * 255
-    min_root_r = max(1, min(3, int(round(face_width * 0.0025))))
+    # Remove tiny dark skin specks / isolated single stray hairs via morphological open + main-crown CC filter.
+    min_root_r = max(1, min(4, int(round(face_width * 0.0035))))
     if min_root_r >= 2:
         hair_solid_u8 = cv2.morphologyEx(
             hair_solid_u8,
             cv2.MORPH_OPEN,
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (min_root_r * 2 + 1, min_root_r * 2 + 1)),
         )
-    hair_solid = hair_solid_u8 > 128
+    hair_solid = _filter_main_hair_components(hair_solid_u8, d_rel, face_width)
     if int(np.count_nonzero(hair_solid)) < 24:
         return image
 
@@ -285,11 +362,11 @@ def _apply_hairline_fluff_fill(
     abs_x_norm = np.abs(x_norm)
     center_whisper = (1.0 - smoothstep(abs_x_norm, 0.08, 0.20)) * 0.20
     lateral_w = np.clip(np.maximum(temple_peak, center_whisper), 0.0, 1.0)
-    # Keep center mid-forehead strictly clean while following curved outer M-temple hairline arches.
+    # Keep center mid-forehead strictly clean while following curved outer M-temple hairline arches smoothly.
     center_floor = max(face_width * 0.03, brow_min_down * 0.36)
     temple_floor = max(face_width * 0.14, brow_min_down * 0.92)
     lower_start = center_floor + temple_peak * (temple_floor - center_floor) * 0.78
-    lower_end = lower_start + max(face_width * 0.05, 8.0)
+    lower_end = lower_start + max(face_width * 0.055, 8.0)
     vertical_w = (
         smoothstep(d_rel, -face_width * 0.52, -face_width * 0.22)
         * (1.0 - smoothstep(d_rel - lower_start, 0.0, np.maximum(4.0, lower_end - lower_start)))
@@ -298,33 +375,6 @@ def _apply_hairline_fluff_fill(
     if float(m_zone.max()) < 0.05:
         return image
 
-    # Tightly bounded root-adjacent transition band (NEVER spills onto open smooth forehead temples!).
-    band_depth = float(np.clip(face_width * 0.024, 3.5, 28.0))
-    dist_out = cv2.distanceTransform((~hair_solid).astype(np.uint8), cv2.DIST_L2, 3)
-    dist_norm = dist_out / max(2.0, band_depth)
-
-    # Local native hair-root density guard rejects isolated dark skin spots while preserving real hairline edges.
-    hair_sample_w = hair_solid.astype(np.float32)
-    root_density = _fast_gaussian_blur(hair_sample_w, max(3.0, band_depth * 0.75))
-    density_gate = smoothstep(root_density, 0.04, 0.18)
-
-    # Layer 1 (Core): Strictly smooth, ripple-free exponential fade hugging the immediate hairline root.
-    core_outer = np.exp(-2.6 * np.power(np.clip(dist_norm, 0.0, 2.0), 1.30)).astype(np.float32)
-    core_outer *= (1.0 - smoothstep(dist_norm, 0.58, 0.98)) * (dist_out > 0.0).astype(np.float32)
-
-    # Inner sparse scalp show-through between real hair roots along the hairline edge.
-    inner_sparse = smoothstep(raw_hair, 0.14, 0.55) * (1.0 - smoothstep(raw_hair, 0.65, 0.92))
-    scalp_pale = smoothstep(l_ch, max(24.0, skin_l_med - 24.0), max(38.0, skin_l_med - 6.0))
-    inner_band = inner_sparse * scalp_pale
-
-    # Skin/edge fence ensures background sky/wall outside head is NEVER darkened.
-    skin_dil_r = max(3, int(round(band_depth * 0.55)))
-    skin_support = cv2.dilate(
-        (raw_skin > 0.22).astype(np.uint8) * 255,
-        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (skin_dil_r * 2 + 1, skin_dil_r * 2 + 1)),
-    )
-    skin_fence = cv2.GaussianBlur(skin_support.astype(np.float32) / 255.0, (0, 0), max(1.0, skin_dil_r * 0.45))
-
     # Protect bright hair accessories / glasses / pure white background.
     hair_l_med = float(np.median(l_ch[hair_solid]))
     hair_a_med = float(np.median(a_ch[hair_solid]))
@@ -332,44 +382,135 @@ def _apply_hairline_fluff_fill(
     # Very pale blonde/platinum hair has minimal scalp contrast -> keep ultra subtle.
     contrast_scale = 0.35 if skin_l_med - hair_l_med < 6.0 else 1.0
 
+    # Tightly bounded root-adjacent outer transition band (4..7.5 px max -> NEVER spills onto open forehead skin!).
+    edge_depth = float(np.clip(face_width * 0.0065, 4.0, 7.5))
+    dist_out = cv2.distanceTransform((~hair_solid).astype(np.uint8), cv2.DIST_L2, 3)
+    dist_norm = dist_out / max(2.0, edge_depth)
+
+    # Local native hair-root density guard rejects isolated specks while locking onto real hairline edges.
+    hair_sample_w = hair_solid.astype(np.float32)
+    root_density = _fast_gaussian_blur(hair_sample_w, max(3.0, edge_depth * 1.2))
+    density_gate = smoothstep(root_density, 0.06, 0.22)
+
+    # Layer 1A (Tight outer anti-aliased root edge): strictly confined within 0 < dist_out <= edge_depth (<= 7.5 px).
+    core_outer = np.exp(-2.8 * np.power(np.clip(dist_norm, 0.0, 2.0), 1.35)).astype(np.float32)
+    core_outer *= (1.0 - smoothstep(dist_norm, 0.56, 0.98)) * (dist_out > 0.0).astype(np.float32)
+
+    # Layer 1B (Sparse scalp show-through between real hairline roots/baby-hairs near main hair mass).
+    # Strictly gated by morphological closing between real hair strands so open bare forehead skin stays 0.0!
+    near_hair_r = max(8.0, min(28.0, face_width * 0.024))
+    near_main_hair = (1.0 - smoothstep(dist_out, near_hair_r * 0.58, near_hair_r)).astype(np.float32)
+    inner_sparse = smoothstep(raw_hair, 0.12, 0.52) * (1.0 - smoothstep(raw_hair, 0.62, 0.88)) * near_main_hair
+    scalp_pale = smoothstep(
+        l_ch,
+        max(20.0, hair_l_med + 6.0),
+        max(34.0, skin_l_med - 10.0),
+    )
+
+    # Morphological closing strictly between main hair & immediate fine root strands captures pale scalp gaps
+    # inside sparse hairline fringes while remaining strictly 0.0 on open bare foundation skin.
+    root_strands = (
+        (l_ch <= min(54.0, skin_l_med - 9.0))
+        & (dist_out <= near_hair_r)
+        & (brow_guard > 0.5)
+    )
+    close_r = max(3, min(14, int(round(face_width * 0.012))))
+    closed_roots = cv2.morphologyEx(
+        (hair_solid | root_strands).astype(np.uint8) * 255,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1)),
+    )
+    scalp_gap = ((closed_roots > 128) & (~hair_solid)).astype(np.float32) * near_main_hair
+    if float(scalp_gap.max()) > 0.0:
+        scalp_gap = cv2.GaussianBlur(scalp_gap, (0, 0), max(1.0, min(2.4, edge_depth * 0.28)))
+
+    inner_band = np.maximum(inner_sparse, scalp_gap * 0.95) * scalp_pale
+
+    # Skin-side topology fence: grow skin-chromatic forehead/scalp pixels ONLY from the connected
+    # face-skin domain (blocked by `hair_solid`). Reaches high foreheads & sparse root gaps above FACE_OVAL
+    # while rejecting neutral white/gray studio walls via chroma floor + hair-wall topological barrier.
+    chroma_dist = np.hypot(a_ch - skin_a_med, b_ch - skin_b_med)
+    skin_chroma_ref = float(np.hypot(skin_a_med, skin_b_med))
+    pix_chroma = np.hypot(a_ch, b_ch)
+    chroma_floor_ok = (pix_chroma >= max(3.5, skin_chroma_ref * 0.35)) if skin_chroma_ref > 6.0 else np.ones_like(l_ch, dtype=np.bool_)
+    skin_like = (
+        (chroma_dist <= 14.5)
+        & chroma_floor_ok
+        & (l_ch >= max(20.0, hair_l_med + 5.0))
+        & (l_ch <= min(92.0, skin_l_med + 16.0))
+        & (~hair_solid)
+    )
+    skin_domain_u8 = (((raw_skin > 0.25) & chroma_floor_ok) | skin_like).astype(np.uint8) * 255
+    skin_domain_u8[hair_solid] = 0
+    s_num, s_lbl, _, _ = cv2.connectedComponentsWithStats(skin_domain_u8, connectivity=8)
+    skin_connected_u8 = np.zeros((rh, rw), dtype=np.uint8)
+    if s_num > 1:
+        core_labels = s_lbl[skin_core & (~hair_solid)]
+        core_labels = core_labels[core_labels > 0]
+        if len(core_labels) > 0:
+            vals, counts = np.unique(core_labels, return_counts=True)
+            main_skin_lbl = int(vals[int(np.argmax(counts))])
+            skin_connected_u8 = (s_lbl == main_skin_lbl).astype(np.uint8) * 255
+    if int(np.count_nonzero(skin_connected_u8)) == 0:
+        skin_connected_u8 = (raw_skin > 0.22).astype(np.uint8) * 255
+    skin_dil_r = max(1, min(3, int(round(face_width * 0.0025))))
+    skin_support = cv2.dilate(
+        skin_connected_u8,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (skin_dil_r * 2 + 1, skin_dil_r * 2 + 1)),
+    )
+    skin_fence = cv2.GaussianBlur(skin_support.astype(np.float32) / 255.0, (0, 0), max(0.8, skin_dil_r * 0.45))
+
     # Sample local neighboring hair color smoothly via weighted blur from solid hair roots.
-    sample_sigma = max(4.0, band_depth * 1.6)
+    sample_sigma = max(4.0, edge_depth * 2.4)
     w_support = _fast_gaussian_blur(hair_sample_w, sample_sigma)
     loc_hl = np.where(w_support > 1e-3, weighted_blur(l_ch, hair_sample_w, sample_sigma), hair_l_med)
     loc_ha = np.where(w_support > 1e-3, weighted_blur(a_ch, hair_sample_w, sample_sigma), hair_a_med)
     loc_hb = np.where(w_support > 1e-3, weighted_blur(b_ch, hair_sample_w, sample_sigma), hair_b_med)
 
     # Anti-muddy-gray chromatic target: warm translucent convergence between hair tone and skin tone.
-    target_l = np.clip(loc_hl + np.maximum(5.0, (skin_l_med - loc_hl) * 0.22), 16.0, max(24.0, skin_l_med - 5.0))
-    target_a = loc_ha * 0.70 + skin_a_med * 0.30
-    target_b = loc_hb * 0.70 + skin_b_med * 0.30
+    target_l = np.clip(loc_hl + np.maximum(6.0, (skin_l_med - loc_hl) * 0.24), 16.0, max(24.0, skin_l_med - 8.0))
+    target_a = loc_ha * 0.68 + skin_a_med * 0.32
+    target_b = loc_hb * 0.68 + skin_b_med * 0.32
 
     # Purely smooth core scalp convergence alpha (zero wave modulation, zero fingerprint/wood-grain ripples).
     core_raw = np.maximum(core_outer * density_gate, inner_band)
-    core_raw = cv2.GaussianBlur(core_raw, (0, 0), max(0.85, min(2.0, band_depth * 0.08)))
+    core_raw = cv2.GaussianBlur(core_raw, (0, 0), max(0.8, min(1.8, edge_depth * 0.20)))
     core_alpha = np.clip(
-        core_raw * m_zone * skin_fence * scalp_pale * np.float32(0.56 * s * contrast_scale),
+        core_raw * m_zone * skin_fence * scalp_pale * np.float32(0.46 * s * contrast_scale),
         0.0,
-        0.58,
+        0.48,
     )
 
-    # Layer 2 (Sparse root-hugging wisps): strictly confined to 0..0.72*band_depth right against solid roots,
-    # non-periodic & one-sided high-quantile truncated (>=84% pixels strictly 0.0 -> zero ripple artifacts).
+    # Layer 2 (Ultra-tight root-hugging micro-wisps): strictly <= 5 px from real hair roots,
+    # aligned to the MEASURED structure-tensor tangent of neighboring real hair strands (never hardcoded +/-0.68),
+    # and gated by real local hair-edge gradient so smooth bare forehead skin gets strictly 0.0 modification.
+    wisp_max_d = min(5.0, edge_depth * 0.72)
+    wisp_norm = dist_out / max(1.8, wisp_max_d)
+    gx_l = cv2.Sobel(l_ch, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy_l = cv2.Sobel(l_ch, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    local_hair_grad = cv2.GaussianBlur(
+        np.hypot(gx_l, gy_l).astype(np.float32),
+        (0, 0),
+        max(1.2, wisp_max_d * 0.55),
+    )
+    hair_grad_gate = smoothstep(local_hair_grad, 2.0, 6.0)
+
     wisp_decay = (
-        np.exp(-4.0 * np.clip(dist_norm, 0.0, 2.0)).astype(np.float32)
-        * (1.0 - smoothstep(dist_norm, 0.42, 0.72))
+        np.exp(-3.4 * np.clip(wisp_norm, 0.0, 2.0)).astype(np.float32)
+        * (1.0 - smoothstep(wisp_norm, 0.48, 0.96))
         * (dist_out > 0.0).astype(np.float32)
         * density_gate
+        * hair_grad_gate
         * m_zone
         * skin_fence
         * scalp_pale
     )
     sparse_wisp_map = np.zeros((rh, rw), dtype=np.float32)
-    base_face_ang = float(np.arctan2(float(right_axis[1]), float(right_axis[0])))
-    # Process left and right temple wisps independently in tight bounding boxes aligned to each side's hair sweep.
-    for side_idx, side_cond, tilt in (
-        (0, x_rel < 0.0, -0.68),   # image-left temple sweeps downward-left along hairline
-        (1, x_rel >= 0.0, 0.68),   # image-right temple sweeps downward-right along hairline
+    base_down_ang = float(np.arctan2(float(down_axis[1]), float(down_axis[0])))
+    # Measure true local hair-strand tangent angle independently per temple side from real hairline border pixels.
+    for side_idx, side_cond in (
+        (0, x_rel < 0.0),
+        (1, x_rel >= 0.0),
     ):
         side_active = (wisp_decay > 0.02) & side_cond
         if int(np.count_nonzero(side_active)) < 12:
@@ -377,13 +518,23 @@ def _apply_hairline_fluff_fill(
         sy, sx = np.nonzero(side_active)
         sy0, sy1 = max(0, int(sy.min()) - 4), min(rh, int(sy.max()) + 5)
         sx0, sx1 = max(0, int(sx.min()) - 4), min(rw, int(sx.max()) + 5)
+        border_sample = (
+            (dist_out[sy0:sy1, sx0:sx1] <= max(4.0, edge_depth))
+            & (local_hair_grad[sy0:sy1, sx0:sx1] >= 3.0)
+            & side_cond[sy0:sy1, sx0:sx1]
+        )
+        flow_ang = _estimate_local_hair_tangent_angle(
+            l_ch[sy0:sy1, sx0:sx1],
+            border_sample,
+            base_down_ang,
+        )
         side_wisps = _sparse_unidirectional_wisps(
             (sy1 - sy0, sx1 - sx0),
-            base_face_ang + tilt,
-            sigma_along=max(2.4, band_depth * 0.24),
-            sigma_perp=max(0.55, face_width * 0.0012),
+            flow_ang,
+            sigma_along=max(1.8, min(3.8, wisp_max_d * 0.72)),
+            sigma_perp=max(0.50, min(0.80, face_width * 0.00075)),
             seed=20261210 + side_idx * 131,
-            z_threshold=1.02,
+            z_threshold=1.08,
         )
         sparse_wisp_map[sy0:sy1, sx0:sx1] = np.where(
             side_cond[sy0:sy1, sx0:sx1],
@@ -392,11 +543,11 @@ def _apply_hairline_fluff_fill(
         )
 
     wisp_alpha = np.clip(
-        wisp_decay * sparse_wisp_map * np.float32(0.32 * s * contrast_scale),
+        wisp_decay * sparse_wisp_map * np.float32(0.24 * s * contrast_scale),
         0.0,
-        0.34,
+        0.26,
     )
-    total_alpha = np.clip(core_alpha + wisp_alpha * (1.0 - core_alpha), 0.0, 0.66)
+    total_alpha = np.clip(core_alpha + wisp_alpha * (1.0 - core_alpha), 0.0, 0.52)
 
     if protect_mask is not None and protect_mask.shape == (h, w):
         p_sub = np.clip(protect_mask[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
@@ -417,10 +568,10 @@ def _apply_hairline_fluff_fill(
 
     delta_l_core = np.minimum(0.0, target_l - l_low) * core_alpha
     # Strictly one-sided dark wisp shading (never positive/brightening -> zero light-dark ripple waves).
-    delta_l_wisp = np.minimum(0.0, target_l - 3.0 - (l_low + delta_l_core)) * (wisp_alpha * 0.65)
+    delta_l_wisp = np.minimum(0.0, target_l - 2.5 - (l_low + delta_l_core)) * (wisp_alpha * 0.60)
     l_out = np.clip(l_low + delta_l_core + delta_l_wisp + l_high, 0.0, 100.0)
-    a_out = a_ch + (target_a - a_ch) * (total_alpha * 0.72)
-    b_out = b_ch + (target_b - b_ch) * (total_alpha * 0.72)
+    a_out = a_ch + (target_a - a_ch) * (total_alpha * 0.68)
+    b_out = b_ch + (target_b - b_ch) * (total_alpha * 0.68)
 
     converted = lab_to_rgb(np.stack((l_out, a_out, b_out), axis=-1))
     out = image.copy()
