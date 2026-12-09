@@ -45,6 +45,8 @@ export interface RetouchStrengths {
   skin_tone_unify: number;
   body_skin_tone: number;
   blemish_removal: number;
+  freckle_reduction?: number;
+  mole_removal?: number;
   shine_removal: number;
   eyeglass_glare_removal?: number;
   eye_bag_removal: number;
@@ -60,7 +62,10 @@ export interface RetouchStrengths {
   shadow_lift: number;
   preserve_texture: number;
   eye_white: number;
+  eye_redness_removal?: number;
   teeth_whitening: number;
+  teeth_neatness?: number;
+  gummy_smile_reduce?: number;
   lip_color: number;
   eyebrow_detail: number;
   eye_size: number;
@@ -77,6 +82,9 @@ export interface RetouchStrengths {
   hair_shine?: number;
   hair_volume?: number;
   eye_distance?: number;
+  eye_symmetry?: number;
+  brow_symmetry?: number;
+  head_tilt_correct?: number;
   lipstick?: number;
   lipstick_shade?: LipstickShade;
   lipstick_finish?: LipstickFinish;
@@ -96,6 +104,11 @@ export interface RetouchStrengths {
   hip_width: number;
   leg_slim: number;
   leg_length: number;
+  swan_neck?: number;
+  trapezius_slim?: number;
+  accessory_breast_removal?: number;
+  shoulder_balance?: number;
+  full_body_height?: number;
   allow_liquify: boolean;
   allow_face_reshape: boolean;
   allow_body_reshape: boolean;
@@ -210,6 +223,14 @@ export interface BackdropSettings {
   edge_match_strength: number;
 }
 
+export type CatchlightStyle = "natural" | "crescent" | "octabox" | "ring" | "window" | "dual_dot";
+
+export type FacialDetailModuleKey =
+  | "flyaway_removal"
+  | "outer_flyaway_removal"
+  | "teeth_whitening"
+  | "catchlight";
+
 export interface FacialDetailModule {
   enabled: boolean;
   strength: number;
@@ -220,6 +241,7 @@ export interface FacialDetailSettings {
   outer_flyaway_removal: FacialDetailModule;
   teeth_whitening: FacialDetailModule;
   catchlight: FacialDetailModule;
+  catchlight_style?: CatchlightStyle;
 }
 
 export interface Framing {
@@ -417,6 +439,8 @@ export interface FaceRetouchOverrides {
   skin_tone_unify?: number;
   body_skin_tone?: number;
   blemish_removal?: number;
+  freckle_reduction?: number;
+  mole_removal?: number;
   shine_removal?: number;
   eyeglass_glare_removal?: number;
   eye_bag_removal?: number;
@@ -429,7 +453,10 @@ export interface FaceRetouchOverrides {
   dodge_burn?: number;
   preserve_texture?: number;
   eye_white?: number;
+  eye_redness_removal?: number;
   teeth_whitening?: number;
+  teeth_neatness?: number;
+  gummy_smile_reduce?: number;
   lip_color?: number;
   eyebrow_detail?: number;
   eye_size?: number;
@@ -446,6 +473,9 @@ export interface FaceRetouchOverrides {
   hair_shine?: number;
   hair_volume?: number;
   eye_distance?: number;
+  eye_symmetry?: number;
+  brow_symmetry?: number;
+  head_tilt_correct?: number;
   lipstick?: number;
   lipstick_shade?: LipstickShade;
   lipstick_finish?: LipstickFinish;
@@ -465,6 +495,11 @@ export interface FaceRetouchOverrides {
   hip_width?: number;
   leg_slim?: number;
   leg_length?: number;
+  swan_neck?: number;
+  trapezius_slim?: number;
+  accessory_breast_removal?: number;
+  shoulder_balance?: number;
+  full_body_height?: number;
   subject_role_override?: SubjectRoleOverride;
 }
 

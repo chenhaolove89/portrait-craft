@@ -116,8 +116,11 @@ def _clothing_dewrinkle_requested(preset: PresetConfig) -> bool:
 
 
 def _underarm_cleanup_requested(preset: PresetConfig) -> bool:
-    return bool(preset.strengths.underarm_cleanup) or any(
-        edit.overrides.underarm_cleanup for edit in preset.face_edits
+    return bool(
+        preset.strengths.underarm_cleanup or preset.strengths.accessory_breast_removal
+    ) or any(
+        edit.overrides.underarm_cleanup or edit.overrides.accessory_breast_removal
+        for edit in preset.face_edits
     )
 
 

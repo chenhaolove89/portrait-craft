@@ -9,6 +9,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import FaceRetouchOverrides, RetouchStrengths
+from portrait_craft.retouch.body_pro import (
+    accumulate_pro_body_warps,
+    apply_accessory_breast_cleanup,
+)
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
 from portrait_craft.retouch.pose import LEFT_ARM, LEFT_LEG, RIGHT_ARM, RIGHT_LEG, BodyPose
 from portrait_craft.retouch.skin import smooth_skin
@@ -32,6 +36,11 @@ def body_geometry_strength(strengths: RetouchStrengths) -> float:
         abs(strengths.hip_width),
         strengths.leg_slim,
         abs(strengths.leg_length),
+        strengths.swan_neck,
+        strengths.trapezius_slim,
+        strengths.accessory_breast_removal,
+        strengths.shoulder_balance,
+        strengths.full_body_height,
     )
 
 
@@ -40,6 +49,7 @@ def body_processing_requested(strengths: RetouchStrengths) -> bool:
         strengths.body_skin_smoothing > 0
         or strengths.body_skin_evenness > 0
         or strengths.underarm_cleanup > 0
+        or strengths.accessory_breast_removal > 0
         or (strengths.allow_body_reshape and body_geometry_strength(strengths) > 0)
     )
 
@@ -604,6 +614,8 @@ def build_body_geometry_warp(
         if leg and strengths.leg_length != 0:
             warp.lengthen_leg(points, strengths.leg_length)
 
+    accumulate_pro_body_warps(warp, shape, pose, strengths)
+
     height, width = shape[:2]
     base_x, base_y = np.meshgrid(
         np.arange(width, dtype=np.float32),
@@ -798,7 +810,12 @@ def apply_body_retouch(
                 output, underarm_changed = apply_underarm_cleanup(
                     output, pose, strengths.underarm_cleanup, face, clothing_matte=clothing_matte,
                 )
-            skin_poses += int(skin_changed or underarm_changed)
+            acc_changed = False
+            if strengths.accessory_breast_removal > 0:
+                output, acc_changed = apply_accessory_breast_cleanup(
+                    output, pose, strengths.accessory_breast_removal, face, clothing_matte=clothing_matte,
+                )
+            skin_poses += int(skin_changed or underarm_changed or acc_changed)
 
     if geometry_allowed:
         for pose, _face, strengths in resolved_plans:

@@ -4,6 +4,7 @@ import {
   BODY_DEPENDENT_PORTRAIT_FIELDS,
   BODY_RESHAPE_SPECS,
   BLUSH_SHADE_OPTIONS,
+  CATCHLIGHT_STYLE_OPTIONS,
   CHILD_SAFE_MAX_BY_FIELD,
   FACE_RESHAPE_SPECS,
   FACIAL_DETAILS,
@@ -20,11 +21,12 @@ import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../
 import { OpticalSlider } from "../OpticalSlider";
 import type {
   BlushShade,
+  CatchlightStyle,
   FaceDiagnostic,
   FaceRegion,
   FaceRetouchOverrides,
   FacialDetailModule,
-  FacialDetailSettings,
+  FacialDetailModuleKey,
   LipstickFinish,
   LipstickShade,
   SubjectRoleOverride,
@@ -112,7 +114,7 @@ export function PortraitRetouchSections({
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
 
-  const updateFacial = (field: keyof FacialDetailSettings, partial: Partial<FacialDetailModule>) =>
+  const updateFacial = (field: FacialDetailModuleKey, partial: Partial<FacialDetailModule>) =>
     onChange({
       ...recipe,
       adjustments: {
@@ -123,6 +125,19 @@ export function PortraitRetouchSections({
         },
       },
     }, "Portrait details");
+
+  const currentCatchlightStyle: CatchlightStyle = settings.facial_details.catchlight_style ?? "natural";
+  const updateCatchlightStyle = (style: CatchlightStyle, label: string) =>
+    onChange({
+      ...recipe,
+      adjustments: {
+        ...settings,
+        facial_details: {
+          ...settings.facial_details,
+          catchlight_style: style,
+        },
+      },
+    }, `眼神光形态：${label}`);
 
   const currentFaceEdit = selectedFace === null
     ? undefined
@@ -387,6 +402,24 @@ export function PortraitRetouchSections({
                   disabled={!settings.facial_details[field].enabled}
                   onChange={(value) => updateFacial(field, { strength: value })}
                 />
+                {field === "catchlight" && settings.facial_details.catchlight.enabled && (
+                  <div className="makeup-shade-row" role="group" aria-label="眼神光形态">
+                    <span className="makeup-shade-label">眼神光形态</span>
+                    <div className="makeup-shade-chips">
+                      {CATCHLIGHT_STYLE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`makeup-shade-chip ${currentCatchlightStyle === opt.id ? "active" : ""}`}
+                          aria-pressed={currentCatchlightStyle === opt.id}
+                          onClick={() => updateCatchlightStyle(opt.id, opt.label)}
+                        >
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
           </div>

@@ -15,6 +15,11 @@ from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
 from portrait_craft.retouch.face import EYE_REGIONS, FACE_OVAL, Landmarks, RGBImage
+from portrait_craft.retouch.face_symmetry import (
+    apply_eye_and_brow_symmetry_warp,
+    apply_head_tilt_warp,
+    compute_3d_yaw_near_far_boost,
+)
 from portrait_craft.retouch.tonal_math import smoothstep
 
 LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
@@ -63,6 +68,9 @@ def face_geometry_strength(strengths: RetouchStrengths) -> float:
         abs(strengths.eye_distance),
         strengths.double_chin_removal * 0.55,
         strengths.hair_volume * 0.65,
+        strengths.eye_symmetry,
+        strengths.brow_symmetry,
+        strengths.head_tilt_correct,
     )
 
 
@@ -617,6 +625,26 @@ def accumulate_face_reshape_displacement(
                 shift_x=direction * shift_px,
             )
 
+    # 3b. Eye & eyebrow symmetry calibration (yaw-compensated aperture & roll-aligned brow leveling)
+    if strengths.eye_symmetry > 0 or strengths.brow_symmetry > 0:
+        local_affected = apply_eye_and_brow_symmetry_warp(
+            map_x,
+            map_y,
+            local_affected,
+            shifted_landmarks=shifted_landmarks,
+            eye_infos=eye_infos,
+            left_brow_points=LEFT_BROW_POINTS,
+            right_brow_points=RIGHT_BROW_POINTS,
+            right_axis=right_axis,
+            down_axis=down_axis,
+            face_h_axis=face_h_axis,
+            left_yaw_ratio=left_yaw_ratio,
+            right_yaw_ratio=right_yaw_ratio,
+            strengths=strengths,
+            scale_region_fn=_scale_region,
+            translate_flat_top_fn=_translate_region_flat_top,
+        )
+
     # 4. Nose width
     if strengths.nose_width != 0:
         nose_center_x = float((shifted_landmarks[98, 0] + shifted_landmarks[327, 0]) / 2.0)
@@ -732,6 +760,10 @@ def accumulate_face_reshape_displacement(
                 right_w_1d, v_samples, face_w_axis, strengths.smooth_face_contour, right_safety, v_start=v_contour_start,
             )
 
+        yaw_boost_l, yaw_boost_r = compute_3d_yaw_near_far_boost(
+            left_safety, right_safety, left_yaw_ratio, right_yaw_ratio,
+        )
+
         # 7b. Cheekbone slim (softly tapers zygomatic arches below eye corners along actual contour edge)
         if strengths.cheekbone_slim > 0:
             s_cheek = float(np.clip(strengths.cheekbone_slim, 0.0, 1.0))
@@ -742,8 +774,8 @@ def accumulate_face_reshape_displacement(
             v_cheek = smoothstep(v_samples, c_top, c_mid) * (
                 1.0 - smoothstep(v_samples, max(c_mid + 0.03, c_bot - 0.08), c_bot)
             )
-            cheek_l_1d = left_w_1d * (0.095 * s_cheek * left_safety) * v_cheek
-            cheek_r_1d = right_w_1d * (0.095 * s_cheek * right_safety) * v_cheek
+            cheek_l_1d = left_w_1d * (0.095 * s_cheek * left_safety * yaw_boost_l) * v_cheek
+            cheek_r_1d = right_w_1d * (0.095 * s_cheek * right_safety * yaw_boost_r) * v_cheek
 
         # 7c. Jaw slim (tapers lower cheek, jaw angle & chin sides cleanly without touching forehead or far profile)
         if strengths.jaw_slim > 0:
@@ -754,8 +786,8 @@ def accumulate_face_reshape_displacement(
             v_jaw = smoothstep(v_samples, j_start, max(j_start + 0.04, j_mid)) * (
                 1.0 - smoothstep(v_samples, max(j_mid + 0.04, 0.91), 0.995)
             )
-            jaw_l_1d = left_w_1d * (0.125 * s_jaw * left_safety) * v_jaw
-            jaw_r_1d = right_w_1d * (0.125 * s_jaw * right_safety) * v_jaw
+            jaw_l_1d = left_w_1d * (0.125 * s_jaw * left_safety * yaw_boost_l) * v_jaw
+            jaw_r_1d = right_w_1d * (0.125 * s_jaw * right_safety * yaw_boost_r) * v_jaw
 
         # Soft-blend contour controls (dominant max + gentle synergy) and cap total push so
         # combining sliders produces a graceful oval without over-pinching or hair-wave folds.
@@ -907,6 +939,22 @@ def accumulate_face_reshape_displacement(
         # Lifting crown hair upward => inverse warp samples from lower crown (+lift_y).
         map_y += weight * lift_y
         local_affected = np.maximum(local_affected, weight)
+
+    # 13. Mild head-tilt roll straightening around neck-base pivot
+    if strengths.head_tilt_correct > 0:
+        local_affected = apply_head_tilt_warp(
+            map_x,
+            map_y,
+            local_affected,
+            eye_centers=eye_centers,
+            center_x=center_x,
+            center_y=center_y,
+            chin_x=float(shifted_landmarks[152, 0]),
+            chin_y=chin_y,
+            face_width=face_width,
+            face_height=face_height,
+            strength=strengths.head_tilt_correct,
+        )
 
     base_x, base_y = np.meshgrid(
         np.arange(width, dtype=np.float32),

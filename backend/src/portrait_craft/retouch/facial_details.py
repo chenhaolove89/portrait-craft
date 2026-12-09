@@ -14,8 +14,10 @@ from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_RIGHT_IRIS,
 )
 
+from portrait_craft.core.edit_settings import CatchlightStyle
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, Landmarks, Mask, RGBImage
 from portrait_craft.retouch.inpaint import texture_preserving_inpaint
+from portrait_craft.retouch.oral_and_eyes import build_catchlight_style_boost
 from portrait_craft.retouch.skin_sculpt import effective_face_width
 from portrait_craft.retouch.tonal_math import rgb_to_lab
 
@@ -674,8 +676,9 @@ def enhance_catchlights(
     *,
     enabled: bool,
     strength: float,
+    style: CatchlightStyle = "natural",
 ) -> FacialDetailResult:
-    """Four-layer optical eye brightening inside visible iris regions (specular, crescent glow, limbal ring, clarity)."""
+    """Four-layer optical eye brightening with optional multi-shape synthetic catchlight patterns."""
     if not enabled or strength <= 0:
         return _empty_result(image)
     specifications = (
@@ -740,8 +743,14 @@ def enhance_catchlights(
             1.0,
         )
         catch_lift = (24.0 + 1.55 * np.minimum(pos_detail, 18.0)) * spec_gate * s * dim_iris_boost
+        if style != "natural":
+            style_pattern = build_catchlight_style_boost(dx_n, dy_n, r_norm, style)
+            style_lift = (44.0 + 20.0 * (1.0 - np.clip(l_sub / 90.0, 0.0, 1.0))) * style_pattern * s
+            catch_lift = np.maximum(catch_lift, style_lift)
+            spec_gate = np.maximum(spec_gate, style_pattern * 0.92)
         # Keep existing specular highlight strictly non-decreasing with a crystalline (non-clipped) ceiling.
-        catch_lift = np.minimum(catch_lift, np.maximum(0.0, 91.5 - l_sub))
+        ceiling = 92.5 if style != "natural" else 91.5
+        catch_lift = np.minimum(catch_lift, np.maximum(0.0, ceiling - l_sub))
 
         # 2) Crescent iris clarity: luminous amber-glass refraction across lower mid-iris ring.
         mid_ring = smoothstep(r_norm, 0.24, 0.42) * (1.0 - smoothstep(r_norm, 0.72, 0.90))

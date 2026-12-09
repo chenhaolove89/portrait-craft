@@ -74,6 +74,8 @@ class RetouchStrengths(BaseModel):
     skin_tone_unify: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_tone: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     blemish_removal: float = Field(default=0.45, ge=0.0, le=1.0)
+    freckle_reduction: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    mole_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     shine_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     eyeglass_glare_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     eye_bag_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -89,7 +91,10 @@ class RetouchStrengths(BaseModel):
     shadow_lift: float = Field(default=0.20, ge=0.0, le=1.0)
     preserve_texture: float = Field(default=0.88, ge=0.0, le=1.0)
     eye_white: float = Field(default=0.0, ge=0.0, le=1.0)
+    eye_redness_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     teeth_whitening: float = Field(default=0.0, ge=0.0, le=1.0)
+    teeth_neatness: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    gummy_smile_reduce: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     lip_color: float = Field(default=0.0, ge=0.0, le=1.0)
     eyebrow_detail: float = Field(default=0.0, ge=0.0, le=1.0)
     eye_size: float = Field(default=0.0, ge=-1.0, le=1.0)
@@ -106,6 +111,9 @@ class RetouchStrengths(BaseModel):
     hair_shine: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     hair_volume: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     eye_distance: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    eye_symmetry: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    brow_symmetry: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    head_tilt_correct: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick_shade: LipstickShade = "bean_paste"
     lipstick_finish: LipstickFinish = "satin"
@@ -125,6 +133,11 @@ class RetouchStrengths(BaseModel):
     hip_width: float = Field(default=0.0, ge=-1.0, le=1.0)
     leg_slim: float = Field(default=0.0, ge=0.0, le=1.0)
     leg_length: float = Field(default=0.0, ge=-1.0, le=1.0)
+    swan_neck: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    trapezius_slim: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    accessory_breast_removal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    shoulder_balance: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    full_body_height: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     allow_liquify: bool = Field(default=False)
     allow_face_reshape: bool = Field(default=False)
     allow_body_reshape: bool = Field(default=False)
@@ -140,6 +153,8 @@ class FaceRetouchOverrides(BaseModel):
     skin_tone_unify: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_tone: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     blemish_removal: float | None = Field(default=None, ge=0.0, le=1.0)
+    freckle_reduction: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    mole_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     shine_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     eyeglass_glare_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     eye_bag_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
@@ -152,7 +167,10 @@ class FaceRetouchOverrides(BaseModel):
     dodge_burn: float | None = Field(default=None, ge=0.0, le=1.0)
     preserve_texture: float | None = Field(default=None, ge=0.0, le=1.0)
     eye_white: float | None = Field(default=None, ge=0.0, le=1.0)
+    eye_redness_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     teeth_whitening: float | None = Field(default=None, ge=0.0, le=1.0)
+    teeth_neatness: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    gummy_smile_reduce: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     lip_color: float | None = Field(default=None, ge=0.0, le=1.0)
     eyebrow_detail: float | None = Field(default=None, ge=0.0, le=1.0)
     eye_size: float | None = Field(default=None, ge=-1.0, le=1.0)
@@ -169,6 +187,9 @@ class FaceRetouchOverrides(BaseModel):
     hair_shine: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     hair_volume: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     eye_distance: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    eye_symmetry: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    brow_symmetry: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    head_tilt_correct: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick_shade: LipstickShade | None = None
     lipstick_finish: LipstickFinish | None = None
@@ -188,6 +209,11 @@ class FaceRetouchOverrides(BaseModel):
     hip_width: float | None = Field(default=None, ge=-1.0, le=1.0)
     leg_slim: float | None = Field(default=None, ge=0.0, le=1.0)
     leg_length: float | None = Field(default=None, ge=-1.0, le=1.0)
+    swan_neck: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    trapezius_slim: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    accessory_breast_removal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    shoulder_balance: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    full_body_height: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     subject_role_override: SubjectRoleOverride | None = None
 
     def strength_updates(self) -> dict[str, Any]:
@@ -241,6 +267,9 @@ FACE_GEOMETRY_FIELDS: tuple[str, ...] = (
     "hair_volume",
     "double_chin_removal",
     "eye_distance",
+    "eye_symmetry",
+    "brow_symmetry",
+    "head_tilt_correct",
 )
 BODY_GEOMETRY_FIELDS: tuple[str, ...] = (
     "head_scale",
@@ -250,6 +279,11 @@ BODY_GEOMETRY_FIELDS: tuple[str, ...] = (
     "hip_width",
     "leg_slim",
     "leg_length",
+    "swan_neck",
+    "trapezius_slim",
+    "accessory_breast_removal",
+    "shoulder_balance",
+    "full_body_height",
 )
 ALL_GEOMETRY_STRENGTH_FIELDS: tuple[str, ...] = (
     *FACE_GEOMETRY_FIELDS,

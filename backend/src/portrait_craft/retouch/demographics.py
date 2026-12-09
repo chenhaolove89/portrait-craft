@@ -375,6 +375,7 @@ def adapt_strengths_for_demographics(
         _cap("skin_whitening", 0.18)
         _cap("skin_tone_unify", 0.22)
         _cap("blemish_removal", 0.25)
+        _cap("freckle_reduction", 0.15)
         _cap("eye_bag_removal", 0.14)
         _cap("nasolabial_fold", 0.10)
         _cap("fine_wrinkle_removal", 0.10)
@@ -395,6 +396,16 @@ def adapt_strengths_for_demographics(
             "cheekbone_slim",
             "smooth_face_contour",
             "smile_lift",
+            "eye_symmetry",
+            "brow_symmetry",
+            "head_tilt_correct",
+            "gummy_smile_reduce",
+            "mole_removal",
+            "swan_neck",
+            "trapezius_slim",
+            "accessory_breast_removal",
+            "shoulder_balance",
+            "full_body_height",
         ):
             _cap(zero_field, 0.0)
         if "allow_face_reshape" not in explicit:
@@ -415,6 +426,9 @@ def adapt_strengths_for_demographics(
         _scale("eye_size", 0.25)
         _scale("smile_lift", 0.35)
         _scale("contour", 0.55)
+        _scale("swan_neck", 0.40)
+        _scale("trapezius_slim", 0.40)
+        _scale("accessory_breast_removal", 0.40)
     elif demographics.age_group == "senior":
         # Preserve dignified character lines & authentic mature skin texture.
         _cap("skin_smoothing", 0.26)

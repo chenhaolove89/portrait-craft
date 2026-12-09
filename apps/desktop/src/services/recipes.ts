@@ -1,12 +1,13 @@
 import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
-import { normalizeRetouchStrengths } from "./parameterRegistry";
+import { normalizeRetouchStrengths, VALID_CATCHLIGHT_STYLES } from "./parameterRegistry";
 import type {
   BackdropReplaceMode,
   BackdropSettings,
   BrushStroke,
   CameraCalibrationSettings,
+  CatchlightStyle,
   ColorAdjustments,
   ColorGradingSettings,
   ColorWheelSettings,
@@ -425,6 +426,7 @@ function neutralFacialDetails(): FacialDetailSettings {
     outer_flyaway_removal: { enabled: false, strength: 0.16 },
     teeth_whitening: { enabled: false, strength: 0.16 },
     catchlight: { enabled: false, strength: 0.12 },
+    catchlight_style: "natural",
   };
 }
 
@@ -741,6 +743,11 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       facial_details: {
         ...neutralFacialDetails(),
         ...recipe.adjustments.facial_details,
+        catchlight_style: (VALID_CATCHLIGHT_STYLES as readonly string[]).includes(
+          String(recipe.adjustments.facial_details?.catchlight_style ?? ""),
+        )
+          ? (recipe.adjustments.facial_details!.catchlight_style as CatchlightStyle)
+          : "natural",
       },
       framing: normalizeFraming(recipe.adjustments.framing),
       local_adjustments: normalizeLocalLayers(recipe.adjustments.local_adjustments),

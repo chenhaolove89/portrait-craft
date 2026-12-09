@@ -269,6 +269,9 @@ class FrequencySeparationSettings(BaseModel):
     high_strokes: list[FreqSepHighStroke] = Field(default_factory=list, max_length=128)
 
 
+CatchlightStyle = Literal["natural", "crescent", "octabox", "ring", "window", "dual_dot"]
+
+
 class FacialDetailModule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -287,6 +290,7 @@ class FacialDetailSettings(BaseModel):
     catchlight: FacialDetailModule = Field(
         default_factory=lambda: FacialDetailModule(strength=0.12),
     )
+    catchlight_style: CatchlightStyle = "natural"
 
 
 class Framing(BaseModel):

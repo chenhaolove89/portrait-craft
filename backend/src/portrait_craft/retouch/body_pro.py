@@ -1,0 +1,388 @@
+"""Commercial body sculpting warps (swan neck, trapezius, accessory breast, shoulder balance, height)."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from portrait_craft.core.models import RetouchStrengths
+from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.pose import BodyPose
+from portrait_craft.retouch.skin_sculpt import _fast_gaussian_blur
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+
+def _landmark_if_visible(pose: BodyPose, idx: int, min_vis: float = 0.45) -> NDArray[np.float32] | None:
+    if idx < len(pose.landmarks) and float(pose.landmarks[idx, 2]) >= min_vis:
+        return pose.landmarks[idx, :2].astype(np.float32)
+    return None
+
+
+def _apply_local_shift(
+    warp: Any,
+    center: tuple[float, float],
+    radii: tuple[float, float],
+    *,
+    shift_x: float = 0.0,
+    shift_y: float = 0.0,
+    extra_weight: NDArray[np.float32] | None = None,
+) -> None:
+    """Apply a smooth bounded forward displacement (shift_x, shift_y) via inverse remap coordinates."""
+    roi = warp._roi(center, radii)
+    if roi is None:
+        return
+    rows, cols, x, y = roi
+    dx = (x - center[0]) / max(2.0, radii[0])
+    dy = (y - center[1]) / max(2.0, radii[1])
+    r2 = dx * dx + dy * dy
+    weight = (np.clip(1.0 - r2, 0.0, 1.0) ** 2) * warp.person_weight[rows, cols]
+    if extra_weight is not None:
+        ew = extra_weight[rows] if extra_weight.shape[1] == 1 else extra_weight[rows, cols]
+        weight *= ew
+    # Forward shift (+shift_x, +shift_y) => inverse remap samples from (-shift_x, -shift_y)
+    warp.map_x[rows, cols] -= np.float32(shift_x) * weight
+    warp.map_y[rows, cols] -= np.float32(shift_y) * weight
+    warp.affected[rows, cols] = np.maximum(warp.affected[rows, cols], weight)
+
+
+def accumulate_pro_body_warps(
+    warp: Any,
+    shape: tuple[int, ...],
+    pose: BodyPose,
+    strengths: RetouchStrengths,
+) -> None:
+    """Accumulate swan neck, trapezius slim, accessory breast tuck, shoulder balance & height warps."""
+    sh_l = _landmark_if_visible(pose, 11, 0.45)
+    sh_r = _landmark_if_visible(pose, 12, 0.45)
+    hip_l = _landmark_if_visible(pose, 23, 0.45)
+    hip_r = _landmark_if_visible(pose, 24, 0.45)
+    if sh_l is None or sh_r is None:
+        return
+
+    # Sort left/right in image X space so side formulas remain invariant to facing direction
+    if float(sh_l[0]) > float(sh_r[0]):
+        sh_left, sh_right = sh_r, sh_l
+    else:
+        sh_left, sh_right = sh_l, sh_r
+
+    shoulder_center = 0.5 * (sh_left + sh_right)
+    shoulder_width = max(12.0, float(np.linalg.norm(sh_right - sh_left)))
+    if hip_l is not None and hip_r is not None:
+        hip_center = 0.5 * (hip_l + hip_r)
+        torso_height = max(16.0, float(hip_center[1] - shoulder_center[1]))
+    else:
+        hip_center = np.array([shoulder_center[0], shoulder_center[1] + shoulder_width * 1.25], dtype=np.float32)
+        torso_height = shoulder_width * 1.25
+
+    height, width = shape[:2]
+    nose = _landmark_if_visible(pose, 0, 0.45)
+
+    # 1. Swan neck elongation & slenderizing (rigid head lift + gentle neck narrowing)
+    if strengths.swan_neck > 0.0 and nose is not None:
+        s = float(np.clip(strengths.swan_neck, 0.0, 1.0))
+        neck_h = float(shoulder_center[1] - nose[1])
+        if neck_h >= 12.0:
+            neck_cx = float(0.5 * (nose[0] + shoulder_center[0]))
+            neck_cy = float(shoulder_center[1] - neck_h * 0.34)
+            warp.scale(
+                (neck_cx, neck_cy),
+                (shoulder_width * 0.40, neck_h * 0.46),
+                scale_x=1.0 - 0.085 * s,
+                scale_y=1.0,
+            )
+            # Lift head & upper neck upward smoothly while keeping chest/shoulders anchored
+            lift_px = neck_h * 0.075 * s
+            top_head_y = max(0.0, float(nose[1] - neck_h * 0.95))
+            head_center_y = 0.5 * (top_head_y + float(shoulder_center[1]))
+            rad_y = max(16.0, float(shoulder_center[1] - top_head_y) * 0.65)
+            roi = warp._roi((neck_cx, head_center_y), (shoulder_width * 0.85, rad_y))
+            if roi is not None:
+                rows, cols, x, y = roi
+                horiz = 1.0 - smoothstep(np.abs(x - neck_cx) / max(8.0, shoulder_width * 0.52), 0.55, 1.05)
+                # Ramp from 0 below shoulders to 1 across upper neck & head (constant inside head => no face stretch)
+                v_neck = 1.0 - smoothstep(y, float(shoulder_center[1]) - neck_h * 0.45, float(shoulder_center[1]) + neck_h * 0.06)
+                v_top = smoothstep(y, top_head_y - neck_h * 0.25, top_head_y + neck_h * 0.15)
+                w_lift = horiz * v_neck * v_top * warp.person_weight[rows, cols]
+                # Lifting head upward => inverse remap samples from below (+lift_px)
+                warp.map_y[rows, cols] += np.float32(lift_px) * w_lift
+                warp.affected[rows, cols] = np.maximum(warp.affected[rows, cols], w_lift)
+
+    # 2. Trapezius slim (press upper trapezius ridge downward for clean right-angle shoulders)
+    if strengths.trapezius_slim > 0.0:
+        s = float(np.clip(strengths.trapezius_slim, 0.0, 1.0))
+        neck_base = np.array([shoulder_center[0], shoulder_center[1] - shoulder_width * 0.06], dtype=np.float32)
+        press_px = shoulder_width * 0.065 * s
+        for sh_pt in (sh_left, sh_right):
+            trap_pt = neck_base * 0.52 + sh_pt * 0.48
+            trap_center = (float(trap_pt[0]), float(trap_pt[1] - shoulder_width * 0.05))
+            _apply_local_shift(
+                warp,
+                trap_center,
+                (shoulder_width * 0.25, shoulder_width * 0.20),
+                shift_x=0.0,
+                shift_y=press_px,
+            )
+
+    # 3. Accessory breast geometric inward tuck (anterior axillary bulge pulled gently inward)
+    if strengths.accessory_breast_removal > 0.0:
+        s = float(np.clip(strengths.accessory_breast_removal, 0.0, 1.0))
+        push_px = shoulder_width * 0.055 * s
+        for sh_idx, el_idx, hp_idx in ((11, 13, 23), (12, 14, 24)):
+            sh_p = _landmark_if_visible(pose, sh_idx, 0.45)
+            el_p = _landmark_if_visible(pose, el_idx, 0.40)
+            hp_p = _landmark_if_visible(pose, hp_idx, 0.40)
+            if sh_p is None:
+                continue
+            if el_p is not None and float(np.linalg.norm(el_p - sh_p)) >= 6.0:
+                u_arm = (el_p - sh_p) / float(np.linalg.norm(el_p - sh_p))
+            else:
+                u_arm = np.array([0.0, 1.0], dtype=np.float32)
+            if hp_p is not None and float(np.linalg.norm(hp_p - sh_p)) >= 6.0:
+                u_torso = (hp_p - sh_p) / float(np.linalg.norm(hp_p - sh_p))
+            else:
+                u_torso = np.array([0.0, 1.0], dtype=np.float32)
+            bulge_center = sh_p + u_arm * (shoulder_width * 0.11) + u_torso * (shoulder_width * 0.17)
+            inward = shoulder_center - bulge_center
+            inward[1] *= 0.35
+            in_norm = float(np.linalg.norm(inward))
+            if in_norm < 1e-3:
+                continue
+            u_in = inward / in_norm
+            _apply_local_shift(
+                warp,
+                (float(bulge_center[0]), float(bulge_center[1])),
+                (shoulder_width * 0.20, shoulder_width * 0.18),
+                shift_x=float(u_in[0]) * push_px,
+                shift_y=float(u_in[1]) * push_px,
+            )
+
+    # 4. Shoulder balance (auto-level asymmetric shoulders while skipping raised-arm / tilted poses)
+    if strengths.shoulder_balance > 0.0:
+        s = float(np.clip(strengths.shoulder_balance, 0.0, 1.0))
+        el_l = _landmark_if_visible(pose, 13, 0.45)
+        el_r = _landmark_if_visible(pose, 14, 0.45)
+        raised_arm = (
+            (el_l is not None and float(el_l[1]) < float(sh_l[1]) - shoulder_width * 0.05)
+            or (el_r is not None and float(el_r[1]) < float(sh_r[1]) - shoulder_width * 0.05)
+        )
+        dx_sh = max(1.0, float(sh_right[0] - sh_left[0]))
+        dy_sh = float(sh_right[1] - sh_left[1])
+        tilt_deg = abs(math.degrees(math.atan2(dy_sh, dx_sh)))
+        if not raised_arm and 0.6 <= tilt_deg <= 22.0:
+            clamped_dy = float(np.clip(dy_sh, -shoulder_width * 0.14, shoulder_width * 0.14))
+            # Left shoulder moves by +0.5*clamped_dy, right shoulder moves by -0.5*clamped_dy
+            half_shift = 0.5 * clamped_dy * s
+            _apply_local_shift(
+                warp,
+                (float(sh_left[0]), float(sh_left[1])),
+                (shoulder_width * 0.56, torso_height * 0.46),
+                shift_y=half_shift,
+            )
+            _apply_local_shift(
+                warp,
+                (float(sh_right[0]), float(sh_right[1])),
+                (shoulder_width * 0.56, torso_height * 0.46),
+                shift_y=-half_shift,
+            )
+
+    # 5. Background-locked full-body height elongation (head & chest strictly 0% stretched)
+    if strengths.full_body_height > 0.0 and hip_l is not None and hip_r is not None:
+        s = float(np.clip(strengths.full_body_height, 0.0, 1.0))
+        knees = [pt for idx in (25, 26) if (pt := _landmark_if_visible(pose, idx, 0.40)) is not None]
+        ankles = [pt for idx in (27, 28) if (pt := _landmark_if_visible(pose, idx, 0.35)) is not None]
+        if ankles or knees:
+            hip_y = float(hip_center[1])
+            knee_y = float(np.mean([k[1] for k in knees])) if knees else (hip_y + torso_height * 0.72)
+            ankle_y = float(np.max([a[1] for a in ankles])) if ankles else (knee_y + torso_height * 0.68)
+            chest_y = float(shoulder_center[1] + torso_height * 0.28)
+            span_y = ankle_y - float(shoulder_center[1])
+            if span_y >= 40.0 and ankle_y > knee_y > hip_y > chest_y:
+                total_lift = float(np.clip(span_y * 0.075 * s, 0.0, height * 0.09))
+                head_top_y = max(
+                    0.0,
+                    float(nose[1] - shoulder_width * 0.65)
+                    if nose is not None
+                    else float(shoulder_center[1] - shoulder_width * 0.95),
+                )
+                y_knots = np.array(
+                    [
+                        max(0.0, head_top_y - shoulder_width * 0.45),
+                        max(1.0, head_top_y - shoulder_width * 0.12),
+                        chest_y,
+                        hip_y,
+                        knee_y,
+                        ankle_y,
+                        min(float(height), ankle_y + shoulder_width * 0.25),
+                    ],
+                    dtype=np.float32,
+                )
+                # Ensure strictly non-decreasing knots
+                for k_i in range(1, len(y_knots)):
+                    if y_knots[k_i] <= y_knots[k_i - 1]:
+                        y_knots[k_i] = y_knots[k_i - 1] + 1.0
+                # Piecewise lift profile U(y): 48% calves, 34% thighs, 18% waist, 0% chest/head stretch
+                u_vals = np.array(
+                    [
+                        0.0,
+                        total_lift,
+                        total_lift,
+                        total_lift * 0.82,
+                        total_lift * 0.48,
+                        0.0,
+                        0.0,
+                    ],
+                    dtype=np.float32,
+                )
+                body_cx = float(0.5 * (shoulder_center[0] + hip_center[0]))
+                body_half_w = max(shoulder_width * 1.15, float(width) * 0.16)
+                y0 = max(0, int(math.floor(float(y_knots[0]))))
+                y1 = min(height, int(math.ceil(float(y_knots[-1]))) + 1)
+                x0 = max(0, int(math.floor(body_cx - body_half_w)))
+                x1 = min(width, int(math.ceil(body_cx + body_half_w)) + 1)
+                if y1 > y0 and x1 > x0:
+                    ys = np.arange(y0, y1, dtype=np.float32)
+                    xs = np.arange(x0, x1, dtype=np.float32)[None, :]
+                    lift_1d = np.interp(ys, y_knots, u_vals).astype(np.float32)[:, None]
+                    horiz_w = 1.0 - smoothstep(np.abs(xs - body_cx) / max(8.0, body_half_w), 0.72, 1.0)
+                    pw = warp.person_weight[y0:y1, x0:x1]
+                    w_eff = horiz_w * pw
+                    # Upward elongation => inverse remap samples from below (+lift)
+                    warp.map_y[y0:y1, x0:x1] += lift_1d * w_eff
+                    warp.affected[y0:y1, x0:x1] = np.maximum(
+                        warp.affected[y0:y1, x0:x1],
+                        np.clip((lift_1d / max(1.0, total_lift)) * w_eff, 0.0, 1.0),
+                    )
+
+
+def apply_accessory_breast_cleanup(
+    image: RGBImage,
+    pose: BodyPose,
+    strength: float,
+    face: AnalyzedFace | None = None,
+    clothing_matte: NDArray[np.float32] | None = None,
+) -> tuple[RGBImage, bool]:
+    """Soften anterior-axillary accessory breast crease shadows while protecting garments & skin pores."""
+    if strength <= 0.0 or pose.segmentation is None:
+        return image.copy(), False
+    height, width = image.shape[:2]
+    if pose.segmentation.shape[:2] != (height, width):
+        return image.copy(), False
+
+    sh_l = _landmark_if_visible(pose, 11, 0.45)
+    sh_r = _landmark_if_visible(pose, 12, 0.45)
+    if sh_l is None or sh_r is None:
+        return image.copy(), False
+    shoulder_width = max(24.0, float(np.linalg.norm(sh_r - sh_l)))
+
+    crease_raw = np.zeros((height, width), dtype=np.uint8)
+    ring_raw = np.zeros((height, width), dtype=np.uint8)
+    for sh_idx, el_idx, hp_idx in ((11, 13, 23), (12, 14, 24)):
+        sh_p = _landmark_if_visible(pose, sh_idx, 0.45)
+        el_p = _landmark_if_visible(pose, el_idx, 0.40)
+        hp_p = _landmark_if_visible(pose, hp_idx, 0.40)
+        if sh_p is None:
+            continue
+        u_arm = (
+            (el_p - sh_p) / max(1e-4, float(np.linalg.norm(el_p - sh_p)))
+            if el_p is not None and float(np.linalg.norm(el_p - sh_p)) >= 6.0
+            else np.array([0.0, 1.0], dtype=np.float32)
+        )
+        u_torso = (
+            (hp_p - sh_p) / max(1e-4, float(np.linalg.norm(hp_p - sh_p)))
+            if hp_p is not None and float(np.linalg.norm(hp_p - sh_p)) >= 6.0
+            else np.array([0.0, 1.0], dtype=np.float32)
+        )
+        # Anterior chest-axilla junction (slightly medial & lower than deep underarm pit)
+        center = sh_p + u_arm * (shoulder_width * 0.08) + u_torso * (shoulder_width * 0.18)
+        cx, cy = int(round(float(center[0]))), int(round(float(center[1])))
+        cv2.ellipse(
+            crease_raw,
+            (cx, cy),
+            (max(5, round(shoulder_width * 0.17)), max(4, round(shoulder_width * 0.14))),
+            0,
+            0,
+            360,
+            255,
+            -1,
+        )
+        cv2.circle(ring_raw, (cx, cy), max(8, round(shoulder_width * 0.34)), 255, -1)
+
+    if not np.any(crease_raw):
+        return image.copy(), False
+    bx, by, bw, bh = cv2.boundingRect(ring_raw)
+    pad = max(6, round(shoulder_width * 0.10))
+    x0, y0 = max(0, bx - pad), max(0, by - pad)
+    x1, y1 = min(width, bx + bw + pad), min(height, by + bh + pad)
+    if x1 <= x0 or y1 <= y0:
+        return image.copy(), False
+
+    crop = image[y0:y1, x0:x1]
+    matte_crop = smoothstep(pose.segmentation[y0:y1, x0:x1].astype(np.float32), 0.32, 0.80)
+    cloth_excl = (
+        1.0 - smoothstep(clothing_matte[y0:y1, x0:x1].astype(np.float32), 0.25, 0.62)
+        if clothing_matte is not None and clothing_matte.shape[:2] == (height, width)
+        else np.ones(crop.shape[:2], dtype=np.float32)
+    )
+    lab = rgb_to_lab(crop)
+    light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    if face is not None and np.any(face.skin_mask > 210):
+        fx0, fy0, fx1, fy1 = face.bounds
+        fx0, fy0 = max(0, fx0), max(0, fy0)
+        fx1, fy1 = min(width, fx1), min(height, fy1)
+        f_mask = face.skin_mask[fy0:fy1, fx0:fx1] > 210
+        if np.any(f_mask):
+            f_lab = rgb_to_lab(image[fy0:fy1, fx0:fx1])
+            ref_a_f = float(np.median(f_lab[:, :, 1][f_mask]))
+            ref_b_f = float(np.median(f_lab[:, :, 2][f_mask]))
+            skin_chroma = 1.0 - smoothstep(np.hypot(a_ch - ref_a_f, b_ch - ref_b_f), 18.0, 40.0)
+        else:
+            skin_chroma = smoothstep(a_ch, -2.0, 6.0) * smoothstep(b_ch, -1.0, 8.0)
+    else:
+        skin_chroma = smoothstep(a_ch, -2.0, 6.0) * smoothstep(b_ch, -1.0, 8.0)
+
+    skin_gate = matte_crop * cloth_excl * skin_chroma * smoothstep(light, 8.0, 22.0)
+    soft_zone = _fast_gaussian_blur(
+        crease_raw[y0:y1, x0:x1].astype(np.float32) / 255.0,
+        max(2.0, shoulder_width * 0.04),
+    )
+    weight = soft_zone * skin_gate
+    if float(weight.max()) < 0.05:
+        return image.copy(), False
+
+    ring_zone = (ring_raw[y0:y1, x0:x1] > 0) & (crease_raw[y0:y1, x0:x1] == 0) & (skin_gate > 0.45) & (light > 24.0)
+    if int(np.count_nonzero(ring_zone)) < 16:
+        ring_zone = (skin_gate > 0.45) & (light > 24.0)
+    if int(np.count_nonzero(ring_zone)) < 12:
+        return image.copy(), False
+
+    ref_l = float(np.percentile(light[ring_zone], 60))
+    ref_a = float(np.median(a_ch[ring_zone]))
+    ref_b = float(np.median(b_ch[ring_zone]))
+
+    sigma_fine = max(1.0, min(8.0, shoulder_width * 0.008))
+    sigma_mid = max(2.2, min(22.0, shoulder_width * 0.025))
+    l_fine = _fast_gaussian_blur(light, sigma_fine)
+    l_low = _fast_gaussian_blur(l_fine, sigma_mid)
+    l_high = light - l_fine
+
+    s = float(np.clip(strength, 0.0, 1.0))
+    shadow_deficit = np.maximum(0.0, ref_l - l_low)
+    valley_depth = np.maximum(0.0, l_low - l_fine)
+    gate = smoothstep(shadow_deficit + valley_depth * 1.4, 2.0, 14.0) * weight * s
+    l_lift = (np.minimum(shadow_deficit * 0.52, 13.0) + valley_depth * 0.45) * gate
+
+    lab_out = lab.copy()
+    lab_out[:, :, 0] = np.clip(l_fine + l_lift + l_high * (1.0 - 0.12 * gate), 0.0, 100.0)
+    lab_out[:, :, 1] = a_ch + (ref_a - a_ch) * (0.38 * gate)
+    lab_out[:, :, 2] = b_ch + (ref_b - b_ch) * (0.38 * gate)
+
+    converted = lab_to_rgb(lab_out)
+    output = image.copy()
+    active = weight > 0.01
+    output[y0:y1, x0:x1][active] = converted[active]
+    return output, True

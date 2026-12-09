@@ -75,6 +75,7 @@ from portrait_craft.retouch.liquify import (
 )
 from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.makeup import apply_manual_makeup
+from portrait_craft.retouch.oral_and_eyes import refine_oral_details, remove_eye_redness
 from portrait_craft.retouch.portrait_specials import (
     reduce_eye_bags,
     remove_facial_shine,
@@ -129,10 +130,10 @@ def face_crop_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[
 
 
 def face_geometry_bounds(face: AnalyzedFace, image_shape: tuple[int, ...]) -> tuple[int, int, int, int]:
-    """Expanded crop box ensuring wide smooth outer contour falloff never clips."""
+    """Expanded crop box ensuring wide smooth outer contour & head-tilt falloff never clips."""
     x0, y0, x1, y1 = face.bounds
-    pad_x = round((x1 - x0) * 0.34)
-    pad_y = round((y1 - y0) * 0.22)
+    pad_x = round((x1 - x0) * 0.40)
+    pad_y = round((y1 - y0) * 0.32)
     return (
         max(0, x0 - pad_x), max(0, y0 - pad_y),
         min(image_shape[1], x1 + pad_x), min(image_shape[0], y1 + pad_y),
@@ -195,6 +196,8 @@ def _face_cache_key(
         s.skin_whitening,
         s.skin_tone_unify,
         s.blemish_removal,
+        s.freckle_reduction,
+        s.mole_removal,
         s.shine_removal,
         s.eyeglass_glare_removal,
         s.eye_bag_removal,
@@ -209,7 +212,10 @@ def _face_cache_key(
         s.shadow_lift,
         s.preserve_texture,
         s.eye_white,
+        s.eye_redness_removal,
         s.teeth_whitening,
+        s.teeth_neatness,
+        s.gummy_smile_reduce,
         s.lip_color,
         s.eyebrow_detail,
         s.eye_size,
@@ -226,6 +232,9 @@ def _face_cache_key(
         s.hair_shine,
         s.hair_volume,
         s.eye_distance,
+        s.eye_symmetry,
+        s.brow_symmetry,
+        s.head_tilt_correct,
         s.lipstick,
         s.lipstick_shade,
         s.lipstick_finish,
@@ -246,6 +255,7 @@ def _face_cache_key(
         details.teeth_whitening.strength,
         details.catchlight.enabled,
         details.catchlight.strength,
+        details.catchlight_style,
         tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.skin),
         tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.hairline),
         tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.protect),
@@ -730,6 +740,8 @@ class LocalRetouchEngine:
                 working_mask,
                 strength=strengths.blemish_removal,
                 child_safe=preset.child_safe,
+                freckle_reduction=strengths.freckle_reduction * special_limit,
+                mole_removal=0.0 if preset.child_safe else strengths.mole_removal,
                 inpainter=self.inpainter,
             )
             candidate_count += blemishes.candidate_count
@@ -815,6 +827,19 @@ class LocalRetouchEngine:
                     child_safe=preset.child_safe,
                 )
             crop = apply_facial_features(crop, local_landmarks, strengths)
+            if strengths.eye_redness_removal > 0:
+                crop = remove_eye_redness(crop, local_landmarks, strengths.eye_redness_removal)
+            eff_teeth_neat = (
+                min(0.35, strengths.teeth_neatness) if preset.child_safe else strengths.teeth_neatness
+            )
+            eff_gummy = 0.0 if preset.child_safe else strengths.gummy_smile_reduce
+            if eff_teeth_neat > 0 or eff_gummy > 0:
+                crop = refine_oral_details(
+                    crop,
+                    local_landmarks,
+                    teeth_neatness=eff_teeth_neat,
+                    gummy_smile_reduce=eff_gummy,
+                )
             crop = apply_manual_makeup(
                 crop,
                 local_landmarks,
@@ -838,6 +863,7 @@ class LocalRetouchEngine:
                 local_landmarks,
                 enabled=details.catchlight.enabled,
                 strength=details.catchlight.strength,
+                style=details.catchlight_style,
             )
             catchlight_eyes += catchlights.candidates
             crop = catchlights.image
@@ -966,7 +992,7 @@ class LocalRetouchEngine:
             default=0.0,
         )
         blemish_opacity = max(
-            (strengths.blemish_removal for strengths, _ in resolved),
+            (max(strengths.blemish_removal, strengths.freckle_reduction, strengths.mole_removal) for strengths, _ in resolved),
             default=0.0,
         )
         specials_opacity = max(
@@ -990,7 +1016,10 @@ class LocalRetouchEngine:
             (
                 max(
                     strengths.eye_white,
+                    strengths.eye_redness_removal,
                     strengths.teeth_whitening,
+                    strengths.teeth_neatness,
+                    strengths.gummy_smile_reduce,
                     strengths.lip_color,
                     strengths.eyebrow_detail,
                 )
