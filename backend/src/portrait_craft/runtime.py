@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.lightcraft import LightCraftAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
 from portrait_craft.agent.runner import AgentRunner
 from portrait_craft.agent.tools import PortraitTools
 from portrait_craft.compute.base import ComputeRegistry
@@ -47,6 +48,7 @@ class AppContainer:
     tools: PortraitTools
     agent_runner: AgentRunner
     collaboration: CollaborationStore | None = None
+    raw_decoder: RawpyAdapter = field(default_factory=RawpyAdapter)
 
 
 def create_container(
@@ -56,6 +58,7 @@ def create_container(
     photocraft: PhotoCraftAdapter | None = None,
     darktable: DarktableAdapter | None = None,
     lightcraft: LightCraftAdapter | None = None,
+    raw_decoder: RawpyAdapter | None = None,
     local_compute: LocalComputeProvider | None = None,
     cloud_compute: CloudComputeProvider | None = None,
     asset_dir: str | Path | None = None,
@@ -77,12 +80,14 @@ def create_container(
     pc_adapter = photocraft or PhotoCraftAdapter()
     dt_adapter = darktable or DarktableAdapter()
     lc_adapter = lightcraft or LightCraftAdapter()
+    raw_adapter = raw_decoder or RawpyAdapter()
 
     lut_library = LutLibrary(Path(asset_dir) if asset_dir else Path.cwd() / ".portrait-craft" / "luts")
     pipeline = RetouchPipeline(
         compute_registry=registry,
         photocraft=pc_adapter,
         darktable=dt_adapter,
+        raw_decoder=raw_adapter,
         path_guard=guard,
         lut_library=lut_library,
     )
@@ -143,4 +148,5 @@ def create_container(
             Path(collaboration_db), lut_library=lut_library,
             original_store=original_store, max_original_bytes=max_original_bytes,
         ) if collaboration_db else None,
+        raw_decoder=raw_adapter,
     )

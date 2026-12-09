@@ -7,6 +7,7 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -125,6 +126,8 @@ export interface EditWorkbenchProps {
   brushFocusRequest?: number;
   wbEyedropperActive?: boolean;
   onToggleWbEyedropper?: () => void;
+  autoPilotBusy?: boolean;
+  onRunAutoPilot?: () => void;
   cropMode?: boolean;
   onToggleCropMode?: () => void;
   liquifyState?: LiquifyEditorState;
@@ -191,6 +194,8 @@ export function EditWorkbench({
   brushFocusRequest = 0,
   wbEyedropperActive = false,
   onToggleWbEyedropper,
+  autoPilotBusy = false,
+  onRunAutoPilot,
   cropMode = false,
   onToggleCropMode,
   liquifyState = DEFAULT_LIQUIFY_STATE,
@@ -292,6 +297,18 @@ export function EditWorkbench({
             <span className="preset-badge-pill">{activePresetTitle}</span>
           </div>
           <div className="edit-history-actions">
+            {onRunAutoPilot && (
+              <button
+                type="button"
+                className="btn btn-glass btn-xs"
+                disabled={autoPilotBusy}
+                title="AI 智能诊断逆光/曝光/白平衡并自动执行一键初修"
+                onClick={onRunAutoPilot}
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                {autoPilotBusy ? "初修分析中…" : "AI 智能初修"}
+              </button>
+            )}
             <button
               type="button"
               className="icon-tool-btn"
@@ -584,6 +601,8 @@ export function EditWorkbench({
                 previewReady={previewReady}
                 wbEyedropperActive={wbEyedropperActive}
                 onToggleWbEyedropper={onToggleWbEyedropper}
+                autoPilotBusy={autoPilotBusy}
+                onRunAutoPilot={onRunAutoPilot}
                 acceleration={acceleration}
                 onOpenModelCenter={onOpenModelCenter}
                 onChange={onChange}

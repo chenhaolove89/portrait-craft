@@ -1,4 +1,4 @@
-import { Cpu, Pipette } from "lucide-react";
+import { Cpu, Pipette, Sparkles } from "lucide-react";
 import { BACKDROP_SWATCHES } from "../../services/parameterRegistry";
 import type { PortraitRangeSpec } from "../../services/parameterRegistry";
 import {
@@ -64,6 +64,8 @@ export interface DarkroomTonePanelProps {
   previewReady: boolean;
   wbEyedropperActive: boolean;
   onToggleWbEyedropper?: () => void;
+  autoPilotBusy?: boolean;
+  onRunAutoPilot?: () => void;
   acceleration: AccelerationStatus | null;
   onOpenModelCenter?: () => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
@@ -79,6 +81,8 @@ export function DarkroomTonePanel({
   previewReady,
   wbEyedropperActive,
   onToggleWbEyedropper,
+  autoPilotBusy = false,
+  onRunAutoPilot,
   acceleration,
   onOpenModelCenter,
   onChange,
@@ -357,20 +361,36 @@ export function DarkroomTonePanel({
         </>
       )}
       {colorSliders(TONE)}
-      {scope === "color" && onToggleWbEyedropper && (
+      {scope === "color" && (onToggleWbEyedropper || onRunAutoPilot) && (
         <div className="wb-eyedropper-row">
-          <span className="wb-eyedropper-label">白平衡基准</span>
-          <button
-            type="button"
-            className={`btn btn-xs ${wbEyedropperActive ? "btn-accent" : "btn-glass"}`}
-            aria-pressed={wbEyedropperActive}
-            disabled={!previewReady}
-            title="点击画面中的中性灰或白色区域校准色温与色调 (快捷键 I)"
-            onClick={onToggleWbEyedropper}
-          >
-            <Pipette size={12} aria-hidden="true" />
-            {wbEyedropperActive ? "请在画布点选灰/白点…" : "白平衡吸管"}
-          </button>
+          <span className="wb-eyedropper-label">智能影调 / 白平衡</span>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {onRunAutoPilot && (
+              <button
+                type="button"
+                className="btn btn-xs btn-glass"
+                disabled={autoPilotBusy}
+                title="AI 自动分析逆光、曝光与人脸肤色锚定白平衡"
+                onClick={onRunAutoPilot}
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                {autoPilotBusy ? "分析中…" : "AI 智能初修"}
+              </button>
+            )}
+            {onToggleWbEyedropper && (
+              <button
+                type="button"
+                className={`btn btn-xs ${wbEyedropperActive ? "btn-accent" : "btn-glass"}`}
+                aria-pressed={wbEyedropperActive}
+                disabled={!previewReady}
+                title="点击画面中的中性灰或白色区域校准色温与色调 (快捷键 I)"
+                onClick={onToggleWbEyedropper}
+              >
+                <Pipette size={12} aria-hidden="true" />
+                {wbEyedropperActive ? "请在画布点选灰/白点…" : "白平衡吸管"}
+              </button>
+            )}
+          </div>
         </div>
       )}
       {colorSliders(COLOR)}

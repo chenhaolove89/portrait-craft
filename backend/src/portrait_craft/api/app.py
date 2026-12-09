@@ -33,6 +33,7 @@ from portrait_craft.core.models import (
     AgentEvent,
     BatchJobStatus,
     BatchRequest,
+    ColorMatchSettings,
     DeliveryRequest,
     DeliveryVerification,
     EditPreviewRequest,
@@ -79,6 +80,7 @@ from portrait_craft.culling.ai_cull import (
     CullStrategy,
     PhotoCullAnalysis,
 )
+from portrait_craft.retouch.autopilot import AutoPilotResult
 from portrait_craft.runtime import AppContainer, create_container
 
 
@@ -174,6 +176,21 @@ class PrecomputeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input_path: str = Field(min_length=1, max_length=4096)
+
+
+class AutoPilotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_path: str = Field(min_length=1, max_length=4096)
+
+
+class ExportColorMatchLutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    color_match: ColorMatchSettings
+    input_path: str | None = Field(default=None, max_length=4096)
+    name: str | None = Field(default=None, max_length=100)
+    save_to_library: bool = True
 
 
 def _encoded_preview(image: Image.Image) -> str:
@@ -419,6 +436,7 @@ def create_app(
     async def health() -> dict[str, Any]:
         photocraft_info = await deps.photocraft.doctor()
         darktable_info = await deps.darktable.doctor()
+        rawpy_info = await deps.raw_decoder.doctor()
         lightcraft_info = await deps.lightcraft.doctor()
         local_compute = await deps.local_compute.healthcheck()
         cloud_compute = await deps.cloud_compute.healthcheck()
@@ -428,6 +446,7 @@ def create_app(
             "tools": {
                 "photocraft": photocraft_info,
                 "darktable": darktable_info,
+                "rawpy": rawpy_info,
                 "lightcraft": lightcraft_info,
             },
             "compute": {
@@ -652,6 +671,18 @@ def create_app(
             "local_mask_layer_id": request.local_mask_layer_id,
         }
 
+    @api.post("/edit/autopilot", response_model=AutoPilotResult)
+    @api.post("/api/edit/autopilot", response_model=AutoPilotResult)
+    async def edit_autopilot(payload: AutoPilotRequest) -> AutoPilotResult:
+        try:
+            return await deps.pipeline.analyze_autopilot(payload.input_path)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @api.post("/edit/sample-white-balance")
     @api.post("/api/edit/sample-white-balance")
     async def sample_white_balance(request: SampleWhiteBalanceRequest) -> dict[str, Any]:
@@ -709,6 +740,32 @@ def create_app(
                 "color_match": validated_color_match,
             },
         )
+
+    @api.post("/color-match/export-lut")
+    @api.post("/api/color-match/export-lut")
+    async def export_color_match_lut(payload: ExportColorMatchLutRequest) -> dict[str, Any]:
+        try:
+            cube_text, asset = await deps.pipeline.export_color_match_lut(
+                payload.color_match,
+                input_path=payload.input_path,
+                name=payload.name,
+                save_to_library=payload.save_to_library,
+            )
+            suggested_stem = (
+                (payload.name or "").strip()
+                or f"ai_match_{Path(payload.color_match.reference_path).stem}"
+            )
+            return {
+                "filename": f"{suggested_stem}.cube",
+                "cube_content": cube_text,
+                "asset": asset.model_dump(mode="json") if asset is not None else None,
+            }
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.get("/assets/luts", response_model=list[LutAsset])
     async def list_luts() -> list[LutAsset]:

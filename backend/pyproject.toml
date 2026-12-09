@@ -16,6 +16,7 @@ dependencies = [
     "pillow>=11.0.0",
     "pillow-heif>=1.9,<2",
     "pydantic>=2.9.0",
+    "rawpy>=0.24,<1",
     "tifffile>=2024.9",
     "typer>=0.12.5",
     "uvicorn[standard]>=0.32.0",

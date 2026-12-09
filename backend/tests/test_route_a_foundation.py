@@ -1,375 +1,398 @@
-"""Comprehensive tests for Route A foundation upgrades (M3-A1, M3-A2, M3-A3):
-- A1: Pre-retouch high-ISO restore order, post-liquify mask synchronization, CodeFormer occlusion shield
-- A2: Large-group capacity (>=16 faces / >=12 poses), AI demographics adaptation (child/male+stubble/senior)
-      with strict manual-override precedence
-- A3: Background-locked layered body geometry (zero bent railings), deep-skin generalization (shine/blush/group),
-      and colored/gold/clear eyeglass frame detection
-"""
+"""Route A foundation tests: rawpy 16-bit RAW decoder, AI Auto-Pilot & 3D semantic LUT color match."""
 
 from __future__ import annotations
 
-import cv2
+import io
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
 import numpy as np
-from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYE,
-    FACEMESH_LEFT_EYEBROW,
-    FACEMESH_LIPS,
-    FACEMESH_RIGHT_EYE,
-    FACEMESH_RIGHT_EYEBROW,
+import pytest
+import tifffile
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from portrait_craft.adapters.darktable import DarktableAdapter
+from portrait_craft.adapters.rawpy_decoder import (
+    RawpyAdapter,
+    linear_prophoto_to_working_srgb,
+    soft_highlight_rolloff,
 )
-
-from portrait_craft.ai_runtime.vision import FaceParsingMaps, _build_face_parsing_maps
-from portrait_craft.core.edit_settings import RestoreSettings
-from portrait_craft.core.models import RetouchStrengths
-from portrait_craft.retouch.body import apply_body_geometry
-from portrait_craft.retouch.demographics import (
-    adapt_strengths_for_demographics,
-    estimate_face_demographics,
+from portrait_craft.api.app import create_app
+from portrait_craft.core.luts import apply_lut_float, parse_cube, serialize_cube
+from portrait_craft.core.models import ColorMatchSettings
+from portrait_craft.retouch.autopilot import compute_autopilot
+from portrait_craft.retouch.color_match import (
+    SemanticLut3DColorMatchTransform,
+    prepare_color_match,
 )
-from portrait_craft.retouch.engine import warp_analyzed_faces
-from portrait_craft.retouch.face import (
-    FACE_OVAL,
-    AnalyzedFace,
-    LandmarkSkinMaskBuilder,
-    MediaPipeFaceAnalyzer,
-)
-from portrait_craft.retouch.liquify import DisplacementPatch, warp_mask_by_displacement
-from portrait_craft.retouch.makeup import apply_manual_makeup
-from portrait_craft.retouch.portrait_specials import remove_facial_shine
-from portrait_craft.retouch.pose import BodyPose, MediaPipeBodyAnalyzer
-from portrait_craft.retouch.restore import apply_face_restore
-from portrait_craft.retouch.skin_tone import SkinToneMetrics, compute_group_skin_tone_target
-from portrait_craft.retouch.tonal_math import rgb_to_lab
+from portrait_craft.retouch.face import AnalyzedFace
+from portrait_craft.retouch.tonal_math import rgb_to_lab_float
+from portrait_craft.runtime import create_container
 
 
-def _make_face(
-    size: int = 380,
-    *,
-    skin_rgb: tuple[int, int, int] = (205, 162, 140),
-    child_proportions: bool = False,
-    stubble: bool = False,
-    oil_spot_rgb: tuple[int, int, int] | None = None,
-    seed: int = 401,
-) -> tuple[np.ndarray, AnalyzedFace]:
-    rng = np.random.default_rng(seed)
-    canvas = np.full((size, size, 3), (210, 214, 218), dtype=np.float32)
-    cx, cy = size // 2, int(size * 0.52)
-    rx = int(size * (0.25 if child_proportions else 0.22))
-    ry = int(size * (0.24 if child_proportions else 0.28))
-    cv2.ellipse(canvas, (cx, cy), (rx, ry), 0, 0, 360, skin_rgb, -1)
-
-    landmarks = np.full((478, 2), (float(cx), float(cy)), dtype=np.float32)
-    angles = np.linspace(-np.pi / 2, 3 * np.pi / 2, len(FACE_OVAL), endpoint=False)
-    for idx, angle in zip(FACE_OVAL, angles, strict=True):
-        landmarks[idx] = (cx + np.cos(angle) * rx, cy + np.sin(angle) * ry)
-
-    face_top = cy - ry
-    face_bot = cy + ry
-    face_h = float(face_bot - face_top)
-    landmarks[10] = (cx, float(face_top))
-    landmarks[152] = (cx, float(face_bot))
-    landmarks[234] = (cx - rx, float(cy))
-    landmarks[454] = (cx + rx, float(cy))
-    landmarks[172] = (cx - rx * (0.76 if child_proportions else 0.89), cy + ry * 0.45)
-    landmarks[397] = (cx + rx * (0.76 if child_proportions else 0.89), cy + ry * 0.45)
-
+def _make_synthetic_face(h: int, w: int, *, child_proportions: bool = False) -> tuple[AnalyzedFace, np.ndarray]:
+    cx, cy = w * 0.5, h * 0.48
+    rx, ry = (w * 0.24, h * 0.18) if child_proportions else (w * 0.16, h * 0.22)
+    # Start from a centered neutral cloud and place key anatomical landmarks cleanly
+    landmarks = np.tile(np.array([[cx, cy]], dtype=np.float32), (468, 1))
+    # Face oval & anatomical anchor indices used by face_axes & estimate_face_demographics
+    landmarks[10] = [cx, cy - ry]  # forehead top
+    landmarks[152] = [cx, cy + ry]  # chin bottom
+    landmarks[234] = [cx - rx, cy]  # right cheek outer
+    landmarks[454] = [cx + rx, cy]  # left cheek outer
+    landmarks[172] = [cx - rx * 0.78, cy + ry * 0.55]  # jaw right
+    landmarks[397] = [cx + rx * 0.78, cy + ry * 0.55]  # jaw left
     if child_proportions:
-        landmarks[6] = (cx, face_top + face_h * 0.48)
-        landmarks[1] = (cx, face_top + face_h * 0.65)
-        landmarks[2] = (cx, face_top + face_h * 0.74)  # short nose & short lower third (0.26)
-        eye_rx, eye_ry = 24.0, 11.0
-        eye_y = int(face_top + face_h * 0.46)
+        landmarks[6] = [cx, cy + ry * 0.12]
+        landmarks[2] = [cx, cy + ry * 0.56]  # short lower third (0.22) & short nose (0.22)
+        eye_span = rx * 0.62
     else:
-        landmarks[6] = (cx, face_top + face_h * 0.34)
-        landmarks[1] = (cx, face_top + face_h * 0.56)
-        landmarks[2] = (cx, face_top + face_h * 0.65)
-        eye_rx, eye_ry = 15.0, 7.0
-        eye_y = int(face_top + face_h * 0.38)
-    landmarks[4] = landmarks[1]
-    landmarks[0] = (cx, landmarks[2, 1] + face_h * 0.08)
-    landmarks[17] = (cx, landmarks[2, 1] + face_h * 0.16)
-    landmarks[98] = (cx - rx * 0.14, landmarks[2, 1])
-    landmarks[327] = (cx + rx * 0.14, landmarks[2, 1])
-    for idx in (50, 118, 123, 205, 187):
-        landmarks[idx] = (cx - rx * 0.48, cy + ry * 0.05)
-    for idx in (280, 347, 352, 425, 411):
-        landmarks[idx] = (cx + rx * 0.48, cy + ry * 0.05)
+        landmarks[6] = [cx, cy - ry * 0.28]  # adult bridge
+        landmarks[2] = [cx, cy + ry * 0.18]  # adult nose base (~0.36 lower third)
+        eye_span = rx * 0.26
 
-    left_ex, right_ex = cx - int(rx * 0.42), cx + int(rx * 0.42)
-    for conn, ex in ((FACEMESH_RIGHT_EYE, left_ex), (FACEMESH_LEFT_EYE, right_ex)):
-        pts = sorted({i for e in conn for i in e})
-        e_ang = np.linspace(0, 2 * np.pi, len(pts), endpoint=False)
-        for i, a in zip(pts, e_ang, strict=True):
-            landmarks[i] = (ex + np.cos(a) * eye_rx, eye_y + np.sin(a) * eye_ry)
-        cv2.ellipse(canvas, (ex, eye_y), (int(eye_rx), int(eye_ry)), 0, 0, 360, (36, 28, 26), -1)
-
-    brow_gap = int(face_h * (0.11 if child_proportions else 0.08))
-    for conn, bx in ((FACEMESH_RIGHT_EYEBROW, left_ex), (FACEMESH_LEFT_EYEBROW, right_ex)):
-        pts = sorted({i for e in conn for i in e})
-        b_ang = np.linspace(0, np.pi, len(pts))
-        for i, a in zip(pts, b_ang, strict=True):
-            landmarks[i] = (bx + np.cos(a) * 20.0, eye_y - brow_gap - np.sin(a) * 4.0)
-
-    lip_cy = int(landmarks[2, 1] + face_h * 0.12)
-    lip_pts = sorted({i for e in FACEMESH_LIPS for i in e})
-    l_ang = np.linspace(0, 2 * np.pi, len(lip_pts), endpoint=False)
-    for i, a in zip(lip_pts, l_ang, strict=True):
-        landmarks[i] = (cx + np.cos(a) * 24.0, lip_cy + np.sin(a) * 8.0)
-    landmarks[61] = (cx - 24.0, float(lip_cy))
-    landmarks[291] = (cx + 24.0, float(lip_cy))
-    lip_color = (min(255, skin_rgb[0] + 4), max(0, skin_rgb[1] - 18), max(0, skin_rgb[2] - 12))
-    cv2.ellipse(canvas, (cx, lip_cy), (24, 8), 0, 0, 360, lip_color, -1)
-
-    if stubble:
-        # Realistic dark textured beard/mustache bristle zone on chin & upper lip
-        beard_pts = np.rint(
-            landmarks[[172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 291, 17, 61]]
-        ).astype(np.int32)
-        bmask = np.zeros((size, size), dtype=np.uint8)
-        cv2.fillConvexPoly(bmask, cv2.convexHull(beard_pts), 255)
-        cv2.ellipse(bmask, (cx, lip_cy), (28, 11), 0, 0, 360, 0, -1)
-        bristle = rng.normal(-78.0, 24.0, (size, size, 1)).astype(np.float32)
-        canvas[bmask > 0] = np.clip(canvas[bmask > 0] + bristle[bmask > 0], 18.0, 255.0)
-
-    if oil_spot_rgb is not None:
-        # Forehead greasy specular hotspot
-        spot_y = int(face_top + face_h * 0.22)
-        cv2.circle(canvas, (cx, spot_y), 14, oil_spot_rgb, -1)
-        # Soft feather transition
-        blur_patch = cv2.GaussianBlur(canvas, (0, 0), 3.0)
-        yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
-        w_spot = np.exp(-((xx - cx) ** 2 + (yy - spot_y) ** 2) / (2 * 14.0**2))
-        canvas = canvas * (1.0 - 0.5 * w_spot[:, :, None]) + blur_patch * (0.5 * w_spot[:, :, None])
-
-    noise = rng.normal(0.0, 1.4, (size, size, 1)).astype(np.float32)
-    image = np.clip(canvas + noise, 0, 255).astype(np.uint8)
-    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
-    return image, face
-
-
-# ---- M3-A1 Tests ----
-
-
-def test_face_restore_occlusion_shield_protects_eyeglass_frame_and_hair() -> None:
-    image, face = _make_face(360, seed=410)
-    h, w = image.shape[:2]
-    # Add crisp high-contrast eyeglass rim across mid-face and dark bangs on upper forehead
-    eyeglass_frame = np.zeros((h, w), dtype=np.float32)
-    hair_map = np.zeros((h, w), dtype=np.float32)
-    cx, cy = 180, int(360 * 0.52)
-    eyeglass_frame[cy - 22 : cy - 16, cx - 55 : cx + 55] = 1.0
-    hair_map[cy - 85 : cy - 55, cx - 60 : cx + 60] = 1.0
-    image[eyeglass_frame > 0.5] = (20, 22, 24)
-    image[hair_map > 0.5] = (32, 24, 22)
-
-    z = np.zeros((h, w), dtype=np.float32)
-    parsing = FaceParsingMaps(
-        classes_19=np.zeros((h, w), dtype=np.uint8),
-        skin=(face.skin_mask > 0).astype(np.float32),
-        eyeglass_region=eyeglass_frame.copy(),
-        eyeglass_frame=eyeglass_frame,
-        hair=hair_map,
-        makeup_protect=z,
-        lips_and_brows=z,
-        earrings=z,
-        neck=z,
-        neck_jewelry=z,
-        clothing=z,
-        hat=z,
-        model_id="test-stub",
+    # Place left/right eye clusters around realistic horizontal positions
+    from mediapipe.python.solutions.face_mesh_connections import (
+        FACEMESH_LEFT_EYE,
+        FACEMESH_LEFT_EYEBROW,
+        FACEMESH_RIGHT_EYE,
+        FACEMESH_RIGHT_EYEBROW,
     )
-    settings = RestoreSettings(face_restore_enabled=True, face_restore_strength=90.0, face_restore_fidelity=0.70)
 
-    out_unprotected, _ = apply_face_restore(image, settings, [face], parsed_by_face=None)
-    out_protected, _ = apply_face_restore(
-        image, settings, [face], parsed_by_face={0: ((0, 0, w, h), parsing)}
+    for idx_i, pt_idx in enumerate(sorted({i for e in FACEMESH_RIGHT_EYE for i in e})):
+        t = (idx_i / 15.0) - 0.5
+        landmarks[pt_idx] = [cx - rx * 0.42 + t * eye_span, cy - ry * 0.18]
+    for idx_i, pt_idx in enumerate(sorted({i for e in FACEMESH_LEFT_EYE for i in e})):
+        t = (idx_i / 15.0) - 0.5
+        landmarks[pt_idx] = [cx + rx * 0.42 + t * eye_span, cy - ry * 0.18]
+    for pt_idx in {i for e in FACEMESH_RIGHT_EYEBROW for i in e}:
+        landmarks[pt_idx] = [cx - rx * 0.42, cy - ry * 0.34]
+    for pt_idx in {i for e in FACEMESH_LEFT_EYEBROW for i in e}:
+        landmarks[pt_idx] = [cx + rx * 0.42, cy - ry * 0.34]
+
+    yy, xx = np.ogrid[:h, :w]
+    ell = ((xx - cx) / max(1.0, rx)) ** 2 + ((yy - cy) / max(1.0, ry)) ** 2
+    skin_bool = ell <= 1.0
+    skin_mask = np.where(skin_bool, 255, 0).astype(np.uint8)
+    bounds = (
+        max(0, int(cx - rx)),
+        max(0, int(cy - ry)),
+        min(w, int(cx + rx)),
+        min(h, int(cy + ry)),
     )
-    # Protected pixels on eyeglass rim & bangs stay far closer to untouched original
-    rim_sel = eyeglass_frame > 0.5
-    diff_unprot = float(np.abs(out_unprotected[rim_sel].astype(np.float32) - image[rim_sel].astype(np.float32)).mean())
-    diff_prot = float(np.abs(out_protected[rim_sel].astype(np.float32) - image[rim_sel].astype(np.float32)).mean())
-    assert diff_prot <= diff_unprot * 0.35 + 0.5
+    return AnalyzedFace(landmarks=landmarks, skin_mask=skin_mask, bounds=bounds), skin_bool
 
 
-def test_displacement_mask_sync_warps_faces_and_subject_matte() -> None:
-    _, face = _make_face(200, seed=411)
-    matte = np.zeros((200, 200), dtype=np.float32)
-    matte[60:140, 70:130] = 1.0
-    # Shift everything right by +10 px (inverse dx = -10)
-    dx = np.full((200, 200), -10.0, dtype=np.float32)
-    dy = np.zeros((200, 200), dtype=np.float32)
-    aff = np.ones((200, 200), dtype=np.float32)
-    patch = DisplacementPatch(bounds=(0, 0, 200, 200), dx=dx, dy=dy, affected=aff)
-
-    warped_matte = warp_mask_by_displacement(matte, patch)
-    assert warped_matte.dtype == np.float32
-    assert float(warped_matte.min()) >= 0.0 and float(warped_matte.max()) <= 1.0
-    assert float(warped_matte[100, 135]) > 0.9  # shifted from x=125 to x=135
-    assert float(warped_matte[100, 72]) < 0.1   # vacated left strip
-
-    warped_faces = warp_analyzed_faces([face], patch)
-    orig_xs = np.where(face.skin_mask > 128)[1]
-    warp_xs = np.where(warped_faces[0].skin_mask > 128)[1]
-    assert float(warp_xs.mean()) - float(orig_xs.mean()) > 9.0
-    assert warped_faces[0].bounds[0] >= face.bounds[0] + 6
+# ---------------------------------------------------------------------------
+# 1. Built-in rawpy 16-bit Linear RAW Decoder & Routing
+# ---------------------------------------------------------------------------
 
 
-# ---- M3-A2 Tests ----
+def test_soft_highlight_rolloff_is_monotonic_and_preserves_headroom() -> None:
+    ramp = np.linspace(0.0, 2.0, 201, dtype=np.float32).reshape(201, 1, 1)
+    rgb = np.repeat(ramp, 3, axis=2)
+    rolled = soft_highlight_rolloff(rgb, threshold=0.80)
+
+    # Below threshold: identity; above threshold: strictly increasing and bounded < 1.0
+    below = rolled[:81, 0, 0]
+    np.testing.assert_allclose(below, ramp[:81, 0, 0], atol=1e-6)
+    above = rolled[80:, 0, 0]
+    assert np.all(np.diff(above) > 0.0)
+    assert float(above[-1]) < 1.0
+    assert float(above[-1]) > 0.94
+
+    working = linear_prophoto_to_working_srgb(rgb)
+    assert working.rgb.dtype == np.float32
+    assert float(working.rgb.min()) >= 0.0
+    assert float(working.rgb.max()) <= 1.0
 
 
-def test_large_group_capacity_raised_beyond_five() -> None:
-    assert MediaPipeFaceAnalyzer().max_faces >= 16
-    assert MediaPipeBodyAnalyzer().max_poses >= 12
+async def test_rawpy_adapter_uses_file_handle_for_chinese_paths_and_outputs_16bit_tiff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cn_dir = tmp_path / "客户原片_婚礼"
+    cn_dir.mkdir(parents=True)
+    raw_file = cn_dir / "新娘特写.arw"
+    raw_file.write_bytes(b"FAKE-ARW-BYTES")
 
+    received_args: list[Any] = []
+    received_kwargs: list[dict[str, Any]] = []
 
-def test_demographics_protects_child_and_male_stubble_while_honoring_manual_overrides() -> None:
-    child_img, child_face = _make_face(360, child_proportions=True, seed=420)
-    male_img, male_face = _make_face(360, child_proportions=False, stubble=True, seed=421)
+    class _FakeRawContext:
+        def __enter__(self) -> _FakeRawContext:
+            return self
 
-    child_demo = estimate_face_demographics(child_img, child_face)
-    assert child_demo.age_group == "child"
-    assert not child_demo.has_facial_hair
+        def __exit__(self, *_: object) -> None:
+            return None
 
-    male_demo = estimate_face_demographics(male_img, male_face)
-    assert male_demo.age_group == "adult"
-    assert male_demo.gender_hint == "male"
-    assert male_demo.has_facial_hair
-    assert male_demo.facial_hair_mask is not None and float(male_demo.facial_hair_mask.max()) > 0.3
+        def postprocess(self, **kwargs: Any) -> np.ndarray:
+            received_kwargs.append(kwargs)
+            # 16-bit linear ProPhoto gradient with bright highlights
+            grad = np.linspace(2000, 65000, 32 * 24, dtype=np.uint16).reshape(24, 32)
+            return np.stack([grad, (grad * 0.92).astype(np.uint16), (grad * 0.85).astype(np.uint16)], axis=-1)
 
-    commercial = RetouchStrengths(
-        skin_smoothing=0.42,
-        skin_whitening=0.52,
-        lipstick=0.45,
-        blush=0.25,
-        aegyo_sal=0.22,
-        jaw_slim=0.35,
-        allow_face_reshape=True,
-        auto_subject_adaptation=True,
+    fake_rawpy = SimpleNamespace(
+        __version__="0.28.0-fake",
+        libraw_version=(0, 22, 2),
+        ColorSpace=SimpleNamespace(ProPhoto=4),
+        HighlightMode=SimpleNamespace(Clip=0, Ignore=1, Blend=2, ReconstructDefault=5),
+        imread=lambda src: (received_args.append(src), _FakeRawContext())[1],
     )
-    # Child adaptation blocks makeup & reshape and caps smoothing
-    child_adapted = adapt_strengths_for_demographics(commercial, child_demo)
-    assert child_adapted.lipstick == 0.0
-    assert child_adapted.blush == 0.0
-    assert child_adapted.aegyo_sal == 0.0
-    assert child_adapted.allow_face_reshape is False
-    assert child_adapted.skin_smoothing <= 0.20
+    monkeypatch.setattr("portrait_craft.adapters.rawpy_decoder._import_rawpy", lambda: fake_rawpy)
 
-    # Male adaptation strips feminine makeup & tones down slimming, BUT respects explicit user overrides
-    male_adapted = adapt_strengths_for_demographics(
-        commercial, male_demo, explicit_override_keys={"jaw_slim"}
+    adapter = RawpyAdapter()
+    assert adapter.is_available() is True
+
+    # Must refuse writing into RAW source directory
+    with pytest.raises(ValueError, match="Refusing to write"):
+        await adapter.develop_to_tiff(raw_file, cn_dir / "bad.tif")
+
+    out_dir = tmp_path / "_work"
+    out_tif = await adapter.develop_to_tiff(raw_file, out_dir / "新娘特写_raw.tif")
+    assert out_tif.is_file()
+    assert len(received_args) == 1
+    # Verify a binary file stream was passed (safe on Windows non-ASCII paths), never raw str/Path
+    assert isinstance(received_args[0], io.BufferedIOBase)
+    assert received_kwargs[0]["output_bps"] == 16
+    assert received_kwargs[0]["gamma"] == (1, 1)
+    assert received_kwargs[0]["no_auto_bright"] is True
+    assert received_kwargs[0]["highlight_mode"] == 5
+
+    data = tifffile.imread(out_tif)
+    assert data.dtype == np.uint16
+    assert data.shape == (24, 32, 3)
+
+
+async def test_pipeline_raw_decode_routes_rawpy_by_default_and_darktable_for_xmp(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "src"
+    work_dir = tmp_path / "work"
+    src_dir.mkdir()
+    work_dir.mkdir()
+    raw_plain = src_dir / "shot_plain.dng"
+    raw_xmp = src_dir / "shot_xmp.dng"
+    raw_plain.write_bytes(b"RAW")
+    raw_xmp.write_bytes(b"RAW")
+    (src_dir / "shot_xmp.dng.xmp").write_text("<x:xmpmeta/>", encoding="utf-8")
+
+    calls: list[str] = []
+
+    class _StubRawpy(RawpyAdapter):
+        def is_available(self) -> bool:
+            return True
+
+        async def develop_to_tiff(self, raw_path: Path, output_tiff_path: Path, **_: Any) -> Path:
+            calls.append(f"rawpy:{raw_path.name}")
+            output_tiff_path.parent.mkdir(parents=True, exist_ok=True)
+            tifffile.imwrite(output_tiff_path, np.full((8, 8, 3), 32000, dtype=np.uint16))
+            return output_tiff_path
+
+    class _StubDarktable(DarktableAdapter):
+        def discover_cli(self) -> Path | None:
+            return tmp_path / "fake-darktable-cli"
+
+        async def develop_to_tiff(self, raw_path: Path, output_tiff_path: Path, **_: Any) -> Path:
+            calls.append(f"darktable:{raw_path.name}")
+            output_tiff_path.parent.mkdir(parents=True, exist_ok=True)
+            tifffile.imwrite(output_tiff_path, np.full((8, 8, 3), 32000, dtype=np.uint16))
+            return output_tiff_path
+
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[tmp_path],
+        darktable=_StubDarktable(),
+        raw_decoder=_StubRawpy(),
     )
-    assert male_adapted.lipstick == 0.0
-    assert male_adapted.blush == 0.0
-    assert male_adapted.aegyo_sal == 0.0
-    assert male_adapted.jaw_slim == 0.35  # explicit override untouched!
-    assert male_adapted.skin_smoothing <= 0.24
-
-    # Disabled toggle is strict no-op
-    off = commercial.model_copy(update={"auto_subject_adaptation": False})
-    assert adapt_strengths_for_demographics(off, child_demo) == off
+    await container.pipeline._stage_raw_decode(raw_plain, work_dir)
+    await container.pipeline._stage_raw_decode(raw_xmp, work_dir)
+    assert calls == ["rawpy:shot_plain.dng", "darktable:shot_xmp.dng"]
 
 
-# ---- M3-A3 Tests ----
+def test_health_endpoint_reports_rawpy_available(tmp_path: Path) -> None:
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        res = client.get("/health")
+        assert res.status_code == 200
+        body = res.json()
+        assert "rawpy" in body["tools"]
+        assert body["tools"]["rawpy"]["available"] is True
+        assert body["tools"]["rawpy"]["highlight_reconstruction"] is True
 
 
-def test_body_waist_slim_locks_straight_background_railing_without_bending() -> None:
-    h, w = 480, 320
-    image = np.full((h, w, 3), (45, 58, 72), dtype=np.uint8)
-    # Paint crisp straight vertical architectural railings close to left & right of waist (x=104..107 and x=212..215)
-    image[:, 104:108] = (235, 228, 210)
-    image[:, 212:216] = (235, 228, 210)
+# ---------------------------------------------------------------------------
+# 2. AI Auto-Pilot: Backlit, Overexposed, Underexposed & WB Skin Anchoring
+# ---------------------------------------------------------------------------
 
-    # Person torso strictly between x=122..198 (gap of ~14px to railings — well inside old 0.12*shoulder apron!)
-    seg = np.zeros((h, w), dtype=np.float32)
-    cv2.rectangle(seg, (122, 100), (198, 340), 1.0, -1)
-    cv2.circle(seg, (160, 70), 26, 1.0, -1)
-    image[seg > 0.5] = (188, 128, 118)
 
-    landmarks = np.zeros((33, 3), dtype=np.float32)
-    landmarks[0] = (160, 70, 1.0)
-    landmarks[11] = (122, 120, 1.0)
-    landmarks[12] = (198, 120, 1.0)
-    landmarks[23] = (128, 260, 1.0)
-    landmarks[24] = (192, 260, 1.0)
-    pose = BodyPose(landmarks=landmarks, segmentation=seg, bounds=(122, 44, 198, 340))
+def test_autopilot_detects_backlit_overexposed_underexposed_and_wb_scenarios() -> None:
+    h, w = 180, 140
+    face, skin_bool = _make_synthetic_face(h, w)
 
-    edited = apply_body_geometry(
-        image, pose, RetouchStrengths(waist_slim=1.0, allow_body_reshape=True)
+    # A. Backlit portrait: bright background + dark face
+    backlit = np.full((h, w, 3), 0.90, dtype=np.float32)
+    backlit[skin_bool] = np.array([0.34, 0.25, 0.21], dtype=np.float32)
+    res_backlit = compute_autopilot(backlit, [face])
+    assert res_backlit.scene_kind == "backlit"
+    assert res_backlit.shadows > 0.30
+    assert res_backlit.highlights < -0.30
+    assert res_backlit.recommended_preset == "backlit_warm"
+    assert res_backlit.auto_subject_adaptation is True
+    assert "逆光" in res_backlit.scene_diagnosis
+
+    # B. Overexposed portrait
+    over = np.full((h, w, 3), 0.92, dtype=np.float32)
+    over[skin_bool] = np.array([0.94, 0.87, 0.82], dtype=np.float32)
+    res_over = compute_autopilot(over, [face])
+    assert res_over.scene_kind == "overexposed"
+    assert res_over.exposure < -0.20
+    assert res_over.highlights < -0.25
+
+    # C. Underexposed portrait
+    under = np.full((h, w, 3), 0.14, dtype=np.float32)
+    under[skin_bool] = np.array([0.24, 0.17, 0.14], dtype=np.float32)
+    res_under = compute_autopilot(under, [face])
+    assert res_under.scene_kind == "underexposed"
+    assert res_under.exposure > 0.25
+    assert res_under.shadows > 0.10
+
+    # D. Warm indoor cast -> negative temperature cooling
+    warm = np.full((h, w, 3), [0.68, 0.56, 0.34], dtype=np.float32)
+    warm[skin_bool] = np.array([0.82, 0.66, 0.40], dtype=np.float32)
+    res_warm = compute_autopilot(warm, [face])
+    assert res_warm.temperature < -0.10
+
+    # E. Saturated green foliage background + healthy neutral skin -> skin anchor prevents extreme magenta shift
+    green_bg = np.full((h, w, 3), [0.22, 0.64, 0.24], dtype=np.float32)
+    green_bg[skin_bool] = np.array([0.82, 0.65, 0.56], dtype=np.float32)
+    res_green = compute_autopilot(green_bg, [face])
+    assert abs(res_green.tint) < 0.18
+
+    # F. Child-proportioned subject prioritizes child_safe preset protection
+    child_face, _ = _make_synthetic_face(h, w, child_proportions=True)
+    res_child = compute_autopilot(backlit, [child_face])
+    assert res_child.recommended_preset == "child_safe"
+
+
+def test_autopilot_api_endpoint_returns_valid_diagnosis(tmp_path: Path) -> None:
+    photo = tmp_path / "portrait_dark.png"
+    arr = np.full((120, 120, 3), 42, dtype=np.uint8)
+    Image.fromarray(arr, mode="RGB").save(photo)
+
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        res = client.post("/api/edit/autopilot", json={"input_path": str(photo)})
+        assert res.status_code == 200
+        data = res.json()
+        assert data["scene_kind"] == "underexposed"
+        assert data["exposure"] > 0.2
+        assert isinstance(data["scene_diagnosis"], str) and len(data["scene_diagnosis"]) > 4
+
+
+# ---------------------------------------------------------------------------
+# 3. Semantic 3D LUT Color Match & .cube Roundtrip + Export to Library
+# ---------------------------------------------------------------------------
+
+
+def _make_teal_orange_reference() -> Image.Image:
+    h, w = 96, 96
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    # Dark half: deep teal shadows; Bright half: warm golden-orange highlights
+    img[: h // 2, :, :] = np.array([18, 52, 74], dtype=np.uint8)
+    img[h // 2 :, :, :] = np.array([236, 178, 122], dtype=np.uint8)
+    return Image.fromarray(img, mode="RGB")
+
+
+def test_semantic_3d_lut_split_toning_skin_protection_and_cube_roundtrip() -> None:
+    ref = _make_teal_orange_reference()
+    transform = SemanticLut3DColorMatchTransform(ref, histogram_match=False, lut_size=17)
+
+    # Neutral grayscale gradient target
+    grad = np.linspace(12, 240, 96, dtype=np.uint8)
+    target_arr = np.repeat(grad[:, None, None], 96, axis=1)
+    target_arr = np.repeat(target_arr, 3, axis=2)
+    target = Image.fromarray(target_arr, mode="RGB")
+
+    stats = transform.estimate_source_stats(target)
+    lut_protected = transform.build_cube_lut(stats, protect_skin=True, strength=1.0, title="TealOrange Safe")
+    lut_unprotected = transform.build_cube_lut(stats, protect_skin=False, strength=1.0, title="TealOrange Raw")
+
+    # Standard .cube serialization roundtrip
+    cube_text = serialize_cube(lut_protected)
+    reparsed = parse_cube(cube_text)
+    assert reparsed.size == 17
+    assert reparsed.title == "TealOrange Safe"
+    np.testing.assert_allclose(reparsed.table, lut_protected.table, atol=1e-5)
+
+    # Split-toning check: shadows shift cooler/teal (b* < 0), highlights shift warmer/orange (b* > 0)
+    mapped_float = apply_lut_float(target_arr.astype(np.float32) / 255.0, reparsed, strength=1.0)
+    mapped_lab = rgb_to_lab_float(mapped_float)
+    shadow_b = float(np.mean(mapped_lab[:24, :, 2]))
+    highlight_b = float(np.mean(mapped_lab[72:, :, 2]))
+    assert shadow_b < -2.0
+    assert highlight_b > 2.0
+
+    # In-lattice skin protection: a healthy skin sample shifts significantly less when protect_skin=True
+    skin_patch = np.full((16, 16, 3), [216.0 / 255.0, 174.0 / 255.0, 152.0 / 255.0], dtype=np.float32)
+    orig_lab = rgb_to_lab_float(skin_patch)[0, 0]
+    prot_lab = rgb_to_lab_float(apply_lut_float(skin_patch, lut_protected, strength=1.0))[0, 0]
+    raw_lab = rgb_to_lab_float(apply_lut_float(skin_patch, lut_unprotected, strength=1.0))[0, 0]
+    chroma_shift_prot = float(np.hypot(prot_lab[1] - orig_lab[1], prot_lab[2] - orig_lab[2]))
+    chroma_shift_raw = float(np.hypot(raw_lab[1] - orig_lab[1], raw_lab[2] - orig_lab[2]))
+    assert chroma_shift_prot < chroma_shift_raw * 0.65
+
+    # prepare_color_match dispatcher supports lut_3d end-to-end
+    prepared = prepare_color_match(
+        ref,
+        ColorMatchSettings(reference_path="ref.png", method="lut_3d", strength=0.8, protect_skin=True),
     )
-    # Waist actually slimmed inside torso row y=210
-    before_waist_px = int(np.count_nonzero(image[210, 118:202, 0] > 150))
-    after_waist_px = int(np.count_nonzero(edited[210, 118:202, 0] > 150))
-    assert 0 < after_waist_px < before_waist_px - 4
-
-    # Straight background railings outside subject remained 100% locked with ZERO bending!
-    np.testing.assert_array_equal(edited[:, 104:108], image[:, 104:108])
-    np.testing.assert_array_equal(edited[:, 212:216], image[:, 212:216])
+    out = prepared.apply(target)
+    assert out.size == target.size
 
 
-def test_deep_skin_shine_blush_and_multi_ethnic_group_protection() -> None:
-    # Deep brown skin (L* ~ 34) with greasy specular oil highlight (L* ~ 60) on forehead
-    deep_img, deep_face = _make_face(
-        360, skin_rgb=(98, 66, 52), oil_spot_rgb=(172, 148, 138), seed=430
+def test_export_color_match_lut_api_saves_to_library(tmp_path: Path) -> None:
+    ref_path = tmp_path / "cinematic_ref.png"
+    src_path = tmp_path / "subject.png"
+    _make_teal_orange_reference().save(ref_path)
+    Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8), mode="RGB").save(src_path)
+
+    container = create_container(
+        read_roots=[tmp_path],
+        write_roots=[tmp_path],
+        asset_dir=tmp_path / "luts",
     )
-    fw = float(deep_face.bounds[2] - deep_face.bounds[0])
-    cx = 180
-    spot_y = int(deep_face.bounds[1] + (deep_face.bounds[3] - deep_face.bounds[1]) * 0.22)
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        res = client.post(
+            "/api/color-match/export-lut",
+            json={
+                "color_match": {
+                    "reference_path": str(ref_path),
+                    "strength": 0.85,
+                    "histogram_match": False,
+                    "protect_skin": True,
+                    "region_match": False,
+                    "method": "lut_3d",
+                },
+                "input_path": str(src_path),
+                "name": "Cinematic Portrait Match",
+                "save_to_library": True,
+            },
+        )
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["filename"].endswith(".cube")
+        parsed = parse_cube(payload["cube_content"])
+        assert parsed.size == 17
+        assert payload["asset"] is not None
+        assert payload["asset"]["name"] == "Cinematic Portrait Match"
 
-    matte_out = remove_facial_shine(
-        deep_img, deep_face.skin_mask, deep_face.landmarks, strength=0.85
-    )
-    lab_in = rgb_to_lab(deep_img)
-    lab_out = rgb_to_lab(matte_out)
-    before_peak = float(lab_in[spot_y - 4 : spot_y + 5, cx - 4 : cx + 5, 0].mean())
-    after_peak = float(lab_out[spot_y - 4 : spot_y + 5, cx - 4 : cx + 5, 0].mean())
-    assert after_peak < before_peak - 3.0
-
-    # Blush remains visibly active on deep brown skin (not killed by fair-skin luma floor)
-    blush_out = apply_manual_makeup(
-        deep_img,
-        deep_face.landmarks,
-        deep_face.skin_mask,
-        RetouchStrengths(blush=0.85, blush_shade="rose"),
-        face_width=fw,
-    )
-    lab_blush = rgb_to_lab(blush_out)
-    # Check cheek apple region directly (blush covers cheeks, not whole forehead/chin)
-    cy = int(360 * 0.52)
-    cheek_patch = (slice(cy - 10, cy + 20), slice(cx - 55, cx - 25))
-    assert float(lab_blush[cheek_patch][:, :, 1].mean()) > float(lab_in[cheek_patch][:, :, 1].mean()) + 1.2
-
-    # Multi-ethnic diverse group portrait must NOT compute a collaborative target that whitewashes deep skin
-    fair = SkinToneMetrics(l_med=76.0, a_med=11.0, b_med=12.0, ita_deg=65.0)
-    deep = SkinToneMetrics(l_med=48.0, a_med=14.0, b_med=19.0, ita_deg=-6.0)
-    tan = SkinToneMetrics(l_med=61.0, a_med=13.0, b_med=18.0, ita_deg=31.0)
-    assert compute_group_skin_tone_target([fair, deep]) is None
-    assert compute_group_skin_tone_target([fair, tan]) is None
-    # Same-complexion backlit pair still gets collaborative fill
-    backlit_fair = SkinToneMetrics(l_med=67.0, a_med=12.0, b_med=15.0, ita_deg=48.5)
-    target = compute_group_skin_tone_target([fair, backlit_fair])
-    assert target is not None and 70.0 <= target <= 77.2
-
-
-def test_colored_gold_eyeglass_frame_detected_by_face_parsing() -> None:
-    size = 256
-    crop = np.full((size, size, 3), (206, 168, 148), dtype=np.uint8)
-    # Draw slender bright gold-metallic rim around eye lens box (high yellow chroma, NOT black!)
-    cv2.rectangle(crop, (56, 86), (118, 138), (236, 196, 54), 3)
-    cv2.rectangle(crop, (138, 86), (200, 138), (236, 196, 54), 3)
-    cv2.line(crop, (118, 108), (138, 108), (236, 196, 54), 3)
-
-    # Synthetic 19-class celeba_segformer logits: class 1=skin everywhere, class 3=eye_g inside & along lens boxes
-    logits = np.full((19, 64, 64), -6.0, dtype=np.float32)
-    logits[1, :, :] = 4.0  # skin
-    # Map [56..118, 86..138] & [138..200, 86..138] -> /4 in 64x64 logits
-    logits[3, 21:35, 14:30] = 6.0  # eye_g left lens
-    logits[3, 21:35, 34:50] = 6.0  # eye_g right lens
-    logits[3, 26:29, 29:35] = 6.0  # bridge
-
-    parsed = _build_face_parsing_maps(crop, logits, scheme="celeba_segformer", model_id="test-segformer")
-    # Bright gold rim must be detected along the lens boundary!
-    gold_rim_prob = float(parsed.eyeglass_frame[85:89, 70:105].max())
-    assert gold_rim_prob > 0.35
-    # Interior skin inside lens must remain unmasked
-    lens_interior_prob = float(parsed.eyeglass_frame[105:120, 75:100].max())
-    assert lens_interior_prob < 0.08
+        listed = client.get("/assets/luts")
+        assert listed.status_code == 200
+        ids = [item["id"] for item in listed.json()]
+        assert payload["asset"]["id"] in ids

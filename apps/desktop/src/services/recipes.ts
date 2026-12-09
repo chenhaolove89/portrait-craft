@@ -765,7 +765,10 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     tiff_compression: recipe.tiff_compression ?? "none",
     color_match:
       recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)
-        ? recipe.color_match
+        ? {
+            ...recipe.color_match,
+            method: recipe.color_match.method === "lut_3d" ? "lut_3d" : "reinhard",
+          }
         : null,
     watermark: normalizeWatermark(recipe.watermark),
     filename_template: normalizeFilenameTemplate(recipe.filename_template),

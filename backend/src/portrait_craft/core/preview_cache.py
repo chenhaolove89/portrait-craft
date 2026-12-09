@@ -31,6 +31,7 @@ from portrait_craft.retouch.engine import face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
+from portrait_craft.retouch.identity import cluster_session_identities, extract_photo_identities
 from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
 from portrait_craft.retouch.pose import BodyPose
 from portrait_craft.retouch.pro_color import defringe_is_active
@@ -343,5 +344,63 @@ def _invoke_subject_matte(
             ):
                 return masker.matte(image, source_sha256=source_sha256)
     return masker.matte(image)
+
+
+def build_session_identities_response(
+    resolved_entries: list[tuple[str, str, _PreviewCacheEntry]],
+    *,
+    similarity_threshold: float,
+) -> dict[str, Any]:
+    """Extract & cluster session identities from preview cache entries into API JSON shape."""
+    photo_inputs = []
+    photo_regions: dict[str, list[PreviewFaceRegion]] = {}
+    for _raw, key, entry in resolved_entries:
+        arr = np.asarray(entry.view, dtype=np.uint8)
+        vw, vh = entry.view.size
+        photo_inputs.append(extract_photo_identities(key, arr, entry.analyzed_faces))
+        photo_regions[key] = [
+            PreviewFaceRegion(
+                face_index=face_index,
+                x=region["x"] / max(1, vw),
+                y=region["y"] / max(1, vh),
+                width=region["width"] / max(1, vw),
+                height=region["height"] / max(1, vh),
+            )
+            for face_index, region in enumerate(entry.face_summary.subject_regions)
+        ]
+
+    clustered = cluster_session_identities(photo_inputs, similarity_threshold=similarity_threshold)
+    photos_payload: list[dict[str, Any]] = []
+    for raw, key, _entry in resolved_entries:
+        regions = photo_regions.get(key, [])
+        items = clustered.assignments.get(key, [])
+        faces_payload = [
+            {
+                "face_index": item.face_index,
+                "person_id": item.person_id,
+                "person_label": item.person_label,
+                "similarity": item.similarity,
+                "l_med": round(item.skin_metrics.l_med, 2),
+                "ita_deg": round(item.skin_metrics.ita_deg, 2),
+                "box": regions[item.face_index].model_dump(mode="json") if item.face_index < len(regions) else None,
+            }
+            for item in items
+        ]
+        photos_payload.append({"input_path": raw, "path": key, "faces": faces_payload})
+
+    clusters_payload = [
+        {
+            "person_id": c.person_id,
+            "person_label": c.person_label,
+            "occurrences": c.occurrences,
+            "target_l_med": c.target_l_med,
+            "target_a_med": c.target_a_med,
+            "target_b_med": c.target_b_med,
+            "target_ita_deg": c.target_ita_deg,
+        }
+        for c in clustered.clusters
+    ]
+    return {"photos": photos_payload, "clusters": clusters_payload}
+
 
 

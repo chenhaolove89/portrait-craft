@@ -23,14 +23,21 @@ export function LutLibrary({
 
   useEffect(() => {
     let active = true;
-    listLutAssets().then((items) => {
-      if (!active) return;
-      setAssets(items);
-      setLoaded(true);
-    }).catch((problem: unknown) => {
-      if (active) setError(problem instanceof Error ? problem.message : "Could not load the LUT library.");
-    });
-    return () => { active = false; };
+    const reload = () => {
+      listLutAssets().then((items) => {
+        if (!active) return;
+        setAssets(items);
+        setLoaded(true);
+      }).catch((problem: unknown) => {
+        if (active) setError(problem instanceof Error ? problem.message : "Could not load the LUT library.");
+      });
+    };
+    reload();
+    window.addEventListener("portrait-craft:luts-changed", reload);
+    return () => {
+      active = false;
+      window.removeEventListener("portrait-craft:luts-changed", reload);
+    };
   }, []);
 
   async function importFile(file: File) {

@@ -17,6 +17,7 @@ import tifffile
 from PIL import ExifTags, Image, ImageOps, UnidentifiedImageError
 
 from portrait_craft.adapters.darktable import DarktableAdapter
+from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
 from portrait_craft.core.color import (
     SRGB_ICC,
     _adobe_rgb_to_srgb,
@@ -379,6 +380,15 @@ async def _decode_raw_bounded_pil(
             developed = await darktable.develop_to_tiff(path, out_tif)
             img = await asyncio.to_thread(_read_bounded_raster_rgb, developed, max_edge=max_edge)
             return img, captured
+    raw_decoder = RawpyAdapter()
+    if raw_decoder.is_available():
+        with contextlib.suppress(Exception):
+            working = await asyncio.to_thread(
+                raw_decoder.decode_to_working_srgb,
+                path,
+                half_size=max_edge <= 1600,
+            )
+            return working.resized(max_edge).to_image(), captured
     if preview is not None:
         resized = await asyncio.to_thread(_resize_pil_max_edge, preview, max_edge)
         return resized, captured

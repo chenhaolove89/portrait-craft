@@ -20,6 +20,7 @@ import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./componen
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import {
+  analyzeAutoPilot,
   fetchAccelerationStatus,
   fetchHealth,
   fetchPresets,
@@ -203,6 +204,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const persistenceErrorShown = useRef(false);
   const persistenceTrimShown = useRef(false);
   const previewSource = previewPath;
+  const [autoPilotBusy, setAutoPilotBusy] = useState(false);
   const images = inspection?.images;
   const clearSelection = useCallback(() => setSelection(null), []);
   const {
@@ -1016,6 +1018,41 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }, [previewSource, recipe]);
 
+  const handleRunAutoPilot = useCallback(async () => {
+    if (!previewSource || autoPilotBusy) return;
+    setAutoPilotBusy(true);
+    try {
+      const res = await analyzeAutoPilot(previewSource);
+      const nextRecipe: WorkbenchRecipe = {
+        ...recipe,
+        strength_overrides: {
+          ...recipe.strength_overrides,
+          auto_subject_adaptation: res.auto_subject_adaptation,
+        },
+        adjustments: {
+          ...recipe.adjustments,
+          color: {
+            ...recipe.adjustments.color,
+            exposure: res.exposure,
+            contrast: res.contrast,
+            highlights: res.highlights,
+            shadows: res.shadows,
+            whites: res.whites,
+            blacks: res.blacks,
+            temperature: res.temperature,
+            tint: res.tint,
+          },
+        },
+      };
+      commit(nextRecipe, "AI 智能初修");
+      setEditorFeedback(res.scene_diagnosis);
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "AI 智能初修分析失败，请重试。");
+    } finally {
+      setAutoPilotBusy(false);
+    }
+  }, [autoPilotBusy, commit, previewSource, recipe]);
+
   const applyAgentEdit = useCallback((proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource || stagedPreview?.id !== proposal.id) {
       setEditorFeedback("The AI preview is stale. Select its source photo and request the edit again.");
@@ -1506,7 +1543,14 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                   previewImage={activeFitPreview?.after ?? activePreview?.after}
                 />
               }
-              colorMatchControls={<ColorMatchPanel recipe={recipe} onChange={changeRecipe} />}
+              colorMatchControls={
+                <ColorMatchPanel
+                  recipe={recipe}
+                  onChange={changeRecipe}
+                  inputPath={previewSource}
+                  onNotice={setEditorFeedback}
+                />
+              }
               histogram={activeFitPreview?.histogram ?? activePreview?.histogram}
               previewImage={activeFitPreview?.after ?? activePreview?.after}
               faceRegions={faceRegions}
@@ -1540,6 +1584,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               brushFocusRequest={brushFocusRequest}
               wbEyedropperActive={wbEyedropperActive}
               onToggleWbEyedropper={() => handleQuickToolAction("eyedropper")}
+              autoPilotBusy={autoPilotBusy}
+              onRunAutoPilot={previewSource ? () => void handleRunAutoPilot() : undefined}
               cropMode={cropMode}
               onToggleCropMode={() => handleQuickToolAction("crop")}
               liquifyState={liquifyState}

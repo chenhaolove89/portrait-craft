@@ -1,7 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AgentEvent,
+  AutoPilotResponse,
   BatchJobStatus,
+  ColorMatchSettings,
   ComputeMode,
   CullAnalyzeJobStatus,
   CullAnalyzeReport,
@@ -11,6 +13,7 @@ import type {
   DeliveryItem,
   DeliveryVerification,
   EditPreview,
+  ExportColorMatchLutResponse,
   FolderInspection,
   FreqSepSoloView,
   HealthReport,
@@ -320,6 +323,34 @@ export function sampleWhiteBalance(
       input_path: inputPath,
       point,
       space,
+    }),
+  });
+}
+
+export function analyzeAutoPilot(
+  inputPath: string,
+  signal?: AbortSignal,
+): Promise<AutoPilotResponse> {
+  return requestJson<AutoPilotResponse>("/api/edit/autopilot", {
+    method: "POST",
+    signal,
+    body: JSON.stringify({ input_path: inputPath }),
+  });
+}
+
+export function exportColorMatchLut(params: {
+  color_match: ColorMatchSettings;
+  input_path?: string | null;
+  name?: string;
+  save_to_library?: boolean;
+}): Promise<ExportColorMatchLutResponse> {
+  return requestJson<ExportColorMatchLutResponse>("/api/color-match/export-lut", {
+    method: "POST",
+    body: JSON.stringify({
+      color_match: params.color_match,
+      input_path: params.input_path ?? null,
+      name: params.name,
+      save_to_library: params.save_to_library ?? true,
     }),
   });
 }

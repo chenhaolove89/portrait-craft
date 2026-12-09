@@ -348,7 +348,7 @@ class ColorMatchSettings(BaseModel):
     histogram_match: bool = False
     protect_skin: bool = True
     region_match: bool = False
-    method: Literal["reinhard"] = "reinhard"
+    method: Literal["reinhard", "lut_3d"] = "reinhard"
 
 
 class EditPreviewRequest(EditRecipe):

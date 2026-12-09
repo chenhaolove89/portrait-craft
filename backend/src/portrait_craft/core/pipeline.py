@@ -20,6 +20,7 @@ from PIL import Image
 
 from portrait_craft.adapters.darktable import DarktableAdapter
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
+from portrait_craft.adapters.rawpy_decoder import RawpyAdapter
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.compute.base import (
     ComputeProvider,
@@ -42,7 +43,7 @@ from portrait_craft.core.inspect import (
     inspect_directory,
     inspect_paths,
 )
-from portrait_craft.core.luts import CubeLUT, LutLibrary
+from portrait_craft.core.luts import CubeLUT, LutAsset, LutLibrary
 from portrait_craft.core.models import (
     BODY_GEOMETRY_FIELDS,
     ColorMatchSettings,
@@ -77,6 +78,7 @@ from portrait_craft.core.preview_cache import (
     _PreviewCacheEntry,
     _resolve_framed_roi,
     _roi_halo_pixels,
+    build_session_identities_response,
     build_stage1_retouch_signature,
 )
 from portrait_craft.core.proofs import (
@@ -100,6 +102,7 @@ from portrait_craft.retouch.adjustments import (
     estimate_atmospheric_light,
     solve_white_balance_for_patch,
 )
+from portrait_craft.retouch.autopilot import AutoPilotResult, compute_autopilot
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
     apply_body_retouch,
@@ -108,9 +111,12 @@ from portrait_craft.retouch.body import (
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import (
     ColorMatchTransform,
+    Lut3DSourceStats,
     PreparedColorMatch,
     ReinhardColorMatchTransform,
     ReinhardSourceStats,
+    SemanticLut3DColorMatchTransform,
+    export_color_match_cube,
     prepare_color_match,
 )
 from portrait_craft.retouch.engine import MaskPreview
@@ -124,11 +130,7 @@ from portrait_craft.retouch.freq_sep import (
     resolve_split_radius_px,
     split_frequency_layers,
 )
-from portrait_craft.retouch.identity import (
-    cluster_session_identities,
-    extract_photo_identities,
-    remap_session_tone_targets,
-)
+from portrait_craft.retouch.identity import remap_session_tone_targets
 from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.local_masks import (
     local_layers_need_subject_matte,
@@ -173,12 +175,14 @@ class RetouchPipeline:
         photocraft: PhotoCraftAdapter,
         darktable: DarktableAdapter,
         path_guard: PathGuard,
+        raw_decoder: RawpyAdapter | None = None,
         lut_library: LutLibrary | None = None,
         preview_cache_size: int = 12,
     ) -> None:
         self.compute_registry = compute_registry
         self.photocraft = photocraft
         self.darktable = darktable
+        self.raw_decoder = raw_decoder or RawpyAdapter()
         self.path_guard = path_guard
         self.lut_library = lut_library
         local = compute_registry.local_provider
@@ -186,7 +190,7 @@ class RetouchPipeline:
         self._preview_cache_size = max(0, preview_cache_size)
         self._preview_cache: OrderedDict[tuple[str, int, int], _PreviewCacheEntry] = OrderedDict()
         self._fullres_cache: OrderedDict[tuple[str, int, int], _FullResCacheEntry] = OrderedDict()
-        self._color_match_cache: OrderedDict[tuple[str, int, int, bool, bool], ColorMatchTransform] = OrderedDict()
+        self._color_match_cache: OrderedDict[tuple[str, int, int, str, bool, bool], ColorMatchTransform] = OrderedDict()
         self._fit_graded_cache: OrderedDict[tuple[str, str], Image.Image] = OrderedDict()
         self._preset_thumb_cache: OrderedDict[tuple[Any, ...], dict[str, str]] = OrderedDict()
         self._source_thumb_cache: OrderedDict[tuple[str, int, int, int], Image.Image] = OrderedDict()
@@ -365,11 +369,8 @@ class RetouchPipeline:
         normalized = settings.model_copy(update={"reference_path": str(ref_source)})
         stat = ref_source.stat()
         cache_key = (
-            str(ref_source),
-            stat.st_mtime_ns,
-            stat.st_size,
-            normalized.histogram_match,
-            normalized.region_match,
+            str(ref_source), stat.st_mtime_ns, stat.st_size,
+            normalized.method, normalized.histogram_match, normalized.region_match,
         )
         with self._preview_cache_lock:
             cached = self._color_match_cache.get(cache_key)
@@ -395,6 +396,28 @@ class RetouchPipeline:
             while len(self._color_match_cache) > 4:
                 self._color_match_cache.popitem(last=False)
         return prepared
+
+    async def export_color_match_lut(
+        self,
+        settings: ColorMatchSettings,
+        *,
+        input_path: str | None = None,
+        name: str | None = None,
+        save_to_library: bool = True,
+    ) -> tuple[str, LutAsset | None]:
+        """Generate a .cube 3D LUT from reference color match and optionally store in LutLibrary."""
+        forced = settings.model_copy(update={"method": "lut_3d", "strength": max(0.05, settings.strength)})
+        prepared = await self.resolve_color_match(forced, include_write_roots=True, allow_zero_strength=True)
+        if prepared is None:
+            raise ValueError("A valid color-match reference image is required to export a .cube LUT.")
+        source_view: Image.Image | None = None
+        if input_path and input_path.strip():
+            src = self.path_guard.validate_readable_path(input_path.strip(), must_exist=True, expect_dir=False)
+            source_view = (await self._get_or_build_preview_entry(src)).view
+        title = (name or "").strip() or f"AI Match - {Path(prepared.settings.reference_path).stem}"
+        cube_text = await asyncio.to_thread(export_color_match_cube, prepared, source_image=source_view, title=title)
+        asset = self.lut_library.import_cube(cube_text, title) if (save_to_library and self.lut_library is not None) else None
+        return cube_text, asset
 
     async def _resolve_color_match(
         self,
@@ -948,11 +971,11 @@ class RetouchPipeline:
         if abs(preset.adjustments.dehaze) > 1e-4 and entry.atmospheric_light is None:
             entry.atmospheric_light = estimate_atmospheric_light(entry.before.rgb)
         airlight = entry.atmospheric_light
-        source_stats: ReinhardSourceStats | None = None
+        source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None
         if (
             color_match is not None
             and color_match.settings.strength > 0
-            and isinstance(color_match.transform, ReinhardColorMatchTransform)
+            and isinstance(color_match.transform, (ReinhardColorMatchTransform, SemanticLut3DColorMatchTransform))
         ):
             # Estimate whole-image statistics from the full-frame graded Fit view when cached,
             # or generate a quick thumbnail grade so ROI color matching aligns with export.
@@ -1563,6 +1586,14 @@ class RetouchPipeline:
             ]
         return adjusted, [*layers, *_semantic_layers(preset), *_local_layers(preset)]
 
+    async def analyze_autopilot(self, path: str) -> AutoPilotResult:
+        """Compute face-aware automatic exposure, white balance, and preset recommendation."""
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        entry = await self._get_or_build_preview_entry(source)
+        return await asyncio.to_thread(compute_autopilot, entry.before.rgb, entry.analyzed_faces)
+
     async def sample_white_balance(
         self,
         path: str,
@@ -1679,68 +1710,17 @@ class RetouchPipeline:
         similarity_threshold: float = 0.72,
     ) -> dict[str, Any]:
         """Cluster faces across a list of local portrait paths without mutating originals."""
-        resolved_pairs: list[tuple[str, Path]] = []
+        resolved_entries: list[tuple[str, str, _PreviewCacheEntry]] = []
         for raw in paths:
             resolved = self.path_guard.validate_readable_path(raw, must_exist=True, expect_dir=False)
             if resolved.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                 raise ValueError(f"Unsupported image format: {resolved.suffix}")
-            resolved_pairs.append((raw, resolved))
-
-        photo_inputs = []
-        photo_regions: dict[str, list[PreviewFaceRegion]] = {}
-        for _raw, resolved in resolved_pairs:
             entry = await self._get_or_build_preview_entry(resolved)
-            arr = np.asarray(entry.view, dtype=np.uint8)
-            vw, vh = entry.view.size
-            photo_inputs.append(extract_photo_identities(str(resolved), arr, entry.analyzed_faces))
-            regions: list[PreviewFaceRegion] = []
-            for face_index, region in enumerate(entry.face_summary.subject_regions):
-                regions.append(
-                    PreviewFaceRegion(
-                        face_index=face_index,
-                        x=region["x"] / max(1, vw),
-                        y=region["y"] / max(1, vh),
-                        width=region["width"] / max(1, vw),
-                        height=region["height"] / max(1, vh),
-                    )
-                )
-            photo_regions[str(resolved)] = regions
-
-        clustered = cluster_session_identities(photo_inputs, similarity_threshold=similarity_threshold)
-        photos_payload: list[dict[str, Any]] = []
-        for raw, resolved in resolved_pairs:
-            key = str(resolved)
-            regions = photo_regions.get(key, [])
-            items = clustered.assignments.get(key, [])
-            faces_payload = []
-            for item in items:
-                box = regions[item.face_index].model_dump(mode="json") if item.face_index < len(regions) else None
-                faces_payload.append(
-                    {
-                        "face_index": item.face_index,
-                        "person_id": item.person_id,
-                        "person_label": item.person_label,
-                        "similarity": item.similarity,
-                        "l_med": round(item.skin_metrics.l_med, 2),
-                        "ita_deg": round(item.skin_metrics.ita_deg, 2),
-                        "box": box,
-                    }
-                )
-            photos_payload.append({"input_path": raw, "path": key, "faces": faces_payload})
-
-        clusters_payload = [
-            {
-                "person_id": c.person_id,
-                "person_label": c.person_label,
-                "occurrences": c.occurrences,
-                "target_l_med": c.target_l_med,
-                "target_a_med": c.target_a_med,
-                "target_b_med": c.target_b_med,
-                "target_ita_deg": c.target_ita_deg,
-            }
-            for c in clustered.clusters
-        ]
-        return {"photos": photos_payload, "clusters": clusters_payload}
+            resolved_entries.append((raw, str(resolved), entry))
+        return build_session_identities_response(
+            resolved_entries,
+            similarity_threshold=similarity_threshold,
+        )
 
     async def process_image(
         self,
@@ -2043,15 +2023,20 @@ class RetouchPipeline:
         if not xmp_candidate.exists():
             alt_xmp = source_path.with_suffix(".xmp")
             xmp_candidate = alt_xmp if alt_xmp.exists() else None
-        else:
-            xmp_candidate = xmp_candidate
-
         target_tiff = work_dir / f"{source_path.stem}_raw.tif"
-        developed = await self.darktable.develop_to_tiff(
-            source_path,
-            target_tiff,
-            xmp_path=xmp_candidate,
-        )
+        dt_is_custom = not isinstance(self.darktable, DarktableAdapter)
+        dt_cli = None if dt_is_custom else self.darktable.discover_cli()
+        if dt_is_custom or (xmp_candidate is not None and dt_cli is not None):
+            developed = await self.darktable.develop_to_tiff(source_path, target_tiff, xmp_path=xmp_candidate)
+            return developed, developed
+        if self.raw_decoder.is_available():
+            try:
+                developed = await self.raw_decoder.develop_to_tiff(source_path, target_tiff)
+                return developed, developed
+            except Exception:
+                if dt_cli is None:
+                    raise
+        developed = await self.darktable.develop_to_tiff(source_path, target_tiff, xmp_path=xmp_candidate)
         return developed, developed
 
     async def _stage_face_inspect(

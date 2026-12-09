@@ -538,13 +538,47 @@ export interface SessionIdentitiesResponse {
   clusters: SessionIdentityCluster[];
 }
 
+export type ColorMatchMethod = "reinhard" | "lut_3d";
+
 export interface ColorMatchSettings {
   reference_path: string;
   strength: number;
   histogram_match: boolean;
   protect_skin: boolean;
   region_match?: boolean;
-  method: "reinhard";
+  method: ColorMatchMethod;
+}
+
+export type AutoPilotSceneKind =
+  | "backlit"
+  | "overexposed"
+  | "underexposed"
+  | "warm_indoor"
+  | "cool_shade"
+  | "balanced";
+
+export interface AutoPilotResponse {
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  temperature: number;
+  tint: number;
+  recommended_preset: string;
+  auto_subject_adaptation: boolean;
+  scene_kind: AutoPilotSceneKind;
+  scene_diagnosis: string;
+  faces_detected: number;
+  face_luma_median: number | null;
+  background_luma_median: number | null;
+}
+
+export interface ExportColorMatchLutResponse {
+  filename: string;
+  cube_content: string;
+  asset: LutAsset | null;
 }
 
 export interface WorkbenchRecipe {
@@ -755,9 +789,11 @@ export interface TetherUpdate {
 export interface ToolDoctorStatus {
   tool: string;
   available: boolean;
-  cli_path: string | null;
+  cli_path?: string | null;
   gui_path?: string | null;
   version: string | null;
+  libraw_version?: string | null;
+  highlight_reconstruction?: boolean;
   error: string | null;
 }
 
@@ -767,6 +803,7 @@ export interface HealthReport {
   tools: {
     photocraft: ToolDoctorStatus;
     darktable: ToolDoctorStatus;
+    rawpy?: ToolDoctorStatus;
     lightcraft: ToolDoctorStatus;
   };
   compute: {

@@ -1,21 +1,33 @@
 import { useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { FolderOpen, Sparkles, X } from "lucide-react";
+import { BookmarkPlus, Download, FolderOpen, Sparkles, X } from "lucide-react";
+import { exportColorMatchLut } from "../services/client";
 import { isNetworkOrDevicePath } from "../services/recipes";
-import type { ColorMatchSettings, WorkbenchRecipe } from "../types/api";
+import type { ColorMatchMethod, ColorMatchSettings, LutAsset, WorkbenchRecipe } from "../types/api";
 import { OpticalSlider } from "./OpticalSlider";
 
 interface ColorMatchPanelProps {
   recipe: WorkbenchRecipe;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
+  inputPath?: string;
+  onNotice?: (message: string) => void;
+  onLutSaved?: (asset: LutAsset) => void;
 }
 
-export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
+export function ColorMatchPanel({
+  recipe,
+  onChange,
+  inputPath,
+  onNotice,
+  onLutSaved,
+}: ColorMatchPanelProps) {
   const match = recipe.color_match;
   const [draftPath, setDraftPath] = useState(match?.reference_path ?? "");
   const [picking, setPicking] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
   const [pathError, setPathError] = useState<string | null>(null);
+  const [exportFeedback, setExportFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     setDraftPath(match?.reference_path ?? "");
@@ -32,7 +44,7 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
           histogram_match: false,
           protect_skin: true,
           region_match: false,
-          method: "reinhard",
+          method: match?.method ?? "lut_3d",
           ...match,
           ...patch,
         },
@@ -40,6 +52,46 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
       label,
     );
   };
+
+  async function handleExportLut(saveToLibrary: boolean) {
+    if (!match || !match.reference_path.trim() || exportBusy) return;
+    setExportBusy(true);
+    setPathError(null);
+    setExportFeedback(null);
+    try {
+      const res = await exportColorMatchLut({
+        color_match: { ...match, method: "lut_3d" },
+        input_path: inputPath?.trim() || null,
+        save_to_library: saveToLibrary,
+      });
+      if (saveToLibrary && res.asset) {
+        window.dispatchEvent(new CustomEvent("portrait-craft:luts-changed"));
+        onLutSaved?.(res.asset);
+        const msg = `已生成并存入 3D LUT 库：「${res.asset.name}」(${res.asset.size}³)`;
+        setExportFeedback(msg);
+        onNotice?.(msg);
+      } else {
+        const blob = new Blob([res.cube_content], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = res.filename || "ai_color_match.cube";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        const msg = `已导出标准 3D LUT 文件：${link.download}`;
+        setExportFeedback(msg);
+        onNotice?.(msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "导出 3D LUT 失败，请重试。";
+      setPathError(msg);
+      onNotice?.(msg);
+    } finally {
+      setExportBusy(false);
+    }
+  }
 
   const applyPath = (rawPath: string) => {
     const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
@@ -142,6 +194,21 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
 
       {match && (
         <>
+          <div className="edit-tabs" role="group" aria-label="仿色算法模式">
+            {([
+              ["lut_3d", "3D 语义追色"],
+              ["reinhard", "经典统计仿色"],
+            ] as const satisfies ReadonlyArray<[ColorMatchMethod, string]>).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={match.method === mode}
+                onClick={() => update({ method: mode }, `仿色算法：${label}`)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <OpticalSlider
             label="仿色强度"
             min={0}
@@ -178,6 +245,30 @@ export function ColorMatchPanel({ recipe, onChange }: ColorMatchPanelProps) {
               主体/背景分区仿色
             </label>
           </div>
+          <div className="color-match-actions-row">
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              disabled={exportBusy || !match.reference_path.trim()}
+              title="将当前 AI 追色风格固化为 17³ 标准 3D LUT 并存入本地 LUT 库"
+              onClick={() => void handleExportLut(true)}
+            >
+              <BookmarkPlus size={12} aria-hidden="true" />
+              {exportBusy ? "生成中…" : "存入 LUT 库"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              disabled={exportBusy || !match.reference_path.trim()}
+              title="下载可导入 Lightroom / 达芬奇 / PhotoCraft 的标准 .cube 3D LUT 文件"
+              onClick={() => void handleExportLut(false)}
+            >
+              <Download size={12} aria-hidden="true" /> 导出 .cube
+            </button>
+          </div>
+          {exportFeedback && (
+            <div className="empty-muted" role="status">{exportFeedback}</div>
+          )}
         </>
       )}
     </div>
