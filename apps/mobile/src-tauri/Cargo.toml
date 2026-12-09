@@ -10,6 +10,10 @@ edition = "2021"
 name = "portrait_craft_mobile_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "p2p-host-bridge"
+path = "src/bin/p2p_host_bridge.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -17,3 +21,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+iroh = "1.6"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+rand = "0.9"

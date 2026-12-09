@@ -21,6 +21,7 @@ import {
   Redo2,
   RefreshCw,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   Undo2,
   Upload,
@@ -98,6 +99,8 @@ interface WorkbenchHeaderProps {
   onChangeGlassMaterial: (mode: GlassMaterialMode) => void;
   acceleration?: AccelerationStatus | null;
   onOpenModelCenter?: () => void;
+  mobileP2pActive?: boolean;
+  onOpenMobileP2p?: () => void;
   action?: ReactNode;
 }
 
@@ -133,6 +136,8 @@ export function WorkbenchHeader({
   onChangeGlassMaterial,
   acceleration = null,
   onOpenModelCenter,
+  mobileP2pActive = false,
+  onOpenMobileP2p,
   action,
 }: WorkbenchHeaderProps) {
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
@@ -525,6 +530,23 @@ export function WorkbenchHeader({
               </div>
             )}
           </div>
+
+          {onOpenMobileP2p && (
+            <button
+              type="button"
+              className={`btn btn-glass btn-xs mobile-p2p-header-btn ${mobileP2pActive ? "is-online" : ""}`}
+              onClick={onOpenMobileP2p}
+              title={
+                mobileP2pActive
+                  ? "手机异地 P2P 打洞互联在线监听中 · 点击查看配对二维码"
+                  : "开启手机异地 P2P 打洞互联，户外 5G 直连本机显卡精修"
+              }
+            >
+              <Smartphone size={13} aria-hidden="true" />
+              <span>手机互联</span>
+              {mobileP2pActive && <span className="mobile-p2p-live-dot" aria-hidden="true" />}
+            </button>
+          )}
 
           <button
             type="button"

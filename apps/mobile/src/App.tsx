@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Camera,
   ChevronDown,
+  ChevronUp,
   Download,
   FolderOpen,
   ImagePlus,
   Loader2,
+  Plus,
   Radio,
   RotateCcw,
   Server,
@@ -25,17 +27,21 @@ import {
 import {
   buildHomeTetherWsUrl,
   clearSavedHomeRigConfig,
+  connectWithManualP2p,
   connectWithPairingCode,
   downloadHomeRigFullExport,
   inspectHomeFolder,
   loadSavedHomeRigConfig,
   probeHomeRig,
+  reconnectSavedHomeRig,
+  refreshHomeRigP2pStatus,
   requestHomeRigWebpPreview,
   saveHomeRigConfig,
   startHomeTetherSession,
   stopHomeTetherSession,
   uploadMobilePhotoToHomeRig,
 } from "./services/homeRigClient";
+import { closeP2pTunnel } from "./services/p2pTunnelClient";
 import { mobileProjectStore } from "./services/mobileProjectStore";
 import { exportOfflineCanvasBlob } from "./services/mobileWebgl";
 import {
@@ -249,6 +255,7 @@ export const App: React.FC = () => {
   const [uploadMode, setUploadMode] = useState<UploadBandwidthMode>("smart_preview");
   const [homeRig, setHomeRig] = useState<HomeRigConnection>(INITIAL_CONNECTION);
   const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+  const [filmstripExpanded, setFilmstripExpanded] = useState(true);
 
   const [adaptiveMaxEdge, setAdaptiveMaxEdge] = useState<number>(() =>
     computeAdaptivePreviewMaxEdge(),
@@ -522,22 +529,25 @@ export const App: React.FC = () => {
     };
   }, [recipe, strengths, reshape, sceneAi, perFaceOverrides, activePresetId, backendPreset]);
 
-  // Silent reconnect to paired home workstation on launch.
+  // Silent reconnect to paired home workstation on launch (re-punches P2P tunnel if saved).
   useEffect(() => {
     const saved = loadSavedHomeRigConfig();
     if (!saved) return;
     let cancelled = false;
-    probeHomeRig(saved.baseUrl, saved.token)
-      .then((res) => {
-        if (cancelled) return;
-        setHomeRig({
-          baseUrl: res.baseUrl,
-          token: saved.token,
-          connected: true,
-          latencyMs: res.latencyMs,
-          nodeInfo: res.nodeInfo,
-          lastError: null,
-        });
+    let routeUpgradeTimer: number | null = null;
+    reconnectSavedHomeRig()
+      .then((conn) => {
+        if (cancelled || !conn) return;
+        setHomeRig(conn);
+        if (conn.transportMode === "p2p_hole_punch") {
+          routeUpgradeTimer = window.setTimeout(() => {
+            refreshHomeRigP2pStatus(conn)
+              .then((updated) => {
+                if (!cancelled) setHomeRig(updated);
+              })
+              .catch(() => {});
+          }, 2500);
+        }
       })
       .catch(() => {
         if (cancelled) return;
@@ -545,11 +555,16 @@ export const App: React.FC = () => {
           ...INITIAL_CONNECTION,
           baseUrl: saved.baseUrl,
           token: saved.token,
+          transportMode: saved.transportMode,
+          p2pEndpointId: saved.p2p?.endpointId ?? null,
           lastError: "家庭电脑当前离线，已自动保持端侧离线模式",
         });
       });
     return () => {
       cancelled = true;
+      if (routeUpgradeTimer !== null) {
+        window.clearTimeout(routeUpgradeTimer);
+      }
     };
   }, []);
 
@@ -1150,6 +1165,60 @@ export const App: React.FC = () => {
     setStatusMessage(`已应用预设「${preset.name}」`);
   }, []);
 
+  const handleClearPreset = useCallback(() => {
+    setActivePresetId(null);
+    setBackendPreset("natural_family");
+    setRecipe(createDefaultColorRecipe());
+    setStatusMessage("已切回原图调色基底");
+  }, []);
+
+  const handleResetSection = useCallback(
+    (section: "light" | "color" | "portrait" | "reshape" | "scene_ai") => {
+      if (section === "light") {
+        setRecipe((prev) => ({
+          ...prev,
+          exposure: 0,
+          contrast: 0,
+          highlights: 0,
+          shadows: 0,
+          whites: 0,
+          blacks: 0,
+          vignette: 0,
+        }));
+        setStatusMessage("已重置光影参数");
+      } else if (section === "color") {
+        setRecipe((prev) => ({
+          ...prev,
+          temperature: 0,
+          tint: 0,
+          vibrance: 0,
+          saturation: 0,
+          hsl: createEmptyHsl(),
+        }));
+        setStatusMessage("已重置色彩与 HSL 参数");
+      } else if (section === "portrait") {
+        if (selectedFaceIndex !== null) {
+          setPerFaceOverrides((prev) => {
+            const next = { ...prev };
+            delete next[selectedFaceIndex];
+            return next;
+          });
+          setStatusMessage(`已重置脸 #${selectedFaceIndex + 1} 独立精修`);
+        } else {
+          setStrengths(createDefaultPortraitStrengths());
+          setStatusMessage("已重置人像美颜参数");
+        }
+      } else if (section === "reshape") {
+        setReshape(createDefaultReshapeStrengths());
+        setStatusMessage("已重置五官与身材美型");
+      } else if (section === "scene_ai") {
+        setSceneAi(createDefaultSceneAiSettings());
+        setStatusMessage("已重置 3D 补光与 AI 仿色");
+      }
+    },
+    [selectedFaceIndex],
+  );
+
   const handleResetAll = () => {
     setActivePresetId(null);
     setRecipe(createDefaultColorRecipe());
@@ -1161,11 +1230,42 @@ export const App: React.FC = () => {
     setStatusMessage("已重置全部调色与 AI 参数");
   };
 
-  const handleConnectPairingCode = async (code: string) => {
-    const conn = await connectWithPairingCode(code);
-    saveHomeRigConfig(conn.baseUrl, conn.token);
+  const scheduleP2pRouteUpgradeCheck = (conn: HomeRigConnection) => {
+    if (conn.transportMode !== "p2p_hole_punch" || typeof window === "undefined") return;
+    window.setTimeout(() => {
+      refreshHomeRigP2pStatus(conn)
+        .then((updated) => {
+          setHomeRig((prev) =>
+            prev.connected && prev.p2pEndpointId === updated.p2pEndpointId ? updated : prev,
+          );
+        })
+        .catch(() => {});
+    }, 2500);
+  };
+
+  const handleConnectPairingCode = async (code: string, customRelayUrl?: string) => {
+    const conn = await connectWithPairingCode(code, fetch, { customRelayUrl });
+    if (conn.transportMode !== "p2p_hole_punch") {
+      saveHomeRigConfig(conn.baseUrl, conn.token);
+    }
     setHomeRig(conn);
-    setStatusMessage(`已绑定家庭工作站 ${conn.nodeInfo?.hostname ?? ""}`);
+    scheduleP2pRouteUpgradeCheck(conn);
+    setStatusMessage(
+      conn.transportMode === "p2p_hole_punch"
+        ? `已通过 P2P 打洞连接 ${conn.nodeInfo?.hostname ?? "家庭电脑"}`
+        : `已绑定家庭工作站 ${conn.nodeInfo?.hostname ?? ""}`,
+    );
+  };
+
+  const handleConnectManualP2p = async (params: {
+    endpointId: string;
+    token: string;
+    customRelayUrl?: string;
+  }) => {
+    const conn = await connectWithManualP2p(params);
+    setHomeRig(conn);
+    scheduleP2pRouteUpgradeCheck(conn);
+    setStatusMessage(`已通过 P2P 打洞连接 ${conn.nodeInfo?.hostname ?? "家庭电脑"}`);
   };
 
   const handleConnectManual = async (url: string, token: string) => {
@@ -1178,17 +1278,29 @@ export const App: React.FC = () => {
       latencyMs: probed.latencyMs,
       nodeInfo: probed.nodeInfo,
       lastError: null,
+      transportMode: "direct_http",
     });
     setStatusMessage(`已绑定家庭工作站 ${probed.nodeInfo.hostname}`);
+  };
+
+  const handleRefreshP2pStatus = async () => {
+    const updated = await refreshHomeRigP2pStatus(homeRig);
+    setHomeRig(updated);
+    setStatusMessage(
+      updated.p2pRouteMode === "p2p_direct"
+        ? `当前已升级为 UDP P2P 直连 (${updated.latencyMs ?? "-"}ms)`
+        : `当前链路：${updated.p2pRouteMode ?? "negotiating"}`,
+    );
   };
 
   const handleDisconnect = () => {
     clearSavedHomeRigConfig();
     tetherWsRef.current?.close();
+    void closeP2pTunnel().catch(() => {});
     setActiveTether(null);
     setHomeRig(INITIAL_CONNECTION);
     setComputeSource("offline_local");
-    setStatusMessage("已断开家庭电脑，切换回手机端侧离线模式");
+    setStatusMessage("已断开家庭电脑并关闭 P2P 隧道，切换回手机端侧离线模式");
   };
 
   const handleUploadCurrentPhoto = async (forceOriginalRaw = false) => {
@@ -1362,7 +1474,7 @@ export const App: React.FC = () => {
   };
 
   const isAnyWatchActive = watchStatus.active || Boolean(activeTether);
-  const showFilmstrip = photos.length > 1 || isAnyWatchActive;
+  const hasFilmstripBar = photos.length > 0 || isAnyWatchActive;
 
   return (
     <div className="pc-mobile-shell">
@@ -1452,8 +1564,8 @@ export const App: React.FC = () => {
             disabled={!photo || isExporting}
             onClick={handleExport}
           >
-            {isExporting ? <Loader2 size={15} className="pc-spin" /> : <Download size={15} />}
-            <span>{computeSource === "home_rig" ? "满血导出" : "离线导出"}</span>
+            {isExporting ? <Loader2 size={14} className="pc-spin" /> : <Download size={14} />}
+            <span>{computeSource === "home_rig" ? "满血导出" : "导出"}</span>
           </button>
         </div>
       </header>
@@ -1500,51 +1612,83 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* Horizontal Filmstrip */}
-        {showFilmstrip && (
-          <div className="pc-filmstrip" aria-label="项目跟拍胶片条">
-            {isAnyWatchActive && (
+        {/* Compact Collapsible PixCake Filmstrip */}
+        {hasFilmstripBar && (
+          <div className={`pc-filmstrip-wrap ${filmstripExpanded ? "" : "is-collapsed"}`}>
+            {filmstripExpanded ? (
+              <div className="pc-filmstrip" aria-label="项目跟拍胶片条">
+                <button
+                  type="button"
+                  className="pc-film-add"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="导入更多照片或相机 RAW"
+                  aria-label="导入更多照片或 RAW"
+                >
+                  <Plus size={16} />
+                </button>
+                {isAnyWatchActive && (
+                  <button
+                    type="button"
+                    className="pc-filmstrip-tether"
+                    onClick={() => setProjectSheetOpen(true)}
+                    title="点击查看自动导图监听状态"
+                  >
+                    <Radio size={12} />
+                    <span>{watchStatus.active ? "进图中" : "跟拍"}</span>
+                  </button>
+                )}
+                {photos.map((item) => {
+                  const thumb = item.remoteAfterUrl || item.localPreviewUrl;
+                  const isSelected = !liveMonitorOpen && item.id === photo?.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`pc-film-thumb ${isSelected ? "is-active" : ""}`}
+                      onClick={() => selectPhotoForEditing(item)}
+                      title={item.name}
+                    >
+                      {thumb ? (
+                        <img src={thumb} alt={item.name} />
+                      ) : (
+                        <span className="pc-film-placeholder">{item.name.slice(0, 6)}</span>
+                      )}
+                      {item.isRaw && <span className="pc-thumb-raw">RAW</span>}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="pc-film-toggle"
+                  onClick={() => setFilmstripExpanded(false)}
+                  title="收起胶片条"
+                  aria-label="收起胶片条"
+                >
+                  <ChevronDown size={14} />
+                </button>
+              </div>
+            ) : (
               <button
                 type="button"
-                className="pc-filmstrip-tether"
-                onClick={() => setProjectSheetOpen(true)}
-                title="点击查看自动导图监听状态"
+                className="pc-film-expand-bar"
+                onClick={() => setFilmstripExpanded(true)}
               >
-                <Radio size={12} />
-                <span>{watchStatus.active ? "自动进图" : "电脑跟拍"}</span>
+                <ChevronUp size={13} />
+                <span>展开胶片选片条 ({photos.length} 张)</span>
               </button>
             )}
-            {photos.map((item) => {
-              const thumb = item.remoteAfterUrl || item.localPreviewUrl;
-              const isSelected = !liveMonitorOpen && item.id === photo?.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`pc-film-thumb ${isSelected ? "is-active" : ""}`}
-                  onClick={() => selectPhotoForEditing(item)}
-                  title={item.name}
-                >
-                  {thumb ? (
-                    <img src={thumb} alt={item.name} />
-                  ) : (
-                    <span className="pc-film-placeholder">{item.name.slice(0, 6)}</span>
-                  )}
-                  {item.isRaw && <span className="pc-thumb-raw">RAW</span>}
-                </button>
-              );
-            })}
           </div>
         )}
       </main>
 
-      {/* Bottom Thumb-Friendly 5-Tab Control Drawer */}
+      {/* Bottom Thumb-Friendly PixCake 5-Tab Control Drawer */}
       <MobileBottomControls
         activeTab={activeTab}
         onTabChange={setActiveTab}
         presets={presets}
         activePresetId={activePresetId}
         onApplyPreset={applyPreset}
+        onClearPreset={handleClearPreset}
         onImportXmpClick={() => xmpInputRef.current?.click()}
         recipe={recipe}
         onChangeRecipe={setRecipe}
@@ -1554,6 +1698,7 @@ export const App: React.FC = () => {
         onChangeReshape={handleChangeReshape}
         sceneAi={sceneAi}
         onChangeSceneAi={setSceneAi}
+        onResetSection={handleResetSection}
         faceRegions={photo?.faceRegions ?? []}
         selectedFaceIndex={selectedFaceIndex}
         onSelectFace={setSelectedFaceIndex}
@@ -1595,7 +1740,9 @@ export const App: React.FC = () => {
         uploadMode={uploadMode}
         onChangeUploadMode={setUploadMode}
         onConnectPairingCode={handleConnectPairingCode}
+        onConnectManualP2p={handleConnectManualP2p}
         onConnectManual={handleConnectManual}
+        onRefreshP2pStatus={handleRefreshP2pStatus}
         onDisconnect={handleDisconnect}
         onSwitchComputeSource={(src) => {
           setComputeSource(src);

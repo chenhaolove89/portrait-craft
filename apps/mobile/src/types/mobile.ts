@@ -161,6 +161,34 @@ export interface HomeRigNodeInfo {
   mobile_inbox_dir: string;
 }
 
+export type HomeRigTransportMode = "p2p_hole_punch" | "direct_http";
+
+export type P2pRouteMode =
+  | "p2p_direct"
+  | "encrypted_relay"
+  | "negotiating"
+  | "disconnected";
+
+export interface P2pPairingPayload {
+  v: 2;
+  endpointId: string;
+  token: string;
+  relayUrl?: string;
+  directAddrs?: string[];
+  host?: string;
+}
+
+export interface P2pTunnelStatus {
+  active: boolean;
+  localProxyUrl: string | null;
+  targetEndpointId: string | null;
+  clientEndpointId: string | null;
+  routeMode: P2pRouteMode;
+  selectedRemoteAddr: string | null;
+  rttMs: number | null;
+  relayUrl: string | null;
+}
+
 export interface HomeRigConnection {
   baseUrl: string;
   token: string;
@@ -168,6 +196,11 @@ export interface HomeRigConnection {
   latencyMs: number | null;
   nodeInfo: HomeRigNodeInfo | null;
   lastError: string | null;
+  transportMode?: HomeRigTransportMode;
+  p2pEndpointId?: string | null;
+  p2pRouteMode?: P2pRouteMode | null;
+  p2pRemoteAddr?: string | null;
+  p2pRelayUrl?: string | null;
 }
 
 export interface PairingPayload {

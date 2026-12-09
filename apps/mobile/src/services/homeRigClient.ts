@@ -4,6 +4,7 @@ import {
   HUE_BAND_ORDER,
   type HomeRigConnection,
   type HomeRigNodeInfo,
+  type HomeRigTransportMode,
   type MobileColorRecipe,
   type MobilePortraitStrengths,
   type MobileReshapeStrengths,
@@ -16,6 +17,13 @@ import {
   type RemoteUploadResult,
   type RemoteWebpPreviewResponse,
 } from "../types/mobile";
+import {
+  getP2pTunnelStatus,
+  isP2pPairingCode,
+  openP2pTunnel,
+  parseP2pPairingCode,
+  type P2pTunnelConnectRequest,
+} from "./p2pTunnelClient";
 
 const CHILD_SAFE_PRESETS = new Set([
   "natural_family",
@@ -360,11 +368,82 @@ export async function probeHomeRig(
   return { baseUrl, latencyMs, nodeInfo };
 }
 
-/** Try all candidate URLs inside a ``PCM1:`` pairing code and bind the first reachable one. */
+export type P2pTunnelOpener = typeof openP2pTunnel;
+
+export interface SavedP2pRigConfig {
+  endpointId: string;
+  relayUrl?: string;
+  customRelayUrl?: string;
+  directAddrs?: string[];
+  host?: string;
+}
+
+export interface SavedHomeRigConfig {
+  baseUrl: string;
+  token: string;
+  transportMode?: HomeRigTransportMode;
+  p2p?: SavedP2pRigConfig;
+}
+
+export interface ConnectPairingOptions {
+  customRelayUrl?: string;
+  p2pOpener?: P2pTunnelOpener;
+}
+
+async function establishP2pConnection(
+  request: P2pTunnelConnectRequest,
+  fetchImpl: typeof fetch = fetch,
+  p2pOpener: P2pTunnelOpener = openP2pTunnel,
+): Promise<HomeRigConnection> {
+  const tunnel = await p2pOpener(request);
+  if (!tunnel.active || !tunnel.localProxyUrl) {
+    throw new Error("P2P 打洞隧道未返回可用的本地代理端口。");
+  }
+  const probed = await probeHomeRig(tunnel.localProxyUrl, request.token, fetchImpl);
+  return {
+    baseUrl: probed.baseUrl,
+    token: request.token.trim(),
+    connected: true,
+    latencyMs: tunnel.rttMs ?? probed.latencyMs,
+    nodeInfo: probed.nodeInfo,
+    lastError: null,
+    transportMode: "p2p_hole_punch",
+    p2pEndpointId: tunnel.targetEndpointId ?? request.endpointId.trim().toLowerCase(),
+    p2pRouteMode: tunnel.routeMode,
+    p2pRemoteAddr: tunnel.selectedRemoteAddr,
+    p2pRelayUrl: tunnel.relayUrl ?? request.customRelayUrl ?? request.relayUrl ?? null,
+  };
+}
+
+/** Connect via either `PCM2:` (QUIC P2P NAT hole punching) or legacy `PCM1:` pairing code. */
 export async function connectWithPairingCode(
   code: string,
   fetchImpl: typeof fetch = fetch,
+  options?: ConnectPairingOptions,
 ): Promise<HomeRigConnection> {
+  if (isP2pPairingCode(code)) {
+    const parsed = parseP2pPairingCode(code);
+    const conn = await establishP2pConnection(
+      {
+        endpointId: parsed.endpointId,
+        token: parsed.token,
+        relayUrl: parsed.relayUrl,
+        customRelayUrl: options?.customRelayUrl,
+        directAddrs: parsed.directAddrs,
+      },
+      fetchImpl,
+      options?.p2pOpener ?? openP2pTunnel,
+    );
+    saveHomeRigConfig(conn.baseUrl, conn.token, {
+      endpointId: parsed.endpointId,
+      relayUrl: parsed.relayUrl,
+      customRelayUrl: options?.customRelayUrl?.trim() || undefined,
+      directAddrs: parsed.directAddrs,
+      host: parsed.host,
+    });
+    return conn;
+  }
+
   const parsed = parsePairingCode(code);
   let lastError = "无法连接到家庭电脑";
   for (const url of parsed.urls) {
@@ -377,12 +456,67 @@ export async function connectWithPairingCode(
         latencyMs: result.latencyMs,
         nodeInfo: result.nodeInfo,
         lastError: null,
+        transportMode: "direct_http",
+        p2pEndpointId: null,
+        p2pRouteMode: null,
+        p2pRemoteAddr: null,
+        p2pRelayUrl: null,
       };
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
   }
   throw new Error(`尝试了 ${parsed.urls.length} 个候选地址均未连通：${lastError}`);
+}
+
+/** Connect directly over QUIC P2P hole punching using a workstation EndpointId + Token. */
+export async function connectWithManualP2p(
+  params: {
+    endpointId: string;
+    token: string;
+    customRelayUrl?: string;
+    directAddrs?: string[];
+  },
+  fetchImpl: typeof fetch = fetch,
+  p2pOpener: P2pTunnelOpener = openP2pTunnel,
+): Promise<HomeRigConnection> {
+  const conn = await establishP2pConnection(
+    {
+      endpointId: params.endpointId,
+      token: params.token,
+      customRelayUrl: params.customRelayUrl,
+      directAddrs: params.directAddrs,
+    },
+    fetchImpl,
+    p2pOpener,
+  );
+  saveHomeRigConfig(conn.baseUrl, conn.token, {
+    endpointId: params.endpointId.trim().toLowerCase(),
+    customRelayUrl: params.customRelayUrl?.trim() || undefined,
+    directAddrs: params.directAddrs,
+  });
+  return conn;
+}
+
+/** Poll native P2P tunnel path status to reflect upgrades from encrypted relay to direct UDP punch. */
+export async function refreshHomeRigP2pStatus(
+  conn: HomeRigConnection,
+  statusGetter: typeof getP2pTunnelStatus = getP2pTunnelStatus,
+): Promise<HomeRigConnection> {
+  if (!conn.connected || conn.transportMode !== "p2p_hole_punch") {
+    return conn;
+  }
+  const status = await statusGetter();
+  if (!status.active) {
+    return conn;
+  }
+  return {
+    ...conn,
+    p2pRouteMode: status.routeMode,
+    p2pRemoteAddr: status.selectedRemoteAddr,
+    p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
+    latencyMs: status.rttMs ?? conn.latencyMs,
+  };
 }
 
 /** Inspect a folder on the paired home workstation to remotely browse RAW/JPEG libraries. */
@@ -515,14 +649,45 @@ export async function downloadHomeRigFullExport(
   return { blob, filename, computeProvider };
 }
 
-export function loadSavedHomeRigConfig(): { baseUrl: string; token: string } | null {
+export function loadSavedHomeRigConfig(): SavedHomeRigConfig | null {
   try {
     if (typeof window === "undefined" || !window.localStorage) return null;
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as { baseUrl?: string; token?: string };
-    if (typeof parsed.baseUrl === "string" && typeof parsed.token === "string" && parsed.baseUrl) {
-      return { baseUrl: parsed.baseUrl, token: parsed.token };
+    const parsed = JSON.parse(raw) as Partial<SavedHomeRigConfig>;
+    if (typeof parsed.token !== "string" || !parsed.token) {
+      return null;
+    }
+    const p2p =
+      parsed.p2p && typeof parsed.p2p.endpointId === "string" && parsed.p2p.endpointId.trim()
+        ? {
+            endpointId: parsed.p2p.endpointId.trim().toLowerCase(),
+            relayUrl:
+              typeof parsed.p2p.relayUrl === "string" ? parsed.p2p.relayUrl : undefined,
+            customRelayUrl:
+              typeof parsed.p2p.customRelayUrl === "string"
+                ? parsed.p2p.customRelayUrl
+                : undefined,
+            directAddrs: Array.isArray(parsed.p2p.directAddrs)
+              ? parsed.p2p.directAddrs.filter((s): s is string => typeof s === "string")
+              : undefined,
+            host: typeof parsed.p2p.host === "string" ? parsed.p2p.host : undefined,
+          }
+        : undefined;
+    if (p2p) {
+      return {
+        baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl : "",
+        token: parsed.token,
+        transportMode: "p2p_hole_punch",
+        p2p,
+      };
+    }
+    if (typeof parsed.baseUrl === "string" && parsed.baseUrl) {
+      return {
+        baseUrl: parsed.baseUrl,
+        token: parsed.token,
+        transportMode: "direct_http",
+      };
     }
   } catch {
     // Ignore restricted storage errors.
@@ -530,10 +695,26 @@ export function loadSavedHomeRigConfig(): { baseUrl: string; token: string } | n
   return null;
 }
 
-export function saveHomeRigConfig(baseUrl: string, token: string): void {
+export function saveHomeRigConfig(
+  baseUrl: string,
+  token: string,
+  p2p?: SavedP2pRigConfig,
+): void {
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ baseUrl, token }));
+    const payload: SavedHomeRigConfig = p2p
+      ? {
+          baseUrl,
+          token: token.trim(),
+          transportMode: "p2p_hole_punch",
+          p2p,
+        }
+      : {
+          baseUrl,
+          token: token.trim(),
+          transportMode: "direct_http",
+        };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore restricted storage errors.
   }
@@ -546,6 +727,44 @@ export function clearSavedHomeRigConfig(): void {
   } catch {
     // Ignore restricted storage errors.
   }
+}
+
+/** Restore a saved home workstation session on cold boot (re-punching P2P tunnel when needed). */
+export async function reconnectSavedHomeRig(
+  fetchImpl: typeof fetch = fetch,
+  p2pOpener: P2pTunnelOpener = openP2pTunnel,
+): Promise<HomeRigConnection | null> {
+  const saved = loadSavedHomeRigConfig();
+  if (!saved) return null;
+  if (saved.p2p) {
+    const conn = await establishP2pConnection(
+      {
+        endpointId: saved.p2p.endpointId,
+        token: saved.token,
+        relayUrl: saved.p2p.relayUrl,
+        customRelayUrl: saved.p2p.customRelayUrl,
+        directAddrs: saved.p2p.directAddrs,
+      },
+      fetchImpl,
+      p2pOpener,
+    );
+    saveHomeRigConfig(conn.baseUrl, conn.token, saved.p2p);
+    return conn;
+  }
+  const probed = await probeHomeRig(saved.baseUrl, saved.token, fetchImpl);
+  return {
+    baseUrl: probed.baseUrl,
+    token: saved.token,
+    connected: true,
+    latencyMs: probed.latencyMs,
+    nodeInfo: probed.nodeInfo,
+    lastError: null,
+    transportMode: "direct_http",
+    p2pEndpointId: null,
+    p2pRouteMode: null,
+    p2pRemoteAddr: null,
+    p2pRelayUrl: null,
+  };
 }
 
 /** Start a hot-folder camera tether session on the paired home workstation. */

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
 import { AIModelCenterDialog } from "./components/AIModelCenterDialog";
+import { MobileP2pDialog } from "./components/MobileP2pDialog";
 import { CenterViewport } from "./components/CenterViewport";
 import { CollaborationPanel } from "./components/CollaborationPanel";
 import { ColorMatchPanel } from "./components/ColorMatchPanel";
@@ -15,6 +16,10 @@ import { ProjectVersionPanel } from "./components/ProjectVersionPanel";
 import { RecipeSyncDialog } from "./components/RecipeSyncDialog";
 import type { SyncRunOptions } from "./components/RecipeSyncDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
+import {
+  fetchMobileP2pStatus,
+  isDesktopP2pSupported,
+} from "./services/mobileP2pHost";
 import { TetherPanel } from "./components/TetherPanel";
 import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./components/WorkbenchPanels";
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
@@ -187,6 +192,21 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [filmstripCollapsed, setFilmstripCollapsed] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aiModelCenterOpen, setAiModelCenterOpen] = useState(false);
+  const [mobileP2pOpen, setMobileP2pOpen] = useState(false);
+  const [mobileP2pActive, setMobileP2pActive] = useState(false);
+
+  useEffect(() => {
+    if (!isDesktopP2pSupported()) return;
+    let cancelled = false;
+    void fetchMobileP2pStatus()
+      .then((status) => {
+        if (!cancelled) setMobileP2pActive(status.running);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(null);
   const [glassMaterial, setGlassMaterial] = useState<GlassMaterialMode>(() => loadGlassMaterial());
   const [reducedTransparency, setReducedTransparency] = useState<boolean>(() => prefersReducedTransparency());
@@ -1371,6 +1391,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         onChangeGlassMaterial={handleChangeGlassMaterial}
         acceleration={acceleration}
         onOpenModelCenter={() => setAiModelCenterOpen(true)}
+        mobileP2pActive={mobileP2pActive}
+        onOpenMobileP2p={() => setMobileP2pOpen(true)}
         action={mode === "library" ? (
           <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
             onClick={() => setMode("edit")}>精修当前 <ArrowRight size={14} aria-hidden="true" /></button>
@@ -1807,6 +1829,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         onClose={() => setAiModelCenterOpen(false)}
         acceleration={acceleration}
         onAccelerationChange={setAcceleration}
+        onNotice={setEditorFeedback}
+      />
+      <MobileP2pDialog
+        open={mobileP2pOpen}
+        onClose={() => setMobileP2pOpen(false)}
+        onStatusChange={(next) => setMobileP2pActive(next.running)}
         onNotice={setEditorFeedback}
       />
       <div id="workbench-assistant" className="workbench-assistant pc-glass-l1" hidden={!assistantOpen}>

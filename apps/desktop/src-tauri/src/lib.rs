@@ -1,3 +1,6 @@
+pub mod p2p_host;
+
+use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptions};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -387,14 +390,76 @@ fn open_external_url(url: String) -> Result<(), String> {
     Err("Unsupported platform for opening external URLs.".to_string())
 }
 
+fn p2p_host_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map(|path| path.join("mobile-p2p-host.json"))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn mobile_p2p_status(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopP2pHostStatus, String> {
+    let cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    manager.status(&cfg_path, backend_addr).await
+}
+
+#[tauri::command]
+async fn mobile_p2p_start(
+    options: Option<DesktopP2pStartOptions>,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopP2pHostStatus, String> {
+    let cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    manager.start(&cfg_path, backend_addr, options).await
+}
+
+#[tauri::command]
+async fn mobile_p2p_stop(
+    disable_auto_start: Option<bool>,
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopP2pHostStatus, String> {
+    let cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    manager
+        .stop(&cfg_path, backend_addr, disable_auto_start)
+        .await
+}
+
+#[tauri::command]
+async fn mobile_p2p_rotate_token(
+    app: tauri::AppHandle,
+    manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopP2pHostStatus, String> {
+    let cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    manager.rotate_token(&cfg_path, backend_addr).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(ManagedBackend::new())
+        .manage(DesktopP2pHostManager::default())
         .setup(|app| {
             let state = app.state::<ManagedBackend>();
             try_autostart_backend(app.handle(), &state);
+            if let Ok(cfg_path) = p2p_host_config_path(app.handle()) {
+                if p2p_host::should_autostart_from_disk(&cfg_path) {
+                    let handle = app.handle().clone();
+                    let backend_addr = p2p_host::resolve_local_backend_addr();
+                    tauri::async_runtime::spawn(async move {
+                        let p2p_state = handle.state::<DesktopP2pHostManager>();
+                        let _ = p2p_state.start(&cfg_path, backend_addr, None).await;
+                    });
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -402,13 +467,19 @@ pub fn run() {
             get_backend_status,
             load_editor_workspace,
             save_editor_workspace,
-            open_external_url
+            open_external_url,
+            mobile_p2p_status,
+            mobile_p2p_start,
+            mobile_p2p_stop,
+            mobile_p2p_rotate_token
         ])
         .build(tauri::generate_context!())
         .expect("error while building Portrait Craft desktop application");
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            let p2p_state = app_handle.state::<DesktopP2pHostManager>();
+            tauri::async_runtime::block_on(p2p_state.shutdown());
             let state = app_handle.state::<ManagedBackend>();
             state.shutdown();
         }

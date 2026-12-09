@@ -2,15 +2,25 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
+import { MobileBottomControls } from "../components/MobileBottomControls";
+import { computeSliderFillGeometry } from "../components/PixCakeTickSlider";
 import { CameraFolderDiffTracker } from "./cameraAutoImport";
 import {
   buildBackendEditPayload,
   buildHomeRigHeaders,
   buildHomeTetherWsUrl,
+  connectWithManualP2p,
   connectWithPairingCode,
   encodePairingCode,
   parsePairingCode,
+  reconnectSavedHomeRig,
 } from "./homeRigClient";
+import {
+  encodeP2pPairingCode,
+  formatEndpointFingerprint,
+  isP2pPairingCode,
+  parseP2pPairingCode,
+} from "./p2pTunnelClient";
 import { MobileProjectStore } from "./mobileProjectStore";
 import {
   decodeRawBufferLocally,
@@ -506,6 +516,228 @@ describe("Portrait Craft Mobile offline RAW decoder, auto-import & shoot project
     expect(photosA.every((p) => p.recipe.exposure === 0.85 && p.presetId === "golden_film")).toBe(true);
     expect(photosB).toHaveLength(1);
     expect(photosB[0].recipe.exposure).toBe(-0.3);
+  });
+});
+
+describe("Portrait Craft Mobile QUIC P2P hole-punching (PCM2)", () => {
+  const SAMPLE_ENDPOINT_ID =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+  it("round-trips PCM2 pairing codes, validates 64-char hex EndpointId, and formats fingerprints", () => {
+    const token = "home_p2p_secret_token_0123456789abcdef";
+    const code = encodeP2pPairingCode({
+      v: 2,
+      endpointId: SAMPLE_ENDPOINT_ID.toUpperCase(),
+      token,
+      relayUrl: "https://relay.example.com/",
+      directAddrs: ["192.168.1.20:51234"],
+      host: "Home-RTX4090",
+    });
+    expect(isP2pPairingCode(code)).toBe(true);
+
+    const parsed = parseP2pPairingCode(code);
+    expect(parsed.v).toBe(2);
+    expect(parsed.endpointId).toBe(SAMPLE_ENDPOINT_ID);
+    expect(parsed.token).toBe(token);
+    expect(parsed.relayUrl).toBe("https://relay.example.com/");
+    expect(parsed.directAddrs).toEqual(["192.168.1.20:51234"]);
+    expect(parsed.host).toBe("Home-RTX4090");
+    expect(formatEndpointFingerprint(SAMPLE_ENDPOINT_ID)).toBe("01234567…abcdef");
+
+    expect(() =>
+      encodeP2pPairingCode({ v: 2, endpointId: "not_hex", token }),
+    ).toThrow();
+    expect(() => parseP2pPairingCode("PCM1:invalid")).toThrow();
+  });
+
+  it("routes PCM2 pairing codes through native P2P tunnel opener with custom relay and probes node info", async () => {
+    const token = "home_p2p_secret_token_9999888877776666";
+    const code = encodeP2pPairingCode({
+      v: 2,
+      endpointId: SAMPLE_ENDPOINT_ID,
+      token,
+      relayUrl: "https://default.relay.example/",
+      host: "Home-RTX4090",
+    });
+
+    const opener = vi.fn(async () => ({
+      active: true,
+      localProxyUrl: "http://127.0.0.1:54321",
+      targetEndpointId: SAMPLE_ENDPOINT_ID,
+      clientEndpointId: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      routeMode: "p2p_direct" as const,
+      selectedRemoteAddr: "203.0.113.10:4433",
+      rttMs: 19,
+      relayUrl: "https://custom.relay.example/",
+    }));
+
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      expect(String(url)).toBe("http://127.0.0.1:54321/api/remote/node-info");
+      return new Response(
+        JSON.stringify({
+          hostname: "Home-RTX4090",
+          version: "0.2.0",
+          gpu_name: "RTX 4090",
+          vram_total_mb: 24576,
+          effective_tier: "ultra",
+          foundation_ready: true,
+          mobile_inbox_dir: "D:/inbox",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const conn = await connectWithPairingCode(code, fetchMock as unknown as typeof fetch, {
+      customRelayUrl: "https://custom.relay.example/",
+      p2pOpener: opener,
+    });
+
+    expect(opener).toHaveBeenCalledWith(
+      expect.objectContaining({
+        endpointId: SAMPLE_ENDPOINT_ID,
+        token,
+        customRelayUrl: "https://custom.relay.example/",
+      }),
+    );
+    expect(conn.connected).toBe(true);
+    expect(conn.baseUrl).toBe("http://127.0.0.1:54321");
+    expect(conn.transportMode).toBe("p2p_hole_punch");
+    expect(conn.p2pRouteMode).toBe("p2p_direct");
+    expect(conn.p2pEndpointId).toBe(SAMPLE_ENDPOINT_ID);
+    expect(conn.latencyMs).toBe(19);
+  });
+
+  it("re-punches a fresh ephemeral P2P tunnel port on cold start via reconnectSavedHomeRig", async () => {
+    const store = new Map<string, string>();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    };
+
+    try {
+      const token = "saved_p2p_token_1234567890abcdef";
+      let nextPort = 51001;
+      const opener = vi.fn(async () => ({
+        active: true,
+        localProxyUrl: `http://127.0.0.1:${nextPort++}`,
+        targetEndpointId: SAMPLE_ENDPOINT_ID,
+        clientEndpointId: SAMPLE_ENDPOINT_ID,
+        routeMode: "encrypted_relay" as const,
+        selectedRemoteAddr: "https://relay.example.com/",
+        rttMs: 42,
+        relayUrl: "https://relay.example.com/",
+      }));
+      const fetchMock = vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            hostname: "Home-Studio",
+            version: "0.2.0",
+            gpu_name: "RTX 4080",
+            vram_total_mb: 16384,
+            effective_tier: "high",
+            foundation_ready: true,
+            mobile_inbox_dir: "D:/inbox",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+      const first = await connectWithManualP2p(
+        {
+          endpointId: SAMPLE_ENDPOINT_ID,
+          token,
+          customRelayUrl: "https://relay.example.com/",
+        },
+        fetchMock as unknown as typeof fetch,
+        opener,
+      );
+      expect(first.baseUrl).toBe("http://127.0.0.1:51001");
+
+      const restored = await reconnectSavedHomeRig(
+        fetchMock as unknown as typeof fetch,
+        opener,
+      );
+      expect(restored).not.toBeNull();
+      expect(restored?.baseUrl).toBe("http://127.0.0.1:51002");
+      expect(restored?.transportMode).toBe("p2p_hole_punch");
+      expect(restored?.p2pRouteMode).toBe("encrypted_relay");
+      expect(opener).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
+});
+
+describe("PixCake-style precision tick slider & bottom console UI", () => {
+  it("computes unipolar and bipolar fill geometry around the zero anchor", () => {
+    const neutral = computeSliderFillGeometry(0, -3, 3, 0);
+    expect(neutral.isBipolar).toBe(true);
+    expect(neutral.anchorPercent).toBe(50);
+    expect(neutral.widthPercent).toBe(0);
+    expect(neutral.isModified).toBe(false);
+
+    const positive = computeSliderFillGeometry(1.5, -3, 3, 0);
+    expect(positive.leftPercent).toBe(50);
+    expect(positive.widthPercent).toBe(25);
+    expect(positive.isModified).toBe(true);
+
+    const negative = computeSliderFillGeometry(-1.5, -3, 3, 0);
+    expect(negative.leftPercent).toBe(25);
+    expect(negative.widthPercent).toBe(25);
+    expect(negative.isModified).toBe(true);
+
+    const unipolar = computeSliderFillGeometry(0.4, 0, 1, 0);
+    expect(unipolar.isBipolar).toBe(false);
+    expect(unipolar.leftPercent).toBe(0);
+    expect(unipolar.widthPercent).toBe(40);
+    expect(unipolar.isModified).toBe(true);
+  });
+
+  it("renders single precision tick slider, feature icon strip, and modified dot in light tab", () => {
+    const recipe = createDefaultColorRecipe();
+    recipe.exposure = 0.65;
+    const html = renderToStaticMarkup(
+      React.createElement(MobileBottomControls, {
+        activeTab: "light",
+        onTabChange: () => {},
+        presets: [],
+        activePresetId: null,
+        onApplyPreset: () => {},
+        onClearPreset: () => {},
+        onImportXmpClick: () => {},
+        recipe,
+        onChangeRecipe: () => {},
+        strengths: createDefaultPortraitStrengths(),
+        onChangeStrength: () => {},
+        reshape: createDefaultReshapeStrengths(),
+        onChangeReshape: () => {},
+        sceneAi: createDefaultSceneAiSettings(),
+        onChangeSceneAi: () => {},
+        onResetSection: () => {},
+        faceRegions: [],
+        selectedFaceIndex: null,
+        onSelectFace: () => {},
+        onClearSelectedFaceOverrides: () => {},
+        onPickColorMatchRef: () => {},
+        isUploadingRef: false,
+        computeSource: "offline_local",
+        homeRigConnected: false,
+        onRequestHomeRigMode: () => {},
+      }),
+    );
+    expect(html).toContain("pc-tick-slider");
+    expect(html).toContain("+0.65 EV");
+    expect(html).toContain("pc-feature-strip");
+    expect(html).toContain("pc-mod-dot");
+    expect(html).toContain("重置光影");
   });
 });
 

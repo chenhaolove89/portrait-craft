@@ -1,3 +1,6 @@
+pub mod p2p_tunnel;
+
+use p2p_tunnel::{P2pConnectConfig, P2pTunnelManager, P2pTunnelStatus};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -173,13 +176,40 @@ fn read_watched_photo_b64(path: String) -> Result<String, String> {
     Ok(encode_base64(&bytes))
 }
 
+#[tauri::command]
+async fn p2p_tunnel_connect(
+    config: P2pConnectConfig,
+    manager: tauri::State<'_, P2pTunnelManager>,
+) -> Result<P2pTunnelStatus, String> {
+    manager.connect(config).await
+}
+
+#[tauri::command]
+async fn p2p_tunnel_status(
+    manager: tauri::State<'_, P2pTunnelManager>,
+) -> Result<P2pTunnelStatus, String> {
+    Ok(manager.status().await)
+}
+
+#[tauri::command]
+async fn p2p_tunnel_disconnect(
+    manager: tauri::State<'_, P2pTunnelManager>,
+) -> Result<(), String> {
+    manager.disconnect().await;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(P2pTunnelManager::default())
         .invoke_handler(tauri::generate_handler![
             mobile_runtime_info,
             scan_camera_watch_dir,
-            read_watched_photo_b64
+            read_watched_photo_b64,
+            p2p_tunnel_connect,
+            p2p_tunnel_status,
+            p2p_tunnel_disconnect
         ])
         .run(tauri::generate_context!())
         .expect("error while running Portrait Craft Mobile");

@@ -17,19 +17,18 @@ npm run dev
 
 打开 `http://localhost:1430`（或在手机浏览器访问同一局域网下的 `http://<你的电脑IP>:1430`）即可触屏体验。
 
-## 2. 家里电脑开启远程私有算力服务
+## 2. 家里电脑开启异地 P2P 打洞算力服务（无需公网 IP / 端口映射）
 
-在家里电脑设置 >= 32 位高强度访问密钥并监听局域网（或 Tailscale 虚拟局域网）：
+移动端原生 Rust 层已内置 **`iroh` QUIC P2P NAT 打洞隧道**（优先 UDP 打洞直连，严苛对称型 NAT 自动切端到端加密中继保底，也支持填写自建私有中继 URL）。家里电脑的 Python 后端依然只需安全绑定本机 `127.0.0.1:8765`，无需暴露到公网或局域网：
+
+1. 启动家里电脑本地后端（桌面版自带或在 `backend/` 运行 `uv run portrait-craft serve --host 127.0.0.1 --port 8765`）；
+2. 在家里电脑运行内置的 P2P 打洞宿主桥（持久化电脑公钥与高强度 Token，打印 `PCM2:...` 配对码）：
 
 ```powershell
-cd d:\portrait-craft\backend
-$env:PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN = "请替换为至少32位随机高强度密钥字符串_例如openssl_rand_hex_24"
-uv run uvicorn portrait_craft.api.app:app --host 0.0.0.0 --port 8765
+cargo run --manifest-path apps/mobile/src-tauri/Cargo.toml --bin p2p-host-bridge
 ```
 
-然后在**家里电脑本机**访问 `http://127.0.0.1:8765/api/remote/pairing-info`（该接口强制仅允许本机回环访问，不会向局域网泄露配对码），复制返回的 `PCM1:...` 配对码粘贴到手机端「家庭算力」面板即可一键绑定。
-
-> **远程外网访问建议**：切勿直接把 8765 端口裸露到公网，推荐在家里电脑和手机同时安装 Tailscale / ZeroTier / WireGuard 组成点对点加密私有局域网，配对码会自动识别 `100.64.x.x` 节点地址。
+3. 在手机客户端（Android APK 或 Tauri 桌面壳）打开「家庭算力」面板，扫码或粘贴 `PCM2:...` 配对码即可在户外 4G/5G 直接打洞连回家里电脑修图（旧版 `PCM1:` 局域网/直连配对码仍向下兼容）。
 
 ## 3. Android 真机打包与调试（Tauri 2 Android）
 

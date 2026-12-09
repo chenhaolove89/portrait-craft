@@ -3,23 +3,34 @@ import {
   CheckCircle2,
   Cpu,
   FolderSearch,
+  Globe,
   KeyRound,
   Link2,
   Loader2,
   PlugZap,
+  QrCode,
   Radio,
+  RefreshCw,
   Server,
+  ShieldCheck,
   UploadCloud,
   X,
+  Zap,
 } from "lucide-react";
+import {
+  formatEndpointFingerprint,
+  isTauriP2pRuntime,
+} from "../services/p2pTunnelClient";
 import type {
   HomeRigConnection,
   MobileComputeSource,
   MobilePhotoSource,
+  P2pRouteMode,
   RemoteFolderImage,
   RemoteTetherSession,
   UploadBandwidthMode,
 } from "../types/mobile";
+import { QrPairingScanner } from "./QrPairingScanner";
 
 interface HomeRigConnectSheetProps {
   open: boolean;
@@ -29,8 +40,14 @@ interface HomeRigConnectSheetProps {
   currentPhoto: MobilePhotoSource | null;
   uploadMode: UploadBandwidthMode;
   onChangeUploadMode: (mode: UploadBandwidthMode) => void;
-  onConnectPairingCode: (code: string) => Promise<void>;
+  onConnectPairingCode: (code: string, customRelayUrl?: string) => Promise<void>;
+  onConnectManualP2p: (params: {
+    endpointId: string;
+    token: string;
+    customRelayUrl?: string;
+  }) => Promise<void>;
   onConnectManual: (url: string, token: string) => Promise<void>;
+  onRefreshP2pStatus: () => Promise<void>;
   onDisconnect: () => void;
   onSwitchComputeSource: (source: MobileComputeSource) => void;
   onUploadCurrentPhoto: (forceOriginalRaw?: boolean) => Promise<void>;
@@ -39,6 +56,38 @@ interface HomeRigConnectSheetProps {
   activeTether: RemoteTetherSession | null;
   onStartRemoteTether: (watchDir: string) => Promise<void>;
   onStopRemoteTether: () => Promise<void>;
+}
+
+function renderRouteBadge(
+  transportMode?: HomeRigConnection["transportMode"],
+  routeMode?: P2pRouteMode | null,
+): { label: string; className: string; icon: React.ReactNode } {
+  if (transportMode === "p2p_hole_punch") {
+    if (routeMode === "p2p_direct") {
+      return {
+        label: "P2P 异地打洞直连 (UDP QUIC)",
+        className: "pc-route-badge is-direct",
+        icon: <Zap size={13} />,
+      };
+    }
+    if (routeMode === "encrypted_relay") {
+      return {
+        label: "P2P 加密中继保底 (TLS Relay)",
+        className: "pc-route-badge is-relay",
+        icon: <ShieldCheck size={13} />,
+      };
+    }
+    return {
+      label: "P2P 正在协商打洞路径…",
+      className: "pc-route-badge is-negotiating",
+      icon: <Globe size={13} />,
+    };
+  }
+  return {
+    label: "HTTP 地址直连",
+    className: "pc-route-badge is-http",
+    icon: <Link2 size={13} />,
+  };
 }
 
 export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
@@ -50,7 +99,9 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   uploadMode,
   onChangeUploadMode,
   onConnectPairingCode,
+  onConnectManualP2p,
   onConnectManual,
+  onRefreshP2pStatus,
   onDisconnect,
   onSwitchComputeSource,
   onUploadCurrentPhoto,
@@ -60,8 +111,13 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   onStartRemoteTether,
   onStopRemoteTether,
 }) => {
-  const [connectMode, setConnectMode] = useState<"pairing" | "manual">("pairing");
+  const [connectMode, setConnectMode] = useState<"pairing" | "p2p_manual" | "manual">("pairing");
   const [pairingCode, setPairingCode] = useState("");
+  const [p2pEndpointId, setP2pEndpointId] = useState(connection.p2pEndpointId || "");
+  const [p2pToken, setP2pToken] = useState(connection.token || "");
+  const [customRelayUrl, setCustomRelayUrl] = useState("");
+  const [showRelayConfig, setShowRelayConfig] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [manualUrl, setManualUrl] = useState(connection.baseUrl || "http://192.168.1.20:8765");
   const [manualToken, setManualToken] = useState(connection.token || "");
   const [folderPath, setFolderPath] = useState("");
@@ -72,13 +128,48 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
 
   if (!open) return null;
 
+  const nativeP2pReady = isTauriP2pRuntime();
+
+  const runPairingConnect = async (rawCode: string) => {
+    setErrorText(null);
+    const trimmed = rawCode.trim();
+    setBusyText(
+      trimmed.startsWith("PCM2:")
+        ? "正在发起 QUIC P2P 异地打洞并建立加密隧道…"
+        : "正在探测配对地址并验证密钥…",
+    );
+    try {
+      await onConnectPairingCode(trimmed, customRelayUrl.trim() || undefined);
+      setPairingCode("");
+      setScannerOpen(false);
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyText(null);
+    }
+  };
+
   const handlePairingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    await runPairingConnect(pairingCode);
+  };
+
+  const handleQrDetected = (detectedCode: string) => {
+    setPairingCode(detectedCode);
+    setScannerOpen(false);
+    void runPairingConnect(detectedCode);
+  };
+
+  const handleManualP2pSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
     setErrorText(null);
-    setBusyText("正在检测家庭电脑局域网/虚拟网节点…");
+    setBusyText("正在通过电脑公钥发起 QUIC P2P 异地打洞…");
     try {
-      await onConnectPairingCode(pairingCode);
-      setPairingCode("");
+      await onConnectManualP2p({
+        endpointId: p2pEndpointId,
+        token: p2pToken,
+        customRelayUrl: customRelayUrl.trim() || undefined,
+      });
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -92,6 +183,18 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
     setBusyText("正在验证家庭电脑地址与密钥…");
     try {
       await onConnectManual(manualUrl, manualToken);
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyText(null);
+    }
+  };
+
+  const handleRefreshRoute = async () => {
+    setErrorText(null);
+    setBusyText("正在检测当前 P2P 打洞链路状态…");
+    try {
+      await onRefreshP2pStatus();
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -174,13 +277,15 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
     }
   };
 
+  const routeBadge = renderRouteBadge(connection.transportMode, connection.p2pRouteMode);
+
   return (
     <div className="pc-sheet-backdrop" role="dialog" aria-modal="true" aria-label="家庭私有算力协同">
       <div className="pc-sheet">
         <header className="pc-sheet-header">
           <div className="pc-sheet-title">
             <Server size={18} />
-            <h2>家庭电脑私有算力 (BYOC)</h2>
+            <h2>家庭电脑私有算力 (P2P 打洞)</h2>
           </div>
           <button type="button" className="pc-icon-btn" onClick={onClose} aria-label="关闭">
             <X size={18} />
@@ -220,27 +325,65 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                   断开绑定
                 </button>
               </div>
+
+              <div className="pc-route-row">
+                <span className={routeBadge.className}>
+                  {routeBadge.icon}
+                  <span>{routeBadge.label}</span>
+                </span>
+                {connection.transportMode === "p2p_hole_punch" && (
+                  <button
+                    type="button"
+                    className="pc-link-refresh"
+                    disabled={Boolean(busyText)}
+                    onClick={handleRefreshRoute}
+                  >
+                    <RefreshCw size={12} />
+                    <span>刷新链路</span>
+                  </button>
+                )}
+              </div>
+
               <div className="pc-node-meta">
                 <span>显卡：{connection.nodeInfo.gpu_name}</span>
                 <span>
-                  显存：{connection.nodeInfo.vram_total_mb > 0 ? `${(connection.nodeInfo.vram_total_mb / 1024).toFixed(1)} GB` : "CPU 模式"}
+                  显存：
+                  {connection.nodeInfo.vram_total_mb > 0
+                    ? `${(connection.nodeInfo.vram_total_mb / 1024).toFixed(1)} GB`
+                    : "CPU 模式"}
                 </span>
                 <span>档位：{connection.nodeInfo.effective_tier}</span>
                 <span>延迟：{connection.latencyMs ?? "-"} ms</span>
                 <span>基础模型：{connection.nodeInfo.foundation_ready ? "已就绪" : "待安装"}</span>
               </div>
-              <div className="pc-node-url">{connection.baseUrl}</div>
+
+              {connection.transportMode === "p2p_hole_punch" && connection.p2pEndpointId ? (
+                <div className="pc-node-url">
+                  节点公钥：{formatEndpointFingerprint(connection.p2pEndpointId)} · 本地隧道：
+                  {connection.baseUrl}
+                </div>
+              ) : (
+                <div className="pc-node-url">{connection.baseUrl}</div>
+              )}
             </div>
           ) : (
             <div className="pc-connect-box">
-              <div className="pc-segment">
+              <div className="pc-segment pc-segment-3">
                 <button
                   type="button"
                   className={connectMode === "pairing" ? "is-active" : ""}
                   onClick={() => setConnectMode("pairing")}
                 >
                   <PlugZap size={14} />
-                  <span>PCM1 配对码</span>
+                  <span>异地打洞码 (PCM2)</span>
+                </button>
+                <button
+                  type="button"
+                  className={connectMode === "p2p_manual" ? "is-active" : ""}
+                  onClick={() => setConnectMode("p2p_manual")}
+                >
+                  <Globe size={14} />
+                  <span>P2P 公钥直连</span>
                 </button>
                 <button
                   type="button"
@@ -248,38 +391,128 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                   onClick={() => setConnectMode("manual")}
                 >
                   <KeyRound size={14} />
-                  <span>手动地址 + 密钥</span>
+                  <span>HTTP 地址</span>
                 </button>
               </div>
 
-              {connectMode === "pairing" ? (
+              {!nativeP2pReady && connectMode !== "manual" && (
+                <div className="pc-p2p-env-hint">
+                  提示：当前处于网页浏览器调试环境，原生 QUIC UDP 打洞需在 Android APK 或 Tauri
+                  桌面调试壳中运行。
+                </div>
+              )}
+
+              {connectMode === "pairing" && (
                 <form className="pc-form" onSubmit={handlePairingSubmit}>
+                  <div className="pc-form-toolbar">
+                    <span className="pc-form-label">扫码或粘贴家里电脑配对码（支持 PCM2 / PCM1）</span>
+                    <button
+                      type="button"
+                      className="pc-btn pc-btn-secondary pc-btn-sm"
+                      onClick={() => setScannerOpen((v) => !v)}
+                    >
+                      <QrCode size={14} />
+                      <span>{scannerOpen ? "收起扫码" : "摄像头扫码"}</span>
+                    </button>
+                  </div>
+
+                  {scannerOpen && (
+                    <QrPairingScanner
+                      onDetected={handleQrDetected}
+                      onCancel={() => setScannerOpen(false)}
+                    />
+                  )}
+
                   <label className="pc-field">
-                    <span>粘贴家里电脑生成的配对码（PCM1:...）</span>
                     <textarea
                       rows={3}
-                      placeholder="PCM1:eyJ2IjoxLCJ1cmxzIjpbImh0dHA6Ly8xOTIuMTY4LjEuMjA6ODc2NSJdLCJ0b2tlbiI6Ii4uLiJ9"
+                      placeholder="PCM2:eyJ2IjoyLCJlbmRwb2ludElkIjoiLi4uIiwidG9rZW4iOiIuLi4ifQ"
                       value={pairingCode}
                       onChange={(e) => setPairingCode(e.target.value)}
                       required
                     />
                   </label>
+
+                  <button
+                    type="button"
+                    className="pc-relay-toggle"
+                    onClick={() => setShowRelayConfig((v) => !v)}
+                  >
+                    {showRelayConfig ? "隐藏自定义私有中继" : "高级：自定义私有中继服务器 (可选)"}
+                  </button>
+
+                  {showRelayConfig && (
+                    <label className="pc-field">
+                      <span>自建 iroh-relay 地址（留空默认自动打洞 + 内置免费加密中继）</span>
+                      <input
+                        type="url"
+                        placeholder="https://relay.yourdomain.com"
+                        value={customRelayUrl}
+                        onChange={(e) => setCustomRelayUrl(e.target.value)}
+                      />
+                    </label>
+                  )}
+
                   <button
                     type="submit"
                     className="pc-btn pc-btn-primary"
                     disabled={Boolean(busyText) || !pairingCode.trim()}
                   >
-                    <Link2 size={16} />
-                    <span>自动探测局域网 / Tailscale 并绑定</span>
+                    <Zap size={16} />
+                    <span>建立异地 P2P 加密打洞隧道</span>
                   </button>
                 </form>
-              ) : (
-                <form className="pc-form" onSubmit={handleManualSubmit}>
+              )}
+
+              {connectMode === "p2p_manual" && (
+                <form className="pc-form" onSubmit={handleManualP2pSubmit}>
                   <label className="pc-field">
-                    <span>家庭电脑后端地址</span>
+                    <span>家庭电脑节点公钥 (64位 Endpoint ID)</span>
                     <input
                       type="text"
-                      placeholder="http://192.168.1.20:8765 或 Tailscale IP"
+                      placeholder="64 位十六进制 Ed25519 公钥"
+                      value={p2pEndpointId}
+                      onChange={(e) => setP2pEndpointId(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className="pc-field">
+                    <span>访问密钥 Token</span>
+                    <input
+                      type="password"
+                      placeholder="家庭电脑桥接输出的随机密钥"
+                      value={p2pToken}
+                      onChange={(e) => setP2pToken(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className="pc-field">
+                    <span>自定义私有中继 URL（可选，留空自动打洞 + 免费中继保底）</span>
+                    <input
+                      type="url"
+                      placeholder="https://relay.yourdomain.com"
+                      value={customRelayUrl}
+                      onChange={(e) => setCustomRelayUrl(e.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="submit"
+                    className="pc-btn pc-btn-primary"
+                    disabled={Boolean(busyText) || !p2pEndpointId.trim() || !p2pToken.trim()}
+                  >
+                    <Zap size={16} />
+                    <span>通过公钥打洞连接并保存</span>
+                  </button>
+                </form>
+              )}
+
+              {connectMode === "manual" && (
+                <form className="pc-form" onSubmit={handleManualSubmit}>
+                  <label className="pc-field">
+                    <span>家庭电脑 HTTP 地址（局域网 / 已有公网反代兜底）</span>
+                    <input
+                      type="text"
+                      placeholder="http://192.168.1.20:8765 或 https://studio.example.com"
                       value={manualUrl}
                       onChange={(e) => setManualUrl(e.target.value)}
                       required

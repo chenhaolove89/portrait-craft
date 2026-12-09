@@ -1,16 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BarChart2,
   Cpu,
   Eraser,
   Eye,
   FolderOpen,
   ImagePlus,
   Loader2,
+  MoveHorizontal,
   Server,
   Sparkles,
   Undo2,
   UserCheck,
   WifiOff,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -121,9 +124,13 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
   const dragLastRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const activeStrokeRef = useRef<[number, number][]>([]);
+  const draggingSplitRef = useRef(false);
 
   const [imageReadySeq, setImageReadySeq] = useState(0);
   const [holdingBefore, setHoldingBefore] = useState(false);
+  const [splitCompareOpen, setSplitCompareOpen] = useState(false);
+  const [splitRatio, setSplitRatio] = useState(0.5);
+  const [showHistogram, setShowHistogram] = useState(false);
   const [localHistogram, setLocalHistogram] = useState<MobileHistogramRgb | null>(null);
   const [showFaceBoxes, setShowFaceBoxes] = useState(true);
   const [draftPoints, setDraftPoints] = useState<[number, number][]>([]);
@@ -140,6 +147,17 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
 
   const useDirectRemoteImage =
     computeSource === "home_rig" && Boolean(photo?.remoteAfterUrl);
+
+  const splitBeforeUrl = useMemo(() => {
+    if (!photo) return null;
+    if (useDirectRemoteImage) {
+      return photo.remoteBeforeUrl || photo.localPreviewUrl || null;
+    }
+    return photo.localPreviewUrl || null;
+  }, [photo, useDirectRemoteImage]);
+
+  const showSplitOverlay =
+    splitCompareOpen && !spotHealActive && !holdingBefore && Boolean(splitBeforeUrl);
 
   const reportStageMetrics = (mediaW: number, mediaH: number) => {
     const rect = frameRef.current?.getBoundingClientRect();
@@ -246,7 +264,15 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     }
   };
 
+  const updateSplitFromClientX = (clientX: number) => {
+    const box = mediaBoxRef.current?.getBoundingClientRect();
+    if (!box || box.width <= 0) return;
+    const next = clamp((clientX - box.left) / box.width, 0.06, 0.94);
+    setSplitRatio(Number(next.toFixed(4)));
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (draggingSplitRef.current) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -270,7 +296,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
 
     if (zoom > 1.05) {
       dragLastRef.current = { x: e.clientX, y: e.clientY };
-    } else {
+    } else if (!showSplitOverlay) {
       clearLongPress();
       longPressTimerRef.current = window.setTimeout(() => {
         setHoldingBefore(true);
@@ -374,13 +400,12 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     return (
       <section className="pc-stage pc-stage-empty" aria-label="暗房画布">
         <div className="pc-empty-card">
-          <div className="pc-empty-badge">
-            <Sparkles size={14} />
-            <span>端侧 WebGL2 离线 + 家庭 PC 私有算力</span>
+          <div className="pc-empty-mark" aria-hidden="true">
+            <Sparkles size={20} />
           </div>
-          <h1>Portrait Craft Mobile</h1>
+          <h1>Portrait Craft 移动修图舱</h1>
           <p>
-            断网即可在手机端 60fps 实时调色与导出；连回家里电脑即可调用独立显卡跑全套人像 AI 精修，原片永不上传第三方云端。
+            断网可 60fps 实时调色与离线直开 RAW；出门 5G 通过内置 QUIC 打洞直连家里电脑显卡，全套商业人像精修零云端费。
           </p>
 
           <div className="pc-empty-actions">
@@ -402,57 +427,11 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     );
   }
 
+  const fileBadgeText =
+    photo.isRaw && photo.rawExif ? formatRawExifBadge(photo.rawExif) : photo.name;
+
   return (
-    <section className="pc-stage" aria-label="暗房预览画布">
-      <div className="pc-stage-hud">
-        <button
-          type="button"
-          className={`pc-compute-pill ${computeSource === "home_rig" ? "is-remote" : "is-local"}`}
-          onClick={onOpenHomeRigSheet}
-        >
-          {computeSource === "home_rig" ? (
-            <>
-              <Server size={13} />
-              <span>
-                家庭算力 · {homeRig.nodeInfo?.gpu_name ?? "已连接"}
-                {homeRig.latencyMs ? ` · ${homeRig.latencyMs}ms` : ""}
-              </span>
-            </>
-          ) : (
-            <>
-              {homeRig.connected ? <Cpu size={13} /> : <WifiOff size={13} />}
-              <span>端侧 WebGL2 · 60fps 离线</span>
-            </>
-          )}
-        </button>
-
-        {activeHistogram && (
-          <div className="pc-mini-histogram" aria-label="RGB 直方图">
-            <svg viewBox="0 0 96 30" preserveAspectRatio="none">
-              <rect x="54" y="0" width="26" height="30" fill="rgba(251, 191, 36, 0.12)" />
-              <polyline
-                fill="none"
-                stroke="rgba(248, 113, 113, 0.78)"
-                strokeWidth="1.2"
-                points={buildHistogramPolyline(activeHistogram.r, 96, 30)}
-              />
-              <polyline
-                fill="none"
-                stroke="rgba(74, 222, 128, 0.78)"
-                strokeWidth="1.2"
-                points={buildHistogramPolyline(activeHistogram.g, 96, 30)}
-              />
-              <polyline
-                fill="none"
-                stroke="rgba(96, 165, 250, 0.82)"
-                strokeWidth="1.2"
-                points={buildHistogramPolyline(activeHistogram.b, 96, 30)}
-              />
-            </svg>
-          </div>
-        )}
-      </div>
-
+    <section className="pc-stage pc-stage-immersive" aria-label="暗房预览画布">
       <div
         ref={frameRef}
         className={`pc-canvas-frame ${spotHealActive ? "is-healing" : ""}`}
@@ -499,6 +478,62 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
               style={roiOverlayStyle}
               draggable={false}
             />
+          )}
+
+          {showSplitOverlay && splitBeforeUrl && (
+            <>
+              <img
+                src={splitBeforeUrl}
+                alt="原图对比层"
+                className="pc-split-before-img"
+                style={{ clipPath: `inset(0 ${(1 - splitRatio) * 100}% 0 0)` }}
+                draggable={false}
+              />
+              <div
+                className="pc-split-divider"
+                style={{ left: `${splitRatio * 100}%` }}
+                role="slider"
+                tabIndex={0}
+                aria-label="原图与精修分屏对比分割线"
+                aria-valuemin={6}
+                aria-valuemax={94}
+                aria-valuenow={Math.round(splitRatio * 100)}
+                onPointerDown={(ev) => {
+                  ev.stopPropagation();
+                  draggingSplitRef.current = true;
+                  ev.currentTarget.setPointerCapture?.(ev.pointerId);
+                  updateSplitFromClientX(ev.clientX);
+                }}
+                onPointerMove={(ev) => {
+                  if (!draggingSplitRef.current) return;
+                  ev.stopPropagation();
+                  updateSplitFromClientX(ev.clientX);
+                }}
+                onPointerUp={(ev) => {
+                  ev.stopPropagation();
+                  draggingSplitRef.current = false;
+                }}
+                onPointerCancel={(ev) => {
+                  ev.stopPropagation();
+                  draggingSplitRef.current = false;
+                }}
+                onKeyDown={(ev) => {
+                  if (ev.key === "ArrowLeft") {
+                    ev.preventDefault();
+                    setSplitRatio((r) => clamp(Number((r - 0.04).toFixed(3)), 0.06, 0.94));
+                  } else if (ev.key === "ArrowRight") {
+                    ev.preventDefault();
+                    setSplitRatio((r) => clamp(Number((r + 0.04).toFixed(3)), 0.06, 0.94));
+                  }
+                }}
+              >
+                <span className="pc-split-tag pc-split-tag-left">原图</span>
+                <span className="pc-split-handle" aria-hidden="true">
+                  <MoveHorizontal size={14} />
+                </span>
+                <span className="pc-split-tag pc-split-tag-right">效果</span>
+              </div>
+            </>
           )}
 
           {showFaceBoxes &&
@@ -560,10 +595,83 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
           )}
         </div>
 
-        <div
-          className="pc-stage-tools"
-          onPointerDown={(e) => e.stopPropagation()}
-        >
+        {/* Top-left floating compute & RAW/histogram HUD */}
+        <div className="pc-stage-corner pc-corner-tl" onPointerDown={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className={`pc-compute-pill ${computeSource === "home_rig" ? "is-remote" : "is-local"}`}
+            onClick={onOpenHomeRigSheet}
+          >
+            {computeSource === "home_rig" ? (
+              <>
+                {homeRig.transportMode === "p2p_hole_punch" ? (
+                  <Zap size={12} />
+                ) : (
+                  <Server size={12} />
+                )}
+                <span>
+                  {homeRig.nodeInfo?.gpu_name ?? "家庭显卡"}
+                  {homeRig.latencyMs ? ` · ${homeRig.latencyMs}ms` : ""}
+                </span>
+              </>
+            ) : (
+              <>
+                {homeRig.connected ? <Cpu size={12} /> : <WifiOff size={12} />}
+                <span>离线暗房</span>
+              </>
+            )}
+          </button>
+
+          <span className="pc-stage-meta-pill" title={photo.remotePath ?? photo.name}>
+            {photo.isRaw && <strong className="pc-raw-inline">RAW</strong>}
+            <span>{fileBadgeText}</span>
+          </span>
+
+          {activeHistogram && (
+            <button
+              type="button"
+              className={`pc-tool-pill pc-tool-icon-only ${showHistogram ? "is-on" : ""}`}
+              onClick={() => setShowHistogram((v) => !v)}
+              title={showHistogram ? "收起 RGB 直方图" : "查看 RGB 直方图"}
+              aria-label="切换 RGB 直方图"
+            >
+              <BarChart2 size={13} />
+            </button>
+          )}
+        </div>
+
+        {showHistogram && activeHistogram && (
+          <div
+            className="pc-floating-histogram"
+            aria-label="RGB 直方图"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <svg viewBox="0 0 96 30" preserveAspectRatio="none">
+              <rect x="54" y="0" width="26" height="30" fill="rgba(255, 138, 0, 0.14)" />
+              <polyline
+                fill="none"
+                stroke="rgba(248, 113, 113, 0.85)"
+                strokeWidth="1.2"
+                points={buildHistogramPolyline(activeHistogram.r, 96, 30)}
+              />
+              <polyline
+                fill="none"
+                stroke="rgba(74, 222, 128, 0.85)"
+                strokeWidth="1.2"
+                points={buildHistogramPolyline(activeHistogram.g, 96, 30)}
+              />
+              <polyline
+                fill="none"
+                stroke="rgba(96, 165, 250, 0.88)"
+                strokeWidth="1.2"
+                points={buildHistogramPolyline(activeHistogram.b, 96, 30)}
+              />
+            </svg>
+          </div>
+        )}
+
+        {/* Top-right floating precision tool pills */}
+        <div className="pc-stage-tools" onPointerDown={(e) => e.stopPropagation()}>
           <button
             type="button"
             className={`pc-tool-pill ${zoom >= ROI_ZOOM_THRESHOLD ? "is-on" : ""}`}
@@ -575,7 +683,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
             title="切换 1x 全图 / 2.5x 细节（放大自动拉取电脑 1:1 高清切片）"
           >
             {zoom > 1.2 ? <ZoomOut size={13} /> : <ZoomIn size={13} />}
-            <span>{zoom > 1.05 ? `${zoom.toFixed(1)}x` : "2.5x细节"}</span>
+            <span>{zoom > 1.05 ? `${zoom.toFixed(1)}x` : "2.5x"}</span>
           </button>
 
           <button
@@ -585,7 +693,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
             title="开启手指点涂祛痘/消除杂物"
           >
             <Eraser size={13} />
-            <span>点涂祛痘{repairs.length > 0 ? `(${repairs.length})` : ""}</span>
+            <span>祛痘{repairs.length > 0 ? `(${repairs.length})` : ""}</span>
           </button>
 
           {spotHealActive && (
@@ -601,7 +709,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
                 title="切换笔刷粗细"
               >
                 <span>
-                  {spotBrushSize < 0.025 ? "细笔" : spotBrushSize < 0.05 ? "中笔" : "粗笔"}
+                  {spotBrushSize < 0.025 ? "细" : spotBrushSize < 0.05 ? "中" : "粗"}
                 </span>
               </button>
               {repairs.length > 0 && (
@@ -610,6 +718,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
                   className="pc-tool-pill"
                   onClick={onUndoRepairStroke}
                   title="撤销上一笔祛痘"
+                  aria-label="撤销上一笔祛痘"
                 >
                   <Undo2 size={13} />
                 </button>
@@ -630,37 +739,66 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
           )}
         </div>
 
+        {/* Bottom-left: Split-wipe toggle & 1:1 ROI status */}
+        <div className="pc-stage-corner pc-corner-bl" onPointerDown={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className={`pc-tool-pill ${splitCompareOpen ? "is-on" : ""}`}
+            disabled={!splitBeforeUrl || spotHealActive}
+            onClick={() => setSplitCompareOpen((v) => !v)}
+            title="开启/关闭左右拉线分屏对比原图"
+          >
+            <MoveHorizontal size={13} />
+            <span>分屏</span>
+          </button>
+
+          {roiOverlayStyle && (
+            <span className="pc-roi-pill">1:1 原像素</span>
+          )}
+        </div>
+
+        {/* Bottom-right: Dedicated PixCake-style hold-to-compare original button */}
+        <div className="pc-stage-corner pc-corner-br" onPointerDown={(e) => e.stopPropagation()}>
+          <button
+            type="button"
+            className={`pc-compare-hold-btn ${holdingBefore ? "is-holding" : ""}`}
+            aria-label="按住对比原图"
+            title="按住随时查看原图（2.5x 放大时同样可用）"
+            onPointerDown={(ev) => {
+              ev.stopPropagation();
+              setHoldingBefore(true);
+            }}
+            onPointerUp={(ev) => {
+              ev.stopPropagation();
+              setHoldingBefore(false);
+            }}
+            onPointerLeave={() => setHoldingBefore(false)}
+            onPointerCancel={() => setHoldingBefore(false)}
+          >
+            <Eye size={14} />
+            <span>对比</span>
+          </button>
+        </div>
+
         {holdingBefore && (
           <div className="pc-before-badge">
             <Eye size={13} />
-            <span>原图对比中</span>
-          </div>
-        )}
-
-        {roiOverlayStyle && (
-          <div className="pc-roi-badge">
-            <span>1:1 原片细节</span>
+            <span>原图</span>
           </div>
         )}
 
         {(isRenderingRemote || isRenderingRoi) && (
           <div className="pc-rendering-pill">
-            <Loader2 size={14} className="pc-spin" />
-            <span>{isRenderingRoi ? "拉取 1:1 局部原像素…" : "家庭电脑 AI 精修渲染中…"}</span>
+            <Loader2 size={13} className="pc-spin" />
+            <span>{isRenderingRoi ? "拉取 1:1 局部原像素…" : "电脑显卡精修中…"}</span>
           </div>
         )}
-      </div>
 
-      <div className="pc-stage-caption">
-        <div className="pc-file-meta">
-          {photo.isRaw && <span className="pc-raw-badge">RAW</span>}
-          <span className="pc-file-chip" title={photo.remotePath ?? photo.name}>
-            {photo.isRaw && photo.rawExif ? formatRawExifBadge(photo.rawExif) : photo.name}
-          </span>
-        </div>
-        <span className="pc-hint-text">
-          {statusMessage || (spotHealActive ? "在痘印/杂物上点涂即可修复" : "双指放大看毛孔 · 长按比原图")}
-        </span>
+        {statusMessage && !isRenderingRemote && !isRenderingRoi && (
+          <div className="pc-stage-toast" role="status">
+            {statusMessage}
+          </div>
+        )}
       </div>
     </section>
   );
