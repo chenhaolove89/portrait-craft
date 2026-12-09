@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
 
 import cv2
 import numpy as np
@@ -32,6 +34,104 @@ _LEFT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_E
 _RIGHT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYEBROW for i in edge}))
 _LEFT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYEBROW for i in edge}))
 _LIP_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LIPS for i in edge}))
+
+# Standard ArcFace 112x112 5-point similarity template:
+# [viewer-left eye, viewer-right eye, nose tip, viewer-left mouth corner, viewer-right mouth corner]
+_ARCFACE_112_DST = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+
+class FaceEmbedder(Protocol):
+    """Pluggable deep face identity embedder boundary (e.g. commercial ONNX ArcFace/GhostFaceNet)."""
+
+    @property
+    def name(self) -> str: ...
+
+    def embed(self, image: RGBImage, face: AnalyzedFace) -> NDArray[np.float32] | None: ...
+
+
+def align_face_112(image: RGBImage, face: AnalyzedFace) -> RGBImage | None:
+    """Align a detected face to the canonical 112x112 5-point similarity frame."""
+    landmarks = face.landmarks
+    if len(landmarks) >= max(FACE_OVAL) + 1:
+        # MediaPipe left/right are anatomical; viewer-left eye is smaller x on upright faces.
+        r_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
+        l_eye = np.mean(landmarks[list(_LEFT_EYE_INDICES)], axis=0)
+        eyes = sorted([r_eye, l_eye], key=lambda pt: float(pt[0]))
+        mouths = sorted([landmarks[61], landmarks[291]], key=lambda pt: float(pt[0]))
+        nose_tip = landmarks[1]
+        src_pts = np.array([eyes[0], eyes[1], nose_tip, mouths[0], mouths[1]], dtype=np.float32)
+        if float(np.linalg.norm(eyes[1] - eyes[0])) >= 4.0:
+            mat, _ = cv2.estimateAffinePartial2D(src_pts, _ARCFACE_112_DST, method=cv2.LMEDS)
+            if mat is not None:
+                return cv2.warpAffine(
+                    image,
+                    mat,
+                    (112, 112),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REFLECT_101,
+                )
+    x0, y0, x1, y1 = face.bounds
+    crop = image[max(0, y0) : min(image.shape[0], y1), max(0, x0) : min(image.shape[1], x1)]
+    if crop.size == 0:
+        return None
+    return cv2.resize(crop, (112, 112), interpolation=cv2.INTER_AREA)
+
+
+class OptionalOnnxArcFaceEmbedder:
+    """Optional pluggable ONNX ArcFace-compatible embedder (returns None when model absent)."""
+
+    def __init__(self, model_path: str | Path | None = None, *, providers: Sequence[str] | None = None) -> None:
+        self.model_path = Path(model_path) if model_path is not None else None
+        self._providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
+        self._session: Any | None = None
+        self._input_name: str | None = None
+        self._load_attempted = False
+
+    @property
+    def name(self) -> str:
+        return f"onnx-arcface({self.model_path.name})" if self.model_path else "onnx-arcface(disabled)"
+
+    def _ensure_session(self) -> bool:
+        if self._session is not None:
+            return True
+        if self._load_attempted or self.model_path is None or not self.model_path.is_file():
+            return False
+        self._load_attempted = True
+        try:
+            import onnxruntime as ort
+
+            sess = ort.InferenceSession(str(self.model_path), providers=self._providers)
+            self._input_name = sess.get_inputs()[0].name
+            self._session = sess
+            return True
+        except Exception:
+            self._session = None
+            return False
+
+    def embed(self, image: RGBImage, face: AnalyzedFace) -> NDArray[np.float32] | None:
+        if not self._ensure_session() or self._session is None or self._input_name is None:
+            return None
+        aligned = align_face_112(image, face)
+        if aligned is None:
+            return None
+        blob = (aligned.astype(np.float32) - 127.5) / 128.0
+        nchw = np.transpose(blob, (2, 0, 1))[None, ...].astype(np.float32)
+        try:
+            outputs = self._session.run(None, {self._input_name: nchw})
+            vec = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
+            norm = _l2_normalize(vec)
+            return norm if float(np.linalg.norm(norm)) > 0.5 else None
+        except Exception:
+            return None
 
 
 @dataclass(slots=True)
@@ -201,14 +301,24 @@ def _geometry_descriptor(landmarks: Landmarks) -> tuple[NDArray[np.float32], boo
         ],
         dtype=np.float32,
     )
+    # Estimate 3D yaw asymmetry from nose tip to left/right cheek contour span.
+    # Under strong 3/4 profile turns, horizontal ratios foreshorten while vertical bony ratios stay stable.
+    nose_x = float(landmarks[4] @ right_axis)
+    oval_x = landmarks[[234, 454]] @ right_axis
+    left_span = max(1.0, abs(nose_x - float(oval_x[0])))
+    right_span = max(1.0, abs(float(oval_x[1]) - nose_x))
+    yaw_asym = abs(left_span - right_span) / max(1.0, left_span + right_span)
+    horiz_damp = float(np.clip(1.0 - max(0.0, yaw_asym - 0.16) * 1.15, 0.42, 1.0))
+    vert_boost = float(1.0 + max(0.0, yaw_asym - 0.16) * 0.55)
+
     dim_weights = np.array(
         [
-            1.0, 0.85, 0.85, 0.45,
-            0.85, 0.85, 0.90,
-            1.0, 1.0, 1.1, 1.0,
-            1.1, 0.55, 0.95,
-            1.0, 0.9, 0.55,
-            0.85, 0.80,
+            1.0 * horiz_damp, 0.85 * horiz_damp, 0.85 * horiz_damp, 0.45,
+            0.85 * vert_boost, 0.85 * vert_boost, 0.90 * horiz_damp,
+            1.0 * vert_boost, 1.0 * vert_boost, 1.1 * horiz_damp, 1.0 * horiz_damp,
+            1.1 * vert_boost, 0.55 * horiz_damp, 0.95 * vert_boost,
+            1.0 * horiz_damp, 0.9 * horiz_damp, 0.55 * vert_boost,
+            0.85 * horiz_damp, 0.80 * horiz_damp,
         ],
         dtype=np.float32,
     )
@@ -264,16 +374,27 @@ def _appearance_descriptor(
     # Focus structural descriptor on rigid brow-eye-nose bridge region [3:23, 4:28].
     mid_face = reflectance[3:23, 4:28]
     zncc = (mid_face - float(mid_face.mean())) / max(float(mid_face.std()), 1.0)
-    grid = cv2.resize(zncc, (4, 4), interpolation=cv2.INTER_AREA).reshape(-1)
-
+    # Detect potential eyeglass-frame occlusion across the orbital band [4:13, :] so
+    # wearing vs. removing glasses retains stable nasal-bridge & brow-cheek identity cues.
     gx = cv2.Sobel(zncc, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(zncc, cv2.CV_32F, 0, 1, ksize=3)
     mag = np.hypot(gx, gy)
+    eye_band_grad = float(np.mean(mag[4:13, :]))
+    cheek_band_grad = max(0.25, float(np.mean(mag[13:20, :])))
+    frame_ratio = eye_band_grad / cheek_band_grad
+    orbital_weight = np.ones_like(zncc, dtype=np.float32)
+    if frame_ratio > 2.05:
+        damp = float(np.clip(1.0 - (frame_ratio - 2.05) * 0.22, 0.52, 1.0))
+        orbital_weight[4:13, :] = damp
+    weighted_zncc = zncc * orbital_weight
+    weighted_mag = mag * orbital_weight
+    grid = cv2.resize(weighted_zncc, (4, 4), interpolation=cv2.INTER_AREA).reshape(-1)
+
     ang = (np.degrees(np.arctan2(gy, gx)) + 180.0) % 180.0
     hog = np.zeros(8, dtype=np.float32)
     bin_idx = np.clip((ang / 22.5).astype(np.int32), 0, 7)
     for b in range(8):
-        hog[b] = float(np.sum(mag[bin_idx == b]))
+        hog[b] = float(np.sum(weighted_mag[bin_idx == b]))
     hog = _l2_normalize(hog)
 
     # Relative feature chromas (invariant to uniform white-balance/exposure shifts).
@@ -327,16 +448,21 @@ def extract_face_identity(
     face_index: int = 0,
     *,
     lab_image: NDArray[np.float32] | None = None,
+    embedder: FaceEmbedder | None = None,
 ) -> FaceIdentityFeature:
     """Extract a compact normalized identity embedding and skin-tone stats for one face."""
     lab = lab_image if lab_image is not None else rgb_to_lab(image)
     skin_metrics = compute_ita_metrics(lab, face.skin_mask)
-    geom_vec, geom_valid = _geometry_descriptor(face.landmarks)
-    app_vec = _appearance_descriptor(image, lab, face, skin_metrics)
-    if geom_valid:
-        combined = np.concatenate([geom_vec * 0.44, _l2_normalize(app_vec) * 0.56])
+    deep_vec = embedder.embed(image, face) if embedder is not None else None
+    if deep_vec is not None and deep_vec.size > 0:
+        combined = _l2_normalize(deep_vec.astype(np.float32))
     else:
-        combined = _l2_normalize(app_vec)
+        geom_vec, geom_valid = _geometry_descriptor(face.landmarks)
+        app_vec = _appearance_descriptor(image, lab, face, skin_metrics)
+        if geom_valid:
+            combined = np.concatenate([geom_vec * 0.44, _l2_normalize(app_vec) * 0.56])
+        else:
+            combined = _l2_normalize(app_vec)
     h, w = image.shape[:2]
     x0, y0, x1, y1 = face.bounds
     norm_cx = float(np.clip((x0 + x1) / (2.0 * max(1, w)), 0.0, 1.0))
@@ -354,6 +480,8 @@ def extract_photo_identities(
     photo_id: str,
     image: RGBImage,
     faces: Sequence[AnalyzedFace],
+    *,
+    embedder: FaceEmbedder | None = None,
 ) -> SessionPhotoFaces:
     """Extract identity embeddings for all detected faces in one photo."""
     if not faces:
@@ -361,7 +489,7 @@ def extract_photo_identities(
     lab = rgb_to_lab(image)
     ordered = sorted(faces, key=lambda item: (item.bounds[0] + item.bounds[2]) / 2)
     features = [
-        extract_face_identity(image, face, idx, lab_image=lab)
+        extract_face_identity(image, face, idx, lab_image=lab, embedder=embedder)
         for idx, face in enumerate(ordered)
     ]
     return SessionPhotoFaces(photo_id=photo_id, faces=features)

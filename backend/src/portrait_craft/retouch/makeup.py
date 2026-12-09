@@ -34,9 +34,11 @@ _INNER_LIP_RING = (
     324, 318, 402, 317, 14, 87, 178, 88, 95,
 )
 
-# Upper eyelid arcs (inner corner -> outer corner)
+# Upper & lower eyelid arcs (inner corner -> outer corner)
 _LEFT_UPPER_LID = (133, 173, 157, 158, 159, 160, 161, 246, 33)
 _RIGHT_UPPER_LID = (362, 398, 384, 385, 386, 387, 388, 466, 263)
+_LEFT_LOWER_LID = (133, 155, 154, 153, 145, 144, 163, 7, 33)
+_RIGHT_LOWER_LID = (362, 382, 381, 380, 374, 373, 390, 249, 263)
 
 # Lower eyebrow boundary arcs (inner -> outer)
 _LEFT_BROW_LOWER = (55, 65, 52, 53, 46)
@@ -220,6 +222,64 @@ def _eyeshadow_mask(
     return np.clip(safe * 1.35, 0.0, 1.0)
 
 
+def _aegyo_sal_masks(
+    shape: tuple[int, int],
+    landmarks: Landmarks,
+    skin_float: FloatMask,
+    face_width: float,
+) -> tuple[FloatMask, FloatMask]:
+    """Build anatomical lower-lid aegyo-sal cushion highlight and subtle warm under-crease masks."""
+    h, w = shape
+    eye_exclude = np.zeros((h, w), dtype=np.uint8)
+    for conn in (FACEMESH_LEFT_EYE, FACEMESH_RIGHT_EYE):
+        pts = landmarks[sorted({p for e in conn for p in e})]
+        eye_exclude = np.maximum(eye_exclude, _hull_mask(shape, pts))
+    lash_k = max(3, int(round(face_width * 0.011)) | 1)
+    eye_exclude = cv2.dilate(eye_exclude, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lash_k, lash_k)))
+    eye_keepout = cv2.GaussianBlur(eye_exclude.astype(np.float32) / 255.0, (0, 0), max(0.7, face_width * 0.005))
+
+    right_axis, down_axis, _ = face_axes(landmarks)
+    left_vis, right_vis = _yaw_side_visibility(landmarks, right_axis, face_width)
+
+    hi_band = np.zeros((h, w), dtype=np.float32)
+    sh_band = np.zeros((h, w), dtype=np.float32)
+    hi_thick = max(2, int(round(face_width * 0.022)))
+    sh_thick = max(2, int(round(face_width * 0.014)))
+
+    for lid_idx, vis in ((_LEFT_LOWER_LID, left_vis), (_RIGHT_LOWER_LID, right_vis)):
+        pts = landmarks[list(lid_idx)]
+        # Focus along inner-mid to mid-outer lower lid (indices 1..7), tapering cleanly at corners.
+        core = pts[1:8]
+        t = np.linspace(0.0, 1.0, len(core), dtype=np.float32)
+        arch = np.maximum(0.0, np.sin(np.pi * t)).astype(np.float32) ** 0.75
+        hi_pts = core + down_axis[None, :] * (face_width * (0.024 + 0.016 * arch)[:, None])
+        sh_pts = core[1:-1] + down_axis[None, :] * (face_width * (0.056 + 0.018 * arch[1:-1])[:, None])
+        cv2.polylines(
+            hi_band,
+            [np.rint(hi_pts).astype(np.int32)],
+            False,
+            float(0.92 * vis),
+            thickness=hi_thick,
+            lineType=cv2.LINE_AA,
+        )
+        cv2.polylines(
+            sh_band,
+            [np.rint(sh_pts).astype(np.int32)],
+            False,
+            float(0.70 * vis),
+            thickness=sh_thick,
+            lineType=cv2.LINE_AA,
+        )
+
+    hi_soft = cv2.GaussianBlur(hi_band, (0, 0), max(1.4, face_width * 0.015))
+    sh_soft = cv2.GaussianBlur(sh_band, (0, 0), max(1.6, face_width * 0.017))
+    # Prevent shadow line from overlapping the cushion peak.
+    sh_clean = sh_soft * (1.0 - np.clip(hi_soft * 1.4, 0.0, 0.92))
+    soft_skin = cv2.GaussianBlur(skin_float, (0, 0), max(1.0, face_width * 0.012))
+    keep = (1.0 - np.clip(eye_keepout * 1.2, 0.0, 1.0)) * soft_skin
+    return np.clip(hi_soft * keep, 0.0, 1.0), np.clip(sh_clean * keep, 0.0, 1.0)
+
+
 def _contour_offset(
     shape: tuple[int, int],
     landmarks: Landmarks,
@@ -324,9 +384,11 @@ def apply_manual_makeup(
     face_width: float,
     face_parsing: FaceParsingMaps | None = None,
     protect_mask: FloatMask | None = None,
+    child_safe: bool = False,
 ) -> RGBImage:
-    """Apply restrained lipstick, blush, eyeshadow, and facial contour preserving pores & lip texture."""
-    if max(strengths.lipstick, strengths.blush, strengths.eyeshadow, strengths.contour) <= 0.0:
+    """Apply restrained lipstick, blush, eyeshadow, aegyo-sal, and facial contour preserving pores & lip texture."""
+    eff_aegyo = 0.0 if child_safe else float(strengths.aegyo_sal)
+    if max(strengths.lipstick, strengths.blush, strengths.eyeshadow, strengths.contour, eff_aegyo) <= 0.0:
         return image.copy()
 
     shape = image.shape[:2]
@@ -362,6 +424,31 @@ def apply_manual_makeup(
             eff_alpha = (lip_alpha * specular_preserve * (0.58 * strengths.lipstick))[..., None]
             rgb = rgb * (1.0 - eff_alpha) + tinted * eff_alpha
 
+            # Commercial lipstick finish modulation: velvet matte vs. glassy gloss (satin stays unchanged)
+            finish = strengths.lipstick_finish
+            if finish == "matte":
+                lip_luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                lip_vals = lip_luma[lip_alpha > 0.35]
+                if lip_vals.size >= 16:
+                    target_l = float(np.percentile(lip_vals, 58))
+                    excess = np.maximum(0.0, lip_luma - target_l)
+                    damp = (lip_alpha * (0.62 * strengths.lipstick) * smoothstep(lip_luma, target_l, target_l + 0.16))[..., None]
+                    matte_rgb = np.clip(rgb - excess[..., None] * 0.52, 0.0, 1.0)
+                    rgb = rgb * (1.0 - damp) + matte_rgb * damp
+            elif finish == "gloss":
+                # Concentric lip-belly highlight modulated by distance from lip edge & natural curvature
+                lip_bin = (lip_alpha > 0.45).astype(np.uint8)
+                if int(np.count_nonzero(lip_bin)) >= 16:
+                    dist = cv2.distanceTransform(lip_bin, cv2.DIST_L2, 3)
+                    d_max = max(1.0, float(dist.max()))
+                    belly = smoothstep(dist / d_max, 0.35, 0.85)
+                    lip_luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                    luma_hi = smoothstep(lip_luma, float(np.percentile(lip_luma[lip_bin > 0], 55)), 0.92)
+                    gloss_mask = cv2.GaussianBlur(belly * (0.45 + 0.55 * luma_hi) * lip_alpha, (0, 0), max(0.8, face_width * 0.008))
+                    gloss_amt = (gloss_mask * (0.34 * strengths.lipstick))[..., None]
+                    gloss_tint = np.array([1.0, 0.97, 0.96], dtype=np.float32)[None, None, :]
+                    rgb = np.clip(rgb + gloss_amt * (gloss_tint - rgb), 0.0, 1.0)
+
     # 2. Blush (luminous Lab-space translucent cheek tint preserving pores & highlight brightness)
     if strengths.blush > 0.0:
         blush_alpha = _blush_mask(shape, landmarks, skin_float, face_width) * guard
@@ -387,7 +474,20 @@ def apply_manual_makeup(
             eff_alpha = (shadow_alpha * (0.38 * strengths.eyeshadow))[..., None]
             rgb = rgb * (1.0 - eff_alpha) + shaded * eff_alpha
 
-    # 4. Facial Contour & 3D Highlight (warm-balanced Soft Light sculpting, never dull gray)
+    # 4. Aegyo-sal (warm luminous lower-lid cushion + whisper-soft warm taupe crease, adult only)
+    if eff_aegyo > 0.0:
+        aegyo_hi, aegyo_sh = _aegyo_sal_masks(shape, landmarks, skin_float, face_width)
+        aegyo_hi = aegyo_hi * guard * eff_aegyo
+        aegyo_sh = aegyo_sh * guard * eff_aegyo
+        if float(aegyo_hi.max()) > 1e-4 or float(aegyo_sh.max()) > 1e-4:
+            pearl_tint = np.array([1.0, 0.96, 0.91], dtype=np.float32)[None, None, :]
+            hi_alpha = np.clip(aegyo_hi * 0.16, 0.0, 0.22)[..., None]
+            rgb = np.clip(rgb + hi_alpha * (pearl_tint - rgb * 0.65), 0.0, 1.0)
+            crease_tint = np.array([0.46, 0.34, 0.28], dtype=np.float32)[None, None, :]
+            sh_alpha = np.clip(aegyo_sh * 0.12, 0.0, 0.16)[..., None]
+            rgb = rgb * (1.0 - sh_alpha) + (rgb * crease_tint) * sh_alpha
+
+    # 5. Facial Contour & 3D Highlight (warm-balanced Soft Light sculpting, never dull gray)
     if strengths.contour > 0.0:
         offset = _contour_offset(shape, landmarks, skin_float, face_width) * guard * strengths.contour
         if float(np.max(np.abs(offset))) > 1e-5:

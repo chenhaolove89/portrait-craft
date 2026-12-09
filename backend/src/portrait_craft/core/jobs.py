@@ -44,6 +44,12 @@ from portrait_craft.retouch.identity import (
     cluster_session_identities,
     extract_photo_identities,
 )
+from portrait_craft.retouch.session_balance import (
+    FrameBalanceDelta,
+    analyze_frame_exposure_wb,
+    apply_balance_delta_to_preset,
+    compute_session_exposure_wb_deltas,
+)
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "partial_failed", "failed", "cancelled"})
 
@@ -64,6 +70,9 @@ class JobManager:
         self._subscribers: dict[str, set[asyncio.Queue[BatchJobStatus]]] = {}
         self._session_tone_cache: dict[
             tuple[tuple[str, ...], float, float], dict[str, list[SessionToneTarget]]
+        ] = {}
+        self._session_balance_cache: dict[
+            tuple[tuple[tuple[str, int, int], ...], float], dict[str, FrameBalanceDelta]
         ] = {}
 
     def list_jobs(self) -> list[BatchJobStatus]:
@@ -179,6 +188,8 @@ class JobManager:
             source_root=src_dir,
             session_tone_consistency=request.session_tone_consistency,
             session_tone_strength=request.session_tone_strength,
+            session_exposure_wb_sync=request.session_exposure_wb_sync,
+            session_exposure_wb_strength=request.session_exposure_wb_strength,
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
@@ -243,6 +254,8 @@ class JobManager:
             delivery=prepared,
             session_tone_consistency=request.session_tone_consistency,
             session_tone_strength=request.session_tone_strength,
+            session_exposure_wb_sync=request.session_exposure_wb_sync,
+            session_exposure_wb_strength=request.session_exposure_wb_strength,
             session_sources=session_sources,
             session_whitening_override=request.session_whitening_strength,
         )
@@ -300,6 +313,8 @@ class JobManager:
         delivery: list[PreparedDeliveryItem] | None = None,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
+        session_exposure_wb_sync: bool = False,
+        session_exposure_wb_strength: float = 0.65,
         session_sources: list[Path] | None = None,
         session_whitening_override: float | None = None,
     ) -> BatchJobStatus:
@@ -328,6 +343,8 @@ class JobManager:
                 request.compute_mode,
                 session_tone_consistency=session_tone_consistency,
                 session_tone_strength=session_tone_strength,
+                session_exposure_wb_sync=session_exposure_wb_sync,
+                session_exposure_wb_strength=session_exposure_wb_strength,
                 session_sources=session_sources,
                 session_whitening_override=session_whitening_override,
             )
@@ -342,6 +359,8 @@ class JobManager:
                 source_root,
                 session_tone_consistency=session_tone_consistency,
                 session_tone_strength=session_tone_strength,
+                session_exposure_wb_sync=session_exposure_wb_sync,
+                session_exposure_wb_strength=session_exposure_wb_strength,
             )
         )
         task = asyncio.create_task(execution, name=f"portrait-craft-job-{job_id}")
@@ -395,6 +414,48 @@ class JobManager:
         self._session_tone_cache[cache_key] = computed
         return computed
 
+    async def _compute_session_balance_deltas(
+        self,
+        image_paths: list[Path],
+        *,
+        strength: float,
+    ) -> dict[str, FrameBalanceDelta]:
+        if len(image_paths) < 2 or strength <= 0.0:
+            return {}
+
+        def _path_version(path: Path) -> tuple[str, int, int]:
+            try:
+                st = path.stat()
+                return (str(path), st.st_mtime_ns, st.st_size)
+            except OSError:
+                return (str(path), -1, -1)
+
+        cache_key = (
+            tuple(sorted(_path_version(path) for path in image_paths)),
+            round(float(strength), 4),
+        )
+        cached = self._session_balance_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        frame_stats = []
+        for path in image_paths:
+            try:
+                entry = await self.pipeline._get_or_build_preview_entry(path)
+                arr = np.asarray(entry.view, dtype=np.uint8)
+                frame_stats.append(
+                    analyze_frame_exposure_wb(str(path), arr, entry.analyzed_faces)
+                )
+            except Exception:
+                continue
+        if len(frame_stats) < 2:
+            return {}
+        computed = compute_session_exposure_wb_deltas(frame_stats, strength=strength)
+        if len(self._session_balance_cache) >= 16:
+            self._session_balance_cache.pop(next(iter(self._session_balance_cache)))
+        self._session_balance_cache[cache_key] = computed
+        return computed
+
     async def cancel_job(self, job_id: str) -> BatchJobStatus:
         job = self._jobs.get(job_id)
         if job is None:
@@ -446,6 +507,8 @@ class JobManager:
         *,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
+        session_exposure_wb_sync: bool = False,
+        session_exposure_wb_strength: float = 0.65,
         session_sources: list[Path] | None = None,
         session_whitening_override: float | None = None,
     ) -> None:
@@ -508,6 +571,12 @@ class JobManager:
                 whitening_strength=avg_whiten,
                 strength=session_tone_strength,
             )
+        session_balance_deltas: dict[str, FrameBalanceDelta] = {}
+        if session_exposure_wb_sync and len(target_sources) >= 2:
+            session_balance_deltas = await self._compute_session_balance_deltas(
+                target_sources,
+                strength=session_exposure_wb_strength,
+            )
         used_stems: set[str] = set()
         for index, item in enumerate(items):
             if job_id in self._cancelled:
@@ -539,10 +608,14 @@ class JobManager:
                     else item.source_path.stem
                 )
                 resolved_stem = deduplicate_stem(raw_stem, used_stems) if tpl.enabled else raw_stem
+                effective_preset = apply_balance_delta_to_preset(
+                    item.preset,
+                    session_balance_deltas.get(str(item.source_path)),
+                )
                 result = await self.pipeline.process_image(
                     source_path=item.source_path,
                     output_dir=output_dir,
-                    preset=item.preset,
+                    preset=effective_preset,
                     compute_mode=compute_mode,
                     color_match=color_match,
                     session_tone_targets=session_targets.get(str(item.source_path)),
@@ -597,6 +670,8 @@ class JobManager:
         *,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
+        session_exposure_wb_sync: bool = False,
+        session_exposure_wb_strength: float = 0.65,
     ) -> None:
         job = self._jobs[job_id]
         try:
@@ -623,6 +698,12 @@ class JobManager:
                 image_paths,
                 whitening_strength=eff_whiten,
                 strength=session_tone_strength,
+            )
+        session_balance_deltas: dict[str, FrameBalanceDelta] = {}
+        if session_exposure_wb_sync and len(image_paths) >= 2:
+            session_balance_deltas = await self._compute_session_balance_deltas(
+                image_paths,
+                strength=session_exposure_wb_strength,
             )
 
         used_stems_by_dir: dict[Path, set[str]] = {}
@@ -655,10 +736,14 @@ class JobManager:
                         rating=0,
                     )
                     resolved_stem = deduplicate_stem(raw_stem, used_set)
+                effective_preset = apply_balance_delta_to_preset(
+                    preset,
+                    session_balance_deltas.get(str(img_path)),
+                )
                 result = await self.pipeline.process_image(
                     source_path=img_path,
                     output_dir=item_output_dir,
-                    preset=preset,
+                    preset=effective_preset,
                     compute_mode=compute_mode,
                     color_match=color_match,
                     session_tone_targets=session_targets.get(str(img_path)),

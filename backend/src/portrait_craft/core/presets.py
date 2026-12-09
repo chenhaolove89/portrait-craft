@@ -310,6 +310,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             lip_color=0.34,
             blush=0.18,
             blush_shade="peach",
+            aegyo_sal=0.18,
             contour=0.22,
             eye_size=0.18,
             jaw_slim=0.34,

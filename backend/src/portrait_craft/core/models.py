@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from portrait_craft.core.edit_settings import EditSettings, FreqSepSoloView, PortraitMask
 
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
+LipstickFinish = Literal["satin", "matte", "gloss"]
 BlushShade = Literal["peach", "rose", "apricot", "berry"]
 WatermarkPosition = Literal[
     "top_left",
@@ -105,9 +106,11 @@ class RetouchStrengths(BaseModel):
     eye_distance: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
     lipstick: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick_shade: LipstickShade = "bean_paste"
+    lipstick_finish: LipstickFinish = "satin"
     blush: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     blush_shade: BlushShade = "peach"
     eyeshadow: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    aegyo_sal: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     contour: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_smoothing: float = Field(default=0.0, ge=0.0, le=1.0)
     body_skin_evenness: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -165,9 +168,11 @@ class FaceRetouchOverrides(BaseModel):
     eye_distance: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     lipstick: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick_shade: LipstickShade | None = None
+    lipstick_finish: LipstickFinish | None = None
     blush: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     blush_shade: BlushShade | None = None
     eyeshadow: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    aegyo_sal: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     contour: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     body_skin_smoothing: float | None = Field(default=None, ge=0.0, le=1.0)
     body_skin_evenness: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -366,6 +371,8 @@ class BatchRequest(ExportRecipe):
     max_images: int | None = Field(default=None, ge=1)
     session_tone_consistency: bool = False
     session_tone_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
+    session_exposure_wb_sync: bool = False
+    session_exposure_wb_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _require_input_source(self) -> BatchRequest:
@@ -399,6 +406,8 @@ class DeliveryRequest(BaseModel):
     compute_mode: ComputeMode = ComputeMode.LOCAL
     session_tone_consistency: bool = False
     session_tone_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
+    session_exposure_wb_sync: bool = False
+    session_exposure_wb_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
     session_source_paths: list[str] | None = Field(default=None, min_length=2, max_length=20000)
     session_whitening_strength: float | None = Field(
         default=None, ge=0.0, le=1.0, allow_inf_nan=False

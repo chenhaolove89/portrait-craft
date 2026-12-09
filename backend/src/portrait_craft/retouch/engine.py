@@ -219,9 +219,11 @@ def _face_cache_key(
         s.eye_distance,
         s.lipstick,
         s.lipstick_shade,
+        s.lipstick_finish,
         s.blush,
         s.blush_shade,
         s.eyeshadow,
+        s.aegyo_sal,
         s.contour,
         s.allow_face_reshape,
         s.underarm_cleanup,
@@ -786,6 +788,7 @@ class LocalRetouchEngine:
                 face_width=face_width,
                 face_parsing=crop_parsing,
                 protect_mask=protect_float if corrections.protect else None,
+                child_safe=preset.child_safe,
             )
             teeth = whiten_teeth(
                 crop,
@@ -964,6 +967,7 @@ class LocalRetouchEngine:
                     strengths.lipstick,
                     strengths.blush,
                     strengths.eyeshadow,
+                    0.0 if preset.child_safe else strengths.aegyo_sal,
                     strengths.contour,
                 )
                 for strengths, _ in resolved
