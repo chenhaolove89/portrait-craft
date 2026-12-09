@@ -122,7 +122,12 @@ def remove_blemishes(
         is_true_mole = (
             darkest < mole_floor
             or contrast > contrast_limit
-            or (contrast > max(34.0, contrast_limit * 0.62) and mean_red < 4.5 and circ >= 0.45)
+            or (
+                darkest < min(88.0, skin_l_median * 0.52)
+                and contrast > max(34.0, contrast_limit * 0.62)
+                and mean_red < 4.5
+                and circ >= 0.45
+            )
         )
         if is_true_mole:
             protected_mole_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
