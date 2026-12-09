@@ -1,3 +1,13 @@
+import {
+  CHILD_SAFE_MAX_SKIN_SMOOTHING,
+  CHILD_SAFE_MAX_WHITENING,
+  CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  PORTRAIT_KEYS,
+  RESHAPE_GROUP_KEYS,
+  SKIN_KEYS,
+  SKIN_WHITENING_GROUP_KEYS,
+  WRINKLE_DETAIL_GROUP_KEYS,
+} from "./parameterRegistry";
 import type {
   ColorAdjustments,
   FaceEdit,
@@ -7,9 +17,6 @@ import type {
   WorkbenchRecipe,
 } from "../types/api";
 
-const CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35;
-const CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45;
-const CHILD_SAFE_MAX_WHITENING = 0.25;
 const CHILD_SAFE_STRENGTH_KEYS = [
   "allow_liquify",
   "allow_face_reshape",
@@ -184,35 +191,6 @@ const COLOR_KEYS = [
   "temperature", "tint", "vibrance", "saturation", "hsl",
 ] as const satisfies readonly (keyof ColorAdjustments)[];
 const ALL_COLOR_KEYS = ["exposure", ...TONE_KEYS, ...COLOR_KEYS] as const satisfies readonly (keyof ColorAdjustments)[];
-const SKIN_KEYS = ["warmth_shift", "highlight_recovery", "shadow_lift", "skin_whitening", "skin_tone_unify", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
-const SKIN_WHITENING_GROUP_KEYS = [
-  ...SKIN_KEYS, "neutral_gray", "blemish_removal", "skin_smoothing", "preserve_texture",
-  "body_skin_smoothing", "body_skin_evenness",
-] as const satisfies readonly (keyof RetouchStrengths)[];
-const WRINKLE_DETAIL_GROUP_KEYS = [
-  "shine_removal", "eyeglass_glare_removal", "eye_bag_removal", "nasolabial_fold",
-  "fine_wrinkle_removal", "smile_line_sculpt", "double_chin_removal", "neck_wrinkle_removal",
-  "under_eye_cleanup", "dodge_burn", "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
-  "hair_part_fill", "hair_shine",
-  "lipstick", "lipstick_shade", "lipstick_finish", "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
-  "underarm_cleanup", "clothing_dewrinkle", "auto_subject_adaptation",
-] as const satisfies readonly (keyof RetouchStrengths)[];
-const RESHAPE_GROUP_KEYS = [
-  "allow_face_reshape", "eye_size", "nose_width", "mouth_width", "jaw_slim",
-  "cheekbone_slim", "smooth_face_contour", "chin_length", "face_scale", "smile_lift",
-  "hairline_height", "hair_volume", "eye_distance",
-  "allow_body_reshape", "head_scale", "shoulder_width", "waist_slim", "arm_slim", "hip_width", "leg_slim", "leg_length",
-] as const satisfies readonly (keyof RetouchStrengths)[];
-const PORTRAIT_KEYS = [
-  "blemish_removal", "shine_removal", "eyeglass_glare_removal", "eye_bag_removal", "nasolabial_fold",
-  "fine_wrinkle_removal", "smile_line_sculpt", "double_chin_removal", "neck_wrinkle_removal",
-  "neutral_gray", "skin_smoothing", "preserve_texture", "under_eye_cleanup", "dodge_burn",
-  "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
-  "hair_part_fill", "hair_shine", "hair_volume",
-  "lipstick", "lipstick_shade", "lipstick_finish", "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
-  "body_skin_smoothing", "body_skin_evenness",
-  "underarm_cleanup", "clothing_dewrinkle", "auto_subject_adaptation",
-] as const satisfies readonly (keyof RetouchStrengths)[];
 
 function equalValue(left: unknown, right: unknown): boolean {
   if (left === right) return true;

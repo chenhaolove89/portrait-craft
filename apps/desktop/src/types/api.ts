@@ -1036,10 +1036,13 @@ export interface AIModelSpec {
   download: DownloadProgress | null;
 }
 
+export type DownloadMirrorMode = "auto" | "official" | "hf_mirror";
+
 export interface RuntimeAccelerationConfig {
   tier_override: TierMode;
   slot_overrides: Partial<Record<CapabilitySlot, string | null>>;
   idle_unload_seconds: number;
+  download_mirror?: DownloadMirrorMode;
 }
 
 export interface AccelerationStatus {

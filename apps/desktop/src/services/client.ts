@@ -29,6 +29,7 @@ import type {
   PortraitMask,
   AccelerationStatus,
   CapabilitySlot,
+  DownloadMirrorMode,
   DownloadProgress,
   HardwareTier,
   ModelsListResponse,
@@ -656,6 +657,7 @@ export function updateAccelerationConfig(payload: {
   tier_override?: TierMode;
   slot_overrides?: Partial<Record<CapabilitySlot, string | null>>;
   clear_slot_overrides?: boolean;
+  download_mirror?: DownloadMirrorMode;
 }): Promise<AccelerationStatus> {
   return requestJson<AccelerationStatus>("/api/system/acceleration", {
     method: "POST",

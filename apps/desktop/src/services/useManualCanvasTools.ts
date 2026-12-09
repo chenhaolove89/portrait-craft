@@ -1,0 +1,593 @@
+import { useCallback, useState } from "react";
+import type { DodgeBurnEditorState } from "../components/DodgeBurnCanvas";
+import { DEFAULT_FREQ_SEP_STATE } from "../components/FrequencySeparationCanvas";
+import type { FrequencySeparationEditorState } from "../components/FrequencySeparationCanvas";
+import type { LiquifyEditorState } from "../components/LiquifyCanvas";
+import type { LocalEditorState } from "../components/LocalBrushControls";
+import { sampleWhiteBalance } from "./client";
+import { normalizeFraming } from "./framing";
+import { createLocalLayer, defaultRangeMask, updateLocalLayer } from "./local";
+import type { RepairEditorState } from "./manualRepair";
+import { defaultFrequencySeparation } from "./recipes";
+import type { ZoomMode } from "./viewport";
+import type {
+  BrushStroke,
+  DodgeBurnStroke,
+  Framing,
+  FreqSepHighStroke,
+  FreqSepLowStroke,
+  FrequencySeparationSettings,
+  LocalAdjustment,
+  ManualLiquifyStroke,
+  SourcePoint,
+  WorkbenchRecipe,
+} from "../types/api";
+
+export type QuickToolKind =
+  | "hand"
+  | "heal"
+  | "protect"
+  | "dodge_burn"
+  | "frequency_separation"
+  | "local"
+  | "crop"
+  | "liquify"
+  | "eyedropper";
+
+export interface UseManualCanvasToolsParams {
+  recipe: WorkbenchRecipe;
+  previewSource: string;
+  commit: (next: WorkbenchRecipe, label: string, coalesced?: boolean) => void;
+  setZoomMode: (mode: ZoomMode) => void;
+  setEditorFeedback: (message: string | null) => void;
+}
+
+export function useManualCanvasTools({
+  recipe,
+  previewSource,
+  commit,
+  setZoomMode,
+  setEditorFeedback,
+}: UseManualCanvasToolsParams) {
+  const [brushFocusRequest, setBrushFocusRequest] = useState(0);
+  const [localEditorState, setLocalEditorState] = useState<LocalEditorState>({
+    layerId: null,
+    toolActive: false,
+    showMask: true,
+    brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+  });
+  const [repairEditor, setRepairEditor] = useState<RepairEditorState>({
+    tool: null,
+    brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
+    cloneSource: null,
+    showMask: true,
+    healEngine: "auto",
+  });
+  const [cropMode, setCropMode] = useState(false);
+  const [draftFraming, setDraftFraming] = useState<Framing | null>(null);
+  const [liquifyState, setLiquifyState] = useState<LiquifyEditorState>({
+    active: false,
+    mode: "push",
+    radius: 0.06,
+    strength: 0.45,
+    showFreezeMask: true,
+  });
+  const [dodgeBurnState, setDodgeBurnState] = useState<DodgeBurnEditorState>({
+    active: false,
+    mode: "dodge",
+    range: "midtones",
+    radius: 0.04,
+    feather: 0.65,
+    flow: 0.35,
+    showOverlay: true,
+  });
+  const [freqSepState, setFreqSepState] = useState<FrequencySeparationEditorState>(DEFAULT_FREQ_SEP_STATE);
+  const [wbEyedropperActive, setWbEyedropperActive] = useState(false);
+
+  const resetTransientCanvasTools = useCallback(() => {
+    setCropMode(false);
+    setDraftFraming(null);
+    setWbEyedropperActive(false);
+  }, []);
+
+  const resetCanvasToolsOnPhotoChange = useCallback(() => {
+    setLocalEditorState((current) => ({ ...current, layerId: null, toolActive: false }));
+    setRepairEditor((current) => ({ ...current, cloneSource: null }));
+  }, []);
+
+  const deactivateInteractiveTools = useCallback((options?: { resetFreqSolo?: boolean }) => {
+    setCropMode(false);
+    setDraftFraming(null);
+    setWbEyedropperActive(false);
+    setLiquifyState((current) => ({ ...current, active: false }));
+    setDodgeBurnState((current) => ({ ...current, active: false }));
+    setFreqSepState((current) => ({
+      ...current,
+      active: false,
+      ...(options?.resetFreqSolo ? { soloView: "composite" } : {}),
+    }));
+    setRepairEditor((current) => ({ ...current, tool: null }));
+    setLocalEditorState((current) => ({ ...current, toolActive: false }));
+  }, []);
+
+  const handleLocalStroke = useCallback((layerId: string, stroke: BrushStroke) => {
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        local_adjustments: updateLocalLayer(
+          recipe.adjustments.local_adjustments,
+          layerId,
+          (layer) => ({ ...layer, strokes: [...layer.strokes, stroke].slice(-64) }),
+        ),
+      },
+    }, stroke.mode === "erase" ? "Erase local mask" : "Paint local mask", false);
+  }, [commit, recipe]);
+
+  const handleLocalUpdateLayer = useCallback((updatedLayer: LocalAdjustment, doCommit: boolean, label: string) => {
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        local_adjustments: updateLocalLayer(
+          recipe.adjustments.local_adjustments,
+          updatedLayer.id,
+          () => updatedLayer,
+        ),
+      },
+    }, label, !doCommit);
+  }, [commit, recipe]);
+
+  const handlePickRangeColor = useCallback((rgb: [number, number, number]) => {
+    const layerId = localEditorState.layerId;
+    if (!layerId) return;
+    const nextLayers = updateLocalLayer(recipe.adjustments.local_adjustments, layerId, (layer) => ({
+      ...layer,
+      range_mask: {
+        ...(layer.range_mask ?? defaultRangeMask()),
+        mode: "color",
+        target_rgb: rgb,
+      },
+    }));
+    commit(
+      { ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: nextLayers } },
+      "颜色范围吸管取色",
+    );
+    setLocalEditorState((current) => ({ ...current, colorRangePicker: false, showMask: true }));
+  }, [commit, localEditorState.layerId, recipe]);
+
+  const updateLocalEditorState = useCallback((patch: Partial<LocalEditorState>) => {
+    setLocalEditorState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const updateLiquifyState = useCallback((patch: Partial<LiquifyEditorState>) => {
+    setLiquifyState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const handleLiquifyStroke = useCallback((stroke: ManualLiquifyStroke) => {
+    const existing = recipe.adjustments.liquify_strokes ?? [];
+    if (existing.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_strokes: [...existing, stroke],
+      },
+    }, stroke.mode === "reconstruct" ? "液化重建笔刷" : "手工液化推拉", false);
+  }, [commit, recipe]);
+
+  const handleFreezeStroke = useCallback((stroke: BrushStroke) => {
+    const existing = recipe.adjustments.liquify_freeze_strokes ?? [];
+    if (existing.length >= 64) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_freeze_strokes: [...existing, stroke],
+      },
+    }, stroke.mode === "erase" ? "擦除液化冻结区" : "绘制液化冻结保护", false);
+  }, [commit, recipe]);
+
+  const handleUndoLiquify = useCallback(() => {
+    const existing = recipe.adjustments.liquify_strokes ?? [];
+    if (!existing.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_strokes: existing.slice(0, -1),
+      },
+    }, "撤销上一笔液化", false);
+  }, [commit, recipe]);
+
+  const handleUndoFreeze = useCallback(() => {
+    const existing = recipe.adjustments.liquify_freeze_strokes ?? [];
+    if (!existing.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        liquify_freeze_strokes: existing.slice(0, -1),
+      },
+    }, "撤销上一笔冻结蒙版", false);
+  }, [commit, recipe]);
+
+  const handleClearLiquify = useCallback(() => {
+    if (!recipe.adjustments.liquify_strokes?.length) return;
+    commit({
+      ...recipe,
+      adjustments: { ...recipe.adjustments, liquify_strokes: [] },
+    }, "清空手工液化", false);
+  }, [commit, recipe]);
+
+  const handleClearFreeze = useCallback(() => {
+    if (!recipe.adjustments.liquify_freeze_strokes?.length) return;
+    commit({
+      ...recipe,
+      adjustments: { ...recipe.adjustments, liquify_freeze_strokes: [] },
+    }, "清空液化冻结蒙版", false);
+  }, [commit, recipe]);
+
+  const updateDodgeBurnState = useCallback((patch: Partial<DodgeBurnEditorState>) => {
+    setDodgeBurnState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const handleDodgeBurnStroke = useCallback((stroke: DodgeBurnStroke) => {
+    const existing = recipe.adjustments.dodge_burn_strokes ?? [];
+    if (existing.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        dodge_burn_strokes: [...existing, stroke],
+      },
+    }, stroke.mode === "dodge" ? "中性灰减淡提亮" : "中性灰加深修容", false);
+  }, [commit, recipe]);
+
+  const handleUndoDodgeBurn = useCallback(() => {
+    const existing = recipe.adjustments.dodge_burn_strokes ?? [];
+    if (!existing.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        dodge_burn_strokes: existing.slice(0, -1),
+      },
+    }, "撤销上一笔中性灰", false);
+  }, [commit, recipe]);
+
+  const handleClearDodgeBurn = useCallback(() => {
+    if (!recipe.adjustments.dodge_burn_strokes?.length) return;
+    commit({
+      ...recipe,
+      adjustments: { ...recipe.adjustments, dodge_burn_strokes: [] },
+    }, "清空全部中性灰笔刷", false);
+  }, [commit, recipe]);
+
+  const updateFreqSepState = useCallback((patch: Partial<FrequencySeparationEditorState>) => {
+    setFreqSepState((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const handleUpdateFreqSepConfig = useCallback((
+    patch: Partial<Pick<FrequencySeparationSettings, "method" | "split_radius" | "radius_px">>,
+    label: string,
+  ) => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: { ...current, ...patch },
+      },
+    }, label, true);
+  }, [commit, recipe]);
+
+  const handleFreqSepLowStroke = useCallback((stroke: FreqSepLowStroke) => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (current.low_strokes.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          low_strokes: [...current.low_strokes, stroke],
+        },
+      },
+    }, stroke.mode === "mixer_smooth" ? "高低频·低频柔笔匀光影" : "高低频·低频吸色柔涂", false);
+  }, [commit, recipe]);
+
+  const handleFreqSepHighStroke = useCallback((stroke: FreqSepHighStroke) => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (current.high_strokes.length >= 128) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          high_strokes: [...current.high_strokes, stroke],
+        },
+      },
+    }, stroke.mode === "high_clone" ? "高低频·高频克隆图章" : "高低频·高频祛瑕疵/碎发", false);
+  }, [commit, recipe]);
+
+  const handleUndoFreqSepLow = useCallback(() => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (!current.low_strokes.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          low_strokes: current.low_strokes.slice(0, -1),
+        },
+      },
+    }, "撤销上一笔低频光影", false);
+  }, [commit, recipe]);
+
+  const handleUndoFreqSepHigh = useCallback(() => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (!current.high_strokes.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          high_strokes: current.high_strokes.slice(0, -1),
+        },
+      },
+    }, "撤销上一笔高频纹理", false);
+  }, [commit, recipe]);
+
+  const handleClearFreqSep = useCallback(() => {
+    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
+    if (!current.low_strokes.length && !current.high_strokes.length) return;
+    commit({
+      ...recipe,
+      adjustments: {
+        ...recipe.adjustments,
+        frequency_separation: {
+          ...current,
+          low_strokes: [],
+          high_strokes: [],
+        },
+      },
+    }, "清空全部高低频笔刷", false);
+  }, [commit, recipe]);
+
+  const enterCropMode = useCallback(() => {
+    deactivateInteractiveTools({ resetFreqSolo: true });
+    setDraftFraming(normalizeFraming(recipe.adjustments.framing));
+    setZoomMode("fit");
+    setCropMode(true);
+  }, [deactivateInteractiveTools, recipe.adjustments.framing, setZoomMode]);
+
+  const confirmCropMode = useCallback(() => {
+    if (draftFraming) {
+      commit({
+        ...recipe,
+        adjustments: {
+          ...recipe.adjustments,
+          framing: normalizeFraming(draftFraming),
+        },
+      }, "构图裁切与透视校正");
+    }
+    setCropMode(false);
+    setDraftFraming(null);
+  }, [commit, draftFraming, recipe]);
+
+  const cancelCropMode = useCallback(() => {
+    setCropMode(false);
+    setDraftFraming(null);
+  }, []);
+
+  const resetDraftCrop = useCallback(() => {
+    setDraftFraming(normalizeFraming(null));
+  }, []);
+
+  const handleSampleWhiteBalance = useCallback(async (point: SourcePoint) => {
+    if (!previewSource) return;
+    setWbEyedropperActive(false);
+    try {
+      const sample = await sampleWhiteBalance(previewSource, recipe, point, "framed");
+      commit({
+        ...recipe,
+        adjustments: {
+          ...recipe.adjustments,
+          color: {
+            ...recipe.adjustments.color,
+            temperature: sample.temperature,
+            tint: sample.tint,
+          },
+        },
+      }, "白平衡吸管校准");
+      setEditorFeedback(
+        `白平衡已校准 · 色温 ${Math.round(sample.temperature * 100)} / 色调 ${Math.round(sample.tint * 100)}`,
+      );
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "白平衡采样失败，请重试。");
+    }
+  }, [commit, previewSource, recipe, setEditorFeedback]);
+
+  const updateRepairEditor = useCallback((patch: Partial<RepairEditorState>) => {
+    if (patch.tool) {
+      setLiquifyState((current) => ({ ...current, active: false }));
+      setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false }));
+      setWbEyedropperActive(false);
+    }
+    setRepairEditor((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const handleRepairStroke = useCallback((stroke: BrushStroke) => {
+    const { tool, cloneSource } = repairEditor;
+    const adjustments = recipe.adjustments;
+    if (tool === "skin" || tool === "hairline" || tool === "protect") {
+      const current = adjustments.mask_corrections[tool] ?? [];
+      if (current.length >= 64) return;
+      const mask_corrections = { ...adjustments.mask_corrections, [tool]: [...current, stroke] };
+      const label = tool === "protect"
+        ? (stroke.mode === "erase" ? "擦除护痣保护区" : "涂抹护痣保护区")
+        : (stroke.mode === "erase" ? "擦除人像蒙版" : "增加人像蒙版");
+      commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, label, false);
+    } else if (tool === "heal" || tool === "clone") {
+      if (adjustments.repairs.length >= 64 || (tool === "clone" && !cloneSource)) return;
+      const { size, feather, flow, points } = stroke;
+      const repairs = [...adjustments.repairs, {
+        kind: tool,
+        size,
+        feather,
+        flow,
+        points,
+        source: tool === "clone" ? cloneSource : null,
+        engine: tool === "heal" ? (repairEditor.healEngine ?? "auto") : undefined,
+      }];
+      commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tool === "heal" ? "Heal stroke" : "Clone stroke", false);
+    }
+  }, [commit, recipe, repairEditor]);
+
+  const undoRepairStroke = useCallback(() => {
+    const { tool } = repairEditor;
+    if (!tool) return;
+    const adjustments = recipe.adjustments;
+    if (tool === "skin" || tool === "hairline" || tool === "protect") {
+      const current = adjustments.mask_corrections[tool] ?? [];
+      if (!current.length) return;
+      const mask_corrections = { ...adjustments.mask_corrections, [tool]: current.slice(0, -1) };
+      commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, "撤销上一笔蒙版", false);
+      return;
+    }
+    const lastIdx = [...adjustments.repairs].map((s) => s.kind).lastIndexOf(tool);
+    if (lastIdx < 0) return;
+    const repairs = [...adjustments.repairs.slice(0, lastIdx), ...adjustments.repairs.slice(lastIdx + 1)];
+    commit({ ...recipe, adjustments: { ...adjustments, repairs } }, "撤销上一笔修复", false);
+  }, [commit, recipe, repairEditor]);
+
+  const clearRepairStrokes = useCallback(() => {
+    const { tool } = repairEditor;
+    if (!tool) return;
+    const adjustments = recipe.adjustments;
+    const cleared = tool === "skin" || tool === "hairline" || tool === "protect"
+      ? { ...adjustments, mask_corrections: { ...adjustments.mask_corrections, [tool]: [] } }
+      : { ...adjustments, repairs: adjustments.repairs.filter((stroke) => stroke.kind !== tool) };
+    commit({ ...recipe, adjustments: cleared }, "Clear repair strokes", false);
+  }, [commit, recipe, repairEditor]);
+
+  const handleQuickToolAction = useCallback((kind: QuickToolKind) => {
+    if (kind === "hand") {
+      if (cropMode) confirmCropMode();
+      deactivateInteractiveTools({ resetFreqSolo: true });
+      return;
+    }
+    if (kind === "crop") {
+      if (cropMode) confirmCropMode();
+      else enterCropMode();
+      return;
+    }
+    if (kind === "eyedropper") {
+      const next = !wbEyedropperActive;
+      deactivateInteractiveTools();
+      setWbEyedropperActive(next);
+      return;
+    }
+    deactivateInteractiveTools();
+    if (kind === "liquify") {
+      setLiquifyState((current) => ({ ...current, active: true }));
+    } else if (kind === "dodge_burn") {
+      setDodgeBurnState((current) => ({ ...current, active: true }));
+    } else if (kind === "frequency_separation") {
+      setFreqSepState((current) => ({ ...current, active: true }));
+    } else if (kind === "protect") {
+      setRepairEditor((current) => ({
+        ...current,
+        tool: "protect",
+        showMask: true,
+        brush: { ...current.brush, mode: "paint" },
+      }));
+    } else if (kind === "heal") {
+      setRepairEditor((current) => ({
+        ...current,
+        tool: "heal",
+        brush: { ...current.brush, mode: "paint" },
+      }));
+    } else {
+      const existingLayers = recipe.adjustments.local_adjustments;
+      const targetLayer = existingLayers.find((layer) => layer.id === localEditorState.layerId) ?? existingLayers[0];
+      if (targetLayer) {
+        setLocalEditorState((current) => ({ ...current, layerId: targetLayer.id, toolActive: true, showMask: true }));
+      } else {
+        const created = createLocalLayer(crypto.randomUUID(), existingLayers.length);
+        commit({ ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: [created] } }, "新建局部调整");
+        setLocalEditorState((current) => ({ ...current, layerId: created.id, toolActive: true, showMask: true }));
+      }
+    }
+    setBrushFocusRequest((n) => n + 1);
+  }, [
+    commit,
+    confirmCropMode,
+    cropMode,
+    deactivateInteractiveTools,
+    enterCropMode,
+    localEditorState.layerId,
+    recipe,
+    wbEyedropperActive,
+  ]);
+
+  return {
+    brushFocusRequest,
+    setBrushFocusRequest,
+    localEditorState,
+    setLocalEditorState,
+    updateLocalEditorState,
+    handleLocalStroke,
+    handleLocalUpdateLayer,
+    handlePickRangeColor,
+    repairEditor,
+    setRepairEditor,
+    updateRepairEditor,
+    handleRepairStroke,
+    undoRepairStroke,
+    clearRepairStrokes,
+    cropMode,
+    setCropMode,
+    draftFraming,
+    setDraftFraming,
+    enterCropMode,
+    confirmCropMode,
+    cancelCropMode,
+    resetDraftCrop,
+    liquifyState,
+    setLiquifyState,
+    updateLiquifyState,
+    handleLiquifyStroke,
+    handleFreezeStroke,
+    handleUndoLiquify,
+    handleUndoFreeze,
+    handleClearLiquify,
+    handleClearFreeze,
+    dodgeBurnState,
+    setDodgeBurnState,
+    updateDodgeBurnState,
+    handleDodgeBurnStroke,
+    handleUndoDodgeBurn,
+    handleClearDodgeBurn,
+    freqSepState,
+    setFreqSepState,
+    updateFreqSepState,
+    handleUpdateFreqSepConfig,
+    handleFreqSepLowStroke,
+    handleFreqSepHighStroke,
+    handleUndoFreqSepLow,
+    handleUndoFreqSepHigh,
+    handleClearFreqSep,
+    wbEyedropperActive,
+    setWbEyedropperActive,
+    handleSampleWhiteBalance,
+    handleQuickToolAction,
+    resetTransientCanvasTools,
+    resetCanvasToolsOnPhotoChange,
+  };
+}

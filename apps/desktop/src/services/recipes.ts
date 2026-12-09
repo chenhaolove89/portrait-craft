@@ -1,10 +1,10 @@
 import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
+import { normalizeRetouchStrengths } from "./parameterRegistry";
 import type {
   BackdropReplaceMode,
   BackdropSettings,
-  BlushShade,
   BrushStroke,
   CameraCalibrationSettings,
   ColorAdjustments,
@@ -20,8 +20,6 @@ import type {
   FreqSepHighStroke,
   FreqSepLowStroke,
   FrequencySeparationSettings,
-  LipstickFinish,
-  LipstickShade,
   ManualLiquifyStroke,
   PresetConfig,
   RelightPreset,
@@ -146,9 +144,6 @@ function normalizeManualLiquifyStrokes(value: unknown): ManualLiquifyStroke[] {
   }).slice(0, 128);
 }
 
-const VALID_LIPSTICK_SHADES: readonly LipstickShade[] = ["bean_paste", "peach", "crimson", "brick_red"];
-const VALID_LIPSTICK_FINISHES: readonly LipstickFinish[] = ["satin", "matte", "gloss"];
-const VALID_BLUSH_SHADES: readonly BlushShade[] = ["peach", "rose", "apricot", "berry"];
 const VALID_EXPORT_COLOR_SPACES: readonly ExportColorSpace[] = ["srgb", "display_p3", "adobe_rgb"];
 const VALID_BACKDROP_MODES: readonly BackdropReplaceMode[] = ["none", "solid", "studio_gradient"];
 const VALID_WATERMARK_POSITIONS: readonly WatermarkPosition[] = [
@@ -699,73 +694,7 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
 export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
   return {
     ...recipe,
-    strength_overrides: {
-      ...recipe.strength_overrides,
-      neutral_gray: recipe.strength_overrides.neutral_gray ?? 0,
-      skin_whitening: recipe.strength_overrides.skin_whitening ?? 0,
-      skin_tone_unify: recipe.strength_overrides.skin_tone_unify ?? 0,
-      body_skin_tone: recipe.strength_overrides.body_skin_tone ?? 0,
-      shine_removal: recipe.strength_overrides.shine_removal ?? 0,
-      eyeglass_glare_removal: recipe.strength_overrides.eyeglass_glare_removal ?? 0,
-      eye_bag_removal: recipe.strength_overrides.eye_bag_removal ?? 0,
-      nasolabial_fold: recipe.strength_overrides.nasolabial_fold ?? 0,
-      fine_wrinkle_removal: recipe.strength_overrides.fine_wrinkle_removal ?? 0,
-      smile_line_sculpt: recipe.strength_overrides.smile_line_sculpt ?? 0,
-      double_chin_removal: recipe.strength_overrides.double_chin_removal ?? 0,
-      neck_wrinkle_removal: recipe.strength_overrides.neck_wrinkle_removal ?? 0,
-      eye_white: recipe.strength_overrides.eye_white ?? 0,
-      teeth_whitening: recipe.strength_overrides.teeth_whitening ?? 0,
-      lip_color: recipe.strength_overrides.lip_color ?? 0,
-      eyebrow_detail: recipe.strength_overrides.eyebrow_detail ?? 0,
-      eye_size: recipe.strength_overrides.eye_size ?? 0,
-      nose_width: recipe.strength_overrides.nose_width ?? 0,
-      mouth_width: recipe.strength_overrides.mouth_width ?? 0,
-      jaw_slim: recipe.strength_overrides.jaw_slim ?? 0,
-      cheekbone_slim: recipe.strength_overrides.cheekbone_slim ?? 0,
-      smooth_face_contour: recipe.strength_overrides.smooth_face_contour ?? 0,
-      chin_length: recipe.strength_overrides.chin_length ?? 0,
-      face_scale: recipe.strength_overrides.face_scale ?? 0,
-      smile_lift: recipe.strength_overrides.smile_lift ?? 0,
-      hairline_height: recipe.strength_overrides.hairline_height ?? 0,
-      hair_part_fill: recipe.strength_overrides.hair_part_fill ?? 0,
-      hair_shine: recipe.strength_overrides.hair_shine ?? 0,
-      hair_volume: recipe.strength_overrides.hair_volume ?? 0,
-      eye_distance: recipe.strength_overrides.eye_distance ?? 0,
-      lipstick: recipe.strength_overrides.lipstick ?? 0,
-      lipstick_shade: (VALID_LIPSTICK_SHADES as readonly string[]).includes(
-        String(recipe.strength_overrides.lipstick_shade ?? ""),
-      )
-        ? recipe.strength_overrides.lipstick_shade
-        : "bean_paste",
-      lipstick_finish: (VALID_LIPSTICK_FINISHES as readonly string[]).includes(
-        String(recipe.strength_overrides.lipstick_finish ?? ""),
-      )
-        ? recipe.strength_overrides.lipstick_finish
-        : "satin",
-      blush: recipe.strength_overrides.blush ?? 0,
-      blush_shade: (VALID_BLUSH_SHADES as readonly string[]).includes(
-        String(recipe.strength_overrides.blush_shade ?? ""),
-      )
-        ? recipe.strength_overrides.blush_shade
-        : "peach",
-      eyeshadow: recipe.strength_overrides.eyeshadow ?? 0,
-      aegyo_sal: recipe.strength_overrides.aegyo_sal ?? 0,
-      contour: recipe.strength_overrides.contour ?? 0,
-      body_skin_smoothing: recipe.strength_overrides.body_skin_smoothing ?? 0,
-      body_skin_evenness: recipe.strength_overrides.body_skin_evenness ?? 0,
-      underarm_cleanup: recipe.strength_overrides.underarm_cleanup ?? 0,
-      clothing_dewrinkle: recipe.strength_overrides.clothing_dewrinkle ?? 0,
-      head_scale: recipe.strength_overrides.head_scale ?? 0,
-      shoulder_width: recipe.strength_overrides.shoulder_width ?? 0,
-      waist_slim: recipe.strength_overrides.waist_slim ?? 0,
-      arm_slim: recipe.strength_overrides.arm_slim ?? 0,
-      hip_width: recipe.strength_overrides.hip_width ?? 0,
-      leg_slim: recipe.strength_overrides.leg_slim ?? 0,
-      leg_length: recipe.strength_overrides.leg_length ?? 0,
-      allow_face_reshape: recipe.strength_overrides.allow_face_reshape ?? false,
-      allow_body_reshape: recipe.strength_overrides.allow_body_reshape ?? false,
-      auto_subject_adaptation: recipe.strength_overrides.auto_subject_adaptation ?? false,
-    },
+    strength_overrides: normalizeRetouchStrengths(recipe.strength_overrides),
     face_edits: recipe.face_edits ?? [],
     adjustments: {
       ...recipe.adjustments,

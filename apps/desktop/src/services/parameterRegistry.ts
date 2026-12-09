@@ -1,0 +1,483 @@
+/**
+ * Single source of truth for Portrait Craft desktop retouch parameters:
+ * slider metadata, enum swatches, child-safe bounds, sync field groups,
+ * geometry field alignment with backend `core/models.py`, and defaults normalization.
+ */
+
+import type {
+  BlushShade,
+  FaceRetouchOverrides,
+  FacialDetailSettings,
+  LipstickFinish,
+  LipstickShade,
+  RelightPreset,
+  RestoreMode,
+  RetouchStrengths,
+  SubjectRoleOverride,
+} from "../types/api";
+
+export type NumericFaceField = {
+  [K in keyof FaceRetouchOverrides]-?: Exclude<FaceRetouchOverrides[K], undefined> extends number ? K : never;
+}[keyof FaceRetouchOverrides];
+
+export type PortraitField = NumericFaceField | "warmth_shift" | "highlight_recovery" | "shadow_lift";
+
+export interface PortraitRangeSpec<K = PortraitField> {
+  field: K;
+  label: string;
+  min: number;
+  max: number;
+  step?: number;
+  scale?: number;
+  defaultValue?: number;
+  hint?: string;
+}
+
+/** 13 facial warp fields matching backend `portrait_craft.core.models.FACE_GEOMETRY_FIELDS`. */
+export const FACE_GEOMETRY_FIELDS = [
+  "eye_size",
+  "nose_width",
+  "mouth_width",
+  "jaw_slim",
+  "cheekbone_slim",
+  "smooth_face_contour",
+  "chin_length",
+  "face_scale",
+  "smile_lift",
+  "hairline_height",
+  "hair_volume",
+  "double_chin_removal",
+  "eye_distance",
+] as const satisfies readonly PortraitField[];
+
+/** 7 body warp fields matching backend `portrait_craft.core.models.BODY_GEOMETRY_FIELDS`. */
+export const BODY_GEOMETRY_FIELDS = [
+  "head_scale",
+  "shoulder_width",
+  "waist_slim",
+  "arm_slim",
+  "hip_width",
+  "leg_slim",
+  "leg_length",
+] as const satisfies readonly PortraitField[];
+
+export const ALL_GEOMETRY_STRENGTH_FIELDS = [
+  ...FACE_GEOMETRY_FIELDS,
+  ...BODY_GEOMETRY_FIELDS,
+] as const satisfies readonly PortraitField[];
+
+export const BODY_DEPENDENT_PORTRAIT_FIELDS: ReadonlySet<PortraitField> = new Set<PortraitField>([
+  "body_skin_smoothing",
+  "body_skin_evenness",
+  "underarm_cleanup",
+  ...BODY_GEOMETRY_FIELDS,
+]);
+
+export const CHILD_SAFE_MAX_SKIN_SMOOTHING = 0.35;
+export const CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45;
+export const CHILD_SAFE_MAX_WHITENING = 0.25;
+
+export const CHILD_SAFE_MAX_BY_FIELD: Readonly<Partial<Record<PortraitField, number>>> = {
+  skin_smoothing: CHILD_SAFE_MAX_SKIN_SMOOTHING,
+  fine_wrinkle_removal: CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  smile_line_sculpt: CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  skin_whitening: CHILD_SAFE_MAX_WHITENING,
+};
+
+export const SKIN_WHITENING_SPECS: PortraitRangeSpec<PortraitField>[] = [
+  { field: "skin_whitening", label: "自适应美白", min: 0, max: 1, hint: "基于 ITA° 与 L* 肤色诊断的自适应提亮" },
+  { field: "skin_tone_unify", label: "局部肤色统一", min: 0, max: 1, hint: "温和匀净斑驳肤色与色块" },
+  { field: "neutral_gray", label: "中性灰匀肤", min: 0, max: 1, hint: "商业级保留毛孔微结构光影匀肤" },
+  { field: "body_skin_tone", label: "全身肤色统一", min: 0, max: 1, hint: "头颈与裸露肢体肤色联动对齐" },
+  { field: "blemish_removal", label: "智能祛瑕疵", min: 0, max: 1 },
+  { field: "skin_smoothing", label: "纹理磨皮", min: 0, max: 1 },
+  { field: "preserve_texture", label: "保留皮肤纹理", min: 0.72, max: 1, defaultValue: 0.92 },
+  { field: "body_skin_smoothing", label: "身体磨皮", min: 0, max: 1 },
+  { field: "body_skin_evenness", label: "身体匀肤", min: 0, max: 1 },
+];
+
+export const SKIN_GLOBAL_TONE_SPECS: PortraitRangeSpec<PortraitField>[] = [
+  { field: "warmth_shift", label: "肤色冷暖", min: -1, max: 1 },
+  { field: "highlight_recovery", label: "面部高光恢复", min: 0, max: 1, hint: "柔和压回额头与鼻梁过曝高光" },
+  { field: "shadow_lift", label: "肤色暗部提亮", min: 0, max: 1 },
+];
+
+export const WRINKLE_MAKEUP_SPECS: PortraitRangeSpec<PortraitField>[] = [
+  { field: "eye_bag_removal", label: "眼袋与黑眼圈", min: 0, max: 1 },
+  { field: "fine_wrinkle_removal", label: "祛细纹与笑纹", min: 0, max: 1 },
+  { field: "nasolabial_fold", label: "淡化法令纹", min: 0, max: 1 },
+  { field: "smile_line_sculpt", label: "括号纹与面中塑形", min: 0, max: 1 },
+  { field: "double_chin_removal", label: "淡化双下巴", min: 0, max: 1, hint: "自然提拉下颌线并柔和颌下阴影" },
+  { field: "neck_wrinkle_removal", label: "淡化颈纹", min: 0, max: 1, hint: "定向柔化水平颈纹，保留锁骨光影" },
+  { field: "shine_removal", label: "祛油光", min: 0, max: 1 },
+  { field: "eyeglass_glare_removal", label: "眼镜去反光", min: 0, max: 1, hint: "消除镜片反光并完整保护镜框与瞳孔" },
+  { field: "under_eye_cleanup", label: "提亮眼下", min: 0, max: 1 },
+  { field: "dodge_burn", label: "面部立体光影", min: 0, max: 1 },
+  { field: "eye_white", label: "提亮眼白", min: 0, max: 1 },
+  { field: "teeth_whitening", label: "牙齿提亮", min: 0, max: 1 },
+  { field: "lip_color", label: "自然润唇", min: 0, max: 1 },
+  { field: "eyebrow_detail", label: "眉毛清晰度", min: 0, max: 1 },
+  { field: "hair_part_fill", label: "发缝填补", min: 0, max: 1, hint: "柔和收窄头顶过宽发缝，保持发丝自然" },
+  { field: "hair_shine", label: "发丝光泽", min: 0, max: 1, hint: "顺发丝走向提亮天使光环层次" },
+  { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1 },
+  { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, hint: "保护印花与织物纹路" },
+];
+
+export const MAKEUP_STRENGTH_SPECS: ReadonlyArray<PortraitRangeSpec<PortraitField> & { historyLabel?: string }> = [
+  { field: "lipstick", label: "唇色增强", min: 0, max: 1, hint: "保留原唇纹与高光不糊成油漆" },
+  { field: "blush", label: "腮红提气色", min: 0, max: 1, hint: "苹果肌精准落位羽化过渡" },
+  { field: "eyeshadow", label: "眼影加深立体", min: 0, max: 1, hint: "仅沿上眼睑褶皱晕染，不遮睫毛与眼球" },
+  { field: "aegyo_sal", label: "自然卧蚕提亮", min: 0, max: 1, hint: "精准提亮下睑卧蚕，自动避开眼球与幼童" },
+  { field: "contour", label: "立体修容 / 鼻影高光", historyLabel: "立体修容", min: 0, max: 1, hint: "柔光提亮鼻梁T区、轻压鼻侧与颧下阴影" },
+];
+
+export const FACIAL_DETAILS: { field: keyof FacialDetailSettings; label: string }[] = [
+  { field: "flyaway_removal", label: "祛额前碎发" },
+  { field: "outer_flyaway_removal", label: "祛外轮廓飞丝" },
+  { field: "teeth_whitening", label: "自然牙齿美白" },
+  { field: "catchlight", label: "眼神光提亮" },
+];
+
+export const FACE_RESHAPE_SPECS: PortraitRangeSpec<PortraitField>[] = [
+  { field: "eye_size", label: "眼睛大小", min: -1, max: 1 },
+  { field: "eye_distance", label: "眼距微调", min: -1, max: 1, hint: "平顶平移保持瞳孔圆度不变形" },
+  { field: "nose_width", label: "鼻翼宽窄", min: -1, max: 1 },
+  { field: "mouth_width", label: "嘴部宽窄", min: -1, max: 1 },
+  { field: "smile_lift", label: "微笑唇角", min: 0, max: 1, hint: "自然轻提嘴角不露假齿" },
+  { field: "smooth_face_contour", label: "流畅轮廓", min: 0, max: 1, hint: "抚平颧弓外凸与下颌拐角，塑造流畅鹅蛋弧线" },
+  { field: "jaw_slim", label: "下颌收窄", min: 0, max: 1 },
+  { field: "cheekbone_slim", label: "瘦颧骨", min: 0, max: 1, hint: "柔和内收两侧颧弓" },
+  { field: "chin_length", label: "下巴长短", min: -1, max: 1 },
+  { field: "face_scale", label: "整体小脸", min: -1, max: 1, hint: "克制微调面部整体比例" },
+  { field: "hairline_height", label: "发际线高低", min: -1, max: 1, hint: "负值自然收敛高额头" },
+  { field: "hair_volume", label: "高颅顶蓬松", min: 0, max: 1, hint: "自然增高颅顶与头包脸轮廓" },
+];
+
+export const BODY_RESHAPE_SPECS: PortraitRangeSpec<PortraitField>[] = [
+  { field: "head_scale", label: "头部大小", min: -1, max: 1 },
+  { field: "shoulder_width", label: "肩宽", min: -1, max: 1 },
+  { field: "waist_slim", label: "收腰", min: 0, max: 1 },
+  { field: "arm_slim", label: "瘦手臂", min: 0, max: 1 },
+  { field: "hip_width", label: "胯宽", min: -1, max: 1 },
+  { field: "leg_slim", label: "瘦腿", min: 0, max: 1 },
+  { field: "leg_length", label: "拉长腿部", min: -1, max: 1 },
+];
+
+export const LIPSTICK_SHADE_OPTIONS: ReadonlyArray<{ id: LipstickShade; label: string; color: string }> = [
+  { id: "bean_paste", label: "温柔豆沙", color: "#bd575e" },
+  { id: "peach", label: "清透蜜桃", color: "#de7366" },
+  { id: "crimson", label: "复古正红", color: "#ba212e" },
+  { id: "brick_red", label: "高级砖红", color: "#ab3629" },
+];
+
+export const VALID_LIPSTICK_SHADES: readonly LipstickShade[] = LIPSTICK_SHADE_OPTIONS.map((item) => item.id);
+
+export const LIPSTICK_FINISH_OPTIONS: ReadonlyArray<{ id: LipstickFinish; label: string }> = [
+  { id: "satin", label: "柔润缎面" },
+  { id: "matte", label: "丝绒哑光" },
+  { id: "gloss", label: "玻璃水光" },
+];
+
+export const VALID_LIPSTICK_FINISHES: readonly LipstickFinish[] = LIPSTICK_FINISH_OPTIONS.map((item) => item.id);
+
+export const BLUSH_SHADE_OPTIONS: ReadonlyArray<{ id: BlushShade; label: string; color: string }> = [
+  { id: "peach", label: "蜜桃元气", color: "#ed8f7d" },
+  { id: "rose", label: "玫瑰粉韵", color: "#e37591" },
+  { id: "apricot", label: "暖调杏橘", color: "#f09e6e" },
+  { id: "berry", label: "微醺莓果", color: "#c2597a" },
+];
+
+export const VALID_BLUSH_SHADES: readonly BlushShade[] = BLUSH_SHADE_OPTIONS.map((item) => item.id);
+
+export const SUBJECT_ROLE_OPTIONS: ReadonlyArray<{ id: SubjectRoleOverride; label: string }> = [
+  { id: "auto", label: "AI 自动识别" },
+  { id: "child", label: "幼童（强护肤禁用液化）" },
+  { id: "female", label: "女性（标准人像精修）" },
+  { id: "male", label: "男性（护胡茬、防女妆）" },
+  { id: "senior", label: "长辈（克制保留岁月纹）" },
+];
+
+export const BACKDROP_SWATCHES: ReadonlyArray<{ label: string; color: string }> = [
+  { label: "影棚高级灰", color: "#E6E9EE" },
+  { label: "纯白证件", color: "#F6F7F9" },
+  { label: "证件天蓝", color: "#4378B8" },
+  { label: "复古暖咖", color: "#8C7462" },
+  { label: "低奢炭黑", color: "#23262B" },
+];
+
+export const RELIGHT_PRESETS: ReadonlyArray<{ id: RelightPreset; label: string; hint: string }> = [
+  { id: "none", label: "关闭", hint: "保持原片自然光影" },
+  { id: "studio_left", label: "左侧棚拍", hint: "左侧 45° 八角柔光箱主光" },
+  { id: "studio_right", label: "右侧棚拍", hint: "右侧 45° 八角柔光箱主光" },
+  { id: "top_rim", label: "顶逆轮廓", hint: "发丝与肩线顶部轮廓光" },
+  { id: "warm_sunset", label: "暖金夕阳", hint: "侧逆暖金日落光效与微暖色温" },
+  { id: "soft_fill", label: "柔和补面", hint: "逆光人像低频阴影柔和补光" },
+];
+
+export const RESTORE_MODES: ReadonlyArray<{ id: RestoreMode; label: string }> = [
+  { id: "off", label: "关闭" },
+  { id: "denoise", label: "AI 高保真去噪" },
+  { id: "deblur", label: "AI 轻微去模糊" },
+];
+
+export const SKIN_KEYS = [
+  "warmth_shift",
+  "highlight_recovery",
+  "shadow_lift",
+  "skin_whitening",
+  "skin_tone_unify",
+  "body_skin_tone",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+
+export const SKIN_WHITENING_GROUP_KEYS = [
+  ...SKIN_KEYS,
+  "neutral_gray",
+  "blemish_removal",
+  "skin_smoothing",
+  "preserve_texture",
+  "body_skin_smoothing",
+  "body_skin_evenness",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+
+export const WRINKLE_DETAIL_GROUP_KEYS = [
+  "shine_removal",
+  "eyeglass_glare_removal",
+  "eye_bag_removal",
+  "nasolabial_fold",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "double_chin_removal",
+  "neck_wrinkle_removal",
+  "under_eye_cleanup",
+  "dodge_burn",
+  "eye_white",
+  "teeth_whitening",
+  "lip_color",
+  "eyebrow_detail",
+  "hair_part_fill",
+  "hair_shine",
+  "lipstick",
+  "lipstick_shade",
+  "lipstick_finish",
+  "blush",
+  "blush_shade",
+  "eyeshadow",
+  "aegyo_sal",
+  "contour",
+  "underarm_cleanup",
+  "clothing_dewrinkle",
+  "auto_subject_adaptation",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+
+export const RESHAPE_GROUP_KEYS = [
+  "allow_face_reshape",
+  "eye_size",
+  "nose_width",
+  "mouth_width",
+  "jaw_slim",
+  "cheekbone_slim",
+  "smooth_face_contour",
+  "chin_length",
+  "face_scale",
+  "smile_lift",
+  "hairline_height",
+  "hair_volume",
+  "eye_distance",
+  "allow_body_reshape",
+  ...BODY_GEOMETRY_FIELDS,
+] as const satisfies readonly (keyof RetouchStrengths)[];
+
+export const PORTRAIT_KEYS = [
+  "blemish_removal",
+  "shine_removal",
+  "eyeglass_glare_removal",
+  "eye_bag_removal",
+  "nasolabial_fold",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "double_chin_removal",
+  "neck_wrinkle_removal",
+  "neutral_gray",
+  "skin_smoothing",
+  "preserve_texture",
+  "under_eye_cleanup",
+  "dodge_burn",
+  "eye_white",
+  "teeth_whitening",
+  "lip_color",
+  "eyebrow_detail",
+  "hair_part_fill",
+  "hair_shine",
+  "hair_volume",
+  "lipstick",
+  "lipstick_shade",
+  "lipstick_finish",
+  "blush",
+  "blush_shade",
+  "eyeshadow",
+  "aegyo_sal",
+  "contour",
+  "body_skin_smoothing",
+  "body_skin_evenness",
+  "underarm_cleanup",
+  "clothing_dewrinkle",
+  "auto_subject_adaptation",
+] as const satisfies readonly (keyof RetouchStrengths)[];
+
+export const ZERO_EXTENDED_STRENGTHS = {
+  neutral_gray: 0,
+  skin_whitening: 0,
+  skin_tone_unify: 0,
+  body_skin_tone: 0,
+  shine_removal: 0,
+  eyeglass_glare_removal: 0,
+  eye_bag_removal: 0,
+  nasolabial_fold: 0,
+  fine_wrinkle_removal: 0,
+  smile_line_sculpt: 0,
+  double_chin_removal: 0,
+  neck_wrinkle_removal: 0,
+  eye_white: 0,
+  teeth_whitening: 0,
+  lip_color: 0,
+  eyebrow_detail: 0,
+  eye_size: 0,
+  nose_width: 0,
+  mouth_width: 0,
+  jaw_slim: 0,
+  cheekbone_slim: 0,
+  smooth_face_contour: 0,
+  chin_length: 0,
+  face_scale: 0,
+  smile_lift: 0,
+  hairline_height: 0,
+  hair_part_fill: 0,
+  hair_shine: 0,
+  hair_volume: 0,
+  eye_distance: 0,
+  lipstick: 0,
+  lipstick_shade: "bean_paste" as LipstickShade,
+  lipstick_finish: "satin" as LipstickFinish,
+  blush: 0,
+  blush_shade: "peach" as BlushShade,
+  eyeshadow: 0,
+  aegyo_sal: 0,
+  contour: 0,
+  body_skin_smoothing: 0,
+  body_skin_evenness: 0,
+  underarm_cleanup: 0,
+  clothing_dewrinkle: 0,
+  head_scale: 0,
+  shoulder_width: 0,
+  waist_slim: 0,
+  arm_slim: 0,
+  hip_width: 0,
+  leg_slim: 0,
+  leg_length: 0,
+  allow_face_reshape: false,
+  allow_body_reshape: false,
+  auto_subject_adaptation: false,
+} satisfies Omit<
+  Required<RetouchStrengths>,
+  | "skin_smoothing"
+  | "blemish_removal"
+  | "under_eye_cleanup"
+  | "dodge_burn"
+  | "warmth_shift"
+  | "highlight_recovery"
+  | "shadow_lift"
+  | "preserve_texture"
+  | "allow_liquify"
+>;
+
+const BASE_ZERO_STRENGTHS: RetouchStrengths = {
+  skin_smoothing: 0,
+  blemish_removal: 0,
+  under_eye_cleanup: 0,
+  dodge_burn: 0,
+  warmth_shift: 0,
+  highlight_recovery: 0,
+  shadow_lift: 0,
+  preserve_texture: 0.88,
+  allow_liquify: false,
+  ...ZERO_EXTENDED_STRENGTHS,
+};
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null): RetouchStrengths {
+  const input = raw ?? {};
+  const merged = { ...BASE_ZERO_STRENGTHS, ...input };
+  return {
+    ...merged,
+    skin_smoothing: finiteOr(input.skin_smoothing, BASE_ZERO_STRENGTHS.skin_smoothing),
+    blemish_removal: finiteOr(input.blemish_removal, BASE_ZERO_STRENGTHS.blemish_removal),
+    under_eye_cleanup: finiteOr(input.under_eye_cleanup, BASE_ZERO_STRENGTHS.under_eye_cleanup),
+    dodge_burn: finiteOr(input.dodge_burn, BASE_ZERO_STRENGTHS.dodge_burn),
+    warmth_shift: finiteOr(input.warmth_shift, BASE_ZERO_STRENGTHS.warmth_shift),
+    highlight_recovery: finiteOr(input.highlight_recovery, BASE_ZERO_STRENGTHS.highlight_recovery),
+    shadow_lift: finiteOr(input.shadow_lift, BASE_ZERO_STRENGTHS.shadow_lift),
+    preserve_texture: finiteOr(input.preserve_texture, BASE_ZERO_STRENGTHS.preserve_texture),
+    neutral_gray: finiteOr(input.neutral_gray, 0),
+    skin_whitening: finiteOr(input.skin_whitening, 0),
+    skin_tone_unify: finiteOr(input.skin_tone_unify, 0),
+    body_skin_tone: finiteOr(input.body_skin_tone, 0),
+    shine_removal: finiteOr(input.shine_removal, 0),
+    eyeglass_glare_removal: finiteOr(input.eyeglass_glare_removal, 0),
+    eye_bag_removal: finiteOr(input.eye_bag_removal, 0),
+    nasolabial_fold: finiteOr(input.nasolabial_fold, 0),
+    fine_wrinkle_removal: finiteOr(input.fine_wrinkle_removal, 0),
+    smile_line_sculpt: finiteOr(input.smile_line_sculpt, 0),
+    double_chin_removal: finiteOr(input.double_chin_removal, 0),
+    neck_wrinkle_removal: finiteOr(input.neck_wrinkle_removal, 0),
+    eye_white: finiteOr(input.eye_white, 0),
+    teeth_whitening: finiteOr(input.teeth_whitening, 0),
+    lip_color: finiteOr(input.lip_color, 0),
+    eyebrow_detail: finiteOr(input.eyebrow_detail, 0),
+    eye_size: finiteOr(input.eye_size, 0),
+    nose_width: finiteOr(input.nose_width, 0),
+    mouth_width: finiteOr(input.mouth_width, 0),
+    jaw_slim: finiteOr(input.jaw_slim, 0),
+    cheekbone_slim: finiteOr(input.cheekbone_slim, 0),
+    smooth_face_contour: finiteOr(input.smooth_face_contour, 0),
+    chin_length: finiteOr(input.chin_length, 0),
+    face_scale: finiteOr(input.face_scale, 0),
+    smile_lift: finiteOr(input.smile_lift, 0),
+    hairline_height: finiteOr(input.hairline_height, 0),
+    hair_part_fill: finiteOr(input.hair_part_fill, 0),
+    hair_shine: finiteOr(input.hair_shine, 0),
+    hair_volume: finiteOr(input.hair_volume, 0),
+    eye_distance: finiteOr(input.eye_distance, 0),
+    lipstick: finiteOr(input.lipstick, 0),
+    lipstick_shade: (VALID_LIPSTICK_SHADES as readonly string[]).includes(String(input.lipstick_shade ?? ""))
+      ? (input.lipstick_shade as LipstickShade)
+      : "bean_paste",
+    lipstick_finish: (VALID_LIPSTICK_FINISHES as readonly string[]).includes(String(input.lipstick_finish ?? ""))
+      ? (input.lipstick_finish as LipstickFinish)
+      : "satin",
+    blush: finiteOr(input.blush, 0),
+    blush_shade: (VALID_BLUSH_SHADES as readonly string[]).includes(String(input.blush_shade ?? ""))
+      ? (input.blush_shade as BlushShade)
+      : "peach",
+    eyeshadow: finiteOr(input.eyeshadow, 0),
+    aegyo_sal: finiteOr(input.aegyo_sal, 0),
+    contour: finiteOr(input.contour, 0),
+    body_skin_smoothing: finiteOr(input.body_skin_smoothing, 0),
+    body_skin_evenness: finiteOr(input.body_skin_evenness, 0),
+    underarm_cleanup: finiteOr(input.underarm_cleanup, 0),
+    clothing_dewrinkle: finiteOr(input.clothing_dewrinkle, 0),
+    head_scale: finiteOr(input.head_scale, 0),
+    shoulder_width: finiteOr(input.shoulder_width, 0),
+    waist_slim: finiteOr(input.waist_slim, 0),
+    arm_slim: finiteOr(input.arm_slim, 0),
+    hip_width: finiteOr(input.hip_width, 0),
+    leg_slim: finiteOr(input.leg_slim, 0),
+    leg_length: finiteOr(input.leg_length, 0),
+    allow_liquify: input.allow_liquify === true,
+    allow_face_reshape: input.allow_face_reshape === true,
+    allow_body_reshape: input.allow_body_reshape === true,
+    auto_subject_adaptation: input.auto_subject_adaptation === true,
+  };
+}

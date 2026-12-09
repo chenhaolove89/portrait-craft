@@ -19,17 +19,7 @@ import { TetherPanel } from "./components/TetherPanel";
 import { DeliveryInspector, GalleryInspector, WorkbenchHeader } from "./components/WorkbenchPanels";
 import type { WorkbenchMode } from "./components/WorkbenchPanels";
 import { RightAgentDrawer } from "./components/RightAgentDrawer";
-import type { DodgeBurnEditorState } from "./components/DodgeBurnCanvas";
-import { DEFAULT_FREQ_SEP_STATE } from "./components/FrequencySeparationCanvas";
-import type { FrequencySeparationEditorState } from "./components/FrequencySeparationCanvas";
-import type { LiquifyEditorState } from "./components/LiquifyCanvas";
-import type { LocalEditorState } from "./components/LocalBrushControls";
 import {
-  analyzeCulling,
-  applyCullingStrategy,
-  cancelJob,
-  connectJobWebSocket,
-  connectTetherWebSocket,
   fetchAccelerationStatus,
   fetchHealth,
   fetchPresets,
@@ -38,54 +28,20 @@ import {
   inspectPaths,
   inspectSessionIdentitiesForSync,
   listJobs,
-  listTetherSessions,
-  openInPhotoCraft,
   precomputeEditMaps,
   previewEdits,
-  retryJob,
-  sampleWhiteBalance,
-  submitBatchJob,
-  submitDeliveryJob,
-  startTetherSession,
-  stopTetherSession,
-  verifyDelivery,
 } from "./services/client";
-import type { JobSocketHandle } from "./services/client";
-import {
-  applyAiDecisions,
-  buildEffectiveCullView,
-  EMPTY_MANUAL_OVERRIDES,
-  filterLibrary,
-  getCulling,
-  loadCulling,
-  mergePathsIntoBurstGroup,
-  mergeUndoSnapshot,
-  reconcilePendingAiDecisions,
-  resolveCullAnalyzeTarget,
-  resolveVisibleLibraryTarget,
-  restoreCullingSnapshot,
-  splitPathFromBurstGroup,
-  storeCulling,
-  toCullingDecisionSnapshots,
-  updateCulling,
-} from "./services/culling";
+import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
-import type { CullFilter, CullingPatch, LibraryViewMode, ManualCullOverrides } from "./services/culling";
-import {
-  buildBatchPayload,
-  chunkDeliveryItems,
-  findDuplicateOutputStem,
-  resolveChunkedDeliverySessionContext,
-} from "./services/delivery";
+import type { CullFilter } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
+import { FALLBACK_PRESETS } from "./services/fallbackPresets";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
-import { normalizeFraming } from "./services/framing";
-import { defaultFrequencySeparation, fromPreset, localizePresetName } from "./services/recipes";
-import { createLocalLayer, defaultRangeMask, updateLocalLayer } from "./services/local";
+import { fromPreset, localizePresetName } from "./services/recipes";
 import {
   createVirtualCopy,
   deleteVirtualCopy,
@@ -106,12 +62,10 @@ import {
 } from "./services/glassMaterial";
 import type { GlassMaterialMode } from "./services/glassMaterial";
 import { hasManualEdits, maskForTool, withoutManualEdits } from "./services/manualRepair";
-import type { RepairEditorState } from "./services/manualRepair";
-import {
-  extractShortcutContext,
-  resolveEditorKeyDown,
-  resolveLibraryKeyDown,
-} from "./services/shortcuts";
+import { useManualCanvasTools } from "./services/useManualCanvasTools";
+import { useSmartCullingWorkflow } from "./services/useSmartCullingWorkflow";
+import { useTetherAndDeliveryJobs } from "./services/useTetherAndDeliveryJobs";
+import { useWorkbenchShortcuts } from "./services/useWorkbenchShortcuts";
 import { isPreviewMaskPending, mergeRoiPreviewMetadata } from "./services/viewport";
 import type { ZoomMode } from "./services/viewport";
 import { useSharedWorkspace } from "./services/useSharedWorkspace";
@@ -127,36 +81,20 @@ import {
 import type { ProjectRestoreResult } from "./types/project";
 import type {
   AccelerationStatus,
-  BatchJobStatus,
-  BrushStroke,
   ComputeMode,
-  CullAnalyzeReport,
-  CullingDecisionSnapshot,
-  CullStrategy,
   DeliveryItem,
-  DeliveryVerification,
-  DodgeBurnStroke,
   EditPreview,
   EditSettings,
   FaceDiagnostic,
   FaceRegion,
   FolderInspection,
-  FreqSepHighStroke,
-  FreqSepLowStroke,
   FreqSepSoloView,
-  FrequencySeparationSettings,
-  HealthReport,
   Framing,
-  LocalAdjustment,
-  ManualLiquifyStroke,
-  PhotoCullAnalysis,
+  HealthReport,
   PresetConfig,
   PreviewCropRect,
-  RetouchStrengths,
   SessionFaceIdentity,
   SourcePoint,
-  TetherCapture,
-  TetherSession,
   WorkbenchRecipe,
 } from "./types/api";
 
@@ -180,330 +118,6 @@ function manualRenderKey(recipe: WorkbenchRecipe): string {
   const { repairs, mask_corrections, dodge_burn_strokes, frequency_separation, local_adjustments, liquify_strokes, liquify_freeze_strokes } = recipe.adjustments;
   return JSON.stringify([repairs, mask_corrections, dodge_burn_strokes, frequency_separation, local_adjustments, liquify_strokes, liquify_freeze_strokes]);
 }
-
-const ZERO_FEATURE_BODY_STRENGTHS: Pick<
-  RetouchStrengths,
-  | "neutral_gray"
-  | "skin_whitening"
-  | "skin_tone_unify"
-  | "body_skin_tone"
-  | "shine_removal"
-  | "eyeglass_glare_removal"
-  | "eye_bag_removal"
-  | "nasolabial_fold"
-  | "fine_wrinkle_removal"
-  | "smile_line_sculpt"
-  | "double_chin_removal"
-  | "neck_wrinkle_removal"
-  | "eye_white"
-  | "teeth_whitening"
-  | "lip_color"
-  | "eyebrow_detail"
-  | "eye_size"
-  | "nose_width"
-  | "mouth_width"
-  | "jaw_slim"
-  | "cheekbone_slim"
-  | "chin_length"
-  | "face_scale"
-  | "smile_lift"
-  | "hairline_height"
-  | "hair_part_fill"
-  | "hair_shine"
-  | "hair_volume"
-  | "eye_distance"
-  | "lipstick"
-  | "lipstick_shade"
-  | "lipstick_finish"
-  | "blush"
-  | "blush_shade"
-  | "eyeshadow"
-  | "aegyo_sal"
-  | "contour"
-  | "body_skin_smoothing"
-  | "body_skin_evenness"
-  | "underarm_cleanup"
-  | "clothing_dewrinkle"
-  | "head_scale"
-  | "shoulder_width"
-  | "waist_slim"
-  | "arm_slim"
-  | "hip_width"
-  | "leg_slim"
-  | "leg_length"
-  | "allow_body_reshape"
-  | "auto_subject_adaptation"
-> = {
-  neutral_gray: 0,
-  skin_whitening: 0,
-  skin_tone_unify: 0,
-  body_skin_tone: 0,
-  shine_removal: 0,
-  eyeglass_glare_removal: 0,
-  eye_bag_removal: 0,
-  nasolabial_fold: 0,
-  fine_wrinkle_removal: 0,
-  smile_line_sculpt: 0,
-  double_chin_removal: 0,
-  neck_wrinkle_removal: 0,
-  eye_white: 0,
-  teeth_whitening: 0,
-  lip_color: 0,
-  eyebrow_detail: 0,
-  eye_size: 0,
-  nose_width: 0,
-  mouth_width: 0,
-  jaw_slim: 0,
-  cheekbone_slim: 0,
-  chin_length: 0,
-  face_scale: 0,
-  smile_lift: 0,
-  hairline_height: 0,
-  hair_part_fill: 0,
-  hair_shine: 0,
-  hair_volume: 0,
-  eye_distance: 0,
-  lipstick: 0,
-  lipstick_shade: "bean_paste",
-  lipstick_finish: "satin",
-  blush: 0,
-  blush_shade: "peach",
-  eyeshadow: 0,
-  aegyo_sal: 0,
-  contour: 0,
-  body_skin_smoothing: 0,
-  body_skin_evenness: 0,
-  underarm_cleanup: 0,
-  clothing_dewrinkle: 0,
-  head_scale: 0,
-  shoulder_width: 0,
-  waist_slim: 0,
-  arm_slim: 0,
-  hip_width: 0,
-  leg_slim: 0,
-  leg_length: 0,
-  allow_body_reshape: false,
-  auto_subject_adaptation: false,
-};
-
-const FALLBACK_PRESETS: PresetConfig[] = [
-  {
-    name: "vivid_portrait",
-    display_name: "Vivid Portrait",
-    description: "Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
-    strengths: {
-      skin_smoothing: 0.33,
-      blemish_removal: 0.62,
-      under_eye_cleanup: 0.24,
-      dodge_burn: 0.58,
-      warmth_shift: 0.16,
-      highlight_recovery: 0.25,
-      shadow_lift: 0.28,
-      preserve_texture: 0.96,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-    look: "vivid",
-    child_safe: true,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-  {
-    name: "studio_portrait",
-    display_name: "Studio Portrait",
-    description: "Adult studio retouching with balanced graduated crease sculpting, ITA whitening, and natural jawline.",
-    strengths: {
-      skin_smoothing: 0.14,
-      blemish_removal: 0.36,
-      under_eye_cleanup: 0.32,
-      dodge_burn: 0.32,
-      warmth_shift: 0.06,
-      highlight_recovery: 0.26,
-      shadow_lift: 0.22,
-      preserve_texture: 0.97,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      neutral_gray: 0.36,
-      skin_whitening: 0.46,
-      skin_tone_unify: 0.58,
-      shine_removal: 0.44,
-      eye_bag_removal: 0.52,
-      nasolabial_fold: 0.46,
-      fine_wrinkle_removal: 0.62,
-      smile_line_sculpt: 0.5,
-      jaw_slim: 0.18,
-      allow_liquify: false,
-      allow_face_reshape: true,
-    },
-    look: "natural",
-    child_safe: false,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-  {
-    name: "commercial_portrait",
-    display_name: "Commercial Glamour",
-    description: "Flagship commercial finish: ITA whitening, dimple-safe graduated crease sculpting, natural slim jaw & 80%+ pore grain.",
-    strengths: {
-      skin_smoothing: 0.36,
-      blemish_removal: 0.6,
-      under_eye_cleanup: 0.38,
-      dodge_burn: 0.38,
-      warmth_shift: 0.06,
-      highlight_recovery: 0.26,
-      shadow_lift: 0.26,
-      preserve_texture: 0.95,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      neutral_gray: 0.56,
-      skin_whitening: 0.74,
-      skin_tone_unify: 0.84,
-      body_skin_tone: 0.88,
-      body_skin_smoothing: 0.34,
-      body_skin_evenness: 0.48,
-      underarm_cleanup: 0.52,
-      clothing_dewrinkle: 0.38,
-      shine_removal: 0.54,
-      eye_bag_removal: 0.76,
-      nasolabial_fold: 0.74,
-      fine_wrinkle_removal: 0.9,
-      smile_line_sculpt: 0.84,
-      lip_color: 0.16,
-      jaw_slim: 0.46,
-      allow_liquify: false,
-      allow_face_reshape: true,
-    },
-    look: "natural",
-    child_safe: false,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-  {
-    name: "natural_portrait",
-    display_name: "Natural Portrait",
-    description: "Authentic natural-texture portrait look retaining lifelike skin relief.",
-    strengths: {
-      skin_smoothing: 0.20,
-      blemish_removal: 0.48,
-      under_eye_cleanup: 0.24,
-      dodge_burn: 0.24,
-      warmth_shift: 0.08,
-      highlight_recovery: 0.28,
-      shadow_lift: 0.22,
-      preserve_texture: 0.94,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      neutral_gray: 0.22,
-      shine_removal: 0.30,
-      eye_bag_removal: 0.24,
-      nasolabial_fold: 0.18,
-      fine_wrinkle_removal: 0.22,
-      smile_line_sculpt: 0.16,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-    child_safe: true,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-  {
-    name: "natural_family",
-    display_name: "Natural Family",
-    description:
-      "Balanced family-documentary look with natural skin texture preservation.",
-    strengths: {
-      skin_smoothing: 0.22,
-      blemish_removal: 0.45,
-      under_eye_cleanup: 0.22,
-      dodge_burn: 0.2,
-      warmth_shift: 0.08,
-      highlight_recovery: 0.3,
-      shadow_lift: 0.2,
-      preserve_texture: 0.88,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-    child_safe: true,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-  {
-    name: "child_safe",
-    display_name: "Child Safe",
-    description: "Conservative preset protecting children's skin texture and features.",
-    strengths: {
-      skin_smoothing: 0.08,
-      blemish_removal: 0.15,
-      under_eye_cleanup: 0.08,
-      dodge_burn: 0.12,
-      warmth_shift: 0.05,
-      highlight_recovery: 0.25,
-      shadow_lift: 0.18,
-      preserve_texture: 0.95,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-    child_safe: true,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-  {
-    name: "backlit_warm",
-    display_name: "Backlit Warm",
-    description: "Recovers bright highlights and lifts golden-hour facial shadows.",
-    strengths: {
-      skin_smoothing: 0.25,
-      blemish_removal: 0.45,
-      under_eye_cleanup: 0.28,
-      dodge_burn: 0.25,
-      warmth_shift: 0.18,
-      highlight_recovery: 0.45,
-      shadow_lift: 0.42,
-      preserve_texture: 0.85,
-      ...ZERO_FEATURE_BODY_STRENGTHS,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-    child_safe: true,
-    export_format: "jpg",
-    export_bit_depth: 8,
-    tiff_compression: "none",
-    export_quality: 95,
-    create_psd: true,
-    create_proof: true,
-    recommended_compute: "local",
-  },
-];
 
 interface AppProps {
   initialWorkspace: PersistedWorkspace | null;
@@ -534,25 +148,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [computeMode, setComputeMode] = useState<ComputeMode>(initialWorkspace?.compute_mode || "local");
   const [presets, setPresets] = useState<PresetConfig[]>(FALLBACK_PRESETS);
   const [inspection, setInspection] = useState<FolderInspection | null>(null);
-  const [culling, setCulling] = useState(loadCulling);
-  const cullingRef = useRef(culling);
-  cullingRef.current = culling;
   const activeInspectionFolderRef = useRef("");
   const restoredSnapshotScopeRef = useRef(false);
   activeInspectionFolderRef.current = inspection?.folder ?? "";
-  const [cullFilter, setCullFilter] = useState<CullFilter>("all");
-  const [libraryViewMode, setLibraryViewMode] = useState<LibraryViewMode>("burst");
-  const [cullReport, setCullReport] = useState<CullAnalyzeReport | null>(null);
-  const [aiAnalyzing, setAiAnalyzing] = useState(false);
-  const [aiProgress, setAiProgress] = useState<{
-    completed: number;
-    total: number;
-    currentFile: string | null;
-  } | null>(null);
-  const [aiStrategy, setAiStrategy] = useState<CullStrategy>("best_per_burst");
-  const [aiUndoSnapshot, setAiUndoSnapshot] = useState<Record<string, CullingDecisionSnapshot> | null>(null);
-  const [manualOverrides, setManualOverrides] = useState<ManualCullOverrides>(EMPTY_MANUAL_OVERRIDES);
-  const cullAbortRef = useRef<AbortController | null>(null);
   const [selection, setSelection] = useState<PhotoSelection | null>(null);
   const [syncScope, setSyncScope] = useState<{ sourcePath: string; targets: string[] } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -562,12 +160,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [presetThumbsByPath, setPresetThumbsByPath] = useState<Record<string, Record<string, string>>>({});
   const [presetThumbsLoading, setPresetThumbsLoading] = useState(false);
   const thumbAbortRef = useRef<AbortController | null>(null);
-  const [jobs, setJobs] = useState<BatchJobStatus[]>([]);
-  const [deliveryVerification, setDeliveryVerification] = useState<DeliveryVerification | null>(null);
-  const [tetherSession, setTetherSession] = useState<TetherSession | null>(null);
-  const [tetherStarting, setTetherStarting] = useState(false);
-  const [activeJobId, setActiveJobId] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
   const [health, setHealth] = useState<HealthReport | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [editorFeedback, setEditorFeedback] = useState<string | null>(workspaceError);
@@ -589,38 +181,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(null);
   const [glassMaterial, setGlassMaterial] = useState<GlassMaterialMode>(() => loadGlassMaterial());
   const [reducedTransparency, setReducedTransparency] = useState<boolean>(() => prefersReducedTransparency());
-  const [brushFocusRequest, setBrushFocusRequest] = useState(0);
   const [draggingWindow, setDraggingWindow] = useState(false);
-  const [localEditorState, setLocalEditorState] = useState<LocalEditorState>({
-    layerId: null,
-    toolActive: false,
-    showMask: true,
-    brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
-  });
-  const [repairEditor, setRepairEditor] = useState<RepairEditorState>({
-    tool: null, brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
-    cloneSource: null, showMask: true, healEngine: "auto",
-  });
-  const [cropMode, setCropMode] = useState(false);
-  const [draftFraming, setDraftFraming] = useState<Framing | null>(null);
-  const [liquifyState, setLiquifyState] = useState<LiquifyEditorState>({
-    active: false,
-    mode: "push",
-    radius: 0.06,
-    strength: 0.45,
-    showFreezeMask: true,
-  });
-  const [dodgeBurnState, setDodgeBurnState] = useState<DodgeBurnEditorState>({
-    active: false,
-    mode: "dodge",
-    range: "midtones",
-    radius: 0.04,
-    feather: 0.65,
-    flow: 0.35,
-    showOverlay: true,
-  });
-  const [freqSepState, setFreqSepState] = useState<FrequencySeparationEditorState>(DEFAULT_FREQ_SEP_STATE);
-  const [wbEyedropperActive, setWbEyedropperActive] = useState(false);
   const [clippingWarning, setClippingWarning] = useState(false);
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [virtualCopiesStore, setVirtualCopiesStore] = useState<VirtualCopiesStore>(() => loadVirtualCopies());
@@ -637,38 +198,58 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const roiAbortRef = useRef<AbortController | null>(null);
   const inspectionVersion = useRef(0);
   const activeInspection = useRef<number | null>(null);
-  const jobSocketsRef = useRef<Record<string, JobSocketHandle>>({});
   const copiedRecipeRef = useRef<WorkbenchRecipe | null>(null);
   const precomputedPathsRef = useRef<Set<string>>(new Set());
-  const tetherSocketRef = useRef<WebSocket | null>(null);
-  const seenTetherCapturesRef = useRef(new Set<string>());
   const persistenceErrorShown = useRef(false);
   const persistenceTrimShown = useRef(false);
-  const cullingPersistenceErrorShown = useRef(false);
   const previewSource = previewPath;
   const images = inspection?.images;
-  const rawAiByPath = useMemo(() => {
-    const map: Record<string, PhotoCullAnalysis> = {};
-    for (const item of cullReport?.photos ?? []) {
-      map[item.path] = item;
-    }
-    return map;
-  }, [cullReport]);
+  const clearSelection = useCallback(() => setSelection(null), []);
   const {
-    groups: effectiveGroups,
+    culling,
+    setCulling,
+    cullFilter,
+    setCullFilter,
+    libraryViewMode,
+    setLibraryViewMode,
+    cullReport,
+    aiAnalyzing,
+    aiProgress,
+    aiStrategy,
+    setAiStrategy,
+    aiUndoSnapshot,
+    manualOverrides,
+    cullAbortRef,
     aiByPath,
+    effectiveGroups,
     manualBestPaths,
-    dismissedPaths: dismissedAiPaths,
-  } = useMemo(
-    () =>
-      buildEffectiveCullView(
-        images ?? [],
-        cullReport?.groups ?? [],
-        rawAiByPath,
-        manualOverrides,
-      ),
-    [images, cullReport, rawAiByPath, manualOverrides],
-  );
+    dismissedAiPaths,
+    resetAiCullState,
+    handleCull,
+    handleRunAiCull,
+    handleApplyAiStrategy,
+    handleSetManualBest,
+    handleDismissAi,
+    handleRestoreAi,
+    handleMergeSelectedToBurst,
+    handleSplitFromBurst,
+    handleResetManualGroups,
+    handleUndoAiApply,
+    handleSendKeptToEdit,
+  } = useSmartCullingWorkflow({
+    images,
+    inspectionFolder: inspection?.folder,
+    importScope,
+    inputDir,
+    recursive,
+    previewSource,
+    inspectionVersionRef: inspectionVersion,
+    restoredSnapshotScopeRef,
+    setPreviewPath,
+    setMode,
+    clearSelection,
+    setEditorFeedback,
+  });
   const filmstrip = useMemo(
     () => filterLibrary(images ?? [], culling, cullFilter, aiByPath),
     [images, culling, cullFilter, aiByPath],
@@ -704,6 +285,130 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   } = useEditHistory(previewSource, fallbackRecipeRef.current, initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync);
   fallbackRecipeRef.current = recipe;
 
+  const {
+    brushFocusRequest,
+    setBrushFocusRequest,
+    localEditorState,
+    setLocalEditorState,
+    updateLocalEditorState,
+    handleLocalStroke,
+    handleLocalUpdateLayer,
+    handlePickRangeColor,
+    repairEditor,
+    setRepairEditor,
+    updateRepairEditor,
+    handleRepairStroke,
+    undoRepairStroke,
+    clearRepairStrokes,
+    cropMode,
+    setCropMode,
+    draftFraming,
+    setDraftFraming,
+    enterCropMode,
+    confirmCropMode,
+    cancelCropMode,
+    resetDraftCrop,
+    liquifyState,
+    setLiquifyState,
+    updateLiquifyState,
+    handleLiquifyStroke,
+    handleFreezeStroke,
+    handleUndoLiquify,
+    handleUndoFreeze,
+    handleClearLiquify,
+    handleClearFreeze,
+    dodgeBurnState,
+    setDodgeBurnState,
+    updateDodgeBurnState,
+    handleDodgeBurnStroke,
+    handleUndoDodgeBurn,
+    handleClearDodgeBurn,
+    freqSepState,
+    setFreqSepState,
+    updateFreqSepState,
+    handleUpdateFreqSepConfig,
+    handleFreqSepLowStroke,
+    handleFreqSepHighStroke,
+    handleUndoFreqSepLow,
+    handleUndoFreqSepHigh,
+    handleClearFreqSep,
+    wbEyedropperActive,
+    setWbEyedropperActive,
+    handleSampleWhiteBalance,
+    handleQuickToolAction,
+    resetTransientCanvasTools,
+    resetCanvasToolsOnPhotoChange,
+  } = useManualCanvasTools({
+    recipe,
+    previewSource,
+    commit,
+    setZoomMode,
+    setEditorFeedback,
+  });
+
+  const discardPreview = useCallback(() => {
+    previewVersion.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    roiAbortRef.current?.abort();
+    roiAbortRef.current = null;
+    renderedPreview.current = null;
+    requestedPreview.current = null;
+    setPreviewBusy(false);
+    setPreviewError(null);
+    setEditPreview(null);
+    setFitPreview(null);
+    setAgentPreview(null);
+    setShowClothingMask(false);
+    setZoomMode("fit");
+    resetTransientCanvasTools();
+  }, [resetTransientCanvasTools]);
+
+  const {
+    jobs,
+    setActiveJobId,
+    activeJob,
+    pendingJobs,
+    isSubmitting,
+    deliveryVerification,
+    setDeliveryVerification,
+    tetherSession,
+    tetherStarting,
+    hydrateLoadedJobs,
+    handleStartTether,
+    handleStopTether,
+    handleRunBatch,
+    handleDelivery,
+    handleVerifyDelivery,
+    handleCancelJob,
+    handleRetryJob,
+    handleOpenInPhotoCraft,
+  } = useTetherAndDeliveryJobs({
+    inputDir,
+    outputDir,
+    importScope,
+    recursive,
+    images,
+    recipe,
+    presets,
+    computeMode,
+    sessionToneConsistency,
+    sessionExposureWbSync,
+    inspectionVersionRef: inspectionVersion,
+    activeInspectionFolderRef,
+    restoredSnapshotScopeRef,
+    cullAbortRef,
+    onResetAiCullForSwitch: () => resetAiCullState(),
+    setImportScope,
+    setImportedPaths,
+    setInputDir,
+    setRecursive,
+    setInspection,
+    setPreviewPath,
+    discardPreview,
+    setEditorFeedback,
+  });
+
   const refreshHealth = useCallback(async (): Promise<boolean> => {
     try {
       const report = await fetchHealth();
@@ -735,8 +440,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       });
     void listJobs()
       .then((loadedJobs) => {
-        setJobs(loadedJobs);
-        if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
+        hydrateLoadedJobs(loadedJobs);
       })
       .catch(() => {
         // ignore initial offline state
@@ -746,11 +450,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       .catch(() => {
         // ignore offline acceleration probe
       });
-  }, []);
-
-  useEffect(() => () => {
-    Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
-  }, []);
+  }, [hydrateLoadedJobs]);
 
   useEffect(() => {
     let active = true;
@@ -779,36 +479,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     };
   }, [hydrateBackendData, refreshHealth]);
 
-  const upsertJob = useCallback((updated: BatchJobStatus) => {
-    setJobs((prev) => {
-      const idx = prev.findIndex((j) => j.job_id === updated.job_id);
-      if (idx === -1) return [updated, ...prev];
-      const next = [...prev];
-      next[idx] = updated;
-      return next;
-    });
-  }, []);
-
-  const discardPreview = useCallback(() => {
-    previewVersion.current += 1;
-    previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
-    roiAbortRef.current?.abort();
-    roiAbortRef.current = null;
-    renderedPreview.current = null;
-    requestedPreview.current = null;
-    setPreviewBusy(false);
-    setPreviewError(null);
-    setEditPreview(null);
-    setFitPreview(null);
-    setAgentPreview(null);
-    setShowClothingMask(false);
-    setZoomMode("fit");
-    setCropMode(false);
-    setDraftFraming(null);
-    setWbEyedropperActive(false);
-  }, []);
-
   const handleSharedChange = useCallback((path: string) => {
     if (path === previewSource) discardPreview();
   }, [discardPreview, previewSource]);
@@ -830,295 +500,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const changeLocalSettings = useCallback((settings: EditSettings, label = "Local adjustment") => {
     commit({ ...recipe, adjustments: settings }, label);
   }, [commit, recipe]);
-
-  const handleLocalStroke = useCallback((layerId: string, stroke: BrushStroke) => {
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        local_adjustments: updateLocalLayer(
-          recipe.adjustments.local_adjustments,
-          layerId,
-          (layer) => ({ ...layer, strokes: [...layer.strokes, stroke].slice(-64) }),
-        ),
-      },
-    }, stroke.mode === "erase" ? "Erase local mask" : "Paint local mask", false);
-  }, [commit, recipe]);
-
-  const handleLocalUpdateLayer = useCallback((updatedLayer: LocalAdjustment, doCommit: boolean, label: string) => {
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        local_adjustments: updateLocalLayer(
-          recipe.adjustments.local_adjustments,
-          updatedLayer.id,
-          () => updatedLayer,
-        ),
-      },
-    }, label, !doCommit);
-  }, [commit, recipe]);
-
-  const updateLiquifyState = useCallback((patch: Partial<LiquifyEditorState>) => {
-    setLiquifyState((current) => ({ ...current, ...patch }));
-  }, []);
-
-  const handleLiquifyStroke = useCallback((stroke: ManualLiquifyStroke) => {
-    const existing = recipe.adjustments.liquify_strokes ?? [];
-    if (existing.length >= 128) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        liquify_strokes: [...existing, stroke],
-      },
-    }, stroke.mode === "reconstruct" ? "液化重建笔刷" : "手工液化推拉", false);
-  }, [commit, recipe]);
-
-  const handleFreezeStroke = useCallback((stroke: BrushStroke) => {
-    const existing = recipe.adjustments.liquify_freeze_strokes ?? [];
-    if (existing.length >= 64) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        liquify_freeze_strokes: [...existing, stroke],
-      },
-    }, stroke.mode === "erase" ? "擦除液化冻结区" : "绘制液化冻结保护", false);
-  }, [commit, recipe]);
-
-  const handleUndoLiquify = useCallback(() => {
-    const existing = recipe.adjustments.liquify_strokes ?? [];
-    if (!existing.length) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        liquify_strokes: existing.slice(0, -1),
-      },
-    }, "撤销上一笔液化", false);
-  }, [commit, recipe]);
-
-  const handleUndoFreeze = useCallback(() => {
-    const existing = recipe.adjustments.liquify_freeze_strokes ?? [];
-    if (!existing.length) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        liquify_freeze_strokes: existing.slice(0, -1),
-      },
-    }, "撤销上一笔冻结蒙版", false);
-  }, [commit, recipe]);
-
-  const handleClearLiquify = useCallback(() => {
-    if (!recipe.adjustments.liquify_strokes?.length) return;
-    commit({
-      ...recipe,
-      adjustments: { ...recipe.adjustments, liquify_strokes: [] },
-    }, "清空手工液化", false);
-  }, [commit, recipe]);
-
-  const handleClearFreeze = useCallback(() => {
-    if (!recipe.adjustments.liquify_freeze_strokes?.length) return;
-    commit({
-      ...recipe,
-      adjustments: { ...recipe.adjustments, liquify_freeze_strokes: [] },
-    }, "清空液化冻结蒙版", false);
-  }, [commit, recipe]);
-
-  const updateDodgeBurnState = useCallback((patch: Partial<DodgeBurnEditorState>) => {
-    setDodgeBurnState((current) => ({ ...current, ...patch }));
-  }, []);
-
-  const handleDodgeBurnStroke = useCallback((stroke: DodgeBurnStroke) => {
-    const existing = recipe.adjustments.dodge_burn_strokes ?? [];
-    if (existing.length >= 128) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        dodge_burn_strokes: [...existing, stroke],
-      },
-    }, stroke.mode === "dodge" ? "中性灰减淡提亮" : "中性灰加深修容", false);
-  }, [commit, recipe]);
-
-  const handleUndoDodgeBurn = useCallback(() => {
-    const existing = recipe.adjustments.dodge_burn_strokes ?? [];
-    if (!existing.length) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        dodge_burn_strokes: existing.slice(0, -1),
-      },
-    }, "撤销上一笔中性灰", false);
-  }, [commit, recipe]);
-
-  const handleClearDodgeBurn = useCallback(() => {
-    if (!recipe.adjustments.dodge_burn_strokes?.length) return;
-    commit({
-      ...recipe,
-      adjustments: { ...recipe.adjustments, dodge_burn_strokes: [] },
-    }, "清空全部中性灰笔刷", false);
-  }, [commit, recipe]);
-
-  const updateFreqSepState = useCallback((patch: Partial<FrequencySeparationEditorState>) => {
-    setFreqSepState((current) => ({ ...current, ...patch }));
-  }, []);
-
-  const handleUpdateFreqSepConfig = useCallback((
-    patch: Partial<Pick<FrequencySeparationSettings, "method" | "split_radius" | "radius_px">>,
-    label: string,
-  ) => {
-    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        frequency_separation: { ...current, ...patch },
-      },
-    }, label, true);
-  }, [commit, recipe]);
-
-  const handleFreqSepLowStroke = useCallback((stroke: FreqSepLowStroke) => {
-    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
-    if (current.low_strokes.length >= 128) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        frequency_separation: {
-          ...current,
-          low_strokes: [...current.low_strokes, stroke],
-        },
-      },
-    }, stroke.mode === "mixer_smooth" ? "高低频·低频柔笔匀光影" : "高低频·低频吸色柔涂", false);
-  }, [commit, recipe]);
-
-  const handleFreqSepHighStroke = useCallback((stroke: FreqSepHighStroke) => {
-    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
-    if (current.high_strokes.length >= 128) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        frequency_separation: {
-          ...current,
-          high_strokes: [...current.high_strokes, stroke],
-        },
-      },
-    }, stroke.mode === "high_clone" ? "高低频·高频克隆图章" : "高低频·高频祛瑕疵/碎发", false);
-  }, [commit, recipe]);
-
-  const handleUndoFreqSepLow = useCallback(() => {
-    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
-    if (!current.low_strokes.length) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        frequency_separation: {
-          ...current,
-          low_strokes: current.low_strokes.slice(0, -1),
-        },
-      },
-    }, "撤销上一笔低频光影", false);
-  }, [commit, recipe]);
-
-  const handleUndoFreqSepHigh = useCallback(() => {
-    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
-    if (!current.high_strokes.length) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        frequency_separation: {
-          ...current,
-          high_strokes: current.high_strokes.slice(0, -1),
-        },
-      },
-    }, "撤销上一笔高频纹理", false);
-  }, [commit, recipe]);
-
-  const handleClearFreqSep = useCallback(() => {
-    const current = recipe.adjustments.frequency_separation ?? defaultFrequencySeparation();
-    if (!current.low_strokes.length && !current.high_strokes.length) return;
-    commit({
-      ...recipe,
-      adjustments: {
-        ...recipe.adjustments,
-        frequency_separation: {
-          ...current,
-          low_strokes: [],
-          high_strokes: [],
-        },
-      },
-    }, "清空全部高低频笔刷", false);
-  }, [commit, recipe]);
-
-  const enterCropMode = useCallback(() => {
-    setRepairEditor((current) => ({ ...current, tool: null }));
-    setLocalEditorState((current) => ({ ...current, toolActive: false }));
-    setLiquifyState((current) => ({ ...current, active: false }));
-    setDodgeBurnState((current) => ({ ...current, active: false }));
-    setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
-    setWbEyedropperActive(false);
-    setDraftFraming(normalizeFraming(recipe.adjustments.framing));
-    setZoomMode("fit");
-    setCropMode(true);
-  }, [recipe.adjustments.framing]);
-
-  const confirmCropMode = useCallback(() => {
-    if (draftFraming) {
-      commit({
-        ...recipe,
-        adjustments: {
-          ...recipe.adjustments,
-          framing: normalizeFraming(draftFraming),
-        },
-      }, "构图裁切与透视校正");
-    }
-    setCropMode(false);
-    setDraftFraming(null);
-  }, [commit, draftFraming, recipe]);
-
-  const cancelCropMode = useCallback(() => {
-    setCropMode(false);
-    setDraftFraming(null);
-  }, []);
-
-  const resetDraftCrop = useCallback(() => {
-    setDraftFraming(normalizeFraming(null));
-  }, []);
-
-  const handleSampleWhiteBalance = useCallback(async (point: SourcePoint) => {
-    if (!previewSource) return;
-    setWbEyedropperActive(false);
-    try {
-      const sample = await sampleWhiteBalance(previewSource, recipe, point, "framed");
-      commit({
-        ...recipe,
-        adjustments: {
-          ...recipe.adjustments,
-          color: {
-            ...recipe.adjustments.color,
-            temperature: sample.temperature,
-            tint: sample.tint,
-          },
-        },
-      }, "白平衡吸管校准");
-      setEditorFeedback(
-        `白平衡已校准 · 色温 ${Math.round(sample.temperature * 100)} / 色调 ${Math.round(sample.tint * 100)}`,
-      );
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "白平衡采样失败，请重试。");
-    }
-  }, [commit, previewSource, recipe]);
-
-  const updateLocalEditorState = useCallback((patch: Partial<LocalEditorState>) => {
-    setLocalEditorState((current) => ({ ...current, ...patch }));
-  }, []);
 
   const effectiveGlassMaterial = resolveEffectiveGlassMaterial(glassMaterial, reducedTransparency);
 
@@ -1142,70 +523,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setGlassMaterial(nextMode);
     storeGlassMaterial(nextMode);
   }, []);
-
-  const updateRepairEditor = (patch: Partial<RepairEditorState>) => {
-    if (patch.tool) {
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
-      setWbEyedropperActive(false);
-    }
-    setRepairEditor((current) => ({ ...current, ...patch }));
-  };
-
-  const handleRepairStroke = (stroke: BrushStroke) => {
-    const { tool, cloneSource } = repairEditor;
-    const adjustments = recipe.adjustments;
-    if (tool === "skin" || tool === "hairline" || tool === "protect") {
-      const current = adjustments.mask_corrections[tool] ?? [];
-      if (current.length >= 64) return;
-      const mask_corrections = { ...adjustments.mask_corrections, [tool]: [...current, stroke] };
-      const label = tool === "protect"
-        ? (stroke.mode === "erase" ? "擦除护痣保护区" : "涂抹护痣保护区")
-        : (stroke.mode === "erase" ? "擦除人像蒙版" : "增加人像蒙版");
-      commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, label, false);
-    } else if (tool === "heal" || tool === "clone") {
-      if (adjustments.repairs.length >= 64 || (tool === "clone" && !cloneSource)) return;
-      const { size, feather, flow, points } = stroke;
-      const repairs = [...adjustments.repairs, {
-        kind: tool,
-        size,
-        feather,
-        flow,
-        points,
-        source: tool === "clone" ? cloneSource : null,
-        engine: tool === "heal" ? (repairEditor.healEngine ?? "auto") : undefined,
-      }];
-      commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tool === "heal" ? "Heal stroke" : "Clone stroke", false);
-    }
-  };
-
-  const undoRepairStroke = () => {
-    const { tool } = repairEditor;
-    if (!tool) return;
-    const adjustments = recipe.adjustments;
-    if (tool === "skin" || tool === "hairline" || tool === "protect") {
-      const current = adjustments.mask_corrections[tool] ?? [];
-      if (!current.length) return;
-      const mask_corrections = { ...adjustments.mask_corrections, [tool]: current.slice(0, -1) };
-      commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, "撤销上一笔蒙版", false);
-      return;
-    }
-    const lastIdx = [...adjustments.repairs].map((s) => s.kind).lastIndexOf(tool);
-    if (lastIdx < 0) return;
-    const repairs = [...adjustments.repairs.slice(0, lastIdx), ...adjustments.repairs.slice(lastIdx + 1)];
-    commit({ ...recipe, adjustments: { ...adjustments, repairs } }, "撤销上一笔修复", false);
-  };
-
-  const clearRepairStrokes = () => {
-    const { tool } = repairEditor;
-    if (!tool) return;
-    const adjustments = recipe.adjustments;
-    const cleared = tool === "skin" || tool === "hairline" || tool === "protect"
-      ? { ...adjustments, mask_corrections: { ...adjustments.mask_corrections, [tool]: [] } }
-      : { ...adjustments, repairs: adjustments.repairs.filter((stroke) => stroke.kind !== tool) };
-    commit({ ...recipe, adjustments: cleared }, "Clear repair strokes", false);
-  };
 
   const selectPreset = (name: string) => {
     const selected = presets.find((preset) => preset.name === name);
@@ -1258,11 +575,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setImportedPaths([]);
       restoredSnapshotScopeRef.current = false;
       setInspection(res);
-      setCullFilter("all");
-      cullAbortRef.current?.abort();
-      setCullReport(null);
-      setAiUndoSnapshot(null);
-      setManualOverrides(EMPTY_MANUAL_OVERRIDES);
+      resetAiCullState({ resetFilter: true });
       setSelection(null);
       setSyncScope(null);
       const preserveRestored = restoredPreviewPending.current;
@@ -1278,7 +591,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     } finally {
       if (activeInspection.current === requestId) setInspecting(false);
     }
-  }, [discardPreview]);
+  }, [discardPreview, resetAiCullState]);
 
   const handleInspectPaths = useCallback(async (rawPaths: string[], options?: { restoring?: boolean }) => {
     const cleaned = Array.from(new Set(rawPaths.map((p) => cleanFolderPath(p)).filter(Boolean)));
@@ -1300,11 +613,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       setImportedPaths(cleaned);
       restoredSnapshotScopeRef.current = false;
       setInspection(res);
-      setCullFilter("all");
-      cullAbortRef.current?.abort();
-      setCullReport(null);
-      setAiUndoSnapshot(null);
-      setManualOverrides(EMPTY_MANUAL_OVERRIDES);
+      resetAiCullState({ resetFilter: true });
       setSelection(null);
       setSyncScope(null);
       const preserveRestored = Boolean(options?.restoring) && restoredPreviewPending.current;
@@ -1323,7 +632,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     } finally {
       if (activeInspection.current === requestId) setInspecting(false);
     }
-  }, [discardPreview]);
+  }, [discardPreview, resetAiCullState]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -1380,8 +689,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   useEffect(() => {
     if (previousPreviewSource.current === previewSource) return;
     previousPreviewSource.current = previewSource;
-    setLocalEditorState((current) => ({ ...current, layerId: null, toolActive: false }));
-    setRepairEditor((current) => ({ ...current, cloneSource: null }));
+    resetCanvasToolsOnPhotoChange();
     if (!histories[previewSource || "__workspace__"] &&
       (recipe.adjustments.local_adjustments.length > 0 || hasManualEdits(recipe.adjustments))) {
       commit({
@@ -1389,201 +697,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         adjustments: withoutManualEdits({ ...recipe.adjustments, local_adjustments: [] }),
       }, "Start image with clean local edits");
     }
-  }, [commit, histories, previewSource, recipe]);
-
-
-  const handleCull = useCallback((path: string, patch: CullingPatch) => {
-    setCulling((current) => updateCulling(current, path, patch));
-  }, []);
-
-  const handleRunAiCull = useCallback(async () => {
-    if (!images?.length || aiAnalyzing) return;
-    cullAbortRef.current?.abort();
-    const controller = new AbortController();
-    cullAbortRef.current = controller;
-    const requestInspectionVersion = inspectionVersion.current;
-    setAiAnalyzing(true);
-    setAiProgress({ completed: 0, total: images.length, currentFile: images[0]?.filename ?? null });
-    setEditorFeedback(null);
-    try {
-      const report = await analyzeCulling({
-        ...resolveCullAnalyzeTarget({
-          importScope,
-          inspectionFolder: inspection?.folder,
-          inputDir,
-          recursive,
-          paths: images.map((img) => img.path),
-          constrainToPaths: restoredSnapshotScopeRef.current,
-        }),
-        signal: controller.signal,
-        onProgress: (progress) => setAiProgress(progress),
-      });
-      if (controller.signal.aborted || requestInspectionVersion !== inspectionVersion.current) return;
-      setCullReport(report);
-      setManualOverrides(EMPTY_MANUAL_OVERRIDES);
-      setLibraryViewMode((currentMode) => (currentMode === "grid" ? "burst" : currentMode));
-      const bestChampion = report.photos.find((item) => item.burst_role === "recommended_best");
-      if ((!previewSource || !report.photos.some((p) => p.path === previewSource)) && bestChampion) {
-        setPreviewPath(bestChampion.path);
-      }
-      setEditorFeedback(
-        `AI 智能选片完成：共 ${report.summary.total_photos} 张分 ${report.summary.burst_groups} 组`
-        + `，建议留片 ${report.summary.recommended_keep} 张`
-        + (report.summary.closed_eye_count ? `，检出 ${report.summary.closed_eye_count} 张闭眼` : "")
-        + (report.summary.blurry_count ? `，检出 ${report.summary.blurry_count} 张跑焦` : ""),
-      );
-    } catch (error) {
-      if (controller.signal.aborted || requestInspectionVersion !== inspectionVersion.current) return;
-      setEditorFeedback(`AI 智能选片失败：${error instanceof Error ? error.message : "请确认后端在线"}`);
-    } finally {
-      if (cullAbortRef.current === controller) {
-        setAiAnalyzing(false);
-        setAiProgress(null);
-      }
-    }
-  }, [aiAnalyzing, images, importScope, inputDir, inspection?.folder, previewSource, recursive]);
-
-  const handleApplyAiStrategy = useCallback(async () => {
-    const currentImagePaths = new Set((images ?? []).map((img) => img.path));
-    const activeAnalyses = Object.values(aiByPath).filter(
-      (p) => currentImagePaths.has(p.path) && (p.manual_best || !dismissedAiPaths.has(p.path)),
-    );
-    if (!activeAnalyses.length) {
-      setEditorFeedback("当前没有可应用 AI 策略的照片（已取消 AI 推荐标签的照片将保持人工判断）。");
-      return;
-    }
-    const requestInspectionVersion = inspectionVersion.current;
-    const paths = activeAnalyses.map((p) => p.path);
-    const currentSnapshots = toCullingDecisionSnapshots(cullingRef.current, paths);
-    try {
-      const applied = await applyCullingStrategy({
-        analyses: activeAnalyses,
-        strategy: aiStrategy,
-        currentCulling: currentSnapshots,
-        scoreThreshold: aiStrategy === "keep_above_score" ? 80 : 75,
-        overwriteManual: false,
-      });
-      if (requestInspectionVersion !== inspectionVersion.current) {
-        return;
-      }
-      const reconciled = reconcilePendingAiDecisions(
-        cullingRef.current,
-        currentSnapshots,
-        applied.updated,
-        applied.previous_snapshot,
-      );
-      setAiUndoSnapshot((current) => mergeUndoSnapshot(current, reconciled.safePrevious));
-      const safeEntries = Object.values(reconciled.safeUpdates);
-      if (safeEntries.length === 0) {
-        setEditorFeedback(
-          reconciled.skippedConcurrentCount > 0
-            ? "检测到您在采纳期间已手工修改相关照片，已完整保留您的最新标记。"
-            : "当前所有可应用照片均已有标记，未覆盖现有结果（保留原“撤销 AI 标记”记录）。",
-        );
-        return;
-      }
-      setCulling((current) => {
-        const inner = reconcilePendingAiDecisions(
-          current,
-          currentSnapshots,
-          reconciled.safeUpdates,
-          reconciled.safePrevious,
-        );
-        return applyAiDecisions(current, inner.safeUpdates);
-      });
-      const safeKept = safeEntries.filter((item) => item.flag === "keep").length;
-      const safeRejected = safeEntries.filter((item) => item.flag === "reject").length;
-      setEditorFeedback(
-        `已采纳 AI 策略：保留 ${safeKept} 张 · 淘汰 ${safeRejected} 张（已自动保留您的手工标记，可点击“撤销 AI 标记”还原）`,
-      );
-    } catch (error) {
-      setEditorFeedback(`采纳 AI 选片建议失败：${error instanceof Error ? error.message : "请重试"}`);
-    }
-  }, [aiByPath, aiStrategy, dismissedAiPaths, images]);
-
-  const handleSetManualBest = useCallback((groupId: string, path: string) => {
-    setManualOverrides((cur) => {
-      const nextDismissed = { ...cur.dismissedAiPaths };
-      delete nextDismissed[path];
-      return {
-        ...cur,
-        dismissedAiPaths: nextDismissed,
-        forcedBestByGroup: { ...cur.forcedBestByGroup, [groupId]: path },
-      };
-    });
-    const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已手工将 ${name} 设为组内最佳。`);
-  }, []);
-
-  const handleDismissAi = useCallback((path: string) => {
-    setManualOverrides((cur) => ({
-      ...cur,
-      dismissedAiPaths: { ...cur.dismissedAiPaths, [path]: true },
-    }));
-    const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已取消 ${name} 的 AI 推荐及警告标签。`);
-  }, []);
-
-  const handleRestoreAi = useCallback((path: string) => {
-    setManualOverrides((cur) => {
-      const next = { ...cur.dismissedAiPaths };
-      delete next[path];
-      return { ...cur, dismissedAiPaths: next };
-    });
-  }, []);
-
-  const handleMergeSelectedToBurst = useCallback(() => {
-    if (!images?.length || selectedPaths.size < 2) return;
-    const nextGroups = mergePathsIntoBurstGroup(images, effectiveGroups, aiByPath, selectedPaths);
-    setManualOverrides((cur) => ({ ...cur, customGroups: nextGroups }));
-    setLibraryViewMode("burst");
-    setEditorFeedback(`已将所选 ${selectedPaths.size} 张照片手工合并为连拍组。`);
-  }, [aiByPath, effectiveGroups, images, selectedPaths]);
-
-  const handleSplitFromBurst = useCallback((path: string) => {
-    if (!images?.length) return;
-    const nextGroups = splitPathFromBurstGroup(images, effectiveGroups, aiByPath, path);
-    setManualOverrides((cur) => ({ ...cur, customGroups: nextGroups }));
-    const name = path.split(/[\\/]/).pop() ?? path;
-    setEditorFeedback(`已将 ${name} 从连拍组拆分为独立照片。`);
-  }, [aiByPath, effectiveGroups, images]);
-
-  const handleResetManualGroups = useCallback(() => {
-    setManualOverrides((cur) => ({ ...cur, customGroups: null, forcedBestByGroup: {} }));
-    setEditorFeedback("已重置手工拆合，恢复 AI 自动连拍分组。");
-  }, []);
-
-  const handleUndoAiApply = useCallback(() => {
-    if (!aiUndoSnapshot) return;
-    setCulling((current) => restoreCullingSnapshot(current, aiUndoSnapshot));
-    setAiUndoSnapshot(null);
-    setEditorFeedback("已撤销 AI 批量选片标记，恢复至采纳前状态。");
-  }, [aiUndoSnapshot]);
-
-  const handleSendKeptToEdit = useCallback(() => {
-    const keptImages = (images ?? []).filter((img) => getCulling(culling, img.path).flag === "keep");
-    if (!keptImages.length) {
-      setEditorFeedback("请先标记至少 1 张留片（按 P 键或一键采纳 AI 建议）。");
-      return;
-    }
-    setCullFilter("keep");
-    setSelection(null);
-    const target = keptImages.find((img) => img.path === previewSource) ?? keptImages[0];
-    focusPhoto(target.path);
-    setMode("edit");
-    setEditorFeedback(`已将 ${keptImages.length} 张留片送入精修台胶片带。`);
-  }, [culling, focusPhoto, images, previewSource]);
-
-  useEffect(() => {
-    try {
-      storeCulling(culling);
-    } catch {
-      if (!cullingPersistenceErrorShown.current) {
-        cullingPersistenceErrorShown.current = true;
-        setEditorFeedback("Culling decisions could not be saved. Keep this window open and free some browser storage.");
-      }
-    }
-  }, [culling]);
+  }, [commit, histories, previewSource, recipe, resetCanvasToolsOnPhotoChange]);
 
   useEffect(() => {
     if (workspaceError) return;
@@ -1617,279 +731,52 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     if (syncNotice) setEditorFeedback(syncNotice.text);
   }, [syncNotice]);
 
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      const target = event.target;
-      const inAssistant = target instanceof HTMLElement && !!target.closest("#workbench-assistant");
-      const key = event.key.toLowerCase();
-
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !syncScope && !shortcutsOpen) {
-        if (target instanceof HTMLElement && (target.isContentEditable ||
-          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
-        if (inAssistant) return;
-        if (key === "a" && !event.shiftKey && mode !== "delivery" && visiblePaths.length) {
-          event.preventDefault();
-          setSelection({ paths: visiblePaths, anchor: previewSource || visiblePaths[0] });
-          return;
-        } else if (key === "c" && event.shiftKey && previewSource && mode !== "delivery") {
-          event.preventDefault();
-          copiedRecipeRef.current = structuredClone({
-            ...recipe,
-            adjustments: withoutManualEdits(recipe.adjustments),
-          });
-          setEditorFeedback("已复制当前照片精修参数（不含单图笔刷，按 Ctrl+Shift+V 粘贴到其他照片）。");
-          return;
-        } else if (key === "v" && event.shiftKey && previewSource && mode !== "delivery") {
-          event.preventDefault();
-          if (!copiedRecipeRef.current) {
-            setEditorFeedback("尚未复制精修参数，请先按 Ctrl+Shift+C 复制。");
-            return;
-          }
-          const childSafePresets = new Set(presets.filter((preset) => preset.child_safe).map((preset) => preset.name));
-          const pasted = syncRecipeFields(
-            recipe,
-            copiedRecipeRef.current,
-            ["presetBase", "skinAndWhitening", "wrinklesAndDetails", "reshape", "colorAndRegions"],
-            undefined,
-            { childSafePresets },
-          );
-          if (pasted !== recipe) {
-            commit(pasted, "粘贴精修参数", false);
-          }
-          setEditorFeedback("已将复制的精修参数粘贴到当前照片。");
-          return;
-        } else if (key === "z" && !event.shiftKey && canUndo) {
-          event.preventDefault();
-          undo();
-          return;
-        } else if ((key === "y" || (key === "z" && event.shiftKey)) && canRedo) {
-          event.preventDefault();
-          redo();
-          return;
-        }
-      }
-
-      if (inAssistant) return;
-      const ctx = extractShortcutContext(target, Boolean(syncScope || shortcutsOpen), mode);
-      if (mode === "library") {
-        const libAction = resolveLibraryKeyDown(event, ctx);
-        if (!libAction) return;
-        switch (libAction.type) {
-          case "toggle_shortcuts_help":
-            event.preventDefault();
-            setShortcutsOpen((open) => !open);
-            break;
-          case "flag": {
-            const targetPath = resolveVisibleLibraryTarget(previewSource, visiblePaths);
-            if (!targetPath) return;
-            event.preventDefault();
-            const cur = getCulling(culling, targetPath);
-            const nextFlag = cur.flag === libAction.flag && libAction.flag !== "none" ? "none" : libAction.flag;
-            handleCull(targetPath, { flag: nextFlag });
-            break;
-          }
-          case "rating": {
-            const targetPath = resolveVisibleLibraryTarget(previewSource, visiblePaths);
-            if (!targetPath) return;
-            event.preventDefault();
-            const cur = getCulling(culling, targetPath);
-            handleCull(targetPath, { rating: cur.rating === libAction.rating ? 0 : libAction.rating });
-            break;
-          }
-          case "color_label": {
-            const targetPath = resolveVisibleLibraryTarget(previewSource, visiblePaths);
-            if (!targetPath) return;
-            event.preventDefault();
-            const cur = getCulling(culling, targetPath);
-            handleCull(targetPath, {
-              color_label: cur.color_label === libAction.colorLabel ? "none" : libAction.colorLabel,
-            });
-            break;
-          }
-          case "navigate": {
-            if (!visiblePaths.length) return;
-            event.preventDefault();
-            const idx = visiblePaths.indexOf(previewSource);
-            const nextIdx = idx < 0
-              ? 0
-              : (idx + libAction.delta + visiblePaths.length) % visiblePaths.length;
-            const nextPath = visiblePaths[nextIdx];
-            if (nextPath && nextPath !== previewSource) {
-              setSelection(null);
-              setPreviewPath(nextPath);
-            }
-            break;
-          }
-        }
-        return;
-      }
-
-      const action = resolveEditorKeyDown(event, ctx);
-      if (!action) return;
-      switch (action.type) {
-        case "toggle_shortcuts_help":
-          event.preventDefault();
-          setShortcutsOpen((open) => !open);
-          break;
-        case "hold_before_start":
-          event.preventDefault();
-          setHoldingBefore(true);
-          break;
-        case "hold_pan_start":
-          event.preventDefault();
-          setPanKeyActive(true);
-          break;
-        case "zoom":
-          event.preventDefault();
-          setZoomMode(action.mode);
-          break;
-        case "toggle_clipping_warning":
-          event.preventDefault();
-          setClippingWarning((enabled) => !enabled);
-          break;
-        case "tool":
-          event.preventDefault();
-          if (action.tool === "crop") {
-            if (cropMode) confirmCropMode();
-            else enterCropMode();
-          } else if (action.tool === "liquify") {
-            setCropMode(false);
-            setDraftFraming(null);
-            setWbEyedropperActive(false);
-            setDodgeBurnState((current) => ({ ...current, active: false }));
-            setFreqSepState((current) => ({ ...current, active: false }));
-            setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
-            setLiquifyState((current) => ({ ...current, active: !current.active }));
-          } else if (action.tool === "frequency_separation") {
-            setCropMode(false);
-            setDraftFraming(null);
-            setWbEyedropperActive(false);
-            setLiquifyState((current) => ({ ...current, active: false }));
-            setDodgeBurnState((current) => ({ ...current, active: false }));
-            setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
-            setFreqSepState((current) => ({
-              ...current,
-              active: !current.active,
-              ...(current.active ? { soloView: "composite" as FreqSepSoloView } : {}),
-            }));
-            setBrushFocusRequest((n) => n + 1);
-          } else if (action.tool === "eyedropper") {
-            setCropMode(false);
-            setDraftFraming(null);
-            setLiquifyState((current) => ({ ...current, active: false }));
-            setDodgeBurnState((current) => ({ ...current, active: false }));
-            setFreqSepState((current) => ({ ...current, active: false }));
-            setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
-            setWbEyedropperActive((active) => !active);
-          }
-          break;
-        case "brush_size":
-          event.preventDefault();
-          if (liquifyState.active) {
-            setLiquifyState((current) => ({
-              ...current,
-              radius: Math.round(Math.max(0.008, Math.min(0.28, current.radius + action.delta * 0.01)) * 1000) / 1000,
-            }));
-          } else if (dodgeBurnState.active) {
-            setDodgeBurnState((current) => ({
-              ...current,
-              radius: Math.round(Math.max(0.004, Math.min(0.28, current.radius + action.delta * 0.008)) * 1000) / 1000,
-            }));
-          } else if (freqSepState.active) {
-            setFreqSepState((current) => {
-              const maxR = current.tool === "high_clone" || current.tool === "high_heal" ? 0.25 : 0.30;
-              const stepR = current.tool === "high_clone" || current.tool === "high_heal" ? 0.004 : 0.008;
-              return {
-                ...current,
-                radius: Math.round(Math.max(0.004, Math.min(maxR, current.radius + action.delta * stepR)) * 1000) / 1000,
-              };
-            });
-          } else if (repairEditor.tool) {
-            setRepairEditor((current) => ({
-              ...current,
-              brush: {
-                ...current.brush,
-                size: Math.round(Math.max(0.005, Math.min(0.35, current.brush.size + action.delta * 0.005)) * 1000) / 1000,
-              },
-            }));
-          } else if (localEditorState.toolActive) {
-            setLocalEditorState((current) => ({
-              ...current,
-              brush: {
-                ...current.brush,
-                size: Math.round(Math.max(0.005, Math.min(0.35, current.brush.size + action.delta * 0.01)) * 1000) / 1000,
-              },
-            }));
-          }
-          break;
-        case "cancel_active_tool":
-          if (cropMode) {
-            event.preventDefault();
-            cancelCropMode();
-          } else if (liquifyState.active) {
-            event.preventDefault();
-            setLiquifyState((current) => ({ ...current, active: false }));
-          } else if (dodgeBurnState.active) {
-            event.preventDefault();
-            setDodgeBurnState((current) => ({ ...current, active: false }));
-          } else if (freqSepState.active || freqSepState.soloView !== "composite") {
-            event.preventDefault();
-            setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
-          } else if (wbEyedropperActive) {
-            event.preventDefault();
-            setWbEyedropperActive(false);
-          } else if (repairEditor.tool || localEditorState.toolActive) {
-            event.preventDefault();
-            setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
-          }
-          break;
-        case "confirm_active_tool":
-          if (cropMode) {
-            event.preventDefault();
-            confirmCropMode();
-          }
-          break;
-        case "navigate": {
-          if (visiblePaths.length <= 1) return;
-          event.preventDefault();
-          const idx = visiblePaths.indexOf(previewSource);
-          const nextIdx = idx < 0
-            ? 0
-            : (idx + action.delta + visiblePaths.length) % visiblePaths.length;
-          const nextPath = visiblePaths[nextIdx];
-          if (nextPath && nextPath !== previewSource) {
-            setSelection(null);
-            setPreviewPath(nextPath);
-            discardPreview();
-          }
-          break;
-        }
-      }
-    };
-
-    const handleKeyUp = (event: KeyboardEvent) => {
-      if (event.key === "\\" || event.code === "Backslash") setHoldingBefore(false);
-      if (event.code === "Space") setPanKeyActive(false);
-    };
-
-    const handleWindowBlur = () => {
-      setHoldingBefore(false);
-      setPanKeyActive(false);
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("keyup", handleKeyUp);
-    window.addEventListener("blur", handleWindowBlur);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("keyup", handleKeyUp);
-      window.removeEventListener("blur", handleWindowBlur);
-    };
-  }, [cancelCropMode, canRedo, canUndo, commit, confirmCropMode, cropMode, culling, discardPreview, dodgeBurnState.active, enterCropMode, freqSepState.active, freqSepState.soloView, handleCull, liquifyState.active, localEditorState.toolActive, mode, presets, previewSource, recipe, redo, repairEditor.tool, shortcutsOpen, syncScope, undo, visiblePaths, wbEyedropperActive]);
+  useWorkbenchShortcuts({
+    mode,
+    syncScopeOpen: Boolean(syncScope),
+    shortcutsOpen,
+    setShortcutsOpen,
+    visiblePaths,
+    previewSource,
+    recipe,
+    presets,
+    culling,
+    copiedRecipeRef,
+    canUndo,
+    canRedo,
+    undo,
+    redo,
+    commit,
+    setSelection,
+    setPreviewPath,
+    discardPreview,
+    handleCull,
+    setEditorFeedback,
+    setHoldingBefore,
+    setPanKeyActive,
+    setZoomMode,
+    setClippingWarning,
+    cropMode,
+    setCropMode,
+    setDraftFraming,
+    enterCropMode,
+    confirmCropMode,
+    cancelCropMode,
+    liquifyActive: liquifyState.active,
+    setLiquifyState,
+    dodgeBurnActive: dodgeBurnState.active,
+    setDodgeBurnState,
+    freqSepActive: freqSepState.active,
+    freqSepSoloView: freqSepState.soloView,
+    setFreqSepState,
+    repairTool: repairEditor.tool,
+    setRepairEditor,
+    localToolActive: localEditorState.toolActive,
+    setLocalEditorState,
+    wbEyedropperActive,
+    setWbEyedropperActive,
+    setBrushFocusRequest,
+  });
 
   const effectivePreviewRecipe = useMemo(() => {
     if (!cropMode || !draftFraming) return recipe;
@@ -2141,260 +1028,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     return true;
   }, [commit, previewSource, stagedPreview]);
 
-  const handleTetherCapture = useCallback(async (capture: TetherCapture, directory: string) => {
-    const requestId = ++inspectionVersion.current;
-    cullAbortRef.current?.abort();
-    try {
-      const result = await inspectFolder(directory);
-      if (requestId !== inspectionVersion.current) return;
-      const switchedFolder = activeInspectionFolderRef.current !== result.folder;
-      setImportScope("folder");
-      setImportedPaths([]);
-      restoredSnapshotScopeRef.current = false;
-      setInputDir(result.folder);
-      setRecursive(false);
-      if (switchedFolder) {
-        setCullReport(null);
-        setAiUndoSnapshot(null);
-        setManualOverrides(EMPTY_MANUAL_OVERRIDES);
-      }
-      setInspection(result);
-      setPreviewPath(capture.imported_path);
-      discardPreview();
-      setEditorFeedback(`Captured and verified: ${capture.filename}. Camera files were not changed.`);
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to load the imported capture");
-    }
-  }, [discardPreview]);
-
-  const attachTether = useCallback((session: TetherSession) => {
-    setTetherSession(session);
-    tetherSocketRef.current?.close();
-    if (session.captured_count > 0) {
-      const requestId = ++inspectionVersion.current;
-      cullAbortRef.current?.abort();
-      void inspectFolder(session.session_dir).then((result) => {
-        if (requestId === inspectionVersion.current) {
-          const switchedFolder = activeInspectionFolderRef.current !== result.folder;
-          setImportScope("folder");
-          setImportedPaths([]);
-          restoredSnapshotScopeRef.current = false;
-          setInputDir(result.folder);
-          setRecursive(false);
-          if (switchedFolder) {
-            setCullReport(null);
-            setAiUndoSnapshot(null);
-            setManualOverrides(EMPTY_MANUAL_OVERRIDES);
-          }
-          setInspection(result);
-        }
-      }).catch(() => {
-        // A capture directory may have been moved; the session state remains visible.
-      });
-    }
-    tetherSocketRef.current = connectTetherWebSocket(session.session_id, (update) => {
-      setTetherSession(update.session);
-      if (update.capture && !seenTetherCapturesRef.current.has(update.capture.capture_id)) {
-        seenTetherCapturesRef.current.add(update.capture.capture_id);
-        void handleTetherCapture(update.capture, update.session.session_dir);
-      } else if (update.event_type === "error") {
-        setEditorFeedback(update.message);
-      }
-    }, () => {
-      setTetherSession((current) => current?.status === "watching" ? {
-        ...current,
-        status: "error",
-        last_error: "Connection closed. Reconnect to confirm the capture session state.",
-      } : current);
-    });
-  }, [handleTetherCapture]);
-
-  useEffect(() => {
-    void listTetherSessions().then((sessions) => {
-      const watching = sessions.find((session) => session.status === "watching");
-      if (watching) attachTether(watching);
-    }).catch(() => {
-      // The ordinary offline backend state is already shown in the agent drawer.
-    });
-  }, [attachTether]);
-
-  useEffect(() => () => tetherSocketRef.current?.close(), []);
-
-  const handleStartTether = async (watchDir: string, sessionDir: string, recursiveWatch: boolean) => {
-    setTetherStarting(true);
-    setEditorFeedback(null);
-    try {
-      if (tetherSession?.status === "error") {
-        const sessions = await listTetherSessions();
-        const existing = sessions.find((session) => session.session_id === tetherSession.session_id);
-        if (existing) {
-          attachTether(existing);
-          return;
-        }
-      }
-      const session = await startTetherSession(watchDir, sessionDir, recursiveWatch);
-      attachTether(session);
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to start tethered capture");
-    } finally {
-      setTetherStarting(false);
-    }
-  };
-
-  const handleStopTether = async () => {
-    if (!tetherSession) return;
-    setTetherStarting(true);
-    try {
-      setTetherSession(await stopTetherSession(tetherSession.session_id));
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to stop tethered capture");
-    } finally {
-      setTetherStarting(false);
-    }
-  };
-
-  const trackSubmittedJob = (job: BatchJobStatus, setActive = true) => {
-    upsertJob(job);
-    if (setActive) setActiveJobId(job.job_id);
-    const ws = connectJobWebSocket(
-      job.job_id,
-      (snapshot) => upsertJob(snapshot),
-      () => {
-        delete jobSocketsRef.current[job.job_id];
-      },
-    );
-    jobSocketsRef.current[job.job_id]?.close();
-    jobSocketsRef.current[job.job_id] = ws;
-  };
-
-  const handleRunBatch = async () => {
-    const outDir = cleanFolderPath(outputDir);
-    if (!outDir) return;
-    setIsSubmitting(true);
-    setEditorFeedback(null);
-    try {
-      const scopedImages = images ?? [];
-      if (importScope === "paths" && !scopedImages.length) {
-        setEditorFeedback("当前没有可导出的已导入照片。");
-        return;
-      }
-      const job = await submitBatchJob(buildBatchPayload({
-        importScope,
-        inputDir,
-        images: scopedImages,
-        outputDir: outDir,
-        recipe,
-        computeMode,
-        recursive,
-        sessionToneConsistency,
-        sessionExposureWbSync,
-      }));
-      trackSubmittedJob(job, true);
-      if (hasManualEdits(recipe.adjustments)) {
-        setEditorFeedback("如需带上单张照片的修复笔刷，请使用「导出当前」或「按选片导出」。");
-      }
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Batch submission failed");
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleDelivery = async (items: DeliveryItem[], sessionToneOverride?: boolean) => {
-    const directory = cleanFolderPath(outputDir);
-    if (!directory || isSubmitting || !items.length) return;
-    setIsSubmitting(true);
-    setEditorFeedback(null);
-    setDeliveryVerification(null);
-    const {
-      export_format, export_bit_depth, export_color_space, preserve_exif, tiff_compression,
-      export_quality, export_max_edge, create_psd, create_proof, watermark, filename_template,
-    } = recipe;
-    try {
-      const preparedItems = items.map((item) => ({
-        ...item,
-        recipe: {
-          ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
-          tiff_compression, export_quality, export_max_edge, create_psd, create_proof, watermark,
-          filename_template,
-        },
-      }));
-      const duplicateStem = filename_template?.enabled ? null : findDuplicateOutputStem(preparedItems);
-      if (duplicateStem) {
-        setEditorFeedback(
-          `检测到重复的输出文件名 "${duplicateStem}"（不同目录或格式重名会导致导出互相覆盖），请移除重名项后再导出。`,
-        );
-        return;
-      }
-      const batches = chunkDeliveryItems(preparedItems);
-      const consistencyEnabled = sessionToneOverride ?? sessionToneConsistency;
-      const { sessionSourcePaths, sessionWhiteningStrength } = resolveChunkedDeliverySessionContext({
-        items: preparedItems,
-        batchCount: batches.length,
-        sessionToneConsistency: consistencyEnabled,
-        sessionExposureWbSync,
-        presets,
-      });
-      for (let i = 0; i < batches.length; i += 1) {
-        const job = await submitDeliveryJob({
-          output_dir: directory,
-          items: batches[i],
-          compute_mode: computeMode,
-          session_tone_consistency: consistencyEnabled,
-          session_exposure_wb_sync: sessionExposureWbSync,
-          session_source_paths: sessionSourcePaths,
-          session_whitening_strength: sessionWhiteningStrength,
-        });
-        trackSubmittedJob(job, i === 0);
-      }
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Selection delivery submission failed");
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  const handleVerifyDelivery = async () => {
-    const job = jobs.find((candidate) => candidate.job_id === activeJobId);
-    if (!job?.delivery_manifest_path) return;
-    try {
-      const report = await verifyDelivery(job.job_id);
-      setDeliveryVerification(report);
-    } catch (err) {
-      setDeliveryVerification(null);
-      setEditorFeedback(err instanceof Error ? err.message : "Delivery verification failed");
-    }
-  };
-
-  const handleCancelJob = async (jobId: string) => {
-    try {
-      const updated = await cancelJob(jobId);
-      upsertJob(updated);
-      setEditorFeedback("已发送任务取消请求。");
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "取消导出任务失败");
-    }
-  };
-
-  const handleRetryJob = async (jobId: string) => {
-    try {
-      const retried = await retryJob(jobId);
-      trackSubmittedJob(retried, true);
-      setEditorFeedback(`已将失败/未完成的 ${retried.total_images} 张照片重新加入导出队列。`);
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "重试失败项请求失败");
-    }
-  };
-
-  const handleOpenInPhotoCraft = async (targetPath: string) => {
-    try {
-      const res = await openInPhotoCraft(targetPath);
-      setEditorFeedback(res.message);
-    } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Failed to launch PhotoCraft");
-    }
-  };
-
   const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
     if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
     const { snapshot } = result;
@@ -2409,11 +1042,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setComputeMode(snapshot.compute_mode);
     setPreviewPath(snapshot.selected_path || snapshot.images[0].source_path);
     setDeliveryVerification(null);
-    setCullFilter("all");
-    cullAbortRef.current?.abort();
-    setCullReport(null);
-    setAiUndoSnapshot(null);
-    setManualOverrides(EMPTY_MANUAL_OVERRIDES);
+    resetAiCullState({ resetFilter: true });
     setSelection(null);
     setSyncScope(null);
     replaceHistories((current) => mergeProjectHistories(current, snapshot));
@@ -2422,8 +1051,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setFaceRegions([]);
     setBodyFaceIndices([]);
     setSelectedFace(null);
-    setLocalEditorState((current) => ({ ...current, layerId: null, toolActive: false }));
-    setRepairEditor((current) => ({ ...current, cloneSource: null }));
+    resetCanvasToolsOnPhotoChange();
     discardPreview();
     setEditorFeedback(`已恢复第 ${snapshot.version} 版，正在刷新图库…`);
     try {
@@ -2444,13 +1072,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         setEditorFeedback(`版本已恢复，但图库刷新失败：${error instanceof Error ? error.message : "请重新检查目录"}`);
       }
     }
-  }, [discardPreview, recursive, replaceHistories]);
+  }, [discardPreview, recursive, replaceHistories, resetAiCullState, resetCanvasToolsOnPhotoChange, setCulling, setDeliveryVerification]);
 
-  const activeJob = jobs.find((job) => job.job_id === activeJobId) ?? null;
   const selectedPhoto = images?.find((image) => image.path === previewSource);
   const selectedCulling = getCulling(culling, previewSource);
   const canExport = !!cleanFolderPath(outputDir) && !!health && !healthError;
-  const pendingJobs = jobs.filter((job) => job.status === "queued" || job.status === "running").length;
   const syncTargets = visiblePaths.filter((path) => path !== previewSource && selectedPaths.has(path));
   const canUndoSync = !!lastSync && !!images?.some((image) => image.path === lastSync.sourcePath);
   const defaultPhotoRecipe = useMemo(() => ({
@@ -2578,24 +1204,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }, [commit, previewSource, virtualCopiesStore]);
 
-  const handlePickRangeColor = useCallback((rgb: [number, number, number]) => {
-    const layerId = localEditorState.layerId;
-    if (!layerId) return;
-    const nextLayers = updateLocalLayer(recipe.adjustments.local_adjustments, layerId, (layer) => ({
-      ...layer,
-      range_mask: {
-        ...(layer.range_mask ?? defaultRangeMask()),
-        mode: "color",
-        target_rgb: rgb,
-      },
-    }));
-    commit(
-      { ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: nextLayers } },
-      "颜色范围吸管取色",
-    );
-    setLocalEditorState((current) => ({ ...current, colorRangePicker: false, showMask: true }));
-  }, [commit, localEditorState.layerId, recipe]);
-
   const headerFileLabel = previewSource ? (previewSource.split(/[\\/]/).pop() || previewSource) : undefined;
   const headerResolutionLabel = activePreview?.source_size
     ? `${activePreview.source_size[0]}×${activePreview.source_size[1]}`
@@ -2615,114 +1223,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       : activePreview
         ? "适应全局"
         : undefined;
-
-  const handleQuickToolAction = useCallback((kind: "hand" | "heal" | "protect" | "dodge_burn" | "frequency_separation" | "local" | "crop" | "liquify" | "eyedropper") => {
-    if (kind === "hand") {
-      if (cropMode) confirmCropMode();
-      setRepairEditor((current) => ({ ...current, tool: null }));
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
-      setWbEyedropperActive(false);
-      return;
-    }
-    if (kind === "crop") {
-      if (cropMode) confirmCropMode();
-      else enterCropMode();
-      return;
-    }
-    if (kind === "liquify") {
-      if (cropMode) { setCropMode(false); setDraftFraming(null); }
-      setWbEyedropperActive(false);
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
-      setRepairEditor((current) => ({ ...current, tool: null }));
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setLiquifyState((current) => ({ ...current, active: true }));
-      setBrushFocusRequest((n) => n + 1);
-      return;
-    }
-    if (kind === "dodge_burn") {
-      if (cropMode) { setCropMode(false); setDraftFraming(null); }
-      setWbEyedropperActive(false);
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
-      setRepairEditor((current) => ({ ...current, tool: null }));
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setDodgeBurnState((current) => ({ ...current, active: true }));
-      setBrushFocusRequest((n) => n + 1);
-      return;
-    }
-    if (kind === "frequency_separation") {
-      if (cropMode) { setCropMode(false); setDraftFraming(null); }
-      setWbEyedropperActive(false);
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setRepairEditor((current) => ({ ...current, tool: null }));
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setFreqSepState((current) => ({ ...current, active: true }));
-      setBrushFocusRequest((n) => n + 1);
-      return;
-    }
-    if (kind === "eyedropper") {
-      if (cropMode) { setCropMode(false); setDraftFraming(null); }
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
-      setRepairEditor((current) => ({ ...current, tool: null }));
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setWbEyedropperActive((active) => !active);
-      return;
-    }
-    if (kind === "protect") {
-      if (cropMode) { setCropMode(false); setDraftFraming(null); }
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
-      setWbEyedropperActive(false);
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setRepairEditor((current) => ({
-        ...current,
-        tool: "protect",
-        showMask: true,
-        brush: { ...current.brush, mode: "paint" },
-      }));
-      setBrushFocusRequest((n) => n + 1);
-      return;
-    }
-    if (kind === "heal") {
-      if (cropMode) { setCropMode(false); setDraftFraming(null); }
-      setLiquifyState((current) => ({ ...current, active: false }));
-      setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
-      setWbEyedropperActive(false);
-      setLocalEditorState((current) => ({ ...current, toolActive: false }));
-      setRepairEditor((current) => ({
-        ...current,
-        tool: "heal",
-        brush: { ...current.brush, mode: "paint" },
-      }));
-      setBrushFocusRequest((n) => n + 1);
-      return;
-    }
-    if (cropMode) { setCropMode(false); setDraftFraming(null); }
-    setLiquifyState((current) => ({ ...current, active: false }));
-    setDodgeBurnState((current) => ({ ...current, active: false }));
-    setFreqSepState((current) => ({ ...current, active: false }));
-    setWbEyedropperActive(false);
-    setRepairEditor((current) => ({ ...current, tool: null }));
-    const existingLayers = recipe.adjustments.local_adjustments;
-    const targetLayer = existingLayers.find((layer) => layer.id === localEditorState.layerId) ?? existingLayers[0];
-    if (targetLayer) {
-      setLocalEditorState((current) => ({ ...current, layerId: targetLayer.id, toolActive: true, showMask: true }));
-    } else {
-      const created = createLocalLayer(crypto.randomUUID(), existingLayers.length);
-      commit({ ...recipe, adjustments: { ...recipe.adjustments, local_adjustments: [created] } }, "新建局部调整");
-      setLocalEditorState((current) => ({ ...current, layerId: created.id, toolActive: true, showMask: true }));
-    }
-    setBrushFocusRequest((n) => n + 1);
-  }, [commit, confirmCropMode, cropMode, enterCropMode, localEditorState.layerId, recipe]);
 
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
@@ -2828,11 +1328,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onRunAiCull={() => void handleRunAiCull()}
               onApplyAiStrategy={() => void handleApplyAiStrategy()}
               onUndoAiApply={handleUndoAiApply}
-              onSendKeptToEdit={handleSendKeptToEdit}
+              onSendKeptToEdit={() => handleSendKeptToEdit(focusPhoto)}
               onSetManualBest={handleSetManualBest}
               onDismissAi={handleDismissAi}
               onRestoreAi={handleRestoreAi}
-              onMergeSelectedToBurst={handleMergeSelectedToBurst}
+              onMergeSelectedToBurst={() => handleMergeSelectedToBurst(selectedPaths)}
               onSplitFromBurst={handleSplitFromBurst}
               onResetManualGroups={handleResetManualGroups}
             />

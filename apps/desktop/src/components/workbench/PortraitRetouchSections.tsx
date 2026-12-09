@@ -1,0 +1,541 @@
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Lock, Sparkles, Unlock } from "lucide-react";
+import {
+  BODY_DEPENDENT_PORTRAIT_FIELDS,
+  BODY_RESHAPE_SPECS,
+  BLUSH_SHADE_OPTIONS,
+  CHILD_SAFE_MAX_BY_FIELD,
+  FACE_RESHAPE_SPECS,
+  FACIAL_DETAILS,
+  LIPSTICK_FINISH_OPTIONS,
+  LIPSTICK_SHADE_OPTIONS,
+  MAKEUP_STRENGTH_SPECS,
+  SKIN_GLOBAL_TONE_SPECS,
+  SKIN_WHITENING_SPECS,
+  SUBJECT_ROLE_OPTIONS,
+  WRINKLE_MAKEUP_SPECS,
+} from "../../services/parameterRegistry";
+import type { PortraitField, PortraitRangeSpec } from "../../services/parameterRegistry";
+import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../../services/recipes";
+import { OpticalSlider } from "../OpticalSlider";
+import type {
+  BlushShade,
+  FaceDiagnostic,
+  FaceRegion,
+  FaceRetouchOverrides,
+  FacialDetailModule,
+  FacialDetailSettings,
+  LipstickFinish,
+  LipstickShade,
+  SubjectRoleOverride,
+  WorkbenchRecipe,
+} from "../../types/api";
+
+function FaceAvatar({
+  previewSrc,
+  box,
+  index,
+}: {
+  previewSrc?: string;
+  box: FaceRegion;
+  index: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [drawn, setDrawn] = useState(false);
+
+  useEffect(() => {
+    setDrawn(false);
+    if (!previewSrc || !canvasRef.current) return;
+    let active = true;
+    const img = new Image();
+    img.onload = () => {
+      if (!active || !canvasRef.current) return;
+      const ctx = canvasRef.current.getContext("2d");
+      if (!ctx) return;
+      const iw = img.naturalWidth;
+      const ih = img.naturalHeight;
+      if (iw <= 0 || ih <= 0) return;
+      const cx = (box.x + box.width * 0.5) * iw;
+      const cy = (box.y + box.height * 0.48) * ih;
+      const side = Math.max(16, Math.max(box.width * iw, box.height * ih) * 1.45);
+      const sx = Math.max(0, Math.min(iw - side, cx - side * 0.5));
+      const sy = Math.max(0, Math.min(ih - side, cy - side * 0.5));
+      const sw = Math.min(iw - sx, side);
+      const sh = Math.min(ih - sy, side);
+      ctx.clearRect(0, 0, 72, 72);
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, 72, 72);
+      setDrawn(true);
+    };
+    img.src = previewSrc;
+    return () => { active = false; };
+  }, [box.height, box.width, box.x, box.y, previewSrc]);
+
+  return (
+    <span className="face-avatar-box">
+      <canvas ref={canvasRef} width={72} height={72} className={drawn ? "is-ready" : ""} aria-hidden="true" />
+      {!drawn && <span className="face-avatar-fallback">{index + 1}</span>}
+    </span>
+  );
+}
+
+export interface PortraitRetouchSectionsProps {
+  recipe: WorkbenchRecipe;
+  presetDefaults: WorkbenchRecipe;
+  onSelectPreset: (name: string) => void;
+  onChange: (recipe: WorkbenchRecipe, label?: string) => void;
+  previewImage?: string;
+  previewReady: boolean;
+  faceRegions: FaceRegion[];
+  faceDiagnostics: FaceDiagnostic[];
+  bodyFaceIndices: Array<number | null>;
+  bodyToneAvailable: boolean;
+  selectedFace: number | null;
+  geometryAvailable: boolean;
+  onSelectFace: (faceIndex: number | null) => void;
+}
+
+export function PortraitRetouchSections({
+  recipe,
+  presetDefaults,
+  onSelectPreset,
+  onChange,
+  previewImage,
+  previewReady,
+  faceRegions,
+  faceDiagnostics,
+  bodyFaceIndices,
+  bodyToneAvailable,
+  selectedFace,
+  geometryAvailable,
+  onSelectFace,
+}: PortraitRetouchSectionsProps) {
+  const settings = recipe.adjustments;
+  const defaultSettings = presetDefaults.adjustments;
+
+  const updateFacial = (field: keyof FacialDetailSettings, partial: Partial<FacialDetailModule>) =>
+    onChange({
+      ...recipe,
+      adjustments: {
+        ...settings,
+        facial_details: {
+          ...settings.facial_details,
+          [field]: { ...settings.facial_details[field], ...partial },
+        },
+      },
+    }, "Portrait details");
+
+  const currentFaceEdit = selectedFace === null
+    ? undefined
+    : recipe.face_edits.find((edit) => edit.face_index === selectedFace);
+  const geometryEnabled = geometryAvailable && recipe.strength_overrides.allow_face_reshape;
+  const bodyGeometryEnabled = geometryAvailable && recipe.strength_overrides.allow_body_reshape;
+  const bodyUnavailable = selectedFace !== null && bodyFaceIndices.length > 0 && !bodyFaceIndices.includes(selectedFace);
+  const hasBodyToneSubject = selectedFace === null
+    ? bodyFaceIndices.some((index) => index !== null)
+    : bodyFaceIndices.includes(selectedFace);
+  const bodyToneDisabled = !bodyToneAvailable || (previewReady && !hasBodyToneSubject);
+
+  const isGlobalOnlyPortraitField = (field: PortraitField): field is "warmth_shift" | "highlight_recovery" | "shadow_lift" =>
+    field === "warmth_shift" || field === "highlight_recovery" || field === "shadow_lift";
+
+  const portraitValue = (field: PortraitField): number => {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
+      return currentFaceEdit?.overrides[field] ?? recipe.strength_overrides[field] ?? 0;
+    }
+    return recipe.strength_overrides[field] ?? 0;
+  };
+
+  const portraitDefault = (field: PortraitField): number => {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
+      return recipe.strength_overrides[field] ?? 0;
+    }
+    return presetDefaults.strength_overrides[field] ?? 0;
+  };
+
+  const currentLipstickShade: LipstickShade =
+    (selectedFace !== null ? currentFaceEdit?.overrides.lipstick_shade : undefined)
+    ?? recipe.strength_overrides.lipstick_shade
+    ?? "bean_paste";
+
+  const currentLipstickFinish: LipstickFinish =
+    (selectedFace !== null ? currentFaceEdit?.overrides.lipstick_finish : undefined)
+    ?? recipe.strength_overrides.lipstick_finish
+    ?? "satin";
+
+  const currentBlushShade: BlushShade =
+    (selectedFace !== null ? currentFaceEdit?.overrides.blush_shade : undefined)
+    ?? recipe.strength_overrides.blush_shade
+    ?? "peach";
+
+  const updateShade = <K extends "lipstick_shade" | "lipstick_finish" | "blush_shade">(
+    field: K,
+    value: NonNullable<FaceRetouchOverrides[K]>,
+    label: string,
+  ) => {
+    if (selectedFace !== null) {
+      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+    } else {
+      onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
+    }
+  };
+
+  const updatePortrait = (field: PortraitField, value: number, label: string) => {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
+      onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
+    } else {
+      onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
+    }
+  };
+
+  const resetPortraitField = (field: PortraitField, label: string) => {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
+      onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
+    } else {
+      const def = presetDefaults.strength_overrides[field];
+      onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: def } }, `恢复默认 ${label}`);
+    }
+  };
+
+  const renderPortraitSpecs = (specs: ReadonlyArray<PortraitRangeSpec<PortraitField>>) =>
+    specs.map(({ field, max, ...range }) => {
+      const childSafeCap = !geometryAvailable ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
+      const boundedMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
+      const disabled =
+        field === "body_skin_tone" ? bodyToneDisabled
+          : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
+            : false;
+      const defaultVal = Math.min(boundedMax, portraitDefault(field));
+      const val = Math.min(boundedMax, portraitValue(field));
+      return (
+        <OpticalSlider
+          key={field}
+          {...range}
+          max={boundedMax}
+          defaultValue={defaultVal}
+          value={val}
+          disabled={disabled}
+          onChange={(value) => updatePortrait(field, value, range.label)}
+          onResetDefault={() => resetPortraitField(field, range.label)}
+        />
+      );
+    });
+
+  const diagMap = useMemo(() => {
+    const map = new Map<number, FaceDiagnostic>();
+    for (const item of faceDiagnostics) map.set(item.face_index, item);
+    return map;
+  }, [faceDiagnostics]);
+
+  const activeDiagnostic = selectedFace !== null ? diagMap.get(selectedFace) : faceDiagnostics[0];
+
+  return (
+    <>
+      {/* 人脸识别与肤色锚定 */}
+      <details className="edit-details panel-section face-switcher-card" open>
+        <summary>
+          <span className="summary-title-text">人脸识别与肤色锚定</span>
+          <small className="tnum">{faceRegions.length ? `${faceRegions.length} 张人脸` : "待检测"}</small>
+        </summary>
+
+        <div className="face-card-strip" role="group" aria-label="人物精修对象选择">
+          <button
+            type="button"
+            className={`face-card face-card-all ${selectedFace === null ? "active" : ""}`}
+            aria-pressed={selectedFace === null}
+            onClick={() => onSelectFace(null)}
+          >
+            <span className="face-avatar-box face-avatar-all"><Sparkles size={15} aria-hidden="true" /></span>
+            <span className="face-card-meta">
+              <strong>全部人物</strong>
+              <small>多脸肤色联动保护</small>
+            </span>
+            <span className="face-scope-tag">全局</span>
+          </button>
+
+          {faceRegions.map((region) => {
+            const diag = diagMap.get(region.face_index);
+            const hasOverride = recipe.face_edits.some((edit) => edit.face_index === region.face_index);
+            return (
+              <button
+                type="button"
+                key={region.face_index}
+                className={`face-card ${selectedFace === region.face_index ? "active" : ""}`}
+                aria-pressed={selectedFace === region.face_index}
+                onClick={() => onSelectFace(region.face_index)}
+              >
+                <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
+                <span className="face-card-meta">
+                  <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
+                  <small className="tnum">{diag ? `ITA ${diag.ita_deg}° · L* ${diag.l_med}` : "肤色采样就绪"}</small>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {activeDiagnostic && (
+          <div className="ita-diagnostic-banner" role="status">
+            <div className="ita-banner-main">
+              <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
+              <strong>{activeDiagnostic.whitening_hint}</strong>
+            </div>
+            <span className="ita-banner-metrics tnum">
+              ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
+            </span>
+          </div>
+        )}
+
+        <label className="geometry-toggle" title="大合影与亲子照自动分级：保护幼童、保护男士胡茬并抑制男性误施女妆，单人手调永远优先。">
+          <input
+            type="checkbox"
+            checked={recipe.strength_overrides.auto_subject_adaptation === true}
+            onChange={(event) => onChange({
+              ...recipe,
+              strength_overrides: {
+                ...recipe.strength_overrides,
+                auto_subject_adaptation: event.target.checked,
+              },
+            }, event.target.checked ? "开启智能人群适配" : "关闭智能人群适配")}
+          />
+          智能人群适配（护童 / 男士护胡茬去女妆）
+        </label>
+
+        {selectedFace !== null && (
+          <label className="field">
+            <span>人物 {selectedFace + 1} 属性覆盖</span>
+            <select
+              aria-label={`人物 ${selectedFace + 1} 属性覆盖`}
+              value={currentFaceEdit?.overrides.subject_role_override ?? "auto"}
+              onChange={(event) => {
+                const role = event.target.value as SubjectRoleOverride;
+                if (role === "auto") {
+                  onChange(
+                    clearFaceStrengthField(recipe, selectedFace, "subject_role_override"),
+                    `人物 ${selectedFace + 1} 属性恢复自动`,
+                  );
+                } else {
+                  onChange(
+                    setFaceStrength(recipe, selectedFace, "subject_role_override", role),
+                    `人物 ${selectedFace + 1} 设为${SUBJECT_ROLE_OPTIONS.find((o) => o.id === role)?.label ?? role}`,
+                  );
+                }
+              }}
+            >
+              {SUBJECT_ROLE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>{opt.label}</option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {selectedFace !== null && currentFaceEdit && (
+          <div className="face-override-actions">
+            <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => onChange(clearFaceStrengths(recipe, selectedFace), `重置人物 ${selectedFace + 1}`)}
+            >
+              恢复全局参数
+            </button>
+          </div>
+        )}
+      </details>
+
+      {/* 皮肤与自适应美白 */}
+      <details className="edit-details panel-section" open>
+        <summary>
+          <span className="summary-title-text">皮肤与自适应美白</span>
+          <small>双击复位</small>
+        </summary>
+        <div className="slider-stack">
+          {renderPortraitSpecs(SKIN_WHITENING_SPECS)}
+          {selectedFace === null && renderPortraitSpecs(SKIN_GLOBAL_TONE_SPECS)}
+          {!bodyToneAvailable && (
+            <div role="status" className="person-hint text-warn">
+              全身肤色统一需要姿态模型 (pose_landmarker_full.task) 与分割模型就绪。
+            </div>
+          )}
+        </div>
+      </details>
+
+      {/* 祛纹、护妆与细节 */}
+      <details className="edit-details panel-section" open>
+        <summary>
+          <span className="summary-title-text">祛纹、护妆与细节</span>
+          <small>护眼 · 酒窝</small>
+        </summary>
+        <div className="slider-stack">
+          {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
+          <div className="facial-detail-pack">
+            {FACIAL_DETAILS.map(({ field, label }) => (
+              <div className="facial-detail-control" key={field}>
+                <label className="detail-toggle">
+                  <input
+                    type="checkbox"
+                    checked={settings.facial_details[field].enabled}
+                    onChange={(event) => updateFacial(field, { enabled: event.target.checked })}
+                  />
+                  <span>{label}</span>
+                </label>
+                <OpticalSlider
+                  label={`${label}强度`}
+                  min={0}
+                  max={1}
+                  defaultValue={defaultSettings.facial_details[field].strength}
+                  value={settings.facial_details[field].strength}
+                  disabled={!settings.facial_details[field].enabled}
+                  onChange={(value) => updateFacial(field, { strength: value })}
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      </details>
+
+      {/* 手调彩妆与立体修容 */}
+      <details className="edit-details panel-section makeup-section">
+        <summary>
+          <span className="summary-title-text">手调彩妆与立体修容</span>
+          <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "保唇纹 · 贴肤"}</small>
+        </summary>
+        <div className="slider-stack">
+          {MAKEUP_STRENGTH_SPECS.map((spec) => {
+            const historyLabel = spec.historyLabel ?? spec.label;
+            return (
+              <Fragment key={spec.field}>
+                <OpticalSlider
+                  label={spec.label}
+                  hint={spec.hint}
+                  min={spec.min}
+                  max={spec.max}
+                  defaultValue={portraitDefault(spec.field)}
+                  value={portraitValue(spec.field)}
+                  onChange={(val) => updatePortrait(spec.field, val, historyLabel)}
+                  onResetDefault={() => resetPortraitField(spec.field, historyLabel)}
+                />
+                {spec.field === "lipstick" && (
+                  <>
+                    <div className="makeup-shade-row" role="group" aria-label="唇彩色系">
+                      <span className="makeup-shade-label">唇彩色系</span>
+                      <div className="makeup-shade-chips">
+                        {LIPSTICK_SHADE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`makeup-shade-chip ${currentLipstickShade === opt.id ? "active" : ""}`}
+                            aria-pressed={currentLipstickShade === opt.id}
+                            onClick={() => updateShade("lipstick_shade", opt.id, `唇色 ${opt.label}`)}
+                          >
+                            <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
+                            <span>{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="makeup-shade-row" role="group" aria-label="口红质地">
+                      <span className="makeup-shade-label">口红质地</span>
+                      <div className="makeup-shade-chips">
+                        {LIPSTICK_FINISH_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`makeup-shade-chip ${currentLipstickFinish === opt.id ? "active" : ""}`}
+                            aria-pressed={currentLipstickFinish === opt.id}
+                            onClick={() => updateShade("lipstick_finish", opt.id, `口红质地 ${opt.label}`)}
+                          >
+                            <span>{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                )}
+                {spec.field === "blush" && (
+                  <div className="makeup-shade-row" role="group" aria-label="腮红色系">
+                    <span className="makeup-shade-label">腮红色系</span>
+                    <div className="makeup-shade-chips">
+                      {BLUSH_SHADE_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`makeup-shade-chip ${currentBlushShade === opt.id ? "active" : ""}`}
+                          aria-pressed={currentBlushShade === opt.id}
+                          onClick={() => updateShade("blush_shade", opt.id, `腮红 ${opt.label}`)}
+                        >
+                          <span className="shade-swatch-dot" style={{ backgroundColor: opt.color }} aria-hidden="true" />
+                          <span>{opt.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </Fragment>
+            );
+          })}
+        </div>
+      </details>
+
+      {/* 五官与体态塑形 */}
+      <details className="edit-details panel-section">
+        <summary>
+          <span className="summary-title-text">五官与体态塑形</span>
+          <small className={geometryAvailable ? "tag-unlocked" : "tag-locked"}>
+            {geometryAvailable ? <><Unlock size={11} aria-hidden="true" /> 已解锁</> : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
+          </small>
+        </summary>
+        <div className="slider-stack">
+          {!geometryAvailable && (
+            <div className="child-safe-guard-box">
+              <p className="person-hint">当前预设启用了 child_safe 保护锁，禁止面部与体型液化。成人照片可切换预设解锁：</p>
+              <div className="guard-switch-btns">
+                <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
+                  切换「影棚高定」
+                </button>
+                <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
+                  切换「商业旗舰」
+                </button>
+              </div>
+            </div>
+          )}
+          <label className="geometry-toggle" title="成人影棚/商业预设可用，儿童安全预设禁用。">
+            <input
+              type="checkbox"
+              disabled={!geometryAvailable}
+              checked={geometryEnabled}
+              onChange={(event) => onChange({
+                ...recipe,
+                strength_overrides: { ...recipe.strength_overrides, allow_face_reshape: event.target.checked },
+              }, "启用脸部塑形")}
+            />
+            启用成人脸部塑形
+          </label>
+          {geometryEnabled && (
+            <div className="slider-stack">
+              {renderPortraitSpecs(FACE_RESHAPE_SPECS)}
+            </div>
+          )}
+
+          <label className="geometry-toggle" title="成人影棚/商业预设可用，儿童安全预设禁用。">
+            <input
+              type="checkbox"
+              disabled={!geometryAvailable || bodyUnavailable}
+              checked={bodyGeometryEnabled}
+              onChange={(event) => onChange({
+                ...recipe,
+                strength_overrides: { ...recipe.strength_overrides, allow_body_reshape: event.target.checked },
+              }, "启用体态塑形")}
+            />
+            启用成人体态塑形
+          </label>
+          {bodyGeometryEnabled && (
+            <div className="slider-stack">
+              {renderPortraitSpecs(BODY_RESHAPE_SPECS)}
+            </div>
+          )}
+        </div>
+      </details>
+    </>
+  );
+}

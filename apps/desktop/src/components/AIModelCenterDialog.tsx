@@ -24,6 +24,7 @@ import type {
   AccelerationStatus,
   AIModelSpec,
   CapabilitySlot,
+  DownloadMirrorMode,
   HardwareTier,
   TierMode,
 } from "../types/api";
@@ -58,6 +59,17 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
   { value: "pro", code: "T2", label: "专业高画质", hint: "8~12GB 独显" },
   { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 常驻" },
+];
+
+const MIRROR_OPTIONS: ReadonlyArray<{
+  value: DownloadMirrorMode;
+  code: string;
+  label: string;
+  hint: string;
+}> = [
+  { value: "auto", code: "AUTO", label: "智能回退", hint: "直连异常自动切 hf-mirror.com" },
+  { value: "hf_mirror", code: "CN", label: "国内镜像优先", hint: "hf-mirror.com 高速直连" },
+  { value: "official", code: "HF", label: "HuggingFace 官方", hint: "仅官方源直连" },
 ];
 
 const SLOT_ORDER: readonly CapabilitySlot[] = [
@@ -244,6 +256,21 @@ export function AIModelCenterDialog({
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "切换硬件档位失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleMirrorChange = async (mirrorMode: DownloadMirrorMode) => {
+    setBusyAction(`mirror:${mirrorMode}`);
+    try {
+      const next = await api.updateConfig({ download_mirror: mirrorMode });
+      setAcceleration(next);
+      onAccelerationChange?.(next);
+      const picked = MIRROR_OPTIONS.find((item) => item.value === mirrorMode);
+      onNotice?.(`模型下载源已切换为：${picked?.label ?? mirrorMode}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换模型下载源失败");
     } finally {
       setBusyAction(null);
     }
@@ -484,6 +511,34 @@ export function AIModelCenterDialog({
                   aria-pressed={selected}
                   disabled={busyAction !== null}
                   onClick={() => void handleTierChange(opt.value)}
+                >
+                  <span className="ai-tier-pill-code">{opt.code}</span>
+                  <span className="ai-tier-pill-name">{opt.label}</span>
+                  <span className="ai-tier-pill-hint">{opt.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">
+          <div className="ai-section-head">
+            <span className="ai-section-title">模型下载源策略</span>
+            <span className="ai-section-caption">
+              支持自动故障回退与国内 hf-mirror.com 镜像加速，下载后均强制执行 SHA-256 校验
+            </span>
+          </div>
+          <div className="ai-tier-pills" role="group" aria-label="模型下载源切换">
+            {MIRROR_OPTIONS.map((opt) => {
+              const selected = (activeAccel?.runtime_config.download_mirror ?? "auto") === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`ai-tier-pill ${selected ? "selected" : ""}`}
+                  aria-pressed={selected}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleMirrorChange(opt.value)}
                 >
                   <span className="ai-tier-pill-code">{opt.code}</span>
                   <span className="ai-tier-pill-name">{opt.label}</span>
