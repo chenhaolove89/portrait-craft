@@ -159,13 +159,24 @@ export interface MobilePreset {
   portrait?: Partial<MobilePortraitStrengths>;
 }
 
+export interface RawExifSummary {
+  make?: string;
+  model?: string;
+  iso?: number;
+  exposureTimeSec?: number;
+  fNumber?: number;
+  focalLengthMm?: number;
+  orientation: number;
+}
+
 export interface MobilePhotoSource {
   id: string;
+  projectId?: string;
   name: string;
-  origin: "phone_local" | "home_folder";
+  origin: "phone_local" | "home_folder" | "camera_watch" | "live_capture";
   /** Object URL or data URL for offline WebGL rendering. */
   localPreviewUrl: string | null;
-  /** Local File object when picked from phone album (for later home-rig upload). */
+  /** Local File object when picked from phone album / camera watch (for later home-rig upload). */
   localFile: File | null;
   /** Path on home workstation once uploaded or picked from a home folder. */
   remotePath: string | null;
@@ -175,6 +186,50 @@ export interface MobilePhotoSource {
   remoteBeforeUrl: string | null;
   sizeBytes?: number;
   isRaw?: boolean;
+  rawExif?: RawExifSummary | null;
+  /** Per-photo independent recipe inside a shoot project. */
+  recipe?: MobileColorRecipe;
+  strengths?: MobilePortraitStrengths;
+  presetId?: string | null;
+  backendPreset?: string;
+}
+
+export interface MobileProjectPhotoRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  origin: MobilePhotoSource["origin"];
+  isRaw: boolean;
+  sizeBytes?: number;
+  rawExif?: RawExifSummary | null;
+  remotePath?: string | null;
+  persistedPreviewDataUrl?: string | null;
+  recipe: MobileColorRecipe;
+  strengths: MobilePortraitStrengths;
+  presetId: string | null;
+  backendPreset: string;
+  addedAt: string;
+}
+
+export interface MobileProject {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Default preset automatically applied to newly arriving camera photos in this project. */
+  autoPresetId: string | null;
+  /** Last watched local/remote folder path hint for this shoot project. */
+  watchFolderHint: string;
+  photoCount: number;
+  coverThumbUrl: string | null;
+}
+
+export interface CameraWatchStatus {
+  active: boolean;
+  mode: "none" | "directory_picker" | "tauri_native";
+  label: string;
+  importedCount: number;
+  lastError: string | null;
 }
 
 export function createEmptyHsl(): Record<HueKey, MobileHslBand> {

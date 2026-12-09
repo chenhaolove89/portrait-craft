@@ -2,6 +2,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
+import { CameraFolderDiffTracker } from "./cameraAutoImport";
 import {
   buildBackendEditPayload,
   buildHomeRigHeaders,
@@ -10,6 +11,12 @@ import {
   encodePairingCode,
   parsePairingCode,
 } from "./homeRigClient";
+import { MobileProjectStore } from "./mobileProjectStore";
+import {
+  decodeRawBufferLocally,
+  formatRawExifBadge,
+  isRawFilename,
+} from "./rawLocalDecoder";
 import {
   classifyVideoDevice,
   renderSimulatedZve10Frame,
@@ -223,12 +230,221 @@ describe("Portrait Craft Mobile offline WebGL2 math & XMP importer", () => {
   });
 });
 
+describe("Portrait Craft Mobile offline RAW decoder, auto-import & shoot projects", () => {
+  function buildSyntheticSonyArwBuffer(): ArrayBuffer {
+    // Minimal Little-Endian TIFF with IFD0 (Make, Model, Orientation, JPEG offset/len, ExifIFD) + ExifIFD (ISO).
+    const fakeJpeg = new Uint8Array(256);
+    fakeJpeg[0] = 0xff;
+    fakeJpeg[1] = 0xd8;
+    fakeJpeg[2] = 0xff;
+    fakeJpeg[3] = 0xe0;
+    fakeJpeg[254] = 0xff;
+    fakeJpeg[255] = 0xd9;
+
+    const totalSize = 1024;
+    const buf = new ArrayBuffer(totalSize);
+    const view = new DataView(buf);
+    const bytes = new Uint8Array(buf);
+
+    // TIFF header (II, 42, IFD0 at offset 8)
+    bytes[0] = 0x49;
+    bytes[1] = 0x49;
+    view.setUint16(2, 42, true);
+    view.setUint32(4, 8, true);
+
+    const makeOffset = 200;
+    const modelOffset = 220;
+    const exifIfdOffset = 260;
+    const jpegOffset = 400;
+
+    const writeStr = (off: number, str: string) => {
+      for (let i = 0; i < str.length; i++) bytes[off + i] = str.charCodeAt(i);
+      bytes[off + str.length] = 0;
+    };
+    writeStr(makeOffset, "SONY");
+    writeStr(modelOffset, "ZV-E10");
+    bytes.set(fakeJpeg, jpegOffset);
+
+    // IFD0: 6 entries at offset 8
+    const writeEntry = (pos: number, tag: number, type: number, count: number, value: number) => {
+      view.setUint16(pos, tag, true);
+      view.setUint16(pos + 2, type, true);
+      view.setUint32(pos + 4, count, true);
+      view.setUint32(pos + 8, value, true);
+    };
+    view.setUint16(8, 6, true);
+    writeEntry(10, 0x010f, 2, 5, makeOffset); // Make = "SONY\0"
+    writeEntry(22, 0x0110, 2, 7, modelOffset); // Model = "ZV-E10\0"
+    writeEntry(34, 0x0112, 3, 1, 6); // Orientation = 6 (90deg CW vertical portrait)
+    writeEntry(46, 0x0201, 4, 1, jpegOffset); // JPEGInterchangeFormat
+    writeEntry(58, 0x0202, 4, 1, fakeJpeg.length); // JPEGInterchangeFormatLength
+    writeEntry(70, 0x8769, 4, 1, exifIfdOffset); // ExifIFD
+    view.setUint32(82, 0, true); // nextIFD = 0
+
+    // ExifIFD: 1 entry (ISO = 100)
+    view.setUint16(exifIfdOffset, 1, true);
+    writeEntry(exifIfdOffset + 2, 0x8827, 3, 1, 100);
+    view.setUint32(exifIfdOffset + 14, 0, true);
+
+    return buf;
+  }
+
+  function buildSyntheticUncompressedDngBuffer(): ArrayBuffer {
+    const buf = new ArrayBuffer(512);
+    const view = new DataView(buf);
+    const bytes = new Uint8Array(buf);
+    bytes[0] = 0x49;
+    bytes[1] = 0x49;
+    view.setUint16(2, 42, true);
+    view.setUint32(4, 8, true);
+
+    const pixelOffset = 256;
+    // 2x2 RGB 8-bit pixels (12 bytes)
+    bytes.set([240, 180, 140, 200, 160, 120, 100, 140, 210, 80, 120, 190], pixelOffset);
+
+    const writeEntry = (pos: number, tag: number, type: number, count: number, value: number) => {
+      view.setUint16(pos, tag, true);
+      view.setUint16(pos + 2, type, true);
+      view.setUint32(pos + 4, count, true);
+      view.setUint32(pos + 8, value, true);
+    };
+    view.setUint16(8, 7, true);
+    writeEntry(10, 0x0100, 4, 1, 2); // Width = 2
+    writeEntry(22, 0x0101, 4, 1, 2); // Height = 2
+    writeEntry(34, 0x0102, 3, 1, 8); // BitsPerSample = 8
+    writeEntry(46, 0x0103, 3, 1, 1); // Compression = 1 (uncompressed)
+    writeEntry(58, 0x0111, 4, 1, pixelOffset); // StripOffsets
+    writeEntry(70, 0x0115, 3, 1, 3); // SamplesPerPixel = 3
+    writeEntry(82, 0x0117, 4, 1, 12); // StripByteCounts
+    view.setUint32(94, 0, true);
+    return buf;
+  }
+
+  it("decodes Sony .ARW embedded preview & EXIF and soft-decodes uncompressed .DNG offline", async () => {
+    expect(isRawFilename("DSC00123.ARW")).toBe(true);
+    expect(isRawFilename("portrait.cr3")).toBe(true);
+    expect(isRawFilename("photo.jpg")).toBe(false);
+
+    const arwDecoded = decodeRawBufferLocally(buildSyntheticSonyArwBuffer(), "DSC00123.ARW");
+    expect(arwDecoded.decoderPath).toBe("tiff_ifd_jpeg");
+    expect(arwDecoded.previewMime).toBe("image/jpeg");
+    expect(arwDecoded.embeddedByteLength).toBe(256);
+    expect(arwDecoded.exif.make).toBe("SONY");
+    expect(arwDecoded.exif.model).toBe("ZV-E10");
+    expect(arwDecoded.exif.iso).toBe(100);
+    expect(arwDecoded.exif.orientation).toBe(6);
+    expect(formatRawExifBadge(arwDecoded.exif)).toContain("SONY ZV-E10");
+    expect(formatRawExifBadge(arwDecoded.exif)).toContain("ISO 100");
+
+    const dngDecoded = decodeRawBufferLocally(buildSyntheticUncompressedDngBuffer(), "LINEAR.DNG");
+    expect(dngDecoded.decoderPath).toBe("tiff_uncompressed_raster");
+    expect(dngDecoded.previewMime).toBe("image/bmp");
+    const bmpHead = new Uint8Array(await dngDecoded.previewBlob.arrayBuffer());
+    expect(bmpHead[0]).toBe(0x42); // 'B'
+    expect(bmpHead[1]).toBe(0x4d); // 'M'
+  });
+
+  it("tracks camera folder diffs with two-poll stability gating and skips pre-existing photos", () => {
+    const tracker = new CameraFolderDiffTracker();
+    const existing = [
+      { key: "DCIM/100MSDCF/DSC00001.ARW", filename: "DSC00001.ARW", sizeBytes: 24_000_000, modifiedMs: 1000 },
+      { key: "DCIM/100MSDCF/DSC00002.ARW", filename: "DSC00002.ARW", sizeBytes: 24_100_000, modifiedMs: 2000 },
+    ];
+    expect(tracker.seedExisting(existing, 0)).toEqual([]);
+
+    // Poll 1: New photo still being written by camera (4MB).
+    const writing1 = [
+      ...existing,
+      { key: "DCIM/100MSDCF/DSC00003.ARW", filename: "DSC00003.ARW", sizeBytes: 4_000_000, modifiedMs: 3000 },
+    ];
+    expect(tracker.poll(writing1)).toEqual([]);
+
+    // Poll 2: Size grew to 24.5MB -> still writing, wait one more tick.
+    const writing2 = [
+      ...existing,
+      { key: "DCIM/100MSDCF/DSC00003.ARW", filename: "DSC00003.ARW", sizeBytes: 24_500_000, modifiedMs: 3100 },
+    ];
+    expect(tracker.poll(writing2)).toEqual([]);
+
+    // Poll 3: Size stable at 24.5MB -> emit exactly once.
+    const ready = tracker.poll(writing2);
+    expect(ready).toHaveLength(1);
+    expect(ready[0].filename).toBe("DSC00003.ARW");
+
+    // Poll 4: Already imported, must never duplicate.
+    expect(tracker.poll(writing2)).toEqual([]);
+  });
+
+  it("isolates shoot projects and syncs recipes across one project without affecting others", async () => {
+    const store = new MobileProjectStore(true);
+    const projA = await store.createProject("外景客片 A", "japanese_airy");
+    const projB = await store.createProject("棚拍测试 B", null);
+
+    const recipeA = { ...createDefaultColorRecipe(), exposure: 0.45 };
+    const recipeB = { ...createDefaultColorRecipe(), exposure: -0.3 };
+    const strengths = createDefaultPortraitStrengths();
+
+    await store.upsertProjectPhoto({
+      id: "p1",
+      projectId: projA.id,
+      name: "DSC001.ARW",
+      origin: "camera_watch",
+      isRaw: true,
+      recipe: recipeA,
+      strengths,
+      presetId: "japanese_airy",
+      backendPreset: "cool_glow_portrait",
+      addedAt: "2026-12-09T01:00:00Z",
+    });
+    await store.upsertProjectPhoto({
+      id: "p2",
+      projectId: projA.id,
+      name: "DSC002.ARW",
+      origin: "camera_watch",
+      isRaw: true,
+      recipe: createDefaultColorRecipe(),
+      strengths,
+      presetId: null,
+      backendPreset: "natural_family",
+      addedAt: "2026-12-09T01:01:00Z",
+    });
+    await store.upsertProjectPhoto({
+      id: "p3",
+      projectId: projB.id,
+      name: "STUDIO_01.JPG",
+      origin: "phone_local",
+      isRaw: false,
+      recipe: recipeB,
+      strengths,
+      presetId: null,
+      backendPreset: "natural_family",
+      addedAt: "2026-12-09T01:02:00Z",
+    });
+
+    const syncedA = { ...createDefaultColorRecipe(), exposure: 0.85, contrast: 0.2 };
+    await store.syncRecipeToAllProjectPhotos(
+      projA.id,
+      syncedA,
+      strengths,
+      "golden_film",
+      "warm_editorial",
+    );
+
+    const photosA = await store.loadProjectPhotos(projA.id);
+    const photosB = await store.loadProjectPhotos(projB.id);
+    expect(photosA).toHaveLength(2);
+    expect(photosA.every((p) => p.recipe.exposure === 0.85 && p.presetId === "golden_film")).toBe(true);
+    expect(photosB).toHaveLength(1);
+    expect(photosB[0].recipe.exposure).toBe(-0.3);
+  });
+});
+
 describe("Portrait Craft Mobile SSR UI smoke test", () => {
-  it("renders the darkroom shell, empty onboarding, and 4 bottom touch tabs", () => {
+  it("renders the darkroom shell, project switcher, camera monitor button, and 4 bottom touch tabs", () => {
     const html = renderToStaticMarkup(React.createElement(App));
-    expect(html).toContain("Portrait Craft");
+    expect(html).toContain("默认拍摄项目");
     expect(html).toContain("相机取景");
-    expect(html).toContain("打开手机相册照片");
+    expect(html).toContain("RAW 原片");
     expect(html).toContain("配对家里电脑算力");
     expect(html).toContain("预设");
     expect(html).toContain("光影");

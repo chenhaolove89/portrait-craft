@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
+  ChevronDown,
   Download,
+  FolderOpen,
   ImagePlus,
   Loader2,
   Radio,
@@ -15,6 +17,11 @@ import {
 } from "./components/MobileBottomControls";
 import { MobileCanvasStage } from "./components/MobileCanvasStage";
 import { MobileLiveMonitorStage } from "./components/MobileLiveMonitorStage";
+import { MobileProjectSheet } from "./components/MobileProjectSheet";
+import {
+  LocalCameraAutoImporter,
+  pickCameraDirectoryHandle,
+} from "./services/cameraAutoImport";
 import {
   buildHomeTetherWsUrl,
   clearSavedHomeRigConfig,
@@ -29,12 +36,19 @@ import {
   stopHomeTetherSession,
   uploadMobilePhotoToHomeRig,
 } from "./services/homeRigClient";
+import { mobileProjectStore } from "./services/mobileProjectStore";
 import { exportOfflineCanvasBlob } from "./services/mobileWebgl";
+import {
+  isRawFilename,
+  loadLocalRawPreviewUrl,
+  MOBILE_FILE_ACCEPT,
+} from "./services/rawLocalDecoder";
 import { MOBILE_BUILTIN_PRESETS, parseLightroomXmp } from "./services/xmpMobile";
 import {
   createDefaultColorRecipe,
   createDefaultPortraitStrengths,
   createEmptyHsl,
+  type CameraWatchStatus,
   type HomeRigConnection,
   type MobileColorRecipe,
   type MobileComputeSource,
@@ -42,6 +56,8 @@ import {
   type MobilePhotoSource,
   type MobilePortraitStrengths,
   type MobilePreset,
+  type MobileProject,
+  type MobileProjectPhotoRecord,
   type RemoteFolderImage,
   type RemoteTetherSession,
 } from "./types/mobile";
@@ -55,6 +71,39 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   anchor.click();
   document.body.removeChild(anchor);
   setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** Generate a lightweight JPEG thumbnail Data URL so IndexedDB project persistence stays fast. */
+async function buildCompactThumbDataUrl(srcUrl: string, maxEdge = 480): Promise<string | null> {
+  if (typeof document === "undefined") return null;
+  if (srcUrl.startsWith("data:image/") && srcUrl.length < 180_000) {
+    return srcUrl;
+  }
+  try {
+    return await new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        const w = img.naturalWidth || img.width || 1;
+        const h = img.naturalHeight || img.height || 1;
+        const scale = Math.min(1, maxEdge / Math.max(w, h));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.78));
+      };
+      img.onerror = () => resolve(null);
+      img.src = srcUrl;
+    });
+  } catch {
+    return null;
+  }
 }
 
 function createSamplePortraitDataUrl(): string {
@@ -115,11 +164,47 @@ const INITIAL_CONNECTION: HomeRigConnection = {
   lastError: null,
 };
 
+const INITIAL_WATCH_STATUS: CameraWatchStatus = {
+  active: false,
+  mode: "none",
+  label: "",
+  importedCount: 0,
+  lastError: null,
+};
+
+function recordToPhotoSource(rec: MobileProjectPhotoRecord): MobilePhotoSource {
+  return {
+    id: rec.id,
+    projectId: rec.projectId,
+    name: rec.name,
+    origin: rec.origin,
+    localPreviewUrl: rec.persistedPreviewDataUrl ?? null,
+    localFile: null,
+    remotePath: rec.remotePath ?? null,
+    remoteAfterUrl: null,
+    remoteBeforeUrl: null,
+    sizeBytes: rec.sizeBytes,
+    isRaw: rec.isRaw,
+    rawExif: rec.rawExif ?? null,
+    recipe: rec.recipe,
+    strengths: rec.strengths,
+    presetId: rec.presetId,
+    backendPreset: rec.backendPreset,
+  };
+}
+
 export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
   const remoteDebounceRef = useRef<number | null>(null);
+  const saveDebounceRef = useRef<number | null>(null);
   const tetherWsRef = useRef<WebSocket | null>(null);
+  const localImporterRef = useRef<LocalCameraAutoImporter | null>(null);
+
+  const [projects, setProjects] = useState<MobileProject[]>([]);
+  const [activeProject, setActiveProject] = useState<MobileProject | null>(null);
+  const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [watchStatus, setWatchStatus] = useState<CameraWatchStatus>(INITIAL_WATCH_STATUS);
 
   const [photos, setPhotos] = useState<MobilePhotoSource[]>([]);
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
@@ -141,6 +226,21 @@ export const App: React.FC = () => {
   const [isExporting, setIsExporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  // Refs for fresh state inside asynchronous camera watch callbacks.
+  const activeProjectRef = useRef<MobileProject | null>(activeProject);
+  const recipeRef = useRef<MobileColorRecipe>(recipe);
+  const strengthsRef = useRef<MobilePortraitStrengths>(strengths);
+  const activePresetIdRef = useRef<string | null>(activePresetId);
+  const backendPresetRef = useRef<string>(backendPreset);
+  const presetsRef = useRef<MobilePreset[]>(presets);
+
+  activeProjectRef.current = activeProject;
+  recipeRef.current = recipe;
+  strengthsRef.current = strengths;
+  activePresetIdRef.current = activePresetId;
+  backendPresetRef.current = backendPreset;
+  presetsRef.current = presets;
+
   const photo = useMemo(
     () => photos.find((item) => item.id === activePhotoId) ?? photos[0] ?? null,
     [photos, activePhotoId],
@@ -151,10 +251,168 @@ export const App: React.FC = () => {
     [presets, activePresetId],
   );
 
-  const appendAndSelectPhoto = useCallback((item: MobilePhotoSource) => {
-    setPhotos((prev) => [...prev.slice(-39), item]);
-    setActivePhotoId(item.id);
+  const resolveProjectDefaultGrading = useCallback(
+    (proj: MobileProject | null) => {
+      if (proj?.autoPresetId) {
+        const matched = presetsRef.current.find((p) => p.id === proj.autoPresetId);
+        if (matched) {
+          return {
+            recipe: {
+              ...createDefaultColorRecipe(),
+              ...matched.color,
+              hsl: { ...createEmptyHsl(), ...(matched.color.hsl ?? {}) },
+            },
+            strengths: {
+              ...createDefaultPortraitStrengths(),
+              ...(matched.portrait ?? {}),
+            },
+            presetId: matched.id,
+            backendPreset: matched.backendPreset,
+          };
+        }
+      }
+      return {
+        recipe: recipeRef.current,
+        strengths: strengthsRef.current,
+        presetId: activePresetIdRef.current,
+        backendPreset: backendPresetRef.current,
+      };
+    },
+    [],
+  );
+
+  const persistPhotoRecord = useCallback(
+    async (item: MobilePhotoSource, targetProjectId: string) => {
+      const thumb = item.localPreviewUrl
+        ? await buildCompactThumbDataUrl(item.localPreviewUrl)
+        : null;
+      const rec: MobileProjectPhotoRecord = {
+        id: item.id,
+        projectId: targetProjectId,
+        name: item.name,
+        origin: item.origin,
+        isRaw: Boolean(item.isRaw),
+        sizeBytes: item.sizeBytes,
+        rawExif: item.rawExif ?? null,
+        remotePath: item.remotePath ?? null,
+        persistedPreviewDataUrl: thumb,
+        recipe: item.recipe ?? recipeRef.current,
+        strengths: item.strengths ?? strengthsRef.current,
+        presetId: item.presetId ?? activePresetIdRef.current,
+        backendPreset: item.backendPreset ?? backendPresetRef.current,
+        addedAt: new Date().toISOString(),
+      };
+      await mobileProjectStore.upsertProjectPhoto(rec);
+      const refreshed = await mobileProjectStore.listProjects();
+      setProjects(refreshed);
+      const curr = refreshed.find((p) => p.id === targetProjectId) ?? null;
+      if (curr) setActiveProject(curr);
+    },
+    [],
+  );
+
+  const selectPhotoForEditing = useCallback(
+    (item: MobilePhotoSource) => {
+      setActivePhotoId(item.id);
+      setLiveMonitorOpen(false);
+      if (item.recipe) setRecipe(item.recipe);
+      if (item.strengths) setStrengths(item.strengths);
+      if (item.presetId !== undefined) setActivePresetId(item.presetId);
+      if (item.backendPreset) setBackendPreset(item.backendPreset);
+      if (item.remotePath && homeRig.connected) {
+        setComputeSource("home_rig");
+      } else {
+        setComputeSource("offline_local");
+      }
+    },
+    [homeRig.connected],
+  );
+
+  const appendAndSelectPhoto = useCallback(
+    (item: MobilePhotoSource) => {
+      const proj = activeProjectRef.current;
+      const grading = resolveProjectDefaultGrading(proj);
+      const enriched: MobilePhotoSource = {
+        ...item,
+        projectId: proj?.id,
+        recipe: item.recipe ?? grading.recipe,
+        strengths: item.strengths ?? grading.strengths,
+        presetId: item.presetId !== undefined ? item.presetId : grading.presetId,
+        backendPreset: item.backendPreset ?? grading.backendPreset,
+      };
+      setPhotos((prev) => [...prev.slice(-59), enriched]);
+      setActivePhotoId(enriched.id);
+      setRecipe(enriched.recipe!);
+      setStrengths(enriched.strengths!);
+      setActivePresetId(enriched.presetId ?? null);
+      setBackendPreset(enriched.backendPreset ?? "natural_family");
+      if (proj) {
+        persistPhotoRecord(enriched, proj.id).catch(() => {});
+      }
+    },
+    [persistPhotoRecord, resolveProjectDefaultGrading],
+  );
+
+  // Load saved shoot project & photos on startup.
+  useEffect(() => {
+    let cancelled = false;
+    mobileProjectStore
+      .ensureActiveProject()
+      .then(async ({ active, all }) => {
+        if (cancelled) return;
+        setProjects(all);
+        setActiveProject(active);
+        const savedPhotos = await mobileProjectStore.loadProjectPhotos(active.id);
+        if (cancelled) return;
+        const mapped = savedPhotos.map(recordToPhotoSource);
+        setPhotos(mapped);
+        if (mapped.length > 0) {
+          const latest = mapped[mapped.length - 1];
+          setActivePhotoId(latest.id);
+          if (latest.recipe) setRecipe(latest.recipe);
+          if (latest.strengths) setStrengths(latest.strengths);
+          setActivePresetId(latest.presetId ?? null);
+          setBackendPreset(latest.backendPreset ?? "natural_family");
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      localImporterRef.current?.stop();
+    };
   }, []);
+
+  // Persist per-photo recipe edits into active project (debounced).
+  useEffect(() => {
+    if (!photo || !activeProject) return;
+    setPhotos((prev) =>
+      prev.map((item) =>
+        item.id === photo.id
+          ? { ...item, recipe, strengths, presetId: activePresetId, backendPreset }
+          : item,
+      ),
+    );
+    if (saveDebounceRef.current !== null) {
+      window.clearTimeout(saveDebounceRef.current);
+    }
+    const snapPhoto: MobilePhotoSource = {
+      ...photo,
+      recipe,
+      strengths,
+      presetId: activePresetId,
+      backendPreset,
+    };
+    const projId = activeProject.id;
+    saveDebounceRef.current = window.setTimeout(() => {
+      persistPhotoRecord(snapPhoto, projId).catch(() => {});
+    }, 400);
+    return () => {
+      if (saveDebounceRef.current !== null) {
+        window.clearTimeout(saveDebounceRef.current);
+      }
+    };
+  }, [recipe, strengths, activePresetId, backendPreset]);
 
   // Try silent reconnect to previously paired home workstation on launch.
   useEffect(() => {
@@ -214,7 +472,7 @@ export const App: React.FC = () => {
         }
         if (msg.event_type === "capture" && msg.capture) {
           const cap = msg.capture;
-          const incoming: MobilePhotoSource = {
+          appendAndSelectPhoto({
             id: `tether_${cap.capture_id}`,
             name: cap.filename,
             origin: "home_folder",
@@ -225,14 +483,13 @@ export const App: React.FC = () => {
             remoteBeforeUrl: null,
             sizeBytes: cap.size_bytes,
             isRaw: cap.is_raw,
-          };
-          appendAndSelectPhoto(incoming);
+          });
           setLiveMonitorOpen(false);
           setComputeSource("home_rig");
           setStatusMessage(`联机新拍：${cap.filename}`);
         }
       } catch {
-        // Ignore malformed websocket heartbeat payloads.
+        // Ignore malformed websocket payloads.
       }
     };
 
@@ -290,32 +547,71 @@ export const App: React.FC = () => {
     };
   }, [liveMonitorOpen, computeSource, homeRig, photo?.remotePath, recipe, strengths, backendPreset]);
 
-  const handleLocalFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
+  /** Unified local file importer handling both standard JPEG/PNG and offline camera RAW (.ARW/.CR3/.NEF/.DNG). */
+  const ingestLocalFile = useCallback(
+    async (file: File, origin: "phone_local" | "camera_watch") => {
+      const raw = isRawFilename(file.name);
+      if (raw) {
+        setStatusMessage(`正在离线解析 RAW 原片：${file.name}…`);
+        const decoded = await loadLocalRawPreviewUrl(file, file.name);
+        appendAndSelectPhoto({
+          id: `${origin}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: file.name,
+          origin,
+          localPreviewUrl: decoded.previewUrl,
+          localFile: file,
+          remotePath: null,
+          remoteAfterUrl: null,
+          remoteBeforeUrl: null,
+          sizeBytes: file.size,
+          isRaw: true,
+          rawExif: decoded.exif,
+        });
+        setLiveMonitorOpen(false);
+        setComputeSource("offline_local");
+        setStatusMessage(
+          origin === "camera_watch"
+            ? `相机自动导入 RAW：${file.name}`
+            : `已离线直开 RAW 原片：${file.name}`,
+        );
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(file);
+      appendAndSelectPhoto({
+        id: `${origin}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        origin,
+        localPreviewUrl: objectUrl,
+        localFile: file,
+        remotePath: null,
+        remoteAfterUrl: null,
+        remoteBeforeUrl: null,
+        sizeBytes: file.size,
+        isRaw: false,
+      });
+      setLiveMonitorOpen(false);
+      setComputeSource("offline_local");
+      setStatusMessage(
+        origin === "camera_watch"
+          ? `相机自动导入：${file.name}`
+          : "端侧 WebGL2 离线暗房已就绪",
+      );
+    },
+    [appendAndSelectPhoto],
+  );
+
+  const handleLocalFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? []);
-    if (picked.length === 0) return;
-    const now = Date.now();
-    const batch: MobilePhotoSource[] = picked.map((file, idx) => ({
-      id: `local_${now}_${idx}`,
-      name: file.name,
-      origin: "phone_local",
-      localPreviewUrl: URL.createObjectURL(file),
-      localFile: file,
-      remotePath: null,
-      remoteAfterUrl: null,
-      remoteBeforeUrl: null,
-      sizeBytes: file.size,
-      isRaw: false,
-    }));
-    setPhotos((prev) => [...prev.slice(-39 + batch.length), ...batch]);
-    setActivePhotoId(batch[batch.length - 1].id);
-    setLiveMonitorOpen(false);
-    setComputeSource("offline_local");
-    setStatusMessage(
-      batch.length > 1
-        ? `已导入 ${batch.length} 张照片（端侧 WebGL2 实时调色）`
-        : "端侧 WebGL2 离线暗房已就绪",
-    );
     e.target.value = "";
+    if (picked.length === 0) return;
+    for (const file of picked) {
+      try {
+        await ingestLocalFile(file, "phone_local");
+      } catch (err) {
+        setStatusMessage(err instanceof Error ? err.message : `读取 ${file.name} 失败`);
+      }
+    }
   };
 
   const handleLoadSamplePortrait = () => {
@@ -340,7 +636,7 @@ export const App: React.FC = () => {
     appendAndSelectPhoto({
       id: `live_${Date.now()}`,
       name,
-      origin: "phone_local",
+      origin: "live_capture",
       localPreviewUrl: dataUrl,
       localFile: null,
       remotePath: null,
@@ -348,7 +644,161 @@ export const App: React.FC = () => {
       remoteBeforeUrl: null,
     });
     setComputeSource("offline_local");
-    setStatusMessage(`已定格抓拍 ${name} 至胶片条`);
+    setStatusMessage(`已定格抓拍 ${name} 至当前项目`);
+  };
+
+  const handleCreateProject = async (name: string, autoPresetId: string | null) => {
+    const created = await mobileProjectStore.createProject(name, autoPresetId);
+    const all = await mobileProjectStore.listProjects();
+    setProjects(all);
+    setActiveProject(created);
+    setPhotos([]);
+    setActivePhotoId(null);
+    if (autoPresetId) {
+      const preset = presets.find((p) => p.id === autoPresetId);
+      if (preset) applyPreset(preset);
+    } else {
+      setRecipe(createDefaultColorRecipe());
+      setStrengths(createDefaultPortraitStrengths());
+      setActivePresetId(null);
+    }
+    setStatusMessage(`已新建并切换项目「${created.name}」`);
+  };
+
+  const handleSwitchProject = async (projectId: string) => {
+    const all = await mobileProjectStore.listProjects();
+    const target = all.find((p) => p.id === projectId);
+    if (!target) return;
+    mobileProjectStore.saveActiveProjectId(target.id);
+    setActiveProject(target);
+    const loaded = (await mobileProjectStore.loadProjectPhotos(target.id)).map(recordToPhotoSource);
+    setPhotos(loaded);
+    if (loaded.length > 0) {
+      selectPhotoForEditing(loaded[loaded.length - 1]);
+    } else {
+      setActivePhotoId(null);
+    }
+    setStatusMessage(`已切换至项目「${target.name}」`);
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    await mobileProjectStore.deleteProject(projectId);
+    const { active, all } = await mobileProjectStore.ensureActiveProject();
+    setProjects(all);
+    setActiveProject(active);
+    const loaded = (await mobileProjectStore.loadProjectPhotos(active.id)).map(recordToPhotoSource);
+    setPhotos(loaded);
+    setActivePhotoId(loaded[loaded.length - 1]?.id ?? null);
+    setStatusMessage(`已删除旧项目，当前为「${active.name}」`);
+  };
+
+  const handleUpdateAutoPreset = async (presetId: string | null) => {
+    if (!activeProject) return;
+    const updated = await mobileProjectStore.updateProjectMeta(activeProject.id, {
+      autoPresetId: presetId,
+    });
+    setActiveProject(updated);
+    setProjects(await mobileProjectStore.listProjects());
+  };
+
+  const handleSyncRecipeToAll = async () => {
+    if (!activeProject) return;
+    await mobileProjectStore.syncRecipeToAllProjectPhotos(
+      activeProject.id,
+      recipe,
+      strengths,
+      activePresetId,
+      backendPreset,
+    );
+    setPhotos((prev) =>
+      prev.map((item) => ({
+        ...item,
+        recipe,
+        strengths,
+        presetId: activePresetId,
+        backendPreset,
+      })),
+    );
+    setStatusMessage(`已将当前调色同步至「${activeProject.name}」全部照片`);
+  };
+
+  const handleStopLocalWatch = useCallback(() => {
+    localImporterRef.current?.stop();
+    setWatchStatus(INITIAL_WATCH_STATUS);
+    setStatusMessage("已停止本地相机自动导图");
+  }, []);
+
+  const handleStartPickerWatch = async (importLatest3: boolean) => {
+    const dirHandle = await pickCameraDirectoryHandle();
+    localImporterRef.current?.stop();
+    const importer = new LocalCameraAutoImporter();
+    localImporterRef.current = importer;
+
+    setWatchStatus({
+      active: true,
+      mode: "directory_picker",
+      label: dirHandle.name,
+      importedCount: 0,
+      lastError: null,
+    });
+
+    await importer.startDirectoryHandleWatch(
+      dirHandle,
+      {
+        onNewFile: async (file) => {
+          await ingestLocalFile(file, "camera_watch");
+          setWatchStatus((prev) => ({
+            ...prev,
+            importedCount: prev.importedCount + 1,
+            lastError: null,
+          }));
+        },
+        onError: (msg) => {
+          setWatchStatus((prev) => ({ ...prev, lastError: msg }));
+        },
+      },
+      { importLatestCount: importLatest3 ? 3 : 0, pollMs: 1200 },
+    );
+    setStatusMessage(`自动导图已开启：正在监听「${dirHandle.name}」`);
+  };
+
+  const handleStartNativePathWatch = async (folderPath: string, importLatest3: boolean) => {
+    localImporterRef.current?.stop();
+    const importer = new LocalCameraAutoImporter();
+    localImporterRef.current = importer;
+
+    if (activeProject) {
+      await mobileProjectStore.updateProjectMeta(activeProject.id, {
+        watchFolderHint: folderPath,
+      });
+    }
+
+    setWatchStatus({
+      active: true,
+      mode: "tauri_native",
+      label: folderPath,
+      importedCount: 0,
+      lastError: null,
+    });
+
+    await importer.startNativePathWatch(
+      folderPath,
+      {
+        onNewFile: async (file) => {
+          await ingestLocalFile(file, "camera_watch");
+          setWatchStatus((prev) => ({
+            ...prev,
+            importedCount: prev.importedCount + 1,
+            lastError: null,
+          }));
+        },
+        onError: (msg) => {
+          setWatchStatus((prev) => ({ ...prev, lastError: msg }));
+        },
+      },
+      { importLatestCount: importLatest3 ? 3 : 0, pollMs: 1200 },
+    );
+    setStatusMessage(`原生自动导图已开启：${folderPath}`);
   };
 
   const handleXmpPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -435,7 +885,7 @@ export const App: React.FC = () => {
 
   const handleUploadCurrentPhoto = async () => {
     if (!homeRig.connected || !photo?.localFile) {
-      throw new Error("请先连接家庭电脑并在相册选择本地照片。");
+      throw new Error("请先连接家庭电脑并在相册选择本地照片（含 .ARW 原片）。");
     }
     const uploaded = await uploadMobilePhotoToHomeRig(homeRig, photo.localFile);
     setPhotos((prev) =>
@@ -445,7 +895,7 @@ export const App: React.FC = () => {
     );
     setLiveMonitorOpen(false);
     setComputeSource("home_rig");
-    setStatusMessage(`原图已送达家里电脑：${uploaded.filename}`);
+    setStatusMessage(`原片已送达家里电脑：${uploaded.filename}`);
   };
 
   const handleBrowseHomeFolder = async (folder: string): Promise<RemoteFolderImage[]> => {
@@ -475,7 +925,7 @@ export const App: React.FC = () => {
     const session = await startHomeTetherSession(homeRig, watchDir, false);
     setActiveTether(session);
     setComputeSource("home_rig");
-    setStatusMessage(`热目录跟拍已开启：${session.watch_dir}`);
+    setStatusMessage(`电脑热目录跟拍已开启：${session.watch_dir}`);
   };
 
   const handleStopRemoteTether = async () => {
@@ -483,7 +933,7 @@ export const App: React.FC = () => {
     await stopHomeTetherSession(homeRig, activeTether.session_id);
     tetherWsRef.current?.close();
     setActiveTether(null);
-    setStatusMessage("已停止相机热目录跟拍");
+    setStatusMessage("已停止电脑热目录跟拍");
   };
 
   const handleRequestHomeRigMode = () => {
@@ -539,14 +989,15 @@ export const App: React.FC = () => {
     }
   };
 
-  const showFilmstrip = photos.length > 1 || Boolean(activeTether);
+  const isAnyWatchActive = watchStatus.active || Boolean(activeTether);
+  const showFilmstrip = photos.length > 1 || isAnyWatchActive;
 
   return (
     <div className="pc-mobile-shell">
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept={MOBILE_FILE_ACCEPT}
         multiple
         className="pc-hidden-input"
         onChange={handleLocalFilePicked}
@@ -561,13 +1012,22 @@ export const App: React.FC = () => {
 
       {/* Safe-area Top Bar */}
       <header className="pc-topbar">
-        <div className="pc-brand">
-          <span className="pc-brand-mark" />
-          <div>
-            <strong>Portrait Craft</strong>
-            <span>Mobile Darkroom</span>
+        <button
+          type="button"
+          className="pc-project-pill"
+          onClick={() => setProjectSheetOpen(true)}
+          title="切换/新建拍摄项目或开启相机自动导图"
+        >
+          <FolderOpen size={15} />
+          <div className="pc-project-pill-text">
+            <strong>{activeProject?.name ?? "默认拍摄项目"}</strong>
+            <span>
+              {photos.length} 张{watchStatus.active ? " · 自动导图中" : ""}
+            </span>
           </div>
-        </div>
+          {isAnyWatchActive && <span className="pc-watch-dot" />}
+          <ChevronDown size={14} />
+        </button>
 
         <div className="pc-top-actions">
           <button
@@ -583,8 +1043,8 @@ export const App: React.FC = () => {
             type="button"
             className="pc-icon-btn"
             onClick={() => fileInputRef.current?.click()}
-            title="打开手机相册（支持多选）"
-            aria-label="打开手机相册"
+            title="打开照片或相机 RAW 原片 (.ARW/.CR3/.NEF/.DNG)"
+            aria-label="打开照片或 RAW 原片"
           >
             <ImagePlus size={18} />
           </button>
@@ -643,14 +1103,19 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* Horizontal Filmstrip when multiple shots or live tether active */}
+        {/* Horizontal Filmstrip when multiple shots or auto-import active */}
         {showFilmstrip && (
-          <div className="pc-filmstrip" aria-label="跟拍胶片条">
-            {activeTether && (
-              <span className="pc-filmstrip-tether" title={activeTether.watch_dir}>
+          <div className="pc-filmstrip" aria-label="项目跟拍胶片条">
+            {isAnyWatchActive && (
+              <button
+                type="button"
+                className="pc-filmstrip-tether"
+                onClick={() => setProjectSheetOpen(true)}
+                title="点击查看自动导图监听状态"
+              >
                 <Radio size={12} />
-                <span>跟拍</span>
-              </span>
+                <span>{watchStatus.active ? "自动进图" : "电脑跟拍"}</span>
+              </button>
             )}
             {photos.map((item) => {
               const thumb = item.remoteAfterUrl || item.localPreviewUrl;
@@ -660,15 +1125,7 @@ export const App: React.FC = () => {
                   key={item.id}
                   type="button"
                   className={`pc-film-thumb ${isSelected ? "is-active" : ""}`}
-                  onClick={() => {
-                    setActivePhotoId(item.id);
-                    setLiveMonitorOpen(false);
-                    if (item.remotePath && homeRig.connected) {
-                      setComputeSource("home_rig");
-                    } else {
-                      setComputeSource("offline_local");
-                    }
-                  }}
+                  onClick={() => selectPhotoForEditing(item)}
                   title={item.name}
                 >
                   {thumb ? (
@@ -676,6 +1133,7 @@ export const App: React.FC = () => {
                   ) : (
                     <span className="pc-film-placeholder">{item.name.slice(0, 6)}</span>
                   )}
+                  {item.isRaw && <span className="pc-thumb-raw">RAW</span>}
                 </button>
               );
             })}
@@ -700,6 +1158,24 @@ export const App: React.FC = () => {
         computeSource={computeSource}
         homeRigConnected={homeRig.connected}
         onRequestHomeRigMode={handleRequestHomeRigMode}
+      />
+
+      {/* Shoot Projects & On-Device Camera Auto-Import Sheet */}
+      <MobileProjectSheet
+        open={projectSheetOpen}
+        onClose={() => setProjectSheetOpen(false)}
+        projects={projects}
+        activeProject={activeProject}
+        presets={presets}
+        watchStatus={watchStatus}
+        onCreateProject={handleCreateProject}
+        onSwitchProject={handleSwitchProject}
+        onDeleteProject={handleDeleteProject}
+        onUpdateAutoPreset={handleUpdateAutoPreset}
+        onSyncRecipeToAll={handleSyncRecipeToAll}
+        onStartPickerWatch={handleStartPickerWatch}
+        onStartNativePathWatch={handleStartNativePathWatch}
+        onStopLocalWatch={handleStopLocalWatch}
       />
 
       {/* Home Rig Pairing, Remote Library & Tether Sheet */}

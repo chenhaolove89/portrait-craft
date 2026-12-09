@@ -13,6 +13,7 @@ import {
   computeCanvasHistogramRgb,
   MobileWebglRenderer,
 } from "../services/mobileWebgl";
+import { formatRawExifBadge } from "../services/rawLocalDecoder";
 import type {
   HomeRigConnection,
   MobileColorRecipe,
@@ -183,7 +184,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
           <div className="pc-empty-actions">
             <button type="button" className="pc-btn pc-btn-primary" onClick={onPickLocalPhoto}>
               <ImagePlus size={18} />
-              <span>打开手机相册照片</span>
+              <span>打开照片 / 相机 RAW 原片 (.ARW)</span>
             </button>
             <button type="button" className="pc-btn pc-btn-secondary" onClick={onOpenHomeRigSheet}>
               <Server size={18} />
@@ -288,9 +289,12 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
       </div>
 
       <div className="pc-stage-caption">
-        <span className="pc-file-chip" title={photo.remotePath ?? photo.name}>
-          {photo.name}
-        </span>
+        <div className="pc-file-meta">
+          {photo.isRaw && <span className="pc-raw-badge">RAW</span>}
+          <span className="pc-file-chip" title={photo.remotePath ?? photo.name}>
+            {photo.isRaw && photo.rawExif ? formatRawExifBadge(photo.rawExif) : photo.name}
+          </span>
+        </div>
         <span className="pc-hint-text">
           {statusMessage || "长按画面随时对比原图"}
         </span>
