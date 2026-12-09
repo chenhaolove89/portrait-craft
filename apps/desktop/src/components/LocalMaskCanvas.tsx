@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { appendStrokePoint } from "../services/local";
 import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import {
+  appendInterpolatedStrokePoint,
+  compactStrokePressures,
+  resolvePointerDynamics,
+} from "../services/tabletBrush";
 import type {
   BrushSettings,
   BrushStroke,
@@ -17,6 +21,7 @@ interface LocalMaskCanvasProps {
   opacity?: number;
   maskColor?: string;
   brush: BrushSettings;
+  pressureSensitivity?: number;
   active: boolean;
   showMask: boolean;
   onStroke: (stroke: BrushStroke) => void;
@@ -29,6 +34,8 @@ interface Cursor {
   x: number;
   y: number;
   size: number;
+  isPen?: boolean;
+  pressure?: number;
 }
 
 function paintStroke(
@@ -45,31 +52,61 @@ function paintStroke(
     const framed = toFramedPoint(point, sourceSize, framing);
     return [framed[0] * size[0], framed[1] * size[1]];
   });
+  const baseAlpha = stroke.flow * opacity * 0.55;
   context.globalCompositeOperation = stroke.mode === "erase" ? "destination-out" : "source-over";
-  context.globalAlpha = stroke.flow * opacity * 0.55;
   context.strokeStyle = maskColor;
   context.fillStyle = maskColor;
   context.lineWidth = diameter;
   context.lineCap = "round";
   context.lineJoin = "round";
   context.filter = `blur(${Math.max(0.35, diameter * stroke.feather * 0.25)}px)`;
-  context.beginPath();
+
+  const pressures = stroke.pressures;
+  const hasPressure =
+    Array.isArray(pressures) &&
+    pressures.length === points.length &&
+    pressures.some((p) => p < 0.995);
+
+  if (!hasPressure) {
+    context.globalAlpha = baseAlpha;
+    context.beginPath();
+    if (points.length === 1) {
+      context.arc(points[0][0], points[0][1], diameter / 2, 0, Math.PI * 2);
+      context.fill();
+    } else {
+      context.moveTo(points[0][0], points[0][1]);
+      points.slice(1).forEach(([x, y]) => context.lineTo(x, y));
+      context.stroke();
+    }
+    return;
+  }
+
   if (points.length === 1) {
+    context.globalAlpha = baseAlpha * pressures[0];
+    context.beginPath();
     context.arc(points[0][0], points[0][1], diameter / 2, 0, Math.PI * 2);
     context.fill();
-  } else {
-    context.moveTo(points[0][0], points[0][1]);
-    points.slice(1).forEach(([x, y]) => context.lineTo(x, y));
+    return;
+  }
+
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const pAvg = 0.5 * (pressures[i] + pressures[i + 1]);
+    context.globalAlpha = Math.max(0.02, baseAlpha * pAvg);
+    context.beginPath();
+    context.moveTo(points[i][0], points[i][1]);
+    context.lineTo(points[i + 1][0], points[i + 1][1]);
     context.stroke();
   }
 }
 
 export function LocalMaskCanvas({
-  preview, framing, strokes, opacity = 1, maskColor = "#f0a15c", brush, active, showMask, onStroke,
+  preview, framing, strokes, opacity = 1, maskColor = "#f0a15c", brush,
+  pressureSensitivity = 0.85, active, showMask, onStroke,
   cloneSource, onPickSource, label = "Local mask painting canvas",
 }: LocalMaskCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<BrushStroke | null>(null);
+  const draftPressuresRef = useRef<number[]>([]);
   const [draft, setDraft] = useState<BrushStroke | null>(null);
   const [cursor, setCursor] = useState<Cursor | null>(null);
   const samplePosition = cloneSource ? toFramedPoint(cloneSource, preview.source_size, framing) : null;
@@ -122,23 +159,43 @@ export function LocalMaskCanvas({
       onPickSource(source);
       return;
     }
-    const pressure = event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 1;
-    const stroke: BrushStroke = { ...brush, flow: Math.max(0.01, brush.flow * pressure), points: [source] };
+    const dyn = resolvePointerDynamics(event, pressureSensitivity);
+    const pressures = [dyn.effectivePressure];
+    const compactP = compactStrokePressures(pressures, 1);
+    const stroke: BrushStroke = {
+      ...brush,
+      points: [source],
+      ...(compactP ? { pressures: compactP } : {}),
+    };
     draftRef.current = stroke;
+    draftPressuresRef.current = pressures;
     setDraft(stroke);
-    setCursor(nextCursor);
+    setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const pointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
     const { source, cursor: nextCursor } = locate(event);
-    setCursor(nextCursor);
+    const dyn = resolvePointerDynamics(event, pressureSensitivity);
+    setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
     const current = draftRef.current;
     if (!current) return;
     event.preventDefault();
-    const points = appendStrokePoint(current.points, source);
-    if (points === current.points) return;
-    const next = { ...current, points };
+    const appended = appendInterpolatedStrokePoint(
+      current.points,
+      draftPressuresRef.current,
+      source,
+      dyn.effectivePressure,
+      { radiusNorm: brush.size * 0.5, maxPoints: 1024 },
+    );
+    if (!appended.changed) return;
+    draftPressuresRef.current = appended.pressures;
+    const compactP = compactStrokePressures(appended.pressures, appended.points.length);
+    const next: BrushStroke = {
+      ...current,
+      points: appended.points,
+      ...(compactP ? { pressures: compactP } : {}),
+    };
     draftRef.current = next;
     setDraft(next);
   };
@@ -146,10 +203,23 @@ export function LocalMaskCanvas({
   const pointerUp = (event: PointerEvent<HTMLCanvasElement>) => {
     const draft = draftRef.current;
     if (!draft) return;
-    // Pointerup may carry the final sub-threshold movement; never lose the stroke's end.
-    const stroke = { ...draft, points: appendStrokePoint(draft.points, locate(event).source, true) };
+    const dyn = resolvePointerDynamics(event, pressureSensitivity);
+    const appended = appendInterpolatedStrokePoint(
+      draft.points,
+      draftPressuresRef.current,
+      locate(event).source,
+      dyn.effectivePressure,
+      { radiusNorm: brush.size * 0.5, maxPoints: 1024, force: true },
+    );
+    const compactP = compactStrokePressures(appended.pressures, appended.points.length);
+    const stroke: BrushStroke = {
+      ...draft,
+      points: appended.points,
+      ...(compactP ? { pressures: compactP } : {}),
+    };
     if (active) onStroke(stroke);
     draftRef.current = null;
+    draftPressuresRef.current = [];
     setDraft(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
@@ -158,6 +228,7 @@ export function LocalMaskCanvas({
 
   const cancel = () => {
     draftRef.current = null;
+    draftPressuresRef.current = [];
     setDraft(null);
     setCursor(null);
   };

@@ -20,6 +20,7 @@ import {
   ScanFace,
   ShieldCheck,
   SplitSquareHorizontal,
+  Sun,
   WandSparkles,
   Waves,
   X,
@@ -53,6 +54,7 @@ import type {
   LocalAdjustment,
   ManualLiquifyStroke,
   PreviewCropRect,
+  RelightSettings,
   SourcePoint,
   WorkbenchRecipe,
 } from "../types/api";
@@ -66,6 +68,7 @@ import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalGradientOverlay } from "./LocalGradientOverlay";
 import { LocalMaskCanvas } from "./LocalMaskCanvas";
 import type { LocalEditorState } from "./LocalBrushControls";
+import { RelightGizmoOverlay } from "./RelightGizmoOverlay";
 import { WebglDarkroomCanvas } from "./WebglDarkroomCanvas";
 
 interface CenterViewportProps {
@@ -123,6 +126,9 @@ interface CenterViewportProps {
   referencePath?: string | null;
   onChangeReferencePath?: (path: string | null) => void;
   onPickRangeColor?: (rgb: [number, number, number]) => void;
+  relightGizmoVisible?: boolean;
+  onToggleRelightGizmo?: (visible: boolean) => void;
+  onUpdateRelight?: (next: RelightSettings, commit: boolean, label: string) => void;
   onNotice?: (message: string) => void;
 }
 
@@ -188,6 +194,9 @@ export function CenterViewport({
   referencePath = null,
   onChangeReferencePath,
   onPickRangeColor,
+  relightGizmoVisible = false,
+  onToggleRelightGizmo,
+  onUpdateRelight,
   onNotice,
 }: CenterViewportProps) {
   const [view, setView] = useState<(typeof VIEWS)[number][0] | "before">("after");
@@ -283,6 +292,21 @@ export function CenterViewport({
   const repairCount = mask
     ? (recipe.adjustments.mask_corrections[mask]?.length ?? 0)
     : recipe.adjustments.repairs.length;
+  const relightSettings = recipe.adjustments.relight;
+  const relightGizmoActive = Boolean(
+    relightGizmoVisible &&
+    onUpdateRelight &&
+    relightSettings &&
+    relightSettings.preset !== "none" &&
+    !cropActive &&
+    !eyedropperActive &&
+    !colorRangePickerActive &&
+    !liquifyActive &&
+    !dodgeBurnActive &&
+    !freqSepActive &&
+    !repairActive &&
+    !localActive,
+  );
   const canRepair = repairActive && repairCount < 64 &&
     (!mask || mask === "protect" || !!basePreview?.faces) &&
     (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
@@ -534,13 +558,31 @@ export function CenterViewport({
       ]
     : undefined;
   const semanticMaskSrc = fitPreview?.semantic_mask ?? editPreview?.semantic_mask ?? null;
+  const activeLocalMaskSrc =
+    basePreview?.local_mask && basePreview.local_mask_layer_id
+      ? basePreview.local_mask
+      : null;
+  const activeLocalMaskLayerId =
+    basePreview?.local_mask && basePreview.local_mask_layer_id
+      ? basePreview.local_mask_layer_id
+      : null;
   const gpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
         disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
         hasSemanticMask: Boolean(semanticMaskSrc),
+        hasLocalMask: Boolean(activeLocalMaskSrc),
+        localMaskLayerId: activeLocalMaskLayerId,
       }),
-    [cropActive, freqSepState?.soloView, recipe, renderedRecipe, semanticMaskSrc],
+    [
+      activeLocalMaskLayerId,
+      activeLocalMaskSrc,
+      cropActive,
+      freqSepState?.soloView,
+      recipe,
+      renderedRecipe,
+      semanticMaskSrc,
+    ],
   );
 
   function updateWipeFromClientX(clientX: number) {
@@ -702,7 +744,9 @@ export function CenterViewport({
           <WebglDarkroomCanvas
             baseSrc={baseSrc}
             semanticMaskSrc={semanticMaskSrc}
+            localMaskSrc={activeLocalMaskSrc}
             delta={gpuDelta}
+            refSize={framedSize}
             className="viewer-photo viewer-webgl-layer"
             onActiveChange={setGpuLiveActive}
           />
@@ -720,8 +764,10 @@ export function CenterViewport({
               <WebglDarkroomCanvas
                 baseSrc={roiSrc}
                 semanticMaskSrc={semanticMaskSrc}
+                localMaskSrc={activeLocalMaskSrc}
                 delta={gpuDelta}
                 uvRect={roiUvRect}
+                refSize={framedSize}
                 className="viewer-roi-layer viewer-roi-webgl-layer"
                 style={roiOverlayStyle}
               />
@@ -1061,6 +1107,11 @@ export function CenterViewport({
                         maskColor={tool === "protect" ? "#48d48a" : "#ee6c5c"}
                         opacity={repairActive ? 1 : localLayer?.opacity}
                         brush={repairActive ? repairEditor.brush : localEditorState.brush}
+                        pressureSensitivity={
+                          repairActive
+                            ? repairEditor.pressureSensitivity
+                            : localEditorState.pressureSensitivity
+                        }
                         active={resolveBrushCanvasActive({
                           panKeyActive: effectivePanActive,
                           isPanning,
@@ -1085,7 +1136,16 @@ export function CenterViewport({
                         }}
                       />
                     )}
-                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && basePreview.face_regions.map((region) => (
+                    {relightGizmoActive && relightSettings && onUpdateRelight && (
+                      <RelightGizmoOverlay
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        relight={relightSettings}
+                        suspended={effectivePanActive || isPanning}
+                        onUpdateRelight={onUpdateRelight}
+                      />
+                    )}
+                    {showFaceOverlay && !localActive && !repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !relightGizmoActive && basePreview.face_regions.map((region) => (
                       <div
                         key={region.face_index}
                         className={`face-box-overlay ${selectedFace === region.face_index ? "active" : ""} ${selectedFace !== null && selectedFace !== region.face_index ? "is-dimmed" : ""}`}
@@ -1462,6 +1522,22 @@ export function CenterViewport({
                   >
                     <Pipette size={14} aria-hidden="true" />
                   </button>
+                  {onToggleRelightGizmo && (
+                    <button
+                      type="button"
+                      className={`pill-btn pill-icon-btn ${relightGizmoActive ? "accent-active" : ""}`}
+                      aria-pressed={relightGizmoActive}
+                      disabled={!basePreview}
+                      title="3D 虚拟影棚双光源画布追光手柄"
+                      aria-label="3D 追光手柄"
+                      onClick={() => {
+                        setPanToolLocked(false);
+                        onToggleRelightGizmo(!relightGizmoActive);
+                      }}
+                    >
+                      <Sun size={14} aria-hidden="true" />
+                    </button>
+                  )}
                 </>
               )}
               {onToggleClippingWarning && (

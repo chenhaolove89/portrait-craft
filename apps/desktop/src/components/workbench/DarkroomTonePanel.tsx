@@ -74,6 +74,8 @@ export interface DarkroomTonePanelProps {
   inputPath?: string;
   onNotice?: (message: string) => void;
   acceleration: AccelerationStatus | null;
+  relightGizmoVisible?: boolean;
+  onToggleRelightGizmo?: (visible: boolean) => void;
   onOpenModelCenter?: () => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   updateColor: (partial: Partial<ColorAdjustments>, label?: string) => void;
@@ -94,6 +96,8 @@ export function DarkroomTonePanel({
   inputPath,
   onNotice,
   acceleration,
+  relightGizmoVisible = false,
+  onToggleRelightGizmo,
   onOpenModelCenter,
   onChange,
   updateColor,
@@ -795,6 +799,8 @@ export function DarkroomTonePanel({
           <DarkroomAiEnhancePanels
             recipe={recipe}
             acceleration={acceleration}
+            relightGizmoVisible={relightGizmoVisible}
+            onToggleRelightGizmo={onToggleRelightGizmo}
             onOpenModelCenter={onOpenModelCenter}
             onChange={onChange}
           />

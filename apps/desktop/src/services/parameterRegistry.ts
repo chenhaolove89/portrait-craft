@@ -15,6 +15,7 @@ import type {
   RestoreMode,
   RetouchStrengths,
   SubjectRoleOverride,
+  VirtualLightSource,
 } from "../types/api";
 
 export type NumericFaceField = {
@@ -228,7 +229,51 @@ export const RELIGHT_PRESETS: ReadonlyArray<{ id: RelightPreset; label: string; 
   { id: "top_rim", label: "顶逆轮廓", hint: "发丝与肩线顶部轮廓光" },
   { id: "warm_sunset", label: "暖金夕阳", hint: "侧逆暖金日落光效与微暖色温" },
   { id: "soft_fill", label: "柔和补面", hint: "逆光人像低频阴影柔和补光" },
+  { id: "custom", label: "3D 双灯追光", hint: "在画布自由拖拽 3D 主光与轮廓/辅光，支持色光片与聚光锥角" },
 ];
+
+export const RELIGHT_GEL_SWATCHES: ReadonlyArray<{ label: string; color: string | null; preview: string }> = [
+  { label: "自然白光", color: null, preview: "#F8FAFC" },
+  { label: "暖金夕阳", color: "#FFB36B", preview: "#FFB36B" },
+  { label: "复古钨丝", color: "#FFD29D", preview: "#FFD29D" },
+  { label: "影棚冰蓝", color: "#79C2FF", preview: "#79C2FF" },
+  { label: "青调轮廓", color: "#5EEAD4", preview: "#5EEAD4" },
+  { label: "氛围霓虹粉", color: "#FF85B3", preview: "#FF85B3" },
+];
+
+export function presetVirtualLights(preset: RelightPreset): {
+  key: VirtualLightSource;
+  rim: VirtualLightSource;
+} {
+  if (preset === "studio_right") {
+    return {
+      key: { enabled: true, x: 0.82, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, warmth: 4, tint: 0, color_hex: null },
+      rim: { enabled: true, x: 0.16, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, warmth: -8, tint: 0, color_hex: null },
+    };
+  }
+  if (preset === "top_rim") {
+    return {
+      key: { enabled: true, x: 0.50, y: 0.10, z: 0.54, intensity: 42, cone_angle: 74, falloff: 48, warmth: 4, tint: 0, color_hex: null },
+      rim: { enabled: true, x: 0.50, y: 0.05, z: 0.18, intensity: 74, cone_angle: 56, falloff: 40, warmth: 8, tint: 0, color_hex: null },
+    };
+  }
+  if (preset === "warm_sunset") {
+    return {
+      key: { enabled: true, x: 0.86, y: 0.24, z: 0.50, intensity: 72, cone_angle: 70, falloff: 38, warmth: 58, tint: 0, color_hex: "#FFB36B" },
+      rim: { enabled: true, x: 0.18, y: 0.22, z: 0.24, intensity: 48, cone_angle: 62, falloff: 45, warmth: 32, tint: 0, color_hex: "#FFD29D" },
+    };
+  }
+  if (preset === "soft_fill") {
+    return {
+      key: { enabled: true, x: 0.50, y: 0.38, z: 1.10, intensity: 52, cone_angle: 96, falloff: 20, warmth: 6, tint: 0, color_hex: null },
+      rim: { enabled: false, x: 0.82, y: 0.26, z: 0.30, intensity: 20, cone_angle: 65, falloff: 50, warmth: 0, tint: 0, color_hex: null },
+    };
+  }
+  return {
+    key: { enabled: true, x: 0.18, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, warmth: 4, tint: 0, color_hex: null },
+    rim: { enabled: true, x: 0.84, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, warmth: -8, tint: 0, color_hex: null },
+  };
+}
 
 export const RESTORE_MODES: ReadonlyArray<{ id: RestoreMode; label: string }> = [
   { id: "off", label: "关闭" },

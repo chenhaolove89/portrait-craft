@@ -27,7 +27,7 @@ from portrait_craft.core.edit_settings import (
     FrequencySeparationSettings,
 )
 from portrait_craft.core.precision import FloatRGB
-from portrait_craft.retouch.brush import Bounds
+from portrait_craft.retouch.brush import Bounds, rasterize_pressure_path
 from portrait_craft.retouch.face import RGBImage
 
 FloatMask = NDArray[np.float32]
@@ -177,6 +177,7 @@ def _rasterize_stroke_full(
     radius_norm: float,
     feather: float,
     size: tuple[int, int],
+    pressures: list[float] | None = None,
 ) -> tuple[Bounds, FloatMask] | None:
     width, height = size
     full_bounds = _stroke_bounds_radius(
@@ -190,25 +191,12 @@ def _rasterize_stroke_full(
         (round(x * (width - 1)) - left, round(y * (height - 1)) - top)
         for x, y in points_norm
     ]
-    canvas = np.zeros((bottom - top, right - left), dtype=np.float32)
-    if len(points) == 1:
-        cv2.circle(
-            canvas,
-            points[0],
-            max(1, round(radius)),
-            1.0,
-            thickness=-1,
-            lineType=cv2.LINE_AA,
-        )
-    else:
-        cv2.polylines(
-            canvas,
-            [np.asarray(points, dtype=np.int32)],
-            False,
-            1.0,
-            thickness=max(1, round(radius * 2.0)),
-            lineType=cv2.LINE_AA,
-        )
+    canvas = rasterize_pressure_path(
+        points,
+        (bottom - top, right - left),
+        radius,
+        pressures=pressures,
+    )
     if feather > 0.0:
         canvas = cv2.GaussianBlur(
             canvas,
@@ -224,9 +212,10 @@ def _rasterize_stroke_region(
     feather: float,
     size: tuple[int, int],
     region: Bounds,
+    pressures: list[float] | None = None,
 ) -> tuple[Bounds, FloatMask] | None:
     """Rasterize full unclipped feather context then slice to region for ROI parity."""
-    raster = _rasterize_stroke_full(points_norm, radius_norm, feather, size)
+    raster = _rasterize_stroke_full(points_norm, radius_norm, feather, size, pressures=pressures)
     if raster is None:
         return None
     (left, top, right, bottom), canvas = raster
@@ -531,7 +520,12 @@ def apply_low_freq_strokes(
         brush_radius = max(0.75, stroke.radius * short_edge)
         if stroke.mode == "low_sample_paint":
             raster = _rasterize_stroke_region(
-                stroke.points, stroke.radius, stroke.feather, (src_w, src_h), region,
+                stroke.points,
+                stroke.radius,
+                stroke.feather,
+                (src_w, src_h),
+                region,
+                pressures=stroke.pressures,
             )
             if raster is None:
                 continue
@@ -553,7 +547,11 @@ def apply_low_freq_strokes(
 
         # mode == "mixer_smooth"
         full_raster = _rasterize_stroke_full(
-            stroke.points, stroke.radius, stroke.feather, (src_w, src_h),
+            stroke.points,
+            stroke.radius,
+            stroke.feather,
+            (src_w, src_h),
+            pressures=stroke.pressures,
         )
         if full_raster is None:
             continue
@@ -651,7 +649,12 @@ def apply_high_freq_strokes(
         brush_radius = max(0.75, stroke.radius * short_edge)
         if stroke.mode == "high_clone":
             raster = _rasterize_stroke_region(
-                stroke.points, stroke.radius, stroke.feather, (src_w, src_h), region,
+                stroke.points,
+                stroke.radius,
+                stroke.feather,
+                (src_w, src_h),
+                region,
+                pressures=stroke.pressures,
             )
             if raster is None:
                 continue
@@ -670,7 +673,11 @@ def apply_high_freq_strokes(
 
         # mode == "high_heal"
         full_raster = _rasterize_stroke_full(
-            stroke.points, stroke.radius, stroke.feather, (src_w, src_h),
+            stroke.points,
+            stroke.radius,
+            stroke.feather,
+            (src_w, src_h),
+            pressures=stroke.pressures,
         )
         if full_raster is None:
             continue

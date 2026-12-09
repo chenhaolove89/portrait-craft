@@ -3,12 +3,14 @@
 Uses 3D surface normals (neural MoGe-2 / Meta Sapiens ONNX when installed, seamlessly falling back
 to Depth Anything V2 gradient normals or anatomical portrait convexity) plus BiRefNet / subject
 mattes to compute a strictly low-frequency illumination ratio field and gentle color-temperature
-shift. High-frequency skin pores, eyelashes, iris catchlights, jewelry, and fabric prints come
-100% untouched from the native 4K/8K source image.
+or dual color-gel shift. Supports both the 5 classic studio presets and interactive dual 3D
+virtual studio lights (Key Light + Rim/Fill Light). High-frequency skin pores, eyelashes, iris
+catchlights, jewelry, and fabric prints come 100% untouched from the native 4K/8K source image.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -16,7 +18,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from portrait_craft.core.edit_settings import RelightSettings
+from portrait_craft.core.edit_settings import RelightSettings, VirtualLightSource
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.tonal_math import lab_to_rgb_float, rgb_to_lab_float, smoothstep
 
@@ -131,10 +133,75 @@ _LIGHT_RIGS: dict[str, _LightRig] = {
 }
 
 
+def preset_virtual_lights(preset: str) -> tuple[VirtualLightSource, VirtualLightSource]:
+    """Return canonical 3D (key_light, rim_light) coordinates for each classic studio preset."""
+    if preset == "studio_right":
+        return (
+            VirtualLightSource(enabled=True, x=0.82, y=0.28, z=0.62, intensity=65.0, cone_angle=68.0, falloff=42.0, warmth=4.0),
+            VirtualLightSource(enabled=True, x=0.16, y=0.34, z=0.26, intensity=24.0, cone_angle=58.0, falloff=52.0, warmth=-8.0),
+        )
+    if preset == "top_rim":
+        return (
+            VirtualLightSource(enabled=True, x=0.50, y=0.10, z=0.54, intensity=42.0, cone_angle=74.0, falloff=48.0, warmth=4.0),
+            VirtualLightSource(enabled=True, x=0.50, y=0.05, z=0.18, intensity=74.0, cone_angle=56.0, falloff=40.0, warmth=8.0),
+        )
+    if preset == "warm_sunset":
+        return (
+            VirtualLightSource(enabled=True, x=0.86, y=0.24, z=0.50, intensity=72.0, cone_angle=70.0, falloff=38.0, warmth=58.0, color_hex="#FFB36B"),
+            VirtualLightSource(enabled=True, x=0.18, y=0.22, z=0.24, intensity=48.0, cone_angle=62.0, falloff=45.0, warmth=32.0, color_hex="#FFD29D"),
+        )
+    if preset == "soft_fill":
+        return (
+            VirtualLightSource(enabled=True, x=0.50, y=0.38, z=1.10, intensity=52.0, cone_angle=96.0, falloff=20.0, warmth=6.0),
+            VirtualLightSource(enabled=False, x=0.82, y=0.26, z=0.30, intensity=20.0, cone_angle=65.0, falloff=50.0, warmth=0.0),
+        )
+    # Default & studio_left
+    return (
+        VirtualLightSource(enabled=True, x=0.18, y=0.28, z=0.62, intensity=65.0, cone_angle=68.0, falloff=42.0, warmth=4.0),
+        VirtualLightSource(enabled=True, x=0.84, y=0.34, z=0.26, intensity=24.0, cone_angle=58.0, falloff=52.0, warmth=-8.0),
+    )
+
+
+def _uses_dual_3d_lights(settings: RelightSettings) -> bool:
+    return (
+        settings.preset == "custom"
+        or settings.key_light is not None
+        or settings.rim_light is not None
+    )
+
+
 def relight_is_active(settings: RelightSettings) -> bool:
-    return settings.preset != "none" and (
+    if settings.preset == "none":
+        return False
+    if _uses_dual_3d_lights(settings):
+        default_key, default_rim = preset_virtual_lights(settings.preset)
+        key = settings.key_light if settings.key_light is not None else default_key
+        rim = settings.rim_light if settings.rim_light is not None else default_rim
+        any_light_on = (key.enabled and key.intensity > 1e-3) or (rim.enabled and rim.intensity > 1e-3)
+        if settings.strength > 1e-3 and any_light_on:
+            return True
+        return settings.shadow_lift > 1e-3 or abs(settings.warmth) > 1e-3
+    return (
         settings.strength > 1e-3 or settings.shadow_lift > 1e-3 or abs(settings.warmth) > 1e-3
     )
+
+
+def _hex_to_lab_chroma(color_hex: str | None) -> tuple[float, float]:
+    """Convert an optional `#RRGGBB` studio gel color to subtle CIE Lab (a*, b*) chroma vector."""
+    if not color_hex or len(color_hex) != 7 or not color_hex.startswith("#"):
+        return 0.0, 0.0
+    try:
+        r = int(color_hex[1:3], 16) / 255.0
+        g = int(color_hex[3:5], 16) / 255.0
+        b = int(color_hex[5:7], 16) / 255.0
+    except ValueError:
+        return 0.0, 0.0
+    # Pure white / near-neutral gray gels contribute zero hue bias
+    if max(r, g, b) - min(r, g, b) < 0.03:
+        return 0.0, 0.0
+    sample = np.array([[[r, g, b]]], dtype=np.float32)
+    lab = rgb_to_lab_float(sample)[0, 0]
+    return float(np.clip(lab[1], -55.0, 55.0)), float(np.clip(lab[2], -55.0, 55.0))
 
 
 def estimate_normals_from_depth(
@@ -178,7 +245,6 @@ def _fallback_portrait_normals(
     xx = np.broadcast_to(xs[None, :], (height, width))
     yy = np.broadcast_to(ys[:, None], (height, width))
 
-    # Gentle studio hemisphere centered around subject or image center
     cx, cy = 0.5, 0.45
     if face_boxes:
         bx0, by0, bx1, by1 = face_boxes[0]
@@ -218,7 +284,6 @@ def _blend_anatomical_face_normals(
     for bx0, by0, bx1, by1 in face_boxes:
         fw = max(1, bx1 - bx0)
         fh = max(1, by1 - by0)
-        # Local ROI overlap
         lx0, ly0 = max(0, bx0 - ox), max(0, by0 - oy)
         lx1, ly1 = min(w, bx1 - ox), min(h, by1 - oy)
         if lx1 <= lx0 or ly1 <= ly0:
@@ -243,6 +308,111 @@ def _blend_anatomical_face_normals(
     return out
 
 
+def _evaluate_virtual_light(
+    light: VirtualLightSource,
+    role: str,
+    *,
+    px: FloatMap,
+    py: FloatMap,
+    pz: FloatMap,
+    normals_lf: NormalMap,
+    fresnel: FloatMap,
+    silhouette_band: FloatMap | None,
+    subj: FloatMap,
+    focus_xy: tuple[float, float],
+    shadow_lift: float,
+    master_strength: float,
+) -> tuple[FloatMap, FloatMap, tuple[float, float]]:
+    """Compute low-frequency EV delta, chroma weight map, and Lab chroma bias for one 3D light."""
+    h, w = px.shape
+    eff_intensity = float(np.clip(light.intensity / 100.0, 0.0, 1.0)) * master_strength
+    if not light.enabled or eff_intensity <= 1e-4:
+        zero = np.zeros((h, w), dtype=np.float32)
+        return zero, zero, (0.0, 0.0)
+
+    lx_pos = float(light.x)
+    ly_pos = float(light.y)
+    lz_pos = float(max(0.05, light.z))
+
+    # 3D vector from surface point to virtual light position
+    rx = lx_pos - px
+    ry = ly_pos - py
+    rz = lz_pos - pz
+    inv_len = 1.0 / np.sqrt(np.maximum(1e-5, rx * rx + ry * ry + rz * rz))
+    lx = rx * inv_len
+    ly = ry * inv_len
+    lz = rz * inv_len
+
+    # Spotlight beam axis directed from light toward portrait focus anchor
+    fx, fy = focus_xy
+    ax = fx - lx_pos
+    ay = fy - ly_pos
+    az = -lz_pos
+    a_len = math.sqrt(max(1e-6, ax * ax + ay * ay + az * az))
+    ax, ay, az = ax / a_len, ay / a_len, az / a_len
+
+    beam_cos = (-lx) * ax + (-ly) * ay + (-lz) * az
+    half_cone_rad = math.radians(float(np.clip(light.cone_angle, 15.0, 120.0)) * 0.5)
+    cos_outer = math.cos(half_cone_rad)
+    cos_inner = math.cos(half_cone_rad * 0.48)
+    spot_cone = smoothstep(beam_cos, cos_outer - 0.14, max(cos_outer + 0.02, cos_inner + 0.04))
+
+    d2 = (px - lx_pos) ** 2 + (py - ly_pos) ** 2
+    falloff_norm = float(np.clip(light.falloff / 100.0, 0.0, 1.0))
+    falloff_k = (falloff_norm ** 1.35) * 3.8
+    dist_atten = 1.0 / (1.0 + falloff_k * d2)
+    spatial_env = np.clip((0.26 + 0.74 * spot_cone) * dist_atten, 0.0, 1.0).astype(np.float32)
+
+    ndotl = (
+        normals_lf[:, :, 0] * lx
+        + normals_lf[:, :, 1] * ly
+        + normals_lf[:, :, 2] * lz
+    ).astype(np.float32)
+
+    if role == "key":
+        wrap_diff = np.clip((ndotl + 0.44) / 1.44, 0.0, 1.0)
+        # Spatial alignment along lateral light offset strengthens directional falloff across frame
+        dir_xy_norm = math.hypot(lx_pos - fx, ly_pos - fy)
+        if dir_xy_norm > 0.04:
+            ux = (lx_pos - fx) / dir_xy_norm
+            uy = (ly_pos - fy) / dir_xy_norm
+            side_align = np.clip(0.5 + 0.5 * ((px - fx) * ux + (py - fy) * uy) * 1.9, 0.0, 1.0)
+        else:
+            side_align = np.full((h, w), 0.75, dtype=np.float32)
+
+        directional = (0.68 * wrap_diff + 0.32 * side_align) * (0.42 + 0.58 * spatial_env)
+        side_contrast = max(0.04, 0.24 * (1.0 - min(1.0, lz_pos / 1.35)))
+        key_lift = (directional - 0.35) * 0.86
+        shadow_sculpt = -(1.0 - directional) * side_contrast * (1.0 - 0.7 * shadow_lift)
+        ev_map = (key_lift + shadow_sculpt) * eff_intensity
+        chroma_weight = np.clip(0.22 + 0.78 * directional, 0.0, 1.0) * eff_intensity
+    else:
+        # Rim / Fill light: low Z produces crisp silhouette rim light; high Z smoothly acts as soft fill
+        rim_factor = float(np.clip((1.05 - lz_pos) / 0.85, 0.14, 1.0))
+        fill_factor = float(np.clip((lz_pos - 0.28) / 0.92, 0.0, 1.0))
+        xy_len = np.maximum(1e-4, np.hypot(lx, ly))
+        rim_align = np.clip(
+            0.38 + 0.62 * (normals_lf[:, :, 0] * (lx / xy_len) + normals_lf[:, :, 1] * (ly / xy_len)),
+            0.0,
+            1.0,
+        )
+        if silhouette_band is not None:
+            rim_geo = np.maximum(fresnel * 0.76, silhouette_band * 1.02) * np.clip(subj * 1.4, 0.0, 1.0)
+        else:
+            rim_geo = fresnel
+        rim_hit = rim_geo * rim_align * (0.36 + 0.64 * spatial_env)
+        fill_hit = np.clip((ndotl + 0.52) / 1.52, 0.0, 1.0) * spatial_env * fill_factor * 0.44
+        ev_map = (rim_hit * 0.68 * rim_factor + fill_hit) * eff_intensity
+        chroma_weight = np.clip(rim_hit * 1.15 * rim_factor + fill_hit * 1.05, 0.0, 1.0) * eff_intensity
+
+    warmth_n = float(np.clip(light.warmth / 100.0, -1.0, 1.0))
+    tint_n = float(np.clip(light.tint / 100.0, -1.0, 1.0))
+    gel_a, gel_b = _hex_to_lab_chroma(light.color_hex)
+    da = warmth_n * 3.8 + tint_n * 7.5 + gel_a * 0.36
+    db = warmth_n * 12.5 + gel_b * 0.36
+    return ev_map.astype(np.float32), chroma_weight.astype(np.float32), (da, db)
+
+
 def apply_low_frequency_relight(
     rgb: NDArray[np.float32] | RGBImage,
     settings: RelightSettings,
@@ -257,8 +427,10 @@ def apply_low_frequency_relight(
     """Apply non-destructive low-frequency studio relighting preserving 100% high-freq detail."""
     if not relight_is_active(settings):
         return rgb
-    rig = _LIGHT_RIGS.get(settings.preset)
-    if rig is None:
+
+    dual_mode = _uses_dual_3d_lights(settings)
+    rig = None if dual_mode else _LIGHT_RIGS.get(settings.preset)
+    if not dual_mode and rig is None:
         return rgb
 
     floating = rgb.dtype == np.float32
@@ -266,7 +438,7 @@ def apply_low_frequency_relight(
     ref_w, ref_h = reference_size if reference_size is not None else (w, h)
     ref_min = max(64, min(ref_w, ref_h))
 
-    # Compute the strictly low-frequency illumination ratio field on a ref_min-bound proxy grid
+    # Compute strictly low-frequency illumination ratio field on a ref_min-bound proxy grid
     # (invariant between full-frame and ROI crops) so 24MP+ images never allocate multi-GB float buffers.
     grid_scale = min(1.0, 1024.0 / float(ref_min)) if min(h, w) > 256 else 1.0
     if grid_scale < 0.99:
@@ -351,27 +523,6 @@ def apply_low_frequency_relight(
     normals_lf = _low_freq_blur(normals, lf_sigma)
     normals_lf /= np.maximum(np.sqrt(np.sum(normals_lf * normals_lf, axis=-1, keepdims=True)), 1e-5)
 
-    # 2. Directional wrap-Lambertian illumination + spatial falloff + rim light field
-    lx, ly, lz = rig.direction
-    l_len = float(np.sqrt(lx * lx + ly * ly + lz * lz))
-    lx, ly, lz = lx / l_len, ly / l_len, lz / l_len
-
-    ndotl = (
-        normals_lf[:, :, 0] * lx
-        + normals_lf[:, :, 1] * ly
-        + normals_lf[:, :, 2] * lz
-    ).astype(np.float32)
-    wrap_diffuse = np.clip((ndotl + 0.45) / 1.45, 0.0, 1.0)
-
-    ox, oy = s_origin
-    xs_n = ((ox + np.arange(sw, dtype=np.float32)) / max(1.0, float(s_ref_w - 1)) - 0.5) * 2.0
-    ys_n = ((oy + np.arange(sh, dtype=np.float32)) / max(1.0, float(s_ref_h - 1)) - 0.5) * 2.0
-    spatial_align = np.clip(
-        0.5 + 0.5 * (xs_n[None, :] * lx + ys_n[:, None] * ly),
-        0.0,
-        1.0,
-    ).astype(np.float32)
-
     if subj_small is not None:
         subj = np.clip(subj_small, 0.0, 1.0).astype(np.float32)
     elif depth_small is not None:
@@ -380,22 +531,13 @@ def apply_low_frequency_relight(
     else:
         subj = np.ones((sh, sw), dtype=np.float32)
 
-    rim_dir_x, rim_dir_y = rig.rim_bias_dir
     fresnel = np.power(np.clip(1.0 - np.clip(normals_lf[:, :, 2], 0.0, 1.0), 0.0, 1.0), 1.65)
-    rim_dir_align = np.clip(
-        0.45 + 0.55 * (normals_lf[:, :, 0] * rim_dir_x + normals_lf[:, :, 1] * rim_dir_y),
-        0.0,
-        1.0,
-    )
+    silhouette_band: FloatMap | None = None
     if subj_small is not None:
         edge_sigma = max(1.5, min(28.0 * grid_scale, s_ref_min * 0.012))
         matte_soft = _low_freq_blur(subj, edge_sigma)
-        silhouette_band = np.clip(4.0 * matte_soft * (1.0 - matte_soft), 0.0, 1.0)
-        rim_field = np.maximum(fresnel * 0.72, silhouette_band * 0.95) * rim_dir_align * np.clip(subj * 1.4, 0.0, 1.0)
-    else:
-        rim_field = fresnel * rim_dir_align
+        silhouette_band = np.clip(4.0 * matte_soft * (1.0 - matte_soft), 0.0, 1.0).astype(np.float32)
 
-    # 3. Compose low-frequency exposure ratio field (`gain_map_small`)
     strength = float(np.clip(settings.strength / 100.0, 0.0, 1.0))
     shadow_lift = float(np.clip(settings.shadow_lift / 100.0, 0.0, 1.0))
     preserve_bg = float(np.clip(settings.preserve_background / 100.0, 0.0, 1.0))
@@ -404,20 +546,146 @@ def apply_low_frequency_relight(
     region_weight = (subj + (1.0 - subj) * (1.0 - preserve_bg)).astype(np.float32)
     region_weight = _low_freq_blur(region_weight, max(1.0, min(14.0 * grid_scale, s_ref_min * 0.005)))
 
-    luma_raw = (0.2126 * arr_small[:, :, 0] + 0.7152 * arr_small[:, :, 1] + 0.0722 * arr_small[:, :, 2]).astype(np.float32)
+    luma_raw = (
+        0.2126 * arr_small[:, :, 0]
+        + 0.7152 * arr_small[:, :, 1]
+        + 0.0722 * arr_small[:, :, 2]
+    ).astype(np.float32)
     luma_lf = _low_freq_blur(luma_raw, lf_sigma)
     shadow_zone = (1.0 - smoothstep(luma_lf, 0.08, 0.66)).astype(np.float32)
     highlight_guard = (1.0 - 0.55 * smoothstep(luma_lf, 0.74, 0.96)).astype(np.float32)
 
-    directional_response = 0.68 * wrap_diffuse + 0.32 * spatial_align
-    key_delta = (directional_response - 0.42) * rig.key_gain * 1.65
-    shadow_sculpt = -(1.0 - directional_response) * rig.shadow_falloff * (1.0 - 0.7 * shadow_lift)
-    fill_delta = (rig.fill_gain * strength + 0.48 * shadow_lift) * shadow_zone
-    rim_delta = rig.rim_gain * rim_field
+    ox, oy = s_origin
+    delta_a_small: FloatMap | None = None
+    delta_b_small: FloatMap | None = None
 
-    raw_delta_ev = (key_delta + shadow_sculpt + rim_delta) * strength + fill_delta
-    raw_delta_ev *= highlight_guard * region_weight
+    if dual_mode:
+        # 2A. Interactive 3D Dual Studio Lights (Key Light + Rim/Fill Light)
+        default_key, default_rim = preset_virtual_lights(settings.preset)
+        key_cfg = settings.key_light if settings.key_light is not None else default_key
+        rim_cfg = settings.rim_light if settings.rim_light is not None else default_rim
 
+        xs_01 = (ox + np.arange(sw, dtype=np.float32)) / max(1.0, float(s_ref_w - 1))
+        ys_01 = (oy + np.arange(sh, dtype=np.float32)) / max(1.0, float(s_ref_h - 1))
+        px = np.broadcast_to(xs_01[None, :], (sh, sw))
+        py = np.broadcast_to(ys_01[:, None], (sh, sw))
+        if depth_small is not None:
+            pz = _low_freq_blur(depth_small, lf_sigma) * np.float32(0.28) - np.float32(0.14)
+        else:
+            pz = (normals_lf[:, :, 2] - np.float32(0.5)) * np.float32(0.16)
+
+        focus_x, focus_y = 0.5, 0.45
+        if s_face_boxes:
+            fx_list = [(bx0 + bx1) * 0.5 / max(1, s_ref_w) for bx0, _, bx1, _ in s_face_boxes]
+            fy_list = [(by0 + by1) * 0.5 / max(1, s_ref_h) for _, by0, _, by1 in s_face_boxes]
+            focus_x = float(np.clip(np.mean(fx_list), 0.12, 0.88))
+            focus_y = float(np.clip(np.mean(fy_list), 0.12, 0.88))
+
+        key_ev, key_w, (key_da, key_db) = _evaluate_virtual_light(
+            key_cfg,
+            "key",
+            px=px,
+            py=py,
+            pz=pz,
+            normals_lf=normals_lf,
+            fresnel=fresnel,
+            silhouette_band=silhouette_band,
+            subj=subj,
+            focus_xy=(focus_x, focus_y),
+            shadow_lift=shadow_lift,
+            master_strength=strength,
+        )
+        rim_ev, rim_w, (rim_da, rim_db) = _evaluate_virtual_light(
+            rim_cfg,
+            "rim",
+            px=px,
+            py=py,
+            pz=pz,
+            normals_lf=normals_lf,
+            fresnel=fresnel,
+            silhouette_band=silhouette_band,
+            subj=subj,
+            focus_xy=(focus_x, focus_y),
+            shadow_lift=shadow_lift,
+            master_strength=strength,
+        )
+
+        fill_delta = (0.48 * shadow_lift) * shadow_zone
+        raw_delta_ev = (key_ev + rim_ev + fill_delta) * highlight_guard * region_weight
+
+        raw_da = key_w * np.float32(key_da) + rim_w * np.float32(rim_da)
+        raw_db = key_w * np.float32(key_db) + rim_w * np.float32(rim_db)
+        if abs(user_warmth) > 1e-3:
+            total_lw = np.clip(0.35 + 0.65 * np.maximum(key_w, rim_w), 0.0, 1.0)
+            raw_da = raw_da + total_lw * np.float32(user_warmth * 0.72 * 3.8)
+            raw_db = raw_db + total_lw * np.float32(user_warmth * 0.72 * 12.5)
+
+        if float(np.max(np.abs(raw_da))) > 1e-3 or float(np.max(np.abs(raw_db))) > 1e-3:
+            chroma_sigma = max(2.0, min(42.0 * grid_scale, s_ref_min * 0.018))
+            delta_a_small = _low_freq_blur((raw_da * region_weight).astype(np.float32), chroma_sigma)
+            delta_b_small = _low_freq_blur((raw_db * region_weight).astype(np.float32), chroma_sigma)
+            if preserve_bg > 0.05 and subj_small is not None:
+                delta_a_small = delta_a_small * region_weight
+                delta_b_small = delta_b_small * region_weight
+    else:
+        assert rig is not None
+        # 2B. Classic 5-Preset Rig (100% bit-compatible with existing recipes & PC1 share codes)
+        lx, ly, lz = rig.direction
+        l_len = float(np.sqrt(lx * lx + ly * ly + lz * lz))
+        lx, ly, lz = lx / l_len, ly / l_len, lz / l_len
+
+        ndotl = (
+            normals_lf[:, :, 0] * lx
+            + normals_lf[:, :, 1] * ly
+            + normals_lf[:, :, 2] * lz
+        ).astype(np.float32)
+        wrap_diffuse = np.clip((ndotl + 0.45) / 1.45, 0.0, 1.0)
+
+        xs_n = ((ox + np.arange(sw, dtype=np.float32)) / max(1.0, float(s_ref_w - 1)) - 0.5) * 2.0
+        ys_n = ((oy + np.arange(sh, dtype=np.float32)) / max(1.0, float(s_ref_h - 1)) - 0.5) * 2.0
+        spatial_align = np.clip(
+            0.5 + 0.5 * (xs_n[None, :] * lx + ys_n[:, None] * ly),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+
+        rim_dir_x, rim_dir_y = rig.rim_bias_dir
+        rim_dir_align = np.clip(
+            0.45 + 0.55 * (normals_lf[:, :, 0] * rim_dir_x + normals_lf[:, :, 1] * rim_dir_y),
+            0.0,
+            1.0,
+        )
+        if silhouette_band is not None:
+            rim_field = (
+                np.maximum(fresnel * 0.72, silhouette_band * 0.95)
+                * rim_dir_align
+                * np.clip(subj * 1.4, 0.0, 1.0)
+            )
+        else:
+            rim_field = fresnel * rim_dir_align
+
+        directional_response = 0.68 * wrap_diffuse + 0.32 * spatial_align
+        key_delta = (directional_response - 0.42) * rig.key_gain * 1.65
+        shadow_sculpt = -(1.0 - directional_response) * rig.shadow_falloff * (1.0 - 0.7 * shadow_lift)
+        fill_delta = (rig.fill_gain * strength + 0.48 * shadow_lift) * shadow_zone
+        rim_delta = rig.rim_gain * rim_field
+
+        raw_delta_ev = (key_delta + shadow_sculpt + rim_delta) * strength + fill_delta
+        raw_delta_ev *= highlight_guard * region_weight
+
+        effective_warmth = float(np.clip(rig.warmth_bias * strength + user_warmth * 0.72, -1.0, 1.0))
+        if abs(effective_warmth) > 1e-3:
+            light_weight = np.clip(
+                0.35 + 0.65 * np.maximum(directional_response, rim_field), 0.0, 1.0,
+            ) * region_weight
+            lw_small = _low_freq_blur(
+                light_weight.astype(np.float32),
+                max(2.0, min(42.0 * grid_scale, s_ref_min * 0.018)),
+            )
+            delta_a_small = (lw_small * np.float32(effective_warmth * 3.8)).astype(np.float32)
+            delta_b_small = (lw_small * np.float32(effective_warmth * 12.5)).astype(np.float32)
+
+    # 3. Strictly low-frequency EV smoothing & soft exposure gain map
     smooth_ev_small = _low_freq_blur(
         raw_delta_ev.astype(np.float32),
         max(2.0, min(48.0 * grid_scale, s_ref_min * 0.020)),
@@ -425,20 +693,10 @@ def apply_low_frequency_relight(
     if preserve_bg > 0.05 and subj_small is not None:
         smooth_ev_small = smooth_ev_small * region_weight
 
-    gain_map_small = np.power(2.0, np.clip(smooth_ev_small * 1.35, -0.85, 1.05)).astype(np.float32)
+    gain_map_small = np.power(2.0, np.clip(smooth_ev_small * 1.25, -0.85, 0.88)).astype(np.float32)
+    has_chroma_shift = delta_a_small is not None and delta_b_small is not None
 
-    effective_warmth = float(np.clip(rig.warmth_bias * strength + user_warmth * 0.72, -1.0, 1.0))
-    light_weight_small: FloatMap | None = None
-    if abs(effective_warmth) > 1e-3:
-        light_weight = np.clip(
-            0.35 + 0.65 * np.maximum(directional_response, rim_field), 0.0, 1.0,
-        ) * region_weight
-        light_weight_small = _low_freq_blur(
-            light_weight.astype(np.float32),
-            max(2.0, min(42.0 * grid_scale, s_ref_min * 0.018)),
-        )
-
-    # 4 & 5. Apply low-frequency gain & warmth in bounded horizontal strips to keep peak RAM tiny.
+    # 4 & 5. Apply low-frequency gain & dual color gels in bounded horizontal strips to keep peak RAM tiny.
     out_arr: NDArray[np.float32] | RGBImage = (
         np.empty((h, w, 3), dtype=np.float32) if floating else np.empty((h, w, 3), dtype=np.uint8)
     )
@@ -455,36 +713,50 @@ def apply_low_frequency_relight(
             sy0 = max(0, int(np.floor(y0 * grid_scale)) - 1)
             sy1 = min(sh, int(np.ceil(y1 * grid_scale)) + 1)
             sub_gain = gain_map_small[sy0:sy1]
-            # Map exact strip coordinates to proxy rows for seam-free linear upsampling
-            map_y = np.linspace(y0 * (sh - 1) / max(1, h - 1) - sy0, (y1 - 1) * (sh - 1) / max(1, h - 1) - sy0, y1 - y0, dtype=np.float32)
+            map_y = np.linspace(
+                y0 * (sh - 1) / max(1, h - 1) - sy0,
+                (y1 - 1) * (sh - 1) / max(1, h - 1) - sy0,
+                y1 - y0,
+                dtype=np.float32,
+            )
             map_x = np.linspace(0.0, float(sw - 1), w, dtype=np.float32)
             mx, my = np.meshgrid(map_x, map_y)
-            gain_t = cv2.remap(sub_gain, mx, my, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-            lw_t = (
-                cv2.remap(
-                    light_weight_small[sy0:sy1],
+            gain_t = cv2.remap(sub_gain, mx, my, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT101)
+            if has_chroma_shift and delta_a_small is not None and delta_b_small is not None:
+                da_t = cv2.remap(
+                    delta_a_small[sy0:sy1],
                     mx,
                     my,
                     interpolation=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_REFLECT_101,
+                    borderMode=cv2.BORDER_REFLECT101,
                 )
-                if light_weight_small is not None
-                else None
-            )
+                db_t = cv2.remap(
+                    delta_b_small[sy0:sy1],
+                    mx,
+                    my,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REFLECT101,
+                )
+            else:
+                da_t = db_t = None
         else:
             gain_t = gain_map_small[y0:y1]
-            lw_t = light_weight_small[y0:y1] if light_weight_small is not None else None
+            if has_chroma_shift and delta_a_small is not None and delta_b_small is not None:
+                da_t = delta_a_small[y0:y1]
+                db_t = delta_b_small[y0:y1]
+            else:
+                da_t = db_t = None
 
         linear_lit = _lut_interp(arr_t, _GAMMA_TO_LIN_LUT, 1.0) * gain_t[:, :, None]
         relit_t = _lut_interp(linear_lit, _LIN_TO_GAMMA_SOFT_LUT, float(_LIN_SOFT_KNEE_MAX))
 
-        if lw_t is not None:
+        if da_t is not None and db_t is not None:
             lab_t = rgb_to_lab_float(relit_t)
             l_chan = lab_t[:, :, 0]
-            chroma_guard = smoothstep(l_chan, 4.0, 22.0) * (1.0 - 0.55 * smoothstep(l_chan, 88.0, 99.0))
-            w_map = lw_t * chroma_guard
-            lab_t[:, :, 1] += effective_warmth * 3.8 * w_map
-            lab_t[:, :, 2] += effective_warmth * 12.5 * w_map
+            # Roll off studio gel chroma smoothly toward specular highlights so R/G/B never clip pores.
+            chroma_guard = smoothstep(l_chan, 5.0, 24.0) * (1.0 - smoothstep(l_chan, 70.0, 94.0))
+            lab_t[:, :, 1] = np.clip(lab_t[:, :, 1] + da_t * chroma_guard, -127.0, 127.0)
+            lab_t[:, :, 2] = np.clip(lab_t[:, :, 2] + db_t * chroma_guard, -127.0, 127.0)
             relit_t = lab_to_rgb_float(lab_t)
 
         if floating:

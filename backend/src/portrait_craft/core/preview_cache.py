@@ -37,6 +37,7 @@ from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.identity import cluster_session_identities, extract_photo_identities
 from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
+from portrait_craft.retouch.local_masks import estimate_local_masks_roi_halo
 from portrait_craft.retouch.pose import BodyPose
 from portrait_craft.retouch.pro_color import defringe_is_active
 from portrait_craft.retouch.restore import restore_is_active
@@ -267,6 +268,9 @@ def _roi_halo_pixels(
     )
     if fs_halo > 0:
         halo = max(halo, fs_halo)
+    local_halo = estimate_local_masks_roi_halo(preset.adjustments.local_adjustments, source_size)
+    if local_halo > 0:
+        halo = max(halo, local_halo)
     return min(480, halo)
 
 
@@ -297,7 +301,14 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         for st in preset.adjustments.liquify_strokes
     )
     manual_freeze = tuple(
-        (st.mode, st.size, st.feather, st.flow, tuple(st.points))
+        (
+            st.mode,
+            st.size,
+            st.feather,
+            st.flow,
+            tuple(st.points),
+            tuple(st.pressures) if st.pressures is not None else None,
+        )
         for st in preset.adjustments.liquify_freeze_strokes
     )
     return (
@@ -322,7 +333,15 @@ def build_stage1_retouch_signature(preset: PresetConfig) -> tuple[Any, ...]:
         preset.adjustments.facial_details.model_dump_json(),
         preset.adjustments.mask_corrections.model_dump_json(),
         tuple(
-            (st.mode, st.radius, st.feather, st.flow, st.range, tuple(st.points))
+            (
+                st.mode,
+                st.radius,
+                st.feather,
+                st.flow,
+                st.range,
+                tuple(st.points),
+                tuple(st.pressures) if st.pressures is not None else None,
+            )
             for st in preset.adjustments.dodge_burn_strokes
         ),
         tuple(
@@ -330,7 +349,14 @@ def build_stage1_retouch_signature(preset: PresetConfig) -> tuple[Any, ...]:
             for st in preset.adjustments.liquify_strokes
         ),
         tuple(
-            (st.mode, st.size, st.feather, st.flow, tuple(st.points))
+            (
+                st.mode,
+                st.size,
+                st.feather,
+                st.flow,
+                tuple(st.points),
+                tuple(st.pressures) if st.pressures is not None else None,
+            )
             for st in preset.adjustments.liquify_freeze_strokes
         ),
     )

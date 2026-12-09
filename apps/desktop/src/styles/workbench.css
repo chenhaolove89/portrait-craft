@@ -5673,3 +5673,279 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ── G1: Interactive 3D Dual Studio Relight Gizmo & Controls ──────────────── */
+
+.relight-gizmo-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 14;
+  pointer-events: none;
+  user-select: none;
+}
+
+.relight-gizmo-overlay.is-dragging {
+  pointer-events: auto;
+  cursor: grabbing;
+}
+
+.relight-gizmo-overlay.is-suspended {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.relight-gizmo-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.relight-light-handle {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 2px solid #f5c478;
+  background: rgba(15, 17, 22, 0.56);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: grab;
+  pointer-events: auto;
+  transition: transform 120ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.relight-light-handle:hover,
+.relight-light-handle.is-selected {
+  transform: translate(-50%, -50%) scale(1.09);
+  background: rgba(20, 23, 30, 0.78);
+}
+
+.relight-light-handle:active {
+  cursor: grabbing;
+}
+
+.relight-light-handle.is-disabled {
+  opacity: 0.42;
+  border-style: dashed;
+}
+
+.relight-handle-core {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: #101216;
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+
+.relight-handle-caption {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--pc-text-primary);
+  background: rgba(13, 15, 20, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+
+.relight-gizmo-hud {
+  position: absolute;
+  left: 50%;
+  top: 12px;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--pc-text-primary);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.relight-gizmo-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.relight-gizmo-tip {
+  font-size: 10px;
+  color: var(--pc-text-muted);
+}
+
+.relight-dual-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--pc-hairline);
+  display: grid;
+  gap: 8px;
+}
+
+.relight-slot-tabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.relight-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.relight-coord-chip {
+  font-size: 10px;
+  color: var(--pc-text-secondary);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+.relight-gel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.relight-gel-label {
+  font-size: 11px;
+  color: var(--pc-text-secondary);
+}
+
+.relight-gel-swatches {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.relight-gel-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.relight-gel-dot:hover:not(:disabled) {
+  transform: scale(1.15);
+}
+
+.relight-gel-dot.active {
+  outline: 2px solid var(--pc-accent-bright);
+  outline-offset: 2px;
+}
+
+.relight-gel-dot:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* ── G2: AI Semantic Local Masks 2.0 & Composite Modifiers ────────────────── */
+
+.local-semantic-box {
+  display: grid;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.032);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.local-semantic-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--pc-text-secondary);
+}
+
+.local-semantic-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.local-semantic-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 4px 3px !important;
+  font-size: 10.5px !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.local-modifier-add-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) auto;
+  gap: 5px;
+  align-items: center;
+}
+
+.local-modifier-add-row select {
+  min-width: 0;
+  height: 26px;
+  font-size: 11px;
+  border-radius: 7px;
+  padding: 0 6px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--pc-text-primary);
+}
+
+.local-modifier-list {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.local-modifier-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  color: var(--pc-text-primary);
+}
+
+.local-slider-section {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--pc-hairline);
+}
+
+.local-section-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--pc-text-secondary);
+}

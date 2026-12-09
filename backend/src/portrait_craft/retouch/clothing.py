@@ -20,7 +20,9 @@ from portrait_craft.retouch.mediapipe_runtime import task_resources
 from portrait_craft.retouch.skin_sculpt import _normalized_gauss
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
 
+HAIR_CLASS_INDEX = 1
 BODY_SKIN_CLASS_INDEX = 2
+FACE_SKIN_CLASS_INDEX = 3
 CLOTHING_CLASS_INDEX = 4
 SEMANTIC_CLASS_COUNT = 6
 _MODEL_FILENAME = "selfie_multiclass_256x256.tflite"
@@ -34,6 +36,8 @@ class SemanticMatte:
     person: NDArray[np.float32]
     clothing_coverage: float
     body_skin: NDArray[np.float32] | None = None
+    hair: NDArray[np.float32] | None = None
+    face_skin: NDArray[np.float32] | None = None
 
 
 class ClothingSegmenter(Protocol):
@@ -86,9 +90,22 @@ def refine_semantic_matte(
     clothing = cv2.ximgproc.guidedFilter(guide, clothing, radius, 0.001)
     person = cv2.ximgproc.guidedFilter(guide, person, radius + 1, 0.002)
     destination = output_size or (width, height)
+    hair_conf = cv2.resize(
+        np.clip(confidence_masks[HAIR_CLASS_INDEX], 0, 1),
+        size,
+        interpolation=cv2.INTER_LINEAR,
+    )
+    hair_matte = cv2.ximgproc.guidedFilter(guide, hair_conf, radius, 0.001)
+    face_skin_conf = cv2.resize(
+        np.clip(confidence_masks[FACE_SKIN_CLASS_INDEX], 0, 1),
+        size,
+        interpolation=cv2.INTER_LINEAR,
+    )
     if destination != size:
         clothing = cv2.resize(clothing, destination, interpolation=cv2.INTER_LINEAR)
         person = cv2.resize(person, destination, interpolation=cv2.INTER_LINEAR)
+        hair_matte = cv2.resize(hair_matte, destination, interpolation=cv2.INTER_LINEAR)
+        face_skin_conf = cv2.resize(face_skin_conf, destination, interpolation=cv2.INTER_LINEAR)
     body_skin = None
     if include_body_skin:
         body_category = category == BODY_SKIN_CLASS_INDEX
@@ -107,11 +124,15 @@ def refine_semantic_matte(
         body_skin *= body_category
     clothing = np.ascontiguousarray(np.clip(clothing, 0, 1), dtype=np.float32)
     person = np.ascontiguousarray(np.clip(person, 0, 1), dtype=np.float32)
+    hair_out = np.ascontiguousarray(np.clip(hair_matte, 0, 1), dtype=np.float32)
+    face_skin_out = np.ascontiguousarray(np.clip(face_skin_conf, 0, 1), dtype=np.float32)
     return SemanticMatte(
         clothing=clothing,
         person=person,
         clothing_coverage=float(np.count_nonzero(clothing >= 0.35) / clothing.size),
         body_skin=body_skin,
+        hair=hair_out,
+        face_skin=face_skin_out,
     )
 
 

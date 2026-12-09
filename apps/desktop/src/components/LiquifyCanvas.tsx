@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
-import { appendStrokePoint } from "../services/local";
+import {
+  appendInterpolatedStrokePoint,
+  compactStrokePressures,
+  resolvePointerDynamics,
+} from "../services/tabletBrush";
 import type {
   BrushStroke,
   EditPreview,
@@ -107,6 +111,7 @@ export function LiquifyCanvas({
   const freezeAlphaRef = useRef<Float32Array | null>(null);
   const freezeOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const activePointsRef = useRef<SourcePoint[] | null>(null);
+  const activePressuresRef = useRef<number[]>([]);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
 
   const effectiveActive = state.active && !suspended;
@@ -317,7 +322,9 @@ export function LiquifyCanvas({
     const normPt = pointerToNormalized(event);
     setCursor(normPt);
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
+    const dyn = resolvePointerDynamics(event, 0.85);
     activePointsRef.current = [srcPt];
+    activePressuresRef.current = [dyn.effectivePressure];
     event.currentTarget.setPointerCapture(event.pointerId);
 
     if (isFreezeTool) {
@@ -329,7 +336,7 @@ export function LiquifyCanvas({
             mode: state.mode === "freeze_erase" ? "erase" : "paint",
             size: state.radius,
             feather: 0.4,
-            flow: 0.85,
+            flow: Math.max(0.05, 0.85 * dyn.effectivePressure),
             points: [srcPt],
           },
           framing,
@@ -347,8 +354,17 @@ export function LiquifyCanvas({
 
     const prevSrc = points[points.length - 1];
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const nextPoints = appendStrokePoint(points, srcPt);
-    activePointsRef.current = nextPoints;
+    const dyn = resolvePointerDynamics(event, 0.85);
+    const appended = appendInterpolatedStrokePoint(
+      points,
+      activePressuresRef.current,
+      srcPt,
+      dyn.effectivePressure,
+      { radiusNorm: state.radius, maxPoints: isFreezeTool ? 1024 : 256 },
+    );
+    if (!appended.changed) return;
+    activePointsRef.current = appended.points;
+    activePressuresRef.current = appended.pressures;
 
     if (isFreezeTool) {
       const ctx = event.currentTarget.getContext("2d");
@@ -359,7 +375,7 @@ export function LiquifyCanvas({
             mode: state.mode === "freeze_erase" ? "erase" : "paint",
             size: state.radius,
             feather: 0.4,
-            flow: 0.85,
+            flow: Math.max(0.05, 0.85 * dyn.effectivePressure),
             points: [prevSrc, srcPt],
           },
           framing,
@@ -380,27 +396,38 @@ export function LiquifyCanvas({
   function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     const points = activePointsRef.current;
     if (!points) return;
+    const savedPressures = activePressuresRef.current;
     activePointsRef.current = null;
+    activePressuresRef.current = [];
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const finalPoints = appendStrokePoint(points, toSourcePoint(pointerToNormalized(event), preview.source_size, framing), true);
-    if (!finalPoints.length) return;
+    const dyn = resolvePointerDynamics(event, 0.85);
+    const appended = appendInterpolatedStrokePoint(
+      points,
+      savedPressures,
+      toSourcePoint(pointerToNormalized(event), preview.source_size, framing),
+      dyn.effectivePressure,
+      { radiusNorm: state.radius, maxPoints: isFreezeTool ? 1024 : 256, force: true },
+    );
+    if (!appended.points.length) return;
 
     if (isFreezeTool) {
+      const compactP = compactStrokePressures(appended.pressures, appended.points.length);
       onFreezeStroke({
         mode: state.mode === "freeze_erase" ? "erase" : "paint",
         size: state.radius,
         feather: 0.4,
         flow: 0.85,
-        points: finalPoints,
+        points: appended.points,
+        ...(compactP ? { pressures: compactP } : {}),
       });
     } else {
       onLiquifyStroke({
         mode: state.mode === "reconstruct" ? "reconstruct" : "push",
         radius: state.radius,
         strength: state.strength,
-        points: finalPoints,
+        points: appended.points,
       });
     }
   }

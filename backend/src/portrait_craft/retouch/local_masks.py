@@ -1,9 +1,20 @@
-"""Source-space, non-destructive composite local masks (brush, linear/radial, subject/background, range masks)."""
+"""Source-space, non-destructive composite local masks 2.0 & scale-normalized local texture operators.
+
+Supports:
+- 5 geometric/classic masks: brush, linear_gradient, radial_gradient, subject, background
+- 8 AI fine-grained semantic masks: face_skin, body_skin, hair, lips, eyes, eyebrows, clothing, sky
+- Physical-scale feathering, boolean modifiers (add/subtract/intersect), brush refine, invert,
+  luminance & CIE Lab color range masks
+- Extended LocalToneAdjustments including whites, blacks, hue_shift, clarity, sharpness, and dehaze
+  using deterministic physical-scale 9-tap separable Gaussian kernels matched 1:1 with the desktop
+  WebGL2 preview shader so Preview / 1:1 ROI / 16-bit Export satisfy MAE <= 1.0/255.
+"""
 
 from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 
@@ -11,25 +22,141 @@ from portrait_craft.core.edit_settings import (
     ColorAdjustments,
     LinearGradientMask,
     LocalAdjustment,
+    LocalMaskModifier,
     LocalToneAdjustments,
     RadialGradientMask,
     RangeMaskSettings,
 )
-from portrait_craft.retouch.adjustments import _adjust_color
+from portrait_craft.retouch.adjustments import _adjust_color, estimate_atmospheric_light
 from portrait_craft.retouch.brush import paint_mask
 from portrait_craft.retouch.face import RGBImage
-from portrait_craft.retouch.tonal_math import rgb_to_lab, rgb_to_lab_float, smoothstep
+from portrait_craft.retouch.semantic_masks import SEMANTIC_LOCAL_MASK_TYPES, SemanticMaskContext
+from portrait_craft.retouch.tonal_math import (
+    lab_to_rgb_float,
+    rgb_to_lab,
+    rgb_to_lab_float,
+    smoothstep,
+)
 
 _NEUTRAL_LOCAL = LocalToneAdjustments()
+
+# Shared 9-tap Gaussian weights (k = -4..+4, sigma_tap = 2.0) — bit-matched with WebGL2 darkroom shader.
+GAUSS9_OFFSETS: tuple[int, ...] = (-4, -3, -2, -1, 0, 1, 2, 3, 4)
+_RAW_G9 = np.exp(-0.5 * (np.asarray(GAUSS9_OFFSETS, dtype=np.float64) / 2.0) ** 2)
+GAUSS9_WEIGHTS: tuple[float, ...] = tuple(float(v) for v in (_RAW_G9 / np.sum(_RAW_G9)))
+
+_NON_BRUSH_MASK_TYPES: frozenset[str] = frozenset(
+    ("linear_gradient", "radial_gradient", "subject", "background", *SEMANTIC_LOCAL_MASK_TYPES)
+)
+_SUBJECT_DEPENDENT_MASK_TYPES: frozenset[str] = frozenset(
+    ("subject", "background", "sky", "body_skin", "hair", "clothing")
+)
+
+
+def resolve_local_spatial_sigmas(reference_size: tuple[int, int]) -> dict[str, float]:
+    """Compute canonical reference-pixel Gaussian sigmas shared by WebGL2, 1:1 ROI, and 16-bit export."""
+    ref_w, ref_h = max(1, int(reference_size[0])), max(1, int(reference_size[1]))
+    short_edge = float(min(ref_w, ref_h))
+    return {
+        "clarity_sigma": float(np.clip(short_edge * 0.0040, 2.0, 24.0)),
+        "sharpness_sigma": float(np.clip(short_edge * 0.00085, 0.75, 4.0)),
+        "dehaze_sigma": float(np.clip(short_edge * 0.0120, 4.0, 48.0)),
+    }
+
+
+def resolve_local_feather_sigma(feather: float, reference_size: tuple[int, int]) -> float:
+    if feather <= 1e-4:
+        return 0.0
+    short_edge = float(max(1, min(int(reference_size[0]), int(reference_size[1]))))
+    return float(np.clip(feather * short_edge * 0.0120, 0.5, 48.0))
+
+
+def estimate_local_masks_roi_halo(
+    layers: list[LocalAdjustment],
+    reference_size: tuple[int, int],
+) -> int:
+    """Compute required native-pixel ROI halo for active local spatial operators & mask feathers."""
+    sigmas = resolve_local_spatial_sigmas(reference_size)
+    halo = 0
+    for layer in layers:
+        if not layer_has_active_mask(layer):
+            continue
+        adj = layer.adjustments
+        if abs(adj.clarity) > 1e-4:
+            halo = max(halo, int(math.ceil(sigmas["clarity_sigma"] * 2.5)) + 8)
+        if adj.sharpness > 1e-4:
+            halo = max(halo, int(math.ceil(sigmas["sharpness_sigma"] * 2.5)) + 6)
+        if abs(adj.dehaze) > 1e-4:
+            halo = max(halo, int(math.ceil(sigmas["dehaze_sigma"] * 2.5)) + 10)
+        if layer.feather > 1e-4:
+            f_sig = resolve_local_feather_sigma(layer.feather, reference_size)
+            halo = max(halo, int(math.ceil(f_sig * 3.0)) + 8)
+        for mod in layer.modifiers:
+            if mod.feather > 1e-4:
+                mf_sig = resolve_local_feather_sigma(mod.feather, reference_size)
+                halo = max(halo, int(math.ceil(mf_sig * 3.0)) + 8)
+    return min(240, halo)
+
+
+def _separable_9tap_gaussian_2d(field: NDArray[np.float32], sigma_px: float) -> NDArray[np.float32]:
+    """Exact separable 9-tap bilinear Gaussian matching WebGL2 GL_LINEAR + GL_CLAMP_TO_EDGE."""
+    h, w = field.shape
+    if sigma_px <= 1e-4 or h <= 1 or w <= 1:
+        return field.astype(np.float32, copy=True)
+    step = float(sigma_px) * 0.5
+
+    # Horizontal pass with bilinear interpolation & edge clamping
+    xs = np.arange(w, dtype=np.float32)
+    horiz = np.zeros((h, w), dtype=np.float32)
+    max_x = float(w - 1)
+    for k, weight in zip(GAUSS9_OFFSETS, GAUSS9_WEIGHTS, strict=True):
+        if k == 0:
+            horiz += field * np.float32(weight)
+            continue
+        pos = np.clip(xs + np.float32(k * step), np.float32(0.0), np.float32(max_x))
+        lo = np.floor(pos).astype(np.int32)
+        hi = np.minimum(w - 1, lo + 1)
+        frac = (pos - lo.astype(np.float32))[None, :]
+        sampled = field[:, lo] * (np.float32(1.0) - frac) + field[:, hi] * frac
+        horiz += sampled * np.float32(weight)
+
+    # Vertical pass with bilinear interpolation & edge clamping
+    ys = np.arange(h, dtype=np.float32)
+    out = np.zeros((h, w), dtype=np.float32)
+    max_y = float(h - 1)
+    for k, weight in zip(GAUSS9_OFFSETS, GAUSS9_WEIGHTS, strict=True):
+        if k == 0:
+            out += horiz * np.float32(weight)
+            continue
+        pos = np.clip(ys + np.float32(k * step), np.float32(0.0), np.float32(max_y))
+        lo = np.floor(pos).astype(np.int32)
+        hi = np.minimum(h - 1, lo + 1)
+        frac = (pos - lo.astype(np.float32))[:, None]
+        sampled = horiz[lo, :] * (np.float32(1.0) - frac) + horiz[hi, :] * frac
+        out += sampled * np.float32(weight)
+    return out
+
+
+def _separable_9tap_gaussian_rgb(arr: NDArray[np.float32], sigma_px: float) -> NDArray[np.float32]:
+    out = np.empty_like(arr, dtype=np.float32)
+    for ch in range(3):
+        out[:, :, ch] = _separable_9tap_gaussian_2d(arr[:, :, ch], sigma_px)
+    return out
 
 
 def layer_has_active_mask(layer: LocalAdjustment) -> bool:
     """Return True if this local adjustment layer contributes visible non-neutral masking."""
     if not layer.visible or layer.opacity <= 0 or layer.adjustments == _NEUTRAL_LOCAL:
         return False
-    if layer.mask_type in ("linear_gradient", "radial_gradient", "subject", "background"):
+    if layer.mask_type in _NON_BRUSH_MASK_TYPES:
         return True
-    return bool(layer.strokes) or layer.invert
+    return bool(layer.strokes) or bool(layer.modifiers) or layer.invert
+
+
+def _layer_uses_kind(layer: LocalAdjustment, kinds: frozenset[str]) -> bool:
+    if layer.mask_type in kinds:
+        return True
+    return any(mod.kind in kinds for mod in layer.modifiers)
 
 
 def local_layers_need_subject_matte(
@@ -39,11 +166,32 @@ def local_layers_need_subject_matte(
 ) -> bool:
     """Return True if any active layer (or previewed layer) needs a subject/background matte."""
     for layer in layers:
-        if layer.mask_type in ("subject", "background") and (
-            layer_has_active_mask(layer) or (preview_layer_id is not None and layer.id == preview_layer_id)
-        ):
+        active_or_preview = layer_has_active_mask(layer) or (
+            preview_layer_id is not None and layer.id == preview_layer_id
+        )
+        if active_or_preview and _layer_uses_kind(layer, _SUBJECT_DEPENDENT_MASK_TYPES):
             return True
     return False
+
+
+def local_layers_need_semantic_context(
+    layers: list[LocalAdjustment],
+    *,
+    preview_layer_id: str | None = None,
+) -> bool:
+    """Return True if any active (or previewed) layer references one of the 8 fine-grained AI semantic masks."""
+    semantic_set = frozenset(SEMANTIC_LOCAL_MASK_TYPES)
+    for layer in layers:
+        active_or_preview = layer_has_active_mask(layer) or (
+            preview_layer_id is not None and layer.id == preview_layer_id
+        )
+        if active_or_preview and _layer_uses_kind(layer, semantic_set):
+            return True
+    return False
+
+
+def local_layers_need_dehaze(layers: list[LocalAdjustment]) -> bool:
+    return any(layer_has_active_mask(layer) and abs(layer.adjustments.dehaze) > 1e-4 for layer in layers)
 
 
 def _linear_gradient_mask(
@@ -100,6 +248,75 @@ def _radial_gradient_mask(
     return (0.5 * (1.0 + np.cos(np.pi * t))).astype(np.float32)
 
 
+def _rasterize_base_kind(
+    kind: str,
+    size: tuple[int, int],
+    target_size: tuple[int, int],
+    origin: tuple[int, int],
+    *,
+    linear_gradient: LinearGradientMask | None,
+    radial_gradient: RadialGradientMask | None,
+    subject_matte: NDArray[np.float32] | None,
+    semantic_ctx: SemanticMaskContext | None,
+    feather: float = 0.0,
+) -> NDArray[np.float32]:
+    target_w, target_h = target_size
+    if kind == "linear_gradient":
+        mask = _linear_gradient_mask(linear_gradient or LinearGradientMask(), size, target_size, origin)
+    elif kind == "radial_gradient":
+        mask = _radial_gradient_mask(radial_gradient or RadialGradientMask(), size, target_size, origin)
+    elif kind == "subject":
+        if subject_matte is not None and subject_matte.shape == (target_h, target_w):
+            mask = np.clip(subject_matte, 0.0, 1.0).astype(np.float32).copy()
+        elif semantic_ctx is not None:
+            mask = semantic_ctx.get_crop("subject").copy()
+        else:
+            mask = np.zeros((target_h, target_w), dtype=np.float32)
+    elif kind == "background":
+        if subject_matte is not None and subject_matte.shape == (target_h, target_w):
+            mask = np.clip(1.0 - subject_matte, 0.0, 1.0).astype(np.float32).copy()
+        elif semantic_ctx is not None:
+            mask = semantic_ctx.get_crop("background").copy()
+        else:
+            mask = np.ones((target_h, target_w), dtype=np.float32)
+    elif kind in SEMANTIC_LOCAL_MASK_TYPES:
+        if semantic_ctx is not None:
+            if feather > 1e-4:
+                full_m = semantic_ctx.get_full(kind).copy()
+                sigma = resolve_local_feather_sigma(feather, size)
+                if sigma > 0.25:
+                    # Apply feather in full-frame context before slicing so 1:1 ROI matches export bit-for-bit
+                    full_m = cv2.GaussianBlur(full_m, (0, 0), sigma, borderType=cv2.BORDER_REFLECT101)
+                ox, oy = origin
+                if (
+                    ox >= 0
+                    and oy >= 0
+                    and oy + target_h <= full_m.shape[0]
+                    and ox + target_w <= full_m.shape[1]
+                ):
+                    return np.ascontiguousarray(
+                        np.clip(full_m[oy : oy + target_h, ox : ox + target_w], 0.0, 1.0),
+                        dtype=np.float32,
+                    )
+                return np.clip(
+                    cv2.resize(full_m, (target_w, target_h), interpolation=cv2.INTER_LINEAR),
+                    0.0,
+                    1.0,
+                ).astype(np.float32)
+            mask = semantic_ctx.get_crop(kind).copy()
+        else:
+            mask = np.zeros((target_h, target_w), dtype=np.float32)
+    else:
+        mask = np.zeros((target_h, target_w), dtype=np.float32)
+
+    if feather > 1e-4 and kind not in ("linear_gradient", "radial_gradient", "brush"):
+        sigma = resolve_local_feather_sigma(feather, size)
+        if sigma > 0.25:
+            mask = cv2.GaussianBlur(mask, (0, 0), sigma, borderType=cv2.BORDER_REFLECT101)
+            mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+    return mask
+
+
 def compute_range_mask_weight(
     rgb: RGBImage,
     range_mask: RangeMaskSettings,
@@ -127,7 +344,6 @@ def compute_range_mask_weight(
             high_w = 1.0 - smoothstep(luma, max_l - feather, max_l + feather)
         return np.clip(low_w * high_w, 0.0, 1.0).astype(np.float32)
 
-    # Color range mask in CIE Lab perceptual color-difference space.
     lab = rgb_to_lab_float(rgb) if floating else rgb_to_lab(rgb)
     target_pixel = np.array([[list(range_mask.target_rgb)]], dtype=np.float32)
     target_lab = rgb_to_lab_float(target_pixel)[0, 0]
@@ -135,7 +351,6 @@ def compute_range_mask_weight(
     dl = lab[:, :, 0] - float(target_lab[0])
     da = lab[:, :, 1] - float(target_lab[1])
     db = lab[:, :, 2] - float(target_lab[2])
-    # Slightly de-emphasize luminance delta so evenly shaded foliage or skin stays cohesive.
     delta_e = np.sqrt(0.32 * dl * dl + da * da + db * db).astype(np.float32)
 
     radius = 4.0 + float(range_mask.tolerance) * 0.68
@@ -143,6 +358,37 @@ def compute_range_mask_weight(
     inner = max(0.0, radius - soft * 0.5)
     outer = radius + soft * 0.5
     return np.clip(1.0 - smoothstep(delta_e, inner, outer), 0.0, 1.0).astype(np.float32)
+
+
+def _apply_boolean_modifier(
+    mask: NDArray[np.float32],
+    mod: LocalMaskModifier,
+    size: tuple[int, int],
+    target_size: tuple[int, int],
+    origin: tuple[int, int],
+    *,
+    subject_matte: NDArray[np.float32] | None,
+    semantic_ctx: SemanticMaskContext | None,
+) -> NDArray[np.float32]:
+    sub = _rasterize_base_kind(
+        mod.kind,
+        size,
+        target_size,
+        origin,
+        linear_gradient=mod.linear_gradient,
+        radial_gradient=mod.radial_gradient,
+        subject_matte=subject_matte,
+        semantic_ctx=semantic_ctx,
+        feather=mod.feather,
+    )
+    if mod.invert:
+        sub = 1.0 - sub
+    if mod.op == "add":
+        return np.clip(mask + (1.0 - mask) * sub, 0.0, 1.0).astype(np.float32)
+    if mod.op == "intersect":
+        return np.clip(mask * sub, 0.0, 1.0).astype(np.float32)
+    # Default: subtract
+    return np.clip(mask * (1.0 - sub), 0.0, 1.0).astype(np.float32)
 
 
 def rasterize_local_mask(
@@ -153,31 +399,36 @@ def rasterize_local_mask(
     origin: tuple[int, int] = (0, 0),
     subject_matte: NDArray[np.float32] | None = None,
     source_rgb: RGBImage | None = None,
+    semantic_ctx: SemanticMaskContext | None = None,
 ) -> NDArray[np.float32]:
-    """Rasterize composite local mask: base shape/semantic matte + add/erase strokes + invert + range mask."""
+    """Rasterize composite local mask: base shape/8-class semantic matte + modifiers + strokes + invert + range mask."""
     width, height = size
     target_w, target_h = crop_size if crop_size is not None else size
     if width <= 0 or height <= 0 or target_w <= 0 or target_h <= 0:
         raise ValueError("Mask dimensions must be positive.")
 
-    if layer.mask_type == "linear_gradient":
-        grad = layer.linear_gradient or LinearGradientMask()
-        mask = _linear_gradient_mask(grad, size, (target_w, target_h), origin)
-    elif layer.mask_type == "radial_gradient":
-        rad = layer.radial_gradient or RadialGradientMask()
-        mask = _radial_gradient_mask(rad, size, (target_w, target_h), origin)
-    elif layer.mask_type == "subject":
-        if subject_matte is not None and subject_matte.shape == (target_h, target_w):
-            mask = np.clip(subject_matte, 0.0, 1.0).astype(np.float32).copy()
-        else:
-            mask = np.zeros((target_h, target_w), dtype=np.float32)
-    elif layer.mask_type == "background":
-        if subject_matte is not None and subject_matte.shape == (target_h, target_w):
-            mask = np.clip(1.0 - subject_matte, 0.0, 1.0).astype(np.float32).copy()
-        else:
-            mask = np.ones((target_h, target_w), dtype=np.float32)
-    else:
-        mask = np.zeros((target_h, target_w), dtype=np.float32)
+    mask = _rasterize_base_kind(
+        layer.mask_type,
+        size,
+        (target_w, target_h),
+        origin,
+        linear_gradient=layer.linear_gradient,
+        radial_gradient=layer.radial_gradient,
+        subject_matte=subject_matte,
+        semantic_ctx=semantic_ctx,
+        feather=layer.feather,
+    )
+
+    for mod in layer.modifiers:
+        mask = _apply_boolean_modifier(
+            mask,
+            mod,
+            size,
+            (target_w, target_h),
+            origin,
+            subject_matte=subject_matte,
+            semantic_ctx=semantic_ctx,
+        )
 
     # Every mask type supports boolean brush add/erase refinements in source space.
     if layer.strokes:
@@ -194,6 +445,153 @@ def rasterize_local_mask(
     return np.clip(mask * layer.opacity, 0.0, 1.0).astype(np.float32)
 
 
+def _apply_local_hue_shift(rgb_f: NDArray[np.float32], hue_shift_deg: float) -> NDArray[np.float32]:
+    if abs(hue_shift_deg) <= 1e-4:
+        return rgb_f
+    hls = cv2.cvtColor(np.clip(rgb_f, 0.0, 1.0), cv2.COLOR_RGB2HLS)
+    hue, _light, sat = hls.transpose(2, 0, 1)
+    chroma = smoothstep(sat, 0.025, 0.14)
+    hue[:] = np.mod(hue + np.float32(hue_shift_deg) * chroma, np.float32(360.0))
+    return np.clip(cv2.cvtColor(hls, cv2.COLOR_HLS2RGB), 0.0, 1.0).astype(np.float32)
+
+
+def apply_local_dehaze_float(
+    arr: NDArray[np.float32],
+    dehaze_unit: float,
+    *,
+    reference_size: tuple[int, int],
+    atmospheric_light: tuple[float, float, float] | None = None,
+) -> NDArray[np.float32]:
+    """Scale-normalized local dehaze/haze matched bit-for-bit with WebGL2 preview shader."""
+    amount = float(np.clip(dehaze_unit, -1.0, 1.0))
+    if abs(amount) <= 1e-4:
+        return arr
+    sigmas = resolve_local_spatial_sigmas(reference_size)
+    air = np.array(
+        atmospheric_light if atmospheric_light is not None else estimate_atmospheric_light(arr),
+        dtype=np.float32,
+    )
+    if amount > 0.0:
+        norm = arr / np.maximum(air, np.float32(0.15))[None, None, :]
+        dark = np.min(norm, axis=2).astype(np.float32)
+        dark_smooth = _separable_9tap_gaussian_2d(dark, sigmas["dehaze_sigma"])
+        dark_mix = np.float32(0.55) * dark_smooth + np.float32(0.45) * dark
+        t_safe = np.maximum(np.float32(0.30), np.float32(1.0) - np.float32(0.65 * amount) * dark_mix)
+        recovered = (arr - air[None, None, :]) / t_safe[:, :, None] + air[None, None, :]
+        recovered = np.where(
+            recovered < 0.06,
+            0.06 * np.tanh(np.maximum(np.float32(0.0), recovered) / np.float32(0.06)),
+            recovered,
+        )
+        recovered = np.clip(recovered, 0.0, 1.0).astype(np.float32)
+        src_chroma = np.max(arr, axis=2) - np.min(arr, axis=2)
+        rec_chroma = np.max(recovered, axis=2) - np.min(recovered, axis=2)
+        rec_luma = (
+            np.float32(0.2126) * recovered[:, :, 0]
+            + np.float32(0.7152) * recovered[:, :, 1]
+            + np.float32(0.0722) * recovered[:, :, 2]
+        )[..., None]
+        chroma_scale = np.minimum(
+            np.float32(1.0),
+            (src_chroma * np.float32(1.38) + np.float32(0.04)) / np.maximum(rec_chroma, np.float32(1e-4)),
+        )[..., None]
+        recovered = rec_luma + (recovered - rec_luma) * chroma_scale
+        mix = np.float32(0.82 * amount)
+        return np.clip(arr * (np.float32(1.0) - mix) + recovered * mix, 0.0, 1.0).astype(np.float32)
+
+    haze = float(-amount) * 0.52
+    glow = _separable_9tap_gaussian_rgb(arr, sigmas["dehaze_sigma"])
+    air_soft = np.maximum(air, np.float32(0.84))[None, None, :]
+    veil = np.float32(0.65) * air_soft + np.float32(0.35) * glow
+    blend = np.float32(haze * 0.65)
+    return np.clip(arr * (np.float32(1.0) - blend) + veil * blend, 0.0, 1.0).astype(np.float32)
+
+
+def apply_local_clarity_sharpness_float(
+    arr: NDArray[np.float32],
+    clarity: float,
+    sharpness: float,
+    *,
+    reference_size: tuple[int, int],
+) -> NDArray[np.float32]:
+    """Scale-normalized local clarity & edge-gated sharpening in CIE Lab L* matched with WebGL2."""
+    if abs(clarity) <= 1e-4 and sharpness <= 1e-4:
+        return arr
+    sigmas = resolve_local_spatial_sigmas(reference_size)
+    lab = rgb_to_lab_float(arr)
+    light = lab[:, :, 0].copy()
+
+    if abs(clarity) > 1e-4:
+        local_l = _separable_9tap_gaussian_2d(light, sigmas["clarity_sigma"])
+        halo_guard = smoothstep(light, 3.0, 14.0) * (np.float32(1.0) - np.float32(0.35) * smoothstep(light, 86.0, 99.0))
+        clarity_delta = (
+            np.float32(clarity * 0.55)
+            * np.clip(light - local_l, np.float32(-15.0), np.float32(15.0))
+            * halo_guard
+        )
+        light = np.clip(light + clarity_delta, 0.0, 100.0)
+
+    if sharpness > 1e-4:
+        soft_l = _separable_9tap_gaussian_2d(light, sigmas["sharpness_sigma"])
+        fine = np.clip(light - soft_l, np.float32(-7.0), np.float32(7.0))
+        edge_gate = smoothstep(np.abs(fine), 0.35, 2.0)
+        light = np.clip(light + np.float32(sharpness) * fine * edge_gate, 0.0, 100.0)
+
+    lab[:, :, 0] = light
+    return np.clip(lab_to_rgb_float(lab), 0.0, 1.0).astype(np.float32)
+
+
+def _apply_local_tone_and_texture(
+    rgb: RGBImage,
+    adj: LocalToneAdjustments,
+    *,
+    reference_size: tuple[int, int],
+    atmospheric_light: tuple[float, float, float] | None = None,
+) -> RGBImage:
+    floating = rgb.dtype == np.float32
+    color_settings = ColorAdjustments(
+        exposure=adj.exposure,
+        contrast=adj.contrast,
+        highlights=adj.highlights,
+        shadows=adj.shadows,
+        whites=adj.whites,
+        blacks=adj.blacks,
+        temperature=adj.temperature,
+        tint=adj.tint,
+        saturation=adj.saturation,
+    )
+    out = _adjust_color(rgb, color_settings)
+    needs_extra = (
+        abs(adj.hue_shift) > 1e-4
+        or abs(adj.dehaze) > 1e-4
+        or abs(adj.clarity) > 1e-4
+        or adj.sharpness > 1e-4
+    )
+    if not needs_extra:
+        return out
+
+    arr = out if out.dtype == np.float32 else (out.astype(np.float32) / 255.0)
+    if abs(adj.hue_shift) > 1e-4:
+        arr = _apply_local_hue_shift(arr, adj.hue_shift)
+    if abs(adj.dehaze) > 1e-4:
+        arr = apply_local_dehaze_float(
+            arr,
+            adj.dehaze,
+            reference_size=reference_size,
+            atmospheric_light=atmospheric_light,
+        )
+    if abs(adj.clarity) > 1e-4 or adj.sharpness > 1e-4:
+        arr = apply_local_clarity_sharpness_float(
+            arr,
+            adj.clarity,
+            adj.sharpness,
+            reference_size=reference_size,
+        )
+    if floating:
+        return arr.astype(np.float32, copy=False)
+    return np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
 def apply_local_adjustments(
     rgb: RGBImage,
     layers: list[LocalAdjustment],
@@ -201,8 +599,10 @@ def apply_local_adjustments(
     full_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
     subject_matte: NDArray[np.float32] | None = None,
+    semantic_ctx: SemanticMaskContext | None = None,
+    atmospheric_light: tuple[float, float, float] | None = None,
 ) -> RGBImage:
-    """Composite local tonal effects in layer order without touching unmasked pixels."""
+    """Composite local tonal and scale-normalized texture effects in layer order without touching unmasked pixels."""
     result = rgb
     canvas_size = (rgb.shape[1], rgb.shape[0])
     source_size = full_size or canvas_size
@@ -216,17 +616,22 @@ def apply_local_adjustments(
             origin=origin,
             subject_matte=subject_matte,
             source_rgb=result,
+            semantic_ctx=semantic_ctx,
         )
-        if not np.any(mask):
+        if not np.any(mask > 1e-5):
             continue
-        settings = ColorAdjustments(**layer.adjustments.model_dump())
-        adjusted = _adjust_color(result, settings)
+        adjusted = _apply_local_tone_and_texture(
+            result,
+            layer.adjustments,
+            reference_size=source_size,
+            atmospheric_light=atmospheric_light,
+        )
         blended = np.empty_like(result)
         for top in range(0, rgb.shape[0], 192):
             alpha = mask[top : top + 192, :, None]
             mixed = (
                 adjusted[top : top + 192] * alpha
-                + result[top : top + 192] * (1 - alpha)
+                + result[top : top + 192] * (1.0 - alpha)
             )
             blended[top : top + 192] = (
                 mixed if rgb.dtype == np.float32 else np.rint(mixed).astype(np.uint8)

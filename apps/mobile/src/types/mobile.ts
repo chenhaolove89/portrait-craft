@@ -1,0 +1,310 @@
+/** Core TypeScript domain types for Portrait Craft Mobile. */
+
+export type MobileComputeSource = "offline_local" | "home_rig";
+
+export type HueKey =
+  | "red"
+  | "orange"
+  | "yellow"
+  | "green"
+  | "aqua"
+  | "blue"
+  | "purple"
+  | "magenta";
+
+export const HUE_BAND_ORDER: readonly HueKey[] = [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "aqua",
+  "blue",
+  "purple",
+  "magenta",
+] as const;
+
+export const HUE_BAND_LABELS: Record<HueKey, { label: string; swatch: string }> = {
+  red: { label: "红", swatch: "#ef4444" },
+  orange: { label: "橙", swatch: "#f97316" },
+  yellow: { label: "黄", swatch: "#eab308" },
+  green: { label: "绿", swatch: "#22c55e" },
+  aqua: { label: "青", swatch: "#06b6d4" },
+  blue: { label: "蓝", swatch: "#3b82f6" },
+  purple: { label: "紫", swatch: "#a855f7" },
+  magenta: { label: "品红", swatch: "#ec4899" },
+};
+
+export interface MobileHslBand {
+  /** Hue rotation in degrees [-45, 45] (matches backend HueBand). */
+  hue: number;
+  /** Saturation shift [-1, 1]. */
+  saturation: number;
+  /** Lightness shift [-1, 1]. */
+  lightness: number;
+}
+
+export interface MobileColorRecipe {
+  /** Exposure in EV [-4, 4]. */
+  exposure: number;
+  /** Contrast [-1, 1]. */
+  contrast: number;
+  /** Highlights [-1, 1]. */
+  highlights: number;
+  /** Shadows [-1, 1]. */
+  shadows: number;
+  /** Whites [-1, 1]. */
+  whites: number;
+  /** Blacks [-1, 1]. */
+  blacks: number;
+  /** Relative white-balance temperature [-1, 1], mapped to 2000K..10000K (0 = 5500K). */
+  temperature: number;
+  /** Green-Magenta tint [-1, 1]. */
+  tint: number;
+  /** Skin-aware vibrance [-1, 1]. */
+  vibrance: number;
+  /** Global saturation [-1, 1]. */
+  saturation: number;
+  /** Vignette amount [-100, 100] (negative darkens edges, positive brightens edges). */
+  vignette: number;
+  /** Per-band 8-channel HSL adjustments. */
+  hsl: Record<HueKey, MobileHslBand>;
+}
+
+/** Heavy AI portrait retouching parameters executed on the paired home workstation. */
+export interface MobilePortraitStrengths {
+  skin_smoothing: number;
+  neutral_gray: number;
+  blemish_removal: number;
+  eye_bag_removal: number;
+  nasolabial_fold: number;
+  teeth_whitening: number;
+  skin_whitening: number;
+  lip_wrinkle_smooth: number;
+  white_hair_darken: number;
+  hand_beautify: number;
+  /** Mapped to backend adjustments.backdrop.edge_extend [0, 1]. */
+  backdrop_edge_extend: number;
+}
+
+export interface HomeRigNodeInfo {
+  hostname: string;
+  version: string;
+  gpu_name: string;
+  vram_total_mb: number;
+  effective_tier: string;
+  foundation_ready: boolean;
+  mobile_inbox_dir: string;
+}
+
+export interface HomeRigConnection {
+  baseUrl: string;
+  token: string;
+  connected: boolean;
+  latencyMs: number | null;
+  nodeInfo: HomeRigNodeInfo | null;
+  lastError: string | null;
+}
+
+export interface PairingPayload {
+  v: 1;
+  urls: string[];
+  token: string;
+  host?: string;
+}
+
+export interface RemoteFolderImage {
+  filename: string;
+  path: string;
+  extension: string;
+  size_bytes: number;
+  is_raw: boolean;
+}
+
+export interface MobileHistogramRgb {
+  r: number[];
+  g: number[];
+  b: number[];
+  luma: number[];
+  skin_zone?: { low: number; high: number; mean_luma?: number } | null;
+}
+
+export interface RemoteUploadResult {
+  staged_path: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  is_raw: boolean;
+}
+
+export interface RemoteWebpPreviewResponse {
+  before: string;
+  after: string;
+  histogram_rgb?: MobileHistogramRgb | null;
+  exif?: Record<string, unknown> | null;
+  auto_lens_profile?: Record<string, unknown> | null;
+  semantic_mask?: string | null;
+  faces: number;
+  source_size: [number, number];
+  framed_size: [number, number];
+}
+
+export interface MobilePreset {
+  id: string;
+  name: string;
+  badge: string;
+  description: string;
+  accent: string;
+  backendPreset: string;
+  color: Partial<MobileColorRecipe>;
+  portrait?: Partial<MobilePortraitStrengths>;
+}
+
+export interface RawExifSummary {
+  make?: string;
+  model?: string;
+  iso?: number;
+  exposureTimeSec?: number;
+  fNumber?: number;
+  focalLengthMm?: number;
+  orientation: number;
+}
+
+export interface MobilePhotoSource {
+  id: string;
+  projectId?: string;
+  name: string;
+  origin: "phone_local" | "home_folder" | "camera_watch" | "live_capture";
+  /** Object URL or data URL for offline WebGL rendering. */
+  localPreviewUrl: string | null;
+  /** Local File object when picked from phone album / camera watch (for later home-rig upload). */
+  localFile: File | null;
+  /** Path on home workstation once uploaded or picked from a home folder. */
+  remotePath: string | null;
+  /** Latest WebP retouched preview returned by the home workstation. */
+  remoteAfterUrl: string | null;
+  /** Latest WebP original preview returned by the home workstation. */
+  remoteBeforeUrl: string | null;
+  sizeBytes?: number;
+  isRaw?: boolean;
+  rawExif?: RawExifSummary | null;
+  /** Per-photo independent recipe inside a shoot project. */
+  recipe?: MobileColorRecipe;
+  strengths?: MobilePortraitStrengths;
+  presetId?: string | null;
+  backendPreset?: string;
+}
+
+export interface MobileProjectPhotoRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  origin: MobilePhotoSource["origin"];
+  isRaw: boolean;
+  sizeBytes?: number;
+  rawExif?: RawExifSummary | null;
+  remotePath?: string | null;
+  persistedPreviewDataUrl?: string | null;
+  recipe: MobileColorRecipe;
+  strengths: MobilePortraitStrengths;
+  presetId: string | null;
+  backendPreset: string;
+  addedAt: string;
+}
+
+export interface MobileProject {
+  id: string;
+  name: string;
+  createdAt: string;
+  updatedAt: string;
+  /** Default preset automatically applied to newly arriving camera photos in this project. */
+  autoPresetId: string | null;
+  /** Last watched local/remote folder path hint for this shoot project. */
+  watchFolderHint: string;
+  photoCount: number;
+  coverThumbUrl: string | null;
+}
+
+export interface CameraWatchStatus {
+  active: boolean;
+  mode: "none" | "directory_picker" | "tauri_native";
+  label: string;
+  importedCount: number;
+  lastError: string | null;
+}
+
+export function createEmptyHsl(): Record<HueKey, MobileHslBand> {
+  return {
+    red: { hue: 0, saturation: 0, lightness: 0 },
+    orange: { hue: 0, saturation: 0, lightness: 0 },
+    yellow: { hue: 0, saturation: 0, lightness: 0 },
+    green: { hue: 0, saturation: 0, lightness: 0 },
+    aqua: { hue: 0, saturation: 0, lightness: 0 },
+    blue: { hue: 0, saturation: 0, lightness: 0 },
+    purple: { hue: 0, saturation: 0, lightness: 0 },
+    magenta: { hue: 0, saturation: 0, lightness: 0 },
+  };
+}
+
+export function createDefaultColorRecipe(): MobileColorRecipe {
+  return {
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    temperature: 0,
+    tint: 0,
+    vibrance: 0,
+    saturation: 0,
+    vignette: 0,
+    hsl: createEmptyHsl(),
+  };
+}
+
+export interface MonitorAssistSettings {
+  focusPeaking: boolean;
+  zebra: boolean;
+  grid: boolean;
+  mirror: boolean;
+}
+
+export interface UvcCameraDevice {
+  deviceId: string;
+  label: string;
+  isExternalUvc: boolean;
+  isSonyCamera: boolean;
+}
+
+export interface RemoteTetherSession {
+  session_id: string;
+  status: "watching" | "stopped" | "error";
+  watch_dir: string;
+  session_dir: string;
+  captured_count: number;
+}
+
+export function createDefaultMonitorAssist(): MonitorAssistSettings {
+  return {
+    focusPeaking: false,
+    zebra: false,
+    grid: true,
+    mirror: false,
+  };
+}
+
+export function createDefaultPortraitStrengths(): MobilePortraitStrengths {
+  return {
+    skin_smoothing: 0,
+    neutral_gray: 0,
+    blemish_removal: 0,
+    eye_bag_removal: 0,
+    nasolabial_fold: 0,
+    teeth_whitening: 0,
+    skin_whitening: 0,
+    lip_wrinkle_smooth: 0,
+    white_hair_darken: 0,
+    hand_beautify: 0,
+    backdrop_edge_extend: 0,
+  };
+}

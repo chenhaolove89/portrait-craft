@@ -197,7 +197,21 @@ export type RelightPreset =
   | "studio_right"
   | "top_rim"
   | "warm_sunset"
-  | "soft_fill";
+  | "soft_fill"
+  | "custom";
+
+export interface VirtualLightSource {
+  enabled: boolean;
+  x: number;
+  y: number;
+  z: number;
+  intensity: number;
+  cone_angle: number;
+  falloff: number;
+  warmth: number;
+  tint: number;
+  color_hex?: string | null;
+}
 
 export interface RelightSettings {
   preset: RelightPreset;
@@ -205,6 +219,8 @@ export interface RelightSettings {
   warmth: number;
   shadow_lift: number;
   preserve_background: number;
+  key_light?: VirtualLightSource | null;
+  rim_light?: VirtualLightSource | null;
 }
 
 export type RestoreMode = "off" | "denoise" | "deblur";
@@ -266,9 +282,15 @@ export interface LocalToneAdjustments {
   contrast: number;
   highlights: number;
   shadows: number;
+  whites?: number;
+  blacks?: number;
   temperature: number;
   tint: number;
   saturation: number;
+  hue_shift?: number;
+  clarity?: number;
+  sharpness?: number;
+  dehaze?: number;
 }
 
 export type SourcePoint = [number, number];
@@ -278,9 +300,10 @@ export interface BrushStroke {
   feather: number;
   flow: number;
   points: SourcePoint[];
+  pressures?: number[];
 }
 
-export type BrushSettings = Omit<BrushStroke, "points">;
+export type BrushSettings = Omit<BrushStroke, "points" | "pressures">;
 
 export interface RepairStroke extends Omit<BrushStroke, "mode"> {
   kind: "heal" | "clone";
@@ -290,7 +313,34 @@ export interface RepairStroke extends Omit<BrushStroke, "mode"> {
 
 export type PortraitMask = "skin" | "hairline" | "protect";
 
-export type LocalMaskType = "brush" | "linear_gradient" | "radial_gradient" | "subject" | "background";
+export type SemanticLocalMaskType =
+  | "face_skin"
+  | "body_skin"
+  | "hair"
+  | "lips"
+  | "eyes"
+  | "eyebrows"
+  | "clothing"
+  | "sky";
+
+export type LocalMaskType =
+  | "brush"
+  | "linear_gradient"
+  | "radial_gradient"
+  | "subject"
+  | "background"
+  | SemanticLocalMaskType;
+
+export type LocalMaskBoolOp = "add" | "subtract" | "intersect";
+
+export interface LocalMaskModifier {
+  op: LocalMaskBoolOp;
+  kind: Exclude<LocalMaskType, "brush">;
+  invert?: boolean;
+  feather?: number;
+  linear_gradient?: LinearGradientMask | null;
+  radial_gradient?: RadialGradientMask | null;
+}
 
 export type RangeMaskMode = "none" | "luminance" | "color";
 
@@ -321,11 +371,13 @@ export interface LocalAdjustment {
   visible: boolean;
   opacity: number;
   mask_type?: LocalMaskType;
+  feather?: number;
   invert?: boolean;
   adjustments: LocalToneAdjustments;
   strokes: BrushStroke[];
   linear_gradient?: LinearGradientMask | null;
   radial_gradient?: RadialGradientMask | null;
+  modifiers?: LocalMaskModifier[];
   range_mask?: RangeMaskSettings;
 }
 
@@ -348,6 +400,7 @@ export interface DodgeBurnStroke {
   flow: number;
   range: DodgeBurnRange;
   points: SourcePoint[];
+  pressures?: number[];
 }
 
 export type FreqSepMethod = "median_bilateral" | "gaussian";
@@ -363,6 +416,7 @@ export interface FreqSepLowStroke {
   flow: number;
   sample_point?: SourcePoint | null;
   points: SourcePoint[];
+  pressures?: number[];
 }
 
 export interface FreqSepHighStroke {
@@ -372,6 +426,7 @@ export interface FreqSepHighStroke {
   flow: number;
   source?: SourcePoint | null;
   points: SourcePoint[];
+  pressures?: number[];
 }
 
 export interface FrequencySeparationSettings {

@@ -8,6 +8,7 @@ export interface RepairEditorState {
   cloneSource: SourcePoint | null;
   showMask: boolean;
   healEngine?: "auto" | "ai" | "cv";
+  pressureSensitivity?: number;
 }
 
 export function maskForTool(tool: RepairTool | null): PortraitMask | undefined {

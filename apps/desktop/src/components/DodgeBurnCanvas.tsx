@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
-import { appendStrokePoint } from "../services/local";
+import {
+  appendInterpolatedStrokePoint,
+  compactStrokePressures,
+  resolvePointerDynamics,
+} from "../services/tabletBrush";
 import type {
   DodgeBurnMode,
   DodgeBurnRange,
@@ -19,6 +23,7 @@ export interface DodgeBurnEditorState {
   feather: number;
   flow: number;
   showOverlay: boolean;
+  pressureSensitivity?: number;
 }
 
 interface DodgeBurnCanvasProps {
@@ -55,12 +60,17 @@ function drawDodgeBurnStroke(
     brushDisplaySize(stroke.radius * 2, preview.source_size, framing, [width, height]) / 2,
   );
   const rgb = stroke.mode === "dodge" ? "248, 232, 198" : "104, 138, 214";
+  const baseAlpha = Math.max(0.14, Math.min(0.46, stroke.flow * 0.55));
+  const pressures = stroke.pressures;
+  const hasPressure = Array.isArray(pressures) && pressures.length === stroke.points.length;
   ctx.save();
   ctx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = Math.max(0.14, Math.min(0.46, stroke.flow * 0.55));
   for (let i = 0; i < stroke.points.length; i += 1) {
+    const nextIdx = Math.min(i + 1, stroke.points.length - 1);
     const a = toFramedPoint(stroke.points[i], preview.source_size, framing);
-    const b = toFramedPoint(stroke.points[Math.min(i + 1, stroke.points.length - 1)], preview.source_size, framing);
+    const b = toFramedPoint(stroke.points[nextIdx], preview.source_size, framing);
+    const p0 = hasPressure ? pressures[i] : 1;
+    const p1 = hasPressure ? pressures[nextIdx] : 1;
     const ax = a[0] * width;
     const ay = a[1] * height;
     const bx = b[0] * width;
@@ -70,6 +80,8 @@ function drawDodgeBurnStroke(
       const t = step / steps;
       const x = ax + (bx - ax) * t;
       const y = ay + (by - ay) * t;
+      const p = p0 + (p1 - p0) * t;
+      ctx.globalAlpha = Math.max(0.03, baseAlpha * p);
       const inner = displayRadius * Math.max(0.05, 1 - stroke.feather * 0.78);
       const grad = ctx.createRadialGradient(x, y, inner, x, y, displayRadius);
       grad.addColorStop(0, `rgba(${rgb}, 0.95)`);
@@ -93,8 +105,10 @@ export function DodgeBurnCanvas({
 }: DodgeBurnCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<DodgeBurnStroke | null>(null);
+  const draftPressuresRef = useRef<number[]>([]);
   const [draft, setDraft] = useState<DodgeBurnStroke | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
+  const sensitivity = state.pressureSensitivity ?? 0.85;
 
   const effectiveActive = state.active && !suspended;
   const atLimit = strokes.length >= 128;
@@ -126,16 +140,20 @@ export function DodgeBurnCanvas({
     const normPt = pointerToNormalized(event);
     setCursor(normPt);
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const pressure = event.pointerType === "pen" && event.pressure > 0 ? event.pressure : 1;
+    const dyn = resolvePointerDynamics(event, sensitivity);
+    const pressures = [dyn.effectivePressure];
+    const compactP = compactStrokePressures(pressures, 1);
     const stroke: DodgeBurnStroke = {
       mode: state.mode,
       range: state.range,
       radius: state.radius,
       feather: state.feather,
-      flow: Math.max(0.02, Math.min(1, state.flow * pressure)),
+      flow: Math.max(0.02, Math.min(1, state.flow)),
       points: [srcPt],
+      ...(compactP ? { pressures: compactP } : {}),
     };
     draftRef.current = stroke;
+    draftPressuresRef.current = pressures;
     setDraft(stroke);
     event.currentTarget.setPointerCapture(event.pointerId);
   }
@@ -147,9 +165,22 @@ export function DodgeBurnCanvas({
     if (!current || !effectiveActive) return;
     event.preventDefault();
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const nextPoints = appendStrokePoint(current.points, srcPt);
-    if (nextPoints === current.points) return;
-    const next: DodgeBurnStroke = { ...current, points: nextPoints.slice(0, 256) };
+    const dyn = resolvePointerDynamics(event, sensitivity);
+    const appended = appendInterpolatedStrokePoint(
+      current.points,
+      draftPressuresRef.current,
+      srcPt,
+      dyn.effectivePressure,
+      { radiusNorm: state.radius, maxPoints: 256 },
+    );
+    if (!appended.changed) return;
+    draftPressuresRef.current = appended.pressures;
+    const compactP = compactStrokePressures(appended.pressures, appended.points.length);
+    const next: DodgeBurnStroke = {
+      ...current,
+      points: appended.points,
+      ...(compactP ? { pressures: compactP } : {}),
+    };
     draftRef.current = next;
     setDraft(next);
   }
@@ -157,18 +188,28 @@ export function DodgeBurnCanvas({
   function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     const current = draftRef.current;
     if (!current) return;
+    const savedPressures = draftPressuresRef.current;
     draftRef.current = null;
+    draftPressuresRef.current = [];
     setDraft(null);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const finalPoints = appendStrokePoint(
+    const dyn = resolvePointerDynamics(event, sensitivity);
+    const appended = appendInterpolatedStrokePoint(
       current.points,
+      savedPressures,
       toSourcePoint(pointerToNormalized(event), preview.source_size, framing),
-      true,
-    ).slice(0, 256);
-    if (effectiveActive && finalPoints.length) {
-      onStroke({ ...current, points: finalPoints });
+      dyn.effectivePressure,
+      { radiusNorm: state.radius, maxPoints: 256, force: true },
+    );
+    const compactP = compactStrokePressures(appended.pressures, appended.points.length);
+    if (effectiveActive && appended.points.length) {
+      onStroke({
+        ...current,
+        points: appended.points,
+        ...(compactP ? { pressures: compactP } : {}),
+      });
     }
   }
 

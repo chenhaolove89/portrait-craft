@@ -8,7 +8,7 @@ from numpy.typing import NDArray
 
 from portrait_craft.core.edit_settings import DodgeBurnStroke
 from portrait_craft.core.precision import FloatRGB
-from portrait_craft.retouch.brush import Bounds
+from portrait_craft.retouch.brush import Bounds, rasterize_pressure_path
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.tonal_math import smoothstep
 
@@ -57,25 +57,12 @@ def _rasterize_dodge_burn_region(
     left, top, right, bottom = full_bounds
     radius = max(0.75, stroke.radius * min(width, height))
     points = [(round(x * (width - 1)) - left, round(y * (height - 1)) - top) for x, y in stroke.points]
-    canvas = np.zeros((bottom - top, right - left), dtype=np.float32)
-    if len(points) == 1:
-        cv2.circle(
-            canvas,
-            points[0],
-            max(1, round(radius)),
-            1.0,
-            thickness=-1,
-            lineType=cv2.LINE_AA,
-        )
-    else:
-        cv2.polylines(
-            canvas,
-            [np.asarray(points, dtype=np.int32)],
-            False,
-            1.0,
-            thickness=max(1, round(radius * 2.0)),
-            lineType=cv2.LINE_AA,
-        )
+    canvas = rasterize_pressure_path(
+        points,
+        (bottom - top, right - left),
+        radius,
+        pressures=stroke.pressures,
+    )
     if stroke.feather > 0.0:
         canvas = cv2.GaussianBlur(
             canvas,

@@ -1,13 +1,19 @@
+import { useState } from "react";
 import {
   Brush,
   CircleDot,
+  CloudSun,
   Eraser,
   Eye,
   EyeOff,
   Image as ImageIcon,
   Pipette,
   Plus,
+  Scissors,
+  Shirt,
   SlidersHorizontal,
+  Smile,
+  Sparkles,
   Trash2,
   UserRound,
 } from "lucide-react";
@@ -17,15 +23,20 @@ import {
   DEFAULT_LINEAR_GRADIENT,
   DEFAULT_RADIAL_GRADIENT,
   defaultRangeMask,
+  isSemanticLocalMaskType,
+  SEMANTIC_LOCAL_MASK_SPECS,
   updateLocalLayer,
 } from "../services/local";
 import type {
   BrushSettings,
   EditSettings,
+  LocalMaskBoolOp,
+  LocalMaskModifier,
   LocalMaskType,
   LocalToneAdjustments,
   RangeMaskMode,
   RangeMaskSettings,
+  SemanticLocalMaskType,
 } from "../types/api";
 import { OpticalSlider } from "./OpticalSlider";
 
@@ -36,6 +47,7 @@ export interface LocalEditorState {
   brush: BrushSettings;
   brushRefine?: boolean;
   colorRangePicker?: boolean;
+  pressureSensitivity?: number;
 }
 
 interface LocalBrushControlsProps {
@@ -46,14 +58,64 @@ interface LocalBrushControlsProps {
   previewReady: boolean;
 }
 
-const TONE: Array<{ field: keyof LocalToneAdjustments; label: string; scale?: number }> = [
-  { field: "exposure", label: "曝光 (EV)", scale: 1 },
-  { field: "contrast", label: "对比度" },
-  { field: "highlights", label: "高光" },
-  { field: "shadows", label: "阴影" },
-  { field: "temperature", label: "色温" },
-  { field: "tint", label: "色调" },
-  { field: "saturation", label: "饱和度" },
+interface LocalSliderSpec {
+  field: keyof LocalToneAdjustments;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  scale?: number;
+  suffix?: string;
+  hint?: string;
+}
+
+const TONE_SLIDERS: LocalSliderSpec[] = [
+  { field: "exposure", label: "曝光 (EV)", min: -4, max: 4, step: 0.05, scale: 1 },
+  { field: "contrast", label: "对比度", min: -1, max: 1, step: 0.01 },
+  { field: "highlights", label: "高光", min: -1, max: 1, step: 0.01 },
+  { field: "shadows", label: "阴影", min: -1, max: 1, step: 0.01 },
+  { field: "whites", label: "白色色阶", min: -1, max: 1, step: 0.01 },
+  { field: "blacks", label: "黑色色阶", min: -1, max: 1, step: 0.01 },
+  { field: "temperature", label: "色温", min: -1, max: 1, step: 0.01 },
+  { field: "tint", label: "色调", min: -1, max: 1, step: 0.01 },
+  { field: "saturation", label: "饱和度", min: -1, max: 1, step: 0.01 },
+  {
+    field: "hue_shift",
+    label: "色相偏移 (°)",
+    min: -180,
+    max: 180,
+    step: 1,
+    scale: 1,
+    suffix: "°",
+    hint: "保护低饱和灰白与高光反光，精准微调唇色/衣物/天空色相",
+  },
+];
+
+const TEXTURE_SLIDERS: LocalSliderSpec[] = [
+  {
+    field: "clarity",
+    label: "局部清晰度",
+    min: -1,
+    max: 1,
+    step: 0.01,
+    hint: "按原图物理尺寸归一化卷积核，预览与 16-bit 导出尺度 1:1 同步",
+  },
+  {
+    field: "sharpness",
+    label: "局部锐化",
+    min: 0,
+    max: 1,
+    step: 0.01,
+    hint: "边缘门控精准锐化虹膜、睫毛、发丝或服装纹理，不放大皮肤底噪",
+  },
+  {
+    field: "dehaze",
+    label: "局部去雾",
+    min: -1,
+    max: 1,
+    step: 0.01,
+    hint: "正值去除天空/远景灰雾，负值营造柔和梦幻氛围光晕",
+  },
 ];
 
 const MASK_TYPE_LABEL: Record<LocalMaskType, string> = {
@@ -62,6 +124,28 @@ const MASK_TYPE_LABEL: Record<LocalMaskType, string> = {
   radial_gradient: "径向渐变",
   subject: "主体",
   background: "背景",
+  face_skin: "面部皮肤",
+  body_skin: "身体皮肤",
+  hair: "头发",
+  lips: "嘴唇",
+  eyes: "虹膜与眼白",
+  eyebrows: "眉毛",
+  clothing: "衣物",
+  sky: "天空",
+};
+
+const MODIFIER_KIND_OPTIONS: ReadonlyArray<{ id: Exclude<LocalMaskType, "brush">; label: string }> = [
+  { id: "linear_gradient", label: "线性渐变" },
+  { id: "radial_gradient", label: "径向渐变" },
+  { id: "subject", label: "主体" },
+  { id: "background", label: "背景" },
+  ...SEMANTIC_LOCAL_MASK_SPECS.map((s) => ({ id: s.id, label: s.label })),
+];
+
+const BOOL_OP_LABELS: Record<LocalMaskBoolOp, string> = {
+  add: "＋ 加选",
+  subtract: "− 扣除",
+  intersect: "∩ 相交",
 };
 
 const RANGE_MODE_OPTIONS: ReadonlyArray<{ id: RangeMaskMode; label: string }> = [
@@ -70,19 +154,44 @@ const RANGE_MODE_OPTIONS: ReadonlyArray<{ id: RangeMaskMode; label: string }> = 
   { id: "color", label: "颜色范围" },
 ];
 
+function semanticIcon(id: SemanticLocalMaskType) {
+  switch (id) {
+    case "face_skin":
+    case "body_skin":
+      return <UserRound size={11} aria-hidden="true" />;
+    case "hair":
+      return <Scissors size={11} aria-hidden="true" />;
+    case "lips":
+      return <Smile size={11} aria-hidden="true" />;
+    case "eyes":
+      return <Eye size={11} aria-hidden="true" />;
+    case "eyebrows":
+      return <Sparkles size={11} aria-hidden="true" />;
+    case "clothing":
+      return <Shirt size={11} aria-hidden="true" />;
+    case "sky":
+      return <CloudSun size={11} aria-hidden="true" />;
+  }
+}
+
 export function LocalBrushControls({
   settings, state, onState, onChange, previewReady,
 }: LocalBrushControlsProps) {
+  const [newModOp, setNewModOp] = useState<LocalMaskBoolOp>("subtract");
+  const [newModKind, setNewModKind] = useState<Exclude<LocalMaskType, "brush">>("linear_gradient");
+
   const layers = settings.local_adjustments;
   const layer = layers.find((candidate) => candidate.id === state.layerId);
   const maskType: LocalMaskType = layer?.mask_type ?? "brush";
   const invert = layer?.invert === true;
   const isPureBrush = maskType === "brush";
   const isGradient = maskType === "linear_gradient" || maskType === "radial_gradient";
+  const isSemantic = isSemanticLocalMaskType(maskType) || maskType === "subject" || maskType === "background";
   const brushRefineActive = Boolean(state.brushRefine && !isPureBrush);
   const showBrushControls = isPureBrush || brushRefineActive;
   const rangeMask: RangeMaskSettings = layer?.range_mask ?? defaultRangeMask();
   const colorPickerActive = Boolean(state.colorRangePicker && layer && rangeMask.mode === "color");
+  const modifiers: LocalMaskModifier[] = layer?.modifiers ?? [];
 
   const update = (label: string, change: (current: NonNullable<typeof layer>) => NonNullable<typeof layer>) => {
     if (!layer) return;
@@ -105,27 +214,45 @@ export function LocalBrushControls({
 
   const addLayer = (kind: LocalMaskType) => {
     const created = createLocalLayer(crypto.randomUUID(), layers.length, kind);
-    const labelMap: Record<LocalMaskType, string> = {
-      brush: "新建手绘画笔图层",
-      linear_gradient: "新建线性渐变图层",
-      radial_gradient: "新建径向渐变图层",
-      subject: "新建主体局部蒙版",
-      background: "新建背景局部蒙版",
-    };
-    onChange({ ...settings, local_adjustments: [...layers, created] }, labelMap[kind]);
+    onChange(
+      { ...settings, local_adjustments: [...layers, created] },
+      `新建${MASK_TYPE_LABEL[kind]}局部蒙版`,
+    );
     onState({
       layerId: created.id,
       toolActive: true,
       showMask: true,
-      brushRefine: kind === "subject" || kind === "background" ? false : false,
+      brushRefine: false,
       colorRangePicker: false,
     });
   };
 
+  const addModifier = () => {
+    if (!layer || modifiers.length >= 8) return;
+    const mod: LocalMaskModifier = {
+      op: newModOp,
+      kind: newModKind,
+      invert: false,
+      feather: isSemanticLocalMaskType(newModKind) ? 0.06 : 0,
+      linear_gradient: newModKind === "linear_gradient"
+        ? { start: [...DEFAULT_LINEAR_GRADIENT.start], end: [...DEFAULT_LINEAR_GRADIENT.end] }
+        : null,
+      radial_gradient: newModKind === "radial_gradient"
+        ? { ...DEFAULT_RADIAL_GRADIENT, radii: [...DEFAULT_RADIAL_GRADIENT.radii] }
+        : null,
+    };
+    update(`复合蒙版：${BOOL_OP_LABELS[newModOp]} ${MASK_TYPE_LABEL[newModKind]}`, (current) => ({
+      ...current,
+      modifiers: [...(current.modifiers ?? []), mod],
+    }));
+  };
+
+  const semanticHint = SEMANTIC_LOCAL_MASK_SPECS.find((s) => s.id === maskType)?.hint;
+
   return (
     <div className="local-controls">
       <div className="local-layer-head">
-        <label className="field person-select"><span>局部调整图层</span>
+        <label className="field person-select"><span>局部调整图层（AI 语义蒙版 2.0）</span>
           <select aria-label="局部图层" value={layer?.id ?? ""}
             onChange={(event) => onState({
               layerId: event.target.value || null,
@@ -137,6 +264,7 @@ export function LocalBrushControls({
             {layers.map((item) => {
               const kind = item.mask_type ?? "brush";
               const refineSuffix = kind !== "brush" && item.strokes.length > 0 ? `+${item.strokes.length}笔` : "";
+              const modSuffix = item.modifiers && item.modifiers.length > 0 ? ` · ${item.modifiers.length}复合` : "";
               const rangeSuffix = item.range_mask && item.range_mask.mode !== "none"
                 ? (item.range_mask.mode === "luminance" ? " · 明度" : " · 颜色")
                 : "";
@@ -145,13 +273,14 @@ export function LocalBrushControls({
                 : `${MASK_TYPE_LABEL[kind]}${refineSuffix}`;
               return (
                 <option key={item.id} value={item.id}>
-                  {item.name} ({tag}{rangeSuffix}{item.invert ? " · 反选" : ""})
+                  {item.name} ({tag}{modSuffix}{rangeSuffix}{item.invert ? " · 反选" : ""})
                 </option>
               );
             })}
           </select>
         </label>
-        <div className="local-add-group local-add-group-5" role="group" aria-label="新增局部蒙版图层">
+
+        <div className="local-add-group local-add-group-5" role="group" aria-label="新增基础局部蒙版图层">
           <button type="button" className="btn btn-glass btn-xs" title="新增手绘画笔局部图层"
             aria-label="新增局部图层" disabled={layers.length >= 8} onClick={() => addLayer("brush")}>
             <Plus size={11} aria-hidden="true" /> 画笔
@@ -164,7 +293,7 @@ export function LocalBrushControls({
             aria-label="新增径向渐变图层" disabled={layers.length >= 8} onClick={() => addLayer("radial_gradient")}>
             <CircleDot size={11} aria-hidden="true" /> 径向
           </button>
-          <button type="button" className="btn btn-glass btn-xs" title="一键复用 BiRefNet 发丝主体蒙版"
+          <button type="button" className="btn btn-glass btn-xs" title="一键复用发丝主体蒙版"
             aria-label="新增主体局部蒙版" disabled={layers.length >= 8} onClick={() => addLayer("subject")}>
             <UserRound size={11} aria-hidden="true" /> 主体
           </button>
@@ -172,6 +301,26 @@ export function LocalBrushControls({
             aria-label="新增背景局部蒙版" disabled={layers.length >= 8} onClick={() => addLayer("background")}>
             <ImageIcon size={11} aria-hidden="true" /> 背景
           </button>
+        </div>
+
+        <div className="local-semantic-box">
+          <span className="local-semantic-title">AI 语义局部蒙版 2.0（8 类一键精修）</span>
+          <div className="local-semantic-grid" role="group" aria-label="新增 8 类 AI 语义局部蒙版">
+            {SEMANTIC_LOCAL_MASK_SPECS.map((spec) => (
+              <button
+                key={spec.id}
+                type="button"
+                className="btn btn-glass btn-xs local-semantic-btn"
+                title={spec.hint}
+                aria-label={`新增${spec.label}AI语义蒙版`}
+                disabled={layers.length >= 8}
+                onClick={() => addLayer(spec.id)}
+              >
+                {semanticIcon(spec.id)}
+                <span>{spec.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -181,16 +330,18 @@ export function LocalBrushControls({
           : colorPickerActive
             ? "颜色范围吸管已就绪 · 请在画布点击目标颜色（如树叶绿或肤色）。"
             : brushRefineActive
-              ? `笔刷修边模式（${state.brush.mode === "erase" ? "扣除擦除" : "加选补涂"}）· 直接在画布精细修边。`
-              : maskType === "linear_gradient"
-                ? "在画布拖动起/终点调整渐变；可随时开启「笔刷修边」擦除头顶误压区。"
-                : maskType === "radial_gradient"
-                  ? "拖拽椭圆轴点/旋转柄精调聚光域；支持叠加笔刷加减修边。"
-                  : maskType === "subject"
-                    ? "已绑定 BiRefNet 发丝主体蒙版；可叠加画笔加选或扣除局部细节。"
-                    : maskType === "background"
-                      ? "已绑定背景蒙版；可叠加画笔加减或明度/颜色范围限定。"
-                      : "在效果图上涂抹，可逐笔撤销。"}
+              ? `笔刷修边模式（${state.brush.mode === "erase" ? "扣除擦除" : "加选补涂"}）· 支持数位板压感轻重运笔。`
+              : semanticHint
+                ? `${semanticHint} · 可自由羽化、反选或叠加笔刷/渐变/范围布尔加减。`
+                : maskType === "linear_gradient"
+                  ? "在画布拖动起/终点调整渐变；可随时开启「笔刷修边」擦除头顶误压区。"
+                  : maskType === "radial_gradient"
+                    ? "拖拽椭圆轴点/旋转柄精调聚光域；支持叠加笔刷加减修边。"
+                    : maskType === "subject"
+                      ? "已绑定发丝主体蒙版；可叠加画笔加选或扣除局部细节。"
+                      : maskType === "background"
+                        ? "已绑定背景蒙版；可叠加画笔加减或明度/颜色范围限定。"
+                        : "在效果图上涂抹（支持数位板压感），可逐笔撤销。"}
       </div>
 
       {isPureBrush ? (
@@ -231,7 +382,7 @@ export function LocalBrushControls({
             className={`btn btn-xs ${brushRefineActive && state.brush.mode === "erase" ? "btn-accent" : "btn-glass"}`}
             aria-pressed={brushRefineActive && state.brush.mode === "erase"}
             disabled={!previewReady}
-            title="从当前渐变/主体蒙版中扣除擦除（如擦除人物头顶渐变）"
+            title="从当前蒙版中扣除擦除"
             onClick={() => onState({
               toolActive: true,
               showMask: true,
@@ -290,7 +441,32 @@ export function LocalBrushControls({
               disabled={!layer}
               onChange={(val) => onState({ brush: { ...state.brush, flow: val } })}
             />
+            <OpticalSlider
+              label="数位板压感灵敏度"
+              ariaLabel="数位板压感灵敏度"
+              min={0}
+              max={1}
+              step={0.05}
+              defaultValue={0.85}
+              value={state.pressureSensitivity ?? 0.85}
+              disabled={!layer}
+              hint="接入 Wacom / 手写笔压感动态映射流量与不透明度，普通鼠标平滑回退定值"
+              onChange={(val) => onState({ pressureSensitivity: val })}
+            />
           </>
+        )}
+
+        {isSemantic && layer && (
+          <OpticalSlider
+            label="语义边缘羽化"
+            ariaLabel="语义蒙版边缘羽化"
+            min={0}
+            max={1}
+            step={0.01}
+            defaultValue={0.08}
+            value={layer.feather ?? 0}
+            onChange={(val) => update("语义蒙版羽化", (current) => ({ ...current, feather: val }))}
+          />
         )}
 
         {maskType === "radial_gradient" && layer && !brushRefineActive && (
@@ -381,6 +557,64 @@ export function LocalBrushControls({
                 onState({ layerId: null, toolActive: false, brushRefine: false, colorRangePicker: false });
               }}><Trash2 size={12} aria-hidden="true" /> 删除</button>
           </div>
+
+          <details className="edit-subdetails local-range-details" open={modifiers.length > 0}>
+            <summary>
+              复合布尔蒙版（{modifiers.length > 0 ? `已叠加 ${modifiers.length} 项` : "加选 / 扣除 / 相交"}）
+            </summary>
+            <div className="local-range-body">
+              <div className="local-modifier-add-row">
+                <select
+                  aria-label="复合蒙版布尔运算"
+                  value={newModOp}
+                  onChange={(e) => setNewModOp(e.target.value as LocalMaskBoolOp)}
+                >
+                  <option value="subtract">− 扣除</option>
+                  <option value="add">＋ 加选</option>
+                  <option value="intersect">∩ 相交</option>
+                </select>
+                <select
+                  aria-label="复合蒙版子类型"
+                  value={newModKind}
+                  onChange={(e) => setNewModKind(e.target.value as Exclude<LocalMaskType, "brush">)}
+                >
+                  {MODIFIER_KIND_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>{opt.label}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-glass btn-xs"
+                  disabled={modifiers.length >= 8}
+                  onClick={addModifier}
+                >
+                  <Plus size={11} aria-hidden="true" /> 叠加
+                </button>
+              </div>
+              {modifiers.length > 0 && (
+                <div className="local-modifier-list">
+                  {modifiers.map((mod, idx) => (
+                    <div key={`${mod.op}-${mod.kind}-${idx}`} className="local-modifier-chip">
+                      <span>{BOOL_OP_LABELS[mod.op]} · {MASK_TYPE_LABEL[mod.kind]}</span>
+                      <button
+                        type="button"
+                        className="link-btn local-delete"
+                        aria-label={`移除复合蒙版 ${MASK_TYPE_LABEL[mod.kind]}`}
+                        onClick={() =>
+                          update("移除复合子蒙版", (current) => ({
+                            ...current,
+                            modifiers: (current.modifiers ?? []).filter((_, i) => i !== idx),
+                          }))
+                        }
+                      >
+                        移除
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
 
           <details className="edit-subdetails local-range-details" open={rangeMask.mode !== "none"}>
             <summary>
@@ -498,11 +732,9 @@ export function LocalBrushControls({
             </div>
           </details>
 
-          {TONE.map(({ field, label, scale = 100 }) => {
-            const min = field === "exposure" ? -4 : -1;
-            const max = field === "exposure" ? 4 : 1;
-            const step = field === "exposure" ? 0.05 : 0.01;
-            return (
+          <div className="local-slider-section">
+            <span className="local-section-tag">局部光影与色彩</span>
+            {TONE_SLIDERS.map(({ field, label, min, max, step, scale = 100, suffix, hint }) => (
               <OpticalSlider
                 key={field}
                 label={label}
@@ -511,14 +743,38 @@ export function LocalBrushControls({
                 max={max}
                 step={step}
                 scale={scale}
+                suffix={suffix}
+                hint={hint}
                 defaultValue={0}
-                value={layer.adjustments[field]}
+                value={layer.adjustments[field] ?? 0}
                 onChange={(val) => update(`局部${label}`, (current) => ({
                   ...current, adjustments: { ...current.adjustments, [field]: val },
                 }))}
               />
-            );
-          })}
+            ))}
+          </div>
+
+          <div className="local-slider-section">
+            <span className="local-section-tag">局部质感（清晰度 / 锐化 / 去雾）</span>
+            {TEXTURE_SLIDERS.map(({ field, label, min, max, step, scale = 100, hint }) => (
+              <OpticalSlider
+                key={field}
+                label={label}
+                ariaLabel={label}
+                min={min}
+                max={max}
+                step={step}
+                scale={scale}
+                hint={hint}
+                defaultValue={0}
+                value={layer.adjustments[field] ?? 0}
+                onChange={(val) => update(label, (current) => ({
+                  ...current, adjustments: { ...current.adjustments, [field]: val },
+                }))}
+              />
+            ))}
+          </div>
+
           {layer.strokes.length >= 64 && <div className="person-hint text-warn">该图层笔触已达上限 (64)。新增图层可继续绘制。</div>}
         </>
       )}

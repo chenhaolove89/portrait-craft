@@ -5,12 +5,15 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# Node / Desktop
+# Node / Desktop / Mobile
 node_modules/
 dist/
 target/
 apps/desktop/src-tauri/binaries/*.exe
 apps/desktop/src-tauri/binaries/portrait-craft-backend*
+apps/mobile/src-tauri/gen/android/
+*.apk
+*.aab
 backend/build/
 backend/dist/
 

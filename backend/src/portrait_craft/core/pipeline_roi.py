@@ -1,0 +1,683 @@
+"""Full-resolution 1:1 / 2:1 ROI preview rendering with halo & cross-tile sampling."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+from portrait_craft.compute.local_provider import (
+    _clothing_dewrinkle_requested,
+    _outer_flyaway_requested,
+    _underarm_cleanup_requested,
+)
+from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
+from portrait_craft.core.framing import Frame
+from portrait_craft.core.models import (
+    BODY_GEOMETRY_FIELDS,
+    PresetConfig,
+    PreviewCropRect,
+    has_active_body_geometry,
+)
+from portrait_craft.core.pipeline_color_match import apply_color_match_to_working
+from portrait_craft.core.pipeline_layers import build_framed_face_regions
+from portrait_craft.core.precision import WorkingImage
+from portrait_craft.core.preview_cache import (
+    PreviewRender,
+    _build_face_diagnostics,
+    _geometry_is_active,
+    _geometry_signature,
+    _invoke_subject_matte,
+    _resolve_framed_roi,
+    _roi_halo_pixels,
+)
+from portrait_craft.core.proofs import _clothing_coverage
+from portrait_craft.retouch.adjustments import (
+    apply_adjustments_float,
+    apply_vignette,
+    estimate_atmospheric_light,
+)
+from portrait_craft.retouch.body import (
+    BodyRetouchResult,
+    apply_body_retouch,
+    body_processing_requested,
+)
+from portrait_craft.retouch.clothing import SemanticMatte
+from portrait_craft.retouch.color_match import (
+    Lut3DSourceStats,
+    PreparedColorMatch,
+    ReinhardColorMatchTransform,
+    ReinhardSourceStats,
+    SemanticLut3DColorMatchTransform,
+)
+from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.freq_sep import (
+    apply_frequency_separation,
+    apply_high_freq_strokes,
+    apply_low_freq_strokes,
+    freq_sep_has_strokes,
+    resolve_split_radius_px,
+    split_frequency_layers,
+)
+from portrait_craft.retouch.local_masks import (
+    local_layers_need_dehaze,
+    local_layers_need_semantic_context,
+    local_layers_need_subject_matte,
+)
+from portrait_craft.retouch.manual_repair import apply_repairs
+from portrait_craft.retouch.pose import associate_bodies_to_faces
+
+if TYPE_CHECKING:
+    from portrait_craft.core.pipeline import RetouchPipeline
+
+
+async def render_fullres_roi_preview(
+    pipeline: RetouchPipeline,
+    source: Path,
+    preset: PresetConfig,
+    *,
+    portrait_mask: PortraitMask | None = None,
+    color_match: PreparedColorMatch | None = None,
+    crop_rect: PreviewCropRect | None = None,
+    freq_sep_view: FreqSepSoloView = "composite",
+) -> PreviewRender:
+    """Render a padded native-resolution ROI matching full-image export semantics."""
+    del portrait_mask  # Full-res ROI currently focuses on pixel-accurate loupe inspection.
+    entry = await pipeline._get_or_build_fullres_entry(source)
+    native_size = entry.before.size
+    frame = Frame.create(native_size, preset.adjustments.framing)
+    framed_size = frame.framed_size
+    fx0, fy0, fx1, fy1 = _resolve_framed_roi(framed_size, crop_rect)
+    roi_box = (fx0, fy0, fx1 - fx0, fy1 - fy0)
+
+    sx0, sy0, sx1, sy1 = frame.unmap_framed_box((fx0, fy0, fx1, fy1))
+    halo = _roi_halo_pixels(preset, native_size, freq_sep_view=freq_sep_view)
+    w, h = native_size
+    cx0 = max(0, sx0 - halo)
+    cy0 = max(0, sy0 - halo)
+    cx1 = min(w, sx1 + halo)
+    cy1 = min(h, sy1 + halo)
+    comp_box = (cx0, cy0, cx1, cy1)
+
+    clothing_results: list[SemanticMatte] | None = (
+        [] if preset.adjustments.clothing != ColorAdjustments() else None
+    )
+    geometry_key = _geometry_signature(preset)
+    geometry_active = _geometry_is_active(preset)
+    reshaped_full_cache: list[RGBImage] = []
+
+    def _segmentation_source_full() -> RGBImage:
+        if not geometry_active:
+            return entry.source_u8
+        if not reshaped_full_cache:
+            warped_image, _, _, _ = pipeline.local_compute.engine.apply_geometry_pass(
+                entry.view,
+                preset,
+                entry.face_summary,
+                faces=entry.analyzed_faces,
+                bodies=entry.bodies,
+            )
+            reshaped_full_cache.append(np.asarray(warped_image, dtype=np.uint8))
+        return reshaped_full_cache[0]
+
+    def cached_pre_subject_matte_full() -> NDArray[np.float32]:
+        if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != (h, w):
+            entry.pre_subject_matte = pipeline.local_compute.subject_masker.matte(entry.source_u8)
+        return entry.pre_subject_matte
+
+    def cached_pre_clothing_matte_full() -> SemanticMatte:
+        if (
+            entry.pre_clothing_matte is None
+            or entry.pre_clothing_matte.clothing.shape != (h, w)
+        ):
+            entry.pre_clothing_matte = pipeline.local_compute.clothing_segmenter.matte(entry.source_u8)
+        return entry.pre_clothing_matte
+
+    def cached_subject_matte_full() -> NDArray[np.float32]:
+        if (
+            entry.subject_matte is None
+            or entry.subject_matte.shape != (h, w)
+            or entry.subject_geometry_key != geometry_key
+        ):
+            if (
+                not geometry_active
+                and entry.pre_subject_matte is not None
+                and entry.pre_subject_matte.shape == (h, w)
+            ):
+                entry.subject_matte = entry.pre_subject_matte
+            else:
+                sha = entry.source_sha256 if not geometry_active else None
+                entry.subject_matte = _invoke_subject_matte(
+                    pipeline.local_compute.subject_masker,
+                    _segmentation_source_full(),
+                    source_sha256=sha,
+                )
+            entry.subject_geometry_key = geometry_key
+        return entry.subject_matte
+
+    def cached_depth_map_full() -> NDArray[np.float32] | None:
+        if (
+            entry.depth_map is None
+            or entry.depth_map.shape != (h, w)
+            or entry.depth_geometry_key != geometry_key
+        ):
+            sha = entry.source_sha256 if not geometry_active else None
+            entry.depth_map = pipeline.local_compute.depth_map(
+                _segmentation_source_full(),
+                source_sha256=sha,
+            )
+            entry.depth_geometry_key = geometry_key
+        return entry.depth_map
+
+    def cached_surface_normals_full() -> NDArray[np.float32] | None:
+        if (
+            entry.surface_normals is None
+            or entry.surface_normals.shape[:2] != (h, w)
+            or entry.surface_normals_geometry_key != geometry_key
+        ):
+            sha = entry.source_sha256 if not geometry_active else None
+            entry.surface_normals = pipeline.local_compute.surface_normals(
+                _segmentation_source_full(),
+                source_sha256=sha,
+            )
+            entry.surface_normals_geometry_key = geometry_key
+        return entry.surface_normals
+
+    def cached_clothing_matte_full(*, include_body_skin: bool = False) -> SemanticMatte:
+        if (
+            entry.clothing_matte is None
+            or entry.clothing_matte.clothing.shape != (h, w)
+            or entry.clothing_geometry_key != geometry_key
+            or (include_body_skin and entry.clothing_matte.body_skin is None)
+        ):
+            if (
+                not geometry_active
+                and entry.pre_clothing_matte is not None
+                and entry.pre_clothing_matte.clothing.shape == (h, w)
+                and (not include_body_skin or entry.pre_clothing_matte.body_skin is not None)
+            ):
+                entry.clothing_matte = entry.pre_clothing_matte
+            else:
+                entry.clothing_matte = pipeline.local_compute.clothing_segmenter.matte(
+                    _segmentation_source_full(),
+                    include_body_skin=include_body_skin,
+                )
+            entry.clothing_geometry_key = geometry_key
+        if clothing_results is not None:
+            clothing_results.append(entry.clothing_matte)
+        return entry.clothing_matte
+
+    def cached_semantic_matte_full(_img: RGBImage) -> SemanticMatte | None:
+        if not pipeline.local_compute.clothing_segmenter.available:
+            return None
+        return cached_clothing_matte_full(include_body_skin=True)
+
+    body_tone_needed = preset.strengths.body_skin_tone > 0 or any(
+        (e.overrides.body_skin_tone or 0) > 0 for e in preset.face_edits
+    )
+    if (
+        body_tone_needed
+        and entry.body_skin_small is None
+        and pipeline.local_compute.clothing_segmenter.available
+    ):
+        import cv2
+
+        small_w = max(1, round(w * min(1.0, 1024 / max(w, h))))
+        small_h = max(1, round(h * min(1.0, 1024 / max(w, h))))
+        thumb = cv2.resize(entry.source_u8, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        entry.body_skin_small = pipeline.local_compute.clothing_segmenter.matte(
+            thumb,
+            include_body_skin=True,
+        ).body_skin
+
+    overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+    local_strengths = [
+        preset.strengths.model_copy(update=local.strength_updates())
+        for local in overrides.values()
+    ]
+    body_requested = body_processing_requested(preset.strengths) or any(
+        body_processing_requested(strengths) for strengths in local_strengths
+    )
+    body_geom_requested = (not preset.child_safe) and any(
+        has_active_body_geometry(s) for s in [preset.strengths, *local_strengths]
+    )
+    body_result_override: BodyRetouchResult | None = None
+    if body_requested and not body_geom_requested:
+        body_sig = (
+            preset.strengths.body_skin_smoothing,
+            preset.strengths.body_skin_evenness,
+            preset.strengths.underarm_cleanup,
+            preset.strengths.accessory_breast_removal,
+            preset.strengths.clothing_dewrinkle,
+            preset.strengths.preserve_texture,
+            preset.strengths.allow_body_reshape,
+            tuple(getattr(preset.strengths, field) for field in BODY_GEOMETRY_FIELDS),
+            tuple(
+                (
+                    e.face_index,
+                    e.overrides.body_skin_smoothing,
+                    e.overrides.body_skin_evenness,
+                    e.overrides.underarm_cleanup,
+                    e.overrides.accessory_breast_removal,
+                    e.overrides.clothing_dewrinkle,
+                    e.overrides.preserve_texture,
+                    tuple(getattr(e.overrides, field) for field in BODY_GEOMETRY_FIELDS),
+                )
+                for e in preset.face_edits
+            ),
+        )
+        body_result_override = entry.body_cache.get(body_sig)
+        if body_result_override is not None:
+            entry.body_cache.move_to_end(body_sig)
+        else:
+            associations = associate_bodies_to_faces(entry.bodies, entry.analyzed_faces)
+            cloth_for_body = (
+                cached_pre_clothing_matte_full().clothing
+                if _underarm_cleanup_requested(preset)
+                and pipeline.local_compute.clothing_segmenter.available
+                else None
+            )
+            body_result_override = apply_body_retouch(
+                entry.source_u8,
+                entry.bodies,
+                associations,
+                entry.analyzed_faces,
+                preset.strengths,
+                overrides,
+                geometry_allowed=False,
+                clothing_matte=cloth_for_body,
+            )
+            entry.body_cache[body_sig] = body_result_override
+            while len(entry.body_cache) > 2:
+                entry.body_cache.popitem(last=False)
+
+    retouch_sig = (
+        preset.look,
+        preset.child_safe,
+        preset.strengths.model_dump_json(),
+        tuple((e.face_index, e.overrides.model_dump_json()) for e in preset.face_edits),
+        preset.adjustments.facial_details.model_dump_json(),
+        preset.adjustments.mask_corrections.model_dump_json(),
+        tuple(
+            (
+                st.mode,
+                st.radius,
+                st.feather,
+                st.flow,
+                st.range,
+                tuple(st.points),
+                tuple(st.pressures) if st.pressures is not None else None,
+            )
+            for st in preset.adjustments.dodge_burn_strokes
+        ),
+        tuple(
+            (st.mode, st.radius, st.strength, tuple(st.points))
+            for st in preset.adjustments.liquify_strokes
+        ),
+        tuple(
+            (
+                st.mode,
+                st.size,
+                st.feather,
+                st.flow,
+                tuple(st.points),
+                tuple(st.pressures) if st.pressures is not None else None,
+            )
+            for st in preset.adjustments.liquify_freeze_strokes
+        ),
+    )
+    lut = pipeline._selected_lut(preset)
+    if (
+        abs(preset.adjustments.dehaze) > 1e-4
+        or local_layers_need_dehaze(preset.adjustments.local_adjustments)
+    ) and entry.atmospheric_light is None:
+        entry.atmospheric_light = estimate_atmospheric_light(entry.before.rgb)
+    airlight = entry.atmospheric_light
+    source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None
+    if (
+        color_match is not None
+        and color_match.settings.strength > 0
+        and isinstance(
+            color_match.transform,
+            (ReinhardColorMatchTransform, SemanticLut3DColorMatchTransform),
+        )
+    ):
+        stat = source.stat()
+        pre_cm_key = (f"{source}:{stat.st_mtime_ns}:{stat.st_size}", preset.model_dump_json())
+        with pipeline._preview_cache_lock:
+            whole_view = pipeline._fit_graded_cache.get(pre_cm_key)
+        if whole_view is None:
+            fit_entry = await pipeline._get_or_build_preview_entry(source)
+            fit_edited, _ = await pipeline._render_precision(
+                pipeline.local_compute,
+                WorkingImage(fit_entry.before.rgb.copy()),
+                preset,
+                fit_entry.face_summary,
+                analyzed_faces=fit_entry.analyzed_faces,
+                atmospheric_light=airlight,
+                apply_post_crop_vignette=False,
+            )
+            whole_view = fit_edited.to_image()
+            with pipeline._preview_cache_lock:
+                pipeline._fit_graded_cache[pre_cm_key] = whole_view
+                pipeline._fit_graded_cache.move_to_end(pre_cm_key)
+                while len(pipeline._fit_graded_cache) > 6:
+                    pipeline._fit_graded_cache.popitem(last=False)
+        small_subj = None
+        if color_match.settings.region_match:
+            import cv2
+
+            full_subj = cached_subject_matte_full()
+            small_subj = cv2.resize(
+                full_subj,
+                whole_view.size,
+                interpolation=cv2.INTER_AREA,
+            )
+        source_stats = color_match.transform.estimate_source_stats(
+            whole_view,
+            subject_mask=small_subj,
+        )
+
+    def _render_adjusted_box(
+        box: tuple[int, int, int, int],
+        *,
+        use_cache: bool,
+    ) -> NDArray[np.float32]:
+        bx0, by0, bx1, by1 = box
+        box_cache_key = (box, retouch_sig)
+        box_retouched = entry.retouch_roi_cache.get(box_cache_key) if use_cache else None
+        geom_meta: dict[str, Any] = {}
+        if box_retouched is not None:
+            entry.retouch_roi_cache.move_to_end(box_cache_key)
+            cached_geom = entry.retouch_roi_geom_cache.get(box_cache_key)
+            if cached_geom is not None:
+                entry.retouch_roi_geom_cache.move_to_end(box_cache_key)
+                geom_meta = cached_geom
+        else:
+            full_subject_for_roi = (
+                cached_pre_subject_matte_full() if _outer_flyaway_requested(preset) else None
+            )
+            full_clothing_for_roi = (
+                cached_pre_clothing_matte_full().clothing
+                if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+                and pipeline.local_compute.clothing_segmenter.available
+                else None
+            )
+            box_retouched, _ = pipeline.local_compute.retouch_precision(
+                entry.before,
+                preset,
+                entry.face_summary,
+                faces=entry.analyzed_faces,
+                roi_bounds=box,
+                source_view=entry.view,
+                background_luma_override=entry.background_luma,
+                face_crop_cache=entry.face_crop_cache,
+                bodies=entry.bodies,
+                body_skin_override=entry.body_skin_small,
+                body_result_override=body_result_override,
+                subject_matte=full_subject_for_roi,
+                clothing_matte=full_clothing_for_roi,
+                capture_geometry_outputs=geom_meta,
+            )
+            if use_cache:
+                entry.retouch_roi_cache[box_cache_key] = box_retouched
+                entry.retouch_roi_geom_cache[box_cache_key] = geom_meta
+                while len(entry.retouch_roi_cache) > 4:
+                    evicted_key, _ = entry.retouch_roi_cache.popitem(last=False)
+                    entry.retouch_roi_geom_cache.pop(evicted_key, None)
+                while len(entry.retouch_roi_geom_cache) > 4:
+                    entry.retouch_roi_geom_cache.popitem(last=False)
+
+        roi_faces = geom_meta.get("warped_faces") or entry.analyzed_faces
+        roi_parsed = geom_meta.get("parsed_by_face")
+
+        if preset.look == "vivid":
+            from portrait_craft.retouch.look import apply_vivid_grade_float
+
+            graded_box = WorkingImage(
+                apply_vivid_grade_float(
+                    box_retouched.rgb,
+                    cached_subject_matte_full()[by0:by1, bx0:bx1],
+                ),
+            )
+        else:
+            graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
+
+        local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
+        local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)
+        box_adjusted = WorkingImage(
+            apply_adjustments_float(
+                graded_box.rgb,
+                preset.adjustments,
+                lambda _img: cached_subject_matte_full()[by0:by1, bx0:bx1],
+                clothing_matte=(
+                    (lambda _img: cached_clothing_matte_full().clothing[by0:by1, bx0:bx1])
+                    if clothing_results is not None
+                    else None
+                ),
+                depth_map=(
+                    lambda _img: (
+                        d[by0:by1, bx0:bx1]
+                        if (d := cached_depth_map_full()) is not None
+                        else None
+                    )
+                ),
+                surface_normals=(
+                    lambda _img: (
+                        n[by0:by1, bx0:bx1]
+                        if (n := cached_surface_normals_full()) is not None
+                        else None
+                    )
+                ),
+                vision_suite=pipeline.local_compute.vision_suite,
+                faces=roi_faces,
+                full_source_u8=_segmentation_source_full(),
+                source_sha256=entry.source_sha256 if not geometry_active else None,
+                lut=lut,
+                reference_size=native_size,
+                origin=(bx0, by0),
+                atmospheric_light=airlight,
+                apply_post_crop_vignette=False,
+                parsed_by_face=roi_parsed,
+                semantic_matte_fn=cached_semantic_matte_full if local_needs_sem else None,
+                subject_matte_full=cached_subject_matte_full() if (local_needs_sem and local_needs_subj) else None,
+                depth_map_full_fn=(lambda _img: cached_depth_map_full()) if local_needs_sem else None,
+            )
+        )
+        if color_match is not None and color_match.settings.strength > 0:
+            skin_mask_box = None
+            subject_mask_box = None
+            if color_match.settings.protect_skin and roi_faces:
+                skin_mask_box = (
+                    np.maximum.reduce(
+                        [face.skin_mask[by0:by1, bx0:bx1] for face in roi_faces],
+                    ).astype(np.float32)
+                    / 255.0
+                )
+            if color_match.settings.region_match:
+                subject_mask_box = cached_subject_matte_full()[by0:by1, bx0:bx1]
+            box_adjusted = apply_color_match_to_working(
+                box_adjusted,
+                color_match,
+                skin_mask=skin_mask_box,
+                subject_mask=subject_mask_box,
+                source_stats=source_stats,
+            )
+        return box_adjusted.rgb
+
+    sample_cache: dict[tuple[tuple[int, int, int, int], int], NDArray[np.float32]] = {}
+
+    def _sample_clone_region(
+        src_box: tuple[int, int, int, int],
+        stroke_index: int,
+    ) -> NDArray[np.float32]:
+        cache_key = (src_box, stroke_index)
+        cached = sample_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        sx_a, sy_a, sx_b, sy_b = src_box
+        pad = max(32, halo)
+        ex0, ey0 = max(0, sx_a - pad), max(0, sy_a - pad)
+        ex1, ey1 = min(w, sx_b + pad), min(h, sy_b + pad)
+        patch_rgb = _render_adjusted_box((ex0, ey0, ex1, ey1), use_cache=False)
+        prior_repairs = preset.adjustments.repairs[:stroke_index]
+        if prior_repairs:
+            patch_rgb = apply_repairs(
+                patch_rgb,
+                prior_repairs,
+                inpainter=pipeline.local_compute.inpainter,
+                full_size=native_size,
+                origin=(ex0, ey0),
+                sample_provider=lambda sub_box, sub_idx: _sample_clone_region(sub_box, sub_idx),
+            )
+        result = np.ascontiguousarray(patch_rgb[sy_a - ey0 : sy_b - ey0, sx_a - ex0 : sx_b - ex0])
+        sample_cache[cache_key] = result
+        return result
+
+    adjusted_rgb = _render_adjusted_box(comp_box, use_cache=True)
+    while len(entry.face_crop_cache) > 24:
+        entry.face_crop_cache.popitem(last=False)
+
+    adjusted = WorkingImage(
+        apply_repairs(
+            adjusted_rgb,
+            preset.adjustments.repairs,
+            inpainter=pipeline.local_compute.inpainter,
+            full_size=native_size,
+            origin=(cx0, cy0),
+            sample_provider=_sample_clone_region,
+        )
+    )
+
+    fs_settings = preset.adjustments.frequency_separation
+    if freq_sep_has_strokes(fs_settings) or freq_sep_view != "composite":
+        fs_radius_px = resolve_split_radius_px(fs_settings, native_size)
+        fs_split_pad = max(32, int(math.ceil(fs_radius_px * 3.5)) + 20)
+        fs_low_cache: dict[tuple[tuple[int, int, int, int], int], NDArray[np.float32]] = {}
+        fs_high_cache: dict[tuple[tuple[int, int, int, int], int], NDArray[np.float32]] = {}
+
+        def _render_repaired_box(req_box: tuple[int, int, int, int]) -> NDArray[np.float32]:
+            rx0, ry0, rx1, ry1 = req_box
+            box_rgb = _render_adjusted_box(req_box, use_cache=False)
+            if preset.adjustments.repairs:
+                box_rgb = apply_repairs(
+                    box_rgb,
+                    preset.adjustments.repairs,
+                    inpainter=pipeline.local_compute.inpainter,
+                    full_size=native_size,
+                    origin=(rx0, ry0),
+                    sample_provider=_sample_clone_region,
+                )
+            return box_rgb
+
+        def _sample_fs_low(
+            src_box: tuple[int, int, int, int],
+            stroke_index: int,
+        ) -> NDArray[np.float32]:
+            cache_key = (src_box, stroke_index)
+            cached = fs_low_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            ax0, ay0, ax1, ay1 = src_box
+            pad = max(fs_split_pad, halo)
+            ex0, ey0 = max(0, ax0 - pad), max(0, ay0 - pad)
+            ex1, ey1 = min(w, ax1 + pad), min(h, ay1 + pad)
+            repaired_patch = _render_repaired_box((ex0, ey0, ex1, ey1))
+            low_patch, _ = split_frequency_layers(repaired_patch, fs_radius_px, method=fs_settings.method)
+            prior_low = fs_settings.low_strokes[:stroke_index]
+            if prior_low:
+                low_patch = apply_low_freq_strokes(
+                    low_patch,
+                    prior_low,
+                    full_size=native_size,
+                    origin=(ex0, ey0),
+                    low_provider=lambda sub_box, sub_idx: _sample_fs_low(sub_box, sub_idx),
+                )
+            res = np.ascontiguousarray(low_patch[ay0 - ey0 : ay1 - ey0, ax0 - ex0 : ax1 - ex0])
+            fs_low_cache[cache_key] = res
+            return res
+
+        def _sample_fs_high(
+            src_box: tuple[int, int, int, int],
+            stroke_index: int,
+        ) -> NDArray[np.float32]:
+            cache_key = (src_box, stroke_index)
+            cached = fs_high_cache.get(cache_key)
+            if cached is not None:
+                return cached
+            ax0, ay0, ax1, ay1 = src_box
+            pad = max(fs_split_pad, halo)
+            ex0, ey0 = max(0, ax0 - pad), max(0, ay0 - pad)
+            ex1, ey1 = min(w, ax1 + pad), min(h, ay1 + pad)
+            repaired_patch = _render_repaired_box((ex0, ey0, ex1, ey1))
+            _, high_patch = split_frequency_layers(repaired_patch, fs_radius_px, method=fs_settings.method)
+            prior_high = fs_settings.high_strokes[:stroke_index]
+            if prior_high:
+                high_patch = apply_high_freq_strokes(
+                    high_patch,
+                    prior_high,
+                    full_size=native_size,
+                    origin=(ex0, ey0),
+                    high_provider=lambda sub_box, sub_idx: _sample_fs_high(sub_box, sub_idx),
+                )
+            res = np.ascontiguousarray(high_patch[ay0 - ey0 : ay1 - ey0, ax0 - ex0 : ax1 - ex0])
+            fs_high_cache[cache_key] = res
+            return res
+
+        fs_roi = apply_frequency_separation(
+            adjusted.rgb,
+            fs_settings,
+            solo_view=freq_sep_view,
+            full_size=native_size,
+            origin=(cx0, cy0),
+            low_provider=_sample_fs_low,
+            high_provider=_sample_fs_high,
+        )
+        adjusted = WorkingImage(fs_roi.image)
+
+    inner_after = WorkingImage(
+        np.ascontiguousarray(adjusted.rgb[sy0 - cy0 : sy1 - cy0, sx0 - cx0 : sx1 - cx0]),
+    )
+    inner_before = WorkingImage(np.ascontiguousarray(entry.before.rgb[sy0:sy1, sx0:sx1]))
+    framed_after = inner_after.framed_roi(frame, (fx0, fy0, fx1, fy1), (sx0, sy0, sx1, sy1))
+    if freq_sep_view == "composite" and abs(preset.adjustments.vignette_amount) > 1e-4:
+        framed_after = WorkingImage(
+            apply_vignette(
+                framed_after.rgb,
+                preset.adjustments,
+                full_size=framed_size,
+                origin=(fx0, fy0),
+            )
+        )
+    framed_after_img = framed_after.to_image()
+    framed_before_img = inner_before.framed_roi(
+        frame,
+        (fx0, fy0, fx1, fy1),
+        (sx0, sy0, sx1, sy1),
+    ).to_image()
+
+    regions = build_framed_face_regions(entry.face_summary.subject_regions, frame, framed_size)
+    diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
+    return PreviewRender(
+        before=framed_before_img,
+        after=framed_after_img,
+        faces=entry.face_summary.faces_detected,
+        face_regions=regions,
+        bodies=entry.face_summary.bodies_detected,
+        body_face_indices=entry.face_summary.body_face_indices,
+        source_size=native_size,
+        framed_size=framed_size,
+        roi_box=roi_box,
+        full_resolution_roi=True,
+        face_diagnostics=diagnostics,
+        portrait_mask=None,
+        clothing_coverage=(
+            _clothing_coverage(clothing_results[-1].clothing, frame)
+            if clothing_results
+            else None
+        ),
+        clothing_mask=None,
+    )
