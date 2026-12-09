@@ -9,11 +9,11 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
 
-import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
@@ -33,7 +33,7 @@ from portrait_craft.compute.local_provider import (
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
 )
-from portrait_craft.core.color import SRGB_ICC, read_srgb, read_srgb_thumbnail
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.inspect import (
@@ -94,6 +94,11 @@ from portrait_craft.core.proofs import (
 )
 from portrait_craft.core.psd_handoff import assemble_export_psd
 from portrait_craft.core.security import PathGuard, PathSecurityError, is_network_or_device_path
+from portrait_craft.core.thumbnail_cache import (
+    DiskThumbnailCache,
+    decode_raster_thumbnail,
+    extract_fast_raw_thumbnail,
+)
 from portrait_craft.core.watermark import apply_watermark, validate_watermark_settings
 from portrait_craft.retouch.adjustments import (
     apply_adjustments,
@@ -194,8 +199,39 @@ class RetouchPipeline:
         self._fit_graded_cache: OrderedDict[tuple[str, str], Image.Image] = OrderedDict()
         self._preset_thumb_cache: OrderedDict[tuple[Any, ...], dict[str, str]] = OrderedDict()
         self._source_thumb_cache: OrderedDict[tuple[str, int, int, int], Image.Image] = OrderedDict()
+        self._disk_thumb_cache = DiskThumbnailCache()
         self._preview_cache_lock = threading.Lock()
         self._precompute_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _can_decode_raw_in_memory(self, source_path: Path) -> bool:
+        if source_path.suffix.lower() not in SUPPORTED_RAW_EXTENSIONS:
+            return False
+        if "_stage_raw_decode" in self.__dict__ or type(self)._stage_raw_decode is not RetouchPipeline._stage_raw_decode:
+            return False
+        if not isinstance(self.darktable, DarktableAdapter) or not isinstance(self.raw_decoder, RawpyAdapter):
+            return False
+        if not self.raw_decoder.is_available():
+            return False
+        return not (
+            source_path.with_suffix(f"{source_path.suffix}.xmp").exists()
+            or source_path.with_suffix(".xmp").exists()
+        )
+
+    async def _load_source_working_srgb(
+        self,
+        source_path: Path,
+        *,
+        half_size: bool = False,
+    ) -> WorkingImage:
+        if source_path.suffix.lower() not in SUPPORTED_RAW_EXTENSIONS:
+            return await asyncio.to_thread(read_working_srgb, source_path)
+        if self._can_decode_raw_in_memory(source_path):
+            return await asyncio.to_thread(
+                partial(self.raw_decoder.decode_to_working_srgb, source_path, half_size=half_size)
+            )
+        with TemporaryDirectory(prefix="portrait-craft-raw-") as directory:
+            working_path, _ = await self._stage_raw_decode(source_path, Path(directory))
+            return await asyncio.to_thread(read_working_srgb, working_path)
 
     def clear_preview_cache(self) -> None:
         with self._preview_cache_lock:
@@ -246,11 +282,9 @@ class RetouchPipeline:
                     self._preview_cache.move_to_end(key)
                     return cached
 
-        with TemporaryDirectory(prefix="portrait-craft-preview-") as directory:
-            working_path, _ = await self._stage_raw_decode(source, Path(directory))
-            decoded = read_working_srgb(working_path)
-            native_size = decoded.size
-            before = decoded.resized(_PREVIEW_MAX_EDGE)
+        decoded = await self._load_source_working_srgb(source)
+        native_size = decoded.size
+        before = decoded.resized(_PREVIEW_MAX_EDGE)
         view = before.to_image()
         array = np.asarray(view, dtype=np.uint8)
         analyzed_faces = self.local_compute.engine.analyze(array)
@@ -294,9 +328,7 @@ class RetouchPipeline:
                 self._fullres_cache.move_to_end(key)
                 return cached
 
-        with TemporaryDirectory(prefix="portrait-craft-fullres-") as directory:
-            working_path, _ = await self._stage_raw_decode(source, Path(directory))
-            before = read_working_srgb(working_path)
+        before = await self._load_source_working_srgb(source)
         view = before.to_image()
         array = np.asarray(view, dtype=np.uint8)
         analyzed_faces = self.local_compute.engine.analyze(array)
@@ -477,27 +509,25 @@ class RetouchPipeline:
                 self._source_thumb_cache.move_to_end(cache_key)
                 return cached
 
-        if source.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
-            with TemporaryDirectory(prefix="portrait-craft-source-preview-") as directory:
-                working_path, _ = await self._stage_raw_decode(source, Path(directory))
-                result = await asyncio.to_thread(
-                    lambda: read_working_srgb(working_path).resized(max_edge).to_image()
-                )
-        else:
-            def _decode_raster_thumb() -> Image.Image:
-                fast_img = read_srgb_thumbnail(source, max_edge)
-                if fast_img is not None:
-                    if max(fast_img.size) <= max_edge:
-                        return fast_img
-                    scale = max_edge / max(fast_img.size)
-                    dims = tuple(max(1, round(side * scale)) for side in fast_img.size)
-                    arr = cv2.resize(
-                        np.asarray(fast_img, dtype=np.uint8), dims, interpolation=cv2.INTER_AREA
-                    )
-                    return Image.fromarray(arr, mode="RGB")
-                return read_working_srgb(source).resized(max_edge).to_image()
+        if max_edge <= 1200:
+            disk_hit = await asyncio.to_thread(
+                self._disk_thumb_cache.get, source, stat.st_mtime_ns, stat.st_size, max_edge,
+            )
+            if disk_hit is not None:
+                with self._preview_cache_lock:
+                    self._source_thumb_cache[cache_key] = disk_hit
+                    self._source_thumb_cache.move_to_end(cache_key)
+                return disk_hit
 
-            result = await asyncio.to_thread(_decode_raster_thumb)
+        if source.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
+            result: Image.Image | None = None
+            if self._can_decode_raw_in_memory(source):
+                result = await asyncio.to_thread(extract_fast_raw_thumbnail, source, max_edge)
+            if result is None:
+                working = await self._load_source_working_srgb(source, half_size=(max_edge <= 1600))
+                result = await asyncio.to_thread(lambda: working.resized(max_edge).to_image())
+        else:
+            result = await asyncio.to_thread(decode_raster_thumbnail, source, max_edge)
 
         if max_edge <= 1200:
             with self._preview_cache_lock:
@@ -505,6 +535,9 @@ class RetouchPipeline:
                 self._source_thumb_cache.move_to_end(cache_key)
                 while len(self._source_thumb_cache) > 128:
                     self._source_thumb_cache.popitem(last=False)
+            await asyncio.to_thread(
+                self._disk_thumb_cache.put, source, stat.st_mtime_ns, stat.st_size, max_edge, result,
+            )
         return result
 
     async def render_preview(
@@ -1678,9 +1711,7 @@ class RetouchPipeline:
             ref_faces = cached_preview.analyzed_faces
             ref_subject = cached_preview.subject_matte
         else:
-            with TemporaryDirectory(prefix="portrait-craft-preset-thumb-") as directory:
-                working_path, _ = await self._stage_raw_decode(source, Path(directory))
-                decoded = read_working_srgb(working_path)
+            decoded = await self._load_source_working_srgb(source, half_size=True)
             det_working = decoded.resized(512)
             det_arr = np.asarray(det_working.to_image(), dtype=np.uint8)
             ref_size = det_working.size
@@ -1753,16 +1784,18 @@ class RetouchPipeline:
         for directory in (work_dir, exports_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
-        # Stage 1: RAW decode (when applicable)
-        working_path, intermediate_tiff = await self._stage_raw_decode(source_path, work_dir)
-
-        # Stage 2: Load working pixels once and reuse analyzed faces across inspection + retouch
-        base_image = read_working_srgb(working_path)
         effective_provider = (
             provider.local
             if isinstance(provider, HybridComputeProvider) and provider.is_local_fallback
             else provider
         )
+        # Stage 1 & 2: Decode RAW directly into memory on local Rawpy fast-path (zero temp TIFF I/O)
+        if isinstance(effective_provider, LocalComputeProvider) and self._can_decode_raw_in_memory(source_path):
+            base_image = await self._load_source_working_srgb(source_path)
+            working_path, intermediate_tiff = source_path, None
+        else:
+            working_path, intermediate_tiff = await self._stage_raw_decode(source_path, work_dir)
+            base_image = await asyncio.to_thread(read_working_srgb, working_path)
         analyzed_faces: list[AnalyzedFace] | None = None
         analyzed_bodies: list[Any] | None = None
         if isinstance(effective_provider, LocalComputeProvider):

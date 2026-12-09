@@ -92,6 +92,10 @@ from portrait_craft.culling.ai_cull import (
     PhotoCullAnalysis,
 )
 from portrait_craft.retouch.autopilot import AutoPilotResult
+from portrait_craft.retouch.foundation_models import (
+    get_foundation_models_status,
+    install_foundation_models,
+)
 from portrait_craft.runtime import AppContainer, create_container
 
 
@@ -535,6 +539,28 @@ def create_app(
         include_prerelease: bool = Query(default=False),
     ) -> UpdateCheckResult:
         return await checker.check(force=force, include_prerelease=include_prerelease)
+
+    @api.get("/models/foundation")
+    @api.get("/api/models/foundation")
+    async def list_foundation_models() -> dict[str, Any]:
+        return get_foundation_models_status(
+            models_dir=deps.local_compute.model_manager.models_dir,
+        )
+
+    @api.post("/models/install-foundation")
+    @api.post("/api/models/install-foundation")
+    async def install_foundation_models_endpoint(force: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            result = await install_foundation_models(
+                target_dir=deps.local_compute.model_manager.models_dir,
+                force=force,
+            )
+            deps.pipeline.clear_preview_cache()
+            return result
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"基础模型下载失败：{exc}") from exc
 
     @api.get("/models")
     @api.get("/api/models")

@@ -15,6 +15,7 @@ from mediapipe.tasks.python import vision
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.foundation_models import resolve_foundation_model_path
 from portrait_craft.retouch.mediapipe_runtime import task_resources
 from portrait_craft.retouch.skin_sculpt import _normalized_gauss
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
@@ -118,11 +119,13 @@ class MediaPipeClothingSegmenter:
     """Lazy, reusable selfie-multiclass segmenter with Unicode-safe model loading."""
 
     def __init__(self, model_path: Path | None = None) -> None:
-        self.model_path = model_path or (
-            Path(__file__).resolve().parent.parent / "models" / _MODEL_FILENAME
-        )
+        self._explicit_model_path = model_path
         self._segmenter: vision.ImageSegmenter | None = None
         self._lock = threading.Lock()
+
+    @property
+    def model_path(self) -> Path:
+        return resolve_foundation_model_path(_MODEL_FILENAME, self._explicit_model_path)
 
     @property
     def available(self) -> bool:

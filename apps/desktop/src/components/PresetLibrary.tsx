@@ -11,6 +11,7 @@ import {
   uniquePresetName,
 } from "../services/recipes";
 import type { PresetExportEntry, SavedRecipe } from "../services/recipes";
+import { isLikelyXmpPreset, parseXmpPresetToRecipe } from "../services/xmpPresetImporter";
 import type { WorkbenchRecipe } from "../types/api";
 
 const MAX_FILE_BYTES = 16_000_000;
@@ -105,9 +106,21 @@ export function PresetLibrary({
       for (const file of files.slice(0, 16)) {
         try {
           if (file.size > MAX_FILE_BYTES) throw new Error("预设文件超出 16 MB 限制。");
-          const entries = parseRecipeBundle(await file.text());
-          if (pending.length + entries.length > 64) throw new Error("单次导入最多包含 64 个预设。");
-          pending.push(...entries);
+          const rawText = await file.text();
+          if (isLikelyXmpPreset(rawText, file.name)) {
+            const parsedXmp = parseXmpPresetToRecipe(rawText, recipe, file.name);
+            if (pending.length + 1 > 64) throw new Error("单次导入最多包含 64 个预设。");
+            pending.push({
+              name: parsedXmp.name,
+              category: parsedXmp.category,
+              favorite: false,
+              recipe: parsedXmp.recipe,
+            });
+          } else {
+            const entries = parseRecipeBundle(rawText);
+            if (pending.length + entries.length > 64) throw new Error("单次导入最多包含 64 个预设。");
+            pending.push(...entries);
+          }
         } catch (problem) {
           problems.push(`${file.name}: ${problem instanceof Error ? problem.message : "预设文件格式无效"}`);
         }
@@ -194,14 +207,20 @@ export function PresetLibrary({
     <div className="preset-library">
       <div className="preset-actions">
         <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor()}>保存预设</button>
-        <button type="button" className="link-btn" disabled={busy} onClick={() => fileInput.current?.click()}>
-          {importing ? "正在导入…" : "导入"}
+        <button
+          type="button"
+          className="link-btn"
+          disabled={busy}
+          title="支持导入 Portrait Craft (.json) 与 Adobe Lightroom / Camera Raw (.xmp) 调色预设"
+          onClick={() => fileInput.current?.click()}
+        >
+          {importing ? "正在导入…" : "导入 (.json / .xmp)"}
         </button>
         <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>导出</button>
         <button type="button" className="link-btn" disabled={busy || !saved.length}
           onClick={() => download(saved, "portrait-craft-presets")}>导出全部</button>
       </div>
-      <input ref={fileInput} type="file" accept=".json,application/json" multiple hidden
+      <input ref={fileInput} type="file" accept=".json,.xmp,application/json,application/rdf+xml,text/xml" multiple hidden
         onChange={(event) => { if (event.target.files?.length) void importFiles([...event.target.files]); }} />
       {editorId !== null && (
         <form className="preset-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>

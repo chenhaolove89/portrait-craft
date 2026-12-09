@@ -717,6 +717,18 @@ export function fetchAIModels(): Promise<ModelsListResponse> {
   return requestJson<ModelsListResponse>("/api/models");
 }
 
+export function installFoundationModels(force = false): Promise<{
+  all_installed: boolean;
+  target_dir: string;
+  total_size_bytes: number;
+  models: Array<{ id: string; filename: string; name: string; installed: boolean; local_path: string | null }>;
+}> {
+  const query = force ? "?force=true" : "";
+  return requestJson(`/api/models/install-foundation${query}`, {
+    method: "POST",
+  });
+}
+
 export function downloadAIModel(modelId: string, force = false): Promise<DownloadProgress> {
   return requestJson<DownloadProgress>("/api/models/download", {
     method: "POST",

@@ -31,6 +31,48 @@ $BinaryBaseName = "portrait-craft-backend-$TargetTriple"
 $TargetBinaryPath = Join-Path $TauriBinariesDir "$BinaryBaseName$ExeExt"
 
 Write-Host "==> Target triple: $TargetTriple" -ForegroundColor Cyan
+Write-Host "==> Ensuring Apache-2.0 MediaPipe foundation models are bundled..." -ForegroundColor Cyan
+
+$FoundationModelsDir = Join-Path $BackendDir "src\portrait_craft\models"
+New-Item -ItemType Directory -Force -Path $FoundationModelsDir | Out-Null
+
+$FoundationAssets = @(
+    @{
+        Name   = "pose_landmarker_full.task"
+        Url    = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task"
+        Sha256 = "4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad"
+    },
+    @{
+        Name   = "selfie_multiclass_256x256.tflite"
+        Url    = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
+        Sha256 = "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0"
+    }
+)
+
+foreach ($asset in $FoundationAssets) {
+    $destPath = Join-Path $FoundationModelsDir $asset.Name
+    $needsDownload = $true
+    if (Test-Path $destPath) {
+        $existingHash = (Get-FileHash -Path $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($existingHash -eq $asset.Sha256) {
+            Write-Host "    [OK] $($asset.Name) verified." -ForegroundColor DarkGreen
+            $needsDownload = $false
+        }
+    }
+    if ($needsDownload) {
+        Write-Host "    Downloading $($asset.Name) from Google MediaPipe CDN..." -ForegroundColor Yellow
+        $partPath = "$destPath.part"
+        Invoke-WebRequest -Uri $asset.Url -OutFile $partPath -UseBasicParsing
+        $actualHash = (Get-FileHash -Path $partPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $asset.Sha256) {
+            Remove-Item -Force $partPath -ErrorAction SilentlyContinue
+            throw "SHA-256 mismatch for $($asset.Name): expected $($asset.Sha256), got $actualHash"
+        }
+        Move-Item -Force $partPath $destPath
+        Write-Host "    [OK] $($asset.Name) downloaded and verified." -ForegroundColor Green
+    }
+}
+
 Write-Host "==> Building standalone Python sidecar binary via PyInstaller..." -ForegroundColor Cyan
 
 New-Item -ItemType Directory -Force -Path $TauriBinariesDir | Out-Null

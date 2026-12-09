@@ -27,7 +27,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { checkAppUpdate } from "../services/client";
+import { checkAppUpdate, installFoundationModels } from "../services/client";
 import {
   GLASS_MATERIAL_OPTIONS,
   getGlassMaterialOption,
@@ -140,6 +140,8 @@ export function WorkbenchHeader({
   const [materialMenuOpen, setMaterialMenuOpen] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
+  const [foundationInstalling, setFoundationInstalling] = useState(false);
+  const [foundationError, setFoundationError] = useState<string | null>(null);
   const [autoUpdateEnabled, setAutoUpdateState] = useState<boolean>(
     () => loadUpdatePreferences().autoCheckEnabled,
   );
@@ -292,6 +294,24 @@ export function WorkbenchHeader({
   function handleDismissUpdateVersion(version: string) {
     dismissUpdateVersion(version);
     setDismissedVersion(version);
+  }
+
+  async function handleInstallFoundationModels() {
+    setFoundationInstalling(true);
+    setFoundationError(null);
+    try {
+      const res = await installFoundationModels(false);
+      onRefreshHealth();
+      if (res.all_installed) {
+        onNotice("已成功下载安装美体/衣物基础模型（Apache-2.0），全身美体与衣物功能已立即解锁。");
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "基础模型下载失败，请检查网络连接";
+      setFoundationError(msg);
+      onNotice(msg);
+    } finally {
+      setFoundationInstalling(false);
+    }
   }
 
   const showHeaderUpdateBadge = Boolean(
@@ -606,11 +626,22 @@ export function WorkbenchHeader({
                 <div className="health-model-box">
                   <strong>本地 AI 模型权重检查</strong>
                   {missingLocalModels.length ? (
-                    <p className="health-hint-warn">
-                      缺少权重：{missingLocalModels.join("、")}。请放到 <code>backend/src/portrait_craft/models/</code> 后重试。
-                    </p>
+                    <div className="health-foundation-missing">
+                      <p className="health-hint-warn">
+                        缺少基础模型：{missingLocalModels.join("、")}（解锁全身美体、天鹅颈、全身增高与衣物去褶）。
+                      </p>
+                      <button
+                        type="button"
+                        className="btn btn-accent btn-xs"
+                        disabled={foundationInstalling}
+                        onClick={() => void handleInstallFoundationModels()}
+                      >
+                        {foundationInstalling ? "正在下载并校验 SHA-256…" : "一键下载安装基础模型 (25 MB · Apache-2.0)"}
+                      </button>
+                      {foundationError && <p className="health-hint-warn">{foundationError}</p>}
+                    </div>
                   ) : (
-                    <p className="health-hint-ok">人像皮肤 / 姿态 / 人体分割模型均已就绪。</p>
+                    <p className="health-hint-ok">人像皮肤 / 姿态 / 人体衣物分割模型均已就绪。</p>
                   )}
                 </div>
 

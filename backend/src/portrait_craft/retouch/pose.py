@@ -15,6 +15,7 @@ from mediapipe.tasks.python.core.base_options import BaseOptions
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.foundation_models import resolve_foundation_model_path
 from portrait_craft.retouch.mediapipe_runtime import task_resources
 
 POSE_LANDMARKS = 33
@@ -77,12 +78,19 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
         detection_max_side: int = 1280,
         min_detection_confidence: float = 0.55,
     ) -> None:
-        self.model_path = model_path or POSE_MODEL_PATH
+        self._explicit_model_path = model_path
         self.max_poses = max_poses
         self.detection_max_side = detection_max_side
         self.min_detection_confidence = min_detection_confidence
         self._landmarker: vision.PoseLandmarker | None = None
         self._lock = threading.Lock()
+
+    @property
+    def model_path(self) -> Path:
+        return resolve_foundation_model_path(
+            "pose_landmarker_full.task",
+            self._explicit_model_path,
+        )
 
     def _get_landmarker(self) -> vision.PoseLandmarker:
         if not self.model_path.is_file():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import sqlite3
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -61,6 +62,16 @@ class JobNotFoundError(KeyError):
     """Raised when querying an unknown job ID."""
 
 
+def _resolve_batch_concurrency(explicit: int | None) -> int:
+    if explicit is not None:
+        return max(1, min(8, int(explicit)))
+    raw = (os.environ.get("PORTRAIT_CRAFT_BATCH_WORKERS") or "").strip()
+    if raw.isdigit():
+        return max(1, min(8, int(raw)))
+    cpu_count = os.cpu_count() or 4
+    return max(1, min(4, max(2, cpu_count // 2)))
+
+
 class JobManager:
     """Manages queued/running retouching jobs and live status subscribers."""
 
@@ -70,9 +81,11 @@ class JobManager:
         path_guard: PathGuard,
         *,
         state_db_path: Path | None = None,
+        max_concurrency: int | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.path_guard = path_guard
+        self._max_concurrency = _resolve_batch_concurrency(max_concurrency)
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
         self._jobs: dict[str, BatchJobStatus] = {}
         self._requests: dict[str, tuple[str, dict[str, object]]] = {}
@@ -764,11 +777,14 @@ class JobManager:
             ],
         )
 
+        save_lock = asyncio.Lock()
+
         async def save() -> None:
-            manifest.status = job.status
-            manifest.updated_at = job.updated_at
-            await write_manifest(manifest_path, manifest, sources, self.path_guard)
-            self._notify(job)
+            async with save_lock:
+                manifest.status = job.status
+                manifest.updated_at = job.updated_at
+                await write_manifest(manifest_path, manifest, sources, self.path_guard)
+                self._notify(job)
 
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
@@ -806,75 +822,84 @@ class JobManager:
                 strength=session_exposure_wb_strength,
             )
         used_stems: set[str] = set()
+        planned_stems: list[str] = []
         for index, item in enumerate(items):
-            if job_id in self._cancelled:
-                job.status = "cancelled"
-                job.current_file = None
+            tpl = item.preset.filename_template
+            eff_offset = (
+                item.request.seq_offset if item.request.seq_offset is not None else index
+            )
+            raw_stem = (
+                render_export_stem(
+                    tpl,
+                    orig_stem=item.source_path.stem,
+                    seq=tpl.seq_start + eff_offset,
+                    preset_name=item.preset.name,
+                    rating=item.request.rating,
+                )
+                if tpl.enabled
+                else item.source_path.stem
+            )
+            planned_stems.append(deduplicate_stem(raw_stem, used_stems) if tpl.enabled else raw_stem)
+
+        semaphore = asyncio.Semaphore(self._max_concurrency)
+
+        async def _process_delivery_item(index: int, item: PreparedDeliveryItem, resolved_stem: str) -> None:
+            async with semaphore:
+                if job_id in self._cancelled:
+                    return
+                job.current_file = str(item.source_path)
+                job.results[index].status = "running"
+                manifest.items[index].status = "running"
                 job.updated_at = datetime.now(UTC)
                 await save()
-                return
-            job.current_file = str(item.source_path)
-            job.results[index].status = "running"
-            manifest.items[index].status = "running"
-            job.updated_at = datetime.now(UTC)
-            await save()
-            try:
-                size, original_digest = await file_fingerprint(item.source_path)
-                manifest.items[index].source_size_bytes = size
-                manifest.items[index].source_sha256 = original_digest
-                color_match = await self._prepare_color_match(item.request.recipe.color_match)
-                tpl = item.preset.filename_template
-                eff_offset = (
-                    item.request.seq_offset if item.request.seq_offset is not None else index
-                )
-                raw_stem = (
-                    render_export_stem(
-                        tpl,
-                        orig_stem=item.source_path.stem,
-                        seq=tpl.seq_start + eff_offset,
-                        preset_name=item.preset.name,
-                        rating=item.request.rating,
+                try:
+                    size, original_digest = await file_fingerprint(item.source_path)
+                    manifest.items[index].source_size_bytes = size
+                    manifest.items[index].source_sha256 = original_digest
+                    color_match = await self._prepare_color_match(item.request.recipe.color_match)
+                    effective_preset = apply_balance_delta_to_preset(
+                        item.preset,
+                        session_balance_deltas.get(str(item.source_path)),
                     )
-                    if tpl.enabled
-                    else item.source_path.stem
-                )
-                resolved_stem = deduplicate_stem(raw_stem, used_stems) if tpl.enabled else raw_stem
-                effective_preset = apply_balance_delta_to_preset(
-                    item.preset,
-                    session_balance_deltas.get(str(item.source_path)),
-                )
-                result = await self.pipeline.process_image(
-                    source_path=item.source_path,
-                    output_dir=output_dir,
-                    preset=effective_preset,
-                    compute_mode=compute_mode,
-                    color_match=color_match,
-                    session_tone_targets=session_targets.get(str(item.source_path)),
-                    output_stem_override=resolved_stem,
-                )
-                if await file_fingerprint(item.source_path) != (size, original_digest):
-                    raise ValueError("Source changed during delivery; its outputs are not certified.")
-                if not result.output_export_path:
-                    raise ValueError("The export pipeline returned no deliverable image.")
-                manifest.items[index].outputs = await result_files(
-                    result, output_dir, sources, self.path_guard,
-                )
-                manifest.items[index].status = "succeeded"
-                job.results[index] = result
-                job.succeeded_images += 1
-            except Exception as exc:
-                message = str(exc)
-                job.results[index] = ImageTaskResult(
-                    source_path=str(item.source_path), status="failed", error=message,
-                )
-                manifest.items[index].status = "failed"
-                manifest.items[index].error = message
-                manifest.items[index].outputs = []
-                job.failed_images += 1
-            finally:
-                job.completed_images += 1
-                job.updated_at = datetime.now(UTC)
-                await save()
+                    result = await self.pipeline.process_image(
+                        source_path=item.source_path,
+                        output_dir=output_dir,
+                        preset=effective_preset,
+                        compute_mode=compute_mode,
+                        color_match=color_match,
+                        session_tone_targets=session_targets.get(str(item.source_path)),
+                        output_stem_override=resolved_stem,
+                    )
+                    if await file_fingerprint(item.source_path) != (size, original_digest):
+                        raise ValueError("Source changed during delivery; its outputs are not certified.")
+                    if not result.output_export_path:
+                        raise ValueError("The export pipeline returned no deliverable image.")
+                    manifest.items[index].outputs = await result_files(
+                        result, output_dir, sources, self.path_guard,
+                    )
+                    manifest.items[index].status = "succeeded"
+                    job.results[index] = result
+                    job.succeeded_images += 1
+                except Exception as exc:
+                    message = str(exc)
+                    job.results[index] = ImageTaskResult(
+                        source_path=str(item.source_path), status="failed", error=message,
+                    )
+                    manifest.items[index].status = "failed"
+                    manifest.items[index].error = message
+                    manifest.items[index].outputs = []
+                    job.failed_images += 1
+                finally:
+                    job.completed_images += 1
+                    job.updated_at = datetime.now(UTC)
+                    await save()
+
+        await asyncio.gather(
+            *(
+                _process_delivery_item(index, item, planned_stems[index])
+                for index, item in enumerate(items)
+            )
+        )
 
         job.current_file = None
         if job_id in self._cancelled:
@@ -943,67 +968,80 @@ class JobManager:
             )
 
         used_stems_by_dir: dict[Path, set[str]] = {}
+        planned_items: list[tuple[Path, str | None]] = []
         for idx, img_path in enumerate(image_paths):
-            if job_id in self._cancelled:
-                job.status = "cancelled"
-                job.current_file = None
+            item_output_dir = output_dir
+            if source_root is not None:
+                item_output_dir = output_dir / img_path.parent.relative_to(source_root)
+            tpl = preset.filename_template
+            resolved_stem: str | None = None
+            if tpl.enabled:
+                used_set = used_stems_by_dir.setdefault(item_output_dir, set())
+                eff_offset = (
+                    input_seq_offsets[idx]
+                    if input_seq_offsets is not None and idx < len(input_seq_offsets)
+                    else idx
+                )
+                raw_stem = render_export_stem(
+                    tpl,
+                    orig_stem=img_path.stem,
+                    seq=tpl.seq_start + eff_offset,
+                    preset_name=preset.name,
+                    rating=0,
+                )
+                resolved_stem = deduplicate_stem(raw_stem, used_set)
+            planned_items.append((item_output_dir, resolved_stem))
+
+        semaphore = asyncio.Semaphore(self._max_concurrency)
+
+        async def _process_batch_item(
+            idx: int,
+            img_path: Path,
+            item_output_dir: Path,
+            resolved_stem: str | None,
+        ) -> None:
+            async with semaphore:
+                if job_id in self._cancelled:
+                    return
+                job.current_file = str(img_path)
+                job.results[idx].status = "running"
                 job.updated_at = datetime.now(UTC)
                 self._notify(job)
-                return
-
-            job.current_file = str(img_path)
-            job.results[idx].status = "running"
-            job.updated_at = datetime.now(UTC)
-            self._notify(job)
-
-            try:
-                item_output_dir = output_dir
-                if source_root is not None:
-                    item_output_dir = output_dir / img_path.parent.relative_to(source_root)
-                tpl = preset.filename_template
-                resolved_stem: str | None = None
-                if tpl.enabled:
-                    used_set = used_stems_by_dir.setdefault(item_output_dir, set())
-                    eff_offset = (
-                        input_seq_offsets[idx]
-                        if input_seq_offsets is not None and idx < len(input_seq_offsets)
-                        else idx
+                try:
+                    effective_preset = apply_balance_delta_to_preset(
+                        preset,
+                        session_balance_deltas.get(str(img_path)),
                     )
-                    raw_stem = render_export_stem(
-                        tpl,
-                        orig_stem=img_path.stem,
-                        seq=tpl.seq_start + eff_offset,
-                        preset_name=preset.name,
-                        rating=0,
+                    result = await self.pipeline.process_image(
+                        source_path=img_path,
+                        output_dir=item_output_dir,
+                        preset=effective_preset,
+                        compute_mode=compute_mode,
+                        color_match=color_match,
+                        session_tone_targets=session_targets.get(str(img_path)),
+                        output_stem_override=resolved_stem,
                     )
-                    resolved_stem = deduplicate_stem(raw_stem, used_set)
-                effective_preset = apply_balance_delta_to_preset(
-                    preset,
-                    session_balance_deltas.get(str(img_path)),
-                )
-                result = await self.pipeline.process_image(
-                    source_path=img_path,
-                    output_dir=item_output_dir,
-                    preset=effective_preset,
-                    compute_mode=compute_mode,
-                    color_match=color_match,
-                    session_tone_targets=session_targets.get(str(img_path)),
-                    output_stem_override=resolved_stem,
-                )
-                job.results[idx] = result
-                job.succeeded_images += 1
-            except Exception as exc:
-                # Per-image fault isolation: keep processing remaining images.
-                job.results[idx] = ImageTaskResult(
-                    source_path=str(img_path),
-                    status="failed",
-                    error=str(exc),
-                )
-                job.failed_images += 1
-            finally:
-                job.completed_images += 1
-                job.updated_at = datetime.now(UTC)
-                self._notify(job)
+                    job.results[idx] = result
+                    job.succeeded_images += 1
+                except Exception as exc:
+                    # Per-image fault isolation: keep processing remaining images.
+                    job.results[idx] = ImageTaskResult(
+                        source_path=str(img_path),
+                        status="failed",
+                        error=str(exc),
+                    )
+                    job.failed_images += 1
+                finally:
+                    job.completed_images += 1
+                    job.updated_at = datetime.now(UTC)
+                    self._notify(job)
+
+        await asyncio.gather(
+            *(
+                _process_batch_item(idx, img_path, planned_items[idx][0], planned_items[idx][1])
+                for idx, img_path in enumerate(image_paths)
+            )
+        )
 
         job.current_file = None
         if job_id in self._cancelled:
