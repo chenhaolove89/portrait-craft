@@ -387,6 +387,8 @@ def resolve_preset(
     face_edits: list[FaceEdit] | None = None,
     export_format: str | None = None,
     export_bit_depth: int | None = None,
+    export_color_space: str | None = None,
+    preserve_exif: bool | None = None,
     tiff_compression: str | None = None,
     export_quality: int | None = None,
     export_max_edge: int | None = None,
@@ -475,6 +477,10 @@ def resolve_preset(
         updates["export_format"] = export_format
     if export_bit_depth is not None:
         updates["export_bit_depth"] = export_bit_depth
+    if export_color_space is not None:
+        updates["export_color_space"] = export_color_space
+    if preserve_exif is not None:
+        updates["preserve_exif"] = preserve_exif
     if tiff_compression is not None:
         updates["tiff_compression"] = tiff_compression
     if export_quality is not None:

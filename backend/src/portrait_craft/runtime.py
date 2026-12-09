@@ -61,6 +61,7 @@ def create_container(
     asset_dir: str | Path | None = None,
     review_dir: str | Path | None = None,
     project_dir: str | Path | None = None,
+    jobs_db: str | Path | None = None,
     collaboration_db: str | Path | None = None,
     original_store: OriginalStorage | None = None,
     max_original_bytes: int = 1024 * 1024 * 1024,
@@ -85,7 +86,11 @@ def create_container(
         path_guard=guard,
         lut_library=lut_library,
     )
-    job_manager = JobManager(pipeline=pipeline, path_guard=guard)
+    job_manager = JobManager(
+        pipeline=pipeline,
+        path_guard=guard,
+        state_db_path=Path(jobs_db) if jobs_db is not None else None,
+    )
     tether_manager = TetherManager(path_guard=guard, pipeline=pipeline)
     review_shares = ReviewShareStore(
         Path(review_dir) if review_dir else Path.cwd() / ".portrait-craft" / "reviews",

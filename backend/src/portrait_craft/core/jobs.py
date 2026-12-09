@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import sqlite3
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -61,10 +64,18 @@ class JobNotFoundError(KeyError):
 class JobManager:
     """Manages queued/running retouching jobs and live status subscribers."""
 
-    def __init__(self, pipeline: RetouchPipeline, path_guard: PathGuard) -> None:
+    def __init__(
+        self,
+        pipeline: RetouchPipeline,
+        path_guard: PathGuard,
+        *,
+        state_db_path: Path | None = None,
+    ) -> None:
         self.pipeline = pipeline
         self.path_guard = path_guard
+        self._state_db_path = Path(state_db_path) if state_db_path is not None else None
         self._jobs: dict[str, BatchJobStatus] = {}
+        self._requests: dict[str, tuple[str, dict[str, object]]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled: set[str] = set()
         self._subscribers: dict[str, set[asyncio.Queue[BatchJobStatus]]] = {}
@@ -74,6 +85,86 @@ class JobManager:
         self._session_balance_cache: dict[
             tuple[tuple[tuple[str, int, int], ...], float], dict[str, FrameBalanceDelta]
         ] = {}
+        if self._state_db_path is not None:
+            self._init_state_db()
+            self._load_persisted_jobs()
+
+    def _init_state_db(self) -> None:
+        assert self._state_db_path is not None
+        self._state_db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self._state_db_path) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS job_snapshots (
+                    job_id TEXT PRIMARY KEY,
+                    updated_at TEXT NOT NULL,
+                    status_json TEXT NOT NULL,
+                    request_kind TEXT,
+                    request_json TEXT
+                )
+                """
+            )
+            conn.commit()
+
+    def _load_persisted_jobs(self) -> None:
+        assert self._state_db_path is not None
+        try:
+            with sqlite3.connect(self._state_db_path) as conn:
+                rows = conn.execute(
+                    "SELECT job_id, status_json, request_kind, request_json FROM job_snapshots "
+                    "ORDER BY updated_at DESC LIMIT 200"
+                ).fetchall()
+        except sqlite3.Error:
+            return
+        for job_id, status_json, req_kind, req_json in rows:
+            try:
+                job = BatchJobStatus.model_validate_json(status_json)
+            except Exception:
+                continue
+            if job.status not in TERMINAL_JOB_STATUSES:
+                for item in job.results:
+                    if item.status in {"pending", "running"}:
+                        item.status = "failed"
+                        item.error = item.error or "Interrupted before completion; retry available."
+                job.failed_images = sum(1 for item in job.results if item.status == "failed")
+                job.completed_images = sum(
+                    1 for item in job.results if item.status in {"succeeded", "failed"}
+                )
+                job.status = "partial_failed" if job.succeeded_images > 0 else "failed"
+                job.current_file = None
+                job.error = job.error or "Interrupted before completion; retry available."
+            self._jobs[job_id] = job
+            if req_kind and req_json:
+                with contextlib.suppress(Exception):
+                    self._requests[job_id] = (str(req_kind), json.loads(req_json))
+
+    def _persist_job(self, job: BatchJobStatus) -> None:
+        if self._state_db_path is None:
+            return
+        req_entry = self._requests.get(job.job_id)
+        req_kind = req_entry[0] if req_entry else None
+        req_json = json.dumps(req_entry[1]) if req_entry else None
+        with contextlib.suppress(sqlite3.Error), sqlite3.connect(self._state_db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO job_snapshots (job_id, updated_at, status_json, request_kind, request_json)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    status_json = excluded.status_json,
+                    request_kind = COALESCE(excluded.request_kind, job_snapshots.request_kind),
+                    request_json = COALESCE(excluded.request_json, job_snapshots.request_json)
+                """,
+                (
+                    job.job_id,
+                    job.updated_at.isoformat(),
+                    job.model_dump_json(),
+                    req_kind,
+                    req_json,
+                ),
+            )
+            conn.commit()
 
     def list_jobs(self) -> list[BatchJobStatus]:
         return [
@@ -132,6 +223,8 @@ class JobManager:
             face_edits=request.face_edits,
             export_format=request.export_format,
             export_bit_depth=request.export_bit_depth,
+            export_color_space=request.export_color_space,
+            preserve_exif=request.preserve_exif,
             tiff_compression=request.tiff_compression,
             export_quality=request.export_quality,
             export_max_edge=request.export_max_edge,
@@ -211,6 +304,8 @@ class JobManager:
                 face_edits=recipe.face_edits,
                 export_format=recipe.export_format,
                 export_bit_depth=recipe.export_bit_depth,
+                export_color_space=recipe.export_color_space,
+                preserve_exif=recipe.preserve_exif,
                 tiff_compression=recipe.tiff_compression,
                 export_quality=recipe.export_quality,
                 export_max_edge=recipe.export_max_edge,
@@ -278,6 +373,8 @@ class JobManager:
             face_edits=request.face_edits,
             export_format=request.export_format,
             export_bit_depth=request.export_bit_depth,
+            export_color_space=request.export_color_space,
+            preserve_exif=request.preserve_exif,
             tiff_compression=request.tiff_compression,
             export_quality=request.export_quality,
             export_max_edge=request.export_max_edge,
@@ -335,6 +432,8 @@ class JobManager:
             updated_at=now,
         )
         self._jobs[job_id] = job
+        self._requests[job_id] = (kind, request.model_dump(mode="json"))
+        self._persist_job(job)
         execution = (
             self._execute_delivery_job(
                 job_id,
@@ -468,6 +567,37 @@ class JobManager:
                 self._notify(job)
         return job.model_copy(deep=True)
 
+    async def retry_failed_job(self, job_id: str) -> BatchJobStatus:
+        """Create a new job retrying only the non-succeeded items from a finished/interrupted job."""
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise JobNotFoundError(f"Unknown job_id: {job_id}")
+        if job.status not in TERMINAL_JOB_STATUSES:
+            raise ValueError("Cannot retry a job that is still running.")
+        retry_paths = [
+            item.source_path for item in job.results if item.status != "succeeded"
+        ]
+        if not retry_paths:
+            raise ValueError("This job has no failed or incomplete images to retry.")
+        req_entry = self._requests.get(job_id)
+        if req_entry is None:
+            raise ValueError("Original request parameters are unavailable for retry.")
+        req_kind, req_data = req_entry
+        if req_kind == "selection":
+            original = DeliveryRequest.model_validate(req_data)
+            failed_set = set(retry_paths)
+            retry_items = [item for item in original.items if item.input_path in failed_set]
+            if not retry_items:
+                raise ValueError("No matching failed delivery items found to retry.")
+            return await self.submit_delivery(original.model_copy(update={"items": retry_items}))
+        if req_kind == "single":
+            original_single = SingleRetouchRequest.model_validate(req_data)
+            return await self.submit_single(original_single)
+        original_batch = BatchRequest.model_validate(req_data)
+        return await self.submit_batch(
+            original_batch.model_copy(update={"input_dir": "", "input_paths": retry_paths})
+        )
+
     async def wait_for_job(self, job_id: str, *, timeout: float = 30.0) -> BatchJobStatus:
         task = self._tasks.get(job_id)
         if task is not None and not task.done():
@@ -494,6 +624,7 @@ class JobManager:
                 subs.discard(queue)
 
     def _notify(self, job: BatchJobStatus) -> None:
+        self._persist_job(job)
         snapshot = job.model_copy(deep=True)
         for queue in list(self._subscribers.get(job.job_id, ())):
             queue.put_nowait(snapshot)

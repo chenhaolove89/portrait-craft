@@ -14,6 +14,7 @@ LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
 LipstickFinish = Literal["satin", "matte", "gloss"]
 BlushShade = Literal["peach", "rose", "apricot", "berry"]
 SubjectRoleOverride = Literal["auto", "child", "female", "male", "senior"]
+ExportColorSpace = Literal["srgb", "display_p3", "adobe_rgb"]
 WatermarkPosition = Literal[
     "top_left",
     "top_center",
@@ -214,6 +215,8 @@ class PresetConfig(BaseModel):
     child_safe: bool = True
     export_format: Literal["jpg", "png", "tiff"] = "jpg"
     export_bit_depth: Literal[8, 16] = 8
+    export_color_space: ExportColorSpace = "srgb"
+    preserve_exif: bool = True
     tiff_compression: Literal["none", "lzw", "deflate"] = "none"
     export_quality: int = Field(default=95, ge=1, le=100)
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
@@ -357,6 +360,8 @@ class SessionToneTarget(BaseModel):
 class ExportRecipe(EditRecipe):
     export_format: Literal["jpg", "png", "tiff"] = "jpg"
     export_bit_depth: Literal[8, 16] = 8
+    export_color_space: ExportColorSpace = "srgb"
+    preserve_exif: bool = True
     tiff_compression: Literal["none", "lzw", "deflate"] = "none"
     export_quality: int = Field(default=95, ge=1, le=100)
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)

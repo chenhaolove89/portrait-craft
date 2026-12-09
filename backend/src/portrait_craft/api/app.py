@@ -813,6 +813,19 @@ def create_app(
         except JobNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @api.post("/jobs/{job_id}/retry", response_model=BatchJobStatus, status_code=202)
+    async def retry_job(job_id: str) -> BatchJobStatus:
+        try:
+            return await deps.job_manager.retry_failed_job(job_id)
+        except JobNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @api.post("/tether/sessions", response_model=TetherSession, status_code=201)
     async def start_tether(payload: TetherRequest) -> TetherSession:
         try:

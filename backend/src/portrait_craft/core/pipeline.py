@@ -56,6 +56,7 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.precision import (
     WorkingImage,
+    extract_source_exif,
     read_working_srgb,
     save_working_image,
 )
@@ -2618,6 +2619,7 @@ class RetouchPipeline:
             exports_dir / f"{stem}.{ext}",
             [source_path],
         )
+        source_exif = extract_source_exif(source_path) if preset.preserve_exif else None
         save_working_image(
             export_image,
             export_path,
@@ -2625,6 +2627,8 @@ class RetouchPipeline:
             bit_depth=preset.export_bit_depth,
             quality=preset.export_quality,
             compression=preset.tiff_compression,
+            export_color_space=preset.export_color_space,
+            exif_bytes=source_exif,
         )
 
         proof_path: Path | None = None
@@ -2666,9 +2670,12 @@ class RetouchPipeline:
                 base_image.framed(frame).to_image().save(base_png, format="PNG", icc_profile=SRGB_ICC)
                 framed_export.to_image().save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
                 stage_artifacts: list[PsdLayerArtifact] = []
+                retouch_framed_img: Image.Image | None = None
+                final_framed_img = framed_export.to_image()
                 if retouch_stage_holder:
                     retouch_stage_png = work_dir / f"{stem}_retouch_stage.png"
-                    retouch_stage_holder[0].framed(frame).to_image().save(
+                    retouch_framed_img = retouch_stage_holder[0].framed(frame).to_image()
+                    retouch_framed_img.save(
                         retouch_stage_png, format="PNG", icc_profile=SRGB_ICC,
                     )
                     stage_artifacts.append(
@@ -2678,20 +2685,6 @@ class RetouchPipeline:
                             blend_mode="Normal",
                             opacity=1.0,
                             visible=True,
-                        )
-                    )
-                if gray_canvas_holder:
-                    gray_png = work_dir / f"{stem}_neutral_gray.png"
-                    frame.apply(Image.fromarray(gray_canvas_holder[0], mode="RGB")).save(
-                        gray_png, format="PNG", icc_profile=SRGB_ICC,
-                    )
-                    stage_artifacts.append(
-                        PsdLayerArtifact(
-                            path=gray_png,
-                            name="Neutral Gray Dodge & Burn (Soft Light)",
-                            blend_mode="SoftLight",
-                            opacity=1.0,
-                            visible=False,
                         )
                     )
                 if freq_sep_result is not None:
@@ -2721,15 +2714,51 @@ class RetouchPipeline:
                             visible=True,
                         )
                     )
-                stage_artifacts.append(
-                    PsdLayerArtifact(
-                        path=retouch_png,
-                        name=f"Color Grade & Final ({preset.display_name})",
-                        blend_mode="Normal",
-                        opacity=1.0,
-                        visible=True,
+                    # Low + High LinearLight already composes the exact final finish; keep a hidden
+                    # flattened snapshot on top instead of an opaque layer that blocks editing underneath.
+                    stage_artifacts.append(
+                        PsdLayerArtifact(
+                            path=retouch_png,
+                            name=f"Final Reference Snapshot ({preset.display_name})",
+                            blend_mode="Normal",
+                            opacity=1.0,
+                            visible=False,
+                        )
                     )
-                )
+                else:
+                    grade_changed = (
+                        retouch_framed_img is None
+                        or not np.array_equal(
+                            np.asarray(retouch_framed_img, dtype=np.uint8),
+                            np.asarray(final_framed_img, dtype=np.uint8),
+                        )
+                    )
+                    if grade_changed:
+                        stage_artifacts.append(
+                            PsdLayerArtifact(
+                                path=retouch_png,
+                                name=f"Color Grade & Final ({preset.display_name})",
+                                blend_mode="Normal",
+                                opacity=1.0,
+                                visible=True,
+                            )
+                        )
+                # Place the non-destructive Neutral Gray Soft Light layer AT THE VERY TOP so
+                # retouchers can toggle/paint dodge & burn in Photoshop without an opaque layer hiding it.
+                if gray_canvas_holder:
+                    gray_png = work_dir / f"{stem}_neutral_gray.png"
+                    frame.apply(Image.fromarray(gray_canvas_holder[0], mode="RGB")).save(
+                        gray_png, format="PNG", icc_profile=SRGB_ICC,
+                    )
+                    stage_artifacts.append(
+                        PsdLayerArtifact(
+                            path=gray_png,
+                            name="Neutral Gray Dodge & Burn (Soft Light)",
+                            blend_mode="SoftLight",
+                            opacity=1.0,
+                            visible=False,
+                        )
+                    )
                 temp_pngs: list[Path] = [base_png, retouch_png]
                 for artifact in stage_artifacts:
                     if artifact.path not in temp_pngs:
