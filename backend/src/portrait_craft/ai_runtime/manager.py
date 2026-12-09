@@ -12,8 +12,8 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Literal
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 from pydantic import BaseModel, Field
@@ -36,9 +36,62 @@ from portrait_craft.ai_runtime.manifest import (
 )
 from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
 
+DownloadMirrorMode = Literal["auto", "official", "hf_mirror"]
+_DEFAULT_HF_MIRROR_HOST = "hf-mirror.com"
+_FALLBACK_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+
 
 class ModelSecurityError(ValueError):
     """Raised when a model request violates manifest allowlist or path-safety rules."""
+
+
+def _normalize_mirror_host(raw: str, allowed_hosts: frozenset[str]) -> str:
+    candidate = raw.strip()
+    if "://" in candidate:
+        parsed = urlparse(candidate)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ModelSecurityError(f"Mirror URL must use HTTPS with a valid host: {raw!r}")
+        host = parsed.hostname.lower()
+    else:
+        host = candidate.strip("/").lower()
+    if not host or host not in allowed_hosts:
+        raise ModelSecurityError(f"Blocked unapproved mirror host: {host!r}")
+    return host
+
+
+def resolve_download_urls(
+    raw_url: str,
+    mirror_mode: DownloadMirrorMode = "auto",
+    *,
+    env_mirror_host: str | None = None,
+    allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
+) -> list[str]:
+    """Build ordered HTTPS candidate URLs for model downloads with allowlisted HF mirror fallback."""
+    parsed = urlparse(raw_url)
+    raw_host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or raw_host not in allowed_hosts:
+        raise ModelSecurityError(f"Blocked unapproved model download host: {raw_host!r}")
+
+    raw_env = env_mirror_host if env_mirror_host is not None else os.environ.get("PORTRAIT_CRAFT_HF_MIRROR")
+    resolved_env_host: str | None = None
+    if raw_env is not None and raw_env.strip():
+        resolved_env_host = _normalize_mirror_host(raw_env, allowed_hosts)
+
+    if raw_host != "huggingface.co":
+        return [raw_url]
+
+    mirror_host = resolved_env_host or _DEFAULT_HF_MIRROR_HOST
+    if mirror_host not in allowed_hosts:
+        raise ModelSecurityError(f"Blocked unapproved mirror host: {mirror_host!r}")
+    mirrored = urlunparse(parsed._replace(netloc=mirror_host))
+
+    if mirror_mode == "official":
+        return [raw_url]
+    if mirror_mode == "hf_mirror":
+        return [mirrored]
+    if resolved_env_host is not None:
+        return [mirrored] if mirrored == raw_url else [mirrored, raw_url]
+    return [raw_url] if mirrored == raw_url else [raw_url, mirrored]
 
 
 class RuntimeConfig(BaseModel):
@@ -47,6 +100,7 @@ class RuntimeConfig(BaseModel):
     tier_override: TierMode = "auto"
     slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
     idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
+    download_mirror: DownloadMirrorMode = "auto"
 
 
 class DownloadProgress(BaseModel):
@@ -206,10 +260,13 @@ class ModelManager:
         tier_override: TierMode | None = None,
         slot_overrides: dict[CapabilitySlot, str | None] | None = None,
         clear_slot_overrides: bool = False,
+        download_mirror: DownloadMirrorMode | None = None,
     ) -> HardwareSnapshot:
         update_data: dict[str, Any] = {}
         if tier_override is not None:
             update_data["tier_override"] = tier_override
+        if download_mirror is not None:
+            update_data["download_mirror"] = download_mirror
         if clear_slot_overrides:
             update_data["slot_overrides"] = {}
         elif slot_overrides is not None:
@@ -382,67 +439,86 @@ class ModelManager:
             )
 
         try:
+            candidate_urls = resolve_download_urls(
+                spec.url,
+                self._config.download_mirror,
+                allowed_hosts=self._allowed_hosts,
+            )
             async with _make_client() as client:
-                headers: dict[str, str] = {}
-                if resume_from > 0:
-                    headers["Range"] = f"bytes={resume_from}-"
-                async with client.stream("GET", spec.url, headers=headers) as resp:
-                    if resp.status_code == 416 and part_path.is_file():
-                        # Already complete in .part; fall through to verify
-                        pass
-                    else:
-                        if resp.status_code not in (200, 206):
-                            resp.raise_for_status()
-                        # Verify redirect destination stayed on public HTTPS host
-                        final_url = str(resp.url)
-                        parsed_final = urlparse(final_url)
-                        final_host = (parsed_final.hostname or "").strip("[]").lower()
-                        if parsed_final.scheme != "https" or not final_host or final_host == "localhost":
-                            raise ModelSecurityError(f"Insecure redirect blocked: {final_url}")
-                        try:
-                            ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(final_host)
-                        except ValueError:
-                            ip_obj = None
-                        if ip_obj is not None and (
-                            ip_obj.is_private
-                            or ip_obj.is_loopback
-                            or ip_obj.is_link_local
-                            or ip_obj.is_reserved
-                            or ip_obj.is_multicast
-                        ):
-                            raise ModelSecurityError(
-                                f"Private/loopback redirect blocked: {final_url}"
-                            )
+                for idx, candidate_url in enumerate(candidate_urls):
+                    has_next = idx < len(candidate_urls) - 1
+                    resume_from = part_path.stat().st_size if part_path.is_file() else 0
+                    headers: dict[str, str] = {}
+                    if resume_from > 0:
+                        headers["Range"] = f"bytes={resume_from}-"
+                    try:
+                        async with client.stream("GET", candidate_url, headers=headers) as resp:
+                            if resp.status_code == 416 and part_path.is_file():
+                                # Already complete in .part; fall through to verify
+                                break
+                            if resp.status_code not in (200, 206):
+                                resp.raise_for_status()
+                            # Verify redirect destination stayed on public HTTPS host
+                            final_url = str(resp.url)
+                            parsed_final = urlparse(final_url)
+                            final_host = (parsed_final.hostname or "").strip("[]").lower()
+                            if parsed_final.scheme != "https" or not final_host or final_host == "localhost":
+                                raise ModelSecurityError(f"Insecure redirect blocked: {final_url}")
+                            try:
+                                ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+                                    final_host
+                                )
+                            except ValueError:
+                                ip_obj = None
+                            if ip_obj is not None and (
+                                ip_obj.is_private
+                                or ip_obj.is_loopback
+                                or ip_obj.is_link_local
+                                or ip_obj.is_reserved
+                                or ip_obj.is_multicast
+                            ):
+                                raise ModelSecurityError(
+                                    f"Private/loopback redirect blocked: {final_url}"
+                                )
 
-                        if resp.status_code == 200 and resume_from > 0:
-                            resume_from = 0
-                            part_path.unlink(missing_ok=True)
-                        content_len = resp.headers.get("content-length")
-                        total = (
-                            (resume_from + int(content_len))
-                            if content_len and content_len.isdigit()
-                            else spec.size_bytes
-                        )
-                        mode = "ab" if resp.status_code == 206 and resume_from > 0 else "wb"
-                        written = resume_from
-                        last_ui_update = time.monotonic()
-                        with part_path.open(mode) as handle:
-                            async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
-                                if not chunk:
-                                    continue
-                                handle.write(chunk)
-                                written += len(chunk)
-                                now = time.monotonic()
-                                if now - last_ui_update >= 0.1 or written >= total:
-                                    last_ui_update = now
-                                    with self._download_lock:
-                                        self._downloads[model_id] = DownloadProgress(
-                                            model_id=model_id,
-                                            status="downloading",
-                                            downloaded_bytes=written,
-                                            total_bytes=total,
-                                            progress=round(min(0.99, written / max(1, total)), 4),
-                                        )
+                            if resp.status_code == 200 and resume_from > 0:
+                                resume_from = 0
+                                part_path.unlink(missing_ok=True)
+                            content_len = resp.headers.get("content-length")
+                            total = (
+                                (resume_from + int(content_len))
+                                if content_len and content_len.isdigit()
+                                else spec.size_bytes
+                            )
+                            mode = "ab" if resp.status_code == 206 and resume_from > 0 else "wb"
+                            written = resume_from
+                            last_ui_update = time.monotonic()
+                            with part_path.open(mode) as handle:
+                                async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                                    if not chunk:
+                                        continue
+                                    handle.write(chunk)
+                                    written += len(chunk)
+                                    now = time.monotonic()
+                                    if now - last_ui_update >= 0.1 or written >= total:
+                                        last_ui_update = now
+                                        with self._download_lock:
+                                            self._downloads[model_id] = DownloadProgress(
+                                                model_id=model_id,
+                                                status="downloading",
+                                                downloaded_bytes=written,
+                                                total_bytes=total,
+                                                progress=round(min(0.99, written / max(1, total)), 4),
+                                            )
+                        break
+                    except httpx.HTTPStatusError as exc:
+                        if has_next and exc.response.status_code in _FALLBACK_HTTP_STATUSES:
+                            continue
+                        raise
+                    except (httpx.TransportError, TimeoutError):
+                        if has_next:
+                            continue
+                        raise
 
             with self._download_lock:
                 self._downloads[model_id] = DownloadProgress(

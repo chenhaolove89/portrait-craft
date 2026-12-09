@@ -1,18 +1,14 @@
-"""Non-destructive portrait retouching pipeline and folder inspection."""
+"""Non-destructive portrait retouching pipeline orchestration."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import math
 import threading
 import time
-from base64 import b64encode
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
@@ -20,10 +16,10 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 from numpy.typing import NDArray
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from portrait_craft.adapters.darktable import DarktableAdapter
-from portrait_craft.adapters.photocraft import PhotoCraftAdapter, PsdLayerArtifact
+from portrait_craft.adapters.photocraft import PhotoCraftAdapter
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.compute.base import (
     ComputeProvider,
@@ -39,20 +35,26 @@ from portrait_craft.compute.local_provider import (
 from portrait_craft.core.color import SRGB_ICC, read_srgb, read_srgb_thumbnail
 from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
 from portrait_craft.core.framing import Frame
+from portrait_craft.core.inspect import (
+    SUPPORTED_IMAGE_EXTENSIONS,
+    SUPPORTED_RASTER_EXTENSIONS,
+    SUPPORTED_RAW_EXTENSIONS,
+    inspect_directory,
+    inspect_paths,
+)
 from portrait_craft.core.luts import CubeLUT, LutLibrary
 from portrait_craft.core.models import (
+    BODY_GEOMETRY_FIELDS,
     ColorMatchSettings,
     ComputeMode,
     FaceDetectionSummary,
-    FaceDiagnostic,
-    FolderInspection,
-    ImageFileInfo,
     ImageTaskResult,
     LayerPlan,
     PresetConfig,
     PreviewCropRect,
     PreviewFaceRegion,
     SessionToneTarget,
+    has_active_body_geometry,
 )
 from portrait_craft.core.precision import (
     WorkingImage,
@@ -62,6 +64,33 @@ from portrait_craft.core.precision import (
 )
 from portrait_craft.core.presets import get_preset
 from portrait_craft.core.presets import list_presets as core_list_presets
+from portrait_craft.core.preview_cache import (
+    _PREVIEW_MAX_EDGE,
+    _ROI_MAX_EDGE,
+    PreviewRender,
+    _build_face_diagnostics,
+    _compute_face_metrics,
+    _FullResCacheEntry,
+    _geometry_is_active,
+    _geometry_signature,
+    _invoke_subject_matte,
+    _PreviewCacheEntry,
+    _resolve_framed_roi,
+    _roi_halo_pixels,
+    build_stage1_retouch_signature,
+)
+from portrait_craft.core.proofs import (
+    _clothing_coverage,
+    _clothing_preview_mask,
+    _local_layers,
+    _local_preview_mask,
+    _portrait_preview_mask,
+    _semantic_layers,
+    build_before_after_proof,
+    build_facial_detail_proof,
+    render_preset_thumbnail_batch,
+)
+from portrait_craft.core.psd_handoff import assemble_export_psd
 from portrait_craft.core.security import PathGuard, PathSecurityError, is_network_or_device_path
 from portrait_craft.core.watermark import apply_watermark, validate_watermark_settings
 from portrait_craft.retouch.adjustments import (
@@ -84,699 +113,54 @@ from portrait_craft.retouch.color_match import (
     ReinhardSourceStats,
     prepare_color_match,
 )
-from portrait_craft.retouch.engine import MaskPreview, face_crop_bounds
+from portrait_craft.retouch.engine import MaskPreview
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import (
     FrequencySeparationResult,
     apply_frequency_separation,
     apply_high_freq_strokes,
     apply_low_freq_strokes,
-    estimate_freq_sep_roi_halo,
     freq_sep_has_strokes,
     resolve_split_radius_px,
     split_frequency_layers,
 )
-from portrait_craft.retouch.geometry import face_geometry_strength
 from portrait_craft.retouch.identity import (
     cluster_session_identities,
     extract_photo_identities,
     remap_session_tone_targets,
 )
 from portrait_craft.retouch.lighting import estimate_background_luma
-from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
 from portrait_craft.retouch.local_masks import (
-    layer_has_active_mask,
     local_layers_need_subject_matte,
     rasterize_local_mask,
 )
 from portrait_craft.retouch.manual_repair import apply_repairs
-from portrait_craft.retouch.pose import BodyPose, associate_bodies_to_faces
-from portrait_craft.retouch.pro_color import defringe_is_active
+from portrait_craft.retouch.pose import associate_bodies_to_faces
 from portrait_craft.retouch.relight import relight_is_active
 from portrait_craft.retouch.restore import (
     apply_ai_restore,
     face_restore_is_active,
     restore_is_active,
 )
-from portrait_craft.retouch.skin_tone import (
-    SkinToneMetrics,
-    adaptive_whitening_gains,
-    classify_ita_tier,
-    compute_ita_metrics,
-)
-from portrait_craft.retouch.tonal_math import rgb_to_lab
 
-SUPPORTED_RAW_EXTENSIONS: frozenset[str] = frozenset(
-    {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"}
-)
-SUPPORTED_RASTER_EXTENSIONS: frozenset[str] = frozenset(
-    {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
-)
-SUPPORTED_IMAGE_EXTENSIONS: frozenset[str] = (
-    SUPPORTED_RAW_EXTENSIONS | SUPPORTED_RASTER_EXTENSIONS
-)
-
-
-def inspect_directory(folder: Path, *, recursive: bool = False) -> FolderInspection:
-    """Scan a directory read-only and classify RAW vs raster portrait assets."""
-    if not folder.exists():
-        return FolderInspection(
-            folder=str(folder),
-            exists=False,
-            warnings=[f"Folder does not exist: {folder}"],
-        )
-    if not folder.is_dir():
-        return FolderInspection(
-            folder=str(folder),
-            exists=False,
-            warnings=[f"Path is not a directory: {folder}"],
-        )
-
-    iterator = folder.rglob("*") if recursive else folder.iterdir()
-    files = sorted((p for p in iterator if p.is_file()), key=lambda p: p.name.lower())
-
-    raw_stems = {
-        (p.parent, p.stem.lower())
-        for p in files
-        if p.suffix.lower() in SUPPORTED_RAW_EXTENSIONS
-    }
-
-    images: list[ImageFileInfo] = []
-    raw_count = 0
-    raster_count = 0
-
-    for item in files:
-        ext = item.suffix.lower()
-        if ext not in SUPPORTED_IMAGE_EXTENSIONS:
-            continue
-        is_raw = ext in SUPPORTED_RAW_EXTENSIONS
-        if is_raw:
-            raw_count += 1
-        else:
-            raster_count += 1
-        images.append(
-            ImageFileInfo(
-                filename=item.name,
-                path=str(item),
-                extension=ext,
-                size_bytes=item.stat().st_size,
-                is_raw=is_raw,
-                has_companion_raw=(not is_raw) and ((item.parent, item.stem.lower()) in raw_stems),
-            )
-        )
-
-    warnings: list[str] = []
-    if not images:
-        warnings.append("No supported RAW or raster portrait files found.")
-
-    return FolderInspection(
-        folder=str(folder),
-        exists=True,
-        total_files=len(files),
-        supported_images=len(images),
-        raw_count=raw_count,
-        raster_count=raster_count,
-        images=images,
-        warnings=warnings,
-    )
-
-
-def inspect_paths(paths: list[Path], *, recursive: bool = False) -> FolderInspection:
-    """Inspect a mixed list of dropped files and folders read-only."""
-    seen: dict[str, ImageFileInfo] = {}
-    raw_stems: set[tuple[Path, str]] = set()
-    first_dir: Path | None = None
-    total_files = 0
-    warnings: list[str] = []
-
-    for item in paths:
-        if item.is_dir():
-            if first_dir is None:
-                first_dir = item
-            sub = inspect_directory(item, recursive=recursive)
-            total_files += sub.total_files
-            for info in sub.images:
-                seen.setdefault(info.path, info)
-        elif item.is_file():
-            if first_dir is None:
-                first_dir = item.parent
-            total_files += 1
-            ext = item.suffix.lower()
-            if ext not in SUPPORTED_IMAGE_EXTENSIONS:
-                warnings.append(f"Skipped unsupported file: {item.name}")
-                continue
-            if ext in SUPPORTED_RAW_EXTENSIONS:
-                raw_stems.add((item.parent, item.stem.lower()))
-            seen.setdefault(
-                str(item),
-                ImageFileInfo(
-                    filename=item.name,
-                    path=str(item),
-                    extension=ext,
-                    size_bytes=item.stat().st_size,
-                    is_raw=ext in SUPPORTED_RAW_EXTENSIONS,
-                    has_companion_raw=False,
-                ),
-            )
-
-    images = sorted(seen.values(), key=lambda img: img.filename.lower())
-    if raw_stems:
-        images = [
-            img.model_copy(
-                update={
-                    "has_companion_raw": (not img.is_raw)
-                    and ((Path(img.path).parent, Path(img.path).stem.lower()) in raw_stems)
-                }
-            )
-            for img in images
-        ]
-    raw_count = sum(1 for img in images if img.is_raw)
-    raster_count = len(images) - raw_count
-    if not images:
-        warnings.append("No supported RAW or raster portrait files found.")
-    return FolderInspection(
-        folder=str(first_dir or (paths[0].parent if paths else "")),
-        exists=bool(paths),
-        total_files=total_files,
-        supported_images=len(images),
-        raw_count=raw_count,
-        raster_count=raster_count,
-        images=images,
-        warnings=warnings,
-    )
-
-
-def build_before_after_proof(before: Image.Image, after: Image.Image) -> Image.Image:
-    """Compose a side-by-side Before | After comparison image."""
-    before_rgb = before.convert("RGB")
-    after_rgb = after.convert("RGB")
-
-    max_side = 1200
-    target_h = min(before_rgb.height, max_side)
-    if target_h <= 0:
-        target_h = 1
-    scale = target_h / max(1, before_rgb.height)
-    target_w = max(1, int(round(before_rgb.width * scale)))
-
-    left = before_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
-    right = after_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
-
-    divider = 4
-    canvas = Image.new("RGB", (target_w * 2 + divider, target_h), (24, 26, 30))
-    canvas.paste(left, (0, 0))
-    canvas.paste(right, (target_w + divider, 0))
-
-    draw = ImageDraw.Draw(canvas)
-    draw.rectangle([target_w, 0, target_w + divider - 1, target_h], fill=(220, 224, 230))
-    return canvas
-
-
-def build_facial_detail_proof(
-    before: Image.Image,
-    after: Image.Image,
-    face_summary: FaceDetectionSummary,
-) -> Image.Image | None:
-    """Make one row per detected face, with both sides at native resolution."""
-    boxes = []
-    for region in face_summary.subject_regions:
-        width = max(1, region.get("width", 1))
-        height = max(1, region.get("height", 1))
-        x, y = region.get("x", 0), region.get("y", 0)
-        padding = max(8, round(max(width, height) * 0.12))
-        left, top = max(0, x - padding), max(0, y - padding)
-        right = min(before.width, x + width + padding)
-        bottom = min(before.height, y + height + padding)
-        if right > left and bottom > top:
-            boxes.append((left, top, right, bottom))
-    if not boxes:
-        return None
-
-    divider = 4
-    column_width = max(right - left for left, _, right, _ in boxes)
-    total_height = sum(bottom - top for _, top, _, bottom in boxes)
-    total_height += divider * (len(boxes) - 1)
-    canvas = Image.new("RGB", (column_width * 2 + divider, total_height), (24, 26, 30))
-    row_y = 0
-    for box in boxes:
-        canvas.paste(before.crop(box), (0, row_y))
-        canvas.paste(after.crop(box), (column_width + divider, row_y))
-        row_y += box[3] - box[1] + divider
-    return canvas
-
-
-def _local_layers(preset: PresetConfig) -> list[LayerPlan]:
-    plans: list[LayerPlan] = []
-    for layer in preset.adjustments.local_adjustments:
-        if not layer_has_active_mask(layer):
-            continue
-        inv_tag = " (inverted)" if layer.invert else ""
-        stroke_tag = f" + {len(layer.strokes)} brush refine strokes" if layer.strokes else ""
-        range_tag = (
-            f" · {layer.range_mask.mode} range mask"
-            if layer.range_mask.mode != "none"
-            else ""
-        )
-        if layer.mask_type == "linear_gradient":
-            notes = f"Source-space linear gradient mask{stroke_tag}{range_tag}{inv_tag}"
-        elif layer.mask_type == "radial_gradient":
-            notes = f"Source-space radial gradient mask{stroke_tag}{range_tag}{inv_tag}"
-        elif layer.mask_type == "subject":
-            notes = f"BiRefNet/subject matte local mask{stroke_tag}{range_tag}{inv_tag}"
-        elif layer.mask_type == "background":
-            notes = f"Background matte local mask{stroke_tag}{range_tag}{inv_tag}"
-        else:
-            notes = f"{len(layer.strokes)} source-space brush strokes with feather and flow{range_tag}{inv_tag}"
-        plans.append(
-            LayerPlan(
-                name=layer.name,
-                kind="local_adjustment",
-                opacity=layer.opacity,
-                notes=notes,
-            )
-        )
-    return plans
-
-
-def _semantic_layers(preset: PresetConfig) -> list[LayerPlan]:
-    layers: list[LayerPlan] = []
-    if preset.adjustments.clothing != ColorAdjustments():
-        layers.append(LayerPlan(
-            name="Clothing Tone & Color",
-            kind="clothing_color",
-            notes="MediaPipe clothes-class confidence matte; accessories excluded",
-        ))
-    if preset.adjustments.lut is not None and preset.adjustments.lut.strength > 0:
-        layers.append(LayerPlan(
-            name="Creative 3D LUT",
-            kind="creative_lut",
-            opacity=preset.adjustments.lut.strength,
-            notes="Locally managed .cube asset with tiled trilinear sRGB interpolation",
-        ))
-    if preset.adjustments.background_blur > 0:
-        blur_notes = (
-            "Depth-guided 3D progressive optical bokeh with foreground occlusion protection"
-            if preset.adjustments.background_blur_mode == "depth_3d"
-            else "Overlapping-tile Gaussian blur outside the protected person matte"
-        )
-        layers.append(LayerPlan(
-            name="Protected Background Blur",
-            kind="background_blur",
-            opacity=preset.adjustments.background_blur,
-            notes=blur_notes,
-        ))
-    if relight_is_active(preset.adjustments.relight):
-        rl = preset.adjustments.relight
-        layers.append(LayerPlan(
-            name=f"Low-Frequency Relight ({rl.preset})",
-            kind="relight",
-            opacity=round(max(rl.strength, rl.shadow_lift) / 100.0, 2),
-            notes="Low-frequency illumination ratio & gentle warmth field; 100% native high-freq detail preserved",
-        ))
-    if restore_is_active(preset.adjustments.restore):
-        rs = preset.adjustments.restore
-        layers.append(LayerPlan(
-            name="AI Tiled Deblur" if rs.mode == "deblur" else "AI Tiled High-ISO Denoise",
-            kind="restore",
-            opacity=round(rs.strength / 100.0, 2),
-            notes="Adaptive cosine-feathered tiled restoration with micro-texture preservation",
-        ))
-    if face_restore_is_active(preset.adjustments.restore):
-        rs = preset.adjustments.restore
-        layers.append(LayerPlan(
-            name="CodeFormer Face Rescue",
-            kind="face_restore",
-            opacity=round(rs.face_restore_strength / 100.0, 2),
-            notes=f"5-point aligned on-demand face rescue (fidelity w={rs.face_restore_fidelity:.2f})",
-        ))
-    return layers
-
-
-def _framed_clothing_mask(matte: NDArray[np.float32], frame: Frame) -> Image.Image:
-    return frame.apply(Image.fromarray(np.rint(matte * 255).astype(np.uint8)))
-
-
-def _clothing_preview_mask(matte: NDArray[np.float32], frame: Frame) -> Image.Image:
-    alpha = _framed_clothing_mask(matte, frame).point(lambda value: round(value * 0.6))
-    overlay = Image.new("RGBA", alpha.size, (35, 201, 152, 0))
-    overlay.putalpha(alpha)
-    return overlay
-
-
-def _portrait_preview_mask(mask: MaskPreview, frame: Frame) -> Image.Image:
-    target, pixels = mask
-    alpha = frame.apply(Image.fromarray(pixels)).point(lambda value: round(value * 0.6))
-    if target == "protect":
-        color = (72, 212, 138)
-    elif target == "skin":
-        color = (240, 161, 92)
-    else:
-        color = (87, 190, 245)
-    overlay = Image.new("RGBA", alpha.size, color)
-    overlay.putalpha(alpha)
-    return overlay
-
-
-def _local_preview_mask(mask: NDArray[np.float32], frame: Frame) -> Image.Image:
-    u8 = np.rint(np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
-    alpha = frame.apply(Image.fromarray(u8)).point(lambda value: round(value * 0.56))
-    overlay = Image.new("RGBA", alpha.size, (238, 108, 92))
-    overlay.putalpha(alpha)
-    return overlay
-
-
-def _clothing_coverage(matte: NDArray[np.float32], frame: Frame) -> float:
-    mask = _framed_clothing_mask(matte, frame)
-    histogram = mask.histogram()
-    return sum(histogram[89:]) / (mask.width * mask.height)
-
-
-_PREVIEW_MAX_EDGE = 1440
-_ROI_MAX_EDGE = 2200
-
-
-@dataclass(slots=True)
-class PreviewRender:
-    before: Image.Image
-    after: Image.Image
-    faces: int
-    face_regions: list[PreviewFaceRegion]
-    bodies: int
-    body_face_indices: list[int | None]
-    source_size: tuple[int, int]
-    framed_size: tuple[int, int] = (0, 0)
-    roi_box: tuple[int, int, int, int] | None = None
-    full_resolution_roi: bool = False
-    face_diagnostics: list[FaceDiagnostic] = field(default_factory=list)
-    clothing_coverage: float | None = None
-    clothing_mask: Image.Image | None = None
-    portrait_mask: Image.Image | None = None
-    local_mask: Image.Image | None = None
-
-
-@dataclass(slots=True)
-class _PreviewCacheEntry:
-    """Cached 1440px decode + face/body inspection + lazy semantic mattes for snappy editing."""
-
-    before: WorkingImage
-    view: Image.Image
-    native_size: tuple[int, int]
-    face_summary: FaceDetectionSummary
-    analyzed_faces: list[AnalyzedFace]
-    base_face_metrics: list[SkinToneMetrics]
-    subject_matte: NDArray[np.float32] | None = None
-    subject_geometry_key: tuple[Any, ...] | None = None
-    clothing_matte: SemanticMatte | None = None
-    clothing_geometry_key: tuple[Any, ...] | None = None
-    pre_subject_matte: NDArray[np.float32] | None = None
-    pre_clothing_matte: SemanticMatte | None = None
-    depth_map: NDArray[np.float32] | None = None
-    depth_geometry_key: tuple[Any, ...] | None = None
-    surface_normals: NDArray[np.float32] | None = None
-    surface_normals_geometry_key: tuple[Any, ...] | None = None
-    source_sha256: str | None = None
-    atmospheric_light: tuple[float, float, float] | None = None
-
-
-@dataclass(slots=True)
-class _FullResCacheEntry:
-    """Cached native-resolution decode, landmarks, body poses & face-crop LRU for 1:1/2:1 ROI."""
-
-    before: WorkingImage
-    view: Image.Image
-    source_u8: RGBImage
-    face_summary: FaceDetectionSummary
-    analyzed_faces: list[AnalyzedFace]
-    bodies: list[BodyPose]
-    background_luma: float
-    base_face_metrics: list[SkinToneMetrics]
-    face_crop_cache: OrderedDict[tuple[object, ...], RGBImage] = field(default_factory=OrderedDict)
-    body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
-    retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
-    retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)
-    subject_matte: NDArray[np.float32] | None = None
-    subject_geometry_key: tuple[Any, ...] | None = None
-    clothing_matte: SemanticMatte | None = None
-    clothing_geometry_key: tuple[Any, ...] | None = None
-    pre_subject_matte: NDArray[np.float32] | None = None
-    pre_clothing_matte: SemanticMatte | None = None
-    depth_map: NDArray[np.float32] | None = None
-    depth_geometry_key: tuple[Any, ...] | None = None
-    surface_normals: NDArray[np.float32] | None = None
-    surface_normals_geometry_key: tuple[Any, ...] | None = None
-    source_sha256: str | None = None
-    body_skin_small: NDArray[np.float32] | None = None
-    atmospheric_light: tuple[float, float, float] | None = None
-
-
-def _compute_face_metrics(array: RGBImage, faces: list[AnalyzedFace]) -> list[SkinToneMetrics]:
-    metrics: list[SkinToneMetrics] = []
-    for face in faces:
-        cx0, cy0, cx1, cy1 = face_crop_bounds(face, array.shape)
-        if cx1 <= cx0 or cy1 <= cy0:
-            metrics.append(SkinToneMetrics(l_med=65.0, a_med=10.0, b_med=15.0, ita_deg=45.0))
-            continue
-        lab = rgb_to_lab(array[cy0:cy1, cx0:cx1])
-        metrics.append(compute_ita_metrics(lab, face.skin_mask[cy0:cy1, cx0:cx1]))
-    return metrics
-
-
-def _build_face_diagnostics(
-    regions: list[PreviewFaceRegion],
-    base_metrics: list[SkinToneMetrics],
-    preset: PresetConfig,
-) -> list[FaceDiagnostic]:
-    overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
-    diagnostics: list[FaceDiagnostic] = []
-    for region in regions:
-        idx = region.face_index
-        if idx >= len(base_metrics):
-            continue
-        metrics = base_metrics[idx]
-        local = overrides.get(idx)
-        raw_white = local.skin_whitening if (local is not None and local.skin_whitening is not None) else preset.strengths.skin_whitening
-        eff_white = min(0.25, raw_white) if preset.child_safe else raw_white
-        gain_factor, _, _, _ = adaptive_whitening_gains(metrics, eff_white if eff_white > 0 else 0.5)
-        tier, hint = classify_ita_tier(metrics, child_safe=preset.child_safe)
-        diagnostics.append(
-            FaceDiagnostic(
-                face_index=idx,
-                box=region,
-                l_med=round(metrics.l_med, 1),
-                ita_deg=round(metrics.ita_deg, 1),
-                skin_tone_tier=tier,  # type: ignore[arg-type]
-                whitening_hint=hint,
-                effective_whitening_gain=round(gain_factor if eff_white > 0 else gain_factor, 2),
-            )
-        )
-    return diagnostics
-
-
-def _fit_axis_with_padding(
-    req0: int,
-    req1: int,
-    axis_limit: int,
-    default_pad: int,
-    max_total: int,
-) -> tuple[int, int]:
-    """Expand a requested axis span by up to default_pad on each side without clipping req0..req1."""
-    span = max(1, req1 - req0)
-    if span >= max_total:
-        return req0, req1
-    pad_budget = min(default_pad * 2, max_total - span)
-    left_pad = min(req0, pad_budget // 2)
-    right_pad = min(axis_limit - req1, pad_budget - left_pad)
-    extra_left = min(req0 - left_pad, pad_budget - left_pad - right_pad)
-    return req0 - left_pad - extra_left, req1 + right_pad
-
-
-def _resolve_framed_roi(
-    framed_size: tuple[int, int],
-    crop_rect: PreviewCropRect | None,
-) -> tuple[int, int, int, int]:
-    """Compute a padded native-pixel rectangle inside framed space without clipping requested bounds."""
-    fw, fh = framed_size
-    if crop_rect is None:
-        rw = min(fw, 1440)
-        rh = min(fh, 1080)
-        x0 = max(0, (fw - rw) // 2)
-        y0 = max(0, (fh - rh) // 2)
-        return x0, y0, x0 + rw, y0 + rh
-
-    req_w = max(16.0, crop_rect.width * fw)
-    req_h = max(16.0, crop_rect.height * fh)
-    req_x = max(0.0, min(fw - 1.0, crop_rect.x * fw))
-    req_y = max(0.0, min(fh - 1.0, crop_rect.y * fh))
-
-    req_x0 = max(0, int(math.floor(req_x)))
-    req_y0 = max(0, int(math.floor(req_y)))
-    req_x1 = min(fw, int(math.ceil(req_x + req_w)))
-    req_y1 = min(fh, int(math.ceil(req_y + req_h)))
-    if req_x1 <= req_x0:
-        req_x1 = min(fw, req_x0 + 1)
-    if req_y1 <= req_y0:
-        req_y1 = min(fh, req_y0 + 1)
-
-    pad_x = int(math.ceil(min(280.0, max(48.0, req_w * 0.25))))
-    pad_y = int(math.ceil(min(280.0, max(48.0, req_h * 0.25))))
-    fx0, fx1 = _fit_axis_with_padding(req_x0, req_x1, fw, pad_x, _ROI_MAX_EDGE)
-    fy0, fy1 = _fit_axis_with_padding(req_y0, req_y1, fh, pad_y, _ROI_MAX_EDGE)
-    return fx0, fy0, fx1, fy1
-
-
-def _roi_halo_pixels(
-    preset: PresetConfig,
-    source_size: tuple[int, int],
-    *,
-    freq_sep_view: FreqSepSoloView = "composite",
-) -> int:
-    w, h = source_size
-    halo = 0
-    if preset.adjustments.background_blur > 0:
-        scale = 0.018 if preset.adjustments.background_blur_mode == "depth_3d" else 0.015
-        sigma = min(80.0, max(1.2, min(w, h) * scale * preset.adjustments.background_blur))
-        halo = max(halo, int(math.ceil(sigma * 3.5)) + 12)
-    backdrop = preset.adjustments.backdrop
-    if backdrop.replace_mode != "none":
-        bg_sigma = max(4.0, min(32.0, min(w, h) * 0.016))
-        halo = max(halo, int(math.ceil(bg_sigma * 3.0)) + 16)
-    if backdrop.cleanup_strength > 1e-4:
-        broad_sig = max(12.0, min(96.0, min(w, h) * 0.055))
-        halo = max(halo, int(math.ceil(broad_sig * 2.5)) + 16)
-    detail = preset.adjustments.detail
-    if detail.clarity != 0:
-        radius = max(2.0, min(w, h) * 0.004)
-        halo = max(halo, int(math.ceil(radius * 3.5)) + 8)
-    if detail.sharpening > 0 or detail.noise_reduction > 0:
-        halo = max(halo, 16)
-    if defringe_is_active(preset.adjustments.defringe):
-        halo = max(halo, 16)
-    if abs(preset.adjustments.dehaze) > 1e-4:
-        halo = max(halo, min(80, max(24, int(math.ceil(min(w, h) * 0.02)))))
-    if preset.adjustments.liquify_strokes:
-        halo = max(halo, estimate_liquify_roi_halo(preset.adjustments.liquify_strokes, source_size))
-    fs_halo = estimate_freq_sep_roi_halo(
-        preset.adjustments.frequency_separation,
-        source_size,
-        solo_view=freq_sep_view,
-    )
-    if fs_halo > 0:
-        halo = max(halo, fs_halo)
-    return min(480, halo)
-
-
-def _geometry_is_active(preset: PresetConfig) -> bool:
-    if preset.adjustments.liquify_strokes:
-        return True
-    if preset.child_safe:
-        return False
-    strengths_list = [
-        preset.strengths,
-        *(
-            preset.strengths.model_copy(update=edit.overrides.strength_updates())
-            for edit in preset.face_edits
-        ),
-    ]
-    for s in strengths_list:
-        if s.allow_face_reshape and face_geometry_strength(s) > 0:
-            return True
-        if s.allow_body_reshape and (
-            s.head_scale != 0
-            or s.shoulder_width != 0
-            or s.waist_slim != 0
-            or s.arm_slim != 0
-            or s.hip_width != 0
-            or s.leg_slim != 0
-            or s.leg_length != 0
-        ):
-            return True
-    return False
-
-
-def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
-    """Build a comparable key for retouch parameters that warp the subject silhouette."""
-    s = preset.strengths
-    face_warps = tuple(
-        (
-            edit.face_index,
-            edit.overrides.eye_size,
-            edit.overrides.nose_width,
-            edit.overrides.mouth_width,
-            edit.overrides.jaw_slim,
-            edit.overrides.cheekbone_slim,
-            edit.overrides.smooth_face_contour,
-            edit.overrides.chin_length,
-            edit.overrides.face_scale,
-            edit.overrides.smile_lift,
-            edit.overrides.hairline_height,
-            edit.overrides.hair_volume,
-            edit.overrides.double_chin_removal,
-            edit.overrides.eye_distance,
-            edit.overrides.head_scale,
-            edit.overrides.shoulder_width,
-            edit.overrides.waist_slim,
-            edit.overrides.arm_slim,
-            edit.overrides.hip_width,
-            edit.overrides.leg_slim,
-            edit.overrides.leg_length,
-            edit.overrides.subject_role_override,
-        )
-        for edit in preset.face_edits
-    )
-    manual_liquify = tuple(
-        (st.mode, st.radius, st.strength, tuple(st.points))
-        for st in preset.adjustments.liquify_strokes
-    )
-    manual_freeze = tuple(
-        (st.mode, st.size, st.feather, st.flow, tuple(st.points))
-        for st in preset.adjustments.liquify_freeze_strokes
-    )
-    return (
-        preset.child_safe,
-        s.allow_liquify,
-        s.allow_face_reshape,
-        s.allow_body_reshape,
-        s.auto_subject_adaptation,
-        s.eye_size,
-        s.nose_width,
-        s.mouth_width,
-        s.jaw_slim,
-        s.cheekbone_slim,
-        s.smooth_face_contour,
-        s.chin_length,
-        s.face_scale,
-        s.smile_lift,
-        s.hairline_height,
-        s.hair_volume,
-        s.double_chin_removal,
-        s.eye_distance,
-        s.head_scale,
-        s.shoulder_width,
-        s.waist_slim,
-        s.arm_slim,
-        s.hip_width,
-        s.leg_slim,
-        s.leg_length,
-        face_warps,
-        manual_liquify,
-        manual_freeze,
-    )
-
-
-def _invoke_subject_matte(
-    masker: Any,
-    image: RGBImage,
-    *,
-    source_sha256: str | None = None,
-) -> NDArray[np.float32]:
-    """Pass `source_sha256` only when the injected masker accepts that keyword argument."""
-    if source_sha256 is not None:
-        with contextlib.suppress(TypeError, ValueError):
-            params = inspect.signature(masker.matte).parameters
-            if "source_sha256" in params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-            ):
-                return masker.matte(image, source_sha256=source_sha256)
-    return masker.matte(image)
+__all__ = [
+    "PreviewRender",
+    "RetouchPipeline",
+    "SUPPORTED_IMAGE_EXTENSIONS",
+    "SUPPORTED_RASTER_EXTENSIONS",
+    "SUPPORTED_RAW_EXTENSIONS",
+    "_PREVIEW_MAX_EDGE",
+    "_ROI_MAX_EDGE",
+    "_geometry_is_active",
+    "_geometry_signature",
+    "_resolve_framed_roi",
+    "_roi_halo_pixels",
+    "build_before_after_proof",
+    "build_facial_detail_proof",
+    "build_stage1_retouch_signature",
+    "inspect_directory",
+    "inspect_paths",
+]
 
 
 class RetouchPipeline:
@@ -1234,6 +618,7 @@ class RetouchPipeline:
             precomputed_clothing_matte=pre_clothing,
             atmospheric_light=entry.atmospheric_light,
             apply_post_crop_vignette=False,
+            stage1_cache_entry=entry if mask_preview is None else None,
         )
         stat = source.stat()
         preset_sig = preset.model_dump_json()
@@ -1496,17 +881,7 @@ class RetouchPipeline:
             body_processing_requested(strengths) for strengths in local_strengths
         )
         body_geom_requested = (not preset.child_safe) and any(
-            s.allow_body_reshape
-            and (
-                s.head_scale
-                or s.shoulder_width
-                or s.waist_slim
-                or s.arm_slim
-                or s.hip_width
-                or s.leg_slim
-                or s.leg_length
-            )
-            for s in [preset.strengths, *local_strengths]
+            has_active_body_geometry(s) for s in [preset.strengths, *local_strengths]
         )
         body_result_override: BodyRetouchResult | None = None
         if body_requested and not body_geom_requested:
@@ -1517,13 +892,7 @@ class RetouchPipeline:
                 preset.strengths.clothing_dewrinkle,
                 preset.strengths.preserve_texture,
                 preset.strengths.allow_body_reshape,
-                preset.strengths.head_scale,
-                preset.strengths.shoulder_width,
-                preset.strengths.waist_slim,
-                preset.strengths.arm_slim,
-                preset.strengths.hip_width,
-                preset.strengths.leg_slim,
-                preset.strengths.leg_length,
+                tuple(getattr(preset.strengths, field) for field in BODY_GEOMETRY_FIELDS),
                 tuple(
                     (
                         e.face_index,
@@ -1532,13 +901,7 @@ class RetouchPipeline:
                         e.overrides.underarm_cleanup,
                         e.overrides.clothing_dewrinkle,
                         e.overrides.preserve_texture,
-                        e.overrides.head_scale,
-                        e.overrides.shoulder_width,
-                        e.overrides.waist_slim,
-                        e.overrides.arm_slim,
-                        e.overrides.hip_width,
-                        e.overrides.leg_slim,
-                        e.overrides.leg_length,
+                        tuple(getattr(e.overrides, field) for field in BODY_GEOMETRY_FIELDS),
                     )
                     for e in preset.face_edits
                 ),
@@ -1995,6 +1358,7 @@ class RetouchPipeline:
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         atmospheric_light: tuple[float, float, float] | None = None,
         apply_post_crop_vignette: bool = True,
+        stage1_cache_entry: _PreviewCacheEntry | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         raw_subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
@@ -2019,39 +1383,68 @@ class RetouchPipeline:
         )
         if isinstance(effective_provider, LocalComputeProvider):
             def _run_local_precision() -> tuple[WorkingImage, list[LayerPlan], bool]:
-                # Run high-ISO tiled denoise/deblur BEFORE portrait skin/blemish retouching
-                # so sensor grain never triggers false blemish detections or pollutes wrinkle maps.
-                working_base = base
-                pre_restored = False
-                if restore_is_active(preset.adjustments.restore):
-                    restored_rgb, _ = apply_ai_restore(
-                        base.rgb,
-                        preset.adjustments.restore,
-                        vision_suite=effective_provider.vision_suite,
-                        source_sha256=source_sha256,
-                    )
-                    working_base = WorkingImage(np.ascontiguousarray(restored_rgb, dtype=np.float32))
-                    pre_restored = True
-
-                resolved_precomputed_matte = precomputed_subject_matte
-                outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
-                if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
-                    resolved_precomputed_matte = subject_matte(np.asarray(working_base.to_image(), dtype=np.uint8))
-
-                geom_outputs: dict[str, Any] = {}
-                retouched, layers_local = effective_provider.retouch_precision(
-                    working_base,
-                    preset,
-                    faces,
-                    faces=analyzed_faces,
-                    bodies=analyzed_bodies,
-                    mask_preview=mask_preview,
-                    capture_gray_canvas=capture_gray_canvas,
-                    subject_matte=resolved_precomputed_matte,
-                    clothing_matte=precomputed_clothing_matte,
-                    session_tone_targets=session_tone_targets,
-                    capture_geometry_outputs=geom_outputs,
+                can_cache_stage1 = (
+                    stage1_cache_entry is not None
+                    and mask_preview is None
+                    and session_tone_targets is None
+                    and capture_retouch_stage is None
+                    and capture_gray_canvas is None
                 )
+                s1_sig = build_stage1_retouch_signature(preset) if can_cache_stage1 else None
+                cached_retouched = (
+                    stage1_cache_entry.stage1_retouched
+                    if can_cache_stage1
+                    and stage1_cache_entry is not None
+                    and stage1_cache_entry.stage1_sig == s1_sig
+                    else None
+                )
+                working_base = base
+                if cached_retouched is not None and stage1_cache_entry is not None:
+                    retouched = WorkingImage(cached_retouched.rgb.copy())
+                    layers_local = list(stage1_cache_entry.stage1_layers or ())
+                    geom_outputs: dict[str, Any] = dict(stage1_cache_entry.stage1_geom_outputs or {})
+                    pre_restored = stage1_cache_entry.stage1_pre_restored
+                else:
+                    # Run high-ISO tiled denoise/deblur BEFORE portrait skin/blemish retouching
+                    # so sensor grain never triggers false blemish detections or pollutes wrinkle maps.
+                    pre_restored = False
+                    if restore_is_active(preset.adjustments.restore):
+                        restored_rgb, _ = apply_ai_restore(
+                            base.rgb,
+                            preset.adjustments.restore,
+                            vision_suite=effective_provider.vision_suite,
+                            source_sha256=source_sha256,
+                        )
+                        working_base = WorkingImage(np.ascontiguousarray(restored_rgb, dtype=np.float32))
+                        pre_restored = True
+
+                    resolved_precomputed_matte = precomputed_subject_matte
+                    outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
+                    if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
+                        resolved_precomputed_matte = subject_matte(
+                            np.asarray(working_base.to_image(), dtype=np.uint8)
+                        )
+
+                    geom_outputs = {}
+                    retouched, layers_local = effective_provider.retouch_precision(
+                        working_base,
+                        preset,
+                        faces,
+                        faces=analyzed_faces,
+                        bodies=analyzed_bodies,
+                        mask_preview=mask_preview,
+                        capture_gray_canvas=capture_gray_canvas,
+                        subject_matte=resolved_precomputed_matte,
+                        clothing_matte=precomputed_clothing_matte,
+                        session_tone_targets=session_tone_targets,
+                        capture_geometry_outputs=geom_outputs,
+                    )
+                    if can_cache_stage1 and stage1_cache_entry is not None:
+                        stage1_cache_entry.stage1_retouched = WorkingImage(retouched.rgb.copy())
+                        stage1_cache_entry.stage1_layers = list(layers_local)
+                        stage1_cache_entry.stage1_geom_outputs = dict(geom_outputs)
+                        stage1_cache_entry.stage1_pre_restored = pre_restored
+                        stage1_cache_entry.stage1_sig = s1_sig
                 if "warped_subject_matte" in geom_outputs:
                     cached_matte_holder[:] = [geom_outputs["warped_subject_matte"]]
                 elif "displacement_patch" in geom_outputs and cached_matte_holder:
@@ -2262,105 +1655,16 @@ class RetouchPipeline:
             ref_subject = None
             thumb_working = decoded.resized(max_edge)
 
-        tw, th = thumb_working.size
-        thumb_view = thumb_working.to_image()
-        thumb_arr = np.asarray(thumb_view, dtype=np.uint8)
-        sx = tw / max(1, ref_size[0])
-        sy = th / max(1, ref_size[1])
-
-        scaled_faces: list[AnalyzedFace] = []
-        for face in ref_faces:
-            fx0, fy0, fx1, fy1 = face.bounds
-            scaled_mask = cv2.resize(face.skin_mask, (tw, th), interpolation=cv2.INTER_AREA)
-            scaled_faces.append(
-                AnalyzedFace(
-                    landmarks=face.landmarks * np.array([sx, sy], dtype=np.float32),
-                    skin_mask=scaled_mask,
-                    bounds=(
-                        max(0, min(tw - 1, round(fx0 * sx))),
-                        max(0, min(th - 1, round(fy0 * sy))),
-                        max(1, min(tw, round(fx1 * sx))),
-                        max(1, min(th, round(fy1 * sy))),
-                    ),
-                )
-            )
-
-        thumb_bodies = (
-            self.local_compute.engine.analyze_bodies(thumb_arr)
-            if self.local_compute.body_pose_available
-            else []
+        thumbnails = await asyncio.to_thread(
+            render_preset_thumbnail_batch,
+            local_compute=self.local_compute,
+            thumb_working=thumb_working,
+            ref_size=ref_size,
+            ref_faces=ref_faces,
+            ref_subject=ref_subject,
+            presets_to_render=presets_to_render,
+            lut_resolver=self._selected_lut,
         )
-        face_summary = self.local_compute.engine.summarize(
-            scaled_faces, thumb_arr.shape, provider=self.local_compute.name, bodies=thumb_bodies,
-        )
-        if ref_subject is not None:
-            thumb_subject = cv2.resize(ref_subject, (tw, th), interpolation=cv2.INTER_AREA)
-        else:
-            thumb_subject = self.local_compute.subject_masker.matte(thumb_arr)
-        thumb_clothing = (
-            self.local_compute.clothing_segmenter.matte(thumb_arr, include_body_skin=True)
-            if self.local_compute.clothing_segmenter.available
-            else None
-        )
-
-        def _render_all() -> dict[str, str]:
-            out: dict[str, str] = {}
-            bg_luma = estimate_background_luma(thumb_arr) if scaled_faces else 0.0
-            for preset_cfg in presets_to_render:
-                # Render without geometry warps for fast thumbnail generation while faithfully keeping tone, whitening & look.
-                if preset_cfg.strengths.neutral_gray or preset_cfg.strengths.body_skin_tone:
-                    rendered, _ = self.local_compute.retouch_precision(
-                        WorkingImage(thumb_working.rgb.copy()),
-                        preset_cfg,
-                        face_summary,
-                        faces=scaled_faces,
-                        source_view=thumb_view,
-                        background_luma_override=bg_luma,
-                        bodies=thumb_bodies,
-                        body_skin_override=thumb_clothing.body_skin if thumb_clothing else None,
-                        subject_matte=thumb_subject,
-                        clothing_matte=thumb_clothing.clothing if thumb_clothing else None,
-                    )
-                else:
-                    eng_res = self.local_compute.engine.retouch(
-                        thumb_view,
-                        preset_cfg,
-                        face_summary,
-                        faces=scaled_faces,
-                        bodies=thumb_bodies,
-                        background_luma_override=bg_luma,
-                        subject_matte=thumb_subject,
-                        clothing_matte=thumb_clothing.clothing if thumb_clothing else None,
-                    )
-                    rendered = WorkingImage(thumb_working.rgb.copy()).apply_8bit_edit(thumb_view, eng_res.image)
-                if preset_cfg.look == "vivid":
-                    from portrait_craft.retouch.look import apply_vivid_grade_float
-
-                    graded = WorkingImage(apply_vivid_grade_float(rendered.rgb, thumb_subject))
-                else:
-                    graded = self.local_compute.color_grade_precision(rendered, preset_cfg)
-                adjusted = WorkingImage(
-                    apply_adjustments_float(
-                        graded.rgb,
-                        preset_cfg.adjustments,
-                        lambda _img: thumb_subject,
-                        clothing_matte=(
-                            (lambda _img: thumb_clothing.clothing)
-                            if thumb_clothing is not None
-                            else None
-                        ),
-                        faces=scaled_faces,
-                        lut=self._selected_lut(preset_cfg),
-                    )
-                )
-                buf = BytesIO()
-                adjusted.to_image().save(buf, format="JPEG", quality=82, icc_profile=SRGB_ICC)
-                out[preset_cfg.name] = "data:image/jpeg;base64," + b64encode(buf.getvalue()).decode("ascii")
-            return out
-
-        import asyncio
-
-        thumbnails = await asyncio.to_thread(_render_all)
         with self._preview_cache_lock:
             self._preset_thumb_cache[cache_key] = thumbnails
             self._preset_thumb_cache.move_to_end(cache_key)
@@ -2694,120 +1998,21 @@ class RetouchPipeline:
                 psd_dir / f"{stem}.psd",
                 [source_path],
             )
-            if self.photocraft.discover_cli() is not None:
-                base_png = work_dir / f"{stem}_base.png"
-                retouch_png = work_dir / f"{stem}_retouch.png"
-                base_image.framed(frame).to_image().save(base_png, format="PNG", icc_profile=SRGB_ICC)
-                framed_export.to_image().save(retouch_png, format="PNG", icc_profile=SRGB_ICC)
-                stage_artifacts: list[PsdLayerArtifact] = []
-                retouch_framed_img: Image.Image | None = None
-                final_framed_img = framed_export.to_image()
-                if retouch_stage_holder:
-                    retouch_stage_png = work_dir / f"{stem}_retouch_stage.png"
-                    retouch_framed_img = retouch_stage_holder[0].framed(frame).to_image()
-                    retouch_framed_img.save(
-                        retouch_stage_png, format="PNG", icc_profile=SRGB_ICC,
-                    )
-                    stage_artifacts.append(
-                        PsdLayerArtifact(
-                            path=retouch_stage_png,
-                            name="Portrait Retouch & Skin",
-                            blend_mode="Normal",
-                            opacity=1.0,
-                            visible=True,
-                        )
-                    )
-                if freq_sep_result is not None:
-                    fs_low_png = work_dir / f"{stem}_freq_sep_low.png"
-                    fs_high_png = work_dir / f"{stem}_freq_sep_high.png"
-                    frame.apply(Image.fromarray(freq_sep_result.psd_low_u8(), mode="RGB")).save(
-                        fs_low_png, format="PNG", icc_profile=SRGB_ICC,
-                    )
-                    frame.apply(Image.fromarray(freq_sep_result.psd_high_u8(), mode="RGB")).save(
-                        fs_high_png, format="PNG", icc_profile=SRGB_ICC,
-                    )
-                    stage_artifacts.append(
-                        PsdLayerArtifact(
-                            path=fs_low_png,
-                            name="Frequency Separation - Low (光影层)",
-                            blend_mode="Normal",
-                            opacity=1.0,
-                            visible=True,
-                        )
-                    )
-                    stage_artifacts.append(
-                        PsdLayerArtifact(
-                            path=fs_high_png,
-                            name="Frequency Separation - High (纹理层)",
-                            blend_mode="LinearLight",
-                            opacity=1.0,
-                            visible=True,
-                        )
-                    )
-                    # Low + High LinearLight already composes the exact final finish; keep a hidden
-                    # flattened snapshot on top instead of an opaque layer that blocks editing underneath.
-                    stage_artifacts.append(
-                        PsdLayerArtifact(
-                            path=retouch_png,
-                            name=f"Final Reference Snapshot ({preset.display_name})",
-                            blend_mode="Normal",
-                            opacity=1.0,
-                            visible=False,
-                        )
-                    )
-                else:
-                    grade_changed = (
-                        retouch_framed_img is None
-                        or not np.array_equal(
-                            np.asarray(retouch_framed_img, dtype=np.uint8),
-                            np.asarray(final_framed_img, dtype=np.uint8),
-                        )
-                    )
-                    if grade_changed:
-                        stage_artifacts.append(
-                            PsdLayerArtifact(
-                                path=retouch_png,
-                                name=f"Color Grade & Final ({preset.display_name})",
-                                blend_mode="Normal",
-                                opacity=1.0,
-                                visible=True,
-                            )
-                        )
-                # Place the non-destructive Neutral Gray Soft Light layer AT THE VERY TOP so
-                # retouchers can toggle/paint dodge & burn in Photoshop without an opaque layer hiding it.
-                if gray_canvas_holder:
-                    gray_png = work_dir / f"{stem}_neutral_gray.png"
-                    frame.apply(Image.fromarray(gray_canvas_holder[0], mode="RGB")).save(
-                        gray_png, format="PNG", icc_profile=SRGB_ICC,
-                    )
-                    stage_artifacts.append(
-                        PsdLayerArtifact(
-                            path=gray_png,
-                            name="Neutral Gray Dodge & Burn (Soft Light)",
-                            blend_mode="SoftLight",
-                            opacity=1.0,
-                            visible=False,
-                        )
-                    )
-                temp_pngs: list[Path] = [base_png, retouch_png]
-                for artifact in stage_artifacts:
-                    if artifact.path not in temp_pngs:
-                        temp_pngs.append(artifact.path)
-                try:
-                    await self.photocraft.assemble_layered_psd(
-                        base_image_path=base_png,
-                        retouched_image_path=retouch_png,
-                        output_psd_path=candidate_psd,
-                        layer_plans=layers,
-                        extra_layers=stage_artifacts,
-                    )
-                    psd_path = candidate_psd
-                finally:
-                    for tmp_png in temp_pngs:
-                        with contextlib.suppress(OSError):
-                            tmp_png.unlink(missing_ok=True)
-            else:
-                warnings.append("photocraft-cli not found; skipped layered PSD assembly")
+            psd_path = await assemble_export_psd(
+                photocraft=self.photocraft,
+                candidate_psd=candidate_psd,
+                work_dir=work_dir,
+                stem=stem,
+                preset=preset,
+                base_image=base_image,
+                framed_export=framed_export,
+                frame=frame,
+                layers=layers,
+                retouch_stage_holder=retouch_stage_holder,
+                gray_canvas_holder=gray_canvas_holder,
+                freq_sep_result=freq_sep_result,
+                warnings=warnings,
+            )
 
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         return ImageTaskResult(

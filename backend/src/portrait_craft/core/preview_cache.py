@@ -1,0 +1,347 @@
+"""Preview & ROI cache entries, geometry/Stage-1 signatures, and ROI halo helpers."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import math
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+from PIL import Image
+
+from portrait_craft.core.edit_settings import FreqSepSoloView
+from portrait_craft.core.models import (
+    FaceDetectionSummary,
+    FaceDiagnostic,
+    LayerPlan,
+    PresetConfig,
+    PreviewCropRect,
+    PreviewFaceRegion,
+    build_geometry_strength_signature,
+    has_active_body_geometry,
+)
+from portrait_craft.core.precision import WorkingImage
+from portrait_craft.retouch.body import BodyRetouchResult
+from portrait_craft.retouch.clothing import SemanticMatte
+from portrait_craft.retouch.engine import face_crop_bounds
+from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
+from portrait_craft.retouch.geometry import face_geometry_strength
+from portrait_craft.retouch.liquify import estimate_liquify_roi_halo
+from portrait_craft.retouch.pose import BodyPose
+from portrait_craft.retouch.pro_color import defringe_is_active
+from portrait_craft.retouch.restore import restore_is_active
+from portrait_craft.retouch.skin_tone import (
+    SkinToneMetrics,
+    adaptive_whitening_gains,
+    classify_ita_tier,
+    compute_ita_metrics,
+)
+from portrait_craft.retouch.tonal_math import rgb_to_lab
+
+_PREVIEW_MAX_EDGE = 1440
+_ROI_MAX_EDGE = 2200
+
+
+@dataclass(slots=True)
+class PreviewRender:
+    before: Image.Image
+    after: Image.Image
+    faces: int
+    face_regions: list[PreviewFaceRegion]
+    bodies: int
+    body_face_indices: list[int | None]
+    source_size: tuple[int, int]
+    framed_size: tuple[int, int] = (0, 0)
+    roi_box: tuple[int, int, int, int] | None = None
+    full_resolution_roi: bool = False
+    face_diagnostics: list[FaceDiagnostic] = field(default_factory=list)
+    clothing_coverage: float | None = None
+    clothing_mask: Image.Image | None = None
+    portrait_mask: Image.Image | None = None
+    local_mask: Image.Image | None = None
+
+
+@dataclass(slots=True)
+class _PreviewCacheEntry:
+    """Cached 1440px decode + face/body inspection + lazy semantic mattes for snappy editing."""
+
+    before: WorkingImage
+    view: Image.Image
+    native_size: tuple[int, int]
+    face_summary: FaceDetectionSummary
+    analyzed_faces: list[AnalyzedFace]
+    base_face_metrics: list[SkinToneMetrics]
+    subject_matte: NDArray[np.float32] | None = None
+    subject_geometry_key: tuple[Any, ...] | None = None
+    clothing_matte: SemanticMatte | None = None
+    clothing_geometry_key: tuple[Any, ...] | None = None
+    pre_subject_matte: NDArray[np.float32] | None = None
+    pre_clothing_matte: SemanticMatte | None = None
+    depth_map: NDArray[np.float32] | None = None
+    depth_geometry_key: tuple[Any, ...] | None = None
+    surface_normals: NDArray[np.float32] | None = None
+    surface_normals_geometry_key: tuple[Any, ...] | None = None
+    source_sha256: str | None = None
+    atmospheric_light: tuple[float, float, float] | None = None
+    stage1_sig: tuple[Any, ...] | None = None
+    stage1_retouched: WorkingImage | None = None
+    stage1_layers: list[LayerPlan] | None = None
+    stage1_geom_outputs: dict[str, Any] | None = None
+    stage1_pre_restored: bool = False
+
+
+@dataclass(slots=True)
+class _FullResCacheEntry:
+    """Cached native-resolution decode, landmarks, body poses & face-crop LRU for 1:1/2:1 ROI."""
+
+    before: WorkingImage
+    view: Image.Image
+    source_u8: RGBImage
+    face_summary: FaceDetectionSummary
+    analyzed_faces: list[AnalyzedFace]
+    bodies: list[BodyPose]
+    background_luma: float
+    base_face_metrics: list[SkinToneMetrics]
+    face_crop_cache: OrderedDict[tuple[object, ...], RGBImage] = field(default_factory=OrderedDict)
+    body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
+    retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
+    retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)
+    subject_matte: NDArray[np.float32] | None = None
+    subject_geometry_key: tuple[Any, ...] | None = None
+    clothing_matte: SemanticMatte | None = None
+    clothing_geometry_key: tuple[Any, ...] | None = None
+    pre_subject_matte: NDArray[np.float32] | None = None
+    pre_clothing_matte: SemanticMatte | None = None
+    depth_map: NDArray[np.float32] | None = None
+    depth_geometry_key: tuple[Any, ...] | None = None
+    surface_normals: NDArray[np.float32] | None = None
+    surface_normals_geometry_key: tuple[Any, ...] | None = None
+    source_sha256: str | None = None
+    body_skin_small: NDArray[np.float32] | None = None
+    atmospheric_light: tuple[float, float, float] | None = None
+
+
+def _compute_face_metrics(array: RGBImage, faces: list[AnalyzedFace]) -> list[SkinToneMetrics]:
+    metrics: list[SkinToneMetrics] = []
+    for face in faces:
+        cx0, cy0, cx1, cy1 = face_crop_bounds(face, array.shape)
+        if cx1 <= cx0 or cy1 <= cy0:
+            metrics.append(SkinToneMetrics(l_med=65.0, a_med=10.0, b_med=15.0, ita_deg=45.0))
+            continue
+        lab = rgb_to_lab(array[cy0:cy1, cx0:cx1])
+        metrics.append(compute_ita_metrics(lab, face.skin_mask[cy0:cy1, cx0:cx1]))
+    return metrics
+
+
+def _build_face_diagnostics(
+    regions: list[PreviewFaceRegion],
+    base_metrics: list[SkinToneMetrics],
+    preset: PresetConfig,
+) -> list[FaceDiagnostic]:
+    overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
+    diagnostics: list[FaceDiagnostic] = []
+    for region in regions:
+        idx = region.face_index
+        if idx >= len(base_metrics):
+            continue
+        metrics = base_metrics[idx]
+        local = overrides.get(idx)
+        raw_white = local.skin_whitening if (local is not None and local.skin_whitening is not None) else preset.strengths.skin_whitening
+        eff_white = min(0.25, raw_white) if preset.child_safe else raw_white
+        gain_factor, _, _, _ = adaptive_whitening_gains(metrics, eff_white if eff_white > 0 else 0.5)
+        tier, hint = classify_ita_tier(metrics, child_safe=preset.child_safe)
+        diagnostics.append(
+            FaceDiagnostic(
+                face_index=idx,
+                box=region,
+                l_med=round(metrics.l_med, 1),
+                ita_deg=round(metrics.ita_deg, 1),
+                skin_tone_tier=tier,  # type: ignore[arg-type]
+                whitening_hint=hint,
+                effective_whitening_gain=round(gain_factor if eff_white > 0 else gain_factor, 2),
+            )
+        )
+    return diagnostics
+
+
+def _fit_axis_with_padding(
+    req0: int,
+    req1: int,
+    axis_limit: int,
+    default_pad: int,
+    max_total: int,
+) -> tuple[int, int]:
+    """Expand a requested axis span by up to default_pad on each side without clipping req0..req1."""
+    span = max(1, req1 - req0)
+    if span >= max_total:
+        return req0, req1
+    pad_budget = min(default_pad * 2, max_total - span)
+    left_pad = min(req0, pad_budget // 2)
+    right_pad = min(axis_limit - req1, pad_budget - left_pad)
+    extra_left = min(req0 - left_pad, pad_budget - left_pad - right_pad)
+    return req0 - left_pad - extra_left, req1 + right_pad
+
+
+def _resolve_framed_roi(
+    framed_size: tuple[int, int],
+    crop_rect: PreviewCropRect | None,
+) -> tuple[int, int, int, int]:
+    """Compute a padded native-pixel rectangle inside framed space without clipping requested bounds."""
+    fw, fh = framed_size
+    if crop_rect is None:
+        rw = min(fw, 1440)
+        rh = min(fh, 1080)
+        x0 = max(0, (fw - rw) // 2)
+        y0 = max(0, (fh - rh) // 2)
+        return x0, y0, x0 + rw, y0 + rh
+
+    req_w = max(16.0, crop_rect.width * fw)
+    req_h = max(16.0, crop_rect.height * fh)
+    req_x = max(0.0, min(fw - 1.0, crop_rect.x * fw))
+    req_y = max(0.0, min(fh - 1.0, crop_rect.y * fh))
+
+    req_x0 = max(0, int(math.floor(req_x)))
+    req_y0 = max(0, int(math.floor(req_y)))
+    req_x1 = min(fw, int(math.ceil(req_x + req_w)))
+    req_y1 = min(fh, int(math.ceil(req_y + req_h)))
+    if req_x1 <= req_x0:
+        req_x1 = min(fw, req_x0 + 1)
+    if req_y1 <= req_y0:
+        req_y1 = min(fh, req_y0 + 1)
+
+    pad_x = int(math.ceil(min(280.0, max(48.0, req_w * 0.25))))
+    pad_y = int(math.ceil(min(280.0, max(48.0, req_h * 0.25))))
+    fx0, fx1 = _fit_axis_with_padding(req_x0, req_x1, fw, pad_x, _ROI_MAX_EDGE)
+    fy0, fy1 = _fit_axis_with_padding(req_y0, req_y1, fh, pad_y, _ROI_MAX_EDGE)
+    return fx0, fy0, fx1, fy1
+
+
+def _roi_halo_pixels(
+    preset: PresetConfig,
+    source_size: tuple[int, int],
+    *,
+    freq_sep_view: FreqSepSoloView = "composite",
+) -> int:
+    w, h = source_size
+    halo = 0
+    if preset.adjustments.background_blur > 0:
+        scale = 0.018 if preset.adjustments.background_blur_mode == "depth_3d" else 0.015
+        sigma = min(80.0, max(1.2, min(w, h) * scale * preset.adjustments.background_blur))
+        halo = max(halo, int(math.ceil(sigma * 3.5)) + 12)
+    backdrop = preset.adjustments.backdrop
+    if backdrop.replace_mode != "none":
+        bg_sigma = max(4.0, min(32.0, min(w, h) * 0.016))
+        halo = max(halo, int(math.ceil(bg_sigma * 3.0)) + 16)
+    if backdrop.cleanup_strength > 1e-4:
+        broad_sig = max(12.0, min(96.0, min(w, h) * 0.055))
+        halo = max(halo, int(math.ceil(broad_sig * 2.5)) + 16)
+    detail = preset.adjustments.detail
+    if detail.clarity != 0:
+        radius = max(2.0, min(w, h) * 0.004)
+        halo = max(halo, int(math.ceil(radius * 3.5)) + 8)
+    if detail.sharpening > 0 or detail.noise_reduction > 0:
+        halo = max(halo, 16)
+    if defringe_is_active(preset.adjustments.defringe):
+        halo = max(halo, 16)
+    if abs(preset.adjustments.dehaze) > 1e-4:
+        halo = max(halo, min(80, max(24, int(math.ceil(min(w, h) * 0.02)))))
+    if preset.adjustments.liquify_strokes:
+        halo = max(halo, estimate_liquify_roi_halo(preset.adjustments.liquify_strokes, source_size))
+    fs_halo = estimate_freq_sep_roi_halo(
+        preset.adjustments.frequency_separation,
+        source_size,
+        solo_view=freq_sep_view,
+    )
+    if fs_halo > 0:
+        halo = max(halo, fs_halo)
+    return min(480, halo)
+
+
+def _geometry_is_active(preset: PresetConfig) -> bool:
+    if preset.adjustments.liquify_strokes:
+        return True
+    if preset.child_safe:
+        return False
+    strengths_list = [
+        preset.strengths,
+        *(
+            preset.strengths.model_copy(update=edit.overrides.strength_updates())
+            for edit in preset.face_edits
+        ),
+    ]
+    for s in strengths_list:
+        if s.allow_face_reshape and face_geometry_strength(s) > 0:
+            return True
+        if has_active_body_geometry(s):
+            return True
+    return False
+
+
+def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
+    """Build a comparable key for retouch parameters that warp the subject silhouette."""
+    manual_liquify = tuple(
+        (st.mode, st.radius, st.strength, tuple(st.points))
+        for st in preset.adjustments.liquify_strokes
+    )
+    manual_freeze = tuple(
+        (st.mode, st.size, st.feather, st.flow, tuple(st.points))
+        for st in preset.adjustments.liquify_freeze_strokes
+    )
+    return (
+        build_geometry_strength_signature(preset),
+        manual_liquify,
+        manual_freeze,
+    )
+
+
+def build_stage1_retouch_signature(preset: PresetConfig) -> tuple[Any, ...]:
+    """Signature of all inputs affecting Stage 1 (AI pre-restore + portrait skin/face/body/geometry)."""
+    return (
+        preset.look,
+        preset.child_safe,
+        preset.strengths.model_dump_json(),
+        tuple((e.face_index, e.overrides.model_dump_json()) for e in preset.face_edits),
+        (
+            preset.adjustments.restore.model_dump_json()
+            if restore_is_active(preset.adjustments.restore)
+            else ""
+        ),
+        preset.adjustments.facial_details.model_dump_json(),
+        preset.adjustments.mask_corrections.model_dump_json(),
+        tuple(
+            (st.mode, st.radius, st.feather, st.flow, st.range, tuple(st.points))
+            for st in preset.adjustments.dodge_burn_strokes
+        ),
+        tuple(
+            (st.mode, st.radius, st.strength, tuple(st.points))
+            for st in preset.adjustments.liquify_strokes
+        ),
+        tuple(
+            (st.mode, st.size, st.feather, st.flow, tuple(st.points))
+            for st in preset.adjustments.liquify_freeze_strokes
+        ),
+    )
+
+
+def _invoke_subject_matte(
+    masker: Any,
+    image: RGBImage,
+    *,
+    source_sha256: str | None = None,
+) -> NDArray[np.float32]:
+    """Pass `source_sha256` only when the injected masker accepts that keyword argument."""
+    if source_sha256 is not None:
+        with contextlib.suppress(TypeError, ValueError):
+            params = inspect.signature(masker.matte).parameters
+            if "source_sha256" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return masker.matte(image, source_sha256=source_sha256)
+    return masker.matte(image)
+
+

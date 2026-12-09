@@ -227,6 +227,67 @@ class PresetConfig(BaseModel):
     recommended_compute: ComputeMode = ComputeMode.LOCAL
 
 
+FACE_GEOMETRY_FIELDS: tuple[str, ...] = (
+    "eye_size",
+    "nose_width",
+    "mouth_width",
+    "jaw_slim",
+    "cheekbone_slim",
+    "smooth_face_contour",
+    "chin_length",
+    "face_scale",
+    "smile_lift",
+    "hairline_height",
+    "hair_volume",
+    "double_chin_removal",
+    "eye_distance",
+)
+BODY_GEOMETRY_FIELDS: tuple[str, ...] = (
+    "head_scale",
+    "shoulder_width",
+    "waist_slim",
+    "arm_slim",
+    "hip_width",
+    "leg_slim",
+    "leg_length",
+)
+ALL_GEOMETRY_STRENGTH_FIELDS: tuple[str, ...] = (
+    *FACE_GEOMETRY_FIELDS,
+    *BODY_GEOMETRY_FIELDS,
+)
+
+
+def has_active_body_geometry(strengths: RetouchStrengths) -> bool:
+    """Return True when adult body reshape is enabled and any body warp field is non-zero."""
+    return bool(
+        strengths.allow_body_reshape
+        and any(bool(getattr(strengths, field)) for field in BODY_GEOMETRY_FIELDS)
+    )
+
+
+def build_geometry_strength_signature(preset: PresetConfig) -> tuple[Any, ...]:
+    """Build a canonical cache key covering all global and per-face geometry-affecting fields."""
+    s = preset.strengths
+    global_vals = tuple(getattr(s, field) for field in ALL_GEOMETRY_STRENGTH_FIELDS)
+    face_warps = tuple(
+        (
+            edit.face_index,
+            *(getattr(edit.overrides, field) for field in ALL_GEOMETRY_STRENGTH_FIELDS),
+            edit.overrides.subject_role_override,
+        )
+        for edit in preset.face_edits
+    )
+    return (
+        preset.child_safe,
+        s.allow_liquify,
+        s.allow_face_reshape,
+        s.allow_body_reshape,
+        s.auto_subject_adaptation,
+        global_vals,
+        face_warps,
+    )
+
+
 class LayerPlan(BaseModel):
     """Planned layer inside the layered PSD handoff document."""
 

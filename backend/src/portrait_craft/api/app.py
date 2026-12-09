@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft import __version__
 from portrait_craft.ai_runtime.hardware import CapabilitySlot, HardwareTier, TierMode
-from portrait_craft.ai_runtime.manager import ModelSecurityError
+from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityError
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
@@ -148,6 +148,7 @@ class AccelerationConfigRequest(BaseModel):
     tier_override: TierMode | None = None
     slot_overrides: dict[CapabilitySlot, str | None] | None = None
     clear_slot_overrides: bool = False
+    download_mirror: DownloadMirrorMode | None = None
 
 
 class ModelDownloadRequest(BaseModel):
@@ -454,6 +455,7 @@ def create_app(
                 tier_override=payload.tier_override,
                 slot_overrides=payload.slot_overrides,
                 clear_slot_overrides=payload.clear_slot_overrides,
+                download_mirror=payload.download_mirror,
             )
             deps.pipeline.clear_preview_cache()
             return deps.local_compute.model_manager.acceleration_status()

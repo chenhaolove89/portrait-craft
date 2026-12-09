@@ -25,6 +25,7 @@ from portrait_craft.core.models import (
     LayerPlan,
     PresetConfig,
     SessionToneTarget,
+    has_active_body_geometry,
 )
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
@@ -132,18 +133,7 @@ def _body_geometry_requested(preset: PresetConfig) -> bool:
         preset.strengths.model_copy(update=edit.overrides.strength_updates())
         for edit in preset.face_edits
     ]
-    for strengths in [preset.strengths, *overrides]:
-        if strengths.allow_body_reshape and (
-            strengths.head_scale
-            or strengths.shoulder_width
-            or strengths.waist_slim
-            or strengths.arm_slim
-            or strengths.hip_width
-            or strengths.leg_slim
-            or strengths.leg_length
-        ):
-            return True
-    return False
+    return any(has_active_body_geometry(strengths) for strengths in [preset.strengths, *overrides])
 
 
 def _geometry_requested(preset: PresetConfig) -> bool:
