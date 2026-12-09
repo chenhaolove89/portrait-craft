@@ -19,6 +19,7 @@ from portrait_craft.core.edit_settings import (
     ToneCurvePoints,
 )
 from portrait_craft.core.luts import CubeLUT, apply_lut_float
+from portrait_craft.retouch.backdrop import apply_backdrop_refinement, backdrop_is_active
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.pro_color import (
     apply_camera_calibration,
@@ -756,6 +757,18 @@ def _apply_adjustment_array(
             graded = np.rint(
                 apply_lut_float(graded.astype(np.float32) / 255, lut, settings.lut.strength) * 255
             ).astype(np.uint8)
+    if backdrop_is_active(settings.backdrop):
+        if matte is None:
+            if analysis_view is None:
+                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
+            matte = subject_matte(analysis_view)
+        graded = apply_backdrop_refinement(
+            graded,
+            matte,
+            settings.backdrop,
+            reference_size=reference_size,
+            origin=origin,
+        )
     if settings.background_blur > 0:
         if matte is None:
             if analysis_view is None:
@@ -850,6 +863,7 @@ def _is_neutral(settings: EditSettings, *, include_vignette: bool = True) -> boo
         and not color_grading_is_active(settings.color_grading)
         and not camera_calibration_is_active(settings.camera_calibration)
         and not defringe_is_active(settings.defringe)
+        and not backdrop_is_active(settings.backdrop)
         and settings.background_blur == 0
         and (settings.lut is None or settings.lut.strength == 0)
         and settings.detail == _NEUTRAL_DETAIL

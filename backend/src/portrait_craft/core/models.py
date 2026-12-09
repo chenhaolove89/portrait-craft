@@ -99,6 +99,9 @@ class RetouchStrengths(BaseModel):
     face_scale: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
     smile_lift: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     hairline_height: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
+    hair_part_fill: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    hair_shine: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
+    hair_volume: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     eye_distance: float = Field(default=0.0, ge=-1.0, le=1.0, allow_inf_nan=False)
     lipstick: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick_shade: LipstickShade = "bean_paste"
@@ -156,6 +159,9 @@ class FaceRetouchOverrides(BaseModel):
     face_scale: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     smile_lift: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     hairline_height: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
+    hair_part_fill: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    hair_shine: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    hair_volume: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     eye_distance: float | None = Field(default=None, ge=-1.0, le=1.0, allow_inf_nan=False)
     lipstick: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
     lipstick_shade: LipstickShade | None = None

@@ -56,6 +56,7 @@ from portrait_craft.retouch.geometry import (
     accumulate_face_reshape_displacement,
     face_geometry_strength,
 )
+from portrait_craft.retouch.hair import refine_hair
 from portrait_craft.retouch.identity import apply_session_tone_consistency
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
 from portrait_craft.retouch.lighting import apply_local_lighting, estimate_background_luma
@@ -212,6 +213,9 @@ def _face_cache_key(
         s.face_scale,
         s.smile_lift,
         s.hairline_height,
+        s.hair_part_fill,
+        s.hair_shine,
+        s.hair_volume,
         s.eye_distance,
         s.lipstick,
         s.lipstick_shade,
@@ -803,7 +807,7 @@ class LocalRetouchEngine:
                 face_crop_cache[cache_key] = crop.copy()
             output[cy0:cy1, cx0:cx1] = crop
 
-        # Extended neck & submental region pass (uses wide FaceParsing neck bounds extending down to collarbone).
+        # Extended neck/submental & hair crown region pass (reuses wide FaceParsing maps, zero extra AI cost).
         for face_index, face in enumerate(faces):
             strengths, _ = resolved[face_index]
             eff_chin = 0.0 if preset.child_safe else strengths.double_chin_removal
@@ -812,18 +816,22 @@ class LocalRetouchEngine:
                 if preset.child_safe
                 else strengths.neck_wrinkle_removal
             )
-            if eff_chin <= 0.0 and eff_neck <= 0.0:
+            eff_hair_part = 0.0 if preset.child_safe else strengths.hair_part_fill
+            eff_hair_shine = (
+                min(0.20, strengths.hair_shine) if preset.child_safe else strengths.hair_shine
+            )
+            if eff_chin <= 0.0 and eff_neck <= 0.0 and eff_hair_part <= 0.0 and eff_hair_shine <= 0.0:
                 continue
             if face_index in parsed_by_face:
-                (nx0, ny0, nx1, ny1), neck_parsing = parsed_by_face[face_index]
+                (nx0, ny0, nx1, ny1), wide_parsing = parsed_by_face[face_index]
             else:
                 fx0, fy0, fx1, fy1 = face.bounds
                 fw, fh = max(1, fx1 - fx0), max(1, fy1 - fy0)
-                nx0 = max(0, fx0 - round(fw * 0.25))
-                ny0 = max(0, fy0 - round(fh * 0.15))
-                nx1 = min(source.shape[1], fx1 + round(fw * 0.25))
+                nx0 = max(0, fx0 - round(fw * 0.42))
+                ny0 = max(0, fy0 - round(fh * 0.52))
+                nx1 = min(source.shape[1], fx1 + round(fw * 0.42))
                 ny1 = min(source.shape[0], fy1 + round(fh * 0.72))
-                neck_parsing = None
+                wide_parsing = None
             if nx1 <= nx0 or ny1 <= ny0:
                 continue
             if roi_bounds is not None and not _boxes_overlap((nx0, ny0, nx1, ny1), roi_bounds):
@@ -831,14 +839,24 @@ class LocalRetouchEngine:
             n_crop = output[ny0:ny1, nx0:nx1].copy()
             n_mask = face.skin_mask[ny0:ny1, nx0:nx1]
             n_lm = face.landmarks - np.array([nx0, ny0], dtype=np.float32)
-            n_crop = refine_chin_and_neck(
-                n_crop,
-                n_lm,
-                n_mask,
-                double_chin_strength=eff_chin,
-                neck_wrinkle_strength=eff_neck,
-                face_parsing=neck_parsing,
-            )
+            if eff_chin > 0.0 or eff_neck > 0.0:
+                n_crop = refine_chin_and_neck(
+                    n_crop,
+                    n_lm,
+                    n_mask,
+                    double_chin_strength=eff_chin,
+                    neck_wrinkle_strength=eff_neck,
+                    face_parsing=wide_parsing,
+                )
+            if eff_hair_part > 0.0 or eff_hair_shine > 0.0:
+                n_crop = refine_hair(
+                    n_crop,
+                    n_lm,
+                    n_mask,
+                    part_fill_strength=eff_hair_part,
+                    shine_strength=eff_hair_shine,
+                    face_parsing=wide_parsing,
+                )
             output[ny0:ny1, nx0:nx1] = n_crop
 
         if mask_preview is not None and mask_preview[0] == "protect" and corrections.protect:

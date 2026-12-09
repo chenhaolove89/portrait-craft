@@ -62,6 +62,7 @@ def face_geometry_strength(strengths: RetouchStrengths) -> float:
         abs(strengths.hairline_height),
         abs(strengths.eye_distance),
         strengths.double_chin_removal * 0.55,
+        strengths.hair_volume * 0.65,
     )
 
 
@@ -891,6 +892,20 @@ def accumulate_face_reshape_displacement(
         tuck_y = float(np.clip(strengths.double_chin_removal, 0.0, 1.0)) * face_height * 0.036
         # Lifting submental bulge upward => inverse warp samples from lower neck (+tuck_y).
         map_y += weight * tuck_y
+        local_affected = np.maximum(local_affected, weight)
+
+    # 12. Crown hair volume lift (strictly above forehead top landmark 10, locking brows & forehead).
+    if strengths.hair_volume > 0:
+        top_x = float(shifted_landmarks[10, 0])
+        top_y = float(shifted_landmarks[10, 1])
+        r_x = np.abs(x_grid - top_x) / (face_width * 0.72)
+        horiz = 1.0 - smoothstep(r_x, 0.22, 1.05)
+        v_top = smoothstep(y_grid, top_y - face_height * 0.78, top_y - face_height * 0.34)
+        v_bot = 1.0 - smoothstep(y_grid, top_y - face_height * 0.14, top_y + face_height * 0.03)
+        weight = horiz * v_top * v_bot
+        lift_y = float(np.clip(strengths.hair_volume, 0.0, 1.0)) * face_height * 0.085
+        # Lifting crown hair upward => inverse warp samples from lower crown (+lift_y).
+        map_y += weight * lift_y
         local_affected = np.maximum(local_affected, weight)
 
     base_x, base_y = np.meshgrid(

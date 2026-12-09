@@ -339,6 +339,22 @@ class RelightSettings(BaseModel):
     preserve_background: PercentUnit = 85.0
 
 
+BackdropReplaceMode = Literal["none", "solid", "studio_gradient"]
+
+
+class BackdropSettings(BaseModel):
+    """Studio backdrop cleanup & decontaminated solid/gradient background replacement."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cleanup_strength: Unit = 0.0
+    replace_mode: BackdropReplaceMode = "none"
+    replace_color: str = Field(default="#E6E9EE", pattern=r"^#[0-9A-Fa-f]{6}$")
+    gradient_edge_darken: Unit = 0.25
+    decontaminate_edges: Unit = 0.65
+    edge_match_strength: Unit = 0.30
+
+
 class RestoreSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -359,6 +375,7 @@ class EditSettings(BaseModel):
     defringe: DefringeSettings = Field(default_factory=DefringeSettings)
     subject: ColorAdjustments = Field(default_factory=ColorAdjustments)
     background: ColorAdjustments = Field(default_factory=ColorAdjustments)
+    backdrop: BackdropSettings = Field(default_factory=BackdropSettings)
     background_blur: Unit = 0
     background_blur_mode: Literal["gaussian_2d", "depth_3d"] = "depth_3d"
     depth_focal_plane: Unit = 0.78

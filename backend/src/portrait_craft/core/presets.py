@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from portrait_craft.core.edit_settings import (
+    BackdropSettings,
     ColorAdjustments,
     DetailAdjustments,
     EditSettings,
@@ -259,13 +260,17 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             highlight_recovery=0.26,
             shadow_lift=0.22,
             preserve_texture=0.97,
+            hair_shine=0.14,
             jaw_slim=0.18,
             allow_liquify=False,
             allow_face_reshape=True,
         ),
         child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
-        adjustments=EditSettings(facial_details=_detail_pack(0.16, outer_enabled=True, outer_strength=0.40)),
+        adjustments=EditSettings(
+            backdrop=BackdropSettings(cleanup_strength=0.25),
+            facial_details=_detail_pack(0.16, outer_enabled=True, outer_strength=0.40),
+        ),
     ),
     "commercial_portrait": PresetConfig(
         name="commercial_portrait",
@@ -311,6 +316,9 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             cheekbone_slim=0.22,
             smooth_face_contour=0.56,
             smile_lift=0.30,
+            hair_part_fill=0.30,
+            hair_shine=0.20,
+            hair_volume=0.14,
             allow_liquify=False,
             allow_face_reshape=True,
         ),
@@ -333,6 +341,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
                 blacks=-0.03,
                 vibrance=0.08,
             ),
+            backdrop=BackdropSettings(cleanup_strength=0.35),
             relight=RelightSettings(
                 preset="soft_fill",
                 strength=26.0,
