@@ -2,6 +2,10 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
+import {
+  patchAndroidManifestXml,
+  patchAppBuildGradleKts,
+} from "../../scripts/prepare_android_project.mjs";
 import { MobileBottomControls } from "../components/MobileBottomControls";
 import { computeSliderFillGeometry } from "../components/PixCakeTickSlider";
 import { CameraFolderDiffTracker } from "./cameraAutoImport";
@@ -738,6 +742,38 @@ describe("PixCake-style precision tick slider & bottom console UI", () => {
     expect(html).toContain("pc-feature-strip");
     expect(html).toContain("pc-mod-dot");
     expect(html).toContain("重置光影");
+  });
+});
+
+describe("Android project manifest & gradle patcher", () => {
+  it("idempotently injects camera, USB OTG, media permissions, and release cleartext loopback flag", () => {
+    const sampleManifest = `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application
+        android:usesCleartextTraffic="\${usesCleartextTraffic}"
+        android:label="Portrait Craft Mobile">
+    </application>
+</manifest>`;
+
+    const once = patchAndroidManifestXml(sampleManifest);
+    const twice = patchAndroidManifestXml(once);
+    expect(twice).toBe(once);
+    expect(once).toContain('android:name="android.permission.CAMERA"');
+    expect(once).toContain('android:name="android.permission.ACCESS_NETWORK_STATE"');
+    expect(once).toContain('android:name="android.permission.READ_MEDIA_IMAGES"');
+    expect(once).toContain('android:name="android.hardware.usb.host"');
+    expect(once).toContain('android:usesCleartextTraffic="true"');
+    expect(once).not.toContain('${usesCleartextTraffic}');
+    expect(once.match(/android\.permission\.INTERNET/g)?.length).toBe(1);
+
+    const sampleGradle = `buildTypes {
+      getByName("release") {
+        manifestPlaceholders["usesCleartextTraffic"] = "false"
+      }
+    }`;
+    const patchedGradle = patchAppBuildGradleKts(sampleGradle);
+    expect(patchedGradle).toContain('manifestPlaceholders["usesCleartextTraffic"] = "true"');
   });
 });
 

@@ -30,12 +30,19 @@ cargo run --manifest-path apps/mobile/src-tauri/Cargo.toml --bin p2p-host-bridge
 
 3. 在手机客户端（Android APK 或 Tauri 桌面壳）打开「家庭算力」面板，扫码或粘贴 `PCM2:...` 配对码即可在户外 4G/5G 直接打洞连回家里电脑修图（旧版 `PCM1:` 局域网/直连配对码仍向下兼容）。
 
-## 3. Android 真机打包与调试（Tauri 2 Android）
+## 3. Android 真机打包与调试（云端免环境自动打包 / 本地打包）
 
-前置条件（首次打包需安装）：
-1. JDK 17、Android Studio（含 Android SDK Platform 34+ 与 NDK r26+），配置 `ANDROID_HOME` 与 `NDK_HOME`；
-2. 安装 Rust Android 目标：`rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`；
-3. 初始化并构建：
+### 方式 A：GitHub Actions 免环境一键打已签名 `.apk`（推荐）
+- 每次推送 `apps/mobile/**` 到 `main`，或在仓库 **Actions → Build Android Mobile APK → Run workflow** 手动触发，云端自动初始化 Android 工程、注入相机/USB OTG/回环隧道权限、编译 `arm64-v8a` Release APK 并通过 `zipalign + apksigner` V2/V3 签名，完成后直接在 Artifact 下载 `Portrait-Craft-Mobile_<version>_arm64-v8a.apk` 传手机安装即可。
+- 发布 `v*` Tag 时，`.github/workflows/release.yml` 会自动将 Windows 安装包与已签名 Android `.apk` 同步发布到 GitHub Release。
+- （可选）如需固定正式版升级签名，可在仓库 Secrets 配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`（可选 `ANDROID_KEY_PASSWORD`）；未配置时自动生成有效自签名证书，手机照常可直接安装。
+
+### 方式 B：本地 Android Studio / NDK 打包
+
+前置条件（首次本地打包需安装）：
+1. JDK 17、Android Studio（含 Android SDK Platform 35 与 NDK r27+），配置 `ANDROID_HOME` 与 `NDK_HOME`；
+2. 安装 Rust Android 目标：`rustup target add aarch64-linux-android`；
+3. 初始化（自动执行 `scripts/prepare_android_project.mjs` 注入权限）并构建：
 
 ```powershell
 cd d:\portrait-craft\apps\mobile

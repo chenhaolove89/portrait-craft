@@ -10,7 +10,8 @@
     "test": "vitest run",
     "preview": "vite preview --host 0.0.0.0 --port 1430",
     "tauri": "tauri",
-    "android:init": "tauri android init",
+    "android:init": "tauri android init && node scripts/prepare_android_project.mjs",
+    "android:prepare": "node scripts/prepare_android_project.mjs",
     "android:dev": "tauri android dev",
     "android:build": "tauri android build"
   },

@@ -20,6 +20,9 @@ backend/dist/
 # Secrets & local config
 .env
 .env.*
+*.jks
+*.keystore
+keystore.properties
 
 # Models & heavy imaging artifacts
 .skin-model/
