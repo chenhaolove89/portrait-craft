@@ -1,0 +1,59 @@
+name: "分享人像预设 (Preset Share)"
+description: "投稿你的 Portrait Craft 精修预设，通过后将自动展示在官网「预设广场」中"
+title: "[预设] "
+labels: ["preset-share"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢分享你的 **Portrait Craft** 人像精修预设！
+        提交后，官网的「预设广场」会自动从带有 `preset-share` 标签的公开 Issue 中同步展示你的预设（支持 `PC1-...` 分享码或桌面端导出的 `.json` 配方）。
+
+  - type: input
+    id: preset_name
+    attributes:
+      label: "预设名称"
+      description: "给你的预设起一个简短好记的名字"
+      placeholder: "例如：法式复古胶片人像"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: "风格分类"
+      options:
+        - 商业精修
+        - 原生自然
+        - 影棚氛围
+        - 儿童安全
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "适用场景与效果说明"
+      description: "简要介绍适用光线、肤质特点或修图亮点（1–2 句话即可）"
+      placeholder: "适合室内柔光棚拍，保留自然毛孔肌理同时提亮肤色通透度。"
+    validations:
+      required: true
+
+  - type: textarea
+    id: payload
+    attributes:
+      label: "分享码 (PC1-...) 或配方 JSON"
+      description: "在官网「分享码工作台」生成的 PC1-... 分享码，或直接粘贴 Portrait Craft 导出的 .json 内容"
+      placeholder: "PC1-eyJ2IjoxLCJuIjoi..."
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: preview
+    attributes:
+      label: "效果对比样张（可选）"
+      description: "可直接将对比图拖拽到下方输入框上传"
+      placeholder: "（可选）拖拽图片至此区域"
+    validations:
+      required: false

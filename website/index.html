@@ -43,6 +43,7 @@
 
         <ul class="nav-links" id="nav-links">
           <li><a href="#features">核心能力</a></li>
+          <li><a href="#presets">预设广场</a></li>
           <li><a href="#usage">使用指南</a></li>
           <li><a href="#download">下载</a></li>
           <li><a href="#changelog">更新记录</a></li>
@@ -267,6 +268,185 @@
             </p>
             <div class="feature-specs">8 Standard Specs · 6-inch 4R 300 DPI Sheet · CLI & FastMCP</div>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 1.5 — PRESET PLAZA & SHARE CODE WORKBENCH (预设广场与分享码)
+         ==================================================================== -->
+    <section class="section" id="presets">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">PRESET PLAZA &amp; SHARE CODE</span>
+          <h2 class="section-title">社区预设广场与分享码</h2>
+          <p class="section-desc">
+            无需自建服务器：通过 <code style="font-family:var(--font-mono);color:var(--accent-bright)">PC1-</code> 分享码或直链一键传递精修配方，所有带 <code style="font-family:var(--font-mono);color:var(--ink-primary)">preset-share</code> 标签的 GitHub 社区投稿会自动同步至广场，下载的 <code style="font-family:var(--font-mono);color:var(--ink-primary)">.json</code> 可直接导入 Portrait Craft 桌面端。
+          </p>
+        </div>
+
+        <!-- Plaza Filter Toolbar & Community Submit CTA -->
+        <div class="plaza-toolbar reveal">
+          <div class="filter-group" role="group" aria-label="按风格筛选预设">
+            <button type="button" class="filter-btn plaza-filter-btn is-active" data-plaza-filter="all" id="plaza-filter-all">全部预设</button>
+            <button type="button" class="filter-btn plaza-filter-btn" data-plaza-filter="community" id="plaza-filter-community">社区投稿</button>
+            <button type="button" class="filter-btn plaza-filter-btn" data-plaza-filter="商业精修" id="plaza-filter-commercial">商业精修</button>
+            <button type="button" class="filter-btn plaza-filter-btn" data-plaza-filter="原生自然" id="plaza-filter-natural">原生自然</button>
+            <button type="button" class="filter-btn plaza-filter-btn" data-plaza-filter="影棚氛围" id="plaza-filter-studio">影棚氛围</button>
+            <button type="button" class="filter-btn plaza-filter-btn" data-plaza-filter="儿童安全" id="plaza-filter-child">儿童安全</button>
+          </div>
+
+          <div class="plaza-toolbar-right">
+            <span class="plaza-sync-status" id="plaza-sync-status">正在同步 GitHub 社区投稿…</span>
+            <a
+              href="https://github.com/chenhaolove89/portrait-craft/issues/new?template=preset-share.yml&amp;labels=preset-share"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn--glass btn--sm"
+              id="plaza-submit-btn"
+            >
+              <span>投稿我的预设</span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Preset Cards Grid (populated dynamically by app.js) -->
+        <div class="preset-grid" id="preset-grid" aria-live="polite"></div>
+
+        <!-- Share Code Generate / Decode Workbench -->
+        <div class="glass-panel share-workbench reveal" id="share-workbench">
+          <div class="console-header">
+            <div class="console-tabs" role="tablist" aria-label="分享码工作台模式">
+              <button
+                type="button"
+                class="console-tab workbench-tab is-active"
+                role="tab"
+                aria-selected="true"
+                data-workbench="decode"
+                id="wb-tab-decode"
+              >解析分享码 / 导入配方</button>
+              <button
+                type="button"
+                class="console-tab workbench-tab"
+                role="tab"
+                aria-selected="false"
+                data-workbench="encode"
+                id="wb-tab-encode"
+              >生成分享码 &amp; 一键投稿</button>
+            </div>
+            <span class="plaza-sync-status">兼容 Portrait Craft v1 配方格式</span>
+          </div>
+
+          <div class="console-body">
+            <!-- Panel A: Decode Share Code -->
+            <div class="console-panel is-active" id="wb-panel-decode" role="tabpanel">
+              <div class="workbench-grid">
+                <div>
+                  <div class="field-group">
+                    <label class="field-label" for="decode-input">
+                      <span>粘贴分享码（PC1-...）、分享链接或 JSON 配方</span>
+                    </label>
+                    <textarea
+                      id="decode-input"
+                      class="glass-textarea"
+                      placeholder="粘贴 PC1-... 分享码、带 ?preset= 的官网链接，或 Portrait Craft 导出的 .json 内容…"
+                    ></textarea>
+                  </div>
+                  <div class="workbench-actions">
+                    <button type="button" class="btn btn--primary btn--sm" id="btn-decode-run">解析预设</button>
+                    <button type="button" class="btn btn--glass btn--sm" id="btn-decode-sample">填入示例分享码</button>
+                    <span class="workbench-error" id="decode-error" role="alert"></span>
+                  </div>
+                </div>
+
+                <div class="decoded-box" id="decoded-result-box">
+                  <div class="decoded-header">
+                    <span class="decoded-title" id="decoded-title">等待解析预设…</span>
+                    <span class="decoded-meta" id="decoded-meta">点击上方任意卡片或粘贴分享码</span>
+                  </div>
+                  <p class="decoded-desc" id="decoded-desc">
+                    解析后会展示人像磨皮、肤色美白、毛孔保留、祛痘与颌线修饰等关键参数，可直接下载标准 <code style="font-family:var(--font-mono)">.json</code> 文件导入桌面端。
+                  </p>
+                  <div class="param-bars" id="decoded-param-bars"></div>
+                  <div class="workbench-actions" id="decoded-actions" hidden>
+                    <button type="button" class="btn btn--primary btn--sm" id="btn-decoded-download">下载 .json 导入软件</button>
+                    <button type="button" class="btn btn--glass btn--sm" id="btn-decoded-copy-code">复制分享码</button>
+                    <button type="button" class="btn btn--glass btn--sm" id="btn-decoded-copy-url">复制分享链接</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel B: Encode Share Code & Submit to GitHub -->
+            <div class="console-panel" id="wb-panel-encode" role="tabpanel">
+              <div class="workbench-grid">
+                <div>
+                  <div class="field-row">
+                    <div class="field-group">
+                      <label class="field-label" for="encode-name">预设名称</label>
+                      <input type="text" id="encode-name" class="glass-input" placeholder="例如：法式柔光棚拍" maxlength="48" />
+                    </div>
+                    <div class="field-group">
+                      <label class="field-label" for="encode-category">风格分类</label>
+                      <select id="encode-category" class="glass-select">
+                        <option value="商业精修">商业精修</option>
+                        <option value="原生自然">原生自然</option>
+                        <option value="影棚氛围">影棚氛围</option>
+                        <option value="儿童安全">儿童安全</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="encode-desc">适用场景说明（可选）</label>
+                    <input type="text" id="encode-desc" class="glass-input" placeholder="例如：适合室内柔光棚拍，保留真实毛孔与通透肤色" maxlength="120" />
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="encode-json">
+                      <span>粘贴 Portrait Craft 导出的 .json 配方</span>
+                      <label class="file-upload-label" for="encode-file">
+                        <span>选择 .json 文件</span>
+                        <input type="file" id="encode-file" accept=".json,application/json" />
+                      </label>
+                    </label>
+                    <textarea
+                      id="encode-json"
+                      class="glass-textarea"
+                      placeholder='{"version": 1, "preset": "commercial_portrait", "strengths": {"skin_smoothing": 0.36, "skin_whitening": 0.74, "preserve_texture": 0.95}}'
+                    ></textarea>
+                  </div>
+
+                  <div class="workbench-actions">
+                    <button type="button" class="btn btn--primary btn--sm" id="btn-encode-run">生成分享码</button>
+                    <span class="workbench-error" id="encode-error" role="alert"></span>
+                  </div>
+                </div>
+
+                <div class="decoded-box" id="encoded-result-box">
+                  <div class="decoded-header">
+                    <span class="decoded-title">生成的分享码与投稿入口</span>
+                    <span class="decoded-meta" id="encoded-size-meta">PC1 · Base64URL</span>
+                  </div>
+                  <p class="decoded-desc">
+                    分享码仅包含精简参数配方，不会上传任何个人照片。可直接发给朋友，或点击下方按钮一键预填投稿至 GitHub 预设广场。
+                  </p>
+                  <div class="share-code-output" id="encoded-code-output">尚未生成分享码。点击左侧「生成分享码」即可创建。</div>
+                  <div class="workbench-actions" id="encoded-actions" hidden>
+                    <button type="button" class="btn btn--primary btn--sm" id="btn-encoded-copy-code">复制分享码</button>
+                    <button type="button" class="btn btn--glass btn--sm" id="btn-encoded-copy-url">复制分享链接</button>
+                    <a
+                      href="https://github.com/chenhaolove89/portrait-craft/issues/new?template=preset-share.yml&amp;labels=preset-share"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="btn btn--glass btn--sm"
+                      id="btn-encoded-submit-gh"
+                    >投稿到 GitHub 广场</a>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -622,12 +802,15 @@
         <div class="footer-links">
           <a href="https://github.com/chenhaolove89/portrait-craft" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
           <a href="https://github.com/chenhaolove89/portrait-craft/releases" target="_blank" rel="noopener noreferrer">Releases 下载</a>
+          <a href="https://github.com/chenhaolove89/portrait-craft/issues/new?template=preset-share.yml&amp;labels=preset-share" target="_blank" rel="noopener noreferrer">投稿预设</a>
           <a href="https://github.com/chenhaolove89/portrait-craft/blob/main/docs/architecture-and-usage.md" target="_blank" rel="noopener noreferrer">架构文档</a>
           <a href="https://github.com/chenhaolove89/portrait-craft/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">开源协议</a>
         </div>
       </div>
     </div>
   </footer>
+
+  <div class="site-toast" id="site-toast" role="status" aria-live="polite"></div>
 
   <script src="./app.js" defer></script>
 </body>
