@@ -26,6 +26,8 @@ export interface DeliveryPanelProps {
   canExport: boolean;
   sessionToneConsistency?: boolean;
   onSessionToneConsistency?: (enabled: boolean) => void;
+  sessionExposureWbSync?: boolean;
+  onSessionExposureWbSync?: (enabled: boolean) => void;
   job: BatchJobStatus | null;
   verification: DeliveryVerification | null;
   onExport: (items: DeliveryItem[]) => void;
@@ -37,6 +39,7 @@ export interface DeliveryPanelProps {
 export function DeliveryPanel({
   images, culling, histories, fallbackRecipe, selectedPaths, rule, onRule,
   isSubmitting, canExport, sessionToneConsistency = false, onSessionToneConsistency,
+  sessionExposureWbSync = false, onSessionExposureWbSync,
   job, verification, onExport, onVerify, onApplyReview, onNotice,
 }: DeliveryPanelProps) {
   const plan = buildDeliveryPlan(images, culling, histories, fallbackRecipe, rule, selectedPaths);
@@ -71,6 +74,16 @@ export function DeliveryPanel({
             onChange={(event) => onSessionToneConsistency(event.target.checked)}
           />
           同场次人物肤色一致（跨图自动聚类对齐 L* / ITA°）
+        </label>
+      )}
+      {onSessionExposureWbSync && (
+        <label className="geometry-toggle delivery-consistency-toggle">
+          <input
+            type="checkbox"
+            checked={sessionExposureWbSync}
+            onChange={(event) => onSessionExposureWbSync(event.target.checked)}
+          />
+          同场次曝光与白平衡自动统一（跨图拉齐明暗与色温）
         </label>
       )}
       {plan.items.length > 500 && <p className="delivery-error">单次最多导出 500 张，请缩小范围。</p>}

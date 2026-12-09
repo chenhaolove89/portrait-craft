@@ -31,6 +31,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [clients, setClients] = useState<Record<string, string>>({});
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setPending("refresh");
@@ -76,7 +77,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   };
 
   const revoke = async (review: ReviewAdminGallery) => {
-    if (!window.confirm("撤销后，客户将无法再打开这个选片页面、预览或提交意见。确定继续吗？")) return;
+    setConfirmRevokeId(null);
     setPending(review.review_id);
     setError(null);
     try {
@@ -151,8 +152,38 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
               {selection.comment && <p>{selection.comment}</p>}</li>;
           })}</ul>
         </details>)}
-        {review.status !== "revoked" && <button type="button" className="review-revoke" disabled={!!pending}
-          onClick={() => void revoke(review)}><X size={12} />撤销链接</button>}
+        {review.status !== "revoked" && (
+          confirmRevokeId === review.review_id ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+              <span className="delivery-note" style={{ margin: 0 }}>撤销后客户将无法打开此页面：</span>
+              <button
+                type="button"
+                className="review-revoke"
+                disabled={!!pending}
+                onClick={() => void revoke(review)}
+              >
+                <X size={12} />确认撤销
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={!!pending}
+                onClick={() => setConfirmRevokeId(null)}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="review-revoke"
+              disabled={!!pending}
+              onClick={() => setConfirmRevokeId(review.review_id)}
+            >
+              <X size={12} />撤销链接
+            </button>
+          )
+        )}
       </details>)}
     </div>
     {reviews.length === 0 && !error && <p className="delivery-note"><Send size={12} /> 创建链接后，客户的提交会显示在这里。</p>}

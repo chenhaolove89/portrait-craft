@@ -1,7 +1,11 @@
 export type ComputeMode = "local" | "cloud" | "hybrid";
 
 export type LipstickShade = "bean_paste" | "peach" | "crimson" | "brick_red";
+export type LipstickFinish = "satin" | "matte" | "gloss";
 export type BlushShade = "peach" | "rose" | "apricot" | "berry";
+export type SubjectRoleOverride = "auto" | "child" | "female" | "male" | "senior";
+export type ExportColorSpace = "srgb" | "display_p3" | "adobe_rgb";
+export type BackdropReplaceMode = "none" | "solid" | "studio_gradient";
 export type WatermarkPosition =
   | "top_left"
   | "top_center"
@@ -42,10 +46,13 @@ export interface RetouchStrengths {
   body_skin_tone: number;
   blemish_removal: number;
   shine_removal: number;
+  eyeglass_glare_removal?: number;
   eye_bag_removal: number;
   nasolabial_fold: number;
   fine_wrinkle_removal: number;
   smile_line_sculpt: number;
+  double_chin_removal?: number;
+  neck_wrinkle_removal?: number;
   under_eye_cleanup: number;
   dodge_burn: number;
   warmth_shift: number;
@@ -66,12 +73,17 @@ export interface RetouchStrengths {
   face_scale?: number;
   smile_lift?: number;
   hairline_height?: number;
+  hair_part_fill?: number;
+  hair_shine?: number;
+  hair_volume?: number;
   eye_distance?: number;
   lipstick?: number;
   lipstick_shade?: LipstickShade;
+  lipstick_finish?: LipstickFinish;
   blush?: number;
   blush_shade?: BlushShade;
   eyeshadow?: number;
+  aegyo_sal?: number;
   contour?: number;
   body_skin_smoothing: number;
   body_skin_evenness: number;
@@ -87,6 +99,7 @@ export interface RetouchStrengths {
   allow_liquify: boolean;
   allow_face_reshape: boolean;
   allow_body_reshape: boolean;
+  auto_subject_adaptation?: boolean;
 }
 
 export type Hue = "red" | "orange" | "yellow" | "green" | "aqua" | "blue" | "purple" | "magenta";
@@ -186,6 +199,15 @@ export interface RestoreSettings {
   face_restore_enabled: boolean;
   face_restore_fidelity: number;
   face_restore_strength: number;
+}
+
+export interface BackdropSettings {
+  cleanup_strength: number;
+  replace_mode: BackdropReplaceMode;
+  replace_color: string;
+  gradient_edge_darken: number;
+  decontaminate_edges: number;
+  edge_match_strength: number;
 }
 
 export interface FacialDetailModule {
@@ -362,6 +384,7 @@ export interface EditSettings {
   defringe?: DefringeSettings;
   subject: ColorAdjustments;
   background: ColorAdjustments;
+  backdrop?: BackdropSettings;
   background_blur: number;
   background_blur_mode?: "gaussian_2d" | "depth_3d";
   depth_focal_plane?: number;
@@ -395,10 +418,13 @@ export interface FaceRetouchOverrides {
   body_skin_tone?: number;
   blemish_removal?: number;
   shine_removal?: number;
+  eyeglass_glare_removal?: number;
   eye_bag_removal?: number;
   nasolabial_fold?: number;
   fine_wrinkle_removal?: number;
   smile_line_sculpt?: number;
+  double_chin_removal?: number;
+  neck_wrinkle_removal?: number;
   under_eye_cleanup?: number;
   dodge_burn?: number;
   preserve_texture?: number;
@@ -416,12 +442,17 @@ export interface FaceRetouchOverrides {
   face_scale?: number;
   smile_lift?: number;
   hairline_height?: number;
+  hair_part_fill?: number;
+  hair_shine?: number;
+  hair_volume?: number;
   eye_distance?: number;
   lipstick?: number;
   lipstick_shade?: LipstickShade;
+  lipstick_finish?: LipstickFinish;
   blush?: number;
   blush_shade?: BlushShade;
   eyeshadow?: number;
+  aegyo_sal?: number;
   contour?: number;
   body_skin_smoothing?: number;
   body_skin_evenness?: number;
@@ -434,6 +465,7 @@ export interface FaceRetouchOverrides {
   hip_width?: number;
   leg_slim?: number;
   leg_length?: number;
+  subject_role_override?: SubjectRoleOverride;
 }
 
 export interface FaceEdit {
@@ -522,6 +554,8 @@ export interface WorkbenchRecipe {
   face_edits: FaceEdit[];
   export_format: "jpg" | "png" | "tiff";
   export_bit_depth: 8 | 16;
+  export_color_space?: ExportColorSpace;
+  preserve_exif?: boolean;
   tiff_compression: "none" | "lzw" | "deflate";
   export_quality: number;
   export_max_edge: number | null;
@@ -564,6 +598,8 @@ export interface PresetConfig {
   child_safe: boolean;
   export_format: "jpg" | "png" | "tiff";
   export_bit_depth?: 8 | 16;
+  export_color_space?: ExportColorSpace;
+  preserve_exif?: boolean;
   tiff_compression?: "none" | "lzw" | "deflate";
   export_quality: number;
   export_max_edge?: number | null;
@@ -586,6 +622,7 @@ export interface LayerPlan {
     | "body_skin_tone"
     | "retouch_detail"
     | "dodge_burn"
+    | "frequency_separation"
     | "facial_features"
     | "face_reshape"
     | "body_skin"

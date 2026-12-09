@@ -21,6 +21,8 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
   const [selectedId, setSelectedId] = useState("");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState<"editor" | "viewer">("editor");
+  const [confirmOverwriteId, setConfirmOverwriteId] = useState<string | null>(null);
+  const [confirmRemoveMemberId, setConfirmRemoveMemberId] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const disabled = !!workspace.busy;
   const active = workspace.project;
@@ -198,12 +200,41 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                 </>
                 : <button type="button" className="btn btn-secondary" disabled={disabled || !localPath}
                   onClick={() => workspace.acceptPending(image.image_id)}><Check size={12} />接收更新</button>}
-              {reason === "local_changes" && canEdit && <button type="button" className="collaboration-overwrite"
-                disabled={disabled || !localPath} onClick={() => {
-                  if (window.confirm(`保留本地修改并覆盖 ${image.filename} 的服务器第 ${image.revision} 版？\n\n本地内容会作为新版本保存；接收前的本地历史仍保留。服务器也会保留事件记录。`)) {
-                    workspace.saveImage(image.image_id, true);
-                  }
-                }}>保留本地并覆盖</button>}
+              {reason === "local_changes" && canEdit && (
+                confirmOverwriteId === image.image_id ? (
+                  <>
+                    <button
+                      type="button"
+                      className="collaboration-overwrite"
+                      disabled={disabled || !localPath}
+                      onClick={() => {
+                        setConfirmOverwriteId(null);
+                        workspace.saveImage(image.image_id, true);
+                      }}
+                    >
+                      确认覆盖第 {image.revision} 版
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={disabled}
+                      onClick={() => setConfirmOverwriteId(null)}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="collaboration-overwrite"
+                    disabled={disabled || !localPath}
+                    title={`保留本地修改并覆盖 ${image.filename} 的服务器第 ${image.revision} 版（本地与服务器历史均会保留）`}
+                    onClick={() => setConfirmOverwriteId(image.image_id)}
+                  >
+                    保留本地并覆盖
+                  </button>
+                )
+              )}
             </div>
           </div>;
         })}
@@ -219,12 +250,41 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
             {member.role === "owner" && <option value="owner">所有者</option>}
             <option value="editor">编辑者</option><option value="viewer">只读</option>
           </select>
-          {active.role === "owner" && member.role !== "owner" && <button type="button"
-            className="collaboration-remove" disabled={disabled} onClick={() => {
-              if (window.confirm(`移除成员 ${member.display_name}？其共享项目访问权限会立即撤销。`)) {
-                workspace.removeMember(member.user_id);
-              }
-            }}>移除</button>}
+          {active.role === "owner" && member.role !== "owner" && (
+            confirmRemoveMemberId === member.user_id ? (
+              <>
+                <button
+                  type="button"
+                  className="collaboration-remove"
+                  disabled={disabled}
+                  onClick={() => {
+                    setConfirmRemoveMemberId(null);
+                    workspace.removeMember(member.user_id);
+                  }}
+                >
+                  确认移除
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={disabled}
+                  onClick={() => setConfirmRemoveMemberId(null)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="collaboration-remove"
+                disabled={disabled}
+                title={`移除成员 ${member.display_name}（共享项目访问权限会立即撤销）`}
+                onClick={() => setConfirmRemoveMemberId(member.user_id)}
+              >
+                移除
+              </button>
+            )
+          )}
         </div>)}
         {active.role === "owner" && <div className="collaboration-invite">
           <input aria-label="邀请成员账号" placeholder="已创建的登录账号" value={inviteName} disabled={disabled}

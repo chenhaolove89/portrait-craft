@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PublicReviewApp } from "./PublicReviewApp";
 import { openWorkbench } from "./services/desktopWorkspace";
 import { initializeNativeBackend } from "./services/client";
@@ -27,9 +28,21 @@ const shareToken = window.location.pathname.startsWith("/share/")
 
 const root = createRoot(document.getElementById("root")!);
 if (shareToken) {
-  root.render(<StrictMode><PublicReviewApp token={shareToken} /></StrictMode>);
+  root.render(
+    <StrictMode>
+      <ErrorBoundary title="选片页面遇到意外异常">
+        <PublicReviewApp token={shareToken} />
+      </ErrorBoundary>
+    </StrictMode>,
+  );
 } else {
   void Promise.all([openWorkbench(), initializeNativeBackend()]).then(([{ workspace, error }]) => {
-    root.render(<StrictMode><App initialWorkspace={workspace} workspaceError={error} /></StrictMode>);
+    root.render(
+      <StrictMode>
+        <ErrorBoundary title="PortraitCraft 工作台遇到意外异常">
+          <App initialWorkspace={workspace} workspaceError={error} />
+        </ErrorBoundary>
+      </StrictMode>,
+    );
   });
 }

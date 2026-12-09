@@ -2,6 +2,8 @@ import { normalizeFraming } from "./framing";
 import { normalizeLocalLayers } from "./local";
 import { withoutManualEdits } from "./manualRepair";
 import type {
+  BackdropReplaceMode,
+  BackdropSettings,
   BlushShade,
   BrushStroke,
   CameraCalibrationSettings,
@@ -11,12 +13,14 @@ import type {
   DefringeSettings,
   DodgeBurnStroke,
   EditSettings,
+  ExportColorSpace,
   FaceRetouchOverrides,
   FacialDetailSettings,
   FilenameTemplate,
   FreqSepHighStroke,
   FreqSepLowStroke,
   FrequencySeparationSettings,
+  LipstickFinish,
   LipstickShade,
   ManualLiquifyStroke,
   PresetConfig,
@@ -143,7 +147,10 @@ function normalizeManualLiquifyStrokes(value: unknown): ManualLiquifyStroke[] {
 }
 
 const VALID_LIPSTICK_SHADES: readonly LipstickShade[] = ["bean_paste", "peach", "crimson", "brick_red"];
+const VALID_LIPSTICK_FINISHES: readonly LipstickFinish[] = ["satin", "matte", "gloss"];
 const VALID_BLUSH_SHADES: readonly BlushShade[] = ["peach", "rose", "apricot", "berry"];
+const VALID_EXPORT_COLOR_SPACES: readonly ExportColorSpace[] = ["srgb", "display_p3", "adobe_rgb"];
+const VALID_BACKDROP_MODES: readonly BackdropReplaceMode[] = ["none", "solid", "studio_gradient"];
 const VALID_WATERMARK_POSITIONS: readonly WatermarkPosition[] = [
   "top_left", "top_center", "top_right",
   "middle_left", "center", "middle_right",
@@ -457,6 +464,40 @@ export function defaultRestoreSettings(): RestoreSettings {
   };
 }
 
+export function defaultBackdropSettings(): BackdropSettings {
+  return {
+    cleanup_strength: 0,
+    replace_mode: "none",
+    replace_color: "#E6E9EE",
+    gradient_edge_darken: 0.25,
+    decontaminate_edges: 0.65,
+    edge_match_strength: 0.3,
+  };
+}
+
+function normalizeBackdrop(value: unknown): BackdropSettings {
+  const base = defaultBackdropSettings();
+  const rec = record(value);
+  if (!rec) return base;
+  const replace_mode = typeof rec.replace_mode === "string"
+    && (VALID_BACKDROP_MODES as readonly string[]).includes(rec.replace_mode)
+    ? (rec.replace_mode as BackdropReplaceMode)
+    : base.replace_mode;
+  const replace_color = typeof rec.replace_color === "string" && /^#[0-9A-Fa-f]{6}$/.test(rec.replace_color)
+    ? rec.replace_color.toUpperCase()
+    : base.replace_color;
+  const clamp01 = (v: unknown, fallback: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
+  return {
+    cleanup_strength: clamp01(rec.cleanup_strength, base.cleanup_strength),
+    replace_mode,
+    replace_color,
+    gradient_edge_darken: clamp01(rec.gradient_edge_darken, base.gradient_edge_darken),
+    decontaminate_edges: clamp01(rec.decontaminate_edges, base.decontaminate_edges),
+    edge_match_strength: clamp01(rec.edge_match_strength, base.edge_match_strength),
+  };
+}
+
 function normalizeRelight(value: unknown): RelightSettings {
   const base = defaultRelightSettings();
   const rec = record(value);
@@ -603,6 +644,7 @@ function neutralEdits(): EditSettings {
     camera_calibration: defaultCameraCalibration(),
     defringe: defaultDefringe(),
     subject: neutralColor(), background: neutralColor(),
+    backdrop: defaultBackdropSettings(),
     background_blur: 0,
     background_blur_mode: "depth_3d",
     depth_focal_plane: 0.78,
@@ -641,6 +683,8 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
     face_edits: [],
     export_format: preset.export_format,
     export_bit_depth: preset.export_bit_depth ?? 8,
+    export_color_space: preset.export_color_space ?? "srgb",
+    preserve_exif: preset.preserve_exif ?? true,
     tiff_compression: preset.tiff_compression ?? "none",
     export_quality: preset.export_quality,
     export_max_edge: preset.export_max_edge ?? null,
@@ -662,10 +706,13 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       skin_tone_unify: recipe.strength_overrides.skin_tone_unify ?? 0,
       body_skin_tone: recipe.strength_overrides.body_skin_tone ?? 0,
       shine_removal: recipe.strength_overrides.shine_removal ?? 0,
+      eyeglass_glare_removal: recipe.strength_overrides.eyeglass_glare_removal ?? 0,
       eye_bag_removal: recipe.strength_overrides.eye_bag_removal ?? 0,
       nasolabial_fold: recipe.strength_overrides.nasolabial_fold ?? 0,
       fine_wrinkle_removal: recipe.strength_overrides.fine_wrinkle_removal ?? 0,
       smile_line_sculpt: recipe.strength_overrides.smile_line_sculpt ?? 0,
+      double_chin_removal: recipe.strength_overrides.double_chin_removal ?? 0,
+      neck_wrinkle_removal: recipe.strength_overrides.neck_wrinkle_removal ?? 0,
       eye_white: recipe.strength_overrides.eye_white ?? 0,
       teeth_whitening: recipe.strength_overrides.teeth_whitening ?? 0,
       lip_color: recipe.strength_overrides.lip_color ?? 0,
@@ -680,6 +727,9 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       face_scale: recipe.strength_overrides.face_scale ?? 0,
       smile_lift: recipe.strength_overrides.smile_lift ?? 0,
       hairline_height: recipe.strength_overrides.hairline_height ?? 0,
+      hair_part_fill: recipe.strength_overrides.hair_part_fill ?? 0,
+      hair_shine: recipe.strength_overrides.hair_shine ?? 0,
+      hair_volume: recipe.strength_overrides.hair_volume ?? 0,
       eye_distance: recipe.strength_overrides.eye_distance ?? 0,
       lipstick: recipe.strength_overrides.lipstick ?? 0,
       lipstick_shade: (VALID_LIPSTICK_SHADES as readonly string[]).includes(
@@ -687,6 +737,11 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       )
         ? recipe.strength_overrides.lipstick_shade
         : "bean_paste",
+      lipstick_finish: (VALID_LIPSTICK_FINISHES as readonly string[]).includes(
+        String(recipe.strength_overrides.lipstick_finish ?? ""),
+      )
+        ? recipe.strength_overrides.lipstick_finish
+        : "satin",
       blush: recipe.strength_overrides.blush ?? 0,
       blush_shade: (VALID_BLUSH_SHADES as readonly string[]).includes(
         String(recipe.strength_overrides.blush_shade ?? ""),
@@ -694,6 +749,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
         ? recipe.strength_overrides.blush_shade
         : "peach",
       eyeshadow: recipe.strength_overrides.eyeshadow ?? 0,
+      aegyo_sal: recipe.strength_overrides.aegyo_sal ?? 0,
       contour: recipe.strength_overrides.contour ?? 0,
       body_skin_smoothing: recipe.strength_overrides.body_skin_smoothing ?? 0,
       body_skin_evenness: recipe.strength_overrides.body_skin_evenness ?? 0,
@@ -708,6 +764,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       leg_length: recipe.strength_overrides.leg_length ?? 0,
       allow_face_reshape: recipe.strength_overrides.allow_face_reshape ?? false,
       allow_body_reshape: recipe.strength_overrides.allow_body_reshape ?? false,
+      auto_subject_adaptation: recipe.strength_overrides.auto_subject_adaptation ?? false,
     },
     face_edits: recipe.face_edits ?? [],
     adjustments: {
@@ -718,6 +775,7 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       defringe: normalizeDefringe(recipe.adjustments.defringe),
       subject: normalizeColor(recipe.adjustments.subject),
       background: normalizeColor(recipe.adjustments.background),
+      backdrop: normalizeBackdrop(recipe.adjustments.backdrop),
       background_blur: recipe.adjustments.background_blur ?? 0,
       background_blur_mode:
         recipe.adjustments.background_blur_mode === "gaussian_2d" ? "gaussian_2d" : "depth_3d",
@@ -769,6 +827,12 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
     },
     export_bit_depth: recipe.export_bit_depth ?? 8,
+    export_color_space: (VALID_EXPORT_COLOR_SPACES as readonly string[]).includes(
+      String(recipe.export_color_space ?? ""),
+    )
+      ? recipe.export_color_space
+      : "srgb",
+    preserve_exif: recipe.preserve_exif ?? true,
     tiff_compression: recipe.tiff_compression ?? "none",
     color_match:
       recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)

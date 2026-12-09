@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ExternalLink, Workflow } from "lucide-react";
+import { ExternalLink, RotateCw, Square, Workflow } from "lucide-react";
 import { getPreviewUrl } from "../services/client";
 import type { BatchJobStatus, ImageTaskResult, JobState } from "../types/api";
 
@@ -21,9 +21,13 @@ interface DeliveryJobsProps {
   onSelectJob: (id: string) => void;
   onOpenInPhotoCraft: (path: string) => void;
   onEdit: (path: string) => void;
+  onCancelJob?: (id: string) => void;
+  onRetryJob?: (id: string) => void;
 }
 
-export function DeliveryJobs({ jobs, activeJob, onSelectJob, onOpenInPhotoCraft, onEdit }: DeliveryJobsProps) {
+export function DeliveryJobs({
+  jobs, activeJob, onSelectJob, onOpenInPhotoCraft, onEdit, onCancelJob, onRetryJob,
+}: DeliveryJobsProps) {
   return (
     <div className="delivery-jobs">
       <section className="inspector-card delivery-queue">
@@ -50,15 +54,26 @@ export function DeliveryJobs({ jobs, activeJob, onSelectJob, onOpenInPhotoCraft,
           })}
         </div>
       </section>
-      {activeJob && <JobResults key={activeJob.job_id} job={activeJob} onEdit={onEdit} onOpenInPhotoCraft={onOpenInPhotoCraft} />}
+      {activeJob && (
+        <JobResults
+          key={activeJob.job_id}
+          job={activeJob}
+          onEdit={onEdit}
+          onOpenInPhotoCraft={onOpenInPhotoCraft}
+          onCancelJob={onCancelJob}
+          onRetryJob={onRetryJob}
+        />
+      )}
     </div>
   );
 }
 
-function JobResults({ job, onEdit, onOpenInPhotoCraft }: {
+function JobResults({ job, onEdit, onOpenInPhotoCraft, onCancelJob, onRetryJob }: {
   job: BatchJobStatus;
   onEdit: (path: string) => void;
   onOpenInPhotoCraft: (path: string) => void;
+  onCancelJob?: (id: string) => void;
+  onRetryJob?: (id: string) => void;
 }) {
   const [selectedPath, setSelectedPath] = useState("");
   const [view, setView] = useState("proof");
@@ -74,12 +89,38 @@ function JobResults({ job, onEdit, onOpenInPhotoCraft }: {
     ?? options.find(([, , path]) => path);
   const previewPath = selectedView?.[2];
   const target = result?.output_psd_path || result?.output_export_path;
+  const canCancel = Boolean(onCancelJob) && (job.status === "queued" || job.status === "running");
+  const canRetry = Boolean(onRetryJob) && (
+    job.status === "partial_failed" || job.status === "failed" || job.status === "cancelled"
+  );
 
   return (
     <section className="inspector-card delivery-results">
       <div className="section-header-row">
         <h2 className="inspector-title">导出结果</h2>
-        <span className={`status-pill status-${job.status}`}>{JOB_LABELS[job.status]}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {canCancel && (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={() => onCancelJob?.(job.job_id)}
+              title="取消排队或处理中的导出任务"
+            >
+              <Square size={11} aria-hidden="true" /> 取消任务
+            </button>
+          )}
+          {canRetry && (
+            <button
+              type="button"
+              className="btn btn-accent btn-xs"
+              onClick={() => onRetryJob?.(job.job_id)}
+              title="重新提交该任务中的失败与未完成照片"
+            >
+              <RotateCw size={11} aria-hidden="true" /> 重试失败项
+            </button>
+          )}
+          <span className={`status-pill status-${job.status}`}>{JOB_LABELS[job.status]}</span>
+        </div>
       </div>
       {job.error && <p className="text-warn" role="status">{job.error}</p>}
       {!result ? <p className="empty-muted">{job.current_file ? name(job.current_file) : "等待处理"}</p> : (

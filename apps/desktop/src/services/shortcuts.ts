@@ -214,6 +214,8 @@ export const SHORTCUT_GROUPS = [
       { keys: ["←", "→"], desc: "快速切换上一张 / 下一张照片" },
       { keys: ["双击名称 / 圆点"], desc: "一键恢复该参数的当前预设默认值" },
       { keys: ["Ctrl", "A"], desc: "全选当前可见照片" },
+      { keys: ["Ctrl", "Shift", "C"], desc: "复制当前照片精修参数（不含单图笔刷）" },
+      { keys: ["Ctrl", "Shift", "V"], desc: "粘贴已复制的精修参数到当前照片" },
       { keys: ["Ctrl", "Z"], desc: "撤销上一步调节" },
       { keys: ["Ctrl", "Shift", "Z"], desc: "重做调节（或 Ctrl+Y）" },
       { keys: ["?"], desc: "打开 / 关闭快捷键速查" },

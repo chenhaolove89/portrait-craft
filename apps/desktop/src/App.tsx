@@ -27,6 +27,7 @@ import type { LocalEditorState } from "./components/LocalBrushControls";
 import {
   analyzeCulling,
   applyCullingStrategy,
+  cancelJob,
   connectJobWebSocket,
   connectTetherWebSocket,
   fetchAccelerationStatus,
@@ -39,7 +40,9 @@ import {
   listJobs,
   listTetherSessions,
   openInPhotoCraft,
+  precomputeEditMaps,
   previewEdits,
+  retryJob,
   sampleWhiteBalance,
   submitBatchJob,
   submitDeliveryJob,
@@ -47,6 +50,7 @@ import {
   stopTetherSession,
   verifyDelivery,
 } from "./services/client";
+import type { JobSocketHandle } from "./services/client";
 import {
   applyAiDecisions,
   buildEffectiveCullView,
@@ -179,10 +183,13 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   | "skin_tone_unify"
   | "body_skin_tone"
   | "shine_removal"
+  | "eyeglass_glare_removal"
   | "eye_bag_removal"
   | "nasolabial_fold"
   | "fine_wrinkle_removal"
   | "smile_line_sculpt"
+  | "double_chin_removal"
+  | "neck_wrinkle_removal"
   | "eye_white"
   | "teeth_whitening"
   | "lip_color"
@@ -196,12 +203,17 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   | "face_scale"
   | "smile_lift"
   | "hairline_height"
+  | "hair_part_fill"
+  | "hair_shine"
+  | "hair_volume"
   | "eye_distance"
   | "lipstick"
   | "lipstick_shade"
+  | "lipstick_finish"
   | "blush"
   | "blush_shade"
   | "eyeshadow"
+  | "aegyo_sal"
   | "contour"
   | "body_skin_smoothing"
   | "body_skin_evenness"
@@ -215,16 +227,20 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   | "leg_slim"
   | "leg_length"
   | "allow_body_reshape"
+  | "auto_subject_adaptation"
 > = {
   neutral_gray: 0,
   skin_whitening: 0,
   skin_tone_unify: 0,
   body_skin_tone: 0,
   shine_removal: 0,
+  eyeglass_glare_removal: 0,
   eye_bag_removal: 0,
   nasolabial_fold: 0,
   fine_wrinkle_removal: 0,
   smile_line_sculpt: 0,
+  double_chin_removal: 0,
+  neck_wrinkle_removal: 0,
   eye_white: 0,
   teeth_whitening: 0,
   lip_color: 0,
@@ -238,12 +254,17 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   face_scale: 0,
   smile_lift: 0,
   hairline_height: 0,
+  hair_part_fill: 0,
+  hair_shine: 0,
+  hair_volume: 0,
   eye_distance: 0,
   lipstick: 0,
   lipstick_shade: "bean_paste",
+  lipstick_finish: "satin",
   blush: 0,
   blush_shade: "peach",
   eyeshadow: 0,
+  aegyo_sal: 0,
   contour: 0,
   body_skin_smoothing: 0,
   body_skin_evenness: 0,
@@ -257,6 +278,7 @@ const ZERO_FEATURE_BODY_STRENGTHS: Pick<
   leg_slim: 0,
   leg_length: 0,
   allow_body_reshape: false,
+  auto_subject_adaptation: false,
 };
 
 const FALLBACK_PRESETS: PresetConfig[] = [
@@ -530,6 +552,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [syncScope, setSyncScope] = useState<{ sourcePath: string; targets: string[] } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [sessionToneConsistency, setSessionToneConsistency] = useState(false);
+  const [sessionExposureWbSync, setSessionExposureWbSync] = useState(false);
   const [deliveryRule, setDeliveryRule] = useState<DeliveryRule>("keep");
   const [presetThumbsByPath, setPresetThumbsByPath] = useState<Record<string, Record<string, string>>>({});
   const [presetThumbsLoading, setPresetThumbsLoading] = useState(false);
@@ -609,7 +632,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const roiAbortRef = useRef<AbortController | null>(null);
   const inspectionVersion = useRef(0);
   const activeInspection = useRef<number | null>(null);
-  const jobSocketsRef = useRef<Record<string, WebSocket>>({});
+  const jobSocketsRef = useRef<Record<string, JobSocketHandle>>({});
+  const copiedRecipeRef = useRef<WorkbenchRecipe | null>(null);
+  const precomputedPathsRef = useRef<Set<string>>(new Set());
   const tetherSocketRef = useRef<WebSocket | null>(null);
   const seenTetherCapturesRef = useRef(new Set<string>());
   const persistenceErrorShown = useRef(false);
@@ -816,7 +841,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [commit, recipe]);
 
   const handleLocalUpdateLayer = useCallback((updatedLayer: LocalAdjustment, doCommit: boolean, label: string) => {
-    if (!doCommit) return;
     commit({
       ...recipe,
       adjustments: {
@@ -827,7 +851,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           () => updatedLayer,
         ),
       },
-    }, label);
+    }, label, !doCommit);
   }, [commit, recipe]);
 
   const updateLiquifyState = useCallback((patch: Partial<LiquifyEditorState>) => {
@@ -1602,6 +1626,33 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           event.preventDefault();
           setSelection({ paths: visiblePaths, anchor: previewSource || visiblePaths[0] });
           return;
+        } else if (key === "c" && event.shiftKey && previewSource && mode !== "delivery") {
+          event.preventDefault();
+          copiedRecipeRef.current = structuredClone({
+            ...recipe,
+            adjustments: withoutManualEdits(recipe.adjustments),
+          });
+          setEditorFeedback("已复制当前照片精修参数（不含单图笔刷，按 Ctrl+Shift+V 粘贴到其他照片）。");
+          return;
+        } else if (key === "v" && event.shiftKey && previewSource && mode !== "delivery") {
+          event.preventDefault();
+          if (!copiedRecipeRef.current) {
+            setEditorFeedback("尚未复制精修参数，请先按 Ctrl+Shift+C 复制。");
+            return;
+          }
+          const childSafePresets = new Set(presets.filter((preset) => preset.child_safe).map((preset) => preset.name));
+          const pasted = syncRecipeFields(
+            recipe,
+            copiedRecipeRef.current,
+            ["presetBase", "skinAndWhitening", "wrinklesAndDetails", "reshape", "colorAndRegions"],
+            undefined,
+            { childSafePresets },
+          );
+          if (pasted !== recipe) {
+            commit(pasted, "粘贴精修参数", false);
+          }
+          setEditorFeedback("已将复制的精修参数粘贴到当前照片。");
+          return;
         } else if (key === "z" && !event.shiftKey && canUndo) {
           event.preventDefault();
           undo();
@@ -1833,7 +1884,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [cancelCropMode, canRedo, canUndo, confirmCropMode, cropMode, culling, discardPreview, dodgeBurnState.active, enterCropMode, freqSepState.active, freqSepState.soloView, handleCull, liquifyState.active, localEditorState.toolActive, mode, previewSource, redo, repairEditor.tool, shortcutsOpen, syncScope, undo, visiblePaths, wbEyedropperActive]);
+  }, [cancelCropMode, canRedo, canUndo, commit, confirmCropMode, cropMode, culling, discardPreview, dodgeBurnState.active, enterCropMode, freqSepState.active, freqSepState.soloView, handleCull, liquifyState.active, localEditorState.toolActive, mode, presets, previewSource, recipe, redo, repairEditor.tool, shortcutsOpen, syncScope, undo, visiblePaths, wbEyedropperActive]);
 
   const effectivePreviewRecipe = useMemo(() => {
     if (!cropMode || !draftFraming) return recipe;
@@ -1972,13 +2023,29 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   useEffect(() => {
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
     if (mode !== "edit" || !health || healthError || !previewSource || stagedPreview ||
-      previewBusy || previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
+      previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
       if (requestedPreview.current !== requestKey) void handlePreview();
-    }, cropMode ? 120 : brushPending ? 70 : 360);
+    }, cropMode ? 110 : brushPending ? 70 : 160);
     return () => window.clearTimeout(timer);
-  }, [brushPending, cropMode, handlePreview, health, healthError, livePreview, mode, previewBusy,
+  }, [brushPending, cropMode, handlePreview, health, healthError, livePreview, mode,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
+
+  useEffect(() => {
+    if (mode !== "edit" || !health || healthError || !previewSource || !previewCurrent || previewBusy) return;
+    if (precomputedPathsRef.current.has(previewSource)) return;
+    const targetPath = previewSource;
+    const timer = window.setTimeout(() => {
+      if (precomputedPathsRef.current.size >= 64) {
+        precomputedPathsRef.current.clear();
+      }
+      precomputedPathsRef.current.add(targetPath);
+      void precomputeEditMaps(targetPath).catch(() => {
+        precomputedPathsRef.current.delete(targetPath);
+      });
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [health, healthError, mode, previewBusy, previewCurrent, previewSource]);
 
   useEffect(() => {
     if (mode !== "edit" || !health || healthError || !previewSource) {
@@ -2215,6 +2282,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         computeMode,
         recursive,
         sessionToneConsistency,
+        sessionExposureWbSync,
       }));
       trackSubmittedJob(job, true);
       if (hasManualEdits(recipe.adjustments)) {
@@ -2234,15 +2302,16 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setEditorFeedback(null);
     setDeliveryVerification(null);
     const {
-      export_format, export_bit_depth, tiff_compression, export_quality, export_max_edge,
-      create_psd, create_proof, watermark, filename_template,
+      export_format, export_bit_depth, export_color_space, preserve_exif, tiff_compression,
+      export_quality, export_max_edge, create_psd, create_proof, watermark, filename_template,
     } = recipe;
     try {
       const preparedItems = items.map((item) => ({
         ...item,
         recipe: {
-          ...item.recipe, export_format, export_bit_depth, tiff_compression, export_quality,
-          export_max_edge, create_psd, create_proof, watermark, filename_template,
+          ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
+          tiff_compression, export_quality, export_max_edge, create_psd, create_proof, watermark,
+          filename_template,
         },
       }));
       const duplicateStem = filename_template?.enabled ? null : findDuplicateOutputStem(preparedItems);
@@ -2270,6 +2339,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           items: batches[i],
           compute_mode: computeMode,
           session_tone_consistency: consistencyEnabled,
+          session_exposure_wb_sync: sessionExposureWbSync,
           session_source_paths: sessionSourcePaths,
           session_whitening_strength: sessionWhiteningStrength,
         });
@@ -2291,6 +2361,26 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     } catch (err) {
       setDeliveryVerification(null);
       setEditorFeedback(err instanceof Error ? err.message : "Delivery verification failed");
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      const updated = await cancelJob(jobId);
+      upsertJob(updated);
+      setEditorFeedback("已发送任务取消请求。");
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "取消导出任务失败");
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    try {
+      const retried = await retryJob(jobId);
+      trackSubmittedJob(retried, true);
+      setEditorFeedback(`已将失败/未完成的 ${retried.total_images} 张照片重新加入导出队列。`);
+    } catch (err) {
+      setEditorFeedback(err instanceof Error ? err.message : "重试失败项请求失败");
     }
   };
 
@@ -2840,13 +2930,17 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               selectedPaths={selectedPaths} rule={deliveryRule} onRule={setDeliveryRule}
               sessionToneConsistency={sessionToneConsistency}
               onSessionToneConsistency={setSessionToneConsistency}
+              sessionExposureWbSync={sessionExposureWbSync}
+              onSessionExposureWbSync={setSessionExposureWbSync}
               canExport={canExport} isSubmitting={isSubmitting} job={activeJob} verification={deliveryVerification}
               onExport={(items) => void handleDelivery(items)} onVerify={() => void handleVerifyDelivery()}
               onApplyReview={(items) => setCulling((current) => items.reduce((updated, item) => updateCulling(
                 updated, item.source_path, { rating: item.rating, flag: item.flag, comment: item.comment },
               ), current))} onNotice={setEditorFeedback} />
             <DeliveryJobs jobs={jobs} activeJob={activeJob} onSelectJob={setActiveJobId}
-              onOpenInPhotoCraft={(path) => void handleOpenInPhotoCraft(path)} onEdit={editPhoto} />
+              onOpenInPhotoCraft={(path) => void handleOpenInPhotoCraft(path)} onEdit={editPhoto}
+              onCancelJob={(id) => void handleCancelJob(id)}
+              onRetryJob={(id) => void handleRetryJob(id)} />
           </div>
         </main>
 
@@ -3021,6 +3115,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               })}
               sessionToneConsistency={sessionToneConsistency}
               onSessionToneConsistency={setSessionToneConsistency}
+              sessionExposureWbSync={sessionExposureWbSync}
+              onSessionExposureWbSync={setSessionExposureWbSync}
               isSubmitting={isSubmitting}
               canRunBatch={canExport && (importScope === "paths" ? Boolean(images?.length) : !!inputDir)}
               onRunBatch={() => void handleRunBatch()}

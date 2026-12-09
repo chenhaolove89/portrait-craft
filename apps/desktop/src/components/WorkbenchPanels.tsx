@@ -750,6 +750,8 @@ interface DeliveryInspectorProps {
   previewItems?: readonly FilenamePreviewInput[];
   sessionToneConsistency?: boolean;
   onSessionToneConsistency?: (enabled: boolean) => void;
+  sessionExposureWbSync?: boolean;
+  onSessionExposureWbSync?: (enabled: boolean) => void;
   canRunBatch: boolean;
   isSubmitting: boolean;
   onRunBatch: () => void;
@@ -760,6 +762,7 @@ export function DeliveryInspector({
   outputDir, onOutputDir, computeMode, onComputeMode, recipe, onRecipe,
   previewItems = [],
   sessionToneConsistency = false, onSessionToneConsistency,
+  sessionExposureWbSync = false, onSessionExposureWbSync,
   canRunBatch, isSubmitting, onRunBatch, onNotice,
 }: DeliveryInspectorProps) {
   return (
@@ -785,6 +788,8 @@ export function DeliveryInspector({
         <div className="compute-toggle" role="group" aria-label="计算方式">
           <button type="button" className={`compute-btn ${computeMode === "local" ? "active" : ""}`}
             aria-pressed={computeMode === "local"} onClick={() => onComputeMode("local")}><Cpu size={14} aria-hidden="true" /> 本机引擎</button>
+          <button type="button" className={`compute-btn ${computeMode === "hybrid" ? "active" : ""}`}
+            aria-pressed={computeMode === "hybrid"} onClick={() => onComputeMode("hybrid")}><Sparkles size={14} aria-hidden="true" /> 智能混合</button>
           <button type="button" className={`compute-btn ${computeMode === "cloud" ? "active" : ""}`}
             aria-pressed={computeMode === "cloud"} onClick={() => onComputeMode("cloud")}><Cloud size={14} aria-hidden="true" /> 云端节点</button>
         </div>
@@ -796,6 +801,16 @@ export function DeliveryInspector({
               onChange={(event) => onSessionToneConsistency(event.target.checked)}
             />
             同场次肤色一致（跨图人物肤色对齐）
+          </label>
+        )}
+        {onSessionExposureWbSync && (
+          <label className="geometry-toggle delivery-consistency-toggle">
+            <input
+              type="checkbox"
+              checked={sessionExposureWbSync}
+              onChange={(event) => onSessionExposureWbSync(event.target.checked)}
+            />
+            同场次曝光与白平衡自动统一（跨图拉齐明暗色温）
           </label>
         )}
         <button type="button" className="btn btn-primary btn-run" disabled={!canRunBatch || isSubmitting}

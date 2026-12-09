@@ -128,6 +128,8 @@ export function buildBatchPayload(params: {
   recursive: boolean;
   sessionToneConsistency?: boolean;
   sessionToneStrength?: number;
+  sessionExposureWbSync?: boolean;
+  sessionExposureWbStrength?: number;
 }): WorkbenchRecipe & {
   input_dir: string;
   input_paths?: string[];
@@ -136,19 +138,28 @@ export function buildBatchPayload(params: {
   recursive: boolean;
   session_tone_consistency?: boolean;
   session_tone_strength?: number;
+  session_exposure_wb_sync?: boolean;
+  session_exposure_wb_strength?: number;
 } {
   const {
     importScope, inputDir, images, outputDir, recipe, computeMode, recursive,
     sessionToneConsistency, sessionToneStrength,
+    sessionExposureWbSync, sessionExposureWbStrength,
   } = params;
   const sanitizedRecipe: WorkbenchRecipe = {
     ...recipe,
     adjustments: withoutManualEdits(recipe.adjustments),
   };
-  const extra = sessionToneConsistency !== undefined ? {
-    session_tone_consistency: sessionToneConsistency,
-    ...(sessionToneStrength !== undefined ? { session_tone_strength: sessionToneStrength } : {}),
-  } : {};
+  const extra = {
+    ...(sessionToneConsistency !== undefined ? {
+      session_tone_consistency: sessionToneConsistency,
+      ...(sessionToneStrength !== undefined ? { session_tone_strength: sessionToneStrength } : {}),
+    } : {}),
+    ...(sessionExposureWbSync !== undefined ? {
+      session_exposure_wb_sync: sessionExposureWbSync,
+      ...(sessionExposureWbStrength !== undefined ? { session_exposure_wb_strength: sessionExposureWbStrength } : {}),
+    } : {}),
+  };
   if (importScope === "paths") {
     return {
       ...sanitizedRecipe,

@@ -241,6 +241,8 @@ export function submitBatchJob(params: WorkbenchRecipe & {
   recursive: boolean;
   session_tone_consistency?: boolean;
   session_tone_strength?: number;
+  session_exposure_wb_sync?: boolean;
+  session_exposure_wb_strength?: number;
 }): Promise<BatchJobStatus> {
   return requestJson<BatchJobStatus>("/jobs", {
     method: "POST",
@@ -254,6 +256,8 @@ export function submitDeliveryJob(params: {
   compute_mode: ComputeMode;
   session_tone_consistency?: boolean;
   session_tone_strength?: number;
+  session_exposure_wb_sync?: boolean;
+  session_exposure_wb_strength?: number;
   session_source_paths?: string[];
   session_whitening_strength?: number;
 }): Promise<BatchJobStatus> {
@@ -352,6 +356,18 @@ export function deleteLutAsset(assetId: string): Promise<{ deleted: boolean }> {
 
 export function listJobs(): Promise<BatchJobStatus[]> {
   return requestJson<BatchJobStatus[]>("/jobs");
+}
+
+export function cancelJob(jobId: string): Promise<BatchJobStatus> {
+  return requestJson<BatchJobStatus>(`/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+export function retryJob(jobId: string): Promise<BatchJobStatus> {
+  return requestJson<BatchJobStatus>(`/jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
+  });
 }
 
 export function openInPhotoCraft(
@@ -499,27 +515,80 @@ export async function applyCullingStrategy(params: {
   });
 }
 
+export interface JobSocketHandle {
+  close: () => void;
+}
+
+const TERMINAL_JOB_STATES = new Set(["completed", "partial_failed", "failed", "cancelled"]);
+
 export function connectJobWebSocket(
   jobId: string,
   onUpdate: (job: BatchJobStatus) => void,
   onClose?: () => void
-): WebSocket {
+): JobSocketHandle {
   const wsUrl = `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`;
-  const ws = new WebSocket(wsUrl);
-  ws.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data as string) as BatchJobStatus & { error?: string };
-      if (data && data.job_id) {
-        onUpdate(data);
+  let closedByCaller = false;
+  let reachedTerminal = false;
+  let reconnectAttempts = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let activeWs: WebSocket | null = null;
+  const maxReconnects = 5;
+
+  const openSocket = () => {
+    if (closedByCaller || reachedTerminal) return;
+    const ws = new WebSocket(wsUrl);
+    activeWs = ws;
+    ws.onopen = () => {
+      reconnectAttempts = 0;
+    };
+    ws.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data as string) as BatchJobStatus & { error?: string };
+        if (data && data.job_id) {
+          if (TERMINAL_JOB_STATES.has(data.status)) {
+            reachedTerminal = true;
+          }
+          onUpdate(data);
+        }
+      } catch {
+        // ignore malformed frames
       }
-    } catch {
-      // ignore malformed frames
-    }
+    };
+    ws.onclose = () => {
+      if (closedByCaller || reachedTerminal) {
+        onClose?.();
+        return;
+      }
+      if (reconnectAttempts < maxReconnects) {
+        reconnectAttempts += 1;
+        const delayMs = Math.min(8000, 600 * (2 ** (reconnectAttempts - 1)));
+        reconnectTimer = setTimeout(openSocket, delayMs);
+        return;
+      }
+      listJobs()
+        .then((jobs) => {
+          const found = jobs.find((item) => item.job_id === jobId);
+          if (found) onUpdate(found);
+        })
+        .catch(() => {})
+        .finally(() => {
+          onClose?.();
+        });
+    };
   };
-  ws.onclose = () => {
-    onClose?.();
+
+  openSocket();
+
+  return {
+    close: () => {
+      closedByCaller = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      activeWs?.close();
+    },
   };
-  return ws;
 }
 
 export function startTetherSession(watchDir: string, sessionDir: string, recursive: boolean): Promise<TetherSession> {

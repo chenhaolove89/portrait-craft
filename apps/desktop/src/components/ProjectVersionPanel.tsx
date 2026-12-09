@@ -35,6 +35,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [blocked, setBlocked] = useState<ProjectRestoreResult | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<ProjectRestoreResult | null>(null);
   const selected = projects.find((project) => project.project_id === selectedId) ?? projectForFolder(projects, inputDir);
 
   const refresh = useCallback(async () => {
@@ -88,21 +89,31 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     setError(null);
     setNotice(null);
     setBlocked(null);
+    setPendingRestore(null);
     try {
       const result = await prepareProjectRestore(projectId, versionId);
       if (!result.can_restore) {
         setBlocked(result);
         return;
       }
-      const confirmed = window.confirm(
-        `恢复“${result.project.project_name}”第 ${result.snapshot.version} 版？\n\n` +
-        `将替换这 ${result.snapshot.images.length} 张照片当前的配方和选片状态；原图不会被修改。` +
-        "其他项目的本地历史会保留。建议先保存当前版本。",
-      );
-      if (!confirmed) return;
+      setPendingRestore(result);
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const confirmRestore = async () => {
+    if (!pendingRestore || busy) return;
+    const result = pendingRestore;
+    setBusy(result.snapshot.version_id);
+    setError(null);
+    try {
       await props.onRestore(result);
+      setPendingRestore(null);
       setNotice(`已恢复第 ${result.snapshot.version} 版，依赖检查通过。`);
-      setSelectedId(projectId);
+      setSelectedId(result.project.project_id);
     } catch (reason) {
       setError(message(reason));
     } finally {
@@ -135,6 +146,20 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
       <strong>第 {blocked.snapshot.version} 版暂时不能恢复</strong>
       <p>请先恢复缺失的原图／LUT，或处理已变化的原图。当前工作台没有被替换。</p>
       <ul>{blocked.issues.map((issue) => <li key={issue}>{issue}</li>)}</ul>
+    </div>}
+    {pendingRestore && <div className="project-version-blocked" role="status">
+      <strong>确认恢复“{pendingRestore.project.project_name}”第 {pendingRestore.snapshot.version} 版？</strong>
+      <p>
+        依赖检查已通过。将替换这 {pendingRestore.snapshot.images.length} 张照片当前的配方与选片状态（原图不会被修改，其他项目历史保留）。
+      </p>
+      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+        <button type="button" className="btn btn-accent" disabled={!!busy} onClick={() => void confirmRestore()}>
+          确认恢复
+        </button>
+        <button type="button" className="btn btn-secondary" disabled={!!busy} onClick={() => setPendingRestore(null)}>
+          取消
+        </button>
+      </div>
     </div>}
     <div className="project-version-list">
       {selected?.versions.map((version) => <div className="project-version-row" key={version.version_id}>

@@ -234,9 +234,10 @@ export function LocalGradientOverlay({
             <radialGradient
               id={`rad-${gradId}`}
               gradientUnits="userSpaceOnUse"
-              cx={radialFramed.center[0] * 100}
-              cy={radialFramed.center[1] * 100}
-              r={Math.max(radialFramed.rx, radialFramed.ry) * 100}
+              cx={0}
+              cy={0}
+              r={1}
+              gradientTransform={`translate(${radialFramed.center[0] * 100} ${radialFramed.center[1] * 100}) rotate(${radialFramed.angle}) scale(${Math.max(0.5, radialFramed.rx * 100)} ${Math.max(0.5, radialFramed.ry * 100)})`}
             >
               <stop offset={`${Math.round((1 - activeRadial.feather) * 55)}%`} stopColor={stop0} />
               <stop offset="100%" stopColor={stop1} />

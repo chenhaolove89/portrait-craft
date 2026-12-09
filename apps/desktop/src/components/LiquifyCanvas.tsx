@@ -48,13 +48,16 @@ function drawFreezeStroke(
   stroke: BrushStroke,
   framing: Framing,
   preview: EditPreview,
+  forAlpha = false,
 ) {
   const width = ctx.canvas.width;
   const height = ctx.canvas.height;
   const displayRadius = Math.max(2, brushDisplaySize(stroke.size, preview.source_size, framing, [width, height]) / 2);
   ctx.save();
   ctx.globalCompositeOperation = stroke.mode === "erase" ? "destination-out" : "source-over";
-  ctx.globalAlpha = Math.max(0.18, Math.min(0.6, stroke.flow * 0.55));
+  ctx.globalAlpha = forAlpha
+    ? Math.max(0.05, Math.min(1, stroke.flow))
+    : Math.max(0.18, Math.min(0.6, stroke.flow * 0.55));
   for (let i = 0; i < stroke.points.length; i += 1) {
     const a = toFramedPoint(stroke.points[i], preview.source_size, framing);
     const b = toFramedPoint(stroke.points[Math.min(i + 1, stroke.points.length - 1)], preview.source_size, framing);
@@ -69,9 +72,16 @@ function drawFreezeStroke(
       const y = ay + (by - ay) * t;
       const inner = displayRadius * Math.max(0.05, 1 - stroke.feather * 0.72);
       const grad = ctx.createRadialGradient(x, y, inner, x, y, displayRadius);
-      const fill = stroke.mode === "erase" ? "rgba(0,0,0,1)" : "rgba(214, 112, 116, 1)";
+      const fill = stroke.mode === "erase"
+        ? "rgba(0,0,0,1)"
+        : (forAlpha ? "rgba(255,255,255,1)" : "rgba(214, 112, 116, 1)");
       grad.addColorStop(0, fill);
-      grad.addColorStop(1, stroke.mode === "erase" ? "rgba(0,0,0,0)" : "rgba(214, 112, 116, 0)");
+      grad.addColorStop(
+        1,
+        stroke.mode === "erase"
+          ? "rgba(0,0,0,0)"
+          : (forAlpha ? "rgba(255,255,255,0)" : "rgba(214, 112, 116, 0)"),
+      );
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(x, y, displayRadius, 0, Math.PI * 2);
@@ -94,6 +104,8 @@ export function LiquifyCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const baseBufferRef = useRef<ImageData | null>(null);
   const workBufferRef = useRef<ImageData | null>(null);
+  const freezeAlphaRef = useRef<Float32Array | null>(null);
+  const freezeOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const activePointsRef = useRef<SourcePoint[] | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
 
@@ -116,21 +128,55 @@ export function LiquifyCanvas({
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const renderFreezeOverlay = () => {
-      if (!state.showFreezeMask || !freezeStrokes.length) return;
+    const rebuildFreezeMask = () => {
+      if (!freezeStrokes.length) {
+        freezeAlphaRef.current = null;
+        freezeOverlayRef.current = null;
+        return;
+      }
+      const alphaCanvas = document.createElement("canvas");
+      alphaCanvas.width = w;
+      alphaCanvas.height = h;
+      const actx = alphaCanvas.getContext("2d");
+      if (actx) {
+        for (const stroke of freezeStrokes) {
+          drawFreezeStroke(actx, stroke, framing, preview, true);
+        }
+        try {
+          const alphaData = actx.getImageData(0, 0, w, h).data;
+          const field = new Float32Array(w * h);
+          for (let i = 0; i < field.length; i += 1) {
+            field[i] = alphaData[i * 4 + 3] / 255;
+          }
+          freezeAlphaRef.current = field;
+        } catch {
+          freezeAlphaRef.current = null;
+        }
+      } else {
+        freezeAlphaRef.current = null;
+      }
+
+      if (!state.showFreezeMask) {
+        freezeOverlayRef.current = null;
+        return;
+      }
       const off = document.createElement("canvas");
       off.width = w;
       off.height = h;
       const octx = off.getContext("2d");
-      if (!octx) return;
-      for (const stroke of freezeStrokes) {
-        drawFreezeStroke(octx, stroke, framing, preview);
+      if (!octx) {
+        freezeOverlayRef.current = null;
+        return;
       }
+      for (const stroke of freezeStrokes) {
+        drawFreezeStroke(octx, stroke, framing, preview, false);
+      }
+      freezeOverlayRef.current = off;
       ctx.drawImage(off, 0, 0);
     };
 
     ctx.clearRect(0, 0, w, h);
-    renderFreezeOverlay();
+    rebuildFreezeMask();
 
     if (!preview.after) {
       baseBufferRef.current = null;
@@ -188,6 +234,16 @@ export function LiquifyCanvas({
     const r = Math.max(6, radiusPx);
     const r2 = r * r;
     const scale = state.mode === "push" ? Math.min(0.85, state.strength * 0.9) : 0;
+    const freezeAlpha = freezeAlphaRef.current && freezeAlphaRef.current.length === w * h
+      ? freezeAlphaRef.current
+      : null;
+
+    const redrawOverlay = () => {
+      ctx.putImageData(work, 0, 0);
+      if (state.showFreezeMask && freezeOverlayRef.current) {
+        ctx.drawImage(freezeOverlayRef.current, 0, 0);
+      }
+    };
 
     if (state.mode === "reconstruct") {
       // Blend work buffer back toward base buffer locally along segment.
@@ -202,8 +258,10 @@ export function LiquifyCanvas({
         for (let px = minX; px <= maxX; px += 1) {
           const dist2 = (px - x1) * (px - x1) + (py - y1) * (py - y1);
           if (dist2 >= r2) continue;
+          const allow = freezeAlpha ? Math.max(0, 1 - freezeAlpha[py * w + px]) : 1;
+          if (allow <= 0.01) continue;
           const k = 1 - dist2 / r2;
-          const falloff = k * k * alphaMax;
+          const falloff = k * k * alphaMax * allow;
           const idx = (py * w + px) * 4;
           for (let c = 0; c < 3; c += 1) {
             work.data[idx + c] = Math.round(work.data[idx + c] * (1 - falloff) + base.data[idx + c] * falloff);
@@ -211,7 +269,7 @@ export function LiquifyCanvas({
           work.data[idx + 3] = 255;
         }
       }
-      ctx.putImageData(work, 0, 0);
+      redrawOverlay();
       return;
     }
 
@@ -224,8 +282,10 @@ export function LiquifyCanvas({
       for (let px = minX; px <= maxX; px += 1) {
         const dist2 = (px - x1) * (px - x1) + (py - y1) * (py - y1);
         if (dist2 >= r2) continue;
+        const allow = freezeAlpha ? Math.max(0, 1 - freezeAlpha[py * w + px]) : 1;
+        if (allow <= 0.01) continue;
         const k = 1 - dist2 / r2;
-        const wgt = k * k * scale;
+        const wgt = k * k * scale * allow;
         const sx = Math.max(0, Math.min(w - 1, px - dx * wgt));
         const sy = Math.max(0, Math.min(h - 1, py - dy * wgt));
         const ix0 = Math.floor(sx);
@@ -247,7 +307,7 @@ export function LiquifyCanvas({
         work.data[dst + 3] = 255;
       }
     }
-    ctx.putImageData(work, 0, 0);
+    redrawOverlay();
   };
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {

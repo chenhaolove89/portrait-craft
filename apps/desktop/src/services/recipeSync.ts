@@ -184,30 +184,34 @@ const COLOR_KEYS = [
   "temperature", "tint", "vibrance", "saturation", "hsl",
 ] as const satisfies readonly (keyof ColorAdjustments)[];
 const ALL_COLOR_KEYS = ["exposure", ...TONE_KEYS, ...COLOR_KEYS] as const satisfies readonly (keyof ColorAdjustments)[];
-const SKIN_KEYS = ["warmth_shift", "shadow_lift", "skin_whitening", "skin_tone_unify", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
+const SKIN_KEYS = ["warmth_shift", "highlight_recovery", "shadow_lift", "skin_whitening", "skin_tone_unify", "body_skin_tone"] as const satisfies readonly (keyof RetouchStrengths)[];
 const SKIN_WHITENING_GROUP_KEYS = [
   ...SKIN_KEYS, "neutral_gray", "blemish_removal", "skin_smoothing", "preserve_texture",
   "body_skin_smoothing", "body_skin_evenness",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const WRINKLE_DETAIL_GROUP_KEYS = [
-  "shine_removal", "eye_bag_removal", "nasolabial_fold", "fine_wrinkle_removal", "smile_line_sculpt",
+  "shine_removal", "eyeglass_glare_removal", "eye_bag_removal", "nasolabial_fold",
+  "fine_wrinkle_removal", "smile_line_sculpt", "double_chin_removal", "neck_wrinkle_removal",
   "under_eye_cleanup", "dodge_burn", "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
-  "lipstick", "lipstick_shade", "blush", "blush_shade", "eyeshadow", "contour",
-  "underarm_cleanup", "clothing_dewrinkle",
+  "hair_part_fill", "hair_shine",
+  "lipstick", "lipstick_shade", "lipstick_finish", "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
+  "underarm_cleanup", "clothing_dewrinkle", "auto_subject_adaptation",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const RESHAPE_GROUP_KEYS = [
   "allow_face_reshape", "eye_size", "nose_width", "mouth_width", "jaw_slim",
-  "cheekbone_slim", "smooth_face_contour", "chin_length", "face_scale", "smile_lift", "hairline_height", "eye_distance",
+  "cheekbone_slim", "smooth_face_contour", "chin_length", "face_scale", "smile_lift",
+  "hairline_height", "hair_volume", "eye_distance",
   "allow_body_reshape", "head_scale", "shoulder_width", "waist_slim", "arm_slim", "hip_width", "leg_slim", "leg_length",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 const PORTRAIT_KEYS = [
-  "blemish_removal", "shine_removal", "eye_bag_removal", "nasolabial_fold",
-  "fine_wrinkle_removal", "smile_line_sculpt",
+  "blemish_removal", "shine_removal", "eyeglass_glare_removal", "eye_bag_removal", "nasolabial_fold",
+  "fine_wrinkle_removal", "smile_line_sculpt", "double_chin_removal", "neck_wrinkle_removal",
   "neutral_gray", "skin_smoothing", "preserve_texture", "under_eye_cleanup", "dodge_burn",
   "eye_white", "teeth_whitening", "lip_color", "eyebrow_detail",
-  "lipstick", "lipstick_shade", "blush", "blush_shade", "eyeshadow", "contour",
+  "hair_part_fill", "hair_shine", "hair_volume",
+  "lipstick", "lipstick_shade", "lipstick_finish", "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
   "body_skin_smoothing", "body_skin_evenness",
-  "underarm_cleanup", "clothing_dewrinkle",
+  "underarm_cleanup", "clothing_dewrinkle", "auto_subject_adaptation",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 
 function equalValue(left: unknown, right: unknown): boolean {
@@ -306,6 +310,9 @@ export function syncRecipeFields(
           patches.depth_auto_focus = from.depth_auto_focus;
           patches.depth_aperture = from.depth_aperture;
         }
+        if (field === "background" && (!expectedAdjustments || equalValue(before.backdrop, expectedAdjustments.backdrop))) {
+          if (from.backdrop) patches.backdrop = structuredClone(from.backdrop);
+        }
         break;
       case "detail":
         patches.detail = copyValues(before.detail, from.detail, ["clarity", "sharpening", "noise_reduction", "grain"],
@@ -341,6 +348,21 @@ export function syncRecipeFields(
         }
         if (!expectedAdjustments || equalValue(before.defringe, expectedAdjustments.defringe)) {
           if (from.defringe) patches.defringe = structuredClone(from.defringe);
+        }
+        if (!expectedAdjustments || equalValue(before.relight, expectedAdjustments.relight)) {
+          if (from.relight) patches.relight = structuredClone(from.relight);
+        }
+        if (!expectedAdjustments || equalValue(before.restore, expectedAdjustments.restore)) {
+          if (from.restore) patches.restore = structuredClone(from.restore);
+        }
+        if (!expectedAdjustments || equalValue(before.backdrop, expectedAdjustments.backdrop)) {
+          if (from.backdrop) patches.backdrop = structuredClone(from.backdrop);
+        }
+        if (
+          from.framing?.lens_distortion !== undefined &&
+          (!expectedAdjustments || before.framing?.lens_distortion === expectedAdjustments.framing?.lens_distortion)
+        ) {
+          patches.framing = { ...before.framing, lens_distortion: from.framing.lens_distortion };
         }
         if (!expected || equalValue(target.color_match, expected.color_match)) {
           colorMatch = source.color_match ? { ...source.color_match } : null;

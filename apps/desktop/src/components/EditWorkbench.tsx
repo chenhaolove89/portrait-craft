@@ -23,6 +23,7 @@ import { normalizeFraming } from "../services/framing";
 import {
   clearFaceStrengthField,
   clearFaceStrengths,
+  defaultBackdropSettings,
   defaultCameraCalibration,
   defaultColorGrading,
   defaultDefringe,
@@ -50,6 +51,8 @@ import { OpticalSlider } from "./OpticalSlider";
 import { ToneCurveEditor } from "./ToneCurveEditor";
 import type {
   AccelerationStatus,
+  BackdropReplaceMode,
+  BackdropSettings,
   BlushShade,
   CameraCalibrationSettings,
   ColorAdjustments,
@@ -57,6 +60,7 @@ import type {
   DefringeSettings,
   DetailAdjustments,
   EditSettings,
+  ExportColorSpace,
   FaceDiagnostic,
   FaceRegion,
   FaceRetouchOverrides,
@@ -65,12 +69,14 @@ import type {
   Framing,
   FrequencySeparationSettings,
   Hue,
+  LipstickFinish,
   LipstickShade,
   PresetConfig,
   RelightPreset,
   RelightSettings,
   RestoreMode,
   RestoreSettings,
+  SubjectRoleOverride,
   WorkbenchRecipe,
 } from "../types/api";
 
@@ -92,7 +98,7 @@ type RangeSpec<K> = {
 type NumericFaceField = {
   [K in keyof FaceRetouchOverrides]-?: Exclude<FaceRetouchOverrides[K], undefined> extends number ? K : never;
 }[keyof FaceRetouchOverrides];
-type PortraitField = NumericFaceField | "warmth_shift" | "shadow_lift";
+type PortraitField = NumericFaceField | "warmth_shift" | "highlight_recovery" | "shadow_lift";
 
 function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): string {
   if (!preset) return localizePresetName(fallbackName, fallbackName);
@@ -113,6 +119,7 @@ const SKIN_WHITENING_SPECS: RangeSpec<PortraitField>[] = [
 
 const SKIN_GLOBAL_TONE_SPECS: RangeSpec<PortraitField>[] = [
   { field: "warmth_shift", label: "肤色冷暖", min: -1, max: 1 },
+  { field: "highlight_recovery", label: "面部高光恢复", min: 0, max: 1, hint: "柔和压回额头与鼻梁过曝高光" },
   { field: "shadow_lift", label: "肤色暗部提亮", min: 0, max: 1 },
 ];
 
@@ -121,13 +128,18 @@ const WRINKLE_MAKEUP_SPECS: RangeSpec<PortraitField>[] = [
   { field: "fine_wrinkle_removal", label: "祛细纹与笑纹", min: 0, max: 1 },
   { field: "nasolabial_fold", label: "淡化法令纹", min: 0, max: 1 },
   { field: "smile_line_sculpt", label: "括号纹与面中塑形", min: 0, max: 1 },
+  { field: "double_chin_removal", label: "淡化双下巴", min: 0, max: 1, hint: "自然提拉下颌线并柔和颌下阴影" },
+  { field: "neck_wrinkle_removal", label: "淡化颈纹", min: 0, max: 1, hint: "定向柔化水平颈纹，保留锁骨光影" },
   { field: "shine_removal", label: "祛油光", min: 0, max: 1 },
+  { field: "eyeglass_glare_removal", label: "眼镜去反光", min: 0, max: 1, hint: "消除镜片反光并完整保护镜框与瞳孔" },
   { field: "under_eye_cleanup", label: "提亮眼下", min: 0, max: 1 },
   { field: "dodge_burn", label: "面部立体光影", min: 0, max: 1 },
   { field: "eye_white", label: "提亮眼白", min: 0, max: 1 },
   { field: "teeth_whitening", label: "牙齿提亮", min: 0, max: 1 },
   { field: "lip_color", label: "自然润唇", min: 0, max: 1 },
   { field: "eyebrow_detail", label: "眉毛清晰度", min: 0, max: 1 },
+  { field: "hair_part_fill", label: "发缝填补", min: 0, max: 1, hint: "柔和收窄头顶过宽发缝，保持发丝自然" },
+  { field: "hair_shine", label: "发丝光泽", min: 0, max: 1, hint: "顺发丝走向提亮天使光环层次" },
   { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1 },
   { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, hint: "保护印花与织物纹路" },
 ];
@@ -151,6 +163,7 @@ const FACE_RESHAPE_SPECS: RangeSpec<PortraitField>[] = [
   { field: "chin_length", label: "下巴长短", min: -1, max: 1 },
   { field: "face_scale", label: "整体小脸", min: -1, max: 1, hint: "克制微调面部整体比例" },
   { field: "hairline_height", label: "发际线高低", min: -1, max: 1, hint: "负值自然收敛高额头" },
+  { field: "hair_volume", label: "高颅顶蓬松", min: 0, max: 1, hint: "自然增高颅顶与头包脸轮廓" },
 ];
 
 const LIPSTICK_SHADE_OPTIONS: Array<{ id: LipstickShade; label: string; color: string }> = [
@@ -158,6 +171,28 @@ const LIPSTICK_SHADE_OPTIONS: Array<{ id: LipstickShade; label: string; color: s
   { id: "peach", label: "清透蜜桃", color: "#de7366" },
   { id: "crimson", label: "复古正红", color: "#ba212e" },
   { id: "brick_red", label: "高级砖红", color: "#ab3629" },
+];
+
+const LIPSTICK_FINISH_OPTIONS: Array<{ id: LipstickFinish; label: string }> = [
+  { id: "satin", label: "柔润缎面" },
+  { id: "matte", label: "丝绒哑光" },
+  { id: "gloss", label: "玻璃水光" },
+];
+
+const SUBJECT_ROLE_OPTIONS: Array<{ id: SubjectRoleOverride; label: string }> = [
+  { id: "auto", label: "AI 自动识别" },
+  { id: "child", label: "幼童（强护肤禁用液化）" },
+  { id: "female", label: "女性（标准人像精修）" },
+  { id: "male", label: "男性（护胡茬、防女妆）" },
+  { id: "senior", label: "长辈（克制保留岁月纹）" },
+];
+
+const BACKDROP_SWATCHES: Array<{ label: string; color: string }> = [
+  { label: "影棚高级灰", color: "#E6E9EE" },
+  { label: "纯白证件", color: "#F6F7F9" },
+  { label: "证件天蓝", color: "#4378B8" },
+  { label: "复古暖咖", color: "#8C7462" },
+  { label: "低奢炭黑", color: "#23262B" },
 ];
 
 const BLUSH_SHADE_OPTIONS: Array<{ id: BlushShade; label: string; color: string }> = [
@@ -532,15 +567,18 @@ export function EditWorkbench({
     : bodyFaceIndices.includes(selectedFace);
   const bodyToneDisabled = !bodyToneAvailable || (previewReady && !hasBodyToneSubject);
 
+  const isGlobalOnlyPortraitField = (field: PortraitField): field is "warmth_shift" | "highlight_recovery" | "shadow_lift" =>
+    field === "warmth_shift" || field === "highlight_recovery" || field === "shadow_lift";
+
   const portraitValue = (field: PortraitField): number => {
-    if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
       return currentFaceEdit?.overrides[field] ?? recipe.strength_overrides[field] ?? 0;
     }
     return recipe.strength_overrides[field] ?? 0;
   };
 
   const portraitDefault = (field: PortraitField): number => {
-    if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
       return recipe.strength_overrides[field] ?? 0;
     }
     return presetDefaults.strength_overrides[field] ?? 0;
@@ -551,12 +589,17 @@ export function EditWorkbench({
     ?? recipe.strength_overrides.lipstick_shade
     ?? "bean_paste";
 
+  const currentLipstickFinish: LipstickFinish =
+    (selectedFace !== null ? currentFaceEdit?.overrides.lipstick_finish : undefined)
+    ?? recipe.strength_overrides.lipstick_finish
+    ?? "satin";
+
   const currentBlushShade: BlushShade =
     (selectedFace !== null ? currentFaceEdit?.overrides.blush_shade : undefined)
     ?? recipe.strength_overrides.blush_shade
     ?? "peach";
 
-  const updateShade = <K extends "lipstick_shade" | "blush_shade">(
+  const updateShade = <K extends "lipstick_shade" | "lipstick_finish" | "blush_shade">(
     field: K,
     value: NonNullable<FaceRetouchOverrides[K]>,
     label: string,
@@ -569,7 +612,7 @@ export function EditWorkbench({
   };
 
   const updatePortrait = (field: PortraitField, value: number, label: string) => {
-    if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
       onChange(setFaceStrength(recipe, selectedFace, field, value), `人物 ${selectedFace + 1} ${label}`);
     } else {
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: value } }, label);
@@ -577,7 +620,7 @@ export function EditWorkbench({
   };
 
   const resetPortraitField = (field: PortraitField, label: string) => {
-    if (selectedFace !== null && field !== "warmth_shift" && field !== "shadow_lift") {
+    if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
       onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
     } else {
       const def = presetDefaults.strength_overrides[field];
@@ -881,6 +924,49 @@ export function EditWorkbench({
             </div>
           )}
 
+          <label className="geometry-toggle" title="大合影与亲子照自动分级：保护幼童、保护男士胡茬并抑制男性误施女妆，单人手调永远优先。">
+            <input
+              type="checkbox"
+              checked={recipe.strength_overrides.auto_subject_adaptation === true}
+              onChange={(event) => onChange({
+                ...recipe,
+                strength_overrides: {
+                  ...recipe.strength_overrides,
+                  auto_subject_adaptation: event.target.checked,
+                },
+              }, event.target.checked ? "开启智能人群适配" : "关闭智能人群适配")}
+            />
+            智能人群适配（护童 / 男士护胡茬去女妆）
+          </label>
+
+          {selectedFace !== null && (
+            <label className="field">
+              <span>人物 {selectedFace + 1} 属性覆盖</span>
+              <select
+                aria-label={`人物 ${selectedFace + 1} 属性覆盖`}
+                value={currentFaceEdit?.overrides.subject_role_override ?? "auto"}
+                onChange={(event) => {
+                  const role = event.target.value as SubjectRoleOverride;
+                  if (role === "auto") {
+                    onChange(
+                      clearFaceStrengthField(recipe, selectedFace, "subject_role_override"),
+                      `人物 ${selectedFace + 1} 属性恢复自动`,
+                    );
+                  } else {
+                    onChange(
+                      setFaceStrength(recipe, selectedFace, "subject_role_override", role),
+                      `人物 ${selectedFace + 1} 设为${SUBJECT_ROLE_OPTIONS.find((o) => o.id === role)?.label ?? role}`,
+                    );
+                  }
+                }}
+              >
+                {SUBJECT_ROLE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
+
           {selectedFace !== null && currentFaceEdit && (
             <div className="face-override-actions">
               <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
@@ -981,6 +1067,23 @@ export function EditWorkbench({
               </div>
             </div>
 
+            <div className="makeup-shade-row" role="group" aria-label="口红质地">
+              <span className="makeup-shade-label">口红质地</span>
+              <div className="makeup-shade-chips">
+                {LIPSTICK_FINISH_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`makeup-shade-chip ${currentLipstickFinish === opt.id ? "active" : ""}`}
+                    aria-pressed={currentLipstickFinish === opt.id}
+                    onClick={() => updateShade("lipstick_finish", opt.id, `口红质地 ${opt.label}`)}
+                  >
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <OpticalSlider
               label="腮红提气色"
               hint="苹果肌精准落位羽化过渡"
@@ -1018,6 +1121,16 @@ export function EditWorkbench({
               value={portraitValue("eyeshadow")}
               onChange={(val) => updatePortrait("eyeshadow", val, "眼影加深立体")}
               onResetDefault={() => resetPortraitField("eyeshadow", "眼影加深立体")}
+            />
+            <OpticalSlider
+              label="自然卧蚕提亮"
+              hint="精准提亮下睑卧蚕，自动避开眼球与幼童"
+              min={0}
+              max={1}
+              defaultValue={portraitDefault("aegyo_sal")}
+              value={portraitValue("aegyo_sal")}
+              onChange={(val) => updatePortrait("aegyo_sal", val, "自然卧蚕提亮")}
+              onResetDefault={() => resetPortraitField("aegyo_sal", "自然卧蚕提亮")}
             />
             <OpticalSlider
               label="立体修容 / 鼻影高光"
@@ -1269,6 +1382,116 @@ export function EditWorkbench({
                         </>
                       )}
                     </div>
+                    {(() => {
+                      const backdrop: BackdropSettings = {
+                        ...defaultBackdropSettings(),
+                        ...(settings.backdrop ?? {}),
+                      };
+                      const defaultBackdrop = defaultBackdropSettings();
+                      const updateBackdrop = (patch: Partial<BackdropSettings>, label: string) =>
+                        onChange(
+                          {
+                            ...recipe,
+                            adjustments: { ...settings, backdrop: { ...backdrop, ...patch } },
+                          },
+                          label,
+                        );
+                      const hasBackdrop = backdrop.cleanup_strength > 0 || backdrop.replace_mode !== "none";
+                      return (
+                        <details className="edit-subdetails" open={hasBackdrop}>
+                          <summary>棚拍净背与精准换背（Backdrop）</summary>
+                          <div className="slider-stack">
+                            <OpticalSlider
+                              label="棚拍背景去脏痕 / 匀背"
+                              min={0}
+                              max={1}
+                              step={0.01}
+                              defaultValue={defaultBackdrop.cleanup_strength}
+                              value={backdrop.cleanup_strength}
+                              hint="自动清理纯色背景布脚印、褶皱与局部暗斑"
+                              onChange={(value) => updateBackdrop({ cleanup_strength: value }, "棚拍背景匀净")}
+                            />
+                            <div className="edit-tabs" role="group" aria-label="背景替换模式">
+                              {([
+                                ["none", "保持原背"],
+                                ["solid", "纯色净背"],
+                                ["studio_gradient", "影棚渐变"],
+                              ] as const satisfies ReadonlyArray<[BackdropReplaceMode, string]>).map(([mode, label]) => (
+                                <button
+                                  key={mode}
+                                  type="button"
+                                  aria-pressed={backdrop.replace_mode === mode}
+                                  onClick={() => updateBackdrop({ replace_mode: mode }, `背景替换：${label}`)}
+                                >
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+                            {backdrop.replace_mode !== "none" && (
+                              <>
+                                <div className="makeup-shade-row" role="group" aria-label="背景目标色板">
+                                  <span className="makeup-shade-label">背景颜色</span>
+                                  <div className="makeup-shade-chips">
+                                    {BACKDROP_SWATCHES.map((swatch) => (
+                                      <button
+                                        key={swatch.color}
+                                        type="button"
+                                        className={`makeup-shade-chip ${backdrop.replace_color.toUpperCase() === swatch.color ? "active" : ""}`}
+                                        aria-pressed={backdrop.replace_color.toUpperCase() === swatch.color}
+                                        onClick={() => updateBackdrop({ replace_color: swatch.color }, `背景色：${swatch.label}`)}
+                                      >
+                                        <span className="shade-swatch-dot" style={{ backgroundColor: swatch.color }} aria-hidden="true" />
+                                        <span>{swatch.label}</span>
+                                      </button>
+                                    ))}
+                                    <label className="makeup-shade-chip" title="自定义背景十六进制颜色">
+                                      <input
+                                        type="color"
+                                        aria-label="自定义背景颜色"
+                                        value={backdrop.replace_color}
+                                        onChange={(event) => updateBackdrop({ replace_color: event.target.value.toUpperCase() }, "自定义背景颜色")}
+                                        style={{ width: 16, height: 16, border: "none", padding: 0, background: "transparent" }}
+                                      />
+                                      <span className="mono">{backdrop.replace_color}</span>
+                                    </label>
+                                  </div>
+                                </div>
+                                {backdrop.replace_mode === "studio_gradient" && (
+                                  <OpticalSlider
+                                    label="影棚四周渐变暗角"
+                                    min={0}
+                                    max={1}
+                                    step={0.01}
+                                    defaultValue={defaultBackdrop.gradient_edge_darken}
+                                    value={backdrop.gradient_edge_darken}
+                                    onChange={(value) => updateBackdrop({ gradient_edge_darken: value }, "影棚背景渐变暗角")}
+                                  />
+                                )}
+                                <OpticalSlider
+                                  label="发丝边缘去色溢"
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  defaultValue={defaultBackdrop.decontaminate_edges}
+                                  value={backdrop.decontaminate_edges}
+                                  hint="消除换背后发丝和肩线残留的旧背景边缘偏色"
+                                  onChange={(value) => updateBackdrop({ decontaminate_edges: value }, "换背发丝去色溢")}
+                                />
+                                <OpticalSlider
+                                  label="边缘环境光融合"
+                                  min={0}
+                                  max={1}
+                                  step={0.01}
+                                  defaultValue={defaultBackdrop.edge_match_strength}
+                                  value={backdrop.edge_match_strength}
+                                  onChange={(value) => updateBackdrop({ edge_match_strength: value }, "换背边缘环境光融合")}
+                                />
+                              </>
+                            )}
+                          </div>
+                        </details>
+                      );
+                    })()}
                   </>
                 )}
                 {colorSliders(TONE)}
@@ -2244,6 +2467,21 @@ export function ExportSettings({
             </select>
           </label>
         )}
+        <label className="field">
+          <span>色彩空间 (ICC)</span>
+          <select
+            aria-label="导出色彩空间"
+            value={recipe.export_color_space ?? "srgb"}
+            onChange={(event) => onChange(
+              { ...recipe, export_color_space: event.target.value as ExportColorSpace },
+              "导出色彩空间",
+            )}
+          >
+            <option value="srgb">sRGB（网页 / 通用）</option>
+            <option value="display_p3">Display P3（苹果 / 广色域屏）</option>
+            <option value="adobe_rgb">Adobe RGB（专业印刷 / 影楼）</option>
+          </select>
+        </label>
       </div>
       {recipe.export_format === "jpg" && (
         <OpticalSlider
@@ -2258,6 +2496,14 @@ export function ExportSettings({
         />
       )}
       <div className="edit-checks">
+        <label>
+          <input
+            type="checkbox"
+            checked={recipe.preserve_exif !== false}
+            onChange={(event) => onChange({ ...recipe, preserve_exif: event.target.checked }, "保留原图 EXIF 元数据")}
+          />
+          保留 EXIF 元数据
+        </label>
         <label>
           <input
             type="checkbox"

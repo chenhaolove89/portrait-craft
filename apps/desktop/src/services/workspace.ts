@@ -215,6 +215,104 @@ function isDefaultFrequencySeparation(value: WorkbenchRecipe["adjustments"]["fre
   );
 }
 
+function isDefaultBackdrop(value: WorkbenchRecipe["adjustments"]["backdrop"]): boolean {
+  if (!value) return true;
+  return (
+    value.cleanup_strength === 0 &&
+    value.replace_mode === "none" &&
+    value.replace_color === "#E6E9EE" &&
+    value.gradient_edge_darken === 0.25 &&
+    value.decontaminate_edges === 0.65 &&
+    value.edge_match_strength === 0.3
+  );
+}
+
+function isDefaultWatermark(value: WorkbenchRecipe["watermark"]): boolean {
+  if (!value) return true;
+  return (
+    !value.enabled &&
+    value.kind === "text" &&
+    value.text === "© PortraitCraft Studio" &&
+    value.logo_path === null &&
+    value.font_scale === 0.036 &&
+    value.color === "#FFFFFF" &&
+    value.opacity === 0.45 &&
+    value.position === "bottom_right" &&
+    value.margin_ratio === 0.04 &&
+    value.rotation === 0
+  );
+}
+
+function isDefaultFilenameTemplate(value: WorkbenchRecipe["filename_template"]): boolean {
+  if (!value) return true;
+  return !value.enabled && value.pattern === "{orig}" && value.seq_start === 1 && !value.date_str;
+}
+
+const COMPACTABLE_ZERO_STRENGTH_KEYS = [
+  "neutral_gray",
+  "skin_whitening",
+  "skin_tone_unify",
+  "body_skin_tone",
+  "shine_removal",
+  "eyeglass_glare_removal",
+  "eye_bag_removal",
+  "nasolabial_fold",
+  "fine_wrinkle_removal",
+  "smile_line_sculpt",
+  "double_chin_removal",
+  "neck_wrinkle_removal",
+  "eye_white",
+  "teeth_whitening",
+  "lip_color",
+  "eyebrow_detail",
+  "eye_size",
+  "nose_width",
+  "mouth_width",
+  "jaw_slim",
+  "cheekbone_slim",
+  "smooth_face_contour",
+  "chin_length",
+  "face_scale",
+  "smile_lift",
+  "hairline_height",
+  "hair_part_fill",
+  "hair_shine",
+  "hair_volume",
+  "eye_distance",
+  "lipstick",
+  "blush",
+  "eyeshadow",
+  "aegyo_sal",
+  "contour",
+  "body_skin_smoothing",
+  "body_skin_evenness",
+  "underarm_cleanup",
+  "clothing_dewrinkle",
+  "head_scale",
+  "shoulder_width",
+  "waist_slim",
+  "arm_slim",
+  "hip_width",
+  "leg_slim",
+  "leg_length",
+] as const;
+
+function compactStrengthOverrides(
+  strengths: WorkbenchRecipe["strength_overrides"],
+): WorkbenchRecipe["strength_overrides"] {
+  const next = { ...strengths } as Record<string, unknown>;
+  for (const key of COMPACTABLE_ZERO_STRENGTH_KEYS) {
+    if (next[key] === 0) delete next[key];
+  }
+  if (next.lipstick_shade === "bean_paste") delete next.lipstick_shade;
+  if (next.lipstick_finish === "satin") delete next.lipstick_finish;
+  if (next.blush_shade === "peach") delete next.blush_shade;
+  if (next.allow_face_reshape === false) delete next.allow_face_reshape;
+  if (next.allow_body_reshape === false) delete next.allow_body_reshape;
+  if (next.auto_subject_adaptation === false) delete next.auto_subject_adaptation;
+  return next as unknown as WorkbenchRecipe["strength_overrides"];
+}
+
 function compactRecipeForStorage(recipe: WorkbenchRecipe): WorkbenchRecipe {
   const dropRelight = isDefaultRelight(recipe.adjustments.relight);
   const dropRestore = isDefaultRestore(recipe.adjustments.restore);
@@ -222,9 +320,7 @@ function compactRecipeForStorage(recipe: WorkbenchRecipe): WorkbenchRecipe {
   const dropCalibration = isDefaultCameraCalibration(recipe.adjustments.camera_calibration);
   const dropDefringe = isDefaultDefringe(recipe.adjustments.defringe);
   const dropFreqSep = isDefaultFrequencySeparation(recipe.adjustments.frequency_separation);
-  if (!dropRelight && !dropRestore && !dropGrading && !dropCalibration && !dropDefringe && !dropFreqSep) {
-    return recipe;
-  }
+  const dropBackdrop = isDefaultBackdrop(recipe.adjustments.backdrop);
   const adjustments = { ...recipe.adjustments };
   if (dropRelight) delete adjustments.relight;
   if (dropRestore) delete adjustments.restore;
@@ -232,7 +328,17 @@ function compactRecipeForStorage(recipe: WorkbenchRecipe): WorkbenchRecipe {
   if (dropCalibration) delete adjustments.camera_calibration;
   if (dropDefringe) delete adjustments.defringe;
   if (dropFreqSep) delete adjustments.frequency_separation;
-  return { ...recipe, adjustments };
+  if (dropBackdrop) delete adjustments.backdrop;
+  const compacted: WorkbenchRecipe = {
+    ...recipe,
+    strength_overrides: compactStrengthOverrides(recipe.strength_overrides),
+    adjustments,
+  };
+  if (isDefaultWatermark(compacted.watermark)) delete compacted.watermark;
+  if (isDefaultFilenameTemplate(compacted.filename_template)) delete compacted.filename_template;
+  if (compacted.export_color_space === "srgb") delete compacted.export_color_space;
+  if (compacted.preserve_exif === true) delete compacted.preserve_exif;
+  return compacted;
 }
 
 export function storeWorkspace(
