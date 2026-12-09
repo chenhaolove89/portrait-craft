@@ -11,6 +11,7 @@ import {
   Radio,
   RotateCcw,
   Server,
+  Sparkles,
 } from "lucide-react";
 import { HomeRigConnectSheet } from "./components/HomeRigConnectSheet";
 import {
@@ -20,10 +21,31 @@ import {
 import { MobileCanvasStage } from "./components/MobileCanvasStage";
 import { MobileLiveMonitorStage } from "./components/MobileLiveMonitorStage";
 import { MobileProjectSheet } from "./components/MobileProjectSheet";
+import { MobileUpdateModal } from "./components/MobileUpdateModal";
 import {
   LocalCameraAutoImporter,
   pickCameraDirectoryHandle,
 } from "./services/cameraAutoImport";
+import {
+  checkMobileAppUpdate,
+  dismissMobileUpdateVersion,
+  getCurrentMobileVersion,
+  loadMobileUpdatePreferences,
+  markMobileStartupUpdateChecked,
+  setMobileAutoUpdateEnabled,
+  shouldRunMobileStartupUpdateCheck,
+  type MobileUpdateCheckResult,
+} from "./services/mobileUpdater";
+import {
+  connectSonyUsbCamera,
+  consumePendingSonyCapture,
+  DEFAULT_SONY_USB_STATUS,
+  getAndroidBridgeInfo,
+  getSonyUsbStatus,
+  isSonyAndroidUsbSupported,
+  triggerSonyRemoteShutter,
+  type SonyUsbStatus,
+} from "./services/sonyUsbCamera";
 import {
   buildHomeTetherWsUrl,
   clearSavedHomeRigConfig,
@@ -278,6 +300,26 @@ export const App: React.FC = () => {
   const [isExporting, setIsExporting] = useState(false);
   const [batchExportProgress, setBatchExportProgress] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  // Sony Native Android USB ("PC Remote") state & automatic RAW/JPG capture counter
+  const [sonyUsbStatus, setSonyUsbStatus] = useState<SonyUsbStatus>(DEFAULT_SONY_USB_STATUS);
+  const [sonyLocalHttpPort, setSonyLocalHttpPort] = useState<number>(
+    () => getAndroidBridgeInfo()?.localHttpPort ?? 0,
+  );
+  const [sonyImportedCount, setSonyImportedCount] = useState<number>(0);
+  const sonyConsumingIdsRef = useRef<Set<string>>(new Set());
+
+  // Automatic GitHub Releases update state
+  const [appVersion] = useState<string>(() => getCurrentMobileVersion());
+  const [updateResult, setUpdateResult] = useState<MobileUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [updateModalOpen, setUpdateModalOpen] = useState<boolean>(false);
+  const [autoUpdateEnabled, setAutoUpdateEnabled] = useState<boolean>(
+    () => loadMobileUpdatePreferences().autoCheckEnabled,
+  );
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(
+    () => loadMobileUpdatePreferences().dismissedVersion,
+  );
 
   const activeProjectRef = useRef<MobileProject | null>(activeProject);
   const recipeRef = useRef<MobileColorRecipe>(recipe);
@@ -782,13 +824,19 @@ export const App: React.FC = () => {
   ]);
 
   const ingestLocalFile = useCallback(
-    async (file: File, origin: "phone_local" | "camera_watch") => {
+    async (
+      file: File,
+      origin: "phone_local" | "camera_watch",
+      options?: { keepLiveMonitor?: boolean },
+    ) => {
+      const keepMonitor = Boolean(options?.keepLiveMonitor);
       const raw = isRawFilename(file.name);
       if (raw) {
         setStatusMessage(`正在离线解析 RAW 原片：${file.name}…`);
         const decoded = await loadLocalRawPreviewUrl(file, file.name);
+        const photoId = `${origin}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         appendAndSelectPhoto({
-          id: `${origin}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          id: photoId,
           name: file.name,
           origin,
           localPreviewUrl: decoded.previewUrl,
@@ -801,7 +849,9 @@ export const App: React.FC = () => {
           isRaw: true,
           rawExif: decoded.exif,
         });
-        setLiveMonitorOpen(false);
+        if (!keepMonitor) {
+          setLiveMonitorOpen(false);
+        }
         setComputeSource("offline_local");
         setStatusMessage(
           origin === "camera_watch"
@@ -825,7 +875,9 @@ export const App: React.FC = () => {
         sizeBytes: file.size,
         isRaw: false,
       });
-      setLiveMonitorOpen(false);
+      if (!keepMonitor) {
+        setLiveMonitorOpen(false);
+      }
       setComputeSource("offline_local");
       setStatusMessage(
         origin === "camera_watch"
@@ -835,6 +887,118 @@ export const App: React.FC = () => {
     },
     [appendAndSelectPhoto],
   );
+
+  // Global Sony USB ("PC Remote") status polling & automatic RAW/JPG capture ingestion
+  const handleConnectSonyUsb = useCallback(() => {
+    const info = getAndroidBridgeInfo();
+    if (info?.localHttpPort) setSonyLocalHttpPort(info.localHttpPort);
+    const next = connectSonyUsbCamera();
+    setSonyUsbStatus(next);
+    if (next.hintMessage) {
+      setStatusMessage(next.hintMessage);
+    } else if (next.lastError) {
+      setStatusMessage(next.lastError);
+    }
+  }, []);
+
+  const handleTriggerSonyShutter = useCallback(() => {
+    const res = triggerSonyRemoteShutter();
+    if (res.ok) {
+      setStatusMessage("已触发索尼相机快门，正在回传原片…");
+    } else if (res.error) {
+      setStatusMessage(res.error);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isSonyAndroidUsbSupported()) return;
+    let cancelled = false;
+
+    const refreshBridgeAndPoll = async () => {
+      if (cancelled) return;
+      const info = getAndroidBridgeInfo();
+      const port = info?.localHttpPort ?? 0;
+      if (port > 0) setSonyLocalHttpPort(port);
+
+      const st = getSonyUsbStatus();
+      if (cancelled) return;
+      setSonyUsbStatus(st);
+
+      if (port > 0 && st.pendingCaptures.length > 0) {
+        for (const cap of st.pendingCaptures) {
+          if (cancelled) break;
+          if (sonyConsumingIdsRef.current.has(cap.captureId)) continue;
+          sonyConsumingIdsRef.current.add(cap.captureId);
+          try {
+            const file = await consumePendingSonyCapture(port, cap);
+            if (!cancelled) {
+              await ingestLocalFile(file, "camera_watch", { keepLiveMonitor: true });
+              setSonyImportedCount((c) => c + 1);
+            }
+          } catch (err) {
+            if (!cancelled) {
+              setStatusMessage(
+                `USB 原片导入失败：${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          } finally {
+            sonyConsumingIdsRef.current.delete(cap.captureId);
+          }
+        }
+      }
+    };
+
+    void refreshBridgeAndPoll();
+    const timer = window.setInterval(() => {
+      void refreshBridgeAndPoll();
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [ingestLocalFile]);
+
+  // Automatic & manual GitHub Releases update check
+  const runUpdateCheck = useCallback(
+    async (interactive: boolean) => {
+      if (checkingUpdate) return;
+      setCheckingUpdate(true);
+      try {
+        const res = await checkMobileAppUpdate(appVersion);
+        setUpdateResult(res);
+        markMobileStartupUpdateChecked();
+        if (res.updateAvailable && res.latestVersion) {
+          if (interactive || res.latestVersion !== dismissedUpdateVer) {
+            setUpdateModalOpen(true);
+          }
+        } else if (interactive) {
+          setStatusMessage(res.error ? res.error : `当前已是最新版本（v${appVersion}）`);
+        }
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [appVersion, checkingUpdate, dismissedUpdateVer],
+  );
+
+  useEffect(() => {
+    if (!shouldRunMobileStartupUpdateCheck()) return;
+    const timer = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleToggleAutoUpdate = (enabled: boolean) => {
+    setAutoUpdateEnabled(enabled);
+    setMobileAutoUpdateEnabled(enabled);
+  };
+
+  const handleDismissUpdateVersion = (ver: string) => {
+    dismissMobileUpdateVersion(ver);
+    setDismissedUpdateVer(ver);
+  };
 
   const handleLocalFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(e.target.files ?? []);
@@ -1473,8 +1637,14 @@ export const App: React.FC = () => {
     }
   };
 
-  const isAnyWatchActive = watchStatus.active || Boolean(activeTether);
+  const isAnyWatchActive =
+    watchStatus.active || Boolean(activeTether) || sonyUsbStatus.pcRemoteActive;
   const hasFilmstripBar = photos.length > 0 || isAnyWatchActive;
+  const showTopUpdateBadge = Boolean(
+    updateResult?.updateAvailable &&
+      updateResult.latestVersion &&
+      updateResult.latestVersion !== dismissedUpdateVer,
+  );
 
   return (
     <div className="pc-mobile-shell">
@@ -1513,7 +1683,12 @@ export const App: React.FC = () => {
           <div className="pc-project-pill-text">
             <strong>{activeProject?.name ?? "默认拍摄项目"}</strong>
             <span>
-              {photos.length} 张{watchStatus.active ? " · 自动导图中" : ""}
+              {photos.length} 张
+              {sonyUsbStatus.pcRemoteActive
+                ? " · USB联机中"
+                : watchStatus.active
+                  ? " · 自动导图中"
+                  : ""}
             </span>
           </div>
           {isAnyWatchActive && <span className="pc-watch-dot" />}
@@ -1521,11 +1696,22 @@ export const App: React.FC = () => {
         </button>
 
         <div className="pc-top-actions">
+          {showTopUpdateBadge && updateResult?.latestVersion && (
+            <button
+              type="button"
+              className="pc-update-pill-btn"
+              onClick={() => setUpdateModalOpen(true)}
+              title={`发现新版本 v${updateResult.latestVersion}，点击一键更新`}
+            >
+              <Sparkles size={13} />
+              <span>v{updateResult.latestVersion}</span>
+            </button>
+          )}
           <button
             type="button"
-            className={`pc-cam-btn ${liveMonitorOpen ? "is-live" : ""}`}
+            className={`pc-cam-btn ${liveMonitorOpen || sonyUsbStatus.pcRemoteActive ? "is-live" : ""}`}
             onClick={() => setLiveMonitorOpen((v) => !v)}
-            title="索尼 ZV-E10 / UVC 实时取景监视器"
+            title="索尼 ZV-E10 拍照档 PC 遥控实时取景与自动进片"
           >
             <Camera size={15} />
             <span>相机取景</span>
@@ -1576,6 +1762,11 @@ export const App: React.FC = () => {
           <MobileLiveMonitorStage
             recipe={recipe}
             activePresetLabel={activePresetLabel}
+            sonyUsbStatus={sonyUsbStatus}
+            sonyLocalHttpPort={sonyLocalHttpPort}
+            sonyImportedCount={sonyImportedCount}
+            onConnectSonyUsb={handleConnectSonyUsb}
+            onTriggerSonyShutter={handleTriggerSonyShutter}
             onCaptureFrame={handleMonitorCapture}
             onExitMonitor={() => setLiveMonitorOpen(false)}
           />
@@ -1710,7 +1901,7 @@ export const App: React.FC = () => {
         onRequestHomeRigMode={handleRequestHomeRigMode}
       />
 
-      {/* Shoot Projects, Local Camera Auto-Import & Batch Export Sheet */}
+      {/* Shoot Projects, Local Camera Auto-Import, App Update & Batch Export Sheet */}
       <MobileProjectSheet
         open={projectSheetOpen}
         onClose={() => setProjectSheetOpen(false)}
@@ -1718,6 +1909,10 @@ export const App: React.FC = () => {
         activeProject={activeProject}
         presets={presets}
         watchStatus={watchStatus}
+        sonyUsbStatus={sonyUsbStatus}
+        sonyImportedCount={sonyImportedCount}
+        onConnectSonyUsb={handleConnectSonyUsb}
+        onOpenLiveMonitor={() => setLiveMonitorOpen(true)}
         onCreateProject={handleCreateProject}
         onSwitchProject={handleSwitchProject}
         onDeleteProject={handleDeleteProject}
@@ -1728,6 +1923,23 @@ export const App: React.FC = () => {
         onStartPickerWatch={handleStartPickerWatch}
         onStartNativePathWatch={handleStartNativePathWatch}
         onStopLocalWatch={handleStopLocalWatch}
+        appVersion={appVersion}
+        updateResult={updateResult}
+        checkingUpdate={checkingUpdate}
+        autoUpdateEnabled={autoUpdateEnabled}
+        onToggleAutoUpdate={handleToggleAutoUpdate}
+        onCheckUpdateNow={() => void runUpdateCheck(true)}
+        onOpenUpdateModal={() => setUpdateModalOpen(true)}
+      />
+
+      {/* Automatic App Update & In-App APK Installer Modal */}
+      <MobileUpdateModal
+        open={updateModalOpen}
+        onClose={() => setUpdateModalOpen(false)}
+        updateResult={updateResult}
+        checking={checkingUpdate}
+        onCheckNow={() => void runUpdateCheck(true)}
+        onDismissVersion={handleDismissUpdateVersion}
       />
 
       {/* Home Rig Pairing, Bandwidth Policy, Remote Library & Tether Sheet */}

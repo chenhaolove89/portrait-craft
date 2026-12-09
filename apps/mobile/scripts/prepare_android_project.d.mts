@@ -1,2 +1,5 @@
 export function patchAndroidManifestXml(xmlText: string): string;
 export function patchAppBuildGradleKts(ktsText: string): string;
+export function patchFilePathsXml(xmlText: string): string;
+export function buildPatchedMainActivityKt(packageName: string): string;
+export function rewriteKotlinPackage(sourceText: string, packageName: string): string;

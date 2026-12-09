@@ -3,9 +3,22 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import App from "../App";
 import {
+  buildPatchedMainActivityKt,
   patchAndroidManifestXml,
   patchAppBuildGradleKts,
+  patchFilePathsXml,
+  rewriteKotlinPackage,
 } from "../../scripts/prepare_android_project.mjs";
+import {
+  checkMobileAppUpdate,
+  isNewerMobileVersion,
+  selectRecommendedApkAsset,
+} from "./mobileUpdater";
+import {
+  buildSonyCaptureFileUrl,
+  buildSonyLiveFrameUrl,
+  getSonyUsbStatus,
+} from "./sonyUsbCamera";
 import { MobileBottomControls } from "../components/MobileBottomControls";
 import { computeSliderFillGeometry } from "../components/PixCakeTickSlider";
 import { CameraFolderDiffTracker } from "./cameraAutoImport";
@@ -753,6 +766,8 @@ describe("Android project manifest & gradle patcher", () => {
     <application
         android:usesCleartextTraffic="\${usesCleartextTraffic}"
         android:label="Portrait Craft Mobile">
+        <activity android:name=".MainActivity">
+        </activity>
     </application>
 </manifest>`;
 
@@ -762,8 +777,11 @@ describe("Android project manifest & gradle patcher", () => {
     expect(once).toContain('android:name="android.permission.CAMERA"');
     expect(once).toContain('android:name="android.permission.ACCESS_NETWORK_STATE"');
     expect(once).toContain('android:name="android.permission.READ_MEDIA_IMAGES"');
+    expect(once).toContain('android:name="android.permission.REQUEST_INSTALL_PACKAGES"');
     expect(once).toContain('android:name="android.hardware.usb.host"');
     expect(once).toContain('android:usesCleartextTraffic="true"');
+    expect(once).toContain('android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"');
+    expect(once).toContain('android:resource="@xml/usb_device_filter"');
     expect(once).not.toContain('${usesCleartextTraffic}');
     expect(once.match(/android\.permission\.INTERNET/g)?.length).toBe(1);
 
@@ -774,6 +792,76 @@ describe("Android project manifest & gradle patcher", () => {
     }`;
     const patchedGradle = patchAppBuildGradleKts(sampleGradle);
     expect(patchedGradle).toContain('manifestPlaceholders["usesCleartextTraffic"] = "true"');
+
+    const fp = patchFilePathsXml('<paths><external-path name="ext" path="." /></paths>');
+    expect(fp).toContain("<cache-path");
+    expect(fp).toContain("<files-path");
+
+    const mainKt = buildPatchedMainActivityKt("dev.portraitcraft.mobile");
+    expect(mainKt).toContain("package dev.portraitcraft.mobile");
+    expect(mainKt).toContain("private fun ensureBridge()");
+    expect(mainKt).toContain("override fun onWebViewCreate(webView: WebView)");
+    expect(mainKt).toContain("ensureBridge().attachWebView(webView)");
+
+    expect(rewriteKotlinPackage("package foo.bar\nclass X {}", "dev.portraitcraft.mobile")).toContain(
+      "package dev.portraitcraft.mobile",
+    );
+  });
+
+  it("checks GitHub Release SemVer updates, selects arm64 APK, and builds Sony loopback URLs", async () => {
+    expect(isNewerMobileVersion("v0.2.1", "0.2.0")).toBe(true);
+    expect(isNewerMobileVersion("0.3.0", "0.2.0")).toBe(true);
+    expect(isNewerMobileVersion("v0.2.0", "0.2.0")).toBe(false);
+    expect(isNewerMobileVersion("0.2.0-rc.1", "0.2.0")).toBe(false);
+
+    const picked = selectRecommendedApkAsset([
+      {
+        name: "Portrait.Craft_0.3.0_x64-setup.exe",
+        browser_download_url: "https://github.com/chenhaolove89/portrait-craft/releases/download/v0.3.0/setup.exe",
+        size: 300_000_000,
+      },
+      {
+        name: "Portrait-Craft-Mobile-android-arm64.apk",
+        browser_download_url: "https://github.com/chenhaolove89/portrait-craft/releases/download/v0.3.0/Portrait-Craft-Mobile-android-arm64.apk",
+        size: 31_000_000,
+      },
+      {
+        name: "Portrait-Craft-Mobile_0.3.0_arm64-v8a.apk",
+        browser_download_url: "https://github.com/chenhaolove89/portrait-craft/releases/download/v0.3.0/Portrait-Craft-Mobile_0.3.0_arm64-v8a.apk",
+        size: 31_250_000,
+      },
+    ]);
+    expect(picked.name).toBe("Portrait-Craft-Mobile_0.3.0_arm64-v8a.apk");
+    expect(picked.sizeBytes).toBe(31_250_000);
+
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        tag_name: "v0.3.0",
+        name: "Portrait Craft v0.3.0",
+        html_url: "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.3.0",
+        published_at: "2026-12-10T00:00:00Z",
+        body: "- Sony PC Remote USB LiveView",
+        assets: [
+          {
+            name: "Portrait-Craft-Mobile_0.3.0_arm64-v8a.apk",
+            browser_download_url: "https://github.com/chenhaolove89/portrait-craft/releases/download/v0.3.0/Portrait-Craft-Mobile_0.3.0_arm64-v8a.apk",
+            size: 31_500_000,
+          },
+        ],
+      }),
+    }) as unknown as typeof fetch;
+
+    const checked = await checkMobileAppUpdate("0.2.0", mockFetch);
+    expect(checked.updateAvailable).toBe(true);
+    expect(checked.latestVersion).toBe("0.3.0");
+    expect(checked.apkName).toBe("Portrait-Craft-Mobile_0.3.0_arm64-v8a.apk");
+
+    expect(buildSonyLiveFrameUrl(45123, 7)).toBe("http://127.0.0.1:45123/sony/live.jpg?seq=7");
+    expect(buildSonyCaptureFileUrl(45123, "abc123")).toBe(
+      "http://127.0.0.1:45123/sony/capture/abc123",
+    );
+    expect(getSonyUsbStatus().state).toBe("idle");
   });
 });
 

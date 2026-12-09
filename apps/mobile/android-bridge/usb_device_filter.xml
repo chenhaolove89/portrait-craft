@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sony Corporation decimal Vendor ID (0x054C = 1356). Android requires decimal values. -->
+    <usb-device vendor-id="1356" />
+    <!-- Generic PTP / Still Image Class (0x06, subclass 1, protocol 1) -->
+    <usb-device class="6" subclass="1" protocol="1" />
+</resources>
