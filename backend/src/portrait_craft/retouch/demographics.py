@@ -386,10 +386,15 @@ def adapt_strengths_for_demographics(
             "eyeshadow",
             "aegyo_sal",
             "contour",
+            "eyebrow_fill",
+            "iris_clarity",
+            "contact_lens_tint",
+            "dewy_skin_highlight",
             "lip_color",
             "double_chin_removal",
             "neck_wrinkle_removal",
             "hair_part_fill",
+            "hairline_fluff_fill",
             "hair_volume",
             "eye_size",
             "jaw_slim",
@@ -414,8 +419,17 @@ def adapt_strengths_for_demographics(
             updates["allow_body_reshape"] = False
     elif demographics.gender_hint == "male" or demographics.has_facial_hair:
         # Suppress feminine makeup while preserving natural skin cleanup, jawline masculinity & stubble.
-        for zero_field in ("lipstick", "blush", "eyeshadow", "aegyo_sal"):
+        for zero_field in (
+            "lipstick",
+            "blush",
+            "eyeshadow",
+            "aegyo_sal",
+            "contact_lens_tint",
+            "dewy_skin_highlight",
+        ):
             _cap(zero_field, 0.0)
+        _scale("eyebrow_fill", 0.35)
+        _scale("iris_clarity", 0.55)
         _scale("lip_color", 0.15)
         _cap("skin_smoothing", 0.24)
         _cap("skin_whitening", 0.28)

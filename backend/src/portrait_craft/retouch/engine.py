@@ -32,7 +32,7 @@ from portrait_craft.retouch.body import (
     render_background_locked_warp,
 )
 from portrait_craft.retouch.brush import correct_mask, exclude_protect_mask, render_protect_mask
-from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
+from portrait_craft.retouch.clothing import apply_clothing_dewrinkle, apply_clothing_lint_removal
 from portrait_craft.retouch.commercial_specials import (
     refine_chin_and_neck,
     remove_eyeglass_glare,
@@ -230,6 +230,7 @@ def _face_cache_key(
         s.smile_lift,
         s.hairline_height,
         s.hair_part_fill,
+        s.hairline_fluff_fill,
         s.hair_shine,
         s.white_hair_darken,
         s.hair_root_touchup,
@@ -246,11 +247,17 @@ def _face_cache_key(
         s.eyeshadow,
         s.aegyo_sal,
         s.contour,
+        s.eyebrow_fill,
+        s.iris_clarity,
+        s.contact_lens_tint,
+        s.contact_lens_shade,
+        s.dewy_skin_highlight,
         s.allow_face_reshape,
         s.auto_subject_adaptation,
         s.underarm_cleanup,
         s.hand_beautify,
         s.clothing_dewrinkle,
+        s.clothing_lint_removal,
         details.flyaway_removal.enabled,
         details.flyaway_removal.strength,
         details.outer_flyaway_removal.enabled,
@@ -306,6 +313,8 @@ def _slice_face_parsing(
         model_id=parsed.model_id,
         eyes=_align(parsed.eyes) if parsed.eyes is not None else None,
         ears=_align(parsed.ears) if parsed.ears is not None else None,
+        lips=_align(parsed.lips) if parsed.lips is not None else None,
+        eyebrows=_align(parsed.eyebrows) if parsed.eyebrows is not None else None,
     )
 
 
@@ -887,6 +896,7 @@ class LocalRetouchEngine:
                 else strengths.neck_wrinkle_removal
             )
             eff_hair_part = 0.0 if preset.child_safe else strengths.hair_part_fill
+            eff_hairline_fluff = 0.0 if preset.child_safe else strengths.hairline_fluff_fill
             eff_hair_shine = (
                 min(0.20, strengths.hair_shine) if preset.child_safe else strengths.hair_shine
             )
@@ -896,6 +906,7 @@ class LocalRetouchEngine:
                 eff_chin <= 0.0
                 and eff_neck <= 0.0
                 and eff_hair_part <= 0.0
+                and eff_hairline_fluff <= 0.0
                 and eff_hair_shine <= 0.0
                 and eff_white_hair <= 0.0
                 and eff_hair_root <= 0.0
@@ -904,13 +915,23 @@ class LocalRetouchEngine:
             if face_index in parsed_by_face:
                 (nx0, ny0, nx1, ny1), wide_parsing = parsed_by_face[face_index]
             else:
-                fx0, fy0, fx1, fy1 = face.bounds
-                fw, fh = max(1, fx1 - fx0), max(1, fy1 - fy0)
-                nx0 = max(0, fx0 - round(fw * 0.42))
-                ny0 = max(0, fy0 - round(fh * 0.52))
-                nx1 = min(source.shape[1], fx1 + round(fw * 0.42))
-                ny1 = min(source.shape[0], fy1 + round(fh * 0.72))
                 wide_parsing = None
+                if self.vision_suite is not None and self.vision_suite.manager.resolve_slot_candidates("face_parsing"):
+                    px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
+                    if px1 > px0 and py1 > py0:
+                        wide_parsing = self.vision_suite.predict_face_parsing_for_crop(
+                            source[py0:py1, px0:px1],
+                        )
+                        if wide_parsing is not None:
+                            nx0, ny0, nx1, ny1 = px0, py0, px1, py1
+                            parsed_by_face[face_index] = ((nx0, ny0, nx1, ny1), wide_parsing)
+                if wide_parsing is None:
+                    fx0, fy0, fx1, fy1 = face.bounds
+                    fw, fh = max(1, fx1 - fx0), max(1, fy1 - fy0)
+                    nx0 = max(0, fx0 - round(fw * 0.42))
+                    ny0 = max(0, fy0 - round(fh * 0.52))
+                    nx1 = min(source.shape[1], fx1 + round(fw * 0.42))
+                    ny1 = min(source.shape[0], fy1 + round(fh * 0.72))
             if nx1 <= nx0 or ny1 <= ny0:
                 continue
             if roi_bounds is not None and not _boxes_overlap((nx0, ny0, nx1, ny1), roi_bounds):
@@ -918,6 +939,11 @@ class LocalRetouchEngine:
             n_crop = output[ny0:ny1, nx0:nx1].copy()
             n_mask = face.skin_mask[ny0:ny1, nx0:nx1]
             n_lm = face.landmarks - np.array([nx0, ny0], dtype=np.float32)
+            n_protect = (
+                render_protect_mask(corrections.protect, source_size, n_crop.shape[:2], (nx0, ny0))
+                if corrections.protect
+                else None
+            )
             if eff_chin > 0.0 or eff_neck > 0.0:
                 n_crop = refine_chin_and_neck(
                     n_crop,
@@ -929,6 +955,7 @@ class LocalRetouchEngine:
                 )
             if (
                 eff_hair_part > 0.0
+                or eff_hairline_fluff > 0.0
                 or eff_hair_shine > 0.0
                 or eff_white_hair > 0.0
                 or eff_hair_root > 0.0
@@ -941,9 +968,118 @@ class LocalRetouchEngine:
                     shine_strength=eff_hair_shine,
                     white_hair_darken_strength=eff_white_hair,
                     root_touchup_strength=eff_hair_root,
+                    hairline_fluff_fill_strength=eff_hairline_fluff,
                     face_parsing=wide_parsing,
+                    protect_mask=n_protect,
                 )
             output[ny0:ny1, nx0:nx1] = n_crop
+
+        # Route H2: Dark suit & formalwear lint/dandruff removal with triple anti-false-positive guards.
+        clothing_lint_requested = preset.strengths.clothing_lint_removal > 0 or any(
+            s.clothing_lint_removal > 0 for s in local_strengths
+        )
+        if clothing_lint_requested and clothing_matte is not None:
+            full_h, full_w = source.shape[:2]
+            lint_protect = (
+                render_protect_mask(corrections.protect, source_size, (full_h, full_w), (0, 0))
+                if corrections.protect
+                else None
+            )
+            lint_skin_excl = np.zeros((full_h, full_w), dtype=np.float32)
+            lint_hair_excl = np.zeros((full_h, full_w), dtype=np.float32)
+            lint_jewelry_excl = np.zeros((full_h, full_w), dtype=np.float32)
+            for face_index, face in enumerate(faces):
+                np.maximum(
+                    lint_skin_excl,
+                    face.skin_mask.astype(np.float32) / 255.0,
+                    out=lint_skin_excl,
+                )
+                if (
+                    face_index not in parsed_by_face
+                    and self.vision_suite is not None
+                    and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
+                ):
+                    px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, source.shape)
+                    if px1 > px0 and py1 > py0:
+                        parsed_extra = self.vision_suite.predict_face_parsing_for_crop(
+                            source[py0:py1, px0:px1],
+                        )
+                        if parsed_extra is not None:
+                            parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_extra)
+                if face_index in parsed_by_face:
+                    (px0, py0, px1, py1), wp = parsed_by_face[face_index]
+                    np.maximum(
+                        lint_skin_excl[py0:py1, px0:px1],
+                        np.clip(wp.skin + wp.neck, 0.0, 1.0),
+                        out=lint_skin_excl[py0:py1, px0:px1],
+                    )
+                    np.maximum(
+                        lint_hair_excl[py0:py1, px0:px1],
+                        np.clip(wp.hair, 0.0, 1.0),
+                        out=lint_hair_excl[py0:py1, px0:px1],
+                    )
+                    np.maximum(
+                        lint_jewelry_excl[py0:py1, px0:px1],
+                        np.clip(wp.neck_jewelry + wp.earrings, 0.0, 1.0),
+                        out=lint_jewelry_excl[py0:py1, px0:px1],
+                    )
+
+            has_per_person_lint = any(
+                edit.overrides.clothing_lint_removal is not None for edit in preset.face_edits
+            )
+            if has_per_person_lint and resolved_bodies and faces:
+                if not associations:
+                    associations = associate_bodies_to_faces(resolved_bodies, faces)
+                claimed_lint = np.zeros((full_h, full_w), dtype=np.float32)
+                for b_idx, pose in enumerate(resolved_bodies):
+                    if pose.segmentation is None:
+                        continue
+                    f_idx = associations.get(b_idx, -1)
+                    local_ov = overrides.get(f_idx)
+                    eff_lint = (
+                        local_ov.clothing_lint_removal
+                        if local_ov is not None and local_ov.clothing_lint_removal is not None
+                        else preset.strengths.clothing_lint_removal
+                    )
+                    person_m = np.clip(pose.segmentation.astype(np.float32), 0.0, 1.0)
+                    claimed_lint = np.maximum(claimed_lint, person_m)
+                    if eff_lint > 0:
+                        output = apply_clothing_lint_removal(
+                            output,
+                            clothing_matte,
+                            eff_lint,
+                            roi_bounds=roi_bounds,
+                            person_mask=person_m,
+                            protect_mask=lint_protect,
+                            skin_mask=lint_skin_excl,
+                            hair_mask=lint_hair_excl,
+                            jewelry_mask=lint_jewelry_excl,
+                        )
+                if preset.strengths.clothing_lint_removal > 0:
+                    unclaimed_lint = np.clip(1.0 - claimed_lint, 0.0, 1.0)
+                    if np.any(unclaimed_lint > 0.1):
+                        output = apply_clothing_lint_removal(
+                            output,
+                            clothing_matte,
+                            preset.strengths.clothing_lint_removal,
+                            roi_bounds=roi_bounds,
+                            person_mask=unclaimed_lint,
+                            protect_mask=lint_protect,
+                            skin_mask=lint_skin_excl,
+                            hair_mask=lint_hair_excl,
+                            jewelry_mask=lint_jewelry_excl,
+                        )
+            elif preset.strengths.clothing_lint_removal > 0:
+                output = apply_clothing_lint_removal(
+                    output,
+                    clothing_matte,
+                    preset.strengths.clothing_lint_removal,
+                    roi_bounds=roi_bounds,
+                    protect_mask=lint_protect,
+                    skin_mask=lint_skin_excl,
+                    hair_mask=lint_hair_excl,
+                    jewelry_mask=lint_jewelry_excl,
+                )
 
         if mask_preview is not None and mask_preview[0] == "protect" and corrections.protect:
             full_protect = render_protect_mask(
@@ -1057,6 +1193,10 @@ class LocalRetouchEngine:
                     strengths.eyeshadow,
                     0.0 if preset.child_safe else strengths.aegyo_sal,
                     strengths.contour,
+                    0.0 if preset.child_safe else strengths.eyebrow_fill,
+                    strengths.iris_clarity,
+                    0.0 if preset.child_safe else strengths.contact_lens_tint,
+                    0.0 if preset.child_safe else strengths.dewy_skin_highlight,
                 )
                 for strengths, _ in resolved
             ),

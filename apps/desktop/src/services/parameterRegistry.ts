@@ -7,6 +7,7 @@
 import type {
   BlushShade,
   CatchlightStyle,
+  ContactLensShade,
   FaceRetouchOverrides,
   FacialDetailModuleKey,
   LipstickFinish,
@@ -115,11 +116,16 @@ export const WRINKLE_MAKEUP_SPECS: PortraitRangeSpec<PortraitField>[] = [
   { field: "lip_wrinkle_smooth", label: "祛唇纹与干裂死皮", min: 0, max: 1, hint: "抚平深唇纹与灰白起皮，严格保护唇线与水光高光" },
   { field: "eyebrow_detail", label: "眉毛清晰度", min: 0, max: 1 },
   { field: "hair_part_fill", label: "发缝填补", min: 0, max: 1, hint: "柔和收窄头顶过宽发缝，保持发丝自然" },
+  { field: "hairline_fluff_fill", label: "M字额发际线微绒补缺", min: 0, max: 1, hint: "沿额角真实发流生成亚像素微绒过渡，零几何拉伸、零假发黑边" },
   { field: "hair_shine", label: "发丝光泽", min: 0, max: 1, hint: "顺发丝走向提亮天使光环层次" },
   { field: "white_hair_darken", label: "白发自然转黑", min: 0, max: 1, hint: "定向压暗银白细丝并保留发丝纹理与天使光环" },
   { field: "hair_root_touchup", label: "染发发根补色", min: 0, max: 1, hint: "消除发缝与发际线新生黑发根色差（告别布丁头）" },
   { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1 },
-  { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, hint: "保护印花与织物纹路" },
+];
+
+export const CLOTHING_RETOUCH_SPECS: PortraitRangeSpec<PortraitField>[] = [
+  { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, hint: "抚平礼服与西装中频褶皱，严格保护印花与织物纹路" },
+  { field: "clothing_lint_removal", label: "西装/礼服去头屑粘毛", min: 0, max: 1, hint: "三重防误伤：自动豁免条纹织物、纽扣与珠宝亮片，联动手工保护画笔" },
 ];
 
 export const MAKEUP_STRENGTH_SPECS: ReadonlyArray<PortraitRangeSpec<PortraitField> & { historyLabel?: string }> = [
@@ -128,6 +134,10 @@ export const MAKEUP_STRENGTH_SPECS: ReadonlyArray<PortraitRangeSpec<PortraitFiel
   { field: "eyeshadow", label: "眼影加深立体", min: 0, max: 1, hint: "仅沿上眼睑褶皱晕染，不遮睫毛与眼球" },
   { field: "aegyo_sal", label: "自然卧蚕提亮", min: 0, max: 1, hint: "精准提亮下睑卧蚕，自动避开眼球与幼童" },
   { field: "contour", label: "立体修容 / 鼻影高光", historyLabel: "立体修容", min: 0, max: 1, hint: "柔光提亮鼻梁T区、轻压鼻侧与颧下阴影" },
+  { field: "eyebrow_fill", label: "断眉 / 淡眉尾浓密补缺", historyLabel: "眉尾浓密补缺", min: 0, max: 1, hint: "沿原生眉流生成各向异性微纤维增密与眉尾自然收尖" },
+  { field: "iris_clarity", label: "虹膜立体增透", min: 0, max: 1, hint: "环形通透微反差增强，硬保护瞳孔纯黑、眼白与原生眼神光" },
+  { field: "contact_lens_tint", label: "克制美瞳着色", min: 0, max: 1, hint: "低饱和商业美瞳润色，零串色眼白与眼神光" },
+  { field: "dewy_skin_highlight", label: "水光肌立体高光", min: 0, max: 1, hint: "鼻梁/鼻尖/颧骨/唇峰柔光高光，100%保留原生皮肤毛孔" },
 ];
 
 export const FACIAL_DETAILS: { field: FacialDetailModuleKey; label: string }[] = [
@@ -205,6 +215,15 @@ export const BLUSH_SHADE_OPTIONS: ReadonlyArray<{ id: BlushShade; label: string;
 ];
 
 export const VALID_BLUSH_SHADES: readonly BlushShade[] = BLUSH_SHADE_OPTIONS.map((item) => item.id);
+
+export const CONTACT_LENS_SHADE_OPTIONS: ReadonlyArray<{ id: ContactLensShade; label: string; color: string }> = [
+  { id: "natural", label: "原生清透", color: "#544137" },
+  { id: "amber_brown", label: "琥珀暖棕", color: "#9c622b" },
+  { id: "cool_ash", label: "冷灰褐", color: "#616a73" },
+  { id: "black_tea", label: "柔雾黑茶", color: "#3b2c25" },
+];
+
+export const VALID_CONTACT_LENS_SHADES: readonly ContactLensShade[] = CONTACT_LENS_SHADE_OPTIONS.map((item) => item.id);
 
 export const SUBJECT_ROLE_OPTIONS: ReadonlyArray<{ id: SubjectRoleOverride; label: string }> = [
   { id: "auto", label: "AI 自动识别" },
@@ -300,10 +319,11 @@ export const WRINKLE_DETAIL_GROUP_KEYS = [
   "fine_wrinkle_removal", "smile_line_sculpt", "double_chin_removal", "neck_wrinkle_removal",
   "under_eye_cleanup", "dodge_burn", "eye_white", "eye_redness_removal",
   "teeth_whitening", "teeth_neatness", "gummy_smile_reduce", "lip_color", "lip_wrinkle_smooth", "eyebrow_detail",
-  "hair_part_fill", "hair_shine", "white_hair_darken", "hair_root_touchup",
+  "hair_part_fill", "hairline_fluff_fill", "hair_shine", "white_hair_darken", "hair_root_touchup",
   "lipstick", "lipstick_shade", "lipstick_finish",
   "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
-  "underarm_cleanup", "clothing_dewrinkle", "auto_subject_adaptation",
+  "eyebrow_fill", "iris_clarity", "contact_lens_tint", "contact_lens_shade", "dewy_skin_highlight",
+  "underarm_cleanup", "clothing_dewrinkle", "clothing_lint_removal", "auto_subject_adaptation",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 
 export const RESHAPE_GROUP_KEYS = [
@@ -316,9 +336,10 @@ export const PORTRAIT_KEYS = [
   "double_chin_removal", "neck_wrinkle_removal", "neutral_gray", "skin_smoothing", "preserve_texture",
   "under_eye_cleanup", "dodge_burn", "eye_white", "eye_redness_removal",
   "teeth_whitening", "teeth_neatness", "gummy_smile_reduce", "lip_color", "lip_wrinkle_smooth", "eyebrow_detail",
-  "hair_part_fill", "hair_shine", "white_hair_darken", "hair_root_touchup", "hair_volume", "lipstick", "lipstick_shade", "lipstick_finish",
+  "hair_part_fill", "hairline_fluff_fill", "hair_shine", "white_hair_darken", "hair_root_touchup", "hair_volume", "lipstick", "lipstick_shade", "lipstick_finish",
   "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
-  "body_skin_smoothing", "body_skin_evenness", "hand_beautify", "underarm_cleanup", "clothing_dewrinkle",
+  "eyebrow_fill", "iris_clarity", "contact_lens_tint", "contact_lens_shade", "dewy_skin_highlight",
+  "body_skin_smoothing", "body_skin_evenness", "hand_beautify", "underarm_cleanup", "clothing_dewrinkle", "clothing_lint_removal",
   "auto_subject_adaptation",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 
@@ -356,6 +377,7 @@ export const ZERO_EXTENDED_STRENGTHS = {
   smile_lift: 0,
   hairline_height: 0,
   hair_part_fill: 0,
+  hairline_fluff_fill: 0,
   hair_shine: 0,
   white_hair_darken: 0,
   hair_root_touchup: 0,
@@ -372,11 +394,17 @@ export const ZERO_EXTENDED_STRENGTHS = {
   eyeshadow: 0,
   aegyo_sal: 0,
   contour: 0,
+  eyebrow_fill: 0,
+  iris_clarity: 0,
+  contact_lens_tint: 0,
+  contact_lens_shade: "natural" as ContactLensShade,
+  dewy_skin_highlight: 0,
   body_skin_smoothing: 0,
   body_skin_evenness: 0,
   hand_beautify: 0,
   underarm_cleanup: 0,
   clothing_dewrinkle: 0,
+  clothing_lint_removal: 0,
   head_scale: 0,
   shoulder_width: 0,
   waist_slim: 0,
@@ -468,6 +496,7 @@ export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null
     smile_lift: finiteOr(input.smile_lift, 0),
     hairline_height: finiteOr(input.hairline_height, 0),
     hair_part_fill: finiteOr(input.hair_part_fill, 0),
+    hairline_fluff_fill: finiteOr(input.hairline_fluff_fill, 0),
     hair_shine: finiteOr(input.hair_shine, 0),
     white_hair_darken: finiteOr(input.white_hair_darken, 0),
     hair_root_touchup: finiteOr(input.hair_root_touchup, 0),
@@ -490,11 +519,19 @@ export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null
     eyeshadow: finiteOr(input.eyeshadow, 0),
     aegyo_sal: finiteOr(input.aegyo_sal, 0),
     contour: finiteOr(input.contour, 0),
+    eyebrow_fill: finiteOr(input.eyebrow_fill, 0),
+    iris_clarity: finiteOr(input.iris_clarity, 0),
+    contact_lens_tint: finiteOr(input.contact_lens_tint, 0),
+    contact_lens_shade: (VALID_CONTACT_LENS_SHADES as readonly string[]).includes(String(input.contact_lens_shade ?? ""))
+      ? (input.contact_lens_shade as ContactLensShade)
+      : "natural",
+    dewy_skin_highlight: finiteOr(input.dewy_skin_highlight, 0),
     body_skin_smoothing: finiteOr(input.body_skin_smoothing, 0),
     body_skin_evenness: finiteOr(input.body_skin_evenness, 0),
     hand_beautify: finiteOr(input.hand_beautify, 0),
     underarm_cleanup: finiteOr(input.underarm_cleanup, 0),
     clothing_dewrinkle: finiteOr(input.clothing_dewrinkle, 0),
+    clothing_lint_removal: finiteOr(input.clothing_lint_removal, 0),
     head_scale: finiteOr(input.head_scale, 0),
     shoulder_width: finiteOr(input.shoulder_width, 0),
     waist_slim: finiteOr(input.waist_slim, 0),

@@ -300,3 +300,7 @@ def apply_clothing_dewrinkle(
     crop_converted = converted[iy0 - y0:iy1 - y0, ix0 - x0:ix1 - x0]
     inner_view[crop_mask] = crop_converted[crop_mask]
     return output
+
+
+from portrait_craft.retouch.clothing_lint import apply_clothing_lint_removal  # noqa: E402, F401
+

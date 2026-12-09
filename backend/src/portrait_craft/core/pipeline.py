@@ -29,6 +29,7 @@ from portrait_craft.compute.base import (
 from portrait_craft.compute.local_provider import (
     LocalComputeProvider,
     _clothing_dewrinkle_requested,
+    _clothing_lint_requested,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
 )
@@ -732,7 +733,11 @@ class RetouchPipeline:
         else:
             pre_subject = None
         need_clothing_for_retouch = (
-            (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+            (
+                _clothing_dewrinkle_requested(preset)
+                or _clothing_lint_requested(preset)
+                or _underarm_cleanup_requested(preset)
+            )
             and self.local_compute.clothing_segmenter.available
         )
         if need_clothing_for_retouch:

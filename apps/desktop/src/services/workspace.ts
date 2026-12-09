@@ -276,7 +276,10 @@ const COMPACTABLE_ZERO_STRENGTH_KEYS = [
   "smile_lift",
   "hairline_height",
   "hair_part_fill",
+  "hairline_fluff_fill",
   "hair_shine",
+  "white_hair_darken",
+  "hair_root_touchup",
   "hair_volume",
   "eye_distance",
   "lipstick",
@@ -284,10 +287,15 @@ const COMPACTABLE_ZERO_STRENGTH_KEYS = [
   "eyeshadow",
   "aegyo_sal",
   "contour",
+  "eyebrow_fill",
+  "iris_clarity",
+  "contact_lens_tint",
+  "dewy_skin_highlight",
   "body_skin_smoothing",
   "body_skin_evenness",
   "underarm_cleanup",
   "clothing_dewrinkle",
+  "clothing_lint_removal",
   "head_scale",
   "shoulder_width",
   "waist_slim",
@@ -307,6 +315,7 @@ function compactStrengthOverrides(
   if (next.lipstick_shade === "bean_paste") delete next.lipstick_shade;
   if (next.lipstick_finish === "satin") delete next.lipstick_finish;
   if (next.blush_shade === "peach") delete next.blush_shade;
+  if (next.contact_lens_shade === "natural") delete next.contact_lens_shade;
   if (next.allow_face_reshape === false) delete next.allow_face_reshape;
   if (next.allow_body_reshape === false) delete next.allow_body_reshape;
   if (next.auto_subject_adaptation === false) delete next.auto_subject_adaptation;
