@@ -492,6 +492,14 @@ def test_modular_split_backward_compatibility_and_line_budgets() -> None:
     for sub in ("models.py", "raw_reader.py", "scoring.py", "grouping.py", "service.py"):
         assert _lines(f"culling/{sub}") < 1200
 
-    assert _lines("core/pipeline.py") < 2100
-    for sub in ("inspect.py", "proofs.py", "preview_cache.py", "psd_handoff.py"):
+    assert _lines("core/pipeline.py") < 1800
+    for sub in (
+        "inspect.py",
+        "proofs.py",
+        "preview_cache.py",
+        "psd_handoff.py",
+        "pipeline_color_match.py",
+        "pipeline_layers.py",
+        "pipeline_roi.py",
+    ):
         assert _lines(f"core/{sub}") < 1200
