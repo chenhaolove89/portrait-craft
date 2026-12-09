@@ -116,89 +116,96 @@ export function captureVideoFrameDataUrl(
   };
 }
 
+let simPortraitImg: HTMLImageElement | null = null;
+let simPortraitRequested = false;
+
+function getSimulatedPortraitImage(): HTMLImageElement | null {
+  if (typeof Image === "undefined") return null;
+  if (!simPortraitRequested) {
+    simPortraitRequested = true;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      simPortraitImg = img;
+    };
+    img.src = "/assets/sample-portrait.jpg";
+  }
+  return simPortraitImg && simPortraitImg.complete && simPortraitImg.naturalWidth > 0
+    ? simPortraitImg
+    : null;
+}
+
 /**
- * Draw an animated Sony ZV-E10 portrait test signal when no physical camera is plugged in.
- * Includes crisp focus target lines (for focus peaking) and a 98% specular patch (for zebra).
+ * Draw an animated studio portrait live-monitor preview when no physical camera is plugged in.
+ * Uses the real studio portrait sample with gentle handheld breathing motion, softbox specular
+ * highlight (for zebra check), and crisp optical corner marks (for focus peaking).
  */
 export function renderSimulatedZve10Frame(canvas: HTMLCanvasElement, tickMs: number): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
-  const phase = tickMs * 0.0014;
-  const driftX = Math.sin(phase) * (w * 0.018);
-  const driftY = Math.cos(phase * 0.7) * (h * 0.012);
+  const phase = tickMs * 0.0011;
+  const driftX = Math.sin(phase) * (w * 0.011);
+  const driftY = Math.cos(phase * 0.72) * (h * 0.009);
 
-  // Studio dark teal backdrop.
-  const bg = ctx.createLinearGradient(0, 0, w, h);
-  bg.addColorStop(0, "#1d2d3e");
-  bg.addColorStop(0.55, "#151d28");
-  bg.addColorStop(1, "#0d1118");
-  ctx.fillStyle = bg;
+  // Neutral darkroom obsidian backdrop.
+  ctx.fillStyle = "#0b0c0e";
   ctx.fillRect(0, 0, w, h);
 
-  // Moving studio softbox rim light (reaches >95% luma near center to exercise Zebra).
-  const keyX = w * 0.24 + driftX * 1.4;
-  const keyY = h * 0.22 + driftY;
-  const softbox = ctx.createRadialGradient(keyX, keyY, 8, keyX, keyY, Math.min(w, h) * 0.22);
-  softbox.addColorStop(0, "#ffffff");
-  softbox.addColorStop(0.32, "rgba(255, 248, 232, 0.96)");
-  softbox.addColorStop(1, "rgba(255, 240, 210, 0)");
+  const portrait = getSimulatedPortraitImage();
+  if (portrait) {
+    const scale = Math.max((w * 1.06) / portrait.naturalWidth, (h * 1.06) / portrait.naturalHeight);
+    const drawW = portrait.naturalWidth * scale;
+    const drawH = portrait.naturalHeight * scale;
+    const dx = (w - drawW) / 2 + driftX;
+    const dy = (h - drawH) * 0.32 + driftY;
+    ctx.drawImage(portrait, dx, dy, drawW, drawH);
+
+    // Subtle studio vignette framing.
+    const vig = ctx.createRadialGradient(w * 0.5, h * 0.45, Math.min(w, h) * 0.25, w * 0.5, h * 0.5, Math.max(w, h) * 0.68);
+    vig.addColorStop(0, "rgba(0, 0, 0, 0)");
+    vig.addColorStop(1, "rgba(6, 7, 9, 0.36)");
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    // Clean darkroom optical reticle fallback while the portrait asset decodes.
+    const bg = ctx.createRadialGradient(w * 0.5, h * 0.45, 20, w * 0.5, h * 0.5, Math.max(w, h) * 0.65);
+    bg.addColorStop(0, "#1c1e24");
+    bg.addColorStop(1, "#0a0b0d");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.strokeStyle = "rgba(214, 184, 141, 0.42)";
+    ctx.lineWidth = 1.5;
+    const r = Math.min(w, h) * 0.14;
+    ctx.beginPath();
+    ctx.arc(w * 0.5 + driftX, h * 0.5 + driftY, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Subtle top-left studio key-light specular spot (reaches >95% luma at core for Zebra testing).
+  const keyX = w * 0.14 + driftX * 0.6;
+  const keyY = h * 0.18 + driftY * 0.6;
+  const softbox = ctx.createRadialGradient(keyX, keyY, 4, keyX, keyY, Math.min(w, h) * 0.12);
+  softbox.addColorStop(0, "rgba(255, 252, 245, 0.98)");
+  softbox.addColorStop(0.28, "rgba(234, 210, 171, 0.48)");
+  softbox.addColorStop(1, "rgba(214, 184, 141, 0)");
   ctx.fillStyle = softbox;
   ctx.fillRect(0, 0, w, h);
 
-  // Portrait subject silhouette with warm skin highlight.
-  const cx = w * 0.52 + driftX;
-  const cy = h * 0.44 + driftY;
-  const headR = Math.min(w, h) * 0.19;
-  const skin = ctx.createRadialGradient(cx - headR * 0.25, cy - headR * 0.2, headR * 0.1, cx, cy, headR * 1.15);
-  skin.addColorStop(0, "#f7dac4");
-  skin.addColorStop(0.6, "#dca689");
-  skin.addColorStop(1, "#98644c");
-  ctx.fillStyle = skin;
+  // Subtle Sony-style optical eye-AF corner brackets in warm champagne.
+  const afW = Math.min(w, h) * 0.24;
+  const afH = afW * 1.12;
+  const afX = w * 0.5 - afW * 0.5 + driftX;
+  const afY = h * 0.36 - afH * 0.45 + driftY;
+  const corner = Math.max(10, afW * 0.14);
+  ctx.strokeStyle = "rgba(234, 210, 171, 0.72)";
+  ctx.lineWidth = 1.75;
   ctx.beginPath();
-  ctx.ellipse(cx, cy, headR * 0.82, headR * 1.05, 0, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Sharp iris / eyelash focus target lines (triggers red Focus Peaking cleanly).
-  ctx.strokeStyle = "#0b0c10";
-  ctx.lineWidth = Math.max(2, w * 0.003);
-  for (const dir of [-1, 1]) {
-    const ex = cx + dir * headR * 0.32;
-    const ey = cy - headR * 0.08;
-    ctx.fillStyle = "#ffffff";
-    ctx.beginPath();
-    ctx.ellipse(ex, ey, headR * 0.15, headR * 0.085, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#18181b";
-    ctx.beginPath();
-    ctx.arc(ex, ey, headR * 0.065, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#ffffff";
-    ctx.beginPath();
-    ctx.arc(ex - headR * 0.02, ey - headR * 0.02, headR * 0.022, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Shoulders & clothing.
-  ctx.fillStyle = "#2b3749";
-  ctx.beginPath();
-  ctx.ellipse(cx, h * 0.88, headR * 1.9, headR * 1.35, 0, Math.PI, Math.PI * 2);
-  ctx.lineTo(cx + headR * 1.9, h);
-  ctx.lineTo(cx - headR * 1.9, h);
-  ctx.closePath();
-  ctx.fill();
-
-  // Sharp focus-chart corner marks to verify focus peaking sensitivity.
-  ctx.strokeStyle = "rgba(248, 250, 252, 0.88)";
-  ctx.lineWidth = 2;
-  const bx = w * 0.82;
-  const by = h * 0.78;
-  for (let i = 0; i < 4; i++) {
-    ctx.beginPath();
-    ctx.moveTo(bx, by + i * 8);
-    ctx.lineTo(bx + 42, by + i * 8);
-    ctx.stroke();
-  }
+  ctx.moveTo(afX, afY + corner); ctx.lineTo(afX, afY); ctx.lineTo(afX + corner, afY);
+  ctx.moveTo(afX + afW - corner, afY); ctx.lineTo(afX + afW, afY); ctx.lineTo(afX + afW, afY + corner);
+  ctx.moveTo(afX, afY + afH - corner); ctx.lineTo(afX, afY + afH); ctx.lineTo(afX + corner, afY + afH);
+  ctx.moveTo(afX + afW - corner, afY + afH); ctx.lineTo(afX + afW, afY + afH); ctx.lineTo(afX + afW, afY + afH - corner);
+  ctx.stroke();
 }

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" fill="none">
+  <defs>
+    <radialGradient id="hBgGlow" cx="35%" cy="22%" r="82%">
+      <stop offset="0%" stop-color="#222531"/>
+      <stop offset="52%" stop-color="#12141B"/>
+      <stop offset="100%" stop-color="#090A0E"/>
+    </radialGradient>
+    <linearGradient id="hGoldMain" x1="40" y1="30" x2="240" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCE4B3"/>
+      <stop offset="40%" stop-color="#E5AE5B"/>
+      <stop offset="100%" stop-color="#A86722"/>
+    </linearGradient>
+    <linearGradient id="hGoldBright" x1="80" y1="50" x2="220" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF4DA"/>
+      <stop offset="55%" stop-color="#F0C070"/>
+      <stop offset="100%" stop-color="#C27E2E"/>
+    </linearGradient>
+    <linearGradient id="hRim" x1="20" y1="10" x2="260" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6D59B" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#C98635" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="textGold" x1="340" y1="100" x2="1120" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF6E5"/>
+      <stop offset="55%" stop-color="#F1D5A6"/>
+      <stop offset="100%" stop-color="#D7A154"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Scaled emblem (240x240 centered at y=40..280) -->
+  <g transform="translate(40, 40) scale(0.46875)">
+    <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#hBgGlow)"/>
+    <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" stroke="url(#hRim)" stroke-width="3"/>
+    <g stroke="#E9BC72" stroke-opacity="0.48" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M96 144 V108 Q96 96 108 96 H144"/>
+      <path d="M368 96 H404 Q416 96 416 108 V144"/>
+      <path d="M96 368 V404 Q96 416 108 416 H144"/>
+      <path d="M368 416 H404 Q416 416 416 404 V368"/>
+    </g>
+    <path d="M342 162 A122 122 0 1 0 348 344" stroke="url(#hGoldMain)" stroke-width="22" stroke-linecap="round"/>
+    <line x1="218" y1="168" x2="218" y2="354" stroke="url(#hGoldBright)" stroke-width="20" stroke-linecap="round"/>
+    <path d="M218 178 H274 C314 178 342 204 342 238 C342 272 314 298 274 298 H228" stroke="url(#hGoldBright)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M294 214 L299 229 L314 234 L299 239 L294 254 L289 239 L274 234 L289 229 Z" fill="#FFF8E9"/>
+  </g>
+
+  <!-- Editorial Brand Wordmark -->
+  <text
+    x="336" y="158"
+    fill="url(#textGold)"
+    font-family="'Cormorant Garamond', 'Georgia', serif"
+    font-size="78"
+    font-weight="600"
+    letter-spacing="10"
+  >PORTRAIT CRAFT</text>
+
+  <!-- Refined Darkroom Tagline -->
+  <text
+    x="340" y="214"
+    fill="#B8A994"
+    font-family="'Inter', 'Segoe UI', sans-serif"
+    font-size="22"
+    font-weight="500"
+    letter-spacing="9.5"
+  >LOCAL AI DARKROOM STUDIO</text>
+</svg>

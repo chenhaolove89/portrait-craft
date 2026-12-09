@@ -116,6 +116,7 @@ export const MobileUpdateModal: React.FC<MobileUpdateModalProps> = ({
   return (
     <div className="pc-sheet-backdrop" role="dialog" aria-modal="true" aria-label="检查与安装软件更新">
       <div className="pc-sheet pc-update-sheet">
+        <div className="pc-sheet-grabber" aria-hidden="true" />
         <header className="pc-sheet-header">
           <div className="pc-sheet-title">
             <Sparkles size={18} />

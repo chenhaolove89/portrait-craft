@@ -1,723 +1,383 @@
-import React, { useState } from "react";
+import React from "react";
 import {
   Aperture,
-  Ban,
-  Brush,
-  Circle,
-  CircleDot,
-  Contrast,
-  Droplets,
-  Eye,
-  Feather,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
   FileUp,
-  Hand,
-  Layers,
-  Lock,
-  Moon,
-  Palette,
-  Server,
+  FlipHorizontal2,
+  Grid3X3,
+  ScanEye,
   Sliders,
-  Smile,
   Sparkles,
   Sun,
-  Thermometer,
-  UserCheck,
-  Wand2,
+  Video,
 } from "lucide-react";
-import { relativeTempToKelvin } from "../services/mobileWebgl";
-import {
-  HUE_BAND_LABELS,
-  HUE_BAND_ORDER,
-  type HueKey,
-  type MobileColorRecipe,
-  type MobileComputeSource,
-  type MobilePortraitStrengths,
-  type MobilePreset,
-  type MobileReshapeStrengths,
-  type MobileSceneAiSettings,
-  type PreviewFaceBox,
-} from "../types/mobile";
-import { MobileAdvancedAiControls } from "./MobileAdvancedAiControls";
-import { PixCakeTickSlider } from "./PixCakeTickSlider";
+import type { SonyUsbStatus } from "../services/sonyUsbCamera";
+import { buildPresetPreviewFilter } from "../services/xmpMobile";
+import type { MobilePreset, MonitorAssistSettings } from "../types/mobile";
 
-export type ControlTab = "presets" | "light" | "color" | "portrait" | "reshape_ai";
+/** Minimalist 3-tab workspace navigation: Tether · Presets · Retouch (coming later). */
+export type ControlTab = "tether" | "presets" | "retouch";
+export type NextPhotoEffectMode = "sync_previous" | "project_preset" | "original";
+export type ImportFormatMode = "raw_and_jpeg" | "jpeg_only" | "raw_only";
 
-type LightKey =
-  | "exposure"
-  | "contrast"
-  | "highlights"
-  | "shadows"
-  | "whites"
-  | "blacks"
-  | "vignette";
+const NEXT_EFFECT_LABELS: Record<NextPhotoEffectMode, string> = {
+  sync_previous: "同步上一张照片的效果",
+  project_preset: "套用项目默认预设",
+  original: "仅保留原图",
+};
 
-type ColorBaseKey = "temperature" | "tint" | "vibrance" | "saturation";
-type HslChannelKey = "hue" | "saturation" | "lightness";
+const IMPORT_FORMAT_LABELS: Record<ImportFormatMode, string> = {
+  raw_and_jpeg: "RAW + JPEG",
+  jpeg_only: "JPEG",
+  raw_only: "RAW",
+};
 
-interface MobileBottomControlsProps {
+export interface MobileBottomControlsProps {
   activeTab: ControlTab;
   onTabChange: (tab: ControlTab) => void;
+  drawerCollapsed: boolean;
+  onToggleDrawerCollapsed: () => void;
+  onBackFromBar: () => void;
   presets: readonly MobilePreset[];
   activePresetId: string | null;
+  previewThumbUrl?: string | null;
   onApplyPreset: (preset: MobilePreset) => void;
-  onClearPreset?: () => void;
+  onClearPreset: () => void;
   onImportXmpClick: () => void;
-  recipe: MobileColorRecipe;
-  onChangeRecipe: (updater: (prev: MobileColorRecipe) => MobileColorRecipe) => void;
-  strengths: MobilePortraitStrengths;
-  onChangeStrength: (key: keyof MobilePortraitStrengths, value: number) => void;
-  reshape: MobileReshapeStrengths;
-  onChangeReshape: (key: keyof MobileReshapeStrengths, value: number) => void;
-  sceneAi: MobileSceneAiSettings;
-  onChangeSceneAi: (updater: (prev: MobileSceneAiSettings) => MobileSceneAiSettings) => void;
-  onResetSection?: (section: "light" | "color" | "portrait" | "reshape" | "scene_ai") => void;
-  faceRegions: PreviewFaceBox[];
-  selectedFaceIndex: number | null;
-  onSelectFace: (faceIndex: number | null) => void;
-  onClearSelectedFaceOverrides: () => void;
-  onPickColorMatchRef: () => void;
-  isUploadingRef: boolean;
-  computeSource: MobileComputeSource;
-  homeRigConnected: boolean;
-  onRequestHomeRigMode: () => void;
+  sonyUsbStatus: SonyUsbStatus;
+  liveMonitorOpen: boolean;
+  assist: MonitorAssistSettings;
+  onToggleAssist: (key: keyof MonitorAssistSettings) => void;
+  onToggleLiveMonitor: () => void;
+  onConnectSonyUsb: () => void;
+  onTriggerShutter: () => void;
+  nextPhotoEffect: NextPhotoEffectMode;
+  onCycleNextPhotoEffect: () => void;
+  followLatestPhoto: boolean;
+  onToggleFollowLatestPhoto: () => void;
+  importFormat: ImportFormatMode;
+  onCycleImportFormat: () => void;
 }
-
-const LIGHT_ITEMS: ReadonlyArray<{
-  key: LightKey;
-  label: string;
-  shortLabel: string;
-  min: number;
-  max: number;
-  step: number;
-  icon: React.ReactNode;
-  format: (v: number) => string;
-}> = [
-  {
-    key: "exposure",
-    label: "曝光",
-    shortLabel: "曝光",
-    min: -3,
-    max: 3,
-    step: 0.05,
-    icon: <Sun size={17} />,
-    format: (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} EV`,
-  },
-  {
-    key: "contrast",
-    label: "对比度",
-    shortLabel: "对比度",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    icon: <Contrast size={17} />,
-    format: (v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)}`,
-  },
-  {
-    key: "highlights",
-    label: "高光",
-    shortLabel: "高光",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    icon: <Sparkles size={17} />,
-    format: (v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)}`,
-  },
-  {
-    key: "shadows",
-    label: "阴影",
-    shortLabel: "阴影",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    icon: <Moon size={17} />,
-    format: (v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)}`,
-  },
-  {
-    key: "whites",
-    label: "白场",
-    shortLabel: "白场",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    icon: <Circle size={17} />,
-    format: (v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)}`,
-  },
-  {
-    key: "blacks",
-    label: "黑场",
-    shortLabel: "黑场",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    icon: <CircleDot size={17} />,
-    format: (v) => `${v > 0 ? "+" : ""}${Math.round(v * 100)}`,
-  },
-  {
-    key: "vignette",
-    label: "暗角",
-    shortLabel: "暗角",
-    min: -100,
-    max: 100,
-    step: 1,
-    icon: <Aperture size={17} />,
-    format: (v) => `${v > 0 ? "+" : ""}${Math.round(v)}`,
-  },
-];
-
-const COLOR_BASE_ITEMS: ReadonlyArray<{
-  key: ColorBaseKey;
-  label: string;
-  shortLabel: string;
-  min: number;
-  max: number;
-  step: number;
-  variant: "default" | "temp" | "tint";
-  icon: React.ReactNode;
-}> = [
-  {
-    key: "temperature",
-    label: "开尔文色温",
-    shortLabel: "色温",
-    min: -1,
-    max: 1,
-    step: 0.01,
-    variant: "temp",
-    icon: <Thermometer size={17} />,
-  },
-  {
-    key: "tint",
-    label: "色调 (绿/品红)",
-    shortLabel: "色调",
-    min: -1,
-    max: 1,
-    step: 0.01,
-    variant: "tint",
-    icon: <Droplets size={17} />,
-  },
-  {
-    key: "vibrance",
-    label: "自然饱和度",
-    shortLabel: "鲜艳度",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    variant: "default",
-    icon: <Sparkles size={17} />,
-  },
-  {
-    key: "saturation",
-    label: "饱和度",
-    shortLabel: "饱和度",
-    min: -1,
-    max: 1,
-    step: 0.02,
-    variant: "default",
-    icon: <Palette size={17} />,
-  },
-];
-
-const PORTRAIT_ITEMS: ReadonlyArray<{
-  key: keyof MobilePortraitStrengths;
-  label: string;
-  shortLabel: string;
-  perFaceSupported: boolean;
-  icon: React.ReactNode;
-}> = [
-  { key: "skin_smoothing", label: "自然纹理磨皮", shortLabel: "质感磨皮", perFaceSupported: true, icon: <Sparkles size={17} /> },
-  { key: "neutral_gray", label: "商业中性灰光影", shortLabel: "中性灰", perFaceSupported: true, icon: <Contrast size={17} /> },
-  { key: "blemish_removal", label: "智能祛痘祛斑", shortLabel: "祛痘祛斑", perFaceSupported: true, icon: <Wand2 size={17} /> },
-  { key: "skin_whitening", label: "自适应通透美白", shortLabel: "通透美白", perFaceSupported: true, icon: <Sun size={17} /> },
-  { key: "eye_bag_removal", label: "淡化眼袋黑眼圈", shortLabel: "祛眼袋", perFaceSupported: true, icon: <Eye size={17} /> },
-  { key: "nasolabial_fold", label: "柔化法令纹", shortLabel: "法令纹", perFaceSupported: true, icon: <Feather size={17} /> },
-  { key: "teeth_whitening", label: "自然牙齿美白", shortLabel: "亮白牙齿", perFaceSupported: true, icon: <Smile size={17} /> },
-  { key: "lip_wrinkle_smooth", label: "淡化干裂唇纹", shortLabel: "淡唇纹", perFaceSupported: true, icon: <Droplets size={17} /> },
-  { key: "white_hair_darken", label: "白发自然转黑", shortLabel: "白发转黑", perFaceSupported: true, icon: <Brush size={17} /> },
-  { key: "hand_beautify", label: "手部与指关节美肤", shortLabel: "美手", perFaceSupported: true, icon: <Hand size={17} /> },
-  { key: "backdrop_edge_extend", label: "影棚背景穿帮延展", shortLabel: "背景延展", perFaceSupported: false, icon: <Layers size={17} /> },
-];
 
 export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   activeTab,
   onTabChange,
+  drawerCollapsed,
+  onToggleDrawerCollapsed,
+  onBackFromBar,
   presets,
   activePresetId,
+  previewThumbUrl,
   onApplyPreset,
   onClearPreset,
   onImportXmpClick,
-  recipe,
-  onChangeRecipe,
-  strengths,
-  onChangeStrength,
-  reshape,
-  onChangeReshape,
-  sceneAi,
-  onChangeSceneAi,
-  onResetSection,
-  faceRegions,
-  selectedFaceIndex,
-  onSelectFace,
-  onClearSelectedFaceOverrides,
-  onPickColorMatchRef,
-  isUploadingRef,
-  computeSource,
-  homeRigConnected,
-  onRequestHomeRigMode,
+  sonyUsbStatus,
+  liveMonitorOpen,
+  assist,
+  onToggleAssist,
+  onToggleLiveMonitor,
+  onConnectSonyUsb,
+  onTriggerShutter,
+  nextPhotoEffect,
+  onCycleNextPhotoEffect,
+  followLatestPhoto,
+  onToggleFollowLatestPhoto,
+  importFormat,
+  onCycleImportFormat,
 }) => {
-  const [activeLightKey, setActiveLightKey] = useState<LightKey>("exposure");
-  const [colorMode, setColorMode] = useState<"basic" | "hsl">("basic");
-  const [activeColorBaseKey, setActiveColorBaseKey] = useState<ColorBaseKey>("temperature");
-  const [selectedHue, setSelectedHue] = useState<HueKey>("orange");
-  const [hslChannel, setHslChannel] = useState<HslChannelKey>("hue");
-  const [activePortraitKey, setActivePortraitKey] =
-    useState<keyof MobilePortraitStrengths>("skin_smoothing");
+  const activePreset = presets.find((p) => p.id === activePresetId) ?? null;
+  const thumbSrc = previewThumbUrl || "/assets/sample-portrait.jpg";
 
-  const setColorField = <K extends keyof Omit<MobileColorRecipe, "hsl">>(
-    key: K,
-    val: MobileColorRecipe[K],
-  ) => {
-    onChangeRecipe((prev) => ({ ...prev, [key]: val }));
-  };
+  const isCameraConnected = sonyUsbStatus.pcRemoteActive;
+  const cameraDisplayName = isCameraConnected
+    ? sonyUsbStatus.model || "OTG 相机"
+    : sonyUsbStatus.model || "未连接相机";
+  const tetherStatusNote = !isCameraConnected
+    ? sonyUsbStatus.lastError ||
+      (sonyUsbStatus.state !== "idle" ? sonyUsbStatus.hintMessage : "")
+    : sonyUsbStatus.lastError ||
+      (sonyUsbStatus.protocolMode === "generic_ptp"
+        ? "已开启拍一张传一张（按相机机身快门自动导原片）"
+        : "");
 
-  const setHslField = (field: HslChannelKey, val: number) => {
-    onChangeRecipe((prev) => ({
-      ...prev,
-      hsl: {
-        ...prev.hsl,
-        [selectedHue]: {
-          ...prev.hsl[selectedHue],
-          [field]: val,
-        },
-      },
-    }));
-  };
-
-  const activeLightDef =
-    LIGHT_ITEMS.find((item) => item.key === activeLightKey) ?? LIGHT_ITEMS[0];
-  const activeColorDef =
-    COLOR_BASE_ITEMS.find((item) => item.key === activeColorBaseKey) ?? COLOR_BASE_ITEMS[0];
-
-  const visiblePortraitItems = PORTRAIT_ITEMS.filter(
-    (item) => selectedFaceIndex === null || item.perFaceSupported,
-  );
-  const activePortraitDef =
-    visiblePortraitItems.find((item) => item.key === activePortraitKey) ??
-    visiblePortraitItems[0];
-
-  const activeBand = recipe.hsl[selectedHue];
-  const kelvin = relativeTempToKelvin(recipe.temperature);
-
-  const hasLightEdits = LIGHT_ITEMS.some((i) => Math.abs(recipe[i.key]) > 1e-4);
-  const hasColorEdits =
-    COLOR_BASE_ITEMS.some((i) => Math.abs(recipe[i.key]) > 1e-4) ||
-    HUE_BAND_ORDER.some((k) => {
-      const b = recipe.hsl[k];
-      return Math.abs(b.hue) > 1e-4 || Math.abs(b.saturation) > 1e-4 || Math.abs(b.lightness) > 1e-4;
-    });
-  const hasPortraitEdits = PORTRAIT_ITEMS.some((i) => strengths[i.key] > 1e-4);
-  const hasReshapeAiEdits =
-    Object.values(reshape).some((v) => Math.abs(v) > 1e-4) ||
-    (sceneAi.relightPreset !== "none" && sceneAi.relightStrength > 0) ||
-    Boolean(sceneAi.colorMatchRefPath);
-
-  const renderFaceSelectorBar = () => {
-    if (faceRegions.length === 0) return null;
-    return (
-      <div className="pc-face-bar" role="tablist" aria-label="多人分脸选择">
-        <button
-          type="button"
-          className={`pc-choice-pill ${selectedFaceIndex === null ? "is-active" : ""}`}
-          onClick={() => onSelectFace(null)}
-        >
-          <UserCheck size={12} />
-          <span>全员统修</span>
-        </button>
-        {faceRegions.map((face) => (
-          <button
-            key={face.face_index}
-            type="button"
-            className={`pc-choice-pill ${selectedFaceIndex === face.face_index ? "is-active" : ""}`}
-            onClick={() => onSelectFace(face.face_index)}
-          >
-            <span>脸 #{face.face_index + 1}</span>
-          </button>
-        ))}
-        {selectedFaceIndex !== null && (
-          <button
-            type="button"
-            className="pc-link-danger"
-            onClick={onClearSelectedFaceOverrides}
-          >
-            清空单脸
-          </button>
-        )}
-      </div>
-    );
+  const handleTabPress = (tab: ControlTab) => {
+    if (tab === activeTab && drawerCollapsed) {
+      onToggleDrawerCollapsed();
+      return;
+    }
+    if (drawerCollapsed) {
+      onToggleDrawerCollapsed();
+    }
+    onTabChange(tab);
   };
 
   return (
-    <section className="pc-drawer" aria-label="调色与精修控制面板">
-      <div className="pc-drawer-body">
-        {activeTab === "presets" && (
-          <div className="pc-pixcake-panel">
-            <div className="pc-preset-toolbar">
-              <span className="pc-panel-title">商业风格预设</span>
-              <button type="button" className="pc-chip-btn" onClick={onImportXmpClick}>
-                <FileUp size={13} />
-                <span>导入 .xmp</span>
-              </button>
-            </div>
-            <div className="pc-preset-strip">
-              <button
-                type="button"
-                className={`pc-preset-card is-origin ${activePresetId === null ? "is-selected" : ""}`}
-                onClick={() => onClearPreset?.()}
-              >
-                <span className="pc-preset-cover pc-preset-cover-origin">
-                  <Ban size={18} />
-                </span>
-                <span className="pc-preset-name">原图</span>
-              </button>
-              {presets.map((preset) => {
-                const selected = preset.id === activePresetId;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    className={`pc-preset-card ${selected ? "is-selected" : ""}`}
-                    onClick={() => onApplyPreset(preset)}
-                  >
-                    <span className="pc-preset-cover" style={{ background: preset.accent }}>
-                      <span className="pc-preset-badge">{preset.badge}</span>
-                    </span>
-                    <span className="pc-preset-name">{preset.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
+    <section className={`pc-pixcake-sheet ${drawerCollapsed ? "is-collapsed" : ""}`} aria-label="联机与预设面板">
+      {/* Reference Image 1 Centered Short Handle Bar (Collapse/Expand) */}
+      <button
+        type="button"
+        className="pc-sheet-handle-hit"
+        onClick={onToggleDrawerCollapsed}
+        aria-label={drawerCollapsed ? "展开面板" : "收起面板"}
+      >
+        <span className="pc-sheet-handle-bar" />
+      </button>
 
-        {activeTab === "light" && (
-          <div className="pc-pixcake-panel">
-            <div className="pc-pixcake-stack">
-              <PixCakeTickSlider
-                label={activeLightDef.label}
-                value={recipe[activeLightDef.key]}
-                min={activeLightDef.min}
-                max={activeLightDef.max}
-                step={activeLightDef.step}
-                defaultValue={0}
-                displayValue={activeLightDef.format(recipe[activeLightDef.key])}
-                onChange={(v) => setColorField(activeLightDef.key, v)}
-                sectionResetLabel={hasLightEdits && onResetSection ? "重置光影" : undefined}
-                onResetSection={onResetSection ? () => onResetSection("light") : undefined}
-              />
-              <div className="pc-feature-strip" role="tablist" aria-label="光影参数选择">
-                {LIGHT_ITEMS.map((item) => {
-                  const isSelected = item.key === activeLightDef.key;
-                  const isMod = Math.abs(recipe[item.key]) > 1e-4;
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      role="tab"
-                      aria-selected={isSelected}
-                      className={`pc-feature-item ${isSelected ? "is-selected" : ""} ${isMod ? "is-modified" : ""}`}
-                      onClick={() => setActiveLightKey(item.key)}
-                      onDoubleClick={() => setColorField(item.key, 0)}
-                    >
-                      <span className="pc-feature-circle">
-                        {item.icon}
-                        {isMod && <span className="pc-mod-dot" aria-hidden="true" />}
-                      </span>
-                      <span className="pc-feature-name">{item.shortLabel}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {activeTab === "color" && (
-          <div className="pc-pixcake-panel">
-            <div className="pc-subtabs" role="tablist" aria-label="色彩调节子分组">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={colorMode === "basic"}
-                className={`pc-subtab ${colorMode === "basic" ? "is-active" : ""}`}
-                onClick={() => setColorMode("basic")}
-              >
-                <Thermometer size={13} />
-                <span>白平衡·饱和</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={colorMode === "hsl"}
-                className={`pc-subtab ${colorMode === "hsl" ? "is-active" : ""}`}
-                onClick={() => setColorMode("hsl")}
-              >
-                <Palette size={13} />
-                <span>8 色 HSL</span>
-              </button>
-            </div>
-
-            {colorMode === "basic" ? (
-              <div className="pc-pixcake-stack">
-                <PixCakeTickSlider
-                  label={activeColorDef.label}
-                  value={recipe[activeColorDef.key]}
-                  min={activeColorDef.min}
-                  max={activeColorDef.max}
-                  step={activeColorDef.step}
-                  defaultValue={0}
-                  trackVariant={activeColorDef.variant}
-                  displayValue={
-                    activeColorDef.key === "temperature"
-                      ? `${kelvin} K`
-                      : `${recipe[activeColorDef.key] > 0 ? "+" : ""}${Math.round(recipe[activeColorDef.key] * 100)}`
-                  }
-                  onChange={(v) => setColorField(activeColorDef.key, v)}
-                  sectionResetLabel={hasColorEdits && onResetSection ? "重置色彩" : undefined}
-                  onResetSection={onResetSection ? () => onResetSection("color") : undefined}
-                />
-                <div className="pc-feature-strip" role="tablist" aria-label="基础色彩参数">
-                  {COLOR_BASE_ITEMS.map((item) => {
-                    const isSelected = item.key === activeColorDef.key;
-                    const isMod = Math.abs(recipe[item.key]) > 1e-4;
-                    return (
-                      <button
-                        key={item.key}
-                        type="button"
-                        role="tab"
-                        aria-selected={isSelected}
-                        className={`pc-feature-item ${isSelected ? "is-selected" : ""} ${isMod ? "is-modified" : ""}`}
-                        onClick={() => setActiveColorBaseKey(item.key)}
-                        onDoubleClick={() => setColorField(item.key, 0)}
-                      >
-                        <span className="pc-feature-circle">
-                          {item.icon}
-                          {isMod && <span className="pc-mod-dot" aria-hidden="true" />}
-                        </span>
-                        <span className="pc-feature-name">{item.shortLabel}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : (
-              <div className="pc-pixcake-stack">
-                <PixCakeTickSlider
-                  label={`${HUE_BAND_LABELS[selectedHue].label} · ${hslChannel === "hue" ? "色相" : hslChannel === "saturation" ? "饱和度" : "明度"}`}
-                  value={activeBand[hslChannel]}
-                  min={hslChannel === "hue" ? -45 : -1}
-                  max={hslChannel === "hue" ? 45 : 1}
-                  step={hslChannel === "hue" ? 1 : 0.02}
-                  defaultValue={0}
-                  displayValue={
-                    hslChannel === "hue"
-                      ? `${activeBand.hue > 0 ? "+" : ""}${Math.round(activeBand.hue)}°`
-                      : `${activeBand[hslChannel] > 0 ? "+" : ""}${Math.round(activeBand[hslChannel] * 100)}`
-                  }
-                  onChange={(v) => setHslField(hslChannel, v)}
-                  sectionResetLabel={hasColorEdits && onResetSection ? "重置色彩" : undefined}
-                  onResetSection={onResetSection ? () => onResetSection("color") : undefined}
-                />
-
-                <div className="pc-hsl-controls-row">
-                  <div className="pc-inline-pill-toggle">
-                    <button
-                      type="button"
-                      className={hslChannel === "hue" ? "is-active" : ""}
-                      onClick={() => setHslChannel("hue")}
-                    >
-                      色相
-                    </button>
-                    <button
-                      type="button"
-                      className={hslChannel === "saturation" ? "is-active" : ""}
-                      onClick={() => setHslChannel("saturation")}
-                    >
-                      饱和
-                    </button>
-                    <button
-                      type="button"
-                      className={hslChannel === "lightness" ? "is-active" : ""}
-                      onClick={() => setHslChannel("lightness")}
-                    >
-                      明度
-                    </button>
-                  </div>
-
-                  <div className="pc-hsl-swatches" role="tablist" aria-label="8色HSL选择">
-                    {HUE_BAND_ORDER.map((bandKey) => {
-                      const meta = HUE_BAND_LABELS[bandKey];
-                      const active = bandKey === selectedHue;
-                      const b = recipe.hsl[bandKey];
-                      const bandMod =
-                        Math.abs(b.hue) > 1e-4 ||
-                        Math.abs(b.saturation) > 1e-4 ||
-                        Math.abs(b.lightness) > 1e-4;
-                      return (
-                        <button
-                          key={bandKey}
-                          type="button"
-                          role="tab"
-                          aria-selected={active}
-                          aria-label={`${meta.label}色`}
-                          className={`pc-hsl-orb ${active ? "is-active" : ""}`}
-                          onClick={() => setSelectedHue(bandKey)}
-                        >
-                          <span className="pc-hsl-orb-dot" style={{ background: meta.swatch }} />
-                          {bandMod && <span className="pc-mod-dot" aria-hidden="true" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {activeTab === "portrait" && (
-          <div className="pc-pixcake-panel">
-            {computeSource !== "home_rig" && (
-              <div className="pc-compact-rig-bar">
-                <span className="pc-compact-rig-copy">
-                  {homeRigConnected ? <Server size={13} /> : <Lock size={13} />}
-                  <span>
-                    {homeRigConnected
-                      ? "离线预调中 · 切家庭电脑显卡出满血商业磨皮"
-                      : "重型 AI 精修需连接家里电脑，可先预调参数"}
+      {!drawerCollapsed && (
+        <div className={`pc-drawer-body pc-drawer-body-${activeTab}`}>
+          {/* Tab 1: Reference Image 1 PixCake Tether Settings Panel */}
+          {activeTab === "tether" && (
+            <div className="pc-tether-sheet">
+              <div className="pc-camera-header-row">
+                <div className="pc-camera-identity">
+                  <strong className="pc-camera-name">{cameraDisplayName}</strong>
+                  <span className={`pc-conn-tag ${isCameraConnected ? "is-connected" : ""}`}>
+                    {isCameraConnected
+                      ? "已连接"
+                      : sonyUsbStatus.state === "connecting"
+                        ? "连接中"
+                        : "未连接"}
                   </span>
-                </span>
+                </div>
+
+                <div className="pc-camera-quick-actions">
+                  {isCameraConnected ? (
+                    <>
+                      <button
+                        type="button"
+                        className={`pc-mini-pill ${liveMonitorOpen ? "is-active" : ""}`}
+                        onClick={onToggleLiveMonitor}
+                      >
+                        <Video size={12} />
+                        <span>{liveMonitorOpen ? "看照片" : "取景"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pc-mini-pill is-shutter"
+                        onClick={onTriggerShutter}
+                      >
+                        <Aperture size={12} />
+                        <span>快门</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="pc-mini-pill is-accent"
+                        onClick={onConnectSonyUsb}
+                      >
+                        <span>连接相机</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`pc-mini-pill ${liveMonitorOpen ? "is-active" : ""}`}
+                        onClick={onToggleLiveMonitor}
+                      >
+                        <Video size={12} />
+                        <span>取景</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {tetherStatusNote && (
+                <p
+                  className={`pc-tether-status-note ${sonyUsbStatus.lastError ? "is-error" : ""}`}
+                  role="status"
+                >
+                  {tetherStatusNote}
+                </p>
+              )}
+
+              {liveMonitorOpen && (
+                <div className="pc-live-assist-bar">
+                  <button
+                    type="button"
+                    className={`pc-assist-chip ${assist.focusPeaking ? "is-on" : ""}`}
+                    onClick={() => onToggleAssist("focusPeaking")}
+                  >
+                    <ScanEye size={12} />
+                    <span>峰值</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`pc-assist-chip ${assist.zebra ? "is-on" : ""}`}
+                    onClick={() => onToggleAssist("zebra")}
+                  >
+                    <Sun size={12} />
+                    <span>斑马</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`pc-assist-chip ${assist.grid ? "is-on" : ""}`}
+                    onClick={() => onToggleAssist("grid")}
+                  >
+                    <Grid3X3 size={12} />
+                    <span>网格</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`pc-assist-chip ${assist.mirror ? "is-on" : ""}`}
+                    onClick={() => onToggleAssist("mirror")}
+                  >
+                    <FlipHorizontal2 size={12} />
+                    <span>镜像</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Reference Image 1 Items ⑦ ⑧ ⑨: 3 Sleek Setting Rows */}
+              <div className="pc-setting-rows">
                 <button
                   type="button"
-                  className="pc-compact-rig-btn"
-                  onClick={onRequestHomeRigMode}
+                  className="pc-setting-row"
+                  onClick={onCycleNextPhotoEffect}
                 >
-                  {homeRigConnected ? "启用电脑" : "配对"}
+                  <span className="pc-setting-key">下一张照片的效果</span>
+                  <span className="pc-setting-val">
+                    <span>{NEXT_EFFECT_LABELS[nextPhotoEffect]}</span>
+                    <ChevronRight size={14} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="pc-setting-row"
+                  onClick={onToggleFollowLatestPhoto}
+                >
+                  <span className="pc-setting-key">预览设置</span>
+                  <span className="pc-setting-val">
+                    <span>{followLatestPhoto ? "定位到最新的照片" : "保持当前照片"}</span>
+                    <ChevronRight size={14} />
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className="pc-setting-row"
+                  onClick={onCycleImportFormat}
+                >
+                  <span className="pc-setting-key">导入照片的格式</span>
+                  <span className="pc-setting-val">
+                    <span>{IMPORT_FORMAT_LABELS[importFormat]}</span>
+                    <ChevronRight size={14} />
+                  </span>
                 </button>
               </div>
-            )}
+            </div>
+          )}
 
-            {renderFaceSelectorBar()}
+          {/* Tab 2: Presets Strip */}
+          {activeTab === "presets" && (
+            <div className="pc-pixcake-panel">
+              <div className="pc-preset-toolbar">
+                <span className="pc-panel-title">{activePreset ? activePreset.name : "原图"}</span>
+                <button type="button" className="pc-mini-pill" onClick={onImportXmpClick}>
+                  <FileUp size={12} />
+                  <span>导入 XMP</span>
+                </button>
+              </div>
 
-            <div className="pc-pixcake-stack">
-              <PixCakeTickSlider
-                label={
-                  selectedFaceIndex !== null
-                    ? `脸#${selectedFaceIndex + 1} · ${activePortraitDef.label}`
-                    : activePortraitDef.label
-                }
-                value={strengths[activePortraitDef.key]}
-                min={0}
-                max={1}
-                step={0.02}
-                defaultValue={0}
-                displayValue={`${Math.round(strengths[activePortraitDef.key] * 100)}%`}
-                onChange={(v) => onChangeStrength(activePortraitDef.key, v)}
-                sectionResetLabel={hasPortraitEdits && onResetSection ? "重置美颜" : undefined}
-                onResetSection={onResetSection ? () => onResetSection("portrait") : undefined}
-              />
-
-              <div className="pc-feature-strip" role="tablist" aria-label="人像精修项目">
-                {visiblePortraitItems.map((item) => {
-                  const isSelected = item.key === activePortraitDef.key;
-                  const isMod = strengths[item.key] > 1e-4;
+              <div className="pc-preset-strip">
+                <button
+                  type="button"
+                  className={`pc-preset-card is-origin ${activePresetId === null ? "is-selected" : ""}`}
+                  onClick={onClearPreset}
+                >
+                  <span className="pc-preset-cover">
+                    <img
+                      src={thumbSrc}
+                      alt=""
+                      loading="lazy"
+                      className="pc-preset-thumb-img"
+                    />
+                    <span className="pc-preset-badge">原片</span>
+                  </span>
+                  <span className="pc-preset-name">原图</span>
+                </button>
+                {presets.map((preset) => {
+                  const selected = preset.id === activePresetId;
                   return (
                     <button
-                      key={item.key}
+                      key={preset.id}
                       type="button"
-                      role="tab"
-                      aria-selected={isSelected}
-                      className={`pc-feature-item ${isSelected ? "is-selected" : ""} ${isMod ? "is-modified" : ""}`}
-                      onClick={() => setActivePortraitKey(item.key)}
-                      onDoubleClick={() => onChangeStrength(item.key, 0)}
+                      className={`pc-preset-card ${selected ? "is-selected" : ""}`}
+                      onClick={() => onApplyPreset(preset)}
                     >
-                      <span className="pc-feature-circle">
-                        {item.icon}
-                        {isMod && <span className="pc-mod-dot" aria-hidden="true" />}
+                      <span className="pc-preset-cover">
+                        <img
+                          src={thumbSrc}
+                          alt=""
+                          loading="lazy"
+                          className="pc-preset-thumb-img"
+                          style={{ filter: buildPresetPreviewFilter(preset.color) }}
+                        />
+                        <span className="pc-preset-badge">{preset.badge}</span>
                       </span>
-                      <span className="pc-feature-name">{item.shortLabel}</span>
+                      <span className="pc-preset-name">{preset.name}</span>
                     </button>
                   );
                 })}
               </div>
             </div>
-          </div>
-        )}
+          )}
 
-        {activeTab === "reshape_ai" && (
-          <>
-            {renderFaceSelectorBar()}
-            <MobileAdvancedAiControls
-              computeSource={computeSource}
-              homeRigConnected={homeRigConnected}
-              onRequestHomeRigMode={onRequestHomeRigMode}
-              selectedFaceIndex={selectedFaceIndex}
-              reshape={reshape}
-              onChangeReshape={onChangeReshape}
-              sceneAi={sceneAi}
-              onChangeSceneAi={onChangeSceneAi}
-              onResetReshape={onResetSection ? () => onResetSection("reshape") : undefined}
-              onResetSceneAi={onResetSection ? () => onResetSection("scene_ai") : undefined}
-              onPickColorMatchRef={onPickColorMatchRef}
-              isUploadingRef={isUploadingRef}
-            />
-          </>
-        )}
-      </div>
+          {/* Tab 3: Retouch (Coming Later) */}
+          {activeTab === "retouch" && (
+            <div className="pc-retouch-placeholder">
+              <Sliders size={15} />
+              <span>修图功能即将上线</span>
+            </div>
+          )}
+        </div>
+      )}
 
-      <nav className="pc-tabbar pc-tabbar-5" aria-label="主工具栏">
+      {/* Reference Image 1 Bottom Bar: Back "<" + Tether · Presets · Retouch */}
+      <nav className="pc-workspace-tabbar" aria-label="工作区导航">
         <button
           type="button"
-          className={`pc-tab ${activeTab === "presets" ? "is-active" : ""}`}
-          onClick={() => onTabChange("presets")}
+          className="pc-bar-back-btn"
+          onClick={onBackFromBar}
+          aria-label="收起或返回"
+          title="收起面板 / 返回首页"
         >
-          <Sliders size={17} />
-          <span>预设</span>
-          {activePresetId && <span className="pc-tab-dot" />}
+          <ChevronLeft size={18} />
         </button>
-        <button
-          type="button"
-          className={`pc-tab ${activeTab === "light" ? "is-active" : ""}`}
-          onClick={() => onTabChange("light")}
-        >
-          <Sun size={17} />
-          <span>光影</span>
-          {hasLightEdits && <span className="pc-tab-dot" />}
-        </button>
-        <button
-          type="button"
-          className={`pc-tab ${activeTab === "color" ? "is-active" : ""}`}
-          onClick={() => onTabChange("color")}
-        >
-          <Palette size={17} />
-          <span>色彩</span>
-          {hasColorEdits && <span className="pc-tab-dot" />}
-        </button>
-        <button
-          type="button"
-          className={`pc-tab ${activeTab === "portrait" ? "is-active" : ""}`}
-          onClick={() => onTabChange("portrait")}
-        >
-          <Sparkles size={17} />
-          <span>美颜</span>
-          {(hasPortraitEdits || computeSource === "home_rig") && <span className="pc-tab-dot" />}
-        </button>
-        <button
-          type="button"
-          className={`pc-tab ${activeTab === "reshape_ai" ? "is-active" : ""}`}
-          onClick={() => onTabChange("reshape_ai")}
-        >
-          <Wand2 size={17} />
-          <span>美型·光效</span>
-          {hasReshapeAiEdits && <span className="pc-tab-dot" />}
-        </button>
+
+        <div className="pc-bar-tabs">
+          <button
+            type="button"
+            className={`pc-bar-tab ${activeTab === "tether" && !drawerCollapsed ? "is-active" : ""}`}
+            onClick={() => handleTabPress("tether")}
+          >
+            <Camera size={18} />
+            <span>联机</span>
+            {isCameraConnected && <span className="pc-bar-dot is-online" />}
+          </button>
+
+          <button
+            type="button"
+            className={`pc-bar-tab ${activeTab === "presets" && !drawerCollapsed ? "is-active" : ""}`}
+            onClick={() => handleTabPress("presets")}
+          >
+            <Sparkles size={18} />
+            <span>预设</span>
+            {activePresetId !== null && <span className="pc-bar-dot" />}
+          </button>
+
+          <button
+            type="button"
+            className={`pc-bar-tab ${activeTab === "retouch" && !drawerCollapsed ? "is-active" : ""}`}
+            onClick={() => handleTabPress("retouch")}
+          >
+            <Sliders size={18} />
+            <span>修图</span>
+          </button>
+        </div>
       </nav>
     </section>
   );

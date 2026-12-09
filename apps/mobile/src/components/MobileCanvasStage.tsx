@@ -1,44 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  BarChart2,
-  Cpu,
-  Eraser,
-  Eye,
-  FolderOpen,
+  Camera,
+  Columns2,
+  CopyCheck,
   ImagePlus,
   Loader2,
-  MoveHorizontal,
-  Server,
-  Sparkles,
-  Undo2,
-  UserCheck,
-  WifiOff,
-  Zap,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
-import {
-  computeCanvasHistogramRgb,
-  MobileWebglRenderer,
-} from "../services/mobileWebgl";
-import { formatRawExifBadge } from "../services/rawLocalDecoder";
+import { MobileWebglRenderer } from "../services/mobileWebgl";
 import { ROI_ZOOM_THRESHOLD } from "../services/viewportAdaptive";
 import type {
-  HomeRigConnection,
   MobileColorRecipe,
   MobileComputeSource,
-  MobileHistogramRgb,
   MobilePhotoSource,
-  MobileRepairStroke,
-  PreviewFaceBox,
 } from "../types/mobile";
+import type { ControlTab } from "./MobileBottomControls";
+
+const PRESET_SAMPLE_URL = "/assets/sample-portrait.jpg";
 
 interface MobileCanvasStageProps {
+  activeTab: ControlTab;
   photo: MobilePhotoSource | null;
+  photoCount: number;
   recipe: MobileColorRecipe;
   computeSource: MobileComputeSource;
-  homeRig: HomeRigConnection;
-  remoteHistogram: MobileHistogramRgb | null;
   isRenderingRemote: boolean;
   isRenderingRoi: boolean;
   statusMessage: string | null;
@@ -46,41 +30,9 @@ interface MobileCanvasStageProps {
   pan: { x: number; y: number };
   onViewportChange: (zoom: number, pan: { x: number; y: number }) => void;
   onStageMeasure: (size: { stageW: number; stageH: number; mediaW: number; mediaH: number }) => void;
-  faceRegions: PreviewFaceBox[];
-  selectedFaceIndex: number | null;
-  onSelectFace: (index: number | null) => void;
-  spotHealActive: boolean;
-  spotBrushSize: number;
-  repairs: MobileRepairStroke[];
-  onToggleSpotHeal: () => void;
-  onChangeSpotBrushSize: (size: number) => void;
-  onAddRepairStroke: (stroke: MobileRepairStroke) => void;
-  onUndoRepairStroke: () => void;
+  onSyncToOthers: () => void;
+  onConnectCamera: () => void;
   onPickLocalPhoto: () => void;
-  onOpenHomeRigSheet: () => void;
-  onLoadSamplePortrait: () => void;
-}
-
-function buildHistogramPolyline(bins: number[], width: number, height: number): string {
-  if (!bins || bins.length === 0) return "";
-  const step = Math.max(1, Math.floor(bins.length / 64));
-  const reduced: number[] = [];
-  let maxVal = 1;
-  for (let i = 0; i < bins.length; i += step) {
-    let sum = 0;
-    for (let j = i; j < Math.min(bins.length, i + step); j++) {
-      sum += bins[j];
-    }
-    reduced.push(sum);
-    if (sum > maxVal) maxVal = sum;
-  }
-  return reduced
-    .map((val, idx) => {
-      const x = (idx / Math.max(1, reduced.length - 1)) * width;
-      const y = height - (val / maxVal) * (height - 2);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -88,11 +40,11 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
+  activeTab: _activeTab,
   photo,
+  photoCount,
   recipe,
   computeSource,
-  homeRig,
-  remoteHistogram,
   isRenderingRemote,
   isRenderingRoi,
   statusMessage,
@@ -100,64 +52,40 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
   pan,
   onViewportChange,
   onStageMeasure,
-  faceRegions,
-  selectedFaceIndex,
-  onSelectFace,
-  spotHealActive,
-  spotBrushSize,
-  repairs,
-  onToggleSpotHeal,
-  onChangeSpotBrushSize,
-  onAddRepairStroke,
-  onUndoRepairStroke,
+  onSyncToOthers,
+  onConnectCamera,
   onPickLocalPhoto,
-  onOpenHomeRigSheet,
-  onLoadSamplePortrait,
 }) => {
   const frameRef = useRef<HTMLDivElement | null>(null);
-  const mediaBoxRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<MobileWebglRenderer | null>(null);
+  const rendererCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const loadedImageRef = useRef<HTMLImageElement | null>(null);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
   const dragLastRef = useRef<{ x: number; y: number } | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
-  const activeStrokeRef = useRef<[number, number][]>([]);
-  const draggingSplitRef = useRef(false);
 
   const [imageReadySeq, setImageReadySeq] = useState(0);
   const [holdingBefore, setHoldingBefore] = useState(false);
-  const [splitCompareOpen, setSplitCompareOpen] = useState(false);
-  const [splitRatio, setSplitRatio] = useState(0.5);
-  const [showHistogram, setShowHistogram] = useState(false);
-  const [localHistogram, setLocalHistogram] = useState<MobileHistogramRgb | null>(null);
-  const [showFaceBoxes, setShowFaceBoxes] = useState(true);
-  const [draftPoints, setDraftPoints] = useState<[number, number][]>([]);
 
-  const activeVisualUrl = useMemo(() => {
-    if (!photo) return null;
-    if (computeSource === "home_rig" && photo.remoteAfterUrl) {
-      return holdingBefore
-        ? photo.remoteBeforeUrl || photo.localPreviewUrl || photo.remoteAfterUrl
-        : photo.remoteAfterUrl;
-    }
-    return photo.localPreviewUrl || photo.remoteAfterUrl;
-  }, [photo, computeSource, holdingBefore]);
+  // Show the real studio sample consistently while project has no photos yet
+  const isSampleMode = !photo;
+  const effectivePreviewUrl = photo
+    ? photo.localPreviewUrl || photo.remoteAfterUrl
+    : isSampleMode
+      ? PRESET_SAMPLE_URL
+      : null;
 
   const useDirectRemoteImage =
-    computeSource === "home_rig" && Boolean(photo?.remoteAfterUrl);
+    Boolean(photo) && computeSource === "home_rig" && Boolean(photo?.remoteAfterUrl);
 
-  const splitBeforeUrl = useMemo(() => {
-    if (!photo) return null;
-    if (useDirectRemoteImage) {
-      return photo.remoteBeforeUrl || photo.localPreviewUrl || null;
-    }
-    return photo.localPreviewUrl || null;
-  }, [photo, useDirectRemoteImage]);
-
-  const showSplitOverlay =
-    splitCompareOpen && !spotHealActive && !holdingBefore && Boolean(splitBeforeUrl);
+  const activeRemoteUrl = useMemo(() => {
+    if (!photo || !useDirectRemoteImage) return null;
+    return holdingBefore
+      ? photo.remoteBeforeUrl || photo.localPreviewUrl || photo.remoteAfterUrl
+      : photo.remoteAfterUrl;
+  }, [photo, useDirectRemoteImage, holdingBefore]);
 
   const reportStageMetrics = (mediaW: number, mediaH: number) => {
     const rect = frameRef.current?.getBoundingClientRect();
@@ -166,9 +94,30 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     }
   };
 
+  const bindCanvasRenderer = (canvas: HTMLCanvasElement, img: HTMLImageElement) => {
+    const maxSide = 1440;
+    const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+    const nextW = Math.max(1, Math.round((img.naturalWidth || 960) * scale));
+    const nextH = Math.max(1, Math.round((img.naturalHeight || 1280) * scale));
+    if (canvas.width !== nextW || canvas.height !== nextH) {
+      canvas.width = nextW;
+      canvas.height = nextH;
+    }
+    if (!rendererRef.current || rendererCanvasRef.current !== canvas) {
+      rendererRef.current?.dispose();
+      rendererRef.current = new MobileWebglRenderer(canvas);
+      rendererCanvasRef.current = canvas;
+    }
+    rendererRef.current.setSource(img);
+    reportStageMetrics(canvas.width, canvas.height);
+  };
+
   useEffect(() => {
-    if (useDirectRemoteImage || !photo?.localPreviewUrl) {
+    if (useDirectRemoteImage || !effectivePreviewUrl) {
       loadedImageRef.current = null;
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+      rendererCanvasRef.current = null;
       return;
     }
     let cancelled = false;
@@ -179,28 +128,21 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
       loadedImageRef.current = img;
       const canvas = canvasRef.current;
       if (canvas) {
-        const maxSide = 1440;
-        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
-        canvas.width = Math.max(1, Math.round((img.naturalWidth || 960) * scale));
-        canvas.height = Math.max(1, Math.round((img.naturalHeight || 1280) * scale));
-        if (!rendererRef.current) {
-          rendererRef.current = new MobileWebglRenderer(canvas);
-        }
-        rendererRef.current.setSource(img);
-        reportStageMetrics(canvas.width, canvas.height);
+        bindCanvasRenderer(canvas, img);
       }
       setImageReadySeq((v) => v + 1);
     };
-    img.src = photo.localPreviewUrl;
+    img.src = effectivePreviewUrl;
     return () => {
       cancelled = true;
     };
-  }, [photo?.localPreviewUrl, useDirectRemoteImage]);
+  }, [effectivePreviewUrl, useDirectRemoteImage]);
 
   useEffect(() => {
     return () => {
       rendererRef.current?.dispose();
       rendererRef.current = null;
+      rendererCanvasRef.current = null;
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
       }
@@ -210,11 +152,10 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
   useEffect(() => {
     if (useDirectRemoteImage || !loadedImageRef.current || !canvasRef.current) return;
     const canvas = canvasRef.current;
-    if (!rendererRef.current) {
-      rendererRef.current = new MobileWebglRenderer(canvas);
-      rendererRef.current.setSource(loadedImageRef.current);
+    if (!rendererRef.current || rendererCanvasRef.current !== canvas) {
+      bindCanvasRenderer(canvas, loadedImageRef.current);
     }
-    const neutralRecipe: MobileColorRecipe = holdingBefore
+    const activeRecipe: MobileColorRecipe = holdingBefore
       ? {
           ...recipe,
           exposure: 0,
@@ -241,21 +182,8 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
         }
       : recipe;
 
-    rendererRef.current.render(neutralRecipe);
-    const hist = computeCanvasHistogramRgb(canvas);
-    if (hist) {
-      setLocalHistogram(hist);
-    }
+    rendererRef.current?.render(activeRecipe);
   }, [recipe, holdingBefore, imageReadySeq, useDirectRemoteImage]);
-
-  const clientToNormalizedImagePoint = (clientX: number, clientY: number): [number, number] | null => {
-    const box = mediaBoxRef.current?.getBoundingClientRect();
-    if (!box || box.width <= 0 || box.height <= 0) return null;
-    const u = (clientX - box.left) / box.width;
-    const v = (clientY - box.top) / box.height;
-    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
-    return [Number(clamp(u, 0, 1).toFixed(4)), Number(clamp(v, 0, 1).toFixed(4))];
-  };
 
   const clearLongPress = () => {
     if (longPressTimerRef.current !== null) {
@@ -264,15 +192,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     }
   };
 
-  const updateSplitFromClientX = (clientX: number) => {
-    const box = mediaBoxRef.current?.getBoundingClientRect();
-    if (!box || box.width <= 0) return;
-    const next = clamp((clientX - box.left) / box.width, 0.06, 0.94);
-    setSplitRatio(Number(next.toFixed(4)));
-  };
-
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (draggingSplitRef.current) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
@@ -285,18 +205,9 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
       return;
     }
 
-    if (spotHealActive) {
-      const norm = clientToNormalizedImagePoint(e.clientX, e.clientY);
-      if (norm) {
-        activeStrokeRef.current = [norm];
-        setDraftPoints([norm]);
-      }
-      return;
-    }
-
     if (zoom > 1.05) {
       dragLastRef.current = { x: e.clientX, y: e.clientY };
-    } else if (!showSplitOverlay) {
+    } else if (effectivePreviewUrl) {
       clearLongPress();
       longPressTimerRef.current = window.setTimeout(() => {
         setHoldingBefore(true);
@@ -323,18 +234,6 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
       return;
     }
 
-    if (spotHealActive && activeStrokeRef.current.length > 0) {
-      const norm = clientToNormalizedImagePoint(e.clientX, e.clientY);
-      if (norm && activeStrokeRef.current.length < 180) {
-        const prev = activeStrokeRef.current[activeStrokeRef.current.length - 1];
-        if (Math.hypot(norm[0] - prev[0], norm[1] - prev[1]) >= 0.004) {
-          activeStrokeRef.current.push(norm);
-          setDraftPoints([...activeStrokeRef.current]);
-        }
-      }
-      return;
-    }
-
     if (zoom > 1.05 && dragLastRef.current) {
       const dx = e.clientX - dragLastRef.current.x;
       const dy = e.clientY - dragLastRef.current.y;
@@ -357,22 +256,7 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     if (pointersRef.current.size === 0) {
       dragLastRef.current = null;
     }
-    if (spotHealActive && activeStrokeRef.current.length > 0) {
-      const points = activeStrokeRef.current;
-      activeStrokeRef.current = [];
-      setDraftPoints([]);
-      onAddRepairStroke({
-        kind: "heal",
-        size: spotBrushSize,
-        feather: 0.5,
-        flow: 0.88,
-        points,
-        engine: "auto",
-      });
-    }
   };
-
-  const activeHistogram = useDirectRemoteImage ? remoteHistogram : localHistogram;
 
   const roiOverlayStyle = useMemo<React.CSSProperties | null>(() => {
     if (
@@ -396,409 +280,123 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
     };
   }, [useDirectRemoteImage, holdingBefore, zoom, photo]);
 
-  if (!photo) {
-    return (
-      <section className="pc-stage pc-stage-empty" aria-label="暗房画布">
-        <div className="pc-empty-card">
-          <div className="pc-empty-mark" aria-hidden="true">
-            <Sparkles size={20} />
-          </div>
-          <h1>Portrait Craft 移动修图舱</h1>
-          <p>
-            断网可 60fps 实时调色与离线直开 RAW；出门 5G 通过内置 QUIC 打洞直连家里电脑显卡，全套商业人像精修零云端费。
-          </p>
-
-          <div className="pc-empty-actions">
-            <button type="button" className="pc-btn pc-btn-primary" onClick={onPickLocalPhoto}>
-              <ImagePlus size={18} />
-              <span>打开照片 / 相机 RAW 原片 (.ARW)</span>
+  return (
+    <section className="pc-stage pc-stage-immersive" aria-label="照片预览">
+      {!effectivePreviewUrl ? (
+        <div className="pc-canvas-empty">
+          <div className="pc-canvas-empty-actions">
+            <button type="button" className="pc-btn pc-btn-yellow pc-btn-sm" onClick={onConnectCamera}>
+              <Camera size={14} />
+              <span>连接相机</span>
             </button>
-            <button type="button" className="pc-btn pc-btn-secondary" onClick={onOpenHomeRigSheet}>
-              <Server size={18} />
-              <span>{homeRig.connected ? "浏览家里电脑原片" : "配对家里电脑算力"}</span>
-            </button>
-            <button type="button" className="pc-btn pc-btn-ghost" onClick={onLoadSamplePortrait}>
-              <FolderOpen size={16} />
-              <span>载入内置人像样张体验</span>
+            <button type="button" className="pc-btn pc-btn-secondary pc-btn-sm" onClick={onPickLocalPhoto}>
+              <ImagePlus size={14} />
+              <span>导入照片</span>
             </button>
           </div>
         </div>
-      </section>
-    );
-  }
-
-  const fileBadgeText =
-    photo.isRaw && photo.rawExif ? formatRawExifBadge(photo.rawExif) : photo.name;
-
-  return (
-    <section className="pc-stage pc-stage-immersive" aria-label="暗房预览画布">
-      <div
-        ref={frameRef}
-        className={`pc-canvas-frame ${spotHealActive ? "is-healing" : ""}`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
-        onDoubleClick={() => {
-          if (spotHealActive) return;
-          if (zoom > 1.2) {
-            onViewportChange(1, { x: 0, y: 0 });
-          } else {
-            onViewportChange(2.5, { x: 0, y: 0 });
-          }
-        }}
-      >
+      ) : (
         <div
-          ref={mediaBoxRef}
-          className="pc-media-transform"
-          style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+          ref={frameRef}
+          className="pc-canvas-frame"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onDoubleClick={() => {
+            if (zoom > 1.2) {
+              onViewportChange(1, { x: 0, y: 0 });
+            } else {
+              onViewportChange(2.5, { x: 0, y: 0 });
+            }
           }}
         >
-          {useDirectRemoteImage && activeVisualUrl ? (
-            <img
-              src={activeVisualUrl}
-              alt={photo.name}
-              className="pc-stage-media"
-              draggable={false}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                reportStageMetrics(img.naturalWidth || 1280, img.naturalHeight || 960);
-              }}
-            />
-          ) : (
-            <canvas ref={canvasRef} className="pc-stage-media" />
-          )}
-
-          {roiOverlayStyle && photo.remoteRoiUrl && (
-            <img
-              src={photo.remoteRoiUrl}
-              alt="1:1 局部高清细节"
-              className="pc-roi-patch"
-              style={roiOverlayStyle}
-              draggable={false}
-            />
-          )}
-
-          {showSplitOverlay && splitBeforeUrl && (
-            <>
+          <div
+            className="pc-media-transform"
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+            }}
+          >
+            {useDirectRemoteImage && activeRemoteUrl ? (
               <img
-                src={splitBeforeUrl}
-                alt="原图对比层"
-                className="pc-split-before-img"
-                style={{ clipPath: `inset(0 ${(1 - splitRatio) * 100}% 0 0)` }}
+                src={activeRemoteUrl}
+                alt={photo?.name ?? ""}
+                className="pc-stage-media"
+                draggable={false}
+                onLoad={(e) => {
+                  const img = e.currentTarget;
+                  reportStageMetrics(img.naturalWidth || 1280, img.naturalHeight || 960);
+                }}
+              />
+            ) : (
+              <canvas ref={canvasRef} className="pc-stage-media" />
+            )}
+
+            {roiOverlayStyle && photo?.remoteRoiUrl && (
+              <img
+                src={photo.remoteRoiUrl}
+                alt=""
+                className="pc-roi-patch"
+                style={roiOverlayStyle}
                 draggable={false}
               />
-              <div
-                className="pc-split-divider"
-                style={{ left: `${splitRatio * 100}%` }}
-                role="slider"
-                tabIndex={0}
-                aria-label="原图与精修分屏对比分割线"
-                aria-valuemin={6}
-                aria-valuemax={94}
-                aria-valuenow={Math.round(splitRatio * 100)}
-                onPointerDown={(ev) => {
-                  ev.stopPropagation();
-                  draggingSplitRef.current = true;
-                  ev.currentTarget.setPointerCapture?.(ev.pointerId);
-                  updateSplitFromClientX(ev.clientX);
-                }}
-                onPointerMove={(ev) => {
-                  if (!draggingSplitRef.current) return;
-                  ev.stopPropagation();
-                  updateSplitFromClientX(ev.clientX);
-                }}
-                onPointerUp={(ev) => {
-                  ev.stopPropagation();
-                  draggingSplitRef.current = false;
-                }}
-                onPointerCancel={(ev) => {
-                  ev.stopPropagation();
-                  draggingSplitRef.current = false;
-                }}
-                onKeyDown={(ev) => {
-                  if (ev.key === "ArrowLeft") {
-                    ev.preventDefault();
-                    setSplitRatio((r) => clamp(Number((r - 0.04).toFixed(3)), 0.06, 0.94));
-                  } else if (ev.key === "ArrowRight") {
-                    ev.preventDefault();
-                    setSplitRatio((r) => clamp(Number((r + 0.04).toFixed(3)), 0.06, 0.94));
-                  }
-                }}
-              >
-                <span className="pc-split-tag pc-split-tag-left">原图</span>
-                <span className="pc-split-handle" aria-hidden="true">
-                  <MoveHorizontal size={14} />
-                </span>
-                <span className="pc-split-tag pc-split-tag-right">效果</span>
-              </div>
-            </>
+            )}
+          </div>
+
+          {holdingBefore && (
+            <div className="pc-before-badge">
+              <span>原图</span>
+            </div>
           )}
 
-          {showFaceBoxes &&
-            faceRegions.length > 0 &&
-            !spotHealActive &&
-            !holdingBefore &&
-            faceRegions.map((face) => {
-              const selected = selectedFaceIndex === face.face_index;
-              return (
-                <button
-                  key={face.face_index}
-                  type="button"
-                  className={`pc-face-box ${selected ? "is-selected" : ""}`}
-                  style={{
-                    left: `${face.x * 100}%`,
-                    top: `${face.y * 100}%`,
-                    width: `${face.width * 100}%`,
-                    height: `${face.height * 100}%`,
-                  }}
-                  onPointerDown={(ev) => ev.stopPropagation()}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    onSelectFace(selected ? null : face.face_index);
-                  }}
-                  title={`点击单独精修脸 #${face.face_index + 1}`}
-                >
-                  <span>#{face.face_index + 1}</span>
-                </button>
-              );
-            })}
+          {(isRenderingRemote || isRenderingRoi) && (
+            <div className="pc-rendering-pill">
+              <Loader2 size={13} className="pc-spin" />
+              <span>处理中…</span>
+            </div>
+          )}
 
-          {(spotHealActive || draftPoints.length > 0) && (
-            <div className="pc-heal-overlay" aria-hidden="true">
-              {repairs.map((stroke, idx) => {
-                const pt = stroke.points[0];
-                if (!pt) return null;
-                return (
-                  <span
-                    key={`r_${idx}`}
-                    className="pc-heal-pin"
-                    style={{
-                      left: `${pt[0] * 100}%`,
-                      top: `${pt[1] * 100}%`,
-                    }}
-                  />
-                );
-              })}
-              {draftPoints.map((pt, idx) => (
-                <span
-                  key={`d_${idx}`}
-                  className="pc-heal-pin is-draft"
-                  style={{
-                    left: `${pt[0] * 100}%`,
-                    top: `${pt[1] * 100}%`,
-                  }}
-                />
-              ))}
+          {statusMessage && !isRenderingRemote && !isRenderingRoi && (
+            <div className="pc-stage-toast" role="status">
+              {statusMessage}
             </div>
           )}
         </div>
+      )}
 
-        {/* Top-left floating compute & RAW/histogram HUD */}
-        <div className="pc-stage-corner pc-corner-tl" onPointerDown={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className={`pc-compute-pill ${computeSource === "home_rig" ? "is-remote" : "is-local"}`}
-            onClick={onOpenHomeRigSheet}
-          >
-            {computeSource === "home_rig" ? (
-              <>
-                {homeRig.transportMode === "p2p_hole_punch" ? (
-                  <Zap size={12} />
-                ) : (
-                  <Server size={12} />
-                )}
-                <span>
-                  {homeRig.nodeInfo?.gpu_name ?? "家庭显卡"}
-                  {homeRig.latencyMs ? ` · ${homeRig.latencyMs}ms` : ""}
-                </span>
-              </>
-            ) : (
-              <>
-                {homeRig.connected ? <Cpu size={12} /> : <WifiOff size={12} />}
-                <span>离线暗房</span>
-              </>
-            )}
-          </button>
+      {/* Reference Image 1 Action Row Below Photo: ⑤ "同步到其他" + Hold-Compare Icon */}
+      <div className="pc-stage-action-bar">
+        <button
+          type="button"
+          className="pc-sync-others-btn"
+          disabled={photoCount === 0}
+          onClick={onSyncToOthers}
+        >
+          <CopyCheck size={14} />
+          <span>同步到其他</span>
+        </button>
 
-          <span className="pc-stage-meta-pill" title={photo.remotePath ?? photo.name}>
-            {photo.isRaw && <strong className="pc-raw-inline">RAW</strong>}
-            <span>{fileBadgeText}</span>
-          </span>
+        {isSampleMode && <span className="pc-sample-hint">示例样片</span>}
 
-          {activeHistogram && (
-            <button
-              type="button"
-              className={`pc-tool-pill pc-tool-icon-only ${showHistogram ? "is-on" : ""}`}
-              onClick={() => setShowHistogram((v) => !v)}
-              title={showHistogram ? "收起 RGB 直方图" : "查看 RGB 直方图"}
-              aria-label="切换 RGB 直方图"
-            >
-              <BarChart2 size={13} />
-            </button>
-          )}
-        </div>
-
-        {showHistogram && activeHistogram && (
-          <div
-            className="pc-floating-histogram"
-            aria-label="RGB 直方图"
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            <svg viewBox="0 0 96 30" preserveAspectRatio="none">
-              <rect x="54" y="0" width="26" height="30" fill="rgba(255, 138, 0, 0.14)" />
-              <polyline
-                fill="none"
-                stroke="rgba(248, 113, 113, 0.85)"
-                strokeWidth="1.2"
-                points={buildHistogramPolyline(activeHistogram.r, 96, 30)}
-              />
-              <polyline
-                fill="none"
-                stroke="rgba(74, 222, 128, 0.85)"
-                strokeWidth="1.2"
-                points={buildHistogramPolyline(activeHistogram.g, 96, 30)}
-              />
-              <polyline
-                fill="none"
-                stroke="rgba(96, 165, 250, 0.88)"
-                strokeWidth="1.2"
-                points={buildHistogramPolyline(activeHistogram.b, 96, 30)}
-              />
-            </svg>
-          </div>
-        )}
-
-        {/* Top-right floating precision tool pills */}
-        <div className="pc-stage-tools" onPointerDown={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className={`pc-tool-pill ${zoom >= ROI_ZOOM_THRESHOLD ? "is-on" : ""}`}
-            onClick={() =>
-              zoom > 1.2
-                ? onViewportChange(1, { x: 0, y: 0 })
-                : onViewportChange(2.5, { x: 0, y: 0 })
-            }
-            title="切换 1x 全图 / 2.5x 细节（放大自动拉取电脑 1:1 高清切片）"
-          >
-            {zoom > 1.2 ? <ZoomOut size={13} /> : <ZoomIn size={13} />}
-            <span>{zoom > 1.05 ? `${zoom.toFixed(1)}x` : "2.5x"}</span>
-          </button>
-
-          <button
-            type="button"
-            className={`pc-tool-pill ${spotHealActive ? "is-on" : ""}`}
-            onClick={onToggleSpotHeal}
-            title="开启手指点涂祛痘/消除杂物"
-          >
-            <Eraser size={13} />
-            <span>祛痘{repairs.length > 0 ? `(${repairs.length})` : ""}</span>
-          </button>
-
-          {spotHealActive && (
-            <>
-              <button
-                type="button"
-                className="pc-tool-pill"
-                onClick={() =>
-                  onChangeSpotBrushSize(
-                    spotBrushSize < 0.025 ? 0.035 : spotBrushSize < 0.05 ? 0.065 : 0.018,
-                  )
-                }
-                title="切换笔刷粗细"
-              >
-                <span>
-                  {spotBrushSize < 0.025 ? "细" : spotBrushSize < 0.05 ? "中" : "粗"}
-                </span>
-              </button>
-              {repairs.length > 0 && (
-                <button
-                  type="button"
-                  className="pc-tool-pill"
-                  onClick={onUndoRepairStroke}
-                  title="撤销上一笔祛痘"
-                  aria-label="撤销上一笔祛痘"
-                >
-                  <Undo2 size={13} />
-                </button>
-              )}
-            </>
-          )}
-
-          {faceRegions.length > 0 && (
-            <button
-              type="button"
-              className={`pc-tool-pill ${showFaceBoxes ? "is-on" : ""}`}
-              onClick={() => setShowFaceBoxes((v) => !v)}
-              title="显示/隐藏人脸选框"
-            >
-              <UserCheck size={13} />
-              <span>{selectedFaceIndex !== null ? `脸#${selectedFaceIndex + 1}` : `${faceRegions.length}脸`}</span>
-            </button>
-          )}
-        </div>
-
-        {/* Bottom-left: Split-wipe toggle & 1:1 ROI status */}
-        <div className="pc-stage-corner pc-corner-bl" onPointerDown={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className={`pc-tool-pill ${splitCompareOpen ? "is-on" : ""}`}
-            disabled={!splitBeforeUrl || spotHealActive}
-            onClick={() => setSplitCompareOpen((v) => !v)}
-            title="开启/关闭左右拉线分屏对比原图"
-          >
-            <MoveHorizontal size={13} />
-            <span>分屏</span>
-          </button>
-
-          {roiOverlayStyle && (
-            <span className="pc-roi-pill">1:1 原像素</span>
-          )}
-        </div>
-
-        {/* Bottom-right: Dedicated PixCake-style hold-to-compare original button */}
-        <div className="pc-stage-corner pc-corner-br" onPointerDown={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            className={`pc-compare-hold-btn ${holdingBefore ? "is-holding" : ""}`}
-            aria-label="按住对比原图"
-            title="按住随时查看原图（2.5x 放大时同样可用）"
-            onPointerDown={(ev) => {
-              ev.stopPropagation();
-              setHoldingBefore(true);
-            }}
-            onPointerUp={(ev) => {
-              ev.stopPropagation();
-              setHoldingBefore(false);
-            }}
-            onPointerLeave={() => setHoldingBefore(false)}
-            onPointerCancel={() => setHoldingBefore(false)}
-          >
-            <Eye size={14} />
-            <span>对比</span>
-          </button>
-        </div>
-
-        {holdingBefore && (
-          <div className="pc-before-badge">
-            <Eye size={13} />
-            <span>原图</span>
-          </div>
-        )}
-
-        {(isRenderingRemote || isRenderingRoi) && (
-          <div className="pc-rendering-pill">
-            <Loader2 size={13} className="pc-spin" />
-            <span>{isRenderingRoi ? "拉取 1:1 局部原像素…" : "电脑显卡精修中…"}</span>
-          </div>
-        )}
-
-        {statusMessage && !isRenderingRemote && !isRenderingRoi && (
-          <div className="pc-stage-toast" role="status">
-            {statusMessage}
-          </div>
-        )}
+        <button
+          type="button"
+          className={`pc-compare-icon-btn ${holdingBefore ? "is-holding" : ""}`}
+          disabled={!effectivePreviewUrl}
+          aria-label="按住对比原图"
+          title="按住对比原图"
+          onPointerDown={(ev) => {
+            ev.stopPropagation();
+            setHoldingBefore(true);
+          }}
+          onPointerUp={(ev) => {
+            ev.stopPropagation();
+            setHoldingBefore(false);
+          }}
+          onPointerLeave={() => setHoldingBefore(false)}
+          onPointerCancel={() => setHoldingBefore(false)}
+        >
+          <Columns2 size={15} />
+        </button>
       </div>
     </section>
   );

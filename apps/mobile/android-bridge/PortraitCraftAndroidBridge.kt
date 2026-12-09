@@ -5,29 +5,35 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.WindowManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.content.FileProvider
 import org.json.JSONObject
-import java.io.BufferedReader
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.io.InputStreamReader
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Native Android bridge exposed to WebView as `window.__PORTRAIT_CRAFT_ANDROID__`:
- * 1. Controls the native Sony PTP ("PC Remote") USB driver (Live View + shutter + auto RAW capture)
- *    and serves raw JPEG live frames / full RAW captures over a localhost loopback HTTP server
- *    so multi-megabyte .ARW files never cross the WebView JS string IPC boundary.
- * 2. Performs in-app signed APK downloads with live progress and launches the system package
+ * 1. Controls the native USB OTG PTP camera driver (Sony PC Remote Live View + shutter + auto RAW capture,
+ *    plus standard PTP auto-capture for Canon/Nikon/Fujifilm/etc.) and serves live JPEG frames / full RAW
+ *    captures over a Keep-Alive pooled localhost loopback HTTP server.
+ * 2. Controls screen wake lock (`FLAG_KEEP_SCREEN_ON`) during active tethering / live monitoring.
+ * 3. Performs in-app signed APK downloads with live progress and launches the system package
  *    installer via Tauri's existing `${packageName}.fileprovider` FileProvider.
  */
 class PortraitCraftAndroidBridge(private val activity: Activity) {
@@ -35,6 +41,12 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     private val sonyDriver = SonyPtpUsbDriver(activity)
     private val updateDir = File(activity.cacheDir, "updates").apply { mkdirs() }
     private val httpRunning = AtomicBoolean(false)
+    private val workerIdCounter = AtomicInteger(1)
+    private val httpExecutor: ExecutorService = Executors.newCachedThreadPool { r ->
+        Thread(r, "PC-Loopback-Worker-${workerIdCounter.getAndIncrement()}").apply {
+            isDaemon = true
+        }
+    }
     private var serverSocket: ServerSocket? = null
     private var httpThread: Thread? = null
 
@@ -68,12 +80,25 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         serverSocket = null
         httpThread?.interrupt()
         httpThread = null
+        try {
+            httpExecutor.shutdownNow()
+        } catch (_: Exception) {
+        }
+        try {
+            activity.runOnUiThread {
+                try {
+                    activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
         sonyDriver.shutdown()
     }
 
     private fun startLoopbackHttpServer() {
         try {
-            val ss = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+            val ss = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
             serverSocket = ss
             localHttpPort = ss.localPort
             httpRunning.set(true)
@@ -85,7 +110,14 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                         } catch (_: Exception) {
                             break
                         }
-                        Thread { handleHttpClient(client) }.apply { isDaemon = true }.start()
+                        try {
+                            httpExecutor.execute { handleHttpClient(client) }
+                        } catch (_: Exception) {
+                            try {
+                                client.close()
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
                 },
                 "PC-Android-LoopbackHTTP",
@@ -97,93 +129,148 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
         }
     }
 
+    private fun readHttpLine(input: BufferedInputStream): String? {
+        val sb = StringBuilder(128)
+        var gotAny = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (gotAny) sb.toString() else null
+            }
+            gotAny = true
+            if (b == '\n'.code) {
+                break
+            }
+            if (b != '\r'.code) {
+                sb.append(b.toChar())
+            }
+            if (sb.length > 8192) {
+                return null
+            }
+        }
+        return sb.toString()
+    }
+
     private fun handleHttpClient(socket: Socket) {
         socket.use { sock ->
             try {
-                sock.soTimeout = 5000
-                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
-                val requestLine = reader.readLine() ?: return
-                // Drain remaining request headers cleanly.
-                while (true) {
-                    val line = reader.readLine()
-                    if (line.isNullOrEmpty()) break
-                }
+                sock.tcpNoDelay = true
+                sock.soTimeout = 15000
+                val input = BufferedInputStream(sock.getInputStream(), 8192)
+                val out = BufferedOutputStream(sock.getOutputStream(), 65536)
 
-                val parts = requestLine.split(' ')
-                if (parts.size < 2) return
-                val method = parts[0].uppercase(Locale.US)
-                val pathOnly = parts[1].substringBefore('?')
-                val out = sock.getOutputStream()
+                // Reuse the same TCP connection across up to 500 Keep-Alive requests (30fps live frames
+                // without socket/TIME_WAIT churn or per-frame thread creation).
+                for (reqIdx in 0 until 500) {
+                    if (!httpRunning.get()) break
+                    val requestLine = readHttpLine(input) ?: break
+                    if (requestLine.isEmpty()) continue
 
-                if (method == "OPTIONS") {
-                    writeHttpEmpty(out, 204, "No Content")
-                    return
-                }
+                    var clientWantsClose = false
+                    while (true) {
+                        val line = readHttpLine(input) ?: return
+                        if (line.isEmpty()) break
+                        val colon = line.indexOf(':')
+                        if (colon > 0) {
+                            val name = line.substring(0, colon).trim().lowercase(Locale.US)
+                            if (name == "connection") {
+                                val v = line.substring(colon + 1).trim().lowercase(Locale.US)
+                                if (v.contains("close")) clientWantsClose = true
+                            }
+                        }
+                    }
 
-                if (method == "GET" && pathOnly == "/sony/live.jpg") {
-                    val frame = sonyDriver.getLatestLiveJpeg()
-                    if (frame == null || frame.isEmpty()) {
-                        writeHttpEmpty(out, 204, "No Content")
-                    } else {
+                    val parts = requestLine.split(' ')
+                    if (parts.size < 2) break
+                    val method = parts[0].uppercase(Locale.US)
+                    val pathOnly = parts[1].substringBefore('?')
+                    val keepAlive = !clientWantsClose && httpRunning.get()
+
+                    if (method == "OPTIONS") {
+                        writeHttpEmpty(out, 204, "No Content", keepAlive)
+                        if (!keepAlive) break
+                        continue
+                    }
+
+                    if (method == "GET" && pathOnly == "/sony/live.jpg") {
+                        val frame = sonyDriver.getLatestLiveJpeg()
+                        if (frame == null || frame.isEmpty()) {
+                            writeHttpEmpty(out, 204, "No Content", keepAlive)
+                        } else {
+                            val seq = sonyDriver.getFrameSeq()
+                            val header = buildString {
+                                append("HTTP/1.1 200 OK\r\n")
+                                append("Access-Control-Allow-Origin: *\r\n")
+                                append("Access-Control-Allow-Private-Network: true\r\n")
+                                append("Access-Control-Expose-Headers: X-Frame-Seq\r\n")
+                                append("Cache-Control: no-store, no-cache\r\n")
+                                append("X-Frame-Seq: $seq\r\n")
+                                append("Content-Type: image/jpeg\r\n")
+                                append("Content-Length: ${frame.size}\r\n")
+                                append("Connection: ${if (keepAlive) "keep-alive" else "close"}\r\n\r\n")
+                            }
+                            out.write(header.toByteArray(Charsets.US_ASCII))
+                            out.write(frame)
+                            out.flush()
+                        }
+                        if (!keepAlive) break
+                        continue
+                    }
+
+                    if (method == "GET" && pathOnly.startsWith("/sony/capture/")) {
+                        sock.soTimeout = 30000
+                        val captureId = pathOnly.removePrefix("/sony/capture/").trim()
+                        val cap = sonyDriver.getCaptureFile(captureId)
+                        if (cap == null || !cap.file.exists()) {
+                            writeHttpEmpty(out, 404, "Not Found", keepAlive)
+                            if (!keepAlive) break
+                            continue
+                        }
+                        val mime = if (cap.isRaw) "application/octet-stream" else "image/jpeg"
+                        val fileLen = cap.file.length()
                         val header = buildString {
                             append("HTTP/1.1 200 OK\r\n")
                             append("Access-Control-Allow-Origin: *\r\n")
-                            append("Cache-Control: no-store, no-cache\r\n")
-                            append("Content-Type: image/jpeg\r\n")
-                            append("Content-Length: ${frame.size}\r\n")
+                            append("Access-Control-Allow-Private-Network: true\r\n")
+                            append("Cache-Control: no-store\r\n")
+                            append("Content-Type: $mime\r\n")
+                            append("Content-Length: $fileLen\r\n")
                             append("Connection: close\r\n\r\n")
                         }
                         out.write(header.toByteArray(Charsets.US_ASCII))
-                        out.write(frame)
-                        out.flush()
-                    }
-                    return
-                }
-
-                if (method == "GET" && pathOnly.startsWith("/sony/capture/")) {
-                    val captureId = pathOnly.removePrefix("/sony/capture/").trim()
-                    val cap = sonyDriver.getCaptureFile(captureId)
-                    if (cap == null || !cap.file.exists()) {
-                        writeHttpEmpty(out, 404, "Not Found")
-                        return
-                    }
-                    val mime = if (cap.isRaw) "application/octet-stream" else "image/jpeg"
-                    val header = buildString {
-                        append("HTTP/1.1 200 OK\r\n")
-                        append("Access-Control-Allow-Origin: *\r\n")
-                        append("Cache-Control: no-store\r\n")
-                        append("Content-Type: $mime\r\n")
-                        append("Content-Length: ${cap.file.length()}\r\n")
-                        append("Connection: close\r\n\r\n")
-                    }
-                    out.write(header.toByteArray(Charsets.US_ASCII))
-                    FileInputStream(cap.file).use { fis ->
-                        val buf = ByteArray(65536)
-                        while (true) {
-                            val n = fis.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
+                        FileInputStream(cap.file).use { fis ->
+                            val buf = ByteArray(65536)
+                            var remaining = fileLen
+                            while (remaining > 0L) {
+                                val n = fis.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                remaining -= n.toLong()
+                            }
                         }
+                        out.flush()
+                        break
                     }
-                    out.flush()
-                    return
-                }
 
-                writeHttpEmpty(out, 404, "Not Found")
+                    writeHttpEmpty(out, 404, "Not Found", keepAlive)
+                    if (!keepAlive) break
+                }
             } catch (_: Exception) {
-                // Client closed early or transient read failure.
+                // Client closed idle Keep-Alive socket or transient read failure.
             }
         }
     }
 
-    private fun writeHttpEmpty(out: java.io.OutputStream, status: Int, reason: String) {
+    private fun writeHttpEmpty(out: OutputStream, status: Int, reason: String, keepAlive: Boolean) {
         val header = buildString {
             append("HTTP/1.1 $status $reason\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
             append("Access-Control-Allow-Methods: GET, OPTIONS\r\n")
+            append("Access-Control-Allow-Headers: *\r\n")
+            append("Access-Control-Allow-Private-Network: true\r\n")
             append("Cache-Control: no-store\r\n")
             append("Content-Length: 0\r\n")
-            append("Connection: close\r\n\r\n")
+            append("Connection: ${if (keepAlive) "keep-alive" else "close"}\r\n\r\n")
         }
         out.write(header.toByteArray(Charsets.US_ASCII))
         out.flush()
@@ -192,9 +279,9 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @Suppress("DEPRECATION")
     private fun getAppVersionName(): String {
         return try {
-            activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "0.2.0"
+            activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "0.2.1"
         } catch (_: Exception) {
-            "0.2.0"
+            "0.2.1"
         }
     }
 
@@ -209,7 +296,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @JavascriptInterface
     fun getBridgeInfo(): String {
         return JSONObject().apply {
-            put("bridgeVersion", 1)
+            put("bridgeVersion", 2)
             put("localHttpPort", localHttpPort)
             put("appVersionName", getAppVersionName())
             put("canInstallPackages", canInstallPackages())
@@ -222,13 +309,56 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     }
 
     @JavascriptInterface
+    fun getLiveFrameSeq(): String {
+        return sonyDriver.getFrameSeq().toString()
+    }
+
+    @JavascriptInterface
     fun connectUsbCamera(): String {
-        return sonyDriver.connectUsbCamera().toString()
+        return sonyDriver.connectUsbCamera(forceReconnect = false).toString()
+    }
+
+    @JavascriptInterface
+    fun reconnectUsbCamera(): String {
+        return sonyDriver.connectUsbCamera(forceReconnect = true).toString()
     }
 
     @JavascriptInterface
     fun disconnectUsbCamera(): String {
         return sonyDriver.disconnectUsbCamera().toString()
+    }
+
+    @JavascriptInterface
+    fun setLiveViewEnabled(enabled: Boolean): String {
+        return sonyDriver.setLiveViewEnabled(enabled).toString()
+    }
+
+    @JavascriptInterface
+    fun setCaptureFormatFilter(mode: String): String {
+        return sonyDriver.setCaptureFormatFilter(mode).toString()
+    }
+
+    @JavascriptInterface
+    fun setKeepScreenOn(enabled: Boolean): String {
+        val out = JSONObject()
+        return try {
+            activity.runOnUiThread {
+                try {
+                    if (enabled) {
+                        activity.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            out.put("ok", true)
+            out.toString()
+        } catch (ex: Exception) {
+            out.put("ok", false)
+            out.put("error", ex.message ?: "设置屏幕常亮失败")
+            out.toString()
+        }
     }
 
     @JavascriptInterface

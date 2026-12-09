@@ -29,6 +29,24 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+/** Generate default project name from creation date (YYYY-MM-DD), deduplicating same-day names. */
+export function formatDateProjectName(
+  now: Date = new Date(),
+  existingNames: readonly string[] = [],
+): string {
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  const base = `${year}-${month}-${day}`;
+  const used = new Set(existingNames.map((n) => n.trim()));
+  if (!used.has(base)) return base;
+  let seq = 2;
+  while (used.has(`${base} (${seq})`)) {
+    seq += 1;
+  }
+  return `${base} (${seq})`;
+}
+
 export class MobileProjectStore {
   private readonly memoryProjects = new Map<string, MobileProject>();
   private readonly memoryPhotos = new Map<string, MobileProjectPhotoRecord>();
@@ -114,10 +132,19 @@ export class MobileProjectStore {
     autoPresetId: string | null = null,
     watchFolderHint = "",
   ): Promise<MobileProject> {
-    const now = new Date().toISOString();
+    const nowDate = new Date();
+    const now = nowDate.toISOString();
+    let finalName = name.trim();
+    if (!finalName) {
+      const existing = await this.listProjects();
+      finalName = formatDateProjectName(
+        nowDate,
+        existing.map((p) => p.name),
+      );
+    }
     const project: MobileProject = {
       id: makeId("proj"),
-      name: name.trim() || "未命名拍摄项目",
+      name: finalName,
       createdAt: now,
       updatedAt: now,
       autoPresetId,
@@ -142,7 +169,7 @@ export class MobileProjectStore {
   }> {
     let all = await this.listProjects();
     if (all.length === 0) {
-      const created = await this.createProject("默认拍摄项目");
+      const created = await this.createProject(formatDateProjectName());
       return { active: created, all: [created] };
     }
     const savedId = this.getSavedActiveProjectId();

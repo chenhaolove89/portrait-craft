@@ -17,7 +17,15 @@ import {
 import {
   buildSonyCaptureFileUrl,
   buildSonyLiveFrameUrl,
+  connectSonyUsbCamera,
+  DEFAULT_SONY_USB_STATUS,
+  drainPendingSonyCapturesInOrder,
   getSonyUsbStatus,
+  matchesImportFormat,
+  setAndroidKeepScreenOn,
+  setSonyCaptureFormatFilter,
+  setSonyLiveViewEnabled,
+  type SonyPendingCaptureItem,
 } from "./sonyUsbCamera";
 import { MobileBottomControls } from "../components/MobileBottomControls";
 import { computeSliderFillGeometry } from "../components/PixCakeTickSlider";
@@ -38,7 +46,7 @@ import {
   isP2pPairingCode,
   parseP2pPairingCode,
 } from "./p2pTunnelClient";
-import { MobileProjectStore } from "./mobileProjectStore";
+import { formatDateProjectName, MobileProjectStore } from "./mobileProjectStore";
 import {
   decodeRawBufferLocally,
   formatRawExifBadge,
@@ -55,13 +63,14 @@ import {
   MobileWebglRenderer,
   relativeTempToKelvin,
 } from "./mobileWebgl";
-import { parseLightroomXmp } from "./xmpMobile";
+import { MOBILE_BUILTIN_PRESETS, parseLightroomXmp } from "./xmpMobile";
 import {
   computeAdaptivePreviewMaxEdge,
   computeNormalizedRoiCropRect,
 } from "./viewportAdaptive";
 import {
   createDefaultColorRecipe,
+  createDefaultMonitorAssist,
   createDefaultPortraitStrengths,
   createDefaultReshapeStrengths,
   createDefaultSceneAiSettings,
@@ -718,43 +727,73 @@ describe("PixCake-style precision tick slider & bottom console UI", () => {
     expect(unipolar.isModified).toBe(true);
   });
 
-  it("renders single precision tick slider, feature icon strip, and modified dot in light tab", () => {
-    const recipe = createDefaultColorRecipe();
-    recipe.exposure = 0.65;
-    const html = renderToStaticMarkup(
+  it("renders PixCake-style 3-tab bottom console (联机 / 预设 / 修图), tether settings, and date-based default project names", () => {
+    const fixedDate = new Date(2026, 11, 9); // 2026-12-09
+    expect(formatDateProjectName(fixedDate, [])).toBe("2026-12-09");
+    expect(formatDateProjectName(fixedDate, ["2026-12-09"])).toBe("2026-12-09 (2)");
+    expect(formatDateProjectName(fixedDate, ["2026-12-09", "2026-12-09 (2)"])).toBe("2026-12-09 (3)");
+
+    const baseProps = {
+      onTabChange: () => {},
+      drawerCollapsed: false,
+      onToggleDrawerCollapsed: () => {},
+      onBackFromBar: () => {},
+      presets: MOBILE_BUILTIN_PRESETS,
+      activePresetId: "golden_film",
+      previewThumbUrl: "/assets/sample-portrait.jpg",
+      onApplyPreset: () => {},
+      onClearPreset: () => {},
+      onImportXmpClick: () => {},
+      sonyUsbStatus: DEFAULT_SONY_USB_STATUS,
+      liveMonitorOpen: false,
+      assist: createDefaultMonitorAssist(),
+      onToggleAssist: () => {},
+      onToggleLiveMonitor: () => {},
+      onConnectSonyUsb: () => {},
+      onTriggerShutter: () => {},
+      nextPhotoEffect: "sync_previous" as const,
+      onCycleNextPhotoEffect: () => {},
+      followLatestPhoto: true,
+      onToggleFollowLatestPhoto: () => {},
+      importFormat: "raw_and_jpeg" as const,
+      onCycleImportFormat: () => {},
+    };
+
+    const tetherHtml = renderToStaticMarkup(
       React.createElement(MobileBottomControls, {
-        activeTab: "light",
-        onTabChange: () => {},
-        presets: [],
-        activePresetId: null,
-        onApplyPreset: () => {},
-        onClearPreset: () => {},
-        onImportXmpClick: () => {},
-        recipe,
-        onChangeRecipe: () => {},
-        strengths: createDefaultPortraitStrengths(),
-        onChangeStrength: () => {},
-        reshape: createDefaultReshapeStrengths(),
-        onChangeReshape: () => {},
-        sceneAi: createDefaultSceneAiSettings(),
-        onChangeSceneAi: () => {},
-        onResetSection: () => {},
-        faceRegions: [],
-        selectedFaceIndex: null,
-        onSelectFace: () => {},
-        onClearSelectedFaceOverrides: () => {},
-        onPickColorMatchRef: () => {},
-        isUploadingRef: false,
-        computeSource: "offline_local",
-        homeRigConnected: false,
-        onRequestHomeRigMode: () => {},
+        ...baseProps,
+        activeTab: "tether",
       }),
     );
-    expect(html).toContain("pc-tick-slider");
-    expect(html).toContain("+0.65 EV");
-    expect(html).toContain("pc-feature-strip");
-    expect(html).toContain("pc-mod-dot");
-    expect(html).toContain("重置光影");
+    expect(tetherHtml).toContain("联机");
+    expect(tetherHtml).toContain("预设");
+    expect(tetherHtml).toContain("修图");
+    expect(tetherHtml).toContain("下一张照片的效果");
+    expect(tetherHtml).toContain("同步上一张照片的效果");
+    expect(tetherHtml).toContain("预览设置");
+    expect(tetherHtml).toContain("定位到最新的照片");
+    expect(tetherHtml).toContain("导入照片的格式");
+    expect(tetherHtml).toContain("RAW + JPEG");
+    expect(tetherHtml).not.toContain("60fps");
+
+    const presetHtml = renderToStaticMarkup(
+      React.createElement(MobileBottomControls, {
+        ...baseProps,
+        activeTab: "presets",
+      }),
+    );
+    expect(presetHtml).toContain("暖阳胶片");
+    expect(presetHtml).toContain("导入 XMP");
+    expect(presetHtml).not.toContain("60fps");
+
+    const retouchHtml = renderToStaticMarkup(
+      React.createElement(MobileBottomControls, {
+        ...baseProps,
+        activeTab: "retouch",
+        activePresetId: null,
+      }),
+    );
+    expect(retouchHtml).toContain("修图功能即将上线");
   });
 });
 
@@ -780,10 +819,19 @@ describe("Android project manifest & gradle patcher", () => {
     expect(once).toContain('android:name="android.permission.REQUEST_INSTALL_PACKAGES"');
     expect(once).toContain('android:name="android.hardware.usb.host"');
     expect(once).toContain('android:usesCleartextTraffic="true"');
+    expect(once).toContain('android:launchMode="singleTask"');
     expect(once).toContain('android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"');
     expect(once).toContain('android:resource="@xml/usb_device_filter"');
     expect(once).not.toContain('${usesCleartextTraffic}');
     expect(once.match(/android\.permission\.INTERNET/g)?.length).toBe(1);
+
+    const standardLaunchManifest = sampleManifest.replace(
+      '<activity android:name=".MainActivity">',
+      '<activity android:name=".MainActivity" android:launchMode="standard">',
+    );
+    const patchedStandard = patchAndroidManifestXml(standardLaunchManifest);
+    expect(patchedStandard).toContain('android:launchMode="singleTask"');
+    expect(patchedStandard).not.toContain('android:launchMode="standard"');
 
     const sampleGradle = `buildTypes {
       getByName("release") {
@@ -802,6 +850,7 @@ describe("Android project manifest & gradle patcher", () => {
     expect(mainKt).toContain("private fun ensureBridge()");
     expect(mainKt).toContain("override fun onWebViewCreate(webView: WebView)");
     expect(mainKt).toContain("ensureBridge().attachWebView(webView)");
+    expect(mainKt).toContain("setIntent(intent)");
 
     expect(rewriteKotlinPackage("package foo.bar\nclass X {}", "dev.portraitcraft.mobile")).toContain(
       "package dev.portraitcraft.mobile",
@@ -863,19 +912,221 @@ describe("Android project manifest & gradle patcher", () => {
     );
     expect(getSonyUsbStatus().state).toBe("idle");
   });
+
+  it("drains OTG burst captures strictly in order, skips filtered formats before HTTP fetch, and only acks after ingest", async () => {
+    expect(matchesImportFormat(true, "raw_and_jpeg")).toBe(true);
+    expect(matchesImportFormat(true, "jpeg_only")).toBe(false);
+    expect(matchesImportFormat(false, "raw_only")).toBe(false);
+
+    const pending: SonyPendingCaptureItem[] = [
+      { captureId: "c1", filename: "DSC0001.ARW", sizeBytes: 24_000_000, isRaw: true, createdAtMs: 100 },
+      { captureId: "c2", filename: "DSC0001.JPG", sizeBytes: 4_000_000, isRaw: false, createdAtMs: 101 },
+      { captureId: "c3", filename: "DSC0002.JPG", sizeBytes: 4_200_000, isRaw: false, createdAtMs: 102 },
+    ];
+
+    // 1. Format filtering ("jpeg_only"): skips RAW without fetching over HTTP, acks it, imports only JPEGs in order.
+    const fetchedIds: string[] = [];
+    const ingestedOrder: string[] = [];
+    const ackedIds: string[] = [];
+    const retries = new Map<string, number>();
+
+    const res1 = await drainPendingSonyCapturesInOrder({
+      port: 45123,
+      pendingCaptures: pending,
+      importFormat: "jpeg_only",
+      retryCounts: retries,
+      fetchFile: async (_port, item) => {
+        fetchedIds.push(item.captureId);
+        // Simulate slower first JPEG so concurrent code would reorder, whereas sequential preserves order.
+        if (item.captureId === "c2") {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        return new File([new Uint8Array([0xff, 0xd8])], item.filename, { type: "image/jpeg" });
+      },
+      onIngestFile: async (file) => {
+        ingestedOrder.push(file.name);
+        return true;
+      },
+      onAck: (id) => {
+        ackedIds.push(id);
+        return true;
+      },
+    });
+
+    expect(fetchedIds).toEqual(["c2", "c3"]);
+    expect(ingestedOrder).toEqual(["DSC0001.JPG", "DSC0002.JPG"]);
+    expect(ackedIds).toEqual(["c1", "c2", "c3"]);
+    expect(res1).toEqual({ importedCount: 2, skippedCount: 1, failedCount: 0 });
+
+    // 2. Crash-safety: when ingestion throws transiently, capture must NOT be acked/deleted until retry succeeds.
+    const retryAcked: string[] = [];
+    const retryMap = new Map<string, number>();
+    let failOnce = true;
+
+    const firstTry = await drainPendingSonyCapturesInOrder({
+      port: 45123,
+      pendingCaptures: [pending[0]],
+      importFormat: "raw_and_jpeg",
+      retryCounts: retryMap,
+      fetchFile: async (_port, item) =>
+        new File([new Uint8Array([1, 2, 3])], item.filename, { type: "application/octet-stream" }),
+      onIngestFile: async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient decode failure");
+        }
+        return true;
+      },
+      onAck: (id) => {
+        retryAcked.push(id);
+        return true;
+      },
+    });
+    expect(firstTry.failedCount).toBe(1);
+    expect(retryAcked).toEqual([]);
+
+    const secondTry = await drainPendingSonyCapturesInOrder({
+      port: 45123,
+      pendingCaptures: [pending[0]],
+      importFormat: "raw_and_jpeg",
+      retryCounts: retryMap,
+      fetchFile: async (_port, item) =>
+        new File([new Uint8Array([1, 2, 3])], item.filename, { type: "application/octet-stream" }),
+      onIngestFile: async () => true,
+      onAck: (id) => {
+        retryAcked.push(id);
+        return true;
+      },
+    });
+    expect(secondTry.importedCount).toBe(1);
+    expect(retryAcked).toEqual(["c1"]);
+  });
+
+  it("bridges liveView toggle, format filter, keepScreenOn, force reconnect, and generic PTP tether status UI", () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const calls: string[] = [];
+    const mockBridge = {
+      getBridgeInfo: () => JSON.stringify({ bridgeVersion: 2, localHttpPort: 41234, appVersionName: "0.2.1", canInstallPackages: true }),
+      getUsbStatus: () =>
+        JSON.stringify({
+          state: "connected",
+          protocolMode: "generic_ptp",
+          supportsLiveView: false,
+          liveViewEnabled: false,
+          captureFormatFilter: "jpeg_only",
+          model: "Canon EOS R6",
+          vendorId: 1193,
+          productId: 13000,
+          isSony: false,
+          hasPermission: true,
+          pcRemoteActive: true,
+          liveViewReady: false,
+          fps: 0,
+          frameSeq: 0,
+          hintMessage: "已连接 Canon EOS R6（OTG 拍一张传一张模式）",
+          lastError: "",
+          pendingCaptures: [],
+        }),
+      connectUsbCamera: () => {
+        calls.push("connect");
+        return mockBridge.getUsbStatus();
+      },
+      reconnectUsbCamera: () => {
+        calls.push("reconnect");
+        return mockBridge.getUsbStatus();
+      },
+      disconnectUsbCamera: () => JSON.stringify(DEFAULT_SONY_USB_STATUS),
+      setLiveViewEnabled: (enabled: boolean) => {
+        calls.push(`lv:${enabled}`);
+        return mockBridge.getUsbStatus();
+      },
+      setCaptureFormatFilter: (mode: string) => {
+        calls.push(`fmt:${mode}`);
+        return mockBridge.getUsbStatus();
+      },
+      setKeepScreenOn: (enabled: boolean) => {
+        calls.push(`wake:${enabled}`);
+        return JSON.stringify({ ok: true });
+      },
+      triggerCameraShutter: () => JSON.stringify({ ok: true }),
+      ackCapture: () => JSON.stringify({ ok: true }),
+      startApkUpdateDownload: () => "{}",
+      getApkUpdateStatus: () => "{}",
+      installDownloadedApk: () => "{}",
+      openExternalBrowser: () => "{}",
+    };
+
+    (globalThis as { window?: unknown }).window = {
+      __PORTRAIT_CRAFT_ANDROID__: mockBridge,
+    };
+
+    try {
+      const st = connectSonyUsbCamera(false);
+      expect(st.protocolMode).toBe("generic_ptp");
+      expect(st.supportsLiveView).toBe(false);
+      expect(st.pcRemoteActive).toBe(true);
+
+      connectSonyUsbCamera(true);
+      setSonyLiveViewEnabled(true);
+      setSonyCaptureFormatFilter("jpeg_only");
+      expect(setAndroidKeepScreenOn(true)).toBe(true);
+      expect(calls).toEqual(["connect", "reconnect", "lv:true", "fmt:jpeg_only", "wake:true"]);
+
+      const genericTetherHtml = renderToStaticMarkup(
+        React.createElement(MobileBottomControls, {
+          activeTab: "tether",
+          onTabChange: () => {},
+          drawerCollapsed: false,
+          onToggleDrawerCollapsed: () => {},
+          onBackFromBar: () => {},
+          presets: MOBILE_BUILTIN_PRESETS,
+          activePresetId: null,
+          previewThumbUrl: "/assets/sample-portrait.jpg",
+          onApplyPreset: () => {},
+          onClearPreset: () => {},
+          onImportXmpClick: () => {},
+          sonyUsbStatus: st,
+          liveMonitorOpen: false,
+          assist: createDefaultMonitorAssist(),
+          onToggleAssist: () => {},
+          onToggleLiveMonitor: () => {},
+          onConnectSonyUsb: () => {},
+          onTriggerShutter: () => {},
+          nextPhotoEffect: "sync_previous",
+          onCycleNextPhotoEffect: () => {},
+          followLatestPhoto: true,
+          onToggleFollowLatestPhoto: () => {},
+          importFormat: "jpeg_only",
+          onCycleImportFormat: () => {},
+        }),
+      );
+      expect(genericTetherHtml).toContain("Canon EOS R6");
+      expect(genericTetherHtml).toContain("拍一张传一张");
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+  });
 });
 
 describe("Portrait Craft Mobile SSR UI smoke test", () => {
-  it("renders the darkroom shell, project switcher, camera monitor button, and 4 bottom touch tabs", () => {
+  it("opens on minimalist Projects Home with today's date, dual hero cards, preset showcase, and zero verbose copy", () => {
+    const todayName = formatDateProjectName(new Date(), []);
     const html = renderToStaticMarkup(React.createElement(App));
-    expect(html).toContain("默认拍摄项目");
-    expect(html).toContain("相机取景");
-    expect(html).toContain("RAW 原片");
-    expect(html).toContain("配对家里电脑算力");
-    expect(html).toContain("预设");
-    expect(html).toContain("光影");
-    expect(html).toContain("色彩");
-    expect(html).toContain("美颜");
-    expect(html).toContain("美型·光效");
+    expect(html).toContain("创建项目");
+    expect(html).toContain("联机拍摄");
+    expect(html).toContain("最近项目");
+    expect(html).toContain("风格预设");
+    expect(html).toContain("首页");
+    expect(html).toContain("项目");
+    expect(html).toContain("联机");
+    expect(html).toContain(todayName);
+    expect(html).not.toContain("60fps");
+    expect(html).not.toContain("WebGL2");
+    expect(html).not.toContain("离线暗房");
+    expect(html).not.toContain("pc-topbar");
   });
 });

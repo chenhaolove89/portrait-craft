@@ -14,7 +14,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     name: "原片净透",
     badge: "基础",
     description: "保留真实肤色纹理与自然光影，适合日常人像与家庭纪实。",
-    accent: "#94a3b8",
+    accent: "#c8beb0",
     backendPreset: "natural_family",
     color: {
       exposure: 0.08,
@@ -35,7 +35,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     name: "日系清透",
     badge: "人像",
     description: "高调通透影调，青蓝清爽背景与通透奶油肤色。",
-    accent: "#38bdf8",
+    accent: "#9ab4c4",
     backendPreset: "cool_glow_portrait",
     color: {
       exposure: 0.28,
@@ -67,7 +67,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     name: "电影冷青",
     badge: "风格",
     description: "暗部冷青分离、高光暖金微润，突出主体立体氛围。",
-    accent: "#06b6d4",
+    accent: "#6e98a6",
     backendPreset: "vivid_portrait",
     color: {
       exposure: -0.05,
@@ -98,7 +98,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     name: "暖阳胶片",
     badge: "胶片",
     description: "午后暖调阳光感，温和柔化高光并微提暗部层次。",
-    accent: "#f59e0b",
+    accent: "#d6b27c",
     backendPreset: "backlit_warm",
     color: {
       exposure: 0.12,
@@ -127,7 +127,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     name: "影棚精修",
     badge: "棚拍",
     description: "精准中性白平衡与立体对比度，配合家里工作站一键精修。",
-    accent: "#a855f7",
+    accent: "#d6b88d",
     backendPreset: "studio_portrait",
     color: {
       exposure: 0.04,
@@ -155,7 +155,7 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     name: "高级黑白",
     badge: "黑白",
     description: "高反差胶片级黑白肖像，强化明暗轮廓与情绪张力。",
-    accent: "#e2e8f0",
+    accent: "#b4b8c0",
     backendPreset: "natural_family",
     color: {
       exposure: 0.06,
@@ -174,6 +174,42 @@ export const MOBILE_BUILTIN_PRESETS: readonly MobilePreset[] = [
     },
   },
 ];
+
+/**
+ * Derive a realistic CSS filter string for preset thumbnail previews on real portrait photos.
+ */
+export function buildPresetPreviewFilter(color: Partial<MobileColorRecipe>): string {
+  const exposure = color.exposure ?? 0;
+  const contrast = color.contrast ?? 0;
+  const saturation = color.saturation ?? 0;
+  const vibrance = color.vibrance ?? 0;
+  const temperature = color.temperature ?? 0;
+
+  if (saturation <= -0.9) {
+    const bwBrightness = clamp(1 + exposure * 0.22, 0.78, 1.32);
+    const bwContrast = clamp(1 + contrast * 0.65, 0.8, 1.48);
+    return `grayscale(1) brightness(${bwBrightness.toFixed(2)}) contrast(${bwContrast.toFixed(2)})`;
+  }
+
+  const parts: string[] = [];
+  const brightness = clamp(1 + exposure * 0.34, 0.76, 1.32);
+  const cssContrast = clamp(1 + contrast * 0.56, 0.8, 1.38);
+  const cssSaturate = clamp(1 + saturation * 0.7 + vibrance * 0.55, 0.2, 1.55);
+
+  parts.push(`brightness(${brightness.toFixed(2)})`);
+  parts.push(`contrast(${cssContrast.toFixed(2)})`);
+  parts.push(`saturate(${cssSaturate.toFixed(2)})`);
+
+  if (temperature > 0.04) {
+    const warmSepia = clamp(temperature * 1.05, 0, 0.34);
+    parts.push(`sepia(${warmSepia.toFixed(2)})`);
+  } else if (temperature < -0.04) {
+    const coolHue = Math.round(clamp(temperature * 72, -16, -3));
+    parts.push(`hue-rotate(${coolHue}deg)`);
+  }
+
+  return parts.join(" ");
+}
 
 export interface XmpImportResult {
   name: string;

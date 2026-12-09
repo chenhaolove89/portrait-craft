@@ -1,7 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Sony Corporation decimal Vendor ID (0x054C = 1356). Android requires decimal values. -->
+    <!-- Android USB device filter requires decimal Vendor IDs. -->
+    <!-- Sony Alpha / ZV-E10 (0x054C = 1356) -->
     <usb-device vendor-id="1356" />
+    <!-- Canon EOS (0x04A9 = 1193) -->
+    <usb-device vendor-id="1193" />
+    <!-- Nikon (0x04B0 = 1200) -->
+    <usb-device vendor-id="1200" />
+    <!-- Fujifilm (0x04CB = 1227) -->
+    <usb-device vendor-id="1227" />
+    <!-- Panasonic Lumix (0x04DA = 1242) -->
+    <usb-device vendor-id="1242" />
+    <!-- Olympus / OM System (0x07B4 = 1972) -->
+    <usb-device vendor-id="1972" />
+    <!-- Ricoh / Pentax (0x05CA = 1482) -->
+    <usb-device vendor-id="1482" />
     <!-- Generic PTP / Still Image Class (0x06, subclass 1, protocol 1) -->
     <usb-device class="6" subclass="1" protocol="1" />
 </resources>

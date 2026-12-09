@@ -89,14 +89,14 @@ export const HUE_BAND_ORDER: readonly HueKey[] = [
 ] as const;
 
 export const HUE_BAND_LABELS: Record<HueKey, { label: string; swatch: string }> = {
-  red: { label: "红", swatch: "#ef4444" },
-  orange: { label: "橙", swatch: "#f97316" },
-  yellow: { label: "黄", swatch: "#eab308" },
-  green: { label: "绿", swatch: "#22c55e" },
-  aqua: { label: "青", swatch: "#06b6d4" },
-  blue: { label: "蓝", swatch: "#3b82f6" },
-  purple: { label: "紫", swatch: "#a855f7" },
-  magenta: { label: "品红", swatch: "#ec4899" },
+  red: { label: "红", swatch: "#d46a6a" },
+  orange: { label: "橙", swatch: "#d8925a" },
+  yellow: { label: "黄", swatch: "#d4b55c" },
+  green: { label: "绿", swatch: "#68b684" },
+  aqua: { label: "青", swatch: "#5aa8b4" },
+  blue: { label: "蓝", swatch: "#638cc9" },
+  purple: { label: "紫", swatch: "#997cc2" },
+  magenta: { label: "品红", swatch: "#c67298" },
 };
 
 export interface MobileHslBand {

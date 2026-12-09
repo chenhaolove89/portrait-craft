@@ -1,6 +1,6 @@
 /**
- * TypeScript client for the native Android Sony PTP ("PC Remote") USB bridge
- * (`window.__PORTRAIT_CRAFT_ANDROID__`) & its localhost binary frame/capture HTTP proxy.
+ * TypeScript client for the native Android USB OTG PTP camera bridge
+ * (`window.__PORTRAIT_CRAFT_ANDROID__`) & its Keep-Alive localhost binary frame/capture proxy.
  */
 
 export interface AndroidBridgeInfo {
@@ -30,8 +30,15 @@ export type SonyUsbConnectionState =
   | "streaming"
   | "error";
 
+export type UsbCameraProtocolMode = "none" | "sony_pc_remote" | "generic_ptp";
+export type UsbCaptureFormatFilter = "raw_and_jpeg" | "jpeg_only" | "raw_only";
+
 export interface SonyUsbStatus {
   state: SonyUsbConnectionState;
+  protocolMode: UsbCameraProtocolMode;
+  supportsLiveView: boolean;
+  liveViewEnabled: boolean;
+  captureFormatFilter: UsbCaptureFormatFilter;
   model: string;
   vendorId: number;
   productId: number;
@@ -65,8 +72,13 @@ export interface NativeApkInstallResult {
 export interface PortraitCraftAndroidNativeBridge {
   getBridgeInfo(): string;
   getUsbStatus(): string;
+  getLiveFrameSeq?(): string;
   connectUsbCamera(): string;
+  reconnectUsbCamera?(): string;
   disconnectUsbCamera(): string;
+  setLiveViewEnabled?(enabled: boolean): string;
+  setCaptureFormatFilter?(mode: string): string;
+  setKeepScreenOn?(enabled: boolean): string;
   triggerCameraShutter(): string;
   ackCapture(captureId: string): string;
   startApkUpdateDownload(apkUrl: string): string;
@@ -83,6 +95,10 @@ declare global {
 
 export const DEFAULT_SONY_USB_STATUS: SonyUsbStatus = {
   state: "idle",
+  protocolMode: "none",
+  supportsLiveView: false,
+  liveViewEnabled: false,
+  captureFormatFilter: "raw_and_jpeg",
   model: "",
   vendorId: 0,
   productId: 0,
@@ -106,6 +122,30 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
+function normalizeUsbStatus(raw: string | null | undefined): SonyUsbStatus {
+  const parsed = safeParseJson<Partial<SonyUsbStatus>>(raw, {});
+  const isSony = Boolean(parsed.isSony);
+  const pcRemoteActive = Boolean(parsed.pcRemoteActive);
+  // Backward compatibility with bridgeVersion 1 which did not emit protocolMode/supportsLiveView.
+  const protocolMode: UsbCameraProtocolMode =
+    parsed.protocolMode === "sony_pc_remote" || parsed.protocolMode === "generic_ptp"
+      ? parsed.protocolMode
+      : pcRemoteActive
+        ? "sony_pc_remote"
+        : "none";
+  const supportsLiveView =
+    typeof parsed.supportsLiveView === "boolean"
+      ? parsed.supportsLiveView
+      : protocolMode === "sony_pc_remote" || isSony;
+  return {
+    ...DEFAULT_SONY_USB_STATUS,
+    ...parsed,
+    protocolMode,
+    supportsLiveView,
+    pendingCaptures: Array.isArray(parsed.pendingCaptures) ? parsed.pendingCaptures : [],
+  };
+}
+
 export function getAndroidNativeBridge(): PortraitCraftAndroidNativeBridge | null {
   if (typeof window === "undefined") return null;
   return window.__PORTRAIT_CRAFT_ANDROID__ ?? null;
@@ -124,40 +164,59 @@ export function getAndroidBridgeInfo(): AndroidBridgeInfo | null {
 export function getSonyUsbStatus(): SonyUsbStatus {
   const bridge = getAndroidNativeBridge();
   if (!bridge) return DEFAULT_SONY_USB_STATUS;
-  const parsed = safeParseJson<Partial<SonyUsbStatus>>(bridge.getUsbStatus(), {});
-  return {
-    ...DEFAULT_SONY_USB_STATUS,
-    ...parsed,
-    pendingCaptures: Array.isArray(parsed.pendingCaptures) ? parsed.pendingCaptures : [],
-  };
+  return normalizeUsbStatus(bridge.getUsbStatus());
 }
 
-export function connectSonyUsbCamera(): SonyUsbStatus {
+/** Ultra-lightweight native live-view frame counter read (avoids full JSON status parsing on every frame). */
+export function getSonyLiveFrameSeq(): number {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge) return 0;
+  if (typeof bridge.getLiveFrameSeq === "function") {
+    const num = Number(bridge.getLiveFrameSeq());
+    if (Number.isFinite(num) && num >= 0) return num;
+  }
+  return getSonyUsbStatus().frameSeq;
+}
+
+export function connectSonyUsbCamera(forceReconnect = false): SonyUsbStatus {
   const bridge = getAndroidNativeBridge();
   if (!bridge) {
     return {
       ...DEFAULT_SONY_USB_STATUS,
       state: "unsupported",
-      hintMessage: "请在 Android 手机安装包中使用原生 USB PC 遥控联机功能。",
+      hintMessage: "请在 Android 手机安装包中使用原生 OTG 联机拍摄功能。",
     };
   }
-  const parsed = safeParseJson<Partial<SonyUsbStatus>>(bridge.connectUsbCamera(), {});
-  return {
-    ...DEFAULT_SONY_USB_STATUS,
-    ...parsed,
-    pendingCaptures: Array.isArray(parsed.pendingCaptures) ? parsed.pendingCaptures : [],
-  };
+  const raw =
+    forceReconnect && typeof bridge.reconnectUsbCamera === "function"
+      ? bridge.reconnectUsbCamera()
+      : bridge.connectUsbCamera();
+  return normalizeUsbStatus(raw);
 }
 
 export function disconnectSonyUsbCamera(): SonyUsbStatus {
   const bridge = getAndroidNativeBridge();
   if (!bridge) return DEFAULT_SONY_USB_STATUS;
-  const parsed = safeParseJson<Partial<SonyUsbStatus>>(bridge.disconnectUsbCamera(), {});
-  return {
-    ...DEFAULT_SONY_USB_STATUS,
-    ...parsed,
-    pendingCaptures: Array.isArray(parsed.pendingCaptures) ? parsed.pendingCaptures : [],
-  };
+  return normalizeUsbStatus(bridge.disconnectUsbCamera());
+}
+
+export function setSonyLiveViewEnabled(enabled: boolean): SonyUsbStatus | null {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.setLiveViewEnabled !== "function") return null;
+  return normalizeUsbStatus(bridge.setLiveViewEnabled(enabled));
+}
+
+export function setSonyCaptureFormatFilter(mode: UsbCaptureFormatFilter): SonyUsbStatus | null {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.setCaptureFormatFilter !== "function") return null;
+  return normalizeUsbStatus(bridge.setCaptureFormatFilter(mode));
+}
+
+export function setAndroidKeepScreenOn(enabled: boolean): boolean {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.setKeepScreenOn !== "function") return false;
+  const res = safeParseJson<{ ok?: boolean }>(bridge.setKeepScreenOn(enabled), {});
+  return Boolean(res.ok);
 }
 
 export function triggerSonyRemoteShutter(): { ok: boolean; error?: string } {
@@ -184,28 +243,150 @@ export function buildSonyCaptureFileUrl(localHttpPort: number, captureId: string
   return `http://127.0.0.1:${localHttpPort}/sony/capture/${encodeURIComponent(captureId)}`;
 }
 
+export function matchesImportFormat(
+  isRaw: boolean,
+  format: UsbCaptureFormatFilter,
+): boolean {
+  if (format === "jpeg_only") return !isRaw;
+  if (format === "raw_only") return isRaw;
+  return true;
+}
+
 /**
- * Fetch one newly captured RAW (.ARW) or JPEG photo from the Android loopback bridge
- * as a standard File object, then acknowledge & delete the temporary native cache file.
+ * Fetch one newly captured RAW (.ARW/.CR3/.NEF/...) or JPEG photo from the Android loopback bridge
+ * WITHOUT acknowledging/deleting it yet. Call `ackSonyCapture` ONLY after ingestion succeeds so
+ * photos are never lost on transient decode errors or app lifecycle interrupts.
  */
-export async function consumePendingSonyCapture(
+export async function fetchPendingSonyCapture(
   localHttpPort: number,
   item: SonyPendingCaptureItem,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<File> {
   if (!localHttpPort || localHttpPort <= 0) {
     throw new Error("Android 本地相机回环通道未就绪。");
   }
   const url = buildSonyCaptureFileUrl(localHttpPort, item.captureId);
-  const res = await fetch(url, { cache: "no-store" });
+  const res = await fetchImpl(url, { cache: "no-store" });
   if (!res.ok) {
-    throw new Error(`读取相机原片失败（HTTP ${res.status}）`);
+    const err = new Error(`读取相机原片失败（HTTP ${res.status}）`) as Error & {
+      httpStatus?: number;
+    };
+    err.httpStatus = res.status;
+    throw err;
   }
   const blob = await res.blob();
+  if (blob.size <= 0) {
+    throw new Error(`相机原片数据为空：${item.filename}`);
+  }
   const mime = item.isRaw ? "application/octet-stream" : blob.type || "image/jpeg";
-  const file = new File([blob], item.filename, {
+  return new File([blob], item.filename, {
     type: mime,
     lastModified: item.createdAtMs || Date.now(),
   });
+}
+
+/**
+ * Backward-compatible helper that fetches and immediately acknowledges a pending capture.
+ * Prefer `drainPendingSonyCapturesInOrder` for crash-safe ingestion.
+ */
+export async function consumePendingSonyCapture(
+  localHttpPort: number,
+  item: SonyPendingCaptureItem,
+  fetchImpl: typeof fetch = fetch,
+): Promise<File> {
+  const file = await fetchPendingSonyCapture(localHttpPort, item, fetchImpl);
   ackSonyCapture(item.captureId);
   return file;
+}
+
+export interface DrainCapturesOptions {
+  port: number;
+  pendingCaptures: readonly SonyPendingCaptureItem[];
+  importFormat: UsbCaptureFormatFilter;
+  retryCounts: Map<string, number>;
+  maxRetries?: number;
+  isCancelled?: () => boolean;
+  fetchFile?: (port: number, item: SonyPendingCaptureItem) => Promise<File>;
+  onIngestFile: (file: File, item: SonyPendingCaptureItem) => Promise<boolean>;
+  onAck?: (captureId: string) => boolean;
+  onError?: (message: string, item: SonyPendingCaptureItem) => void;
+}
+
+export interface DrainCapturesResult {
+  importedCount: number;
+  skippedCount: number;
+  failedCount: number;
+}
+
+/**
+ * Strictly sequential, crash-safe capture drain:
+ * - Preserves exact shutter order during bursts (no out-of-order concurrent RAW/JPG races)
+ * - Skips filtered-out formats BEFORE HTTP transfer and acks them immediately
+ * - Calls `onAck` ONLY after `onIngestFile` resolves cleanly so transient failures never lose originals.
+ */
+export async function drainPendingSonyCapturesInOrder(
+  opts: DrainCapturesOptions,
+): Promise<DrainCapturesResult> {
+  const {
+    port,
+    pendingCaptures,
+    importFormat,
+    retryCounts,
+    maxRetries = 2,
+    isCancelled = () => false,
+    fetchFile = fetchPendingSonyCapture,
+    onIngestFile,
+    onAck = ackSonyCapture,
+    onError,
+  } = opts;
+
+  const result: DrainCapturesResult = {
+    importedCount: 0,
+    skippedCount: 0,
+    failedCount: 0,
+  };
+
+  if (port <= 0 || pendingCaptures.length === 0) {
+    return result;
+  }
+
+  for (const cap of pendingCaptures) {
+    if (isCancelled()) break;
+
+    if (!matchesImportFormat(cap.isRaw, importFormat)) {
+      onAck(cap.captureId);
+      retryCounts.delete(cap.captureId);
+      result.skippedCount += 1;
+      continue;
+    }
+
+    try {
+      const file = await fetchFile(port, cap);
+      if (isCancelled()) break;
+      const imported = await onIngestFile(file, cap);
+      onAck(cap.captureId);
+      retryCounts.delete(cap.captureId);
+      if (imported) {
+        result.importedCount += 1;
+      } else {
+        result.skippedCount += 1;
+      }
+    } catch (err) {
+      const httpStatus = (err as { httpStatus?: number } | null)?.httpStatus;
+      const attempts = (retryCounts.get(cap.captureId) ?? 0) + 1;
+      retryCounts.set(cap.captureId, attempts);
+      result.failedCount += 1;
+
+      const msg = err instanceof Error ? err.message : "原片导入失败";
+      onError?.(msg, cap);
+
+      // Clean up permanently missing (404) or exhausted-retry entries so the queue never deadlocks.
+      if (httpStatus === 404 || attempts > maxRetries) {
+        onAck(cap.captureId);
+        retryCounts.delete(cap.captureId);
+      }
+    }
+  }
+
+  return result;
 }

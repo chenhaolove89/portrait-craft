@@ -90,7 +90,18 @@ export function patchAndroidManifestXml(xmlText) {
     out = out.replace(/<application(\s)/, '<application android:usesCleartextTraffic="true"$1');
   }
 
-  // Inject USB_DEVICE_ATTACHED filter on MainActivity so plugging Sony ZV-E10 grants USB permission directly.
+  // Ensure MainActivity uses singleTask so USB_DEVICE_ATTACHED intents reuse the live WebView
+  // instead of spawning a duplicate Activity that fights over the same USB camera interface.
+  if (/<activity\b[^>]*>/.test(out)) {
+    out = out.replace(/<activity\b([^>]*)>/, (full, attrs) => {
+      if (/android:launchMode\s*=/.test(attrs)) {
+        return full.replace(/android:launchMode\s*=\s*"[^"]*"/, 'android:launchMode="singleTask"');
+      }
+      return `<activity android:launchMode="singleTask"${attrs}>`;
+    });
+  }
+
+  // Inject USB_DEVICE_ATTACHED filter on MainActivity so plugging an OTG camera grants USB permission directly.
   if (!out.includes("android.hardware.usb.action.USB_DEVICE_ATTACHED")) {
     const closeActIdx = out.indexOf("</activity>");
     if (closeActIdx !== -1) {
@@ -174,6 +185,7 @@ class MainActivity : TauriActivity() {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    setIntent(intent)
     ensureBridge().handleIntent(intent)
   }
 
