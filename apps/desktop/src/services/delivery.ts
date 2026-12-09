@@ -1,4 +1,10 @@
-import type { ComputeMode, DeliveryItem, FolderInspection, WorkbenchRecipe } from "../types/api";
+import type {
+  ComputeMode,
+  DeliveryItem,
+  FolderInspection,
+  PresetConfig,
+  WorkbenchRecipe,
+} from "../types/api";
 import { getCulling } from "./culling";
 import type { CullingState } from "./culling";
 import type { ImageEditHistory } from "./workspace";
@@ -115,6 +121,40 @@ export function chunkDeliveryItems<T>(
     chunks.push(items.slice(i, i + maxItems));
   }
   return chunks;
+}
+
+export interface ChunkedDeliverySessionContext {
+  sessionSourcePaths?: string[];
+  sessionWhiteningStrength?: number;
+}
+
+/** Resolves full-session reference paths & average whitening across multi-chunk (>500) deliveries. */
+export function resolveChunkedDeliverySessionContext(params: {
+  items: readonly DeliveryItem[];
+  batchCount: number;
+  sessionToneConsistency: boolean;
+  sessionExposureWbSync: boolean;
+  presets: readonly PresetConfig[];
+}): ChunkedDeliverySessionContext {
+  const { items, batchCount, sessionToneConsistency, sessionExposureWbSync, presets } = params;
+  if (!(sessionToneConsistency || sessionExposureWbSync) || batchCount <= 1) {
+    return {};
+  }
+  const sessionSourcePaths = Array.from(new Set(items.map((item) => item.input_path))).slice(0, 20000);
+  if (sessionSourcePaths.length < 2) {
+    return {};
+  }
+  const sessionWhiteningStrength = sessionToneConsistency
+    ? items.reduce((sum, item) => {
+      const presetMeta = presets.find((p) => p.name === item.recipe.preset);
+      const rawWhiten = item.recipe.strength_overrides.skin_whitening ?? presetMeta?.strengths.skin_whitening ?? 0;
+      return sum + (presetMeta?.child_safe ? Math.min(0.25, rawWhiten) : rawWhiten);
+    }, 0) / Math.max(1, items.length)
+    : undefined;
+  return {
+    sessionSourcePaths,
+    ...(sessionWhiteningStrength !== undefined ? { sessionWhiteningStrength } : {}),
+  };
 }
 
 /** Builds a batch retouch submission that preserves explicit file-list scope beyond delivery limits. */

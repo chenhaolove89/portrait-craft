@@ -194,6 +194,7 @@ class JobManager:
         output_dir_raw: str,
         *,
         allow_duplicate_stems: bool = False,
+        source_root: Path | None = None,
     ) -> tuple[list[Path], Path]:
         """Validate explicit input paths, formats, and colliding output stems."""
         sources: list[Path] = []
@@ -205,15 +206,40 @@ class JobManager:
                 resolved_out = output_dir
             if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
                 raise ValueError(f"Unsupported image format: {source.suffix}")
-            if not allow_duplicate_stems and source.stem.casefold() in destinations:
+            if source_root is not None:
+                if not source.is_relative_to(source_root):
+                    raise ValueError(
+                        f"Source file '{source}' is outside source_root_dir '{source_root}'."
+                    )
+                rel_dir = source.parent.relative_to(source_root).as_posix().casefold()
+                dest_key = f"{rel_dir}/{source.stem.casefold()}"
+            else:
+                dest_key = source.stem.casefold()
+            if not allow_duplicate_stems and dest_key in destinations:
                 raise ValueError(
                     f"Duplicate output filename stem '{source.stem}'. "
                     "Choose files with unique names to prevent overwriting exports and proofs."
                 )
-            destinations.add(source.stem.casefold())
+            destinations.add(dest_key)
             sources.append(source)
         assert resolved_out is not None
         return sources, resolved_out
+
+    def _validate_session_source_paths(self, raw_paths: list[str] | None) -> list[Path] | None:
+        if raw_paths is None:
+            return None
+        seen_session: set[Path] = set()
+        resolved_session: list[Path] = []
+        for raw in raw_paths:
+            validated = self.path_guard.validate_readable_path(
+                raw, must_exist=True, expect_dir=False
+            )
+            if validated.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                raise ValueError(f"Unsupported image format: {validated.suffix}")
+            if validated not in seen_session:
+                seen_session.add(validated)
+                resolved_session.append(validated)
+        return resolved_session if len(resolved_session) >= 2 else None
 
     async def submit_batch(self, request: BatchRequest) -> BatchJobStatus:
         preset = resolve_preset(
@@ -236,12 +262,18 @@ class JobManager:
         self.pipeline.validate_export_preset(preset)
 
         if request.input_paths is not None:
+            src_dir: Path | None = None
+            if request.source_root_dir and request.source_root_dir.strip():
+                src_dir, _ = self.path_guard.ensure_non_destructive_batch(
+                    request.source_root_dir,
+                    request.output_dir,
+                )
             image_paths, dst_dir = self._validate_explicit_image_paths(
                 request.input_paths,
                 request.output_dir,
                 allow_duplicate_stems=preset.filename_template.enabled,
+                source_root=src_dir,
             )
-            src_dir: Path | None = None
             input_target = f"{len(image_paths)} explicitly imported photos"
         else:
             src_dir, dst_dir = self.path_guard.ensure_non_destructive_batch(
@@ -252,8 +284,11 @@ class JobManager:
             image_paths = [Path(item.path) for item in inspection.images]
             input_target = str(src_dir)
 
+        input_seq_offsets = request.input_seq_offsets
         if request.max_images is not None:
             image_paths = image_paths[: request.max_images]
+            if input_seq_offsets is not None:
+                input_seq_offsets = input_seq_offsets[: request.max_images]
         edits = preset.adjustments
         if len(image_paths) > 1 and (
             edits.repairs
@@ -269,6 +304,7 @@ class JobManager:
                 "require a recipe for each photo."
             )
         color_match = await self._prepare_color_match(request.color_match)
+        session_sources = self._validate_session_source_paths(request.session_source_paths)
 
         return self._enqueue(
             kind="batch",
@@ -283,6 +319,8 @@ class JobManager:
             session_tone_strength=request.session_tone_strength,
             session_exposure_wb_sync=request.session_exposure_wb_sync,
             session_exposure_wb_strength=request.session_exposure_wb_strength,
+            session_sources=session_sources,
+            input_seq_offsets=input_seq_offsets,
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
@@ -319,21 +357,7 @@ class JobManager:
             await self._prepare_color_match(recipe.color_match)
             prepared.append(PreparedDeliveryItem(source, preset, item))
 
-        session_sources: list[Path] | None = None
-        if request.session_source_paths is not None:
-            seen_session: set[Path] = set()
-            resolved_session: list[Path] = []
-            for raw in request.session_source_paths:
-                validated = self.path_guard.validate_readable_path(
-                    raw, must_exist=True, expect_dir=False
-                )
-                if validated.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
-                    raise ValueError(f"Unsupported image format: {validated.suffix}")
-                if validated not in seen_session:
-                    seen_session.add(validated)
-                    resolved_session.append(validated)
-            if len(resolved_session) >= 2:
-                session_sources = resolved_session
+        session_sources = self._validate_session_source_paths(request.session_source_paths)
 
         return self._enqueue(
             kind="selection",
@@ -414,6 +438,7 @@ class JobManager:
         session_exposure_wb_strength: float = 0.65,
         session_sources: list[Path] | None = None,
         session_whitening_override: float | None = None,
+        input_seq_offsets: list[int] | None = None,
     ) -> BatchJobStatus:
         job_id = uuid4().hex[:12]
         now = datetime.now(UTC)
@@ -460,6 +485,8 @@ class JobManager:
                 session_tone_strength=session_tone_strength,
                 session_exposure_wb_sync=session_exposure_wb_sync,
                 session_exposure_wb_strength=session_exposure_wb_strength,
+                session_sources=session_sources,
+                input_seq_offsets=input_seq_offsets,
             )
         )
         task = asyncio.create_task(execution, name=f"portrait-craft-job-{job_id}")
@@ -574,10 +601,12 @@ class JobManager:
             raise JobNotFoundError(f"Unknown job_id: {job_id}")
         if job.status not in TERMINAL_JOB_STATUSES:
             raise ValueError("Cannot retry a job that is still running.")
-        retry_paths = [
-            item.source_path for item in job.results if item.status != "succeeded"
+        failed_entries = [
+            (idx, item.source_path)
+            for idx, item in enumerate(job.results)
+            if item.status != "succeeded"
         ]
-        if not retry_paths:
+        if not failed_entries:
             raise ValueError("This job has no failed or incomplete images to retry.")
         req_entry = self._requests.get(job_id)
         if req_entry is None:
@@ -585,17 +614,85 @@ class JobManager:
         req_kind, req_data = req_entry
         if req_kind == "selection":
             original = DeliveryRequest.model_validate(req_data)
-            failed_set = set(retry_paths)
-            retry_items = [item for item in original.items if item.input_path in failed_set]
+            retry_items = []
+            if len(job.results) == len(original.items):
+                for idx, _ in failed_entries:
+                    orig_item = original.items[idx]
+                    eff_offset = orig_item.seq_offset if orig_item.seq_offset is not None else idx
+                    retry_items.append(orig_item.model_copy(update={"seq_offset": eff_offset}))
+            else:
+                failed_set = {path for _, path in failed_entries}
+                for orig_idx, orig_item in enumerate(original.items):
+                    if orig_item.input_path in failed_set:
+                        eff_offset = (
+                            orig_item.seq_offset if orig_item.seq_offset is not None else orig_idx
+                        )
+                        retry_items.append(orig_item.model_copy(update={"seq_offset": eff_offset}))
             if not retry_items:
                 raise ValueError("No matching failed delivery items found to retry.")
-            return await self.submit_delivery(original.model_copy(update={"items": retry_items}))
+            delivery_updates: dict[str, object] = {"items": retry_items}
+            if (
+                (original.session_tone_consistency or original.session_exposure_wb_sync)
+                and not original.session_source_paths
+                and len(original.items) >= 2
+            ):
+                delivery_updates["session_source_paths"] = [
+                    orig_item.input_path for orig_item in original.items
+                ]
+                if (
+                    original.session_tone_consistency
+                    and original.session_whitening_strength is None
+                ):
+                    whitening_values: list[float] = []
+                    for orig_item in original.items:
+                        resolved_item_preset = resolve_preset(
+                            orig_item.recipe.preset,
+                            orig_item.recipe.strength_overrides,
+                        )
+                        raw_w = resolved_item_preset.strengths.skin_whitening
+                        whitening_values.append(
+                            min(0.25, raw_w) if resolved_item_preset.child_safe else raw_w
+                        )
+                    delivery_updates["session_whitening_strength"] = round(
+                        sum(whitening_values) / max(1, len(whitening_values)), 4
+                    )
+            return await self.submit_delivery(original.model_copy(update=delivery_updates))
         if req_kind == "single":
             original_single = SingleRetouchRequest.model_validate(req_data)
             return await self.submit_single(original_single)
         original_batch = BatchRequest.model_validate(req_data)
+        retry_paths = [path for _, path in failed_entries]
+        retry_offsets = [
+            (
+                original_batch.input_seq_offsets[idx]
+                if original_batch.input_seq_offsets is not None
+                and idx < len(original_batch.input_seq_offsets)
+                else idx
+            )
+            for idx, _ in failed_entries
+        ]
+        orig_root = original_batch.source_root_dir or (
+            original_batch.input_dir
+            if original_batch.input_paths is None and original_batch.input_dir.strip()
+            else None
+        )
+        batch_session_sources = original_batch.session_source_paths
+        if (
+            (original_batch.session_tone_consistency or original_batch.session_exposure_wb_sync)
+            and not batch_session_sources
+            and len(job.results) >= 2
+        ):
+            batch_session_sources = [item.source_path for item in job.results]
         return await self.submit_batch(
-            original_batch.model_copy(update={"input_dir": "", "input_paths": retry_paths})
+            original_batch.model_copy(
+                update={
+                    "input_dir": "",
+                    "input_paths": retry_paths,
+                    "source_root_dir": orig_root,
+                    "input_seq_offsets": retry_offsets,
+                    "session_source_paths": batch_session_sources,
+                }
+            )
         )
 
     async def wait_for_job(self, job_id: str, *, timeout: float = 30.0) -> BatchJobStatus:
@@ -727,11 +824,14 @@ class JobManager:
                 manifest.items[index].source_sha256 = original_digest
                 color_match = await self._prepare_color_match(item.request.recipe.color_match)
                 tpl = item.preset.filename_template
+                eff_offset = (
+                    item.request.seq_offset if item.request.seq_offset is not None else index
+                )
                 raw_stem = (
                     render_export_stem(
                         tpl,
                         orig_stem=item.source_path.stem,
-                        seq=tpl.seq_start + index,
+                        seq=tpl.seq_start + eff_offset,
                         preset_name=item.preset.name,
                         rating=item.request.rating,
                     )
@@ -803,6 +903,8 @@ class JobManager:
         session_tone_strength: float = 0.65,
         session_exposure_wb_sync: bool = False,
         session_exposure_wb_strength: float = 0.65,
+        session_sources: list[Path] | None = None,
+        input_seq_offsets: list[int] | None = None,
     ) -> None:
         job = self._jobs[job_id]
         try:
@@ -818,22 +920,25 @@ class JobManager:
         job.updated_at = datetime.now(UTC)
         self._notify(job)
 
+        target_sources = (
+            session_sources if session_sources and len(session_sources) >= 2 else image_paths
+        )
         session_targets: dict[str, list[SessionToneTarget]] = {}
-        if session_tone_consistency and len(image_paths) >= 2:
+        if session_tone_consistency and len(target_sources) >= 2:
             eff_whiten = (
                 min(0.25, preset.strengths.skin_whitening)
                 if preset.child_safe
                 else preset.strengths.skin_whitening
             )
             session_targets = await self._compute_session_tone_targets(
-                image_paths,
+                target_sources,
                 whitening_strength=eff_whiten,
                 strength=session_tone_strength,
             )
         session_balance_deltas: dict[str, FrameBalanceDelta] = {}
-        if session_exposure_wb_sync and len(image_paths) >= 2:
+        if session_exposure_wb_sync and len(target_sources) >= 2:
             session_balance_deltas = await self._compute_session_balance_deltas(
-                image_paths,
+                target_sources,
                 strength=session_exposure_wb_strength,
             )
 
@@ -859,10 +964,15 @@ class JobManager:
                 resolved_stem: str | None = None
                 if tpl.enabled:
                     used_set = used_stems_by_dir.setdefault(item_output_dir, set())
+                    eff_offset = (
+                        input_seq_offsets[idx]
+                        if input_seq_offsets is not None and idx < len(input_seq_offsets)
+                        else idx
+                    )
                     raw_stem = render_export_stem(
                         tpl,
                         orig_stem=img_path.stem,
-                        seq=tpl.seq_start + idx,
+                        seq=tpl.seq_start + eff_offset,
                         preset_name=preset.name,
                         rating=0,
                     )

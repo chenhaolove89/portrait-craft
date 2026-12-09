@@ -7,6 +7,7 @@ import {
   chunkDeliveryItems,
   findDuplicateOutputStem,
   MAX_DELIVERY_ITEMS,
+  resolveChunkedDeliverySessionContext,
   selectDeliveryImages,
 } from "./delivery";
 import { makeRecipe } from "./testFixtures";
@@ -145,5 +146,36 @@ describe("selection delivery", () => {
       sessionToneConsistency: true,
     });
     expect(payload.session_tone_consistency).toBe(true);
+  });
+
+  it("includes full sessionSourcePaths across >500 chunked deliveries when only sessionExposureWbSync is enabled", () => {
+    const largeImport = Array.from({ length: 501 }, (_, i) => ({
+      path: `D:\\Shoot\\IMG_${String(i).padStart(4, "0")}.jpg`,
+      filename: `IMG_${String(i).padStart(4, "0")}.jpg`,
+      is_raw: false,
+    }));
+    const deliveryItems = buildBatchItemsFromImages(largeImport, {}, makeRecipe());
+    const chunks = chunkDeliveryItems(deliveryItems);
+    expect(chunks).toHaveLength(2);
+
+    const ctx = resolveChunkedDeliverySessionContext({
+      items: deliveryItems,
+      batchCount: chunks.length,
+      sessionToneConsistency: false,
+      sessionExposureWbSync: true,
+      presets: [],
+    });
+    expect(ctx.sessionSourcePaths).toHaveLength(501);
+    expect(ctx.sessionSourcePaths?.[500]).toBe("D:\\Shoot\\IMG_0500.jpg");
+    expect(ctx.sessionWhiteningStrength).toBeUndefined();
+
+    const singleChunkCtx = resolveChunkedDeliverySessionContext({
+      items: deliveryItems.slice(0, 10),
+      batchCount: 1,
+      sessionToneConsistency: false,
+      sessionExposureWbSync: true,
+      presets: [],
+    });
+    expect(singleChunkCtx.sessionSourcePaths).toBeUndefined();
   });
 });

@@ -1403,6 +1403,25 @@ class LocalRetouchEngine:
             return image, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
 
         ox, oy = image_origin
+        matte_for_image: NDArray[np.float32] | None = None
+        if reshaped_bodies > 0 and body_person_matte is not None:
+            ih, iw = image.shape[:2]
+            if (
+                oy >= 0
+                and ox >= 0
+                and oy + ih <= body_person_matte.shape[0]
+                and ox + iw <= body_person_matte.shape[1]
+            ):
+                sliced_matte = body_person_matte[oy : oy + ih, ox : ox + iw]
+                if sliced_matte.shape == (ih, iw):
+                    matte_for_image = sliced_matte
+
+        def _bounds_in_image(bounds: tuple[int, int, int, int]) -> bool:
+            return (
+                0 <= bounds[0] < bounds[2] <= image.shape[1]
+                and 0 <= bounds[1] < bounds[3] <= image.shape[0]
+            )
+
         if ai_dx is not None and man_patch is None:
             local_bounds = (
                 ai_bounds[0] - ox,
@@ -1412,14 +1431,9 @@ class LocalRetouchEngine:
             )
             if displacement_out is not None:
                 displacement_out.append(DisplacementPatch(bounds=ai_bounds, dx=ai_dx, dy=ai_dy, affected=ai_affected))
-            if (
-                reshaped_bodies > 0
-                and body_person_matte is not None
-                and body_person_matte.shape == image.shape[:2]
-                and local_bounds == (0, 0, image.shape[1], image.shape[0])
-            ):
+            if matte_for_image is not None and _bounds_in_image(local_bounds):
                 warped = render_background_locked_warp(
-                    image, ai_dx, ai_dy, ai_affected, body_person_matte, bounds=local_bounds,
+                    image, ai_dx, ai_dy, ai_affected, matte_for_image, bounds=local_bounds,
                 )
             else:
                 warped = apply_displacement_single_remap(
@@ -1490,7 +1504,15 @@ class LocalRetouchEngine:
                 DisplacementPatch(bounds=(ux0, uy0, ux1, uy1), dx=total_dx, dy=total_dy, affected=total_aff)
             )
         local_bounds = (ux0 - ox, uy0 - oy, ux1 - ox, uy1 - oy)
-        warped = apply_displacement_single_remap(image, total_dx, total_dy, total_aff, bounds=local_bounds)
+        if matte_for_image is not None and _bounds_in_image(local_bounds):
+            warped_ai = render_background_locked_warp(
+                image, full_ai_dx, full_ai_dy, full_ai_aff, matte_for_image, bounds=local_bounds,
+            )
+            warped = apply_displacement_single_remap(
+                warped_ai, full_man_dx, full_man_dy, full_man_aff, bounds=local_bounds,
+            )
+        else:
+            warped = apply_displacement_single_remap(image, total_dx, total_dy, total_aff, bounds=local_bounds)
         return warped, reshaped_bodies, body_reshape_opacity, face_reshape_opacity
 
     def apply_geometry_pass(

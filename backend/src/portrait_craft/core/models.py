@@ -377,6 +377,8 @@ class BatchRequest(ExportRecipe):
 
     input_dir: str = ""
     input_paths: list[str] | None = Field(default=None, min_length=1, max_length=10000)
+    source_root_dir: str | None = Field(default=None, max_length=4096)
+    input_seq_offsets: list[int] | None = Field(default=None, max_length=10000)
     output_dir: str
     compute_mode: ComputeMode = ComputeMode.LOCAL
     recursive: bool = False
@@ -385,11 +387,17 @@ class BatchRequest(ExportRecipe):
     session_tone_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
     session_exposure_wb_sync: bool = False
     session_exposure_wb_strength: float = Field(default=0.65, ge=0.0, le=1.0, allow_inf_nan=False)
+    session_source_paths: list[str] | None = Field(default=None, min_length=2, max_length=20000)
 
     @model_validator(mode="after")
     def _require_input_source(self) -> BatchRequest:
         if self.input_paths is None and not self.input_dir.strip():
             raise ValueError("Provide either input_dir or non-empty input_paths.")
+        if self.input_seq_offsets is not None:
+            if self.input_paths is None or len(self.input_seq_offsets) != len(self.input_paths):
+                raise ValueError("input_seq_offsets must match input_paths length.")
+            if any(offset < 0 or offset > 999999 for offset in self.input_seq_offsets):
+                raise ValueError("input_seq_offsets values must be between 0 and 999999.")
         return self
 
 
@@ -408,6 +416,7 @@ class DeliveryItem(BaseModel):
     recipe: ExportRecipe = Field(default_factory=ExportRecipe)
     rating: int = Field(default=0, ge=0, le=5)
     flag: Literal["none", "keep", "reject"] = "none"
+    seq_offset: int | None = Field(default=None, ge=0, le=999999)
 
 
 class DeliveryRequest(BaseModel):

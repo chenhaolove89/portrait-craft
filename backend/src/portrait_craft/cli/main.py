@@ -137,6 +137,14 @@ def batch(
     ] = None,
     recipe: Annotated[Path | None, typer.Option("--recipe", help="Saved workbench recipe JSON")] = None,
     bit_depth: Annotated[int | None, typer.Option("--bit-depth", min=8, max=16)] = None,
+    color_space: Annotated[
+        Literal["srgb", "display_p3", "adobe_rgb"] | None,
+        typer.Option("--color-space", help="Output ICC color space: srgb, display_p3, or adobe_rgb"),
+    ] = None,
+    preserve_exif: Annotated[
+        bool | None,
+        typer.Option("--preserve-exif/--strip-exif", help="Preserve upright-normalized source EXIF or strip metadata"),
+    ] = None,
     tiff_compression: Annotated[str | None, typer.Option("--tiff-compression")] = None,
     quality: Annotated[int | None, typer.Option("--quality", min=1, max=100)] = None,
     max_edge: Annotated[int | None, typer.Option("--max-edge", min=160, max=12000)] = None,
@@ -183,6 +191,14 @@ def batch(
     session_tone_strength: Annotated[
         float,
         typer.Option("--session-tone-strength", min=0.0, max=1.0),
+    ] = 0.65,
+    session_exposure_wb_sync: Annotated[
+        bool,
+        typer.Option("--session-exposure-wb-sync/--no-session-exposure-wb-sync", help="Harmonize exposure & white balance across session"),
+    ] = False,
+    session_exposure_wb_strength: Annotated[
+        float,
+        typer.Option("--session-exposure-wb-strength", min=0.0, max=1.0),
     ] = 0.65,
     teeth_whitening: Annotated[
         bool | None,
@@ -276,6 +292,8 @@ def batch(
             compute_mode=compute,
             export_format=export_format.lower() if export_format else saved.export_format,
             export_bit_depth=bit_depth if bit_depth is not None else saved.export_bit_depth,
+            export_color_space=color_space if color_space is not None else saved.export_color_space,
+            preserve_exif=preserve_exif if preserve_exif is not None else saved.preserve_exif,
             tiff_compression=tiff_compression or saved.tiff_compression,
             export_quality=quality if quality is not None else saved.export_quality,
             export_max_edge=max_edge if max_edge is not None else saved.export_max_edge,
@@ -287,6 +305,8 @@ def batch(
             recursive=recursive,
             session_tone_consistency=session_tone_consistency,
             session_tone_strength=session_tone_strength,
+            session_exposure_wb_sync=session_exposure_wb_sync,
+            session_exposure_wb_strength=session_exposure_wb_strength,
         )
         job = await container.job_manager.submit_batch(req)
         final_job = job
@@ -320,6 +340,14 @@ def serve(
     asset_dir: Annotated[
         Path | None,
         typer.Option("--asset-dir", help="Managed LUT asset library (default: .portrait-craft/luts)"),
+    ] = None,
+    jobs_db: Annotated[
+        Path | None,
+        typer.Option(
+            "--jobs-db",
+            envvar="PORTRAIT_CRAFT_JOBS_DB",
+            help="Persistent SQLite database for job history & crash recovery (default: .portrait-craft/jobs.sqlite3)",
+        ),
     ] = None,
     collaboration_db: Annotated[
         Path | None,
@@ -386,8 +414,12 @@ def serve(
             object_s3_bucket, prefix=object_s3_prefix,
             region=object_s3_region, endpoint_url=object_s3_endpoint,
         ) if object_s3_bucket else LocalOriginalStore(object_dir) if object_dir else None
+        resolved_jobs_db = (
+            jobs_db if jobs_db is not None else (Path.cwd() / ".portrait-craft" / "jobs.sqlite3")
+        )
         container = create_container(
             read_roots=read_root, write_roots=write_root, asset_dir=asset_dir,
+            jobs_db=resolved_jobs_db,
             collaboration_db=collaboration_db, original_store=original_store,
             max_original_bytes=max_original_bytes,
         )

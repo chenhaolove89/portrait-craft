@@ -605,7 +605,12 @@ class LocalComputeProvider(ComputeProvider):
                     body_skin_override=body_skin_override,
                     parsed_by_face=result.parsed_by_face,
                     demographics_by_face=result.demographics_by_face,
+                    displacement_out=displacement_capture if capture_geometry_outputs is not None else None,
                 )
+                if capture_geometry_outputs is not None and displacement_capture:
+                    patch = displacement_capture[-1]
+                    capture_geometry_outputs["displacement_patch"] = patch
+                    capture_geometry_outputs["warped_faces"] = warp_analyzed_faces(resolved_faces, patch)
                 reshaped_bodies = 0
                 body_op = 0.0
             else:
@@ -711,6 +716,7 @@ class LocalComputeProvider(ComputeProvider):
         body_skin_override: np.ndarray | None = None,
         parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
         demographics_by_face: dict[int, Any] | None = None,
+        displacement_out: list[DisplacementPatch] | None = None,
     ) -> tuple[WorkingImage, float]:
         """Apply bounded face geometry warps & manual liquify in a single float32 remap."""
         rx0, ry0, rx1, ry1 = roi_bounds
@@ -774,6 +780,7 @@ class LocalComputeProvider(ComputeProvider):
                 image_origin=(ex0, ey0),
                 full_size=base_full.size,
                 parsed_by_face=parsed_by_face,
+                displacement_out=displacement_out,
                 demographics_by_face=demographics_by_face,
             )
             return WorkingImage(
@@ -789,6 +796,7 @@ class LocalComputeProvider(ComputeProvider):
             image_origin=(rx0, ry0),
             full_size=base_full.size,
             parsed_by_face=parsed_by_face,
+            displacement_out=displacement_out,
             demographics_by_face=demographics_by_face,
         )
         return WorkingImage(np.ascontiguousarray(warped_roi)), face_op

@@ -71,7 +71,12 @@ import {
 } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingPatch, LibraryViewMode, ManualCullOverrides } from "./services/culling";
-import { buildBatchPayload, chunkDeliveryItems, findDuplicateOutputStem } from "./services/delivery";
+import {
+  buildBatchPayload,
+  chunkDeliveryItems,
+  findDuplicateOutputStem,
+  resolveChunkedDeliverySessionContext,
+} from "./services/delivery";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
 import { changePhotoSelection } from "./services/photoSelection";
@@ -2323,16 +2328,13 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       }
       const batches = chunkDeliveryItems(preparedItems);
       const consistencyEnabled = sessionToneOverride ?? sessionToneConsistency;
-      const sessionSourcePaths = consistencyEnabled && batches.length > 1
-        ? Array.from(new Set(preparedItems.map((item) => item.input_path))).slice(0, 20000)
-        : undefined;
-      const sessionWhiteningStrength = sessionSourcePaths && sessionSourcePaths.length >= 2
-        ? preparedItems.reduce((sum, item) => {
-          const presetMeta = presets.find((p) => p.name === item.recipe.preset);
-          const rawWhiten = item.recipe.strength_overrides.skin_whitening ?? presetMeta?.strengths.skin_whitening ?? 0;
-          return sum + (presetMeta?.child_safe ? Math.min(0.25, rawWhiten) : rawWhiten);
-        }, 0) / Math.max(1, preparedItems.length)
-        : undefined;
+      const { sessionSourcePaths, sessionWhiteningStrength } = resolveChunkedDeliverySessionContext({
+        items: preparedItems,
+        batchCount: batches.length,
+        sessionToneConsistency: consistencyEnabled,
+        sessionExposureWbSync,
+        presets,
+      });
       for (let i = 0; i < batches.length; i += 1) {
         const job = await submitDeliveryJob({
           output_dir: directory,

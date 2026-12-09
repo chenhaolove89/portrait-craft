@@ -512,6 +512,7 @@ class _FullResCacheEntry:
     face_crop_cache: OrderedDict[tuple[object, ...], RGBImage] = field(default_factory=OrderedDict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
+    retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)
     subject_matte: NDArray[np.float32] | None = None
     subject_geometry_key: tuple[Any, ...] | None = None
     clothing_matte: SemanticMatte | None = None
@@ -634,6 +635,13 @@ def _roi_halo_pixels(
         scale = 0.018 if preset.adjustments.background_blur_mode == "depth_3d" else 0.015
         sigma = min(80.0, max(1.2, min(w, h) * scale * preset.adjustments.background_blur))
         halo = max(halo, int(math.ceil(sigma * 3.5)) + 12)
+    backdrop = preset.adjustments.backdrop
+    if backdrop.replace_mode != "none":
+        bg_sigma = max(4.0, min(32.0, min(w, h) * 0.016))
+        halo = max(halo, int(math.ceil(bg_sigma * 3.0)) + 16)
+    if backdrop.cleanup_strength > 1e-4:
+        broad_sig = max(12.0, min(96.0, min(w, h) * 0.055))
+        halo = max(halo, int(math.ceil(broad_sig * 2.5)) + 16)
     detail = preset.adjustments.detail
     if detail.clarity != 0:
         radius = max(2.0, min(w, h) * 0.004)
@@ -695,10 +703,13 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
             edit.overrides.mouth_width,
             edit.overrides.jaw_slim,
             edit.overrides.cheekbone_slim,
+            edit.overrides.smooth_face_contour,
             edit.overrides.chin_length,
             edit.overrides.face_scale,
             edit.overrides.smile_lift,
             edit.overrides.hairline_height,
+            edit.overrides.hair_volume,
+            edit.overrides.double_chin_removal,
             edit.overrides.eye_distance,
             edit.overrides.head_scale,
             edit.overrides.shoulder_width,
@@ -707,6 +718,7 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
             edit.overrides.hip_width,
             edit.overrides.leg_slim,
             edit.overrides.leg_length,
+            edit.overrides.subject_role_override,
         )
         for edit in preset.face_edits
     )
@@ -723,15 +735,19 @@ def _geometry_signature(preset: PresetConfig) -> tuple[Any, ...]:
         s.allow_liquify,
         s.allow_face_reshape,
         s.allow_body_reshape,
+        s.auto_subject_adaptation,
         s.eye_size,
         s.nose_width,
         s.mouth_width,
         s.jaw_slim,
         s.cheekbone_slim,
+        s.smooth_face_contour,
         s.chin_length,
         s.face_scale,
         s.smile_lift,
         s.hairline_height,
+        s.hair_volume,
+        s.double_chin_removal,
         s.eye_distance,
         s.head_scale,
         s.shoulder_width,
@@ -1614,8 +1630,13 @@ class RetouchPipeline:
             bx0, by0, bx1, by1 = box
             box_cache_key = (box, retouch_sig)
             box_retouched = entry.retouch_roi_cache.get(box_cache_key) if use_cache else None
+            geom_meta: dict[str, Any] = {}
             if box_retouched is not None:
                 entry.retouch_roi_cache.move_to_end(box_cache_key)
+                cached_geom = entry.retouch_roi_geom_cache.get(box_cache_key)
+                if cached_geom is not None:
+                    entry.retouch_roi_geom_cache.move_to_end(box_cache_key)
+                    geom_meta = cached_geom
             else:
                 full_subject_for_roi = (
                     cached_pre_subject_matte_full() if _outer_flyaway_requested(preset) else None
@@ -1640,11 +1661,19 @@ class RetouchPipeline:
                     body_result_override=body_result_override,
                     subject_matte=full_subject_for_roi,
                     clothing_matte=full_clothing_for_roi,
+                    capture_geometry_outputs=geom_meta,
                 )
                 if use_cache:
                     entry.retouch_roi_cache[box_cache_key] = box_retouched
+                    entry.retouch_roi_geom_cache[box_cache_key] = geom_meta
                     while len(entry.retouch_roi_cache) > 4:
-                        entry.retouch_roi_cache.popitem(last=False)
+                        evicted_key, _ = entry.retouch_roi_cache.popitem(last=False)
+                        entry.retouch_roi_geom_cache.pop(evicted_key, None)
+                    while len(entry.retouch_roi_geom_cache) > 4:
+                        entry.retouch_roi_geom_cache.popitem(last=False)
+
+            roi_faces = geom_meta.get("warped_faces") or entry.analyzed_faces
+            roi_parsed = geom_meta.get("parsed_by_face")
 
             if preset.look == "vivid":
                 from portrait_craft.retouch.look import apply_vivid_grade_float
@@ -1681,22 +1710,23 @@ class RetouchPipeline:
                         )
                     ),
                     vision_suite=self.local_compute.vision_suite,
-                    faces=entry.analyzed_faces,
+                    faces=roi_faces,
                     full_source_u8=_segmentation_source_full(),
                     lut=lut,
                     reference_size=native_size,
                     origin=(bx0, by0),
                     atmospheric_light=airlight,
                     apply_post_crop_vignette=False,
+                    parsed_by_face=roi_parsed,
                 )
             )
             if color_match is not None and color_match.settings.strength > 0:
                 skin_mask_box = None
                 subject_mask_box = None
-                if color_match.settings.protect_skin and entry.analyzed_faces:
+                if color_match.settings.protect_skin and roi_faces:
                     skin_mask_box = (
                         np.maximum.reduce(
-                            [face.skin_mask[by0:by1, bx0:bx1] for face in entry.analyzed_faces],
+                            [face.skin_mask[by0:by1, bx0:bx1] for face in roi_faces],
                         ).astype(np.float32)
                         / 255.0
                     )
