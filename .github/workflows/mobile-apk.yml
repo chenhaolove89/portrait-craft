@@ -47,21 +47,22 @@ jobs:
           restore-keys: |
             gradle-android-${{ runner.os }}-
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android Platform 35, Build-Tools & NDK 27
+      - name: Configure preinstalled Android SDK, Platform 35, Build-Tools & NDK 27
         shell: bash
         run: |
           set -euo pipefail
+          ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           NDK_VER="27.2.12479018"
-          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME" -name sdkmanager -type f | head -n 1)"
+          SDKMANAGER="$(command -v sdkmanager || find "$ANDROID_HOME" -name sdkmanager -type f | sort | head -n 1)"
           if [ -z "$SDKMANAGER" ]; then
             echo "sdkmanager not found under ANDROID_HOME=$ANDROID_HOME" >&2
             exit 1
           fi
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" \
+            "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "ndk;$NDK_VER"
