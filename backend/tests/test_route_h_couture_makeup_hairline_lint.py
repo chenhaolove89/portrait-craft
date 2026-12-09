@@ -196,6 +196,16 @@ def test_h1_eyebrow_fill_adds_textured_fibers_not_flat_black_and_respects_protec
     out_prot = apply_manual_makeup(img, lm, skin_mask, strengths, face_width=fw, protect_mask=protect)
     assert np.array_equal(out_prot[y_min:y_max, tail_x0:tail_x1], img[y_min:y_max, tail_x0:tail_x1])
 
+    # Bare forehead skin strictly above the upper eyebrow arch must have ZERO spill / zero periodic oscillation
+    above_y0 = max(0, y_min - 14)
+    above_y1 = max(above_y0 + 4, y_min - 3)
+    above_diff = np.abs(out[above_y0:above_y1, x_min:x_max].astype(np.int32) - img[above_y0:above_y1, x_min:x_max].astype(np.int32))
+    assert int(above_diff.max()) == 0, f"Bare skin above upper brow arch was spilled onto: max_diff={above_diff.max()}"
+
+    # Inside the filled eyebrow region, changes must be strictly one-sided (never brightening smooth skin into zebra waves)
+    tail_signed = out[y_min:y_max, tail_x0:tail_x1].astype(np.float32).mean(axis=2) - img[y_min:y_max, tail_x0:tail_x1].astype(np.float32).mean(axis=2)
+    assert float(np.percentile(tail_signed, 98)) <= 1.5, f"Detected alternating bright wave peaks on brow tail: p98={np.percentile(tail_signed, 98):.2f}"
+
 
 def test_h1_iris_clarity_and_contact_lens_protects_sclera_pupil_and_catchlight() -> None:
     img, lm, skin_mask = _build_synthetic_face(384)
@@ -351,12 +361,25 @@ def test_h3_hairline_fluff_fill_softens_m_corners_without_hard_edge_or_forehead_
     # Must NEVER paint a harsh solid black wig border: stays softly translucent
     assert float(band_after.mean()) > 85.0
 
-    # 3. Clean lower/mid center forehead skin must remain strictly untouched (0 pollution)
+    # 3. Clean lower/mid center forehead skin AND open temple skin well outside the narrow hairline band
+    # must remain strictly untouched (0 wood-grain/ripple pollution on open smooth temple skin!)
     mid_y = int(round(lm[10][1] + fw * 0.24))
     clean_patch_diff = int(
         np.max(np.abs(out[mid_y : mid_y + 12, cx - 12 : cx + 12].astype(np.int32) - img[mid_y : mid_y + 12, cx - 12 : cx + 12].astype(np.int32)))
     )
     assert clean_patch_diff == 0
+
+    open_temple_y0 = ey + 28
+    open_temple_y1 = open_temple_y0 + 16
+    open_temple_diff = np.abs(
+        out[open_temple_y0:open_temple_y1, temple_x - 10 : temple_x + 10].astype(np.int32)
+        - img[open_temple_y0:open_temple_y1, temple_x - 10 : temple_x + 10].astype(np.int32)
+    )
+    assert int(open_temple_diff.max()) == 0, f"Open temple skin polluted by hairline ripples: max_diff={open_temple_diff.max()}"
+
+    # Hairline delta must be strictly one-sided dark convergence (never alternating bright wave crests)
+    band_signed = out[ey : ey + 10, temple_x - 8 : temple_x + 8].astype(np.float32).mean(axis=2) - img[ey : ey + 10, temple_x - 8 : temple_x + 8].astype(np.float32).mean(axis=2)
+    assert float(np.percentile(band_signed, 98)) <= 1.2, f"Detected alternating bright wood-grain waves on hairline: p98={np.percentile(band_signed, 98):.2f}"
 
     # 4. Manual protect brush must guarantee strict 0.0 modification on hairline
     protect = np.zeros(img.shape[:2], dtype=np.float32)

@@ -76,33 +76,82 @@ CONTACT_LENS_PALETTES: dict[ContactLensShade, tuple[float, float, float, float, 
 }
 
 
-def _build_anisotropic_fiber_lut(seed: int = 20261209, size_u: int = 256, size_v: int = 256) -> FloatMap:
-    """Precompute a deterministic, non-periodic 1D-aligned micro-fiber texture (elongated along X/u, fine along Y/v).
+def _nonperiodic_unidirectional_sparse_fibers(
+    shape: tuple[int, int],
+    angle_rad: float,
+    sigma_along: float,
+    sigma_perp: float,
+    *,
+    seed: int,
+    z_threshold: float = 0.85,
+) -> FloatMap:
+    """Generate a non-periodic, single-axis anisotropic sparse dark-fiber field in [0, 1].
 
-    Sampling this LUT in face_width-normalized anatomical coordinates yields organic, randomized
-    hair strands with zero periodic moire/cross-hatching at 200% zoom and exact preview/ROI/export parity.
+    Properties that eliminate cross-hatching and wave moire at 200% zoom:
+    - Generated directly at ROI resolution without periodic tiling or sin/cos harmonics.
+    - Filtered strictly along a single flow axis `angle_rad` (never two crossing directions).
+    - One-sided high-quantile truncation (`z > z_threshold`): ~80%+ of pixels are strictly 0.0,
+      preventing alternating light/dark oscillation bands on smooth skin.
     """
+    rh, rw = shape
+    if rh < 4 or rw < 4:
+        return np.zeros((rh, rw), dtype=np.float32)
+
+    diag = int(np.ceil(np.hypot(rh, rw))) + 16
     rng = np.random.default_rng(seed)
-    noise = rng.normal(0.0, 1.0, size=(size_v, size_u)).astype(np.float32)
-    pad = 32
-    padded = np.pad(noise, ((pad, pad), (pad, pad)), mode="wrap")
-    # Stretch strongly along strand flow (u) while keeping perpendicular thickness hair-fine (v).
-    strands = cv2.GaussianBlur(padded, (0, 0), sigmaX=9.5, sigmaY=0.95)[pad : pad + size_v, pad : pad + size_u]
-    fine = cv2.GaussianBlur(padded, (0, 0), sigmaX=4.2, sigmaY=0.65)[pad : pad + size_v, pad : pad + size_u]
-    combined = 0.68 * strands + 0.32 * fine
-    std = max(1e-4, float(combined.std()))
-    normed = np.clip(combined / (std * 2.2), -1.0, 1.0)
-    return normed.astype(np.float32)
+    noise = rng.normal(0.0, 1.0, size=(diag, diag)).astype(np.float32)
+
+    # Single-axis anisotropic Gaussian stretch along X (strand length) with hair-fine Y (strand width).
+    s_along = float(max(1.8, sigma_along))
+    s_perp = float(max(0.55, sigma_perp))
+    stretched = cv2.GaussianBlur(noise, (0, 0), sigmaX=s_along, sigmaY=s_perp)
+
+    # Rotate stretched field to align with the single local hair-flow angle and crop ROI center.
+    center = (diag * 0.5, diag * 0.5)
+    rot_m = cv2.getRotationMatrix2D(center, float(-np.degrees(angle_rad)), 1.0)
+    rot_m[0, 2] += rw * 0.5 - center[0]
+    rot_m[1, 2] += rh * 0.5 - center[1]
+    aligned = cv2.warpAffine(
+        stretched,
+        rot_m,
+        (rw, rh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+
+    std = max(1e-4, float(aligned.std()))
+    z = (aligned - float(aligned.mean())) / std
+    # Strictly one-sided sparse positive peaks only (~20% dark micro-fibers, ~80% strictly zero).
+    return np.clip((z - z_threshold) / 1.45, 0.0, 1.0).astype(np.float32)
 
 
-_BROW_FIBER_LUT: FloatMap = _build_anisotropic_fiber_lut(seed=20261209)
-
-
-def _sample_fiber_lut(lut: FloatMap, u_anat: FloatMap, v_anat: FloatMap, scale_u: float, scale_v: float, phase: float) -> FloatMap:
-    lh, lw = lut.shape
-    map_x = np.mod((u_anat * scale_u + phase) * lw, float(lw)).astype(np.float32)
-    map_y = np.mod((v_anat * scale_v + phase * 1.73) * lh, float(lh)).astype(np.float32)
-    return cv2.remap(lut, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+def _estimate_dominant_brow_flow_angle(
+    roi_l: FloatMap,
+    hair_mask: NDArray[np.bool_],
+    fallback_angle: float,
+) -> float:
+    """Measure the true dominant hair-strand tangent angle inside native brow hair via structure tensor."""
+    if int(np.count_nonzero(hair_mask)) < 24:
+        return fallback_angle
+    gx = cv2.Sobel(roi_l, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(roi_l, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    jxx = float(np.mean((gx * gx)[hair_mask]))
+    jyy = float(np.mean((gy * gy)[hair_mask]))
+    jxy = float(np.mean((gx * gy)[hair_mask]))
+    trace = jxx + jyy
+    if trace < 4.0:
+        return fallback_angle
+    coherency = float(np.hypot(jxx - jyy, 2.0 * jxy)) / (trace + 1e-4)
+    if coherency < 0.14:
+        return fallback_angle
+    # Dominant gradient normal angle is 0.5 * atan2(2*jxy, jxx - jyy); strand tangent is perpendicular (+pi/2).
+    grad_ang = 0.5 * float(np.arctan2(2.0 * jxy, jxx - jyy))
+    tang_ang = grad_ang + float(np.pi * 0.5)
+    # Keep tangent aligned within +/-35 deg of anatomical brow arch so eyebrow noise never flips perpendicular.
+    diff = (tang_ang - fallback_angle + np.pi * 0.5) % np.pi - np.pi * 0.5
+    if abs(diff) > 0.62:
+        return fallback_angle + float(np.clip(diff, -0.45, 0.45))
+    return fallback_angle + float(diff * 0.72)
 
 
 def _conn_indices(connections: frozenset[tuple[int, int]]) -> list[int]:
@@ -223,37 +272,58 @@ def apply_eyebrow_fill(
         rh, rw = y1 - y0, x1 - x0
         local_pts = pts - np.array([x0, y0], dtype=np.float32)
 
-        # Build concave-faithful anatomical brow-arch mask (ordered loop avoids filling under-brow arch skin;
-        # falls back cleanly to convex hull for simplified synthetic landmark tests).
+        # Build concave-faithful anatomical brow-arch mask (ordered loop avoids under-brow chord spill;
+        # no outward dilation so bare upper forehead skin stays strictly untouched).
         ordered_loop = _BROW_ORDERED_LOOPS[brow_idx]
         local_ordered = landmarks[list(ordered_loop)] - np.array([x0, y0], dtype=np.float32)
         hull_u8 = _ordered_or_hull_mask((rh, rw), local_ordered, local_pts)
         if not np.any(hull_u8):
             continue
-        dilate_r = max(1, int(round(face_width * 0.010)))
-        fence_u8 = cv2.dilate(
+        # Slightly erode upper/outer arch by 1 px on large portraits to tighten bare-skin margin.
+        if face_width >= 260.0:
+            er_r = max(1, min(3, int(round(face_width * 0.0025))))
+            er_kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (er_r * 2 + 1, er_r * 2 + 1))
+            inner_poly_u8 = cv2.erode(hull_u8, er_kern)
+            if int(np.count_nonzero(inner_poly_u8)) >= 16:
+                hull_u8 = inner_poly_u8
+        ring_r = max(4, int(round(face_width * 0.022)))
+        outer_ring_u8 = cv2.dilate(
             hull_u8,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_r * 2 + 1, dilate_r * 2 + 1)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ring_r * 2 + 1, ring_r * 2 + 1)),
         )
-        fence = cv2.GaussianBlur(fence_u8.astype(np.float32) / 255.0, (0, 0), max(0.9, face_width * 0.009))
         hull_soft = cv2.GaussianBlur(
             hull_u8.astype(np.float32) / 255.0,
             (0, 0),
-            max(1.1, face_width * 0.0085),
+            max(0.85, face_width * 0.006),
         )
 
-        if seg_brows is not None:
-            seg_roi = seg_brows[y0:y1, x0:x1]
-            # Combine landmark arch (covers missing tail gaps) with SegFormer hair silhouette
-            # while hard-fencing outside the anatomical brow arch.
-            brow_env = np.clip(np.maximum(hull_soft * 0.92, seg_roi * 0.95) * fence, 0.0, 1.0)
-        else:
-            brow_env = hull_soft
+        roi_l = light[y0:y1, x0:x1]
+        roi_a = a_ch[y0:y1, x0:x1]
+        roi_b = b_ch[y0:y1, x0:x1]
+        roi_guard = guard[y0:y1, x0:x1]
 
-        if float(brow_env.max()) < 0.08:
+        # Estimate clean surrounding forehead skin lightness from the outside ring around the brow.
+        skin_ring = (outer_ring_u8 > 128) & (hull_u8 == 0)
+        skin_l = (
+            float(np.median(roi_l[skin_ring]))
+            if int(np.count_nonzero(skin_ring)) >= 12
+            else float(np.percentile(roi_l[hull_u8 > 0], 85))
+        )
+
+        # Sample native dark brow hair color from the darkest quartile inside the brow polygon.
+        poly_bool = hull_u8 > 128
+        if int(np.count_nonzero(poly_bool)) < 12:
             continue
+        core_l = roi_l[poly_bool]
+        q25 = float(np.percentile(core_l, 25))
+        hair_sel = poly_bool & (roi_l <= q25 + 3.0)
+        if int(np.count_nonzero(hair_sel)) < 6:
+            hair_sel = poly_bool
+        target_l = float(np.clip(np.median(roi_l[hair_sel]), 15.0, 48.0))
+        target_a = float(np.clip(np.median(roi_a[hair_sel]), -4.0, 12.0))
+        target_b = float(np.clip(np.median(roi_b[hair_sel]), -4.0, 18.0))
 
-        # Project onto anatomical inner->outer brow axis (t=0 head, t=1 outer tail).
+        # Project onto anatomical inner->outer brow axis (t=0 inner head, t=1 outer tail).
         brow_center = np.mean(pts, axis=0)
         side_sign = 1.0 if float(np.dot(brow_center - glabella, right_axis)) >= 0.0 else -1.0
         outward_axis = right_axis * side_sign
@@ -262,14 +332,6 @@ def apply_eyebrow_fill(
         t_max = float(pt_proj.max())
         t_span = max(4.0, t_max - t_min)
 
-        # Estimate brow centerline curve y(t) via 4 binned landmarks along outward_axis for tangent flow.
-        order = np.argsort(pt_proj)
-        sorted_pts = pts[order]
-        n_pts = len(sorted_pts)
-        inner_pt = np.mean(sorted_pts[: max(2, n_pts // 3)], axis=0)
-        arch_pt = np.mean(sorted_pts[max(1, n_pts // 3) : max(2, (2 * n_pts) // 3)], axis=0)
-        tail_pt = np.mean(sorted_pts[max(1, (2 * n_pts) // 3) :], axis=0)
-
         yy_g, xx_g = np.mgrid[y0:y1, x0:x1].astype(np.float32)
         dx_g = xx_g - float(glabella[0])
         dy_g = yy_g - float(glabella[1])
@@ -277,67 +339,93 @@ def apply_eyebrow_fill(
         n_coord = dx_g * float(down_axis[0]) + dy_g * float(down_axis[1])
         t_norm = np.clip((s_coord - t_min) / t_span, 0.0, 1.0)
 
-        # Smooth tangent angle along brow: rises gently at inner brow, arches at peak, tapers down at tail.
-        vec1 = arch_pt - inner_pt
-        vec2 = tail_pt - arch_pt
-        ang1 = float(np.arctan2(np.dot(vec1, down_axis), max(1e-3, float(np.dot(vec1, outward_axis)))))
-        ang2 = float(np.arctan2(np.dot(vec2, down_axis), max(1e-3, float(np.dot(vec2, outward_axis)))))
-        # Blend local strand flow angle: head fibers sweep subtly upward, tail sweeps smoothly along arch.
-        blend_t = smoothstep(t_norm, 0.28, 0.72)
-        flow_ang = (ang1 - 0.18) * (1.0 - blend_t) + (ang2 + 0.05) * blend_t
+        # Native hair presence gate: morphological closing bridges ONLY internal gaps between real
+        # brow hairs without ever expanding upward onto bare smooth forehead skin!
+        hair_contrast = np.maximum(0.0, skin_l - roi_l)
+        native_hair_bin = ((hair_contrast >= max(7.0, (skin_l - target_l) * 0.28)) & poly_bool).astype(np.uint8) * 255
+        if int(np.count_nonzero(native_hair_bin)) >= 12:
+            close_r = max(2, min(16, int(round(face_width * 0.016))))
+            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
+            closed_native = cv2.morphologyEx(native_hair_bin, cv2.MORPH_CLOSE, close_k)
+            closed_soft = cv2.GaussianBlur(
+                closed_native.astype(np.float32) / 255.0,
+                (0, 0),
+                max(0.9, face_width * 0.0055),
+            )
+            # Restrict closed support strictly inside anatomical brow polygon.
+            native_support = np.clip(closed_soft * hull_soft, 0.0, 1.0)
+        else:
+            native_support = np.zeros((rh, rw), dtype=np.float32)
 
-        # Normalize to face_width so micro-fiber density is identical across fit preview, 1:1 ROI, and export.
-        s_anat = (s_coord - t_min) / max(16.0, face_width)
-        n_anat = (n_coord - float(np.dot(brow_center - glabella, down_axis))) / max(16.0, face_width)
-        cos_a = np.cos(flow_ang)
-        sin_a = np.sin(flow_ang)
-        u_flow = s_anat * cos_a + n_anat * sin_a
-        v_perp = -s_anat * sin_a + n_anat * cos_a
+        # Narrow tapered spine along brow tail (t >= 0.42) so broken/missing sparse outer tails
+        # still fill smoothly and taper cleanly without touching upper bare forehead skin.
+        brow_n_pts = (pts - glabella) @ down_axis
+        order = np.argsort(pt_proj)
+        sorted_t = (pt_proj[order] - t_min) / t_span
+        sorted_n = brow_n_pts[order]
+        # Bin spine centerline across 5 intervals from head -> tail.
+        bin_centers = np.linspace(0.05, 0.95, 5, dtype=np.float32)
+        spine_vals = np.empty(5, dtype=np.float32)
+        for bi, bc in enumerate(bin_centers):
+            w_bin = np.exp(-0.5 * ((sorted_t - bc) / 0.22) ** 2)
+            spine_vals[bi] = float(np.sum(w_bin * sorted_n) / max(1e-5, float(np.sum(w_bin))))
+        spine_n = np.interp(t_norm, bin_centers, spine_vals).astype(np.float32)
+        brow_half_h = max(2.2, float(np.percentile(sorted_n, 88) - np.percentile(sorted_n, 12)) * 0.42)
+        # Taper vertical half-width sharply toward tail tip so fill stays strictly inside the brow ridge.
+        ridge_sigma = brow_half_h * (0.48 - 0.30 * smoothstep(t_norm, 0.55, 1.0))
+        tail_ridge = np.exp(-0.5 * ((n_coord - spine_n) / np.maximum(1.5, ridge_sigma)) ** 2).astype(np.float32)
+        tail_ridge *= smoothstep(t_norm, 0.36, 0.56) * (1.0 - smoothstep(t_norm, 0.88, 1.0)) * hull_soft
 
-        # Deterministic organic single-axis micro-fiber field (zero cross-hatching/moire at 200% zoom).
-        phase_shift = float(brow_idx) * 0.37
-        fiber_raw = _sample_fiber_lut(_BROW_FIBER_LUT, u_flow, v_perp, scale_u=2.6, scale_v=14.5, phase=phase_shift)
-        # Keep a soft misty base (0.44) + organic hair-strand peaks (1.0) so fills blend seamlessly at 200%.
-        fiber_mod = np.clip(0.70 + 0.30 * fiber_raw, 0.40, 1.0).astype(np.float32)
+        if seg_brows is not None:
+            seg_roi = seg_brows[y0:y1, x0:x1] * hull_soft
+            brow_env = np.clip(np.maximum.reduce([native_support, seg_roi, tail_ridge]), 0.0, 1.0)
+        else:
+            brow_env = np.clip(np.maximum(native_support, tail_ridge), 0.0, 1.0)
 
-        roi_l = light[y0:y1, x0:x1]
-        roi_a = a_ch[y0:y1, x0:x1]
-        roi_b = b_ch[y0:y1, x0:x1]
-        roi_guard = guard[y0:y1, x0:x1]
-
-        # Sample native dark brow hair color from the darkest quartile inside the brow envelope.
-        core_mask = brow_env > 0.45
-        if int(np.count_nonzero(core_mask)) < 12:
+        if float(brow_env.max()) < 0.06:
             continue
-        core_l = roi_l[core_mask]
-        q25 = float(np.percentile(core_l, 25))
-        q80 = float(np.percentile(core_l, 80))
-        hair_sel = core_mask & (roi_l <= q25 + 3.0)
-        if int(np.count_nonzero(hair_sel)) < 6:
-            hair_sel = core_mask
-        target_l = float(np.clip(np.median(roi_l[hair_sel]), 15.0, 48.0))
-        target_a = float(np.clip(np.median(roi_a[hair_sel]), -4.0, 12.0))
-        target_b = float(np.clip(np.median(roi_b[hair_sel]), -4.0, 18.0))
 
-        # Estimate surrounding forehead skin lightness from the fence ring outside the brow.
-        skin_ring = (fence > 0.35) & (brow_env < 0.12)
-        skin_l = float(np.median(roi_l[skin_ring])) if int(np.count_nonzero(skin_ring)) >= 12 else max(q80, target_l + 22.0)
+        # Estimate true dominant single-axis hair-flow angle directly from native brow hair pixels.
+        n_pts = len(order)
+        sorted_pts = pts[order]
+        inner_pt = np.mean(sorted_pts[: max(2, n_pts // 3)], axis=0)
+        tail_pt = np.mean(sorted_pts[max(1, (2 * n_pts) // 3) :], axis=0)
+        arch_vec = tail_pt - inner_pt
+        fallback_ang = float(np.arctan2(float(arch_vec[1]), float(arch_vec[0]) if abs(float(arch_vec[0])) > 1e-3 else 1e-3))
+        dominant_ang = _estimate_dominant_brow_flow_angle(roi_l, native_hair_bin > 128, fallback_ang)
+
+        # Generate non-periodic, single-axis, one-sided sparse micro-fibers aligned to native brow flow
+        # (~80% of pixels are strictly 0.0 -> zero cross-hatching, zero alternating wave bands at 200%).
+        sparse_fibers = _nonperiodic_unidirectional_sparse_fibers(
+            (rh, rw),
+            dominant_ang,
+            sigma_along=max(2.6, face_width * 0.0085),
+            sigma_perp=max(0.55, face_width * 0.0014),
+            seed=20261209 + brow_idx * 97,
+            z_threshold=0.82,
+        )
 
         # Prioritize genuinely sparse skin-showing gaps & thin brow tails while keeping head airy.
-        head_taper = 0.42 + 0.58 * smoothstep(t_norm, 0.08, 0.45)
+        head_taper = 0.40 + 0.60 * smoothstep(t_norm, 0.08, 0.45)
         tail_taper = 1.0 - 0.85 * smoothstep(t_norm, 0.88, 1.0)
-        # Sparse gap gate: pixels noticeably lighter than native brow hairs receive stronger fill.
         l_gap = np.maximum(0.0, roi_l - target_l)
-        sparse_gate = 0.28 + 0.72 * smoothstep(l_gap, 3.0, max(12.0, (skin_l - target_l) * 0.72))
-        # Soft feathering at brow perimeter for feathered semi-transparent hair boundary.
-        edge_soft = smoothstep(brow_env, 0.08, 0.78)
+        sparse_gate = 0.22 + 0.78 * smoothstep(l_gap, 3.5, max(12.0, (skin_l - target_l) * 0.72))
+        edge_soft = smoothstep(brow_env, 0.14, 0.78)
 
-        alpha = np.clip(
-            edge_soft * head_taper * tail_taper * sparse_gate * fiber_mod * roi_guard * (0.56 * strength),
+        # Layer 1 (base soft brow-powder convergence inside gaps): strictly smooth, zero periodic pattern.
+        base_alpha = np.clip(
+            edge_soft * head_taper * tail_taper * sparse_gate * roi_guard * (0.34 * strength),
             0.0,
-            0.62,
+            0.40,
         )
-        if float(alpha.max()) < 1e-4:
+        # Layer 2 (sparse one-sided micro-fiber wisps aligned to native brow flow, strictly inside core).
+        fiber_alpha = np.clip(
+            edge_soft * head_taper * tail_taper * sparse_gate * sparse_fibers * roi_guard * (0.38 * strength),
+            0.0,
+            0.42,
+        )
+        total_alpha = np.clip(base_alpha + fiber_alpha * (1.0 - base_alpha), 0.0, 0.62)
+        if float(total_alpha.max()) < 1e-4:
             continue
 
         # Frequency-separate local brow lightness so existing native brow strands keep 100% micro-texture.
@@ -345,20 +433,22 @@ def apply_eyebrow_fill(
         l_low = cv2.GaussianBlur(roi_l, (0, 0), sigma_hf)
         l_high = roi_l - l_low
 
-        # Modulate target darkness slightly by fiber_mod so filled gaps show authentic strand luminance variation.
-        strand_target_l = np.clip(target_l + (1.0 - fiber_mod) * 9.5, 14.0, 62.0)
-        # Only darken / fill sparse areas; never lighten already dense dark hairs.
-        l_low_new = l_low - np.maximum(0.0, l_low - strand_target_l) * alpha
-        # Reinject native high-frequency hair detail + gentle micro-contrast boost along fibers.
-        l_out = np.clip(l_low_new + l_high * (1.0 + 0.18 * alpha), 0.0, 100.0)
+        # Converge only brighter gap skin downward toward native brow hair tone (never lighten dark hairs).
+        l_low_new = l_low - np.maximum(0.0, l_low - target_l) * base_alpha
+        # Add strictly one-sided dark micro-fiber depth (zero brightening peaks -> zero zebra stripes!).
+        fiber_darken = np.maximum(0.0, l_low_new - max(14.0, target_l - 3.0)) * (fiber_alpha * 0.75)
+        # Preserve 100% of native high-frequency hair strands and gently enrich existing dark hair ridges.
+        native_strand_boost = np.minimum(0.0, l_high) * (0.32 * total_alpha)
+        l_out = np.clip(l_low_new - fiber_darken + l_high + native_strand_boost, 0.0, 100.0)
 
-        chroma_alpha = alpha * 0.65
+        chroma_alpha = total_alpha * 0.65
         a_out = roi_a + (target_a - roi_a) * chroma_alpha
         b_out = roi_b + (target_b - roi_b) * chroma_alpha
 
-        light[y0:y1, x0:x1] = l_out
-        a_ch[y0:y1, x0:x1] = a_out
-        b_ch[y0:y1, x0:x1] = b_out
+        affected = total_alpha > 1e-4
+        light[y0:y1, x0:x1] = np.where(affected, l_out, roi_l)
+        a_ch[y0:y1, x0:x1] = np.where(affected, a_out, roi_a)
+        b_ch[y0:y1, x0:x1] = np.where(affected, b_out, roi_b)
 
 
 def apply_iris_clarity_and_lens(
