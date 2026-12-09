@@ -1147,3 +1147,76 @@ export interface PrecomputeResponse {
   precomputed: Record<string, unknown>;
   pool: PoolStats;
 }
+
+export type IdPhotoCategory = "id_card" | "visa_passport" | "portrait_profile";
+export type IdPhotoExportFormat = "jpg" | "png";
+
+export interface IdPhotoSpec {
+  id: string;
+  name: string;
+  category: IdPhotoCategory;
+  width_mm: number;
+  height_mm: number;
+  width_px: number;
+  height_px: number;
+  dpi: number;
+  head_top_margin_ratio: number;
+  eye_line_ratio: number;
+  head_height_ratio: number;
+  recommended_backdrops: string[];
+  notes: string;
+}
+
+export interface PrintSheetSpec {
+  id: string;
+  name: string;
+  width_mm: number;
+  height_mm: number;
+  width_px: number;
+  height_px: number;
+  dpi: number;
+  margin_px: number;
+  gap_px: number;
+}
+
+export interface IdBackdropPreset {
+  id: string;
+  name: string;
+  hex: string;
+}
+
+export interface IdPhotoSpecsCatalog {
+  specs: IdPhotoSpec[];
+  sheets: PrintSheetSpec[];
+  backdrops: IdBackdropPreset[];
+}
+
+export interface IdPhotoAutoFrameResult {
+  spec: IdPhotoSpec;
+  framing: Framing;
+  backdrop: BackdropSettings | null;
+  face_detected: boolean;
+  straighten_angle: number;
+  eye_center_norm: [number, number] | null;
+  notes: string;
+}
+
+export interface PrintSheetLayout {
+  sheet_id: string;
+  sheet_name: string;
+  canvas_width_px: number;
+  canvas_height_px: number;
+  columns: number;
+  rows: number;
+  photo_count: number;
+  dpi: number;
+}
+
+export interface IdPhotoExportResult {
+  spec: IdPhotoSpec;
+  layout: PrintSheetLayout;
+  single_output_path: string;
+  sheet_output_path: string;
+  sheet_preview: string;
+  warnings: string[];
+}

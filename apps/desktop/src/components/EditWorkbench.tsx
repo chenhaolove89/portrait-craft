@@ -154,6 +154,9 @@ export interface EditWorkbenchProps {
   onSelectVirtualCopy?: (copyId: string) => void;
   onRenameVirtualCopy?: (copyId: string, name: string) => void;
   onDeleteVirtualCopy?: (copyId: string) => void;
+  inputPath?: string;
+  outputDir?: string;
+  onNotice?: (message: string) => void;
 }
 
 export function EditWorkbench({
@@ -222,6 +225,9 @@ export function EditWorkbench({
   onSelectVirtualCopy,
   onRenameVirtualCopy,
   onDeleteVirtualCopy,
+  inputPath,
+  outputDir,
+  onNotice,
 }: EditWorkbenchProps) {
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
@@ -706,6 +712,9 @@ export function EditWorkbench({
                 onOpenModelCenter={onOpenModelCenter}
                 onChange={onChange}
                 updateFraming={updateFraming}
+                inputPath={inputPath}
+                outputDir={outputDir}
+                onNotice={onNotice}
               />
             )}
           </div>

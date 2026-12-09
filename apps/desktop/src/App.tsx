@@ -167,6 +167,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [previewPath, setPreviewPath] = useState(initialWorkspace?.preview_path || "");
   const [editPreview, setEditPreview] = useState<EditPreview | null>(null);
   const [fitPreview, setFitPreview] = useState<EditPreview | null>(null);
+  const [renderedRecipeState, setRenderedRecipeState] = useState<{
+    path: string;
+    recipe: WorkbenchRecipe;
+  } | null>(null);
   const [agentPreview, setAgentPreview] = useState<{
     id: string;
     baseRecipe: WorkbenchRecipe;
@@ -360,6 +364,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     setPreviewError(null);
     setEditPreview(null);
     setFitPreview(null);
+    setRenderedRecipeState(null);
     setAgentPreview(null);
     setShowClothingMask(false);
     setZoomMode("fit");
@@ -860,6 +865,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         renderedPreview.current = {
           path: previewSource, key: renderKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
         };
+        setRenderedRecipeState({ path: previewSource, recipe: effectivePreviewRecipe });
         setFitPreview(preview);
         setEditPreview(preview);
         setFaceRegions(preview.face_regions);
@@ -1404,6 +1410,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               }}
               isDraggingOver={draggingWindow}
               recipe={recipe}
+              renderedRecipe={renderedRecipeState?.path === previewSource ? renderedRecipeState.recipe : null}
               localEditorState={localEditorState}
               showClothingMask={showClothingMask}
               onLocalStroke={handleLocalStroke}
@@ -1645,6 +1652,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
               onSelectVirtualCopy={handleSelectVirtualCopy}
               onRenameVirtualCopy={handleRenameVirtualCopy}
               onDeleteVirtualCopy={handleDeleteVirtualCopy}
+              inputPath={previewSource}
+              outputDir={outputDir}
+              onNotice={setEditorFeedback}
             />
           </div>
           <div className="inspector-page" hidden={mode !== "delivery"}>

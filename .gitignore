@@ -9,6 +9,10 @@ __pycache__/
 node_modules/
 dist/
 target/
+apps/desktop/src-tauri/binaries/*.exe
+apps/desktop/src-tauri/binaries/portrait-craft-backend*
+backend/build/
+backend/dist/
 
 # Secrets & local config
 .env

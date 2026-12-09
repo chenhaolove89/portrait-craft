@@ -1,0 +1,132 @@
+"""Frozen standalone sidecar entrypoint for Tauri offline desktop installers."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+
+from portrait_craft import __version__
+from portrait_craft.api.app import create_app
+from portrait_craft.core.security import is_loopback_host, resolve_admin_token_requirement
+from portrait_craft.runtime import create_container
+
+
+def resolve_default_data_dir(explicit: str | None = None) -> Path:
+    """Resolve a writable per-user data directory suitable for read-only install folders."""
+    raw = (explicit or os.getenv("PORTRAIT_CRAFT_DATA_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve(strict=False)
+    if os.name == "nt":
+        local_app_data = os.getenv("LOCALAPPDATA")
+        if local_app_data:
+            return (Path(local_app_data) / "PortraitCraft").resolve(strict=False)
+    return (Path.home() / ".portrait-craft").resolve(strict=False)
+
+
+def _ensure_safe_stdio(data_dir: Path) -> None:
+    """Guard against Windows GUI/noconsole frozen processes where stdout/stderr are None."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    log_stream: Any
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        log_path = data_dir / "sidecar.log"
+        log_stream = log_path.open("a", encoding="utf-8", buffering=1)
+    except OSError:
+        log_stream = io.StringIO()
+    if sys.stdout is None:
+        sys.stdout = log_stream
+    if sys.stderr is None:
+        sys.stderr = log_stream
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="portrait-craft-backend",
+        description="Portrait Craft standalone offline FastAPI sidecar backend.",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="Writable directory for jobs.sqlite3, LUT assets, and logs",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Verify bundled imaging dependencies and FastAPI wiring, then exit 0",
+    )
+    return parser
+
+
+def _run_self_test(data_dir: Path) -> dict[str, Any]:
+    import cv2
+    import mediapipe
+    import rawpy
+    from PIL import Image
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    container = create_container(
+        asset_dir=data_dir / "luts",
+        jobs_db=data_dir / "jobs.sqlite3",
+    )
+    api = create_app(container=container)
+    return {
+        "status": "ok",
+        "version": __version__,
+        "frozen": bool(getattr(sys, "frozen", False)),
+        "data_dir": str(data_dir),
+        "routes": len(api.routes),
+        "dependencies": {
+            "cv2": getattr(cv2, "__version__", "unknown"),
+            "mediapipe": getattr(mediapipe, "__version__", "unknown"),
+            "pillow": getattr(Image, "__version__", "unknown"),
+            "rawpy": getattr(rawpy, "__version__", "unknown"),
+        },
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(list(argv) if argv is not None else None)
+    data_dir = resolve_default_data_dir(args.data_dir)
+    _ensure_safe_stdio(data_dir)
+
+    if args.self_test:
+        report = _run_self_test(data_dir)
+        print(json.dumps(report, ensure_ascii=False))
+        return 0
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    requested_admin_token = True if not is_loopback_host(args.host) else None
+    admin_required = resolve_admin_token_requirement(
+        requested_admin_token,
+        os.getenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN"),
+    )
+    container = create_container(
+        asset_dir=data_dir / "luts",
+        jobs_db=data_dir / "jobs.sqlite3",
+    )
+    fastapi_app = create_app(container=container, require_admin_token=admin_required)
+    config = uvicorn.Config(
+        fastapi_app,
+        host=args.host,
+        port=args.port,
+        log_config=None,
+        access_log=False,
+    )
+    server = uvicorn.Server(config)
+    server.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

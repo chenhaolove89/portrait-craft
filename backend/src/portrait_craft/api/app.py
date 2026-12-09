@@ -26,6 +26,15 @@ from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityE
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
+from portrait_craft.core.id_photo import (
+    IdPhotoAutoFrameResult,
+    IdPhotoExportFormat,
+    IdPhotoExportResult,
+    IdPhotoSpecsCatalog,
+    auto_frame_for_pipeline,
+    export_id_photo_bundle,
+    get_id_photo_specs_catalog,
+)
 from portrait_craft.core.jobs import JobNotFoundError
 from portrait_craft.core.luts import MAX_CUBE_CHARACTERS, LutAsset
 from portrait_craft.core.models import (
@@ -37,6 +46,7 @@ from portrait_craft.core.models import (
     DeliveryRequest,
     DeliveryVerification,
     EditPreviewRequest,
+    EditRecipe,
     ExportRecipe,
     SampleWhiteBalanceRequest,
     SingleRetouchRequest,
@@ -191,6 +201,27 @@ class ExportColorMatchLutRequest(BaseModel):
     input_path: str | None = Field(default=None, max_length=4096)
     name: str | None = Field(default=None, max_length=100)
     save_to_library: bool = True
+
+
+class IdPhotoAutoFrameRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_path: str = Field(min_length=1, max_length=4096)
+    spec_id: str = Field(default="one_inch", min_length=1, max_length=64)
+    auto_straighten: bool = True
+    backdrop_color: str | None = Field(default=None, max_length=32)
+
+
+class IdPhotoExportSheetRequest(EditRecipe):
+    model_config = ConfigDict(extra="forbid")
+
+    input_path: str = Field(min_length=1, max_length=4096)
+    output_dir: str = Field(min_length=1, max_length=4096)
+    spec_id: str = Field(default="one_inch", min_length=1, max_length=64)
+    sheet_id: str = Field(default="6_inch", min_length=1, max_length=64)
+    cut_guides: bool = True
+    export_format: IdPhotoExportFormat = "jpg"
+    color_match: ColorMatchSettings | None = None
 
 
 def _encoded_preview(image: Image.Image) -> str:
@@ -760,6 +791,57 @@ def create_app(
                 "cube_content": cube_text,
                 "asset": asset.model_dump(mode="json") if asset is not None else None,
             }
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/id-photo/specs", response_model=IdPhotoSpecsCatalog)
+    @api.get("/api/id-photo/specs", response_model=IdPhotoSpecsCatalog)
+    async def get_id_photo_specs() -> IdPhotoSpecsCatalog:
+        return get_id_photo_specs_catalog()
+
+    @api.post("/id-photo/auto-frame", response_model=IdPhotoAutoFrameResult)
+    @api.post("/api/id-photo/auto-frame", response_model=IdPhotoAutoFrameResult)
+    async def id_photo_auto_frame(payload: IdPhotoAutoFrameRequest) -> IdPhotoAutoFrameResult:
+        try:
+            return await auto_frame_for_pipeline(
+                deps.pipeline,
+                payload.input_path,
+                payload.spec_id,
+                auto_straighten=payload.auto_straighten,
+                backdrop_color=payload.backdrop_color,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/id-photo/export-sheet", response_model=IdPhotoExportResult)
+    @api.post("/api/id-photo/export-sheet", response_model=IdPhotoExportResult)
+    async def id_photo_export_sheet(payload: IdPhotoExportSheetRequest) -> IdPhotoExportResult:
+        try:
+            preset = resolve_preset(
+                payload.preset,
+                payload.strength_overrides,
+                adjustments=payload.adjustments,
+                face_edits=payload.face_edits,
+            )
+            return await export_id_photo_bundle(
+                deps.pipeline,
+                input_path=payload.input_path,
+                output_dir=payload.output_dir,
+                preset=preset,
+                color_match_settings=payload.color_match,
+                spec_id=payload.spec_id,
+                sheet_id=payload.sheet_id,
+                cut_guides=payload.cut_guides,
+                export_format=payload.export_format,
+            )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:

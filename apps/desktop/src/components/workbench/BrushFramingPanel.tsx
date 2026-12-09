@@ -3,6 +3,7 @@ import { normalizeFraming } from "../../services/framing";
 import type { DodgeBurnEditorState } from "../DodgeBurnCanvas";
 import type { FrequencySeparationEditorState } from "../FrequencySeparationCanvas";
 import { FrequencySeparationControls } from "../FrequencySeparationControls";
+import { IdPhotoPanel } from "../IdPhotoPanel";
 import type { LiquifyEditorState } from "../LiquifyCanvas";
 import { LocalBrushControls } from "../LocalBrushControls";
 import type { LocalEditorState } from "../LocalBrushControls";
@@ -65,6 +66,9 @@ export interface BrushFramingPanelProps {
   onOpenModelCenter?: () => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   updateFraming: (partial: Partial<Framing>, label?: string) => void;
+  inputPath?: string;
+  outputDir?: string;
+  onNotice?: (message: string) => void;
 }
 
 export function BrushFramingPanel({
@@ -98,6 +102,9 @@ export function BrushFramingPanel({
   onOpenModelCenter,
   onChange,
   updateFraming,
+  inputPath,
+  outputDir,
+  onNotice,
 }: BrushFramingPanelProps) {
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
@@ -261,6 +268,15 @@ export function BrushFramingPanel({
         defaultValue={defaultSettings.framing.perspective_vertical ?? 0}
         value={settings.framing.perspective_vertical ?? 0}
         onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, "垂直透视校正")}
+      />
+      <div className="edit-subdivider">专业证件照 / 形象照智能构图与 300DPI 冲印排版</div>
+      <IdPhotoPanel
+        recipe={recipe}
+        inputPath={inputPath}
+        outputDir={outputDir}
+        previewReady={previewReady}
+        onChange={onChange}
+        onNotice={onNotice}
       />
     </div>
   );

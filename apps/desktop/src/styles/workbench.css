@@ -5323,3 +5323,132 @@
   line-height: 1.5;
   color: var(--pc-text-muted);
 }
+
+/* ── WebGL2 60fps Darkroom Live Overlay ───────────────────────────────────── */
+.viewer-webgl-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.viewer-roi-webgl-layer {
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* ── Professional ID Photo & 300 DPI Print Sheet Panel ────────────────────── */
+.id-photo-panel {
+  display: grid;
+  gap: 8px;
+}
+
+.id-photo-meta-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--pc-text-muted);
+}
+
+.id-photo-backdrop-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.id-backdrop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.id-backdrop-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
+}
+
+.id-photo-actions-row,
+.id-photo-export-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.id-photo-actions-row .btn {
+  flex: 1;
+  justify-content: center;
+}
+
+.id-format-select {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pc-border-subtle);
+  background: var(--pc-field-bg, rgba(255, 255, 255, 0.05));
+  color: var(--pc-text-primary);
+  font-size: 11px;
+}
+
+.id-photo-export-row input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--pc-border-subtle);
+  background: var(--pc-field-bg, rgba(255, 255, 255, 0.05));
+  color: var(--pc-text-primary);
+  font-size: 11px;
+}
+
+.id-photo-export-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+.id-photo-error {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: #ff9c94;
+  background: rgba(217, 58, 50, 0.14);
+  border: 1px solid rgba(217, 58, 50, 0.3);
+}
+
+.id-photo-result-card {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--pc-border-subtle);
+}
+
+.id-photo-result-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--pc-text-primary);
+}
+
+.id-photo-sheet-preview {
+  width: 100%;
+  height: auto;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #ffffff;
+}
+
+.id-photo-result-paths {
+  display: grid;
+  gap: 2px;
+  font-size: 10.5px;
+  color: var(--pc-text-muted);
+}

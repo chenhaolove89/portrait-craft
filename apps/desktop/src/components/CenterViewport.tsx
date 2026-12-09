@@ -30,6 +30,7 @@ import { analyzeClippingPixels, formatSignedLab, srgbToLab } from "../services/c
 import type { ClippingStats, PixelReadout } from "../services/colorMath";
 import { parseDroppedUriList } from "../services/fileDrop";
 import { resolveBrushCanvasActive } from "../services/local";
+import { computeDarkroomGpuDelta } from "../services/webglDarkroom";
 import { maskForTool } from "../services/manualRepair";
 import type { RepairEditorState } from "../services/manualRepair";
 import { isNetworkOrDevicePath } from "../services/recipes";
@@ -65,6 +66,7 @@ import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalGradientOverlay } from "./LocalGradientOverlay";
 import { LocalMaskCanvas } from "./LocalMaskCanvas";
 import type { LocalEditorState } from "./LocalBrushControls";
+import { WebglDarkroomCanvas } from "./WebglDarkroomCanvas";
 
 interface CenterViewportProps {
   sourcePath: string;
@@ -86,6 +88,7 @@ interface CenterViewportProps {
   onDropFiles: (paths: string[], rawFiles?: File[]) => void;
   isDraggingOver?: boolean;
   recipe: WorkbenchRecipe;
+  renderedRecipe?: WorkbenchRecipe | null;
   localEditorState: LocalEditorState;
   showClothingMask: boolean;
   onLocalStroke: (layerId: string, stroke: BrushStroke) => void;
@@ -150,6 +153,7 @@ export function CenterViewport({
   onDropFiles,
   isDraggingOver = false,
   recipe,
+  renderedRecipe = null,
   localEditorState,
   showClothingMask,
   onLocalStroke,
@@ -202,6 +206,7 @@ export function CenterViewport({
   const [pixelReadout, setPixelReadout] = useState<PixelReadout | null>(null);
   const [clippingStats, setClippingStats] = useState<ClippingStats | null>(null);
   const [sampleVersion, setSampleVersion] = useState(0);
+  const [gpuLiveActive, setGpuLiveActive] = useState(false);
 
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleImageDataRef = useRef<ImageData | null>(null);
@@ -520,6 +525,21 @@ export function CenterViewport({
         height: `${(activeRoiBox[3] / framedSize[1]) * 100}%`,
       }
     : null;
+  const roiUvRect: [number, number, number, number] | undefined = activeRoiBox
+    ? [
+        activeRoiBox[0] / framedSize[0],
+        activeRoiBox[1] / framedSize[1],
+        activeRoiBox[2] / framedSize[0],
+        activeRoiBox[3] / framedSize[1],
+      ]
+    : undefined;
+  const gpuDelta = useMemo(
+    () =>
+      computeDarkroomGpuDelta(recipe, renderedRecipe, {
+        disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
+      }),
+    [cropActive, freqSepState?.soloView, recipe, renderedRecipe],
+  );
 
   function updateWipeFromClientX(clientX: number) {
     const rect = splitWrapRef.current?.getBoundingClientRect();
@@ -676,14 +696,33 @@ export function CenterViewport({
             draggable={false}
           />
         )}
-        {highResActive && activeRoiBox && roiSrc && roiOverlayStyle && (
-          <img
-            src={roiSrc}
-            alt={kind === "before" ? "原图 1:1 高清区域" : "精修 1:1 高清区域"}
-            className="viewer-roi-layer"
-            style={roiOverlayStyle}
-            draggable={false}
+        {kind === "after" && baseSrc && (
+          <WebglDarkroomCanvas
+            baseSrc={baseSrc}
+            delta={gpuDelta}
+            className="viewer-photo viewer-webgl-layer"
+            onActiveChange={setGpuLiveActive}
           />
+        )}
+        {highResActive && activeRoiBox && roiSrc && roiOverlayStyle && (
+          <>
+            <img
+              src={roiSrc}
+              alt={kind === "before" ? "原图 1:1 高清区域" : "精修 1:1 高清区域"}
+              className="viewer-roi-layer"
+              style={roiOverlayStyle}
+              draggable={false}
+            />
+            {kind === "after" && (
+              <WebglDarkroomCanvas
+                baseSrc={roiSrc}
+                delta={gpuDelta}
+                uvRect={roiUvRect}
+                className="viewer-roi-layer viewer-roi-webgl-layer"
+                style={roiOverlayStyle}
+              />
+            )}
+          </>
         )}
       </>
     );
@@ -1118,10 +1157,16 @@ export function CenterViewport({
             </div>
           )}
 
-          {(previewBusy || (basePreview && !previewCurrent)) && (
+          {(previewBusy || (basePreview && !previewCurrent) || (gpuLiveActive && gpuDelta !== null)) && (
             <div className="viewer-render-state" role="status">
               <span className={`render-pulse ${previewBusy ? "busy" : ""}`} aria-hidden="true" />
-              <span>{previewBusy ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…") : "参数已更新，待刷新"}</span>
+              <span>
+                {gpuLiveActive && gpuDelta !== null
+                  ? "GPU 60fps 实时预览 · 正在同步 16-bit 精修…"
+                  : previewBusy
+                    ? (highResActive ? "正在渲染 1:1 高清区域…" : "正在精修渲染…")
+                    : "参数已更新，待刷新"}
+              </span>
             </div>
           )}
 

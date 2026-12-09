@@ -17,6 +17,10 @@ import type {
   FolderInspection,
   FreqSepSoloView,
   HealthReport,
+  IdPhotoAutoFrameResult,
+  IdPhotoExportFormat,
+  IdPhotoExportResult,
+  IdPhotoSpecsCatalog,
   LutAsset,
   PhotoCullAnalysis,
   PresetConfig,
@@ -746,5 +750,54 @@ export function precomputeEditMaps(inputPath: string): Promise<PrecomputeRespons
   return requestJson<PrecomputeResponse>("/api/edit/precompute", {
     method: "POST",
     body: JSON.stringify({ input_path: inputPath }),
+  });
+}
+
+export function fetchIdPhotoSpecs(): Promise<IdPhotoSpecsCatalog> {
+  return requestJson<IdPhotoSpecsCatalog>("/api/id-photo/specs");
+}
+
+export function autoFrameIdPhoto(payload: {
+  input_path: string;
+  spec_id: string;
+  auto_straighten?: boolean;
+  backdrop_color?: string | null;
+}): Promise<IdPhotoAutoFrameResult> {
+  return requestJson<IdPhotoAutoFrameResult>("/api/id-photo/auto-frame", {
+    method: "POST",
+    body: JSON.stringify({
+      input_path: payload.input_path,
+      spec_id: payload.spec_id,
+      auto_straighten: payload.auto_straighten ?? true,
+      ...(payload.backdrop_color ? { backdrop_color: payload.backdrop_color } : {}),
+    }),
+  });
+}
+
+export function exportIdPhotoSheet(payload: {
+  input_path: string;
+  output_dir: string;
+  recipe: WorkbenchRecipe;
+  spec_id: string;
+  sheet_id: string;
+  cut_guides?: boolean;
+  export_format?: IdPhotoExportFormat;
+}): Promise<IdPhotoExportResult> {
+  const { recipe } = payload;
+  return requestJson<IdPhotoExportResult>("/api/id-photo/export-sheet", {
+    method: "POST",
+    body: JSON.stringify({
+      input_path: payload.input_path,
+      output_dir: payload.output_dir,
+      spec_id: payload.spec_id,
+      sheet_id: payload.sheet_id,
+      cut_guides: payload.cut_guides ?? true,
+      export_format: payload.export_format ?? "jpg",
+      preset: recipe.preset,
+      strength_overrides: recipe.strength_overrides,
+      adjustments: recipe.adjustments,
+      face_edits: recipe.face_edits,
+      color_match: recipe.color_match ?? null,
+    }),
   });
 }

@@ -17,6 +17,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 struct ManagedBackend {
     child: Mutex<Option<Child>>,
     auto_started: Mutex<bool>,
+    launch_mode: Mutex<&'static str>,
 }
 
 impl ManagedBackend {
@@ -24,6 +25,13 @@ impl ManagedBackend {
         Self {
             child: Mutex::new(None),
             auto_started: Mutex::new(false),
+            launch_mode: Mutex::new("none"),
+        }
+    }
+
+    fn set_launch_mode(&self, mode: &'static str) {
+        if let Ok(mut guard) = self.launch_mode.lock() {
+            *guard = mode;
         }
     }
 
@@ -35,6 +43,90 @@ impl ManagedBackend {
             }
         }
     }
+}
+
+fn current_target_triple() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "x86_64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "aarch64-pc-windows-msvc"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "aarch64-apple-darwin"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "x86_64-apple-darwin"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "x86_64-unknown-linux-gnu"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "aarch64-unknown-linux-gnu"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        "unknown"
+    }
+}
+
+fn sidecar_candidate_filenames(triple: &str, is_windows: bool) -> Vec<String> {
+    let ext = if is_windows { ".exe" } else { "" };
+    let mut names = vec![format!("portrait-craft-backend{ext}")];
+    if !triple.is_empty() && triple != "unknown" {
+        names.push(format!("portrait-craft-backend-{triple}{ext}"));
+    }
+    names
+}
+
+fn discover_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_BACKEND_BIN") {
+        let candidate = PathBuf::from(explicit);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let names = sidecar_candidate_filenames(current_target_triple(), cfg!(target_os = "windows"));
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            search_dirs.push(parent.to_path_buf());
+            search_dirs.push(parent.join("binaries"));
+            search_dirs.push(parent.join("resources"));
+        }
+    }
+    if let Ok(res_dir) = app.path().resource_dir() {
+        search_dirs.push(res_dir.clone());
+        search_dirs.push(res_dir.join("binaries"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd.join("binaries"));
+        search_dirs.push(cwd.join("src-tauri").join("binaries"));
+    }
+
+    for dir in search_dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn is_local_backend_reachable() -> bool {
@@ -76,9 +168,10 @@ fn discover_backend_dir() -> Option<PathBuf> {
     None
 }
 
-fn try_autostart_backend(state: &ManagedBackend) {
+fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     if let Ok(url) = std::env::var("PORTRAIT_CRAFT_API_URL") {
         if !url.is_empty() && !url.contains("127.0.0.1:8765") && !url.contains("localhost:8765") {
+            state.set_launch_mode("external");
             return;
         }
     }
@@ -86,8 +179,40 @@ fn try_autostart_backend(state: &ManagedBackend) {
         return;
     }
     if is_local_backend_reachable() {
+        state.set_launch_mode("external");
         return;
     }
+
+    if let Some(sidecar_bin) = discover_sidecar_binary(app) {
+        let mut command = Command::new(&sidecar_bin);
+        command
+            .args(["--host", "127.0.0.1", "--port", "8765"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Ok(data_dir) = app.path().app_local_data_dir() {
+            let _ = fs::create_dir_all(&data_dir);
+            command
+                .arg("--data-dir")
+                .arg(&data_dir)
+                .env("PORTRAIT_CRAFT_DATA_DIR", &data_dir);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(child) = command.spawn() {
+            if let Ok(mut guard) = state.child.lock() {
+                *guard = Some(child);
+            }
+            if let Ok(mut flag) = state.auto_started.lock() {
+                *flag = true;
+            }
+            state.set_launch_mode("sidecar");
+            return;
+        }
+    }
+
     let Some(backend_dir) = discover_backend_dir() else {
         return;
     };
@@ -118,6 +243,7 @@ fn try_autostart_backend(state: &ManagedBackend) {
         if let Ok(mut flag) = state.auto_started.lock() {
             *flag = true;
         }
+        state.set_launch_mode("uv_dev");
     }
 }
 
@@ -129,6 +255,7 @@ fn get_backend_url() -> Option<String> {
 #[tauri::command]
 fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Value {
     let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
+    let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     let running_child = state
         .child
         .lock()
@@ -139,6 +266,7 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         "auto_started": auto_started,
         "managed_running": running_child,
         "reachable": is_local_backend_reachable(),
+        "launch_mode": launch_mode,
     })
 }
 
@@ -202,7 +330,7 @@ pub fn run() {
         .manage(ManagedBackend::new())
         .setup(|app| {
             let state = app.state::<ManagedBackend>();
-            try_autostart_backend(&state);
+            try_autostart_backend(app.handle(), &state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -220,4 +348,38 @@ pub fn run() {
             state.shutdown();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{current_target_triple, sidecar_candidate_filenames};
+
+    #[test]
+    fn resolves_windows_sidecar_candidates_in_priority_order() {
+        let names = sidecar_candidate_filenames("x86_64-pc-windows-msvc", true);
+        assert_eq!(
+            names,
+            vec![
+                "portrait-craft-backend.exe".to_string(),
+                "portrait-craft-backend-x86_64-pc-windows-msvc.exe".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_unix_sidecar_candidates_without_exe_extension() {
+        let names = sidecar_candidate_filenames("aarch64-apple-darwin", false);
+        assert_eq!(
+            names,
+            vec![
+                "portrait-craft-backend".to_string(),
+                "portrait-craft-backend-aarch64-apple-darwin".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn target_triple_is_non_empty() {
+        assert!(!current_target_triple().is_empty());
+    }
 }
