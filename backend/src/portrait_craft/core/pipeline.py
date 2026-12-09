@@ -1947,6 +1947,7 @@ class RetouchPipeline:
         mask_preview: MaskPreview | None = None,
         *,
         analyzed_faces: list[AnalyzedFace] | None = None,
+        analyzed_bodies: list[Any] | None = None,
         subject_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
         clothing_matte_fn: Callable[[RGBImage], NDArray[np.float32]] | None = None,
         depth_map_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
@@ -1982,58 +1983,62 @@ class RetouchPipeline:
             else provider
         )
         if isinstance(effective_provider, LocalComputeProvider):
-            resolved_precomputed_matte = precomputed_subject_matte
-            outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
-            if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
-                resolved_precomputed_matte = subject_matte(np.asarray(base.to_image(), dtype=np.uint8))
-            retouched, layers = effective_provider.retouch_precision(
-                base,
-                preset,
-                faces,
-                faces=analyzed_faces,
-                mask_preview=mask_preview,
-                capture_gray_canvas=capture_gray_canvas,
-                subject_matte=resolved_precomputed_matte,
-                clothing_matte=precomputed_clothing_matte,
-                session_tone_targets=session_tone_targets,
-            )
-            if capture_retouch_stage is not None:
-                capture_retouch_stage.append(retouched)
-            if preset.look == "vivid" and subject_matte_fn is not None:
-                from portrait_craft.retouch.look import apply_vivid_grade_float
+            def _run_local_precision() -> tuple[WorkingImage, list[LayerPlan], bool]:
+                resolved_precomputed_matte = precomputed_subject_matte
+                outer_cfg = preset.adjustments.facial_details.outer_flyaway_removal
+                if resolved_precomputed_matte is None and outer_cfg.enabled and outer_cfg.strength > 0:
+                    resolved_precomputed_matte = subject_matte(np.asarray(base.to_image(), dtype=np.uint8))
+                retouched, layers_local = effective_provider.retouch_precision(
+                    base,
+                    preset,
+                    faces,
+                    faces=analyzed_faces,
+                    bodies=analyzed_bodies,
+                    mask_preview=mask_preview,
+                    capture_gray_canvas=capture_gray_canvas,
+                    subject_matte=resolved_precomputed_matte,
+                    clothing_matte=precomputed_clothing_matte,
+                    session_tone_targets=session_tone_targets,
+                )
+                if capture_retouch_stage is not None:
+                    capture_retouch_stage.append(retouched)
+                if preset.look == "vivid" and subject_matte_fn is not None:
+                    from portrait_craft.retouch.look import apply_vivid_grade_float
 
-                pixels = retouched.to_image()
-                matte = subject_matte(np.asarray(pixels, dtype=np.uint8))
-                graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
-            else:
-                graded = effective_provider.color_grade_precision(retouched, preset)
-            resolved_faces = analyzed_faces
-            if resolved_faces is None and (
-                relight_is_active(preset.adjustments.relight)
-                or face_restore_is_active(preset.adjustments.restore)
-                or preset.adjustments.detail.sharpening > 0
-                or preset.adjustments.detail.clarity > 0
-            ):
-                resolved_faces = effective_provider.engine.restore_faces(
-                    np.asarray(base.to_image(), dtype=np.uint8), faces,
+                    pixels = retouched.to_image()
+                    matte = subject_matte(np.asarray(pixels, dtype=np.uint8))
+                    graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
+                else:
+                    graded = effective_provider.color_grade_precision(retouched, preset)
+                resolved_faces = analyzed_faces
+                if resolved_faces is None and (
+                    relight_is_active(preset.adjustments.relight)
+                    or face_restore_is_active(preset.adjustments.restore)
+                    or preset.adjustments.detail.sharpening > 0
+                    or preset.adjustments.detail.clarity > 0
+                ):
+                    resolved_faces = effective_provider.engine.restore_faces(
+                        np.asarray(base.to_image(), dtype=np.uint8), faces,
+                    )
+                adjusted_local = WorkingImage(
+                    apply_adjustments_float(
+                        graded.rgb,
+                        preset.adjustments,
+                        subject_matte,
+                        clothing_matte=clothing_matte,
+                        depth_map=depth_map,
+                        surface_normals=surface_normals,
+                        vision_suite=effective_provider.vision_suite,
+                        faces=resolved_faces,
+                        source_sha256=source_sha256,
+                        lut=lut,
+                        atmospheric_light=atmospheric_light,
+                        apply_post_crop_vignette=apply_post_crop_vignette,
+                    )
                 )
-            adjusted = WorkingImage(
-                apply_adjustments_float(
-                    graded.rgb,
-                    preset.adjustments,
-                    subject_matte,
-                    clothing_matte=clothing_matte,
-                    depth_map=depth_map,
-                    surface_normals=surface_normals,
-                    vision_suite=effective_provider.vision_suite,
-                    faces=resolved_faces,
-                    source_sha256=source_sha256,
-                    lut=lut,
-                    atmospheric_light=atmospheric_light,
-                    apply_post_crop_vignette=apply_post_crop_vignette,
-                )
-            )
-            adjustments_changed = adjusted.rgb is not graded.rgb
+                return adjusted_local, layers_local, adjusted_local.rgb is not graded.rgb
+
+            adjusted, layers, adjustments_changed = await asyncio.to_thread(_run_local_precision)
         else:
             # Existing external providers consume 8-bit views. Retain every source
             # level unaffected by their returned edits rather than upconverting a
@@ -2051,7 +2056,6 @@ class RetouchPipeline:
             if capture_retouch_stage is not None:
                 capture_retouch_stage.append(base.apply_8bit_edit(view, retouched))
             graded_view = await effective_provider.color_grade(retouched, preset)
-            graded = base.apply_8bit_edit(view, graded_view)
             resolved_faces = analyzed_faces
             if resolved_faces is None and (
                 relight_is_active(preset.adjustments.relight)
@@ -2403,13 +2407,39 @@ class RetouchPipeline:
         # Stage 1: RAW decode (when applicable)
         working_path, intermediate_tiff = await self._stage_raw_decode(source_path, work_dir)
 
-        # Stage 2: Face & subject inspection
-        face_summary = await self._stage_face_inspect(provider, working_path)
+        # Stage 2: Load working pixels once and reuse analyzed faces across inspection + retouch
+        base_image = read_working_srgb(working_path)
+        effective_provider = (
+            provider.local
+            if isinstance(provider, HybridComputeProvider) and provider.is_local_fallback
+            else provider
+        )
+        analyzed_faces: list[AnalyzedFace] | None = None
+        analyzed_bodies: list[Any] | None = None
+        if isinstance(effective_provider, LocalComputeProvider):
+            def _inspect_local() -> tuple[list[AnalyzedFace], list[Any], FaceDetectionSummary]:
+                base_u8 = np.asarray(base_image.to_image(), dtype=np.uint8)
+                f_list = effective_provider.engine.analyze(base_u8)
+                b_list = (
+                    effective_provider.engine.analyze_bodies(base_u8)
+                    if effective_provider.body_pose_available
+                    else []
+                )
+                summary = effective_provider.engine.summarize(
+                    f_list,
+                    base_u8.shape,
+                    provider=effective_provider.name,
+                    bodies=b_list,
+                )
+                return f_list, b_list, summary
+
+            analyzed_faces, analyzed_bodies, face_summary = await asyncio.to_thread(_inspect_local)
+        else:
+            face_summary = await self._stage_face_inspect(provider, working_path)
         if face_summary.faces_detected == 0:
             warnings.append("No face detected; skin, facial detail, and local lighting stages skipped")
 
         # Stage 3 & 4: Retouch + Color Grade via selected ComputeProvider
-        base_image = read_working_srgb(working_path)
 
         clothing_results = [] if preset.adjustments.clothing != ColorAdjustments() else None
         retouch_stage_holder: list[WorkingImage] = []
@@ -2431,6 +2461,8 @@ class RetouchPipeline:
             preset,
             face_summary,
             clothing_results,
+            analyzed_faces=analyzed_faces,
+            analyzed_bodies=analyzed_bodies,
             capture_retouch_stage=retouch_stage_holder if want_psd else None,
             capture_gray_canvas=gray_canvas_holder if want_psd else None,
             session_tone_targets=aligned_session_targets,
@@ -2666,14 +2698,23 @@ class RetouchPipeline:
                         visible=True,
                     )
                 )
-                await self.photocraft.assemble_layered_psd(
-                    base_image_path=base_png,
-                    retouched_image_path=retouch_png,
-                    output_psd_path=candidate_psd,
-                    layer_plans=layers,
-                    extra_layers=stage_artifacts,
-                )
-                psd_path = candidate_psd
+                temp_pngs: list[Path] = [base_png, retouch_png]
+                for artifact in stage_artifacts:
+                    if artifact.path not in temp_pngs:
+                        temp_pngs.append(artifact.path)
+                try:
+                    await self.photocraft.assemble_layered_psd(
+                        base_image_path=base_png,
+                        retouched_image_path=retouch_png,
+                        output_psd_path=candidate_psd,
+                        layer_plans=layers,
+                        extra_layers=stage_artifacts,
+                    )
+                    psd_path = candidate_psd
+                finally:
+                    for tmp_png in temp_pngs:
+                        with contextlib.suppress(OSError):
+                            tmp_png.unlink(missing_ok=True)
             else:
                 warnings.append("photocraft-cli not found; skipped layered PSD assembly")
 

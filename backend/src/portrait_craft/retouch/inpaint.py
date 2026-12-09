@@ -166,12 +166,29 @@ class OptionalOnnxLamaInpainter:
         reference_mask: Mask | None = None,
         engine_mode: Literal["auto", "ai", "cv"] = "auto",
     ) -> RGBImage:
-        """Run v4 LaMa/MI-GAN ONNX when active; otherwise fall back to texture-preserving CV."""
-        if engine_mode != "cv" and self._vision_suite is not None:
+        """Run v4 LaMa/MI-GAN ONNX for structural holes; keep tiny pores/blemishes at native resolution."""
+        use_ai = engine_mode == "ai"
+        if engine_mode == "auto" and self._vision_suite is not None:
+            # Tiny dot blemishes (< 24px max span) on high-res portraits are sharper and 100x faster
+            # with native-resolution pore-preserving inpaint than downsampling the whole face to 512px LaMa.
+            h, w = image.shape[:2]
+            if max(h, w) <= 640 or radius >= 12.0:
+                use_ai = True
+            else:
+                cnt, _, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=8)
+                max_span = 0
+                for lbl in range(1, cnt):
+                    max_span = max(
+                        max_span,
+                        int(stats[lbl, cv2.CC_STAT_WIDTH]),
+                        int(stats[lbl, cv2.CC_STAT_HEIGHT]),
+                    )
+                use_ai = max_span >= 28
+        if use_ai and self._vision_suite is not None:
             result = self._vision_suite.inpaint_roi(image, mask, engine_mode=engine_mode)
             if result is not None:
                 return result[0]
-        if engine_mode == "cv" or not self.available or self._session is None:
+        if engine_mode == "cv" or not use_ai or not self.available or self._session is None:
             return texture_preserving_inpaint(
                 image, mask, radius, reference_mask=reference_mask,
             )

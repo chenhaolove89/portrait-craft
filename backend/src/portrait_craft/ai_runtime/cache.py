@@ -138,9 +138,8 @@ class AssetMapCache:
                     delete=False,
                 ) as tmp_file:
                     tmp_path = Path(tmp_file.name)
-                    np.savez_compressed(tmp_file, **copied)
+                    np.savez(tmp_file, **copied)
                     tmp_file.flush()
-                    os.fsync(tmp_file.fileno())
                 os.replace(tmp_path, disk_path)
                 tmp_path = None
                 self._prune_disk_cache(disk_path.parent)

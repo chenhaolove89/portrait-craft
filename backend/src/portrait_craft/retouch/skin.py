@@ -85,9 +85,13 @@ def remove_blemishes(
         area = int(stats[label, cv2.CC_STAT_AREA])
         if not min_area <= area <= max_area:
             continue
-        component = labels == label
-        darkest = float(np.min(lab[:, :, 0][component]))
-        local_light = float(np.median(local_lab[:, :, 0][component]))
+        bx = int(stats[label, cv2.CC_STAT_LEFT])
+        by = int(stats[label, cv2.CC_STAT_TOP])
+        bw = int(stats[label, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        sub_comp = labels[by : by + bh, bx : bx + bw] == label
+        darkest = float(np.min(lab[by : by + bh, bx : bx + bw, 0][sub_comp]))
+        local_light = float(np.median(local_lab[by : by + bh, bx : bx + bw, 0][sub_comp]))
         contrast = local_light - darkest
         if darkest < mole_floor or contrast > contrast_limit:
             continue
@@ -98,7 +102,12 @@ def remove_blemishes(
     selected = accepted[-limit:]
     candidate_mask = np.zeros(image.shape[:2], dtype=np.uint8)
     for _, label in selected:
-        candidate_mask[labels == label] = 255
+        bx = int(stats[label, cv2.CC_STAT_LEFT])
+        by = int(stats[label, cv2.CC_STAT_TOP])
+        bw = int(stats[label, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        sub_comp = labels[by : by + bh, bx : bx + bw] == label
+        candidate_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
     if not selected:
         return BlemishResult(image=image.copy(), candidate_mask=empty, candidate_count=0)
 

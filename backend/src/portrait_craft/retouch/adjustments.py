@@ -121,52 +121,101 @@ def _apply_channel_curves(image: RGBImage, settings: ColorAdjustments) -> RGBIma
     return out
 
 
-def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDArray[np.float32]:
-    level = light / 100
+@lru_cache(maxsize=128)
+def _tone_lut(
+    exposure: float,
+    contrast: float,
+    shadows: float,
+    highlights: float,
+    blacks: float,
+    whites: float,
+    black_point: float,
+    white_point: float,
+    gamma: float,
+    curve: ToneCurvePoints,
+) -> NDArray[np.float32]:
+    """Precompute exact 1D tone transfer curve at 4096-point precision over L* in [0, 100]."""
+    light = np.linspace(0.0, 100.0, _CURVE_LUT_SIZE, dtype=np.float32)
+    level = light / np.float32(100.0)
     linear = np.where(level > 0.08, ((level + 0.16) / 1.16) ** 3, light / 903.3)
-    exposed = np.clip(linear * (2**settings.exposure), 0, 1)
-    level = np.where(exposed > 0.008856, 1.16 * np.cbrt(exposed) - 0.16, exposed * 9.033)
-    level = (level - 0.5) * (2**settings.contrast) + 0.5
+    exposed = np.clip(linear * (2**exposure), 0.0, 1.0)
+    level = np.where(exposed > 0.008856, 1.16 * np.cbrt(exposed) - 0.16, exposed * 9.033).astype(np.float32)
+    level = (level - np.float32(0.5)) * np.float32(2**contrast) + np.float32(0.5)
     # Anchor pure blacks (hair/pupils/rims) when lifting shadows; use `blacks` for black-point shifts.
-    shadow_bell = smoothstep(level, 0.015, 0.14) * (1 - smoothstep(level, 0.12, 0.68))
-    level += 0.32 * settings.shadows * shadow_bell
-    level += 0.27 * settings.highlights * smoothstep(level, 0.37, 0.98)
-    level += 0.17 * settings.blacks * (1 - smoothstep(level, 0.0, 0.28))
-    level += 0.17 * settings.whites * smoothstep(level, 0.71, 1.0)
-    normalized = np.clip((level - settings.black_point) / (settings.white_point - settings.black_point), 0, 1)
-    normalized = normalized ** (1 / settings.gamma)
-    lut = _pchip_curve_lut(settings.curve)
-    curved = normalized if lut is None else np.interp(normalized, _CURVE_LUT_X, lut)
-    return (curved * 100).astype(np.float32)
+    shadow_bell = smoothstep(level, 0.015, 0.14) * (np.float32(1.0) - smoothstep(level, 0.12, 0.68))
+    level += np.float32(0.32 * shadows) * shadow_bell
+    level += np.float32(0.27 * highlights) * smoothstep(level, 0.37, 0.98)
+    level += np.float32(0.17 * blacks) * (np.float32(1.0) - smoothstep(level, 0.0, 0.28))
+    level += np.float32(0.17 * whites) * smoothstep(level, 0.71, 1.0)
+    normalized = np.clip((level - black_point) / (white_point - black_point), 0.0, 1.0).astype(np.float32)
+    normalized = np.power(normalized, np.float32(1.0 / gamma))
+    lut = _pchip_curve_lut(curve)
+    curved = normalized if lut is None else np.interp(normalized, _CURVE_LUT_X, lut).astype(np.float32)
+    return (curved * np.float32(100.0)).astype(np.float32)
+
+
+def _adjust_tone(light: NDArray[np.float32], settings: ColorAdjustments) -> NDArray[np.float32]:
+    lut = _tone_lut(
+        settings.exposure,
+        settings.contrast,
+        settings.shadows,
+        settings.highlights,
+        settings.blacks,
+        settings.whites,
+        settings.black_point,
+        settings.white_point,
+        settings.gamma,
+        settings.curve,
+    )
+    scaled = np.clip(
+        light * np.float32((_CURVE_LUT_SIZE - 1) / 100.0),
+        np.float32(0.0),
+        np.float32(_CURVE_LUT_SIZE - 1),
+    )
+    fl = np.minimum(np.floor(scaled), np.float32(_CURVE_LUT_SIZE - 2))
+    frac = scaled - fl
+    idx = fl.astype(np.int32)
+    base = lut[idx]
+    return base + (lut[idx + 1] - base) * frac
 
 
 def _adjust_hsl(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
-    scale = 1.0 if image.dtype == np.float32 else 255.0
-    hsl = cv2.cvtColor(image.astype(np.float32) / scale, cv2.COLOR_RGB2HLS)
+    scale = np.float32(1.0 if image.dtype == np.float32 else (1.0 / 255.0))
+    hsl = cv2.cvtColor(
+        image if image.dtype == np.float32 else (image.astype(np.float32) * scale),
+        cv2.COLOR_RGB2HLS,
+    )
     hue, light, saturation = hsl.transpose(2, 0, 1)
-    original_hue = hue.copy()
-    original_saturation = saturation.copy()
-    chroma = smoothstep(original_saturation, 0.025, 0.18)
-    for band_name, band in settings.hsl.items():
-        center, width = _HUE_RANGES[band_name]
-        distance = np.abs((original_hue - center + 180) % 360 - 180)
-        influence = (1 - smoothstep(distance, 0, width)) * chroma
-        if band.saturation_limit < 1:
-            influence *= 1 - smoothstep(
-                original_saturation, band.saturation_limit - 0.15, band.saturation_limit,
-            )
-        hue += influence * band.hue
-        light += 0.32 * influence * band.lightness
-        saturation += 0.65 * influence * band.saturation
+    if settings.hsl:
+        original_hue = hue.copy()
+        original_saturation = saturation.copy()
+        chroma = smoothstep(original_saturation, 0.025, 0.18)
+        for band_name, band in settings.hsl.items():
+            center, width = _HUE_RANGES[band_name]
+            distance = np.abs((original_hue - center + 180) % 360 - 180)
+            influence = (np.float32(1.0) - smoothstep(distance, 0, width)) * chroma
+            if band.saturation_limit < 1:
+                influence *= np.float32(1.0) - smoothstep(
+                    original_saturation, band.saturation_limit - 0.15, band.saturation_limit,
+                )
+            hue += influence * np.float32(band.hue)
+            light += np.float32(0.32 * band.lightness) * influence
+            saturation += np.float32(0.65 * band.saturation) * influence
 
-    saturation *= 1 + settings.saturation + 0.7 * settings.vibrance * (1 - saturation)
-    np.mod(hue, 360, out=hue)
-    np.clip(light, 0, 1, out=light)
-    np.clip(saturation, 0, 1, out=saturation)
+    if settings.saturation or settings.vibrance:
+        saturation *= np.float32(1.0 + settings.saturation) + np.float32(0.7 * settings.vibrance) * (
+            np.float32(1.0) - saturation
+        )
+    if settings.hsl:
+        np.mod(hue, np.float32(360.0), out=hue)
+        np.clip(light, np.float32(0.0), np.float32(1.0), out=light)
+    np.clip(saturation, np.float32(0.0), np.float32(1.0), out=saturation)
     rgb = cv2.cvtColor(hsl, cv2.COLOR_HLS2RGB)
     if image.dtype == np.float32:
-        return rgb.astype(np.float32)
-    return np.rint(rgb * 255).astype(np.uint8)
+        return rgb.astype(np.float32, copy=False)
+    rgb *= np.float32(255.0)
+    np.rint(rgb, out=rgb)
+    return rgb.astype(np.uint8)
 
 
 def _adjust_color(image: RGBImage, settings: ColorAdjustments) -> RGBImage:
@@ -581,16 +630,37 @@ def _blur_background_depth_3d(
             levels: list[NDArray[np.float32]] = [
                 padded_rgb[y0 : y0 + th, x0 : x0 + tw],
             ]
+            ph, pw = padded_rgb.shape[:2]
             for sig in sigmas[1:]:
-                num = cv2.GaussianBlur(
-                    weighted_src, (0, 0), sigmaX=sig, sigmaY=sig,
-                    borderType=cv2.BORDER_REFLECT101,
-                )
-                den = cv2.GaussianBlur(
-                    padded_w, (0, 0), sigmaX=sig, sigmaY=sig,
-                    borderType=cv2.BORDER_REFLECT101,
-                )
-                norm = num / np.maximum(den[:, :, None], 1e-4)
+                if sig > 9.0 and min(ph, pw) >= 96:
+                    scale = max(0.22, min(1.0, 7.5 / sig))
+                    sw, sh = max(16, round(pw * scale)), max(16, round(ph * scale))
+                    small_num = cv2.GaussianBlur(
+                        cv2.resize(weighted_src, (sw, sh), interpolation=cv2.INTER_AREA),
+                        (0, 0),
+                        sigmaX=sig * scale,
+                        sigmaY=sig * scale,
+                        borderType=cv2.BORDER_REFLECT101,
+                    )
+                    small_den = cv2.GaussianBlur(
+                        cv2.resize(padded_w, (sw, sh), interpolation=cv2.INTER_AREA),
+                        (0, 0),
+                        sigmaX=sig * scale,
+                        sigmaY=sig * scale,
+                        borderType=cv2.BORDER_REFLECT101,
+                    )
+                    small_norm = small_num / np.maximum(small_den[:, :, None], 1e-4)
+                    norm = cv2.resize(small_norm, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                else:
+                    num = cv2.GaussianBlur(
+                        weighted_src, (0, 0), sigmaX=sig, sigmaY=sig,
+                        borderType=cv2.BORDER_REFLECT101,
+                    )
+                    den = cv2.GaussianBlur(
+                        padded_w, (0, 0), sigmaX=sig, sigmaY=sig,
+                        borderType=cv2.BORDER_REFLECT101,
+                    )
+                    norm = num / np.maximum(den[:, :, None], 1e-4)
                 levels.append(norm[y0 : y0 + th, x0 : x0 + tw])
 
             tile_lvl = level_map[top:bottom, left:right]
@@ -661,9 +731,10 @@ def _apply_adjustment_array(
     if settings.subject != _NEUTRAL_COLOR or settings.background != _NEUTRAL_COLOR:
         analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
         matte = subject_matte(analysis_view)
-        foreground = _adjust_color(graded, settings.subject)
-        backdrop = _adjust_color(graded, settings.background)
-        blended = np.empty_like(graded)
+        foreground = _adjust_color(graded, settings.subject) if settings.subject != _NEUTRAL_COLOR else graded
+        backdrop = _adjust_color(graded, settings.background) if settings.background != _NEUTRAL_COLOR else graded
+        # Reuse a newly allocated buffer instead of keeping 4 full-frame float32 buffers live at once.
+        blended = foreground if foreground is not graded else (backdrop if backdrop is not graded else np.empty_like(graded))
         for top in range(0, working.shape[0], 192):
             alpha = matte[top : top + 192, :, None]
             fg, bg = foreground[top : top + 192], backdrop[top : top + 192]

@@ -220,12 +220,16 @@ def _exclude_boundary_hair_and_nostrils(
             non_skin_dark &= ~inner_orbit
     # Keep only components touching near_outer so interior eyeglass frames remain for separate handling.
     if np.any(non_skin_dark & near_outer):
-        count, labels, _, _ = cv2.connectedComponentsWithStats(non_skin_dark.astype(np.uint8), connectivity=8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(non_skin_dark.astype(np.uint8), connectivity=8)
         hair_mask = np.zeros((height, width), dtype=np.uint8)
         for label in range(1, count):
-            comp = labels == label
-            if np.any(comp & near_outer):
-                hair_mask[comp] = 255
+            bx = int(stats[label, cv2.CC_STAT_LEFT])
+            by = int(stats[label, cv2.CC_STAT_TOP])
+            bw = int(stats[label, cv2.CC_STAT_WIDTH])
+            bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+            sub_comp = labels[by : by + bh, bx : bx + bw] == label
+            if np.any(sub_comp & near_outer[by : by + bh, bx : bx + bw]):
+                hair_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
         if np.any(hair_mask):
             pad = max(1, round(face_width * 0.004))
             hk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
@@ -629,6 +633,8 @@ def _detect_eyeglass_masks(
 
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
+        bx = int(stats[label, cv2.CC_STAT_LEFT])
+        by = int(stats[label, cv2.CC_STAT_TOP])
         w_box = int(stats[label, cv2.CC_STAT_WIDTH])
         h_box = int(stats[label, cv2.CC_STAT_HEIGHT])
         if area < min_area or max(w_box, h_box) < min_span:
@@ -636,15 +642,17 @@ def _detect_eyeglass_masks(
         # Reject chunky non-frame blobs; eyeglasses form slender open rings rather than solid ovals.
         if w_box * h_box > 0 and (area / float(w_box * h_box)) > 0.62:
             continue
-        comp = labels == label
+        px0, py0 = max(0, bx - 1), max(0, by - 1)
+        px1, py1 = min(width, bx + w_box + 1), min(height, by + h_box + 1)
+        sub_comp = labels[py0:py1, px0:px1] == label
         # True eyeglass frames wrap beneath the eye line (not just upper-temple hair streaks).
-        if float(np.max(down[comp])) <= eye_dist * 0.12:
+        if float(np.max(down[py0:py1, px0:px1][sub_comp])) <= eye_dist * 0.12:
             continue
-        ring = (cv2.dilate(comp.astype(np.uint8), edge_kernel) > 0) & (~comp)
-        p80_grad = float(np.percentile(grad_mag[ring], 80)) if np.any(ring) else 0.0
-        p25_l = float(np.percentile(light[comp], 25))
+        ring = (cv2.dilate(sub_comp.astype(np.uint8), edge_kernel) > 0) & (~sub_comp)
+        p80_grad = float(np.percentile(grad_mag[py0:py1, px0:px1][ring], 80)) if np.any(ring) else 0.0
+        p25_l = float(np.percentile(light[py0:py1, px0:px1][sub_comp], 25))
         if p80_grad >= 5.2 and (p25_l < 25.0 or (cheek_ref_l - p25_l) > 30.0):
-            frame_core[comp] = 255
+            frame_core[py0:py1, px0:px1][sub_comp] = 255
 
     if not np.any(frame_core):
         return empty_mask, empty_shadow
@@ -1082,17 +1090,24 @@ def detect_dimple_mask(
         area = int(stats[label, cv2.CC_STAT_AREA])
         if not min_area <= area <= max_area:
             continue
-        comp = labels == label
-        peak_dip = float(np.max(dip[comp]))
+        bx = int(stats[label, cv2.CC_STAT_LEFT])
+        by = int(stats[label, cv2.CC_STAT_TOP])
+        bw = int(stats[label, cv2.CC_STAT_WIDTH])
+        bh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        px0, py0 = max(0, bx - 1), max(0, by - 1)
+        px1, py1 = min(shape[1], bx + bw + 1), min(shape[0], by + bh + 1)
+        sub_comp = labels[py0:py1, px0:px1] == label
+        peak_dip = float(np.max(dip[py0:py1, px0:px1][sub_comp]))
         if not (4.2 <= peak_dip <= 19.5):
             continue
-        pts = np.column_stack(np.where(comp))[:, ::-1].astype(np.float32)
+        sy, sx = np.where(sub_comp)
+        pts = np.column_stack((sx + px0, sy + py0)).astype(np.float32)
         (_, (w_rot, h_rot), _) = cv2.minAreaRect(pts)
         minor = max(1.0, float(min(w_rot, h_rot)))
         major = float(max(w_rot, h_rot))
         if (major / minor) >= 1.95:
             continue
-        mean_iso = float(np.mean(best_iso[comp]))
+        mean_iso = float(np.mean(best_iso[py0:py1, px0:px1][sub_comp]))
         if mean_iso < 0.42:
             continue
         # Reject diffuse mouth-corner laugh-bracket shadows below the lip line unless deeply spherical.
@@ -1100,12 +1115,12 @@ def detect_dimple_mask(
         comp_down_from_lip = float(np.dot(comp_center - lip_center, down_axis))
         if comp_down_from_lip > face_width * 0.02 and (peak_dip < 5.5 or mean_iso < 0.48):
             continue
-        ring = (cv2.dilate(comp.astype(np.uint8), edge_kernel) > 0) & (~comp)
-        p90_edge_grad = float(np.percentile(grad_mag[ring], 90)) if np.any(ring) else 0.0
+        ring = (cv2.dilate(sub_comp.astype(np.uint8), edge_kernel) > 0) & (~sub_comp)
+        p90_edge_grad = float(np.percentile(grad_mag[py0:py1, px0:px1][ring], 90)) if np.any(ring) else 0.0
         # Soft concave cheek dimples exhibit gradual edge slopes vs crisp pinpoint dark moles.
         if (p90_edge_grad / max(peak_dip, 1.0)) > 1.35 and area < max(16, int(round((face_width * 0.022) ** 2))):
             continue
-        dimple_raw[comp] = 255
+        dimple_raw[py0:py1, px0:px1][sub_comp] = 255
 
     if not np.any(dimple_raw):
         return empty
@@ -1235,6 +1250,37 @@ def sculpt_skin_bands(
         region_alpha = np.clip(active_region_mask, 0.0, 1.0) * fade_edge
         if float(region_alpha.max()) < 0.002:
             return image.copy()
+        # Tight ROI crop with full 3-sigma filter support padding avoids recomputing
+        # multi-scale Hessian + Gaussian pyramids over untouched facial regions.
+        ys, xs = np.nonzero(region_alpha > 0.002)
+        pad = max(24, round(face_width * 0.16))
+        sy0 = max(0, int(ys.min()) - pad)
+        sy1 = min(shape[0], int(ys.max()) + 1 + pad)
+        sx0 = max(0, int(xs.min()) - pad)
+        sx1 = min(shape[1], int(xs.max()) + 1 + pad)
+        if (sy1 - sy0) * (sx1 - sx0) < int(shape[0] * shape[1] * 0.72):
+            sub_sl = np.s_[sy0:sy1, sx0:sx1]
+            sub_out = sculpt_skin_bands(
+                image[sub_sl],
+                clean_skin_mask[sub_sl],
+                face_width=face_width,
+                smooth_mid_strength=smooth_mid_strength,
+                wrinkle_strength=wrinkle_strength,
+                preserve_texture=preserve_texture,
+                active_region_mask=active_region_mask[sub_sl],
+                wrinkle_zone_map=wrinkle_zone_map[sub_sl] if wrinkle_zone_map is not None else None,
+                valley_lift_map=valley_lift_map[sub_sl] if valley_lift_map is not None else None,
+                aegyo_sal_protect=aegyo_sal_protect[sub_sl] if aegyo_sal_protect is not None else None,
+                anatomy_protect_map=anatomy_protect_map[sub_sl] if anatomy_protect_map is not None else None,
+                dimple_protect_map=dimple_protect_map[sub_sl] if dimple_protect_map is not None else None,
+                makeup_protect_map=makeup_protect_map[sub_sl] if makeup_protect_map is not None else None,
+                mid_face_lift_map=mid_face_lift_map[sub_sl] if mid_face_lift_map is not None else None,
+                mid_face_lift_strength=mid_face_lift_strength,
+                strict_ridge_gate=strict_ridge_gate,
+            )
+            result = image.copy()
+            result[sub_sl] = sub_out
+            return result
     else:
         region_alpha = fade_edge
 

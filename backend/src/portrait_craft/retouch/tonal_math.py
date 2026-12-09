@@ -10,16 +10,28 @@ from portrait_craft.retouch.face import RGBImage
 
 
 def smoothstep(values: NDArray[np.float32], lower: float, upper: float) -> NDArray[np.float32]:
-    weight = np.clip((values - lower) / (upper - lower), 0.0, 1.0)
-    return weight * weight * (3.0 - 2.0 * weight)
+    arr = np.asarray(values, dtype=np.float32)
+    inv = np.float32(1.0 / (upper - lower))
+    w = np.subtract(arr, np.float32(lower))
+    w *= inv
+    np.clip(w, np.float32(0.0), np.float32(1.0), out=w)
+    poly = np.multiply(w, np.float32(-2.0))
+    poly += np.float32(3.0)
+    w *= w
+    w *= poly
+    return w
 
 
 def rgb_to_lab(image: RGBImage) -> NDArray[np.float32]:
-    return cv2.cvtColor(image.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    return cv2.cvtColor(image.astype(np.float32) * np.float32(1.0 / 255.0), cv2.COLOR_RGB2LAB)
 
 
 def lab_to_rgb(image: NDArray[np.float32]) -> RGBImage:
-    return np.rint(np.clip(lab_to_rgb_float(image), 0.0, 1.0) * 255).astype(np.uint8)
+    out = cv2.cvtColor(image, cv2.COLOR_LAB2RGB)
+    np.clip(out, np.float32(0.0), np.float32(1.0), out=out)
+    out *= np.float32(255.0)
+    np.rint(out, out=out)
+    return out.astype(np.uint8)
 
 
 def rgb_to_lab_float(image: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -27,4 +39,6 @@ def rgb_to_lab_float(image: NDArray[np.float32]) -> NDArray[np.float32]:
 
 
 def lab_to_rgb_float(image: NDArray[np.float32]) -> NDArray[np.float32]:
-    return np.clip(cv2.cvtColor(image, cv2.COLOR_LAB2RGB), 0.0, 1.0).astype(np.float32)
+    out = cv2.cvtColor(image, cv2.COLOR_LAB2RGB)
+    np.clip(out, np.float32(0.0), np.float32(1.0), out=out)
+    return out.astype(np.float32, copy=False)

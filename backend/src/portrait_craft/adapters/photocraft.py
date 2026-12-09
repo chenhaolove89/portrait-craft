@@ -14,8 +14,16 @@ from typing import Any
 
 from portrait_craft.core.models import LayerPlan
 
-DEFAULT_WINDOWS_CLI = Path(r"C:\Users\陈浩\AppData\Local\Programs\PhotoCraft\photocraft-cli.exe")
-DEFAULT_WINDOWS_GUI = Path(r"C:\Users\陈浩\AppData\Local\Programs\PhotoCraft\photocraft.exe")
+
+def _default_windows_install_dir() -> Path:
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "Programs" / "PhotoCraft"
+    return Path.home() / "AppData" / "Local" / "Programs" / "PhotoCraft"
+
+
+DEFAULT_WINDOWS_CLI = _default_windows_install_dir() / "photocraft-cli.exe"
+DEFAULT_WINDOWS_GUI = _default_windows_install_dir() / "photocraft.exe"
 
 _PHOTOCRAFT_BLEND_MODES: dict[str, str] = {
     "normal": "Normal",

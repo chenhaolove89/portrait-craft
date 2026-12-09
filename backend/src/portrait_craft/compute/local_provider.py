@@ -342,6 +342,8 @@ class LocalComputeProvider(ComputeProvider):
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
         parsing_source: RGBImage | None = None,
+        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
+        working_mask_by_face: dict[int, Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         overrides = {edit.face_index: edit.overrides for edit in preset.face_edits}
         gray_strengths = []
@@ -367,19 +369,24 @@ class LocalComputeProvider(ComputeProvider):
             if roi_bounds is not None
             else set()
         )
-        # Reuse cached SegFormer-B5 face parsing from original unretouched pixels (0ms cache hit).
+        # Reuse already-decoded SegFormer-B5 face parsing maps from engine.retouch (0ms zero re-decode).
         parse_img = parsing_source if parsing_source is not None else source
         has_face_parsing = bool(
             faces and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
         )
-        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] = {}
+        resolved_parsed: dict[int, tuple[tuple[int, int, int, int], Any]] = (
+            dict(parsed_by_face) if parsed_by_face else {}
+        )
         if has_face_parsing:
             for face_index, face in enumerate(faces):
+                if face_index in resolved_parsed:
+                    continue
                 px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, parse_img.shape)
                 if px1 > px0 and py1 > py0:
                     parsed_wide = self.vision_suite.predict_face_parsing_for_crop(parse_img[py0:py1, px0:px1])
                     if parsed_wide is not None:
-                        parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_wide)
+                        resolved_parsed[face_index] = ((px0, py0, px1, py1), parsed_wide)
+        parsed_by_face = resolved_parsed
 
         tone_source = source
         gray_count = 0
@@ -413,14 +420,17 @@ class LocalComputeProvider(ComputeProvider):
                 ).rgb
             else:
                 crop = source[region].astype(np.float32) / 255.0
-            crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
-            crop_parsing = None
-            if face_index in parsed_by_face:
-                pbox, parsed_wide = parsed_by_face[face_index]
-                crop_parsing = _slice_face_parsing(parsed_wide, pbox, (left, top, right, bottom))
-            working_mask = build_accessory_guards(
-                crop_u8, local_landmarks, raw_mask, face_parsing=crop_parsing,
-            ).working_skin_mask
+            if working_mask_by_face is not None and face_index in working_mask_by_face:
+                working_mask = working_mask_by_face[face_index]
+            else:
+                crop_u8 = np.rint(np.clip(crop, 0.0, 1.0) * 255.0).astype(np.uint8)
+                crop_parsing = None
+                if face_index in parsed_by_face:
+                    pbox, parsed_wide = parsed_by_face[face_index]
+                    crop_parsing = _slice_face_parsing(parsed_wide, pbox, (left, top, right, bottom))
+                working_mask = build_accessory_guards(
+                    crop_u8, local_landmarks, raw_mask, face_parsing=crop_parsing,
+                ).working_skin_mask
             if preset.adjustments.mask_corrections.skin:
                 working_mask = corrected_face_skin(
                     working_mask, local_landmarks,
@@ -523,7 +533,9 @@ class LocalComputeProvider(ComputeProvider):
         )
         use_skin_layers = _skin_layers_requested(preset)
         has_manual_liquify = bool(preset.adjustments.liquify_strokes)
-        defer_geometry = (use_skin_layers and _geometry_requested(preset)) or has_manual_liquify
+        # Always run face/body/manual geometry warps in native float32 precision after skin layers
+        # so 16-bit gradients never suffer 8-bit remap quantization or differential warp ghosting.
+        defer_geometry = _geometry_requested(preset) or has_manual_liquify
         # If body geometry warps are active on a full image, compute full frame and slice ROI at the end.
         active_roi = None if _body_geometry_requested(preset) else roi_bounds
         # Run blemish/flyaway/special cleanup before float32 neutral-gray evening so
@@ -569,6 +581,8 @@ class LocalComputeProvider(ComputeProvider):
                 bodies=bodies,
                 body_skin_override=body_skin_override,
                 parsing_source=source,
+                parsed_by_face=result.parsed_by_face,
+                working_mask_by_face=result.working_mask_by_face,
             )
         layers = [result.layers[0], *result.layers[1:3], *skin_layers, *result.layers[3:]]
         if defer_geometry:
@@ -583,10 +597,13 @@ class LocalComputeProvider(ComputeProvider):
                     result.image,
                     bodies=bodies,
                     body_skin_override=body_skin_override,
+                    parsed_by_face=result.parsed_by_face,
                 )
                 reshaped_bodies = 0
                 body_op = 0.0
-            elif has_manual_liquify:
+            else:
+                # Apply deferred face/body geometry directly in native float32 precision while reusing
+                # original-pixel FaceParsing maps (eliminates 8-bit warp ghosting & redundant SegFormer pass).
                 warped_rgb, reshaped_bodies, body_op, face_op = (
                     self.engine.apply_combined_geometry_array(
                         composited.rgb,
@@ -596,19 +613,10 @@ class LocalComputeProvider(ComputeProvider):
                         roi_bounds=None,
                         image_origin=(0, 0),
                         full_size=composited.size,
+                        parsed_by_face=result.parsed_by_face,
                     )
                 )
                 composited = WorkingImage(np.ascontiguousarray(warped_rgb))
-            else:
-                pre_warp_view = composited.to_image()
-                warped_image, reshaped_bodies, body_op, face_op = self.engine.apply_geometry_pass(
-                    pre_warp_view,
-                    preset,
-                    face_summary,
-                    faces=resolved_faces,
-                    bodies=bodies,
-                )
-                composited = composited.apply_8bit_edit(pre_warp_view, warped_image)
             updated_layers: list[LayerPlan] = []
             for layer in layers:
                 if layer.kind == "body_reshape":
@@ -684,6 +692,7 @@ class LocalComputeProvider(ComputeProvider):
         *,
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
+        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], Any]] | None = None,
     ) -> tuple[WorkingImage, float]:
         """Apply bounded face geometry warps & manual liquify in a single float32 remap."""
         rx0, ry0, rx1, ry1 = roi_bounds
@@ -724,6 +733,7 @@ class LocalComputeProvider(ComputeProvider):
                         bodies=bodies,
                         body_skin_override=body_skin_override,
                         parsing_source=np.asarray(view_full, dtype=np.uint8),
+                        parsed_by_face=parsed_by_face,
                     )
                 cross_faces.append((box, face_f.rgb))
 
@@ -745,6 +755,7 @@ class LocalComputeProvider(ComputeProvider):
                 roi_bounds=ext_box,
                 image_origin=(ex0, ey0),
                 full_size=base_full.size,
+                parsed_by_face=parsed_by_face,
             )
             return WorkingImage(
                 np.ascontiguousarray(warped_ext[ry0 - ey0:ry1 - ey0, rx0 - ex0:rx1 - ex0]),
@@ -758,6 +769,7 @@ class LocalComputeProvider(ComputeProvider):
             roi_bounds=roi_bounds,
             image_origin=(rx0, ry0),
             full_size=base_full.size,
+            parsed_by_face=parsed_by_face,
         )
         return WorkingImage(np.ascontiguousarray(warped_roi)), face_op
 
@@ -773,21 +785,35 @@ class LocalComputeProvider(ComputeProvider):
         arr = image.rgb.copy()
         strengths = preset.strengths
         if strengths.shadow_lift > 0:
-            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            luma = (
+                np.float32(0.2126) * arr[:, :, 0]
+                + np.float32(0.7152) * arr[:, :, 1]
+                + np.float32(0.0722) * arr[:, :, 2]
+            )
             # Anchor pure blacks (hair, pupils, black rims) at 0 while softly wrapping shaded skin.
-            shadow_bell = (
-                smoothstep(luma, 0.025, 0.16) * (1.0 - smoothstep(luma, 0.34, 0.70))
-            )[..., None]
-            arr += shadow_bell * (strengths.shadow_lift * 0.14)
+            shadow_bell = smoothstep(luma, 0.025, 0.16)
+            shadow_bell *= np.float32(1.0) - smoothstep(luma, 0.34, 0.70)
+            shadow_bell *= np.float32(strengths.shadow_lift * 0.14)
+            arr += shadow_bell[..., None]
         if strengths.highlight_recovery > 0:
-            over = np.maximum(0.0, arr - 0.68)
-            roll = smoothstep(arr, 0.68, 0.96)
-            arr -= over * roll * (strengths.highlight_recovery * 0.38)
+            # 512-point (2 KB L1-resident) exact 1D LUT avoids allocating full-frame smoothstep temporaries.
+            lut_x = np.linspace(0.0, 1.0, 512, dtype=np.float32)
+            over = np.maximum(np.float32(0.0), lut_x - np.float32(0.68))
+            roll = smoothstep(lut_x, 0.68, 0.96)
+            hl_lut = (lut_x - over * roll * np.float32(strengths.highlight_recovery * 0.38)).astype(np.float32)
+            for y0 in range(0, arr.shape[0], 192):
+                strip = arr[y0 : y0 + 192]
+                pos = np.clip(strip * np.float32(511.0), np.float32(0.0), np.float32(511.0))
+                fl = np.minimum(np.floor(pos), np.float32(510.0))
+                frac = pos - fl
+                idx = fl.astype(np.int32)
+                base = hl_lut[idx]
+                arr[y0 : y0 + 192] = base + (hl_lut[idx + 1] - base) * frac
         if strengths.warmth_shift != 0:
             warmth = strengths.warmth_shift
-            arr[:, :, 0] += warmth * 0.06
-            arr[:, :, 1] += warmth * 0.015
-            arr[:, :, 2] -= warmth * 0.05
+            arr[:, :, 0] += np.float32(warmth * 0.06)
+            arr[:, :, 1] += np.float32(warmth * 0.015)
+            arr[:, :, 2] -= np.float32(warmth * 0.05)
         return WorkingImage(arr)
 
     async def color_grade(

@@ -780,4 +780,9 @@ async def test_export_and_engine_run_clothing_cleanup_before_body_geometry_witho
         ComputeMode.LOCAL,
     )
     exported = np.asarray(Image.open(export_res.output_export_path))
-    np.testing.assert_array_equal(exported, expected_after)
+    # Native float32 geometry remap avoids 8-bit quantization; differs from uint8 reference by at most 1 LSB.
+    np.testing.assert_allclose(exported.astype(np.int16), expected_after.astype(np.int16), atol=1)
+    err_expected = float(np.mean(np.abs(exported.astype(np.float32) - expected_after.astype(np.float32))))
+    err_wrong = float(np.mean(np.abs(exported.astype(np.float32) - wrong_order_after.astype(np.float32))))
+    assert err_expected < 0.002
+    assert err_wrong > err_expected * 20.0

@@ -452,7 +452,7 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
             label="T2 · 专业高画质档 (Pro)",
             summary="8 ~ 12 GB VRAM（8G 上限 ≤ 5.5 GB / 12G 上限 ≤ 8.5 GB）：全 7 槽位就绪（BiRefNet + SegFormer + Depth + LaMa + MoGe-2 重打光 + SCUNet/NAFNet 分块去噪 + CodeFormer FP16）。",
             vram_budget_mb=pro_budget,
-            max_loaded_models=3 if vram >= 10240 else 2,
+            max_loaded_models=4 if vram >= 10240 else 3,
             keep_resident=False,
             tile_size=768,
             recommended_models={

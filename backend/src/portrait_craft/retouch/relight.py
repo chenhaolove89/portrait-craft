@@ -24,6 +24,33 @@ FloatMap = NDArray[np.float32]
 NormalMap = NDArray[np.float32]
 
 
+# Precomputed 512-point (2 KB, L1-cache resident) transfer LUTs replace 54M-element pow/tanh calls.
+_RELIGHT_LUT_N = 512
+_GAMMA_TO_LIN_LUT: NDArray[np.float32] = np.power(
+    np.linspace(0.0, 1.0, _RELIGHT_LUT_N, dtype=np.float32), np.float32(2.2)
+).astype(np.float32)
+_LIN_SOFT_KNEE_MAX = np.float32(2.5)
+_lin_grid = np.linspace(0.0, float(_LIN_SOFT_KNEE_MAX), _RELIGHT_LUT_N, dtype=np.float32)
+_lin_comp = np.where(
+    _lin_grid > 0.86,
+    0.86 + 0.14 * np.tanh(np.maximum(0.0, _lin_grid - 0.86) / 0.22),
+    _lin_grid,
+).astype(np.float32)
+_LIN_TO_GAMMA_SOFT_LUT: NDArray[np.float32] = np.power(
+    np.clip(_lin_comp, 0.0, 1.0), np.float32(1.0 / 2.2)
+).astype(np.float32)
+
+
+def _lut_interp(values: NDArray[np.float32], lut: NDArray[np.float32], max_val: float) -> NDArray[np.float32]:
+    scale = np.float32((_RELIGHT_LUT_N - 1) / max_val)
+    pos = np.clip(values * scale, np.float32(0.0), np.float32(_RELIGHT_LUT_N - 1))
+    fl = np.minimum(np.floor(pos), np.float32(_RELIGHT_LUT_N - 2))
+    frac = pos - fl
+    idx = fl.astype(np.int32)
+    base = lut[idx]
+    return base + (lut[idx + 1] - base) * frac
+
+
 def _low_freq_blur(arr: NDArray[np.float32], sigma: float) -> NDArray[np.float32]:
     """Scale-invariant fast low-frequency Gaussian blur preserving exact full-vs-ROI parity.
 
@@ -415,7 +442,7 @@ def apply_low_frequency_relight(
     out_arr: NDArray[np.float32] | RGBImage = (
         np.empty((h, w, 3), dtype=np.float32) if floating else np.empty((h, w, 3), dtype=np.uint8)
     )
-    strip_h = 512
+    strip_h = 128
     for y0 in range(0, h, strip_h):
         y1 = min(h, y0 + strip_h)
         tile_in = rgb[y0:y1]
@@ -448,14 +475,8 @@ def apply_low_frequency_relight(
             gain_t = gain_map_small[y0:y1]
             lw_t = light_weight_small[y0:y1] if light_weight_small is not None else None
 
-        linear_lit = np.power(arr_t, 2.2) * gain_t[:, :, None]
-        excess = np.maximum(0.0, linear_lit - 0.86)
-        linear_lit = np.where(
-            linear_lit > 0.86,
-            0.86 + 0.14 * np.tanh(excess / 0.22),
-            linear_lit,
-        )
-        relit_t = np.power(np.clip(linear_lit, 0.0, 1.0), 1.0 / 2.2).astype(np.float32)
+        linear_lit = _lut_interp(arr_t, _GAMMA_TO_LIN_LUT, 1.0) * gain_t[:, :, None]
+        relit_t = _lut_interp(linear_lit, _LIN_TO_GAMMA_SOFT_LUT, float(_LIN_SOFT_KNEE_MAX))
 
         if lw_t is not None:
             lab_t = rgb_to_lab_float(relit_t)

@@ -276,10 +276,27 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             boxes.append(cv2.boundingRect(points[list(FACE_OVAL)]))
             scores.append(2.0)
 
+        # Skip redundant tile scans when max_faces is already satisfied or a tile lies almost
+        # wholly inside an already-detected closeup face box.
+        if len(groups) >= self.max_faces:
+            return groups[: self.max_faces]
+
+        initial_boxes = list(boxes)
+        tile_area = float(tile_height * tile_width)
         tops = sorted({0, (height - tile_height) // 2, height - tile_height})
         lefts = sorted({0, (width - tile_width) // 2, width - tile_width})
         for top in tops:
             for left in lefts:
+                t_x1, t_y1 = left + tile_width, top + tile_height
+                covered = False
+                for bx, by, bw, bh in initial_boxes:
+                    ix0, iy0 = max(left, bx), max(top, by)
+                    ix1, iy1 = min(t_x1, bx + bw), min(t_y1, by + bh)
+                    if ix1 > ix0 and iy1 > iy0 and ((ix1 - ix0) * (iy1 - iy0)) >= tile_area * 0.78:
+                        covered = True
+                        break
+                if covered:
+                    continue
                 tile = image[top : top + tile_height, left : left + tile_width]
                 offset = np.array([left, top], dtype=np.float32)
                 for points in self._detect_landmarks(tile):

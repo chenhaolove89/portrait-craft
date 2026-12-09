@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -91,6 +91,10 @@ class EngineResult:
     image: Image.Image
     layers: list[LayerPlan]
     blemish_candidates: int
+    parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = field(
+        default_factory=dict
+    )
+    working_mask_by_face: dict[int, Mask] = field(default_factory=dict)
 
 
 MaskPreview = tuple[PortraitMask, Mask]
@@ -484,6 +488,8 @@ class LocalRetouchEngine:
         outer_flyaway_candidates = 0
         teeth_faces = 0
         catchlight_eyes = 0
+        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] = {}
+        working_mask_by_face: dict[int, Mask] = {}
         background_luma = (
             background_luma_override
             if background_luma_override is not None
@@ -603,6 +609,7 @@ class LocalRetouchEngine:
                         source[py0:py1, px0:px1],
                     )
                     if parsed_wide is not None:
+                        parsed_by_face[face_index] = ((px0, py0, px1, py1), parsed_wide)
                         crop_parsing = _slice_face_parsing(
                             parsed_wide, (px0, py0, px1, py1), (cx0, cy0, cx1, cy1),
                         )
@@ -614,6 +621,7 @@ class LocalRetouchEngine:
                 mask,
                 face_parsing=crop_parsing,
             )
+            working_mask_by_face[face_index] = guards.working_skin_mask
             raw_tone_mask = guards.tone_skin_mask if guards.tone_skin_mask is not None else guards.working_skin_mask
             raw_working_mask = guards.working_skin_mask
             if corrections.skin:
@@ -1071,6 +1079,8 @@ class LocalRetouchEngine:
             image=Image.fromarray(output, mode="RGB"),
             layers=layers,
             blemish_candidates=candidate_count,
+            parsed_by_face=parsed_by_face,
+            working_mask_by_face=working_mask_by_face,
         )
 
     def apply_combined_geometry_array(
@@ -1084,6 +1094,7 @@ class LocalRetouchEngine:
         roi_bounds: tuple[int, int, int, int] | None = None,
         image_origin: tuple[int, int] = (0, 0),
         full_size: tuple[int, int] | None = None,
+        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] | None = None,
     ) -> tuple[NDArray[np.uint8] | NDArray[np.float32], int, float, float]:
         """Compose body, facial, and manual liquify warps into a single cv2.remap pass."""
         full_w, full_h = full_size if full_size is not None else (image.shape[1], image.shape[0])
@@ -1139,7 +1150,7 @@ class LocalRetouchEngine:
                         if np.any(baff > 0.0001):
                             reshaped_bodies += 1
 
-            face_plans: list[tuple[AnalyzedFace, RetouchStrengths, tuple[int, int, int, int]]] = []
+            face_plans: list[tuple[int, AnalyzedFace, RetouchStrengths, tuple[int, int, int, int]]] = []
             for face_index, face in enumerate(faces):
                 local_overrides = overrides.get(face_index)
                 strengths = preset.strengths
@@ -1156,7 +1167,7 @@ class LocalRetouchEngine:
                     continue
                 if roi_bounds is not None and not _boxes_overlap((cx0, cy0, cx1, cy1), roi_bounds):
                     continue
-                face_plans.append((face, strengths, (cx0, cy0, cx1, cy1)))
+                face_plans.append((face_index, face, strengths, (cx0, cy0, cx1, cy1)))
 
             if face_plans:
                 if ai_dx is None:
@@ -1164,10 +1175,10 @@ class LocalRetouchEngine:
                         ai_bounds = roi_bounds
                     else:
                         ai_bounds = (
-                            min(b[0] for _, _, b in face_plans),
-                            min(b[1] for _, _, b in face_plans),
-                            max(b[2] for _, _, b in face_plans),
-                            max(b[3] for _, _, b in face_plans),
+                            min(b[0] for _, _, _, b in face_plans),
+                            min(b[1] for _, _, _, b in face_plans),
+                            max(b[2] for _, _, _, b in face_plans),
+                            max(b[3] for _, _, _, b in face_plans),
                         )
                     ah = ai_bounds[3] - ai_bounds[1]
                     aw = ai_bounds[2] - ai_bounds[0]
@@ -1179,9 +1190,13 @@ class LocalRetouchEngine:
                     and self.vision_suite.manager.resolve_slot_candidates("face_parsing")
                 )
                 ox_img, oy_img = image_origin
-                for face, strengths, _ in face_plans:
+                for face_index, face, strengths, _ in face_plans:
                     rigid_protect: NDArray[np.float32] | None = None
-                    if has_face_parsing and self.vision_suite is not None:
+                    parsed_g: FaceParsingMaps | None = None
+                    px0 = py0 = px1 = py1 = 0
+                    if parsed_by_face is not None and face_index in parsed_by_face:
+                        (px0, py0, px1, py1), parsed_g = parsed_by_face[face_index]
+                    elif has_face_parsing and self.vision_suite is not None:
                         px0, py0, px1, py1 = self.vision_suite.face_parsing_crop_bounds(face, (full_h, full_w))
                         lx0, ly0 = px0 - ox_img, py0 - oy_img
                         lx1, ly1 = px1 - ox_img, py1 - oy_img
@@ -1193,25 +1208,25 @@ class LocalRetouchEngine:
                                 else np.rint(np.clip(sub_img, 0.0, 1.0) * 255.0).astype(np.uint8)
                             )
                             parsed_g = self.vision_suite.predict_face_parsing_for_crop(sub_u8)
-                            if parsed_g is not None and float(parsed_g.eyeglass_frame.max()) > 0.25:
-                                # Shield rigid eyeglass rims from bending during eye_size / contour warps.
-                                pad_r = max(3, min(18, round(face.face_height * 0.014)))
-                                rim_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_r * 2 + 1, pad_r * 2 + 1))
-                                rim_hard = (parsed_g.eyeglass_frame > 0.25).astype(np.uint8) * 255
-                                rim_soft = (
-                                    cv2.GaussianBlur(cv2.dilate(rim_hard, rim_k), (0, 0), max(1.5, pad_r * 0.65)).astype(
-                                        np.float32
-                                    )
-                                    / 255.0
-                                )
-                                rigid_protect = np.zeros(ai_dx.shape, dtype=np.float32)
-                                ix0, iy0 = max(px0, ai_bounds[0]), max(py0, ai_bounds[1])
-                                ix1, iy1 = min(px1, ai_bounds[2]), min(py1, ai_bounds[3])
-                                if ix1 > ix0 and iy1 > iy0:
-                                    rigid_protect[
-                                        iy0 - ai_bounds[1] : iy1 - ai_bounds[1],
-                                        ix0 - ai_bounds[0] : ix1 - ai_bounds[0],
-                                    ] = rim_soft[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
+                    if parsed_g is not None and float(parsed_g.eyeglass_frame.max()) > 0.25:
+                        # Shield rigid eyeglass rims from bending during eye_size / contour warps.
+                        pad_r = max(3, min(18, round(face.face_height * 0.014)))
+                        rim_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad_r * 2 + 1, pad_r * 2 + 1))
+                        rim_hard = (parsed_g.eyeglass_frame > 0.25).astype(np.uint8) * 255
+                        rim_soft = (
+                            cv2.GaussianBlur(cv2.dilate(rim_hard, rim_k), (0, 0), max(1.5, pad_r * 0.65)).astype(
+                                np.float32
+                            )
+                            / 255.0
+                        )
+                        rigid_protect = np.zeros(ai_dx.shape, dtype=np.float32)
+                        ix0, iy0 = max(px0, ai_bounds[0]), max(py0, ai_bounds[1])
+                        ix1, iy1 = min(px1, ai_bounds[2]), min(py1, ai_bounds[3])
+                        if ix1 > ix0 and iy1 > iy0:
+                            rigid_protect[
+                                iy0 - ai_bounds[1] : iy1 - ai_bounds[1],
+                                ix0 - ai_bounds[0] : ix1 - ai_bounds[0],
+                            ] = rim_soft[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0]
                     accumulate_face_reshape_displacement(
                         ai_dx,
                         ai_dy,
@@ -1319,6 +1334,7 @@ class LocalRetouchEngine:
         faces: list[AnalyzedFace] | None = None,
         bodies: list[BodyPose] | None = None,
         roi_bounds: tuple[int, int, int, int] | None = None,
+        parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] | None = None,
     ) -> tuple[Image.Image, int, float, float]:
         """Apply bounded body/face geometry warps and manual liquify on already-retouched pixels."""
         rgb_image = image.convert("RGB")
@@ -1336,5 +1352,6 @@ class LocalRetouchEngine:
             roi_bounds=roi_bounds,
             image_origin=(0, 0),
             full_size=(output.shape[1], output.shape[0]),
+            parsed_by_face=parsed_by_face,
         )
         return Image.fromarray(warped, mode="RGB"), reshaped_bodies, body_op, face_op
