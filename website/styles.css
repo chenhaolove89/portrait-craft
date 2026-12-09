@@ -139,6 +139,7 @@ button {
 
 .section {
   padding: 104px 0;
+  scroll-margin-top: 84px;
   position: relative;
 }
 
@@ -1698,6 +1699,265 @@ button {
 .site-toast.is-visible {
   opacity: 1;
   transform: translate(-50%, 0);
+}
+
+/* ==========================================================================
+   Navbar Enhancements: Language Toggle & GitHub Star Pill
+   ========================================================================== */
+.lang-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  transition: color var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.lang-toggle:hover {
+  color: var(--ink-primary);
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.nav-star-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: color var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.nav-star-pill:hover {
+  color: var(--ink-primary);
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.nav-star-pill svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+
+/* ==========================================================================
+   Hero Multi-Scene Darkroom Switcher
+   ========================================================================== */
+.scene-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 12px;
+}
+
+.scene-btn {
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.scene-btn:hover {
+  color: var(--ink-primary);
+  background: rgba(255, 255, 255, 0.075);
+}
+
+.scene-btn.is-active {
+  background: var(--accent-dim);
+  color: var(--accent-bright);
+  border-color: rgba(215, 185, 142, 0.34);
+  font-weight: 500;
+}
+
+/* ==========================================================================
+   ID Photo 300 DPI Specification Quick-Reference Table
+   ========================================================================== */
+.spec-table-panel {
+  overflow: hidden;
+  padding: 8px 0;
+}
+
+.spec-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.spec-table {
+  width: 100%;
+  border-collapse: collapse;
+  min-width: 720px;
+  font-size: 13.5px;
+}
+
+.spec-table th {
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-tertiary);
+  padding: 16px 22px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.spec-table td {
+  padding: 16px 22px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  color: var(--ink-secondary);
+  vertical-align: middle;
+}
+
+.spec-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.spec-table tbody tr {
+  transition: background var(--transition-fast);
+}
+
+.spec-table tbody tr:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.spec-name {
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.spec-mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.spec-yield {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--accent-bright);
+  background: var(--accent-dim);
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+}
+
+.backdrop-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.swatch-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  display: inline-block;
+}
+
+/* ==========================================================================
+   Download Live Stats Strip
+   ========================================================================== */
+.download-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  margin-bottom: 22px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.download-stats-bar strong {
+  color: var(--accent-bright);
+  font-weight: 600;
+  margin-left: 5px;
+}
+
+/* ==========================================================================
+   FAQ Accordion Section
+   ========================================================================== */
+.faq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.faq-item {
+  padding: 0;
+  overflow: hidden;
+}
+
+.faq-item summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 22px 28px;
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  cursor: pointer;
+  user-select: none;
+  transition: background var(--transition-fast);
+}
+
+.faq-item summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq-item summary:hover {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.faq-chevron {
+  width: 18px;
+  height: 18px;
+  color: var(--accent);
+  flex-shrink: 0;
+  transition: transform 240ms var(--ease-out);
+}
+
+.faq-item[open] .faq-chevron {
+  transform: rotate(180deg);
+}
+
+.faq-answer {
+  padding: 0 28px 24px;
+  font-size: 14.5px;
+  line-height: 1.78;
+  color: var(--ink-secondary);
+  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  padding-top: 16px;
+}
+
+.faq-answer code {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--accent-bright);
 }
 
 /* ==========================================================================

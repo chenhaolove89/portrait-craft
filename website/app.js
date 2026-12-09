@@ -46,6 +46,49 @@
   const telPores = document.getElementById('tel-pores');
   const telCatchlight = document.getElementById('tel-catchlight');
 
+  const darkroomFilename = document.getElementById('darkroom-filename');
+  const compareImgBefore = document.getElementById('compare-img-before');
+  const compareImgAfter = document.getElementById('compare-img-after');
+
+  const SCENES = {
+    studio: {
+      src: './assets/portrait-studio.jpg',
+      filename: 'STUDIO_85MM_042.ARW · 16-BIT PROPHOTO',
+      defaultPreset: 'commercial',
+      label: '商业精修 · Commercial',
+      ita: '54.2°',
+      pores: '84%',
+      catchlight: '光学 4 层',
+    },
+    backlit: {
+      src: './assets/portrait-backlit.jpg',
+      filename: 'GOLDEN_85MM_118.ARW · BACKLIT WARM',
+      defaultPreset: 'natural',
+      label: '暖阳逆光 · Backlit Warm',
+      ita: '51.6°',
+      pores: '88%',
+      catchlight: '自然微光',
+    },
+    idphoto: {
+      src: './assets/portrait-idphoto.jpg',
+      filename: 'ID_300DPI_2INCH.CR3 · STUDIO BLUE',
+      defaultPreset: 'cool_glow',
+      label: '专业证件 · 300 DPI ID',
+      ita: '56.8°',
+      pores: '86%',
+      catchlight: '八角柔光',
+    },
+    child: {
+      src: './assets/portrait-child.jpg',
+      filename: 'FAMILY_50MM_019.DNG · CHILD SAFE',
+      defaultPreset: 'natural',
+      label: '幼童柔护 · Child Safe',
+      ita: '52.4°',
+      pores: '96%',
+      catchlight: '自然窗光',
+    },
+  };
+
   const PRESETS = {
     commercial: {
       label: '商业精修 · Commercial',
@@ -112,20 +155,37 @@
       }
     });
 
+    const applyPresetMood = (presetKey, overrideTelemetry) => {
+      const cfg = overrideTelemetry || PRESETS[presetKey];
+      if (!cfg) return;
+      document.querySelectorAll('.preset-btn').forEach((b) => {
+        b.classList.toggle('is-active', b.dataset.preset === presetKey);
+      });
+      compareStage.dataset.preset = presetKey;
+      if (afterLabel) afterLabel.textContent = cfg.label;
+      if (telIta) telIta.textContent = cfg.ita;
+      if (telPores) telPores.textContent = cfg.pores;
+      if (telCatchlight) telCatchlight.textContent = cfg.catchlight;
+    };
+
     document.querySelectorAll('.preset-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const presetKey = btn.dataset.preset;
-        const cfg = PRESETS[presetKey];
-        if (!cfg) return;
+        applyPresetMood(btn.dataset.preset);
+      });
+    });
 
-        document.querySelectorAll('.preset-btn').forEach((b) => {
+    document.querySelectorAll('.scene-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sceneKey = btn.dataset.scene;
+        const scene = SCENES[sceneKey];
+        if (!scene) return;
+        document.querySelectorAll('.scene-btn').forEach((b) => {
           b.classList.toggle('is-active', b === btn);
         });
-        compareStage.dataset.preset = presetKey;
-        if (afterLabel) afterLabel.textContent = cfg.label;
-        if (telIta) telIta.textContent = cfg.ita;
-        if (telPores) telPores.textContent = cfg.pores;
-        if (telCatchlight) telCatchlight.textContent = cfg.catchlight;
+        if (compareImgBefore) compareImgBefore.src = scene.src;
+        if (compareImgAfter) compareImgAfter.src = scene.src;
+        if (darkroomFilename) darkroomFilename.textContent = scene.filename;
+        applyPresetMood(scene.defaultPreset, scene);
       });
     });
   }
@@ -256,9 +316,18 @@
       const releases = await res.json();
 
       if (!Array.isArray(releases) || releases.length === 0) {
+        const dlStat = document.getElementById('stat-downloads');
+        if (dlStat) dlStat.textContent = '0';
         if (syncStatus) syncStatus.textContent = '当前展示仓库里程碑记录 · 首个 Release 发布后自动同步';
         return;
       }
+
+      const totalDownloads = releases.reduce((sum, rel) => {
+        const list = Array.isArray(rel.assets) ? rel.assets : [];
+        return sum + list.reduce((s, a) => s + (typeof a.download_count === 'number' ? a.download_count : 0), 0);
+      }, 0);
+      const dlStat = document.getElementById('stat-downloads');
+      if (dlStat) dlStat.textContent = totalDownloads.toLocaleString();
 
       const latest = releases.find((r) => !r.draft) || releases[0];
       const tag = latest.tag_name || 'v0.1.0';
@@ -608,7 +677,7 @@
     const recipe = {
       version: 1,
       preset: item.preset || 'commercial_portrait',
-      strengths: item.strengths || {},
+      strength_overrides: item.strengths || {},
     };
     if (item.adjustments) {
       recipe.adjustments = item.adjustments;
@@ -702,22 +771,32 @@
     if (parsed && parsed.kind === 'portrait-craft.preset-library' && Array.isArray(parsed.presets) && parsed.presets.length > 0) {
       const first = parsed.presets[0];
       const rec = first.recipe || {};
+      const strObj = rec.strength_overrides && typeof rec.strength_overrides === 'object'
+        ? rec.strength_overrides
+        : rec.strengths && typeof rec.strengths === 'object'
+          ? rec.strengths
+          : {};
       return {
         name: String(first.name || '导入预设').slice(0, 48),
         category: String(first.category || '商业精修').slice(0, 24),
         description: '从 Portrait Craft 预设库 JSON 解析。',
         preset: String(rec.preset || 'commercial_portrait'),
-        strengths: rec.strengths && typeof rec.strengths === 'object' ? rec.strengths : {},
+        strengths: strObj,
         adjustments: rec.adjustments && typeof rec.adjustments === 'object' ? rec.adjustments : undefined,
       };
     }
-    if (parsed && (typeof parsed.preset === 'string' || (parsed.strengths && typeof parsed.strengths === 'object'))) {
+    const singleStrengths = parsed && parsed.strength_overrides && typeof parsed.strength_overrides === 'object'
+      ? parsed.strength_overrides
+      : parsed && parsed.strengths && typeof parsed.strengths === 'object'
+        ? parsed.strengths
+        : null;
+    if (parsed && (typeof parsed.preset === 'string' || singleStrengths)) {
       return {
         name: String(parsed.name || parsed.display_name || '自定义配方').slice(0, 48),
         category: String(parsed.category || '商业精修').slice(0, 24),
         description: String(parsed.description || '从 Portrait Craft 单条配方 JSON 解析。'),
         preset: String(parsed.preset || 'commercial_portrait'),
-        strengths: parsed.strengths && typeof parsed.strengths === 'object' ? parsed.strengths : {},
+        strengths: singleStrengths || {},
         adjustments: parsed.adjustments && typeof parsed.adjustments === 'object' ? parsed.adjustments : undefined,
       };
     }
@@ -1109,5 +1188,154 @@
       if (decodeError) decodeError.textContent = '链接中的预设分享码无效。';
     }
   }
+
+  /* ------------------------------------------------------------------------
+     8. GitHub Repo Stars, Analytics Hook & ZH/EN Bilingual Engine
+     ------------------------------------------------------------------------ */
+  const REPO_API = `https://api.github.com/repos/${GITHUB_REPO}`;
+
+  const trackEvent = (name, props = {}) => {
+    try {
+      if (typeof window.umami?.track === 'function') window.umami.track(name, props);
+      if (typeof window.plausible === 'function') window.plausible(name, { props });
+      if (typeof window.gtag === 'function') window.gtag('event', name, props);
+    } catch {
+      // Analytics is strictly optional and non-blocking
+    }
+  };
+
+  document.getElementById('dl-btn-msi')?.addEventListener('click', () => trackEvent('download_click', { asset: 'msi' }));
+  document.getElementById('dl-btn-exe')?.addEventListener('click', () => trackEvent('download_click', { asset: 'exe' }));
+
+  const syncRepoStats = async () => {
+    try {
+      const res = await fetch(REPO_API, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return;
+      const repo = await res.json();
+      if (typeof repo.stargazers_count === 'number') {
+        const formatted = repo.stargazers_count.toLocaleString();
+        const navStar = document.getElementById('nav-star-count');
+        const statStars = document.getElementById('stat-stars');
+        if (navStar) navStar.textContent = formatted;
+        if (statStars) statStars.textContent = formatted;
+      }
+    } catch {
+      // Keep graceful default labels
+    }
+  };
+  syncRepoStats();
+
+  // Bilingual ZH / EN dictionary
+  const I18N_EN = {
+    nav_features: 'Features',
+    nav_presets: 'Preset Plaza',
+    nav_idspecs: 'ID Specs',
+    nav_download: 'Download',
+    nav_faq: 'FAQ',
+    nav_cta: 'Download',
+    hero_title: 'Local AI Commercial<br />Portrait Darkroom',
+    hero_subtitle:
+      'An offline desktop retouching workstation built for photographers and studios. Ships with built-in 16-bit LibRaw RAW decoding and a 60fps WebGL2 darkroom—preserving authentic skin pores while delivering culling, retouching, ID print sheets, and wide-gamut exports.',
+    hero_cta_dl: 'Download for Windows',
+    hero_cta_plaza: 'Explore Preset Plaza',
+    metric_raw: 'Built-in LibRaw Linear RAW',
+    metric_webgl: 'Zero-Latency WebGL2 Darkroom',
+    metric_local: '100% Local & Non-Destructive',
+    scene_studio: 'Studio Glamour',
+    scene_backlit: 'Backlit Warm',
+    scene_idphoto: 'ID & Corporate',
+    scene_child: 'Child Safe',
+    compare_raw: 'RAW Original',
+    mood_commercial: 'Commercial',
+    mood_natural: 'Natural',
+    mood_cool: 'Cool Glow',
+    tel_pores_label: 'Pores',
+    tel_eye_label: 'Catchlight',
+    idspecs_title: '8 Built-in 300 DPI ID Photo & Print Sheet Specs',
+    idspecs_desc:
+      'Smart pupil-aligned framing, auto-leveling, decontaminated backdrop replacement, and automatic maximum-yield 6-inch (4R · 1800×1200 px) or 5-inch 300 DPI print sheets with exterior cut guides.',
+    th_spec: 'Specification',
+    th_mm: 'Physical Size (mm)',
+    th_px: '300 DPI Pixels',
+    th_yield: '6-inch (4R) Yield',
+    th_backdrop: 'Backdrops',
+    th_scene: 'Typical Usage',
+    dl_title: 'Get Portrait Craft',
+    dl_desc:
+      'Standalone offline installers bundle the frozen Python AI engine, LibRaw RAW decoder, and MediaPipe portrait models—zero Python/Node setup required, with built-in GitHub Release update checks.',
+    dl_win_title: 'Windows Desktop Installer',
+    dl_win_desc:
+      'Zero Python/Node dependencies. Bundles the native Tauri 2 desktop client and local AI sidecar (portrait-craft-backend.exe) with automatic 4-hour throttled update checks.',
+    stat_downloads_label: 'Downloads',
+    faq_title: 'Frequently Asked Questions',
+    faq_desc: 'Quick answers on hardware requirements, local privacy, BYO Google Cloud GPU compute, and first-time installation.',
+    faq_q1: 'Are my photos uploaded to the cloud? Can I connect my own Google Cloud GPU later?',
+    faq_a1:
+      'By default, Portrait Craft runs <strong>100% locally offline</strong>—your photos never leave your machine. For heavy batches or ultrabooks without a discrete GPU, the backend includes a <code>CloudComputeProvider</code> interface: you can deploy the open-source compute container to <strong>your own Google Cloud GPU (Cloud Run L4 / Compute Engine)</strong> and plug in your private <code>PORTRAIT_CRAFT_CLOUD_URL</code> and token so photos only ever touch your own cloud project.',
+    faq_q2: 'Can it run without a dedicated GPU? What specs are recommended?',
+    faq_a2:
+      'Yes. The precision engineered retouching pipeline, LibRaw RAW decoding, MediaPipe FaceMesh, and 60fps WebGL2 preview run smoothly on standard CPUs and integrated graphics (16GB RAM recommended). For optional heavy local ONNX restoration/super-res models, an NVIDIA GPU with 8GB+ VRAM or your own cloud GPU node is recommended.',
+    faq_q3: 'Which camera RAW formats are supported? Do I need darktable installed?',
+    faq_a3:
+      'No external darktable or PhotoCraft installation is required. Built-in <code>rawpy</code> (LibRaw) decodes 16-bit linear ProPhoto RAW directly from Sony <code>.arw</code>, Canon <code>.cr2/.cr3</code>, Nikon <code>.nef</code>, Fujifilm <code>.raf</code>, Leica/Adobe <code>.dng</code>, Olympus <code>.orf</code>, Panasonic <code>.rw2</code>, plus HEIC/HEIF and 16-bit TIFF/PNG.',
+    faq_q4: 'Windows SmartScreen says "Windows protected your PC" on first install—why?',
+    faq_a4:
+      'Community open-source installers are not signed with a paid commercial EV certificate, so Windows SmartScreen may show a warning on first launch. Click "More info" → "Run anyway" to proceed, and feel free to verify installer integrity against <code>SHA256SUMS.txt</code> on GitHub Releases.',
+    faq_q5: 'How do I use PC1 share codes from the Preset Plaza in the desktop app?',
+    faq_a5:
+      'Two easy ways: 1) In the desktop app under Edit → My Presets, click "Share Code Import" and paste any PC1-... code or website share URL to import and apply immediately; 2) Download the standard .json recipe file from the website and click "Import" in the desktop app.',
+  };
+
+  // Capture original Chinese text once on load for lossless round-trip toggling
+  const I18N_ZH = {};
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    I18N_ZH[el.dataset.i18n] = el.textContent;
+  });
+  document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+    I18N_ZH[el.dataset.i18nHtml] = el.innerHTML;
+  });
+
+  const langToggleBtn = document.getElementById('lang-toggle');
+  let currentLang = 'zh';
+
+  const applyLanguage = (lang) => {
+    currentLang = lang === 'en' ? 'en' : 'zh';
+    document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
+    const dict = currentLang === 'en' ? I18N_EN : I18N_ZH;
+
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const key = el.dataset.i18n;
+      if (key && dict[key] !== undefined) el.textContent = dict[key];
+    });
+    document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+      const key = el.dataset.i18nHtml;
+      if (key && dict[key] !== undefined) el.innerHTML = dict[key];
+    });
+
+    if (langToggleBtn) {
+      langToggleBtn.textContent = currentLang === 'en' ? '中' : 'EN';
+      langToggleBtn.setAttribute('aria-label', currentLang === 'en' ? '切换到中文' : 'Switch to English');
+    }
+    try {
+      localStorage.setItem('pc-site-lang', currentLang);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  langToggleBtn?.addEventListener('click', () => {
+    applyLanguage(currentLang === 'zh' ? 'en' : 'zh');
+    showToast(currentLang === 'en' ? 'Switched to English' : '已切换为简体中文');
+  });
+
+  try {
+    const savedLang = localStorage.getItem('pc-site-lang');
+    if (savedLang === 'en') applyLanguage('en');
+  } catch {
+    // ignore storage errors
+  }
 })();
+
 

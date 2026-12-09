@@ -5,7 +5,9 @@ import {
   createPresetThumbnail,
   createRecipeBundle,
   createSavedRecipe,
+  encodePresetShareCode,
   loadRecipes,
+  parsePresetShareCode,
   parseRecipeBundle,
   storeRecipes,
   uniquePresetName,
@@ -37,6 +39,8 @@ export function PresetLibrary({
   const [saving, setSaving] = useState(false);
   const [includeLocalMasks, setIncludeLocalMasks] = useState(false);
   const [deleteId, setDeleteId] = useState("");
+  const [shareCodeOpen, setShareCodeOpen] = useState(false);
+  const [shareCodeText, setShareCodeText] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
   const busy = importing || saving;
 
@@ -196,6 +200,44 @@ export function PresetLibrary({
     }
   }
 
+  async function importShareCode() {
+    const raw = shareCodeText.trim();
+    if (!raw) return;
+    setImporting(true);
+    setError("");
+    setStatus("");
+    try {
+      const entry = parsePresetShareCode(raw);
+      const imported = await validateRecipe(entry.recipe);
+      const savedEntry = createSavedRecipe(uniquePresetName(entry.name, saved), imported, entry);
+      if (!commit([...saved, savedEntry])) return;
+      setSelected(savedEntry.id);
+      setShareCodeText("");
+      setShareCodeOpen(false);
+      onApply(savedEntry.recipe, `预设：${savedEntry.name}`);
+      setStatus(`已通过分享码导入并应用“${savedEntry.name}”。`);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "分享码无效或参数校验失败。");
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function copyShareCode(target?: SavedRecipe) {
+    setError("");
+    try {
+      const code = target
+        ? encodePresetShareCode({ name: target.name, category: target.category, recipe: target.recipe })
+        : encodePresetShareCode({ name: recipe.preset, category: "商业精修", recipe });
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(code);
+      }
+      setStatus(`已复制“${target ? target.name : recipe.preset}”的 PC1 分享码（${code.length} 字符）。`);
+    } catch (problem) {
+      setError(problem instanceof Error ? problem.message : "无法复制分享码。");
+    }
+  }
+
   const categories = [...new Set(saved.map((item) => item.category))].sort();
   const visible = saved.filter((item) =>
     (!favoritesOnly || item.favorite) && (categoryFilter === "all" || item.category === categoryFilter) &&
@@ -216,12 +258,34 @@ export function PresetLibrary({
         >
           {importing ? "正在导入…" : "导入 (.json / .xmp)"}
         </button>
+        <button type="button" className="link-btn" disabled={busy} onClick={() => {
+          setShareCodeOpen((prev) => !prev);
+          setError("");
+        }}>分享码导入</button>
+        <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode()}>复制分享码</button>
         <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>导出</button>
         <button type="button" className="link-btn" disabled={busy || !saved.length}
           onClick={() => download(saved, "portrait-craft-presets")}>导出全部</button>
       </div>
       <input ref={fileInput} type="file" accept=".json,.xmp,application/json,application/rdf+xml,text/xml" multiple hidden
         onChange={(event) => { if (event.target.files?.length) void importFiles([...event.target.files]); }} />
+      {shareCodeOpen && (
+        <form className="preset-editor" onSubmit={(event) => { event.preventDefault(); void importShareCode(); }}>
+          <div className="input-row">
+            <input
+              aria-label="预设分享码"
+              placeholder="粘贴 PC1-... 分享码或官网分享链接"
+              value={shareCodeText}
+              disabled={importing}
+              onChange={(event) => setShareCodeText(event.target.value)}
+            />
+            <button type="submit" className="btn btn-secondary" disabled={!shareCodeText.trim() || importing}>
+              {importing ? "解析中…" : "解析导入"}
+            </button>
+            <button type="button" className="link-btn" disabled={importing} onClick={() => setShareCodeOpen(false)}>取消</button>
+          </div>
+        </form>
+      )}
       {editorId !== null && (
         <form className="preset-editor" onSubmit={(event) => { event.preventDefault(); void save(); }}>
           <div className="input-row">
@@ -281,6 +345,7 @@ export function PresetLibrary({
                   </div>
                 ) : (
                   <div className="preset-item-actions">
+                    <button type="button" className="link-btn" onClick={() => void copyShareCode(item)}>分享码</button>
                     <button type="button" className="link-btn" onClick={() => openEditor(item)}>重命名</button>
                     <button type="button" className="link-btn" onClick={() => duplicate(item)}>复制</button>
                     <button type="button" className="link-btn" onClick={() => setDeleteId(item.id)}>删除</button>

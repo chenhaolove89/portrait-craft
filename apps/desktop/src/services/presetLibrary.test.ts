@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createRecipeBundle,
   createSavedRecipe,
+  encodePresetShareCode,
   isNetworkOrDevicePath,
   loadRecipes,
   normalizeRecipe,
+  parsePresetShareCode,
   parseRecipeBundle,
   storeRecipes,
   uniquePresetName,
@@ -118,5 +120,33 @@ describe("preset library persistence and interchange", () => {
 
     expect(isNetworkOrDevicePath("D:\\Refs\\studio.jpg")).toBe(false);
     expect(isNetworkOrDevicePath("/Users/alice/refs/studio.png")).toBe(false);
+  });
+
+  it("round-trips PC1 share codes and website share URLs with UTF-8 names", () => {
+    const recipe = makeRecipe(0.52);
+    recipe.strength_overrides.skin_smoothing = 0.52;
+    const code = encodePresetShareCode({
+      name: "法式柔光棚拍",
+      category: "商业精修",
+      description: "保留自然毛孔与柔光肤质",
+      recipe,
+    });
+    expect(code.startsWith("PC1-")).toBe(true);
+
+    const direct = parsePresetShareCode(code);
+    expect(direct.name).toBe("法式柔光棚拍");
+    expect(direct.category).toBe("商业精修");
+    expect((direct.recipe as { preset: string }).preset).toBe(recipe.preset);
+    expect((direct.recipe as { strength_overrides: { skin_smoothing: number } }).strength_overrides.skin_smoothing).toBe(0.52);
+
+    const fromUrl = parsePresetShareCode(
+      `https://chenhaolove89.github.io/portrait-craft/?preset=${encodeURIComponent(code)}#presets`,
+    );
+    expect(fromUrl.name).toBe("法式柔光棚拍");
+    expect((fromUrl.recipe as { strength_overrides: { skin_smoothing: number } }).strength_overrides.skin_smoothing).toBe(0.52);
+
+    expect(() => parsePresetShareCode("")).toThrow(/分享码/);
+    expect(() => parsePresetShareCode("NOT-A-CODE")).toThrow(/PC1-/);
+    expect(() => parsePresetShareCode("PC1-invalid_base64_payload")).toThrow(/解码/);
   });
 });

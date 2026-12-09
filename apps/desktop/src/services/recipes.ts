@@ -980,3 +980,115 @@ export async function createPresetThumbnail(dataUrl: string): Promise<string | u
   context.drawImage(image, (canvas.width - width) / 2, (canvas.height - height) / 2, width, height);
   return canvas.toDataURL("image/jpeg", 0.76);
 }
+
+const SHARE_CODE_PREFIX = "PC1-";
+const MAX_SHARE_CODE_LENGTH = 65_536;
+
+function utf8ToBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlToUtf8(encoded: string): string {
+  let base64 = encoded.replace(/-/g, "+").replace(/_/g, "/");
+  while (base64.length % 4 !== 0) base64 += "=";
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+/** Encode a preset entry into a compact `PC1-...` share code compatible with the Portrait Craft website. */
+export function encodePresetShareCode(entry: {
+  name: string;
+  category?: string;
+  description?: string;
+  recipe: WorkbenchRecipe;
+}): string {
+  const portableAdjustments = entry.recipe.adjustments
+    ? {
+        ...withoutManualEdits(entry.recipe.adjustments),
+        local_adjustments: [],
+      }
+    : undefined;
+  const payload: Record<string, unknown> = {
+    v: 1,
+    n: label(entry.name, "Shared Preset", 48),
+    c: label(entry.category, "商业精修", 24),
+    d: String(entry.description ?? "").trim().slice(0, 140),
+    p: entry.recipe.preset || "commercial_portrait",
+    s: entry.recipe.strength_overrides ?? {},
+  };
+  if (portableAdjustments) {
+    payload.a = portableAdjustments;
+  }
+  return `${SHARE_CODE_PREFIX}${utf8ToBase64Url(JSON.stringify(payload))}`;
+}
+
+/** Decode a `PC1-...` share code or website share URL (`?preset=PC1-...`) into an ImportedRecipe. */
+export function parsePresetShareCode(input: string): ImportedRecipe {
+  const trimmed = String(input || "").trim();
+  if (!trimmed) throw new Error("请输入 PC1-... 分享码或官网分享链接。");
+  if (trimmed.length > MAX_SHARE_CODE_LENGTH) {
+    throw new Error("分享码内容过长，请检查是否粘贴了多余文本。");
+  }
+
+  let token = "";
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsedUrl = new URL(trimmed);
+      const fromQuery = parsedUrl.searchParams.get("preset")?.trim() ?? "";
+      if (fromQuery.startsWith(SHARE_CODE_PREFIX)) token = fromQuery;
+    } catch {
+      // Fall through to regex extraction below
+    }
+  }
+  if (!token) {
+    const match = trimmed.match(/PC1-[A-Za-z0-9_-]{12,}/);
+    if (match) token = match[0];
+  }
+  if (!token) {
+    throw new Error("未识别到有效的 PC1-... 分享码。");
+  }
+
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(base64UrlToUtf8(token.slice(SHARE_CODE_PREFIX.length)));
+  } catch {
+    throw new Error("分享码已损坏或无法解码，请确认复制完整。");
+  }
+
+  const root = record(decoded);
+  if (!root || root.v !== 1 || typeof root.p !== "string" || !root.p.trim()) {
+    throw new Error("分享码版本不受支持或缺少基准预设信息。");
+  }
+
+  const recipeObj: Record<string, unknown> = {
+    version: 1,
+    preset: root.p.trim(),
+    strength_overrides: record(root.s) ?? {},
+  };
+  const adjustments = record(root.a);
+  if (adjustments) {
+    recipeObj.adjustments = adjustments;
+  }
+  const colorMatch = record(recipeObj.color_match);
+  if (colorMatch && typeof colorMatch.reference_path === "string" &&
+    isNetworkOrDevicePath(colorMatch.reference_path)) {
+    throw new Error("分享码包含不受支持的网络或设备路径。");
+  }
+
+  return {
+    name: label(root.n, "分享预设", 48),
+    category: label(root.c, "社区分享", 40),
+    favorite: false,
+    recipe: recipeObj,
+  };
+}
+

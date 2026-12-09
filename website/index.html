@@ -42,28 +42,30 @@
         </a>
 
         <ul class="nav-links" id="nav-links">
-          <li><a href="#features">核心能力</a></li>
-          <li><a href="#presets">预设广场</a></li>
-          <li><a href="#usage">使用指南</a></li>
-          <li><a href="#download">下载</a></li>
-          <li><a href="#changelog">更新记录</a></li>
+          <li><a href="#features" data-i18n="nav_features">核心能力</a></li>
+          <li><a href="#presets" data-i18n="nav_presets">预设广场</a></li>
+          <li><a href="#id-specs" data-i18n="nav_idspecs">证件照规格</a></li>
+          <li><a href="#download" data-i18n="nav_download">下载</a></li>
+          <li><a href="#faq" data-i18n="nav_faq">常见问题</a></li>
         </ul>
 
         <div class="nav-actions">
+          <button type="button" class="lang-toggle" id="lang-toggle" aria-label="切换中英文语言">EN</button>
           <a
             href="https://github.com/chenhaolove89/portrait-craft"
             target="_blank"
             rel="noopener noreferrer"
-            class="nav-icon-link"
+            class="nav-star-pill"
             id="nav-github-link"
             aria-label="访问 GitHub 仓库"
-            title="GitHub 仓库"
+            title="GitHub Repository"
           >
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
-              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />
             </svg>
+            <span id="nav-star-count">GitHub</span>
           </a>
-          <a href="#download" class="btn btn--primary btn--sm" id="nav-download-cta">立即下载</a>
+          <a href="#download" class="btn btn--primary btn--sm" id="nav-download-cta" data-i18n="nav_cta">立即下载</a>
           <button
             type="button"
             class="nav-mobile-toggle"
@@ -84,15 +86,15 @@
 
   <main id="top">
     <!-- ====================================================================
-         HERO SECTION + INTERACTIVE DARKROOM WIPE-SPLIT SHOWCASE
+         HERO SECTION + INTERACTIVE MULTI-SCENE DARKROOM WIPE-SPLIT SHOWCASE
          ==================================================================== -->
     <section class="hero">
       <div class="container">
         <div class="hero-grid">
           <div class="hero-content">
             <p class="hero-eyebrow" id="hero-version-eyebrow">LOCAL AI DARKROOM STUDIO · V0.1.0</p>
-            <h1 class="hero-title">商业级本地 AI<br />人像精修暗房</h1>
-            <p class="hero-subtitle">
+            <h1 class="hero-title" data-i18n-html="hero_title">商业级本地 AI<br />人像精修暗房</h1>
+            <p class="hero-subtitle" data-i18n="hero_subtitle">
               专为摄影师与后期团队打造的离线桌面人像工作站。内置 16-bit LibRaw 线性解码与 WebGL2 60fps 实时暗房，在完整保留毛孔肌理与人物神态的前提下，完成选片、商业精修、证件照排版与高色域交付。
             </p>
 
@@ -103,37 +105,44 @@
                   <polyline points="7 10 12 15 17 10" />
                   <line x1="12" y1="15" x2="12" y2="3" />
                 </svg>
-                <span>下载 Windows 离线版</span>
+                <span data-i18n="hero_cta_dl">下载 Windows 离线版</span>
               </a>
-              <a href="#usage" class="btn btn--glass" id="hero-guide-btn">
-                <span>查看使用指南</span>
+              <a href="#presets" class="btn btn--glass" id="hero-guide-btn">
+                <span data-i18n="hero_cta_plaza">探索预设广场</span>
               </a>
             </div>
 
             <div class="hero-metrics" aria-label="核心规格">
               <div>
                 <div class="metric-value">16-bit</div>
-                <div class="metric-label">内置 LibRaw 线性解码</div>
+                <div class="metric-label" data-i18n="metric_raw">内置 LibRaw 线性解码</div>
               </div>
               <div>
                 <div class="metric-value">60 fps</div>
-                <div class="metric-label">WebGL2 零延迟暗房</div>
+                <div class="metric-label" data-i18n="metric_webgl">WebGL2 零延迟暗房</div>
               </div>
               <div>
                 <div class="metric-value">100%</div>
-                <div class="metric-label">纯本地离线非破坏流程</div>
+                <div class="metric-label" data-i18n="metric_local">纯本地离线非破坏流程</div>
               </div>
             </div>
           </div>
 
-          <!-- Interactive Before/After Darkroom Showcase -->
+          <!-- Interactive Multi-Scene Before/After Darkroom Showcase -->
           <div class="darkroom-frame" aria-label="交互式暗房前后对比预览">
             <div class="darkroom-topbar">
               <div class="darkroom-dots" aria-hidden="true">
                 <span></span><span></span><span></span>
               </div>
-              <span class="darkroom-filename">STUDIO_85MM_042.ARW · 16-BIT PROPHOTO</span>
+              <span class="darkroom-filename" id="darkroom-filename">STUDIO_85MM_042.ARW · 16-BIT PROPHOTO</span>
               <span class="darkroom-badge">WebGL2 60fps</span>
+            </div>
+
+            <div class="scene-switcher" role="group" aria-label="切换演示人像场景">
+              <button type="button" class="scene-btn is-active" data-scene="studio" id="scene-studio" data-i18n="scene_studio">商业棚拍</button>
+              <button type="button" class="scene-btn" data-scene="backlit" id="scene-backlit" data-i18n="scene_backlit">逆光外景</button>
+              <button type="button" class="scene-btn" data-scene="idphoto" id="scene-idphoto" data-i18n="scene_idphoto">证件形象</button>
+              <button type="button" class="scene-btn" data-scene="child" id="scene-child" data-i18n="scene_child">幼童柔护</button>
             </div>
 
             <div
@@ -150,6 +159,7 @@
             >
               <div class="compare-layer compare-layer--before">
                 <img
+                  id="compare-img-before"
                   src="./assets/portrait-studio.jpg"
                   alt="未修饰的 RAW 棚拍人像原片"
                   width="1200"
@@ -158,6 +168,7 @@
               </div>
               <div class="compare-layer compare-layer--after">
                 <img
+                  id="compare-img-after"
                   src="./assets/portrait-studio.jpg"
                   alt="经 Portrait Craft 商业级精修后的人像效果"
                   width="1200"
@@ -165,7 +176,7 @@
                 />
               </div>
 
-              <span class="compare-label compare-label--before">RAW 原片</span>
+              <span class="compare-label compare-label--before" id="compare-before-label" data-i18n="compare_raw">RAW 原片</span>
               <span class="compare-label compare-label--after" id="compare-after-label">商业精修 · Commercial</span>
 
               <div class="compare-divider" aria-hidden="true">
@@ -180,14 +191,14 @@
 
             <div class="darkroom-controls">
               <div class="preset-switcher" role="group" aria-label="切换预览预设">
-                <button type="button" class="preset-btn is-active" data-preset="commercial" id="preset-commercial">商业精修</button>
-                <button type="button" class="preset-btn" data-preset="natural" id="preset-natural">原生质感</button>
-                <button type="button" class="preset-btn" data-preset="cool_glow" id="preset-cool">冷白通透</button>
+                <button type="button" class="preset-btn is-active" data-preset="commercial" id="preset-commercial" data-i18n="mood_commercial">商业精修</button>
+                <button type="button" class="preset-btn" data-preset="natural" id="preset-natural" data-i18n="mood_natural">原生质感</button>
+                <button type="button" class="preset-btn" data-preset="cool_glow" id="preset-cool" data-i18n="mood_cool">冷白通透</button>
               </div>
               <div class="darkroom-telemetry" id="darkroom-telemetry">
                 <span>ITA°<strong id="tel-ita">54.2°</strong></span>
-                <span>毛孔保留<strong id="tel-pores">84%</strong></span>
-                <span>眼神光<strong id="tel-catchlight">光学 4 层</strong></span>
+                <span><em style="font-style:normal" data-i18n="tel_pores_label">毛孔保留</em><strong id="tel-pores">84%</strong></span>
+                <span><em style="font-style:normal" data-i18n="tel_eye_label">眼神光</em><strong id="tel-catchlight">光学 4 层</strong></span>
               </div>
             </div>
           </div>
@@ -557,14 +568,112 @@
     </section>
 
     <!-- ====================================================================
+         SECTION 2.5 — 300 DPI ID PHOTO SPEC REFERENCE (证件照规格速查)
+         ==================================================================== -->
+    <section class="section" id="id-specs">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">300 DPI ID PHOTO SUITE</span>
+          <h2 class="section-title" data-i18n="idspecs_title">内置 8 种专业证件照与冲印规格</h2>
+          <p class="section-desc" data-i18n="idspecs_desc">
+            支持瞳孔智能对齐构图、自动水平微调、边缘去污染换底，并一键按 300 DPI 最大化拼排至 6 寸（4R · 1800×1200 px）或 5 寸相纸，附带外部裁切线。
+          </p>
+        </div>
+
+        <div class="glass-panel spec-table-panel reveal">
+          <div class="spec-table-scroll">
+            <table class="spec-table" aria-label="Portrait Craft 内置证件照 300 DPI 规格对照表">
+              <thead>
+                <tr>
+                  <th data-i18n="th_spec">规格名称</th>
+                  <th data-i18n="th_mm">物理尺寸 (mm)</th>
+                  <th data-i18n="th_px">300 DPI 像素</th>
+                  <th data-i18n="th_yield">6 寸 (4R) 排版</th>
+                  <th data-i18n="th_backdrop">推荐底色</th>
+                  <th data-i18n="th_scene">适用场景</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="spec-name">标准一寸</td>
+                  <td class="spec-mono">25 × 35 mm</td>
+                  <td class="spec-mono">295 × 413 px</td>
+                  <td><span class="spec-yield">8 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="白 / 蓝 / 红"><i class="swatch-dot" style="background:#FFFFFF"></i><i class="swatch-dot" style="background:#438EDB"></i><i class="swatch-dot" style="background:#D93A32"></i></span></td>
+                  <td>通用简历、毕业证、体检表与常规证件</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">小一寸 / 驾驶证</td>
+                  <td class="spec-mono">22 × 32 mm</td>
+                  <td class="spec-mono">260 × 378 px</td>
+                  <td><span class="spec-yield">12 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="白 / 蓝"><i class="swatch-dot" style="background:#FFFFFF"></i><i class="swatch-dot" style="background:#438EDB"></i></span></td>
+                  <td>机动车驾驶证、行驶证及各类资格证</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">大一寸 / 中国护照签证</td>
+                  <td class="spec-mono">33 × 48 mm</td>
+                  <td class="spec-mono">390 × 567 px</td>
+                  <td><span class="spec-yield">6 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="白 / 蓝"><i class="swatch-dot" style="background:#FFFFFF"></i><i class="swatch-dot" style="background:#438EDB"></i></span></td>
+                  <td>中国护照、港澳通行证、入台证标准尺寸</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">标准二寸</td>
+                  <td class="spec-mono">35 × 49 mm</td>
+                  <td class="spec-mono">413 × 579 px</td>
+                  <td><span class="spec-yield">4 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="白 / 蓝 / 红"><i class="swatch-dot" style="background:#FFFFFF"></i><i class="swatch-dot" style="background:#438EDB"></i><i class="swatch-dot" style="background:#D93A32"></i></span></td>
+                  <td>职称评定、毕业存档与国内大尺寸证件</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">小二寸 / 通用签证</td>
+                  <td class="spec-mono">35 × 45 mm</td>
+                  <td class="spec-mono">413 × 531 px</td>
+                  <td><span class="spec-yield">4 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="纯白"><i class="swatch-dot" style="background:#FFFFFF"></i></span></td>
+                  <td>申根、日韩、英国及东南亚等主流国际签证</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">居民身份证 / 社保卡</td>
+                  <td class="spec-mono">26 × 32 mm</td>
+                  <td class="spec-mono">358 × 441 px</td>
+                  <td><span class="spec-yield">8 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="纯白"><i class="swatch-dot" style="background:#FFFFFF"></i></span></td>
+                  <td>二代身份证与全国社保卡标准 358×441 像素</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">美国签证 / 方形证件</td>
+                  <td class="spec-mono">51 × 51 mm</td>
+                  <td class="spec-mono">600 × 600 px</td>
+                  <td><span class="spec-yield">4 张 / 版</span></td>
+                  <td><span class="backdrop-swatches" title="纯白"><i class="swatch-dot" style="background:#FFFFFF"></i></span></td>
+                  <td>美国 DS-160 签证、印度签证等 2×2 英寸白底方图</td>
+                </tr>
+                <tr>
+                  <td class="spec-name">职场形象照 / 领英简历</td>
+                  <td class="spec-mono">102 × 127 mm</td>
+                  <td class="spec-mono">1200 × 1500 px</td>
+                  <td><span class="spec-yield">4:5 商业单张</span></td>
+                  <td><span class="backdrop-swatches" title="高级灰 / 纯白 / 深蓝"><i class="swatch-dot" style="background:#E6E9EE"></i><i class="swatch-dot" style="background:#FFFFFF"></i><i class="swatch-dot" style="background:#2B6CB0"></i></span></td>
+                  <td>4:5 商业半身职业照，保留舒展肩部构图</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
          SECTION 3 — DOWNLOAD CENTER (下载功能)
          ==================================================================== -->
     <section class="section" id="download">
       <div class="container">
         <div class="section-header reveal">
           <span class="eyebrow">DOWNLOAD</span>
-          <h2 class="section-title">获取 Portrait Craft</h2>
-          <p class="section-desc">
+          <h2 class="section-title" data-i18n="dl_title">获取 Portrait Craft</h2>
+          <p class="section-desc" data-i18n="dl_desc">
             独立离线安装包已内置后端推理引擎、LibRaw RAW 解码器与 MediaPipe 人像模型，安装即可运行并支持应用内自动检查 GitHub Release 新版本。
           </p>
         </div>
@@ -582,10 +691,16 @@
               <span class="release-pill" id="dl-version-pill">v0.1.0 · 独立离线版</span>
             </div>
 
-            <h3>Windows 桌面端安装包</h3>
-            <p id="dl-release-summary">
-              零 Python / Node 环境依赖，完整打包 Tauri 2 原生客户端与本地 AI 推理引擎（<code style="font-family:var(--font-mono);color:var(--ink-primary)">portrait-craft-backend.exe</code>），并内置 4 小时节流自动更新检查。
+            <h3 data-i18n="dl_win_title">Windows 桌面端安装包</h3>
+            <p id="dl-release-summary" data-i18n="dl_win_desc">
+              零 Python / Node 环境依赖，完整打包 Tauri 2 原生客户端与本地 AI 推理引擎（portrait-craft-backend.exe），并内置 4 小时节流自动更新检查。
             </p>
+
+            <div class="download-stats-bar" id="download-stats-bar">
+              <span>GitHub Stars<strong id="stat-stars">—</strong></span>
+              <span>Releases <em style="font-style:normal" data-i18n="stat_downloads_label">累计下载</em><strong id="stat-downloads">—</strong></span>
+              <span>License<strong>Apache 2.0</strong></span>
+            </div>
 
             <div class="download-actions">
               <a
@@ -780,6 +895,73 @@
               <li>集成重型本地 ONNX 模型中心（支持官方源与国内 hf-mirror 镜像自动回退与 SHA-256 校验）。</li>
             </ul>
           </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 5 — FAQ (常见问题与云算力说明)
+         ==================================================================== -->
+    <section class="section" id="faq">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">FAQ</span>
+          <h2 class="section-title" data-i18n="faq_title">常见问题解答</h2>
+          <p class="section-desc" data-i18n="faq_desc">
+            关于硬件配置、隐私安全、私有云算力接入以及首次安装说明的快速答疑。
+          </p>
+        </div>
+
+        <div class="faq-list">
+          <details class="glass-panel faq-item reveal" open>
+            <summary>
+              <span data-i18n="faq_q1">照片会上传到云端吗？后期如何接入自己的 Google Cloud 算力？</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+            </summary>
+            <div class="faq-answer" data-i18n-html="faq_a1">
+              默认情况下 <strong>100% 纯本地离线运行</strong>，任何原片都不会离开你的电脑。针对大批量或无独显笔记本用户，后端已预留 <code>CloudComputeProvider</code> 私有云算力接口：你可以将开源计算容器部署到<strong>自己的 Google Cloud GPU（如 Cloud Run L4 / Compute Engine）</strong>，在软件中填入自己的私有端点 <code>PORTRAIT_CRAFT_CLOUD_URL</code> 与 Token 即可调用自有云端算力，照片仅在你本人掌控的私有云项目中流转。
+            </div>
+          </details>
+
+          <details class="glass-panel faq-item reveal">
+            <summary>
+              <span data-i18n="faq_q2">电脑没有独立显卡可以运行吗？需要什么配置？</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+            </summary>
+            <div class="faq-answer" data-i18n="faq_a2">
+              可以。标准工程精修引擎、LibRaw RAW 解码、MediaPipe 人脸网格与 WebGL2 60fps 实时预览在普通核显与 CPU 上即可流畅运行（建议 16GB 内存）。如需开启重型本地 ONNX 扩散/超分模型，推荐搭配 8GB 以上显存的 NVIDIA 独显，或接入自己的云端 GPU 节点。
+            </div>
+          </details>
+
+          <details class="glass-panel faq-item reveal">
+            <summary>
+              <span data-i18n="faq_q3">支持哪些相机的 RAW 原片格式？需要额外部署 darktable 吗？</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+            </summary>
+            <div class="faq-answer" data-i18n-html="faq_a3">
+              无需额外安装 darktable 或 PhotoCraft。Portrait Craft 已内置 <code>rawpy</code>（LibRaw）16-bit 线性 ProPhoto 解码器，开箱直读索尼 <code>.arw</code>、佳能 <code>.cr2/.cr3</code>、尼康 <code>.nef</code>、富士 <code>.raf</code>、徕卡/通用 <code>.dng</code>、奥林巴斯 <code>.orf</code>、松下 <code>.rw2</code> 以及 HEIC/HEIF、16-bit TIFF 与 PNG。
+            </div>
+          </details>
+
+          <details class="glass-panel faq-item reveal">
+            <summary>
+              <span data-i18n="faq_q4">Windows 首次运行安装包提示「Windows 已保护你的电脑」怎么办？</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+            </summary>
+            <div class="faq-answer" data-i18n-html="faq_a4">
+              开源软件的社区版安装包未购买商业 EV 代码签名证书，Windows SmartScreen 首次拦截属正常现象。点击弹窗中的「更多信息」→「仍要运行」即可安装。你也可以对照 GitHub Releases 附带的 <code>SHA256SUMS.txt</code> 校验安装包完整性，所有源码与构建流程均在 GitHub Actions 公开透明。
+            </div>
+          </details>
+
+          <details class="glass-panel faq-item reveal">
+            <summary>
+              <span data-i18n="faq_q5">官网复制的 PC1 分享码如何在桌面端软件中使用？</span>
+              <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
+            </summary>
+            <div class="faq-answer" data-i18n="faq_a5">
+              有两种方式：1）在桌面端「精修 → 我的预设」中点击「分享码导入」，直接粘贴 PC1-... 分享码或官网分享链接即可一键导入并应用；2）在官网下载标准 .json 配方文件后，在桌面端点击「导入」选择该文件即可。
+            </div>
+          </details>
         </div>
       </div>
     </section>
