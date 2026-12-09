@@ -24,6 +24,7 @@ from portrait_craft import __version__
 from portrait_craft.ai_runtime.hardware import CapabilitySlot, HardwareTier, TierMode
 from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityError
 from portrait_craft.api.collaboration import register_collaboration_routes
+from portrait_craft.api.remote_mobile import register_remote_mobile_routes
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.exif_meta import compute_rgb_histogram_256, extract_photo_exif_summary
@@ -267,7 +268,13 @@ def create_app(
         host = request.client.host if request.client else ""
         if is_loopback_host(host) and not admin_required:
             return
-        supplied = request.headers.get("X-Review-Admin-Token", "")
+        supplied = request.headers.get("X-Review-Admin-Token", "").strip()
+        if not supplied:
+            auth_header = request.headers.get("Authorization", "").strip()
+            if auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+        if not supplied and isinstance(request, WebSocket):
+            supplied = request.query_params.get("admin_token", "").strip()
         if not admin_token or not secrets.compare_digest(supplied, admin_token):
             detail = (
                 "Photographer administration requires X-Review-Admin-Token."
@@ -331,15 +338,19 @@ def create_app(
         allow_origins=[
             "http://localhost:1420",
             "http://127.0.0.1:1420",
+            "http://localhost:1430",
+            "http://127.0.0.1:1430",
             "http://localhost:5173",
             "http://127.0.0.1:5173",
             "tauri://localhost",
             "http://tauri.localhost",
+            "https://tauri.localhost",
         ],
         allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Exported-Filename", "X-Compute-Provider", "Content-Disposition"],
     )
 
     @api.middleware("http")
@@ -1283,6 +1294,12 @@ def create_app(
     register_collaboration_routes(
         api, deps.collaboration,
         bootstrap_token=admin_token if admin_required else None,
+    )
+    register_remote_mobile_routes(
+        api,
+        deps,
+        authorize_admin=authorize_review_admin,
+        admin_token=admin_token,
     )
 
     # Register this after the existing /assets/luts API so it cannot shadow it.
