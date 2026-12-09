@@ -1,8 +1,21 @@
 # Portrait Craft
 
-Non-destructive, AI-assisted batch portrait retouching studio built around **PhotoCraft** (multi-layer PSD composition) and **darktable** (16-bit RAW development), featuring a Python 3.12 FastAPI + FastMCP backend, pluggable local/cloud compute providers, a unified tool registry shared between external MCP clients and an in-app AI agent, and a Tauri 2 + React 18 + TypeScript 3-tab desktop studio UI.
+Non-destructive, AI-assisted commercial portrait retouching studio with **built-in 16-bit LibRaw (`rawpy`) RAW decoding**, **WebGL2 60fps real-time darkroom preview**, **3D semantic LUT color matching**, **professional ID photo smart pupil framing & 300 DPI print sheets**, and **standalone Tauri 2 offline desktop packaging**. Powered by a Python 3.12 FastAPI + FastMCP backend, optional **PhotoCraft** multi-layer PSD handoff, optional **darktable** `.xmp` workflow integration, and a React 18 + TypeScript 3-tab desktop UI.
 
 For a full module inventory, API/MCP/CLI reference, model hook specification, and engineering boundaries, see the [Architecture & User Guide](docs/architecture-and-usage.md). For competitive benchmarking against commercial tools and the staged roadmap, see [Commercial Benchmark Roadmap](docs/commercial-benchmark-roadmap.md).
+
+## Download & Offline Desktop Installer
+
+- **End users (Windows, zero Python/Node setup)**: Download the latest standalone `.msi` or `-setup.exe` installer from [GitHub Releases](https://github.com/chenhaolove89/portrait-craft/releases). The installer bundles the frozen Python backend sidecar (`portrait-craft-backend.exe`) with built-in LibRaw RAW decoding and MediaPipe portrait models, and supports **automatic GitHub Release update checks** (with one-click check, dismiss version, and 4-hour startup throttle in the header status dialog).
+- **Build an offline installer locally (Windows PowerShell)**:
+  ```powershell
+  # Build standalone frozen Python sidecar + run --self-test + package Tauri .msi/.exe installer
+  .\scripts\build_offline_installer.ps1
+
+  # Or build and smoke-test the sidecar binary only
+  .\scripts\build_offline_installer.ps1 -SidecarOnly
+  ```
+- **Automated GitHub Releases**: Pushing a version tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) on `windows-latest` to build, verify, hash (`SHA256SUMS.txt`), and publish the standalone installers automatically.
 
 ## Core Principles
 
@@ -17,8 +30,8 @@ For a full module inventory, API/MCP/CLI reference, model hook specification, an
 +------------------------------------------------------------------------------+
 |                  Tauri 2 + React 18 + TypeScript Desktop UI                  |
 |   图库 (Library): Smart Culling (Burst/100% Eye Loupe/Colors), Multi-Select Sync|
-|   精修 (Edit):    1:1/200% WYSIWYG ROI, ITA Face Cards, Live ColorMatch, Shortcuts|
-|   交付 (Delivery): Batch & Selection Export, Color Match, Proofs, PSD        |
+|   精修 (Edit):    WebGL2 60fps Darkroom, 1:1/200% ROI, Auto-Pilot, ID Photos   |
+|   交付 (Delivery): Batch & Selection Export, 3D LUT Match, 300DPI Sheets, PSD  |
 +-----------------------------+--------------------------+---------------------+
                               | REST + WebSocket         | External MCP Clients
                               v (/jobs, /ws/jobs, /ws/*) | (stdio / streamable-http)
@@ -41,32 +54,35 @@ For a full module inventory, API/MCP/CLI reference, model hook specification, an
                      +---------------------+---------------------+
                      |         Backend Core & JobManager         |
                      |  PathGuard | Presets | Precision Pipeline |
-                     |  Delivery | Tether | Snapshots | Reviews  |
-                     |  Collaboration (SQLite + Local/S3 Store)  |
+                     |  ID Photo  | Updater | Snapshots | Reviews|
+                     |  Delivery  | Tether  | Collaboration      |
                      +-----------+--------------------+----------+
                                  |                    |
                +-----------------+--+              +--+------------------+
                |  ComputeProvider   |              |    Tool Adapters    |
-               | - LocalCompute     |              | - PhotoCraftAdapter |
-               | - CloudCompute     |              | - DarktableAdapter  |
-               +--------------------+              | - LightCraftAdapter |
+               | - LocalCompute     |              | - RawpyAdapter (built-in)
+               | - CloudCompute     |              | - PhotoCraftAdapter |
+               +--------------------+              | - DarktableAdapter  |
+                                                   | - LightCraftAdapter |
                                                    +---------------------+
 ```
 
-## Prerequisites
+## Prerequisites (For Running From Source)
 
-### 1. Local Imaging Tools
-- **PhotoCraft** (layered PSD engine & editor):
-  - Default CLI path checked on Windows: `C:\Users\陈浩\AppData\Local\Programs\PhotoCraft\photocraft-cli.exe`
+> **Out-of-the-box RAW decoding**: Portrait Craft ships with **`rawpy` (LibRaw)** built in for 16-bit linear ProPhoto RAW decoding with $C^1$ highlight shoulder roll-off—**darktable and PhotoCraft are optional enhancements**, not required to launch or retouch RAW/JPEG/HEIC photos.
+
+### 1. Optional External Imaging Tools
+- **PhotoCraft** (optional layered `.psd` assembly & external editor handoff):
+  - Default CLI path checked on Windows: `%LOCALAPPDATA%\Programs\PhotoCraft\photocraft-cli.exe`
   - Override with `PHOTOCRAFT_CLI=/path/to/photocraft-cli`
-- **darktable** (RAW 16-bit TIFF development):
+- **darktable** (optional external RAW development when `.xmp` sidecars are present):
   - Default CLI path checked on Windows: `%LOCALAPPDATA%\Programs\darktable\bin\darktable-cli.exe`
   - Override with `DARKTABLE_CLI=/path/to/darktable-cli`
 
-### 2. Runtimes
-- Python `3.12` and [`uv`](https://docs.astral.sh/uv/) (the local AI v1 dependency set intentionally targets 3.12)
+### 2. Developer Runtimes (Not Needed for Standalone Release Installers)
+- Python `3.12` and [`uv`](https://docs.astral.sh/uv/) (the local AI dependency set intentionally targets 3.12)
 - Node.js `>= 20` and `npm`
-- Rust toolchain (`cargo`) for Tauri 2 native desktop compilation (with automatic backend detection/autostart in `src-tauri`)
+- Rust toolchain (`cargo`) for Tauri 2 native desktop compilation (automatically prefers a bundled `portrait-craft-backend` sidecar and falls back to `uv run` in dev mode)
 
 ## Capabilities Overview
 
@@ -74,16 +90,13 @@ For a full module inventory, API/MCP/CLI reference, model hook specification, an
 - **478-landmark FaceMesh & large-image recovery**: `LocalComputeProvider` runs locally with MediaPipe FaceMesh (with overlapping-tile second pass on large frames to recover small or side-profile faces). If no face is detected, color grading proceeds cleanly and records that local face retouching was skipped.
 - **Engineered Retouching v1 & Specialized Portrait Controls**:
   - **Multi-band skin & wrinkle sculpting (`skin_sculpt.py`, `skin.py`, `skin_tone.py`)**: Face-width adaptive 4-band frequency decomposition (`H` micro-pores preserved outside creases, `M_fine` texture-gated dry-line & blemish evening, `M_struct` graduated fold lifting, `L` mid-face lift) paired with 2D principal-curvature **dimple/pear-dimple protection**, CIE LAB **$\text{ITA}^\circ$ adaptive skin whitening & reflectance unification** (`skin_whitening`, `skin_tone_unify`), and makeup/nose-contour preservation shields.
-  - **Blemish removal & texture-preserving inpaint**: Removes temporary spots while protecting dark moles (`skin.py` adapts safely across skin tones) and reconstructs surrounding skin pore grain (`inpaint.py`).
-  - **Portrait specials (`portrait_specials.py`)**: Highlight-protected specular **shine removal**, lower-eyeshadow-safe tear-trough & crow's-feet **eye-bag & dark-circle reduction**, and graduated **nasolabial / outer laugh-bracket fold softening** (softening primary structural grooves gently while clearing fine dry creases and sparing detected dimples).
-  - **Neutral-gray skin evening (`skin_layers.py`)**: Native-resolution low-frequency Soft Light correction applied post-blemish, plus optional hidden 50%-gray Soft Light layer export inside PhotoCraft PSDs.
-  - **Body skin tone matching, underarm & clothing cleanup**: Aligns exposed body skin tone to each person's face, supports body smoothing/evenness plus explicit adult pose geometry controls via MediaPipe Pose, and adds `underarm_cleanup` (shadow softening around raised arms without distorting straight background structures) alongside `clothing_dewrinkle` (mid-frequency crease smoothing inside semantic clothing mattes that preserves sharp prints, logos, and buttons 100%).
-  - **Conservative & outer detail pack**: Independent inner & outer-silhouette flyaway cleanup (`--flyaway-removal`, `outer_flyaway_removal` clearing isolated sky/background stray strands with background-normalized patching while keeping `child_safe` conservative), visible-teeth whitening, and catchlight enhancement (`--teeth-whitening`, `--catchlight`).
-  - **Cross-photo session identity consistency (`retouch/identity.py`)**: Pure local zero-weight 478-landmark phase-encoded proportions + high-pass aligned appearance embeddings + Hungarian 1-to-1 clustering to track `person_id` across swapped-position group shots, remap `face_edits` by person identity, and gently converge cross-exposure skin tone drift (`session_tone_consistency`) in batches/deliveries.
-  - **AI Smart Culling (`culling/ai_cull.py`)**: Pure local MediaPipe 478-point eye openness (pose-compensated EAR + pupil contrast across multi-person groups), eye-targeted native-pixel focus sharpness (Tenengrad + Laplacian on eye ROIs, immune to shallow-DoF background bokeh), smile/awkward-mouth/iris-gaze scoring, EXIF + perceptual hash + color-histogram burst grouping with best-pick ranking, native-pixel `/api/culling/eye-crop` loupe streaming, and reversible one-click strategy apply.
-  - **Under-eye & per-person lighting**: Roll-angle-aware under-eye brightening, eye white/lip/eyebrow feature refinement, and independent per-face overrides (`face_edits`, indexed left-to-right `0..31`).
-- **Optional ONNX Hooks (`PORTRAIT_CRAFT_MODELS_DIR`)**: Discovers `birefnet_matting.json` (BiRefNet/MODNet high-res person matting) and `lama_inpaint.json` (LaMa ONNX inpainting) when configured with user-supplied weights; otherwise falls back seamlessly to built-in MediaPipe + texture-preserving OpenCV stages.
-- **Format & Color Compatibility**: Reads 16-bit darktable TIFF / 16-bit PNG / float32 sRGB, plus HEIC/HEIF including containers misnamed as `.jpg` (detected via magic bytes / `pillow_heif`, with corrupt-ICC fallback). Converts embedded ICC profiles and DCF R03 Adobe RGB JPEGs to sRGB and embeds sRGB ICC profiles on exports and proofs.
+  - **3-way blemish, freckle & mole control (`skin.py`, `oral_and_eyes.py`)**: Independently controls temporary blemishes (`blemish_removal`), freckles/sunspots (`freckle_reduction`), and true moles (`mole_removal`, protected by default), plus sclera eye-redness reduction (`eye_redness_removal` sparing irises/caruncle), 6 optical catchlight templates (`natural`, `crescent`, `octabox`, `ring`, `window`, `dual_dot`), and oral detail refinement (`teeth_gap_fill`, `gummy_smile_reduce`).
+  - **3D yaw-compensated facial symmetry & posture (`face_symmetry.py`)**: Balances eye size (`eye_symmetry`) and brow height (`brow_symmetry`) while compensating for 3D head yaw perspective, plus seamless neck-pivoted head tilt leveling (`head_tilt_correct`).
+  - **Commercial body & background-locked height sculpting (`body.py`, `body_pro.py`)**: Aligns exposed body skin tone to each person's face, supports `swan_neck`, `trapezius_slim`, `accessory_breast_removal` (with crease cleanup), `shoulder_balance`, and segmented `full_body_height` (48% calves / 34% thighs / 18% waist, 0% head stretch) with bit-exact background-locked warping (`render_background_locked_warp`), alongside `underarm_cleanup` and `clothing_dewrinkle`.
+  - **AI Auto-Pilot & 3D Semantic LUT Color Match (`autopilot.py`, `color_match.py`, `luts.py`)**: Face-vs-background luminance scene diagnosis (backlit / overexposed / underexposed / warm indoor / cool shadow) with skin-ridge-anchored Shades-of-Gray white balance and preset recommendation (`POST /api/edit/autopilot`), plus 3D semantic LUT color transfer (`SemanticLut3DColorMatchTransform`) with skin-ellipsoid protection and standard `.cube` LUT library export (`POST /api/color-match/export-lut`).
+  - **Professional ID Photo & 300 DPI Print Sheet Suite (`core/id_photo.py`)**: 8 standard 300 DPI ID/visa/corporate specs (one-inch, small/large one-inch, two-inch, small two-inch, CN resident ID, US visa, 4:5 corporate profile), pupil-aligned smart framing with auto-leveling and one-click solid studio backdrops, plus automated maximum-yield 6-inch (4R `1800×1200`) / 5-inch (3R) 300 DPI sRGB print sheet export with exterior cut guides (`GET /api/id-photo/specs`, `POST /api/id-photo/auto-frame`, `POST /api/id-photo/export-sheet`).
+  - **WebGL2 60fps Real-Time Darkroom & Heavy AI Model Center**: Zero-latency GLSL ES 3.00 delta-shader preview (256-point inverse-composed Lab $L^*$ & RGB curve LUTs, white balance, saturation/vibrance, and vignette) during slider drags that seamlessly hands over to 16-bit backend renders on release, paired with an on-demand 17-model ONNX acceleration hub (`models_manifest.json`) supporting official HuggingFace and `hf-mirror` downloads with SHA-256 verification.
+  - **Built-in LibRaw RAW & Format Compatibility**: Decodes camera RAW files (`.arw`, `.cr2`, `.cr3`, `.nef`, `.dng`, `.raf`, `.orf`, `.rw2`) directly via built-in `rawpy` (16-bit linear ProPhoto with highlight shoulder recovery, falling back to `darktable` when `.xmp` sidecars exist), plus 16-bit TIFF/PNG and HEIC/HEIF with full sRGB ICC profile management.
 
 ### Presets & 3-Tab Desktop Workbench (`apps/desktop`)
 - **Built-in Presets**: 8 presets ranging from lifelike restraint (`natural_family`, `natural_portrait`, `child_safe`, `backlit_warm`) to studio & commercial glamour (`cool_glow_portrait`, `vivid_portrait`, `studio_portrait`, `commercial_portrait` — featuring ITA-adaptive whitening, graduated dimple-safe wrinkle sculpting, makeup protection, crisp 80%+ pore grain, and subtle natural jawline slimming), plus **My presets** library and continuous workbench sliders (`skin_whitening`, `skin_tone_unify`, `fine_wrinkle_removal`, `smile_line_sculpt`, `skin_smoothing`, etc.).
@@ -102,7 +115,7 @@ uv run portrait-craft batch D:/Photos/SampleShoot D:/Exports/Matched --preset vi
 # Apply a desktop-exported recipe JSON with detail pack overrides
 uv run portrait-craft batch D:/Photos/Shoot D:/Exports/Shoot --recipe ./cool-glow.json --teeth-whitening --teeth-strength 0.16 --catchlight --catchlight-strength 0.12
 ```
-`ColorMatcher` and `ColorMatchTransform` in `retouch/color_match.py` define the replacement boundary for a future learned AdaInt LUT. The current baseline transfers global or foreground/background LAB statistics, not semantic relighting, local contrast, or commercial spatially adaptive models (such as 像素蛋糕).
+`ColorMatcher` and `ColorMatchTransform` in `retouch/color_match.py` support both classic Reinhard LAB transfer (`reinhard`) and 3D semantic LUT transfer (`lut_3d`: 257-point luminance quantiles, 3-band split toning, 8-sector hue mapping, skin-ellipsoid protection, and `.cube` export), while preserving a clean boundary for future learned AdaInt LUT models.
 
 ## Quickstart & Verification
 

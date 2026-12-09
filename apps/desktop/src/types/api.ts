@@ -1220,3 +1220,19 @@ export interface IdPhotoExportResult {
   sheet_preview: string;
   warnings: string[];
 }
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  checked: boolean;
+  release_name: string | null;
+  release_url: string;
+  published_at: string | null;
+  release_notes: string;
+  recommended_asset_name: string | null;
+  recommended_asset_url: string | null;
+  recommended_asset_size_bytes: number | null;
+  checked_at: string;
+  error: string | null;
+}

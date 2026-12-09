@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
   Cloud,
@@ -26,16 +27,25 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import { checkAppUpdate } from "../services/client";
 import {
   GLASS_MATERIAL_OPTIONS,
   getGlassMaterialOption,
 } from "../services/glassMaterial";
 import type { GlassMaterialMode } from "../services/glassMaterial";
+import {
+  dismissUpdateVersion,
+  loadUpdatePreferences,
+  markStartupUpdateChecked,
+  setAutoUpdateEnabled,
+  shouldRunStartupUpdateCheck,
+} from "../services/updater";
 import type { FilenamePreviewInput } from "../services/deliveryNaming";
 import { DeliveryWatermarkNamingCard } from "./DeliveryWatermarkNamingCard";
 import { ExportSettings } from "./EditWorkbench";
 import { EyeLoupePanel } from "./EyeLoupePanel";
 import { PhotoThumbnail } from "./PhotoLibrary";
+import { UpdateCheckSection } from "./UpdateCheckSection";
 import type {
   AccelerationStatus,
   BurstGroup,
@@ -43,6 +53,7 @@ import type {
   FolderInspection,
   HealthReport,
   PhotoCullAnalysis,
+  UpdateCheckResult,
   WorkbenchRecipe,
 } from "../types/api";
 
@@ -127,6 +138,15 @@ export function WorkbenchHeader({
   const [quickOpenKind, setQuickOpenKind] = useState<"files" | "folder" | null>(null);
   const [quickInput, setQuickInput] = useState("");
   const [materialMenuOpen, setMaterialMenuOpen] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [autoUpdateEnabled, setAutoUpdateState] = useState<boolean>(
+    () => loadUpdatePreferences().autoCheckEnabled,
+  );
+  const [dismissedVersion, setDismissedVersion] = useState<string | null>(
+    () => loadUpdatePreferences().dismissedVersion,
+  );
+  const startupUpdateCheckedRef = useRef(false);
   const healthDialogRef = useRef<HTMLDialogElement>(null);
   const quickDialogRef = useRef<HTMLDialogElement>(null);
   const materialMenuRef = useRef<HTMLDivElement>(null);
@@ -204,6 +224,81 @@ export function WorkbenchHeader({
     setQuickInput("");
     setQuickOpenKind("folder");
   }
+
+  useEffect(() => {
+    if (offline || !health?.version || startupUpdateCheckedRef.current) return;
+    if (!autoUpdateEnabled || !shouldRunStartupUpdateCheck()) return;
+    startupUpdateCheckedRef.current = true;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setUpdateChecking(true);
+      void checkAppUpdate(false)
+        .then((res) => {
+          if (cancelled) return;
+          setUpdateResult(res);
+          if (res.checked) markStartupUpdateChecked();
+        })
+        .catch(() => {
+          // Silent failure during automatic background check
+        })
+        .finally(() => {
+          if (!cancelled) setUpdateChecking(false);
+        });
+    }, 1800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [autoUpdateEnabled, health?.version, offline]);
+
+  async function handleManualUpdateCheck() {
+    setUpdateChecking(true);
+    try {
+      const res = await checkAppUpdate(true);
+      setUpdateResult(res);
+      if (res.checked) {
+        markStartupUpdateChecked();
+        if (res.update_available && res.latest_version) {
+          dismissUpdateVersion(null);
+          setDismissedVersion(null);
+        }
+      }
+    } catch (error) {
+      setUpdateResult({
+        current_version: health?.version || "0.1.0",
+        latest_version: null,
+        update_available: false,
+        checked: false,
+        release_name: null,
+        release_url: "https://github.com/chenhaolove89/portrait-craft/releases",
+        published_at: null,
+        release_notes: "",
+        recommended_asset_name: null,
+        recommended_asset_url: null,
+        recommended_asset_size_bytes: null,
+        checked_at: new Date().toISOString(),
+        error: error instanceof Error ? error.message : "检查更新失败，请检查网络连接",
+      });
+    } finally {
+      setUpdateChecking(false);
+    }
+  }
+
+  function handleToggleAutoUpdate(enabled: boolean) {
+    setAutoUpdateState(enabled);
+    setAutoUpdateEnabled(enabled);
+  }
+
+  function handleDismissUpdateVersion(version: string) {
+    dismissUpdateVersion(version);
+    setDismissedVersion(version);
+  }
+
+  const showHeaderUpdateBadge = Boolean(
+    updateResult?.update_available &&
+    updateResult.latest_version &&
+    dismissedVersion !== updateResult.latest_version,
+  );
 
   const localCompute = health?.compute?.local ?? {};
   const missingLocalModels = [
@@ -292,6 +387,18 @@ export function WorkbenchHeader({
         </div>
 
         <div className="workbench-header-actions">
+          {showHeaderUpdateBadge && updateResult?.latest_version && (
+            <button
+              type="button"
+              className="status-chip status-chip-update"
+              onClick={() => setHealthDialogOpen(true)}
+              title={`发现 Portrait Craft v${updateResult.latest_version}，点击查看更新详情与下载`}
+            >
+              <ArrowUpCircle size={13} aria-hidden="true" />
+              <span>新版本 v{updateResult.latest_version}</span>
+            </button>
+          )}
+
           {offline ? (
             <button
               type="button"
@@ -481,7 +588,12 @@ export function WorkbenchHeader({
                 </div>
 
                 <div className="health-tool-list">
-                  {[health.tools.photocraft, health.tools.darktable, health.tools.lightcraft].map((tool) => (
+                  {[
+                    ...(health.tools.rawpy ? [health.tools.rawpy] : []),
+                    health.tools.photocraft,
+                    health.tools.darktable,
+                    health.tools.lightcraft,
+                  ].map((tool) => (
                     <div key={tool.tool} className="health-tool-row">
                       <span>{tool.tool}</span>
                       <span className={tool.available ? "is-ok" : "is-warn"}>
@@ -501,6 +613,18 @@ export function WorkbenchHeader({
                     <p className="health-hint-ok">人像皮肤 / 姿态 / 人体分割模型均已就绪。</p>
                   )}
                 </div>
+
+                <UpdateCheckSection
+                  currentVersion={health.version}
+                  updateResult={updateResult}
+                  checking={updateChecking}
+                  autoCheckEnabled={autoUpdateEnabled}
+                  dismissedVersion={dismissedVersion}
+                  onToggleAutoCheck={handleToggleAutoUpdate}
+                  onCheckNow={() => void handleManualUpdateCheck()}
+                  onDismissVersion={handleDismissUpdateVersion}
+                  onNotice={onNotice}
+                />
               </div>
             ) : (
               <p className="field-hint">正在读取引擎自检信息…</p>

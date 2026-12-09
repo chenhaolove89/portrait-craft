@@ -43,6 +43,7 @@ import type {
   PrecomputeResponse,
   TierMode,
   UnloadVramResponse,
+  UpdateCheckResult,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
 
@@ -686,6 +687,11 @@ export function connectAgentWebSocket(handlers: {
 
 export function fetchAccelerationStatus(): Promise<AccelerationStatus> {
   return requestJson<AccelerationStatus>("/api/system/acceleration");
+}
+
+export function checkAppUpdate(force = false): Promise<UpdateCheckResult> {
+  const query = force ? "?force=true" : "";
+  return requestJson<UpdateCheckResult>(`/api/system/update-check${query}`);
 }
 
 export function updateAccelerationConfig(payload: {

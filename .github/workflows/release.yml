@@ -1,0 +1,95 @@
+name: Release Standalone Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_note:
+        description: "Optional note when running a manual dry-run build"
+        required: false
+        default: "Manual offline installer verification build"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-installer:
+    name: Windows Offline Installer (Sidecar + Tauri MSI/NSIS)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync backend dependencies
+        working-directory: backend
+        run: uv sync --frozen
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Build standalone sidecar & Tauri offline installer
+        shell: pwsh
+        run: ./scripts/build_offline_installer.ps1
+
+      - name: Collect installers and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $OutDir = "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+          $BundleDir = "apps/desktop/src-tauri/target/release/bundle"
+          $Files = Get-ChildItem -Path $BundleDir -Recurse -File -Include *.msi, *.exe
+          if (-not $Files) {
+            throw "No .msi or .exe installers found under $BundleDir"
+          }
+          $Hashes = @()
+          foreach ($f in $Files) {
+            $dest = Join-Path $OutDir $f.Name
+            Copy-Item -Path $f.FullName -Destination $dest -Force
+            $sha = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+            $Hashes += "$sha  $($f.Name)"
+          }
+          $Hashes | Set-Content -Path (Join-Path $OutDir "SHA256SUMS.txt") -Encoding utf8
+          Get-ChildItem $OutDir
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portrait-craft-windows-installers
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.msi
+            release-artifacts/*.exe
+            release-artifacts/SHA256SUMS.txt

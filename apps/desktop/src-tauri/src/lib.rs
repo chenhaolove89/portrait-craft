@@ -323,6 +323,70 @@ async fn save_editor_workspace(
     write_workspace(&workspace_path(&app)?, &workspace).map_err(|error| error.to_string())
 }
 
+fn validate_external_https_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Only https:// URLs are permitted.".to_string());
+    }
+    if trimmed.len() < 12 || trimmed.len() > 2048 {
+        return Err("URL length is out of allowed bounds.".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '&' | ';' | '\\')
+    }) {
+        return Err("URL contains forbidden characters.".to_string());
+    }
+    let after_scheme = &trimmed["https://".len()..];
+    let host = after_scheme.split('/').next().unwrap_or("");
+    if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        return Err("URL host is invalid.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let clean = validate_external_https_url(&url)?;
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = Command::new("rundll32.exe");
+        command
+            .args(["url.dll,FileProtocolHandler", &clean])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        command.spawn().map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&clean)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("Unsupported platform for opening external URLs.".to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -337,7 +401,8 @@ pub fn run() {
             get_backend_url,
             get_backend_status,
             load_editor_workspace,
-            save_editor_workspace
+            save_editor_workspace,
+            open_external_url
         ])
         .build(tauri::generate_context!())
         .expect("error while building Portrait Craft desktop application");
@@ -352,7 +417,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_target_triple, sidecar_candidate_filenames};
+    use super::{current_target_triple, sidecar_candidate_filenames, validate_external_https_url};
 
     #[test]
     fn resolves_windows_sidecar_candidates_in_priority_order() {
@@ -381,5 +446,18 @@ mod tests {
     #[test]
     fn target_triple_is_non_empty() {
         assert!(!current_target_triple().is_empty());
+    }
+
+    #[test]
+    fn validates_external_https_urls_strictly() {
+        assert!(validate_external_https_url(
+            "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.2.0"
+        )
+        .is_ok());
+        assert!(validate_external_https_url("http://github.com/chenhaolove89/portrait-craft").is_err());
+        assert!(validate_external_https_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_https_url("https://github.com/a & calc.exe").is_err());
+        assert!(validate_external_https_url("https://github.com/a;calc").is_err());
+        assert!(validate_external_https_url("https://localhost/test").is_err());
     }
 }

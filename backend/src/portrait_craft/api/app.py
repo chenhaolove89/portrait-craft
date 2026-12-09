@@ -84,6 +84,7 @@ from portrait_craft.core.security import (
     resolve_admin_token_requirement,
 )
 from portrait_craft.core.tether import TetherNotFoundError
+from portrait_craft.core.updater import UpdateChecker, UpdateCheckResult
 from portrait_craft.culling.ai_cull import (
     CullApplyResponse,
     CullingDecisionSnapshot,
@@ -244,9 +245,11 @@ def create_app(
     review_admin_token: str | None = None,
     require_admin_token: bool | None = None,
     web_dist: str | Path | None = None,
+    update_checker: UpdateChecker | None = None,
 ) -> FastAPI:
     """Create a FastAPI application wired to an AppContainer."""
     deps = container or create_container()
+    checker = update_checker or UpdateChecker()
     admin_token = review_admin_token if review_admin_token is not None else os.getenv(
         "PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN",
     )
@@ -524,6 +527,14 @@ def create_app(
             "unloaded": unloaded,
             "pool": mgr.pool.status().model_dump(mode="json"),
         }
+
+    @api.get("/system/update-check", response_model=UpdateCheckResult)
+    @api.get("/api/system/update-check", response_model=UpdateCheckResult)
+    async def system_update_check(
+        force: bool = Query(default=False),
+        include_prerelease: bool = Query(default=False),
+    ) -> UpdateCheckResult:
+        return await checker.check(force=force, include_prerelease=include_prerelease)
 
     @api.get("/models")
     @api.get("/api/models")
