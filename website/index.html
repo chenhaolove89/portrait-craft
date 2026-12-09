@@ -107,6 +107,13 @@
                 </svg>
                 <span data-i18n="hero_cta_dl">下载 Windows 离线版</span>
               </a>
+              <a href="#download-mobile" class="btn btn--glass" id="hero-mobile-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
+                  <line x1="12" y1="18" x2="12.01" y2="18" />
+                </svg>
+                <span data-i18n="hero_cta_mobile">Android 手机版扫码</span>
+              </a>
               <a href="#presets" class="btn btn--glass" id="hero-guide-btn">
                 <span data-i18n="hero_cta_plaza">探索预设广场</span>
               </a>
@@ -740,8 +747,81 @@
             </div>
           </article>
 
+          <!-- Mobile Android Signed APK & QR Scan Download Card -->
+          <article class="glass-panel download-card download-card--mobile reveal" id="download-mobile">
+            <div class="download-card-top">
+              <span class="platform-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
+                  <line x1="12" y1="18" x2="12.01" y2="18" />
+                </svg>
+                <span>Android 9.0+ (arm64-v8a)</span>
+              </span>
+              <span class="release-pill" id="dl-mobile-version-pill">v0.1.0 · 已签名 APK</span>
+            </div>
+
+            <h3 data-i18n="dl_android_title">Android 移动端与外景监视器</h3>
+            <p data-i18n="dl_android_desc">
+              采用像素蛋糕式单手精密刻度暗房，支持离线直开索尼 .ARW 等相机 RAW 原片、UVC 60fps 实时取景，并内置免公网 IP 的 QUIC P2P 异地打洞直连家里电脑显卡满血精修。
+            </p>
+
+            <div class="mobile-qr-box">
+              <div class="mobile-qr-frame">
+                <img
+                  src="./assets/mobile-apk-qr.svg"
+                  id="dl-apk-qr-img"
+                  width="132"
+                  height="132"
+                  alt="扫码下载 Portrait Craft Android APK"
+                  loading="lazy"
+                />
+                <span class="mobile-qr-caption" data-i18n="dl_qr_caption">手机扫码直下 .apk</span>
+              </div>
+
+              <div class="mobile-qr-info">
+                <div class="mobile-qr-actions">
+                  <a
+                    href="https://github.com/chenhaolove89/portrait-craft/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="btn btn--primary"
+                    id="dl-btn-apk"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                    <span id="dl-btn-apk-text" data-i18n="dl_btn_apk">下载 Android .apk</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    class="btn btn--glass btn--sm"
+                    id="dl-copy-apk-link"
+                    data-i18n="dl_copy_apk"
+                  >复制 APK 下载直链</button>
+                </div>
+
+                <p class="mobile-qr-tip" data-i18n="dl_qr_tip">
+                  使用手机系统相机或浏览器扫码即刻下载最新版本（微信内扫码请点右上角“在浏览器打开”）。
+                </p>
+              </div>
+            </div>
+
+            <div class="download-meta">
+              <span id="dl-mobile-meta" data-i18n="dl_mobile_meta">arm64-v8a · V2/V3 签名 · 永久最新直链</span>
+              <a
+                href="https://github.com/chenhaolove89/portrait-craft/blob/main/apps/mobile/README.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-i18n="dl_mobile_guide"
+              >手机 P2P 互联与 ZV-E10 取景指南</a>
+            </div>
+          </article>
+
           <!-- Secondary Developer / Source Card -->
-          <article class="glass-panel download-card reveal">
+          <article class="glass-panel download-card download-card--wide reveal">
             <div class="download-card-top">
               <span class="platform-label">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -752,29 +832,33 @@
               </span>
             </div>
 
-            <h3>开发者与多平台构建</h3>
-            <ul class="spec-list">
-              <li><span>开源协议</span><strong>Apache License 2.0</strong></li>
-              <li><span>运行环境</span><strong>Python 3.12 · Node 20+ · Rust</strong></li>
-              <li><span>可选增强</span><strong>PhotoCraft PSD / darktable XMP</strong></li>
-              <li><span>本地打包脚本</span><strong>build_offline_installer.ps1</strong></li>
-            </ul>
+            <div class="download-wide-body">
+              <div>
+                <h3>开发者与多平台构建</h3>
+                <ul class="spec-list spec-list--inline">
+                  <li><span>开源协议</span><strong>Apache License 2.0</strong></li>
+                  <li><span>运行环境</span><strong>Python 3.12 · Node 22 · Rust</strong></li>
+                  <li><span>内置异地互联</span><strong>iroh QUIC P2P NAT 打洞</strong></li>
+                  <li><span>自动化打包</span><strong>Windows MSI/EXE + Android APK</strong></li>
+                </ul>
+              </div>
 
-            <div class="download-actions" style="margin-bottom:0;margin-top:auto;">
-              <a
-                href="https://github.com/chenhaolove89/portrait-craft"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn btn--glass"
-                id="dl-btn-source"
-              >获取源码仓库</a>
-              <a
-                href="https://github.com/chenhaolove89/portrait-craft/blob/main/docs/architecture-and-usage.md"
-                target="_blank"
-                rel="noopener noreferrer"
-                class="btn btn--glass"
-                id="dl-btn-docs"
-              >架构与完整文档</a>
+              <div class="download-actions download-wide-actions">
+                <a
+                  href="https://github.com/chenhaolove89/portrait-craft"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn--glass"
+                  id="dl-btn-source"
+                >获取源码仓库</a>
+                <a
+                  href="https://github.com/chenhaolove89/portrait-craft/blob/main/docs/architecture-and-usage.md"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="btn btn--glass"
+                  id="dl-btn-docs"
+                >架构与完整文档</a>
+              </div>
             </div>
           </article>
         </div>

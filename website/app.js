@@ -7,6 +7,9 @@
 
   const GITHUB_REPO = 'chenhaolove89/portrait-craft';
   const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=8`;
+  const LATEST_APK_FALLBACK_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
+  let syncedApkSizeText = '';
+  let syncedApkTag = 'v0.1.0';
 
   /* ------------------------------------------------------------------------
      1. Header Scroll State & Mobile Navigation
@@ -337,6 +340,14 @@
       const msiAsset = assets.find((a) => /\.msi$/i.test(a.name));
       const exeAsset = assets.find((a) => /\.exe$/i.test(a.name));
       const shaAsset = assets.find((a) => /sha256/i.test(a.name));
+      const apkRelease =
+        releases.find((r) => !r.draft && Array.isArray(r.assets) && r.assets.some((a) => /\.apk$/i.test(a.name))) ||
+        latest;
+      const apkCandidates = (Array.isArray(apkRelease.assets) ? apkRelease.assets : []).filter((a) =>
+        /\.apk$/i.test(a.name)
+      );
+      const apkAsset =
+        apkCandidates.find((a) => /_\d+\.\d+/i.test(a.name)) || apkCandidates[0];
 
       // Update Hero & Download Card metadata
       const heroEyebrow = document.getElementById('hero-version-eyebrow');
@@ -370,6 +381,16 @@
       if (shaLink && shaAsset) {
         shaLink.href = shaAsset.browser_download_url;
         shaLink.textContent = `下载 ${shaAsset.name}`;
+      }
+
+      const apkBtn = document.getElementById('dl-btn-apk');
+      if (apkBtn) {
+        apkBtn.href = apkAsset ? apkAsset.browser_download_url : LATEST_APK_FALLBACK_URL;
+      }
+      if (apkAsset) {
+        syncedApkSizeText = formatBytes(apkAsset.size);
+        syncedApkTag = apkRelease.tag_name || tag;
+        updateMobileDownloadLabels();
       }
 
       // Prepend live GitHub releases not already matching static v0.1.0
@@ -1206,6 +1227,15 @@
 
   document.getElementById('dl-btn-msi')?.addEventListener('click', () => trackEvent('download_click', { asset: 'msi' }));
   document.getElementById('dl-btn-exe')?.addEventListener('click', () => trackEvent('download_click', { asset: 'exe' }));
+  document.getElementById('dl-btn-apk')?.addEventListener('click', () => trackEvent('download_click', { asset: 'apk' }));
+  document.getElementById('dl-copy-apk-link')?.addEventListener('click', () => {
+    const apkBtn = document.getElementById('dl-btn-apk');
+    const url = apkBtn?.getAttribute('href') || LATEST_APK_FALLBACK_URL;
+    copyText(
+      url,
+      currentLang === 'en' ? 'Copied Android APK download link' : '已复制 Android APK 下载直链'
+    );
+  });
 
   const syncRepoStats = async () => {
     try {
@@ -1239,6 +1269,7 @@
     hero_subtitle:
       'An offline desktop retouching workstation built for photographers and studios. Ships with built-in 16-bit LibRaw RAW decoding and a 60fps WebGL2 darkroom—preserving authentic skin pores while delivering culling, retouching, ID print sheets, and wide-gamut exports.',
     hero_cta_dl: 'Download for Windows',
+    hero_cta_mobile: 'Android App & QR',
     hero_cta_plaza: 'Explore Preset Plaza',
     metric_raw: 'Built-in LibRaw Linear RAW',
     metric_webgl: 'Zero-Latency WebGL2 Darkroom',
@@ -1268,6 +1299,16 @@
     dl_win_title: 'Windows Desktop Installer',
     dl_win_desc:
       'Zero Python/Node dependencies. Bundles the native Tauri 2 desktop client and local AI sidecar (portrait-craft-backend.exe) with automatic 4-hour throttled update checks.',
+    dl_android_title: 'Android Mobile & Field Monitor',
+    dl_android_desc:
+      'PixCake-style single-hand precision tick darkroom, offline camera RAW (.ARW/.CR3/.DNG) decoding, 60fps Sony ZV-E10 / UVC live monitor, and built-in QUIC P2P hole-punching to your home PC GPU.',
+    dl_qr_caption: 'Scan to download .apk',
+    dl_btn_apk: 'Download Android .apk',
+    dl_copy_apk: 'Copy Direct APK Link',
+    dl_qr_tip:
+      'Scan with your phone camera or browser for direct download (in WeChat, tap ··· → Open in Browser).',
+    dl_mobile_meta: 'arm64-v8a · V2/V3 Signed · Always-Latest Direct Link',
+    dl_mobile_guide: 'Mobile P2P & ZV-E10 Setup Guide',
     stat_downloads_label: 'Downloads',
     faq_title: 'Frequently Asked Questions',
     faq_desc: 'Quick answers on hardware requirements, local privacy, BYO Google Cloud GPU compute, and first-time installation.',
@@ -1300,6 +1341,19 @@
   const langToggleBtn = document.getElementById('lang-toggle');
   let currentLang = 'zh';
 
+  const updateMobileDownloadLabels = () => {
+    const apkText = document.getElementById('dl-btn-apk-text');
+    const mobilePill = document.getElementById('dl-mobile-version-pill');
+    if (apkText) {
+      const base = currentLang === 'en' ? 'Download Android .apk' : '下载 Android .apk';
+      apkText.textContent = syncedApkSizeText ? `${base} (${syncedApkSizeText})` : base;
+    }
+    if (mobilePill) {
+      mobilePill.textContent =
+        currentLang === 'en' ? `${syncedApkTag} · Signed APK` : `${syncedApkTag} · 已签名 APK`;
+    }
+  };
+
   const applyLanguage = (lang) => {
     currentLang = lang === 'en' ? 'en' : 'zh';
     document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
@@ -1313,6 +1367,7 @@
       const key = el.dataset.i18nHtml;
       if (key && dict[key] !== undefined) el.innerHTML = dict[key];
     });
+    updateMobileDownloadLabels();
 
     if (langToggleBtn) {
       langToggleBtn.textContent = currentLang === 'en' ? '中' : 'EN';

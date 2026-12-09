@@ -12,13 +12,23 @@ on:
         description: "Optional note for manual Android APK build"
         required: false
         default: "Manual signed Android arm64-v8a APK build"
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v0.1.0) to attach the signed APK & stable latest alias"
+        required: false
+        default: ""
+      reuse_run_id:
+        description: "Optional completed workflow run ID to reuse its signed APK artifact without rebuilding"
+        required: false
+        default: ""
 
 permissions:
-  contents: read
+  contents: write
+  actions: read
 
 jobs:
   build-android-apk:
     name: Android Signed APK (Tauri 2 + iroh P2P arm64-v8a)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -170,7 +180,8 @@ jobs:
             "$ALIGNED_APK"
 
           "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
-          (cd "$OUT_DIR" && sha256sum "$(basename "$OUT_APK")" > "$(basename "$OUT_APK").sha256")
+          cp "$OUT_APK" "$OUT_DIR/Portrait-Craft-Mobile-android-arm64.apk"
+          (cd "$OUT_DIR" && sha256sum "$(basename "$OUT_APK")" "Portrait-Craft-Mobile-android-arm64.apk" > "$(basename "$OUT_APK").sha256")
           ls -lh "$OUT_DIR"
 
       - name: Upload signed Android APK artifact
@@ -179,3 +190,66 @@ jobs:
           name: portrait-craft-android-apk
           path: release-android/*
           if-no-files-found: error
+
+  publish-apk-to-release:
+    name: Attach Signed APK & Stable Latest Alias to Release
+    needs: [build-android-apk]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && (needs.build-android-apk.result == 'success' || needs.build-android-apk.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download freshly built APK artifact
+        if: ${{ inputs.reuse_run_id == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: portrait-craft-android-apk
+          path: release-android
+
+      - name: Download signed APK from existing workflow run
+        if: ${{ inputs.reuse_run_id != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_RUN_ID: ${{ inputs.reuse_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-android
+          gh run download "$REUSE_RUN_ID" --repo "$GITHUB_REPOSITORY" -n portrait-craft-android-apk -D release-android
+          ls -lh release-android
+
+      - name: Upload versioned APK, permanent alias & updated SHA256SUMS to Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          VER_APK="$(find release-android -maxdepth 2 -type f -name 'Portrait-Craft-Mobile_*_arm64-v8a.apk' | sort | head -n 1)"
+          if [ -z "$VER_APK" ]; then
+            echo "Versioned signed APK not found in release-android/" >&2
+            ls -laR release-android
+            exit 1
+          fi
+          ALIAS_APK="release-android/Portrait-Craft-Mobile-android-arm64.apk"
+          if [ "$(realpath "$VER_APK")" != "$(realpath -m "$ALIAS_APK")" ]; then
+            cp -f "$VER_APK" "$ALIAS_APK"
+          fi
+
+          SHA_FILE="release-android/SHA256SUMS.txt"
+          rm -f "$SHA_FILE"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" -p "SHA256SUMS.txt" -D release-android --clobber || true
+          if [ -f "$SHA_FILE" ]; then
+            grep -vE '\.apk\s*$' "$SHA_FILE" | sed '/^[[:space:]]*$/d' > "${SHA_FILE}.tmp" || true
+            mv "${SHA_FILE}.tmp" "$SHA_FILE"
+          else
+            : > "$SHA_FILE"
+          fi
+          (
+            cd release-android
+            sha256sum "$(basename "$VER_APK")" "Portrait-Craft-Mobile-android-arm64.apk"
+          ) >> "$SHA_FILE"
+
+          cat "$SHA_FILE"
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "$VER_APK" "$ALIAS_APK" "$SHA_FILE" --clobber
+
+          echo "Verifying public permanent download redirect..."
+          curl -fsSLI "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk" | grep -iE '^(HTTP/|content-length:|content-type:)'
