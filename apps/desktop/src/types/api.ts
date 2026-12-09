@@ -67,6 +67,7 @@ export interface RetouchStrengths {
   teeth_neatness?: number;
   gummy_smile_reduce?: number;
   lip_color: number;
+  lip_wrinkle_smooth?: number;
   eyebrow_detail: number;
   eye_size: number;
   nose_width: number;
@@ -80,6 +81,8 @@ export interface RetouchStrengths {
   hairline_height?: number;
   hair_part_fill?: number;
   hair_shine?: number;
+  white_hair_darken?: number;
+  hair_root_touchup?: number;
   hair_volume?: number;
   eye_distance?: number;
   eye_symmetry?: number;
@@ -95,6 +98,7 @@ export interface RetouchStrengths {
   contour?: number;
   body_skin_smoothing: number;
   body_skin_evenness: number;
+  hand_beautify?: number;
   underarm_cleanup: number;
   clothing_dewrinkle: number;
   head_scale: number;
@@ -216,6 +220,7 @@ export interface RestoreSettings {
 
 export interface BackdropSettings {
   cleanup_strength: number;
+  edge_extend?: number;
   replace_mode: BackdropReplaceMode;
   replace_color: string;
   gradient_edge_darken: number;
@@ -458,6 +463,7 @@ export interface FaceRetouchOverrides {
   teeth_neatness?: number;
   gummy_smile_reduce?: number;
   lip_color?: number;
+  lip_wrinkle_smooth?: number;
   eyebrow_detail?: number;
   eye_size?: number;
   nose_width?: number;
@@ -471,6 +477,8 @@ export interface FaceRetouchOverrides {
   hairline_height?: number;
   hair_part_fill?: number;
   hair_shine?: number;
+  white_hair_darken?: number;
+  hair_root_touchup?: number;
   hair_volume?: number;
   eye_distance?: number;
   eye_symmetry?: number;
@@ -486,6 +494,7 @@ export interface FaceRetouchOverrides {
   contour?: number;
   body_skin_smoothing?: number;
   body_skin_evenness?: number;
+  hand_beautify?: number;
   underarm_cleanup?: number;
   clothing_dewrinkle?: number;
   head_scale?: number;

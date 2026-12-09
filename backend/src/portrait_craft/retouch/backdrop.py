@@ -18,7 +18,11 @@ FloatMap = NDArray[np.float32]
 
 
 def backdrop_is_active(settings: BackdropSettings) -> bool:
-    return settings.cleanup_strength > 1e-4 or settings.replace_mode != "none"
+    return (
+        settings.cleanup_strength > 1e-4
+        or settings.edge_extend > 1e-4
+        or settings.replace_mode != "none"
+    )
 
 
 def _parse_hex_rgb_float(hex_color: str) -> NDArray[np.float32]:
@@ -179,6 +183,127 @@ def _clean_studio_backdrop(
     return np.clip(arr * (np.float32(1.0) - blend) + converted * blend, np.float32(0.0), np.float32(1.0))
 
 
+def _extend_studio_backdrop_edges(
+    arr: NDArray[np.float32],
+    alpha: FloatMap,
+    strength: float,
+    ref_min: float,
+    *,
+    reference_size: tuple[int, int] | None = None,
+    origin: tuple[int, int] = (0, 0),
+) -> NDArray[np.float32]:
+    """Seamlessly extend studio backdrop illumination across peripheral black corners, stands & floor seams."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-4:
+        return arr
+
+    h, w = arr.shape[:2]
+    bg_mask = np.clip(np.float32(1.0) - alpha, np.float32(0.0), np.float32(1.0))
+    pure_bg = smoothstep(bg_mask, 0.75, 0.96)
+    if float(pure_bg.max()) < 0.05:
+        return arr
+
+    ref_w, ref_h = reference_size if reference_size is not None else (w, h)
+    ox, oy = origin
+    xs = (np.arange(w, dtype=np.float32) + np.float32(ox)) / np.float32(max(1, ref_w - 1))
+    ys = (np.arange(h, dtype=np.float32) + np.float32(oy)) / np.float32(max(1, ref_h - 1))
+    edge_dist = np.minimum(
+        np.minimum(xs[None, :], np.float32(1.0) - xs[None, :]),
+        np.minimum(ys[:, None], np.float32(1.0) - ys[:, None]),
+    ).astype(np.float32)
+
+    interior_bg = (pure_bg > 0.75) & (edge_dist > 0.17)
+    if int(np.count_nonzero(interior_bg)) < 64:
+        interior_bg = (pure_bg > 0.70) & (edge_dist > 0.08)
+    if int(np.count_nonzero(interior_bg)) < 32:
+        return arr
+
+    lab = rgb_to_lab_float(arr)
+    light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    med_l = float(np.median(light[interior_bg]))
+    med_a = float(np.median(a_ch[interior_bg]))
+    med_b = float(np.median(b_ch[interior_bg]))
+    dist_to_med = np.sqrt(
+        (light - np.float32(med_l)) ** 2
+        + np.float32(1.35) * ((a_ch - np.float32(med_a)) ** 2 + (b_ch - np.float32(med_b)) ** 2)
+    ).astype(np.float32)
+
+    interior_dev = dist_to_med[interior_bg]
+    p75_dev = float(np.percentile(interior_dev, 75))
+    # Avoid aggressively rewriting busy outdoor street/foliage edges.
+    conf_t = max(0.0, min(1.0, (p75_dev - 18.0) / 14.0))
+    studio_conf = 1.0 - conf_t * conf_t * (3.0 - 2.0 * conf_t)
+    if studio_conf <= 0.05:
+        return arr
+
+    tol_e = max(9.0, min(24.0, float(np.percentile(interior_dev, 82)) * 1.85))
+    inlier_w = (
+        pure_bg
+        * (np.float32(1.0) - smoothstep(dist_to_med, tol_e, tol_e * 2.1))
+        * smoothstep(edge_dist, 0.03, 0.16)
+    ).astype(np.float32)
+    if float(inlier_w.max()) < 0.05:
+        return arr
+
+    # Multi-scale weighted extrapolation preserves original studio lighting falloff gradients.
+    extrap_sig = max(24.0, min(180.0, ref_min * 0.13))
+    den = _fast_blur_3c(inlier_w, extrap_sig)
+    safe_den = np.maximum(den, np.float32(1e-4))
+    ext_l = _fast_blur_3c(light * inlier_w, extrap_sig) / safe_den
+    ext_a = _fast_blur_3c(a_ch * inlier_w, extrap_sig) / safe_den
+    ext_b = _fast_blur_3c(b_ch * inlier_w, extrap_sig) / safe_den
+
+    # Blend far-corner low-support regions smoothly back to median backdrop tone.
+    support = smoothstep(den, 0.002, 0.04)
+    ext_l = ext_l * support + np.float32(med_l) * (np.float32(1.0) - support)
+    ext_a = ext_a * support + np.float32(med_a) * (np.float32(1.0) - support)
+    ext_b = ext_b * support + np.float32(med_b) * (np.float32(1.0) - support)
+
+    periphery_w = (np.float32(1.0) - smoothstep(edge_dist, 0.14, 0.28)).astype(np.float32)
+    anom_e = np.sqrt(
+        (light - ext_l) ** 2
+        + np.float32(1.5) * ((a_ch - ext_a) ** 2 + (b_ch - ext_b) ** 2)
+    ).astype(np.float32)
+    anom_gate = smoothstep(anom_e, 5.5, 16.0)
+
+    raw_clutter = (periphery_w * anom_gate * pure_bg) > 0.22
+    if not np.any(raw_clutter):
+        return arr
+
+    dil_r = max(3, min(18, round(ref_min * 0.012)))
+    dk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r * 2 + 1, dil_r * 2 + 1))
+    clutter_dil = cv2.dilate(raw_clutter.astype(np.uint8) * 255, dk)
+    clutter_soft = _fast_blur_3c(clutter_dil.astype(np.float32) * np.float32(1.0 / 255.0), max(2.0, dil_r * 0.65))
+
+    fill_w = np.clip(
+        clutter_soft * periphery_w * pure_bg * np.float32(studio_conf * s),
+        np.float32(0.0),
+        np.float32(0.98),
+    )
+    if float(fill_w.max()) < 0.005:
+        return arr
+
+    # Preserve subtle organic paper grain calibrated from interior background noise floor.
+    grain_sig = max(1.0, min(2.4, ref_min * 0.0012))
+    interior_hf = light - cv2.GaussianBlur(light, (0, 0), grain_sig)
+    noise_std = float(np.clip(np.std(interior_hf[interior_bg]), 0.12, 1.2))
+    rng = np.random.default_rng(seed=int(round(med_l * 100.0)) + w * 13 + h * 7)
+    subtle_grain = rng.normal(0.0, noise_std * 0.45, size=(h, w)).astype(np.float32)
+
+    lab_out = lab.copy()
+    lab_out[:, :, 0] = np.clip(
+        light + (ext_l + subtle_grain - light) * fill_w,
+        np.float32(0.0),
+        np.float32(100.0),
+    )
+    lab_out[:, :, 1] = a_ch + (ext_a - a_ch) * fill_w
+    lab_out[:, :, 2] = b_ch + (ext_b - b_ch) * fill_w
+    converted = lab_to_rgb_float(lab_out)
+    blend = smoothstep(fill_w, 0.002, 0.03)[:, :, None]
+    return np.clip(arr * (np.float32(1.0) - blend) + converted * blend, np.float32(0.0), np.float32(1.0))
+
+
 def apply_backdrop_refinement(
     rgb: RGBImage | NDArray[np.float32],
     matte: FloatMap,
@@ -221,7 +346,18 @@ def apply_backdrop_refinement(
         a3 = alpha[:, :, None]
         out_f = np.clip(fg_clean * a3 + new_bg * (np.float32(1.0) - a3), np.float32(0.0), np.float32(1.0))
     else:
-        out_f = _clean_studio_backdrop(arr, alpha, settings.cleanup_strength, ref_min)
+        out_f = arr
+        if settings.edge_extend > 1e-4:
+            out_f = _extend_studio_backdrop_edges(
+                out_f,
+                alpha,
+                settings.edge_extend,
+                ref_min,
+                reference_size=reference_size,
+                origin=origin,
+            )
+        if settings.cleanup_strength > 1e-4:
+            out_f = _clean_studio_backdrop(out_f, alpha, settings.cleanup_strength, ref_min)
 
     if floating:
         return out_f.astype(np.float32, copy=False)

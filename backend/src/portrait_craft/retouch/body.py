@@ -12,6 +12,7 @@ from portrait_craft.core.models import FaceRetouchOverrides, RetouchStrengths
 from portrait_craft.retouch.body_pro import (
     accumulate_pro_body_warps,
     apply_accessory_breast_cleanup,
+    apply_hand_beautify,
 )
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
 from portrait_craft.retouch.pose import LEFT_ARM, LEFT_LEG, RIGHT_ARM, RIGHT_LEG, BodyPose
@@ -48,6 +49,7 @@ def body_processing_requested(strengths: RetouchStrengths) -> bool:
     return (
         strengths.body_skin_smoothing > 0
         or strengths.body_skin_evenness > 0
+        or strengths.hand_beautify > 0
         or strengths.underarm_cleanup > 0
         or strengths.accessory_breast_removal > 0
         or (strengths.allow_body_reshape and body_geometry_strength(strengths) > 0)
@@ -815,7 +817,12 @@ def apply_body_retouch(
                 output, acc_changed = apply_accessory_breast_cleanup(
                     output, pose, strengths.accessory_breast_removal, face, clothing_matte=clothing_matte,
                 )
-            skin_poses += int(skin_changed or underarm_changed or acc_changed)
+            hand_changed = False
+            if strengths.hand_beautify > 0:
+                output, hand_changed = apply_hand_beautify(
+                    output, pose, strengths.hand_beautify, face, clothing_matte=clothing_matte,
+                )
+            skin_poses += int(skin_changed or underarm_changed or acc_changed or hand_changed)
 
     if geometry_allowed:
         for pose, _face, strengths in resolved_plans:

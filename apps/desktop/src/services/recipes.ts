@@ -464,6 +464,7 @@ export function defaultRestoreSettings(): RestoreSettings {
 export function defaultBackdropSettings(): BackdropSettings {
   return {
     cleanup_strength: 0,
+    edge_extend: 0,
     replace_mode: "none",
     replace_color: "#E6E9EE",
     gradient_edge_darken: 0.25,
@@ -487,6 +488,7 @@ function normalizeBackdrop(value: unknown): BackdropSettings {
     typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : fallback;
   return {
     cleanup_strength: clamp01(rec.cleanup_strength, base.cleanup_strength),
+    edge_extend: clamp01(rec.edge_extend, base.edge_extend ?? 0),
     replace_mode,
     replace_color,
     gradient_edge_darken: clamp01(rec.gradient_edge_darken, base.gradient_edge_darken),

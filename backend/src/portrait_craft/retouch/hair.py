@@ -83,7 +83,14 @@ def _resolve_hair_mask(
         head_bin = np.zeros((h, w), dtype=np.uint8)
         cv2.fillConvexPoly(head_bin, cv2.convexHull(np.rint(head_hull).astype(np.int32)), 255)
         hair_luma = 1.0 - smoothstep(light, max(28.0, skin_l - 12.0), max(46.0, skin_l + 6.0))
-        hair_w = (head_bin.astype(np.float32) / 255.0) * (1.0 - oval_soft) * hair_luma
+        head_region = (head_bin.astype(np.float32) / 255.0) * (1.0 - oval_soft)
+        dark_hair = head_region * hair_luma
+        # Close narrow silver/white strands embedded inside darker hair without grabbing open bright sky.
+        close_r = max(3, min(14, round(face_width * 0.025)))
+        ck_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
+        closed_bin = cv2.morphologyEx((dark_hair > 0.32).astype(np.uint8) * 255, cv2.MORPH_CLOSE, ck_h)
+        closed_soft = cv2.GaussianBlur(closed_bin.astype(np.float32) / 255.0, (0, 0), 1.0)
+        hair_w = np.maximum(dark_hair, closed_soft * head_region)
 
     return np.clip(hair_w, 0.0, 1.0), np.clip(crown_region, 0.0, 1.0), right_axis, down_axis
 
@@ -95,12 +102,16 @@ def refine_hair(
     *,
     part_fill_strength: float = 0.0,
     shine_strength: float = 0.0,
+    white_hair_darken_strength: float = 0.0,
+    root_touchup_strength: float = 0.0,
     face_parsing: FaceParsingMaps | None = None,
 ) -> RGBImage:
-    """Fill exposed bright scalp hair-part gaps and enhance silky hair gloss while preserving clips & strands."""
+    """Fill hair-part gaps, darken silver/white hairs, unify dyed roots, and enhance silky hair shine."""
     s_part = float(np.clip(part_fill_strength, 0.0, 1.0))
     s_shine = float(np.clip(shine_strength, 0.0, 1.0))
-    if (s_part <= 0.0 and s_shine <= 0.0) or not np.any(skin_mask):
+    s_white = float(np.clip(white_hair_darken_strength, 0.0, 1.0))
+    s_root = float(np.clip(root_touchup_strength, 0.0, 1.0))
+    if (s_part <= 0.0 and s_shine <= 0.0 and s_white <= 0.0 and s_root <= 0.0) or not np.any(skin_mask):
         return image.copy()
 
     h, w = image.shape[:2]
@@ -133,19 +144,25 @@ def refine_hair(
     new_b = b_ch.copy()
     changed_mask = np.zeros(light.shape, dtype=bool)
 
-    # Protect bright crisp hairpins/clips/tiaras (very high local contrast & extreme brightness).
+    # Protect bright crisp hairpins/clips/tiaras (wide bright solid objects; narrow white strands are not blocked).
     gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
     gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
     grad_mag = np.hypot(gx, gy)
-    clip_cand = smoothstep(light, 72.0, 86.0) * smoothstep(grad_mag, 5.5, 13.0)
+    clip_cand = smoothstep(light, 74.0, 88.0) * smoothstep(grad_mag, 6.0, 14.0)
     if float(clip_cand.max()) > 0.15:
         cp = max(2, min(10, round(face_width * 0.010)))
-        ck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cp * 2 + 1, cp * 2 + 1))
-        clip_guard = cv2.GaussianBlur(
-            cv2.dilate((clip_cand > 0.22).astype(np.uint8) * 255, ck),
-            (0, 0),
-            max(1.0, cp * 0.6),
-        ).astype(np.float32) / 255.0
+        open_r = max(2, min(8, round(face_width * 0.016)))
+        ok_clip = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_r * 2 + 1, open_r * 2 + 1))
+        wide_clip = cv2.morphologyEx((clip_cand > 0.22).astype(np.uint8) * 255, cv2.MORPH_OPEN, ok_clip)
+        if np.any(wide_clip):
+            ck = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (cp * 2 + 1, cp * 2 + 1))
+            clip_guard = cv2.GaussianBlur(
+                cv2.dilate(wide_clip, ck),
+                (0, 0),
+                max(1.0, cp * 0.6),
+            ).astype(np.float32) / 255.0
+        else:
+            clip_guard = np.zeros_like(light)
     else:
         clip_guard = np.zeros_like(light)
     safe_hair = sub_hair * (1.0 - clip_guard)
@@ -204,7 +221,86 @@ def refine_hair(
                     new_b = b_ch + (target_b - b_ch) * alpha_p
                     changed_mask |= alpha_p > 0.005
 
-    # 2) Silky hair shine & strand clarity inside safe_hair (angel-ring specular lift + rich depth).
+    # 2) White/gray hair natural darkening (silver strands -> local healthy hair tone, keeping strand texture).
+    if s_white > 0.0 and float(safe_hair.max()) >= 0.15:
+        hair_core = safe_hair > 0.45
+        if int(np.count_nonzero(hair_core)) >= 32:
+            base_l = float(np.percentile(new_l[hair_core], 35))
+            p55_l = float(np.percentile(new_l[hair_core], 55))
+            if base_l < 58.0:
+                dark_sel = hair_core & (new_l <= max(base_l + 6.0, p55_l))
+                base_a = float(np.median(new_a[dark_sel])) if np.any(dark_sel) else 0.0
+                base_b = float(np.median(new_b[dark_sel])) if np.any(dark_sel) else 0.0
+
+                strand_r = max(2, min(12, round(face_width * 0.016)))
+                k_strand = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (strand_r * 2 + 1, strand_r * 2 + 1))
+                opened_l = cv2.morphologyEx(new_l, cv2.MORPH_OPEN, k_strand)
+                top_hat = np.maximum(np.float32(0.0), new_l - opened_l)
+
+                # Local dark-hair envelope respects studio lighting falloff without turning hair flat black.
+                erode_r = max(3, min(14, round(face_width * 0.022)))
+                k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_r * 2 + 1, erode_r * 2 + 1))
+                local_dark_l = _fast_gaussian_blur(cv2.erode(new_l, k_erode), max(2.0, erode_r * 0.8))
+                local_dark_l = np.minimum(local_dark_l, np.float32(p55_l + 6.0))
+
+                chroma_mag = np.hypot(new_a, new_b)
+                achromatic = np.float32(1.0) - smoothstep(chroma_mag, 7.5, 17.5)
+                over_base = smoothstep(new_l - local_dark_l, 8.0, 22.0)
+                strand_gate = smoothstep(top_hat, 4.5, 14.0)
+                w_silver = np.clip(
+                    safe_hair * strand_gate * over_base * achromatic * np.float32(s_white * 0.92),
+                    np.float32(0.0),
+                    np.float32(0.92),
+                )
+                if float(w_silver.max()) >= 0.02:
+                    fine_sig = max(0.7, min(1.8, face_width * 0.004))
+                    micro_tex = new_l - _fast_gaussian_blur(new_l, fine_sig)
+                    target_l = np.clip(local_dark_l + micro_tex * np.float32(0.35), np.float32(3.0), np.float32(100.0))
+                    new_l = np.clip(new_l + (target_l - new_l) * w_silver, np.float32(0.0), np.float32(100.0))
+                    new_a = new_a + (np.float32(base_a) - new_a) * w_silver
+                    new_b = new_b + (np.float32(base_b) - new_b) * w_silver
+                    changed_mask |= w_silver > 0.005
+
+    # 3) Dyed-hair root regrowth touch-up (unify darker achromatic crown roots with main dyed hair hue/tone).
+    if s_root > 0.0 and float(sub_crown.max()) > 0.15 and float(safe_hair.max()) >= 0.15:
+        dyed_zone = (safe_hair > 0.55) & (sub_crown < 0.35)
+        if int(np.count_nonzero(dyed_zone)) < 24:
+            dyed_zone = safe_hair > 0.55
+        if int(np.count_nonzero(dyed_zone)) >= 24:
+            chroma_all = np.hypot(new_a, new_b)
+            dyed_chromas = chroma_all[dyed_zone]
+            c_lo = float(np.percentile(dyed_chromas, 55))
+            c_hi = float(np.percentile(dyed_chromas, 90))
+            rich_sel = dyed_zone & (chroma_all >= c_lo) & (chroma_all <= max(c_lo + 1.0, c_hi))
+            if int(np.count_nonzero(rich_sel)) < 16:
+                rich_sel = dyed_zone
+            dyed_l = float(np.median(new_l[rich_sel]))
+            dyed_a = float(np.median(new_a[rich_sel]))
+            dyed_b = float(np.median(new_b[rich_sel]))
+            dyed_c = float(np.hypot(dyed_a, dyed_b))
+            if dyed_c >= 5.5 or dyed_l >= 28.0:
+                chroma_gap = np.maximum(np.float32(0.0), np.float32(dyed_c) - chroma_all)
+                luma_gap = np.maximum(np.float32(0.0), np.float32(dyed_l) - new_l)
+                root_gate = sub_crown * safe_hair * smoothstep(
+                    chroma_gap + luma_gap * np.float32(0.45),
+                    3.5,
+                    12.0,
+                )
+                alpha_r = np.clip(root_gate * np.float32(s_root * 0.85), np.float32(0.0), np.float32(0.85))
+                if float(alpha_r.max()) >= 0.02:
+                    strand_tex = new_l - _fast_gaussian_blur(new_l, max(0.8, face_width * 0.005))
+                    # Retain subtle ~10% natural root depth so crown transition never looks flat or floating.
+                    target_rl = np.float32(dyed_l * 0.90) + strand_tex * np.float32(0.45)
+                    new_l = np.clip(
+                        new_l + (target_rl - new_l) * (alpha_r * np.float32(0.72)),
+                        np.float32(0.0),
+                        np.float32(100.0),
+                    )
+                    new_a = new_a + (np.float32(dyed_a) - new_a) * alpha_r
+                    new_b = new_b + (np.float32(dyed_b) - new_b) * alpha_r
+                    changed_mask |= alpha_r > 0.005
+
+    # 4) Silky hair shine & strand clarity inside safe_hair (angel-ring specular lift + rich depth).
     if s_shine > 0.0 and float(safe_hair.max()) >= 0.15:
         hair_core = safe_hair > 0.45
         if int(np.count_nonzero(hair_core)) >= 32:

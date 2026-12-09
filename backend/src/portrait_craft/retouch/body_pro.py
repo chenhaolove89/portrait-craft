@@ -386,3 +386,187 @@ def apply_accessory_breast_cleanup(
     active = weight > 0.01
     output[y0:y1, x0:x1][active] = converted[active]
     return output, True
+
+
+def apply_hand_beautify(
+    image: RGBImage,
+    pose: BodyPose,
+    strength: float,
+    face: AnalyzedFace | None = None,
+    clothing_matte: NDArray[np.float32] | None = None,
+) -> tuple[RGBImage, bool]:
+    """Soften hand/knuckle creases & redness and align hand skin tone smoothly with the portrait face.
+
+    Strictly protects face skin (for chin-resting poses), garments/sleeves, bouquets, rings & manicure nails.
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-4 or pose.segmentation is None:
+        return image.copy(), False
+    height, width = image.shape[:2]
+    if pose.segmentation.shape[:2] != (height, width):
+        return image.copy(), False
+
+    sh_l = _landmark_if_visible(pose, 11, 0.30)
+    sh_r = _landmark_if_visible(pose, 12, 0.30)
+    if sh_l is not None and sh_r is not None:
+        shoulder_width = max(24.0, float(np.linalg.norm(sh_r - sh_l)))
+    else:
+        bx0, by0, bx1, by1 = pose.bounds
+        shoulder_width = max(24.0, float(max(bx1 - bx0, by1 - by0)) * 0.25)
+
+    hand_raw = np.zeros((height, width), dtype=np.uint8)
+    for wrist_idx, finger_indices in ((15, (17, 19, 21)), (16, (18, 20, 22))):
+        wrist = _landmark_if_visible(pose, wrist_idx, 0.30)
+        if wrist is None:
+            continue
+        vis_fingers = [
+            pt
+            for idx in finger_indices
+            if idx < len(pose.landmarks) and (pt := _landmark_if_visible(pose, idx, 0.30)) is not None
+        ]
+        if not vis_fingers:
+            continue
+
+        palm_mid = np.mean(np.stack(vis_fingers, axis=0), axis=0)
+        hand_span = max(8.0, float(np.linalg.norm(palm_mid - wrist)))
+        cap_r = max(4, round(max(shoulder_width * 0.085, hand_span * 0.42)))
+
+        hull_pts: list[NDArray[np.float32]] = [wrist]
+        for fpt in vis_fingers:
+            tip = wrist + (fpt - wrist) * np.float32(1.48)
+            hull_pts.append(fpt)
+            hull_pts.append(tip)
+            p0 = tuple(np.rint(wrist).astype(np.int32).tolist())
+            p1 = tuple(np.rint(tip).astype(np.int32).tolist())
+            cv2.line(hand_raw, p0, p1, 255, max(4, cap_r * 2))
+            cv2.circle(hand_raw, p1, cap_r, 255, -1)
+        tip_mid = wrist + (palm_mid - wrist) * np.float32(1.55)
+        hull_pts.append(tip_mid)
+        pts_i32 = np.rint(np.stack(hull_pts, axis=0)).astype(np.int32)
+        if len(np.unique(pts_i32, axis=0)) >= 3:
+            cv2.fillConvexPoly(hand_raw, cv2.convexHull(pts_i32), 255)
+        cv2.circle(hand_raw, tuple(np.rint(wrist).astype(np.int32).tolist()), cap_r, 255, -1)
+
+    if not np.any(hand_raw):
+        return image.copy(), False
+
+    bx, by, bw, bh = cv2.boundingRect(hand_raw)
+    pad = max(6, round(shoulder_width * 0.06))
+    x0, y0 = max(0, bx - pad), max(0, by - pad)
+    x1, y1 = min(width, bx + bw + pad), min(height, by + bh + pad)
+    if x1 <= x0 or y1 <= y0:
+        return image.copy(), False
+
+    crop = image[y0:y1, x0:x1]
+    matte_crop = smoothstep(pose.segmentation[y0:y1, x0:x1].astype(np.float32), 0.25, 0.78)
+    cloth_excl = (
+        1.0 - smoothstep(clothing_matte[y0:y1, x0:x1].astype(np.float32), 0.20, 0.58)
+        if clothing_matte is not None and clothing_matte.shape[:2] == (height, width)
+        else np.ones(crop.shape[:2], dtype=np.float32)
+    )
+
+    lab = rgb_to_lab(crop)
+    light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    # Reference portrait face skin Lab for both color-gating (exclude bouquets/props) and tone alignment.
+    face_ref: tuple[float, float, float] | None = None
+    face_excl = np.ones(crop.shape[:2], dtype=np.float32)
+    if face is not None and np.any(face.skin_mask > 200):
+        fx0, fy0, fx1, fy1 = face.bounds
+        fx0, fy0 = max(0, fx0), max(0, fy0)
+        fx1, fy1 = min(width, fx1), min(height, fy1)
+        f_mask = face.skin_mask[fy0:fy1, fx0:fx1] > 200
+        if int(np.count_nonzero(f_mask)) >= 16:
+            f_lab = rgb_to_lab(image[fy0:fy1, fx0:fx1])
+            face_ref = (
+                float(np.median(f_lab[:, :, 0][f_mask])),
+                float(np.median(f_lab[:, :, 1][f_mask])),
+                float(np.median(f_lab[:, :, 2][f_mask])),
+            )
+        # Protect face skin & mouth completely when hand rests on chin/cheek.
+        f_sub = face.skin_mask[y0:y1, x0:x1]
+        if np.any(f_sub > 0):
+            fk = max(3, round(shoulder_width * 0.015) | 1)
+            f_dil = cv2.dilate(f_sub, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (fk, fk)))
+            f_soft = cv2.GaussianBlur(f_dil.astype(np.float32) / 255.0, (0, 0), max(1.2, fk * 0.5))
+            face_excl = np.clip(np.float32(1.0) - f_soft * np.float32(1.15), np.float32(0.0), np.float32(1.0))
+
+    if face_ref is not None:
+        chroma_dist = np.hypot(a_ch - np.float32(face_ref[1]), b_ch - np.float32(face_ref[2]))
+        skin_chroma = np.float32(1.0) - smoothstep(chroma_dist, 19.0, 38.0)
+    else:
+        skin_chroma = smoothstep(a_ch, -1.0, 6.0) * smoothstep(b_ch, 0.0, 8.0)
+
+    # Guard crisp bright rings, bracelets, watches, and glossy nails.
+    gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    grad_mag = np.hypot(gx, gy)
+    jewel_cand = smoothstep(light, 82.0, 93.0) * smoothstep(grad_mag, 4.0, 10.5)
+    if float(jewel_cand.max()) > 0.15:
+        jp = max(2, min(8, round(shoulder_width * 0.010)))
+        jk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (jp * 2 + 1, jp * 2 + 1))
+        jewel_guard = (
+            cv2.GaussianBlur(cv2.dilate((jewel_cand > 0.20).astype(np.uint8) * 255, jk), (0, 0), max(0.8, jp * 0.5))
+            .astype(np.float32)
+            / 255.0
+        )
+    else:
+        jewel_guard = np.zeros_like(light)
+
+    feather = max(1.2, min(6.0, shoulder_width * 0.022))
+    hand_soft = cv2.GaussianBlur(hand_raw[y0:y1, x0:x1].astype(np.float32) / 255.0, (0, 0), feather)
+    weight = (
+        hand_soft
+        * matte_crop
+        * cloth_excl
+        * face_excl
+        * skin_chroma
+        * smoothstep(light, 10.0, 24.0)
+        * (np.float32(1.0) - np.clip(jewel_guard * np.float32(1.1), np.float32(0.0), np.float32(1.0)))
+    )
+    core = weight > 0.35
+    if int(np.count_nonzero(core)) < 24:
+        return image.copy(), False
+
+    hand_med_l = float(np.median(light[core]))
+    hand_med_a = float(np.median(a_ch[core]))
+    hand_med_b = float(np.median(b_ch[core]))
+
+    # 1) Knuckle crease & vein-shadow softening while retaining ~42% natural fine skin texture.
+    sigma_space = max(2.2, min(14.0, shoulder_width * 0.028))
+    l_smooth = cv2.bilateralFilter(light.astype(np.float32), 0, 14.0, sigma_space)
+    l_broad = _fast_gaussian_blur(l_smooth, max(2.5, min(18.0, shoulder_width * 0.040)))
+    l_high = light - l_smooth
+
+    knuckle_valley = np.maximum(np.float32(0.0), l_broad - light)
+    valley_lift = knuckle_valley * np.float32(0.62 * s)
+    smooth_base = light + (l_smooth - light) * np.float32(0.58 * s) + valley_lift
+    # Preserve natural micro-pores so hands never look plastic.
+    l_refined = smooth_base + l_high * np.float32(0.42 * s * 0.35)
+
+    # 2) Calm reddish knuckle patches toward clean hand skin median.
+    red_excess = np.maximum(np.float32(0.0), a_ch - np.float32(hand_med_a))
+    a_refined = a_ch - red_excess * np.float32(0.42 * s)
+    b_refined = b_ch + (np.float32(hand_med_b) - b_ch) * np.float32(0.22 * s)
+
+    # 3) Harmonize hand skin brightness & warmth toward portrait face skin tone (fixes dark/red hands).
+    if face_ref is not None:
+        face_l, face_a, face_b = face_ref
+        l_shift = float(np.clip((face_l - hand_med_l) * 0.50, -3.0, 8.0)) * s
+        a_shift = float(np.clip((face_a - hand_med_a) * 0.45, -6.5, 4.5)) * s
+        b_shift = float(np.clip((face_b - hand_med_b) * 0.45, -6.5, 6.5)) * s
+        l_refined = l_refined + np.float32(l_shift)
+        a_refined = a_refined + np.float32(a_shift)
+        b_refined = b_refined + np.float32(b_shift)
+
+    lab_out = lab.copy()
+    w_eff = np.clip(weight, np.float32(0.0), np.float32(1.0))
+    lab_out[:, :, 0] = np.clip(light + (l_refined - light) * w_eff, np.float32(0.0), np.float32(100.0))
+    lab_out[:, :, 1] = a_ch + (a_refined - a_ch) * w_eff
+    lab_out[:, :, 2] = b_ch + (b_refined - b_ch) * w_eff
+
+    converted = lab_to_rgb(lab_out)
+    output = image.copy()
+    active = w_eff > 0.01
+    output[y0:y1, x0:x1][active] = converted[active]
+    return output, True

@@ -347,11 +347,12 @@ BackdropReplaceMode = Literal["none", "solid", "studio_gradient"]
 
 
 class BackdropSettings(BaseModel):
-    """Studio backdrop cleanup & decontaminated solid/gradient background replacement."""
+    """Studio backdrop cleanup, edge extension & decontaminated solid/gradient background replacement."""
 
     model_config = ConfigDict(extra="forbid")
 
     cleanup_strength: Unit = 0.0
+    edge_extend: Unit = 0.0
     replace_mode: BackdropReplaceMode = "none"
     replace_color: str = Field(default="#E6E9EE", pattern=r"^#[0-9A-Fa-f]{6}$")
     gradient_edge_darken: Unit = 0.25

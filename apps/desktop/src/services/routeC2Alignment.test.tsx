@@ -120,6 +120,7 @@ describe("Route C2 full-stack parameter alignment & UX guarantees", () => {
     expect(sanitized.strength_overrides.lipstick_finish).toBe("satin");
     expect(sanitized.adjustments.backdrop).toEqual({
       cleanup_strength: 1,
+      edge_extend: 0,
       replace_mode: "studio_gradient",
       replace_color: "#ABC123",
       gradient_edge_darken: 0,

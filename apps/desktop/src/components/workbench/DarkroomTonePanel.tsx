@@ -178,7 +178,10 @@ export function DarkroomTonePanel({
       },
       label,
     );
-  const hasBackdrop = backdrop.cleanup_strength > 0 || backdrop.replace_mode !== "none";
+  const hasBackdrop =
+    backdrop.cleanup_strength > 0 ||
+    (backdrop.edge_extend ?? 0) > 0 ||
+    backdrop.replace_mode !== "none";
 
   const colorGrading: ColorGradingSettings = settings.color_grading ?? defaultColorGrading();
   const defaultGrading = defaultSettings.color_grading ?? defaultColorGrading();
@@ -338,6 +341,16 @@ export function DarkroomTonePanel({
                 value={backdrop.cleanup_strength}
                 hint="自动清理纯色背景布脚印、褶皱与局部暗斑"
                 onChange={(value) => updateBackdrop({ cleanup_strength: value }, "棚拍背景匀净")}
+              />
+              <OpticalSlider
+                label="背景纸穿帮自动延展"
+                min={0}
+                max={1}
+                step={0.01}
+                defaultValue={defaultBackdrop.edge_extend ?? 0}
+                value={backdrop.edge_extend ?? 0}
+                hint="保留现场真实布光，沿原背景渐变消除四边黑角、灯架脚与接缝杂物"
+                onChange={(value) => updateBackdrop({ edge_extend: value }, "背景纸穿帮自动延展")}
               />
               <div className="edit-tabs" role="group" aria-label="背景替换模式">
                 {([

@@ -375,6 +375,97 @@ def _contour_offset(
     return np.clip((hi_soft * 0.24 - sh_clean * 0.19) * soft_skin, -0.24, 0.24)
 
 
+def apply_lip_wrinkle_smooth(
+    rgb: NDArray[np.float32],
+    lip_alpha: FloatMask,
+    strength: float,
+    face_width: float,
+) -> NDArray[np.float32]:
+    """Soften deep vertical lip wrinkles and heal dry chapped whitish flakes while keeping crisp lip borders."""
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-4 or float(lip_alpha.max()) <= 1e-3:
+        return rgb
+
+    ys, xs = np.nonzero(lip_alpha > 0.05)
+    if len(ys) < 16:
+        return rgb
+    h, w = rgb.shape[:2]
+    pad = max(4, round(face_width * 0.025))
+    y0, y1 = max(0, int(ys.min()) - pad), min(h, int(ys.max()) + 1 + pad)
+    x0, x1 = max(0, int(xs.min()) - pad), min(w, int(xs.max()) + 1 + pad)
+
+    sub_alpha = lip_alpha[y0:y1, x0:x1]
+    lip_bin = (sub_alpha > 0.35).astype(np.uint8)
+    if int(np.count_nonzero(lip_bin)) < 16:
+        return rgb
+
+    # Interior distance weight keeps outer vermilion lip border & corners razor-sharp.
+    dist = cv2.distanceTransform(lip_bin, cv2.DIST_L2, 3)
+    border_w = max(1.6, min(8.0, face_width * 0.012))
+    inner_core = smoothstep(dist / np.float32(border_w), 0.30, 1.0)
+    interior_w = np.clip(sub_alpha * inner_core, np.float32(0.0), np.float32(1.0))
+    if float(interior_w.max()) < 0.05:
+        return rgb
+
+    sub_u8 = np.rint(np.clip(rgb[y0:y1, x0:x1], 0.0, 1.0) * 255.0).astype(np.uint8)
+    lab = rgb_to_lab(sub_u8)
+    l_ch, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+
+    core_sel = interior_w > 0.45
+    if int(np.count_nonzero(core_sel)) < 12:
+        core_sel = lip_bin > 0
+    med_l = float(np.median(l_ch[core_sel]))
+    med_a = float(np.median(a_ch[core_sel]))
+    med_b = float(np.median(b_ch[core_sel]))
+
+    # Edge-preserving bilateral base + morphological closing upper envelope fills deep dark lip creases.
+    sigma_space = max(2.2, min(12.0, face_width * 0.024))
+    l_f32 = l_ch.astype(np.float32)
+    l_base = cv2.bilateralFilter(l_f32, 0, 22.0, sigma_space)
+    crease_r = max(2, min(7, round(face_width * 0.016)))
+    k_crease = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (crease_r * 2 + 1, crease_r * 2 + 1))
+    l_closed = cv2.GaussianBlur(cv2.morphologyEx(l_f32, cv2.MORPH_CLOSE, k_crease), (0, 0), 1.0)
+    l_fill_ref = np.maximum(l_base, np.minimum(l_closed, np.float32(med_l + 6.0)))
+    a_base = cv2.bilateralFilter(a_ch.astype(np.float32), 0, 14.0, sigma_space)
+    b_base = cv2.bilateralFilter(b_ch.astype(np.float32), 0, 14.0, sigma_space)
+
+    # 1) Deep vertical wrinkle valleys: fill dark creases while sparing natural closed-mouth shadow seam.
+    seam_guard = smoothstep(l_f32, max(12.0, med_l * 0.30), max(22.0, med_l * 0.50))
+    wrinkle_valley = np.maximum(np.float32(0.0), l_fill_ref - l_f32)
+    l_filled = l_f32 + wrinkle_valley * (np.float32(0.80 * s) * interior_w * seam_guard)
+
+    # 2) Dry chapped flakes: pale desaturated patches inside lip interior (excluding clean glossy highlights).
+    a_drop = np.maximum(np.float32(0.0), np.float32(med_a) - a_ch)
+    specular_guard = np.float32(1.0) - smoothstep(l_ch, 82.0, 94.0)
+    flake_gate = (
+        smoothstep(a_drop, 3.0, 11.0)
+        * smoothstep(l_ch - l_base, -1.5, 4.5)
+        * specular_guard
+        * interior_w
+        * np.float32(s)
+    )
+    flake_w = np.clip(flake_gate * np.float32(0.82), np.float32(0.0), np.float32(0.82))
+
+    # Gentle overall micro-chapping softness across lip interior while preserving glossy specular peaks.
+    soft_w = np.clip(interior_w * seam_guard * specular_guard * np.float32(0.32 * s), np.float32(0.0), np.float32(0.45))
+
+    lab_out = lab.copy()
+    l_target = l_filled + (l_base - l_filled) * np.maximum(flake_w * np.float32(0.85), soft_w)
+    lab_out[:, :, 0] = np.clip(l_target, np.float32(0.0), np.float32(100.0))
+    lab_out[:, :, 1] = a_ch + (a_base - a_ch) * soft_w + (np.float32(med_a) - a_ch) * flake_w
+    lab_out[:, :, 2] = b_ch + (b_base - b_ch) * soft_w + (np.float32(med_b) - b_ch) * flake_w
+
+    repaired_f32 = lab_to_rgb(lab_out).astype(np.float32) * np.float32(1.0 / 255.0)
+    out = rgb.copy()
+    blend = smoothstep(interior_w, 0.01, 0.08)[:, :, None]
+    out[y0:y1, x0:x1] = np.clip(
+        rgb[y0:y1, x0:x1] * (np.float32(1.0) - blend) + repaired_f32 * blend,
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    return out
+
+
 def apply_manual_makeup(
     image: RGBImage,
     landmarks: Landmarks,
@@ -386,9 +477,10 @@ def apply_manual_makeup(
     protect_mask: FloatMask | None = None,
     child_safe: bool = False,
 ) -> RGBImage:
-    """Apply restrained lipstick, blush, eyeshadow, aegyo-sal, and facial contour preserving pores & lip texture."""
+    """Apply lip wrinkle repair, lipstick, blush, eyeshadow, aegyo-sal, and facial contour preserving pores."""
     eff_aegyo = 0.0 if child_safe else float(strengths.aegyo_sal)
-    if max(strengths.lipstick, strengths.blush, strengths.eyeshadow, strengths.contour, eff_aegyo) <= 0.0:
+    eff_lip_smooth = min(0.25, float(strengths.lip_wrinkle_smooth)) if child_safe else float(strengths.lip_wrinkle_smooth)
+    if max(eff_lip_smooth, strengths.lipstick, strengths.blush, strengths.eyeshadow, strengths.contour, eff_aegyo) <= 0.0:
         return image.copy()
 
     shape = image.shape[:2]
@@ -402,9 +494,17 @@ def apply_manual_makeup(
     if face_parsing is not None and face_parsing.eyeglass_frame.shape == shape:
         guard = guard * (1.0 - smoothstep(face_parsing.eyeglass_frame, 0.15, 0.55))
 
+    lip_alpha_cached: FloatMask | None = None
+    if eff_lip_smooth > 0.0 or strengths.lipstick > 0.0:
+        lip_alpha_cached = _lip_mask(shape, landmarks, face_width, face_parsing) * guard
+
+    # 0. Dry chapped lip flake removal & deep vertical lip wrinkle softening (strictly protects outer lip line)
+    if eff_lip_smooth > 0.0 and lip_alpha_cached is not None:
+        rgb = apply_lip_wrinkle_smooth(rgb, lip_alpha_cached, eff_lip_smooth, face_width)
+
     # 1. Lipstick (Multiply + Soft Light with original lip high-frequency crease & specular retention)
-    if strengths.lipstick > 0.0:
-        lip_alpha = _lip_mask(shape, landmarks, face_width, face_parsing) * guard
+    if strengths.lipstick > 0.0 and lip_alpha_cached is not None:
+        lip_alpha = lip_alpha_cached
         if float(lip_alpha.max()) > 1e-4:
             shade = np.array(
                 _LIPSTICK_SHADES.get(strengths.lipstick_shade, _LIPSTICK_SHADES["bean_paste"]),

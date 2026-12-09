@@ -217,6 +217,7 @@ def _face_cache_key(
         s.teeth_neatness,
         s.gummy_smile_reduce,
         s.lip_color,
+        s.lip_wrinkle_smooth,
         s.eyebrow_detail,
         s.eye_size,
         s.nose_width,
@@ -230,6 +231,8 @@ def _face_cache_key(
         s.hairline_height,
         s.hair_part_fill,
         s.hair_shine,
+        s.white_hair_darken,
+        s.hair_root_touchup,
         s.hair_volume,
         s.eye_distance,
         s.eye_symmetry,
@@ -246,6 +249,7 @@ def _face_cache_key(
         s.allow_face_reshape,
         s.auto_subject_adaptation,
         s.underarm_cleanup,
+        s.hand_beautify,
         s.clothing_dewrinkle,
         details.flyaway_removal.enabled,
         details.flyaway_removal.strength,
@@ -549,6 +553,7 @@ class LocalRetouchEngine:
         body_skin_sig = (
             preset.strengths.body_skin_smoothing,
             preset.strengths.body_skin_evenness,
+            preset.strengths.hand_beautify,
             preset.strengths.underarm_cleanup,
             preset.strengths.clothing_dewrinkle,
             tuple(
@@ -556,6 +561,7 @@ class LocalRetouchEngine:
                     edit.face_index,
                     edit.overrides.body_skin_smoothing,
                     edit.overrides.body_skin_evenness,
+                    edit.overrides.hand_beautify,
                     edit.overrides.underarm_cleanup,
                     edit.overrides.clothing_dewrinkle,
                 )
@@ -884,7 +890,16 @@ class LocalRetouchEngine:
             eff_hair_shine = (
                 min(0.20, strengths.hair_shine) if preset.child_safe else strengths.hair_shine
             )
-            if eff_chin <= 0.0 and eff_neck <= 0.0 and eff_hair_part <= 0.0 and eff_hair_shine <= 0.0:
+            eff_white_hair = 0.0 if preset.child_safe else strengths.white_hair_darken
+            eff_hair_root = 0.0 if preset.child_safe else strengths.hair_root_touchup
+            if (
+                eff_chin <= 0.0
+                and eff_neck <= 0.0
+                and eff_hair_part <= 0.0
+                and eff_hair_shine <= 0.0
+                and eff_white_hair <= 0.0
+                and eff_hair_root <= 0.0
+            ):
                 continue
             if face_index in parsed_by_face:
                 (nx0, ny0, nx1, ny1), wide_parsing = parsed_by_face[face_index]
@@ -912,13 +927,20 @@ class LocalRetouchEngine:
                     neck_wrinkle_strength=eff_neck,
                     face_parsing=wide_parsing,
                 )
-            if eff_hair_part > 0.0 or eff_hair_shine > 0.0:
+            if (
+                eff_hair_part > 0.0
+                or eff_hair_shine > 0.0
+                or eff_white_hair > 0.0
+                or eff_hair_root > 0.0
+            ):
                 n_crop = refine_hair(
                     n_crop,
                     n_lm,
                     n_mask,
                     part_fill_strength=eff_hair_part,
                     shine_strength=eff_hair_shine,
+                    white_hair_darken_strength=eff_white_hair,
+                    root_touchup_strength=eff_hair_root,
                     face_parsing=wide_parsing,
                 )
             output[ny0:ny1, nx0:nx1] = n_crop

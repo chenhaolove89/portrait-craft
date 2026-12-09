@@ -57,6 +57,7 @@ export const ALL_GEOMETRY_STRENGTH_FIELDS = [
 export const BODY_DEPENDENT_PORTRAIT_FIELDS: ReadonlySet<PortraitField> = new Set<PortraitField>([
   "body_skin_smoothing",
   "body_skin_evenness",
+  "hand_beautify",
   "underarm_cleanup",
   ...BODY_GEOMETRY_FIELDS,
 ]);
@@ -84,6 +85,7 @@ export const SKIN_WHITENING_SPECS: PortraitRangeSpec<PortraitField>[] = [
   { field: "preserve_texture", label: "保留皮肤纹理", min: 0.72, max: 1, defaultValue: 0.92 },
   { field: "body_skin_smoothing", label: "身体磨皮", min: 0, max: 1 },
   { field: "body_skin_evenness", label: "身体匀肤", min: 0, max: 1 },
+  { field: "hand_beautify", label: "手部美肤与关节匀色", min: 0, max: 1, hint: "消除指关节暗沉横纹并与面部肤色自然衔接，保护钻戒美甲" },
 ];
 
 export const SKIN_GLOBAL_TONE_SPECS: PortraitRangeSpec<PortraitField>[] = [
@@ -109,9 +111,12 @@ export const WRINKLE_MAKEUP_SPECS: PortraitRangeSpec<PortraitField>[] = [
   { field: "teeth_neatness", label: "牙缝修补与规整", min: 0, max: 1, hint: "温和桥接暗黑牙缝并柔顺切缘明暗" },
   { field: "gummy_smile_reduce", label: "露龈笑自然收敛", min: 0, max: 1, hint: "上唇微幅柔覆并淡化上牙龈刺眼红度" },
   { field: "lip_color", label: "自然润唇", min: 0, max: 1 },
+  { field: "lip_wrinkle_smooth", label: "祛唇纹与干裂死皮", min: 0, max: 1, hint: "抚平深唇纹与灰白起皮，严格保护唇线与水光高光" },
   { field: "eyebrow_detail", label: "眉毛清晰度", min: 0, max: 1 },
   { field: "hair_part_fill", label: "发缝填补", min: 0, max: 1, hint: "柔和收窄头顶过宽发缝，保持发丝自然" },
   { field: "hair_shine", label: "发丝光泽", min: 0, max: 1, hint: "顺发丝走向提亮天使光环层次" },
+  { field: "white_hair_darken", label: "白发自然转黑", min: 0, max: 1, hint: "定向压暗银白细丝并保留发丝纹理与天使光环" },
+  { field: "hair_root_touchup", label: "染发发根补色", min: 0, max: 1, hint: "消除发缝与发际线新生黑发根色差（告别布丁头）" },
   { field: "underarm_cleanup", label: "腋下暗影柔化", min: 0, max: 1 },
   { field: "clothing_dewrinkle", label: "衣物高频去褶", min: 0, max: 1, hint: "保护印花与织物纹路" },
 ];
@@ -242,15 +247,16 @@ export const SKIN_KEYS = [
 
 export const SKIN_WHITENING_GROUP_KEYS = [
   ...SKIN_KEYS, "neutral_gray", "blemish_removal", "freckle_reduction", "mole_removal",
-  "skin_smoothing", "preserve_texture", "body_skin_smoothing", "body_skin_evenness",
+  "skin_smoothing", "preserve_texture", "body_skin_smoothing", "body_skin_evenness", "hand_beautify",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 
 export const WRINKLE_DETAIL_GROUP_KEYS = [
   "shine_removal", "eyeglass_glare_removal", "eye_bag_removal", "nasolabial_fold",
   "fine_wrinkle_removal", "smile_line_sculpt", "double_chin_removal", "neck_wrinkle_removal",
   "under_eye_cleanup", "dodge_burn", "eye_white", "eye_redness_removal",
-  "teeth_whitening", "teeth_neatness", "gummy_smile_reduce", "lip_color", "eyebrow_detail",
-  "hair_part_fill", "hair_shine", "lipstick", "lipstick_shade", "lipstick_finish",
+  "teeth_whitening", "teeth_neatness", "gummy_smile_reduce", "lip_color", "lip_wrinkle_smooth", "eyebrow_detail",
+  "hair_part_fill", "hair_shine", "white_hair_darken", "hair_root_touchup",
+  "lipstick", "lipstick_shade", "lipstick_finish",
   "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
   "underarm_cleanup", "clothing_dewrinkle", "auto_subject_adaptation",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
@@ -264,10 +270,10 @@ export const PORTRAIT_KEYS = [
   "eye_bag_removal", "nasolabial_fold", "fine_wrinkle_removal", "smile_line_sculpt",
   "double_chin_removal", "neck_wrinkle_removal", "neutral_gray", "skin_smoothing", "preserve_texture",
   "under_eye_cleanup", "dodge_burn", "eye_white", "eye_redness_removal",
-  "teeth_whitening", "teeth_neatness", "gummy_smile_reduce", "lip_color", "eyebrow_detail",
-  "hair_part_fill", "hair_shine", "hair_volume", "lipstick", "lipstick_shade", "lipstick_finish",
+  "teeth_whitening", "teeth_neatness", "gummy_smile_reduce", "lip_color", "lip_wrinkle_smooth", "eyebrow_detail",
+  "hair_part_fill", "hair_shine", "white_hair_darken", "hair_root_touchup", "hair_volume", "lipstick", "lipstick_shade", "lipstick_finish",
   "blush", "blush_shade", "eyeshadow", "aegyo_sal", "contour",
-  "body_skin_smoothing", "body_skin_evenness", "underarm_cleanup", "clothing_dewrinkle",
+  "body_skin_smoothing", "body_skin_evenness", "hand_beautify", "underarm_cleanup", "clothing_dewrinkle",
   "auto_subject_adaptation",
 ] as const satisfies readonly (keyof RetouchStrengths)[];
 
@@ -292,6 +298,7 @@ export const ZERO_EXTENDED_STRENGTHS = {
   teeth_neatness: 0,
   gummy_smile_reduce: 0,
   lip_color: 0,
+  lip_wrinkle_smooth: 0,
   eyebrow_detail: 0,
   eye_size: 0,
   nose_width: 0,
@@ -305,6 +312,8 @@ export const ZERO_EXTENDED_STRENGTHS = {
   hairline_height: 0,
   hair_part_fill: 0,
   hair_shine: 0,
+  white_hair_darken: 0,
+  hair_root_touchup: 0,
   hair_volume: 0,
   eye_distance: 0,
   eye_symmetry: 0,
@@ -320,6 +329,7 @@ export const ZERO_EXTENDED_STRENGTHS = {
   contour: 0,
   body_skin_smoothing: 0,
   body_skin_evenness: 0,
+  hand_beautify: 0,
   underarm_cleanup: 0,
   clothing_dewrinkle: 0,
   head_scale: 0,
@@ -400,6 +410,7 @@ export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null
     teeth_neatness: finiteOr(input.teeth_neatness, 0),
     gummy_smile_reduce: finiteOr(input.gummy_smile_reduce, 0),
     lip_color: finiteOr(input.lip_color, 0),
+    lip_wrinkle_smooth: finiteOr(input.lip_wrinkle_smooth, 0),
     eyebrow_detail: finiteOr(input.eyebrow_detail, 0),
     eye_size: finiteOr(input.eye_size, 0),
     nose_width: finiteOr(input.nose_width, 0),
@@ -413,6 +424,8 @@ export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null
     hairline_height: finiteOr(input.hairline_height, 0),
     hair_part_fill: finiteOr(input.hair_part_fill, 0),
     hair_shine: finiteOr(input.hair_shine, 0),
+    white_hair_darken: finiteOr(input.white_hair_darken, 0),
+    hair_root_touchup: finiteOr(input.hair_root_touchup, 0),
     hair_volume: finiteOr(input.hair_volume, 0),
     eye_distance: finiteOr(input.eye_distance, 0),
     eye_symmetry: finiteOr(input.eye_symmetry, 0),
@@ -434,6 +447,7 @@ export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null
     contour: finiteOr(input.contour, 0),
     body_skin_smoothing: finiteOr(input.body_skin_smoothing, 0),
     body_skin_evenness: finiteOr(input.body_skin_evenness, 0),
+    hand_beautify: finiteOr(input.hand_beautify, 0),
     underarm_cleanup: finiteOr(input.underarm_cleanup, 0),
     clothing_dewrinkle: finiteOr(input.clothing_dewrinkle, 0),
     head_scale: finiteOr(input.head_scale, 0),
