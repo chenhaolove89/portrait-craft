@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Portrait Craft — 本地 AI 商业人像精修与暗房工作站</title>
+  <meta
+    name="description"
+    content="Portrait Craft 是一款非破坏性、纯本地运行的 AI 商业人像精修暗房工作站。内置 16-bit LibRaw RAW 解码、WebGL2 60fps 实时预览、4 频段保真磨皮、3D 语义 LUT 仿色与专业证件照 300 DPI 排版。"
+  />
+  <meta property="og:title" content="Portrait Craft — 本地 AI 商业人像精修工作站" />
+  <meta
+    property="og:description"
+    content="内置 16-bit LibRaw 解码与 WebGL2 60fps 实时暗房，开箱即用的离线桌面端人像精修工作室。"
+  />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/png" href="./assets/favicon.png" />
+
+  <!-- Curated Editorial & UI Typography -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&family=Noto+Serif+SC:wght@500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Atmospheric Darkroom Lighting & Tactile Film Grain -->
+  <div class="ambient-backdrop" aria-hidden="true"></div>
+  <div class="film-grain" aria-hidden="true"></div>
+
+  <!-- Floating Frosted Glass Navigation -->
+  <header class="site-header" id="site-header">
+    <div class="container">
+      <nav class="nav-shell" aria-label="主导航">
+        <a href="#top" class="brand" id="nav-brand">
+          <span class="brand-mark">
+            <img src="./assets/favicon.png" alt="Portrait Craft 图标" width="20" height="20" />
+          </span>
+          <span class="brand-name">Portrait Craft</span>
+        </a>
+
+        <ul class="nav-links" id="nav-links">
+          <li><a href="#features">核心能力</a></li>
+          <li><a href="#usage">使用指南</a></li>
+          <li><a href="#download">下载</a></li>
+          <li><a href="#changelog">更新记录</a></li>
+        </ul>
+
+        <div class="nav-actions">
+          <a
+            href="https://github.com/chenhaolove89/portrait-craft"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="nav-icon-link"
+            id="nav-github-link"
+            aria-label="访问 GitHub 仓库"
+            title="GitHub 仓库"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            </svg>
+          </a>
+          <a href="#download" class="btn btn--primary btn--sm" id="nav-download-cta">立即下载</a>
+          <button
+            type="button"
+            class="nav-mobile-toggle"
+            id="nav-mobile-toggle"
+            aria-label="切换导航菜单"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="7" x2="20" y2="7" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="17" x2="20" y2="17" />
+            </svg>
+          </button>
+        </div>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- ====================================================================
+         HERO SECTION + INTERACTIVE DARKROOM WIPE-SPLIT SHOWCASE
+         ==================================================================== -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-content">
+            <p class="hero-eyebrow" id="hero-version-eyebrow">LOCAL AI DARKROOM STUDIO · V0.1.0</p>
+            <h1 class="hero-title">商业级本地 AI<br />人像精修暗房</h1>
+            <p class="hero-subtitle">
+              专为摄影师与后期团队打造的离线桌面人像工作站。内置 16-bit LibRaw 线性解码与 WebGL2 60fps 实时暗房，在完整保留毛孔肌理与人物神态的前提下，完成选片、商业精修、证件照排版与高色域交付。
+            </p>
+
+            <div class="hero-cta-group">
+              <a href="#download" class="btn btn--primary" id="hero-download-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span>下载 Windows 离线版</span>
+              </a>
+              <a href="#usage" class="btn btn--glass" id="hero-guide-btn">
+                <span>查看使用指南</span>
+              </a>
+            </div>
+
+            <div class="hero-metrics" aria-label="核心规格">
+              <div>
+                <div class="metric-value">16-bit</div>
+                <div class="metric-label">内置 LibRaw 线性解码</div>
+              </div>
+              <div>
+                <div class="metric-value">60 fps</div>
+                <div class="metric-label">WebGL2 零延迟暗房</div>
+              </div>
+              <div>
+                <div class="metric-value">100%</div>
+                <div class="metric-label">纯本地离线非破坏流程</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Interactive Before/After Darkroom Showcase -->
+          <div class="darkroom-frame" aria-label="交互式暗房前后对比预览">
+            <div class="darkroom-topbar">
+              <div class="darkroom-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <span class="darkroom-filename">STUDIO_85MM_042.ARW · 16-BIT PROPHOTO</span>
+              <span class="darkroom-badge">WebGL2 60fps</span>
+            </div>
+
+            <div
+              class="compare-stage"
+              id="compare-stage"
+              data-preset="commercial"
+              role="slider"
+              tabindex="0"
+              aria-label="左右拖动对比 RAW 原片与 Portrait Craft 精修效果"
+              aria-valuemin="5"
+              aria-valuemax="95"
+              aria-valuenow="52"
+              style="--split: 52%;"
+            >
+              <div class="compare-layer compare-layer--before">
+                <img
+                  src="./assets/portrait-studio.jpg"
+                  alt="未修饰的 RAW 棚拍人像原片"
+                  width="1200"
+                  height="900"
+                />
+              </div>
+              <div class="compare-layer compare-layer--after">
+                <img
+                  src="./assets/portrait-studio.jpg"
+                  alt="经 Portrait Craft 商业级精修后的人像效果"
+                  width="1200"
+                  height="900"
+                />
+              </div>
+
+              <span class="compare-label compare-label--before">RAW 原片</span>
+              <span class="compare-label compare-label--after" id="compare-after-label">商业精修 · Commercial</span>
+
+              <div class="compare-divider" aria-hidden="true">
+                <div class="compare-handle">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polyline points="15 18 9 12 15 6" transform="translate(-4 0)" />
+                    <polyline points="9 18 15 12 9 6" transform="translate(4 0)" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+
+            <div class="darkroom-controls">
+              <div class="preset-switcher" role="group" aria-label="切换预览预设">
+                <button type="button" class="preset-btn is-active" data-preset="commercial" id="preset-commercial">商业精修</button>
+                <button type="button" class="preset-btn" data-preset="natural" id="preset-natural">原生质感</button>
+                <button type="button" class="preset-btn" data-preset="cool_glow" id="preset-cool">冷白通透</button>
+              </div>
+              <div class="darkroom-telemetry" id="darkroom-telemetry">
+                <span>ITA°<strong id="tel-ita">54.2°</strong></span>
+                <span>毛孔保留<strong id="tel-pores">84%</strong></span>
+                <span>眼神光<strong id="tel-catchlight">光学 4 层</strong></span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 1 — CORE CAPABILITIES (项目介绍)
+         ==================================================================== -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">CAPABILITIES</span>
+          <h2 class="section-title">为真实画质与商业交付而生</h2>
+          <p class="section-desc">
+            拒绝塑料磨皮与云端隐私顾虑。Portrait Craft 将光学色彩科学与本地 AI 推理融为一体，从导入选片到分层 PSD 交付，每一步都保持像素级可控。
+          </p>
+        </div>
+
+        <!-- Philosophy Highlight Banner -->
+        <article class="glass-panel philosophy-banner reveal">
+          <div class="philosophy-media">
+            <img
+              src="./assets/optics-darkroom.jpg"
+              alt="专业电影镜头光圈与精密光学镜片暗房特写"
+              loading="lazy"
+            />
+          </div>
+          <div class="philosophy-body">
+            <h3>非破坏性暗房架构，原片永远安全</h3>
+            <p>
+              内置 PathGuard 路径保护机制，严格禁止覆盖源目录或原地改写 RAW/JPEG/HEIC 文件。内置儿童安全模式（<code style="font-family:var(--font-mono);color:var(--accent-bright)">child_safe</code>）自动锁定液化形变并约束磨皮上限，守住自然神态与真实肌理。
+            </p>
+            <ul class="principle-list">
+              <li>零原片覆盖</li>
+              <li>儿童安全锁定</li>
+              <li>离线本地推理</li>
+              <li>Apache 2.0 开源</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- 4 Focused Core Pillars -->
+        <div class="features-grid">
+          <article class="glass-panel glass-panel--interactive feature-card reveal">
+            <span class="feature-index">01 · PRECISION RETOUCH</span>
+            <h3>4 频段保真磨皮与商业人像精修</h3>
+            <p>
+              基于 478 点人脸网格与人像宽度自适应 4 频段频率分离，结合 2D 主曲率酒窝保护、CIE LAB ITA° 自适应美白与三路独立瑕疵控制（痘印 / 雀斑 / 原生痣），同步支持 3D 偏航对称微调、光学眼神光与背景锁定美体增高。
+            </p>
+            <div class="feature-specs">FaceMesh 478 · 4-Band FS · 3-Way Blemish · Background-Locked Warp</div>
+          </article>
+
+          <article class="glass-panel glass-panel--interactive feature-card reveal">
+            <span class="feature-index">02 · REAL-TIME DARKROOM</span>
+            <h3>WebGL2 60fps 暗房与内置 RAW 解码</h3>
+            <p>
+              开箱内置 LibRaw（rawpy）16-bit 线性 ProPhoto 解码与高光肩部柔化，无需额外部署 darktable。滑块拖动由 GLSL ES 3.00 实时着色器驱动，松手即刻无缝衔接 16-bit 后端精算，并支持 100%/200% 原生像素放大镜与 3D 语义 LUT AI 仿色。
+            </p>
+            <div class="feature-specs">ARW / CR2 / CR3 / NEF / DNG / RAF · 3D Semantic LUT (.cube)</div>
+          </article>
+
+          <article class="glass-panel glass-panel--interactive feature-card reveal">
+            <span class="feature-index">03 · STUDIO WORKFLOW</span>
+            <h3>图库智能选片与批量同步交付</h3>
+            <p>
+              三标签一体化桌面工作流：在「图库」通过 AI 连拍分组与 100% 眼部锐度放大镜快速初筛；在「精修」调用 8 套内置预设或手工高低频画笔精调；在「交付」按人物身份同步参数，输出 16-bit P3/AdobeRGB、分层 PSD 与 SHA-256 校验清单。
+            </p>
+            <div class="feature-specs">Smart Culling · Session Tone Sync · Layered PSD · EXIF Retention</div>
+          </article>
+
+          <article class="glass-panel glass-panel--interactive feature-card reveal">
+            <span class="feature-index">04 · ID PHOTO & AGENT</span>
+            <h3>专业证件照排版与 MCP 智能接入</h3>
+            <p>
+              内置一寸、二寸、身份证、美签及 4:5 职业照等 8 种 300 DPI 标准规格，支持瞳孔智能对齐、头肩自动水平与背景去污染换色，一键拼排 6 寸/5 寸冲印版并附带裁切线；同时提供 CLI 批处理与标准 MCP 服务供 AI Agent 调度。
+            </p>
+            <div class="feature-specs">8 Standard Specs · 6-inch 4R 300 DPI Sheet · CLI & FastMCP</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 2 — USAGE & QUICKSTART (使用指南)
+         ==================================================================== -->
+    <section class="section" id="usage">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">HOW TO USE</span>
+          <h2 class="section-title">三步进入暗房工作流</h2>
+          <p class="section-desc">
+            桌面端安装后双击即可直接修图，无需配置 Python 或 Node 环境；同样支持命令行批处理与外部 MCP 客户端接入。
+          </p>
+        </div>
+
+        <div class="workflow-steps">
+          <article class="glass-panel step-card reveal">
+            <div class="step-num">STEP 01 · 图库</div>
+            <h3>导入素材与 AI 选片</h3>
+            <p>
+              拖入拍摄文件夹或单张 RAW/JPEG/HEIC 照片。通过 AI 连拍分组与眼部锐度对比快速筛选成片，使用 <code style="font-family:var(--font-mono);color:var(--ink-primary)">P / X / 1–5</code> 快捷键完成留图并送入精修。
+            </p>
+          </article>
+
+          <article class="glass-panel step-card reveal">
+            <div class="step-num">STEP 02 · 精修</div>
+            <h3>预设起手与细节精调</h3>
+            <p>
+              在暗房画布选择商业/原生/儿童安全预设或一键 AI Auto-Pilot，按住 <code style="font-family:var(--font-mono);color:var(--ink-primary)">\</code> 随时对比原片，滚轮缩放至 200% 检查皮肤纹理、眼神光与发丝细节。
+            </p>
+          </article>
+
+          <article class="glass-panel step-card reveal">
+            <div class="step-num">STEP 03 · 交付</div>
+            <h3>批量同步与高色域导出</h3>
+            <p>
+              一键将当前参数按 5 大类别同步至同场次照片，开启同场次肤色一致性或参考图仿色，批量输出 JPG / 16-bit TIFF / 分层 PSD 或 300 DPI 证件照冲印排版。
+            </p>
+          </article>
+        </div>
+
+        <!-- Interactive Usage Tabs -->
+        <div class="glass-panel usage-console reveal">
+          <div class="console-header">
+            <div class="console-tabs" role="tablist" aria-label="使用方式切换">
+              <button type="button" class="console-tab is-active" role="tab" aria-selected="true" data-tab="desktop" id="tab-desktop">桌面快捷键</button>
+              <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab="cli" id="tab-cli">CLI 批处理</button>
+              <button type="button" class="console-tab" role="tab" aria-selected="false" data-tab="mcp" id="tab-mcp">MCP Agent 接入</button>
+            </div>
+            <button type="button" class="copy-btn" id="console-copy-btn" hidden>
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+              </svg>
+              <span>复制命令</span>
+            </button>
+          </div>
+
+          <div class="console-body">
+            <!-- Panel 1: Desktop Shortcuts -->
+            <div class="console-panel is-active" id="panel-desktop" role="tabpanel">
+              <p class="console-note">安装独立客户端后即刻可用，以下为暗房高频操作快捷键（软件内按 <code style="font-family:var(--font-mono);color:var(--accent-bright)">?</code> 查看完整键位表）：</p>
+              <div class="shortcut-grid">
+                <div class="shortcut-item"><span>按住对比原片</span><kbd>\</kbd></div>
+                <div class="shortcut-item"><span>抓手平移画布</span><kbd>Space + 拖拽</kbd></div>
+                <div class="shortcut-item"><span>标记留图 / 淘汰 / 取消</span><kbd>P / X / U</kbd></div>
+                <div class="shortcut-item"><span>星级评分 / 颜色标签</span><kbd>1–5 / 6–0</kbd></div>
+                <div class="shortcut-item"><span>切换上/下一张照片</span><kbd>← / →</kbd></div>
+                <div class="shortcut-item"><span>滑块复位到预设基准</span><kbd>双击滑块</kbd></div>
+              </div>
+            </div>
+
+            <!-- Panel 2: CLI Batch -->
+            <div class="console-panel" id="panel-cli" role="tabpanel">
+              <p class="console-note">适合大批量商业图集自动化精修、AI 智能选片与参考图仿色（源码环境运行）：</p>
+              <pre class="code-block" id="code-cli"><span class="tok-comment"># 1. 环境体检（检测 LibRaw、MediaPipe、ONNX 与算力状态）</span>
+<span class="tok-cmd">uv run portrait-craft doctor</span>
+
+<span class="tok-comment"># 2. AI 智能选片（连拍分组、眼部睁开度与锐度优选）</span>
+<span class="tok-cmd">uv run portrait-craft cull</span> D:/Photos/Shoot <span class="tok-flag">--apply --strategy</span> best_per_burst
+
+<span class="tok-comment"># 3. 批量商业精修 + 参考图 3D 语义仿色（自动输出至独立目录，绝不覆盖原片）</span>
+<span class="tok-cmd">uv run portrait-craft batch</span> D:/Photos/Shoot D:/Exports/Final <span class="tok-flag">--preset</span> commercial_portrait <span class="tok-flag">--reference</span> D:/Ref/tone.jpg <span class="tok-flag">--protect-skin</span></pre>
+            </div>
+
+            <!-- Panel 3: MCP Config -->
+            <div class="console-panel" id="panel-mcp" role="tabpanel">
+              <p class="console-note">在 Claude Desktop、Cursor 或 Antigravity 中配置 <code style="font-family:var(--font-mono);color:var(--accent-bright)">mcpServers</code>，直接通过自然语言驱动选片与修图：</p>
+              <pre class="code-block" id="code-mcp">{
+  "mcpServers": {
+    "portrait-craft": {
+      "command": "uv",
+      "args": [
+        "--directory", "D:/portrait-craft/backend",
+        "run", "portrait-craft", "mcp",
+        "--read-root", "D:/Photos",
+        "--write-root", "D:/Exports"
+      ]
+    }
+  }
+}</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 3 — DOWNLOAD CENTER (下载功能)
+         ==================================================================== -->
+    <section class="section" id="download">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">DOWNLOAD</span>
+          <h2 class="section-title">获取 Portrait Craft</h2>
+          <p class="section-desc">
+            独立离线安装包已内置后端推理引擎、LibRaw RAW 解码器与 MediaPipe 人像模型，安装即可运行并支持应用内自动检查 GitHub Release 新版本。
+          </p>
+        </div>
+
+        <div class="download-grid">
+          <!-- Primary Windows Installer Card -->
+          <article class="glass-panel download-card reveal">
+            <div class="download-card-top">
+              <span class="platform-label">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M3 5.548 10.355 4.5v7.07H3V5.548Zm8.268-1.182L21 3v8.57h-9.732V4.366ZM3 12.43h7.355v7.07L3 18.452V12.43Zm8.268 0H21V21l-9.732-1.366V12.43Z" />
+                </svg>
+                <span>Windows 10 / 11 (x64)</span>
+              </span>
+              <span class="release-pill" id="dl-version-pill">v0.1.0 · 独立离线版</span>
+            </div>
+
+            <h3>Windows 桌面端安装包</h3>
+            <p id="dl-release-summary">
+              零 Python / Node 环境依赖，完整打包 Tauri 2 原生客户端与本地 AI 推理引擎（<code style="font-family:var(--font-mono);color:var(--ink-primary)">portrait-craft-backend.exe</code>），并内置 4 小时节流自动更新检查。
+            </p>
+
+            <div class="download-actions">
+              <a
+                href="https://github.com/chenhaolove89/portrait-craft/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn--primary"
+                id="dl-btn-msi"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+                <span id="dl-btn-msi-text">下载 .msi 安装包</span>
+              </a>
+
+              <a
+                href="https://github.com/chenhaolove89/portrait-craft/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn--glass"
+                id="dl-btn-exe"
+              >
+                <span id="dl-btn-exe-text">下载 -setup.exe 向导</span>
+              </a>
+            </div>
+
+            <div class="download-meta">
+              <span id="dl-date-info">发布通道：GitHub Releases</span>
+              <a
+                href="https://github.com/chenhaolove89/portrait-craft/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+                id="dl-sha-link"
+              >查看 SHA256SUMS.txt 与全部版本</a>
+            </div>
+          </article>
+
+          <!-- Secondary Developer / Source Card -->
+          <article class="glass-panel download-card reveal">
+            <div class="download-card-top">
+              <span class="platform-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="16 18 22 12 16 6" />
+                  <polyline points="8 6 2 12 8 18" />
+                </svg>
+                <span>源码运行 & 本地打包</span>
+              </span>
+            </div>
+
+            <h3>开发者与多平台构建</h3>
+            <ul class="spec-list">
+              <li><span>开源协议</span><strong>Apache License 2.0</strong></li>
+              <li><span>运行环境</span><strong>Python 3.12 · Node 20+ · Rust</strong></li>
+              <li><span>可选增强</span><strong>PhotoCraft PSD / darktable XMP</strong></li>
+              <li><span>本地打包脚本</span><strong>build_offline_installer.ps1</strong></li>
+            </ul>
+
+            <div class="download-actions" style="margin-bottom:0;margin-top:auto;">
+              <a
+                href="https://github.com/chenhaolove89/portrait-craft"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn--glass"
+                id="dl-btn-source"
+              >获取源码仓库</a>
+              <a
+                href="https://github.com/chenhaolove89/portrait-craft/blob/main/docs/architecture-and-usage.md"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn--glass"
+                id="dl-btn-docs"
+              >架构与完整文档</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         SECTION 4 — VERSION CHANGELOG (版本更新记录)
+         ==================================================================== -->
+    <section class="section" id="changelog">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="eyebrow">CHANGELOG</span>
+          <h2 class="section-title">版本更新记录</h2>
+          <p class="section-desc">
+            记录 Portrait Craft 的每一次架构演进与算法迭代。发布新 Tag 时会自动与 GitHub Releases 同步最新动态。
+          </p>
+        </div>
+
+        <div class="changelog-toolbar reveal">
+          <div class="filter-group" role="group" aria-label="按类别筛选更新记录">
+            <button type="button" class="filter-btn is-active" data-filter="all" id="filter-all">全部记录</button>
+            <button type="button" class="filter-btn" data-filter="release" id="filter-release">版本发布</button>
+            <button type="button" class="filter-btn" data-filter="retouch" id="filter-retouch">精修引擎</button>
+            <button type="button" class="filter-btn" data-filter="darkroom" id="filter-darkroom">暗房与交付</button>
+          </div>
+          <span class="changelog-sync-status" id="changelog-sync-status">已加载本地里程碑 · 正在检测 GitHub Releases…</span>
+        </div>
+
+        <div class="timeline" id="changelog-timeline">
+          <!-- Milestone 1: v0.1.0 -->
+          <article class="glass-panel release-entry release-entry--latest reveal" data-category="release">
+            <div class="release-head">
+              <span class="release-version">v0.1.0</span>
+              <span class="release-tag release-tag--highlight">最新里程碑</span>
+              <span class="release-tag">离线安装包 & 自动更新</span>
+              <time class="release-date" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <h3 class="release-title">独立离线桌面安装包、自动更新检查与自动化发版流水线</h3>
+            <ul class="release-notes">
+              <li>新增 Windows 独立离线安装包（<code style="font-family:var(--font-mono)">.msi</code> / <code style="font-family:var(--font-mono)">-setup.exe</code>），打包冻结版 Python 推理引擎与内置 RAW / MediaPipe 模型，实现零依赖开箱即用。</li>
+              <li>新增应用内 GitHub Release 自动更新检查器（支持顶部状态栏一键检查、忽略指定版本与启动 4 小时节流）。</li>
+              <li>上线 <code style="font-family:var(--font-mono)">.github/workflows/release.yml</code> 自动化发布工作流，推送版本 Tag 自动构建、自检并生成 <code style="font-family:var(--font-mono)">SHA256SUMS.txt</code>。</li>
+            </ul>
+          </article>
+
+          <!-- Milestone 2: Route C -->
+          <article class="glass-panel release-entry reveal" data-category="darkroom">
+            <div class="release-head">
+              <span class="release-version">Route C</span>
+              <span class="release-tag">暗房与交付</span>
+              <time class="release-date" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <h3 class="release-title">专业证件照智能排版、WebGL2 60fps 实时暗房与宽色域交付</h3>
+            <ul class="release-notes">
+              <li>新增专业证件照套件：8 种国标/签证/职业照 300 DPI 规格、瞳孔智能对齐构图、一键纯色换底与 6 寸/5 寸自动最大排版（附带外部裁切线）。</li>
+              <li>上线 WebGL2 GLSL ES 3.00 实时暗房预览，拖动滑块实现 60fps 零延迟反馈，松手自动切换 16-bit 后端精算。</li>
+              <li>支持 16-bit Display P3 / AdobeRGB 宽色域导出、EXIF 完整保留、可编辑分层 PSD 与 SQLite 任务断点重试。</li>
+            </ul>
+          </article>
+
+          <!-- Milestone 3: Route B -->
+          <article class="glass-panel release-entry reveal" data-category="retouch">
+            <div class="release-head">
+              <span class="release-version">Route B</span>
+              <span class="release-tag">精修引擎</span>
+              <time class="release-date" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <h3 class="release-title">商业级美体增高、3D 偏航对称微调与三路瑕疵独立控制</h3>
+            <ul class="release-notes">
+              <li>新增背景锁定美体与分段全身增高（小腿 48% / 大腿 34% / 腰部 18%，头部 0% 拉伸），支持天鹅颈、瘦斜方肌与肩部平衡。</li>
+              <li>新增 3D 偏航角补偿的面部对称微调（眼型大小、眉高平衡、头部倾斜矫正）以及口腔细节修饰（牙缝填补、露龈笑收敛）。</li>
+              <li>实现痘印 / 雀斑 / 原生痣三路独立控制，同步新增 AI 眼镜反光消除、双下巴颈纹修饰、发缝填充与棚拍背景去污染替换。</li>
+            </ul>
+          </article>
+
+          <!-- Milestone 4: Route A -->
+          <article class="glass-panel release-entry reveal" data-category="darkroom">
+            <div class="release-head">
+              <span class="release-version">Route A</span>
+              <span class="release-tag">暗房与交付</span>
+              <time class="release-date" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <h3 class="release-title">内置 LibRaw 线性 RAW 解码、AI Auto-Pilot 与 3D 语义 LUT 仿色</h3>
+            <ul class="release-notes">
+              <li>内置 <code style="font-family:var(--font-mono)">rawpy</code>（LibRaw）16-bit 线性 ProPhoto 解码与高光肩部柔化，不再强依赖外部 darktable 即可直读主流相机 RAW。</li>
+              <li>新增 AI Auto-Pilot 场景诊断（逆光 / 过曝 / 欠曝 / 暖室 / 冷影），自动给出肤色锚定白平衡与推荐预设。</li>
+              <li>推出 3D 语义 LUT 仿色引擎，内置肤色椭球保护，并支持导出标准 <code style="font-family:var(--font-mono)">.cube</code> LUT 文件。</li>
+            </ul>
+          </article>
+
+          <!-- Milestone 5: Retouch R1-R4 & Performance -->
+          <article class="glass-panel release-entry reveal" data-category="retouch">
+            <div class="release-head">
+              <span class="release-version">Retouch R1–R4</span>
+              <span class="release-tag">精修引擎</span>
+              <time class="release-date" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <h3 class="release-title">光学 4 层眼神光、肌理感知锐化与 1.8x 无损提速</h3>
+            <ul class="release-notes">
+              <li>重构人像光学细节：新增 4 层光学眼神光模板（自然/月牙/八角箱/环形灯/窗光/双点）、478 点巩膜去红血丝与鼻尖油光抑制。</li>
+              <li>采用原生 float32 延迟形变管线，实现 1.7x–1.8x 无损性能加速并大幅降低 24MP 高像素内存峰值。</li>
+              <li>强化 3/4 侧脸轮廓与五官边缘屏蔽，优化逆光多人合影亮度协同收敛。</li>
+            </ul>
+          </article>
+
+          <!-- Milestone 6: Darkroom P1-P2 & AI Engine v4.2 -->
+          <article class="glass-panel release-entry reveal" data-category="darkroom">
+            <div class="release-head">
+              <span class="release-version">Darkroom P1–P2</span>
+              <span class="release-tag">暗房与交付</span>
+              <time class="release-date" datetime="2026-12-08">2026-12-08</time>
+            </div>
+            <h3 class="release-title">手工高低频分离双层画笔、职业暗房包与重型本地 AI 引擎</h3>
+            <ul class="release-notes">
+              <li>推出手工高低频分离（Frequency Separation）双层画笔模式，支持后期师在高频纹理层与低频光影层分别精修。</li>
+              <li>内置三色轮调色分级、相机三原色校准、镜头畸变/去紫边、复合范围蒙版、剪裁警示、Lab 读数与虚拟副本。</li>
+              <li>集成重型本地 ONNX 模型中心（支持官方源与国内 hf-mirror 镜像自动回退与 SHA-256 校验）。</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Minimal Dark Glass Footer -->
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-inner">
+        <div class="footer-left">
+          <div class="brand">
+            <span class="brand-mark">
+              <img src="./assets/favicon.png" alt="Portrait Craft" width="18" height="18" />
+            </span>
+            <span class="brand-name">Portrait Craft</span>
+          </div>
+          <p class="footer-copy">Apache License 2.0 · 纯本地离线商业人像精修工作站</p>
+        </div>
+
+        <div class="footer-links">
+          <a href="https://github.com/chenhaolove89/portrait-craft" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+          <a href="https://github.com/chenhaolove89/portrait-craft/releases" target="_blank" rel="noopener noreferrer">Releases 下载</a>
+          <a href="https://github.com/chenhaolove89/portrait-craft/blob/main/docs/architecture-and-usage.md" target="_blank" rel="noopener noreferrer">架构文档</a>
+          <a href="https://github.com/chenhaolove89/portrait-craft/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">开源协议</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
