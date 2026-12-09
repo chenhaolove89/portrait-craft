@@ -5,6 +5,7 @@ import type { DarkroomGpuDelta, WebglDarkroomRenderer } from "../services/webglD
 
 export interface WebglDarkroomCanvasProps {
   baseSrc: string | null;
+  semanticMaskSrc?: string | null;
   delta: DarkroomGpuDelta | null;
   uvRect?: [number, number, number, number];
   className?: string;
@@ -14,6 +15,7 @@ export interface WebglDarkroomCanvasProps {
 
 export function WebglDarkroomCanvas({
   baseSrc,
+  semanticMaskSrc = null,
   delta,
   uvRect,
   className = "viewer-photo viewer-webgl-layer",
@@ -24,6 +26,7 @@ export function WebglDarkroomCanvas({
   const rendererRef = useRef<WebglDarkroomRenderer | null>(null);
   const [supported, setSupported] = useState<boolean>(true);
   const [readySrc, setReadySrc] = useState<string | null>(null);
+  const [readyMaskSrc, setReadyMaskSrc] = useState<string | null>(null);
   const uv0 = uvRect?.[0] ?? 0;
   const uv1 = uvRect?.[1] ?? 0;
   const uv2 = uvRect?.[2] ?? 1;
@@ -80,7 +83,36 @@ export function WebglDarkroomCanvas({
     };
   }, [baseSrc, supported]);
 
-  const active = Boolean(supported && delta !== null && baseSrc && readySrc === baseSrc);
+  useEffect(() => {
+    if (!supported || !semanticMaskSrc) {
+      rendererRef.current?.uploadSemanticMask(null);
+      setReadyMaskSrc(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled || !rendererRef.current) return;
+      if ((img.naturalWidth || img.width) > 0) {
+        rendererRef.current.uploadSemanticMask(img);
+        setReadyMaskSrc(semanticMaskSrc);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        rendererRef.current?.uploadSemanticMask(null);
+        setReadyMaskSrc(null);
+      }
+    };
+    img.src = semanticMaskSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [semanticMaskSrc, supported]);
+
+  const maskSatisfied = !delta?.needsSemanticMask || Boolean(semanticMaskSrc && readyMaskSrc === semanticMaskSrc);
+  const active = Boolean(supported && delta !== null && baseSrc && readySrc === baseSrc && maskSatisfied);
 
   useEffect(() => {
     onActiveChange?.(active);

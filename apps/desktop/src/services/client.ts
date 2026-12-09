@@ -21,8 +21,10 @@ import type {
   IdPhotoExportFormat,
   IdPhotoExportResult,
   IdPhotoSpecsCatalog,
+  LensProfileMatch,
   LutAsset,
   PhotoCullAnalysis,
+  PhotoExifSummary,
   PresetConfig,
   PresetThumbnailsResponse,
   PreviewCropRect,
@@ -769,6 +771,18 @@ export function precomputeEditMaps(inputPath: string): Promise<PrecomputeRespons
     method: "POST",
     body: JSON.stringify({ input_path: inputPath }),
   });
+}
+
+export function fetchAutoLensProfile(
+  inputPath: string,
+): Promise<{ exif: PhotoExifSummary; profile: LensProfileMatch }> {
+  return requestJson<{ exif: PhotoExifSummary; profile: LensProfileMatch }>(
+    "/api/edit/lens-profile",
+    {
+      method: "POST",
+      body: JSON.stringify({ input_path: inputPath }),
+    },
+  );
 }
 
 export function fetchIdPhotoSpecs(): Promise<IdPhotoSpecsCatalog> {

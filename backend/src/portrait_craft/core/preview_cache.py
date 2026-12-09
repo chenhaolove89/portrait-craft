@@ -5,15 +5,19 @@ from __future__ import annotations
 import contextlib
 import inspect
 import math
+from base64 import b64encode
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from io import BytesIO
 from typing import Any
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from portrait_craft.core.edit_settings import FreqSepSoloView
+from portrait_craft.core.edit_settings import Framing, FreqSepSoloView
+from portrait_craft.core.framing import Frame
 from portrait_craft.core.models import (
     FaceDetectionSummary,
     FaceDiagnostic,
@@ -65,6 +69,7 @@ class PreviewRender:
     clothing_mask: Image.Image | None = None
     portrait_mask: Image.Image | None = None
     local_mask: Image.Image | None = None
+    semantic_mask: str | None = None
 
 
 @dataclass(slots=True)
@@ -94,6 +99,8 @@ class _PreviewCacheEntry:
     stage1_layers: list[LayerPlan] | None = None
     stage1_geom_outputs: dict[str, Any] | None = None
     stage1_pre_restored: bool = False
+    semantic_pack_rgb: Image.Image | None = None
+    semantic_pack_geometry_key: tuple[Any, ...] | None = None
 
 
 @dataclass(slots=True)
@@ -401,6 +408,81 @@ def build_session_identities_response(
         for c in clustered.clusters
     ]
     return {"photos": photos_payload, "clusters": clusters_payload}
+
+
+def build_packed_semantic_mask_b64(
+    entry: _PreviewCacheEntry,
+    framing: Framing,
+    subject_masker: Any,
+    clothing_segmenter: Any,
+    geometry_key: tuple[Any, ...],
+    *,
+    max_edge: int = 320,
+) -> str | None:
+    """Build a compact ~10KB packed RGB PNG mask (R=Subject, G=Clothing, B=Skin) aligned with framing."""
+    try:
+        if entry.semantic_pack_rgb is None or entry.semantic_pack_geometry_key != geometry_key:
+            vw, vh = entry.view.size
+            scale = min(1.0, float(max_edge) / float(max(1, vw, vh)))
+            sw = max(8, int(round(vw * scale)))
+            sh = max(8, int(round(vh * scale)))
+            small_u8 = cv2.resize(
+                np.asarray(entry.view, dtype=np.uint8),
+                (sw, sh),
+                interpolation=cv2.INTER_AREA,
+            )
+
+            # R channel: Subject matte (reuse cached matte when available)
+            if entry.subject_matte is not None and entry.subject_geometry_key == geometry_key:
+                subj = cv2.resize(
+                    np.clip(entry.subject_matte, 0.0, 1.0).astype(np.float32),
+                    (sw, sh),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                subj = np.clip(subject_masker.matte(small_u8), 0.0, 1.0).astype(np.float32)
+
+            # G channel: Clothing matte (reuse cached or fast-extract if model available)
+            if entry.clothing_matte is not None and entry.clothing_geometry_key == geometry_key:
+                cloth = cv2.resize(
+                    np.clip(entry.clothing_matte.clothing, 0.0, 1.0).astype(np.float32),
+                    (sw, sh),
+                    interpolation=cv2.INTER_AREA,
+                )
+            elif getattr(clothing_segmenter, "available", False):
+                cloth = np.clip(clothing_segmenter.matte(small_u8).clothing, 0.0, 1.0).astype(np.float32)
+            else:
+                cloth = np.zeros((sh, sw), dtype=np.float32)
+
+            # B channel: Merged face skin mask
+            if entry.analyzed_faces:
+                merged_skin = np.maximum.reduce([face.skin_mask for face in entry.analyzed_faces])
+                skin = (
+                    cv2.resize(merged_skin, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+                    / 255.0
+                )
+            else:
+                skin = np.zeros((sh, sw), dtype=np.float32)
+
+            packed = np.stack(
+                [
+                    np.rint(np.clip(subj, 0.0, 1.0) * 255.0).astype(np.uint8),
+                    np.rint(np.clip(cloth, 0.0, 1.0) * 255.0).astype(np.uint8),
+                    np.rint(np.clip(skin, 0.0, 1.0) * 255.0).astype(np.uint8),
+                ],
+                axis=-1,
+            )
+            entry.semantic_pack_rgb = Image.fromarray(packed, mode="RGB")
+            entry.semantic_pack_geometry_key = geometry_key
+
+        small_frame = Frame.create(entry.semantic_pack_rgb.size, framing)
+        aligned = small_frame.apply(entry.semantic_pack_rgb)
+        buf = BytesIO()
+        aligned.save(buf, format="PNG", optimize=True)
+        return f"data:image/png;base64,{b64encode(buf.getvalue()).decode('ascii')}"
+    except Exception:
+        return None
+
 
 
 

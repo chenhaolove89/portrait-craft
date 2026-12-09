@@ -9,6 +9,7 @@ import type {
   ToneCurve,
   WorkbenchRecipe,
 } from "../types/api";
+import { kelvinToRelativeTemp } from "./kelvinScale";
 import { defaultCameraCalibration, defaultColorGrading, normalizeRecipe } from "./recipes";
 
 export interface ParsedXmpPreset {
@@ -144,16 +145,6 @@ function readNum(scalars: Record<string, string>, key: string): number | null {
   if (raw === undefined) return null;
   const parsed = Number(raw);
   return Number.isFinite(parsed) ? parsed : null;
-}
-
-function kelvinToRelativeTemp(kelvin: number): number {
-  const k = clamp(kelvin, 2000, 50000);
-  // Mired logarithmic scale anchored at 5500K daylight so 9500K ≈ +0.85 and 3500K ≈ -0.65.
-  const miredRef = 1 / 5500;
-  const miredWarm = 1 / 9500;
-  const miredCur = 1 / k;
-  const norm = (miredRef - miredCur) / (miredRef - miredWarm);
-  return round4(clamp(norm * 0.85, -0.85, 0.85));
 }
 
 export function isLikelyXmpPreset(text: string, filename = ""): boolean {

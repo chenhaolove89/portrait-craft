@@ -1559,6 +1559,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                 />
               }
               histogram={activeFitPreview?.histogram ?? activePreview?.histogram}
+              histogramRgb={activeFitPreview?.histogram_rgb ?? activePreview?.histogram_rgb ?? null}
+              exif={activeFitPreview?.exif ?? activePreview?.exif ?? null}
+              autoLensProfile={activeFitPreview?.auto_lens_profile ?? activePreview?.auto_lens_profile ?? null}
               previewImage={activeFitPreview?.after ?? activePreview?.after}
               faceRegions={faceRegions}
               faceDiagnostics={faceDiagnostics}

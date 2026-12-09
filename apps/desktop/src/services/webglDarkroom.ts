@@ -1,13 +1,62 @@
-import type { ColorAdjustments, ToneCurve, WorkbenchRecipe } from "../types/api";
+import type {
+  ColorAdjustments,
+  ColorGradingSettings,
+  Hue,
+  ToneCurve,
+  WorkbenchRecipe,
+} from "../types/api";
+import { defaultColorGrading } from "./recipes";
 
 const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
 const LUT_SIZE = 256;
+const LUT_ROWS = 4; // Row 0=global, 1=subject, 2=background, 3=clothing
 const FLOAT_EPS = 1e-4;
 const VIGNETTE_EPS = 0.05;
 
+const HUE_ORDER: readonly Hue[] = [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "aqua",
+  "blue",
+  "purple",
+  "magenta",
+];
+
+interface ScopeGpuParams {
+  dTemp: number;
+  dTint: number;
+  oldVibrance: number;
+  oldSaturation: number;
+  newVibrance: number;
+  newSaturation: number;
+  hasToneDelta: boolean;
+  hasChannelCurveDelta: boolean;
+  hasWbDelta: boolean;
+  hasSatDelta: boolean;
+  hasHslDelta: boolean;
+  /** 8 x vec4: [dHueDeg, dSat, dLight, satLimit] */
+  hslDeltaVec4: Float32Array;
+  toneLut: Uint8Array | null;
+  redLut: Uint8Array | null;
+  greenLut: Uint8Array | null;
+  blueLut: Uint8Array | null;
+}
+
+export interface ColorGradingGpuPack {
+  shadows: [number, number, number];
+  midtones: [number, number, number];
+  highlights: [number, number, number];
+  blending: number;
+  balance: number;
+}
+
 export interface DarkroomGpuDelta {
-  /** 256x1 RGBA8 LUT texture: R=Lab L* tone, G=Red curve, B=Green curve, A=Blue curve. */
+  /** 256x1 RGBA8 view of Row 0 (Global LUT) kept for backward compatibility. */
   lutRgba256: Uint8Array;
+  /** 256x4 RGBA8 LUT texture: Row 0=Global, 1=Subject, 2=Background, 3=Clothing. */
+  lutRgba256x4: Uint8Array;
   dExposure: number;
   dTemp: number;
   dTint: number;
@@ -19,16 +68,48 @@ export interface DarkroomGpuDelta {
   oldVignette: [number, number, number];
   /** [amount(-1..1), midpoint(0..1), feather(0..1)] */
   newVignette: [number, number, number];
+  /** Global 8-band HSL delta: 8 x [dHueDeg, dSat, dLight, satLimit] */
+  globalHslDelta: Float32Array;
+  /** Active semantic scope 8-band HSL delta (0=none, 1=subject, 2=background, 3=clothing) */
+  scopeHslChannel: number;
+  scopeHslDelta: Float32Array;
+  oldGrading: ColorGradingGpuPack;
+  newGrading: ColorGradingGpuPack;
+  subjectParams: {
+    dTemp: number;
+    dTint: number;
+    sat: [number, number, number, number];
+    flags: [number, number, number, number]; // tone, wb, sat, chCurve
+  };
+  backgroundParams: {
+    dTemp: number;
+    dTint: number;
+    sat: [number, number, number, number];
+    flags: [number, number, number, number];
+  };
+  clothingParams: {
+    dTemp: number;
+    dTint: number;
+    sat: [number, number, number, number];
+    flags: [number, number, number, number];
+  };
   hasToneDelta: boolean;
   hasChannelCurveDelta: boolean;
   hasWbDelta: boolean;
   hasSatDelta: boolean;
   hasVignetteDelta: boolean;
+  hasHslDelta: boolean;
+  hasColorGradingDelta: boolean;
+  hasSubjectDelta: boolean;
+  hasBackgroundDelta: boolean;
+  hasClothingDelta: boolean;
+  needsSemanticMask: boolean;
 }
 
 export interface WebglDarkroomRenderer {
   readonly supported: boolean;
   uploadBaseImage(source: TexImageSource, width: number, height: number): void;
+  uploadSemanticMask(source: TexImageSource | null): void;
   render(delta: DarkroomGpuDelta, uvRect?: [number, number, number, number]): void;
   dispose(): void;
 }
@@ -200,25 +281,87 @@ export function buildInverseCompositionLut256(
   return out;
 }
 
+function srgbToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
 /**
- * Compute GPU shader delta between the live `current` recipe and the recipe baked into
- * the most recently returned backend preview frame (`rendered`).
- * Returns `null` when the frame already matches or when non-darkroom geometry/preset changed.
+ * Exact match for backend `pro_color._hue_to_lab_direction`:
+ * HSV(hueDeg, 1.0, 0.82) -> sRGB -> CIE Lab unit (a*, b*) vector.
  */
-export function computeDarkroomGpuDelta(
-  current: WorkbenchRecipe,
-  rendered: WorkbenchRecipe | null | undefined,
-  options?: { disabled?: boolean },
-): DarkroomGpuDelta | null {
-  if (!rendered || options?.disabled) return null;
-  if (current.preset !== rendered.preset) return null;
-  if (JSON.stringify(current.adjustments.framing) !== JSON.stringify(rendered.adjustments.framing)) {
-    return null;
+function hueToLabDirection(hueDeg: number): [number, number] {
+  const h = ((hueDeg % 360) + 360) % 360;
+  const v = 0.82;
+  const c = v;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) [r, g, b] = [c, x, 0];
+  else if (h < 120) [r, g, b] = [x, c, 0];
+  else if (h < 180) [r, g, b] = [0, c, x];
+  else if (h < 240) [r, g, b] = [0, x, c];
+  else if (h < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+
+  const lr = srgbToLinear(r);
+  const lg = srgbToLinear(g);
+  const lb = srgbToLinear(b);
+  const X = (0.4124564 * lr + 0.3575761 * lg + 0.1804375 * lb) / 0.95047;
+  const Y = 0.2126729 * lr + 0.7151522 * lg + 0.072175 * lb;
+  const Z = (0.0193339 * lr + 0.119192 * lg + 0.9503041 * lb) / 1.08883;
+
+  const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
+  const fx = f(X);
+  const fy = f(Y);
+  const fz = f(Z);
+  const a = 500 * (fx - fy);
+  const bb = 200 * (fy - fz);
+  const norm = Math.hypot(a, bb);
+  if (norm < 1e-6) {
+    const rad = (hueDeg * Math.PI) / 180;
+    return [Math.cos(rad), Math.sin(rad)];
   }
+  return [a / norm, bb / norm];
+}
 
-  const cur = current.adjustments.color;
-  const old = rendered.adjustments.color;
+function packColorGrading(settings: ColorGradingSettings | undefined): ColorGradingGpuPack {
+  const cg = settings ?? defaultColorGrading();
+  const packWheel = (w: { hue: number; saturation: number; luminance: number }): [number, number, number] => {
+    const [da, db] = hueToLabDirection(w.hue);
+    const satScale = (w.saturation / 100) * 26.0;
+    const dl = (w.luminance / 100) * 18.0;
+    return [dl, da * satScale, db * satScale];
+  };
+  return {
+    shadows: packWheel(cg.shadows),
+    midtones: packWheel(cg.midtones),
+    highlights: packWheel(cg.highlights),
+    blending: cg.blending,
+    balance: cg.balance,
+  };
+}
 
+function colorGradingEqual(a: ColorGradingSettings | undefined, b: ColorGradingSettings | undefined): boolean {
+  const ca = a ?? defaultColorGrading();
+  const cb = b ?? defaultColorGrading();
+  const wheelEq = (
+    w1: { hue: number; saturation: number; luminance: number },
+    w2: { hue: number; saturation: number; luminance: number },
+  ) =>
+    Math.abs(w1.hue - w2.hue) <= 0.05 &&
+    Math.abs(w1.saturation - w2.saturation) <= 0.05 &&
+    Math.abs(w1.luminance - w2.luminance) <= 0.05;
+  return (
+    wheelEq(ca.shadows, cb.shadows) &&
+    wheelEq(ca.midtones, cb.midtones) &&
+    wheelEq(ca.highlights, cb.highlights) &&
+    Math.abs(ca.blending - cb.blending) <= 0.05 &&
+    Math.abs(ca.balance - cb.balance) <= 0.05
+  );
+}
+
+function computeScopeParams(cur: ColorAdjustments, old: ColorAdjustments): ScopeGpuParams {
   const hasToneDelta =
     Math.abs(cur.exposure - old.exposure) > FLOAT_EPS ||
     Math.abs(cur.contrast - old.contrast) > FLOAT_EPS ||
@@ -244,21 +387,28 @@ export function computeDarkroomGpuDelta(
     Math.abs(cur.vibrance - old.vibrance) > FLOAT_EPS ||
     Math.abs(cur.saturation - old.saturation) > FLOAT_EPS;
 
-  const curVigAmt = current.adjustments.vignette_amount ?? 0;
-  const oldVigAmt = rendered.adjustments.vignette_amount ?? 0;
-  const curVigMid = current.adjustments.vignette_midpoint ?? 50;
-  const oldVigMid = rendered.adjustments.vignette_midpoint ?? 50;
-  const curVigFea = current.adjustments.vignette_feather ?? 50;
-  const oldVigFea = rendered.adjustments.vignette_feather ?? 50;
-  const hasVignetteDelta =
-    Math.abs(curVigAmt - oldVigAmt) > VIGNETTE_EPS ||
-    (Math.abs(curVigAmt) > VIGNETTE_EPS && (
-      Math.abs(curVigMid - oldVigMid) > VIGNETTE_EPS ||
-      Math.abs(curVigFea - oldVigFea) > VIGNETTE_EPS
-    ));
-
-  if (!hasToneDelta && !hasChannelCurveDelta && !hasWbDelta && !hasSatDelta && !hasVignetteDelta) {
-    return null;
+  const hslDeltaVec4 = new Float32Array(HUE_ORDER.length * 4);
+  let hasHslDelta = false;
+  for (let i = 0; i < HUE_ORDER.length; i += 1) {
+    const key = HUE_ORDER[i];
+    const nb = cur.hsl?.[key];
+    const ob = old.hsl?.[key];
+    const dHue = (nb?.hue ?? 0) - (ob?.hue ?? 0);
+    const dSat = (nb?.saturation ?? 0) - (ob?.saturation ?? 0);
+    const dLight = (nb?.lightness ?? 0) - (ob?.lightness ?? 0);
+    const satLimit = nb?.saturation_limit ?? ob?.saturation_limit ?? 1;
+    if (
+      Math.abs(dHue) > FLOAT_EPS ||
+      Math.abs(dSat) > FLOAT_EPS ||
+      Math.abs(dLight) > FLOAT_EPS ||
+      (nb !== undefined && Math.abs((nb.saturation_limit ?? 1) - (ob?.saturation_limit ?? 1)) > FLOAT_EPS)
+    ) {
+      hasHslDelta = true;
+    }
+    hslDeltaVec4[i * 4] = dHue;
+    hslDeltaVec4[i * 4 + 1] = dSat;
+    hslDeltaVec4[i * 4 + 2] = dLight;
+    hslDeltaVec4[i * 4 + 3] = satLimit;
   }
 
   const dExposure = cur.exposure - old.exposure;
@@ -284,23 +434,154 @@ export function computeDarkroomGpuDelta(
       )
     : null;
 
-  const lutRgba256 = new Uint8Array(LUT_SIZE * 4);
-  for (let i = 0; i < LUT_SIZE; i += 1) {
-    lutRgba256[i * 4] = toneLut ? toneLut[i] : i;
-    lutRgba256[i * 4 + 1] = redLut ? redLut[i] : i;
-    lutRgba256[i * 4 + 2] = greenLut ? greenLut[i] : i;
-    lutRgba256[i * 4 + 3] = blueLut ? blueLut[i] : i;
-  }
-
   return {
-    lutRgba256,
-    dExposure,
     dTemp,
     dTint,
     oldVibrance: old.vibrance,
     oldSaturation: old.saturation,
     newVibrance: cur.vibrance,
     newSaturation: cur.saturation,
+    hasToneDelta,
+    hasChannelCurveDelta,
+    hasWbDelta,
+    hasSatDelta,
+    hasHslDelta,
+    hslDeltaVec4,
+    toneLut,
+    redLut,
+    greenLut,
+    blueLut,
+  };
+}
+
+function scopeHasAnyDelta(s: ScopeGpuParams): boolean {
+  return s.hasToneDelta || s.hasChannelCurveDelta || s.hasWbDelta || s.hasSatDelta || s.hasHslDelta;
+}
+
+function writeLutRow(dst: Uint8Array, row: number, s: ScopeGpuParams): void {
+  const rowOffset = row * LUT_SIZE * 4;
+  for (let i = 0; i < LUT_SIZE; i += 1) {
+    const idx = rowOffset + i * 4;
+    dst[idx] = s.toneLut ? s.toneLut[i] : i;
+    dst[idx + 1] = s.redLut ? s.redLut[i] : i;
+    dst[idx + 2] = s.greenLut ? s.greenLut[i] : i;
+    dst[idx + 3] = s.blueLut ? s.blueLut[i] : i;
+  }
+}
+
+function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe): boolean {
+  if (current.preset !== rendered.preset) return false;
+  if (JSON.stringify(current.strength_overrides) !== JSON.stringify(rendered.strength_overrides)) return false;
+  if (JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits)) return false;
+  if (JSON.stringify(current.color_match ?? null) !== JSON.stringify(rendered.color_match ?? null)) return false;
+
+  const ca = current.adjustments;
+  const ra = rendered.adjustments;
+  if (JSON.stringify(ca.framing) !== JSON.stringify(ra.framing)) return false;
+  if (JSON.stringify(ca.camera_calibration ?? null) !== JSON.stringify(ra.camera_calibration ?? null)) return false;
+  if (JSON.stringify(ca.defringe ?? null) !== JSON.stringify(ra.defringe ?? null)) return false;
+  if (JSON.stringify(ca.backdrop ?? null) !== JSON.stringify(ra.backdrop ?? null)) return false;
+  if (Math.abs((ca.background_blur ?? 0) - (ra.background_blur ?? 0)) > FLOAT_EPS) return false;
+  if ((ca.background_blur_mode ?? "depth_3d") !== (ra.background_blur_mode ?? "depth_3d")) return false;
+  if (Math.abs((ca.depth_focal_plane ?? 0.78) - (ra.depth_focal_plane ?? 0.78)) > FLOAT_EPS) return false;
+  if ((ca.depth_auto_focus ?? true) !== (ra.depth_auto_focus ?? true)) return false;
+  if (Math.abs((ca.depth_aperture ?? 0.65) - (ra.depth_aperture ?? 0.65)) > FLOAT_EPS) return false;
+  if (JSON.stringify(ca.lut ?? null) !== JSON.stringify(ra.lut ?? null)) return false;
+  if (JSON.stringify(ca.detail) !== JSON.stringify(ra.detail)) return false;
+  if (JSON.stringify(ca.relight ?? null) !== JSON.stringify(ra.relight ?? null)) return false;
+  if (JSON.stringify(ca.restore ?? null) !== JSON.stringify(ra.restore ?? null)) return false;
+  if (Math.abs((ca.dehaze ?? 0) - (ra.dehaze ?? 0)) > FLOAT_EPS) return false;
+  if (JSON.stringify(ca.facial_details) !== JSON.stringify(ra.facial_details)) return false;
+  if (JSON.stringify(ca.local_adjustments) !== JSON.stringify(ra.local_adjustments)) return false;
+  if (JSON.stringify(ca.repairs) !== JSON.stringify(ra.repairs)) return false;
+  if (JSON.stringify(ca.mask_corrections) !== JSON.stringify(ra.mask_corrections)) return false;
+  if (JSON.stringify(ca.dodge_burn_strokes ?? []) !== JSON.stringify(ra.dodge_burn_strokes ?? [])) return false;
+  if (JSON.stringify(ca.frequency_separation ?? null) !== JSON.stringify(ra.frequency_separation ?? null)) return false;
+  if (JSON.stringify(ca.liquify_strokes ?? []) !== JSON.stringify(ra.liquify_strokes ?? [])) return false;
+  if (JSON.stringify(ca.liquify_freeze_strokes ?? []) !== JSON.stringify(ra.liquify_freeze_strokes ?? [])) return false;
+  return true;
+}
+
+/**
+ * Compute GPU shader delta between the live `current` recipe and the recipe baked into
+ * the most recently returned backend preview frame (`rendered`).
+ * Supports Global tone/curves/WB/Sat/8-HSL, 3-way Color Grading, Vignette, and
+ * semantic-masked Subject / Background / Clothing real-time 60fps grading.
+ */
+export function computeDarkroomGpuDelta(
+  current: WorkbenchRecipe,
+  rendered: WorkbenchRecipe | null | undefined,
+  options?: { disabled?: boolean; hasSemanticMask?: boolean },
+): DarkroomGpuDelta | null {
+  if (!rendered || options?.disabled) return null;
+  if (!nonGpuFieldsMatch(current, rendered)) return null;
+
+  const globalScope = computeScopeParams(current.adjustments.color, rendered.adjustments.color);
+  const subjectScope = computeScopeParams(current.adjustments.subject, rendered.adjustments.subject);
+  const backgroundScope = computeScopeParams(current.adjustments.background, rendered.adjustments.background);
+  const clothingScope = computeScopeParams(current.adjustments.clothing, rendered.adjustments.clothing);
+
+  const hasSubjectDelta = scopeHasAnyDelta(subjectScope);
+  const hasBackgroundDelta = scopeHasAnyDelta(backgroundScope);
+  const hasClothingDelta = scopeHasAnyDelta(clothingScope);
+  const needsSemanticMask = hasSubjectDelta || hasBackgroundDelta || hasClothingDelta;
+
+  if (needsSemanticMask && !options?.hasSemanticMask) {
+    return null;
+  }
+
+  const hasColorGradingDelta = !colorGradingEqual(
+    current.adjustments.color_grading,
+    rendered.adjustments.color_grading,
+  );
+
+  const curVigAmt = current.adjustments.vignette_amount ?? 0;
+  const oldVigAmt = rendered.adjustments.vignette_amount ?? 0;
+  const curVigMid = current.adjustments.vignette_midpoint ?? 50;
+  const oldVigMid = rendered.adjustments.vignette_midpoint ?? 50;
+  const curVigFea = current.adjustments.vignette_feather ?? 50;
+  const oldVigFea = rendered.adjustments.vignette_feather ?? 50;
+  const hasVignetteDelta =
+    Math.abs(curVigAmt - oldVigAmt) > VIGNETTE_EPS ||
+    (Math.abs(curVigAmt) > VIGNETTE_EPS && (
+      Math.abs(curVigMid - oldVigMid) > VIGNETTE_EPS ||
+      Math.abs(curVigFea - oldVigFea) > VIGNETTE_EPS
+    ));
+
+  const hasAnyGlobal = scopeHasAnyDelta(globalScope);
+  if (!hasAnyGlobal && !hasColorGradingDelta && !hasVignetteDelta && !needsSemanticMask) {
+    return null;
+  }
+
+  const lutRgba256x4 = new Uint8Array(LUT_SIZE * LUT_ROWS * 4);
+  writeLutRow(lutRgba256x4, 0, globalScope);
+  writeLutRow(lutRgba256x4, 1, subjectScope);
+  writeLutRow(lutRgba256x4, 2, backgroundScope);
+  writeLutRow(lutRgba256x4, 3, clothingScope);
+
+  let scopeHslChannel = 0;
+  let scopeHslDelta: Float32Array = new Float32Array(HUE_ORDER.length * 4);
+  if (subjectScope.hasHslDelta) {
+    scopeHslChannel = 1;
+    scopeHslDelta = subjectScope.hslDeltaVec4;
+  } else if (backgroundScope.hasHslDelta) {
+    scopeHslChannel = 2;
+    scopeHslDelta = backgroundScope.hslDeltaVec4;
+  } else if (clothingScope.hasHslDelta) {
+    scopeHslChannel = 3;
+    scopeHslDelta = clothingScope.hslDeltaVec4;
+  }
+
+  return {
+    lutRgba256: lutRgba256x4.subarray(0, LUT_SIZE * 4),
+    lutRgba256x4,
+    dExposure: current.adjustments.color.exposure - rendered.adjustments.color.exposure,
+    dTemp: globalScope.dTemp,
+    dTint: globalScope.dTint,
+    oldVibrance: globalScope.oldVibrance,
+    oldSaturation: globalScope.oldSaturation,
+    newVibrance: globalScope.newVibrance,
+    newSaturation: globalScope.newSaturation,
     oldVignette: [
       Math.max(-1, Math.min(1, oldVigAmt / 100)),
       clamp01(oldVigMid / 100),
@@ -311,11 +592,70 @@ export function computeDarkroomGpuDelta(
       clamp01(curVigMid / 100),
       clamp01(curVigFea / 100),
     ],
-    hasToneDelta,
-    hasChannelCurveDelta,
-    hasWbDelta,
-    hasSatDelta,
+    globalHslDelta: globalScope.hslDeltaVec4,
+    scopeHslChannel,
+    scopeHslDelta,
+    oldGrading: packColorGrading(rendered.adjustments.color_grading),
+    newGrading: packColorGrading(current.adjustments.color_grading),
+    subjectParams: {
+      dTemp: subjectScope.dTemp,
+      dTint: subjectScope.dTint,
+      sat: [
+        subjectScope.oldVibrance,
+        subjectScope.oldSaturation,
+        subjectScope.newVibrance,
+        subjectScope.newSaturation,
+      ],
+      flags: [
+        subjectScope.hasToneDelta ? 1 : 0,
+        subjectScope.hasWbDelta ? 1 : 0,
+        subjectScope.hasSatDelta ? 1 : 0,
+        subjectScope.hasChannelCurveDelta ? 1 : 0,
+      ],
+    },
+    backgroundParams: {
+      dTemp: backgroundScope.dTemp,
+      dTint: backgroundScope.dTint,
+      sat: [
+        backgroundScope.oldVibrance,
+        backgroundScope.oldSaturation,
+        backgroundScope.newVibrance,
+        backgroundScope.newSaturation,
+      ],
+      flags: [
+        backgroundScope.hasToneDelta ? 1 : 0,
+        backgroundScope.hasWbDelta ? 1 : 0,
+        backgroundScope.hasSatDelta ? 1 : 0,
+        backgroundScope.hasChannelCurveDelta ? 1 : 0,
+      ],
+    },
+    clothingParams: {
+      dTemp: clothingScope.dTemp,
+      dTint: clothingScope.dTint,
+      sat: [
+        clothingScope.oldVibrance,
+        clothingScope.oldSaturation,
+        clothingScope.newVibrance,
+        clothingScope.newSaturation,
+      ],
+      flags: [
+        clothingScope.hasToneDelta ? 1 : 0,
+        clothingScope.hasWbDelta ? 1 : 0,
+        clothingScope.hasSatDelta ? 1 : 0,
+        clothingScope.hasChannelCurveDelta ? 1 : 0,
+      ],
+    },
+    hasToneDelta: globalScope.hasToneDelta,
+    hasChannelCurveDelta: globalScope.hasChannelCurveDelta,
+    hasWbDelta: globalScope.hasWbDelta,
+    hasSatDelta: globalScope.hasSatDelta,
     hasVignetteDelta,
+    hasHslDelta: globalScope.hasHslDelta || scopeHslChannel > 0,
+    hasColorGradingDelta,
+    hasSubjectDelta,
+    hasBackgroundDelta,
+    hasClothingDelta,
+    needsSemanticMask,
   };
 }
 
@@ -333,15 +673,40 @@ precision highp float;
 
 uniform sampler2D u_baseTex;
 uniform sampler2D u_lutTex;
+uniform sampler2D u_maskTex;
 uniform vec4 u_uvRect;
 uniform vec2 u_wbDelta;
 uniform vec4 u_satParams;
 uniform vec3 u_oldVig;
 uniform vec3 u_newVig;
-uniform vec4 u_flags;
+uniform vec4 u_flags;    // x=globalTone, y=globalWb, z=globalSat, w=vignette
+uniform vec4 u_flags2;   // x=globalHsl, y=colorGrading, z=subjBgActive, w=clothingActive
+uniform vec4 u_globalHsl[8];
+uniform float u_scopeHslChannel;
+uniform vec4 u_scopeHsl[8];
+uniform vec3 u_cgOldS;
+uniform vec3 u_cgOldM;
+uniform vec3 u_cgOldH;
+uniform vec2 u_cgOldBB;
+uniform vec3 u_cgNewS;
+uniform vec3 u_cgNewM;
+uniform vec3 u_cgNewH;
+uniform vec2 u_cgNewBB;
+uniform vec2 u_subjWb;
+uniform vec4 u_subjSat;
+uniform vec4 u_subjFlags;
+uniform vec2 u_bgWb;
+uniform vec4 u_bgSat;
+uniform vec4 u_bgFlags;
+uniform vec2 u_clothWb;
+uniform vec4 u_clothSat;
+uniform vec4 u_clothFlags;
 
 in vec2 v_uv;
 out vec4 fragColor;
+
+const float HUE_CENTERS[8] = float[8](0.0, 30.0, 59.0, 120.0, 180.0, 226.0, 276.0, 323.0);
+const float HUE_WIDTHS[8]  = float[8](31.0, 31.0, 35.0, 55.0, 39.0, 42.0, 37.0, 39.0);
 
 float srgbToLinearChannel(float c) {
   return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
@@ -437,6 +802,104 @@ float lutCoord(float v) {
   return (clamp(v, 0.0, 1.0) * 255.0 + 0.5) / 256.0;
 }
 
+vec3 evalColorGradingDelta(float lNorm, vec3 ws, vec3 wm, vec3 wh, vec2 bb) {
+  float blendN = clamp(bb.x / 100.0, 0.0, 1.0);
+  float balN = clamp(bb.y / 100.0, -1.0, 1.0);
+  float pivot = 0.50 - 0.24 * balN;
+  float halfWidth = 0.16 + 0.34 * blendN;
+
+  float shadowRaw = 1.0 - smoothstep(max(0.0, pivot - halfWidth), min(1.0, pivot + 0.25 * halfWidth), lNorm);
+  float highRaw = smoothstep(max(0.0, pivot - 0.25 * halfWidth), min(1.0, pivot + halfWidth), lNorm);
+  float sigmaMid = 0.16 + 0.22 * blendN;
+  float diffMid = (lNorm - pivot) / sigmaMid;
+  float midBell = exp(-0.5 * diffMid * diffMid);
+  float midRaw = clamp(1.0 - shadowRaw - highRaw, 0.0, 1.0) + (0.35 + 0.55 * blendN) * midBell;
+  float total = max(shadowRaw + midRaw + highRaw, 1e-6);
+
+  float wS = shadowRaw / total;
+  float wM = midRaw / total;
+  float wH = highRaw / total;
+
+  float chromaEnv = smoothstep(0.0, 0.06, lNorm) * (1.0 - 0.88 * smoothstep(0.93, 1.0, lNorm));
+  float lumaEnv = smoothstep(0.0, 0.07, lNorm) * (1.0 - smoothstep(0.92, 1.0, lNorm));
+
+  float dL = (wS * ws.x + wM * wm.x + wH * wh.x) * lumaEnv;
+  float dA = (wS * ws.y + wM * wm.y + wH * wh.y) * chromaEnv;
+  float dB = (wS * ws.z + wM * wm.z + wH * wh.z) * chromaEnv;
+  return vec3(dL, dA, dB);
+}
+
+vec3 applyHslBands(vec3 rgb, vec4 bands[8]) {
+  vec3 hls = rgbToHls(rgb);
+  float origHueDeg = hls.x * 360.0;
+  float origSat = hls.z;
+  float chroma = smoothstep(0.025, 0.18, origSat);
+  if (chroma <= 1e-5) return rgb;
+
+  float hueDeg = origHueDeg;
+  float l = hls.y;
+  float s = origSat;
+  for (int i = 0; i < 8; i++) {
+    vec4 band = bands[i];
+    if (abs(band.x) + abs(band.y) + abs(band.z) < 1e-4) continue;
+    float dist = abs(mod(origHueDeg - HUE_CENTERS[i] + 180.0, 360.0) - 180.0);
+    float inf = (1.0 - smoothstep(0.0, HUE_WIDTHS[i], dist)) * chroma;
+    if (band.w < 0.999) {
+      inf *= 1.0 - smoothstep(band.w - 0.15, band.w, origSat);
+    }
+    hueDeg += inf * band.x;
+    s += 0.65 * band.y * inf;
+    l += 0.32 * band.z * inf;
+  }
+  hls.x = mod(hueDeg, 360.0) / 360.0;
+  if (hls.x < 0.0) hls.x += 1.0;
+  hls.y = clamp(l, 0.0, 1.0);
+  hls.z = clamp(s, 0.0, 1.0);
+  return hlsToRgb(hls);
+}
+
+vec3 applyScopeTransform(
+  vec3 rgb,
+  float lutRowV,
+  vec2 wbDelta,
+  vec4 satParams,
+  vec4 scopeFlags, // tone, wb, sat, chCurve
+  bool useScopeHsl
+) {
+  if (scopeFlags.x > 0.5 || scopeFlags.y > 0.5) {
+    vec3 lab = srgbToLab(rgb);
+    if (scopeFlags.x > 0.5) {
+      float mappedL = texture(u_lutTex, vec2(lutCoord(lab.x / 100.0), lutRowV)).r;
+      lab.x = mappedL * 100.0;
+    }
+    if (scopeFlags.y > 0.5) {
+      float weight = smoothstep(2.0, 22.0, lab.x) * (1.0 - 0.50 * smoothstep(90.0, 100.0, lab.x));
+      lab.y += (10.0 * wbDelta.y + 2.5 * wbDelta.x) * weight;
+      lab.z += 20.0 * wbDelta.x * weight;
+    }
+    rgb = labToSrgb(lab);
+  }
+  if (useScopeHsl) {
+    rgb = applyHslBands(rgb, u_scopeHsl);
+  }
+  if (scopeFlags.z > 0.5) {
+    vec3 hls = rgbToHls(rgb);
+    float s = hls.z;
+    float fOld = max(0.15, 1.0 + satParams.y + 0.7 * satParams.x * (1.0 - s));
+    float fNew = max(0.0, 1.0 + satParams.w + 0.7 * satParams.z * (1.0 - s));
+    hls.z = clamp(s * (fNew / fOld), 0.0, 1.0);
+    rgb = hlsToRgb(hls);
+  }
+  if (scopeFlags.w > 0.5) {
+    rgb = vec3(
+      texture(u_lutTex, vec2(lutCoord(rgb.r), lutRowV)).g,
+      texture(u_lutTex, vec2(lutCoord(rgb.g), lutRowV)).b,
+      texture(u_lutTex, vec2(lutCoord(rgb.b), lutRowV)).a
+    );
+  }
+  return rgb;
+}
+
 float vignetteWeight(vec2 fullUv, float midpoint, float feather) {
   vec2 centered = (fullUv - 0.5) * 2.0;
   float dist = length(centered) / 1.41421356;
@@ -477,10 +940,16 @@ void main() {
     rgb = invertVignette(rgb, fullUv, u_oldVig);
   }
 
-  if (u_flags.x > 0.5 || u_flags.y > 0.5) {
+  // 1) Global Tone, WB & 3-way Color Grading in CIE Lab
+  if (u_flags.x > 0.5 || u_flags.y > 0.5 || u_flags2.y > 0.5) {
     vec3 lab = srgbToLab(rgb);
+    if (u_flags2.y > 0.5) {
+      float oldL = clamp(lab.x / 100.0, 0.0, 1.0);
+      lab -= evalColorGradingDelta(oldL, u_cgOldS, u_cgOldM, u_cgOldH, u_cgOldBB);
+      lab.x = clamp(lab.x, 0.0, 100.0);
+    }
     if (u_flags.x > 0.5) {
-      float mappedL = texture(u_lutTex, vec2(lutCoord(lab.x / 100.0), 0.5)).r;
+      float mappedL = texture(u_lutTex, vec2(lutCoord(lab.x / 100.0), 0.125)).r;
       lab.x = mappedL * 100.0;
     }
     if (u_flags.y > 0.5) {
@@ -488,9 +957,20 @@ void main() {
       lab.y += (10.0 * u_wbDelta.y + 2.5 * u_wbDelta.x) * weight;
       lab.z += 20.0 * u_wbDelta.x * weight;
     }
+    if (u_flags2.y > 0.5) {
+      float newL = clamp(lab.x / 100.0, 0.0, 1.0);
+      lab += evalColorGradingDelta(newL, u_cgNewS, u_cgNewM, u_cgNewH, u_cgNewBB);
+      lab.x = clamp(lab.x, 0.0, 100.0);
+      lab.y = clamp(lab.y, -127.0, 127.0);
+      lab.z = clamp(lab.z, -127.0, 127.0);
+    }
     rgb = labToSrgb(lab);
   }
 
+  // 2) Global 8-band HSL & Saturation/Vibrance
+  if (u_flags2.x > 0.5) {
+    rgb = applyHslBands(rgb, u_globalHsl);
+  }
   if (u_flags.z > 0.5) {
     vec3 hls = rgbToHls(rgb);
     float s = hls.z;
@@ -500,11 +980,30 @@ void main() {
     rgb = hlsToRgb(hls);
   }
 
+  // 3) Global RGB channel curves (Row 0)
   rgb = vec3(
-    texture(u_lutTex, vec2(lutCoord(rgb.r), 0.5)).g,
-    texture(u_lutTex, vec2(lutCoord(rgb.g), 0.5)).b,
-    texture(u_lutTex, vec2(lutCoord(rgb.b), 0.5)).a
+    texture(u_lutTex, vec2(lutCoord(rgb.r), 0.125)).g,
+    texture(u_lutTex, vec2(lutCoord(rgb.g), 0.125)).b,
+    texture(u_lutTex, vec2(lutCoord(rgb.b), 0.125)).a
   );
+
+  // 4) Semantic-masked Subject (R), Background (1-R), and Clothing (G) real-time grading
+  if (u_flags2.z > 0.5 || u_flags2.w > 0.5) {
+    vec3 sem = texture(u_maskTex, fullUv).rgb;
+    if (u_flags2.z > 0.5) {
+      float alpha = sem.r;
+      bool subjOn = (u_subjFlags.x + u_subjFlags.y + u_subjFlags.z + u_subjFlags.w > 0.5) || abs(u_scopeHslChannel - 1.0) < 0.2;
+      bool bgOn = (u_bgFlags.x + u_bgFlags.y + u_bgFlags.z + u_bgFlags.w > 0.5) || abs(u_scopeHslChannel - 2.0) < 0.2;
+      vec3 fg = subjOn ? applyScopeTransform(rgb, 0.375, u_subjWb, u_subjSat, u_subjFlags, abs(u_scopeHslChannel - 1.0) < 0.2) : rgb;
+      vec3 bg = bgOn ? applyScopeTransform(rgb, 0.625, u_bgWb, u_bgSat, u_bgFlags, abs(u_scopeHslChannel - 2.0) < 0.2) : rgb;
+      rgb = mix(bg, fg, alpha);
+    }
+    if (u_flags2.w > 0.5) {
+      float cMask = sem.g;
+      vec3 clothed = applyScopeTransform(rgb, 0.875, u_clothWb, u_clothSat, u_clothFlags, abs(u_scopeHslChannel - 3.0) < 0.2);
+      rgb = mix(rgb, clothed, cMask);
+    }
+  }
 
   if (u_flags.w > 0.5) {
     rgb = applyVignette(rgb, fullUv, u_newVig);
@@ -570,7 +1069,8 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   const vbo = gl.createBuffer();
   const baseTex = gl.createTexture();
   const lutTex = gl.createTexture();
-  if (!vao || !vbo || !baseTex || !lutTex) {
+  const maskTex = gl.createTexture();
+  if (!vao || !vbo || !baseTex || !lutTex || !maskTex) {
     gl.deleteProgram(program);
     return null;
   }
@@ -587,25 +1087,55 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
   gl.bindVertexArray(null);
 
-  const configureTexture = (tex: WebGLTexture) => {
+  const configureTexture = (tex: WebGLTexture, nearest = false) => {
     gl!.bindTexture(gl!.TEXTURE_2D, tex);
-    gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR);
-    gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MAG_FILTER, gl!.LINEAR);
+    const filter = nearest ? gl!.NEAREST : gl!.LINEAR;
+    gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MIN_FILTER, filter);
+    gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_MAG_FILTER, filter);
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_S, gl!.CLAMP_TO_EDGE);
     gl!.texParameteri(gl!.TEXTURE_2D, gl!.TEXTURE_WRAP_T, gl!.CLAMP_TO_EDGE);
   };
   configureTexture(baseTex);
   configureTexture(lutTex);
+  configureTexture(maskTex);
 
+  // Initialize 1x1 fallback zero semantic mask so sampler2D unit 2 is always complete.
+  gl.activeTexture(gl.TEXTURE2);
+  gl.bindTexture(gl.TEXTURE_2D, maskTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+
+  const loc = (name: string) => gl!.getUniformLocation(program, name);
   const uniforms = {
-    baseTex: gl.getUniformLocation(program, "u_baseTex"),
-    lutTex: gl.getUniformLocation(program, "u_lutTex"),
-    uvRect: gl.getUniformLocation(program, "u_uvRect"),
-    wbDelta: gl.getUniformLocation(program, "u_wbDelta"),
-    satParams: gl.getUniformLocation(program, "u_satParams"),
-    oldVig: gl.getUniformLocation(program, "u_oldVig"),
-    newVig: gl.getUniformLocation(program, "u_newVig"),
-    flags: gl.getUniformLocation(program, "u_flags"),
+    baseTex: loc("u_baseTex"),
+    lutTex: loc("u_lutTex"),
+    maskTex: loc("u_maskTex"),
+    uvRect: loc("u_uvRect"),
+    wbDelta: loc("u_wbDelta"),
+    satParams: loc("u_satParams"),
+    oldVig: loc("u_oldVig"),
+    newVig: loc("u_newVig"),
+    flags: loc("u_flags"),
+    flags2: loc("u_flags2"),
+    globalHsl: loc("u_globalHsl"),
+    scopeHslChannel: loc("u_scopeHslChannel"),
+    scopeHsl: loc("u_scopeHsl"),
+    cgOldS: loc("u_cgOldS"),
+    cgOldM: loc("u_cgOldM"),
+    cgOldH: loc("u_cgOldH"),
+    cgOldBB: loc("u_cgOldBB"),
+    cgNewS: loc("u_cgNewS"),
+    cgNewM: loc("u_cgNewM"),
+    cgNewH: loc("u_cgNewH"),
+    cgNewBB: loc("u_cgNewBB"),
+    subjWb: loc("u_subjWb"),
+    subjSat: loc("u_subjSat"),
+    subjFlags: loc("u_subjFlags"),
+    bgWb: loc("u_bgWb"),
+    bgSat: loc("u_bgSat"),
+    bgFlags: loc("u_bgFlags"),
+    clothWb: loc("u_clothWb"),
+    clothSat: loc("u_clothSat"),
+    clothFlags: loc("u_clothFlags"),
   };
 
   let disposed = false;
@@ -625,6 +1155,17 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
       hasBase = true;
     },
+    uploadSemanticMask(source: TexImageSource | null) {
+      if (disposed || !gl || gl.isContextLost()) return;
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, maskTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      if (source) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+      }
+    },
     render(delta: DarkroomGpuDelta, uvRect: [number, number, number, number] = [0, 0, 1, 1]) {
       if (disposed || !gl || !hasBase || gl.isContextLost()) return;
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -642,13 +1183,17 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         0,
         gl.RGBA,
         LUT_SIZE,
-        1,
+        LUT_ROWS,
         0,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        delta.lutRgba256,
+        delta.lutRgba256x4,
       );
       gl.uniform1i(uniforms.lutTex, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, maskTex);
+      gl.uniform1i(uniforms.maskTex, 2);
 
       gl.uniform4f(uniforms.uvRect, uvRect[0], uvRect[1], uvRect[2], uvRect[3]);
       gl.uniform2f(uniforms.wbDelta, delta.dTemp, delta.dTint);
@@ -668,6 +1213,35 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         delta.hasSatDelta ? 1 : 0,
         delta.hasVignetteDelta ? 1 : 0,
       );
+      gl.uniform4f(
+        uniforms.flags2,
+        delta.hasHslDelta && delta.scopeHslChannel === 0 ? 1 : 0,
+        delta.hasColorGradingDelta ? 1 : 0,
+        delta.hasSubjectDelta || delta.hasBackgroundDelta ? 1 : 0,
+        delta.hasClothingDelta ? 1 : 0,
+      );
+      gl.uniform4fv(uniforms.globalHsl, delta.globalHslDelta);
+      gl.uniform1f(uniforms.scopeHslChannel, delta.scopeHslChannel);
+      gl.uniform4fv(uniforms.scopeHsl, delta.scopeHslDelta);
+
+      gl.uniform3fv(uniforms.cgOldS, delta.oldGrading.shadows);
+      gl.uniform3fv(uniforms.cgOldM, delta.oldGrading.midtones);
+      gl.uniform3fv(uniforms.cgOldH, delta.oldGrading.highlights);
+      gl.uniform2f(uniforms.cgOldBB, delta.oldGrading.blending, delta.oldGrading.balance);
+      gl.uniform3fv(uniforms.cgNewS, delta.newGrading.shadows);
+      gl.uniform3fv(uniforms.cgNewM, delta.newGrading.midtones);
+      gl.uniform3fv(uniforms.cgNewH, delta.newGrading.highlights);
+      gl.uniform2f(uniforms.cgNewBB, delta.newGrading.blending, delta.newGrading.balance);
+
+      gl.uniform2f(uniforms.subjWb, delta.subjectParams.dTemp, delta.subjectParams.dTint);
+      gl.uniform4fv(uniforms.subjSat, delta.subjectParams.sat);
+      gl.uniform4fv(uniforms.subjFlags, delta.subjectParams.flags);
+      gl.uniform2f(uniforms.bgWb, delta.backgroundParams.dTemp, delta.backgroundParams.dTint);
+      gl.uniform4fv(uniforms.bgSat, delta.backgroundParams.sat);
+      gl.uniform4fv(uniforms.bgFlags, delta.backgroundParams.flags);
+      gl.uniform2f(uniforms.clothWb, delta.clothingParams.dTemp, delta.clothingParams.dTint);
+      gl.uniform4fv(uniforms.clothSat, delta.clothingParams.sat);
+      gl.uniform4fv(uniforms.clothFlags, delta.clothingParams.flags);
 
       gl.bindVertexArray(vao);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -678,6 +1252,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       disposed = true;
       gl.deleteTexture(baseTex);
       gl.deleteTexture(lutTex);
+      gl.deleteTexture(maskTex);
       gl.deleteBuffer(vbo);
       gl.deleteVertexArray(vao);
       gl.deleteProgram(program);

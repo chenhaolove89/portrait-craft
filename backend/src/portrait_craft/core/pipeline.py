@@ -78,6 +78,7 @@ from portrait_craft.core.preview_cache import (
     _PreviewCacheEntry,
     _resolve_framed_roi,
     _roi_halo_pixels,
+    build_packed_semantic_mask_b64,
     build_session_identities_response,
     build_stage1_retouch_signature,
 )
@@ -785,6 +786,10 @@ class RetouchPipeline:
             clothing_mask=(
                 _clothing_preview_mask(clothing_results[-1].clothing, frame)
                 if clothing_results else None
+            ),
+            semantic_mask=build_packed_semantic_mask_b64(
+                entry, preset.adjustments.framing, self.local_compute.subject_masker,
+                self.local_compute.clothing_segmenter, geometry_key,
             ),
         )
 

@@ -5544,3 +5544,132 @@
   align-items: center;
   gap: 8px;
 }
+
+/* ── Route E: 256-bin RGB/Skin Darkroom Histogram & EXIF Strip ─────────────── */
+.darkroom-scope-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(12, 13, 16, 0.56);
+}
+
+.darkroom-hist-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.darkroom-hist-badges {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hist-clip-badge {
+  color: var(--pc-text-muted);
+}
+
+.hist-clip-badge.is-warn {
+  color: #f39c6b;
+  font-weight: 600;
+}
+
+.hist-skin-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(214, 184, 141, 0.16);
+  border: 1px solid rgba(214, 184, 141, 0.32);
+  color: var(--pc-accent-bright);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.darkroom-hist-svg {
+  display: block;
+  width: 100%;
+  height: 68px;
+  border-radius: 6px;
+  background: rgba(8, 9, 12, 0.72);
+  overflow: hidden;
+}
+
+.hist-grid-line {
+  stroke: rgba(255, 255, 255, 0.07);
+  stroke-width: 0.7;
+  stroke-dasharray: 2 2;
+}
+
+.hist-skin-zone {
+  fill: rgba(214, 184, 141, 0.08);
+}
+
+.hist-rgb-group path {
+  mix-blend-mode: screen;
+}
+
+.hist-ch-r {
+  fill: rgba(236, 92, 92, 0.48);
+  stroke: rgba(255, 118, 118, 0.78);
+  stroke-width: 0.65;
+}
+
+.hist-ch-g {
+  fill: rgba(86, 206, 128, 0.44);
+  stroke: rgba(114, 232, 152, 0.74);
+  stroke-width: 0.65;
+}
+
+.hist-ch-b {
+  fill: rgba(94, 156, 246, 0.50);
+  stroke: rgba(128, 184, 255, 0.78);
+  stroke-width: 0.65;
+}
+
+.hist-ch-l-stroke {
+  fill: none;
+  stroke: rgba(242, 244, 248, 0.68);
+  stroke-width: 0.9;
+}
+
+.hist-ch-l-fallback {
+  fill: rgba(218, 224, 234, 0.34);
+  stroke: rgba(236, 240, 246, 0.75);
+  stroke-width: 0.9;
+}
+
+.hist-skin-needle {
+  stroke: #e5c38e;
+  stroke-width: 1.2;
+  stroke-dasharray: 3 2;
+}
+
+.darkroom-exif-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  color: var(--pc-text-secondary);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.darkroom-exif-icon {
+  flex: 0 0 auto;
+  color: var(--pc-accent);
+}
+
+.darkroom-exif-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

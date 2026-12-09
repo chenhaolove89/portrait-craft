@@ -26,6 +26,7 @@ from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityE
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.delivery import file_fingerprint
+from portrait_craft.core.exif_meta import compute_rgb_histogram_256, extract_photo_exif_summary
 from portrait_craft.core.id_photo import (
     IdPhotoAutoFrameResult,
     IdPhotoExportFormat,
@@ -96,6 +97,7 @@ from portrait_craft.retouch.foundation_models import (
     get_foundation_models_status,
     install_foundation_models,
 )
+from portrait_craft.retouch.lens_profiles import resolve_auto_lens_profile
 from portrait_craft.runtime import AppContainer, create_container
 
 
@@ -718,10 +720,16 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         luminance = preview.after.convert("L").histogram()
+        exif_summary = extract_photo_exif_summary(Path(request.input_path))
+        lens_profile = resolve_auto_lens_profile(exif_summary)
         return {
             "before": _encoded_preview(preview.before),
             "after": _encoded_preview(preview.after),
             "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
+            "histogram_rgb": compute_rgb_histogram_256(preview.after, preview.face_regions),
+            "exif": exif_summary.model_dump(mode="json"),
+            "auto_lens_profile": lens_profile.model_dump(mode="json"),
+            "semantic_mask": preview.semantic_mask,
             "faces": preview.faces,
             "face_regions": [region.model_dump(mode="json") for region in preview.face_regions],
             "face_diagnostics": [item.model_dump(mode="json") for item in preview.face_diagnostics],
@@ -738,6 +746,28 @@ def create_app(
             "local_mask": _encoded_mask(preview.local_mask),
             "local_mask_layer_id": request.local_mask_layer_id,
         }
+
+    @api.post("/edit/lens-profile")
+    @api.post("/api/edit/lens-profile")
+    async def edit_lens_profile(payload: AutoPilotRequest) -> dict[str, Any]:
+        try:
+            source = deps.pipeline.path_guard.validate_readable_path(
+                payload.input_path, must_exist=True, expect_dir=False,
+            )
+            if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                raise ValueError(f"Unsupported image format: {source.suffix}")
+            exif_summary = await asyncio.to_thread(extract_photo_exif_summary, source)
+            profile = resolve_auto_lens_profile(exif_summary)
+            return {
+                "exif": exif_summary.model_dump(mode="json"),
+                "profile": profile.model_dump(mode="json"),
+            }
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.post("/edit/autopilot", response_model=AutoPilotResult)
     @api.post("/api/edit/autopilot", response_model=AutoPilotResult)

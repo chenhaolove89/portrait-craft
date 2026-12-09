@@ -26,6 +26,7 @@ import { LutLibrary } from "./LutLibrary";
 import type { ManualRepairActions } from "./ManualRepairControls";
 import { OpticalSlider } from "./OpticalSlider";
 import { BrushFramingPanel } from "./workbench/BrushFramingPanel";
+import { DarkroomHistogram } from "./workbench/DarkroomHistogram";
 import { DarkroomTonePanel } from "./workbench/DarkroomTonePanel";
 import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
@@ -39,7 +40,10 @@ import type {
   Framing,
   FrequencySeparationSettings,
   Hue,
+  LensProfileMatch,
+  PhotoExifSummary,
   PresetConfig,
+  RgbHistogram256,
   WorkbenchRecipe,
 } from "../types/api";
 
@@ -103,6 +107,9 @@ export interface EditWorkbenchProps {
   presetLibraryControls: ReactNode;
   colorMatchControls: ReactNode;
   histogram?: number[];
+  histogramRgb?: RgbHistogram256 | null;
+  exif?: PhotoExifSummary | null;
+  autoLensProfile?: LensProfileMatch | null;
   previewImage?: string;
   faceRegions: FaceRegion[];
   faceDiagnostics?: FaceDiagnostic[];
@@ -174,6 +181,9 @@ export function EditWorkbench({
   presetLibraryControls,
   colorMatchControls,
   histogram,
+  histogramRgb = null,
+  exif = null,
+  autoLensProfile = null,
   previewImage,
   faceRegions,
   faceDiagnostics = [],
@@ -278,7 +288,6 @@ export function EditWorkbench({
   const defaultColor = defaultSettings[scope];
   const band = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...color.hsl[hue] };
   const defaultBand = { hue: 0, saturation: 0, lightness: 0, saturation_limit: 1, ...defaultColor.hsl[hue] };
-  const peak = histogram ? Math.max(...histogram, 1) : 1;
 
   const filteredPresets = useMemo(
     () => presets.filter((preset) => tierFilter === "all" || classifyPresetTier(preset).id === tierFilter),
@@ -535,13 +544,11 @@ export function EditWorkbench({
             <small>HSL · 仿色 · 画笔</small>
           </summary>
           <div className="slider-stack">
-            {histogram && (
-              <div className="exposure-histogram" role="img" aria-label="亮度直方图">
-                {histogram.map((value, index) => (
-                  <span key={index} style={{ height: `${100 * Math.sqrt(value / peak)}%` }} />
-                ))}
-              </div>
-            )}
+            <DarkroomHistogram
+              histogram={histogram}
+              histogramRgb={histogramRgb}
+              exif={exif}
+            />
 
             <div className="edit-tabs" role="group" aria-label="调色与工具分组">
               {([
@@ -609,6 +616,9 @@ export function EditWorkbench({
                 onToggleWbEyedropper={onToggleWbEyedropper}
                 autoPilotBusy={autoPilotBusy}
                 onRunAutoPilot={onRunAutoPilot}
+                autoLensProfile={autoLensProfile}
+                inputPath={inputPath}
+                onNotice={onNotice}
                 acceleration={acceleration}
                 onOpenModelCenter={onOpenModelCenter}
                 onChange={onChange}

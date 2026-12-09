@@ -533,12 +533,14 @@ export function CenterViewport({
         activeRoiBox[3] / framedSize[1],
       ]
     : undefined;
+  const semanticMaskSrc = fitPreview?.semantic_mask ?? editPreview?.semantic_mask ?? null;
   const gpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
         disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
+        hasSemanticMask: Boolean(semanticMaskSrc),
       }),
-    [cropActive, freqSepState?.soloView, recipe, renderedRecipe],
+    [cropActive, freqSepState?.soloView, recipe, renderedRecipe, semanticMaskSrc],
   );
 
   function updateWipeFromClientX(clientX: number) {
@@ -699,6 +701,7 @@ export function CenterViewport({
         {kind === "after" && baseSrc && (
           <WebglDarkroomCanvas
             baseSrc={baseSrc}
+            semanticMaskSrc={semanticMaskSrc}
             delta={gpuDelta}
             className="viewer-photo viewer-webgl-layer"
             onActiveChange={setGpuLiveActive}
@@ -716,6 +719,7 @@ export function CenterViewport({
             {kind === "after" && (
               <WebglDarkroomCanvas
                 baseSrc={roiSrc}
+                semanticMaskSrc={semanticMaskSrc}
                 delta={gpuDelta}
                 uvRect={roiUvRect}
                 className="viewer-roi-layer viewer-roi-webgl-layer"

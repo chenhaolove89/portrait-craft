@@ -635,10 +635,50 @@ export interface WorkbenchRecipe {
   filename_template?: FilenameTemplate;
 }
 
+export interface PhotoExifSummary {
+  camera_make: string | null;
+  camera_model: string | null;
+  lens_model: string | null;
+  focal_length_mm: number | null;
+  focal_length_35mm: number | null;
+  aperture_f: number | null;
+  shutter_display: string | null;
+  iso: number | null;
+  captured_at: string | null;
+  display_line: string;
+}
+
+export interface RgbHistogram256 {
+  r: number[];
+  g: number[];
+  b: number[];
+  l: number[];
+  highlight_clip_pct: number;
+  shadow_clip_pct: number;
+  skin_luma_pct: number | null;
+  skin_hue_deg: number | null;
+}
+
+export interface LensProfileMatch {
+  matched: boolean;
+  profile_name: string;
+  match_kind: "exact" | "focal_heuristic" | "none";
+  lens_distortion: number;
+  vignette_amount: number;
+  vignette_midpoint: number;
+  vignette_feather: number;
+  purple_defringe: number;
+  green_defringe: number;
+}
+
 export interface EditPreview {
   before: string;
   after: string;
   histogram: number[];
+  histogram_rgb?: RgbHistogram256 | null;
+  exif?: PhotoExifSummary | null;
+  auto_lens_profile?: LensProfileMatch | null;
+  semantic_mask?: string | null;
   faces: number;
   face_regions: FaceRegion[];
   face_diagnostics?: FaceDiagnostic[];
