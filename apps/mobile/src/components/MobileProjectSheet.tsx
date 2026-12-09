@@ -2,8 +2,10 @@ import React, { useState } from "react";
 import {
   CheckCircle2,
   CopyCheck,
+  Download,
   FolderOpen,
   FolderPlus,
+  Loader2,
   Radio,
   Trash2,
   X,
@@ -30,6 +32,8 @@ interface MobileProjectSheetProps {
   onDeleteProject: (projectId: string) => Promise<void>;
   onUpdateAutoPreset: (presetId: string | null) => Promise<void>;
   onSyncRecipeToAll: () => Promise<void>;
+  onBatchExportProject: () => Promise<void>;
+  batchExportProgress: string | null;
   onStartPickerWatch: (importLatest3: boolean) => Promise<void>;
   onStartNativePathWatch: (folderPath: string, importLatest3: boolean) => Promise<void>;
   onStopLocalWatch: () => void;
@@ -47,6 +51,8 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
   onDeleteProject,
   onUpdateAutoPreset,
   onSyncRecipeToAll,
+  onBatchExportProject,
+  batchExportProgress,
   onStartPickerWatch,
   onStartNativePathWatch,
   onStopLocalWatch,
@@ -254,18 +260,33 @@ export const MobileProjectSheet: React.FC<MobileProjectSheetProps> = ({
           <div className="pc-workflow-card">
             <div className="pc-node-head">
               <strong>已有拍摄项目（{projects.length}）</strong>
-              <button
-                type="button"
-                className="pc-chip-btn"
-                onClick={async () => {
-                  await onSyncRecipeToAll();
-                  onClose();
-                }}
-                disabled={!activeProject || activeProject.photoCount <= 1}
-              >
-                <CopyCheck size={13} />
-                <span>当前调色同步全项目</span>
-              </button>
+              <div className="pc-inline-actions">
+                <button
+                  type="button"
+                  className="pc-chip-btn"
+                  onClick={async () => {
+                    await onSyncRecipeToAll();
+                    onClose();
+                  }}
+                  disabled={!activeProject || activeProject.photoCount <= 1}
+                >
+                  <CopyCheck size={13} />
+                  <span>同步全项目</span>
+                </button>
+                <button
+                  type="button"
+                  className="pc-chip-btn pc-chip-accent"
+                  disabled={Boolean(batchExportProgress) || !activeProject || activeProject.photoCount === 0}
+                  onClick={onBatchExportProject}
+                >
+                  {batchExportProgress ? (
+                    <Loader2 size={13} className="pc-spin" />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  <span>{batchExportProgress || "批量导出"}</span>
+                </button>
+              </div>
             </div>
 
             <ul className="pc-project-list">

@@ -43,10 +43,18 @@ import {
   loadLocalRawPreviewUrl,
   MOBILE_FILE_ACCEPT,
 } from "./services/rawLocalDecoder";
+import {
+  buildSmartPreviewUploadFile,
+  computeAdaptivePreviewMaxEdge,
+  computeNormalizedRoiCropRect,
+  ROI_ZOOM_THRESHOLD,
+} from "./services/viewportAdaptive";
 import { MOBILE_BUILTIN_PRESETS, parseLightroomXmp } from "./services/xmpMobile";
 import {
   createDefaultColorRecipe,
   createDefaultPortraitStrengths,
+  createDefaultReshapeStrengths,
+  createDefaultSceneAiSettings,
   createEmptyHsl,
   type CameraWatchStatus,
   type HomeRigConnection,
@@ -58,8 +66,13 @@ import {
   type MobilePreset,
   type MobileProject,
   type MobileProjectPhotoRecord,
+  type MobileRepairStroke,
+  type MobileReshapeStrengths,
+  type MobileSceneAiSettings,
+  type PerFaceOverrideMap,
   type RemoteFolderImage,
   type RemoteTetherSession,
+  type UploadBandwidthMode,
 } from "./types/mobile";
 
 function triggerBrowserDownload(blob: Blob, filename: string): void {
@@ -73,7 +86,6 @@ function triggerBrowserDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-/** Generate a lightweight JPEG thumbnail Data URL so IndexedDB project persistence stays fast. */
 async function buildCompactThumbDataUrl(srcUrl: string, maxEdge = 480): Promise<string | null> {
   if (typeof document === "undefined") return null;
   if (srcUrl.startsWith("data:image/") && srcUrl.length < 180_000) {
@@ -188,6 +200,9 @@ function recordToPhotoSource(rec: MobileProjectPhotoRecord): MobilePhotoSource {
     rawExif: rec.rawExif ?? null,
     recipe: rec.recipe,
     strengths: rec.strengths,
+    reshape: rec.reshape ?? createDefaultReshapeStrengths(),
+    sceneAi: rec.sceneAi ?? createDefaultSceneAiSettings(),
+    perFaceOverrides: rec.perFaceOverrides ?? {},
     presetId: rec.presetId,
     backendPreset: rec.backendPreset,
   };
@@ -196,7 +211,9 @@ function recordToPhotoSource(rec: MobileProjectPhotoRecord): MobilePhotoSource {
 export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
+  const colorRefInputRef = useRef<HTMLInputElement | null>(null);
   const remoteDebounceRef = useRef<number | null>(null);
+  const roiDebounceRef = useRef<number | null>(null);
   const saveDebounceRef = useRef<number | null>(null);
   const tetherWsRef = useRef<WebSocket | null>(null);
   const localImporterRef = useRef<LocalCameraAutoImporter | null>(null);
@@ -210,26 +227,57 @@ export const App: React.FC = () => {
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
   const [liveMonitorOpen, setLiveMonitorOpen] = useState(false);
   const [activeTether, setActiveTether] = useState<RemoteTetherSession | null>(null);
+
   const [recipe, setRecipe] = useState<MobileColorRecipe>(() => createDefaultColorRecipe());
   const [strengths, setStrengths] = useState<MobilePortraitStrengths>(() =>
     createDefaultPortraitStrengths(),
   );
+  const [reshape, setReshape] = useState<MobileReshapeStrengths>(() =>
+    createDefaultReshapeStrengths(),
+  );
+  const [sceneAi, setSceneAi] = useState<MobileSceneAiSettings>(() =>
+    createDefaultSceneAiSettings(),
+  );
+  const [perFaceOverrides, setPerFaceOverrides] = useState<PerFaceOverrideMap>({});
+  const [selectedFaceIndex, setSelectedFaceIndex] = useState<number | null>(null);
+
   const [presets, setPresets] = useState<MobilePreset[]>(() => [...MOBILE_BUILTIN_PRESETS]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [backendPreset, setBackendPreset] = useState<string>("natural_family");
   const [activeTab, setActiveTab] = useState<ControlTab>("presets");
   const [computeSource, setComputeSource] = useState<MobileComputeSource>("offline_local");
+  const [uploadMode, setUploadMode] = useState<UploadBandwidthMode>("smart_preview");
   const [homeRig, setHomeRig] = useState<HomeRigConnection>(INITIAL_CONNECTION);
   const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+
+  const [adaptiveMaxEdge, setAdaptiveMaxEdge] = useState<number>(() =>
+    computeAdaptivePreviewMaxEdge(),
+  );
+  const [zoom, setZoom] = useState<number>(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [stageMetrics, setStageMetrics] = useState<{
+    stageW: number;
+    stageH: number;
+    mediaW: number;
+    mediaH: number;
+  }>({ stageW: 390, stageH: 520, mediaW: 1280, mediaH: 960 });
+
+  const [spotHealActive, setSpotHealActive] = useState(false);
+  const [spotBrushSize, setSpotBrushSize] = useState(0.032);
   const [remoteHistogram, setRemoteHistogram] = useState<MobileHistogramRgb | null>(null);
   const [isRenderingRemote, setIsRenderingRemote] = useState(false);
+  const [isRenderingRoi, setIsRenderingRoi] = useState(false);
+  const [isUploadingRef, setIsUploadingRef] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [batchExportProgress, setBatchExportProgress] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  // Refs for fresh state inside asynchronous camera watch callbacks.
   const activeProjectRef = useRef<MobileProject | null>(activeProject);
   const recipeRef = useRef<MobileColorRecipe>(recipe);
   const strengthsRef = useRef<MobilePortraitStrengths>(strengths);
+  const reshapeRef = useRef<MobileReshapeStrengths>(reshape);
+  const sceneAiRef = useRef<MobileSceneAiSettings>(sceneAi);
+  const perFaceRef = useRef<PerFaceOverrideMap>(perFaceOverrides);
   const activePresetIdRef = useRef<string | null>(activePresetId);
   const backendPresetRef = useRef<string>(backendPreset);
   const presetsRef = useRef<MobilePreset[]>(presets);
@@ -237,6 +285,9 @@ export const App: React.FC = () => {
   activeProjectRef.current = activeProject;
   recipeRef.current = recipe;
   strengthsRef.current = strengths;
+  reshapeRef.current = reshape;
+  sceneAiRef.current = sceneAi;
+  perFaceRef.current = perFaceOverrides;
   activePresetIdRef.current = activePresetId;
   backendPresetRef.current = backendPreset;
   presetsRef.current = presets;
@@ -251,35 +302,59 @@ export const App: React.FC = () => {
     [presets, activePresetId],
   );
 
-  const resolveProjectDefaultGrading = useCallback(
-    (proj: MobileProject | null) => {
-      if (proj?.autoPresetId) {
-        const matched = presetsRef.current.find((p) => p.id === proj.autoPresetId);
-        if (matched) {
-          return {
-            recipe: {
-              ...createDefaultColorRecipe(),
-              ...matched.color,
-              hsl: { ...createEmptyHsl(), ...(matched.color.hsl ?? {}) },
-            },
-            strengths: {
-              ...createDefaultPortraitStrengths(),
-              ...(matched.portrait ?? {}),
-            },
-            presetId: matched.id,
-            backendPreset: matched.backendPreset,
-          };
-        }
+  // Merge active per-face overrides over global sliders when editing a specific person.
+  const displayedStrengths = useMemo<MobilePortraitStrengths>(() => {
+    if (selectedFaceIndex === null) return strengths;
+    const ov = perFaceOverrides[selectedFaceIndex];
+    if (!ov) return strengths;
+    return { ...strengths, ...ov };
+  }, [strengths, perFaceOverrides, selectedFaceIndex]);
+
+  const displayedReshape = useMemo<MobileReshapeStrengths>(() => {
+    if (selectedFaceIndex === null) return reshape;
+    const ov = perFaceOverrides[selectedFaceIndex];
+    if (!ov) return reshape;
+    return { ...reshape, ...ov };
+  }, [reshape, perFaceOverrides, selectedFaceIndex]);
+
+  // Keep preview resolution synchronized with the phone's screen size & orientation.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setAdaptiveMaxEdge(computeAdaptivePreviewMaxEdge());
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const resolveProjectDefaultGrading = useCallback((proj: MobileProject | null) => {
+    if (proj?.autoPresetId) {
+      const matched = presetsRef.current.find((p) => p.id === proj.autoPresetId);
+      if (matched) {
+        return {
+          recipe: {
+            ...createDefaultColorRecipe(),
+            ...matched.color,
+            hsl: { ...createEmptyHsl(), ...(matched.color.hsl ?? {}) },
+          },
+          strengths: {
+            ...createDefaultPortraitStrengths(),
+            ...(matched.portrait ?? {}),
+          },
+          reshape: createDefaultReshapeStrengths(),
+          sceneAi: createDefaultSceneAiSettings(),
+          presetId: matched.id,
+          backendPreset: matched.backendPreset,
+        };
       }
-      return {
-        recipe: recipeRef.current,
-        strengths: strengthsRef.current,
-        presetId: activePresetIdRef.current,
-        backendPreset: backendPresetRef.current,
-      };
-    },
-    [],
-  );
+    }
+    return {
+      recipe: recipeRef.current,
+      strengths: strengthsRef.current,
+      reshape: reshapeRef.current,
+      sceneAi: { ...sceneAiRef.current, repairs: [] },
+      presetId: activePresetIdRef.current,
+      backendPreset: backendPresetRef.current,
+    };
+  }, []);
 
   const persistPhotoRecord = useCallback(
     async (item: MobilePhotoSource, targetProjectId: string) => {
@@ -298,6 +373,9 @@ export const App: React.FC = () => {
         persistedPreviewDataUrl: thumb,
         recipe: item.recipe ?? recipeRef.current,
         strengths: item.strengths ?? strengthsRef.current,
+        reshape: item.reshape ?? reshapeRef.current,
+        sceneAi: item.sceneAi ?? sceneAiRef.current,
+        perFaceOverrides: item.perFaceOverrides ?? perFaceRef.current,
         presetId: item.presetId ?? activePresetIdRef.current,
         backendPreset: item.backendPreset ?? backendPresetRef.current,
         addedAt: new Date().toISOString(),
@@ -315,8 +393,14 @@ export const App: React.FC = () => {
     (item: MobilePhotoSource) => {
       setActivePhotoId(item.id);
       setLiveMonitorOpen(false);
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+      setSelectedFaceIndex(null);
       if (item.recipe) setRecipe(item.recipe);
       if (item.strengths) setStrengths(item.strengths);
+      setReshape(item.reshape ?? createDefaultReshapeStrengths());
+      setSceneAi(item.sceneAi ?? createDefaultSceneAiSettings());
+      setPerFaceOverrides(item.perFaceOverrides ?? {});
       if (item.presetId !== undefined) setActivePresetId(item.presetId);
       if (item.backendPreset) setBackendPreset(item.backendPreset);
       if (item.remotePath && homeRig.connected) {
@@ -337,13 +421,22 @@ export const App: React.FC = () => {
         projectId: proj?.id,
         recipe: item.recipe ?? grading.recipe,
         strengths: item.strengths ?? grading.strengths,
+        reshape: item.reshape ?? grading.reshape,
+        sceneAi: item.sceneAi ?? grading.sceneAi,
+        perFaceOverrides: item.perFaceOverrides ?? {},
         presetId: item.presetId !== undefined ? item.presetId : grading.presetId,
         backendPreset: item.backendPreset ?? grading.backendPreset,
       };
       setPhotos((prev) => [...prev.slice(-59), enriched]);
       setActivePhotoId(enriched.id);
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+      setSelectedFaceIndex(null);
       setRecipe(enriched.recipe!);
       setStrengths(enriched.strengths!);
+      setReshape(enriched.reshape!);
+      setSceneAi(enriched.sceneAi!);
+      setPerFaceOverrides(enriched.perFaceOverrides!);
       setActivePresetId(enriched.presetId ?? null);
       setBackendPreset(enriched.backendPreset ?? "natural_family");
       if (proj) {
@@ -371,6 +464,9 @@ export const App: React.FC = () => {
           setActivePhotoId(latest.id);
           if (latest.recipe) setRecipe(latest.recipe);
           if (latest.strengths) setStrengths(latest.strengths);
+          setReshape(latest.reshape ?? createDefaultReshapeStrengths());
+          setSceneAi(latest.sceneAi ?? createDefaultSceneAiSettings());
+          setPerFaceOverrides(latest.perFaceOverrides ?? {});
           setActivePresetId(latest.presetId ?? null);
           setBackendPreset(latest.backendPreset ?? "natural_family");
         }
@@ -383,13 +479,22 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Persist per-photo recipe edits into active project (debounced).
+  // Persist per-photo edits into active project (debounced).
   useEffect(() => {
     if (!photo || !activeProject) return;
     setPhotos((prev) =>
       prev.map((item) =>
         item.id === photo.id
-          ? { ...item, recipe, strengths, presetId: activePresetId, backendPreset }
+          ? {
+              ...item,
+              recipe,
+              strengths,
+              reshape,
+              sceneAi,
+              perFaceOverrides,
+              presetId: activePresetId,
+              backendPreset,
+            }
           : item,
       ),
     );
@@ -400,21 +505,24 @@ export const App: React.FC = () => {
       ...photo,
       recipe,
       strengths,
+      reshape,
+      sceneAi,
+      perFaceOverrides,
       presetId: activePresetId,
       backendPreset,
     };
     const projId = activeProject.id;
     saveDebounceRef.current = window.setTimeout(() => {
       persistPhotoRecord(snapPhoto, projId).catch(() => {});
-    }, 400);
+    }, 420);
     return () => {
       if (saveDebounceRef.current !== null) {
         window.clearTimeout(saveDebounceRef.current);
       }
     };
-  }, [recipe, strengths, activePresetId, backendPreset]);
+  }, [recipe, strengths, reshape, sceneAi, perFaceOverrides, activePresetId, backendPreset]);
 
-  // Try silent reconnect to previously paired home workstation on launch.
+  // Silent reconnect to paired home workstation on launch.
   useEffect(() => {
     const saved = loadSavedHomeRigConfig();
     if (!saved) return;
@@ -445,7 +553,7 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Subscribe to home-rig tether WebSocket for instant camera capture arrival.
+  // Subscribe to home-rig tether WebSocket.
   useEffect(() => {
     if (!activeTether || !homeRig.connected || typeof WebSocket === "undefined") {
       return;
@@ -467,9 +575,7 @@ export const App: React.FC = () => {
             is_raw: boolean;
           };
         };
-        if (msg.session) {
-          setActiveTether(msg.session);
-        }
+        if (msg.session) setActiveTether(msg.session);
         if (msg.event_type === "capture" && msg.capture) {
           const cap = msg.capture;
           appendAndSelectPhoto({
@@ -481,6 +587,7 @@ export const App: React.FC = () => {
             remotePath: cap.imported_path,
             remoteAfterUrl: null,
             remoteBeforeUrl: null,
+            uploadedFullRaw: true,
             sizeBytes: cap.size_bytes,
             isRaw: cap.is_raw,
           });
@@ -495,13 +602,11 @@ export const App: React.FC = () => {
 
     return () => {
       ws.close();
-      if (tetherWsRef.current === ws) {
-        tetherWsRef.current = null;
-      }
+      if (tetherWsRef.current === ws) tetherWsRef.current = null;
     };
   }, [activeTether?.session_id, homeRig.baseUrl, homeRig.token, homeRig.connected, appendAndSelectPhoto]);
 
-  // Debounced home-rig WebP preview sync whenever in home_rig mode with a remotePath.
+  // Adaptive full-frame WebP preview sync with home workstation.
   useEffect(() => {
     if (liveMonitorOpen || computeSource !== "home_rig" || !homeRig.connected || !photo?.remotePath) {
       return;
@@ -514,21 +619,30 @@ export const App: React.FC = () => {
       setIsRenderingRemote(true);
       requestHomeRigWebpPreview(homeRig, targetPath, recipe, strengths, {
         backendPreset,
-        maxEdge: 1280,
+        reshape,
+        sceneAi,
+        perFaceOverrides,
+        maxEdge: adaptiveMaxEdge,
         webpQuality: 82,
       })
         .then((res) => {
           setPhotos((prev) =>
             prev.map((item) =>
               item.remotePath === targetPath
-                ? { ...item, remoteAfterUrl: res.after, remoteBeforeUrl: res.before }
+                ? {
+                    ...item,
+                    remoteAfterUrl: res.after,
+                    remoteBeforeUrl: res.before,
+                    remoteFramedSize: res.framed_size,
+                    faceRegions: res.face_regions ?? [],
+                    remoteRoiUrl: null,
+                    remoteRoiBox: null,
+                  }
                 : item,
             ),
           );
-          if (res.histogram_rgb) {
-            setRemoteHistogram(res.histogram_rgb);
-          }
-          setStatusMessage(`家庭显卡已同步 · 检测到 ${res.faces} 张人脸`);
+          if (res.histogram_rgb) setRemoteHistogram(res.histogram_rgb);
+          setStatusMessage(`家庭显卡已同步 (${adaptiveMaxEdge}px) · ${res.faces} 张人脸`);
         })
         .catch((err) => {
           setStatusMessage(
@@ -545,9 +659,113 @@ export const App: React.FC = () => {
         window.clearTimeout(remoteDebounceRef.current);
       }
     };
-  }, [liveMonitorOpen, computeSource, homeRig, photo?.remotePath, recipe, strengths, backendPreset]);
+  }, [
+    liveMonitorOpen,
+    computeSource,
+    homeRig,
+    photo?.remotePath,
+    recipe,
+    strengths,
+    reshape,
+    sceneAi,
+    perFaceOverrides,
+    backendPreset,
+    adaptiveMaxEdge,
+  ]);
 
-  /** Unified local file importer handling both standard JPEG/PNG and offline camera RAW (.ARW/.CR3/.NEF/.DNG). */
+  // Zoomed-in 1:1 full-resolution ROI patch fetch (fetches only the visible zoomed crop).
+  useEffect(() => {
+    if (
+      liveMonitorOpen ||
+      computeSource !== "home_rig" ||
+      !homeRig.connected ||
+      !photo?.remotePath ||
+      zoom < ROI_ZOOM_THRESHOLD
+    ) {
+      if (photo?.remoteRoiUrl) {
+        setPhotos((prev) =>
+          prev.map((item) =>
+            item.id === photo.id ? { ...item, remoteRoiUrl: null, remoteRoiBox: null } : item,
+          ),
+        );
+      }
+      return;
+    }
+
+    const cropRect = computeNormalizedRoiCropRect({
+      zoom,
+      panX: pan.x,
+      panY: pan.y,
+      stageWidth: stageMetrics.stageW,
+      stageHeight: stageMetrics.stageH,
+      mediaWidth: stageMetrics.mediaW,
+      mediaHeight: stageMetrics.mediaH,
+    });
+    if (!cropRect) return;
+
+    if (roiDebounceRef.current !== null) {
+      window.clearTimeout(roiDebounceRef.current);
+    }
+    const targetPath = photo.remotePath;
+    roiDebounceRef.current = window.setTimeout(() => {
+      setIsRenderingRoi(true);
+      requestHomeRigWebpPreview(homeRig, targetPath, recipe, strengths, {
+        backendPreset,
+        reshape,
+        sceneAi,
+        perFaceOverrides,
+        maxEdge: Math.min(1600, adaptiveMaxEdge),
+        webpQuality: 88,
+        cropRect,
+        fullResolutionRoi: true,
+      })
+        .then((res) => {
+          if (res.full_resolution_roi && res.roi_box) {
+            setPhotos((prev) =>
+              prev.map((item) =>
+                item.remotePath === targetPath
+                  ? {
+                      ...item,
+                      remoteRoiUrl: res.after,
+                      remoteRoiBox: res.roi_box ?? null,
+                      remoteFramedSize: res.framed_size,
+                    }
+                  : item,
+              ),
+            );
+          }
+        })
+        .catch(() => {
+          // Keep full-frame scaled preview if ROI fetch fails.
+        })
+        .finally(() => {
+          setIsRenderingRoi(false);
+        });
+    }, 320);
+
+    return () => {
+      if (roiDebounceRef.current !== null) {
+        window.clearTimeout(roiDebounceRef.current);
+      }
+    };
+  }, [
+    liveMonitorOpen,
+    computeSource,
+    homeRig,
+    photo?.remotePath,
+    zoom,
+    pan.x,
+    pan.y,
+    stageMetrics,
+    recipe,
+    strengths,
+    reshape,
+    sceneAi,
+    perFaceOverrides,
+    backendPreset,
+    adaptiveMaxEdge,
+  ]);
+
   const ingestLocalFile = useCallback(
     async (file: File, origin: "phone_local" | "camera_watch") => {
       const raw = isRawFilename(file.name);
@@ -563,6 +781,7 @@ export const App: React.FC = () => {
           remotePath: null,
           remoteAfterUrl: null,
           remoteBeforeUrl: null,
+          uploadedFullRaw: false,
           sizeBytes: file.size,
           isRaw: true,
           rawExif: decoded.exif,
@@ -587,6 +806,7 @@ export const App: React.FC = () => {
         remotePath: null,
         remoteAfterUrl: null,
         remoteBeforeUrl: null,
+        uploadedFullRaw: true,
         sizeBytes: file.size,
         isRaw: false,
       });
@@ -612,6 +832,81 @@ export const App: React.FC = () => {
         setStatusMessage(err instanceof Error ? err.message : `读取 ${file.name} 失败`);
       }
     }
+  };
+
+  const handleColorMatchRefPicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !homeRig.connected) return;
+    setIsUploadingRef(true);
+    try {
+      const uploaded = await uploadMobilePhotoToHomeRig(homeRig, file);
+      setSceneAi((prev) => ({
+        ...prev,
+        colorMatchRefPath: uploaded.staged_path,
+        colorMatchRefName: file.name,
+        colorMatchStrength: prev.colorMatchStrength > 0 ? prev.colorMatchStrength : 0.72,
+      }));
+      setStatusMessage(`已加载仿色样片：${file.name}`);
+    } catch (err) {
+      setStatusMessage(`样片上传失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsUploadingRef(false);
+    }
+  };
+
+  const handleChangeStrength = (key: keyof MobilePortraitStrengths, val: number) => {
+    if (selectedFaceIndex !== null && key !== "backdrop_edge_extend") {
+      setPerFaceOverrides((prev) => ({
+        ...prev,
+        [selectedFaceIndex]: {
+          ...(prev[selectedFaceIndex] ?? {}),
+          [key]: val,
+        },
+      }));
+      return;
+    }
+    setStrengths((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handleChangeReshape = (key: keyof MobileReshapeStrengths, val: number) => {
+    if (selectedFaceIndex !== null) {
+      setPerFaceOverrides((prev) => ({
+        ...prev,
+        [selectedFaceIndex]: {
+          ...(prev[selectedFaceIndex] ?? {}),
+          [key]: val,
+        },
+      }));
+      return;
+    }
+    setReshape((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handleClearSelectedFaceOverrides = () => {
+    if (selectedFaceIndex === null) return;
+    setPerFaceOverrides((prev) => {
+      const next = { ...prev };
+      delete next[selectedFaceIndex];
+      return next;
+    });
+    setStatusMessage(`已清空脸 #${selectedFaceIndex + 1} 的独立微调`);
+  };
+
+  const handleAddRepairStroke = (stroke: MobileRepairStroke) => {
+    setSceneAi((prev) => ({
+      ...prev,
+      repairs: [...prev.repairs.slice(-63), stroke],
+    }));
+    setStatusMessage(
+      computeSource === "home_rig"
+        ? "点涂笔触已送达家里电脑无损修复"
+        : "已记录点涂笔触（连上家里电脑后自动无损修复）",
+    );
+  };
+
+  const handleUndoRepairStroke = () => {
+    setSceneAi((prev) => ({ ...prev, repairs: prev.repairs.slice(0, -1) }));
   };
 
   const handleLoadSamplePortrait = () => {
@@ -654,12 +949,18 @@ export const App: React.FC = () => {
     setActiveProject(created);
     setPhotos([]);
     setActivePhotoId(null);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setSelectedFaceIndex(null);
     if (autoPresetId) {
       const preset = presets.find((p) => p.id === autoPresetId);
       if (preset) applyPreset(preset);
     } else {
       setRecipe(createDefaultColorRecipe());
       setStrengths(createDefaultPortraitStrengths());
+      setReshape(createDefaultReshapeStrengths());
+      setSceneAi(createDefaultSceneAiSettings());
+      setPerFaceOverrides({});
       setActivePresetId(null);
     }
     setStatusMessage(`已新建并切换项目「${created.name}」`);
@@ -709,12 +1010,15 @@ export const App: React.FC = () => {
       strengths,
       activePresetId,
       backendPreset,
+      { reshape, sceneAi },
     );
     setPhotos((prev) =>
       prev.map((item) => ({
         ...item,
         recipe,
         strengths,
+        reshape,
+        sceneAi: { ...sceneAi, repairs: item.sceneAi?.repairs ?? [] },
         presetId: activePresetId,
         backendPreset,
       })),
@@ -850,6 +1154,10 @@ export const App: React.FC = () => {
     setActivePresetId(null);
     setRecipe(createDefaultColorRecipe());
     setStrengths(createDefaultPortraitStrengths());
+    setReshape(createDefaultReshapeStrengths());
+    setSceneAi(createDefaultSceneAiSettings());
+    setPerFaceOverrides({});
+    setSelectedFaceIndex(null);
     setStatusMessage("已重置全部调色与 AI 参数");
   };
 
@@ -883,19 +1191,34 @@ export const App: React.FC = () => {
     setStatusMessage("已断开家庭电脑，切换回手机端侧离线模式");
   };
 
-  const handleUploadCurrentPhoto = async () => {
+  const handleUploadCurrentPhoto = async (forceOriginalRaw = false) => {
     if (!homeRig.connected || !photo?.localFile) {
       throw new Error("请先连接家庭电脑并在相册选择本地照片（含 .ARW 原片）。");
     }
-    const uploaded = await uploadMobilePhotoToHomeRig(homeRig, photo.localFile);
+    const useFullRaw = forceOriginalRaw || uploadMode === "original_raw" || !photo.isRaw;
+    const uploadFile = useFullRaw
+      ? photo.localFile
+      : (await buildSmartPreviewUploadFile(photo)) ?? photo.localFile;
+
+    const uploaded = await uploadMobilePhotoToHomeRig(homeRig, uploadFile);
     setPhotos((prev) =>
       prev.map((item) =>
-        item.id === photo.id ? { ...item, remotePath: uploaded.staged_path } : item,
+        item.id === photo.id
+          ? {
+              ...item,
+              remotePath: uploaded.staged_path,
+              uploadedFullRaw: useFullRaw,
+            }
+          : item,
       ),
     );
     setLiveMonitorOpen(false);
     setComputeSource("home_rig");
-    setStatusMessage(`原片已送达家里电脑：${uploaded.filename}`);
+    setStatusMessage(
+      useFullRaw
+        ? `原片已送达家里电脑：${uploaded.filename}`
+        : `省流预览已送达家里电脑 (${Math.round(uploadFile.size / 1024)}KB)`,
+    );
   };
 
   const handleBrowseHomeFolder = async (folder: string): Promise<RemoteFolderImage[]> => {
@@ -913,6 +1236,7 @@ export const App: React.FC = () => {
       remotePath: img.path,
       remoteAfterUrl: null,
       remoteBeforeUrl: null,
+      uploadedFullRaw: true,
       sizeBytes: img.size_bytes,
       isRaw: img.is_raw,
     });
@@ -949,43 +1273,91 @@ export const App: React.FC = () => {
     }
   };
 
+  const exportOnePhoto = async (target: MobilePhotoSource) => {
+    const r = target.recipe ?? recipe;
+    const s = target.strengths ?? strengths;
+    const rs = target.reshape ?? reshape;
+    const ai = target.sceneAi ?? sceneAi;
+    const pf = target.perFaceOverrides ?? perFaceOverrides;
+    const bp = target.backendPreset ?? backendPreset;
+
+    if (homeRig.connected && (target.remotePath || target.localFile)) {
+      let exportInputPath = target.remotePath;
+      // If user uploaded only a lightweight RAW preview earlier, auto-upgrade to full original RAW for export.
+      if (target.localFile && (!exportInputPath || (target.isRaw && !target.uploadedFullRaw))) {
+        setStatusMessage(`正在补传原片 ${target.name} 到家里电脑出满血成片…`);
+        const up = await uploadMobilePhotoToHomeRig(homeRig, target.localFile);
+        exportInputPath = up.staged_path;
+      }
+      if (exportInputPath) {
+        const exported = await downloadHomeRigFullExport(homeRig, exportInputPath, r, s, {
+          backendPreset: bp,
+          reshape: rs,
+          sceneAi: ai,
+          perFaceOverrides: pf,
+          exportFormat: "jpg",
+          exportQuality: 95,
+        });
+        triggerBrowserDownload(exported.blob, exported.filename);
+        return exported.filename;
+      }
+    }
+
+    if (target.localPreviewUrl) {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error(`无法读取 ${target.name}`));
+        img.src = target.localPreviewUrl!;
+      });
+      const blob = await exportOfflineCanvasBlob(img, r, {
+        maxEdge: 2400,
+        mimeType: "image/jpeg",
+        quality: 0.93,
+      });
+      const stem = target.name.replace(/\.[^.]+$/, "") || "portrait_craft";
+      const outName = `${stem}_mobile.jpg`;
+      triggerBrowserDownload(blob, outName);
+      return outName;
+    }
+    return null;
+  };
+
   const handleExport = async () => {
     if (!photo || isExporting) return;
     setIsExporting(true);
     try {
-      if (computeSource === "home_rig" && homeRig.connected && photo.remotePath) {
-        setStatusMessage("家庭工作站正在渲染全尺寸原图…");
-        const exported = await downloadHomeRigFullExport(
-          homeRig,
-          photo.remotePath,
-          recipe,
-          strengths,
-          { backendPreset, exportFormat: "jpg", exportQuality: 95 },
-        );
-        triggerBrowserDownload(exported.blob, exported.filename);
-        setStatusMessage(`已从家庭工作站下载成片：${exported.filename}`);
-      } else if (photo.localPreviewUrl) {
-        setStatusMessage("正在手机端侧离线导出高清 JPG…");
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        await new Promise<void>((resolve, reject) => {
-          img.onload = () => resolve();
-          img.onerror = () => reject(new Error("无法读取当前照片进行离线导出。"));
-          img.src = photo.localPreviewUrl!;
-        });
-        const blob = await exportOfflineCanvasBlob(img, recipe, {
-          maxEdge: 2400,
-          mimeType: "image/jpeg",
-          quality: 0.93,
-        });
-        const stem = photo.name.replace(/\.[^.]+$/, "") || "portrait_craft";
-        triggerBrowserDownload(blob, `${stem}_mobile.jpg`);
-        setStatusMessage("离线高清 JPG 已保存到本地下载");
+      setStatusMessage(
+        computeSource === "home_rig" ? "家庭工作站正在渲染全尺寸原图…" : "正在离线导出高清 JPG…",
+      );
+      const name = await exportOnePhoto(photo);
+      if (name) {
+        setStatusMessage(`已导出成片：${name}`);
       }
     } catch (err) {
       setStatusMessage(`导出失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsExporting(false);
+    }
+  };
+
+  const handleBatchExportProject = async () => {
+    if (photos.length === 0 || batchExportProgress) return;
+    let done = 0;
+    try {
+      for (let i = 0; i < photos.length; i++) {
+        setBatchExportProgress(`${i + 1}/${photos.length}`);
+        await exportOnePhoto(photos[i]);
+        done += 1;
+      }
+      setStatusMessage(`批量导出完成：共 ${done} 张成片`);
+    } catch (err) {
+      setStatusMessage(
+        `批量导出在第 ${done + 1} 张中断：${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setBatchExportProgress(null);
     }
   };
 
@@ -1008,6 +1380,13 @@ export const App: React.FC = () => {
         accept=".xmp,application/xml,text/xml"
         className="pc-hidden-input"
         onChange={handleXmpPicked}
+      />
+      <input
+        ref={colorRefInputRef}
+        type="file"
+        accept="image/*"
+        className="pc-hidden-input"
+        onChange={handleColorMatchRefPicked}
       />
 
       {/* Safe-area Top Bar */}
@@ -1096,14 +1475,32 @@ export const App: React.FC = () => {
             homeRig={homeRig}
             remoteHistogram={remoteHistogram}
             isRenderingRemote={isRenderingRemote}
+            isRenderingRoi={isRenderingRoi}
             statusMessage={statusMessage}
+            zoom={zoom}
+            pan={pan}
+            onViewportChange={(nextZoom, nextPan) => {
+              setZoom(nextZoom);
+              setPan(nextPan);
+            }}
+            onStageMeasure={setStageMetrics}
+            faceRegions={photo?.faceRegions ?? []}
+            selectedFaceIndex={selectedFaceIndex}
+            onSelectFace={setSelectedFaceIndex}
+            spotHealActive={spotHealActive}
+            spotBrushSize={spotBrushSize}
+            repairs={sceneAi.repairs}
+            onToggleSpotHeal={() => setSpotHealActive((v) => !v)}
+            onChangeSpotBrushSize={setSpotBrushSize}
+            onAddRepairStroke={handleAddRepairStroke}
+            onUndoRepairStroke={handleUndoRepairStroke}
             onPickLocalPhoto={() => fileInputRef.current?.click()}
             onOpenHomeRigSheet={() => setConnectSheetOpen(true)}
             onLoadSamplePortrait={handleLoadSamplePortrait}
           />
         )}
 
-        {/* Horizontal Filmstrip when multiple shots or auto-import active */}
+        {/* Horizontal Filmstrip */}
         {showFilmstrip && (
           <div className="pc-filmstrip" aria-label="项目跟拍胶片条">
             {isAnyWatchActive && (
@@ -1141,7 +1538,7 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Bottom Thumb-Friendly Control Drawer (also grades Live Monitor at 60fps) */}
+      {/* Bottom Thumb-Friendly 5-Tab Control Drawer */}
       <MobileBottomControls
         activeTab={activeTab}
         onTabChange={setActiveTab}
@@ -1151,16 +1548,24 @@ export const App: React.FC = () => {
         onImportXmpClick={() => xmpInputRef.current?.click()}
         recipe={recipe}
         onChangeRecipe={setRecipe}
-        strengths={strengths}
-        onChangeStrength={(key, val) =>
-          setStrengths((prev) => ({ ...prev, [key]: val }))
-        }
+        strengths={displayedStrengths}
+        onChangeStrength={handleChangeStrength}
+        reshape={displayedReshape}
+        onChangeReshape={handleChangeReshape}
+        sceneAi={sceneAi}
+        onChangeSceneAi={setSceneAi}
+        faceRegions={photo?.faceRegions ?? []}
+        selectedFaceIndex={selectedFaceIndex}
+        onSelectFace={setSelectedFaceIndex}
+        onClearSelectedFaceOverrides={handleClearSelectedFaceOverrides}
+        onPickColorMatchRef={() => colorRefInputRef.current?.click()}
+        isUploadingRef={isUploadingRef}
         computeSource={computeSource}
         homeRigConnected={homeRig.connected}
         onRequestHomeRigMode={handleRequestHomeRigMode}
       />
 
-      {/* Shoot Projects & On-Device Camera Auto-Import Sheet */}
+      {/* Shoot Projects, Local Camera Auto-Import & Batch Export Sheet */}
       <MobileProjectSheet
         open={projectSheetOpen}
         onClose={() => setProjectSheetOpen(false)}
@@ -1173,18 +1578,22 @@ export const App: React.FC = () => {
         onDeleteProject={handleDeleteProject}
         onUpdateAutoPreset={handleUpdateAutoPreset}
         onSyncRecipeToAll={handleSyncRecipeToAll}
+        onBatchExportProject={handleBatchExportProject}
+        batchExportProgress={batchExportProgress}
         onStartPickerWatch={handleStartPickerWatch}
         onStartNativePathWatch={handleStartNativePathWatch}
         onStopLocalWatch={handleStopLocalWatch}
       />
 
-      {/* Home Rig Pairing, Remote Library & Tether Sheet */}
+      {/* Home Rig Pairing, Bandwidth Policy, Remote Library & Tether Sheet */}
       <HomeRigConnectSheet
         open={connectSheetOpen}
         onClose={() => setConnectSheetOpen(false)}
         connection={homeRig}
         computeSource={computeSource}
         currentPhoto={photo}
+        uploadMode={uploadMode}
+        onChangeUploadMode={setUploadMode}
         onConnectPairingCode={handleConnectPairingCode}
         onConnectManual={handleConnectManual}
         onDisconnect={handleDisconnect}

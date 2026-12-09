@@ -365,6 +365,8 @@ def register_remote_mobile_routes(
             "face_regions": [region.model_dump(mode="json") for region in preview.face_regions],
             "source_size": list(preview.source_size),
             "framed_size": list(preview.framed_size),
+            "roi_box": list(preview.roi_box) if preview.roi_box is not None else None,
+            "full_resolution_roi": preview.full_resolution_roi,
         }
 
     @api.post("/api/remote/render-download")

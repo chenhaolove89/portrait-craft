@@ -245,3 +245,66 @@ def test_remote_mobile_tether_start_websocket_query_token_and_stop(tmp_path: Pat
             )
             assert stopped.status_code == 200
             assert stopped.json()["status"] == "stopped"
+
+
+def test_remote_preview_webp_supports_roi_reshape_per_face_and_repairs(tmp_path: Path) -> None:
+    app, _, _ = _build_remote_app(tmp_path)
+    remote = TestClient(app, client=("192.168.1.88", 50000))
+    headers = {"Authorization": f"Bearer {VALID_ADMIN_TOKEN}"}
+
+    sample_bytes = _make_sample_jpeg_bytes(640, 480)
+    upload = remote.post(
+        "/api/remote/upload",
+        headers=headers,
+        json={
+            "filename": "studio_shot.jpg",
+            "data_b64": base64.b64encode(sample_bytes).decode("ascii"),
+        },
+    )
+    assert upload.status_code == 200
+    staged_path = upload.json()["staged_path"]
+
+    roi_resp = remote.post(
+        "/api/remote/preview-webp",
+        headers=headers,
+        json={
+            "input_path": staged_path,
+            "preset": "studio_portrait",
+            "strength_overrides": {
+                "skin_smoothing": 0.42,
+                "jaw_slim": 0.24,
+                "allow_face_reshape": True,
+            },
+            "face_edits": [
+                {"face_index": 0, "overrides": {"skin_smoothing": 0.5, "teeth_whitening": 0.3}},
+            ],
+            "adjustments": {
+                "relight": {
+                    "preset": "soft_fill",
+                    "strength": 35,
+                    "warmth": 10,
+                    "shadow_lift": 15,
+                    "preserve_background": 88,
+                },
+                "repairs": [
+                    {
+                        "kind": "heal",
+                        "size": 0.03,
+                        "feather": 0.5,
+                        "flow": 0.85,
+                        "points": [[0.45, 0.42], [0.47, 0.43]],
+                        "engine": "auto",
+                    },
+                ],
+            },
+            "crop_rect": {"x": 0.25, "y": 0.2, "width": 0.4, "height": 0.4},
+            "full_resolution_roi": True,
+            "max_edge": 1024,
+            "webp_quality": 85,
+        },
+    )
+    assert roi_resp.status_code == 200
+    body = roi_resp.json()
+    assert body["after"].startswith("data:image/webp;base64,")
+    assert body["full_resolution_roi"] is True
+    assert isinstance(body["roi_box"], list) and len(body["roi_box"]) == 4

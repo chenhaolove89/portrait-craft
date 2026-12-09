@@ -6,12 +6,44 @@ import {
   type HomeRigNodeInfo,
   type MobileColorRecipe,
   type MobilePortraitStrengths,
+  type MobileReshapeStrengths,
+  type MobileSceneAiSettings,
   type PairingPayload,
+  type PerFaceOverrideMap,
+  type PreviewCropRect,
   type RemoteFolderImage,
   type RemoteTetherSession,
   type RemoteUploadResult,
   type RemoteWebpPreviewResponse,
 } from "../types/mobile";
+
+const CHILD_SAFE_PRESETS = new Set([
+  "natural_family",
+  "natural_portrait",
+  "child_safe",
+  "backlit_warm",
+  "cool_glow_portrait",
+  "vivid_portrait",
+]);
+
+const FACE_RESHAPE_KEYS: readonly (keyof MobileReshapeStrengths)[] = [
+  "jaw_slim",
+  "face_scale",
+  "eye_size",
+  "nose_width",
+  "smile_lift",
+  "hairline_height",
+  "hair_volume",
+];
+
+const BODY_RESHAPE_KEYS: readonly (keyof MobileReshapeStrengths)[] = [
+  "waist_slim",
+  "arm_slim",
+  "leg_slim",
+  "leg_length",
+  "swan_neck",
+  "trapezius_slim",
+];
 
 const PAIRING_PREFIX = "PCM1:";
 const STORAGE_KEY = "portrait_craft_mobile_home_rig_v1";
@@ -127,16 +159,34 @@ export function buildHomeRigHeaders(
   return headers;
 }
 
+export interface BackendEditBuildOptions {
+  backendPreset?: string;
+  reshape?: MobileReshapeStrengths;
+  sceneAi?: MobileSceneAiSettings;
+  perFaceOverrides?: PerFaceOverrideMap;
+}
+
 /** Convert mobile UI controls into the exact Pydantic EditSettings + RetouchStrengths payload. */
 export function buildBackendEditPayload(
   recipe: MobileColorRecipe,
   strengths: MobilePortraitStrengths,
-  backendPreset = "natural_family",
+  presetOrOptions: string | BackendEditBuildOptions = "natural_family",
 ): {
   preset: string;
-  strength_overrides: Record<string, number>;
+  strength_overrides: Record<string, number | boolean>;
   adjustments: Record<string, unknown>;
+  face_edits: Array<{ face_index: number; overrides: Record<string, number> }>;
+  color_match?: Record<string, unknown> | null;
 } {
+  const opts: BackendEditBuildOptions =
+    typeof presetOrOptions === "string"
+      ? { backendPreset: presetOrOptions }
+      : presetOrOptions;
+  const requestedPreset = opts.backendPreset || "natural_family";
+  const reshape = opts.reshape;
+  const sceneAi = opts.sceneAi;
+  const perFaceOverrides = opts.perFaceOverrides;
+
   const hslPayload: Record<string, { hue: number; saturation: number; lightness: number }> = {};
   for (const key of HUE_BAND_ORDER) {
     const band = recipe.hsl[key];
@@ -153,39 +203,128 @@ export function buildBackendEditPayload(
     }
   }
 
+  const faceEdits: Array<{ face_index: number; overrides: Record<string, number> }> = [];
+  let perFaceNeedsAdult = false;
+  let perFaceHasFaceWarp = false;
+  let perFaceHasBodyWarp = false;
+
+  if (perFaceOverrides) {
+    for (const [idxStr, rawOv] of Object.entries(perFaceOverrides)) {
+      const faceIdx = Number.parseInt(idxStr, 10);
+      if (!Number.isInteger(faceIdx) || faceIdx < 0 || faceIdx > 31 || !rawOv) continue;
+      const cleanOv: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawOv)) {
+        if (k === "backdrop_edge_extend" || typeof v !== "number" || !Number.isFinite(v)) continue;
+        cleanOv[k] = v;
+        if (k === "skin_smoothing" && v > 0.35) perFaceNeedsAdult = true;
+        if (k === "skin_whitening" && v > 0.25) perFaceNeedsAdult = true;
+        if (FACE_RESHAPE_KEYS.includes(k as keyof MobileReshapeStrengths) && Math.abs(v) > 1e-4) {
+          perFaceHasFaceWarp = true;
+        }
+        if (BODY_RESHAPE_KEYS.includes(k as keyof MobileReshapeStrengths) && Math.abs(v) > 1e-4) {
+          perFaceHasBodyWarp = true;
+        }
+      }
+      if (Object.keys(cleanOv).length > 0) {
+        faceEdits.push({ face_index: faceIdx, overrides: cleanOv });
+      }
+    }
+  }
+
+  const hasFaceReshape =
+    perFaceHasFaceWarp ||
+    Boolean(reshape && FACE_RESHAPE_KEYS.some((k) => Math.abs(reshape[k]) > 1e-4));
+  const hasBodyReshape =
+    perFaceHasBodyWarp ||
+    Boolean(reshape && BODY_RESHAPE_KEYS.some((k) => Math.abs(reshape[k]) > 1e-4));
+
+  const exceedsChildSafe =
+    hasFaceReshape ||
+    hasBodyReshape ||
+    perFaceNeedsAdult ||
+    strengths.skin_smoothing > 0.35 ||
+    strengths.skin_whitening > 0.25;
+
+  const effectivePreset =
+    exceedsChildSafe && CHILD_SAFE_PRESETS.has(requestedPreset)
+      ? "studio_portrait"
+      : requestedPreset;
+
+  const strengthOverrides: Record<string, number | boolean> = {
+    skin_smoothing: strengths.skin_smoothing,
+    neutral_gray: strengths.neutral_gray,
+    blemish_removal: strengths.blemish_removal,
+    eye_bag_removal: strengths.eye_bag_removal,
+    nasolabial_fold: strengths.nasolabial_fold,
+    teeth_whitening: strengths.teeth_whitening,
+    skin_whitening: strengths.skin_whitening,
+    lip_wrinkle_smooth: strengths.lip_wrinkle_smooth,
+    white_hair_darken: strengths.white_hair_darken,
+    hand_beautify: strengths.hand_beautify,
+  };
+
+  if (reshape) {
+    for (const k of [...FACE_RESHAPE_KEYS, ...BODY_RESHAPE_KEYS]) {
+      strengthOverrides[k] = reshape[k];
+    }
+  }
+  if (hasFaceReshape || effectivePreset === "studio_portrait") {
+    strengthOverrides.allow_face_reshape = hasFaceReshape;
+  }
+  if (hasBodyReshape) {
+    strengthOverrides.allow_body_reshape = true;
+  }
+
+  const adjustments: Record<string, unknown> = {
+    color: {
+      exposure: recipe.exposure,
+      contrast: recipe.contrast,
+      highlights: recipe.highlights,
+      shadows: recipe.shadows,
+      whites: recipe.whites,
+      blacks: recipe.blacks,
+      temperature: recipe.temperature,
+      tint: recipe.tint,
+      vibrance: recipe.vibrance,
+      saturation: recipe.saturation,
+      hsl: hslPayload,
+    },
+    vignette_amount: recipe.vignette,
+    backdrop: {
+      edge_extend: strengths.backdrop_edge_extend,
+    },
+  };
+
+  if (sceneAi && sceneAi.relightPreset !== "none" && sceneAi.relightStrength > 0) {
+    adjustments.relight = {
+      preset: sceneAi.relightPreset,
+      strength: sceneAi.relightStrength,
+      warmth: sceneAi.relightWarmth,
+      shadow_lift: Math.round(sceneAi.relightStrength * 0.4),
+      preserve_background: 88,
+    };
+  }
+
+  if (sceneAi && sceneAi.repairs.length > 0) {
+    adjustments.repairs = sceneAi.repairs;
+  }
+
+  const colorMatch =
+    sceneAi && sceneAi.colorMatchRefPath && sceneAi.colorMatchStrength > 0
+      ? {
+          reference_path: sceneAi.colorMatchRefPath,
+          strength: sceneAi.colorMatchStrength,
+          protect_skin: sceneAi.colorMatchProtectSkin,
+          method: "lut_3d",
+        }
+      : null;
+
   return {
-    preset: backendPreset,
-    strength_overrides: {
-      skin_smoothing: strengths.skin_smoothing,
-      neutral_gray: strengths.neutral_gray,
-      blemish_removal: strengths.blemish_removal,
-      eye_bag_removal: strengths.eye_bag_removal,
-      nasolabial_fold: strengths.nasolabial_fold,
-      teeth_whitening: strengths.teeth_whitening,
-      skin_whitening: strengths.skin_whitening,
-      lip_wrinkle_smooth: strengths.lip_wrinkle_smooth,
-      white_hair_darken: strengths.white_hair_darken,
-      hand_beautify: strengths.hand_beautify,
-    },
-    adjustments: {
-      color: {
-        exposure: recipe.exposure,
-        contrast: recipe.contrast,
-        highlights: recipe.highlights,
-        shadows: recipe.shadows,
-        whites: recipe.whites,
-        blacks: recipe.blacks,
-        temperature: recipe.temperature,
-        tint: recipe.tint,
-        vibrance: recipe.vibrance,
-        saturation: recipe.saturation,
-        hsl: hslPayload,
-      },
-      vignette_amount: recipe.vignette,
-      backdrop: {
-        edge_extend: strengths.backdrop_edge_extend,
-      },
-    },
+    preset: effectivePreset,
+    strength_overrides: strengthOverrides,
+    adjustments,
+    face_edits: faceEdits,
+    ...(colorMatch ? { color_match: colorMatch } : {}),
   };
 }
 
@@ -307,16 +446,21 @@ export async function uploadMobilePhotoToHomeRig(
   return (await res.json()) as RemoteUploadResult;
 }
 
-/** Request a bandwidth-efficient WebP full-AI preview from the paired home workstation. */
+/** Request a bandwidth-efficient WebP full-AI preview (or 1:1 ROI patch) from the home workstation. */
 export async function requestHomeRigWebpPreview(
   conn: Pick<HomeRigConnection, "baseUrl" | "token">,
   inputPath: string,
   recipe: MobileColorRecipe,
   strengths: MobilePortraitStrengths,
-  options?: { backendPreset?: string; maxEdge?: number; webpQuality?: number },
+  options?: BackendEditBuildOptions & {
+    maxEdge?: number;
+    webpQuality?: number;
+    cropRect?: PreviewCropRect | null;
+    fullResolutionRoi?: boolean;
+  },
   fetchImpl: typeof fetch = fetch,
 ): Promise<RemoteWebpPreviewResponse> {
-  const payload = buildBackendEditPayload(recipe, strengths, options?.backendPreset);
+  const payload = buildBackendEditPayload(recipe, strengths, options);
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/preview-webp`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
@@ -325,6 +469,9 @@ export async function requestHomeRigWebpPreview(
       ...payload,
       max_edge: options?.maxEdge ?? 1280,
       webp_quality: options?.webpQuality ?? 82,
+      ...(options?.cropRect && options?.fullResolutionRoi
+        ? { crop_rect: options.cropRect, full_resolution_roi: true }
+        : {}),
     }),
   });
   if (!res.ok) {
@@ -339,14 +486,13 @@ export async function downloadHomeRigFullExport(
   inputPath: string,
   recipe: MobileColorRecipe,
   strengths: MobilePortraitStrengths,
-  options?: {
-    backendPreset?: string;
+  options?: BackendEditBuildOptions & {
     exportFormat?: "jpg" | "png" | "tiff";
     exportQuality?: number;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ blob: Blob; filename: string; computeProvider: string }> {
-  const payload = buildBackendEditPayload(recipe, strengths, options?.backendPreset);
+  const payload = buildBackendEditPayload(recipe, strengths, options);
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/render-download`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),

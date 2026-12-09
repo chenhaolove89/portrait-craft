@@ -7,6 +7,8 @@ import {
   Sliders,
   Sparkles,
   Sun,
+  UserCheck,
+  Wand2,
 } from "lucide-react";
 import { relativeTempToKelvin } from "../services/mobileWebgl";
 import {
@@ -17,9 +19,13 @@ import {
   type MobileComputeSource,
   type MobilePortraitStrengths,
   type MobilePreset,
+  type MobileReshapeStrengths,
+  type MobileSceneAiSettings,
+  type PreviewFaceBox,
 } from "../types/mobile";
+import { MobileAdvancedAiControls } from "./MobileAdvancedAiControls";
 
-export type ControlTab = "presets" | "light" | "color" | "portrait";
+export type ControlTab = "presets" | "light" | "color" | "portrait" | "reshape_ai";
 
 interface MobileBottomControlsProps {
   activeTab: ControlTab;
@@ -32,6 +38,16 @@ interface MobileBottomControlsProps {
   onChangeRecipe: (updater: (prev: MobileColorRecipe) => MobileColorRecipe) => void;
   strengths: MobilePortraitStrengths;
   onChangeStrength: (key: keyof MobilePortraitStrengths, value: number) => void;
+  reshape: MobileReshapeStrengths;
+  onChangeReshape: (key: keyof MobileReshapeStrengths, value: number) => void;
+  sceneAi: MobileSceneAiSettings;
+  onChangeSceneAi: (updater: (prev: MobileSceneAiSettings) => MobileSceneAiSettings) => void;
+  faceRegions: PreviewFaceBox[];
+  selectedFaceIndex: number | null;
+  onSelectFace: (faceIndex: number | null) => void;
+  onClearSelectedFaceOverrides: () => void;
+  onPickColorMatchRef: () => void;
+  isUploadingRef: boolean;
   computeSource: MobileComputeSource;
   homeRigConnected: boolean;
   onRequestHomeRigMode: () => void;
@@ -86,19 +102,19 @@ const SliderRow: React.FC<SliderRowProps> = ({
 const PORTRAIT_SLIDER_DEFS: ReadonlyArray<{
   key: keyof MobilePortraitStrengths;
   label: string;
-  group: "肤质" | "五官与发丝" | "肢体与棚景";
+  perFaceSupported: boolean;
 }> = [
-  { key: "skin_smoothing", label: "自然纹理磨皮", group: "肤质" },
-  { key: "neutral_gray", label: "商业中性灰光影", group: "肤质" },
-  { key: "blemish_removal", label: "智能祛痘祛斑", group: "肤质" },
-  { key: "skin_whitening", label: "自适应通透美白", group: "肤质" },
-  { key: "eye_bag_removal", label: "淡化眼袋黑眼圈", group: "五官与发丝" },
-  { key: "nasolabial_fold", label: "柔化法令纹", group: "五官与发丝" },
-  { key: "teeth_whitening", label: "自然牙齿美白", group: "五官与发丝" },
-  { key: "lip_wrinkle_smooth", label: "淡化干裂唇纹", group: "五官与发丝" },
-  { key: "white_hair_darken", label: "白发自然转黑", group: "五官与发丝" },
-  { key: "hand_beautify", label: "手部与指关节美肤", group: "肢体与棚景" },
-  { key: "backdrop_edge_extend", label: "影棚背景穿帮延展", group: "肢体与棚景" },
+  { key: "skin_smoothing", label: "自然纹理磨皮", perFaceSupported: true },
+  { key: "neutral_gray", label: "商业中性灰光影", perFaceSupported: true },
+  { key: "blemish_removal", label: "智能祛痘祛斑", perFaceSupported: true },
+  { key: "skin_whitening", label: "自适应通透美白", perFaceSupported: true },
+  { key: "eye_bag_removal", label: "淡化眼袋黑眼圈", perFaceSupported: true },
+  { key: "nasolabial_fold", label: "柔化法令纹", perFaceSupported: true },
+  { key: "teeth_whitening", label: "自然牙齿美白", perFaceSupported: true },
+  { key: "lip_wrinkle_smooth", label: "淡化干裂唇纹", perFaceSupported: true },
+  { key: "white_hair_darken", label: "白发自然转黑", perFaceSupported: true },
+  { key: "hand_beautify", label: "手部与指关节美肤", perFaceSupported: true },
+  { key: "backdrop_edge_extend", label: "影棚背景穿帮延展", perFaceSupported: false },
 ];
 
 export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
@@ -112,6 +128,16 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   onChangeRecipe,
   strengths,
   onChangeStrength,
+  reshape,
+  onChangeReshape,
+  sceneAi,
+  onChangeSceneAi,
+  faceRegions,
+  selectedFaceIndex,
+  onSelectFace,
+  onClearSelectedFaceOverrides,
+  onPickColorMatchRef,
+  isUploadingRef,
   computeSource,
   homeRigConnected,
   onRequestHomeRigMode,
@@ -141,6 +167,41 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   const activeBand = recipe.hsl[selectedHue];
   const kelvin = relativeTempToKelvin(recipe.temperature);
 
+  const renderFaceSelectorBar = () => {
+    if (faceRegions.length === 0) return null;
+    return (
+      <div className="pc-face-bar" role="tablist" aria-label="多人分脸选择">
+        <button
+          type="button"
+          className={`pc-hue-pill ${selectedFaceIndex === null ? "is-active" : ""}`}
+          onClick={() => onSelectFace(null)}
+        >
+          <UserCheck size={12} />
+          <span>全员统修</span>
+        </button>
+        {faceRegions.map((face) => (
+          <button
+            key={face.face_index}
+            type="button"
+            className={`pc-hue-pill ${selectedFaceIndex === face.face_index ? "is-active" : ""}`}
+            onClick={() => onSelectFace(face.face_index)}
+          >
+            <span>脸 #{face.face_index + 1}</span>
+          </button>
+        ))}
+        {selectedFaceIndex !== null && (
+          <button
+            type="button"
+            className="pc-link-danger"
+            onClick={onClearSelectedFaceOverrides}
+          >
+            清空单脸
+          </button>
+        )}
+      </div>
+    );
+  };
+
   return (
     <section className="pc-drawer" aria-label="调色与精修控制面板">
       <div className="pc-drawer-body">
@@ -163,10 +224,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     className={`pc-preset-card ${selected ? "is-selected" : ""}`}
                     onClick={() => onApplyPreset(preset)}
                   >
-                    <span
-                      className="pc-preset-swatch"
-                      style={{ background: preset.accent }}
-                    />
+                    <span className="pc-preset-swatch" style={{ background: preset.accent }} />
                     <span className="pc-preset-name">{preset.name}</span>
                     <span className="pc-preset-badge">{preset.badge}</span>
                   </button>
@@ -363,11 +421,19 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
               </div>
             )}
 
+            {renderFaceSelectorBar()}
+
             <div className="pc-slider-list">
-              {PORTRAIT_SLIDER_DEFS.map((item) => (
+              {PORTRAIT_SLIDER_DEFS.filter(
+                (item) => selectedFaceIndex === null || item.perFaceSupported,
+              ).map((item) => (
                 <SliderRow
                   key={item.key}
-                  label={item.label}
+                  label={
+                    selectedFaceIndex !== null
+                      ? `脸#${selectedFaceIndex + 1} · ${item.label}`
+                      : item.label
+                  }
                   value={strengths[item.key]}
                   min={0}
                   max={1}
@@ -379,16 +445,33 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
             </div>
           </div>
         )}
+
+        {activeTab === "reshape_ai" && (
+          <>
+            {renderFaceSelectorBar()}
+            <MobileAdvancedAiControls
+              computeSource={computeSource}
+              homeRigConnected={homeRigConnected}
+              onRequestHomeRigMode={onRequestHomeRigMode}
+              selectedFaceIndex={selectedFaceIndex}
+              reshape={reshape}
+              onChangeReshape={onChangeReshape}
+              sceneAi={sceneAi}
+              onChangeSceneAi={onChangeSceneAi}
+              onPickColorMatchRef={onPickColorMatchRef}
+              isUploadingRef={isUploadingRef}
+            />
+          </>
+        )}
       </div>
 
-      {/* Thumb-reachable Bottom Tab Bar */}
-      <nav className="pc-tabbar" aria-label="主工具栏">
+      <nav className="pc-tabbar pc-tabbar-5" aria-label="主工具栏">
         <button
           type="button"
           className={`pc-tab ${activeTab === "presets" ? "is-active" : ""}`}
           onClick={() => onTabChange("presets")}
         >
-          <Sliders size={18} />
+          <Sliders size={17} />
           <span>预设</span>
         </button>
         <button
@@ -396,7 +479,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
           className={`pc-tab ${activeTab === "light" ? "is-active" : ""}`}
           onClick={() => onTabChange("light")}
         >
-          <Sun size={18} />
+          <Sun size={17} />
           <span>光影</span>
         </button>
         <button
@@ -404,7 +487,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
           className={`pc-tab ${activeTab === "color" ? "is-active" : ""}`}
           onClick={() => onTabChange("color")}
         >
-          <Palette size={18} />
+          <Palette size={17} />
           <span>色彩</span>
         </button>
         <button
@@ -412,9 +495,17 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
           className={`pc-tab ${activeTab === "portrait" ? "is-active" : ""}`}
           onClick={() => onTabChange("portrait")}
         >
-          <Sparkles size={18} />
-          <span>AI 精修</span>
+          <Sparkles size={17} />
+          <span>美颜</span>
           {computeSource === "home_rig" && <span className="pc-tab-dot" />}
+        </button>
+        <button
+          type="button"
+          className={`pc-tab ${activeTab === "reshape_ai" ? "is-active" : ""}`}
+          onClick={() => onTabChange("reshape_ai")}
+        >
+          <Wand2 size={17} />
+          <span>美型·光效</span>
         </button>
       </nav>
     </section>

@@ -1396,3 +1396,178 @@ body,
   font-size: 11px;
   color: var(--text-secondary);
 }
+
+/* 5-Tab Bottom Bar */
+.pc-tabbar-5 {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+/* Zoomable Media Wrapper, 1:1 ROI Overlay, Face Boxes & Spot-Heal Pins */
+.pc-canvas-frame.is-healing {
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.pc-media-transform {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  max-height: 100%;
+  transform-origin: center center;
+  will-change: transform;
+}
+
+.pc-roi-patch {
+  position: absolute;
+  object-fit: fill;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.pc-face-box {
+  position: absolute;
+  z-index: 4;
+  border: 1.5px dashed rgba(255, 255, 255, 0.55);
+  border-radius: 10px;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.pc-face-box span {
+  position: absolute;
+  top: -16px;
+  left: 0;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.8);
+  color: #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.pc-face-box.is-selected {
+  border: 2px solid var(--accent-remote);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
+
+.pc-face-box.is-selected span {
+  background: var(--accent-remote);
+  color: #160c02;
+}
+
+.pc-heal-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.pc-heal-pin {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  margin-top: -6px;
+  border-radius: 50%;
+  border: 1.5px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.25);
+}
+
+.pc-heal-pin.is-draft {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.35);
+}
+
+/* Floating Stage Action Pills */
+.pc-stage-tools {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  max-width: 82%;
+}
+
+.pc-tool-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(11, 12, 15, 0.72);
+  backdrop-filter: blur(10px);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pc-tool-pill.is-on {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(14, 165, 233, 0.26);
+  color: #e0f2fe;
+}
+
+.pc-roi-badge {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  z-index: 6;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.22);
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  color: #bbf7d0;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+/* Advanced AI Sub-pills & Per-face Selector */
+.pc-sub-pills,
+.pc-face-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  overflow-x: auto;
+}
+
+.pc-assist-chip.is-active-blue {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+}
+
+.pc-face-scope-hint {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  font-size: 11px;
+}
+
+.pc-colormatch-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pc-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pc-chip-accent {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+}

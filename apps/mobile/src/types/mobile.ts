@@ -1,6 +1,71 @@
 /** Core TypeScript domain types for Portrait Craft Mobile. */
 
 export type MobileComputeSource = "offline_local" | "home_rig";
+export type UploadBandwidthMode = "smart_preview" | "original_raw";
+
+export interface PreviewFaceBox {
+  face_index: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface PreviewCropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface MobileRepairStroke {
+  kind: "heal";
+  size: number;
+  feather: number;
+  flow: number;
+  points: [number, number][];
+  engine: "auto";
+}
+
+export interface MobileReshapeStrengths {
+  jaw_slim: number;
+  face_scale: number;
+  eye_size: number;
+  nose_width: number;
+  smile_lift: number;
+  hairline_height: number;
+  hair_volume: number;
+  waist_slim: number;
+  arm_slim: number;
+  leg_slim: number;
+  leg_length: number;
+  swan_neck: number;
+  trapezius_slim: number;
+}
+
+export type RelightPresetId =
+  | "none"
+  | "soft_fill"
+  | "studio_left"
+  | "studio_right"
+  | "top_rim"
+  | "warm_sunset";
+
+export interface MobileSceneAiSettings {
+  relightPreset: RelightPresetId;
+  relightStrength: number;
+  relightWarmth: number;
+  colorMatchRefPath: string | null;
+  colorMatchRefName: string | null;
+  colorMatchStrength: number;
+  colorMatchProtectSkin: boolean;
+  repairs: MobileRepairStroke[];
+}
+
+export type PerFaceOverrideMap = Record<
+  number,
+  Partial<MobilePortraitStrengths & MobileReshapeStrengths>
+>;
 
 export type HueKey =
   | "red"
@@ -144,8 +209,11 @@ export interface RemoteWebpPreviewResponse {
   auto_lens_profile?: Record<string, unknown> | null;
   semantic_mask?: string | null;
   faces: number;
+  face_regions?: PreviewFaceBox[];
   source_size: [number, number];
   framed_size: [number, number];
+  roi_box?: [number, number, number, number] | null;
+  full_resolution_roi?: boolean;
 }
 
 export interface MobilePreset {
@@ -184,12 +252,25 @@ export interface MobilePhotoSource {
   remoteAfterUrl: string | null;
   /** Latest WebP original preview returned by the home workstation. */
   remoteBeforeUrl: string | null;
+  /** Latest 1:1 full-resolution ROI patch returned while zoomed in. */
+  remoteRoiUrl?: string | null;
+  /** ROI patch bounding box [x, y, width, height] in framed_size pixel coordinates. */
+  remoteRoiBox?: [number, number, number, number] | null;
+  /** Framed pixel dimensions [width, height] reported by the workstation. */
+  remoteFramedSize?: [number, number] | null;
+  /** Detected left-to-right face regions for tap-to-select per-face retouching. */
+  faceRegions?: PreviewFaceBox[];
+  /** Whether the full raw file has been uploaded (vs lightweight smart preview). */
+  uploadedFullRaw?: boolean;
   sizeBytes?: number;
   isRaw?: boolean;
   rawExif?: RawExifSummary | null;
   /** Per-photo independent recipe inside a shoot project. */
   recipe?: MobileColorRecipe;
   strengths?: MobilePortraitStrengths;
+  reshape?: MobileReshapeStrengths;
+  sceneAi?: MobileSceneAiSettings;
+  perFaceOverrides?: PerFaceOverrideMap;
   presetId?: string | null;
   backendPreset?: string;
 }
@@ -206,6 +287,9 @@ export interface MobileProjectPhotoRecord {
   persistedPreviewDataUrl?: string | null;
   recipe: MobileColorRecipe;
   strengths: MobilePortraitStrengths;
+  reshape?: MobileReshapeStrengths;
+  sceneAi?: MobileSceneAiSettings;
+  perFaceOverrides?: PerFaceOverrideMap;
   presetId: string | null;
   backendPreset: string;
   addedAt: string;
@@ -306,5 +390,36 @@ export function createDefaultPortraitStrengths(): MobilePortraitStrengths {
     white_hair_darken: 0,
     hand_beautify: 0,
     backdrop_edge_extend: 0,
+  };
+}
+
+export function createDefaultReshapeStrengths(): MobileReshapeStrengths {
+  return {
+    jaw_slim: 0,
+    face_scale: 0,
+    eye_size: 0,
+    nose_width: 0,
+    smile_lift: 0,
+    hairline_height: 0,
+    hair_volume: 0,
+    waist_slim: 0,
+    arm_slim: 0,
+    leg_slim: 0,
+    leg_length: 0,
+    swan_neck: 0,
+    trapezius_slim: 0,
+  };
+}
+
+export function createDefaultSceneAiSettings(): MobileSceneAiSettings {
+  return {
+    relightPreset: "none",
+    relightStrength: 0,
+    relightWarmth: 0,
+    colorMatchRefPath: null,
+    colorMatchRefName: null,
+    colorMatchStrength: 0.72,
+    colorMatchProtectSkin: true,
+    repairs: [],
   };
 }

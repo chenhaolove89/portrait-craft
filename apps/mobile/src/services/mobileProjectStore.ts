@@ -11,6 +11,8 @@ import type {
   MobilePortraitStrengths,
   MobileProject,
   MobileProjectPhotoRecord,
+  MobileReshapeStrengths,
+  MobileSceneAiSettings,
 } from "../types/mobile";
 
 const DB_NAME = "portrait_craft_mobile_projects_v1";
@@ -237,19 +239,32 @@ export class MobileProjectStore {
     });
   }
 
-  /** Apply one grading recipe & preset across every photo inside the active project. */
+  /** Apply one grading recipe, preset & AI settings across every photo inside the active project. */
   public async syncRecipeToAllProjectPhotos(
     projectId: string,
     recipe: MobileColorRecipe,
     strengths: MobilePortraitStrengths,
     presetId: string | null,
     backendPreset: string,
+    extras?: {
+      reshape?: MobileReshapeStrengths;
+      sceneAi?: MobileSceneAiSettings;
+    },
   ): Promise<MobileProjectPhotoRecord[]> {
     const existing = await this.loadProjectPhotos(projectId);
     const updatedList = existing.map((rec) => ({
       ...rec,
       recipe: cloneValue(recipe),
       strengths: cloneValue(strengths),
+      ...(extras?.reshape ? { reshape: cloneValue(extras.reshape) } : {}),
+      ...(extras?.sceneAi
+        ? {
+            sceneAi: cloneValue({
+              ...extras.sceneAi,
+              repairs: rec.sceneAi?.repairs ?? [],
+            }),
+          }
+        : {}),
       presetId,
       backendPreset,
     }));
