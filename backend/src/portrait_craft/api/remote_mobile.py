@@ -43,6 +43,7 @@ from portrait_craft.core.models import (
     TetherRequest,
 )
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_RAW_EXTENSIONS
+from portrait_craft.core.preset_v2 import PresetV2, resolve_preset_v2_slots_to_config
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
     PROJECT_ID_PATTERN,
@@ -105,6 +106,9 @@ class MobileWebpPreviewRequest(EditPreviewRequest):
 
     max_edge: int = Field(default=1280, ge=320, le=2048)
     webp_quality: int = Field(default=82, ge=50, le=95)
+    v2_portrait_id: str | None = Field(default=None, max_length=96)
+    v2_scene_id: str | None = Field(default=None, max_length=96)
+    v2_combo_id: str | None = Field(default=None, max_length=96)
 
 
 class MobileRenderDownloadRequest(ExportRecipe):
@@ -113,6 +117,9 @@ class MobileRenderDownloadRequest(ExportRecipe):
     input_path: str = Field(min_length=1, max_length=4096)
     create_psd: bool = False
     create_proof: bool = False
+    v2_portrait_id: str | None = Field(default=None, max_length=96)
+    v2_scene_id: str | None = Field(default=None, max_length=96)
+    v2_combo_id: str | None = Field(default=None, max_length=96)
 
 
 class MobileTetherStartRequest(BaseModel):
@@ -321,6 +328,82 @@ def _assemble_chunks_atomically(
     except Exception:
         tmp_assembled.unlink(missing_ok=True)
         raise
+
+
+def _serialize_mobile_preset_v2(item: PresetV2, lookup: dict[str, PresetV2]) -> dict[str, Any]:
+    """Serialize one workstation PresetV2 into a compact mobile sync item."""
+    raw_color = item.payload.adjustments.get("color")
+    if not isinstance(raw_color, dict) and item.kind == "combo" and item.combo_refs and item.combo_refs.scene_id:
+        scene = lookup.get(item.combo_refs.scene_id)
+        if scene is not None and isinstance(scene.payload.adjustments.get("color"), dict):
+            raw_color = scene.payload.adjustments.get("color")
+    preview_color: dict[str, float] = {}
+    if isinstance(raw_color, dict):
+        for key in ("exposure", "contrast", "highlights", "shadows", "temperature", "tint", "vibrance", "saturation"):
+            val = raw_color.get(key)
+            if isinstance(val, (int, float)):
+                preview_color[key] = float(val)
+    combo_refs = None
+    if item.combo_refs is not None:
+        combo_refs = {
+            "portrait_id": item.combo_refs.portrait_id,
+            "scene_id": item.combo_refs.scene_id,
+        }
+    return {
+        "id": item.id,
+        "kind": item.kind,
+        "name": item.name,
+        "category": item.category,
+        "tags": list(item.tags),
+        "description": item.description,
+        "builtin": item.builtin,
+        "favorite": item.favorite,
+        "swatch": item.swatch or "natural_portrait",
+        "child_safe": item.child_safe,
+        "origin_source": item.origin.source,
+        "combo_refs": combo_refs,
+        "preview_color": preview_color,
+    }
+
+
+def _resolve_mobile_render_preset(
+    deps: AppContainer,
+    payload: MobileWebpPreviewRequest | MobileRenderDownloadRequest,
+    *,
+    export_updates: dict[str, Any] | None = None,
+) -> Any:
+    """Resolve either full workstation PresetV2 slots or legacy mobile preset parameters."""
+    if payload.v2_portrait_id or payload.v2_scene_id or payload.v2_combo_id:
+        lookup = deps.preset_library.all_by_id()
+        resolved = resolve_preset_v2_slots_to_config(
+            lookup,
+            portrait_id=payload.v2_portrait_id,
+            scene_id=payload.v2_scene_id,
+            combo_id=payload.v2_combo_id,
+        )
+        if resolved is None:
+            raise FileNotFoundError("Requested workstation Preset v2 was not found.")
+        preset, _, _ = resolved
+        updates: dict[str, Any] = {}
+        if payload.face_edits:
+            updates["face_edits"] = payload.face_edits
+        if export_updates:
+            updates.update(export_updates)
+        return preset.model_copy(update=updates) if updates else preset
+    if export_updates:
+        return resolve_preset(
+            payload.preset,
+            payload.strength_overrides,
+            adjustments=payload.adjustments,
+            face_edits=payload.face_edits,
+            **export_updates,
+        )
+    return resolve_preset(
+        payload.preset,
+        payload.strength_overrides,
+        adjustments=payload.adjustments,
+        face_edits=payload.face_edits,
+    )
 
 
 def register_remote_mobile_routes(
@@ -597,16 +680,22 @@ def register_remote_mobile_routes(
             "is_raw": ext in SUPPORTED_RAW_EXTENSIONS,
         }
 
+    @api.get("/api/remote/presets/v2")
+    async def remote_list_presets_v2(request: Request) -> dict[str, Any]:
+        authorize_admin(request)
+        all_presets = deps.preset_library.list()
+        lookup = deps.preset_library.all_by_id()
+        serialized = [_serialize_mobile_preset_v2(item, lookup) for item in all_presets]
+        return {
+            "count": len(serialized),
+            "presets": serialized,
+        }
+
     @api.post("/api/remote/preview-webp")
     async def remote_preview_webp(payload: MobileWebpPreviewRequest, request: Request) -> dict[str, Any]:
         authorize_admin(request)
         try:
-            preset = resolve_preset(
-                payload.preset,
-                payload.strength_overrides,
-                adjustments=payload.adjustments,
-                face_edits=payload.face_edits,
-            )
+            preset = _resolve_mobile_render_preset(deps, payload)
             if payload.untrimmed_framing:
                 preset = preset.model_copy(
                     update={
@@ -665,22 +754,22 @@ def register_remote_mobile_routes(
         _, exports_dir = _resolve_mobile_dirs(deps.path_guard)
         try:
             src, dst = deps.path_guard.ensure_non_destructive_file(payload.input_path, exports_dir)
-            preset = resolve_preset(
-                payload.preset,
-                payload.strength_overrides,
-                adjustments=payload.adjustments,
-                face_edits=payload.face_edits,
-                export_format=payload.export_format,
-                export_bit_depth=payload.export_bit_depth,
-                export_color_space=payload.export_color_space,
-                preserve_exif=payload.preserve_exif,
-                tiff_compression=payload.tiff_compression,
-                export_quality=payload.export_quality,
-                export_max_edge=payload.export_max_edge,
-                create_psd=payload.create_psd,
-                create_proof=payload.create_proof,
-                watermark=payload.watermark,
-                filename_template=payload.filename_template,
+            preset = _resolve_mobile_render_preset(
+                deps,
+                payload,
+                export_updates={
+                    "export_format": payload.export_format,
+                    "export_bit_depth": payload.export_bit_depth,
+                    "export_color_space": payload.export_color_space,
+                    "preserve_exif": payload.preserve_exif,
+                    "tiff_compression": payload.tiff_compression,
+                    "export_quality": payload.export_quality,
+                    "export_max_edge": payload.export_max_edge,
+                    "create_psd": payload.create_psd,
+                    "create_proof": payload.create_proof,
+                    "watermark": payload.watermark,
+                    "filename_template": payload.filename_template,
+                },
             )
             deps.pipeline.validate_export_preset(preset)
             color_match = (
@@ -775,11 +864,13 @@ def register_remote_mobile_routes(
     ) -> MobileProjectIngestResult:
         authorize_admin(request)
         inbox_dir, _ = _resolve_mobile_dirs(deps.path_guard)
+        preset_lookup = deps.preset_library.all_by_id()
         try:
             return await deps.projects.ingest_mobile_photo(
                 project_id,
                 payload,
                 inbox_root=inbox_dir,
+                preset_lookup=preset_lookup,
             )
         except ProjectNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

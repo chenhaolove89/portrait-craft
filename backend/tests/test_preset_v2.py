@@ -46,9 +46,9 @@ DOMAIN_MAX 1.0 1.0 1.0
 
 
 def test_builtin_v2_matrix_completeness_and_orthogonality() -> None:
-    assert len(BUILTIN_PORTRAIT_PRESETS_V2) == 10
-    assert len(BUILTIN_SCENE_PRESETS_V2) == 15
-    assert len(BUILTIN_COMBO_PRESETS_V2) == 6
+    assert len(BUILTIN_PORTRAIT_PRESETS_V2) == 18
+    assert len(BUILTIN_SCENE_PRESETS_V2) == 36
+    assert len(BUILTIN_COMBO_PRESETS_V2) == 20
 
     for p in BUILTIN_PORTRAIT_PRESETS_V2:
         assert p.kind == "portrait"
@@ -259,20 +259,20 @@ def test_fastapi_preset_v2_endpoints_and_v1_compat(tmp_path: Path) -> None:
         assert v1.status_code == 200
         assert v1.json()["count"] == 16
 
-        # List all v2 built-ins (10 + 15 + 6 = 31)
+        # List all v2 built-ins (18 + 36 + 20 = 74)
         listed = client.get("/api/presets/v2")
         assert listed.status_code == 200
         data = listed.json()
-        assert data["count"] == 31
+        assert data["count"] == 74
 
         # Filter by kind=portrait / scene
         portraits = client.get("/api/presets/v2", params={"kind": "portrait"})
         assert portraits.status_code == 200
-        assert portraits.json()["count"] == 10
+        assert portraits.json()["count"] == 18
 
         scenes = client.get("/api/presets/v2", params={"kind": "scene"})
         assert scenes.status_code == 200
-        assert scenes.json()["count"] == 15
+        assert scenes.json()["count"] == 36
 
         # Create user portrait preset
         created_resp = client.post(
@@ -310,7 +310,7 @@ def test_fastapi_preset_v2_endpoints_and_v1_compat(tmp_path: Path) -> None:
         assert updated.status_code == 200
         assert updated.json()["favorite"] is True
 
-        # Render real-photo thumbnails for ALL 31 built-in presets + the newly created user preset
+        # Render real-photo thumbnails for ALL 74 built-in presets + the newly created user preset
         all_builtin_ids = list(BUILTIN_PRESETS_V2_BY_ID.keys())
         thumbs = client.post(
             "/api/presets/v2/thumbnails",
@@ -323,7 +323,7 @@ def test_fastapi_preset_v2_endpoints_and_v1_compat(tmp_path: Path) -> None:
         assert thumbs.status_code == 200
         thumb_map = thumbs.json()["thumbnails"]
         assert set(thumb_map.keys()) == {*all_builtin_ids, pid}
-        assert len(thumb_map) == 32
+        assert len(thumb_map) == 75
         assert all(val.startswith("data:image/jpeg;base64,") for val in thumb_map.values())
 
         # Export pack & import back

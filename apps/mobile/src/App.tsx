@@ -46,6 +46,7 @@ import {
   connectWithPairingCode,
   connectWithUnifiedTicket,
   downloadHomeRigFullExport,
+  fetchHomeRigPresetsV2,
   ingestPhotoToHomeProject,
   inspectHomeFolder,
   loadSavedHomeRigConfig,
@@ -98,10 +99,12 @@ import {
   type MobileProjectPhotoRecord,
   type MobileReshapeStrengths,
   type MobileSceneAiSettings,
+  type MobileV2PresetSelection,
   type MonitorAssistSettings,
   type PerFaceOverrideMap,
   type RemoteFolderImage,
   type RemoteTetherSession,
+  type RemoteWorkstationPresetV2,
   type UploadBandwidthMode,
 } from "./types/mobile";
 
@@ -181,6 +184,7 @@ function recordToPhotoSource(rec: MobileProjectPhotoRecord): MobilePhotoSource {
     perFaceOverrides: rec.perFaceOverrides ?? {},
     presetId: rec.presetId,
     backendPreset: rec.backendPreset,
+    v2Selection: rec.v2Selection ?? null,
   };
 }
 
@@ -231,13 +235,16 @@ export const App: React.FC = () => {
   const [perFaceOverrides, setPerFaceOverrides] = useState<PerFaceOverrideMap>({});
 
   const [presets, setPresets] = useState<MobilePreset[]>(() => [...MOBILE_BUILTIN_PRESETS]);
+  const [remotePresetsV2, setRemotePresetsV2] = useState<RemoteWorkstationPresetV2[]>([]);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [activeV2Selection, setActiveV2Selection] = useState<MobileV2PresetSelection | null>(null);
   const [backendPreset, setBackendPreset] = useState<string>("natural_family");
   const [activeTab, setActiveTab] = useState<ControlTab>("tether");
   const [computeSource, setComputeSource] = useState<MobileComputeSource>("offline_local");
   const [uploadMode, setUploadMode] = useState<UploadBandwidthMode>("smart_preview");
   const [homeRig, setHomeRig] = useState<HomeRigConnection>(INITIAL_CONNECTION);
   const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+  const [isSendingToHost, setIsSendingToHost] = useState(false);
 
   const [adaptiveMaxEdge, setAdaptiveMaxEdge] = useState<number>(() =>
     computeAdaptivePreviewMaxEdge(),
@@ -281,8 +288,10 @@ export const App: React.FC = () => {
   const sceneAiRef = useRef<MobileSceneAiSettings>(sceneAi);
   const perFaceRef = useRef<PerFaceOverrideMap>(perFaceOverrides);
   const activePresetIdRef = useRef<string | null>(activePresetId);
+  const activeV2SelectionRef = useRef<MobileV2PresetSelection | null>(activeV2Selection);
   const backendPresetRef = useRef<string>(backendPreset);
   const presetsRef = useRef<MobilePreset[]>(presets);
+  const remotePresetsV2Ref = useRef<RemoteWorkstationPresetV2[]>(remotePresetsV2);
   const nextPhotoEffectRef = useRef<NextPhotoEffectMode>(nextPhotoEffect);
   const followLatestRef = useRef<boolean>(followLatestPhoto);
   const importFormatRef = useRef<ImportFormatMode>(importFormat);
@@ -296,8 +305,10 @@ export const App: React.FC = () => {
   sceneAiRef.current = sceneAi;
   perFaceRef.current = perFaceOverrides;
   activePresetIdRef.current = activePresetId;
+  activeV2SelectionRef.current = activeV2Selection;
   backendPresetRef.current = backendPreset;
   presetsRef.current = presets;
+  remotePresetsV2Ref.current = remotePresetsV2;
   nextPhotoEffectRef.current = nextPhotoEffect;
   followLatestRef.current = followLatestPhoto;
   importFormatRef.current = importFormat;
@@ -404,6 +415,7 @@ export const App: React.FC = () => {
         perFaceOverrides: item.perFaceOverrides ?? perFaceRef.current,
         presetId: item.presetId ?? activePresetIdRef.current,
         backendPreset: item.backendPreset ?? backendPresetRef.current,
+        v2Selection: item.v2Selection !== undefined ? item.v2Selection : activeV2SelectionRef.current,
         addedAt: new Date().toISOString(),
       };
       await mobileProjectStore.upsertProjectPhoto(rec);
@@ -525,6 +537,7 @@ export const App: React.FC = () => {
           perFaceOverrides: target.perFaceOverrides ?? perFaceRef.current,
           presetId,
           presetName: matchedPreset?.name ?? null,
+          v2Selection: target.v2Selection !== undefined ? target.v2Selection : activeV2SelectionRef.current,
           backendPreset: target.backendPreset ?? backendPresetRef.current,
         });
         return true;
@@ -611,6 +624,7 @@ export const App: React.FC = () => {
       setPerFaceOverrides(item.perFaceOverrides ?? {});
       if (item.presetId !== undefined) setActivePresetId(item.presetId);
       if (item.backendPreset) setBackendPreset(item.backendPreset);
+      setActiveV2Selection(item.v2Selection ?? null);
       if (item.remotePath && homeRig.connected) {
         setComputeSource("home_rig");
       } else {
@@ -641,6 +655,12 @@ export const App: React.FC = () => {
         perFaceOverrides: item.perFaceOverrides ?? {},
         presetId: item.presetId !== undefined ? item.presetId : grading.presetId,
         backendPreset: item.backendPreset ?? grading.backendPreset,
+        v2Selection:
+          item.v2Selection !== undefined
+            ? item.v2Selection
+            : nextPhotoEffectRef.current === "sync_previous"
+              ? activeV2SelectionRef.current
+              : null,
       };
       const persistedOriginal = await persistPhotoRecord(enriched, proj.id);
       if (activeProjectRef.current?.id !== proj.id) return true;
@@ -723,6 +743,7 @@ export const App: React.FC = () => {
       perFaceOverrides,
       presetId: activePresetId,
       backendPreset,
+      v2Selection: activeV2Selection,
     };
     const projectId = activeProject.id;
     const photoId = photo.id;
@@ -767,13 +788,41 @@ export const App: React.FC = () => {
         if (desktopSyncDebounceRef.current === desktopTimer) desktopSyncDebounceRef.current = null;
       }
     };
-  }, [recipe, strengths, reshape, sceneAi, perFaceOverrides, activePresetId, backendPreset]);
+  }, [
+    recipe,
+    strengths,
+    reshape,
+    sceneAi,
+    perFaceOverrides,
+    activePresetId,
+    activeV2Selection,
+    backendPreset,
+  ]);
 
   // Automatically create/link the paired desktop project whenever connected with an active project.
   useEffect(() => {
     if (!homeRig.connected || !activeProject) return;
     void ensureDesktopProjectSynced(activeProject, homeRig);
   }, [homeRig.connected, homeRig.baseUrl, activeProject?.id, ensureDesktopProjectSynced]);
+
+  // Automatically fetch the workstation's full Preset v2 library (74+ built-ins + user imports).
+  useEffect(() => {
+    if (!homeRig.connected) {
+      setRemotePresetsV2([]);
+      return;
+    }
+    let cancelled = false;
+    void fetchHomeRigPresetsV2(homeRig)
+      .then((list) => {
+        if (!cancelled) setRemotePresetsV2(list);
+      })
+      .catch(() => {
+        // Older workstation lacking /api/remote/presets/v2 gracefully falls back to 20 offline presets.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [homeRig.connected, homeRig.baseUrl, homeRig.token]);
 
   // Silent reconnect to paired computer
   useEffect(() => {
@@ -902,6 +951,7 @@ export const App: React.FC = () => {
       setIsRenderingRemote(true);
       requestHomeRigWebpPreview(homeRig, targetPath, recipe, strengths, {
         backendPreset,
+        v2Selection: activeV2Selection,
         reshape,
         sceneAi,
         perFaceOverrides,
@@ -970,6 +1020,7 @@ export const App: React.FC = () => {
     sceneAi,
     perFaceOverrides,
     backendPreset,
+    activeV2Selection,
     adaptiveMaxEdge,
   ]);
 
@@ -1024,6 +1075,7 @@ export const App: React.FC = () => {
       setIsRenderingRoi(true);
       requestHomeRigWebpPreview(homeRig, targetPath, recipe, strengths, {
         backendPreset,
+        v2Selection: activeV2Selection,
         reshape,
         sceneAi,
         perFaceOverrides,
@@ -1087,6 +1139,7 @@ export const App: React.FC = () => {
     sceneAi,
     perFaceOverrides,
     backendPreset,
+    activeV2Selection,
     adaptiveMaxEdge,
   ]);
 
@@ -1344,6 +1397,7 @@ export const App: React.FC = () => {
 
   const applyPreset = useCallback((preset: MobilePreset) => {
     setActivePresetId(preset.id);
+    setActiveV2Selection(null);
     setBackendPreset(preset.backendPreset);
     setRecipe({
       ...createDefaultColorRecipe(),
@@ -1375,6 +1429,7 @@ export const App: React.FC = () => {
 
   const handleClearPreset = useCallback(() => {
     setActivePresetId(null);
+    setActiveV2Selection(null);
     setBackendPreset("natural_family");
     setRecipe(createDefaultColorRecipe());
     setStrengths(createDefaultPortraitStrengths());
@@ -1783,6 +1838,7 @@ export const App: React.FC = () => {
       perFaceOverrides,
       presetId: activePresetId,
       backendPreset,
+      v2Selection: activeV2SelectionRef.current,
     };
     const syncedToDesktopProject = desktopProjectId
       ? await syncPhotoEditsToDesktopProject(updatedPhoto, desktopProjectId)
@@ -1808,8 +1864,66 @@ export const App: React.FC = () => {
     }
     setLiveMonitorOpen(false);
     setComputeSource("home_rig");
-    setStatusMessage(syncedToDesktopProject ? "已归档至电脑项目" : "已发送至电脑");
+    setStatusMessage(syncedToDesktopProject ? "已发回主机精修并归档项目" : "已发送至主机精修");
   };
+
+  const handleSendCurrentPhotoToHost = useCallback(async () => {
+    if (isSendingToHost || !homeRigRef.current.connected || !photo) return;
+    setIsSendingToHost(true);
+    try {
+      await handleUploadCurrentPhoto(false);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "发送到主机失败");
+    } finally {
+      setIsSendingToHost(false);
+    }
+  }, [isSendingToHost, photo]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleApplyRemoteV2Preset = useCallback(
+    (item: RemoteWorkstationPresetV2) => {
+      const prev = activeV2SelectionRef.current ?? {};
+      let nextSelection: MobileV2PresetSelection;
+      if (item.kind === "combo") {
+        nextSelection = {
+          comboId: item.id,
+          portraitId: item.combo_refs?.portrait_id ?? null,
+          sceneId: item.combo_refs?.scene_id ?? null,
+        };
+      } else if (item.kind === "portrait") {
+        nextSelection = {
+          comboId: null,
+          portraitId: item.id,
+          sceneId: prev.sceneId ?? null,
+        };
+      } else {
+        nextSelection = {
+          comboId: null,
+          portraitId: prev.portraitId ?? null,
+          sceneId: item.id,
+        };
+      }
+      activeV2SelectionRef.current = nextSelection;
+      setActiveV2Selection(nextSelection);
+      setActivePresetId(null);
+      if (item.preview_color && Object.keys(item.preview_color).length > 0) {
+        setRecipe({
+          ...createDefaultColorRecipe(),
+          ...item.preview_color,
+        });
+      }
+
+      if (photo?.remotePath && homeRigRef.current.connected) {
+        setComputeSource("home_rig");
+        setStatusMessage(`主机精修 · ${item.name}`);
+      } else if (photo && homeRigRef.current.connected && !isSendingToHost) {
+        setStatusMessage(`正在发回主机套用「${item.name}」…`);
+        void handleSendCurrentPhotoToHost();
+      } else {
+        setStatusMessage(`已选电脑预设 · ${item.name}`);
+      }
+    },
+    [handleSendCurrentPhotoToHost, isSendingToHost, photo],
+  );
 
   const handleBrowseHomeFolder = async (folder: string): Promise<RemoteFolderImage[]> => {
     const res = await inspectHomeFolder(homeRig, folder, false);
@@ -1891,6 +2005,7 @@ export const App: React.FC = () => {
       if (exportInputPath) {
         const exported = await downloadHomeRigFullExport(homeRig, exportInputPath, r, s, {
           backendPreset: bp,
+          v2Selection: target.v2Selection !== undefined ? target.v2Selection : activeV2SelectionRef.current,
           reshape: rs,
           sceneAi: ai,
           perFaceOverrides: pf,
@@ -1967,11 +2082,6 @@ export const App: React.FC = () => {
 
   const handleTabChange = (nextTab: ControlTab) => {
     setActiveTab(nextTab);
-    // Keep Live Monitor active when switching to "presets" so photographers can live-grade
-    // the camera feed in real time (matching PixCake monitor workflow).
-    if (nextTab === "retouch" && liveMonitorOpen) {
-      setLiveMonitorOpen(false);
-    }
   };
 
   const handleCycleNextPhotoEffect = () => {
@@ -2174,6 +2284,21 @@ export const App: React.FC = () => {
             onBackFromBar={handleBackFromWorkspaceBar}
             presets={presets}
             activePresetId={activePresetId}
+            remotePresetsV2={remotePresetsV2}
+            activeV2Selection={activeV2Selection}
+            onApplyRemoteV2Preset={handleApplyRemoteV2Preset}
+            homeRigConnected={homeRig.connected}
+            homeRigLabel={homeRig.nodeInfo?.gpu_name || homeRig.nodeInfo?.hostname || null}
+            hasActivePhoto={Boolean(photo)}
+            hasRemotePhoto={Boolean(photo?.remotePath)}
+            computeSource={computeSource}
+            isRenderingRemote={isRenderingRemote}
+            isSendingToHost={isSendingToHost}
+            onSendCurrentPhotoToHost={() => void handleSendCurrentPhotoToHost()}
+            onToggleComputeSource={() =>
+              setComputeSource((prev) => (prev === "home_rig" ? "offline_local" : "home_rig"))
+            }
+            onOpenHomeRigSheet={() => setConnectSheetOpen(true)}
             previewThumbUrl={photo?.localPreviewUrl || photo?.remoteBeforeUrl || SAMPLE_PORTRAIT_URL}
             onApplyPreset={applyPreset}
             onClearPreset={handleClearPreset}

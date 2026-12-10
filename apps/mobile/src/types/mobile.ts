@@ -311,6 +311,36 @@ export interface RemoteWebpPreviewResponse {
   full_resolution_roi?: boolean;
 }
 
+export interface MobileV2PresetSelection {
+  portraitId?: string | null;
+  sceneId?: string | null;
+  comboId?: string | null;
+}
+
+export interface RemoteWorkstationPresetV2 {
+  id: string;
+  kind: "portrait" | "scene" | "combo" | "modifier";
+  name: string;
+  category: string;
+  tags: string[];
+  description: string;
+  builtin: boolean;
+  favorite: boolean;
+  swatch: string;
+  child_safe: boolean;
+  origin_source: string;
+  combo_refs?: {
+    portrait_id?: string | null;
+    scene_id?: string | null;
+  } | null;
+  preview_color?: Partial<
+    Pick<
+      MobileColorRecipe,
+      "exposure" | "contrast" | "highlights" | "shadows" | "temperature" | "tint" | "vibrance" | "saturation"
+    >
+  >;
+}
+
 export interface MobilePreset {
   id: string;
   name: string;
@@ -320,6 +350,7 @@ export interface MobilePreset {
   backendPreset: string;
   color: Partial<MobileColorRecipe>;
   portrait?: Partial<MobilePortraitStrengths>;
+  category?: string;
 }
 
 export interface RawExifSummary {
@@ -372,6 +403,7 @@ export interface MobilePhotoSource {
   perFaceOverrides?: PerFaceOverrideMap;
   presetId?: string | null;
   backendPreset?: string;
+  v2Selection?: MobileV2PresetSelection | null;
 }
 
 export interface MobileProjectPhotoRecord {
@@ -392,6 +424,7 @@ export interface MobileProjectPhotoRecord {
   perFaceOverrides?: PerFaceOverrideMap;
   presetId: string | null;
   backendPreset: string;
+  v2Selection?: MobileV2PresetSelection | null;
   addedAt: string;
 }
 
