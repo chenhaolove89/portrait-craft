@@ -1,0 +1,9 @@
+name = "portrait-craft-feedback"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[vars]
+GITHUB_OWNER = "chenhaolove89"
+GITHUB_REPO = "portrait-craft-feedback"
+ALLOWED_ORIGINS = "https://chenhaolove89.github.io,http://localhost:4173,http://127.0.0.1:4173"

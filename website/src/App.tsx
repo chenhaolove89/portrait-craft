@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DownloadSection } from "./components/DownloadSection";
 import { EcosystemSection } from "./components/EcosystemSection";
 import { EngineShowcase } from "./components/EngineShowcase";
+import { FeedbackWidget } from "./components/FeedbackWidget";
 import { Footer } from "./components/Footer";
 import { HeroDarkroom } from "./components/HeroDarkroom";
 import { Navbar } from "./components/Navbar";
@@ -91,6 +92,8 @@ export default function App() {
       </main>
 
       <Footer lang={lang} />
+
+      <FeedbackWidget lang={lang} latestTag={gh.latestTag} onToast={showToast} />
 
       <div className={`site-toast${toastVisible ? " is-visible" : ""}`} role="status" aria-live="polite">
         {toastMsg}
