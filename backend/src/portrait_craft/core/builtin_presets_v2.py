@@ -1,7 +1,12 @@
-"""Built-in Preset v2 matrix: 10 portrait × 15 scene + 6 curated combos (100% white-box)."""
+"""Built-in Preset v2 matrix: 18 portrait × 36 scene + 20 curated combos (100% white-box)."""
 
 from __future__ import annotations
 
+from portrait_craft.core.builtin_presets_v2_extra import (
+    build_extra_combo_presets,
+    build_extra_portrait_presets,
+    build_extra_scene_presets,
+)
 from portrait_craft.core.preset_v2 import (
     ComboRefs,
     PresetAuthor,
@@ -516,6 +521,7 @@ BUILTIN_PORTRAIT_PRESETS_V2: tuple[PresetV2, ...] = (
         },
         facial_details=_detail_pack(0.24, outer=0.52, catchlight=0.18),
     ),
+    *build_extra_portrait_presets(_portrait, _detail_pack),
 )
 
 
@@ -982,6 +988,7 @@ BUILTIN_SCENE_PRESETS_V2: tuple[PresetV2, ...] = (
             "detail": {"clarity": 0.06, "sharpening": 0.10, "noise_reduction": 0.04},
         },
     ),
+    *build_extra_scene_presets(_scene),
 )
 
 
@@ -1095,6 +1102,7 @@ BUILTIN_COMBO_PRESETS_V2: tuple[PresetV2, ...] = (
         portrait_slug="id_clean",
         scene_slug="high_key_pure",
     ),
+    *build_extra_combo_presets(_combo),
 )
 
 BUILTIN_PRESETS_V2: tuple[PresetV2, ...] = (

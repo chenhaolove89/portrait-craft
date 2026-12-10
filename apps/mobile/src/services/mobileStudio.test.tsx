@@ -37,9 +37,11 @@ import {
   connectWithManualP2p,
   connectWithPairingCode,
   encodePairingCode,
+  fetchHomeRigPresetsV2,
   ingestPhotoToHomeProject,
   parsePairingCode,
   reconnectSavedHomeRig,
+  requestHomeRigWebpPreview,
   syncMobileProjectToHomeRig,
   uploadMobilePhotoToHomeRig,
 } from "./homeRigClient";
@@ -767,11 +769,12 @@ describe("PixCake-style precision tick slider & bottom console UI", () => {
     expect(unipolar.isModified).toBe(true);
   });
 
-  it("renders PixCake-style 3-tab bottom console (联机 / 预设 / 修图), tether settings, and date-based default project names", () => {
+  it("renders streamlined 2-tab bottom console (联机 / 预设) with integrated host retouching & 20 offline presets", () => {
     const fixedDate = new Date(2026, 11, 9); // 2026-12-09
     expect(formatDateProjectName(fixedDate, [])).toBe("2026-12-09");
     expect(formatDateProjectName(fixedDate, ["2026-12-09"])).toBe("2026-12-09 (2)");
     expect(formatDateProjectName(fixedDate, ["2026-12-09", "2026-12-09 (2)"])).toBe("2026-12-09 (3)");
+    expect(MOBILE_BUILTIN_PRESETS.length).toBe(20);
 
     const baseProps = {
       onTabChange: () => {},
@@ -807,7 +810,7 @@ describe("PixCake-style precision tick slider & bottom console UI", () => {
     );
     expect(tetherHtml).toContain("联机");
     expect(tetherHtml).toContain("预设");
-    expect(tetherHtml).toContain("修图");
+    expect(tetherHtml).not.toContain("修图功能即将上线");
     expect(tetherHtml).toContain("下一张照片的效果");
     expect(tetherHtml).toContain("同步上一张照片的效果");
     expect(tetherHtml).toContain("预览设置");
@@ -816,24 +819,69 @@ describe("PixCake-style precision tick slider & bottom console UI", () => {
     expect(tetherHtml).toContain("RAW + JPEG");
     expect(tetherHtml).not.toContain("60fps");
 
-    const presetHtml = renderToStaticMarkup(
+    const presetOfflineHtml = renderToStaticMarkup(
       React.createElement(MobileBottomControls, {
         ...baseProps,
         activeTab: "presets",
       }),
     );
-    expect(presetHtml).toContain("暖阳胶片");
-    expect(presetHtml).toContain("导入 XMP");
-    expect(presetHtml).not.toContain("60fps");
+    expect(presetOfflineHtml).toContain("暖阳胶片");
+    expect(presetOfflineHtml).toContain("富士 NC 负片");
+    expect(presetOfflineHtml).toContain("中式秀禾红");
+    expect(presetOfflineHtml).toContain("导入 XMP");
+    expect(presetOfflineHtml).toContain("离线预览 · 20 套内置预设");
+    expect(presetOfflineHtml).not.toContain("60fps");
 
-    const retouchHtml = renderToStaticMarkup(
+    const presetConnectedHtml = renderToStaticMarkup(
       React.createElement(MobileBottomControls, {
         ...baseProps,
-        activeTab: "retouch",
-        activePresetId: null,
+        activeTab: "presets",
+        homeRigConnected: true,
+        homeRigLabel: "RTX 4090",
+        hasActivePhoto: true,
+        hasRemotePhoto: false,
+        onSendCurrentPhotoToHost: () => {},
+        remotePresetsV2: [
+          {
+            id: "builtin:combo:xiuhe_wedding_grand",
+            kind: "combo",
+            name: "中式秀禾大婚",
+            category: "婚纱婚礼",
+            tags: ["秀禾"],
+            description: "秀禾组合",
+            builtin: true,
+            favorite: false,
+            swatch: "vintage_hk",
+            child_safe: false,
+            origin_source: "native",
+            combo_refs: {
+              portrait_id: "builtin:portrait:chinese_bridal_xiuhe",
+              scene_id: "builtin:scene:wedding_xiuhe_crimson",
+            },
+            preview_color: { exposure: 0.06, contrast: 0.1 },
+          },
+          {
+            id: "user:scene:pixcake_demo",
+            kind: "scene",
+            name: "我的像素蛋糕导入",
+            category: "自定义",
+            tags: ["像素蛋糕"],
+            description: "导入预设",
+            builtin: false,
+            favorite: true,
+            swatch: "film_editorial",
+            child_safe: false,
+            origin_source: "lightroom_xmp",
+            preview_color: { temperature: 0.1 },
+          },
+        ],
       }),
     );
-    expect(retouchHtml).toContain("修图功能即将上线");
+    expect(presetConnectedHtml).toContain("主机精修 · RTX 4090");
+    expect(presetConnectedHtml).toContain("发回主机精修");
+    expect(presetConnectedHtml).toContain("一键组合 (1)");
+    expect(presetConnectedHtml).toContain("我的导入 (1)");
+    expect(presetConnectedHtml).toContain("中式秀禾大婚");
   });
 });
 
@@ -1716,5 +1764,68 @@ describe("Mobile <-> Desktop project auto-sync & edit ingest", () => {
     expect((adj.color as Record<string, unknown>).exposure).toBe(0.45);
     expect(adj.vignette_amount).toBe(-18);
     expect((adj.relight as Record<string, unknown>).preset).toBe("warm_sunset");
+  });
+
+  it("fetches workstation Preset v2 catalog and forwards v2_combo_id / portrait+scene slots to preview & ingest", async () => {
+    const fetchCatalog = vi.fn(async (input: string | URL) => {
+      expect(String(input)).toBe("http://127.0.0.1:41234/api/remote/presets/v2");
+      return new Response(
+        JSON.stringify({
+          count: 1,
+          presets: [
+            {
+              id: "builtin:combo:hk_night_flash_suite",
+              kind: "combo",
+              name: "港风闪光夜景",
+              category: "夜景氛围",
+              tags: ["港风"],
+              description: "港风闪光夜景",
+              builtin: true,
+              favorite: false,
+              swatch: "vintage_hk",
+              child_safe: false,
+              origin_source: "native",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    });
+    const list = await fetchHomeRigPresetsV2(CONN, fetchCatalog as unknown as typeof fetch);
+    expect(list).toHaveLength(1);
+    expect(list[0].id).toBe("builtin:combo:hk_night_flash_suite");
+
+    let previewPayload: Record<string, unknown> | null = null;
+    const fetchPreview = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("http://127.0.0.1:41234/api/remote/preview-webp");
+      previewPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          before: "data:image/webp;base64,AA==",
+          after: "data:image/webp;base64,BB==",
+          faces: 1,
+          source_size: [1000, 1500],
+          framed_size: [800, 1200],
+        }),
+        { status: 200 },
+      );
+    });
+    await requestHomeRigWebpPreview(
+      CONN,
+      "D:/Inbox/shot.jpg",
+      createDefaultColorRecipe(),
+      createDefaultPortraitStrengths(),
+      {
+        v2Selection: {
+          portraitId: "builtin:portrait:hk_vintage_bone",
+          sceneId: "builtin:scene:night_flash_hk",
+        },
+      },
+      fetchPreview as unknown as typeof fetch,
+    );
+    expect(previewPayload).toMatchObject({
+      v2_portrait_id: "builtin:portrait:hk_vintage_bone",
+      v2_scene_id: "builtin:scene:night_flash_hk",
+    });
   });
 });

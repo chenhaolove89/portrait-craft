@@ -9,6 +9,7 @@ import {
   type MobilePortraitStrengths,
   type MobileReshapeStrengths,
   type MobileSceneAiSettings,
+  type MobileV2PresetSelection,
   type PairingPayload,
   type PerFaceOverrideMap,
   type PreviewCropRect,
@@ -16,6 +17,7 @@ import {
   type RemoteTetherSession,
   type RemoteUploadResult,
   type RemoteWebpPreviewResponse,
+  type RemoteWorkstationPresetV2,
   type TsnetClientStatus,
   type UnifiedPairingPayloadV3,
 } from "../types/mobile";
@@ -1091,6 +1093,33 @@ export async function uploadMobilePhotoToHomeRig(
   return (await res.json()) as RemoteUploadResult;
 }
 
+/** Fetch the full workstation Preset v2 catalog (built-ins + user/commercial/community imports). */
+export async function fetchHomeRigPresetsV2(
+  conn: Pick<HomeRigConnection, "baseUrl" | "token">,
+  fetchImpl: typeof fetch = fetch,
+): Promise<RemoteWorkstationPresetV2[]> {
+  const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/presets/v2`, {
+    method: "GET",
+    headers: buildHomeRigHeaders(conn.token),
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res));
+  }
+  const data = (await res.json()) as { presets?: RemoteWorkstationPresetV2[] };
+  return Array.isArray(data.presets) ? data.presets : [];
+}
+
+function serializeV2Selection(
+  v2Selection?: MobileV2PresetSelection | null,
+): Record<string, string> {
+  if (!v2Selection) return {};
+  const out: Record<string, string> = {};
+  if (v2Selection.portraitId?.trim()) out.v2_portrait_id = v2Selection.portraitId.trim();
+  if (v2Selection.sceneId?.trim()) out.v2_scene_id = v2Selection.sceneId.trim();
+  if (v2Selection.comboId?.trim()) out.v2_combo_id = v2Selection.comboId.trim();
+  return out;
+}
+
 /** Request a bandwidth-efficient WebP full-AI preview (or 1:1 ROI patch) from the home workstation. */
 export async function requestHomeRigWebpPreview(
   conn: Pick<HomeRigConnection, "baseUrl" | "token">,
@@ -1098,6 +1127,7 @@ export async function requestHomeRigWebpPreview(
   recipe: MobileColorRecipe,
   strengths: MobilePortraitStrengths,
   options?: BackendEditBuildOptions & {
+    v2Selection?: MobileV2PresetSelection | null;
     maxEdge?: number;
     webpQuality?: number;
     cropRect?: PreviewCropRect | null;
@@ -1107,6 +1137,7 @@ export async function requestHomeRigWebpPreview(
   fetchImpl: typeof fetch = fetch,
 ): Promise<RemoteWebpPreviewResponse> {
   const payload = buildBackendEditPayload(recipe, strengths, options);
+  const v2Fields = serializeV2Selection(options?.v2Selection);
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/preview-webp`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
@@ -1114,6 +1145,7 @@ export async function requestHomeRigWebpPreview(
     body: JSON.stringify({
       input_path: inputPath,
       ...payload,
+      ...v2Fields,
       max_edge: options?.maxEdge ?? 1280,
       webp_quality: options?.webpQuality ?? 82,
       ...(options?.cropRect && options?.fullResolutionRoi
@@ -1134,18 +1166,21 @@ export async function downloadHomeRigFullExport(
   recipe: MobileColorRecipe,
   strengths: MobilePortraitStrengths,
   options?: BackendEditBuildOptions & {
+    v2Selection?: MobileV2PresetSelection | null;
     exportFormat?: "jpg" | "png" | "tiff";
     exportQuality?: number;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ blob: Blob; filename: string; computeProvider: string }> {
   const payload = buildBackendEditPayload(recipe, strengths, options);
+  const v2Fields = serializeV2Selection(options?.v2Selection);
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/render-download`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
     body: JSON.stringify({
       input_path: inputPath,
       ...payload,
+      ...v2Fields,
       export_format: options?.exportFormat ?? "jpg",
       export_quality: options?.exportQuality ?? 95,
       create_psd: false,
@@ -1448,6 +1483,7 @@ export async function ingestPhotoToHomeProject(
     perFaceOverrides?: PerFaceOverrideMap;
     presetId?: string | null;
     presetName?: string | null;
+    v2Selection?: MobileV2PresetSelection | null;
     backendPreset?: string;
     updatedAt?: string;
   },
@@ -1463,6 +1499,7 @@ export async function ingestPhotoToHomeProject(
     sceneAi: params.sceneAi,
     perFaceOverrides: params.perFaceOverrides,
   });
+  const v2Fields = serializeV2Selection(params.v2Selection);
   const res = await fetchImpl(
     `${normalizeBaseUrl(conn.baseUrl)}/api/remote/projects/${encodeURIComponent(safeProjectId)}/ingest`,
     {
@@ -1476,6 +1513,7 @@ export async function ingestPhotoToHomeProject(
         preset: backendPayload.preset,
         ...(params.presetId ? { mobile_preset_id: params.presetId } : {}),
         ...(params.presetName ? { mobile_preset_name: params.presetName } : {}),
+        ...v2Fields,
         strength_overrides: backendPayload.strength_overrides,
         adjustments: backendPayload.adjustments,
         face_edits: backendPayload.face_edits,

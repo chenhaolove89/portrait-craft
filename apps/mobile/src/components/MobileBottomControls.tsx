@@ -1,26 +1,38 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import {
   Aperture,
   Camera,
   ChevronLeft,
   ChevronRight,
+  Cpu,
   FileUp,
   FlipHorizontal2,
   Grid3X3,
+  Loader2,
   ScanEye,
-  Sliders,
+  Send,
   Sparkles,
   Sun,
   Video,
 } from "lucide-react";
 import type { SonyUsbStatus } from "../services/sonyUsbCamera";
 import { buildPresetPreviewFilter } from "../services/xmpMobile";
-import type { MobilePreset, MonitorAssistSettings } from "../types/mobile";
+import type {
+  MobileComputeSource,
+  MobilePreset,
+  MobileV2PresetSelection,
+  MonitorAssistSettings,
+  RemoteWorkstationPresetV2,
+} from "../types/mobile";
 
-/** Minimalist 3-tab workspace navigation: Tether · Presets · Retouch (coming later). */
-export type ControlTab = "tether" | "presets" | "retouch";
+/** Minimalist 2-tab workspace navigation: Tether · Presets (with integrated home-rig retouching). */
+export type ControlTab = "tether" | "presets";
 export type NextPhotoEffectMode = "sync_previous" | "project_preset" | "original";
 export type ImportFormatMode = "raw_and_jpeg" | "jpeg_only" | "raw_only";
+
+type PresetSourceTab = "combo" | "scene" | "portrait" | "imported" | "offline";
+
+const OFFLINE_CATEGORIES = ["全部", "胶片", "婚纱", "人像", "外景", "复古", "夜景"] as const;
 
 const NEXT_EFFECT_LABELS: Record<NextPhotoEffectMode, string> = {
   sync_previous: "同步上一张照片的效果",
@@ -34,6 +46,14 @@ const IMPORT_FORMAT_LABELS: Record<ImportFormatMode, string> = {
   raw_only: "RAW",
 };
 
+function kindBadgeLabel(item: RemoteWorkstationPresetV2): string {
+  if (!item.builtin) return "导入";
+  if (item.child_safe) return "护童";
+  if (item.kind === "combo") return "组合";
+  if (item.kind === "portrait") return "人物";
+  return "场景";
+}
+
 export interface MobileBottomControlsProps {
   activeTab: ControlTab;
   onTabChange: (tab: ControlTab) => void;
@@ -42,6 +62,19 @@ export interface MobileBottomControlsProps {
   onBackFromBar: () => void;
   presets: readonly MobilePreset[];
   activePresetId: string | null;
+  remotePresetsV2?: readonly RemoteWorkstationPresetV2[];
+  activeV2Selection?: MobileV2PresetSelection | null;
+  onApplyRemoteV2Preset?: (preset: RemoteWorkstationPresetV2) => void;
+  homeRigConnected?: boolean;
+  homeRigLabel?: string | null;
+  hasActivePhoto?: boolean;
+  hasRemotePhoto?: boolean;
+  computeSource?: MobileComputeSource;
+  isRenderingRemote?: boolean;
+  isSendingToHost?: boolean;
+  onSendCurrentPhotoToHost?: () => void;
+  onToggleComputeSource?: () => void;
+  onOpenHomeRigSheet?: () => void;
   previewThumbUrl?: string | null;
   onApplyPreset: (preset: MobilePreset) => void;
   onClearPreset: () => void;
@@ -69,6 +102,19 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   onBackFromBar,
   presets,
   activePresetId,
+  remotePresetsV2 = [],
+  activeV2Selection = null,
+  onApplyRemoteV2Preset,
+  homeRigConnected = false,
+  homeRigLabel = null,
+  hasActivePhoto = false,
+  hasRemotePhoto = false,
+  computeSource = "offline_local",
+  isRenderingRemote = false,
+  isSendingToHost = false,
+  onSendCurrentPhotoToHost,
+  onToggleComputeSource,
+  onOpenHomeRigSheet,
   previewThumbUrl,
   onApplyPreset,
   onClearPreset,
@@ -87,7 +133,69 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   importFormat,
   onCycleImportFormat,
 }) => {
-  const activePreset = presets.find((p) => p.id === activePresetId) ?? null;
+  const hasRemoteLibrary = homeRigConnected && remotePresetsV2.length > 0;
+  const [sourceTab, setSourceTab] = useState<PresetSourceTab>("combo");
+  const [offlineCategory, setOfflineCategory] = useState<string>("全部");
+
+  const effectiveSourceTab: PresetSourceTab = hasRemoteLibrary ? sourceTab : "offline";
+
+  const remoteCounts = useMemo(() => {
+    let combo = 0;
+    let scene = 0;
+    let portrait = 0;
+    let imported = 0;
+    for (const item of remotePresetsV2) {
+      if (!item.builtin) imported += 1;
+      if (item.kind === "combo") combo += 1;
+      else if (item.kind === "scene") scene += 1;
+      else if (item.kind === "portrait") portrait += 1;
+    }
+    return { combo, scene, portrait, imported };
+  }, [remotePresetsV2]);
+
+  const visibleRemotePresets = useMemo(() => {
+    if (!hasRemoteLibrary || effectiveSourceTab === "offline") return [];
+    if (effectiveSourceTab === "imported") {
+      return remotePresetsV2.filter((item) => !item.builtin);
+    }
+    return remotePresetsV2.filter((item) => item.kind === effectiveSourceTab);
+  }, [hasRemoteLibrary, effectiveSourceTab, remotePresetsV2]);
+
+  const visibleOfflinePresets = useMemo(() => {
+    if (offlineCategory === "全部") return presets;
+    return presets.filter(
+      (p) => (p.category || p.badge) === offlineCategory || p.badge === offlineCategory,
+    );
+  }, [presets, offlineCategory]);
+
+  const activePresetSummary = useMemo(() => {
+    if (
+      activeV2Selection &&
+      (activeV2Selection.comboId || activeV2Selection.portraitId || activeV2Selection.sceneId)
+    ) {
+      const byId = new Map(remotePresetsV2.map((item) => [item.id, item]));
+      if (activeV2Selection.comboId && byId.has(activeV2Selection.comboId)) {
+        return byId.get(activeV2Selection.comboId)!.name;
+      }
+      const parts: string[] = [];
+      if (activeV2Selection.portraitId) {
+        parts.push(`人: ${byId.get(activeV2Selection.portraitId)?.name ?? "自定义"}`);
+      }
+      if (activeV2Selection.sceneId) {
+        parts.push(`景: ${byId.get(activeV2Selection.sceneId)?.name ?? "自定义"}`);
+      }
+      if (parts.length > 0) return parts.join(" + ");
+    }
+    const localMatch = presets.find((p) => p.id === activePresetId);
+    return localMatch ? localMatch.name : "原图";
+  }, [activeV2Selection, remotePresetsV2, presets, activePresetId]);
+
+  const isOriginalSelected =
+    activePresetId === null &&
+    !activeV2Selection?.comboId &&
+    !activeV2Selection?.portraitId &&
+    !activeV2Selection?.sceneId;
+
   const thumbSrc = previewThumbUrl || "/assets/sample-portrait.jpg";
 
   const isCameraConnected = sonyUsbStatus.pcRemoteActive;
@@ -114,8 +222,11 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   };
 
   return (
-    <section className={`pc-pixcake-sheet ${drawerCollapsed ? "is-collapsed" : ""}`} aria-label="联机与预设面板">
-      {/* Reference Image 1 Centered Short Handle Bar (Collapse/Expand) */}
+    <section
+      className={`pc-pixcake-sheet ${drawerCollapsed ? "is-collapsed" : ""}`}
+      aria-label="联机与预设面板"
+    >
+      {/* Centered Short Handle Bar (Collapse/Expand) */}
       <button
         type="button"
         className="pc-sheet-handle-hit"
@@ -127,7 +238,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
 
       {!drawerCollapsed && (
         <div className={`pc-drawer-body pc-drawer-body-${activeTab}`}>
-          {/* Tab 1: Reference Image 1 PixCake Tether Settings Panel */}
+          {/* Tab 1: Tether Settings Panel */}
           {activeTab === "tether" && (
             <div className="pc-tether-sheet">
               <div className="pc-camera-header-row">
@@ -230,7 +341,6 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                 </div>
               )}
 
-              {/* Reference Image 1 Items ⑦ ⑧ ⑨: 3 Sleek Setting Rows */}
               <div className="pc-setting-rows">
                 <button
                   type="button"
@@ -271,21 +381,152 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
             </div>
           )}
 
-          {/* Tab 2: Presets Strip */}
+          {/* Tab 2: Presets + Integrated Home-Rig Retouch Strip */}
           {activeTab === "presets" && (
             <div className="pc-pixcake-panel">
+              {/* Integrated Home-Rig Compute Strip */}
+              <div className="pc-host-retouch-bar">
+                <div className="pc-host-retouch-meta">
+                  <span className={`pc-host-dot ${homeRigConnected ? "is-online" : ""}`} />
+                  <span className="pc-host-label">
+                    {homeRigConnected
+                      ? homeRigLabel
+                        ? `主机精修 · ${homeRigLabel}`
+                        : `主机精修 · 电脑 ${remotePresetsV2.length} 套预设`
+                      : `离线预览 · ${presets.length} 套内置预设`}
+                  </span>
+                </div>
+
+                <div className="pc-host-retouch-actions">
+                  {homeRigConnected ? (
+                    hasRemotePhoto ? (
+                      <button
+                        type="button"
+                        className={`pc-mini-pill ${computeSource === "home_rig" ? "is-active" : ""}`}
+                        onClick={onToggleComputeSource}
+                        disabled={isRenderingRemote}
+                      >
+                        {isRenderingRemote ? (
+                          <>
+                            <Loader2 size={12} className="pc-spin" />
+                            <span>主机精修中</span>
+                          </>
+                        ) : (
+                          <>
+                            <Cpu size={12} />
+                            <span>{computeSource === "home_rig" ? "主机成片" : "切主机成片"}</span>
+                          </>
+                        )}
+                      </button>
+                    ) : hasActivePhoto && onSendCurrentPhotoToHost ? (
+                      <button
+                        type="button"
+                        className="pc-mini-pill is-accent"
+                        onClick={onSendCurrentPhotoToHost}
+                        disabled={isSendingToHost}
+                      >
+                        {isSendingToHost ? (
+                          <>
+                            <Loader2 size={12} className="pc-spin" />
+                            <span>发送中…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Send size={12} />
+                            <span>发回主机精修</span>
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <span className="pc-host-ready-hint">选预设即同步主机</span>
+                    )
+                  ) : (
+                    onOpenHomeRigSheet && (
+                      <button
+                        type="button"
+                        className="pc-mini-pill is-accent"
+                        onClick={onOpenHomeRigSheet}
+                      >
+                        <Cpu size={12} />
+                        <span>连接主机精修</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {/* Active Selection & Import XMP Toolbar */}
               <div className="pc-preset-toolbar">
-                <span className="pc-panel-title">{activePreset ? activePreset.name : "原图"}</span>
+                <span className="pc-panel-title" title={activePresetSummary}>
+                  {activePresetSummary}
+                </span>
                 <button type="button" className="pc-mini-pill" onClick={onImportXmpClick}>
                   <FileUp size={12} />
                   <span>导入 XMP</span>
                 </button>
               </div>
 
+              {/* Source / Category Filter Chips */}
+              <div className="pc-preset-filter-row" role="tablist" aria-label="预设分类">
+                {hasRemoteLibrary ? (
+                  <>
+                    <button
+                      type="button"
+                      className={`pc-filter-chip ${effectiveSourceTab === "combo" ? "is-active" : ""}`}
+                      onClick={() => setSourceTab("combo")}
+                    >
+                      一键组合 ({remoteCounts.combo})
+                    </button>
+                    <button
+                      type="button"
+                      className={`pc-filter-chip ${effectiveSourceTab === "scene" ? "is-active" : ""}`}
+                      onClick={() => setSourceTab("scene")}
+                    >
+                      场景色调 ({remoteCounts.scene})
+                    </button>
+                    <button
+                      type="button"
+                      className={`pc-filter-chip ${effectiveSourceTab === "portrait" ? "is-active" : ""}`}
+                      onClick={() => setSourceTab("portrait")}
+                    >
+                      人物精修 ({remoteCounts.portrait})
+                    </button>
+                    {remoteCounts.imported > 0 && (
+                      <button
+                        type="button"
+                        className={`pc-filter-chip ${effectiveSourceTab === "imported" ? "is-active" : ""}`}
+                        onClick={() => setSourceTab("imported")}
+                      >
+                        我的导入 ({remoteCounts.imported})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`pc-filter-chip ${effectiveSourceTab === "offline" ? "is-active" : ""}`}
+                      onClick={() => setSourceTab("offline")}
+                    >
+                      离线 ({presets.length})
+                    </button>
+                  </>
+                ) : (
+                  OFFLINE_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      className={`pc-filter-chip ${offlineCategory === cat ? "is-active" : ""}`}
+                      onClick={() => setOfflineCategory(cat)}
+                    >
+                      {cat}
+                    </button>
+                  ))
+                )}
+              </div>
+
+              {/* Horizontal Preset Cards */}
               <div className="pc-preset-strip">
                 <button
                   type="button"
-                  className={`pc-preset-card is-origin ${activePresetId === null ? "is-selected" : ""}`}
+                  className={`pc-preset-card is-origin ${isOriginalSelected ? "is-selected" : ""}`}
                   onClick={onClearPreset}
                 >
                   <span className="pc-preset-cover">
@@ -299,44 +540,71 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                   </span>
                   <span className="pc-preset-name">原图</span>
                 </button>
-                {presets.map((preset) => {
-                  const selected = preset.id === activePresetId;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`pc-preset-card ${selected ? "is-selected" : ""}`}
-                      onClick={() => onApplyPreset(preset)}
-                    >
-                      <span className="pc-preset-cover">
-                        <img
-                          src={thumbSrc}
-                          alt=""
-                          loading="lazy"
-                          className="pc-preset-thumb-img"
-                          style={{ filter: buildPresetPreviewFilter(preset.color) }}
-                        />
-                        <span className="pc-preset-badge">{preset.badge}</span>
-                      </span>
-                      <span className="pc-preset-name">{preset.name}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
 
-          {/* Tab 3: Retouch (Coming Later) */}
-          {activeTab === "retouch" && (
-            <div className="pc-retouch-placeholder">
-              <Sliders size={15} />
-              <span>修图功能即将上线</span>
+                {effectiveSourceTab !== "offline"
+                  ? visibleRemotePresets.map((item) => {
+                      const selected =
+                        item.id === activeV2Selection?.comboId ||
+                        item.id === activeV2Selection?.portraitId ||
+                        item.id === activeV2Selection?.sceneId;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`pc-preset-card ${selected ? "is-selected" : ""}`}
+                          onClick={() => onApplyRemoteV2Preset?.(item)}
+                          title={item.description || item.name}
+                        >
+                          <span className="pc-preset-cover">
+                            <img
+                              src={thumbSrc}
+                              alt=""
+                              loading="lazy"
+                              className="pc-preset-thumb-img"
+                              style={{
+                                filter: buildPresetPreviewFilter(item.preview_color ?? {}),
+                              }}
+                            />
+                            <span className="pc-preset-badge">{kindBadgeLabel(item)}</span>
+                          </span>
+                          <span className="pc-preset-name">{item.name}</span>
+                        </button>
+                      );
+                    })
+                  : visibleOfflinePresets.map((preset) => {
+                      const selected =
+                        preset.id === activePresetId &&
+                        !activeV2Selection?.comboId &&
+                        !activeV2Selection?.portraitId &&
+                        !activeV2Selection?.sceneId;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={`pc-preset-card ${selected ? "is-selected" : ""}`}
+                          onClick={() => onApplyPreset(preset)}
+                        >
+                          <span className="pc-preset-cover">
+                            <img
+                              src={thumbSrc}
+                              alt=""
+                              loading="lazy"
+                              className="pc-preset-thumb-img"
+                              style={{ filter: buildPresetPreviewFilter(preset.color) }}
+                            />
+                            <span className="pc-preset-badge">{preset.badge}</span>
+                          </span>
+                          <span className="pc-preset-name">{preset.name}</span>
+                        </button>
+                      );
+                    })}
+              </div>
             </div>
           )}
         </div>
       )}
 
-      {/* Reference Image 1 Bottom Bar: Back "<" + Tether · Presets · Retouch */}
+      {/* Minimalist 2-Tab Bottom Bar: Back "<" + Tether · Presets */}
       <nav className="pc-workspace-tabbar" aria-label="工作区导航">
         <button
           type="button"
@@ -366,16 +634,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
           >
             <Sparkles size={18} />
             <span>预设</span>
-            {activePresetId !== null && <span className="pc-bar-dot" />}
-          </button>
-
-          <button
-            type="button"
-            className={`pc-bar-tab ${activeTab === "retouch" && !drawerCollapsed ? "is-active" : ""}`}
-            onClick={() => handleTabPress("retouch")}
-          >
-            <Sliders size={18} />
-            <span>修图</span>
+            {!isOriginalSelected && <span className="pc-bar-dot" />}
           </button>
         </div>
       </nav>

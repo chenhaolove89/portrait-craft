@@ -24,11 +24,11 @@ interface MobileProjectsHomeProps {
   onCreateProject: (
     name: string,
     autoPresetId: string | null,
-    initialTab?: "tether" | "presets" | "retouch",
+    initialTab?: "tether" | "presets",
   ) => Promise<void>;
   onSelectProject: (
     projectId: string,
-    initialTab?: "tether" | "presets" | "retouch",
+    initialTab?: "tether" | "presets",
   ) => Promise<void>;
   onDeleteProject: (projectId: string) => Promise<void>;
   appVersion: string;

@@ -20,6 +20,7 @@ from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.luts import LutLibrary
 from portrait_craft.core.models import ComputeMode, EditSettings, ExportRecipe, FaceEdit
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, RetouchPipeline
+from portrait_craft.core.preset_v2 import PresetV2, resolve_preset_v2_slots_to_config
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
     MobileProjectIngestRequest,
@@ -134,11 +135,38 @@ def _build_default_desktop_recipe_from_preset(
     return export_recipe.model_dump(mode="json")
 
 
+def _preset_v2_to_stack_slot(item: PresetV2) -> dict[str, Any]:
+    """Build a canonical desktop PresetStackState slot from a real PresetV2."""
+    return {
+        "presetId": item.id,
+        "name": item.name,
+        "kind": "portrait" if item.kind == "portrait" else "scene",
+        "scopes": list(item.scopes),
+        "strength": item.default_strength,
+        "enabled": True,
+        "childSafe": item.child_safe,
+        "baseline": {
+            "strengths": dict(item.payload.strengths),
+            "adjustments": dict(item.payload.adjustments),
+        },
+        "manualDelta": {},
+        "modified": False,
+    }
+
+
 def _build_mobile_preset_stack_hint(
     req: MobileProjectIngestRequest,
     desktop_recipe: dict[str, Any],
+    *,
+    portrait_preset: PresetV2 | None = None,
+    scene_preset: PresetV2 | None = None,
 ) -> dict[str, Any] | None:
     """Attach a transparent non-destructive PresetStackState slot when phone applied a preset."""
+    if portrait_preset is not None or scene_preset is not None:
+        return {
+            "portrait": _preset_v2_to_stack_slot(portrait_preset) if portrait_preset is not None else None,
+            "scene": _preset_v2_to_stack_slot(scene_preset) if scene_preset is not None else None,
+        }
     preset_id = (req.mobile_preset_id or "").strip()
     if not preset_id:
         return None
@@ -832,6 +860,7 @@ class ProjectStore:
         request: MobileProjectIngestRequest,
         *,
         inbox_root: Path,
+        preset_lookup: dict[str, PresetV2] | None = None,
     ) -> MobileProjectIngestResult:
         """Induct a phone-uploaded photo inside `_mobile_remote/inbox` into a desktop project
         along with all on-phone color grading, retouching sliders, and preset metadata.
@@ -850,15 +879,46 @@ class ProjectStore:
         if staged.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported mobile project image format: {staged.suffix}")
 
-        desktop_recipe = _build_default_desktop_recipe_from_preset(
-            request.preset,
-            request.strength_overrides,
-            request.adjustments,
-            request.face_edits,
+        v2_resolved = (
+            resolve_preset_v2_slots_to_config(
+                preset_lookup,
+                portrait_id=request.v2_portrait_id,
+                scene_id=request.v2_scene_id,
+                combo_id=request.v2_combo_id,
+            )
+            if preset_lookup
+            and (request.v2_portrait_id or request.v2_scene_id or request.v2_combo_id)
+            else None
         )
+        if v2_resolved is not None:
+            v2_cfg, portrait_item, scene_item = v2_resolved
+            validated_face_edits = (
+                [FaceEdit.model_validate(item) for item in request.face_edits]
+                if request.face_edits
+                else []
+            )
+            desktop_recipe = ExportRecipe(
+                preset=request.preset or "natural_family",
+                strength_overrides=v2_cfg.strengths.model_dump(mode="json"),
+                adjustments=v2_cfg.adjustments,
+                face_edits=validated_face_edits,
+            ).model_dump(mode="json")
+            preset_stack = _build_mobile_preset_stack_hint(
+                request,
+                desktop_recipe,
+                portrait_preset=portrait_item,
+                scene_preset=scene_item,
+            )
+        else:
+            desktop_recipe = _build_default_desktop_recipe_from_preset(
+                request.preset,
+                request.strength_overrides,
+                request.adjustments,
+                request.face_edits,
+            )
+            preset_stack = _build_mobile_preset_stack_hint(request, desktop_recipe)
         if request.color_match:
             desktop_recipe["color_match"] = request.color_match
-        preset_stack = _build_mobile_preset_stack_hint(request, desktop_recipe)
 
         async with self._lock:
             record = self._record(project_id).model_copy(deep=True)

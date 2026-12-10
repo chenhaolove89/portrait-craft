@@ -261,3 +261,44 @@ def test_mobile_sync_creates_idempotent_project_ingests_edits_and_blocks_escape(
             json={"staged_path": str(outside_secret)},
         )
         assert escape.status_code == 403
+
+        # 5. Remote V2 preset catalog sync -> render WebP preview -> ingest canonical V2 stack
+        v2_list = client.get("/api/remote/presets/v2", headers=headers)
+        assert v2_list.status_code == 200, v2_list.text
+        v2_data = v2_list.json()
+        assert v2_data["count"] == 74
+        combo_ids = {item["id"] for item in v2_data["presets"] if item["kind"] == "combo"}
+        assert "builtin:combo:xiuhe_wedding_grand" in combo_ids
+        assert "builtin:combo:hk_night_flash_suite" in combo_ids
+
+        # Render WebP preview on home rig directly via workstation V2 combo preset
+        webp_resp = client.post(
+            "/api/remote/preview-webp",
+            headers=headers,
+            json={
+                "input_path": staged_path,
+                "v2_combo_id": "builtin:combo:xiuhe_wedding_grand",
+                "max_edge": 480,
+                "webp_quality": 75,
+            },
+        )
+        assert webp_resp.status_code == 200, webp_resp.text
+        assert webp_resp.json()["after"].startswith("data:image/webp;base64,")
+
+        # Ingest with V2 combo expands full white-box values & canonical portrait+scene stack
+        v2_ingest = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={
+                "staged_path": staged_path,
+                "mobile_photo_id": "mphoto_42",
+                "v2_combo_id": "builtin:combo:xiuhe_wedding_grand",
+            },
+        )
+        assert v2_ingest.status_code == 200, v2_ingest.text
+        ws_v2 = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        photo_v2 = ws_v2["photos"][staged_path]
+        assert photo_v2["preset_stack"]["portrait"]["presetId"] == "builtin:portrait:chinese_bridal_xiuhe"
+        assert photo_v2["preset_stack"]["scene"]["presetId"] == "builtin:scene:wedding_xiuhe_crimson"
+        assert photo_v2["recipe"]["strength_overrides"]["lipstick_shade"] == "crimson"
+        assert photo_v2["recipe"]["adjustments"]["color"]["hsl"]["red"]["hue"] == -6

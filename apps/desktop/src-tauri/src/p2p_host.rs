@@ -646,6 +646,7 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
             "/health"
                 | "/inspect"
                 | "/api/remote/node-info"
+                | "/api/remote/presets/v2"
                 | "/api/remote/upload"
                 | "/api/remote/upload/init"
                 | "/api/remote/preview-webp"
@@ -670,6 +671,7 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
     match (method, path) {
         ("GET", "/health")
         | ("GET", "/api/remote/node-info")
+        | ("GET", "/api/remote/presets/v2")
         | ("POST", "/api/remote/upload")
         | ("POST", "/api/remote/upload/init")
         | ("POST", "/api/remote/preview-webp")

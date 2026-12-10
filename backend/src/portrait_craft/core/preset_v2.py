@@ -595,6 +595,105 @@ def resolve_preset_v2_to_config(
     )
 
 
+def resolve_preset_v2_slots_to_config(
+    preset_lookup: dict[str, PresetV2],
+    *,
+    portrait_id: str | None = None,
+    scene_id: str | None = None,
+    combo_id: str | None = None,
+) -> tuple[PresetConfig, PresetV2 | None, PresetV2 | None] | None:
+    """Resolve explicit portrait/scene/combo PresetV2 IDs into one composed PresetConfig.
+
+    Returns ``None`` if none of the requested IDs exist in ``preset_lookup``.
+    """
+    eff_portrait_id = (portrait_id or "").strip() or None
+    eff_scene_id = (scene_id or "").strip() or None
+    combo_item = preset_lookup.get((combo_id or "").strip()) if combo_id else None
+
+    if combo_item is not None and combo_item.combo_refs is not None:
+        if not eff_portrait_id and combo_item.combo_refs.portrait_id:
+            eff_portrait_id = combo_item.combo_refs.portrait_id
+        if not eff_scene_id and combo_item.combo_refs.scene_id:
+            eff_scene_id = combo_item.combo_refs.scene_id
+
+    portrait_item = preset_lookup.get(eff_portrait_id) if eff_portrait_id else None
+    scene_item = preset_lookup.get(eff_scene_id) if eff_scene_id else None
+
+    if portrait_item is None and scene_item is None and combo_item is None:
+        return None
+
+    neutral_strengths = RetouchStrengths(
+        skin_smoothing=0.0,
+        blemish_removal=0.0,
+        under_eye_cleanup=0.0,
+        dodge_burn=0.0,
+        warmth_shift=0.0,
+        highlight_recovery=0.0,
+        shadow_lift=0.0,
+        preserve_texture=0.92,
+    ).model_dump()
+    neutral_adjustments = EditSettings().model_dump()
+
+    strength_updates: dict[str, Any] = {}
+    adjustment_updates: dict[str, Any] = {}
+    look: Literal["natural", "vivid"] = "natural"
+    child_safe = False
+
+    if combo_item is not None and portrait_item is None and scene_item is None:
+        strength_updates.update(combo_item.payload.strengths)
+        adjustment_updates = _merge_dict_deep(adjustment_updates, combo_item.payload.adjustments)
+        child_safe = child_safe or combo_item.child_safe
+        if combo_item.look:
+            look = combo_item.look
+
+    if portrait_item is not None:
+        strength_updates.update(portrait_item.payload.strengths)
+        adjustment_updates = _merge_dict_deep(adjustment_updates, portrait_item.payload.adjustments)
+        child_safe = child_safe or portrait_item.child_safe
+        if portrait_item.look:
+            look = portrait_item.look
+
+    if scene_item is not None:
+        adjustment_updates = _merge_dict_deep(adjustment_updates, scene_item.payload.adjustments)
+        if scene_item.look:
+            look = scene_item.look
+
+    if child_safe:
+        strength_updates["allow_face_reshape"] = False
+        strength_updates["allow_body_reshape"] = False
+        strength_updates["allow_liquify"] = False
+        if isinstance(strength_updates.get("skin_smoothing"), (int, float)):
+            strength_updates["skin_smoothing"] = min(
+                float(strength_updates["skin_smoothing"]),
+                CHILD_SAFE_MAX_SKIN_SMOOTHING,
+            )
+        if isinstance(strength_updates.get("skin_whitening"), (int, float)):
+            strength_updates["skin_whitening"] = min(
+                float(strength_updates["skin_whitening"]),
+                CHILD_SAFE_MAX_WHITENING,
+            )
+
+    merged_strengths = {**neutral_strengths, **strength_updates}
+    merged_adjustments = _merge_dict_deep(neutral_adjustments, adjustment_updates)
+
+    primary = combo_item or portrait_item or scene_item
+    assert primary is not None
+    display_parts = [item.name for item in (portrait_item, scene_item) if item is not None]
+    display_name = " + ".join(display_parts) if display_parts else primary.name
+
+    config = PresetConfig(
+        name=primary.id,
+        display_name=display_name,
+        description=primary.description or display_name,
+        strengths=RetouchStrengths.model_validate(merged_strengths),
+        look=look,
+        adjustments=EditSettings.model_validate(merged_adjustments),
+        child_safe=child_safe,
+        recommended_compute=ComputeMode.LOCAL,
+    )
+    return config, portrait_item, scene_item
+
+
 def detect_non_neutral_scopes(
     strengths: dict[str, Any],
     adjustments: dict[str, Any],
@@ -751,5 +850,5 @@ class PresetV2ThumbnailsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input_path: str = Field(min_length=1, max_length=4096)
-    preset_ids: list[str] = Field(min_length=1, max_length=32)
+    preset_ids: list[str] = Field(min_length=1, max_length=128)
     max_edge: int = Field(default=192, ge=80, le=320)

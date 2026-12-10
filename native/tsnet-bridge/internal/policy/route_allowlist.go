@@ -196,6 +196,7 @@ func IsAllowedMobileRoute(method, path, rawPath string, isWSUpgrade bool) bool {
 		case "/health",
 			"/inspect",
 			"/api/remote/node-info",
+			"/api/remote/presets/v2",
 			"/api/remote/upload",
 			"/api/remote/upload/init",
 			"/api/remote/preview-webp",
@@ -217,7 +218,7 @@ func IsAllowedMobileRoute(method, path, rawPath string, isWSUpgrade bool) bool {
 
 	switch method {
 	case http.MethodGet:
-		return path == "/health" || path == "/api/remote/node-info"
+		return path == "/health" || path == "/api/remote/node-info" || path == "/api/remote/presets/v2"
 	case http.MethodPost:
 		switch path {
 		case "/api/remote/upload",

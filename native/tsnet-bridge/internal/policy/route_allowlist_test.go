@@ -18,6 +18,8 @@ func TestIsAllowedMobileRoute(t *testing.T) {
 	}{
 		{"GET", "/health", false},
 		{"GET", "/api/remote/node-info", false},
+		{"GET", "/api/remote/presets/v2", false},
+		{"OPTIONS", "/api/remote/presets/v2", false},
 		{"POST", "/api/remote/upload", false},
 		{"POST", "/api/remote/upload/init", false},
 		{"PUT", "/api/remote/upload/up_abc123-01/chunk", false},
@@ -59,6 +61,8 @@ func TestIsAllowedMobileRoute(t *testing.T) {
 		{"POST", "/api/remote/projects/../../etc/ingest", "/api/remote/projects/../../etc/ingest", false},
 		{"GET", "/collaboration/sessions", "/collaboration/sessions", false},
 		{"GET", "/presets", "/presets", false},
+		{"POST", "/api/presets/v2", "/api/presets/v2", false},
+		{"DELETE", "/api/presets/v2/user:scene:demo", "/api/presets/v2/user:scene:demo", false},
 		{"POST", "/api/presets/import", "/api/presets/import", false},
 		{"GET", "/api/remote/../editor/open", "/api/remote/../editor/open", false},
 		{"GET", "/api/remote/node-info", "/api/remote/%2e%2e/editor/open", false},

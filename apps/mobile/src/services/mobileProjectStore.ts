@@ -24,7 +24,14 @@ const ACTIVE_PROJECT_KEY = "portrait_craft_mobile_active_project_v1";
 
 type PhotoEdits = Pick<
   MobileProjectPhotoRecord,
-  "recipe" | "strengths" | "reshape" | "sceneAi" | "perFaceOverrides" | "presetId" | "backendPreset"
+  | "recipe"
+  | "strengths"
+  | "reshape"
+  | "sceneAi"
+  | "perFaceOverrides"
+  | "presetId"
+  | "backendPreset"
+  | "v2Selection"
 >;
 
 interface PersistedPhotoBlobRecord {

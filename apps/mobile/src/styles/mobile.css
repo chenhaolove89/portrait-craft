@@ -1287,6 +1287,92 @@ body,
   gap: 8px;
 }
 
+.pc-host-retouch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 0.5px solid var(--border-hairline);
+}
+
+.pc-host-retouch-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pc-host-dot {
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.pc-host-dot.is-online {
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(74, 222, 128, 0.55);
+}
+
+.pc-host-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-host-retouch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pc-host-ready-hint {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.pc-preset-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 1px 0;
+}
+
+.pc-preset-filter-row::-webkit-scrollbar {
+  display: none;
+}
+
+.pc-filter-chip {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 0.5px solid var(--border-subtle);
+  background: #1d1d22;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pc-filter-chip.is-active {
+  background: rgba(255, 224, 51, 0.16);
+  border-color: rgba(255, 224, 51, 0.65);
+  color: var(--yellow);
+}
+
 .pc-preset-toolbar {
   display: flex;
   align-items: center;
@@ -1299,6 +1385,8 @@ body,
   font-weight: 600;
   color: #ffffff;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pc-preset-strip {
@@ -1379,18 +1467,7 @@ body,
   color: var(--yellow);
 }
 
-/* Tab 3: Retouch Coming Later */
-.pc-retouch-placeholder {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-/* Reference Image 1 Bottom Navigation Bar: "<" + Tether · Presets · Retouch */
+/* Minimalist 2-Tab Bottom Navigation Bar: "<" + Tether · Presets */
 .pc-workspace-tabbar {
   display: flex;
   align-items: center;
@@ -1417,7 +1494,7 @@ body,
 .pc-bar-tabs {
   flex: 1 1 auto;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
 }
 
 .pc-bar-tab {
