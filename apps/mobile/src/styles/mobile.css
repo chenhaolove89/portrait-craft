@@ -1182,6 +1182,86 @@ body,
   color: #ffffff;
 }
 
+.pc-tether-note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pc-tether-note-row .pc-tether-status-note {
+  flex: 1 1 auto;
+}
+
+.pc-diag-pill {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.pc-ftp-tether-card {
+  border-radius: 10px;
+  background: var(--bg-row);
+  overflow: hidden;
+}
+
+.pc-ftp-tether-card.is-active {
+  box-shadow: inset 0 0 0 1px var(--green-border);
+}
+
+.pc-ftp-toggle-row {
+  background: transparent;
+}
+
+.pc-ftp-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pc-ftp-live-text {
+  color: var(--green);
+  font-weight: 600;
+}
+
+.pc-ftp-details {
+  padding: 0 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.pc-ftp-kv-grid {
+  padding-top: 8px;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.pc-ftp-kv-grid strong {
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 600;
+  text-align: right;
+  word-break: break-all;
+}
+
+.pc-ftp-error {
+  margin: 0;
+  font-size: 11px;
+  color: #fecaca;
+}
+
+.pc-ftp-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
 .pc-tether-status-note {
   margin: 0;
   padding: 6px 10px;

@@ -245,7 +245,7 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
                     });
                   }
                   const curr = sonyStatusRef.current;
-                  setStreamSpec(curr.model || "索尼相机");
+                  setStreamSpec(curr.model || "OTG 相机");
                 }
                 lastFetchedSeq = latestSeq;
                 continue;
@@ -401,10 +401,9 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
   }, [captureSignal, selectedDeviceId, onCaptureFrame]);
 
   const isSonyUsbSelected = selectedDeviceId === SONY_USB_DEVICE_ID;
-  const isGenericPtpConnected =
+  const isNoLiveViewConnected =
     isSonyUsbSelected &&
     sonyUsbStatus.pcRemoteActive &&
-    sonyUsbStatus.protocolMode === "generic_ptp" &&
     !sonyUsbStatus.supportsLiveView;
   const showSonySetupOverlay = isSonyUsbSelected && !sonyUsbStatus.liveViewReady;
 
@@ -424,10 +423,10 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
               <div className="pc-usb-setup-head">
                 <Usb size={17} />
                 <strong>
-                  {isGenericPtpConnected
-                    ? `已连接 ${sonyUsbStatus.model || "PTP 相机"}`
+                  {isNoLiveViewConnected
+                    ? `已连接 ${sonyUsbStatus.model || "OTG 相机"}`
                     : sonyUsbStatus.state === "need_pc_remote_menu"
-                      ? "请开启相机 PC 遥控"
+                      ? "请开启相机联机拍摄模式"
                       : sonyUsbStatus.state === "awaiting_permission"
                         ? "请允许 USB 访问权限"
                         : sonyUsbStatus.state === "connecting"
@@ -444,28 +443,33 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
                 </p>
               )}
 
-              {isGenericPtpConnected ? (
+              {isNoLiveViewConnected ? (
                 <ol className="pc-usb-steps">
                   <li>
                     <strong>拍一张传一张</strong>已就绪：直接按相机机身快门，原片将自动导入当前项目
                   </li>
                   <li>
-                    通用 PTP 模式暂不输出 USB 实时取景，可切回<strong>看照片</strong>边拍边看成片
+                    当前机身暂不输出 USB 实时取景，可切回<strong>看照片</strong>边拍边看成片
                   </li>
+                </ol>
+              ) : sonyUsbStatus.menuSetupTip ? (
+                <ol className="pc-usb-steps">
+                  <li>{sonyUsbStatus.menuSetupTip}</li>
+                  <li>如仍无法连接，可在联机面板点击「诊断」或改用「无线 FTP 直传」</li>
                 </ol>
               ) : (
                 <ol className="pc-usb-steps">
                   <li>
-                    索尼相机：<code>MENU</code> → 网络 → <strong>PC 遥控功能</strong>设为<strong>【开】</strong>
+                    索尼：开启<strong>PC 遥控</strong>；佳能：关闭 Wi-Fi/蓝牙；富士/松下：USB 设为<strong>电脑联机 (Tether)</strong>
                   </li>
                   <li>
-                    保存目的地设为<strong>【电脑 + 拍摄装置】</strong>；佳能/尼康/富士切至 PTP 模式即可自动传图
+                    尼康/徕卡/OM 等直接插线即可；若机身不支持有线直连，可在联机面板开启<strong>无线 FTP 直传</strong>
                   </li>
                 </ol>
               )}
 
               <div className="pc-usb-setup-actions">
-                {isGenericPtpConnected && onExitMonitor ? (
+                {isNoLiveViewConnected && onExitMonitor ? (
                   <button
                     type="button"
                     className="pc-btn pc-btn-yellow pc-btn-sm"

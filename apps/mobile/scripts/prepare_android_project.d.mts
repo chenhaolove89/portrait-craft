@@ -6,3 +6,4 @@ export function patchAppBuildGradleKts(
 export function patchFilePathsXml(xmlText: string): string;
 export function buildPatchedMainActivityKt(packageName: string): string;
 export function rewriteKotlinPackage(sourceText: string, packageName: string): string;
+export function listNativeBridgeKotlinFiles(bridgeSrcDir?: string): string[];

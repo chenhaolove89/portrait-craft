@@ -16,6 +16,7 @@ export interface SonyPendingCaptureItem {
   sizeBytes: number;
   isRaw: boolean;
   createdAtMs: number;
+  source?: "usb" | "ftp" | string;
 }
 
 export type SonyUsbConnectionState =
@@ -30,13 +31,22 @@ export type SonyUsbConnectionState =
   | "streaming"
   | "error";
 
-export type UsbCameraProtocolMode = "none" | "sony_pc_remote" | "generic_ptp";
+export type UsbCameraProtocolMode =
+  | "none"
+  | "sony_pc_remote"
+  | "canon_eos"
+  | "nikon_mtp"
+  | "fujifilm_tether"
+  | "panasonic_tether"
+  | "generic_ptp";
 export type UsbCaptureFormatFilter = "raw_and_jpeg" | "jpeg_only" | "raw_only";
 
 export interface SonyUsbStatus {
   state: SonyUsbConnectionState;
+  brand: string;
   protocolMode: UsbCameraProtocolMode;
   supportsLiveView: boolean;
+  supportsRemoteShutter: boolean;
   liveViewEnabled: boolean;
   captureFormatFilter: UsbCaptureFormatFilter;
   model: string;
@@ -49,8 +59,20 @@ export interface SonyUsbStatus {
   fps: number;
   frameSeq: number;
   hintMessage: string;
+  menuSetupTip: string;
   lastError: string;
   pendingCaptures: SonyPendingCaptureItem[];
+}
+
+export interface WirelessFtpStatus {
+  running: boolean;
+  port: number;
+  hostIps: string[];
+  username: string;
+  password: string;
+  receivedCount: number;
+  lastFilename: string;
+  lastError: string;
 }
 
 export interface NativeApkUpdateStatus {
@@ -81,6 +103,10 @@ export interface PortraitCraftAndroidNativeBridge {
   setKeepScreenOn?(enabled: boolean): string;
   triggerCameraShutter(): string;
   ackCapture(captureId: string): string;
+  getCameraDiagnostics?(): string;
+  getFtpReceiverStatus?(): string;
+  startFtpReceiver?(configJson: string): string;
+  stopFtpReceiver?(): string;
   startApkUpdateDownload(apkUrl: string): string;
   getApkUpdateStatus(): string;
   installDownloadedApk(): string;
@@ -95,8 +121,10 @@ declare global {
 
 export const DEFAULT_SONY_USB_STATUS: SonyUsbStatus = {
   state: "idle",
+  brand: "none",
   protocolMode: "none",
   supportsLiveView: false,
+  supportsRemoteShutter: false,
   liveViewEnabled: false,
   captureFormatFilter: "raw_and_jpeg",
   model: "",
@@ -109,9 +137,31 @@ export const DEFAULT_SONY_USB_STATUS: SonyUsbStatus = {
   fps: 0,
   frameSeq: 0,
   hintMessage: "",
+  menuSetupTip: "",
   lastError: "",
   pendingCaptures: [],
 };
+
+export const DEFAULT_WIRELESS_FTP_STATUS: WirelessFtpStatus = {
+  running: false,
+  port: 2121,
+  hostIps: [],
+  username: "pc",
+  password: "",
+  receivedCount: 0,
+  lastFilename: "",
+  lastError: "",
+};
+
+const KNOWN_PROTOCOL_MODES = new Set<UsbCameraProtocolMode>([
+  "none",
+  "sony_pc_remote",
+  "canon_eos",
+  "nikon_mtp",
+  "fujifilm_tether",
+  "panasonic_tether",
+  "generic_ptp",
+]);
 
 function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -122,13 +172,13 @@ function safeParseJson<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-function normalizeUsbStatus(raw: string | null | undefined): SonyUsbStatus {
+export function normalizeUsbStatus(raw: string | null | undefined): SonyUsbStatus {
   const parsed = safeParseJson<Partial<SonyUsbStatus>>(raw, {});
   const isSony = Boolean(parsed.isSony);
   const pcRemoteActive = Boolean(parsed.pcRemoteActive);
-  // Backward compatibility with bridgeVersion 1 which did not emit protocolMode/supportsLiveView.
+  // Backward compatibility with bridgeVersion < 4 which did not emit multi-brand fields.
   const protocolMode: UsbCameraProtocolMode =
-    parsed.protocolMode === "sony_pc_remote" || parsed.protocolMode === "generic_ptp"
+    parsed.protocolMode && KNOWN_PROTOCOL_MODES.has(parsed.protocolMode)
       ? parsed.protocolMode
       : pcRemoteActive
         ? "sony_pc_remote"
@@ -137,13 +187,119 @@ function normalizeUsbStatus(raw: string | null | undefined): SonyUsbStatus {
     typeof parsed.supportsLiveView === "boolean"
       ? parsed.supportsLiveView
       : protocolMode === "sony_pc_remote" || isSony;
+  const supportsRemoteShutter =
+    typeof parsed.supportsRemoteShutter === "boolean"
+      ? parsed.supportsRemoteShutter
+      : protocolMode !== "none" && protocolMode !== "generic_ptp";
+  const brand =
+    typeof parsed.brand === "string" && parsed.brand.trim().length > 0
+      ? parsed.brand.trim()
+      : isSony
+        ? "sony"
+        : protocolMode === "canon_eos"
+          ? "canon"
+          : protocolMode === "nikon_mtp"
+            ? "nikon"
+            : protocolMode === "fujifilm_tether"
+              ? "fujifilm"
+              : protocolMode === "panasonic_tether"
+                ? "panasonic"
+                : "none";
   return {
     ...DEFAULT_SONY_USB_STATUS,
     ...parsed,
+    brand,
     protocolMode,
     supportsLiveView,
+    supportsRemoteShutter,
+    menuSetupTip: typeof parsed.menuSetupTip === "string" ? parsed.menuSetupTip : "",
     pendingCaptures: Array.isArray(parsed.pendingCaptures) ? parsed.pendingCaptures : [],
   };
+}
+
+export function formatCameraProtocolLabel(status: SonyUsbStatus): string {
+  switch (status.protocolMode) {
+    case "sony_pc_remote":
+      return "Sony 有线";
+    case "canon_eos":
+      return "Canon EOS";
+    case "nikon_mtp":
+      return "Nikon MTP";
+    case "fujifilm_tether":
+      return "Fujifilm";
+    case "panasonic_tether":
+      return "Lumix";
+    case "generic_ptp":
+      return "PTP 有线";
+    default:
+      return "有线";
+  }
+}
+
+export function normalizeWirelessFtpStatus(raw: string | null | undefined): WirelessFtpStatus {
+  const parsed = safeParseJson<Partial<WirelessFtpStatus>>(raw, {});
+  return {
+    ...DEFAULT_WIRELESS_FTP_STATUS,
+    ...parsed,
+    running: Boolean(parsed.running),
+    port: typeof parsed.port === "number" && parsed.port > 0 ? parsed.port : 2121,
+    hostIps: Array.isArray(parsed.hostIps)
+      ? parsed.hostIps.filter((ip): ip is string => typeof ip === "string" && ip.length > 0)
+      : [],
+    username: typeof parsed.username === "string" && parsed.username ? parsed.username : "pc",
+    password: typeof parsed.password === "string" ? parsed.password : "",
+    receivedCount: typeof parsed.receivedCount === "number" ? parsed.receivedCount : 0,
+    lastFilename: typeof parsed.lastFilename === "string" ? parsed.lastFilename : "",
+    lastError: typeof parsed.lastError === "string" ? parsed.lastError : "",
+  };
+}
+
+export function isWirelessFtpSupported(): boolean {
+  const bridge = getAndroidNativeBridge();
+  return Boolean(bridge && typeof bridge.startFtpReceiver === "function");
+}
+
+export function getWirelessFtpStatus(): WirelessFtpStatus {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.getFtpReceiverStatus !== "function") {
+    return DEFAULT_WIRELESS_FTP_STATUS;
+  }
+  return normalizeWirelessFtpStatus(bridge.getFtpReceiverStatus());
+}
+
+export function startWirelessFtpReceiver(config?: {
+  port?: number;
+  username?: string;
+  password?: string;
+}): WirelessFtpStatus {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.startFtpReceiver !== "function") {
+    return {
+      ...DEFAULT_WIRELESS_FTP_STATUS,
+      lastError: "当前环境不支持 Android 原生无线 FTP 接收服务，请使用新版手机 APK。",
+    };
+  }
+  return normalizeWirelessFtpStatus(bridge.startFtpReceiver(JSON.stringify(config ?? {})));
+}
+
+export function stopWirelessFtpReceiver(): WirelessFtpStatus {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.stopFtpReceiver !== "function") {
+    return DEFAULT_WIRELESS_FTP_STATUS;
+  }
+  return normalizeWirelessFtpStatus(bridge.stopFtpReceiver());
+}
+
+export function getCameraDiagnosticsJson(): string | null {
+  const bridge = getAndroidNativeBridge();
+  if (!bridge || typeof bridge.getCameraDiagnostics !== "function") {
+    return null;
+  }
+  try {
+    return bridge.getCameraDiagnostics();
+  } catch {
+    return null;
+  }
 }
 
 export function getAndroidNativeBridge(): PortraitCraftAndroidNativeBridge | null {

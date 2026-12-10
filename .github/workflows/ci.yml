@@ -158,7 +158,7 @@ jobs:
           npm run typecheck
 
   android-bridge-check:
-    name: Android Kotlin Bridge Syntax Check
+    name: Android Kotlin Bridge Compile & Protocol Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -170,16 +170,40 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Verify Android bridge Kotlin sources & patch script
+      - name: Verify Android bridge Kotlin sources, patch script & JVM protocol tests
         shell: bash
         run: |
           set -euo pipefail
           node --check apps/mobile/scripts/prepare_android_project.mjs
           test -s apps/mobile/android-bridge/SonyPtpUsbDriver.kt
           test -s apps/mobile/android-bridge/PortraitCraftAndroidBridge.kt
-          if command -v kotlinc >/dev/null 2>&1; then
-            kotlinc -version
+          test -s apps/mobile/android-bridge/CanonEosAdapter.kt
+          test -s apps/mobile/android-bridge/NikonMtpAdapter.kt
+          test -s apps/mobile/android-bridge/FujifilmPtpAdapter.kt
+          test -s apps/mobile/android-bridge/PanasonicLumixAdapter.kt
+          test -s apps/mobile/android-bridge/EmbeddedFtpReceiver.kt
+          if ! command -v kotlinc >/dev/null 2>&1; then
+            KOTLIN_VER="2.1.10"
+            curl -fsSL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VER}/kotlin-compiler-${KOTLIN_VER}.zip" -o /tmp/kotlinc.zip
+            unzip -q /tmp/kotlinc.zip -d /tmp/kotlinc-dist
+            export PATH="/tmp/kotlinc-dist/kotlinc/bin:$PATH"
           fi
+          kotlinc -version
+          kotlinc \
+            apps/mobile/android-bridge/PtpIoChannel.kt \
+            apps/mobile/android-bridge/PtpTransport.kt \
+            apps/mobile/android-bridge/CameraSessionAdapter.kt \
+            apps/mobile/android-bridge/SonySdioAdapter.kt \
+            apps/mobile/android-bridge/CanonEosAdapter.kt \
+            apps/mobile/android-bridge/NikonMtpAdapter.kt \
+            apps/mobile/android-bridge/FujifilmPtpAdapter.kt \
+            apps/mobile/android-bridge/PanasonicLumixAdapter.kt \
+            apps/mobile/android-bridge/GenericPtpAdapter.kt \
+            apps/mobile/android-bridge/EmbeddedFtpReceiver.kt \
+            apps/mobile/android-bridge-tests/CameraProtocolAndFtpTests.kt \
+            -include-runtime -d /tmp/camera-bridge-tests.jar
+          java -cp /tmp/camera-bridge-tests.jar dev.portraitcraft.mobile.CameraProtocolAndFtpTests
+          rm -f /tmp/camera-bridge-tests.jar
 
   go-tsnet:
     name: Embedded Tailscale Bridge (Go Tests + Sidecar Build)

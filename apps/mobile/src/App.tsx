@@ -29,15 +29,22 @@ import {
 import {
   connectSonyUsbCamera,
   DEFAULT_SONY_USB_STATUS,
+  DEFAULT_WIRELESS_FTP_STATUS,
   drainPendingSonyCapturesInOrder,
   getAndroidBridgeInfo,
+  getCameraDiagnosticsJson,
   getSonyUsbStatus,
+  getWirelessFtpStatus,
   isSonyAndroidUsbSupported,
+  isWirelessFtpSupported,
   setAndroidKeepScreenOn,
   setSonyCaptureFormatFilter,
   setSonyLiveViewEnabled,
+  startWirelessFtpReceiver,
+  stopWirelessFtpReceiver,
   triggerSonyRemoteShutter,
   type SonyUsbStatus,
+  type WirelessFtpStatus,
 } from "./services/sonyUsbCamera";
 import {
   buildHomeTetherWsUrl,
@@ -264,6 +271,9 @@ export const App: React.FC = () => {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const [sonyUsbStatus, setSonyUsbStatus] = useState<SonyUsbStatus>(DEFAULT_SONY_USB_STATUS);
+  const [wirelessFtpStatus, setWirelessFtpStatus] = useState<WirelessFtpStatus>(
+    DEFAULT_WIRELESS_FTP_STATUS,
+  );
   const [sonyLocalHttpPort, setSonyLocalHttpPort] = useState<number>(
     () => getAndroidBridgeInfo()?.localHttpPort ?? 0,
   );
@@ -1230,15 +1240,17 @@ export const App: React.FC = () => {
     setSonyCaptureFormatFilter(importFormat);
   }, [importFormat]);
 
-  // Keep screen awake during active OTG tethering or live monitor in workspace.
+  // Keep screen awake during active OTG tethering, wireless FTP, or live monitor in workspace.
   useEffect(() => {
     if (!isSonyAndroidUsbSupported()) return;
-    const keepOn = activeView === "workspace" && (liveMonitorOpen || sonyUsbStatus.pcRemoteActive);
+    const keepOn =
+      activeView === "workspace" &&
+      (liveMonitorOpen || sonyUsbStatus.pcRemoteActive || wirelessFtpStatus.running);
     setAndroidKeepScreenOn(keepOn);
     return () => {
       if (keepOn) setAndroidKeepScreenOn(false);
     };
-  }, [activeView, liveMonitorOpen, sonyUsbStatus.pcRemoteActive]);
+  }, [activeView, liveMonitorOpen, sonyUsbStatus.pcRemoteActive, wirelessFtpStatus.running]);
 
   // USB OTG camera connect & automatic capture ingestion (strictly scoped to activeProject)
   const handleConnectSonyUsb = useCallback(
@@ -1284,6 +1296,56 @@ export const App: React.FC = () => {
     }
   }, [sonyUsbStatus.pcRemoteActive, liveMonitorOpen]);
 
+  const handleToggleWirelessFtp = useCallback(() => {
+    if (!isWirelessFtpSupported()) {
+      setStatusMessage("请在 Android 手机安装包中启用无线 FTP 直传");
+      return;
+    }
+    if (wirelessFtpStatus.running) {
+      const stopped = stopWirelessFtpReceiver();
+      setWirelessFtpStatus(stopped);
+      setStatusMessage("无线 FTP 直传已关闭");
+      return;
+    }
+    const started = startWirelessFtpReceiver();
+    setWirelessFtpStatus(started);
+    if (started.running) {
+      const ip = started.hostIps[0];
+      setStatusMessage(
+        ip
+          ? `无线 FTP 已开启：${ip}:${started.port}`
+          : `无线 FTP 已开启（端口 ${started.port}），请连接热点或 Wi-Fi`,
+      );
+    } else if (started.lastError) {
+      setStatusMessage(started.lastError);
+    }
+  }, [wirelessFtpStatus.running]);
+
+  const handleCopyWirelessFtpConfig = useCallback(async () => {
+    const ip = wirelessFtpStatus.hostIps[0] || "<手机热点或Wi-Fi IP>";
+    const summary = `主机: ${ip}\n端口: ${wirelessFtpStatus.port}\n用户名: ${wirelessFtpStatus.username}\n密码: ${wirelessFtpStatus.password}\n模式: 被动(PASV)`;
+    try {
+      await navigator.clipboard?.writeText(summary);
+      setStatusMessage("已复制相机 FTP 填写参数");
+    } catch {
+      setStatusMessage(`FTP ${ip}:${wirelessFtpStatus.port} (${wirelessFtpStatus.username}/${wirelessFtpStatus.password})`);
+    }
+  }, [wirelessFtpStatus]);
+
+  const handleCopyCameraDiagnostics = useCallback(async () => {
+    const raw = getCameraDiagnosticsJson();
+    if (!raw) {
+      setStatusMessage("当前环境暂不支持导出原生 PTP 诊断日志");
+      return;
+    }
+    try {
+      await navigator.clipboard?.writeText(raw);
+      setStatusMessage("已复制相机 PTP 诊断日志（已脱敏）");
+    } catch {
+      setStatusMessage("已生成 PTP 诊断信息（剪贴板权限受限）");
+    }
+  }, []);
+
   useEffect(() => {
     if (!isSonyAndroidUsbSupported()) return;
     let cancelled = false;
@@ -1306,6 +1368,9 @@ export const App: React.FC = () => {
       const st = getSonyUsbStatus();
       if (cancelled) return;
       setSonyUsbStatus(st);
+      if (isWirelessFtpSupported()) {
+        setWirelessFtpStatus(getWirelessFtpStatus());
+      }
 
       if (
         port > 0 &&
@@ -2304,6 +2369,11 @@ export const App: React.FC = () => {
             onClearPreset={handleClearPreset}
             onImportXmpClick={() => xmpInputRef.current?.click()}
             sonyUsbStatus={sonyUsbStatus}
+            wirelessFtpStatus={wirelessFtpStatus}
+            wirelessFtpSupported={isWirelessFtpSupported()}
+            onToggleWirelessFtp={handleToggleWirelessFtp}
+            onCopyWirelessFtpConfig={() => void handleCopyWirelessFtpConfig()}
+            onCopyCameraDiagnostics={() => void handleCopyCameraDiagnostics()}
             liveMonitorOpen={liveMonitorOpen}
             assist={monitorAssist}
             onToggleAssist={handleToggleAssist}

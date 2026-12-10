@@ -1614,6 +1614,7 @@ export function App({
               <TetherPanel
                 inputDir={inputDir}
                 outputDir={outputDir}
+                activeProjectId={activeProject?.project_id}
                 session={tetherSession}
                 isStarting={tetherStarting}
                 presets={presets}

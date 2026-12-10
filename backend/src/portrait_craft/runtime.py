@@ -18,12 +18,13 @@ from portrait_craft.compute.cloud_provider import CloudComputeProvider
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.collaboration import CollaborationStore
 from portrait_craft.core.community import CommunityPresetService
+from portrait_craft.core.ftp_tether import FtpTetherReceiver
 from portrait_craft.core.jobs import JobManager
 from portrait_craft.core.luts import LutLibrary
 from portrait_craft.core.original_storage import OriginalStorage
 from portrait_craft.core.pipeline import RetouchPipeline
 from portrait_craft.core.preset_library import PresetV2Library
-from portrait_craft.core.projects import ProjectStore
+from portrait_craft.core.projects import ProjectImportRequest, ProjectStore
 from portrait_craft.core.review_shares import ReviewShareStore
 from portrait_craft.core.security import PathGuard
 from portrait_craft.core.tether import TetherManager
@@ -47,6 +48,7 @@ class AppContainer:
     community_presets: CommunityPresetService
     job_manager: JobManager
     tether_manager: TetherManager
+    ftp_tether: FtpTetherReceiver
     review_shares: ReviewShareStore
     projects: ProjectStore
     culling: SmartCullService
@@ -125,6 +127,21 @@ def create_container(
         path_guard=guard,
         pipeline=pipeline,
         lut_library=lut_library,
+        preset_library=preset_library,
+    )
+
+    async def _on_ftp_photo_saved(saved_path: Path, project_id: str | None) -> None:
+        if not project_id:
+            return
+        await projects.import_sources(
+            project_id,
+            ProjectImportRequest(paths=[str(saved_path)], apply_default_presets=True),
+        )
+
+    ftp_tether = FtpTetherReceiver(
+        default_capture_dir=default_base / "ftp_captures",
+        path_guard=guard,
+        on_photo_saved=_on_ftp_photo_saved,
     )
     culling_analyzer = (
         local_provider.engine.face_analyzer
@@ -159,6 +176,7 @@ def create_container(
         community_presets=community_presets,
         job_manager=job_manager,
         tether_manager=tether_manager,
+        ftp_tether=ftp_tether,
         review_shares=review_shares,
         projects=projects,
         culling=culling,

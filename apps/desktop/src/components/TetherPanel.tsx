@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { Camera, Lock, MonitorPlay, Sparkles, Square } from "lucide-react";
+import { Camera, Copy, Lock, MonitorPlay, Sparkles, Square, Wifi } from "lucide-react";
+import { getFtpTetherStatus, startFtpTether, stopFtpTether } from "../services/client";
 import { localizePresetName } from "../services/recipes";
 import type { TetherLiveConfig } from "../services/useTetherAndDeliveryJobs";
-import type { PresetConfig, TetherCapture, TetherSession } from "../types/api";
+import type { FtpTetherStatus, PresetConfig, TetherCapture, TetherSession } from "../types/api";
 
 export interface TetherPanelProps {
   inputDir: string;
   outputDir: string;
+  activeProjectId?: string;
   session: TetherSession | null;
   isStarting: boolean;
   presets?: readonly PresetConfig[];
@@ -36,6 +38,7 @@ const DEFAULT_LIVE_CONFIG: TetherLiveConfig = {
 export function TetherPanel({
   inputDir,
   outputDir,
+  activeProjectId,
   session,
   isStarting,
   presets = [],
@@ -47,11 +50,67 @@ export function TetherPanel({
   onStart,
   onStop,
 }: TetherPanelProps) {
+  const [panelOpen, setPanelOpen] = useState(defaultOpen);
   const [watchDir, setWatchDir] = useState(inputDir);
   const [sessionDir, setSessionDir] = useState(`${outputDir}\\captures`);
   const [recursive, setRecursive] = useState(false);
+  const [ftpStatus, setFtpStatus] = useState<FtpTetherStatus | null>(null);
+  const [ftpBusy, setFtpBusy] = useState(false);
+  const [ftpNotice, setFtpNotice] = useState<string | null>(null);
   useEffect(() => setWatchDir(inputDir), [inputDir]);
   useEffect(() => setSessionDir(`${outputDir}\\captures`), [outputDir]);
+
+  useEffect(() => {
+    if (!panelOpen && !ftpStatus?.running) return;
+    let cancelled = false;
+    const poll = () => {
+      void getFtpTetherStatus()
+        .then((st) => {
+          if (!cancelled) setFtpStatus(st);
+        })
+        .catch(() => {});
+    };
+    poll();
+    if (!ftpStatus?.running) return () => { cancelled = true; };
+    const timer = window.setInterval(poll, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [panelOpen, ftpStatus?.running]);
+
+  const handleToggleFtp = async () => {
+    setFtpBusy(true);
+    setFtpNotice(null);
+    try {
+      if (ftpStatus?.running) {
+        const stopped = await stopFtpTether();
+        setFtpStatus(stopped);
+      } else {
+        const started = await startFtpTether({
+          targetDir: watchDir.trim() || undefined,
+          projectId: activeProjectId ?? null,
+        });
+        setFtpStatus(started);
+      }
+    } catch (err) {
+      setFtpNotice(err instanceof Error ? err.message : "无线 FTP 操作失败");
+    } finally {
+      setFtpBusy(false);
+    }
+  };
+
+  const handleCopyFtp = async () => {
+    if (!ftpStatus) return;
+    const ip = ftpStatus.host_ips[0] || "<本机局域网IP>";
+    const text = `主机: ${ip}\n端口: ${ftpStatus.port}\n用户名: ${ftpStatus.username}\n密码: ${ftpStatus.password}\n模式: 被动(PASV)`;
+    try {
+      await navigator.clipboard?.writeText(text);
+      setFtpNotice("已复制无线 FTP 配置");
+    } catch {
+      setFtpNotice(`${ip}:${ftpStatus.port} (${ftpStatus.username}/${ftpStatus.password})`);
+    }
+  };
 
   const watching = session?.status === "watching";
   const statusLabel = session?.status === "watching"
@@ -64,7 +123,11 @@ export function TetherPanel({
   const activePresetLabel = localizePresetName(currentPresetName, currentPresetName);
 
   return (
-    <details className="delivery-panel tether-panel" open={defaultOpen || watching}>
+    <details
+      className="delivery-panel tether-panel"
+      open={panelOpen || watching || Boolean(ftpStatus?.running)}
+      onToggle={(event) => setPanelOpen(event.currentTarget.open)}
+    >
       <summary>
         <Camera size={14} aria-hidden="true" /> 联机即拍即修
         {session && (
@@ -192,6 +255,48 @@ export function TetherPanel({
           {session.last_error && <span className="delivery-error">{session.last_error}</span>}
         </div>
       )}
+
+      <div className="tether-live-card" aria-label="无线 FTP 直传接收">
+        <div className="tether-live-recipe-row">
+          <span className="tether-live-toggle">
+            <Wifi size={13} aria-hidden="true" />
+            <strong>无线 FTP 相机直传</strong>
+          </span>
+          <button
+            type="button"
+            className={`btn btn-xs ${ftpStatus?.running ? "btn-danger-soft" : "btn-glass"}`}
+            disabled={ftpBusy}
+            onClick={() => void handleToggleFtp()}
+          >
+            {ftpBusy ? "处理中…" : ftpStatus?.running ? "关闭无线 FTP" : "开启无线 FTP"}
+          </button>
+        </div>
+        <p className="tether-live-hint">
+          {ftpStatus?.running
+            ? `已运行（只写安全模式）· 已收 ${ftpStatus.received_count} 张${ftpStatus.last_filename ? ` · 最新 ${ftpStatus.last_filename}` : ""}`
+            : "适用于佳能/尼康/索尼/富士/松下/徕卡机身 Wi-Fi 直传至当前工作区或项目。"}
+        </p>
+        {ftpStatus?.running && (
+          <div className="delivery-status" role="status">
+            <div>
+              <strong>
+                {ftpStatus.host_ips[0] || "本机局域网"}:{ftpStatus.port}
+              </strong>{" "}
+              · 账号 <code>{ftpStatus.username}</code> / 密码 <code>{ftpStatus.password}</code>
+            </div>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={() => void handleCopyFtp()}
+            >
+              <Copy size={11} aria-hidden="true" /> 复制相机 FTP 参数
+            </button>
+          </div>
+        )}
+        {(ftpNotice || ftpStatus?.last_error) && (
+          <span className="delivery-error">{ftpNotice || ftpStatus?.last_error}</span>
+        )}
+      </div>
     </details>
   );
 }

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import App from "../App";
 import {
   buildPatchedMainActivityKt,
+  listNativeBridgeKotlinFiles,
   patchAndroidManifestXml,
   patchAppBuildGradleKts,
   patchFilePathsXml,
@@ -20,8 +21,11 @@ import {
   connectSonyUsbCamera,
   DEFAULT_SONY_USB_STATUS,
   drainPendingSonyCapturesInOrder,
+  formatCameraProtocolLabel,
   getSonyUsbStatus,
   matchesImportFormat,
+  normalizeUsbStatus,
+  normalizeWirelessFtpStatus,
   setAndroidKeepScreenOn,
   setSonyCaptureFormatFilter,
   setSonyLiveViewEnabled,
@@ -903,6 +907,7 @@ describe("Android project manifest & gradle patcher", () => {
     expect(twice).toBe(once);
     expect(once).toContain('android:name="android.permission.CAMERA"');
     expect(once).toContain('android:name="android.permission.ACCESS_NETWORK_STATE"');
+    expect(once).toContain('android:name="android.permission.ACCESS_WIFI_STATE"');
     expect(once).toContain('android:name="android.permission.READ_MEDIA_IMAGES"');
     expect(once).toContain('android:name="android.permission.REQUEST_INSTALL_PACKAGES"');
     expect(once).toContain('android:name="android.hardware.usb.host"');
@@ -1827,5 +1832,161 @@ describe("Mobile <-> Desktop project auto-sync & edit ingest", () => {
       v2_portrait_id: "builtin:portrait:hk_vintage_bone",
       v2_scene_id: "builtin:scene:night_flash_hk",
     });
+  });
+
+  it("discovers all 12 native Kotlin camera/FTP bridge files and renders multi-brand + wireless FTP controls", () => {
+    const ktFiles = listNativeBridgeKotlinFiles();
+    expect(ktFiles.length).toBeGreaterThanOrEqual(12);
+    expect(ktFiles).toContain("PtpIoChannel.kt");
+    expect(ktFiles).toContain("PtpTransport.kt");
+    expect(ktFiles).toContain("CameraSessionAdapter.kt");
+    expect(ktFiles).toContain("SonySdioAdapter.kt");
+    expect(ktFiles).toContain("CanonEosAdapter.kt");
+    expect(ktFiles).toContain("NikonMtpAdapter.kt");
+    expect(ktFiles).toContain("FujifilmPtpAdapter.kt");
+    expect(ktFiles).toContain("PanasonicLumixAdapter.kt");
+    expect(ktFiles).toContain("GenericPtpAdapter.kt");
+    expect(ktFiles).toContain("EmbeddedFtpReceiver.kt");
+    expect(ktFiles).toContain("SonyPtpUsbDriver.kt");
+    expect(ktFiles).toContain("PortraitCraftAndroidBridge.kt");
+
+    const canonStatus = normalizeUsbStatus(
+      JSON.stringify({
+        state: "connected",
+        brand: "canon",
+        protocolMode: "canon_eos",
+        supportsLiveView: true,
+        supportsRemoteShutter: true,
+        pcRemoteActive: true,
+        model: "Canon EOS R5",
+        vendorId: 0x04a9,
+      }),
+    );
+    expect(canonStatus.protocolMode).toBe("canon_eos");
+    expect(formatCameraProtocolLabel(canonStatus)).toBe("Canon EOS");
+
+    const nikonStatus = normalizeUsbStatus(
+      JSON.stringify({
+        state: "connected",
+        brand: "nikon",
+        protocolMode: "nikon_mtp",
+        supportsLiveView: true,
+        supportsRemoteShutter: true,
+        pcRemoteActive: true,
+        model: "Nikon Z 8",
+      }),
+    );
+    expect(formatCameraProtocolLabel(nikonStatus)).toBe("Nikon MTP");
+
+    const fujiNoLvStatus = normalizeUsbStatus(
+      JSON.stringify({
+        state: "connected",
+        brand: "fujifilm",
+        protocolMode: "fujifilm_tether",
+        supportsLiveView: false,
+        supportsRemoteShutter: false,
+        pcRemoteActive: true,
+        model: "FUJIFILM X-T5",
+      }),
+    );
+    expect(formatCameraProtocolLabel(fujiNoLvStatus)).toBe("Fujifilm");
+
+    const ftpStatus = normalizeWirelessFtpStatus(
+      JSON.stringify({
+        running: true,
+        port: 2121,
+        hostIps: ["192.168.43.1"],
+        username: "pc",
+        password: "482910",
+        receivedCount: 3,
+        lastFilename: "EOS_0003.CR3",
+      }),
+    );
+    expect(ftpStatus.running).toBe(true);
+    expect(ftpStatus.hostIps[0]).toBe("192.168.43.1");
+
+    const html = renderToStaticMarkup(
+      React.createElement(MobileBottomControls, {
+        activeTab: "tether",
+        onTabChange: () => {},
+        drawerCollapsed: false,
+        onToggleDrawerCollapsed: () => {},
+        onBackFromBar: () => {},
+        presets: MOBILE_BUILTIN_PRESETS,
+        activePresetId: null,
+        previewThumbUrl: "/assets/sample-portrait.jpg",
+        onApplyPreset: () => {},
+        onClearPreset: () => {},
+        onImportXmpClick: () => {},
+        sonyUsbStatus: fujiNoLvStatus,
+        wirelessFtpStatus: ftpStatus,
+        wirelessFtpSupported: true,
+        onToggleWirelessFtp: () => {},
+        onCopyWirelessFtpConfig: () => {},
+        onCopyCameraDiagnostics: () => {},
+        liveMonitorOpen: false,
+        assist: createDefaultMonitorAssist(),
+        onToggleAssist: () => {},
+        onToggleLiveMonitor: () => {},
+        onConnectSonyUsb: () => {},
+        onTriggerShutter: () => {},
+        nextPhotoEffect: "sync_previous",
+        onCycleNextPhotoEffect: () => {},
+        followLatestPhoto: true,
+        onToggleFollowLatestPhoto: () => {},
+        importFormat: "raw_and_jpeg",
+        onCycleImportFormat: () => {},
+      }),
+    );
+    expect(html).toContain("FUJIFILM X-T5");
+    expect(html).toContain("Fujifilm · 已连接");
+    expect(html).toContain("诊断");
+    expect(html).toContain("无线 FTP 直传");
+    expect(html).toContain("运行中 · 已收 3 张");
+    expect(html).toContain("192.168.43.1:2121");
+    expect(html).toContain("pc / 482910");
+    // Fujifilm status explicitly reported supportsLiveView=false & supportsRemoteShutter=false
+    expect(html).not.toContain(">取景<");
+    expect(html).not.toContain(">快门<");
+
+    // Audit F6 regression: when wireless FTP is active and USB is unplugged (no_device),
+    // hide noisy "no USB device" warning so wireless-only photographers get a clean panel.
+    const wirelessOnlyHtml = renderToStaticMarkup(
+      React.createElement(MobileBottomControls, {
+        activeTab: "tether",
+        onTabChange: () => {},
+        drawerCollapsed: false,
+        onToggleDrawerCollapsed: () => {},
+        onBackFromBar: () => {},
+        presets: MOBILE_BUILTIN_PRESETS,
+        activePresetId: null,
+        previewThumbUrl: "/assets/sample-portrait.jpg",
+        onApplyPreset: () => {},
+        onClearPreset: () => {},
+        onImportXmpClick: () => {},
+        sonyUsbStatus: {
+          ...DEFAULT_SONY_USB_STATUS,
+          state: "no_device",
+          hintMessage: "未检测到外接 USB 相机",
+        },
+        wirelessFtpStatus: ftpStatus,
+        wirelessFtpSupported: true,
+        onToggleWirelessFtp: () => {},
+        liveMonitorOpen: false,
+        assist: createDefaultMonitorAssist(),
+        onToggleAssist: () => {},
+        onToggleLiveMonitor: () => {},
+        onConnectSonyUsb: () => {},
+        onTriggerShutter: () => {},
+        nextPhotoEffect: "sync_previous",
+        onCycleNextPhotoEffect: () => {},
+        followLatestPhoto: true,
+        onToggleFollowLatestPhoto: () => {},
+        importFormat: "raw_and_jpeg",
+        onCycleImportFormat: () => {},
+      }),
+    );
+    expect(wirelessOnlyHtml).toContain("192.168.43.1:2121");
+    expect(wirelessOnlyHtml).not.toContain("未检测到外接 USB 相机");
   });
 });

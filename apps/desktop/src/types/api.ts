@@ -991,6 +991,20 @@ export interface TetherUpdate {
   message: string;
 }
 
+export interface FtpTetherStatus {
+  running: boolean;
+  port: number;
+  host_ips: string[];
+  username: string;
+  password: string;
+  target_dir: string;
+  project_id: string | null;
+  received_count: number;
+  last_filename: string;
+  last_saved_path: string;
+  last_error: string;
+}
+
 export interface ToolDoctorStatus {
   tool: string;
   available: boolean;
