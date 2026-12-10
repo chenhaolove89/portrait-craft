@@ -45,6 +45,7 @@ from portrait_craft.retouch.portrait_specials import (
     LEFT_NASOLABIAL,
     RIGHT_LOWER_LID,
     RIGHT_NASOLABIAL,
+    limit_skin_shadow_artifacts,
     reduce_eye_bags,
     remove_facial_shine,
     soften_nasolabial_folds,
@@ -123,11 +124,29 @@ def test_shine_removal_attenuates_specular_hotspot_and_preserves_outside_and_tex
     edited = remove_facial_shine(image, face.skin_mask, landmarks, strength=0.85)
 
     assert float(edited[90, 150].mean()) < float(image[90, 150].mean()) - 8.0
+    source_l = cv2.cvtColor(image.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)[:, :, 0]
+    edited_l = cv2.cvtColor(edited.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)[:, :, 0]
+    assert float((source_l - edited_l).max()) <= 10.0
     # Restores warm skin chroma on the shiny peak rather than turning it gray.
     assert (int(edited[90, 150, 0]) - int(edited[90, 150, 2])) > (
         int(image[90, 150, 0]) - int(image[90, 150, 2])
     )
     np.testing.assert_array_equal(edited[face.skin_mask == 0], image[face.skin_mask == 0])
+
+
+def test_stacked_skin_edits_do_not_outline_a_protected_dark_crease() -> None:
+    source = np.full((100, 160, 3), 165, dtype=np.uint8)
+    source[:, 80:82] = 125
+    edited = source.copy()
+    edited[:, 25:80] += 40
+    edited[:, 82:140] += 40
+
+    result = limit_skin_shadow_artifacts(source, edited, face_width=160.0)
+
+    assert int(result[50, 79, 0]) - int(result[50, 80, 0]) <= 50
+    np.testing.assert_array_equal(result[:, 80:82], source[:, 80:82])
+    np.testing.assert_array_equal(result[:, 50], edited[:, 50])
+    np.testing.assert_array_equal(result[:, :18], source[:, :18])
 
 
 def test_eye_bag_reduction_lifts_tear_trough_and_neutralizes_dark_circle_chroma() -> None:

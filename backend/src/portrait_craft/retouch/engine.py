@@ -23,6 +23,7 @@ from portrait_craft.core.models import (
     RetouchStrengths,
     SessionToneTarget,
 )
+from portrait_craft.retouch.beautygrpo import BeautyGuide, repair_residual_blemishes
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
     apply_body_retouch,
@@ -78,6 +79,7 @@ from portrait_craft.retouch.look import apply_vivid_face_light, vivid_skin_mask
 from portrait_craft.retouch.makeup import apply_manual_makeup
 from portrait_craft.retouch.oral_and_eyes import refine_oral_details, remove_eye_redness
 from portrait_craft.retouch.portrait_specials import (
+    limit_skin_shadow_artifacts,
     reduce_eye_bags,
     remove_facial_shine,
     soften_nasolabial_folds,
@@ -328,11 +330,13 @@ class LocalRetouchEngine:
         body_analyzer: BodyAnalyzer | None = None,
         inpainter: OptionalOnnxLamaInpainter | None = None,
         vision_suite: HeavyAIVisionSuite | None = None,
+        beautygrpo_guide: BeautyGuide | None = None,
     ) -> None:
         self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer(vision_suite=vision_suite)
         self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer()
         self.inpainter = inpainter
         self.vision_suite = vision_suite
+        self.beautygrpo_guide = beautygrpo_guide
         self.attribute_classifier = (
             VisionSuiteFaceAttributeClassifier(vision_suite) if vision_suite is not None else None
         )
@@ -420,6 +424,7 @@ class LocalRetouchEngine:
         subject_matte: NDArray[np.float32] | None = None,
         clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
+        research_adult_faces: frozenset[int] = frozenset(),
     ) -> EngineResult:
         rgb_image = image.convert("RGB")
         source = np.asarray(rgb_image, dtype=np.uint8)
@@ -541,6 +546,7 @@ class LocalRetouchEngine:
         corrections = preset.adjustments.mask_corrections
         source_size = (source.shape[1], source.shape[0])
         candidate_count = 0
+        beautygrpo_faces = 0
         flyaway_candidates = 0
         outer_flyaway_candidates = 0
         teeth_faces = 0
@@ -569,6 +575,7 @@ class LocalRetouchEngine:
             face_crop_cache is not None
             and mask_preview is None
             and not body_geom_requested
+            and not (self.beautygrpo_guide is not None and research_adult_faces)
         )
         body_skin_sig = (
             preset.strengths.body_skin_smoothing,
@@ -766,6 +773,7 @@ class LocalRetouchEngine:
                     eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                     sticker_mask=guards.sticker_mask,
                 )
+            skin_source = crop
             blemishes = remove_blemishes(
                 crop,
                 working_mask,
@@ -774,9 +782,60 @@ class LocalRetouchEngine:
                 freckle_reduction=strengths.freckle_reduction * special_limit,
                 mole_removal=0.0 if preset.child_safe else strengths.mole_removal,
                 inpainter=self.inpainter,
+                makeup_protect_map=makeup_guard.makeup_mask,
             )
             candidate_count += blemishes.candidate_count
             crop = blemishes.image
+            guide = self.beautygrpo_guide
+            eligible = (
+                guide is not None
+                and face_index in research_adult_faces
+                and strengths.blemish_removal > 0.0
+                and not preset.child_safe
+                and not has_overlap_with_other_face
+                and role_override not in ("child", "senior")
+                and (face_demo is None or face_demo.age_group == "adult")
+            )
+            # The normal retouch preset may skip demographics or override age
+            # with a gender role. A known child or senior still vetoes research.
+            research_demo = face_demo
+            if (
+                eligible
+                and self.attribute_classifier is not None
+                and (face_demo is None or role_override in ("female", "male"))
+            ):
+                research_demo = self.attribute_classifier.classify(source, face)
+            if (
+                eligible
+                and guide is not None
+                and (
+                    research_demo is None
+                    or (
+                        research_demo.age_group == "adult"
+                        and (research_demo.estimated_years is None or research_demo.estimated_years >= 18.0)
+                    )
+                )
+            ):
+                protection = np.maximum(guards.anatomy_protect_mask, makeup_guard.eyeshadow_mask)
+                np.maximum(protection, makeup_guard.nose_highlight_mask, out=protection)
+                np.maximum(protection, protect_float, out=protection)
+                if guards.makeup_protect_mask is not None:
+                    np.maximum(protection, guards.makeup_protect_mask, out=protection)
+                if blemishes.protected_mole_mask is not None:
+                    protection[blemishes.protected_mole_mask > 0] = 1.0
+                improved = repair_residual_blemishes(
+                    source[cy0:cy1, cx0:cx1],
+                    crop,
+                    working_mask,
+                    protection,
+                    face_height=face.face_height,
+                    strength=strengths.blemish_removal,
+                    generate=guide,
+                    blush=makeup_guard.blush_mask,
+                )
+                if improved is not None:
+                    crop = improved
+                    beautygrpo_faces += 1
             if strengths.shine_removal > 0:
                 crop = remove_facial_shine(
                     crop,
@@ -849,6 +908,7 @@ class LocalRetouchEngine:
                     face_light_strength=face_light_strength,
                     background_luma=background_luma,
                 )
+            crop = limit_skin_shadow_artifacts(skin_source, crop, face_width)
             if session_target is not None:
                 crop = apply_session_tone_consistency(
                     crop,
@@ -1259,6 +1319,10 @@ class LocalRetouchEngine:
                 notes=(
                     f"{candidate_count} small temporary-looking candidates; "
                     "dark compact moles rejected; texture-preserving inpaint"
+                    + (
+                        f"; local BeautyGRPO contrast repair on {beautygrpo_faces} adult face(s)"
+                        if beautygrpo_faces else ""
+                    )
                 ),
             ),
             LayerPlan(

@@ -1821,6 +1821,8 @@ export function App({
         acceleration={acceleration}
         onAccelerationChange={setAcceleration}
         onNotice={setEditorFeedback}
+        photoPath={previewSource}
+        recipe={recipe}
       />
       <MobileP2pDialog
         open={mobileP2pOpen}

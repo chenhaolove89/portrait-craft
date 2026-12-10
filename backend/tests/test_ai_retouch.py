@@ -14,9 +14,17 @@ from mediapipe.python.solutions.face_mesh_connections import (
 )
 from PIL import Image
 
-from portrait_craft.core.models import FaceDetectionSummary, RetouchStrengths
+from portrait_craft.core.models import (
+    FaceDetectionSummary,
+    FaceEdit,
+    FaceRetouchOverrides,
+    RetouchStrengths,
+)
 from portrait_craft.core.pipeline import build_facial_detail_proof
 from portrait_craft.core.presets import get_preset
+from portrait_craft.retouch import engine as engine_module
+from portrait_craft.retouch.beautygrpo import repair_residual_blemishes
+from portrait_craft.retouch.demographics import FaceDemographics
 from portrait_craft.retouch.engine import LocalRetouchEngine
 from portrait_craft.retouch.face import FACE_OVAL, LandmarkSkinMaskBuilder, MediaPipeFaceAnalyzer
 from portrait_craft.retouch.features import apply_facial_features
@@ -24,6 +32,7 @@ from portrait_craft.retouch.geometry import apply_face_reshape
 from portrait_craft.retouch.lighting import apply_local_lighting
 from portrait_craft.retouch.look import apply_vivid_face_light, apply_vivid_grade, vivid_skin_mask
 from portrait_craft.retouch.skin import remove_blemishes, smooth_skin
+from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab
 
 
 def _feature_points(
@@ -77,6 +86,105 @@ def test_skin_mask_excludes_features_hairline_and_background() -> None:
     assert mask[120, 10] == 0
 
 
+@pytest.mark.parametrize("color", [(202, 151, 123), (108, 72, 53)])
+def test_beautygrpo_transfers_local_contrast_without_copying_generated_pixels(color) -> None:
+    mask = _skin_mask()
+    rng = np.random.default_rng(16)
+    texture = rng.integers(-4, 5, (240, 240, 1))
+    clean = np.clip(np.asarray(color) + texture, 0, 255).astype(np.uint8)
+    clean[mask == 0] //= 2
+    lab = rgb_to_lab(clean)
+    y, x = np.indices(mask.shape)
+    spots = [(78, 143), (100, 148), (154, 142), (171, 152)]
+    for cx, cy in spots:
+        spot = np.exp(-((x - cx) ** 2 + (y - cy) ** 2) / 22.0)
+        lab[:, :, 0] -= 8.0 * spot
+        lab[:, :, 1] += 18.0 * spot
+    source = lab_to_rgb(lab)
+    protected = np.zeros(mask.shape, dtype=np.float32)
+    protected[144:160, 162:180] = 1.0
+    blush = np.zeros(mask.shape, dtype=np.float32)
+    blush[132:157, 65:111] = 0.75
+    # The guide changes the overall exposure as a generative model may do.
+    guide = np.clip(clean.astype(np.int16) + 10, 0, 255).astype(np.uint8)
+
+    repaired = repair_residual_blemishes(
+        source, source, mask, protected,
+        face_height=172, strength=0.8, generate=lambda _: guide, blush=blush,
+    )
+    assert repaired is not None
+    repaired_lab = rgb_to_lab(repaired)
+    for px, py in spots[:3]:
+        assert repaired_lab[py, px, 1] < lab[py, px, 1] - 4.0
+    np.testing.assert_array_equal(repaired[mask == 0], source[mask == 0])
+    np.testing.assert_array_equal(repaired[protected > 0], source[protected > 0])
+    np.testing.assert_array_equal(repaired[92:130], source[92:130])
+    np.testing.assert_array_equal(repaired[135, 70], source[135, 70])
+
+    displaced = np.roll(guide, 30, axis=1)
+    assert repair_residual_blemishes(
+        source, source, mask, protected,
+        face_height=172, strength=0.8, generate=lambda _: displaced, blush=blush,
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("preset_name", "role", "confirmed", "overlap", "inferred", "expected_calls"),
+    [
+        ("natural_portrait", None, False, False, None, 0),
+        ("natural_portrait", "child", True, False, None, 0),
+        ("natural_portrait", "senior", True, False, None, 0),
+        ("child_safe", None, True, False, None, 0),
+        ("natural_portrait", None, True, True, None, 0),
+        ("natural_portrait", "female", True, False, FaceDemographics(age_group="child"), 0),
+        ("natural_portrait", None, True, False, FaceDemographics(age_group="senior"), 0),
+        ("natural_portrait", None, True, False, FaceDemographics(estimated_years=16.0), 0),
+        ("natural_portrait", None, True, False, None, 1),
+    ],
+)
+def test_beautygrpo_requires_adult_confirmation_and_an_isolated_unprotected_face(
+    monkeypatch, preset_name, role, confirmed, overlap, inferred, expected_calls,
+) -> None:
+    calls = []
+
+    def guide(image):
+        calls.append(image)
+        return None
+
+    def route_only(source, base, skin_mask, protection, *, face_height, strength, generate, blush):
+        return generate(source)
+
+    monkeypatch.setattr(engine_module, "repair_residual_blemishes", route_only)
+    rgb = np.full((240, 240, 3), (190, 133, 100), dtype=np.uint8)
+    builder = LandmarkSkinMaskBuilder()
+    landmarks = _synthetic_landmarks()
+    faces = [builder.build(rgb.shape, landmarks)]
+    if overlap:
+        faces.append(builder.build(rgb.shape, landmarks + np.array([43.0, 0.0], dtype=np.float32)))
+    preset = get_preset(preset_name)
+    if role:
+        preset = preset.model_copy(update={
+            "face_edits": [FaceEdit(face_index=0, overrides=FaceRetouchOverrides(subject_role_override=role))]
+        })
+    summary = FaceDetectionSummary(faces_detected=len(faces))
+    engine = LocalRetouchEngine(beautygrpo_guide=guide)
+    if inferred is not None:
+        class FixtureClassifier:
+            name = "fixture-demographics"
+
+            def classify(self, image, face):
+                return inferred
+
+        engine.attribute_classifier = FixtureClassifier()
+    conventional = engine.retouch(Image.fromarray(rgb), preset, summary, faces=faces)
+    evaluated = engine.retouch(
+        Image.fromarray(rgb), preset, summary, faces=faces,
+        research_adult_faces=frozenset({0}) if confirmed else frozenset(),
+    )
+    assert len(calls) == expected_calls
+    np.testing.assert_array_equal(np.asarray(evaluated.image), np.asarray(conventional.image))
+
+
 def test_blemish_cleanup_detects_small_spot_and_preserves_dark_mole() -> None:
     image = np.full((240, 240, 3), (198, 148, 118), dtype=np.uint8)
     cv2.circle(image, (82, 145), 2, (145, 95, 75), -1)
@@ -101,6 +209,47 @@ def test_blemish_cleanup_can_be_disabled_completely() -> None:
     assert result.candidate_count == 0
     assert not np.any(result.candidate_mask)
     np.testing.assert_array_equal(result.image, image)
+
+
+def test_freckle_edit_keeps_unselected_skin_and_background_byte_exact() -> None:
+    image = np.full((240, 240, 3), (214, 174, 152), dtype=np.uint8)
+    cv2.circle(image, (95, 132), 2, (186, 142, 108), -1)
+    mask = _skin_mask()
+
+    result = remove_blemishes(image, mask, strength=0.0, child_safe=False, freckle_reduction=0.9)
+
+    assert result.candidate_mask[132, 95] > 0
+    assert np.any(result.image[132, 95] != image[132, 95])
+    np.testing.assert_array_equal(result.image[mask == 0], image[mask == 0])
+    np.testing.assert_array_equal(result.image[148:163, 142:156], image[148:163, 142:156])
+
+
+@pytest.mark.parametrize(('size', 'skin_lab'), [(128, (170, 142, 152)), (560, (103, 140, 144))])
+def test_local_redness_can_be_reduced_on_soft_skin_without_erasing_makeup(
+    size: int, skin_lab: tuple[int, int, int],
+) -> None:
+    lab = np.full((size, size, 3), skin_lab, dtype=np.uint8)
+    x = size // 5
+    y = size // 2
+    radius = max(3, size // 55)
+    red = (skin_lab[0], skin_lab[1] + 14, skin_lab[2])
+    cv2.circle(lab, (x, y), radius, red, -1)
+    cv2.circle(lab, (3 * x, y), radius, (skin_lab[0] - 8, red[1], red[2]), -1)
+    image = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+    skin = np.zeros(lab.shape[:2], dtype=np.uint8)
+    skin[8:-8, 8:-8] = 255
+    skin[:, :2 * x] = np.minimum(skin[:, :2 * x], 205)
+    makeup = np.zeros(lab.shape[:2], dtype=np.float32)
+    cv2.circle(makeup, (3 * x, y), radius * 2, 1.0, -1)
+
+    result = remove_blemishes(image, skin, strength=1.0, child_safe=False, makeup_protect_map=makeup)
+
+    before_a = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)[y, x, 1]
+    after_a = cv2.cvtColor(result.image, cv2.COLOR_RGB2LAB)[y, x, 1]
+    assert int(before_a) - int(after_a) >= 4
+    assert result.candidate_mask[y, x] == 255
+    np.testing.assert_array_equal(result.image[makeup > 0], image[makeup > 0])
+    np.testing.assert_array_equal(result.image[skin == 0], image[skin == 0])
 
 
 def test_guided_smoothing_retains_high_frequency_texture_and_outside_pixels() -> None:
@@ -210,6 +359,35 @@ def test_face_mesh_tiling_keeps_full_frame_face_and_recovers_another(
     assert len(faces) == 2
     np.testing.assert_allclose(faces[0].landmarks, first, atol=1e-4)
     np.testing.assert_allclose(faces[1].landmarks, second, atol=1e-4)
+
+
+def test_face_mesh_tiling_drops_nested_fragment_but_keeps_distinct_small_face(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    image = np.zeros((600, 800, 3), dtype=np.uint8)
+    image[:, :, 0] = np.arange(600)[:, None] // 4
+    image[:, :, 1] = np.arange(800)[None, :] // 4
+    centered = _synthetic_landmarks() - 120.0
+    full_face = centered * 3.0 + np.array([400, 310], dtype=np.float32)
+    fragment = centered * 1.3
+    fragment += full_face[33] - fragment[33]
+    distinct_small_face = centered * 0.45 + np.array([360, 185], dtype=np.float32)
+
+    def detect(tile: np.ndarray) -> list[np.ndarray]:
+        if tile.shape == image.shape:
+            return [full_face]
+        if tile[0, 0, :2].any():
+            return []
+        return [fragment, distinct_small_face]
+
+    analyzer = MediaPipeFaceAnalyzer(detection_max_side=512)
+    monkeypatch.setattr(analyzer, "_detect_landmarks", detect)
+
+    faces = analyzer.analyze(image)
+
+    assert len(faces) == 2
+    np.testing.assert_allclose(faces[0].landmarks, full_face)
+    np.testing.assert_allclose(faces[1].landmarks, distinct_small_face)
 
 
 def test_under_eye_lift_stays_inside_skin_mask() -> None:

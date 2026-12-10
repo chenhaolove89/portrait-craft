@@ -10,8 +10,11 @@ from typing import Annotated, Literal
 
 import typer
 import uvicorn
+from PIL import Image
 
 from portrait_craft.api.app import create_app
+from portrait_craft.compute.beautygrpo_preview import compare_beautygrpo
+from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.benchmark import BenchmarkReport, run_benchmark
 from portrait_craft.core.edit_settings import EditSettings
 from portrait_craft.core.models import (
@@ -23,14 +26,18 @@ from portrait_craft.core.models import (
     WatermarkSettings,
 )
 from portrait_craft.core.original_storage import LocalOriginalStore, S3OriginalStore
+from portrait_craft.core.precision import read_working_srgb
 from portrait_craft.core.presets import get_preset, parse_export_recipe
 from portrait_craft.core.security import (
+    PathGuard,
     PathSecurityError,
     is_loopback_host,
     resolve_admin_token_requirement,
 )
 from portrait_craft.culling.ai_cull import CullStrategy
 from portrait_craft.mcp_server.server import run_mcp_server
+from portrait_craft.retouch.beautygrpo_runtime import LocalBeautyGRPO
+from portrait_craft.retouch.face import RGBImage
 from portrait_craft.runtime import create_container
 
 app = typer.Typer(
@@ -532,6 +539,60 @@ def benchmark(
         raise typer.Exit(code=2)
     if report.failed_images > 0 and report.succeeded_images == 0:
         raise typer.Exit(code=1)
+
+
+@app.command("beautygrpo-preview")
+def beautygrpo_preview(
+    source: Annotated[Path, typer.Argument(help="Local test portrait")],
+    research_bundle: Annotated[
+        Path,
+        typer.Option("--research-bundle", help="Verified non-commercial BeautyGRPO evaluation bundle"),
+    ],
+    output: Annotated[Path, typer.Option("--output", "-o", help="New comparison PNG")],
+    adult_face: Annotated[
+        list[int] | None,
+        typer.Option(
+            "--adult-face",
+            min=1,
+            max=32,
+            help="Confirmed non-senior adult face number, counted from the left. Repeat per person.",
+        ),
+    ] = None,
+    preset: Annotated[str, typer.Option("--preset", help="Built-in retouch preset")] = "natural_portrait",
+) -> None:
+    """Render a local research comparison with the conventional result on the left."""
+    guard = PathGuard()
+    try:
+        original = guard.validate_readable_path(source, must_exist=True, expect_dir=False)
+        destination = guard.assert_target_not_source(output, [original])
+        if destination.exists():
+            raise FileExistsError(f"Comparison already exists: {destination}")
+        recipe = get_preset(preset)
+        adult_indices = frozenset(index - 1 for index in (adult_face or ()))
+        working = read_working_srgb(original)
+        runtime = None
+
+        def generate_guide(crop: RGBImage) -> RGBImage | None:
+            nonlocal runtime
+            if runtime is None:
+                bundle = guard.validate_read_path(research_bundle, must_exist=True, expect_dir=True)
+                runtime = LocalBeautyGRPO(bundle)
+            return runtime(crop)
+
+        research_enabled = bool(adult_indices) and not recipe.child_safe
+        provider = LocalComputeProvider(beautygrpo_guide=generate_guide if research_enabled else None)
+        result = compare_beautygrpo(provider, working, recipe, adult_indices)
+        width, height = working.size
+        comparison = Image.new("RGB", (width * 2, height))
+        comparison.paste(result.baseline.to_image(), (0, 0))
+        comparison.paste(result.evaluated.to_image(), (width, 0))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as file:
+            comparison.save(file, format="PNG")
+    except (PathSecurityError, ValueError, OSError) as exc:
+        typer.echo(f"BeautyGRPO preview error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"{destination} | faces={result.face_count} | beautygrpo_applied={result.applied}")
 
 
 @app.command()
