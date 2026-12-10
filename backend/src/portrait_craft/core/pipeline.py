@@ -1087,12 +1087,15 @@ class RetouchPipeline:
                         )
 
                     geom_outputs = {}
+                    resolved_bodies = analyzed_bodies
+                    if resolved_bodies is None and not effective_provider.body_pose_available:
+                        resolved_bodies = []
                     retouched, layers_local = effective_provider.retouch_precision(
                         working_base,
                         preset,
                         faces,
                         faces=analyzed_faces,
-                        bodies=analyzed_bodies,
+                        bodies=resolved_bodies,
                         mask_preview=mask_preview,
                         capture_gray_canvas=capture_gray_canvas,
                         subject_matte=resolved_precomputed_matte,
