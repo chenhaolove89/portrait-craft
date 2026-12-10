@@ -55,6 +55,29 @@ _LEFT_EYE_INDICES: tuple[int, ...] = tuple(
 )
 
 
+def limit_skin_shadow_artifacts(source: RGBImage, edited: RGBImage, face_width: float) -> RGBImage:
+    """Reduce local edits that make a source shadow sharper or create a new dark rim."""
+    delta = edited.astype(np.float32) - source
+    gain = cv2.cvtColor(delta, cv2.COLOR_RGB2GRAY)
+    if float(np.max(np.abs(gain))) <= 3.0:
+        return edited
+    sigma = max(1.1, face_width * 0.012)
+    added_shadow = cv2.GaussianBlur(gain, (0, 0), sigma) - gain
+    edited_luma = cv2.cvtColor(edited.astype(np.float32), cv2.COLOR_RGB2GRAY)
+    shadow = cv2.GaussianBlur(edited_luma, (0, 0), sigma) - edited_luma
+    risk = smoothstep(added_shadow, 3.0, 11.0) * smoothstep(shadow, 5.0, 20.0)
+    if float(risk.max()) < 0.01:
+        return edited
+
+    # Attenuate the neighboring edits as well as the rim so an untouched
+    # mouth corner or fold isn't outlined by newly brightened skin.
+    radius = int(np.ceil(sigma * 1.6))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    suppression = cv2.GaussianBlur(cv2.dilate(risk, kernel), (0, 0), max(0.65, sigma * 0.45))
+    result = source + delta * (1.0 - 0.91 * suppression[..., None])
+    return np.rint(np.clip(result, 0.0, 255.0)).astype(np.uint8)
+
+
 def remove_facial_shine(
     image: RGBImage,
     skin_mask: Mask,
@@ -125,7 +148,11 @@ def remove_facial_shine(
     )
     effective_nose_guard = nose_hi * (1.0 - 0.92 * specular_oil_override)
     shine_mask *= 1.0 - 0.84 * effective_nose_guard
-    shine_mask = cv2.GaussianBlur(shine_mask, (0, 0), max(0.8, face_scale * 0.012)) * skin_weight
+    shine_mask = (
+        cv2.GaussianBlur(shine_mask, (0, 0), max(0.8, face_scale * 0.012))
+        * skin_weight
+        * smoothstep(excess_l, 0.0, excess_threshold)
+    )
     if float(shine_mask.max()) < 0.01:
         return image.copy()
 
@@ -141,11 +168,16 @@ def remove_facial_shine(
     l_high = light - l_low
 
     target_l = np.minimum(l_low, np.maximum(ref_l + 1.2, l_low - 24.0))
-    alpha = np.clip(shine_mask * float(np.clip(strength, 0.0, 1.0)) * 0.92, 0.0, 0.92)
+    amount = float(np.clip(strength, 0.0, 1.0))
+    alpha = np.clip(shine_mask * amount * 0.92, 0.0, 0.92)
     # Tame positive specular pin-glare spikes inside greasy cores while keeping 100% of dark micro-pores.
     pos_spike_damp = np.clip(alpha * (0.45 + 0.48 * desat_ratio), 0.0, 0.88)
     l_high_matte = np.where(l_high > 0.0, l_high * (1.0 - pos_spike_damp), l_high)
-    new_l = np.clip(l_low + (target_l - l_low) * alpha + l_high_matte, 0.0, 100.0)
+    proposed_l = l_low + (target_l - l_low) * alpha + l_high_matte
+    # Keep part of the source highlight contrast. A broad matte reference on
+    # the shaded side of a fold must not turn a bright rim into a dark line.
+    drop_limit = np.clip(excess_l * 0.60, 0.0, 11.0) * amount
+    new_l = light - np.clip(light - proposed_l, 0.0, drop_limit)
     # Restore rich warm surrounding skin chroma strongly across bleached white oil glare.
     chroma_alpha = np.clip(alpha * (0.80 + 0.18 * desat_ratio), 0.0, 0.94)
     new_a = red + (ref_a - red) * chroma_alpha
@@ -763,7 +795,6 @@ def soften_nasolabial_folds(
 
     fine_sigma = max(0.7, min(2.0, face_width * 0.0055))
     l_low = _normalized_l_low(light, skin_weight, fine_sigma)
-    l_high = light - l_low
 
     surround_weight = np.clip(
         skin_weight * (1.0 - np.clip(np.maximum(primary_soft, bracket_soft) * 0.88, 0.0, 0.88)),
@@ -781,14 +812,22 @@ def soften_nasolabial_folds(
     lift_l = 7.2 * np.tanh(raw_lift / 7.2)
     lift_l = np.minimum(lift_l, np.maximum(0.0, 90.5 - light))
 
-    chroma_alpha = presence_region * crease_gate * 0.48
+    stage2_active = (region > 0.002) & (crease_deficit > 0.04) & (skin_mask > 0)
+    chroma_alpha = presence_region * crease_gate * 0.48 * stage2_active
 
-    new_l = np.clip(l_low + lift_l + l_high, 0.0, 100.0)
+    # Limit the combined lift using the original local shadow depth. Otherwise
+    # the two passes can lift a fold's lit shoulders more than its dark center.
+    source_l = rgb_to_lab(image)[:, :, 0]
+    source_surround = weighted_blur(source_l, surround_weight, max(2.5, face_width * 0.030))
+    lift_limit = np.minimum(18.0, 1.8 + np.maximum(source_surround - source_l, 0.0))
+    proposed_l = light + lift_l * stage2_active
+    limited_l = np.minimum(proposed_l, source_l + lift_limit)
+    new_l = np.clip(limited_l, 0.0, 100.0)
     new_a = red + np.clip(surround_a - red, -7.0, 7.0) * chroma_alpha
     new_b = yellow + np.clip(surround_b - yellow, -7.0, 7.0) * chroma_alpha
 
     converted = lab_to_rgb(np.stack((new_l, new_a, new_b), axis=-1))
     out = working.copy()
-    changed = (region > 0.002) & (crease_deficit > 0.04) & (skin_mask > 0)
+    changed = stage2_active | ((limited_l < light) & (skin_mask > 0))
     out[changed] = converted[changed]
     return out

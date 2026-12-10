@@ -35,6 +35,7 @@ from portrait_craft import __version__
 from portrait_craft.ai_runtime.hardware import CapabilitySlot, HardwareTier, TierMode
 from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityError
 from portrait_craft.api.collaboration import register_collaboration_routes
+from portrait_craft.api.personal_models import register_personal_model_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
@@ -409,6 +410,16 @@ def create_app(
             )
             raise HTTPException(status_code=403, detail=detail)
 
+    def is_local_personal_request(request: Request) -> bool:
+        origin = request.headers.get("Origin")
+        return (
+            request.client is not None
+            and is_loopback_host(request.client.host)
+            and is_loopback_host(request.url.hostname or "")
+            and request.headers.get("X-Portrait-Craft-Client", "").strip().lower() != "mobile-p2p"
+            and (origin is None or _is_trusted_ws_origin(origin))
+        )
+
     async def authorize_review_websocket(websocket: WebSocket) -> bool:
         origin = websocket.headers.get("Origin")
         # Browser cross-site WebSocket hijacking defense: untrusted Origin headers
@@ -508,6 +519,9 @@ def create_app(
 
     api.state.container = deps
     api.state.web_dist = frontend
+    personal_beautygrpo_status = register_personal_model_routes(
+        api, deps, is_local=is_local_personal_request,
+    )
     private_headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
     @api.post("/images/fingerprints", response_model=list[SourceFingerprint])
@@ -800,12 +814,15 @@ def create_app(
 
     @api.get("/models")
     @api.get("/api/models")
-    async def list_ai_models() -> dict[str, Any]:
+    async def list_ai_models(request: Request) -> dict[str, Any]:
         mgr = deps.local_compute.model_manager
-        return {
+        response = {
             "models": mgr.list_models_status(),
             "acceleration": mgr.acceleration_status(),
         }
+        if is_local_personal_request(request):
+            response["personal_beautygrpo"] = personal_beautygrpo_status().model_dump(mode="json")
+        return response
 
     @api.post("/models/download", status_code=202)
     @api.post("/api/models/download", status_code=202)

@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from portrait_craft.api.app import create_app
+from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.retouch.pose import StaticBodyAnalyzer
 from portrait_craft.runtime import create_container
 
 
@@ -30,6 +32,7 @@ def _setup(tmp_path: Path) -> tuple[TestClient, Path, Path, dict[str, str]]:
         write_roots=[exports],
         asset_dir=tmp_path / "luts",
         project_dir=tmp_path / "project-store",
+        local_compute=LocalComputeProvider(body_analyzer=StaticBodyAnalyzer()),
     )
     app = create_app(container, review_admin_token=token, require_admin_token=True)
     return TestClient(app), workspace, exports, {"X-Review-Admin-Token": token}

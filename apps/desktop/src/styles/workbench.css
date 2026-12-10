@@ -4731,6 +4731,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  margin: 0;
   font-size: 12px;
   font-weight: 600;
   color: var(--pc-text-primary);
@@ -4975,6 +4976,80 @@
   display: flex;
   flex-shrink: 0;
   gap: 6px;
+}
+
+.ai-personal-model {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ai-personal-model-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ai-personal-model-line input[type="text"] {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+:where(.ai-personal-message),
+.ai-personal-selected-photo {
+  margin: 0;
+  color: var(--pc-text-secondary);
+  font-size: 12px;
+}
+
+.ai-personal-selected-photo {
+  display: grid;
+  min-width: 0;
+  max-width: 100%;
+  gap: 5px;
+}
+
+.ai-personal-selected-photo > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-personal-selected-photo label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-personal-selected-photo input {
+  margin: 0;
+  accent-color: var(--pc-accent);
+}
+
+.ai-personal-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  color: var(--pc-text-secondary);
+  font-size: 12px;
+}
+
+.ai-personal-comparison figure {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+
+.ai-personal-comparison img {
+  display: block;
+  width: 100%;
+  max-height: 60vh;
+  object-fit: contain;
+}
+
+.ai-personal-download {
+  justify-self: end;
 }
 
 .ai-depth-panel,

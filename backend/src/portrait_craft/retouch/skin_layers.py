@@ -27,6 +27,27 @@ def _skin_mean(values: FloatMask, weights: FloatMask, sigma: float) -> FloatMask
     return weighted / np.maximum(total, 1e-5)
 
 
+def _without_directional_light(luma: FloatMask, weights: FloatMask) -> FloatMask:
+    """Remove the fitted lighting slope before estimating local corrections."""
+    height, width = luma.shape
+    stride = max(1, max(height, width) // 64)
+    sampled_luma = luma[::stride, ::stride]
+    sampled_weights = weights[::stride, ::stride]
+    y, x = np.nonzero((sampled_weights > 0.5) & (sampled_luma > 0.06) & (sampled_luma < 0.96))
+    if x.size < 12:
+        return luma
+    columns = np.linspace(-0.5, 0.5, width, dtype=np.float32)
+    rows = np.linspace(-0.5, 0.5, height, dtype=np.float32)
+    positions = np.column_stack((columns[x * stride], rows[y * stride], np.ones(x.size, dtype=np.float32)))
+    sample_weight = np.sqrt(sampled_weights[y, x])
+    coefficients, _, rank, _ = np.linalg.lstsq(
+        positions * sample_weight[:, None], sampled_luma[y, x] * sample_weight, rcond=None,
+    )
+    if rank < 3:
+        return luma
+    return luma - coefficients[0] * columns[None, :] - coefficients[1] * rows[:, None]
+
+
 def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
     """Estimate a native-scale neutral-gray layer with asymmetric shadow-valley lift."""
     size = _bounded_size(rgb.shape, 1024)
@@ -41,6 +62,9 @@ def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
     sample_weights = smoothstep(weights, 0.35, 0.85)
     if float(sample_weights.max()) < 0.05:
         sample_weights = weights
+    # Masked averaging near a rim otherwise turns even a smooth lighting slope
+    # into a bright or dark strip at the edge of the face.
+    luma = _without_directional_light(luma, sample_weights)
     side = min(size)
     neighborhood = _skin_mean(luma, sample_weights, max(1.0, side * 0.013))
     broader_mid = _skin_mean(luma, sample_weights, max(2.2, side * 0.068))

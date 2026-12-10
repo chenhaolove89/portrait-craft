@@ -1323,6 +1323,19 @@ export interface AccelerationStatus {
 export interface ModelsListResponse {
   models: AIModelSpec[];
   acceleration: AccelerationStatus;
+  personal_beautygrpo?: PersonalBeautyGRPOStatus;
+}
+
+export interface PersonalBeautyGRPOStatus {
+  state: "needs_bundle" | "ready" | "unsupported";
+  bundle_path: string | null;
+}
+
+export interface PersonalBeautyGRPOComparison {
+  applied: boolean;
+  message: string | null;
+  baseline: string | null;
+  evaluated: string | null;
 }
 
 export interface UnloadVramResponse {
