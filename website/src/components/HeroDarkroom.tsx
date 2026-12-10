@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import { ArrowLeftRight, Download, Smartphone, ZoomIn } from "lucide-react";
+import { ArrowLeftRight, Download, Play, Smartphone, ZoomIn } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { MOODS, RAW_FILTER, SCENES, type MoodKey, type SceneKey } from "../data/showcase";
 
@@ -145,6 +145,10 @@ export function HeroDarkroom({ lang, latestTag, onToast }: HeroDarkroomProps) {
             <a href="#download-mobile" className="btn btn--surface">
               <Smartphone size={16} aria-hidden="true" />
               <span>{t.heroDlMobile}</span>
+            </a>
+            <a href="#films" className="btn btn--ghost">
+              <Play size={14} fill="currentColor" aria-hidden="true" />
+              <span>{t.heroWatchFilm}</span>
             </a>
           </div>
         </div>

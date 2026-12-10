@@ -7,6 +7,7 @@ import { Footer } from "./components/Footer";
 import { HeroDarkroom } from "./components/HeroDarkroom";
 import { Navbar } from "./components/Navbar";
 import { PresetGallery } from "./components/PresetGallery";
+import { PromoCinema } from "./components/PromoCinema";
 import { COPY, type Lang } from "./data/i18n";
 import { useGitHubSync } from "./hooks/useGitHubSync";
 
@@ -79,6 +80,7 @@ export default function App() {
 
       <main id="main-content" tabIndex={-1}>
         <HeroDarkroom lang={lang} latestTag={gh.latestTag} onToast={showToast} />
+        <PromoCinema lang={lang} />
         <EngineShowcase lang={lang} />
         <EcosystemSection lang={lang} onCopy={copyText} />
         <PresetGallery

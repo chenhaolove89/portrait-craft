@@ -25,7 +25,7 @@ export function EngineShowcase({ lang }: EngineShowcaseProps) {
   const active = SHOWCASE_ITEMS.find((item) => item.key === mode) || SHOWCASE_ITEMS[0];
 
   return (
-    <section className="section section--tinted" id="engine">
+    <section className="section" id="engine">
       <div className="container">
         <div className="showcase-header">
           <h2 className="section-title">{t.engTitle}</h2>

@@ -9,7 +9,7 @@ interface NavbarProps {
   stars: number | null;
 }
 
-const SECTION_IDS = ["engine", "workflow", "presets", "download"] as const;
+const SECTION_IDS = ["films", "engine", "workflow", "presets", "download"] as const;
 
 export function Navbar({ lang, onToggleLang, stars }: NavbarProps) {
   const t = COPY[lang];
@@ -50,6 +50,7 @@ export function Navbar({ lang, onToggleLang, stars }: NavbarProps) {
   }, []);
 
   const navItems = [
+    { id: "films", label: t.navFilms },
     { id: "engine", label: t.navFeatures },
     { id: "workflow", label: t.navWorkflow },
     { id: "presets", label: t.navPresets },

@@ -41,7 +41,7 @@ export function EcosystemSection({ lang, onCopy }: EcosystemSectionProps) {
   };
 
   return (
-    <section className="section" id="workflow">
+    <section className="section section--tinted" id="workflow">
       <div className="container">
         <div className="section-header-inline">
           <h2 className="section-title">{t.wfTitle}</h2>

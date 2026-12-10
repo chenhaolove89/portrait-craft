@@ -17,7 +17,7 @@ export function DownloadSection({ lang, gh, onCopy }: DownloadSectionProps) {
       : "—";
 
   return (
-    <section className="section" id="download">
+    <section className="section section--tinted" id="download">
       <div className="container">
         <div className="section-header-center">
           <h2 className="section-title">{t.dlTitle}</h2>

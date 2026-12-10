@@ -116,7 +116,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
   };
 
   return (
-    <section className="section section--tinted" id="presets">
+    <section className="section" id="presets">
       <div className="container">
         <div className="section-header-inline">
           <h2 className="section-title">{t.plazaTitle}</h2>

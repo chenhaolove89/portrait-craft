@@ -265,6 +265,70 @@ export const RELEASES_STATIC = [
   },
 ];
 
+export interface PromoFilm {
+  id: string;
+  src: string;
+  poster: string;
+  duration: string;
+  tagZh: string;
+  tagEn: string;
+  titleZh: string;
+  titleEn: string;
+  subZh: string;
+  subEn: string;
+}
+
+export const PROMO_FILMS: PromoFilm[] = [
+  {
+    id: "brand",
+    src: "./videos/promo-brand.mp4",
+    poster: "./videos/promo-brand-poster.jpg",
+    duration: "00:28",
+    tagZh: "品牌旗舰片",
+    tagEn: "Brand Film",
+    titleZh: "告别塑料磨皮，保留真实毛孔与眼神光",
+    titleEn: "No Plastic Skin — Keep Real Pores & Catchlights",
+    subZh: "16-bit LibRaw 线性解码 · 商业中性灰暗房工作站全景呈现",
+    subEn: "16-bit LibRaw linear pipeline and neutral-gray commercial darkroom showcase.",
+  },
+  {
+    id: "trueskin",
+    src: "./videos/promo-trueskin.mp4",
+    poster: "./videos/promo-trueskin-poster.jpg",
+    duration: "00:27",
+    tagZh: "真实肤质篇",
+    tagEn: "True Skin Story",
+    titleZh: "最好的精修，是让你看不出修过",
+    titleEn: "The Best Retouch Leaves Zero Plastic Trace",
+    subZh: "自然光影与原生毛孔肌理保留，还原人像真实情绪质感",
+    subEn: "Authentic pores, soft window light, and natural facial character preserved.",
+  },
+  {
+    id: "workflow",
+    src: "./videos/promo-workflow.mp4",
+    poster: "./videos/promo-workflow-poster.jpg",
+    duration: "00:28",
+    tagZh: "效率破局篇",
+    tagEn: "Pain to Flow",
+    titleZh: "告别凌晨 2 点：800 张客片一气呵成",
+    titleEn: "From 2 AM Burnout to Effortless Batch Flow",
+    subZh: "摆脱卡顿、按张扣费与熬夜挑废片，AI 智能选片与批量交付",
+    subEn: "End per-photo fees and late-night culling with local AI batch automation.",
+  },
+  {
+    id: "optics",
+    src: "./videos/promo-optics.mp4",
+    poster: "./videos/promo-optics-poster.jpg",
+    duration: "00:28",
+    tagZh: "硬核引擎篇",
+    tagEn: "Optical Engine",
+    titleZh: "16-BIT 从光学底层重塑每一帧人像画质",
+    titleEn: "16-Bit Linear Pipeline Built From Optics Up",
+    subZh: "60fps WebGL2 实时暗房、3D LUT 追色与本地 ONNX 重型加速",
+    subEn: "60fps WebGL2 darkroom, 3D LUT color matching, and local ONNX acceleration.",
+  },
+];
+
 export const FAQ_ITEMS = [
   {
     qZh: "照片会上传云端吗？",
