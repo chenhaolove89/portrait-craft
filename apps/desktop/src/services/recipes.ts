@@ -50,6 +50,14 @@ export const PRESET_ZH_LABELS: Record<string, string> = {
   natural_family: "自然居家",
   child_safe: "幼童柔护",
   backlit_warm: "暖阳逆光",
+  bridal_luminous: "婚纱清透",
+  korean_studio: "韩系棚拍",
+  japanese_airy: "日系空气感",
+  forest_fresh: "户外森系",
+  film_editorial: "复古胶片",
+  vintage_hk: "港风电影",
+  night_neon_portrait: "夜景氛围",
+  monochrome_editorial: "高级黑白",
 };
 
 export function localizePresetName(name?: string | null, displayName?: string | null): string {

@@ -273,11 +273,29 @@ export function PortraitRetouchSections({
   }, [faceDiagnostics]);
 
   const activeDiagnostic = selectedFace !== null ? diagMap.get(selectedFace) : faceDiagnostics[0];
-  const faceSummaryText = activeDiagnostic
-    ? `ITA ${activeDiagnostic.ita_deg}° · ${faceRegions.length} 人`
-    : faceRegions.length
-      ? `${faceRegions.length} 张人脸`
-      : "待检测";
+  const skinTierShortLabel = (tier?: string): string => {
+    switch (tier) {
+      case "very_light":
+      case "fair":
+        return "瓷白肤质";
+      case "light":
+      case "light_medium":
+        return "清透浅肤";
+      case "intermediate":
+        return "自然暖肤";
+      case "tan":
+        return "健康小麦";
+      case "brown":
+      case "deep":
+      case "dark":
+        return "深邃古铜";
+      default:
+        return "已识别肤质";
+    }
+  };
+  const faceSummaryText = faceRegions.length
+    ? `${faceRegions.length} 位人物${activeDiagnostic ? ` · ${skinTierShortLabel(activeDiagnostic.skin_tone_tier)}` : ""}`
+    : "待检测";
 
   return (
     <>
@@ -320,7 +338,7 @@ export function PortraitRetouchSections({
                 <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
                 <span className="face-card-meta">
                   <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
-                  <small className="tnum">{diag ? `ITA ${diag.ita_deg}° · L* ${diag.l_med}` : "可独立精修"}</small>
+                  <small>{diag ? skinTierShortLabel(diag.skin_tone_tier) : "可独立精修"}</small>
                 </span>
               </button>
             );
@@ -328,15 +346,20 @@ export function PortraitRetouchSections({
         </div>
 
         {activeDiagnostic && (
-          <div className="ita-diagnostic-banner" role="status">
-            <div className="ita-banner-main">
-              <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
-              <strong>{activeDiagnostic.whitening_hint}</strong>
+          <details className="ita-diagnostic-details">
+            <summary className="ita-diagnostic-summary">
+              <span className="ita-banner-main">
+                <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
+                <strong>{activeDiagnostic.whitening_hint}</strong>
+              </span>
+              <span className="ita-details-toggle-hint">专业数据</span>
+            </summary>
+            <div className="ita-diagnostic-banner" role="status">
+              <span className="ita-banner-metrics tnum">
+                ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · 增益 {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
+              </span>
             </div>
-            <span className="ita-banner-metrics tnum">
-              ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
-            </span>
-          </div>
+          </details>
         )}
 
         <label className="geometry-toggle" title="多人合影自动识别年龄与性别：儿童温和护肤、男士保留胡茬并免上女妆，单人手动调节始终优先。">

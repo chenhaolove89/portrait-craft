@@ -1,6 +1,8 @@
 pub mod p2p_host;
+pub mod tsnet_host;
 
 use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptions};
+use tsnet_host::{DesktopTsnetHostManager, DesktopTsnetHostStatus, DesktopTsnetStartOptions};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -9,7 +11,83 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{Manager, RunEvent};
+use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_deep_link::DeepLinkExt;
+
+const DEEP_LINK_EVENT: &str = "portrait-craft://deep-link";
+const MAX_DEEP_LINK_LEN: usize = 65_536;
+
+struct PendingDeepLinks {
+    queue: Mutex<Vec<String>>,
+}
+
+impl PendingDeepLinks {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn push(&self, url: String) {
+        if let Ok(mut guard) = self.queue.lock() {
+            if !guard.contains(&url) {
+                if guard.len() >= 16 {
+                    guard.remove(0);
+                }
+                guard.push(url);
+            }
+        }
+    }
+
+    fn take_all(&self) -> Vec<String> {
+        if let Ok(mut guard) = self.queue.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn validate_portraitcraft_deep_link(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DEEP_LINK_LEN {
+        return Err("Deep link is empty or exceeds size limit.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Deep link contains invalid control or whitespace characters.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("portraitcraft://preset/install?") {
+        return Err("Only portraitcraft://preset/install?... links are accepted.".to_string());
+    }
+    let query = &lower["portraitcraft://preset/install?".len()..];
+    let has_param = query
+        .split('&')
+        .any(|kv| kv.starts_with("code=") || kv.starts_with("url=") || kv.starts_with("preset="));
+    if !has_param {
+        return Err("Deep link requires a code or url query parameter.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn dispatch_deep_link(app: &tauri::AppHandle, raw: &str) {
+    let Ok(clean) = validate_portraitcraft_deep_link(raw) else {
+        return;
+    };
+    let pending = app.state::<PendingDeepLinks>();
+    pending.push(clean.clone());
+    let _ = app.emit(DEEP_LINK_EVENT, clean);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn take_pending_deep_links(state: tauri::State<'_, PendingDeepLinks>) -> Vec<String> {
+    state.take_all()
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -397,6 +475,131 @@ fn p2p_host_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| error.to_string())
 }
 
+fn tsnet_host_state_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .app_local_data_dir()
+        .map(|path| path.join("tsnet-host"))
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn mobile_tsnet_status(
+    app: tauri::AppHandle,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
+    p2p_manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopTsnetHostStatus, String> {
+    let state_dir = tsnet_host_state_dir(&app)?;
+    let p2p_cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    let res_dir = app.path().resource_dir().ok();
+    let iroh_status = p2p_manager.status(&p2p_cfg_path, backend_addr).await.ok();
+    tsnet_manager
+        .status(
+            res_dir.as_deref(),
+            current_target_triple(),
+            &state_dir,
+            &p2p_cfg_path,
+            backend_addr,
+            iroh_status.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn mobile_tsnet_start(
+    options: Option<DesktopTsnetStartOptions>,
+    app: tauri::AppHandle,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
+    p2p_manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopTsnetHostStatus, String> {
+    let state_dir = tsnet_host_state_dir(&app)?;
+    let p2p_cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    let res_dir = app.path().resource_dir().ok();
+    let iroh_status = p2p_manager.status(&p2p_cfg_path, backend_addr).await.ok();
+    tsnet_manager
+        .start(
+            res_dir.as_deref(),
+            current_target_triple(),
+            &state_dir,
+            &p2p_cfg_path,
+            backend_addr,
+            options,
+            iroh_status.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn mobile_tsnet_stop(
+    disable_auto_start: Option<bool>,
+    app: tauri::AppHandle,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
+    p2p_manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopTsnetHostStatus, String> {
+    let state_dir = tsnet_host_state_dir(&app)?;
+    let p2p_cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    let res_dir = app.path().resource_dir().ok();
+    let iroh_status = p2p_manager.status(&p2p_cfg_path, backend_addr).await.ok();
+    tsnet_manager
+        .stop(
+            res_dir.as_deref(),
+            current_target_triple(),
+            &state_dir,
+            &p2p_cfg_path,
+            backend_addr,
+            disable_auto_start,
+            iroh_status.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn mobile_tsnet_logout(
+    app: tauri::AppHandle,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
+    p2p_manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopTsnetHostStatus, String> {
+    let state_dir = tsnet_host_state_dir(&app)?;
+    let p2p_cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    let res_dir = app.path().resource_dir().ok();
+    let iroh_status = p2p_manager.status(&p2p_cfg_path, backend_addr).await.ok();
+    tsnet_manager
+        .logout(
+            res_dir.as_deref(),
+            current_target_triple(),
+            &state_dir,
+            &p2p_cfg_path,
+            backend_addr,
+            iroh_status.as_ref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn mobile_tsnet_rotate_token(
+    app: tauri::AppHandle,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
+    p2p_manager: tauri::State<'_, DesktopP2pHostManager>,
+) -> Result<DesktopTsnetHostStatus, String> {
+    let state_dir = tsnet_host_state_dir(&app)?;
+    let p2p_cfg_path = p2p_host_config_path(&app)?;
+    let backend_addr = p2p_host::resolve_local_backend_addr();
+    let res_dir = app.path().resource_dir().ok();
+    tsnet_manager
+        .rotate_shared_token(
+            res_dir.as_deref(),
+            current_target_triple(),
+            &state_dir,
+            &p2p_cfg_path,
+            backend_addr,
+            &p2p_manager,
+        )
+        .await
+}
+
 #[tauri::command]
 async fn mobile_p2p_status(
     app: tauri::AppHandle,
@@ -443,13 +646,55 @@ async fn mobile_p2p_rotate_token(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        for arg in argv.iter().skip(1) {
+            if arg.to_ascii_lowercase().starts_with("portraitcraft://") {
+                dispatch_deep_link(app, arg);
+            }
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_deep_link::init())
         .manage(ManagedBackend::new())
         .manage(DesktopP2pHostManager::default())
+        .manage(DesktopTsnetHostManager::default())
+        .manage(PendingDeepLinks::new())
         .setup(|app| {
             let state = app.state::<ManagedBackend>();
             try_autostart_backend(app.handle(), &state);
+
+            // Register deep-link listener for warm launches & drain cold-start URLs
+            #[cfg(any(target_os = "linux", all(debug_assertions, windows)))]
+            {
+                let _ = app.deep_link().register_all();
+            }
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    dispatch_deep_link(app.handle(), url.as_str());
+                }
+            }
+            for arg in std::env::args().skip(1) {
+                if arg.to_ascii_lowercase().starts_with("portraitcraft://") {
+                    dispatch_deep_link(app.handle(), &arg);
+                }
+            }
+            let dl_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    dispatch_deep_link(&dl_handle, url.as_str());
+                }
+            });
+
             if let Ok(cfg_path) = p2p_host_config_path(app.handle()) {
                 if p2p_host::should_autostart_from_disk(&cfg_path) {
                     let handle = app.handle().clone();
@@ -457,6 +702,33 @@ pub fn run() {
                     tauri::async_runtime::spawn(async move {
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
                         let _ = p2p_state.start(&cfg_path, backend_addr, None).await;
+                    });
+                }
+            }
+            if let (Ok(state_dir), Ok(p2p_cfg_path)) = (
+                tsnet_host_state_dir(app.handle()),
+                p2p_host_config_path(app.handle()),
+            ) {
+                let tsnet_cfg = state_dir.join("portrait-tsnet-host.json");
+                if tsnet_host::should_autostart_tsnet_from_disk(&tsnet_cfg) {
+                    let handle = app.handle().clone();
+                    let backend_addr = p2p_host::resolve_local_backend_addr();
+                    let res_dir = app.path().resource_dir().ok();
+                    tauri::async_runtime::spawn(async move {
+                        let tsnet_state = handle.state::<DesktopTsnetHostManager>();
+                        let p2p_state = handle.state::<DesktopP2pHostManager>();
+                        let iroh_status = p2p_state.status(&p2p_cfg_path, backend_addr).await.ok();
+                        let _ = tsnet_state
+                            .start(
+                                res_dir.as_deref(),
+                                current_target_triple(),
+                                &state_dir,
+                                &p2p_cfg_path,
+                                backend_addr,
+                                None,
+                                iroh_status.as_ref(),
+                            )
+                            .await;
                     });
                 }
             }
@@ -468,16 +740,24 @@ pub fn run() {
             load_editor_workspace,
             save_editor_workspace,
             open_external_url,
+            take_pending_deep_links,
             mobile_p2p_status,
             mobile_p2p_start,
             mobile_p2p_stop,
-            mobile_p2p_rotate_token
+            mobile_p2p_rotate_token,
+            mobile_tsnet_status,
+            mobile_tsnet_start,
+            mobile_tsnet_stop,
+            mobile_tsnet_logout,
+            mobile_tsnet_rotate_token
         ])
         .build(tauri::generate_context!())
         .expect("error while building Portrait Craft desktop application");
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            let tsnet_state = app_handle.state::<DesktopTsnetHostManager>();
+            tauri::async_runtime::block_on(tsnet_state.shutdown());
             let p2p_state = app_handle.state::<DesktopP2pHostManager>();
             tauri::async_runtime::block_on(p2p_state.shutdown());
             let state = app_handle.state::<ManagedBackend>();
@@ -488,7 +768,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{current_target_triple, sidecar_candidate_filenames, validate_external_https_url};
+    use super::{
+        current_target_triple, sidecar_candidate_filenames, validate_external_https_url,
+        validate_portraitcraft_deep_link,
+    };
 
     #[test]
     fn resolves_windows_sidecar_candidates_in_priority_order() {
@@ -530,5 +813,21 @@ mod tests {
         assert!(validate_external_https_url("https://github.com/a & calc.exe").is_err());
         assert!(validate_external_https_url("https://github.com/a;calc").is_err());
         assert!(validate_external_https_url("https://localhost/test").is_err());
+    }
+
+    #[test]
+    fn validates_portraitcraft_deep_links_strictly() {
+        assert!(validate_portraitcraft_deep_link(
+            "portraitcraft://preset/install?code=PC2-eJzLSM3JyQcAAwgBaw"
+        )
+        .is_ok());
+        assert!(validate_portraitcraft_deep_link(
+            "portraitcraft://preset/install?url=https%3A%2F%2Fportraitcraft.dev%2Fp.pcpreset"
+        )
+        .is_ok());
+        assert!(validate_portraitcraft_deep_link("https://portraitcraft.dev/?preset=PC2-abc").is_err());
+        assert!(validate_portraitcraft_deep_link("portraitcraft://preset/delete?id=1").is_err());
+        assert!(validate_portraitcraft_deep_link("portraitcraft://preset/install?foo=bar").is_err());
+        assert!(validate_portraitcraft_deep_link("portraitcraft://preset/install?code=PC2-a b").is_err());
     }
 }

@@ -286,6 +286,26 @@ def _probe_windows_adapter() -> GPUDeviceInfo | None:
         return None
 
 
+def _probe_apple_silicon_chip() -> str | None:
+    """Read real Apple Silicon chip name (e.g. 'Apple M3 Pro') via sysctl on macOS."""
+    if platform.system().lower() != "darwin":
+        return None
+    try:
+        res = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        brand = res.stdout.strip()
+        if res.returncode == 0 and brand:
+            return brand
+    except Exception:
+        pass
+    return None
+
+
 def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
     try:
         import onnxruntime as ort  # type: ignore[import-not-found]
@@ -309,8 +329,10 @@ def _default_gpu_probe(
     if platform.system().lower() == "darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         unified_vram = max(2048, int(ram_total_mb * 0.65))
         has_coreml = "CoreMLExecutionProvider" in available_providers
+        chip_brand = _probe_apple_silicon_chip()
+        gpu_name = f"{chip_brand} Unified GPU" if chip_brand else "Apple Silicon Unified GPU"
         return GPUDeviceInfo(
-            name="Apple Silicon Unified GPU",
+            name=gpu_name,
             vendor="apple",
             vram_total_mb=unified_vram,
             vram_free_mb=int(unified_vram * 0.75),

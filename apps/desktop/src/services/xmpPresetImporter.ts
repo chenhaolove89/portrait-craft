@@ -6,6 +6,8 @@ import type {
   DetailAdjustments,
   Hue,
   HueBand,
+  PresetScope,
+  PresetV2CreatePayload,
   ToneCurve,
   WorkbenchRecipe,
 } from "../types/api";
@@ -16,6 +18,11 @@ export interface ParsedXmpPreset {
   name: string;
   category: string;
   recipe: WorkbenchRecipe;
+  mappedFields: string[];
+}
+
+export interface ParsedXmpPresetV2 {
+  payload: PresetV2CreatePayload;
   mappedFields: string[];
 }
 
@@ -445,5 +452,145 @@ export function parseXmpPresetToRecipe(
     category: resolvedCategory.slice(0, 40),
     recipe,
     mappedFields,
+  };
+}
+
+/**
+ * Parse an Adobe Lightroom / Camera Raw `.xmp` preset directly into a pure `scene` Preset v2.
+ * Never touches or overwrites portrait retouching parameters when stacked on a portrait preset.
+ */
+export function parseXmpToPresetV2(
+  xmlText: string,
+  fallbackFilename?: string,
+): ParsedXmpPresetV2 {
+  const neutralBase = normalizeRecipe({
+    preset: "natural_portrait",
+    strength_overrides: {} as WorkbenchRecipe["strength_overrides"],
+    adjustments: {
+      color: {
+        exposure: 0,
+        contrast: 0,
+        highlights: 0,
+        shadows: 0,
+        whites: 0,
+        blacks: 0,
+        temperature: 0,
+        tint: 0,
+        vibrance: 0,
+        saturation: 0,
+        black_point: 0,
+        white_point: 1,
+        gamma: 1,
+        curve: [0, 0.25, 0.5, 0.75, 1],
+        curve_red: [0, 0.25, 0.5, 0.75, 1],
+        curve_green: [0, 0.25, 0.5, 0.75, 1],
+        curve_blue: [0, 0.25, 0.5, 0.75, 1],
+        hsl: {},
+      },
+      subject: {} as ColorAdjustments,
+      background: {} as ColorAdjustments,
+      background_blur: 0,
+      clothing: {} as ColorAdjustments,
+      lut: null,
+      detail: { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 },
+      facial_details: {
+        flyaway_removal: { enabled: false, strength: 0 },
+        outer_flyaway_removal: { enabled: false, strength: 0 },
+        teeth_whitening: { enabled: false, strength: 0 },
+        catchlight: { enabled: false, strength: 0 },
+      },
+      framing: {
+        rotation: 0,
+        lens_distortion: 0,
+        flip_horizontal: false,
+        flip_vertical: false,
+        aspect_ratio: "free",
+        crop_box: null,
+      },
+      local_adjustments: [],
+      repairs: [],
+      mask_corrections: { skin: [], hairline: [], protect: [] },
+    },
+    face_edits: [],
+    export_format: "jpg",
+    export_bit_depth: 8,
+    tiff_compression: "none",
+    export_quality: 95,
+    export_max_edge: null,
+    create_psd: false,
+    create_proof: false,
+    color_match: null,
+  });
+
+  const parsed = parseXmpPresetToRecipe(xmlText, neutralBase, fallbackFilename);
+  const scopes: PresetScope[] = [];
+  const hasTone = parsed.mappedFields.some((f) =>
+    [
+      "exposure",
+      "contrast",
+      "highlights",
+      "shadows",
+      "whites",
+      "blacks",
+      "temperature",
+      "tint",
+      "vibrance",
+      "saturation",
+      "curve",
+      "parametric_curve",
+      "curve_red",
+      "curve_green",
+      "curve_blue",
+    ].includes(f),
+  );
+  const hasHslGrading = parsed.mappedFields.some(
+    (f) => f.startsWith("hsl.") || f.startsWith("color_grading.") || f.startsWith("camera_calibration."),
+  );
+  const hasDetailEffects = parsed.mappedFields.some(
+    (f) => f.startsWith("detail.") || f === "dehaze" || f === "vignette",
+  );
+
+  if (hasTone) scopes.push("scene.tone_color");
+  if (hasHslGrading) scopes.push("scene.hsl_grading");
+  if (hasDetailEffects) scopes.push("scene.detail_effects");
+  if (!scopes.length) scopes.push("scene.tone_color");
+
+  const adj = parsed.recipe.adjustments;
+  const scopedAdjustments: PresetV2CreatePayload["payload"]["adjustments"] = {};
+  if (hasTone || hasHslGrading) {
+    scopedAdjustments.color = adj.color;
+  }
+  if (hasHslGrading) {
+    scopedAdjustments.color_grading = adj.color_grading;
+    scopedAdjustments.camera_calibration = adj.camera_calibration;
+  }
+  if (hasDetailEffects) {
+    scopedAdjustments.detail = adj.detail;
+    scopedAdjustments.dehaze = adj.dehaze;
+    scopedAdjustments.vignette_amount = adj.vignette_amount;
+    scopedAdjustments.vignette_midpoint = adj.vignette_midpoint;
+    scopedAdjustments.vignette_feather = adj.vignette_feather;
+  }
+
+  return {
+    mappedFields: parsed.mappedFields,
+    payload: {
+      kind: "scene",
+      name: parsed.name,
+      category: parsed.category || "Lightroom 导入",
+      tags: ["Lightroom", "XMP", "白盒调色"],
+      description: `导入自 Lightroom / Camera Raw (.xmp)，已映射 ${parsed.mappedFields.length} 项真实可微调参数。`,
+      origin: {
+        source: "lightroom_xmp",
+        imported_at: new Date().toISOString(),
+        fidelity_note: `已映射 ${parsed.mappedFields.length} 项真实滑块参数，不覆盖人像精修`,
+        source_filename: fallbackFilename?.slice(0, 160) ?? null,
+      },
+      scopes,
+      payload: {
+        strengths: {},
+        adjustments: scopedAdjustments,
+      },
+    },
   };
 }

@@ -15,16 +15,20 @@ import base64
 import hashlib
 import ipaddress
 import json
+import math
 import mimetypes
 import os
+import re
 import secrets
+import shutil
 import socket
+import time
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
@@ -50,6 +54,12 @@ from portrait_craft.runtime import AppContainer
 MAX_MOBILE_UPLOAD_BYTES = 80 * 1024 * 1024
 # Base64 expands 3 bytes -> 4 chars, allow small margin for data-URL prefix & whitespace.
 _MAX_UPLOAD_B64_CHARS = int(MAX_MOBILE_UPLOAD_BYTES * 4 / 3) + 4096
+DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024
+MIN_CHUNK_BYTES = 64 * 1024
+MAX_CHUNK_BYTES = 4 * 1024 * 1024
+CHUNK_SESSION_TTL_SECONDS = 3600
+_SAFE_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class MobileUploadRequest(BaseModel):
@@ -59,6 +69,25 @@ class MobileUploadRequest(BaseModel):
 
     filename: str = Field(min_length=1, max_length=255)
     data_b64: str = Field(min_length=4, max_length=_MAX_UPLOAD_B64_CHARS)
+
+
+class MobileChunkUploadInitRequest(BaseModel):
+    """Initialize a resumable binary chunked upload session for large RAW/JPEG files."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    filename: str = Field(min_length=1, max_length=255)
+    total_bytes: int = Field(ge=1, le=MAX_MOBILE_UPLOAD_BYTES)
+    chunk_size: int = Field(default=DEFAULT_CHUNK_BYTES, ge=MIN_CHUNK_BYTES, le=MAX_CHUNK_BYTES)
+    total_chunks: int | None = Field(default=None, ge=1, le=2048)
+
+
+class MobileChunkUploadCompleteRequest(BaseModel):
+    """Finalize a resumable chunked upload and optionally verify SHA-256 integrity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_sha256: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class MobileWebpPreviewRequest(EditPreviewRequest):
@@ -208,6 +237,82 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
         raise
 
 
+def _validate_upload_id(upload_id: str) -> str:
+    cleaned = upload_id.strip()
+    if not _SAFE_UPLOAD_ID_RE.match(cleaned):
+        raise HTTPException(status_code=400, detail="Invalid upload session identifier.")
+    return cleaned
+
+
+def _cleanup_stale_chunk_sessions(chunks_root: Path, *, max_age_seconds: int = CHUNK_SESSION_TTL_SECONDS) -> int:
+    """Remove expired incomplete chunk upload directories to prevent disk accumulation."""
+    if not chunks_root.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for entry in chunks_root.iterdir():
+        if not entry.is_dir():
+            continue
+        meta_path = entry / "meta.json"
+        ref_mtime = meta_path.stat().st_mtime if meta_path.is_file() else entry.stat().st_mtime
+        if now - ref_mtime > max_age_seconds:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def _assemble_chunks_atomically(
+    session_dir: Path,
+    *,
+    total_chunks: int,
+    expected_total_bytes: int,
+    expected_sha256: str | None,
+    inbox_dir: Path,
+    clean_stem: str,
+    ext: str,
+    path_guard: PathGuard,
+) -> tuple[Path, int, str]:
+    """Stream-assemble verified chunks into the inbox via atomic os.replace."""
+    missing = [i for i in range(total_chunks) if not (session_dir / f"chunk_{i:05d}.part").is_file()]
+    if missing:
+        raise ValueError(f"Missing chunks before completion: {missing[:10]}")
+
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    tmp_assembled = inbox_dir / f".assemble_{secrets.token_hex(8)}.tmp"
+    hasher = hashlib.sha256()
+    written = 0
+    try:
+        with tmp_assembled.open("wb") as out_f:
+            for idx in range(total_chunks):
+                part_path = session_dir / f"chunk_{idx:05d}.part"
+                with part_path.open("rb") as in_f:
+                    while True:
+                        block = in_f.read(256 * 1024)
+                        if not block:
+                            break
+                        out_f.write(block)
+                        hasher.update(block)
+                        written += len(block)
+        if written != expected_total_bytes:
+            raise ValueError(
+                f"Assembled byte length mismatch: expected {expected_total_bytes}, got {written}.",
+            )
+        digest = hasher.hexdigest()
+        if expected_sha256 is not None and digest.lower() != expected_sha256.lower():
+            raise ValueError(
+                f"SHA-256 integrity mismatch: expected {expected_sha256.lower()}, got {digest}.",
+            )
+
+        candidate = inbox_dir / f"{clean_stem}_{digest[:10]}{ext}"
+        staged = path_guard.validate_write_path(candidate)
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_assembled, staged)
+        return staged, written, digest
+    except Exception:
+        tmp_assembled.unlink(missing_ok=True)
+        raise
+
+
 def register_remote_mobile_routes(
     api: FastAPI,
     deps: AppContainer,
@@ -237,7 +342,8 @@ def register_remote_mobile_routes(
     @api.get("/api/remote/pairing-info")
     async def remote_pairing_info(request: Request) -> dict[str, Any]:
         host = request.client.host if request.client else ""
-        if not is_loopback_host(host):
+        client_scope = request.headers.get("X-Portrait-Craft-Client", "").strip().lower()
+        if not is_loopback_host(host) or client_scope == "mobile-p2p":
             raise HTTPException(
                 status_code=403,
                 detail="Pairing info can only be requested from the local home workstation loopback interface.",
@@ -303,6 +409,177 @@ def register_remote_mobile_routes(
             "staged_path": str(staged),
             "filename": staged.name,
             "size_bytes": len(raw_bytes),
+            "sha256": digest,
+            "is_raw": ext in SUPPORTED_RAW_EXTENSIONS,
+        }
+
+    @api.post("/api/remote/upload/init")
+    async def remote_upload_chunk_init(
+        payload: MobileChunkUploadInitRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        authorize_admin(request)
+        raw_name = Path(payload.filename.replace("\\", "/")).name
+        ext = Path(raw_name).suffix.lower()
+        if not ext or ext not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported mobile upload extension '{ext or '(none)'}'.",
+            )
+        expected_chunks = max(1, math.ceil(payload.total_bytes / payload.chunk_size))
+        if payload.total_chunks is not None and payload.total_chunks != expected_chunks:
+            raise HTTPException(
+                status_code=422,
+                detail=f"total_chunks ({payload.total_chunks}) does not match ceil(total_bytes / chunk_size) ({expected_chunks}).",
+            )
+
+        inbox_dir, _ = _resolve_mobile_dirs(deps.path_guard)
+        chunks_root = inbox_dir / ".chunks"
+        upload_id = f"up_{secrets.token_hex(8)}"
+        session_dir = chunks_root / upload_id
+        clean_stem = sanitize_filename_stem(Path(raw_name).stem, fallback="mobile_photo", max_length=80)
+        meta = {
+            "upload_id": upload_id,
+            "filename": raw_name,
+            "clean_stem": clean_stem,
+            "ext": ext,
+            "total_bytes": payload.total_bytes,
+            "chunk_size": payload.chunk_size,
+            "total_chunks": expected_chunks,
+            "created_at": time.time(),
+        }
+        try:
+            deps.path_guard.validate_write_path(session_dir / "meta.json")
+            await asyncio.to_thread(_cleanup_stale_chunk_sessions, chunks_root)
+            await asyncio.to_thread(
+                _atomic_write_bytes,
+                session_dir / "meta.json",
+                json.dumps(meta).encode("utf-8"),
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"Failed to initialize chunk upload: {exc}") from exc
+
+        return {
+            "upload_id": upload_id,
+            "chunk_size": payload.chunk_size,
+            "total_chunks": expected_chunks,
+            "received_chunks": [],
+        }
+
+    @api.put("/api/remote/upload/{upload_id}/chunk")
+    async def remote_upload_chunk_part(
+        upload_id: str,
+        request: Request,
+        index: int = Query(..., ge=0, le=2047),
+    ) -> dict[str, Any]:
+        authorize_admin(request)
+        safe_id = _validate_upload_id(upload_id)
+        inbox_dir, _ = _resolve_mobile_dirs(deps.path_guard)
+        session_dir = inbox_dir / ".chunks" / safe_id
+        meta_path = session_dir / "meta.json"
+        if not meta_path.is_file():
+            raise HTTPException(status_code=404, detail="Chunk upload session not found or expired.")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Corrupted chunk upload metadata: {exc}") from exc
+
+        total_chunks = int(meta["total_chunks"])
+        chunk_size = int(meta["chunk_size"])
+        total_bytes = int(meta["total_bytes"])
+        if index >= total_chunks:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Chunk index {index} out of range [0, {total_chunks - 1}].",
+            )
+
+        chunk_bytes = await request.body()
+        expected_len = (
+            total_bytes - (total_chunks - 1) * chunk_size
+            if index == total_chunks - 1
+            else chunk_size
+        )
+        if not chunk_bytes or len(chunk_bytes) > chunk_size or len(chunk_bytes) != expected_len:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Chunk {index} size {len(chunk_bytes)} does not match expected {expected_len} bytes.",
+            )
+
+        part_path = session_dir / f"chunk_{index:05d}.part"
+        try:
+            deps.path_guard.validate_write_path(part_path)
+            await asyncio.to_thread(_atomic_write_bytes, part_path, chunk_bytes)
+            os.utime(meta_path, None)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"Failed to persist upload chunk: {exc}") from exc
+
+        received_count = sum(1 for _ in session_dir.glob("chunk_*.part"))
+        return {
+            "ok": True,
+            "upload_id": safe_id,
+            "index": index,
+            "size_bytes": len(chunk_bytes),
+            "received_count": received_count,
+            "total_chunks": total_chunks,
+        }
+
+    @api.post("/api/remote/upload/{upload_id}/complete")
+    async def remote_upload_chunk_complete(
+        upload_id: str,
+        request: Request,
+        payload: MobileChunkUploadCompleteRequest | None = None,
+    ) -> dict[str, Any]:
+        authorize_admin(request)
+        safe_id = _validate_upload_id(upload_id)
+        expected_sha = payload.expected_sha256.strip().lower() if (payload and payload.expected_sha256) else None
+        if expected_sha is not None and not _SHA256_HEX_RE.match(expected_sha):
+            raise HTTPException(status_code=422, detail="expected_sha256 must be a 64-char hex digest.")
+
+        inbox_dir, _ = _resolve_mobile_dirs(deps.path_guard)
+        session_dir = inbox_dir / ".chunks" / safe_id
+        meta_path = session_dir / "meta.json"
+        if not meta_path.is_file():
+            raise HTTPException(status_code=404, detail="Chunk upload session not found or expired.")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Corrupted chunk upload metadata: {exc}") from exc
+
+        ext = str(meta["ext"])
+        try:
+            staged, size_bytes, digest = await asyncio.to_thread(
+                _assemble_chunks_atomically,
+                session_dir,
+                total_chunks=int(meta["total_chunks"]),
+                expected_total_bytes=int(meta["total_bytes"]),
+                expected_sha256=expected_sha,
+                inbox_dir=inbox_dir,
+                clean_stem=str(meta["clean_stem"]),
+                ext=ext,
+                path_guard=deps.path_guard,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            msg = str(exc)
+            if "Missing chunks" in msg:
+                # Keep chunks intact so client can resume uploading missing indices.
+                raise HTTPException(status_code=400, detail=msg) from exc
+            # Integrity/size mismatch: clean up corrupted session cleanly.
+            shutil.rmtree(session_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=msg) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"Failed to finalize chunk upload: {exc}") from exc
+
+        shutil.rmtree(session_dir, ignore_errors=True)
+        return {
+            "staged_path": str(staged),
+            "filename": staged.name,
+            "size_bytes": size_bytes,
             "sha256": digest,
             "is_raw": ext in SUPPORTED_RAW_EXTENSIONS,
         }

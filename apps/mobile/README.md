@@ -33,9 +33,12 @@ cargo run --manifest-path apps/mobile/src-tauri/Cargo.toml --bin p2p-host-bridge
 ## 3. Android 真机打包与调试（云端免环境自动打包 / 本地打包）
 
 ### 方式 A：GitHub Actions 免环境一键打已签名 `.apk`（推荐）
-- 每次推送 `apps/mobile/**` 到 `main`，或在仓库 **Actions → Build Android Mobile APK → Run workflow** 手动触发，云端自动初始化 Android 工程、注入相机/USB OTG/回环隧道权限、编译 `arm64-v8a` Release APK 并通过 `zipalign + apksigner` V2/V3 签名，完成后直接在 Artifact 下载 `Portrait-Craft-Mobile_<version>_arm64-v8a.apk` 传手机安装即可。
+- 在仓库 **Actions → Build Android Mobile APK → Run workflow** 手动触发（`.github/workflows/mobile-apk.yml` 为按需手动触发，推送 `main` 不会自动构建 APK），云端自动初始化 Android 工程、注入相机/USB OTG/回环隧道权限、编译 `arm64-v8a` Release APK 并通过 `zipalign + apksigner` V2/V3 签名，完成后直接在 Artifact 下载 `Portrait-Craft-Mobile_<version>_arm64-v8a.apk` 传手机安装即可。
 - 发布 `v*` Tag 时，`.github/workflows/release.yml` 会自动将 Windows 安装包与已签名 Android `.apk` 同步发布到 GitHub Release。
-- （可选）如需固定正式版升级签名，可在仓库 Secrets 配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`（可选 `ANDROID_KEY_PASSWORD`）；未配置时自动生成有效自签名证书，手机照常可直接安装。
+- **正式签名与升级连续性（强校验）**：
+  - 正式发布工作流（`release.yml`）与带 `release_tag` 的 `mobile-apk.yml` **强制要求**在仓库 Secrets 配置固定签名密钥（`ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`，可选 `ANDROID_KEY_PASSWORD`），并建议配置 `ANDROID_SIGNING_CERT_SHA256` 锁定证书指纹；缺密钥或指纹不匹配将直接构建失败，绝不静默生成临时证书。
+  - `mobile-apk.yml` 仅在无 `release_tag` 且手动勾选 `allow_ephemeral_sign` 时才允许生成 `_ephemeral-debug.apk` 测试包。
+  - **版本升级说明**：`v0.1.0` 与 `v0.2.x` 使用了不同签名证书，从 `v0.1.0` 升级至 `v0.2.x+` 需先卸载旧版再安装；`v0.2.0` 及以后各版本已固定统一证书，支持原位覆盖升级。
 
 ### 方式 B：本地 Android Studio / NDK 打包
 

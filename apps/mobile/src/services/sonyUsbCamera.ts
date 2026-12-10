@@ -364,11 +364,13 @@ export async function drainPendingSonyCapturesInOrder(
       const file = await fetchFile(port, cap);
       if (isCancelled()) break;
       const imported = await onIngestFile(file, cap);
-      onAck(cap.captureId);
-      retryCounts.delete(cap.captureId);
       if (imported) {
+        // Ack native cache deletion ONLY after the original file has been durably persisted.
+        onAck(cap.captureId);
+        retryCounts.delete(cap.captureId);
         result.importedCount += 1;
       } else {
+        // Do not delete native cache when ingest returned false without durable persistence.
         result.skippedCount += 1;
       }
     } catch (err) {
@@ -380,10 +382,13 @@ export async function drainPendingSonyCapturesInOrder(
       const msg = err instanceof Error ? err.message : "原片导入失败";
       onError?.(msg, cap);
 
-      // Clean up permanently missing (404) or exhausted-retry entries so the queue never deadlocks.
-      if (httpStatus === 404 || attempts > maxRetries) {
+      // Only acknowledge permanent 404 (cache file already gone). Never delete an unpersisted
+      // original on transient persistence/storage failure; stop retrying after maxRetries instead.
+      if (httpStatus === 404) {
         onAck(cap.captureId);
         retryCounts.delete(cap.captureId);
+      } else if (attempts > maxRetries) {
+        break;
       }
     }
   }

@@ -1,7 +1,12 @@
 package dev.portraitcraft.mobile
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -40,6 +45,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
 
     private val sonyDriver = SonyPtpUsbDriver(activity)
     private val updateDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+    private val tsnetStateDir = File(activity.filesDir, "tsnet-mobile").apply { mkdirs() }
     private val httpRunning = AtomicBoolean(false)
     private val workerIdCounter = AtomicInteger(1)
     private val httpExecutor: ExecutorService = Executors.newCachedThreadPool { r ->
@@ -49,6 +55,9 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     }
     private var serverSocket: ServerSocket? = null
     private var httpThread: Thread? = null
+    @Volatile private var attachedWebView: WebView? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastNetworkNotifyMs: Long = 0L
 
     @Volatile private var localHttpPort: Int = 0
     @Volatile private var updateState: String = "idle"
@@ -61,10 +70,107 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
 
     init {
         startLoopbackHttpServer()
+        registerNetworkChangeCallback()
     }
 
     fun attachWebView(webView: WebView) {
+        attachedWebView = webView
         webView.addJavascriptInterface(this, "__PORTRAIT_CRAFT_ANDROID__")
+    }
+
+    private fun resolveTsnetBridgeClass(): Class<*>? {
+        return try {
+            Class.forName("tsnetbridge.Tsnetbridge")
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun invokeTsnetStatic(methodName: String, arg: String? = null): String {
+        val cls = resolveTsnetBridgeClass()
+            ?: return JSONObject().apply {
+                put("available", false)
+                put("active", false)
+                put("backendState", "Unavailable")
+                put("routeMode", "disconnected")
+            }.toString()
+        return try {
+            val res = if (arg != null) {
+                cls.getMethod(methodName, String::class.java).invoke(null, arg)
+            } else {
+                cls.getMethod(methodName).invoke(null)
+            }
+            (res as? String) ?: JSONObject().apply {
+                put("available", true)
+                put("active", false)
+                put("routeMode", "disconnected")
+            }.toString()
+        } catch (ex: Throwable) {
+            val msg = ex.cause?.message ?: ex.message ?: "调用内嵌 Tailscale 桥接失败"
+            JSONObject().apply {
+                put("available", true)
+                put("active", false)
+                put("backendState", "Error")
+                put("routeMode", "disconnected")
+                put("lastError", msg)
+            }.toString()
+        }
+    }
+
+    private fun registerNetworkChangeCallback() {
+        try {
+            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                private fun dispatchChange(reason: String) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastNetworkNotifyMs < 800L) return
+                    lastNetworkNotifyMs = now
+                    httpExecutor.execute {
+                        try {
+                            invokeTsnetStatic("notifyNetworkChange")
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    val wv = attachedWebView ?: return
+                    activity.runOnUiThread {
+                        try {
+                            val js = "window.dispatchEvent(new CustomEvent('portraitcraft:network-changed',{detail:{reason:'$reason',ts:$now}}));"
+                            wv.evaluateJavascript(js, null)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+
+                override fun onAvailable(network: Network) {
+                    dispatchChange("available")
+                }
+
+                override fun onLost(network: Network) {
+                    dispatchChange("lost")
+                }
+
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    dispatchChange("capabilities")
+                }
+            }
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+            networkCallback = callback
+        } catch (_: Throwable) {
+            networkCallback = null
+        }
+    }
+
+    private fun unregisterNetworkChangeCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
     }
 
     fun handleIntent(intent: Intent?) {
@@ -72,6 +178,14 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     }
 
     fun shutdown() {
+        unregisterNetworkChangeCallback()
+        attachedWebView = null
+        try {
+            if (resolveTsnetBridgeClass() != null) {
+                invokeTsnetStatic("stopClient")
+            }
+        } catch (_: Throwable) {
+        }
         httpRunning.set(false)
         try {
             serverSocket?.close()
@@ -296,11 +410,50 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @JavascriptInterface
     fun getBridgeInfo(): String {
         return JSONObject().apply {
-            put("bridgeVersion", 2)
+            put("bridgeVersion", 3)
             put("localHttpPort", localHttpPort)
             put("appVersionName", getAppVersionName())
             put("canInstallPackages", canInstallPackages())
+            put("tsnetAvailable", resolveTsnetBridgeClass() != null)
         }.toString()
+    }
+
+    @JavascriptInterface
+    fun getTsnetStatus(): String {
+        return invokeTsnetStatic("statusJSON")
+    }
+
+    @JavascriptInterface
+    fun startTsnetClient(configJson: String): String {
+        return try {
+            val obj = JSONObject(configJson)
+            if (obj.optString("stateDir").isNullOrBlank()) {
+                obj.put("stateDir", tsnetStateDir.absolutePath)
+            }
+            invokeTsnetStatic("startClient", obj.toString())
+        } catch (ex: Throwable) {
+            JSONObject().apply {
+                put("available", resolveTsnetBridgeClass() != null)
+                put("active", false)
+                put("routeMode", "disconnected")
+                put("lastError", ex.message ?: "启动内嵌 Tailscale 配置解析失败")
+            }.toString()
+        }
+    }
+
+    @JavascriptInterface
+    fun stopTsnetClient(): String {
+        return invokeTsnetStatic("stopClient")
+    }
+
+    @JavascriptInterface
+    fun logoutTsnetClient(): String {
+        return invokeTsnetStatic("logout")
+    }
+
+    @JavascriptInterface
+    fun notifyTsnetNetworkChange(): String {
+        return invokeTsnetStatic("notifyNetworkChange")
     }
 
     @JavascriptInterface

@@ -101,6 +101,7 @@ class RuntimeConfig(BaseModel):
     slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
     idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
     download_mirror: DownloadMirrorMode = "auto"
+    commercial_only: bool = True
 
 
 class DownloadProgress(BaseModel):
@@ -254,6 +255,53 @@ class ModelManager:
         path = self.resolve_model_path(spec)
         return path if path.is_file() and path.stat().st_size > 0 else None
 
+    def recommended_models_for_tier(
+        self,
+        tier: HardwareTier | None = None,
+        *,
+        commercial_only: bool | None = None,
+    ) -> dict[CapabilitySlot, str | None]:
+        """Resolve per-slot recommended model IDs honoring commercial-license policy."""
+        snap = self.snapshot
+        chosen_tier: HardwareTier = tier or snap.effective_tier
+        if chosen_tier not in TIER_ORDER:
+            raise ModelSecurityError(f"Invalid tier: {chosen_tier!r}")
+        enforce_commercial = self._config.commercial_only if commercial_only is None else commercial_only
+        raw_map = dict(snap.profiles[chosen_tier].recommended_models)
+        if not enforce_commercial:
+            return raw_map
+
+        safe_map: dict[CapabilitySlot, str | None] = {}
+        for slot in ALL_CAPABILITY_SLOTS:
+            rec_id = raw_map.get(slot)
+            if rec_id:
+                spec = self.catalog.get(rec_id)
+                if spec is not None and spec.commercial_ok:
+                    safe_map[slot] = rec_id
+                    continue
+            # Fall back down the tier ladder first, then pick best commercial-safe model in the slot
+            picked: str | None = None
+            for lower_tier in tier_downgrade_order(chosen_tier):
+                cand_id = snap.profiles[lower_tier].recommended_models.get(slot)
+                if not cand_id:
+                    continue
+                cand_spec = self.catalog.get(cand_id)
+                if cand_spec is not None and cand_spec.commercial_ok:
+                    picked = cand_id
+                    break
+            if picked is None:
+                tier_idx = TIER_ORDER.index(chosen_tier)
+                commercial_in_slot = [
+                    s
+                    for s in self.catalog.for_slot(slot)
+                    if s.commercial_ok and TIER_ORDER.index(s.tier) <= tier_idx
+                ]
+                if commercial_in_slot:
+                    commercial_in_slot.sort(key=lambda s: TIER_ORDER.index(s.tier), reverse=True)
+                    picked = commercial_in_slot[0].id
+            safe_map[slot] = picked
+        return safe_map
+
     def set_runtime_config(
         self,
         *,
@@ -261,8 +309,14 @@ class ModelManager:
         slot_overrides: dict[CapabilitySlot, str | None] | None = None,
         clear_slot_overrides: bool = False,
         download_mirror: DownloadMirrorMode | None = None,
+        commercial_only: bool | None = None,
     ) -> HardwareSnapshot:
         update_data: dict[str, Any] = {}
+        next_commercial_only = (
+            self._config.commercial_only if commercial_only is None else bool(commercial_only)
+        )
+        if commercial_only is not None:
+            update_data["commercial_only"] = next_commercial_only
         if tier_override is not None:
             update_data["tier_override"] = tier_override
         if download_mirror is not None:
@@ -280,8 +334,21 @@ class ModelManager:
                         raise ModelSecurityError(
                             f"Model '{mid}' belongs to slot '{spec.slot}', not '{slot}'."
                         )
+                    if next_commercial_only and not spec.commercial_ok:
+                        raise ModelSecurityError(
+                            f"Model '{mid}' ({spec.license}) is non-commercial. "
+                            "Disable 'commercial_only' to unlock non-commercial research weights."
+                        )
                     merged[slot] = mid
             update_data["slot_overrides"] = merged
+        elif commercial_only is True:
+            # Drop any previously selected non-commercial slot overrides when re-enabling commercial mode
+            cleaned = {
+                slot: mid
+                for slot, mid in self._config.slot_overrides.items()
+                if mid is None or ((spec := self.catalog.get(mid)) is not None and spec.commercial_ok)
+            }
+            update_data["slot_overrides"] = cleaned
         self._config = self._config.model_copy(update=update_data)
         self._save_config()
         return self.refresh_hardware()
@@ -290,21 +357,22 @@ class ModelManager:
         """Return ordered `(ModelSpec, path)` fallback chain for a capability slot.
 
         1. Explicit user slot override (if set & installed)
-        2. Active tier recommended model (if installed)
+        2. Active tier recommended model (honoring commercial_only policy)
         3. Lower tiers descending (`T3 -> T2 -> T1 -> T0`) any installed model in the slot
         """
         snap = self.snapshot
+        enforce_commercial = self._config.commercial_only
         ordered_ids: list[str] = []
         override_id = self._config.slot_overrides.get(slot)
         if override_id:
             ordered_ids.append(override_id)
 
-        active_rec = snap.active_profile.recommended_models.get(slot)
+        active_rec = self.recommended_models_for_tier(snap.effective_tier).get(slot)
         if active_rec and active_rec not in ordered_ids:
             ordered_ids.append(active_rec)
 
         for tier in tier_downgrade_order(snap.effective_tier):
-            rec = snap.profiles[tier].recommended_models.get(slot)
+            rec = self.recommended_models_for_tier(tier).get(slot)
             if rec and rec not in ordered_ids:
                 ordered_ids.append(rec)
 
@@ -318,6 +386,8 @@ class ModelManager:
             spec = self.catalog.get(mid)
             if spec is None:
                 continue
+            if enforce_commercial and not spec.commercial_ok:
+                continue
             path = self.installed_path(mid)
             if path is not None:
                 candidates.append((spec, path))
@@ -325,6 +395,7 @@ class ModelManager:
 
     def active_slot_states(self) -> dict[CapabilitySlot, dict[str, Any]]:
         snap = self.snapshot
+        recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         pool_stats = self.pool.status()
         loaded_ids = {m["model_id"] for m in pool_stats.loaded_models}
         fallback_labels: dict[CapabilitySlot, str] = {
@@ -343,7 +414,7 @@ class ModelManager:
         states: dict[CapabilitySlot, dict[str, Any]] = {}
         for slot in ALL_CAPABILITY_SLOTS:
             override_id = self._config.slot_overrides.get(slot)
-            target_id = override_id or snap.active_profile.recommended_models.get(slot)
+            target_id = override_id or recommended_map.get(slot)
             candidates = self.resolve_slot_candidates(slot)
             active_spec = candidates[0][0] if candidates else None
             states[slot] = {
@@ -592,15 +663,21 @@ class ModelManager:
             self._download_tasks[model_id] = asyncio.create_task(_runner())
             return initial
 
-    def install_recommended_pack(self, tier: HardwareTier | None = None) -> list[DownloadProgress]:
+    def install_recommended_pack(
+        self,
+        tier: HardwareTier | None = None,
+        *,
+        commercial_only: bool | None = None,
+    ) -> list[DownloadProgress]:
         """Queue downloads for all uninstalled models recommended for the target tier."""
         snap = self.snapshot
         chosen_tier: HardwareTier = tier or snap.effective_tier
-        if chosen_tier not in TIER_ORDER:
-            raise ModelSecurityError(f"Invalid tier: {chosen_tier!r}")
-        profile = snap.profiles[chosen_tier]
+        recommended_map = self.recommended_models_for_tier(
+            chosen_tier,
+            commercial_only=commercial_only,
+        )
         queued: list[DownloadProgress] = []
-        for model_id in profile.recommended_models.values():
+        for model_id in recommended_map.values():
             if not model_id:
                 continue
             if self.is_installed(model_id):
@@ -622,6 +699,7 @@ class ModelManager:
 
     def list_models_status(self) -> list[dict[str, Any]]:
         snap = self.snapshot
+        recommended_map = self.recommended_models_for_tier(snap.effective_tier)
         pool_stats = self.pool.status()
         loaded_ids = {item["model_id"] for item in pool_stats.loaded_models}
         active_slots = self.active_slot_states()
@@ -641,7 +719,7 @@ class ModelManager:
                     "local_path": str(path) if installed else None,
                     "loaded_in_vram": spec.id in loaded_ids,
                     "recommended_for_current_tier": (
-                        snap.active_profile.recommended_models.get(spec.slot) == spec.id
+                        recommended_map.get(spec.slot) == spec.id
                     ),
                     "active_for_slot": active_slots[spec.slot]["active_model_id"] == spec.id,
                     "download": dl,

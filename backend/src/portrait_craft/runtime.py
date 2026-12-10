@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,10 +17,12 @@ from portrait_craft.compute.base import ComputeRegistry
 from portrait_craft.compute.cloud_provider import CloudComputeProvider
 from portrait_craft.compute.local_provider import LocalComputeProvider
 from portrait_craft.core.collaboration import CollaborationStore
+from portrait_craft.core.community import CommunityPresetService
 from portrait_craft.core.jobs import JobManager
 from portrait_craft.core.luts import LutLibrary
 from portrait_craft.core.original_storage import OriginalStorage
 from portrait_craft.core.pipeline import RetouchPipeline
+from portrait_craft.core.preset_library import PresetV2Library
 from portrait_craft.core.projects import ProjectStore
 from portrait_craft.core.review_shares import ReviewShareStore
 from portrait_craft.core.security import PathGuard
@@ -40,6 +43,8 @@ class AppContainer:
     lightcraft: LightCraftAdapter
     pipeline: RetouchPipeline
     lut_library: LutLibrary
+    preset_library: PresetV2Library
+    community_presets: CommunityPresetService
     job_manager: JobManager
     tether_manager: TetherManager
     review_shares: ReviewShareStore
@@ -62,6 +67,7 @@ def create_container(
     local_compute: LocalComputeProvider | None = None,
     cloud_compute: CloudComputeProvider | None = None,
     asset_dir: str | Path | None = None,
+    preset_dir: str | Path | None = None,
     review_dir: str | Path | None = None,
     project_dir: str | Path | None = None,
     jobs_db: str | Path | None = None,
@@ -82,7 +88,19 @@ def create_container(
     lc_adapter = lightcraft or LightCraftAdapter()
     raw_adapter = raw_decoder or RawpyAdapter()
 
-    lut_library = LutLibrary(Path(asset_dir) if asset_dir else Path.cwd() / ".portrait-craft" / "luts")
+    env_data_dir = os.getenv("PORTRAIT_CRAFT_DATA_DIR", "").strip()
+    default_base = Path(env_data_dir) if env_data_dir else (Path.cwd() / ".portrait-craft")
+    lut_library = LutLibrary(Path(asset_dir) if asset_dir else default_base / "luts")
+    resolved_preset_dir = (
+        Path(preset_dir)
+        if preset_dir
+        else (Path(asset_dir).parent / "presets" if asset_dir else default_base / "presets")
+    )
+    preset_library = PresetV2Library(resolved_preset_dir, lut_library=lut_library)
+    community_presets = CommunityPresetService(
+        resolved_preset_dir.parent / "community",
+        preset_library=preset_library,
+    )
     pipeline = RetouchPipeline(
         compute_registry=registry,
         photocraft=pc_adapter,
@@ -137,6 +155,8 @@ def create_container(
         lightcraft=lc_adapter,
         pipeline=pipeline,
         lut_library=lut_library,
+        preset_library=preset_library,
+        community_presets=community_presets,
         job_manager=job_manager,
         tether_manager=tether_manager,
         review_shares=review_shares,

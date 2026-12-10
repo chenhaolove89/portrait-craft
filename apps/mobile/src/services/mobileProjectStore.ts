@@ -16,10 +16,20 @@ import type {
 } from "../types/mobile";
 
 const DB_NAME = "portrait_craft_mobile_projects_v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROJECTS = "projects";
 const STORE_PHOTOS = "project_photos";
+const STORE_PHOTO_BLOBS = "photo_blobs";
 const ACTIVE_PROJECT_KEY = "portrait_craft_mobile_active_project_v1";
+
+interface PersistedPhotoBlobRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  mimeType: string;
+  blob: Blob;
+  savedAt: string;
+}
 
 function cloneValue<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -50,6 +60,7 @@ export function formatDateProjectName(
 export class MobileProjectStore {
   private readonly memoryProjects = new Map<string, MobileProject>();
   private readonly memoryPhotos = new Map<string, MobileProjectPhotoRecord>();
+  private readonly memoryBlobs = new Map<string, PersistedPhotoBlobRecord>();
   private readonly useIndexedDb: boolean;
 
   constructor(forceMemory = false) {
@@ -68,6 +79,10 @@ export class MobileProjectStore {
         if (!db.objectStoreNames.contains(STORE_PHOTOS)) {
           const store = db.createObjectStore(STORE_PHOTOS, { keyPath: "id" });
           store.createIndex("by_project", "projectId", { unique: false });
+        }
+        if (!db.objectStoreNames.contains(STORE_PHOTO_BLOBS)) {
+          const blobStore = db.createObjectStore(STORE_PHOTO_BLOBS, { keyPath: "id" });
+          blobStore.createIndex("by_project", "projectId", { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -216,10 +231,15 @@ export class MobileProjectStore {
           this.memoryPhotos.delete(photoId);
         }
       }
+      for (const [blobId, rec] of this.memoryBlobs.entries()) {
+        if (rec.projectId === projectId) {
+          this.memoryBlobs.delete(blobId);
+        }
+      }
       return;
     }
 
-    await this.runTx([STORE_PROJECTS, STORE_PHOTOS], "readwrite", async (tx) => {
+    await this.runTx([STORE_PROJECTS, STORE_PHOTOS, STORE_PHOTO_BLOBS], "readwrite", async (tx) => {
       await this.idbReq(tx.objectStore(STORE_PROJECTS).delete(projectId));
       const photoStore = tx.objectStore(STORE_PHOTOS);
       const index = photoStore.index("by_project");
@@ -227,7 +247,66 @@ export class MobileProjectStore {
       for (const rec of records) {
         await this.idbReq(photoStore.delete(rec.id));
       }
+      const blobStore = tx.objectStore(STORE_PHOTO_BLOBS);
+      const blobIndex = blobStore.index("by_project");
+      const blobs = (await this.idbReq(blobIndex.getAll(projectId))) as PersistedPhotoBlobRecord[];
+      for (const blobRec of blobs) {
+        await this.idbReq(blobStore.delete(blobRec.id));
+      }
     });
+  }
+
+  public async savePhotoOriginalBlob(
+    photoId: string,
+    projectId: string,
+    file: Blob,
+    filename: string,
+  ): Promise<void> {
+    const entry: PersistedPhotoBlobRecord = {
+      id: photoId,
+      projectId,
+      name: filename,
+      mimeType: file.type || "application/octet-stream",
+      blob: file,
+      savedAt: new Date().toISOString(),
+    };
+    if (!this.useIndexedDb) {
+      this.memoryBlobs.set(photoId, entry);
+      return;
+    }
+    await this.runTx([STORE_PHOTO_BLOBS], "readwrite", async (tx) => {
+      await this.idbReq(tx.objectStore(STORE_PHOTO_BLOBS).put(entry));
+    });
+  }
+
+  public async loadPhotoOriginalFile(photoId: string): Promise<File | null> {
+    let entry: PersistedPhotoBlobRecord | undefined;
+    if (!this.useIndexedDb) {
+      entry = this.memoryBlobs.get(photoId);
+    } else {
+      entry = await this.runTx([STORE_PHOTO_BLOBS], "readonly", async (tx) => {
+        const res = await this.idbReq(tx.objectStore(STORE_PHOTO_BLOBS).get(photoId));
+        return res as PersistedPhotoBlobRecord | undefined;
+      });
+    }
+    if (!entry?.blob) return null;
+    if (typeof File !== "undefined") {
+      return new File([entry.blob], entry.name, {
+        type: entry.mimeType || entry.blob.type || "application/octet-stream",
+      });
+    }
+    return entry.blob as File;
+  }
+
+  public async hasPhotoOriginalBlob(photoId: string): Promise<boolean> {
+    if (!this.useIndexedDb) {
+      return this.memoryBlobs.has(photoId);
+    }
+    const found = await this.runTx([STORE_PHOTO_BLOBS], "readonly", async (tx) => {
+      const key = await this.idbReq(tx.objectStore(STORE_PHOTO_BLOBS).getKey(photoId));
+      return key !== undefined;
+    });
+    return Boolean(found);
   }
 
   public async loadProjectPhotos(projectId: string): Promise<MobileProjectPhotoRecord[]> {

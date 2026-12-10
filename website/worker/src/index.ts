@@ -13,7 +13,7 @@ export interface Env {
 type CategoryKey = "bug" | "feature" | "raw" | "tether" | "other";
 type PlatformKey = "windows" | "android" | "website";
 
-interface FeedbackPayload {
+export interface FeedbackPayload {
   category?: string;
   platform?: string;
   message?: string;
@@ -168,26 +168,58 @@ export default {
       return jsonResponse({ ok: false, error: "提交过于频繁，请 1 分钟后再试。" }, 429, corsOrigin);
     }
 
-    let payload: FeedbackPayload;
+    let rawJson: unknown;
     try {
-      payload = (await request.json()) as FeedbackPayload;
+      rawJson = await request.json();
     } catch {
       return jsonResponse({ ok: false, error: "请求格式错误，需为 JSON。" }, 400, corsOrigin);
     }
 
+    if (typeof rawJson !== "object" || rawJson === null || Array.isArray(rawJson)) {
+      return jsonResponse({ ok: false, error: "请求体必须为 JSON 对象。" }, 400, corsOrigin);
+    }
+    const payload = rawJson as Record<string, unknown>;
+
+    const readOptionalString = (key: string): { ok: true; value: string } | { ok: false } => {
+      const val = payload[key];
+      if (val === undefined || val === null) return { ok: true, value: "" };
+      if (typeof val !== "string") return { ok: false };
+      return { ok: true, value: val };
+    };
+
+    const websiteField = readOptionalString("website");
+    const categoryField = readOptionalString("category");
+    const platformField = readOptionalString("platform");
+    const messageField = readOptionalString("message");
+    const contactField = readOptionalString("contact");
+    const versionField = readOptionalString("version");
+    const pageUrlField = readOptionalString("pageUrl");
+
+    if (
+      !websiteField.ok ||
+      !categoryField.ok ||
+      !platformField.ok ||
+      !messageField.ok ||
+      !contactField.ok ||
+      !versionField.ok ||
+      !pageUrlField.ok
+    ) {
+      return jsonResponse({ ok: false, error: "字段格式无效，所有表单字段必须为文本字符串。" }, 400, corsOrigin);
+    }
+
     // Silent drop if honeypot triggered
-    if (payload.website && String(payload.website).trim().length > 0) {
+    if (websiteField.value.trim().length > 0) {
       return jsonResponse({ ok: true, id: 0 }, 200, corsOrigin);
     }
 
-    const categoryRaw = String(payload.category || "other") as CategoryKey;
+    const categoryRaw = (categoryField.value || "other") as CategoryKey;
     const categoryKey: CategoryKey = categoryRaw in CATEGORY_META ? categoryRaw : "other";
     const meta = CATEGORY_META[categoryKey];
 
-    const platformRaw = String(payload.platform || "windows") as PlatformKey;
+    const platformRaw = (platformField.value || "windows") as PlatformKey;
     const platformKey: PlatformKey = platformRaw in PLATFORM_LABELS ? platformRaw : "windows";
 
-    const message = String(payload.message || "").trim();
+    const message = messageField.value.trim();
     if (message.length < 5) {
       return jsonResponse({ ok: false, error: "请至少填写 5 个字的反馈内容。" }, 400, corsOrigin);
     }
@@ -195,9 +227,9 @@ export default {
       return jsonResponse({ ok: false, error: "反馈内容请控制在 2000 字以内。" }, 400, corsOrigin);
     }
 
-    const contact = String(payload.contact || "").trim().slice(0, 120);
-    const version = String(payload.version || "").trim().slice(0, 32);
-    const pageUrl = String(payload.pageUrl || "").trim().slice(0, 200);
+    const contact = contactField.value.trim().slice(0, 120);
+    const version = versionField.value.trim().slice(0, 32);
+    const pageUrl = pageUrlField.value.trim().slice(0, 200);
     const ua = (request.headers.get("User-Agent") || "").slice(0, 180);
 
     const githubToken = (env.GITHUB_TOKEN || "").trim();
@@ -255,10 +287,12 @@ export default {
 
     const created = (await ghRes.json()) as { number: number; html_url: string };
 
+    // Never forward private user contact info to third-party WeChat/ServerChan webhook channels;
+    // keep contact details strictly inside the private feedback repository issue.
     const pushSummary = [
       `**类型**：${meta.label}（${PLATFORM_LABELS[platformKey]}）`,
       `**内容**：${message.slice(0, 240)}`,
-      contact ? `**联系**：${contact}` : "",
+      contact ? `**联系**：用户已留私密联系方式（请前往仓库 Issue 查看）` : "",
     ]
       .filter(Boolean)
       .join("\n");

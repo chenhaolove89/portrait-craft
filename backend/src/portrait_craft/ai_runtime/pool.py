@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import os
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -42,6 +44,9 @@ def is_oom_error(exc: BaseException) -> bool:
         "dxgi_error_device_hung",
         "device removed",
         "0x887a0005",
+        "cannot allocate memory",
+        "failed to allocate buffer",
+        "mpsgraph",
     )
     return any(tok in msg for tok in keywords)
 
@@ -117,6 +122,26 @@ def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> 
                         # HEURISTIC matches EXHAUSTIVE numerically (max_diff ~ 0) while cutting
                         # cold first-inference cuDNN search latency in half on RTX GPUs.
                         "cudnn_conv_algo_search": "HEURISTIC",
+                    },
+                )
+            )
+        elif prov == "CoreMLExecutionProvider":
+            # Use Apple Neural Engine + Metal GPU via modern MLProgram format with disk cache
+            # so repeated sessions avoid cold CoreML graph recompilation on Apple Silicon.
+            cache_base = Path(
+                os.environ.get("PORTRAIT_CRAFT_DATA_DIR")
+                or Path(tempfile.gettempdir()) / "portrait-craft"
+            )
+            coreml_cache = cache_base / "coreml_cache"
+            with contextlib.suppress(OSError):
+                coreml_cache.mkdir(parents=True, exist_ok=True)
+            configured_providers.append(
+                (
+                    "CoreMLExecutionProvider",
+                    {
+                        "ModelFormat": "MLProgram",
+                        "MLComputeUnits": "ALL",
+                        "ModelCacheDirectory": str(coreml_cache),
                     },
                 )
             )

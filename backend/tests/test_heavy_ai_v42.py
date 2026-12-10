@@ -214,12 +214,17 @@ def _install_fake_models(tmp_path: Path, model_ids: list[str]) -> tuple[ModelMan
         profiler=profiler,
         catalog=catalog,
     )
+    has_noncommercial = False
     for mid in model_ids:
         spec = catalog.get(mid)
         assert spec is not None
+        if not spec.commercial_ok:
+            has_noncommercial = True
         path = mgr.resolve_model_path(spec)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(f"FAKE-V42-{spec.id}".encode())
+    if has_noncommercial:
+        mgr.set_runtime_config(commercial_only=False)
     return mgr, catalog
 
 

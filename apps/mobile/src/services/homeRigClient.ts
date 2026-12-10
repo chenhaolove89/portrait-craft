@@ -16,6 +16,8 @@ import {
   type RemoteTetherSession,
   type RemoteUploadResult,
   type RemoteWebpPreviewResponse,
+  type TsnetClientStatus,
+  type UnifiedPairingPayloadV3,
 } from "../types/mobile";
 import {
   getP2pTunnelStatus,
@@ -24,6 +26,13 @@ import {
   parseP2pPairingCode,
   type P2pTunnelConnectRequest,
 } from "./p2pTunnelClient";
+import {
+  getEmbeddedTsnetStatus,
+  isUnifiedPairingCode,
+  parseUnifiedPairingCode,
+  startEmbeddedTsnetClient,
+  type TsnetStartRequest,
+} from "./tsnetTunnelClient";
 
 const CHILD_SAFE_PRESETS = new Set(["child_safe"]);
 
@@ -348,22 +357,43 @@ export async function probeHomeRig(
   rawUrl: string,
   token: string,
   fetchImpl: typeof fetch = fetch,
+  timeoutMs?: number,
 ): Promise<{ baseUrl: string; latencyMs: number; nodeInfo: HomeRigNodeInfo }> {
   const baseUrl = normalizeBaseUrl(rawUrl);
   const started = Date.now();
-  const res = await fetchImpl(`${baseUrl}/api/remote/node-info`, {
-    method: "GET",
-    headers: buildHomeRigHeaders(token),
-  });
-  if (!res.ok) {
-    throw new Error(await readErrorDetail(res));
+  const controller =
+    typeof AbortController !== "undefined" && timeoutMs && timeoutMs > 0
+      ? new AbortController()
+      : null;
+  const timer =
+    controller && timeoutMs
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/remote/node-info`, {
+      method: "GET",
+      headers: buildHomeRigHeaders(token),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(await readErrorDetail(res));
+    }
+    const nodeInfo = (await res.json()) as HomeRigNodeInfo;
+    const latencyMs = Math.max(1, Date.now() - started);
+    return { baseUrl, latencyMs, nodeInfo };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
-  const nodeInfo = (await res.json()) as HomeRigNodeInfo;
-  const latencyMs = Math.max(1, Date.now() - started);
-  return { baseUrl, latencyMs, nodeInfo };
 }
 
 export type P2pTunnelOpener = typeof openP2pTunnel;
+export type TsnetClientStarter = (req: TsnetStartRequest) => Promise<TsnetClientStatus>;
+export type PreferredTransportChannel =
+  | "auto"
+  | "lan_direct"
+  | "system_tailscale"
+  | "embedded_tsnet"
+  | "p2p_hole_punch";
 
 export interface SavedP2pRigConfig {
   endpointId: string;
@@ -378,17 +408,55 @@ export interface SavedHomeRigConfig {
   token: string;
   transportMode?: HomeRigTransportMode;
   p2p?: SavedP2pRigConfig;
+  unifiedTicket?: UnifiedPairingPayloadV3;
+  customControlUrl?: string;
+  preferredChannel?: PreferredTransportChannel;
 }
 
 export interface ConnectPairingOptions {
   customRelayUrl?: string;
+  customControlUrl?: string;
+  tsnetAuthKey?: string;
+  preferredChannel?: PreferredTransportChannel;
   p2pOpener?: P2pTunnelOpener;
+  tsnetStarter?: TsnetClientStarter;
+  directProbeTimeoutMs?: number;
+}
+
+async function raceProbeUrls(
+  urls: string[],
+  token: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<{ baseUrl: string; latencyMs: number; nodeInfo: HomeRigNodeInfo } | null> {
+  if (!urls.length) return null;
+  return new Promise((resolve) => {
+    let pending = urls.length;
+    let settled = false;
+    for (const url of urls) {
+      void probeHomeRig(url, token, fetchImpl, timeoutMs)
+        .then((hit) => {
+          if (!settled) {
+            settled = true;
+            resolve(hit);
+          }
+        })
+        .catch(() => {
+          pending -= 1;
+          if (!settled && pending <= 0) {
+            settled = true;
+            resolve(null);
+          }
+        });
+    }
+  });
 }
 
 async function establishP2pConnection(
   request: P2pTunnelConnectRequest,
   fetchImpl: typeof fetch = fetch,
   p2pOpener: P2pTunnelOpener = openP2pTunnel,
+  unifiedTicket?: UnifiedPairingPayloadV3 | null,
 ): Promise<HomeRigConnection> {
   const tunnel = await p2pOpener(request);
   if (!tunnel.active || !tunnel.localProxyUrl) {
@@ -407,15 +475,229 @@ async function establishP2pConnection(
     p2pRouteMode: tunnel.routeMode,
     p2pRemoteAddr: tunnel.selectedRemoteAddr,
     p2pRelayUrl: tunnel.relayUrl ?? request.customRelayUrl ?? request.relayUrl ?? null,
+    unifiedTicket: unifiedTicket ?? null,
   };
 }
 
-/** Connect via either `PCM2:` (QUIC P2P NAT hole punching) or legacy `PCM1:` pairing code. */
+async function establishEmbeddedTsnetConnection(
+  ticket: UnifiedPairingPayloadV3,
+  fetchImpl: typeof fetch,
+  options?: ConnectPairingOptions,
+): Promise<HomeRigConnection> {
+  const ts = ticket.tailscale;
+  if (!ts) {
+    throw new Error("PCM3 配对票据未包含 Tailscale 目标节点信息。");
+  }
+  const targetHost = ts.ips[0] || ts.dnsName || ts.hostname;
+  const controlUrl = options?.customControlUrl?.trim() || ts.controlUrl || null;
+  const starter = options?.tsnetStarter ?? startEmbeddedTsnetClient;
+  const status = await starter({
+    targetHost,
+    targetPort: ts.port || 8765,
+    token: ticket.token,
+    controlUrl,
+    authKey: options?.tsnetAuthKey?.trim() || null,
+  });
+
+  if (status.needsLogin) {
+    return {
+      baseUrl: status.localProxyUrl ?? "",
+      token: ticket.token,
+      connected: false,
+      latencyMs: null,
+      nodeInfo: null,
+      lastError: null,
+      transportMode: "embedded_tsnet",
+      tsnetRouteMode: "needs_login",
+      tsnetControlUrl: controlUrl,
+      tsnetNeedsLogin: true,
+      tsnetAuthUrl: status.authUrl ?? null,
+      unifiedTicket: ticket,
+    };
+  }
+
+  if (!status.active || !status.localProxyUrl) {
+    throw new Error(status.lastError || "内嵌 Tailscale 隧道未返回可用的本地回环代理地址。");
+  }
+
+  const probed = await probeHomeRig(status.localProxyUrl, ticket.token, fetchImpl, 8000);
+  return {
+    baseUrl: probed.baseUrl,
+    token: ticket.token,
+    connected: true,
+    latencyMs: status.rttMs ?? probed.latencyMs,
+    nodeInfo: probed.nodeInfo,
+    lastError: null,
+    transportMode: "embedded_tsnet",
+    tsnetRouteMode: status.routeMode,
+    tsnetDerpRegion: status.derpRegion ?? null,
+    tsnetRemoteAddr: status.remoteAddr ?? null,
+    tsnetControlUrl: controlUrl,
+    tsnetNeedsLogin: false,
+    tsnetAuthUrl: null,
+    unifiedTicket: ticket,
+  };
+}
+
+/**
+ * Happy Eyeballs multi-channel selector for `PCM3:` unified tickets:
+ *   1. LAN Direct (`lan_direct`) — fastest zero-overhead path on same Wi-Fi (1.2s race)
+ *   2. System Tailscale (`system_tailscale`) — reuses OS Tailscale App if active
+ *   3. Embedded `tsnet` (`embedded_tsnet`) — pure userspace WireGuard + 443 DERP fallback
+ *   4. Backup `iroh` (`p2p_hole_punch`) — fallback when tsnet is unavailable or user selects it
+ */
+export async function connectWithUnifiedTicket(
+  ticket: UnifiedPairingPayloadV3,
+  fetchImpl: typeof fetch = fetch,
+  options?: ConnectPairingOptions,
+): Promise<HomeRigConnection> {
+  const preferred: PreferredTransportChannel = options?.preferredChannel ?? "auto";
+  const probeTimeout = options?.directProbeTimeoutMs ?? 1200;
+  const errors: string[] = [];
+
+  const persist = (conn: HomeRigConnection) => {
+    saveHomeRigConfig(conn.baseUrl, conn.token, {
+      transportMode: conn.transportMode,
+      unifiedTicket: ticket,
+      customControlUrl: options?.customControlUrl?.trim() || ticket.tailscale?.controlUrl || undefined,
+      preferredChannel: preferred,
+      p2p: ticket.iroh
+        ? {
+            endpointId: ticket.iroh.endpointId,
+            relayUrl: ticket.iroh.relayUrl,
+            customRelayUrl: options?.customRelayUrl?.trim() || undefined,
+            directAddrs: ticket.iroh.directAddrs,
+            host: ticket.host,
+          }
+        : undefined,
+    });
+  };
+
+  // Explicit manual channel override: backup iroh
+  if (preferred === "p2p_hole_punch") {
+    if (!ticket.iroh) {
+      throw new Error("当前 PCM3 配对码未包含备用 iroh 通道，请先在桌面端开启备用 iroh 通道。");
+    }
+    const conn = await establishP2pConnection(
+      {
+        endpointId: ticket.iroh.endpointId,
+        token: ticket.token,
+        relayUrl: ticket.iroh.relayUrl,
+        customRelayUrl: options?.customRelayUrl,
+        directAddrs: ticket.iroh.directAddrs,
+      },
+      fetchImpl,
+      options?.p2pOpener ?? openP2pTunnel,
+      ticket,
+    );
+    persist(conn);
+    return conn;
+  }
+
+  // 1. LAN Direct race
+  if ((preferred === "auto" || preferred === "lan_direct") && ticket.lanUrls.length > 0) {
+    const lanHit = await raceProbeUrls(ticket.lanUrls, ticket.token, fetchImpl, probeTimeout);
+    if (lanHit) {
+      const conn: HomeRigConnection = {
+        baseUrl: lanHit.baseUrl,
+        token: ticket.token,
+        connected: true,
+        latencyMs: lanHit.latencyMs,
+        nodeInfo: lanHit.nodeInfo,
+        lastError: null,
+        transportMode: "lan_direct",
+        unifiedTicket: ticket,
+      };
+      persist(conn);
+      return conn;
+    }
+    errors.push("局域网直连未命中");
+    if (preferred === "lan_direct") {
+      throw new Error("局域网直连超时，请确认手机与家里电脑处于同一 Wi-Fi。");
+    }
+  }
+
+  // 2. System Tailscale direct probe (if phone already runs system Tailscale app)
+  if (
+    (preferred === "auto" || preferred === "system_tailscale") &&
+    ticket.tailscale &&
+    ticket.tailscale.ips.length > 0
+  ) {
+    const sysUrls = ticket.tailscale.ips.map(
+      (ip) => `http://${ip}:${ticket.tailscale!.port || 8765}`,
+    );
+    const sysHit = await raceProbeUrls(sysUrls, ticket.token, fetchImpl, probeTimeout);
+    if (sysHit) {
+      const conn: HomeRigConnection = {
+        baseUrl: sysHit.baseUrl,
+        token: ticket.token,
+        connected: true,
+        latencyMs: sysHit.latencyMs,
+        nodeInfo: sysHit.nodeInfo,
+        lastError: null,
+        transportMode: "system_tailscale",
+        tsnetControlUrl: ticket.tailscale.controlUrl ?? null,
+        unifiedTicket: ticket,
+      };
+      persist(conn);
+      return conn;
+    }
+    errors.push("系统 Tailscale 未直达");
+    if (preferred === "system_tailscale") {
+      throw new Error("无法通过系统 Tailscale 直连目标电脑，请确认系统 Tailscale 已登录开启。");
+    }
+  }
+
+  // 3. Embedded Tailscale (`tsnet`) pure userspace tunnel
+  if ((preferred === "auto" || preferred === "embedded_tsnet") && ticket.tailscale) {
+    try {
+      const tsConn = await establishEmbeddedTsnetConnection(ticket, fetchImpl, options);
+      persist(tsConn);
+      return tsConn;
+    } catch (err) {
+      errors.push(`内嵌 Tailscale: ${err instanceof Error ? err.message : String(err)}`);
+      if (preferred === "embedded_tsnet") {
+        throw err;
+      }
+    }
+  }
+
+  // 4. Automatic fallback to backup `iroh` tunnel if bundled in ticket
+  if (preferred === "auto" && ticket.iroh) {
+    try {
+      const p2pConn = await establishP2pConnection(
+        {
+          endpointId: ticket.iroh.endpointId,
+          token: ticket.token,
+          relayUrl: ticket.iroh.relayUrl,
+          customRelayUrl: options?.customRelayUrl,
+          directAddrs: ticket.iroh.directAddrs,
+        },
+        fetchImpl,
+        options?.p2pOpener ?? openP2pTunnel,
+        ticket,
+      );
+      persist(p2pConn);
+      return p2pConn;
+    } catch (err) {
+      errors.push(`备用 iroh: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  throw new Error(`多通道连接均未成功（${errors.join("；") || "无可用通道"}）`);
+}
+
+/** Connect via `PCM3:` (unified multi-channel), `PCM2:` (iroh backup), or legacy `PCM1:` code. */
 export async function connectWithPairingCode(
   code: string,
   fetchImpl: typeof fetch = fetch,
   options?: ConnectPairingOptions,
 ): Promise<HomeRigConnection> {
+  if (isUnifiedPairingCode(code)) {
+    const parsed = parseUnifiedPairingCode(code);
+    return connectWithUnifiedTicket(parsed, fetchImpl, options);
+  }
+
   if (isP2pPairingCode(code)) {
     const parsed = parseP2pPairingCode(code);
     const conn = await establishP2pConnection(
@@ -493,25 +775,82 @@ export async function connectWithManualP2p(
   return conn;
 }
 
-/** Poll native P2P tunnel path status to reflect upgrades from encrypted relay to direct UDP punch. */
+/** Poll native tunnel status (embedded tsnet / backup iroh / direct LAN) to reflect live route & RTT. */
 export async function refreshHomeRigP2pStatus(
   conn: HomeRigConnection,
   statusGetter: typeof getP2pTunnelStatus = getP2pTunnelStatus,
+  tsnetStatusGetter: typeof getEmbeddedTsnetStatus = getEmbeddedTsnetStatus,
+  fetchImpl: typeof fetch = fetch,
 ): Promise<HomeRigConnection> {
-  if (!conn.connected || conn.transportMode !== "p2p_hole_punch") {
+  if (conn.transportMode === "embedded_tsnet") {
+    const st = await tsnetStatusGetter();
+    if (st.needsLogin) {
+      return {
+        ...conn,
+        connected: false,
+        tsnetNeedsLogin: true,
+        tsnetAuthUrl: st.authUrl ?? conn.tsnetAuthUrl ?? null,
+        tsnetRouteMode: "needs_login",
+      };
+    }
+    if (st.active && st.localProxyUrl) {
+      let nodeInfo = conn.nodeInfo;
+      let latencyMs = st.rttMs ?? conn.latencyMs;
+      let connected = conn.connected;
+      if (!connected || !nodeInfo) {
+        try {
+          const probed = await probeHomeRig(st.localProxyUrl, conn.token, fetchImpl, 5000);
+          nodeInfo = probed.nodeInfo;
+          latencyMs = st.rttMs ?? probed.latencyMs;
+          connected = true;
+        } catch {
+          // Keep current state until next refresh.
+        }
+      }
+      return {
+        ...conn,
+        baseUrl: st.localProxyUrl,
+        connected,
+        nodeInfo,
+        latencyMs,
+        tsnetNeedsLogin: false,
+        tsnetAuthUrl: null,
+        tsnetRouteMode: st.routeMode,
+        tsnetDerpRegion: st.derpRegion ?? null,
+        tsnetRemoteAddr: st.remoteAddr ?? null,
+      };
+    }
     return conn;
   }
-  const status = await statusGetter();
-  if (!status.active) {
+
+  if (!conn.connected) {
     return conn;
   }
-  return {
-    ...conn,
-    p2pRouteMode: status.routeMode,
-    p2pRemoteAddr: status.selectedRemoteAddr,
-    p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
-    latencyMs: status.rttMs ?? conn.latencyMs,
-  };
+
+  if (conn.transportMode === "p2p_hole_punch") {
+    const status = await statusGetter();
+    if (!status.active) {
+      return conn;
+    }
+    return {
+      ...conn,
+      p2pRouteMode: status.routeMode,
+      p2pRemoteAddr: status.selectedRemoteAddr,
+      p2pRelayUrl: status.relayUrl ?? conn.p2pRelayUrl ?? null,
+      latencyMs: status.rttMs ?? conn.latencyMs,
+    };
+  }
+
+  try {
+    const probed = await probeHomeRig(conn.baseUrl, conn.token, fetchImpl, 2500);
+    return {
+      ...conn,
+      latencyMs: probed.latencyMs,
+      nodeInfo: probed.nodeInfo,
+    };
+  } catch {
+    return conn;
+  }
 }
 
 /** Inspect a folder on the paired home workstation to remotely browse RAW/JPEG libraries. */
@@ -556,12 +895,175 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-/** Upload a photo from the mobile device into the home workstation's non-destructive inbox. */
+export const CHUNKED_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+
+export interface MobileUploadProgress {
+  uploadedBytes: number;
+  totalBytes: number;
+  chunkIndex: number;
+  totalChunks: number;
+  percent: number;
+}
+
+export interface MobileUploadOptions {
+  chunkSizeBytes?: number;
+  chunkThresholdBytes?: number;
+  maxChunkRetries?: number;
+  retryBaseDelayMs?: number;
+  onProgress?: (progress: MobileUploadProgress) => void;
+}
+
+async function computeBlobSha256Hex(blob: Blob): Promise<string | null> {
+  try {
+    if (typeof crypto === "undefined" || !crypto.subtle?.digest) return null;
+    const buffer = await blob.arrayBuffer();
+    const digest = await crypto.subtle.digest("SHA-256", buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function uploadFileChunkedResumable(
+  conn: Pick<HomeRigConnection, "baseUrl" | "token">,
+  file: File,
+  fetchImpl: typeof fetch,
+  options: MobileUploadOptions,
+): Promise<RemoteUploadResult | null> {
+  const baseUrl = normalizeBaseUrl(conn.baseUrl);
+  const chunkSize = Math.max(
+    64 * 1024,
+    Math.min(4 * 1024 * 1024, options.chunkSizeBytes ?? DEFAULT_UPLOAD_CHUNK_BYTES),
+  );
+  const totalBytes = file.size;
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+  const maxRetries = Math.max(1, options.maxChunkRetries ?? 3);
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? 300;
+
+  const initRes = await fetchImpl(`${baseUrl}/api/remote/upload/init`, {
+    method: "POST",
+    headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      filename: file.name,
+      total_bytes: totalBytes,
+      chunk_size: chunkSize,
+      total_chunks: totalChunks,
+    }),
+  });
+
+  // Backwards compatibility with older workstations lacking chunked endpoints.
+  if (initRes.status === 404 || initRes.status === 405) {
+    return null;
+  }
+  if (!initRes.ok) {
+    throw new Error(await readErrorDetail(initRes));
+  }
+
+  const initData = (await initRes.json()) as { upload_id: string; chunk_size?: number };
+  const uploadId = initData.upload_id;
+  if (!uploadId) {
+    throw new Error("分片上传初始化未返回有效的 upload_id。");
+  }
+
+  let uploadedBytes = 0;
+  for (let index = 0; index < totalChunks; index += 1) {
+    const start = index * chunkSize;
+    const end = Math.min(totalBytes, start + chunkSize);
+    const slice = file.slice(start, end);
+    const chunkBytes = await slice.arrayBuffer();
+
+    let lastChunkErr: unknown = null;
+    let succeeded = false;
+    for (let attempt = 0; attempt < maxRetries; attempt += 1) {
+      try {
+        const putRes = await fetchImpl(
+          `${baseUrl}/api/remote/upload/${encodeURIComponent(uploadId)}/chunk?index=${index}`,
+          {
+            method: "PUT",
+            headers: buildHomeRigHeaders(conn.token, {
+              "Content-Type": "application/octet-stream",
+            }),
+            body: chunkBytes,
+          },
+        );
+        if (putRes.ok) {
+          succeeded = true;
+          break;
+        }
+        lastChunkErr = new Error(await readErrorDetail(putRes));
+      } catch (err) {
+        lastChunkErr = err;
+      }
+      if (attempt + 1 < maxRetries) {
+        await sleepMs(retryBaseDelayMs * Math.pow(2, attempt));
+      }
+    }
+    if (!succeeded) {
+      const detail =
+        lastChunkErr instanceof Error ? lastChunkErr.message : String(lastChunkErr ?? "网络抖动");
+      throw new Error(`第 ${index + 1}/${totalChunks} 分片上传失败（已重试 ${maxRetries} 次）：${detail}`);
+    }
+
+    uploadedBytes = end;
+    options.onProgress?.({
+      uploadedBytes,
+      totalBytes,
+      chunkIndex: index + 1,
+      totalChunks,
+      percent: Math.min(99, Math.round((uploadedBytes / Math.max(1, totalBytes)) * 100)),
+    });
+  }
+
+  const expectedSha256 = await computeBlobSha256Hex(file);
+  const completeRes = await fetchImpl(
+    `${baseUrl}/api/remote/upload/${encodeURIComponent(uploadId)}/complete`,
+    {
+      method: "POST",
+      headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        ...(expectedSha256 ? { expected_sha256: expectedSha256 } : {}),
+      }),
+    },
+  );
+  if (!completeRes.ok) {
+    throw new Error(await readErrorDetail(completeRes));
+  }
+  const result = (await completeRes.json()) as RemoteUploadResult;
+  options.onProgress?.({
+    uploadedBytes: totalBytes,
+    totalBytes,
+    chunkIndex: totalChunks,
+    totalChunks,
+    percent: 100,
+  });
+  return result;
+}
+
+/** Upload a photo from the mobile device into the home workstation's non-destructive inbox.
+ * Files larger than 4 MB automatically use 2 MB resumable binary chunking with retry.
+ */
 export async function uploadMobilePhotoToHomeRig(
   conn: Pick<HomeRigConnection, "baseUrl" | "token">,
   input: File | { name: string; dataBase64: string },
   fetchImpl: typeof fetch = fetch,
+  options?: MobileUploadOptions,
 ): Promise<RemoteUploadResult> {
+  const threshold = options?.chunkThresholdBytes ?? CHUNKED_UPLOAD_THRESHOLD_BYTES;
+  if (!("dataBase64" in input) && input.size > threshold) {
+    const chunked = await uploadFileChunkedResumable(conn, input, fetchImpl, options ?? {});
+    if (chunked !== null) {
+      return chunked;
+    }
+  }
+
   const filename = input.name;
   const data_b64 = "dataBase64" in input ? input.dataBase64 : await fileToDataUrl(input);
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/upload`, {
@@ -586,6 +1088,7 @@ export async function requestHomeRigWebpPreview(
     webpQuality?: number;
     cropRect?: PreviewCropRect | null;
     fullResolutionRoi?: boolean;
+    signal?: AbortSignal;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<RemoteWebpPreviewResponse> {
@@ -593,6 +1096,7 @@ export async function requestHomeRigWebpPreview(
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/preview-webp`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
+    signal: options?.signal,
     body: JSON.stringify({
       input_path: inputPath,
       ...payload,
@@ -669,6 +1173,18 @@ export function loadSavedHomeRigConfig(): SavedHomeRigConfig | null {
             host: typeof parsed.p2p.host === "string" ? parsed.p2p.host : undefined,
           }
         : undefined;
+    if (parsed.unifiedTicket && parsed.unifiedTicket.v === 3) {
+      return {
+        baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl : "",
+        token: parsed.token,
+        transportMode: parsed.transportMode,
+        unifiedTicket: parsed.unifiedTicket,
+        customControlUrl:
+          typeof parsed.customControlUrl === "string" ? parsed.customControlUrl : undefined,
+        preferredChannel: parsed.preferredChannel,
+        ...(p2p ? { p2p } : {}),
+      };
+    }
     if (p2p) {
       return {
         baseUrl: typeof parsed.baseUrl === "string" ? parsed.baseUrl : "",
@@ -693,22 +1209,43 @@ export function loadSavedHomeRigConfig(): SavedHomeRigConfig | null {
 export function saveHomeRigConfig(
   baseUrl: string,
   token: string,
-  p2p?: SavedP2pRigConfig,
+  p2pOrUnified?:
+    | SavedP2pRigConfig
+    | {
+        transportMode?: HomeRigTransportMode;
+        unifiedTicket?: UnifiedPairingPayloadV3;
+        customControlUrl?: string;
+        preferredChannel?: PreferredTransportChannel;
+        p2p?: SavedP2pRigConfig;
+      },
 ): void {
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
-    const payload: SavedHomeRigConfig = p2p
-      ? {
-          baseUrl,
-          token: token.trim(),
-          transportMode: "p2p_hole_punch",
-          p2p,
-        }
-      : {
-          baseUrl,
-          token: token.trim(),
-          transportMode: "direct_http",
-        };
+    let payload: SavedHomeRigConfig;
+    if (p2pOrUnified && "endpointId" in p2pOrUnified) {
+      payload = {
+        baseUrl,
+        token: token.trim(),
+        transportMode: "p2p_hole_punch",
+        p2p: p2pOrUnified,
+      };
+    } else if (p2pOrUnified && "unifiedTicket" in p2pOrUnified && p2pOrUnified.unifiedTicket) {
+      payload = {
+        baseUrl,
+        token: token.trim(),
+        transportMode: p2pOrUnified.transportMode ?? "embedded_tsnet",
+        unifiedTicket: p2pOrUnified.unifiedTicket,
+        customControlUrl: p2pOrUnified.customControlUrl,
+        preferredChannel: p2pOrUnified.preferredChannel,
+        ...(p2pOrUnified.p2p ? { p2p: p2pOrUnified.p2p } : {}),
+      };
+    } else {
+      payload = {
+        baseUrl,
+        token: token.trim(),
+        transportMode: "direct_http",
+      };
+    }
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore restricted storage errors.
@@ -724,13 +1261,24 @@ export function clearSavedHomeRigConfig(): void {
   }
 }
 
-/** Restore a saved home workstation session on cold boot (re-punching P2P tunnel when needed). */
+/** Restore a saved home workstation session on cold boot or network handoff. */
 export async function reconnectSavedHomeRig(
   fetchImpl: typeof fetch = fetch,
   p2pOpener: P2pTunnelOpener = openP2pTunnel,
+  options?: Pick<ConnectPairingOptions, "tsnetStarter" | "preferredChannel" | "directProbeTimeoutMs">,
 ): Promise<HomeRigConnection | null> {
   const saved = loadSavedHomeRigConfig();
   if (!saved) return null;
+  if (saved.unifiedTicket) {
+    return connectWithUnifiedTicket(saved.unifiedTicket, fetchImpl, {
+      customControlUrl: saved.customControlUrl,
+      customRelayUrl: saved.p2p?.customRelayUrl,
+      preferredChannel: options?.preferredChannel ?? saved.preferredChannel ?? "auto",
+      p2pOpener,
+      tsnetStarter: options?.tsnetStarter,
+      directProbeTimeoutMs: options?.directProbeTimeoutMs,
+    });
+  }
   if (saved.p2p) {
     const conn = await establishP2pConnection(
       {

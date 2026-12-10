@@ -53,15 +53,83 @@ def _vector(parts: list[str], keyword: str) -> _RGB:
     return (values[0], values[1], values[2])
 
 
-def parse_cube(content: str) -> CubeLUT:
-    """Parse red-fastest 3D .cube data, with explicit input-domain mapping."""
+def _eval_1d_shaper(
+    coords: NDArray[np.float32],
+    shaper: NDArray[np.float32],
+    in_min: _RGB,
+    in_max: _RGB,
+) -> NDArray[np.float32]:
+    """Evaluate a per-channel 1D shaper table via piecewise-linear interpolation."""
+    size_1d = shaper.shape[0]
+    low = np.asarray(in_min, dtype=np.float32)
+    span = np.asarray(in_max, dtype=np.float32) - low
+    norm = np.clip((coords - low) / span, 0.0, 1.0) * (size_1d - 1)
+    idx0 = np.floor(norm).astype(np.int32)
+    idx1 = np.minimum(idx0 + 1, size_1d - 1)
+    frac = (norm - idx0).astype(np.float32)
+    out = np.empty_like(coords, dtype=np.float32)
+    for ch in range(3):
+        v0 = shaper[idx0[..., ch], ch]
+        v1 = shaper[idx1[..., ch], ch]
+        out[..., ch] = v0 * (1.0 - frac[..., ch]) + v1 * frac[..., ch]
+    return out
+
+
+def _bake_1d_into_3d(
+    shaper: NDArray[np.float32],
+    lut3d: CubeLUT,
+    shaper_min: _RGB,
+    shaper_max: _RGB,
+) -> CubeLUT:
+    """Bake a 1D pre-shaper into a regular 3D red-fastest CubeLUT grid."""
+    size = lut3d.size
+    axis = np.linspace(0.0, 1.0, size, dtype=np.float32)
+    # Red changes fastest => table index [b, g, r, c]
+    b_grid, g_grid, r_grid = np.meshgrid(axis, axis, axis, indexing="ij")
+    in_min = np.asarray(shaper_min, dtype=np.float32)
+    in_max = np.asarray(shaper_max, dtype=np.float32)
+    unit_rgb = np.stack([r_grid, g_grid, b_grid], axis=-1)
+    domain_rgb = in_min + unit_rgb * (in_max - in_min)
+    shaped = _eval_1d_shaper(domain_rgb, shaper, shaper_min, shaper_max)
+    # Apply the 3D LUT over the shaped samples (treat shaped as H x W x 3)
+    flat_shaped = shaped.reshape(size, size * size, 3)
+    mapped = apply_lut_float(flat_shaped, lut3d, strength=1.0).reshape(size, size, size, 3)
+    mapped = np.ascontiguousarray(mapped, dtype=np.float32)
+    mapped.setflags(write=False)
+    return CubeLUT(size, mapped, shaper_min, shaper_max, lut3d.title)
+
+
+def _bake_1d_only_to_3d(
+    shaper: NDArray[np.float32],
+    in_min: _RGB,
+    in_max: _RGB,
+    title: str | None,
+    *,
+    target_size: int = 33,
+) -> CubeLUT:
+    """Convert a pure 1D LUT into a standard 3D red-fastest CubeLUT."""
+    axis = np.linspace(0.0, 1.0, target_size, dtype=np.float32)
+    b_grid, g_grid, r_grid = np.meshgrid(axis, axis, axis, indexing="ij")
+    low = np.asarray(in_min, dtype=np.float32)
+    high = np.asarray(in_max, dtype=np.float32)
+    domain_rgb = low + np.stack([r_grid, g_grid, b_grid], axis=-1) * (high - low)
+    mapped = np.clip(_eval_1d_shaper(domain_rgb, shaper, in_min, in_max), 0.0, 1.0)
+    mapped = np.ascontiguousarray(mapped, dtype=np.float32)
+    mapped.setflags(write=False)
+    return CubeLUT(target_size, mapped, in_min, in_max, title)
+
+
+def parse_cube(content: str, *, allow_1d_only: bool = False) -> CubeLUT:
+    """Parse red-fastest 3D (and 1D+3D combined) .cube data, with explicit input-domain mapping."""
     if len(content) > MAX_CUBE_CHARACTERS:
         raise ValueError("LUT files must not exceed 8 MB of UTF-8 text.")
-    size: int | None = None
+    size_3d: int | None = None
+    size_1d: int | None = None
     domain_min = (0.0, 0.0, 0.0)
     domain_max = (1.0, 1.0, 1.0)
     domain_seen: set[str] = set()
-    input_range_seen = False
+    input_range_3d: tuple[_RGB, _RGB] | None = None
+    input_range_1d: tuple[_RGB, _RGB] | None = None
     title: str | None = None
     rows: list[list[float]] = []
     for number, original in enumerate(content.lstrip("\ufeff").splitlines(), start=1):
@@ -73,45 +141,107 @@ def parse_cube(content: str) -> CubeLUT:
         if keyword == "TITLE":
             title = arguments.strip().strip('"').strip()[:100] or None
         elif keyword == "LUT_3D_SIZE":
-            if size is not None or len(parts) != 1:
+            if size_3d is not None or len(parts) != 1:
                 raise ValueError(f"Invalid or duplicate LUT_3D_SIZE on line {number}.")
             try:
-                size = int(parts[0])
+                size_3d = int(parts[0])
             except ValueError as exc:
                 raise ValueError("LUT_3D_SIZE must be an integer.") from exc
-            if not 2 <= size <= 64:
+            if not 2 <= size_3d <= 64:
                 raise ValueError("Only 3D LUT sizes between 2 and 64 are supported.")
+        elif keyword == "LUT_1D_SIZE":
+            if size_1d is not None or len(parts) != 1:
+                raise ValueError(f"Invalid or duplicate LUT_1D_SIZE on line {number}.")
+            try:
+                size_1d = int(parts[0])
+            except ValueError as exc:
+                raise ValueError("LUT_1D_SIZE must be an integer.") from exc
+            if not 2 <= size_1d <= 65536:
+                raise ValueError("Only 1D LUT sizes between 2 and 65536 are supported.")
         elif keyword in {"DOMAIN_MIN", "DOMAIN_MAX", "LUT_3D_INPUT_RANGE"}:
-            if input_range_seen or keyword in domain_seen or (keyword == "LUT_3D_INPUT_RANGE" and domain_seen):
+            if (
+                input_range_3d is not None
+                or keyword in domain_seen
+                or (keyword == "LUT_3D_INPUT_RANGE" and domain_seen)
+            ):
                 raise ValueError("Specify the LUT input domain only once.")
             if keyword == "LUT_3D_INPUT_RANGE":
-                input_range_seen = True
-                if len(parts) != 6:
-                    raise ValueError("LUT_3D_INPUT_RANGE requires six finite numbers.")
-                domain_min = _vector(parts[:3], keyword)
-                domain_max = _vector(parts[3:], keyword)
+                if len(parts) == 2:
+                    lo, hi = float(parts[0]), float(parts[1])
+                    if not (np.isfinite(lo) and np.isfinite(hi)):
+                        raise ValueError("LUT_3D_INPUT_RANGE requires finite numbers.")
+                    domain_min = (lo, lo, lo)
+                    domain_max = (hi, hi, hi)
+                elif len(parts) == 6:
+                    domain_min = _vector(parts[:3], keyword)
+                    domain_max = _vector(parts[3:], keyword)
+                else:
+                    raise ValueError("LUT_3D_INPUT_RANGE requires two or six finite numbers.")
+                input_range_3d = (domain_min, domain_max)
             elif keyword == "DOMAIN_MIN":
                 domain_seen.add(keyword)
                 domain_min = _vector(parts, keyword)
             else:
                 domain_seen.add(keyword)
                 domain_max = _vector(parts, keyword)
-        elif keyword == "LUT_1D_SIZE":
-            raise ValueError("Only 3D .cube LUTs are supported; 1D LUTs cannot be imported.")
+        elif keyword == "LUT_1D_INPUT_RANGE":
+            if input_range_1d is not None:
+                raise ValueError("Specify LUT_1D_INPUT_RANGE only once.")
+            if len(parts) == 2:
+                try:
+                    lo, hi = float(parts[0]), float(parts[1])
+                except ValueError as exc:
+                    raise ValueError("LUT_1D_INPUT_RANGE requires finite numbers.") from exc
+                if not (np.isfinite(lo) and np.isfinite(hi)):
+                    raise ValueError("LUT_1D_INPUT_RANGE requires finite numbers.")
+                input_range_1d = ((lo, lo, lo), (hi, hi, hi))
+            elif len(parts) == 6:
+                input_range_1d = (_vector(parts[:3], keyword), _vector(parts[3:], keyword))
+            else:
+                raise ValueError("LUT_1D_INPUT_RANGE requires two or six finite numbers.")
         elif len(parts) == 2 or keyword[0].isdigit() or keyword[0] in {"+", "-", "."}:
             row = _vector([keyword, *parts], f"LUT data on line {number}")
             rows.append(list(row))
         else:
             raise ValueError(f"Unsupported .cube directive '{keyword}' on line {number}.")
-    if size is None:
-        raise ValueError("The .cube file has no LUT_3D_SIZE directive.")
+
     if any(high <= low for low, high in zip(domain_min, domain_max, strict=True)):
         raise ValueError("Every LUT input-domain maximum must exceed its minimum.")
-    if len(rows) != size**3:
-        raise ValueError(f"Expected {size**3} LUT data rows, found {len(rows)}.")
-    table = np.asarray(rows, dtype=np.float32).reshape(size, size, size, 3)
+
+    if size_3d is None:
+        if size_1d is not None:
+            if not allow_1d_only:
+                raise ValueError("Only 3D .cube LUTs are supported; 1D LUTs cannot be imported.")
+            if len(rows) != size_1d:
+                raise ValueError(f"Expected {size_1d} 1D LUT data rows, found {len(rows)}.")
+            shaper_min, shaper_max = input_range_1d or (domain_min, domain_max)
+            if any(high <= low for low, high in zip(shaper_min, shaper_max, strict=True)):
+                raise ValueError("Every 1D LUT input-domain maximum must exceed its minimum.")
+            shaper = np.asarray(rows, dtype=np.float32)
+            return _bake_1d_only_to_3d(shaper, shaper_min, shaper_max, title)
+        raise ValueError("The .cube file has no LUT_3D_SIZE directive.")
+
+    if size_1d is not None:
+        expected = size_1d + size_3d**3
+        if len(rows) != expected:
+            raise ValueError(
+                f"Expected {expected} LUT data rows ({size_1d} 1D + {size_3d**3} 3D), found {len(rows)}."
+            )
+        shaper = np.asarray(rows[:size_1d], dtype=np.float32)
+        table_3d = np.asarray(rows[size_1d:], dtype=np.float32).reshape(size_3d, size_3d, size_3d, 3)
+        table_3d.setflags(write=False)
+        dmin_3d, dmax_3d = input_range_3d or (domain_min, domain_max)
+        dmin_1d, dmax_1d = input_range_1d or (domain_min, domain_max)
+        if any(high <= low for low, high in zip(dmin_1d, dmax_1d, strict=True)):
+            raise ValueError("Every 1D LUT input-domain maximum must exceed its minimum.")
+        base_3d = CubeLUT(size_3d, table_3d, dmin_3d, dmax_3d, title)
+        return _bake_1d_into_3d(shaper, base_3d, dmin_1d, dmax_1d)
+
+    if len(rows) != size_3d**3:
+        raise ValueError(f"Expected {size_3d**3} LUT data rows, found {len(rows)}.")
+    table = np.asarray(rows, dtype=np.float32).reshape(size_3d, size_3d, size_3d, 3)
     table.setflags(write=False)
-    return CubeLUT(size, table, domain_min, domain_max, title)
+    return CubeLUT(size_3d, table, domain_min, domain_max, title)
 
 
 def serialize_cube(lut: CubeLUT) -> str:

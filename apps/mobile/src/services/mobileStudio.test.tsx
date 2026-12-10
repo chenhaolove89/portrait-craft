@@ -39,7 +39,14 @@ import {
   encodePairingCode,
   parsePairingCode,
   reconnectSavedHomeRig,
+  uploadMobilePhotoToHomeRig,
 } from "./homeRigClient";
+import {
+  encodeUnifiedPairingCode,
+  formatHomeRigRouteBadge,
+  isUnifiedPairingCode,
+  parseUnifiedPairingCode,
+} from "./tsnetTunnelClient";
 import {
   encodeP2pPairingCode,
   formatEndpointFingerprint,
@@ -1137,5 +1144,336 @@ describe("Portrait Craft Mobile SSR UI smoke test", () => {
     expect(html).not.toContain("WebGL2");
     expect(html).not.toContain("离线暗房");
     expect(html).not.toContain("pc-topbar");
+  });
+
+  it("persists and restores full original photo files across project reopen and cascades deletion (P1-2)", async () => {
+    const store = new MobileProjectStore(true);
+    const project = await store.createProject("外景人像原片持久化");
+    const rawBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5]);
+    const originalFile = new File([rawBytes], "DSC09876.JPG", { type: "image/jpeg" });
+
+    await store.savePhotoOriginalBlob("photo_orig_1", project.id, originalFile, originalFile.name);
+    await store.upsertProjectPhoto({
+      id: "photo_orig_1",
+      projectId: project.id,
+      name: originalFile.name,
+      origin: "camera_watch",
+      isRaw: false,
+      sizeBytes: rawBytes.byteLength,
+      hasPersistedOriginal: true,
+      persistedPreviewDataUrl: "data:image/jpeg;base64,/9j/4AAQ",
+      recipe: createDefaultColorRecipe(),
+      strengths: createDefaultPortraitStrengths(),
+      presetId: null,
+      backendPreset: "natural_family",
+      addedAt: new Date().toISOString(),
+    });
+
+    const loadedRecords = await store.loadProjectPhotos(project.id);
+    expect(loadedRecords).toHaveLength(1);
+    expect(loadedRecords[0].hasPersistedOriginal).toBe(true);
+
+    const restored = await store.loadPhotoOriginalFile("photo_orig_1");
+    expect(restored).not.toBeNull();
+    expect(restored!.name).toBe("DSC09876.JPG");
+    expect(restored!.size).toBe(rawBytes.byteLength);
+
+    await store.deleteProject(project.id);
+    expect(await store.hasPhotoOriginalBlob("photo_orig_1")).toBe(false);
+    expect(await store.loadPhotoOriginalFile("photo_orig_1")).toBeNull();
+  });
+
+  it("never acks or deletes native USB capture cache before durable persistence succeeds (P1-2)", async () => {
+    const pending: SonyPendingCaptureItem[] = [
+      {
+        captureId: "cap_durable_1",
+        filename: "DSC00099.ARW",
+        sizeBytes: 24_000_000,
+        isRaw: true,
+        createdAtMs: Date.now(),
+      },
+    ];
+    const events: string[] = [];
+    const acked: string[] = [];
+    const retryMap = new Map<string, number>();
+
+    // Failure during persistence must NOT ack native cache even after exceeding maxRetries
+    const failedRun = await drainPendingSonyCapturesInOrder({
+      port: 45123,
+      pendingCaptures: pending,
+      importFormat: "raw_and_jpeg",
+      retryCounts: retryMap,
+      maxRetries: 0,
+      fetchFile: async (_port, item) =>
+        new File([new Uint8Array([9, 8, 7])], item.filename, { type: "application/octet-stream" }),
+      onIngestFile: async () => {
+        events.push("persist_failed");
+        throw new Error("IndexedDB quota exceeded");
+      },
+      onAck: (id) => {
+        acked.push(id);
+        return true;
+      },
+    });
+    expect(failedRun.failedCount).toBe(1);
+    expect(acked).toEqual([]);
+
+    // Returning false (not persisted) must also NOT ack native cache
+    const skippedRun = await drainPendingSonyCapturesInOrder({
+      port: 45123,
+      pendingCaptures: pending,
+      importFormat: "raw_and_jpeg",
+      retryCounts: new Map<string, number>(),
+      fetchFile: async (_port, item) =>
+        new File([new Uint8Array([9, 8, 7])], item.filename, { type: "application/octet-stream" }),
+      onIngestFile: async () => false,
+      onAck: (id) => {
+        acked.push(id);
+        return true;
+      },
+    });
+    expect(skippedRun.skippedCount).toBe(1);
+    expect(acked).toEqual([]);
+
+    // Success strictly orders persist completion BEFORE ack
+    const okRun = await drainPendingSonyCapturesInOrder({
+      port: 45123,
+      pendingCaptures: pending,
+      importFormat: "raw_and_jpeg",
+      retryCounts: new Map<string, number>(),
+      fetchFile: async (_port, item) =>
+        new File([new Uint8Array([9, 8, 7])], item.filename, { type: "application/octet-stream" }),
+      onIngestFile: async () => {
+        events.push("persisted_ok");
+        return true;
+      },
+      onAck: (id) => {
+        events.push(`ack:${id}`);
+        acked.push(id);
+        return true;
+      },
+    });
+    expect(okRun.importedCount).toBe(1);
+    expect(acked).toEqual(["cap_durable_1"]);
+    expect(events).toEqual(["persist_failed", "persisted_ok", "ack:cap_durable_1"]);
+  });
+});
+
+describe("PCM3 unified multi-channel routing, embedded tsnet & resumable chunk upload", () => {
+  const SAMPLE_NODE_INFO = {
+    hostname: "Studio-RTX4090",
+    version: "0.2.2",
+    gpu_name: "NVIDIA GeForce RTX 4090",
+    vram_total_mb: 24576,
+    effective_tier: "ultra",
+    foundation_ready: true,
+    mobile_inbox_dir: "D:/Inbox",
+  };
+
+  const SAMPLE_V3_TICKET = {
+    v: 3 as const,
+    host: "Studio-RTX4090",
+    token: "unified_pcm3_token_0123456789abcdef0123456789ab",
+    lanUrls: ["http://192.168.1.88:8765"],
+    tailscale: {
+      hostname: "portrait-craft-pc",
+      dnsName: "portrait-craft-pc.tail9999.ts.net",
+      ips: ["100.88.12.34"],
+      port: 8765,
+      controlUrl: null,
+      embeddedTsnet: true,
+    },
+    iroh: {
+      endpointId: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      relayUrl: "https://relay.example.com/",
+      directAddrs: ["192.168.1.88:51234"],
+    },
+  };
+
+  it("round-trips PCM3 unified pairing tickets and validates malformed codes", () => {
+    const code = encodeUnifiedPairingCode(SAMPLE_V3_TICKET);
+    expect(isUnifiedPairingCode(code)).toBe(true);
+    const decoded = parseUnifiedPairingCode(code);
+    expect(decoded.v).toBe(3);
+    expect(decoded.lanUrls).toEqual(["http://192.168.1.88:8765"]);
+    expect(decoded.tailscale?.ips).toEqual(["100.88.12.34"]);
+    expect(decoded.iroh?.endpointId).toBe(SAMPLE_V3_TICKET.iroh.endpointId);
+    expect(() => parseUnifiedPairingCode("PCM2:invalid")).toThrow();
+  });
+
+  it("prefers LAN direct -> System Tailscale -> Embedded tsnet -> Backup iroh via Happy Eyeballs", async () => {
+    const code = encodeUnifiedPairingCode(SAMPLE_V3_TICKET);
+
+    // 1. Same Wi-Fi -> hits lan_direct immediately without touching tsnet or iroh
+    const tsnetSpy = vi.fn();
+    const irohSpy = vi.fn();
+    const lanFetch = vi.fn(async (url: string | URL) => {
+      if (String(url).includes("192.168.1.88")) {
+        return new Response(JSON.stringify(SAMPLE_NODE_INFO), { status: 200 });
+      }
+      throw new Error("unreachable");
+    });
+    const lanConn = await connectWithPairingCode(code, lanFetch as unknown as typeof fetch, {
+      tsnetStarter: tsnetSpy,
+      p2pOpener: irohSpy,
+      directProbeTimeoutMs: 200,
+    });
+    expect(lanConn.transportMode).toBe("lan_direct");
+    expect(formatHomeRigRouteBadge(lanConn)).toContain("局域网直连");
+    expect(tsnetSpy).not.toHaveBeenCalled();
+    expect(irohSpy).not.toHaveBeenCalled();
+
+    // 2. Outside LAN, system Tailscale active -> hits system_tailscale
+    const sysTsFetch = vi.fn(async (url: string | URL) => {
+      if (String(url).includes("100.88.12.34")) {
+        return new Response(JSON.stringify(SAMPLE_NODE_INFO), { status: 200 });
+      }
+      throw new Error("timeout");
+    });
+    const sysConn = await connectWithPairingCode(code, sysTsFetch as unknown as typeof fetch, {
+      tsnetStarter: tsnetSpy,
+      p2pOpener: irohSpy,
+      directProbeTimeoutMs: 200,
+    });
+    expect(sysConn.transportMode).toBe("system_tailscale");
+    expect(formatHomeRigRouteBadge(sysConn)).toContain("系统 Tailscale");
+    expect(tsnetSpy).not.toHaveBeenCalled();
+
+    // 3. Outside LAN without system Tailscale -> activates embedded tsnet & surfaces real DERP region
+    const tsnetStarter = vi.fn(async () => ({
+      available: true,
+      active: true,
+      backendState: "Running",
+      needsLogin: false,
+      localProxyUrl: "http://127.0.0.1:41234",
+      tailscaleIps: ["100.88.12.99"],
+      routeMode: "tailscale_derp" as const,
+      derpRegion: "HKG",
+      rttMs: 68,
+    }));
+    const tsProxyFetch = vi.fn(async (url: string | URL) => {
+      if (String(url).startsWith("http://127.0.0.1:41234")) {
+        return new Response(JSON.stringify(SAMPLE_NODE_INFO), { status: 200 });
+      }
+      throw new Error("unreachable");
+    });
+    const tsConn = await connectWithPairingCode(code, tsProxyFetch as unknown as typeof fetch, {
+      tsnetStarter,
+      p2pOpener: irohSpy,
+      directProbeTimeoutMs: 200,
+    });
+    expect(tsConn.transportMode).toBe("embedded_tsnet");
+    expect(tsConn.tsnetRouteMode).toBe("tailscale_derp");
+    expect(tsConn.tsnetDerpRegion).toBe("HKG");
+    expect(formatHomeRigRouteBadge(tsConn)).toBe("Tailscale DERP 中继 (HKG) · 68ms");
+
+    // 4. Embedded tsnet unavailable -> cleanly falls back to backup iroh channel
+    const failingTsnet = vi.fn(async () => {
+      throw new Error("aar not bundled");
+    });
+    const backupIroh = vi.fn(async () => ({
+      active: true,
+      localProxyUrl: "http://127.0.0.1:42222",
+      targetEndpointId: SAMPLE_V3_TICKET.iroh.endpointId,
+      clientEndpointId: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      routeMode: "p2p_direct" as const,
+      selectedRemoteAddr: "114.22.10.5:51234",
+      rttMs: 32,
+      relayUrl: "https://relay.example.com/",
+    }));
+    const irohProxyFetch = vi.fn(async (url: string | URL) => {
+      if (String(url).startsWith("http://127.0.0.1:42222")) {
+        return new Response(JSON.stringify(SAMPLE_NODE_INFO), { status: 200 });
+      }
+      throw new Error("unreachable");
+    });
+    const fallbackConn = await connectWithPairingCode(
+      code,
+      irohProxyFetch as unknown as typeof fetch,
+      {
+        tsnetStarter: failingTsnet,
+        p2pOpener: backupIroh,
+        directProbeTimeoutMs: 200,
+      },
+    );
+    expect(fallbackConn.transportMode).toBe("p2p_hole_punch");
+    expect(formatHomeRigRouteBadge(fallbackConn)).toBe("备用 iroh P2P · 32ms");
+  });
+
+  it("injects portrait_tsnet.aar dependency idempotently in app/build.gradle.kts", () => {
+    const sampleGradle = `android {\n  defaultConfig {\n    manifestPlaceholders["usesCleartextTraffic"] = "false"\n  }\n}\ndependencies {\n    implementation("androidx.core:core-ktx:1.13.1")\n}\n`;
+    const once = patchAppBuildGradleKts(sampleGradle, { includeTsnetAar: true });
+    expect(once).toContain('manifestPlaceholders["usesCleartextTraffic"] = "true"');
+    expect(once).toContain('implementation(files("libs/portrait_tsnet.aar"))');
+    const twice = patchAppBuildGradleKts(once, { includeTsnetAar: true });
+    expect(twice).toBe(once);
+  });
+
+  it("retries failed chunks on transient 5G jitter and completes resumable upload", async () => {
+    const totalBytes = 256 * 1024;
+    const raw = new Uint8Array(totalBytes);
+    for (let i = 0; i < totalBytes; i += 1) raw[i] = i % 251;
+    const bigFile = new File([raw], "DSC01234.ARW", { type: "application/octet-stream" });
+
+    const receivedChunks = new Map<number, Uint8Array>();
+    let chunk1Failures = 0;
+    const progressEvents: number[] = [];
+
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/remote/upload/init")) {
+        return new Response(
+          JSON.stringify({ upload_id: "up_test_01", chunk_size: 64 * 1024, total_chunks: 4 }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/remote/upload/up_test_01/chunk")) {
+        const idx = Number(new URL(url).searchParams.get("index"));
+        if (idx === 1 && chunk1Failures < 2) {
+          chunk1Failures += 1;
+          throw new Error("5G packet drop");
+        }
+        const bytes = new Uint8Array(init?.body as ArrayBuffer);
+        receivedChunks.set(idx, bytes);
+        return new Response(JSON.stringify({ ok: true, index: idx, size: bytes.length }), {
+          status: 200,
+        });
+      }
+      if (url.endsWith("/api/remote/upload/up_test_01/complete")) {
+        expect(receivedChunks.size).toBe(4);
+        let assembledLen = 0;
+        for (let i = 0; i < 4; i += 1) assembledLen += receivedChunks.get(i)!.length;
+        expect(assembledLen).toBe(totalBytes);
+        return new Response(
+          JSON.stringify({
+            staged_path: "D:/Inbox/DSC01234_abc.arw",
+            filename: "DSC01234_abc.arw",
+            size_bytes: totalBytes,
+            sha256: "deadbeef",
+            is_raw: true,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const result = await uploadMobilePhotoToHomeRig(
+      { baseUrl: "http://127.0.0.1:41234", token: "tok_1234567890" },
+      bigFile,
+      mockFetch as unknown as typeof fetch,
+      {
+        chunkThresholdBytes: 100 * 1024,
+        chunkSizeBytes: 64 * 1024,
+        maxChunkRetries: 3,
+        retryBaseDelayMs: 0,
+        onProgress: (p) => progressEvents.push(p.percent),
+      },
+    );
+
+    expect(chunk1Failures).toBe(2);
+    expect(result.staged_path).toBe("D:/Inbox/DSC01234_abc.arw");
+    expect(result.is_raw).toBe(true);
+    expect(progressEvents[progressEvents.length - 1]).toBe(100);
   });
 });

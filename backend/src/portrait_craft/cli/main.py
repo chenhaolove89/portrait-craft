@@ -542,6 +542,14 @@ def mcp(
     ] = "stdio",
     host: Annotated[str, typer.Option("--host", help="HTTP bind address")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="HTTP port")] = 8766,
+    auth_token: Annotated[
+        str | None,
+        typer.Option(
+            "--auth-token",
+            envvar="PORTRAIT_CRAFT_MCP_TOKEN",
+            help="Bearer token (>=32 chars; mandatory when binding streamable-http outside loopback)",
+        ),
+    ] = None,
     read_root: Annotated[
         list[Path] | None,
         typer.Option("--read-root", help="Optional allowed read root(s)"),
@@ -556,6 +564,7 @@ def mcp(
         transport=transport,
         host=host,
         port=port,
+        auth_token=auth_token,
         read_roots=read_root,
         write_roots=write_root,
     )

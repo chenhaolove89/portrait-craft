@@ -216,12 +216,17 @@ def _build_manager(tmp_path: Path, model_ids: list[str]) -> tuple[ModelManager, 
         catalog=catalog,
         pool=pool,
     )
+    has_noncommercial = False
     for mid in model_ids:
         spec = mgr.catalog.get(mid)
         assert spec is not None
+        if not spec.commercial_ok:
+            has_noncommercial = True
         path = mgr.resolve_model_path(spec)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(blobs[mid])
+    if has_noncommercial:
+        mgr.set_runtime_config(commercial_only=False)
     return mgr, pool
 
 

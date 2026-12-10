@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
-import type { SessionFaceIdentity, WorkbenchRecipe } from "../types/api";
+import type { PresetStackState, SessionFaceIdentity, WorkbenchRecipe } from "../types/api";
+import { createEmptyPresetStack, reconcileManualEdit } from "./presetStack";
 import { syncRecipeFields, undoSelectiveRecipeSync } from "./recipeSync";
 import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
@@ -7,17 +8,29 @@ import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
 const MAX_HISTORY_ENTRIES = 50;
 const COLLAPSE_WINDOW_MS = 700;
 
-function snapshot(recipe: WorkbenchRecipe, label: string, createdAt: string): EditHistoryEntry {
+function snapshot(
+  recipe: WorkbenchRecipe,
+  label: string,
+  createdAt: string,
+  presetStack?: PresetStackState,
+): EditHistoryEntry {
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`,
     label,
     created_at: createdAt,
     recipe: structuredClone(recipe),
+    ...(presetStack && (presetStack.portrait || presetStack.scene)
+      ? { preset_stack: structuredClone(presetStack) }
+      : {}),
   };
 }
 
-export function createHistory(recipe: WorkbenchRecipe, createdAt = new Date().toISOString()): ImageEditHistory {
-  return { entries: [snapshot(recipe, "Initial state", createdAt)], index: 0, updated_at: createdAt };
+export function createHistory(
+  recipe: WorkbenchRecipe,
+  createdAt = new Date().toISOString(),
+  presetStack?: PresetStackState,
+): ImageEditHistory {
+  return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack)], index: 0, updated_at: createdAt };
 }
 
 export function appendHistory(
@@ -26,10 +39,11 @@ export function appendHistory(
   label: string,
   createdAt = new Date().toISOString(),
   coalesce = true,
+  presetStack?: PresetStackState,
 ): ImageEditHistory {
   const entries = history.entries.slice(0, history.index + 1);
   const previous = entries[entries.length - 1];
-  const next = snapshot(recipe, label, createdAt);
+  const next = snapshot(recipe, label, createdAt, presetStack);
   const elapsed = previous ? Date.parse(createdAt) - Date.parse(previous.created_at) : Infinity;
   const collapse = coalesce && previous && previous.label === label && elapsed >= 0 && elapsed <= COLLAPSE_WINDOW_MS;
   if (collapse) entries[entries.length - 1] = next;
@@ -88,7 +102,10 @@ export function syncPhotoHistories(histories: Histories, request: PhotoSyncReque
     };
     const synced = syncRecipeFields(previous.recipe, recipe, fields, undefined, syncOptions);
     if (saved && synced === previous.recipe) continue;
-    const updated = appendHistory(before, synced, "分项同步", now, false);
+    const syncedStack = previous.preset_stack
+      ? reconcileManualEdit(previous.recipe, synced, previous.preset_stack)
+      : undefined;
+    const updated = appendHistory(before, synced, "分项同步", now, false, syncedStack);
     next[path] = updated;
     entries.push({ path, beforeId: previous.id, afterId: updated.entries[updated.index].id });
   }
@@ -139,7 +156,11 @@ export function undoPhotoSync(
         },
       );
       if (restored === active) continue;
-      next[path] = appendHistory(current, restored, "撤销分项同步", now, false);
+      const activeEntry = current.entries[current.index];
+      const restoredStack = activeEntry.preset_stack
+        ? reconcileManualEdit(active, restored, activeEntry.preset_stack)
+        : undefined;
+      next[path] = appendHistory(current, restored, "撤销分项同步", now, false, restoredStack);
     }
     reverted += 1;
   }
@@ -157,10 +178,37 @@ export function useEditHistory(
     lastSync: initialBatch,
     syncNotice: null as { text: string } | null,
   });
+  const [trial, setTrial] = useState<{
+    key: string;
+    recipe: WorkbenchRecipe;
+    presetStack: PresetStackState;
+    label: string;
+  } | null>(null);
   const { histories, lastSync, syncNotice } = state;
   const key = imageKey || "__workspace__";
   const active = histories[key];
-  const recipe = active?.entries[active.index]?.recipe ?? fallbackRecipe;
+  const activeEntry = active?.entries[active.index];
+  const committedRecipe = activeEntry?.recipe ?? fallbackRecipe;
+  const committedPresetStack: PresetStackState = activeEntry?.preset_stack ?? createEmptyPresetStack();
+  const isTrialActive = Boolean(trial && trial.key === key);
+  const recipe = isTrialActive && trial ? trial.recipe : committedRecipe;
+  const presetStack: PresetStackState = isTrialActive && trial ? trial.presetStack : committedPresetStack;
+
+  const setTrialPreview = useCallback(
+    (nextRecipe: WorkbenchRecipe, nextStack: PresetStackState, label = "社区试看") => {
+      setTrial({
+        key,
+        recipe: structuredClone(nextRecipe),
+        presetStack: structuredClone(nextStack),
+        label,
+      });
+    },
+    [key],
+  );
+
+  const clearTrialPreview = useCallback(() => {
+    setTrial(null);
+  }, []);
 
   const replaceHistories = useCallback((update: Histories | ((current: Histories) => Histories)) => {
     setState((current) => {
@@ -169,15 +217,28 @@ export function useEditHistory(
     });
   }, []);
 
-  const commit = useCallback((updated: WorkbenchRecipe, label = "Adjustments", coalesce = true) => {
+  const commit = useCallback((
+    updated: WorkbenchRecipe,
+    label = "Adjustments",
+    coalesce = true,
+    nextStack?: PresetStackState,
+  ) => {
+    setTrial(null);
     replaceHistories((current) => {
       const createdAt = new Date().toISOString();
       const history = current[key] ?? createHistory(fallbackRecipe, createdAt);
-      return { ...current, [key]: appendHistory(history, updated, label, createdAt, coalesce) };
+      const prevEntry = history.entries[history.index];
+      const effectiveStack = nextStack !== undefined
+        ? nextStack
+        : (prevEntry?.preset_stack
+          ? reconcileManualEdit(prevEntry.recipe, updated, prevEntry.preset_stack)
+          : undefined);
+      return { ...current, [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack) };
     });
   }, [fallbackRecipe, key, replaceHistories]);
 
   const jump = useCallback((index: number) => {
+    setTrial(null);
     replaceHistories((current) => {
       const history = current[key];
       if (!history) return current;
@@ -187,6 +248,7 @@ export function useEditHistory(
   }, [key, replaceHistories]);
 
   const undo = useCallback(() => {
+    setTrial(null);
     replaceHistories((current) => {
       const history = current[key];
       if (!history || history.index <= 0) return current;
@@ -195,6 +257,7 @@ export function useEditHistory(
   }, [key, replaceHistories]);
 
   const redo = useCallback(() => {
+    setTrial(null);
     replaceHistories((current) => {
       const history = current[key];
       if (!history || history.index >= history.entries.length - 1) return current;
@@ -230,6 +293,13 @@ export function useEditHistory(
 
   return {
     recipe,
+    presetStack,
+    committedRecipe,
+    committedPresetStack,
+    isTrialActive,
+    trialLabel: isTrialActive && trial ? trial.label : null,
+    setTrialPreview,
+    clearTrialPreview,
     histories,
     historyEntries: active?.entries ?? [],
     historyIndex: active?.index ?? 0,

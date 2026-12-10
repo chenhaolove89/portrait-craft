@@ -1,7 +1,8 @@
 {
   "bundle": {
     "externalBin": [
-      "binaries/portrait-craft-backend"
+      "binaries/portrait-craft-backend",
+      "binaries/portrait-craft-tsnet"
     ]
   }
 }

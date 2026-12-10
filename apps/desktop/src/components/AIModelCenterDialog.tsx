@@ -285,6 +285,27 @@ export function AIModelCenterDialog({
     }
   };
 
+  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
+
+  const handleLicensePolicyChange = async (nextCommercialOnly: boolean) => {
+    setBusyAction(`license:${nextCommercialOnly ? "commercial" : "all"}`);
+    try {
+      const next = await api.updateConfig({ commercial_only: nextCommercialOnly });
+      setAcceleration(next);
+      onAccelerationChange?.(next);
+      await refresh(true);
+      onNotice?.(
+        nextCommercialOnly
+          ? "已切换为商用安全模式：推荐包与自动选模仅使用可商用开源权重（MIT / Apache-2.0）"
+          : "已解锁全部模型（含 CC-BY-NC / 非商用研究权重，请留意商业使用限制）",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换模型授权策略失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleMirrorChange = async (mirrorMode: DownloadMirrorMode) => {
     setBusyAction(`mirror:${mirrorMode}`);
     try {
@@ -545,6 +566,39 @@ export function AIModelCenterDialog({
           </div>
         </section>
 
+        <section className="ai-tier-section ai-license-section" aria-label="模型授权合规策略">
+          <div className="ai-section-head">
+            <span className="ai-section-title">授权合规策略</span>
+            <span className="ai-section-caption">
+              默认仅推荐并调度可商用许可权重（MIT / Apache-2.0），手动切换可解锁非商用研究模型
+            </span>
+          </div>
+          <div className="ai-tier-pills" role="group" aria-label="模型商业授权筛选">
+            <button
+              type="button"
+              className={`ai-tier-pill ${commercialOnly ? "selected" : ""}`}
+              aria-pressed={commercialOnly}
+              disabled={busyAction !== null}
+              onClick={() => void handleLicensePolicyChange(true)}
+            >
+              <span className="ai-tier-pill-code">COMMERCIAL</span>
+              <span className="ai-tier-pill-name">仅商用安全推荐</span>
+              <span className="ai-tier-pill-hint">默认 · 仅 MIT / Apache-2.0 可商用权重</span>
+            </button>
+            <button
+              type="button"
+              className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
+              aria-pressed={!commercialOnly}
+              disabled={busyAction !== null}
+              onClick={() => void handleLicensePolicyChange(false)}
+            >
+              <span className="ai-tier-pill-code">ALL</span>
+              <span className="ai-tier-pill-name">解锁全部模型</span>
+              <span className="ai-tier-pill-hint">含非商用研究权重（CC-BY-NC 等）</span>
+            </button>
+          </div>
+        </section>
+
         <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">
           <div className="ai-section-head">
             <span className="ai-section-title">模型下载源策略</span>
@@ -616,11 +670,15 @@ export function AIModelCenterDialog({
                       }
                     >
                       <option value="">随当前档位自动推荐</option>
-                      {slotModels.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.name} ({m.installed ? "已安装" : `${m.size_mb.toFixed(0)} MB 未下载`})
-                        </option>
-                      ))}
+                      {slotModels.map((m) => {
+                        const blockedByPolicy = commercialOnly && !m.commercial_ok;
+                        return (
+                          <option key={m.id} value={m.id} disabled={blockedByPolicy}>
+                            {m.name} ({m.installed ? "已安装" : `${m.size_mb.toFixed(0)} MB 未下载`}
+                            {!m.commercial_ok ? " · 非商用" : ""})
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                 );

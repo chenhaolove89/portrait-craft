@@ -609,12 +609,17 @@ def _build_manager_with_fake_onnx(tmp_path: Path, install_ids: list[str]) -> tup
             ),
         ),
     )
+    has_noncommercial = False
     for mid in install_ids:
         spec = catalog.get(mid)
         assert spec is not None
+        if not spec.commercial_ok:
+            has_noncommercial = True
         path = mgr.resolve_model_path(spec)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(blobs[mid])
+    if has_noncommercial:
+        mgr.set_runtime_config(commercial_only=False)
     return mgr, pool
 
 
@@ -928,3 +933,59 @@ def test_model_pool_defers_eviction_and_unload_while_inference_active(tmp_path: 
         "session_open_inside_runner": True,
     }
     assert created_sessions["birefnet_a.onnx"].closed is True
+
+
+def test_apple_silicon_probe_and_coreml_session_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Apple Silicon chip identification, tier routing, and CoreML MLProgram options."""
+    import sys
+
+    import portrait_craft.ai_runtime.hardware as hw_mod
+    from portrait_craft.ai_runtime.pool import default_onnx_session_factory
+
+    monkeypatch.setattr(hw_mod, "_probe_nvidia_smi", lambda: None)
+    monkeypatch.setattr(hw_mod.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(hw_mod.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(hw_mod, "_probe_apple_silicon_chip", lambda: "Apple M3 Max")
+
+    gpu = hw_mod._default_gpu_probe(36864, ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+    assert gpu.vendor == "apple"
+    assert gpu.backend == "coreml"
+    assert "Apple M3 Max" in gpu.name
+    assert recommend_tier(gpu, 36864) == "ultra"
+    assert recommend_tier(gpu, 16384) == "pro"
+    assert is_oom_error(RuntimeError("MPSGraph failed to allocate buffer")) is True
+
+    captured: dict[str, object] = {}
+
+    class _DummySessionOptions:
+        enable_mem_pattern = True
+        enable_cpu_mem_arena = True
+        log_severity_level = 0
+
+    def _fake_inference_session(path: str, sess_options: object, providers: object) -> SimpleNamespace:
+        captured["path"] = path
+        captured["providers"] = providers
+        return SimpleNamespace(get_providers=lambda: ["CoreMLExecutionProvider"])
+
+    fake_ort = SimpleNamespace(
+        SessionOptions=_DummySessionOptions,
+        get_available_providers=lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        InferenceSession=_fake_inference_session,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setenv("PORTRAIT_CRAFT_DATA_DIR", str(tmp_path))
+
+    model_path = tmp_path / "dummy.onnx"
+    model_path.write_bytes(b"ONNX")
+    default_onnx_session_factory(model_path, ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+
+    providers_arg = captured["providers"]
+    assert isinstance(providers_arg, list)
+    assert isinstance(providers_arg[0], tuple)
+    prov_name, prov_opts = providers_arg[0]
+    assert prov_name == "CoreMLExecutionProvider"
+    assert prov_opts["ModelFormat"] == "MLProgram"
+    assert prov_opts["MLComputeUnits"] == "ALL"
+    assert str(tmp_path / "coreml_cache") == prov_opts["ModelCacheDirectory"]

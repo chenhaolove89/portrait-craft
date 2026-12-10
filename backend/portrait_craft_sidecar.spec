@@ -25,6 +25,7 @@ hiddenimports = [
     "uvicorn.lifespan.on",
     "portrait_craft.api.app",
     "portrait_craft.core.id_photo",
+    "portrait_craft.adapters.camera_profiles",
     "portrait_craft.adapters.rawpy_decoder",
     "onnxruntime",
     "onnxruntime.capi.onnxruntime_pybind11_state",

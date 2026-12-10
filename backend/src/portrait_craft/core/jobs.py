@@ -238,6 +238,64 @@ class JobManager:
         assert resolved_out is not None
         return sources, resolved_out
 
+    def _planned_paths_for_stem(
+        self,
+        item_output_dir: Path,
+        preset: PresetConfig,
+        stem: str,
+    ) -> list[Path]:
+        """Enumerate every output artifact path that process_image can write for one stem."""
+        ext = preset.export_format.lower()
+        exports_dir = item_output_dir / "exports"
+        candidates: list[Path] = [exports_dir / f"{stem}.{ext}"]
+        if preset.export_before_after:
+            candidates.append(exports_dir / f"{stem}_compare.{ext}")
+        if preset.create_proof:
+            proofs_dir = item_output_dir / "proofs"
+            candidates.append(proofs_dir / f"{stem}_proof.jpg")
+            candidates.append(proofs_dir / f"{stem}_face_100.jpg")
+        if preset.create_psd:
+            candidates.append(item_output_dir / "psd" / f"{stem}.psd")
+        return candidates
+
+    def _plan_and_reserve_outputs(
+        self,
+        entries: list[tuple[Path, Path, PresetConfig, str]],
+        all_sources: list[Path],
+    ) -> list[tuple[Path, str]]:
+        """Pre-plan unique stems and reserve/validate every output path before a job starts.
+
+        Guarantees:
+        1. No two items in the same batch/delivery can collide on any export, compare, proof, or PSD path
+           (even across same-stem different-extension sources or mixed template/original filenames).
+        2. Every planned output path is verified against all batch sources via PathGuard before any write.
+        """
+        used_stems_by_dir: dict[str, set[str]] = {}
+        reserved_paths: set[str] = set()
+        planned: list[tuple[Path, str]] = []
+        source_keys = self.path_guard.resolve_source_keys(all_sources)
+
+        for _src, item_output_dir, preset, raw_stem in entries:
+            dir_key = str(self.path_guard.resolve_safe(item_output_dir)).casefold()
+            used_stems = used_stems_by_dir.setdefault(dir_key, set())
+            candidate_stem = deduplicate_stem(raw_stem, used_stems)
+            while True:
+                candidate_paths = self._planned_paths_for_stem(item_output_dir, preset, candidate_stem)
+                resolved_keys = [
+                    str(self.path_guard.resolve_safe(p)).casefold() for p in candidate_paths
+                ]
+                if not any(key in reserved_paths for key in resolved_keys):
+                    for target_path in candidate_paths:
+                        self.path_guard.assert_target_not_source(
+                            target_path, (), resolved_source_keys=source_keys
+                        )
+                    reserved_paths.update(resolved_keys)
+                    planned.append((item_output_dir, candidate_stem))
+                    break
+                candidate_stem = deduplicate_stem(raw_stem, used_stems)
+
+        return planned
+
     def _validate_session_source_paths(self, raw_paths: list[str] | None) -> list[Path] | None:
         if raw_paths is None:
             return None
@@ -323,6 +381,31 @@ class JobManager:
         color_match = await self._prepare_color_match(request.color_match)
         session_sources = self._validate_session_source_paths(request.session_source_paths)
 
+        plan_entries: list[tuple[Path, Path, PresetConfig, str]] = []
+        for idx, img_path in enumerate(image_paths):
+            item_output_dir = dst_dir
+            if src_dir is not None:
+                item_output_dir = dst_dir / img_path.parent.relative_to(src_dir)
+            tpl = preset.filename_template
+            eff_offset = (
+                input_seq_offsets[idx]
+                if input_seq_offsets is not None and idx < len(input_seq_offsets)
+                else idx
+            )
+            raw_stem = (
+                render_export_stem(
+                    tpl,
+                    orig_stem=img_path.stem,
+                    seq=tpl.seq_start + eff_offset,
+                    preset_name=preset.name,
+                    rating=0,
+                )
+                if tpl.enabled
+                else img_path.stem
+            )
+            plan_entries.append((img_path, item_output_dir, preset, raw_stem))
+        planned_outputs = self._plan_and_reserve_outputs(plan_entries, image_paths)
+
         return self._enqueue(
             kind="batch",
             input_target=input_target,
@@ -338,6 +421,7 @@ class JobManager:
             session_exposure_wb_strength=request.session_exposure_wb_strength,
             session_sources=session_sources,
             input_seq_offsets=input_seq_offsets,
+            planned_outputs=planned_outputs,
         )
 
     async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
@@ -380,6 +464,29 @@ class JobManager:
 
         session_sources = self._validate_session_source_paths(request.session_source_paths)
 
+        delivery_plan_entries: list[tuple[Path, Path, PresetConfig, str]] = []
+        for idx, item in enumerate(prepared):
+            tpl = item.preset.filename_template
+            eff_offset = (
+                item.request.seq_offset if item.request.seq_offset is not None else idx
+            )
+            raw_stem = (
+                render_export_stem(
+                    tpl,
+                    orig_stem=item.source_path.stem,
+                    seq=tpl.seq_start + eff_offset,
+                    preset_name=item.preset.name,
+                    rating=item.request.rating,
+                )
+                if tpl.enabled
+                else item.source_path.stem
+            )
+            delivery_plan_entries.append((item.source_path, output_dir, item.preset, raw_stem))
+        planned_outputs = self._plan_and_reserve_outputs(
+            delivery_plan_entries,
+            [item.source_path for item in prepared],
+        )
+
         return self._enqueue(
             kind="selection",
             input_target=f"{len(prepared)} explicitly selected photos",
@@ -398,6 +505,7 @@ class JobManager:
             session_exposure_wb_strength=request.session_exposure_wb_strength,
             session_sources=session_sources,
             session_whitening_override=request.session_whitening_strength,
+            planned_outputs=planned_outputs,
         )
 
     async def verify_delivery(self, job_id: str) -> DeliveryVerification:
@@ -434,6 +542,22 @@ class JobManager:
         )
         self.pipeline.validate_export_preset(preset)
         color_match = await self._prepare_color_match(request.color_match)
+        tpl = preset.filename_template
+        single_raw_stem = (
+            render_export_stem(
+                tpl,
+                orig_stem=src_file.stem,
+                seq=tpl.seq_start,
+                preset_name=preset.name,
+                rating=0,
+            )
+            if tpl.enabled
+            else src_file.stem
+        )
+        planned_outputs = self._plan_and_reserve_outputs(
+            [(src_file, dst_dir, preset, single_raw_stem)],
+            [src_file],
+        )
         return self._enqueue(
             kind="single",
             input_target=str(src_file),
@@ -443,6 +567,7 @@ class JobManager:
             request=request,
             color_match=color_match,
             source_root=None,
+            planned_outputs=planned_outputs,
         )
 
     def _enqueue(
@@ -464,6 +589,7 @@ class JobManager:
         session_sources: list[Path] | None = None,
         session_whitening_override: float | None = None,
         input_seq_offsets: list[int] | None = None,
+        planned_outputs: list[tuple[Path, str]] | None = None,
     ) -> BatchJobStatus:
         job_id = uuid4().hex[:12]
         now = datetime.now(UTC)
@@ -496,6 +622,7 @@ class JobManager:
                 session_exposure_wb_strength=session_exposure_wb_strength,
                 session_sources=session_sources,
                 session_whitening_override=session_whitening_override,
+                planned_stems=[stem for _, stem in planned_outputs] if planned_outputs else None,
             )
             if delivery is not None
             else self._execute_job(
@@ -512,6 +639,7 @@ class JobManager:
                 session_exposure_wb_strength=session_exposure_wb_strength,
                 session_sources=session_sources,
                 input_seq_offsets=input_seq_offsets,
+                planned_outputs=planned_outputs,
             )
         )
         task = asyncio.create_task(execution, name=f"portrait-craft-job-{job_id}")
@@ -764,6 +892,7 @@ class JobManager:
         session_exposure_wb_strength: float = 0.65,
         session_sources: list[Path] | None = None,
         session_whitening_override: float | None = None,
+        planned_stems: list[str] | None = None,
     ) -> None:
         job = self._jobs[job_id]
         if job_id in self._cancelled:
@@ -833,26 +962,30 @@ class JobManager:
                 target_sources,
                 strength=session_exposure_wb_strength,
             )
-        used_stems: set[str] = set()
-        planned_stems: list[str] = []
-        for index, item in enumerate(items):
-            tpl = item.preset.filename_template
-            eff_offset = (
-                item.request.seq_offset if item.request.seq_offset is not None else index
-            )
-            raw_stem = (
-                render_export_stem(
-                    tpl,
-                    orig_stem=item.source_path.stem,
-                    seq=tpl.seq_start + eff_offset,
-                    preset_name=item.preset.name,
-                    rating=item.request.rating,
+        if planned_stems is None or len(planned_stems) != len(items):
+            delivery_entries: list[tuple[Path, Path, PresetConfig, str]] = []
+            for index, item in enumerate(items):
+                tpl = item.preset.filename_template
+                eff_offset = (
+                    item.request.seq_offset if item.request.seq_offset is not None else index
                 )
-                if tpl.enabled
-                else item.source_path.stem
-            )
-            planned_stems.append(deduplicate_stem(raw_stem, used_stems) if tpl.enabled else raw_stem)
+                raw_stem = (
+                    render_export_stem(
+                        tpl,
+                        orig_stem=item.source_path.stem,
+                        seq=tpl.seq_start + eff_offset,
+                        preset_name=item.preset.name,
+                        rating=item.request.rating,
+                    )
+                    if tpl.enabled
+                    else item.source_path.stem
+                )
+                delivery_entries.append((item.source_path, output_dir, item.preset, raw_stem))
+            planned_stems = [
+                stem for _, stem in self._plan_and_reserve_outputs(delivery_entries, sources)
+            ]
 
+        source_keys = self.path_guard.resolve_source_keys(sources)
         semaphore = asyncio.Semaphore(self._max_concurrency)
 
         async def _process_delivery_item(index: int, item: PreparedDeliveryItem, resolved_stem: str) -> None:
@@ -881,6 +1014,7 @@ class JobManager:
                         color_match=color_match,
                         session_tone_targets=session_targets.get(str(item.source_path)),
                         output_stem_override=resolved_stem,
+                        protected_source_keys=source_keys,
                     )
                     if await file_fingerprint(item.source_path) != (size, original_digest):
                         raise ValueError("Source changed during delivery; its outputs are not certified.")
@@ -942,6 +1076,7 @@ class JobManager:
         session_exposure_wb_strength: float = 0.65,
         session_sources: list[Path] | None = None,
         input_seq_offsets: list[int] | None = None,
+        planned_outputs: list[tuple[Path, str]] | None = None,
     ) -> None:
         job = self._jobs[job_id]
         try:
@@ -979,31 +1114,37 @@ class JobManager:
                 strength=session_exposure_wb_strength,
             )
 
-        used_stems_by_dir: dict[Path, set[str]] = {}
-        planned_items: list[tuple[Path, str | None]] = []
-        for idx, img_path in enumerate(image_paths):
-            item_output_dir = output_dir
-            if source_root is not None:
-                item_output_dir = output_dir / img_path.parent.relative_to(source_root)
-            tpl = preset.filename_template
-            resolved_stem: str | None = None
-            if tpl.enabled:
-                used_set = used_stems_by_dir.setdefault(item_output_dir, set())
+        if planned_outputs is None or len(planned_outputs) != len(image_paths):
+            fallback_entries: list[tuple[Path, Path, PresetConfig, str]] = []
+            for idx, img_path in enumerate(image_paths):
+                item_output_dir = output_dir
+                if source_root is not None:
+                    item_output_dir = output_dir / img_path.parent.relative_to(source_root)
+                tpl = preset.filename_template
                 eff_offset = (
                     input_seq_offsets[idx]
                     if input_seq_offsets is not None and idx < len(input_seq_offsets)
                     else idx
                 )
-                raw_stem = render_export_stem(
-                    tpl,
-                    orig_stem=img_path.stem,
-                    seq=tpl.seq_start + eff_offset,
-                    preset_name=preset.name,
-                    rating=0,
+                raw_stem = (
+                    render_export_stem(
+                        tpl,
+                        orig_stem=img_path.stem,
+                        seq=tpl.seq_start + eff_offset,
+                        preset_name=preset.name,
+                        rating=0,
+                    )
+                    if tpl.enabled
+                    else img_path.stem
                 )
-                resolved_stem = deduplicate_stem(raw_stem, used_set)
-            planned_items.append((item_output_dir, resolved_stem))
+                fallback_entries.append((img_path, item_output_dir, preset, raw_stem))
+            planned_items: list[tuple[Path, str]] = self._plan_and_reserve_outputs(
+                fallback_entries, image_paths
+            )
+        else:
+            planned_items = planned_outputs
 
+        batch_source_keys = self.path_guard.resolve_source_keys(image_paths)
         semaphore = asyncio.Semaphore(self._max_concurrency)
 
         async def _process_batch_item(
@@ -1032,6 +1173,7 @@ class JobManager:
                         color_match=color_match,
                         session_tone_targets=session_targets.get(str(img_path)),
                         output_stem_override=resolved_stem,
+                        protected_source_keys=batch_source_keys,
                     )
                     job.results[idx] = result
                     job.succeeded_images += 1

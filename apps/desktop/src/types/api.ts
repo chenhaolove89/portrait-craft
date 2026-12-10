@@ -1288,6 +1288,7 @@ export interface RuntimeAccelerationConfig {
   slot_overrides: Partial<Record<CapabilitySlot, string | null>>;
   idle_unload_seconds: number;
   download_mirror?: DownloadMirrorMode;
+  commercial_only?: boolean;
 }
 
 export interface AccelerationStatus {
@@ -1408,4 +1409,416 @@ export interface UpdateCheckResult {
   recommended_asset_size_bytes: number | null;
   checked_at: string;
   error: string | null;
+}
+
+export type PresetKind = "portrait" | "scene" | "combo" | "modifier";
+
+export type PresetScope =
+  | "portrait.skin"
+  | "portrait.wrinkle_detail"
+  | "portrait.makeup"
+  | "portrait.face_reshape"
+  | "portrait.body_reshape"
+  | "portrait.clothing"
+  | "scene.tone_color"
+  | "scene.hsl_grading"
+  | "scene.regions"
+  | "scene.lighting_backdrop"
+  | "scene.lut"
+  | "scene.detail_effects";
+
+export type PresetOriginSource =
+  | "native"
+  | "lightroom_xmp"
+  | "lightroom_lrtemplate"
+  | "lightroom_dng"
+  | "capture_one"
+  | "photoshop_acv"
+  | "davinci_lut"
+  | "davinci_drx"
+  | "hald_clut"
+  | "image_pair_infer"
+  | "screenshot_ocr"
+  | "legacy_v1"
+  | "community";
+
+export type SubjectRoleKey = "female" | "male" | "child" | "senior";
+
+export interface PresetAuthor {
+  name: string;
+  url?: string | null;
+  license?: string | null;
+}
+
+export interface PresetOrigin {
+  source: PresetOriginSource;
+  imported_at?: string | null;
+  fidelity_note?: string | null;
+  source_filename?: string | null;
+}
+
+export interface RoleProfileConfig {
+  auto_adapt: boolean;
+  multipliers: Partial<Record<SubjectRoleKey, number>>;
+  role_overrides: Partial<Record<SubjectRoleKey, Record<string, number | boolean | string>>>;
+}
+
+export interface PresetLutBundle {
+  asset_id: string;
+  name: string;
+  strength: number;
+  embedded_cube_relpath?: string | null;
+}
+
+export interface ComboRefs {
+  portrait_id?: string | null;
+  portrait_strength: number;
+  scene_id?: string | null;
+  scene_strength: number;
+}
+
+export interface PresetPartialColorGrading {
+  shadows?: Partial<ColorWheelSettings>;
+  midtones?: Partial<ColorWheelSettings>;
+  highlights?: Partial<ColorWheelSettings>;
+  blending?: number;
+  balance?: number;
+}
+
+export interface PresetPartialAdjustments {
+  color?: Partial<ColorAdjustments>;
+  color_grading?: PresetPartialColorGrading;
+  camera_calibration?: Partial<CameraCalibrationSettings>;
+  defringe?: Partial<DefringeSettings>;
+  subject?: Partial<ColorAdjustments>;
+  background?: Partial<ColorAdjustments>;
+  backdrop?: Partial<BackdropSettings>;
+  background_blur?: number;
+  background_blur_mode?: "gaussian_2d" | "depth_3d";
+  depth_focal_plane?: number;
+  depth_auto_focus?: boolean;
+  depth_aperture?: number;
+  clothing?: Partial<ColorAdjustments>;
+  lut?: LutSettings | null;
+  detail?: Partial<DetailAdjustments>;
+  relight?: Partial<RelightSettings>;
+  restore?: Partial<RestoreSettings>;
+  dehaze?: number;
+  vignette_amount?: number;
+  vignette_midpoint?: number;
+  vignette_feather?: number;
+  facial_details?: Partial<FacialDetailSettings>;
+}
+
+export interface PresetPayload {
+  strengths: Partial<RetouchStrengths>;
+  adjustments: PresetPartialAdjustments;
+  lut_bundle?: PresetLutBundle | null;
+}
+
+export interface PresetV2 {
+  schema: "portrait-craft.preset";
+  version: 2;
+  id: string;
+  kind: PresetKind;
+  name: string;
+  category: string;
+  tags: string[];
+  description: string;
+  builtin: boolean;
+  favorite: boolean;
+  swatch?: string | null;
+  author: PresetAuthor;
+  origin: PresetOrigin;
+  scopes: PresetScope[];
+  default_strength: number;
+  child_safe: boolean;
+  look?: "natural" | "vivid" | null;
+  role_profiles?: RoleProfileConfig | null;
+  payload: PresetPayload;
+  combo_refs?: ComboRefs | null;
+  thumbnail?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PresetV2ListResponse {
+  count: number;
+  library_root: string;
+  presets: PresetV2[];
+}
+
+export interface PresetV2CreatePayload {
+  id?: string | null;
+  kind: PresetKind;
+  name: string;
+  category?: string;
+  tags?: string[];
+  description?: string;
+  favorite?: boolean;
+  swatch?: string | null;
+  author?: PresetAuthor;
+  origin?: PresetOrigin;
+  scopes: PresetScope[];
+  default_strength?: number;
+  child_safe?: boolean;
+  look?: "natural" | "vivid" | null;
+  role_profiles?: RoleProfileConfig | null;
+  payload: PresetPayload;
+  combo_refs?: ComboRefs | null;
+  thumbnail?: string | null;
+}
+
+export interface PresetV2UpdatePayload {
+  name?: string;
+  category?: string;
+  tags?: string[];
+  description?: string;
+  favorite?: boolean;
+  scopes?: PresetScope[];
+  default_strength?: number;
+  child_safe?: boolean;
+  role_profiles?: RoleProfileConfig | null;
+  payload?: PresetPayload;
+  combo_refs?: ComboRefs | null;
+  thumbnail?: string | null;
+}
+
+export interface LegacyMigrationResponse {
+  migrated_count: number;
+  skipped_count: number;
+  errors: string[];
+  presets: PresetV2[];
+}
+
+export interface PresetPackImportResponse {
+  imported_count: number;
+  imported_luts: number;
+  errors: string[];
+  presets: PresetV2[];
+}
+
+export type ImportFieldStatus = "mapped" | "approximate" | "skipped";
+
+export interface ImportFieldDiagnostic {
+  source_key: string;
+  target_field?: string | null;
+  status: ImportFieldStatus;
+  note?: string | null;
+}
+
+export interface PresetImportReport {
+  filename: string;
+  detected_format: string;
+  preset_id?: string | null;
+  preset_name?: string | null;
+  kind?: PresetKind | null;
+  mapped_count: number;
+  approximate_count: number;
+  skipped_count: number;
+  mapped_fields: string[];
+  approximate_fields: string[];
+  skipped_fields: string[];
+  warnings: string[];
+  fidelity_summary: string;
+  lut_asset_id?: string | null;
+  diagnostics: ImportFieldDiagnostic[];
+}
+
+export interface PresetImportFileError {
+  filename: string;
+  error: string;
+}
+
+export interface PresetBatchImportResponse {
+  imported_count: number;
+  imported_luts: number;
+  failed_count: number;
+  presets: PresetV2[];
+  reports: PresetImportReport[];
+  errors: PresetImportFileError[];
+}
+
+export interface CommunityFeedEntry {
+  id: string;
+  name: string;
+  kind: PresetKind;
+  category: string;
+  tags: string[];
+  description: string;
+  author: PresetAuthor;
+  scopes: PresetScope[];
+  child_safe: boolean;
+  preview_image?: string | null;
+  swatch?: string | null;
+  share_code?: string | null;
+  preset_url?: string | null;
+  sha256?: string | null;
+  has_external_lut: boolean;
+  feed_id?: string | null;
+  feed_name?: string | null;
+  preview_preset?: PresetV2 | null;
+}
+
+export interface CommunityFeedSubscription {
+  id: string;
+  name: string;
+  url: string;
+  description: string;
+  official: boolean;
+  added_at: string;
+  last_synced_at?: string | null;
+}
+
+export interface CommunitySourceStatus {
+  id: string;
+  name: string;
+  url: string;
+  official: boolean;
+  status: "live" | "cached" | "offline" | "offline_fallback";
+  count: number;
+}
+
+export interface CommunityCatalogResponse {
+  count: number;
+  offline_degraded: boolean;
+  sources: CommunitySourceStatus[];
+  feeds: CommunityFeedSubscription[];
+  entries: CommunityFeedEntry[];
+}
+
+export interface CommunityInstallPreview {
+  source_type: "pc2" | "pc1" | "remote_url" | "feed_entry";
+  source_label: string;
+  source_url?: string | null;
+  has_external_lut: boolean;
+  warnings: string[];
+  preset: PresetV2CreatePayload;
+  share_code?: string | null;
+}
+
+export interface CommunityInstallResponse {
+  installed: boolean;
+  preset: PresetV2;
+  warnings: string[];
+  has_external_lut: boolean;
+}
+
+export interface CommunityPublishBundle {
+  preset_id?: string | null;
+  preset_name: string;
+  kind: PresetKind;
+  scopes: PresetScope[];
+  share_code: string;
+  code_length: number;
+  deep_link: string;
+  github_submit_url?: string;
+  sanitized: boolean;
+}
+
+export interface ActivePresetSlot {
+  presetId: string;
+  name: string;
+  kind: "portrait" | "scene";
+  scopes: PresetScope[];
+  strength: number;
+  enabled: boolean;
+  childSafe: boolean;
+  baseline: PresetPayload;
+  manualDelta: Record<string, number | boolean | string | number[] | VirtualLightSource | null>;
+  modified: boolean;
+}
+
+export interface PresetStackState {
+  portrait: ActivePresetSlot | null;
+  scene: ActivePresetSlot | null;
+}
+
+export interface LutDecompositionMetrics {
+  whitebox_delta_e: number;
+  whitebox_r2: number;
+  combined_delta_e: number;
+  combined_r2: number;
+  residual_energy: number;
+  mapped_summary: string[];
+}
+
+export interface HaldExtractResponse {
+  saved: boolean;
+  preset: PresetV2 | null;
+  draft_preset: PresetV2CreatePayload;
+  lut_asset_id: string | null;
+  detected_level: number;
+  marker_detected: boolean;
+  compression_noise: number;
+  warnings: string[];
+  decomposition: LutDecompositionMetrics | null;
+}
+
+export interface LutDecomposeResponse {
+  saved: boolean;
+  preset: PresetV2 | null;
+  draft_preset: PresetV2CreatePayload;
+  residual_lut_asset_id: string | null;
+  decomposition: LutDecompositionMetrics;
+}
+
+export type PairInferMode = "both" | "portrait" | "scene";
+
+export interface PairInferResponse {
+  saved: boolean;
+  face_detected_before: boolean;
+  face_detected_after: boolean;
+  portrait_preset: PresetV2 | null;
+  scene_preset: PresetV2 | null;
+  portrait_draft: PresetV2CreatePayload | null;
+  scene_draft: PresetV2CreatePayload | null;
+  metrics: Record<string, number | boolean | string | null>;
+  warnings: string[];
+}
+
+export type CommercialSoftwareProfile = "pixcake" | "meitu" | "xingtu" | "generic";
+
+export interface PanelMappedRow {
+  source_label: string;
+  source_value: number;
+  target_domain: string;
+  target_field: string;
+  target_label: string;
+  scope: PresetScope;
+  mapped_value: number;
+  child_safe_clamped: boolean;
+  note?: string | null;
+}
+
+export interface PanelParseResponse {
+  software: CommercialSoftwareProfile;
+  ocr_engine: string;
+  extracted_text: string;
+  mapped_rows: PanelMappedRow[];
+  unmatched_items: Array<{ label: string; value: number; reason?: string }>;
+  detected_slider_bars: number;
+  warnings: string[];
+  draft_preset: PresetV2CreatePayload | null;
+  saved: boolean;
+  preset: PresetV2 | null;
+}
+
+export interface CommercialParamRule {
+  aliases: string[];
+  target_domain: string;
+  target_field: string;
+  target_label: string;
+  scope: PresetScope;
+  src_range: [number, number];
+  dst_range: [number, number];
+  gamma: number;
+  note?: string;
+}
+
+export interface CommercialParamMap {
+  schema: string;
+  version: string;
+  description: string;
+  rules: CommercialParamRule[];
 }

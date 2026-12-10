@@ -613,11 +613,13 @@ export function CenterViewport({
         disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
         hasSemanticMask: Boolean(semanticMaskSrc),
         hasLocalMask: Boolean(activeLocalMaskSrc),
+        hasBeforeImage: Boolean(baseBeforeSrc),
         localMaskLayerId: activeLocalMaskLayerId,
       }),
     [
       activeLocalMaskLayerId,
       activeLocalMaskSrc,
+      baseBeforeSrc,
       cropActive,
       freqSepState?.soloView,
       recipe,
@@ -784,6 +786,7 @@ export function CenterViewport({
         {kind === "after" && baseSrc && (
           <WebglDarkroomCanvas
             baseSrc={baseSrc}
+            beforeSrc={baseBeforeSrc}
             semanticMaskSrc={semanticMaskSrc}
             localMaskSrc={activeLocalMaskSrc}
             delta={gpuDelta}
@@ -804,6 +807,7 @@ export function CenterViewport({
             {kind === "after" && (
               <WebglDarkroomCanvas
                 baseSrc={roiSrc}
+                beforeSrc={editPreview?.before ?? null}
                 semanticMaskSrc={semanticMaskSrc}
                 localMaskSrc={activeLocalMaskSrc}
                 delta={gpuDelta}

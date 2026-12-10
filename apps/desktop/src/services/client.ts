@@ -4,6 +4,13 @@ import type {
   AutoPilotResponse,
   BatchJobStatus,
   ColorMatchSettings,
+  CommunityCatalogResponse,
+  CommunityFeedSubscription,
+  CommunityInstallPreview,
+  CommunityInstallResponse,
+  CommunityPublishBundle,
+  CommercialParamMap,
+  CommercialSoftwareProfile,
   ComputeMode,
   CullAnalyzeJobStatus,
   CullAnalyzeReport,
@@ -16,6 +23,7 @@ import type {
   ExportColorMatchLutResponse,
   FolderInspection,
   FreqSepSoloView,
+  HaldExtractResponse,
   HealthReport,
   IdPhotoAutoFrameResult,
   IdPhotoExportFormat,
@@ -23,10 +31,22 @@ import type {
   IdPhotoSpecsCatalog,
   LensProfileMatch,
   LutAsset,
+  LutDecomposeResponse,
+  PairInferMode,
+  PairInferResponse,
+  PanelParseResponse,
   PhotoCullAnalysis,
   PhotoExifSummary,
+  PresetBatchImportResponse,
   PresetConfig,
+  PresetKind,
+  PresetPackImportResponse,
   PresetThumbnailsResponse,
+  PresetV2,
+  PresetV2CreatePayload,
+  PresetV2ListResponse,
+  PresetV2UpdatePayload,
+  LegacyMigrationResponse,
   PreviewCropRect,
   PreviewPrefetchResponse,
   SessionFaceIdentity,
@@ -114,6 +134,15 @@ function toWsBaseUrl(httpBase: string): string {
   return httpBase;
 }
 
+export class ApiHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = status;
+  }
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
@@ -153,7 +182,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-JSON body
     }
-    throw new Error(detail);
+    throw new ApiHttpError(response.status, detail);
   }
   return (await response.json()) as T;
 }
@@ -776,6 +805,7 @@ export function updateAccelerationConfig(payload: {
   slot_overrides?: Partial<Record<CapabilitySlot, string | null>>;
   clear_slot_overrides?: boolean;
   download_mirror?: DownloadMirrorMode;
+  commercial_only?: boolean;
 }): Promise<AccelerationStatus> {
   return requestJson<AccelerationStatus>("/api/system/acceleration", {
     method: "POST",
@@ -813,10 +843,16 @@ export function downloadAIModel(modelId: string, force = false): Promise<Downloa
   });
 }
 
-export function installRecommendedPack(tier?: HardwareTier): Promise<{ tasks: DownloadProgress[] }> {
+export function installRecommendedPack(
+  tier?: HardwareTier,
+  commercialOnly?: boolean,
+): Promise<{ tasks: DownloadProgress[] }> {
+  const body: Record<string, unknown> = {};
+  if (tier) body.tier = tier;
+  if (commercialOnly !== undefined) body.commercial_only = commercialOnly;
   return requestJson<{ tasks: DownloadProgress[] }>("/api/models/install-recommended", {
     method: "POST",
-    body: JSON.stringify(tier ? { tier } : {}),
+    body: JSON.stringify(body),
   });
 }
 
@@ -929,4 +965,333 @@ export function exportSocialCard(payload: {
       preview_max_edge: payload.preview_max_edge ?? 1200,
     }),
   });
+}
+
+export function fetchPresetsV2(params?: {
+  kind?: PresetKind;
+  category?: string;
+  source?: string;
+  tag?: string;
+  include_builtin?: boolean;
+}): Promise<PresetV2ListResponse> {
+  const search = new URLSearchParams();
+  if (params?.kind) search.set("kind", params.kind);
+  if (params?.category) search.set("category", params.category);
+  if (params?.source) search.set("source", params.source);
+  if (params?.tag) search.set("tag", params.tag);
+  if (params?.include_builtin !== undefined) {
+    search.set("include_builtin", String(params.include_builtin));
+  }
+  const qs = search.toString();
+  return requestJson<PresetV2ListResponse>(`/api/presets/v2${qs ? `?${qs}` : ""}`);
+}
+
+export function createPresetV2(payload: PresetV2CreatePayload): Promise<PresetV2> {
+  return requestJson<PresetV2>("/api/presets/v2", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePresetV2(presetId: string, payload: PresetV2UpdatePayload): Promise<PresetV2> {
+  const encoded = presetId.split("/").map(encodeURIComponent).join("/");
+  return requestJson<PresetV2>(`/api/presets/v2/${encoded}`, {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deletePresetV2(presetId: string): Promise<{ deleted: boolean; id: string }> {
+  const encoded = presetId.split("/").map(encodeURIComponent).join("/");
+  return requestJson<{ deleted: boolean; id: string }>(`/api/presets/v2/${encoded}`, {
+    method: "DELETE",
+  });
+}
+
+export function rescanPresetsV2(): Promise<PresetV2ListResponse> {
+  return requestJson<PresetV2ListResponse>("/api/presets/v2/rescan", {
+    method: "POST",
+  });
+}
+
+export function migrateLegacyPresetsV2(entries: Array<{
+  id?: string;
+  name: string;
+  category?: string;
+  favorite?: boolean;
+  thumbnail?: string;
+  created_at?: string;
+  updated_at?: string;
+  recipe: unknown;
+}>): Promise<LegacyMigrationResponse> {
+  return requestJson<LegacyMigrationResponse>("/api/presets/v2/migrate-legacy", {
+    method: "POST",
+    body: JSON.stringify({ entries }),
+  });
+}
+
+export async function exportPresetPackV2(
+  presetIds: string[],
+  packName = "portrait-craft-pack",
+): Promise<Blob> {
+  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/export-pack`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ preset_ids: presetIds, pack_name: packName }),
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new Error(text || `导出预设包失败 (${response.status})`);
+  }
+  return response.blob();
+}
+
+export async function importPresetPackV2(zipData: ArrayBuffer | Blob): Promise<PresetPackImportResponse> {
+  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import-pack`, {
+    method: "POST",
+    headers: { "Content-Type": "application/zip" },
+    body: zipData,
+  });
+  if (!response.ok) {
+    const text = await response.text().catch(() => "");
+    throw new ApiHttpError(response.status, text || `导入预设包失败 (${response.status})`);
+  }
+  return response.json() as Promise<PresetPackImportResponse>;
+}
+
+export async function importCommercialPresetsV2(files: File[]): Promise<PresetBatchImportResponse> {
+  const form = new FormData();
+  for (const file of files) {
+    const relativeName =
+      ((file as File & { webkitRelativePath?: string }).webkitRelativePath || "").trim() || file.name;
+    form.append("files", file, relativeName);
+  }
+  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    let detail = `导入商业预设失败 (HTTP ${response.status})`;
+    try {
+      const payload = (await response.json()) as { detail?: string };
+      if (typeof payload.detail === "string" && payload.detail) {
+        detail = payload.detail;
+      }
+    } catch {
+      const text = await response.text().catch(() => "");
+      if (text) detail = text;
+    }
+    throw new ApiHttpError(response.status, detail);
+  }
+  return response.json() as Promise<PresetBatchImportResponse>;
+}
+
+export function fetchSupportedImportFormats(): Promise<{
+  extensions: string[];
+  max_batch_files: number;
+  ecosystems: Array<{ id: string; label: string; extensions: string[] }>;
+}> {
+  return requestJson("/api/presets/v2/import/formats");
+}
+
+export function encodePresetShareCodeV2(payload: {
+  preset_id?: string;
+  preset?: PresetV2CreatePayload;
+}): Promise<CommunityPublishBundle> {
+  return requestJson<CommunityPublishBundle>("/api/presets/v2/share-code/encode", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function previewCommunityInstallV2(payload: {
+  code?: string;
+  url?: string;
+  deep_link?: string;
+  expected_sha256?: string;
+}): Promise<CommunityInstallPreview> {
+  return requestJson<CommunityInstallPreview>("/api/presets/v2/share-code/decode", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function confirmCommunityInstallV2(payload: {
+  code?: string;
+  url?: string;
+  deep_link?: string;
+  expected_sha256?: string;
+}): Promise<CommunityInstallResponse> {
+  return requestJson<CommunityInstallResponse>("/api/presets/v2/community/install", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchCommunityCatalogV2(refresh = false): Promise<CommunityCatalogResponse> {
+  return requestJson<CommunityCatalogResponse>(
+    `/api/presets/v2/community/catalog${refresh ? "?refresh=true" : ""}`,
+  );
+}
+
+export function listCommunityFeedsV2(): Promise<{ count: number; feeds: CommunityFeedSubscription[] }> {
+  return requestJson("/api/presets/v2/community/feeds");
+}
+
+export function subscribeCommunityFeedV2(
+  url: string,
+  name?: string,
+): Promise<{ feed: CommunityFeedSubscription; entries_count: number }> {
+  return requestJson("/api/presets/v2/community/feeds", {
+    method: "POST",
+    body: JSON.stringify({ url, ...(name ? { name } : {}) }),
+  });
+}
+
+export function unsubscribeCommunityFeedV2(feedId: string): Promise<{ deleted: boolean; id: string }> {
+  return requestJson(`/api/presets/v2/community/feeds/${encodeURIComponent(feedId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchPresetV2Thumbnails(
+  inputPath: string,
+  presetIds: string[],
+  maxEdge = 160,
+): Promise<PresetThumbnailsResponse> {
+  return requestJson<PresetThumbnailsResponse>("/api/presets/v2/thumbnails", {
+    method: "POST",
+    body: JSON.stringify({
+      input_path: inputPath,
+      preset_ids: presetIds,
+      max_edge: maxEdge,
+    }),
+  });
+}
+
+async function throwFormApiError(response: Response, fallbackPrefix: string): Promise<never> {
+  let detail = `${fallbackPrefix} (HTTP ${response.status})`;
+  try {
+    const payload = (await response.json()) as { detail?: string };
+    if (typeof payload.detail === "string" && payload.detail) {
+      detail = payload.detail;
+    }
+  } catch {
+    const text = await response.text().catch(() => "");
+    if (text) detail = text;
+  }
+  throw new ApiHttpError(response.status, detail);
+}
+
+export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string {
+  return `${getApiBaseUrl()}/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`;
+}
+
+export async function downloadHaldClutBlob(level: 6 | 8 = 6, markers = true): Promise<Blob> {
+  const response = await fetch(getHaldClutDownloadUrl(level, markers));
+  if (!response.ok) {
+    await throwFormApiError(response, "生成标准色卡失败");
+  }
+  return response.blob();
+}
+
+export async function extractHaldClutPreset(params: {
+  file: File;
+  name?: string;
+  targetSize?: number;
+  decomposeWhitebox?: boolean;
+  keepResidualLut?: boolean;
+  save?: boolean;
+}): Promise<HaldExtractResponse> {
+  const form = new FormData();
+  form.append("file", params.file, params.file.name || "graded-hald.png");
+  if (params.name?.trim()) form.append("name", params.name.trim());
+  form.append("target_size", String(params.targetSize ?? 33));
+  form.append("decompose_whitebox", String(params.decomposeWhitebox ?? true));
+  form.append("keep_residual_lut", String(params.keepResidualLut ?? true));
+  form.append("save", String(params.save ?? true));
+
+  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/hald-clut/extract`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    await throwFormApiError(response, "色卡提取与白盒拆解失败");
+  }
+  return response.json() as Promise<HaldExtractResponse>;
+}
+
+export function decomposeLutAsset(params: {
+  assetId: string;
+  name?: string;
+  keepResidualLut?: boolean;
+  save?: boolean;
+}): Promise<LutDecomposeResponse> {
+  return requestJson<LutDecomposeResponse>("/api/presets/v2/migration/decompose-lut", {
+    method: "POST",
+    body: JSON.stringify({
+      asset_id: params.assetId,
+      ...(params.name?.trim() ? { name: params.name.trim() } : {}),
+      keep_residual_lut: params.keepResidualLut ?? true,
+      save: params.save ?? true,
+    }),
+  });
+}
+
+export async function inferPresetsFromImagePair(params: {
+  before: File;
+  after: File;
+  mode?: PairInferMode;
+  childSafe?: boolean;
+  namePrefix?: string;
+  save?: boolean;
+}): Promise<PairInferResponse> {
+  const form = new FormData();
+  form.append("before", params.before, params.before.name || "before.jpg");
+  form.append("after", params.after, params.after.name || "after.jpg");
+  form.append("mode", params.mode ?? "both");
+  form.append("child_safe", String(params.childSafe ?? false));
+  if (params.namePrefix?.trim()) form.append("name_prefix", params.namePrefix.trim());
+  form.append("save", String(params.save ?? false));
+
+  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/pair-infer`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    await throwFormApiError(response, "双图样片反推失败");
+  }
+  return response.json() as Promise<PairInferResponse>;
+}
+
+export async function parseCommercialPanel(params: {
+  screenshot?: File | null;
+  recipeText?: string;
+  software?: CommercialSoftwareProfile;
+  childSafe?: boolean;
+  presetName?: string;
+  save?: boolean;
+}): Promise<PanelParseResponse> {
+  const form = new FormData();
+  if (params.screenshot) {
+    form.append("screenshot", params.screenshot, params.screenshot.name || "panel.png");
+  }
+  form.append("recipe_text", params.recipeText ?? "");
+  form.append("software", params.software ?? "pixcake");
+  form.append("child_safe", String(params.childSafe ?? false));
+  if (params.presetName?.trim()) form.append("preset_name", params.presetName.trim());
+  form.append("save", String(params.save ?? false));
+
+  const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/panel-parse`, {
+    method: "POST",
+    body: form,
+  });
+  if (!response.ok) {
+    await throwFormApiError(response, "商业软件参数映射解析失败");
+  }
+  return response.json() as Promise<PanelParseResponse>;
+}
+
+export function fetchCommercialParamMap(): Promise<CommercialParamMap> {
+  return requestJson<CommercialParamMap>("/api/presets/v2/migration/param-map");
 }

@@ -1,0 +1,448 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  fetchPresetsV2,
+  fetchPresetThumbnails,
+  fetchPresetV2Thumbnails,
+  migrateLegacyPresetsV2,
+} from "./client";
+import { FALLBACK_PRESETS_V2 } from "./fallbackPresetsV2";
+import {
+  applyPresetV2ToRecipe,
+  clearPresetSlot,
+  reconcileManualEdit,
+  resetPresetSlotToBaseline,
+  setPresetSlotStrength,
+  togglePresetSlotEnabled,
+} from "./presetStack";
+import { loadRecipes } from "./recipes";
+import { useDeepLinkInstall } from "./useDeepLinkInstall";
+import type {
+  HealthReport,
+  PresetKind,
+  PresetStackState,
+  PresetV2,
+  WorkbenchRecipe,
+} from "../types/api";
+
+interface UsePresetV2StackOptions {
+  recipe: WorkbenchRecipe;
+  activeStack: PresetStackState;
+  committedRecipe?: WorkbenchRecipe;
+  committedStack?: PresetStackState;
+  isTrialActive?: boolean;
+  onSetTrialPreview?: (recipe: WorkbenchRecipe, stack: PresetStackState, label?: string) => void;
+  onClearTrialPreview?: () => void;
+  onCancelPrefetch: () => void;
+  onCommitRecipe: (
+    recipe: WorkbenchRecipe,
+    label: string,
+    coalesce?: boolean,
+    nextStack?: PresetStackState,
+  ) => void;
+  onNotice: (message: string) => void;
+}
+
+export function usePresetV2Stack({
+  recipe,
+  activeStack,
+  committedRecipe,
+  committedStack,
+  isTrialActive = false,
+  onSetTrialPreview,
+  onClearTrialPreview,
+  onCancelPrefetch,
+  onCommitRecipe,
+  onNotice,
+}: UsePresetV2StackOptions) {
+  const [presetsV2, setPresetsV2] = useState<PresetV2[]>(FALLBACK_PRESETS_V2);
+  const [libraryRoot, setLibraryRoot] = useState<string>("");
+  const [activeTab, setActiveTab] = useState<PresetKind>("portrait");
+  const [trialEntryId, setTrialEntryId] = useState<string | null>(null);
+  const [trialEntryName, setTrialEntryName] = useState<string>("");
+  const legacyMigrationRanRef = useRef(false);
+
+  const effectiveTrialId = isTrialActive ? trialEntryId : null;
+
+  const presetsById = useMemo(
+    () => new Map(presetsV2.map((item) => [item.id, item])),
+    [presetsV2],
+  );
+
+  const activeSlotSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (activeStack.portrait) {
+      parts.push(`${activeStack.portrait.name}${activeStack.portrait.modified ? "·微调" : ""}`);
+    }
+    if (activeStack.scene) {
+      parts.push(`${activeStack.scene.name}${activeStack.scene.modified ? "·微调" : ""}`);
+    }
+    return parts.join(" + ");
+  }, [activeStack]);
+
+  const hydratePresetsV2 = useCallback(() => {
+    void fetchPresetsV2()
+      .then(async (res) => {
+        setPresetsV2(res.presets);
+        setLibraryRoot(res.library_root);
+        if (!legacyMigrationRanRef.current) {
+          legacyMigrationRanRef.current = true;
+          try {
+            const migratedKey = "portrait-craft.recipes.v1.migrated";
+            if (!localStorage.getItem(migratedKey)) {
+              const legacySaved = loadRecipes();
+              if (legacySaved.length > 0) {
+                const migration = await migrateLegacyPresetsV2(legacySaved);
+                localStorage.setItem(migratedKey, new Date().toISOString());
+                if (migration.migrated_count > 0) {
+                  const refreshed = await fetchPresetsV2();
+                  setPresetsV2(refreshed.presets);
+                  setLibraryRoot(refreshed.library_root);
+                  onNotice(`已自动将 ${migration.migrated_count} 个旧版预设无感迁移至本地开放预设库。`);
+                }
+              } else {
+                localStorage.setItem(migratedKey, new Date().toISOString());
+              }
+            }
+          } catch {
+            // Keep legacy localStorage untouched when offline or migration fails
+          }
+        }
+      })
+      .catch(() => {
+        // Retain offline fallback matrix
+      });
+  }, [onNotice]);
+
+  const computeReconciledStack = useCallback(
+    (prevRecipe: WorkbenchRecipe, nextRecipe: WorkbenchRecipe): PresetStackState => {
+      return reconcileManualEdit(prevRecipe, nextRecipe, activeStack);
+    },
+    [activeStack],
+  );
+
+  const applyPresetV2 = useCallback(
+    (preset: PresetV2) => {
+      onCancelPrefetch();
+      const { recipe: nextRecipe, stack: nextStack, label } = applyPresetV2ToRecipe(
+        recipe,
+        activeStack,
+        preset,
+        presetsById,
+      );
+      onCommitRecipe(nextRecipe, label, false, nextStack);
+    },
+    [activeStack, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
+  );
+
+  const setSlotStrength = useCallback(
+    (slotKind: "portrait" | "scene", strength: number) => {
+      onCancelPrefetch();
+      const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
+        recipe,
+        activeStack,
+        slotKind,
+        strength,
+      );
+      // Use a stable label so continuous range dragging coalesces cleanly into one undo entry.
+      onCommitRecipe(
+        nextRecipe,
+        slotKind === "portrait" ? "人物预设强度" : "场景色彩强度",
+        true,
+        nextStack,
+      );
+    },
+    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+  );
+
+  const toggleSlotEnabled = useCallback(
+    (slotKind: "portrait" | "scene", enabled: boolean) => {
+      onCancelPrefetch();
+      const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
+        recipe,
+        activeStack,
+        slotKind,
+        enabled,
+      );
+      onCommitRecipe(
+        nextRecipe,
+        `${enabled ? "启用" : "关闭"}${slotKind === "portrait" ? "人物预设" : "场景色彩"}`,
+        false,
+        nextStack,
+      );
+    },
+    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+  );
+
+  const resetSlot = useCallback(
+    (slotKind: "portrait" | "scene") => {
+      onCancelPrefetch();
+      const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
+        recipe,
+        activeStack,
+        slotKind,
+      );
+      onCommitRecipe(
+        nextRecipe,
+        `复位${slotKind === "portrait" ? "人物预设" : "场景色彩"}至基准`,
+        false,
+        nextStack,
+      );
+    },
+    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+  );
+
+  const resetAllActiveSlots = useCallback((): boolean => {
+    if (!activeStack.portrait && !activeStack.scene) return false;
+    onCancelPrefetch();
+    let nextRecipe = recipe;
+    let nextStack = activeStack;
+    if (nextStack.portrait) {
+      const res = resetPresetSlotToBaseline(nextRecipe, nextStack, "portrait");
+      nextRecipe = res.recipe;
+      nextStack = res.stack;
+    }
+    if (nextStack.scene) {
+      const res = resetPresetSlotToBaseline(nextRecipe, nextStack, "scene");
+      nextRecipe = res.recipe;
+      nextStack = res.stack;
+    }
+    onCommitRecipe(nextRecipe, "复位叠加预设至基准", false, nextStack);
+    return true;
+  }, [activeStack, onCancelPrefetch, onCommitRecipe, recipe]);
+
+  const clearSlot = useCallback(
+    (slotKind: "portrait" | "scene") => {
+      onCancelPrefetch();
+      const { recipe: nextRecipe, stack: nextStack } = clearPresetSlot(
+        recipe,
+        activeStack,
+        slotKind,
+      );
+      onCommitRecipe(
+        nextRecipe,
+        `清空${slotKind === "portrait" ? "人物预设" : "场景色彩"}槽位`,
+        false,
+        nextStack,
+      );
+    },
+    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+  );
+
+  const updatePresetsV2 = useCallback((next: PresetV2[], root?: string) => {
+    setPresetsV2(next);
+    if (root) setLibraryRoot(root);
+  }, []);
+
+  const startCommunityTrial = useCallback(
+    (entryId: string, trialPreset: PresetV2) => {
+      onCancelPrefetch();
+      const baseRecipe = committedRecipe ?? recipe;
+      const baseStack = committedStack ?? activeStack;
+      const tempLookup = new Map(presetsById);
+      tempLookup.set(trialPreset.id, trialPreset);
+      const { recipe: nextRecipe, stack: nextStack } = applyPresetV2ToRecipe(
+        baseRecipe,
+        baseStack,
+        trialPreset,
+        tempLookup,
+      );
+      setTrialEntryId(entryId);
+      setTrialEntryName(trialPreset.name);
+      onSetTrialPreview?.(nextRecipe, nextStack, `试看：${trialPreset.name}`);
+    },
+    [activeStack, committedRecipe, committedStack, onCancelPrefetch, onSetTrialPreview, presetsById, recipe],
+  );
+
+  const cancelCommunityTrial = useCallback(() => {
+    setTrialEntryId(null);
+    setTrialEntryName("");
+    onClearTrialPreview?.();
+  }, [onClearTrialPreview]);
+
+  const installAndApplyCommunityPreset = useCallback(
+    (installed: PresetV2) => {
+      setTrialEntryId(null);
+      setTrialEntryName("");
+      onClearTrialPreview?.();
+      setPresetsV2((prev) => {
+        const merged = new Map(prev.map((item) => [item.id, item]));
+        merged.set(installed.id, installed);
+        return [...merged.values()];
+      });
+      setActiveTab(installed.kind);
+      const baseRecipe = committedRecipe ?? recipe;
+      const baseStack = committedStack ?? activeStack;
+      const tempLookup = new Map(presetsById);
+      tempLookup.set(installed.id, installed);
+      const { recipe: nextRecipe, stack: nextStack, label } = applyPresetV2ToRecipe(
+        baseRecipe,
+        baseStack,
+        installed,
+        tempLookup,
+      );
+      onCommitRecipe(nextRecipe, label, false, nextStack);
+    },
+    [activeStack, committedRecipe, committedStack, onClearTrialPreview, onCommitRecipe, presetsById, recipe],
+  );
+
+  const deepLink = useDeepLinkInstall({
+    onInstalled: installAndApplyCommunityPreset,
+    onNotice,
+  });
+
+  const community = useMemo(
+    () => ({
+      activeTrialId: effectiveTrialId,
+      activeTrialName: effectiveTrialId ? trialEntryName : "",
+      onStartTrial: startCommunityTrial,
+      onCancelTrial: cancelCommunityTrial,
+      onInstalledPreset: installAndApplyCommunityPreset,
+      onOpenInstallPreview: deepLink.openInstallPreview,
+    }),
+    [
+      cancelCommunityTrial,
+      deepLink.openInstallPreview,
+      effectiveTrialId,
+      installAndApplyCommunityPreset,
+      startCommunityTrial,
+      trialEntryName,
+    ],
+  );
+
+  return {
+    presetsV2,
+    libraryRoot,
+    activeStack,
+    activeSlotSummary,
+    activeTab,
+    setActiveTab,
+    hydratePresetsV2,
+    computeReconciledStack,
+    applyPresetV2,
+    setSlotStrength,
+    toggleSlotEnabled,
+    resetSlot,
+    resetAllActiveSlots,
+    clearSlot,
+    updatePresetsV2,
+    community,
+    deepLink,
+  };
+}
+
+export function usePresetV2Thumbnails({
+  mode,
+  previewSource,
+  health,
+  healthError,
+  previewCurrent,
+  previewBusy,
+  presetsV2,
+  activeTab,
+}: {
+  mode: string;
+  previewSource: string;
+  health: HealthReport | null;
+  healthError: string | null;
+  previewCurrent: boolean;
+  previewBusy: boolean;
+  presetsV2: PresetV2[];
+  activeTab: PresetKind;
+}): {
+  classicThumbs?: Record<string, string>;
+  classicLoading: boolean;
+  v2Thumbs?: Record<string, string>;
+} {
+  const [classicByPath, setClassicByPath] = useState<Record<string, Record<string, string>>>({});
+  const [classicLoading, setClassicLoading] = useState(false);
+  const classicAbortRef = useRef<AbortController | null>(null);
+  const [thumbsByPath, setThumbsByPath] = useState<Record<string, Record<string, string>>>({});
+  const attemptedKeysRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (mode !== "edit" || !health || healthError || !previewSource) {
+      classicAbortRef.current?.abort();
+      setClassicLoading(false);
+      return;
+    }
+    if (classicByPath[previewSource]) {
+      setClassicLoading(false);
+      return;
+    }
+    if (!previewCurrent || previewBusy) return;
+
+    classicAbortRef.current?.abort();
+    const controller = new AbortController();
+    classicAbortRef.current = controller;
+    setClassicLoading(true);
+    const targetPath = previewSource;
+    const timer = window.setTimeout(() => {
+      void fetchPresetThumbnails(targetPath, { maxEdge: 180, signal: controller.signal })
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setClassicByPath((prev) => {
+            const entries = Object.entries(prev).slice(-15);
+            return { ...Object.fromEntries(entries), [targetPath]: res.thumbnails };
+          });
+        })
+        .catch(() => {
+          // Fallback gradient swatches stay displayed if thumbnail generation fails or aborts.
+        })
+        .finally(() => {
+          if (classicAbortRef.current === controller) {
+            classicAbortRef.current = null;
+            setClassicLoading(false);
+          }
+        });
+    }, 60);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [classicByPath, health, healthError, mode, previewBusy, previewCurrent, previewSource]);
+
+  useEffect(() => {
+    if (mode !== "edit" || !previewSource || !health || healthError) return;
+    if (!previewCurrent || previewBusy) return;
+    const existing = thumbsByPath[previewSource] ?? {};
+    const targetIds = presetsV2
+      .filter((item) => {
+        if (item.kind !== activeTab || existing[item.id] || item.thumbnail) return false;
+        return !attemptedKeysRef.current.has(`${previewSource}::${item.id}@${item.updated_at}`);
+      })
+      .map((item) => item.id)
+      .slice(0, 16);
+    if (!targetIds.length) return;
+    let cancelled = false;
+    const targetPath = previewSource;
+    const targetStamp = new Map(presetsV2.map((p) => [p.id, p.updated_at]));
+    const timer = window.setTimeout(() => {
+      if (attemptedKeysRef.current.size > 1024) attemptedKeysRef.current.clear();
+      for (const id of targetIds) {
+        attemptedKeysRef.current.add(`${targetPath}::${id}@${targetStamp.get(id) ?? ""}`);
+      }
+      void fetchPresetV2Thumbnails(targetPath, targetIds, 160)
+        .then((res) => {
+          if (cancelled) return;
+          setThumbsByPath((prev) => {
+            const merged = { ...(prev[targetPath] ?? {}), ...res.thumbnails };
+            const entries = Object.entries(prev).slice(-12);
+            return { ...Object.fromEntries(entries), [targetPath]: merged };
+          });
+        })
+        .catch(() => {
+          // Keep curated gradient swatches if thumbnail generation fails
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeTab, health, healthError, mode, presetsV2, previewBusy, previewCurrent, previewSource, thumbsByPath]);
+
+  return {
+    classicThumbs: classicByPath[previewSource],
+    classicLoading,
+    v2Thumbs: thumbsByPath[previewSource],
+  };
+}

@@ -161,12 +161,24 @@ export interface HomeRigNodeInfo {
   mobile_inbox_dir: string;
 }
 
-export type HomeRigTransportMode = "p2p_hole_punch" | "direct_http";
+export type HomeRigTransportMode =
+  | "lan_direct"
+  | "system_tailscale"
+  | "embedded_tsnet"
+  | "p2p_hole_punch"
+  | "direct_http";
 
 export type P2pRouteMode =
   | "p2p_direct"
   | "encrypted_relay"
   | "negotiating"
+  | "disconnected";
+
+export type TsnetRouteMode =
+  | "tailscale_p2p"
+  | "tailscale_derp"
+  | "negotiating"
+  | "needs_login"
   | "disconnected";
 
 export interface P2pPairingPayload {
@@ -176,6 +188,49 @@ export interface P2pPairingPayload {
   relayUrl?: string;
   directAddrs?: string[];
   host?: string;
+}
+
+export interface UnifiedTailscaleTarget {
+  hostname: string;
+  dnsName?: string;
+  ips: string[];
+  port: number;
+  controlUrl?: string | null;
+  embeddedTsnet: boolean;
+}
+
+export interface UnifiedIrohTarget {
+  endpointId: string;
+  relayUrl?: string;
+  directAddrs?: string[];
+}
+
+export interface UnifiedPairingPayloadV3 {
+  v: 3;
+  host?: string;
+  token: string;
+  lanUrls: string[];
+  tailscale?: UnifiedTailscaleTarget;
+  iroh?: UnifiedIrohTarget;
+}
+
+export interface TsnetClientStatus {
+  available: boolean;
+  active: boolean;
+  backendState: string;
+  needsLogin: boolean;
+  authUrl?: string | null;
+  localProxyUrl?: string | null;
+  targetAddr?: string | null;
+  hostname?: string | null;
+  dnsName?: string | null;
+  tailscaleIps: string[];
+  controlUrl?: string | null;
+  routeMode: TsnetRouteMode;
+  derpRegion?: string | null;
+  remoteAddr?: string | null;
+  rttMs?: number | null;
+  lastError?: string | null;
 }
 
 export interface P2pTunnelStatus {
@@ -201,6 +256,13 @@ export interface HomeRigConnection {
   p2pRouteMode?: P2pRouteMode | null;
   p2pRemoteAddr?: string | null;
   p2pRelayUrl?: string | null;
+  tsnetRouteMode?: TsnetRouteMode | null;
+  tsnetDerpRegion?: string | null;
+  tsnetRemoteAddr?: string | null;
+  tsnetControlUrl?: string | null;
+  tsnetNeedsLogin?: boolean;
+  tsnetAuthUrl?: string | null;
+  unifiedTicket?: UnifiedPairingPayloadV3 | null;
 }
 
 export interface PairingPayload {
@@ -295,6 +357,8 @@ export interface MobilePhotoSource {
   faceRegions?: PreviewFaceBox[];
   /** Whether the full raw file has been uploaded (vs lightweight smart preview). */
   uploadedFullRaw?: boolean;
+  /** Whether the full original File/Blob is safely persisted in local IndexedDB storage. */
+  hasPersistedOriginal?: boolean;
   sizeBytes?: number;
   isRaw?: boolean;
   rawExif?: RawExifSummary | null;
@@ -318,6 +382,7 @@ export interface MobileProjectPhotoRecord {
   rawExif?: RawExifSummary | null;
   remotePath?: string | null;
   persistedPreviewDataUrl?: string | null;
+  hasPersistedOriginal?: boolean;
   recipe: MobileColorRecipe;
   strengths: MobilePortraitStrengths;
   reshape?: MobileReshapeStrengths;
