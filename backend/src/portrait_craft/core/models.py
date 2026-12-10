@@ -740,6 +740,7 @@ class ImageTaskResult(BaseModel):
 
     source_path: str
     status: Literal["pending", "running", "succeeded", "failed"] = "pending"
+    planned_output_stem: str | None = None
     output_export_path: str | None = None
     output_psd_path: str | None = None
     output_proof_path: str | None = None

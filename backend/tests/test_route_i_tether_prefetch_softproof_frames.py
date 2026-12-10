@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -346,6 +347,35 @@ async def test_neighbor_prefetch_caches_and_yields_to_foreground(tmp_path: Path)
     preempted = await pipeline.prefetch_preview(p2)
     assert preempted["cancelled"] is True
     assert preempted["warmed"] is False
+
+
+async def test_concurrent_previews_share_one_decode_per_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "frame.jpg"
+    _make_sample_jpeg_with_exif(source)
+    pipeline = create_container(read_roots=[tmp_path]).pipeline
+    loader = AsyncMock(wraps=pipeline._load_source_working_srgb)
+    monkeypatch.setattr(pipeline, "_load_source_working_srgb", loader)
+    for get_entry in (pipeline._get_or_build_preview_entry, pipeline._get_or_build_fullres_entry):
+        loader.reset_mock()
+        entries = await asyncio.gather(*(get_entry(source) for _ in range(4)))
+        assert loader.await_count == 1
+        assert all(entry is entries[0] for entry in entries)
+
+
+async def test_disk_thumbnail_hits_respect_memory_cache_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipeline = create_container(read_roots=[tmp_path]).pipeline
+    thumb = Image.new("RGB", (64, 48))
+    monkeypatch.setattr(pipeline._disk_thumb_cache, "get", lambda *args: thumb)
+    for index in range(132):
+        source = tmp_path / f"frame-{index}.jpg"
+        source.touch()
+        assert await pipeline.source_preview(source, max_edge=64) is thumb
+    assert len(pipeline._source_thumb_cache) == 128
+    assert next(iter(pipeline._source_thumb_cache))[0] == str(tmp_path / "frame-4.jpg")
 
 
 def test_api_prefetch_and_social_card_routes(tmp_path: Path) -> None:

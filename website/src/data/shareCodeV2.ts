@@ -33,13 +33,19 @@ export interface Pc2PresetData {
   category: string;
   description: string;
   tags: string[];
-  author: { name: string; url?: string; license?: string };
+  author: { name: string; url?: string; license?: string | null };
   scopes: string[];
   default_strength: number;
   child_safe: boolean;
   strengths: Record<string, number | boolean | string>;
   adjustments: Record<string, unknown>;
+  role_profiles?: Record<string, unknown>;
+  combo_refs?: Record<string, unknown>;
+  lut_bundle?: Record<string, unknown>;
 }
+
+const MAX_CODE_LENGTH = 65_536;
+const MAX_DECOMPRESSED_BYTES = 262_144;
 
 const NON_PORTABLE_KEYS = new Set([
   "framing",
@@ -73,11 +79,8 @@ async function zlibCompress(input: Uint8Array): Promise<Uint8Array> {
   if (typeof CompressionStream === "undefined") {
     throw new Error("当前浏览器不支持 CompressionStream 压缩接口。");
   }
-  const cs = new CompressionStream("deflate");
-  const writer = cs.writable.getWriter();
-  await writer.write(input as unknown as BufferSource);
-  await writer.close();
-  const buf = await new Response(cs.readable).arrayBuffer();
+  const stream = new Blob([input.slice().buffer]).stream().pipeThrough(new CompressionStream("deflate"));
+  const buf = await new Response(stream).arrayBuffer();
   return new Uint8Array(buf);
 }
 
@@ -85,15 +88,43 @@ async function zlibDecompress(input: Uint8Array): Promise<Uint8Array> {
   if (typeof DecompressionStream === "undefined") {
     throw new Error("当前浏览器不支持 DecompressionStream 解压接口。");
   }
-  const ds = new DecompressionStream("deflate");
-  const writer = ds.writable.getWriter();
-  await writer.write(input as unknown as BufferSource);
-  await writer.close();
-  const buf = await new Response(ds.readable).arrayBuffer();
-  if (buf.byteLength > 262_144) {
-    throw new Error("分享码解压体积超过 256 KB 安全上限。");
+  const stream = new Blob([input.slice().buffer]).stream().pipeThrough(new DecompressionStream("deflate"));
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > MAX_DECOMPRESSED_BYTES) {
+        await reader.cancel();
+        throw new Error("分享码解压体积超过 256 KB 安全上限。");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
-  return new Uint8Array(buf);
+  const decoded = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    decoded.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return decoded;
+}
+
+export function presetRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function portableLutReference(bundle?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!bundle) return undefined;
+  return { asset_id: bundle.asset_id, name: bundle.name, strength: bundle.strength };
 }
 
 function stripNonPortableAdjustments(adjustments?: Record<string, unknown>): Record<string, unknown> {
@@ -117,15 +148,27 @@ export async function encodePc2ShareCode(data: Pc2PresetData): Promise<string> {
   };
   if (data.description?.trim()) compact.d = data.description.trim().slice(0, 240);
   if (data.tags?.length) compact.t = data.tags.slice(0, 12);
-  if (data.author?.name) compact.a = { name: data.author.name.slice(0, 60), license: data.author.license || "CC0-1.0" };
-  if (Math.abs((data.default_strength ?? 1) - 1) > 1e-4) compact.ds = Number(data.default_strength.toFixed(3));
+  if (data.author?.name) {
+    compact.a = {
+      name: data.author.name.slice(0, 60),
+      url: data.author.url?.startsWith("https://") ? data.author.url : undefined,
+      license: data.author.license ?? null,
+    };
+  }
+  if (data.default_strength !== 1) compact.ds = data.default_strength;
   if (data.child_safe) compact.cs = true;
   if (data.strengths && Object.keys(data.strengths).length > 0) compact.ps = data.strengths;
   if (Object.keys(cleanAdj).length > 0) compact.pa = cleanAdj;
+  if (data.role_profiles) compact.rp = data.role_profiles;
+  if (data.combo_refs) compact.cr = data.combo_refs;
+  if (data.lut_bundle) compact.lb = portableLutReference(data.lut_bundle);
 
   const jsonBytes = new TextEncoder().encode(JSON.stringify(compact));
+  if (jsonBytes.byteLength > MAX_DECOMPRESSED_BYTES) throw new Error("预设体积超过 256 KB。");
   const compressed = await zlibCompress(jsonBytes);
-  return `PC2-${bytesToBase64Url(compressed)}`;
+  const code = `PC2-${bytesToBase64Url(compressed)}`;
+  if (code.length > MAX_CODE_LENGTH) throw new Error("分享码过长，请下载 .pcpreset 文件。");
+  return code;
 }
 
 export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetData> {
@@ -145,6 +188,7 @@ export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetDat
     if (match) token = match[0];
   }
   if (!token) throw new Error("未识别到有效的 PC2- 分享码。");
+  if (token.length > MAX_CODE_LENGTH) throw new Error("分享码长度超过上限。");
 
   const bytes = base64UrlToBytes(token.slice(4));
   const inflated = await zlibDecompress(bytes);
@@ -157,7 +201,7 @@ export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetDat
     kindRaw === "portrait" || kindRaw === "scene" || kindRaw === "combo" || kindRaw === "modifier"
       ? kindRaw
       : "scene";
-  const rawAuthor = (parsed.a && typeof parsed.a === "object" ? parsed.a : {}) as Record<string, unknown>;
+  const rawAuthor = presetRecord(parsed.a) ?? {};
   return {
     kind,
     name: String(parsed.n || "分享预设").slice(0, 60),
@@ -167,7 +211,7 @@ export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetDat
     author: {
       name: String(rawAuthor.name || "Community Creator").slice(0, 60),
       url: typeof rawAuthor.url === "string" && rawAuthor.url.startsWith("https://") ? rawAuthor.url : undefined,
-      license: typeof rawAuthor.license === "string" ? rawAuthor.license : "CC0-1.0",
+      license: typeof rawAuthor.license === "string" ? rawAuthor.license : null,
     },
     scopes: parsed.sc.map(String),
     default_strength: typeof parsed.ds === "number" ? parsed.ds : 1.0,
@@ -176,9 +220,10 @@ export async function decodePc2ShareCode(rawInput: string): Promise<Pc2PresetDat
       parsed.ps && typeof parsed.ps === "object"
         ? (parsed.ps as Record<string, number | boolean | string>)
         : {},
-    adjustments: stripNonPortableAdjustments(
-      parsed.pa && typeof parsed.pa === "object" ? (parsed.pa as Record<string, unknown>) : {},
-    ),
+    adjustments: stripNonPortableAdjustments(presetRecord(parsed.pa)),
+    role_profiles: presetRecord(parsed.rp),
+    combo_refs: presetRecord(parsed.cr),
+    lut_bundle: portableLutReference(presetRecord(parsed.lb)),
   };
 }
 
@@ -207,7 +252,8 @@ export function buildPcPresetV2Json(data: Pc2PresetData): string {
       favorite: false,
       author: {
         name: data.author.name || "Portrait Craft Community",
-        license: data.author.license || "CC0-1.0",
+        url: data.author.url,
+        license: data.author.license ?? null,
       },
       origin: {
         source: "community",
@@ -217,9 +263,12 @@ export function buildPcPresetV2Json(data: Pc2PresetData): string {
       scopes: data.scopes,
       default_strength: data.default_strength ?? 1.0,
       child_safe: Boolean(data.child_safe),
+      role_profiles: data.role_profiles,
+      combo_refs: data.combo_refs,
       payload: {
         strengths: data.strengths,
         adjustments: stripNonPortableAdjustments(data.adjustments),
+        lut_bundle: portableLutReference(data.lut_bundle),
       },
       created_at: now,
       updated_at: now,

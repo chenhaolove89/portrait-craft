@@ -7,11 +7,12 @@ import contextlib
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
 from numpy.typing import NDArray
@@ -181,6 +182,9 @@ class RetouchPipeline:
         self._preview_cache_size = max(0, preview_cache_size)
         self._preview_cache: OrderedDict[tuple[str, int, int], _PreviewCacheEntry] = OrderedDict()
         self._fullres_cache: OrderedDict[tuple[str, int, int], _FullResCacheEntry] = OrderedDict()
+        self._preview_builds: dict[tuple[str, int, int], asyncio.Task[_PreviewCacheEntry]] = {}
+        self._fullres_builds: dict[tuple[str, int, int], asyncio.Task[_FullResCacheEntry]] = {}
+        self._cache_epoch = 0
         self._color_match_cache: OrderedDict[tuple[str, int, int, str, bool, bool], ColorMatchTransform] = OrderedDict()
         self._fit_graded_cache: OrderedDict[tuple[str, str], Image.Image] = OrderedDict()
         self._preset_thumb_cache: OrderedDict[tuple[Any, ...], dict[str, str]] = OrderedDict()
@@ -223,6 +227,9 @@ class RetouchPipeline:
 
     def clear_preview_cache(self) -> None:
         with self._preview_cache_lock:
+            self._cache_epoch += 1
+            self._preview_builds.clear()
+            self._fullres_builds.clear()
             self._preview_cache.clear()
             self._fullres_cache.clear()
             self._color_match_cache.clear()
@@ -233,7 +240,7 @@ class RetouchPipeline:
     def _schedule_precompute(
         self,
         cache_key_str: str,
-        image: RGBImage,
+        view: Image.Image,
         faces: list[AnalyzedFace],
         source_sha256: str,
     ) -> None:
@@ -248,29 +255,62 @@ class RetouchPipeline:
         if existing is not None and not existing.done():
             return
 
-        async def _run() -> None:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    self.local_compute.vision_suite.precompute_image_assets,
-                    image,
-                    faces,
-                    source_sha256=source_sha256,
-                )
+        def precompute() -> None:
+            self.local_compute.vision_suite.precompute_image_assets(
+                np.asarray(view, dtype=np.uint8), faces, source_sha256=source_sha256,
+            )
 
-        with contextlib.suppress(RuntimeError):
-            self._precompute_tasks[cache_key_str] = asyncio.create_task(_run())
+        async def run() -> None:
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(precompute)
+
+        task = asyncio.create_task(run())
+        self._precompute_tasks[cache_key_str] = task
+
+        def cleanup(done: asyncio.Task[None]) -> None:
+            if self._precompute_tasks.get(cache_key_str) is done:
+                self._precompute_tasks.pop(cache_key_str, None)
+
+        task.add_done_callback(cleanup)
+
+    def _share_preview_build[T](
+        self,
+        builds: dict[tuple[str, int, int], asyncio.Task[T]],
+        key: tuple[str, int, int],
+        build: Callable[[], Coroutine[Any, Any, T]],
+    ) -> asyncio.Task[T]:
+        """Called under the cache lock so concurrent requests can join a single build."""
+        existing = builds.get(key)
+        if existing is not None:
+            return existing
+        task = asyncio.create_task(build())
+        builds[key] = task
+
+        def cleanup(done: asyncio.Task[T]) -> None:
+            with self._preview_cache_lock:
+                if builds.get(key) is done:
+                    builds.pop(key, None)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(cleanup)
+        return task
 
     async def _get_or_build_preview_entry(self, source: Path) -> _PreviewCacheEntry:
         stat = source.stat()
         key = (str(source), stat.st_mtime_ns, stat.st_size)
-        if self._preview_cache_size > 0:
-            with self._preview_cache_lock:
-                cached = self._preview_cache.get(key)
-                if cached is not None:
-                    self._preview_cache.move_to_end(key)
-                    return cached
+        with self._preview_cache_lock:
+            cached = self._preview_cache.get(key)
+            if cached is not None:
+                self._preview_cache.move_to_end(key)
+                return cached
+            epoch = self._cache_epoch
+            task = self._share_preview_build(
+                self._preview_builds, key, lambda: self._load_preview_entry(source, key, epoch),
+            )
+        return await asyncio.shield(task)
 
-        decoded = await self._load_source_working_srgb(source)
+    def _build_fit_entry(self, decoded: WorkingImage) -> _PreviewCacheEntry:
         native_size = decoded.size
         before = decoded.resized(_PREVIEW_MAX_EDGE)
         view = before.to_image()
@@ -289,7 +329,7 @@ class RetouchPipeline:
         )
         base_face_metrics = _compute_face_metrics(array, analyzed_faces)
         array_sha = compute_array_sha256(array)
-        entry = _PreviewCacheEntry(
+        return _PreviewCacheEntry(
             before=before,
             view=view,
             native_size=native_size,
@@ -298,13 +338,23 @@ class RetouchPipeline:
             base_face_metrics=base_face_metrics,
             source_sha256=array_sha,
         )
-        self._schedule_precompute(f"preview:{source}:{stat.st_mtime_ns}", array, analyzed_faces, array_sha)
-        if self._preview_cache_size > 0:
-            with self._preview_cache_lock:
+
+    async def _load_preview_entry(
+        self, source: Path, key: tuple[str, int, int], epoch: int,
+    ) -> _PreviewCacheEntry:
+        decoded = await self._load_source_working_srgb(source)
+        entry = await asyncio.to_thread(self._build_fit_entry, decoded)
+        with self._preview_cache_lock:
+            if self._cache_epoch == epoch and self._preview_cache_size > 0:
                 self._preview_cache[key] = entry
                 self._preview_cache.move_to_end(key)
                 while len(self._preview_cache) > self._preview_cache_size:
                     self._preview_cache.popitem(last=False)
+        if self._cache_epoch == epoch and entry.source_sha256 is not None:
+            self._schedule_precompute(
+                f"preview:{source}:{key[1]}", entry.view,
+                entry.analyzed_faces, entry.source_sha256,
+            )
         return entry
 
     async def _get_or_build_fullres_entry(self, source: Path) -> _FullResCacheEntry:
@@ -315,8 +365,13 @@ class RetouchPipeline:
             if cached is not None:
                 self._fullres_cache.move_to_end(key)
                 return cached
+            epoch = self._cache_epoch
+            task = self._share_preview_build(
+                self._fullres_builds, key, lambda: self._load_fullres_entry(source, key, epoch),
+            )
+        return await asyncio.shield(task)
 
-        before = await self._load_source_working_srgb(source)
+    def _build_fullres_entry(self, before: WorkingImage) -> _FullResCacheEntry:
         view = before.to_image()
         array = np.asarray(view, dtype=np.uint8)
         analyzed_faces = self.local_compute.engine.analyze(array)
@@ -334,7 +389,7 @@ class RetouchPipeline:
         bg_luma = estimate_background_luma(array) if analyzed_faces else 0.0
         base_face_metrics = _compute_face_metrics(array, analyzed_faces)
         array_sha = compute_array_sha256(array)
-        entry = _FullResCacheEntry(
+        return _FullResCacheEntry(
             before=before,
             view=view,
             source_u8=array,
@@ -345,11 +400,26 @@ class RetouchPipeline:
             base_face_metrics=base_face_metrics,
             source_sha256=array_sha,
         )
+
+    async def _load_fullres_entry(
+        self, source: Path, key: tuple[str, int, int], epoch: int,
+    ) -> _FullResCacheEntry:
+        before = await self._load_source_working_srgb(source)
+        entry = await asyncio.to_thread(self._build_fullres_entry, before)
         with self._preview_cache_lock:
-            self._fullres_cache[key] = entry
-            self._fullres_cache.move_to_end(key)
-            while len(self._fullres_cache) > 3:
-                self._fullres_cache.popitem(last=False)
+            if self._cache_epoch == epoch:
+                self._fullres_cache[key] = entry
+                self._fullres_cache.move_to_end(key)
+                # Bound the decoded base buffers while retaining the active image at native size.
+                while len(self._fullres_cache) > 1:
+                    bytes_in_cache = sum(
+                        cached.before.rgb.nbytes + cached.source_u8.nbytes
+                        + cached.view.width * cached.view.height * 4
+                        for cached in self._fullres_cache.values()
+                    )
+                    if len(self._fullres_cache) <= 3 and bytes_in_cache <= 768 * 1024**2:
+                        break
+                    self._fullres_cache.popitem(last=False)
         return entry
 
     async def resolve_color_match(
@@ -437,6 +507,15 @@ class RetouchPipeline:
 
         return resolve
 
+    def _remember_source_thumbnail(
+        self, key: tuple[str, int, int, int], image: Image.Image,
+    ) -> None:
+        with self._preview_cache_lock:
+            self._source_thumb_cache[key] = image
+            self._source_thumb_cache.move_to_end(key)
+            while len(self._source_thumb_cache) > 128:
+                self._source_thumb_cache.popitem(last=False)
+
     async def source_preview(self, path: str | Path, max_edge: int = 1800) -> Image.Image:
         """Decode a source and resize it without retouching or face analysis."""
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
@@ -458,9 +537,7 @@ class RetouchPipeline:
                 self._disk_thumb_cache.get, source, stat.st_mtime_ns, stat.st_size, max_edge,
             )
             if disk_hit is not None:
-                with self._preview_cache_lock:
-                    self._source_thumb_cache[cache_key] = disk_hit
-                    self._source_thumb_cache.move_to_end(cache_key)
+                self._remember_source_thumbnail(cache_key, disk_hit)
                 return disk_hit
 
         if source.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
@@ -474,11 +551,7 @@ class RetouchPipeline:
             result = await asyncio.to_thread(decode_raster_thumbnail, source, max_edge)
 
         if max_edge <= 1200:
-            with self._preview_cache_lock:
-                self._source_thumb_cache[cache_key] = result
-                self._source_thumb_cache.move_to_end(cache_key)
-                while len(self._source_thumb_cache) > 128:
-                    self._source_thumb_cache.popitem(last=False)
+            self._remember_source_thumbnail(cache_key, result)
             await asyncio.to_thread(
                 self._disk_thumb_cache.put, source, stat.st_mtime_ns, stat.st_size, max_edge, result,
             )
@@ -521,8 +594,9 @@ class RetouchPipeline:
                     }
 
         start_gen = self._foreground_generation
+        epoch = self._cache_epoch
         async with self._prefetch_lock:
-            if self._foreground_generation != start_gen:
+            if self._foreground_generation != start_gen or self._cache_epoch != epoch:
                 return {
                     "input_path": str(source),
                     "warmed": False,
@@ -546,7 +620,7 @@ class RetouchPipeline:
                         }
 
             decoded = await self._load_source_working_srgb(source)
-            if self._foreground_generation != start_gen:
+            if self._foreground_generation != start_gen or self._cache_epoch != epoch:
                 return {
                     "input_path": str(source),
                     "warmed": False,
@@ -556,37 +630,8 @@ class RetouchPipeline:
                     "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 }
 
-            def _build_entry() -> _PreviewCacheEntry:
-                native_size = decoded.size
-                before = decoded.resized(_PREVIEW_MAX_EDGE)
-                view = before.to_image()
-                array = np.asarray(view, dtype=np.uint8)
-                analyzed_faces = self.local_compute.engine.analyze(array)
-                bodies = (
-                    self.local_compute.engine.analyze_bodies(array)
-                    if self.local_compute.body_pose_available
-                    else []
-                )
-                face_summary = self.local_compute.engine.summarize(
-                    analyzed_faces,
-                    array.shape,
-                    provider=self.local_compute.name,
-                    bodies=bodies,
-                )
-                base_face_metrics = _compute_face_metrics(array, analyzed_faces)
-                array_sha = compute_array_sha256(array)
-                return _PreviewCacheEntry(
-                    before=before,
-                    view=view,
-                    native_size=native_size,
-                    face_summary=face_summary,
-                    analyzed_faces=analyzed_faces,
-                    base_face_metrics=base_face_metrics,
-                    source_sha256=array_sha,
-                )
-
-            entry = await asyncio.to_thread(_build_entry)
-            if self._foreground_generation != start_gen:
+            entry = await asyncio.to_thread(self._build_fit_entry, decoded)
+            if self._foreground_generation != start_gen or self._cache_epoch != epoch:
                 return {
                     "input_path": str(source),
                     "warmed": False,
@@ -1581,7 +1626,8 @@ class RetouchPipeline:
             resolved_source_keys=guard_source_keys,
         )
         source_exif = extract_source_exif(source_path) if preset.preserve_exif else None
-        save_working_image(
+        await asyncio.to_thread(
+            save_working_image,
             export_image,
             export_path,
             export_format=ext,
@@ -1609,7 +1655,8 @@ class RetouchPipeline:
                 (),
                 resolved_source_keys=guard_source_keys,
             )
-            save_working_image(
+            await asyncio.to_thread(
+                save_working_image,
                 promo_working,
                 before_after_path,
                 export_format=ext,
@@ -1703,7 +1750,7 @@ class RetouchPipeline:
         if not xmp_candidate.exists():
             alt_xmp = source_path.with_suffix(".xmp")
             xmp_candidate = alt_xmp if alt_xmp.exists() else None
-        target_tiff = work_dir / f"{source_path.stem}_raw.tif"
+        target_tiff = work_dir / f"{uuid4().hex}_raw.tif"
         dt_is_custom = not isinstance(self.darktable, DarktableAdapter)
         dt_cli = None if dt_is_custom else self.darktable.discover_cli()
         if dt_is_custom or (xmp_candidate is not None and dt_cli is not None):

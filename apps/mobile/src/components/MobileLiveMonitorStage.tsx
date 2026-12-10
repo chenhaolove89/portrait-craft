@@ -287,12 +287,25 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
     }
   }, [selectedDeviceId, sonyUsbStatus]);
 
-  // WebGL2 live rendering loop (uploads Sony texture only when frame/recipe/assist actually changes).
+  // Keep the latest camera texture while recipe and monitor overlays change.
   useEffect(() => {
     let rafId = 0;
+    let lastSource: HTMLVideoElement | HTMLCanvasElement | null = null;
     let lastDrawnFrameVer = -1;
     let lastDrawnRecipe: MobileColorRecipe | null = null;
     let lastDrawnAssist: MonitorAssistSettings | null = null;
+    const video = videoRef.current;
+    const usesVideo = selectedDeviceId !== SONY_USB_DEVICE_ID && selectedDeviceId !== SIMULATED_DEVICE_ID;
+    let videoFrameCallback: number | null = null;
+    let presentedFrames: number | null = null;
+
+    if (usesVideo && video && typeof video.requestVideoFrameCallback === "function") {
+      const onFrame: VideoFrameRequestCallback = (_, metadata) => {
+        presentedFrames = metadata.presentedFrames;
+        videoFrameCallback = video.requestVideoFrameCallback(onFrame);
+      };
+      videoFrameCallback = video.requestVideoFrameCallback(onFrame);
+    }
 
     if (!simCanvasRef.current && typeof document !== "undefined") {
       const sim = document.createElement("canvas");
@@ -306,60 +319,55 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
       if (canvas) {
         if (!rendererRef.current) {
           rendererRef.current = new MobileWebglRenderer(canvas);
+          lastSource = null;
         }
         let source: HTMLVideoElement | HTMLCanvasElement | null = null;
-        let srcW = 1280;
-        let srcH = 720;
-        let needUploadAndRender = true;
+        let frameVersion = now;
 
         if (selectedDeviceId === SONY_USB_DEVICE_ID) {
           if (sonyStatusRef.current.liveViewReady && sonyCanvasRef.current && sonyFrameVersionRef.current > 0) {
             source = sonyCanvasRef.current;
-            srcW = sonyCanvasRef.current.width;
-            srcH = sonyCanvasRef.current.height;
-            const frameVer = sonyFrameVersionRef.current;
-            const curRecipe = recipeRef.current;
-            const curAssist = assistRef.current;
-            if (
-              frameVer === lastDrawnFrameVer &&
-              curRecipe === lastDrawnRecipe &&
-              curAssist === lastDrawnAssist
-            ) {
-              needUploadAndRender = false;
-            } else {
-              lastDrawnFrameVer = frameVer;
-              lastDrawnRecipe = curRecipe;
-              lastDrawnAssist = curAssist;
-            }
+            frameVersion = sonyFrameVersionRef.current;
           }
         } else if (selectedDeviceId === SIMULATED_DEVICE_ID) {
           const sim = simCanvasRef.current;
           if (sim) {
             renderSimulatedZve10Frame(sim, now);
             source = sim;
-            srcW = sim.width;
-            srcH = sim.height;
           }
-        } else {
-          const video = videoRef.current;
-          if (video && video.readyState >= 2 && video.videoWidth > 0) {
-            source = video;
-            srcW = video.videoWidth;
-            srcH = video.videoHeight;
-          }
+        } else if (video && video.readyState >= 2 && video.videoWidth > 0) {
+          source = video;
+          const quality = presentedFrames === null ? video.getVideoPlaybackQuality?.() : undefined;
+          frameVersion = presentedFrames ?? (
+            quality?.totalVideoFrames ? quality.totalVideoFrames - quality.droppedVideoFrames : video.currentTime
+          );
         }
 
-        if (source && needUploadAndRender) {
-          if (canvas.width !== srcW || canvas.height !== srcH) {
-            canvas.width = srcW;
-            canvas.height = srcH;
+        if (source) {
+          const width = source instanceof HTMLVideoElement ? source.videoWidth : source.width;
+          const height = source instanceof HTMLVideoElement ? source.videoHeight : source.height;
+          const resized = canvas.width !== width || canvas.height !== height;
+          const newFrame = resized || source !== lastSource || frameVersion !== lastDrawnFrameVer;
+          if (resized) {
+            canvas.width = width;
+            canvas.height = height;
           }
-          rendererRef.current.setSource(source);
-          rendererRef.current.render(recipeRef.current, {
-            focusPeaking: assistRef.current.focusPeaking,
-            zebra: assistRef.current.zebra,
-          });
+          if (newFrame) {
+            rendererRef.current.setSource(source);
+            lastDrawnFrameVer = frameVersion;
+          }
+          const currentRecipe = recipeRef.current;
+          const currentAssist = assistRef.current;
+          if (newFrame || currentRecipe !== lastDrawnRecipe || currentAssist !== lastDrawnAssist) {
+            rendererRef.current.render(currentRecipe, {
+              focusPeaking: currentAssist.focusPeaking,
+              zebra: currentAssist.zebra,
+            });
+            lastDrawnRecipe = currentRecipe;
+            lastDrawnAssist = currentAssist;
+          }
         }
+        lastSource = source;
       }
       rafId = window.requestAnimationFrame(tick);
     };
@@ -367,6 +375,7 @@ export const MobileLiveMonitorStage: React.FC<MobileLiveMonitorStageProps> = ({
     rafId = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(rafId);
+      if (videoFrameCallback !== null) video?.cancelVideoFrameCallback?.(videoFrameCallback);
     };
   }, [selectedDeviceId]);
 

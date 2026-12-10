@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -66,7 +67,7 @@ def test_tether_imports_only_new_stable_images_and_stops(tmp_path: Path) -> None
         assert json.loads(audit_path.read_text(encoding="utf-8"))["session"]["status"] == "stopped"
 
 
-async def test_tether_reports_bad_images_and_rejects_unsafe_directories(tmp_path: Path) -> None:
+async def test_tether_retries_changed_images_and_rejects_unsafe_directories(tmp_path: Path) -> None:
     watch = tmp_path / "camera"
     watch.mkdir()
     captures = tmp_path / "captures"
@@ -91,14 +92,61 @@ async def test_tether_reports_bad_images_and_rejects_unsafe_directories(tmp_path
         if manager.get_session(session.session_id).failed_count == 1:
             break
         await asyncio.sleep(0.02)
+    failed = manager.get_session(session.session_id)
+    assert failed.failed_count == 1
+    assert failed.captured_count == 0
+    assert failed.last_error and "partial.jpg" in failed.last_error
+
+    # A stable but undecodable version is reported once, then retried after the camera writes more.
+    await asyncio.sleep(0.10)
+    assert manager.get_session(session.session_id).failed_count == 1
+    Image.new("RGB", (48, 32), (140, 100, 90)).save(source)
+    for _ in range(100):
+        if manager.get_session(session.session_id).captured_count == 1:
+            break
+        await asyncio.sleep(0.02)
     snapshot = await manager.stop_session(session.session_id)
     await asyncio.wait_for(subscriber, timeout=1)
     await manager.close()
     assert snapshot.failed_count == 1
-    assert snapshot.captured_count == 0
-    assert snapshot.last_error and "partial.jpg" in snapshot.last_error
+    assert snapshot.captured_count == 1
     assert updates[0].event_type == "session"
-    assert any(update.event_type == "error" for update in updates)
+    assert sum(update.event_type == "error" for update in updates) == 1
     assert updates[-1].event_type == "stopped"
-    assert source.read_bytes() == b"camera is still writing this file"
-    assert list(captures.glob("*.jpg")) == []
+    audit = json.loads((captures / "_tether" / f"{session.session_id}.json").read_text(encoding="utf-8"))
+    assert len(audit["captures"]) == 1
+    assert Path(audit["captures"][0]["imported_path"]).read_bytes() == source.read_bytes()
+
+
+async def test_tether_stop_drains_capture_audit_before_publishing_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    watch = tmp_path / "camera"
+    watch.mkdir()
+    captures = tmp_path / "captures"
+    manager = create_container(read_roots=[watch], write_roots=[captures]).tether_manager
+    manager.poll_interval = 0.02
+    manager.stable_polls = 1
+    entered, finish = threading.Event(), threading.Event()
+    audit = manager._audit
+
+    def delay_capture_audit(session, capture, error, snapshot=None):
+        if capture is not None:
+            entered.set()
+            assert finish.wait(3)
+        audit(session, capture, error, snapshot)
+
+    monkeypatch.setattr(manager, "_audit", delay_capture_audit)
+    session = await manager.start_session(TetherRequest(watch_dir=str(watch), session_dir=str(captures)))
+    Image.new("RGB", (48, 32)).save(watch / "frame.jpg")
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        stop = asyncio.create_task(manager.stop_session(session.session_id))
+        await asyncio.sleep(0)
+        finish.set()
+        stopped = await asyncio.wait_for(stop, timeout=3)
+        assert stopped.status == "stopped"
+        assert stopped.captured_count == 1
+    finally:
+        finish.set()
+        await manager.close()

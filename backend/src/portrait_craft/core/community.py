@@ -54,6 +54,7 @@ MAX_FEED_BYTES = 2_000_000
 MAX_FEED_ENTRIES = 200
 MAX_SUBSCRIBED_FEEDS = 32
 HTTP_TIMEOUT_SECONDS = 5.0
+MAX_HTTP_REDIRECTS = 3
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _FEED_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{1,63}$")
@@ -740,32 +741,34 @@ class CommunityPresetService:
         self._write_atomic(self._feeds_file, payload)
 
     async def _http_get_bounded(self, url: str, *, max_bytes: int, headers: dict[str, str] | None = None) -> bytes:
-        validate_remote_https_url(url, allow_private_for_tests=self._allow_private_urls_for_tests)
         timeout = httpx.Timeout(HTTP_TIMEOUT_SECONDS)
-        async with (
-            httpx.AsyncClient(
-                timeout=timeout,
-                follow_redirects=True,
-                max_redirects=3,
-                transport=self._http_transport,
-            ) as client,
-            client.stream("GET", url, headers=headers) as resp,
-        ):
-            if resp.status_code >= 400:
-                raise ValueError(f"远端返回 HTTP {resp.status_code}")
-            # Re-validate final redirected URL against SSRF
-            validate_remote_https_url(
-                str(resp.url),
-                allow_private_for_tests=self._allow_private_urls_for_tests,
-            )
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in resp.aiter_bytes(chunk_size=32_768):
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f"远端资源超过 {max_bytes // 1024} KB 安全大小上限。")
-                chunks.append(chunk)
-            return b"".join(chunks)
+        async with httpx.AsyncClient(timeout=timeout, transport=self._http_transport) as client:
+            request = client.build_request("GET", url, headers=headers)
+            redirects = 0
+            while True:
+                validate_remote_https_url(
+                    str(request.url), allow_private_for_tests=self._allow_private_urls_for_tests,
+                )
+                response = await client.send(request, follow_redirects=False, stream=True)
+                try:
+                    if response.next_request is not None:
+                        if redirects == MAX_HTTP_REDIRECTS:
+                            raise ValueError("远端重定向次数超过上限。")
+                        request = response.next_request
+                        redirects += 1
+                        continue
+                    if response.status_code >= 400:
+                        raise ValueError(f"远端返回 HTTP {response.status_code}")
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes(chunk_size=32_768):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError(f"远端资源超过 {max_bytes // 1024} KB 安全大小上限。")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+                finally:
+                    await response.aclose()
 
     def _parse_and_hydrate_feed(
         self,

@@ -119,6 +119,37 @@ def test_community_security_blocks_child_safe_violation_decompression_bomb_and_s
 
 
 @pytest.mark.asyncio
+async def test_feed_validates_each_redirect_url_before_opening_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial = "https://presets.example.org/feed.json"
+    redirected = "https://cdn.example.org/feed.json"
+    checked: list[str] = []
+    requested: list[str] = []
+
+    def check(url: str, **_kwargs) -> str:
+        checked.append(url)
+        return url
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        assert checked[-1] == url
+        requested.append(url)
+        if url == initial:
+            return httpx.Response(302, headers={"Location": redirected})
+        return httpx.Response(200, content=b"feed")
+
+    monkeypatch.setattr("portrait_craft.core.community.validate_remote_https_url", check)
+    service = CommunityPresetService(
+        tmp_path / "community",
+        PresetV2Library(tmp_path / "presets"),
+        http_transport=httpx.MockTransport(reply),
+    )
+    assert await service._http_get_bounded(initial, max_bytes=1024) == b"feed"
+    assert requested == checked == [initial, redirected]
+
+
+@pytest.mark.asyncio
 async def test_open_feed_subscription_sha256_verification_and_offline_cache_fallback(
     tmp_path: Path,
 ) -> None:

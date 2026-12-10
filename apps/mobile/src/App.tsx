@@ -363,13 +363,9 @@ export const App: React.FC = () => {
   }, []);
 
   const persistPhotoRecord = useCallback(
-    async (
-      item: MobilePhotoSource,
-      targetProjectId: string,
-      options?: { persistOriginalBlob?: boolean },
-    ): Promise<boolean> => {
+    async (item: MobilePhotoSource, targetProjectId: string): Promise<boolean> => {
       let hasPersistedOriginal = Boolean(item.hasPersistedOriginal);
-      if (item.localFile && (options?.persistOriginalBlob !== false || !hasPersistedOriginal)) {
+      if (item.localFile) {
         await mobileProjectStore.savePhotoOriginalBlob(
           item.id,
           targetProjectId,
@@ -405,7 +401,7 @@ export const App: React.FC = () => {
       const refreshed = await mobileProjectStore.listProjects();
       setProjects(refreshed);
       const curr = refreshed.find((p) => p.id === targetProjectId) ?? null;
-      if (curr) setActiveProject(curr);
+      if (curr) setActiveProject((current) => current?.id === curr.id ? curr : current);
       return hasPersistedOriginal;
     },
     [],
@@ -489,9 +485,8 @@ export const App: React.FC = () => {
         presetId: item.presetId !== undefined ? item.presetId : grading.presetId,
         backendPreset: item.backendPreset ?? grading.backendPreset,
       };
-      const persistedOriginal = await persistPhotoRecord(enriched, proj.id, {
-        persistOriginalBlob: Boolean(enriched.localFile),
-      });
+      const persistedOriginal = await persistPhotoRecord(enriched, proj.id);
+      if (activeProjectRef.current?.id !== proj.id) return true;
       const durableItem: MobilePhotoSource = {
         ...enriched,
         hasPersistedOriginal: persistedOriginal,
@@ -559,28 +554,8 @@ export const App: React.FC = () => {
 
   // Persist per-photo edits into active project (debounced)
   useEffect(() => {
-    if (!photo || !activeProject) return;
-    setPhotos((prev) =>
-      prev.map((item) =>
-        item.id === photo.id
-          ? {
-              ...item,
-              recipe,
-              strengths,
-              reshape,
-              sceneAi,
-              perFaceOverrides,
-              presetId: activePresetId,
-              backendPreset,
-            }
-          : item,
-      ),
-    );
-    if (saveDebounceRef.current !== null) {
-      window.clearTimeout(saveDebounceRef.current);
-    }
-    const snapPhoto: MobilePhotoSource = {
-      ...photo,
+    if (!photo || !activeProject || photo.projectId !== activeProject.id) return;
+    const edits = {
       recipe,
       strengths,
       reshape,
@@ -589,14 +564,31 @@ export const App: React.FC = () => {
       presetId: activePresetId,
       backendPreset,
     };
-    const projId = activeProject.id;
-    saveDebounceRef.current = window.setTimeout(() => {
-      persistPhotoRecord(snapPhoto, projId, { persistOriginalBlob: false }).catch(() => {});
+    const projectId = activeProject.id;
+    const photoId = photo.id;
+    setPhotos((prev) => prev.map((item) => item.id === photoId ? { ...item, ...edits } : item));
+
+    const save = async () => {
+      const updated = await mobileProjectStore.savePhotoEdits(projectId, photoId, edits);
+      if (!updated) return;
+      setProjects((current) => current
+        .map((item) => item.id === projectId && item.updatedAt <= updated.updatedAt ? updated : item)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
+      setActiveProject((current) =>
+        current?.id === projectId && current.updatedAt <= updated.updatedAt ? updated : current,
+      );
+    };
+    if (saveDebounceRef.current !== null) window.clearTimeout(saveDebounceRef.current);
+    const timer = window.setTimeout(() => {
+      saveDebounceRef.current = null;
+      void save().catch(() => {
+        if (activeProjectRef.current?.id === projectId) setStatusMessage("编辑自动保存失败");
+      });
     }, 420);
+    saveDebounceRef.current = timer;
     return () => {
-      if (saveDebounceRef.current !== null) {
-        window.clearTimeout(saveDebounceRef.current);
-      }
+      window.clearTimeout(timer);
+      if (saveDebounceRef.current === timer) saveDebounceRef.current = null;
     };
   }, [recipe, strengths, reshape, sceneAi, perFaceOverrides, activePresetId, backendPreset]);
 

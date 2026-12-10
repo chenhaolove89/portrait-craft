@@ -1,9 +1,7 @@
-import { StrictMode } from "react";
+import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
-import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { PublicReviewApp } from "./PublicReviewApp";
-import { openWorkbench } from "./services/desktopWorkspace";
 import { initializeNativeBackend } from "./services/client";
 import {
   applyGlassMaterialToDocument,
@@ -36,13 +34,19 @@ if (shareToken) {
     </StrictMode>,
   );
 } else {
-  void Promise.all([openWorkbench(), initializeNativeBackend()]).then(([{ workspace, error }]) => {
-    root.render(
-      <StrictMode>
-        <ErrorBoundary title="PortraitCraft 工作台遇到意外异常">
-          <App initialWorkspace={workspace} workspaceError={error} />
-        </ErrorBoundary>
-      </StrictMode>,
-    );
+  const Workbench = lazy(async () => {
+    const [{ default: App }, { workspace, error }] = await Promise.all([
+      import("./App"),
+      import("./services/desktopWorkspace").then(({ openWorkbench }) => openWorkbench()),
+      initializeNativeBackend(),
+    ]);
+    return { default: () => <App initialWorkspace={workspace} workspaceError={error} /> };
   });
+  root.render(
+    <StrictMode>
+      <ErrorBoundary title="PortraitCraft 工作台遇到意外异常">
+        <Suspense fallback={null}><Workbench /></Suspense>
+      </ErrorBoundary>
+    </StrictMode>,
+  );
 }

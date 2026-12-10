@@ -1,5 +1,9 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import {
+  decodePc2ShareCode as decodeWebsitePc2,
+  encodePc2ShareCode as encodeWebsitePc2,
+} from "../../../../website/src/data/shareCodeV2";
 import { CommunityPlazaView } from "../components/CommunityPlazaView";
 import { DeepLinkInstallDialog } from "../components/DeepLinkInstallDialog";
 import { FALLBACK_PRESETS_V2 } from "./fallbackPresetsV2";
@@ -76,11 +80,25 @@ describe("Phase 3 Open Community Ecosystem (Desktop)", () => {
   });
 
   it("verifies Website shareCodeV2 and Desktop shareCodeV2 produce mutually readable PC2 codes", async () => {
-    const sample = FALLBACK_PRESETS_V2.find((p) => p.id === "builtin:portrait:child_safe")!;
-    const code = await encodePc2ShareCode(sample);
-    const decoded = await decodePc2ShareCodeOffline(code);
+    const builtin = FALLBACK_PRESETS_V2.find((p) => p.id === "builtin:portrait:child_safe")!;
+    const sample = {
+      ...builtin,
+      author: { name: "Test Studio", url: "https://example.org/studio", license: "CC-BY-4.0" },
+      default_strength: 0.65,
+      role_profiles: {
+        auto_adapt: true,
+        multipliers: { child: 0.35 },
+        role_overrides: { child: { skin_smoothing: 0.15 } },
+      },
+    };
+    const fromDesktop = await decodeWebsitePc2(await encodePc2ShareCode(sample));
+    expect(fromDesktop.role_profiles).toEqual(sample.role_profiles);
+    const decoded = await decodePc2ShareCodeOffline(await encodeWebsitePc2(fromDesktop));
     expect(decoded.child_safe).toBe(true);
     expect(decoded.kind).toBe("portrait");
+    expect(decoded.author).toEqual(sample.author);
+    expect(decoded.default_strength).toBe(sample.default_strength);
+    expect(decoded.role_profiles).toEqual(sample.role_profiles);
     expect(decoded.payload.strengths?.allow_liquify).not.toBe(true);
   });
 

@@ -40,6 +40,7 @@ class _Candidate:
     size: int
     modified_ns: int
     stable_polls: int = 0
+    attempted: bool = False
 
 
 @dataclass(slots=True)
@@ -49,6 +50,8 @@ class _Session:
     task: asyncio.Task[None] | None = None
     subscribers: set[asyncio.Queue[TetherUpdate]] = field(default_factory=set)
     audit_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    stop_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    copies: dict[Path, asyncio.Task[None]] = field(default_factory=dict)
 
 
 class TetherManager:
@@ -69,7 +72,6 @@ class TetherManager:
         self._sessions: dict[str, _Session] = {}
         self._seen: dict[str, set[Path]] = {}
         self._audit_paths: dict[str, Path] = {}
-        self._copies: dict[str, asyncio.Task[None]] = {}
 
     def list_sessions(self) -> list[TetherSession]:
         return [
@@ -200,23 +202,26 @@ class TetherManager:
         session = self._sessions.get(session_id)
         if session is None:
             raise TetherNotFoundError(f"Unknown tether session: {session_id}")
-        if session.snapshot.status == "watching":
-            session.snapshot.status = "stopped"
-            if session.task is not None:
-                session.task.cancel()
-                await asyncio.gather(session.task, return_exceptions=True)
-            # Flush accepted copies before closing the event stream.
-            if self._copies:
-                await asyncio.gather(*list(self._copies.values()), return_exceptions=True)
-            self._emit(session, "stopped", message="Capture session stopped.")
-            async with session.audit_lock:
-                await asyncio.to_thread(self._audit, session, None, None)
-        return session.snapshot.model_copy(deep=True)
+        async with session.stop_lock:
+            if session.snapshot.status == "watching":
+                if session.task is not None:
+                    session.task.cancel()
+                    await asyncio.gather(session.task, return_exceptions=True)
+                # Flush accepted copies and publish the final snapshot under the same audit lock.
+                if session.copies:
+                    await asyncio.gather(*session.copies.values(), return_exceptions=True)
+                async with session.audit_lock:
+                    session.snapshot.status = "stopped"
+                    self._emit(session, "stopped", message="Capture session stopped.")
+                    await asyncio.to_thread(self._audit, session, None, None)
+            return session.snapshot.model_copy(deep=True)
 
     async def close(self) -> None:
         await asyncio.gather(*(self.stop_session(key) for key in list(self._sessions)))
-        if self._copies:
-            await asyncio.gather(*self._copies.values(), return_exceptions=True)
+        await asyncio.gather(
+            *(task for session in self._sessions.values() for task in session.copies.values()),
+            return_exceptions=True,
+        )
 
     async def subscribe(self, session_id: str) -> AsyncIterator[TetherUpdate]:
         session = self._sessions.get(session_id)
@@ -289,6 +294,8 @@ class TetherManager:
                 for path in set(candidates) - current:
                     del candidates[path]
                 for path in sorted(current):
+                    if path in session.copies:
+                        continue
                     try:
                         stat = path.stat()
                     except OSError:
@@ -299,14 +306,16 @@ class TetherManager:
                         stat.st_size, stat.st_mtime_ns,
                     ):
                         candidates[path] = _Candidate(stat.st_size, stat.st_mtime_ns)
-                    else:
+                    elif not candidate.attempted:
                         candidate.stable_polls += 1
                         if candidate.stable_polls >= self.stable_polls:
-                            self._seen[session_id].add(path)
-                            del candidates[path]
+                            # A failed version can be retried after the camera changes the file.
+                            candidate.attempted = True
                             copy = asyncio.create_task(self._import(session_id, path))
-                            self._copies[path] = copy
-                            copy.add_done_callback(lambda _, key=path: self._copies.pop(key, None))
+                            session.copies[path] = copy
+                            copy.add_done_callback(
+                                lambda _, key=path, copies=session.copies: copies.pop(key, None),
+                            )
                 await asyncio.sleep(self.poll_interval)
         except asyncio.CancelledError:
             raise
@@ -397,6 +406,7 @@ class TetherManager:
                 )
                 await asyncio.to_thread(self._audit, session, capture, None, next_snapshot)
                 session.snapshot = next_snapshot
+            self._seen[session_id].add(source)
             self._emit(session, "capture", capture=capture, message=f"Captured {validated.name}")
         except asyncio.CancelledError:
             raise

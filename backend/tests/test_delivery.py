@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
@@ -11,7 +12,13 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageStat
 
 from portrait_craft.api.app import create_app
-from portrait_craft.core.models import DeliveryItem, DeliveryRequest, ExportRecipe
+from portrait_craft.core.jobs import JobManager
+from portrait_craft.core.models import (
+    DeliveryItem,
+    DeliveryRequest,
+    ExportRecipe,
+    SingleRetouchRequest,
+)
 from portrait_craft.core.security import PathSecurityError
 from portrait_craft.runtime import create_container
 
@@ -136,3 +143,116 @@ async def test_failed_delivery_is_recorded_and_not_certified(tmp_path: Path) -> 
     assert verification.valid is False
     assert verification.checked_files == 0
     assert source.read_bytes() == b"not a decodable portrait"
+
+
+async def test_delivery_retry_preserves_original_filename_plan_after_restart(tmp_path: Path) -> None:
+    first = tmp_path / "card-a" / "frame001.jpg"
+    second = tmp_path / "card-b" / first.name
+    first.parent.mkdir()
+    second.parent.mkdir()
+    _photo(first, 160)
+    second.write_bytes(b"incomplete photo")
+    output = tmp_path / "delivery"
+    db_path = tmp_path / "jobs.sqlite3"
+    container = create_container(read_roots=[tmp_path], write_roots=[output], jobs_db=db_path)
+    items = [_item(first, 0), _item(second, 0)]
+    for item in items:
+        item.recipe.filename_template.enabled = True
+        item.recipe.filename_template.pattern = "{orig}"
+
+    job = await container.job_manager.submit_delivery(DeliveryRequest(output_dir=str(output), items=items))
+    job = await container.job_manager.wait_for_job(job.job_id)
+    assert job.status == "partial_failed"
+    first_export = output / "exports" / "frame001.jpg"
+    first_bytes = first_export.read_bytes()
+    assert job.results[1].planned_output_stem == "frame001_2"
+
+    _photo(second, 200)
+    restarted = JobManager(container.pipeline, container.path_guard, state_db_path=db_path)
+    retry = await restarted.retry_failed_job(job.job_id)
+    retry = await restarted.wait_for_job(retry.job_id)
+
+    assert retry.status == "completed"
+    assert len(retry.results) == 1
+    assert retry.results[0].output_export_path == str(output / "exports" / "frame001_2.jpg")
+    assert first_export.read_bytes() == first_bytes
+    assert (await restarted.verify_delivery(retry.job_id)).valid
+
+
+async def test_concurrent_jobs_reserve_outputs_and_share_worker_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "originals" / "frame.jpg"
+    source.parent.mkdir()
+    _photo(source, 160)
+    output = tmp_path / "delivery"
+    container = create_container(read_roots=[tmp_path], write_roots=[output])
+    manager = JobManager(container.pipeline, container.path_guard, max_concurrency=1)
+    process_image = container.pipeline.process_image
+    active = peak = 0
+
+    async def track_workers(**kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(active, peak)
+        try:
+            await asyncio.sleep(0.02)
+            return await process_image(**kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(container.pipeline, "process_image", track_workers)
+    first = await manager.submit_single(SingleRetouchRequest(
+        input_path=str(source), output_dir=str(output), create_psd=False, create_proof=False,
+    ))
+    second = await manager.submit_delivery(DeliveryRequest(
+        output_dir=str(output), items=[_item(source, 0.5)],
+    ))
+    first, second = await asyncio.gather(manager.wait_for_job(first.job_id), manager.wait_for_job(second.job_id))
+    assert first.status == second.status == "completed"
+    assert peak == 1
+    assert first.results[0].output_export_path == str(output / "exports" / "frame.jpg")
+    assert second.results[0].output_export_path == str(output / "exports" / "frame_2.jpg")
+    assert (await manager.verify_delivery(second.job_id)).valid
+
+
+async def test_manifest_write_failure_ends_job_and_releases_output_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "originals" / "frame.jpg"
+    source.parent.mkdir()
+    _photo(source, 160)
+    output = tmp_path / "delivery"
+    manager = create_container(read_roots=[tmp_path], write_roots=[output]).job_manager
+    request = DeliveryRequest(output_dir=str(output), items=[_item(source, 0)])
+
+    async def disk_unavailable(*args):
+        raise OSError("Delivery drive is unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("portrait_craft.core.jobs.write_manifest", disk_unavailable)
+        job = await manager.submit_delivery(request)
+        job = await manager.wait_for_job(job.job_id)
+    assert job.status == "failed"
+    assert job.failed_images == 1
+    assert job.error == "Delivery drive is unavailable"
+
+    retry = await manager.retry_failed_job(job.job_id)
+    retry = await manager.wait_for_job(retry.job_id)
+    assert retry.status == "completed"
+    assert retry.results[0].output_export_path == str(output / "exports" / "frame.jpg")
+
+
+async def test_cancelled_queued_delivery_can_retry_its_reserved_name(tmp_path: Path) -> None:
+    source = tmp_path / "originals" / "frame.jpg"
+    source.parent.mkdir()
+    _photo(source, 160)
+    output = tmp_path / "delivery"
+    manager = create_container(read_roots=[source.parent], write_roots=[output]).job_manager
+    job = await manager.submit_delivery(DeliveryRequest(output_dir=str(output), items=[_item(source, 0)]))
+    cancelled = await manager.cancel_job(job.job_id)
+    assert cancelled.status == "cancelled"
+    retry = await manager.retry_failed_job(job.job_id)
+    retry = await manager.wait_for_job(retry.job_id)
+    assert retry.status == "completed"
+    assert retry.results[0].output_export_path == str(output / "exports" / "frame.jpg")

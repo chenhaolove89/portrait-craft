@@ -10,6 +10,9 @@ export const DEEP_LINK_SCHEME = "portraitcraft";
 export const GITHUB_PRESET_ISSUE_BASE =
   "https://github.com/chenhaolove89/portrait-craft/issues/new";
 
+const MAX_CODE_LENGTH = 65_536;
+const MAX_PAYLOAD_BYTES = 262_144;
+
 const NON_PORTABLE_KEYS = new Set([
   "framing",
   "local_adjustments",
@@ -39,23 +42,23 @@ function base64UrlToBytes(b64url: string): Uint8Array {
 }
 
 async function zlibCompress(input: Uint8Array): Promise<Uint8Array> {
-  const cs = new CompressionStream("deflate");
-  const writer = cs.writable.getWriter();
-  await writer.write(input as unknown as BufferSource);
-  await writer.close();
-  return new Uint8Array(await new Response(cs.readable).arrayBuffer());
+  const stream = new Blob([input.slice().buffer]).stream().pipeThrough(new CompressionStream("deflate"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
 async function zlibDecompress(input: Uint8Array): Promise<Uint8Array> {
-  const ds = new DecompressionStream("deflate");
-  const writer = ds.writable.getWriter();
-  await writer.write(input as unknown as BufferSource);
-  await writer.close();
-  const buf = await new Response(ds.readable).arrayBuffer();
-  if (buf.byteLength > 262_144) {
-    throw new Error("分享码解压体积超出 256 KB 安全上限。");
-  }
-  return new Uint8Array(buf);
+  let bytes = 0;
+  const limit = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_PAYLOAD_BYTES) throw new Error("分享码解压体积超出 256 KB 安全上限。");
+      controller.enqueue(chunk);
+    },
+  });
+  const stream = new Blob([input.slice().buffer]).stream()
+    .pipeThrough(new DecompressionStream("deflate"))
+    .pipeThrough(limit);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
 function stripNonPortable(adj: Record<string, unknown> | undefined): Record<string, unknown> {
@@ -123,8 +126,11 @@ export async function encodePc2ShareCode(
   }
 
   const bytes = new TextEncoder().encode(JSON.stringify(compact));
+  if (bytes.byteLength > MAX_PAYLOAD_BYTES) throw new Error("预设体积超过 256 KB。");
   const compressed = await zlibCompress(bytes);
-  return `${PC2_PREFIX}${bytesToBase64Url(compressed)}`;
+  const code = `${PC2_PREFIX}${bytesToBase64Url(compressed)}`;
+  if (code.length > MAX_CODE_LENGTH) throw new Error("分享码过长，请导出 .pcpreset 文件。");
+  return code;
 }
 
 export async function decodePc2ShareCodeOffline(rawInput: string): Promise<PresetV2CreatePayload> {
@@ -144,6 +150,7 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
     if (match) token = match[0];
   }
   if (!token) throw new Error("未识别到有效的 PC2- 分享码。");
+  if (token.length > MAX_CODE_LENGTH) throw new Error("分享码长度超过上限。");
 
   const inflated = await zlibDecompress(base64UrlToBytes(token.slice(PC2_PREFIX.length)));
   const data = JSON.parse(new TextDecoder().decode(inflated)) as Record<string, unknown>;
@@ -175,6 +182,8 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
     scopes: data.sc.map(String) as PresetScope[],
     default_strength: typeof data.ds === "number" ? data.ds : 1.0,
     child_safe: Boolean(data.cs),
+    role_profiles: data.rp && typeof data.rp === "object" && !Array.isArray(data.rp)
+      ? data.rp as PresetV2["role_profiles"] : null,
     payload: {
       strengths: (data.ps && typeof data.ps === "object" ? data.ps : {}) as PresetV2["payload"]["strengths"],
       adjustments: stripNonPortable(
