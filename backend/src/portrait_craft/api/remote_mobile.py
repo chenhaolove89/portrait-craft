@@ -44,6 +44,14 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.presets import resolve_preset
+from portrait_craft.core.project_models import (
+    PROJECT_ID_PATTERN,
+    MobileProjectIngestRequest,
+    MobileProjectIngestResult,
+    MobileProjectSyncRequest,
+    MobileProjectSyncResult,
+)
+from portrait_craft.core.projects import ProjectNotFoundError
 from portrait_craft.core.security import PathGuard, PathSecurityError, is_loopback_host
 from portrait_craft.core.tether import TetherNotFoundError
 from portrait_craft.core.watermark import sanitize_filename_stem
@@ -69,6 +77,7 @@ class MobileUploadRequest(BaseModel):
 
     filename: str = Field(min_length=1, max_length=255)
     data_b64: str = Field(min_length=4, max_length=_MAX_UPLOAD_B64_CHARS)
+    project_id: str | None = Field(default=None, pattern=PROJECT_ID_PATTERN)
 
 
 class MobileChunkUploadInitRequest(BaseModel):
@@ -80,6 +89,7 @@ class MobileChunkUploadInitRequest(BaseModel):
     total_bytes: int = Field(ge=1, le=MAX_MOBILE_UPLOAD_BYTES)
     chunk_size: int = Field(default=DEFAULT_CHUNK_BYTES, ge=MIN_CHUNK_BYTES, le=MAX_CHUNK_BYTES)
     total_chunks: int | None = Field(default=None, ge=1, le=2048)
+    project_id: str | None = Field(default=None, pattern=PROJECT_ID_PATTERN)
 
 
 class MobileChunkUploadCompleteRequest(BaseModel):
@@ -396,7 +406,8 @@ def register_remote_mobile_routes(
         clean_stem = sanitize_filename_stem(Path(raw_name).stem, fallback="mobile_photo", max_length=80)
         digest = hashlib.sha256(raw_bytes).hexdigest()
         inbox_dir, _ = _resolve_mobile_dirs(deps.path_guard)
-        candidate = inbox_dir / f"{clean_stem}_{digest[:10]}{ext}"
+        target_dir = inbox_dir / payload.project_id if payload.project_id else inbox_dir
+        candidate = target_dir / f"{clean_stem}_{digest[:10]}{ext}"
         try:
             staged = deps.path_guard.validate_write_path(candidate)
             await asyncio.to_thread(_atomic_write_bytes, staged, raw_bytes)
@@ -446,6 +457,7 @@ def register_remote_mobile_routes(
             "total_bytes": payload.total_bytes,
             "chunk_size": payload.chunk_size,
             "total_chunks": expected_chunks,
+            "project_id": payload.project_id,
             "created_at": time.time(),
         }
         try:
@@ -550,6 +562,7 @@ def register_remote_mobile_routes(
             raise HTTPException(status_code=422, detail=f"Corrupted chunk upload metadata: {exc}") from exc
 
         ext = str(meta["ext"])
+        target_inbox_dir = inbox_dir / str(meta["project_id"]) if meta.get("project_id") else inbox_dir
         try:
             staged, size_bytes, digest = await asyncio.to_thread(
                 _assemble_chunks_atomically,
@@ -557,7 +570,7 @@ def register_remote_mobile_routes(
                 total_chunks=int(meta["total_chunks"]),
                 expected_total_bytes=int(meta["total_bytes"]),
                 expected_sha256=expected_sha,
-                inbox_dir=inbox_dir,
+                inbox_dir=target_inbox_dir,
                 clean_stem=str(meta["clean_stem"]),
                 ext=ext,
                 path_guard=deps.path_guard,
@@ -742,3 +755,37 @@ def register_remote_mobile_routes(
             return stopped.model_dump(mode="json")
         except TetherNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.post("/api/remote/projects/sync", response_model=MobileProjectSyncResult)
+    async def remote_sync_mobile_project(
+        payload: MobileProjectSyncRequest,
+        request: Request,
+    ) -> MobileProjectSyncResult:
+        authorize_admin(request)
+        try:
+            return await deps.projects.sync_mobile_project(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/api/remote/projects/{project_id}/ingest", response_model=MobileProjectIngestResult)
+    async def remote_ingest_mobile_project_photo(
+        project_id: str,
+        payload: MobileProjectIngestRequest,
+        request: Request,
+    ) -> MobileProjectIngestResult:
+        authorize_admin(request)
+        inbox_dir, _ = _resolve_mobile_dirs(deps.path_guard)
+        try:
+            return await deps.projects.ingest_mobile_photo(
+                project_id,
+                payload,
+                inbox_root=inbox_dir,
+            )
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc

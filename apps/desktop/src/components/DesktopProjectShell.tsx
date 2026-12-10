@@ -1,0 +1,427 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import App from "../App";
+import { fetchPresetsV2 } from "../services/client";
+import { FALLBACK_PRESETS_V2 } from "../services/fallbackPresetsV2";
+import {
+  fetchMobileP2pStatus,
+  fetchMobileTsnetStatus,
+  isDesktopP2pSupported,
+} from "../services/mobileP2pHost";
+import {
+  createProject,
+  deleteProject,
+  fetchProjectWorkspace,
+  listProjects,
+  loadProjectHubPreferences,
+  relinkProjectDirectory,
+  saveProjectHubPreferences,
+  saveProjectWorkspace,
+  updateProject,
+} from "../services/projects";
+import { projectWorkspaceToAppInitialState } from "../services/projectWorkspaceAdapter";
+import type { CullingState } from "../services/culling";
+import type { PersistedWorkspace } from "../services/workspace";
+import type { PresetV2 } from "../types/api";
+import type {
+  ProjectCreateRequest,
+  ProjectRelinkRequest,
+  ProjectStatus,
+  ProjectSummary,
+  ProjectUpdateRequest,
+  ProjectWorkspaceState,
+  ProjectWorkspaceUpdateRequest,
+} from "../types/project";
+import { CreateProjectDialog } from "./CreateProjectDialog";
+import { MobileP2pDialog } from "./MobileP2pDialog";
+import { ProjectHubView } from "./ProjectHubView";
+import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
+
+export interface DesktopProjectShellProps {
+  legacyWorkspace: PersistedWorkspace | null;
+  legacyWorkspaceError: string | null;
+}
+
+interface ActiveSession {
+  project: ProjectSummary;
+  workspaceState: ProjectWorkspaceState;
+  initialAppWorkspace: PersistedWorkspace;
+  initialCulling: CullingState;
+  offlinePaths: string[];
+}
+
+export function DesktopProjectShell({
+  legacyWorkspace,
+  legacyWorkspaceError,
+}: DesktopProjectShellProps) {
+  const [prefs, setPrefs] = useState(() => loadProjectHubPreferences());
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [hubError, setHubError] = useState<string | null>(null);
+  const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
+  const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
+  const [quickDraftMode, setQuickDraftMode] = useState(false);
+
+  const [presetsV2, setPresetsV2] = useState<PresetV2[]>(FALLBACK_PRESETS_V2);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [settingsProject, setSettingsProject] = useState<ProjectSummary | null>(null);
+  const [mobileP2pOpen, setMobileP2pOpen] = useState(false);
+  const [mobileP2pActive, setMobileP2pActive] = useState(false);
+
+  const saveTimerRef = useRef<number | null>(null);
+  const pendingSaveRef = useRef<{ projectId: string; payload: ProjectWorkspaceUpdateRequest } | null>(null);
+  const initializedRef = useRef(false);
+
+  useEffect(() => {
+    void fetchPresetsV2()
+      .then((res) => {
+        if (Array.isArray(res.presets) && res.presets.length > 0) setPresetsV2(res.presets);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktopP2pSupported()) return;
+    let cancelled = false;
+    void Promise.allSettled([fetchMobileTsnetStatus(), fetchMobileP2pStatus()])
+      .then(([tsRes, irohRes]) => {
+        if (cancelled) return;
+        const tsOn =
+          tsRes.status === "fulfilled" &&
+          ((tsRes.value.running && tsRes.value.backendState === "Running") ||
+            tsRes.value.systemTailscale.running);
+        const irohOn = irohRes.status === "fulfilled" && irohRes.value.running;
+        setMobileP2pActive(tsOn || irohOn);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const refreshProjects = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true);
+      setHubError(null);
+    }
+    try {
+      const list = await listProjects({ includeArchived: true });
+      setProjects(list);
+      return list;
+    } catch (err) {
+      if (!silent) {
+        setHubError(err instanceof Error ? err.message : String(err));
+      }
+      return null;
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  const flushPendingWorkspaceSave = useCallback(async () => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    pendingSaveRef.current = null;
+    if (!pending) return;
+    try {
+      await saveProjectWorkspace(pending.projectId, pending.payload);
+    } catch {
+      // Ignore transient flush failure on exit; next save will retry.
+    }
+  }, []);
+
+  const openProjectByRecord = useCallback(
+    async (project: ProjectSummary) => {
+      setOpeningProjectId(project.project_id);
+      setHubError(null);
+      try {
+        await flushPendingWorkspaceSave();
+        const [ws, updatedProj] = await Promise.all([
+          fetchProjectWorkspace(project.project_id),
+          updateProject(project.project_id, { mark_opened: true }).catch(() => project),
+        ]);
+        const hydrated = projectWorkspaceToAppInitialState(updatedProj, ws);
+        const nextPrefs = saveProjectHubPreferences({ lastProjectId: updatedProj.project_id });
+        setPrefs(nextPrefs);
+        setProjects((prev) => [
+          updatedProj,
+          ...prev.filter((item) => item.project_id !== updatedProj.project_id),
+        ]);
+        setQuickDraftMode(false);
+        setActiveSession({
+          project: updatedProj,
+          workspaceState: ws,
+          initialAppWorkspace: hydrated.workspace,
+          initialCulling: hydrated.culling,
+          offlinePaths: hydrated.offlinePaths,
+        });
+      } catch (err) {
+        setHubError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setOpeningProjectId(null);
+      }
+    },
+    [flushPendingWorkspaceSave],
+  );
+
+  // Initial startup load + one-time non-destructive migration of legacy editor-workspace.json
+  useEffect(() => {
+    if (initializedRef.current) return;
+    initializedRef.current = true;
+    void (async () => {
+      const loaded = await refreshProjects(false);
+      if (!loaded) return;
+
+      let effectiveList = loaded;
+      const currentPrefs = loadProjectHubPreferences();
+
+      // Migrate legacy global editor-workspace.json once if it contains real folder/edits.
+      const hasLegacyData = Boolean(
+        legacyWorkspace &&
+          (legacyWorkspace.input_dir.trim() ||
+            Object.keys(legacyWorkspace.histories ?? {}).some((k) => k !== "__workspace__")),
+      );
+      if (!currentPrefs.legacyWorkspaceMigrated && hasLegacyData && legacyWorkspace) {
+        try {
+          const folderTail = legacyWorkspace.input_dir.trim().split(/[/\\]/).filter(Boolean).pop();
+          const migrated = await createProject({
+            project_name: folderTail ? `历史工作区 · ${folderTail}` : "历史未归档工作区",
+            notes: "升级至项目制工作流时自动保留的原桌面工作区记录",
+            origin: "migrated_legacy",
+            output_dir: legacyWorkspace.output_dir || "",
+          });
+          const photos: ProjectWorkspaceUpdateRequest["photos"] = {};
+          const paths = new Set<string>(legacyWorkspace.imported_paths ?? []);
+          for (const k of Object.keys(legacyWorkspace.histories ?? {})) {
+            if (k && k !== "__workspace__") paths.add(k);
+          }
+          if (legacyWorkspace.preview_path) paths.add(legacyWorkspace.preview_path);
+          for (const p of paths) {
+            const hist = legacyWorkspace.histories?.[p];
+            const active = hist?.entries?.[hist.index];
+            photos[p] = {
+              source_path: p,
+              filename: p.split(/[/\\]/).pop() || "photo",
+              origin: "local_folder",
+              recipe: (active?.recipe ?? legacyWorkspace.active_recipe) as unknown as Record<string, unknown>,
+              preset_stack: active?.preset_stack ?? null,
+              culling: {},
+              history: (hist as unknown as Record<string, unknown>) ?? null,
+            };
+          }
+          await saveProjectWorkspace(migrated.project_id, {
+            input_dir: legacyWorkspace.input_dir || "",
+            source_dirs: legacyWorkspace.input_dir ? [legacyWorkspace.input_dir] : [],
+            output_dir: legacyWorkspace.output_dir || "",
+            compute_mode: legacyWorkspace.compute_mode || "local",
+            selected_path: legacyWorkspace.preview_path || "",
+            import_scope: legacyWorkspace.import_scope === "paths" ? "files" : "folder",
+            active_recipe: legacyWorkspace.active_recipe as unknown as Record<string, unknown>,
+            photos,
+          });
+          saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
+          const refreshed = await refreshProjects(true);
+          if (refreshed) effectiveList = refreshed;
+        } catch {
+          saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
+        }
+      } else if (!currentPrefs.legacyWorkspaceMigrated) {
+        saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
+      }
+
+      // Respect user preference if they explicitly opted into auto-opening the last project.
+      if (currentPrefs.autoOpenLastProject && currentPrefs.lastProjectId) {
+        const match = effectiveList.find((p) => p.project_id === currentPrefs.lastProjectId);
+        if (match) {
+          await openProjectByRecord(match);
+        }
+      }
+    })();
+  }, [legacyWorkspace, openProjectByRecord, refreshProjects]);
+
+  // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
+  useEffect(() => {
+    if (activeSession || quickDraftMode) return;
+    const timer = window.setInterval(() => {
+      void refreshProjects(true);
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [activeSession, quickDraftMode, refreshProjects]);
+
+  const handleScheduleWorkspaceSave = useCallback(
+    (projectId: string, payload: ProjectWorkspaceUpdateRequest) => {
+      pendingSaveRef.current = { projectId, payload };
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        const job = pendingSaveRef.current;
+        pendingSaveRef.current = null;
+        if (!job) return;
+        void saveProjectWorkspace(job.projectId, job.payload)
+          .then((savedWs) => {
+            setActiveSession((cur) =>
+              cur && cur.project.project_id === job.projectId
+                ? { ...cur, workspaceState: savedWs, offlinePaths: savedWs.offline_paths }
+                : cur,
+            );
+          })
+          .catch(() => {});
+      }, 650);
+    },
+    [],
+  );
+
+  const handleBackToHub = useCallback(async () => {
+    await flushPendingWorkspaceSave();
+    setActiveSession(null);
+    setQuickDraftMode(false);
+    void refreshProjects(true);
+  }, [flushPendingWorkspaceSave, refreshProjects]);
+
+  const handleCreateProject = useCallback(
+    async (payload: ProjectCreateRequest) => {
+      const created = await createProject(payload);
+      setProjects((prev) => [created, ...prev]);
+      await openProjectByRecord(created);
+    },
+    [openProjectByRecord],
+  );
+
+  const handleSaveSettings = useCallback(
+    async (projectId: string, payload: ProjectUpdateRequest) => {
+      const updated = await updateProject(projectId, payload);
+      setProjects((prev) => prev.map((p) => (p.project_id === projectId ? updated : p)));
+      setActiveSession((cur) =>
+        cur && cur.project.project_id === projectId ? { ...cur, project: updated } : cur,
+      );
+    },
+    [],
+  );
+
+  const handleRelink = useCallback(
+    async (projectId: string, payload: ProjectRelinkRequest) => {
+      const res = await relinkProjectDirectory(projectId, payload);
+      setProjects((prev) => prev.map((p) => (p.project_id === projectId ? res.project : p)));
+      if (activeSession?.project.project_id === projectId) {
+        await openProjectByRecord(res.project);
+      }
+    },
+    [activeSession, openProjectByRecord],
+  );
+
+  const handleChangeStatus = useCallback(async (projectId: string, status: ProjectStatus) => {
+    const updated = await updateProject(projectId, { status });
+    setProjects((prev) => prev.map((p) => (p.project_id === projectId ? updated : p)));
+    setActiveSession((cur) =>
+      cur && cur.project.project_id === projectId ? { ...cur, project: updated } : cur,
+    );
+  }, []);
+
+  const handleDeleteProject = useCallback(
+    async (project: ProjectSummary) => {
+      await deleteProject(project.project_id);
+      setProjects((prev) => prev.filter((p) => p.project_id !== project.project_id));
+      if (prefs.lastProjectId === project.project_id) {
+        setPrefs(saveProjectHubPreferences({ lastProjectId: null }));
+      }
+    },
+    [prefs.lastProjectId],
+  );
+
+  const existingNames = useMemo(() => projects.map((p) => p.project_name), [projects]);
+
+  if (quickDraftMode) {
+    return (
+      <App
+        initialWorkspace={legacyWorkspace}
+        workspaceError={legacyWorkspaceError}
+        onBackToProjectHub={() => void handleBackToHub()}
+      />
+    );
+  }
+
+  if (activeSession) {
+    return (
+      <>
+        <App
+          key={activeSession.project.project_id}
+          initialWorkspace={activeSession.initialAppWorkspace}
+          workspaceError={null}
+          activeProject={activeSession.project}
+          initialProjectCulling={activeSession.initialCulling}
+          projectOfflinePaths={activeSession.offlinePaths}
+          existingProjectPhotos={activeSession.workspaceState.photos}
+          onPersistProjectWorkspace={(payload) =>
+            handleScheduleWorkspaceSave(activeSession.project.project_id, payload)
+          }
+          onBackToProjectHub={() => void handleBackToHub()}
+          onOpenProjectSettings={() => setSettingsProject(activeSession.project)}
+          onChangeProjectStatus={(st) =>
+            void handleChangeStatus(activeSession.project.project_id, st)
+          }
+        />
+        <ProjectSettingsDialog
+          open={Boolean(settingsProject)}
+          project={settingsProject}
+          offlinePaths={activeSession.offlinePaths}
+          presetsV2={presetsV2}
+          onClose={() => setSettingsProject(null)}
+          onSave={handleSaveSettings}
+          onRelink={handleRelink}
+        />
+      </>
+    );
+  }
+
+  return (
+    <>
+      <ProjectHubView
+        projects={projects}
+        loading={loading}
+        openingProjectId={openingProjectId}
+        error={hubError}
+        lastProjectId={prefs.lastProjectId}
+        autoOpenLastProject={prefs.autoOpenLastProject}
+        mobileP2pActive={mobileP2pActive}
+        onToggleAutoOpenLast={(enabled) =>
+          setPrefs(saveProjectHubPreferences({ autoOpenLastProject: enabled }))
+        }
+        onRefresh={() => void refreshProjects(false)}
+        onOpenCreate={() => setCreateOpen(true)}
+        onOpenProject={(p) => void openProjectByRecord(p)}
+        onOpenSettings={(p) => setSettingsProject(p)}
+        onChangeStatus={handleChangeStatus}
+        onDeleteProject={handleDeleteProject}
+        onOpenMobileP2p={() => setMobileP2pOpen(true)}
+        onOpenQuickDraft={() => setQuickDraftMode(true)}
+      />
+
+      <CreateProjectDialog
+        open={createOpen}
+        existingNames={existingNames}
+        presetsV2={presetsV2}
+        onClose={() => setCreateOpen(false)}
+        onCreate={handleCreateProject}
+      />
+
+      <ProjectSettingsDialog
+        open={Boolean(settingsProject)}
+        project={settingsProject}
+        presetsV2={presetsV2}
+        onClose={() => setSettingsProject(null)}
+        onSave={handleSaveSettings}
+        onRelink={handleRelink}
+      />
+
+      <MobileP2pDialog
+        open={mobileP2pOpen}
+        onClose={() => setMobileP2pOpen(false)}
+        onAnyOnlineChange={setMobileP2pActive}
+      />
+    </>
+  );
+}

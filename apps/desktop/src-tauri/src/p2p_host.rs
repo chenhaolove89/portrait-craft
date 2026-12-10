@@ -619,6 +619,12 @@ fn is_allowed_upload_complete_path(path: &str) -> bool {
         .is_some_and(is_safe_session_segment)
 }
 
+fn is_allowed_mobile_project_ingest_path(path: &str) -> bool {
+    path.strip_prefix("/api/remote/projects/")
+        .and_then(|rest| rest.strip_suffix("/ingest"))
+        .is_some_and(is_safe_session_segment)
+}
+
 fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) -> bool {
     if !path.starts_with('/') {
         return false;
@@ -645,11 +651,13 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
                 | "/api/remote/preview-webp"
                 | "/api/remote/render-download"
                 | "/api/remote/tether/start"
+                | "/api/remote/projects/sync"
         ) || path
             .strip_prefix("/api/remote/tether/sessions/")
             .is_some_and(is_safe_session_segment)
             || is_allowed_upload_chunk_path(path)
-            || is_allowed_upload_complete_path(path);
+            || is_allowed_upload_complete_path(path)
+            || is_allowed_mobile_project_ingest_path(path);
     }
 
     if is_ws_upgrade {
@@ -667,9 +675,12 @@ fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) ->
         | ("POST", "/api/remote/preview-webp")
         | ("POST", "/api/remote/render-download")
         | ("POST", "/api/remote/tether/start")
+        | ("POST", "/api/remote/projects/sync")
         | ("POST", "/inspect") => true,
         ("PUT", p) => is_allowed_upload_chunk_path(p),
-        ("POST", p) => is_allowed_upload_complete_path(p),
+        ("POST", p) => {
+            is_allowed_upload_complete_path(p) || is_allowed_mobile_project_ingest_path(p)
+        }
         ("DELETE", p) => p
             .strip_prefix("/api/remote/tether/sessions/")
             .is_some_and(is_safe_session_segment),

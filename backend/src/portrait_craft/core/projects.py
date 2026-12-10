@@ -1,4 +1,4 @@
-"""Durable project snapshots with non-destructive, integrity-checked restoration."""
+"""Durable project library, isolated per-project workspaces, immutable snapshots & mobile sync."""
 
 from __future__ import annotations
 
@@ -7,36 +7,196 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
+
+from PIL import Image
 
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.luts import LutLibrary
-from portrait_craft.core.models import ExportRecipe
+from portrait_craft.core.models import ComputeMode, EditSettings, ExportRecipe, FaceEdit
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, RetouchPipeline
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
+    MobileProjectIngestRequest,
+    MobileProjectIngestResult,
+    MobileProjectSyncRequest,
+    MobileProjectSyncResult,
+    ProjectCreateRequest,
+    ProjectDefaultPresets,
     ProjectImage,
     ProjectImageCheck,
     ProjectImageRequest,
+    ProjectImportRequest,
+    ProjectImportResult,
     ProjectRecord,
+    ProjectRelinkRequest,
+    ProjectRelinkResult,
     ProjectRestoreResult,
     ProjectSnapshotCreated,
+    ProjectStats,
+    ProjectStatus,
     ProjectSummary,
+    ProjectUpdateRequest,
     ProjectVersion,
     ProjectVersionRequest,
+    ProjectWorkspacePhoto,
+    ProjectWorkspaceState,
+    ProjectWorkspaceUpdateRequest,
 )
 from portrait_craft.core.security import PathGuard, PathSecurityError
 
 _ID = re.compile(r"[a-f0-9]{16}")
 
 
-def _write_json(path: Path, value: dict) -> None:
+def _write_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(path)
+
+
+def _norm_key(path_text: str) -> str:
+    return os.path.normcase(str(Path(path_text).resolve(strict=False)))
+
+
+def _dedup_paths(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        trimmed = raw.strip()
+        if not trimmed:
+            continue
+        key = _norm_key(trimmed)
+        if key not in seen:
+            seen.add(key)
+            out.append(trimmed)
+    return out
+
+
+def _compute_stats(photos: dict[str, ProjectWorkspacePhoto]) -> ProjectStats:
+    kept = 0
+    rejected = 0
+    edited = 0
+    for item in photos.values():
+        flag = str(item.culling.get("flag", "none")) if isinstance(item.culling, dict) else "none"
+        if flag == "keep":
+            kept += 1
+        elif flag == "reject":
+            rejected += 1
+        has_history = bool(
+            isinstance(item.history, dict) and int(item.history.get("index", 0) or 0) > 0,
+        )
+        has_stack = bool(
+            isinstance(item.preset_stack, dict)
+            and (item.preset_stack.get("portrait") or item.preset_stack.get("scene")),
+        )
+        has_recipe = bool(item.recipe and (item.recipe.get("strength_overrides") or item.recipe.get("adjustments")))
+        if has_history or has_stack or has_recipe:
+            edited += 1
+    return ProjectStats(
+        total_images=len(photos),
+        kept_images=kept,
+        rejected_images=rejected,
+        edited_images=edited,
+    )
+
+
+def _build_default_desktop_recipe_from_preset(
+    preset_name: str = "natural_family",
+    strength_overrides: dict[str, Any] | None = None,
+    adjustments: dict[str, Any] | None = None,
+    face_edits: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Resolve mobile/default edit fields into a complete validated desktop WorkbenchRecipe dict."""
+    validated_adjustments = (
+        EditSettings.model_validate(adjustments) if adjustments else None
+    )
+    validated_face_edits = (
+        [FaceEdit.model_validate(item) for item in face_edits] if face_edits else None
+    )
+    resolved = resolve_preset(
+        preset_name or "natural_family",
+        strength_overrides or {},
+        adjustments=validated_adjustments,
+        face_edits=validated_face_edits,
+    )
+    export_recipe = ExportRecipe(
+        preset=resolved.name,
+        strength_overrides=resolved.strengths.model_dump(mode="json"),
+        adjustments=resolved.adjustments,
+        face_edits=resolved.face_edits,
+    )
+    return export_recipe.model_dump(mode="json")
+
+
+def _build_mobile_preset_stack_hint(
+    req: MobileProjectIngestRequest,
+    desktop_recipe: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Attach a transparent non-destructive PresetStackState slot when phone applied a preset."""
+    preset_id = (req.mobile_preset_id or "").strip()
+    if not preset_id:
+        return None
+    label = (req.mobile_preset_name or preset_id).strip()[:60]
+    return {
+        "portrait": None,
+        "scene": {
+            "presetId": f"mobile:{preset_id}"[:96],
+            "name": f"{label} (手机同步)"[:60],
+            "kind": "scene",
+            "scopes": ["scene.tone_color", "scene.hsl_grading", "scene.lighting_backdrop"],
+            "strength": 1.0,
+            "enabled": True,
+            "childSafe": req.preset == "child_safe",
+            "baseline": {
+                "strengths": desktop_recipe.get("strength_overrides", {}),
+                "adjustments": desktop_recipe.get("adjustments", {}),
+            },
+            "manualDelta": {},
+            "modified": False,
+        },
+    }
+
+
+def _generate_cover_thumbnail(source_path: Path, cover_path: Path, *, max_edge: int = 640) -> bool:
+    """Render a compact sRGB JPEG cover thumbnail; silently returns False for undecodable files."""
+    if not source_path.is_file():
+        return False
+    cover_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cover_path.with_name(f".cover.{uuid4().hex}.tmp.jpg")
+    try:
+        try:
+            with Image.open(source_path) as img:
+                rgb = img.convert("RGB")
+                rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                rgb.save(tmp, format="JPEG", quality=82, optimize=True)
+        except Exception:
+            # Fallback for RAW files using rawpy embedded thumbnail if available.
+            import io
+
+            import rawpy
+
+            with rawpy.imread(str(source_path)) as raw:
+                thumb = raw.extract_thumb()
+                if thumb.format == rawpy.ThumbFormat.JPEG:
+                    with Image.open(io.BytesIO(thumb.data)) as img:
+                        rgb = img.convert("RGB")
+                        rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                        rgb.save(tmp, format="JPEG", quality=82, optimize=True)
+                else:
+                    rgb = Image.fromarray(thumb.data).convert("RGB")
+                    rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                    rgb.save(tmp, format="JPEG", quality=82, optimize=True)
+        tmp.replace(cover_path)
+        return True
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return False
 
 
 class ProjectNotFoundError(KeyError):
@@ -48,7 +208,7 @@ class ProjectLutMissingError(ValueError):
 
 
 class ProjectStore:
-    """Store immutable versions and a small index separately for efficient reloads."""
+    """Store project metadata, isolated editable workspaces, covers, and immutable snapshots."""
 
     def __init__(
         self,
@@ -78,8 +238,25 @@ class ProjectStore:
             versions = sorted(record.versions, key=lambda version: version.version)
             if len({version.version for version in versions}) != len(versions):
                 continue
+            # Seamless v1 -> v2 upgrade in memory without mutating disk until next save.
+            source_dirs = list(record.source_dirs)
+            if record.input_dir and not source_dirs:
+                source_dirs = [record.input_dir]
+            status = record.status
+            if record.schema_version == 1 and versions and status == "draft":
+                status = "retouching"
+            stats = record.stats
+            if record.schema_version == 1 and stats.total_images == 0 and versions:
+                stats = ProjectStats(total_images=versions[-1].image_count)
+            has_cover = record.has_cover_thumb and (path.parent / "cover.jpg").is_file()
             self._projects[record.project_id] = record.model_copy(
-                update={"versions": versions},
+                update={
+                    "versions": versions,
+                    "source_dirs": source_dirs,
+                    "status": status,
+                    "stats": stats,
+                    "has_cover_thumb": has_cover,
+                },
             )
 
     @staticmethod
@@ -87,24 +264,674 @@ class ProjectStore:
         return ProjectSummary(
             project_id=record.project_id,
             project_name=record.project_name,
+            client_name=record.client_name,
+            notes=record.notes,
+            status=record.status,
+            origin=record.origin,
+            mobile_project_id=record.mobile_project_id,
             input_dir=record.input_dir,
+            source_dirs=list(record.source_dirs),
+            output_dir=record.output_dir,
+            default_presets=record.default_presets,
+            has_cover_thumb=record.has_cover_thumb,
+            cover_url=(
+                f"/projects/{record.project_id}/cover"
+                if record.has_cover_thumb
+                else None
+            ),
+            stats=record.stats,
             created_at=record.created_at,
             updated_at=record.updated_at,
+            last_opened_at=record.last_opened_at,
             versions=sorted(record.versions, key=lambda version: version.version, reverse=True),
         )
 
-    def list(self) -> list[ProjectSummary]:
-        return [
-            self._summary(record)
-            for record in sorted(
-                self._projects.values(), key=lambda record: record.updated_at, reverse=True,
-            )
-        ]
+    def _project_dir(self, project_id: str) -> Path:
+        return self.root / project_id
+
+    def _workspace_path(self, project_id: str) -> Path:
+        return self._project_dir(project_id) / "workspace.json"
+
+    def _cover_path(self, project_id: str) -> Path:
+        return self._project_dir(project_id) / "cover.jpg"
 
     def _record(self, project_id: str) -> ProjectRecord:
         if not _ID.fullmatch(project_id) or project_id not in self._projects:
             raise ProjectNotFoundError("This local project does not exist.")
         return self._projects[project_id]
+
+    def _persist_record(self, record: ProjectRecord) -> None:
+        directory = self._project_dir(record.project_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        _write_json(directory / "project.json", record.model_dump(mode="json"))
+        self._projects[record.project_id] = record
+
+    def list(
+        self,
+        *,
+        status: ProjectStatus | None = None,
+        q: str | None = None,
+        include_archived: bool = True,
+    ) -> list[ProjectSummary]:
+        needle = (q or "").strip().lower()
+        items: list[ProjectRecord] = []
+        for record in self._projects.values():
+            if not include_archived and record.status == "archived":
+                continue
+            if status is not None and record.status != status:
+                continue
+            if needle:
+                haystack = f"{record.project_name} {record.client_name} {record.notes} {record.input_dir}".lower()
+                if needle not in haystack:
+                    continue
+            items.append(record)
+        items.sort(key=lambda r: (r.last_opened_at or r.updated_at, r.updated_at), reverse=True)
+        return [self._summary(record) for record in items]
+
+    def get(self, project_id: str) -> ProjectSummary:
+        return self._summary(self._record(project_id))
+
+    def get_cover_path(self, project_id: str) -> Path | None:
+        record = self._record(project_id)
+        cover = self._cover_path(record.project_id)
+        return cover if cover.is_file() else None
+
+    def _scan_dir_images(self, folder: Path, *, recursive: bool = False) -> list[Path]:
+        iterator = folder.rglob("*") if recursive else folder.iterdir()
+        found: list[Path] = []
+        for entry in sorted(iterator):
+            if entry.is_file() and entry.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS:
+                found.append(entry.resolve(strict=False))
+        return found
+
+    def _load_workspace_unlocked(self, record: ProjectRecord) -> ProjectWorkspaceState:
+        ws_path = self._workspace_path(record.project_id)
+        if ws_path.is_file():
+            try:
+                ws = ProjectWorkspaceState.model_validate_json(ws_path.read_text(encoding="utf-8"))
+                return ws
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+        # Seed from latest immutable snapshot if this was an older v1 project.
+        photos: dict[str, ProjectWorkspacePhoto] = {}
+        selected_path = ""
+        output_dir = record.output_dir
+        compute_mode = ComputeMode.LOCAL
+        if record.versions:
+            try:
+                latest_ver = self.version(record.project_id, record.versions[-1].version_id)
+                selected_path = latest_ver.selected_path
+                output_dir = latest_ver.output_dir
+                compute_mode = latest_ver.compute_mode
+                for img in latest_ver.images:
+                    photos[img.source_path] = ProjectWorkspacePhoto(
+                        source_path=img.source_path,
+                        filename=img.filename,
+                        origin="local_folder",
+                        source_sha256=img.source_sha256,
+                        recipe=img.recipe.model_dump(mode="json"),
+                        culling={
+                            "rating": img.rating,
+                            "flag": img.flag,
+                            "color_label": img.color_label,
+                            "comment": img.comment,
+                        },
+                        updated_at=latest_ver.created_at,
+                    )
+            except (ProjectNotFoundError, ValueError):
+                pass
+        return ProjectWorkspaceState(
+            project_id=record.project_id,
+            input_dir=record.input_dir,
+            source_dirs=list(record.source_dirs),
+            output_dir=output_dir,
+            compute_mode=compute_mode,
+            selected_path=selected_path,
+            photos=photos,
+            updated_at=record.updated_at,
+        )
+
+    def _save_workspace_unlocked(self, ws: ProjectWorkspaceState) -> None:
+        ws_path = self._workspace_path(ws.project_id)
+        _write_json(ws_path, ws.model_dump(mode="json"))
+
+    def _compute_offline_paths(self, photos: dict[str, ProjectWorkspacePhoto]) -> list[str]:
+        offline: list[str] = []
+        for item in photos.values():
+            p = Path(item.source_path)
+            if not p.is_file():
+                offline.append(item.source_path)
+        return offline
+
+    async def create_project(self, request: ProjectCreateRequest) -> ProjectSummary:
+        name = request.project_name.strip()
+        if not name:
+            raise ValueError("Project name cannot be empty.")
+
+        validated_input_dir = ""
+        source_dirs: list[str] = []
+        initial_files: list[Path] = []
+        if request.input_dir.strip():
+            in_dir = self.path_guard.validate_readable_path(
+                request.input_dir.strip(), must_exist=True, expect_dir=True,
+            )
+            validated_input_dir = str(in_dir)
+            source_dirs = [validated_input_dir]
+            initial_files = await asyncio.to_thread(
+                self._scan_dir_images, in_dir, recursive=request.recursive,
+            )
+
+        validated_output_dir = ""
+        if request.output_dir.strip():
+            out_dir = self.path_guard.validate_write_path(request.output_dir.strip())
+            if validated_input_dir:
+                self.path_guard.ensure_non_destructive_batch(validated_input_dir, out_dir)
+            validated_output_dir = str(out_dir)
+
+        async with self._lock:
+            now = self.clock()
+            project_id = uuid4().hex[:16]
+            while project_id in self._projects or self._project_dir(project_id).exists():
+                project_id = uuid4().hex[:16]
+
+            photos: dict[str, ProjectWorkspacePhoto] = {}
+            default_recipe = (
+                _build_default_desktop_recipe_from_preset(request.default_presets.legacy_preset)
+                if request.default_presets.legacy_preset
+                else {}
+            )
+            for file_path in initial_files:
+                photos[str(file_path)] = ProjectWorkspacePhoto(
+                    source_path=str(file_path),
+                    filename=file_path.name,
+                    origin="local_folder",
+                    recipe=dict(default_recipe),
+                    updated_at=now,
+                )
+
+            status: ProjectStatus = request.status or ("culling" if photos else "draft")
+            cover_source = str(initial_files[0]) if initial_files else ""
+            has_cover = False
+            if cover_source:
+                has_cover = await asyncio.to_thread(
+                    _generate_cover_thumbnail,
+                    Path(cover_source),
+                    self._cover_path(project_id),
+                )
+
+            ws = ProjectWorkspaceState(
+                project_id=project_id,
+                input_dir=validated_input_dir,
+                source_dirs=source_dirs,
+                output_dir=validated_output_dir,
+                selected_path=str(initial_files[0]) if initial_files else "",
+                import_scope="folder",
+                photos=photos,
+                updated_at=now,
+            )
+            record = ProjectRecord(
+                schema_version=2,
+                project_id=project_id,
+                project_name=name,
+                client_name=request.client_name.strip(),
+                notes=request.notes.strip(),
+                status=status,
+                origin=request.origin,
+                input_dir=validated_input_dir,
+                source_dirs=source_dirs,
+                output_dir=validated_output_dir,
+                default_presets=request.default_presets,
+                cover_image_path=cover_source,
+                has_cover_thumb=has_cover,
+                stats=_compute_stats(photos),
+                created_at=now,
+                updated_at=now,
+                last_opened_at=now,
+            )
+            self._save_workspace_unlocked(ws)
+            self._persist_record(record)
+            return self._summary(record)
+
+    async def update_project(self, project_id: str, request: ProjectUpdateRequest) -> ProjectSummary:
+        async with self._lock:
+            record = self._record(project_id).model_copy(deep=True)
+            now = self.clock()
+            if request.project_name is not None:
+                clean = request.project_name.strip()
+                if not clean:
+                    raise ValueError("Project name cannot be empty.")
+                record.project_name = clean
+            if request.client_name is not None:
+                record.client_name = request.client_name.strip()
+            if request.notes is not None:
+                record.notes = request.notes.strip()
+            if request.status is not None:
+                record.status = request.status
+            if request.output_dir is not None:
+                trimmed = request.output_dir.strip()
+                if trimmed:
+                    out_dir = self.path_guard.validate_write_path(trimmed)
+                    if record.input_dir:
+                        self.path_guard.ensure_non_destructive_batch(record.input_dir, out_dir)
+                    record.output_dir = str(out_dir)
+                else:
+                    record.output_dir = ""
+            if request.default_presets is not None:
+                record.default_presets = request.default_presets
+            if request.cover_image_path is not None:
+                cpath = request.cover_image_path.strip()
+                if cpath:
+                    src = self.path_guard.validate_readable_path(cpath, must_exist=True, expect_dir=False)
+                    ok = await asyncio.to_thread(
+                        _generate_cover_thumbnail, src, self._cover_path(project_id),
+                    )
+                    record.cover_image_path = str(src)
+                    record.has_cover_thumb = ok
+            if request.mark_opened:
+                record.last_opened_at = now
+            record.updated_at = now
+            self._persist_record(record)
+            return self._summary(record)
+
+    async def delete_project(self, project_id: str) -> dict[str, Any]:
+        """Remove project metadata and workspace JSON ONLY; never delete original photos."""
+        async with self._lock:
+            record = self._record(project_id)
+            directory = self._project_dir(record.project_id)
+            self._projects.pop(record.project_id, None)
+            if directory.exists():
+                await asyncio.to_thread(shutil.rmtree, directory, True)
+            return {"deleted": True, "project_id": record.project_id}
+
+    async def get_workspace(self, project_id: str) -> ProjectWorkspaceState:
+        async with self._lock:
+            record = self._record(project_id)
+            ws = self._load_workspace_unlocked(record)
+            offline = await asyncio.to_thread(self._compute_offline_paths, ws.photos)
+            return ws.model_copy(update={"offline_paths": offline})
+
+    async def save_workspace(
+        self,
+        project_id: str,
+        payload: ProjectWorkspaceUpdateRequest,
+    ) -> ProjectWorkspaceState:
+        async with self._lock:
+            record = self._record(project_id).model_copy(deep=True)
+            now = self.clock()
+
+            source_dirs = _dedup_paths(
+                ([payload.input_dir] if payload.input_dir.strip() else []) + list(payload.source_dirs),
+            )
+            ws = ProjectWorkspaceState(
+                project_id=project_id,
+                input_dir=payload.input_dir.strip(),
+                source_dirs=source_dirs,
+                output_dir=payload.output_dir.strip(),
+                compute_mode=payload.compute_mode,
+                selected_path=payload.selected_path.strip(),
+                import_scope=payload.import_scope,
+                active_recipe=payload.active_recipe,
+                photos=payload.photos,
+                last_sync=payload.last_sync,
+                updated_at=now,
+            )
+            self._save_workspace_unlocked(ws)
+
+            record.input_dir = ws.input_dir or record.input_dir
+            if source_dirs:
+                record.source_dirs = _dedup_paths([*record.source_dirs, *source_dirs])
+            if ws.output_dir:
+                record.output_dir = ws.output_dir
+            record.stats = _compute_stats(ws.photos)
+            if record.status == "draft" and record.stats.total_images > 0:
+                record.status = "culling"
+            if not record.has_cover_thumb and ws.photos:
+                first_existing = next(
+                    (Path(p.source_path) for p in ws.photos.values() if Path(p.source_path).is_file()),
+                    None,
+                )
+                if first_existing is not None:
+                    ok = await asyncio.to_thread(
+                        _generate_cover_thumbnail, first_existing, self._cover_path(project_id),
+                    )
+                    if ok:
+                        record.cover_image_path = str(first_existing)
+                        record.has_cover_thumb = True
+            record.updated_at = now
+            record.last_opened_at = now
+            self._persist_record(record)
+            offline = await asyncio.to_thread(self._compute_offline_paths, ws.photos)
+            return ws.model_copy(update={"offline_paths": offline})
+
+    async def import_sources(
+        self,
+        project_id: str,
+        request: ProjectImportRequest,
+    ) -> ProjectImportResult:
+        discovered: list[tuple[Path, str]] = []
+        new_dirs: list[str] = []
+
+        if request.folder and request.folder.strip():
+            folder = self.path_guard.validate_readable_path(
+                request.folder.strip(), must_exist=True, expect_dir=True,
+            )
+            new_dirs.append(str(folder))
+            scanned = await asyncio.to_thread(
+                self._scan_dir_images, folder, recursive=request.recursive,
+            )
+            discovered.extend((p, "local_folder") for p in scanned)
+
+        for raw_path in request.paths:
+            if not raw_path.strip():
+                continue
+            src = self.path_guard.validate_readable_path(
+                raw_path.strip(), must_exist=True, expect_dir=False,
+            )
+            if src.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+                continue
+            discovered.append((src, "local_file"))
+            new_dirs.append(str(src.parent))
+
+        async with self._lock:
+            record = self._record(project_id).model_copy(deep=True)
+            ws = self._load_workspace_unlocked(record)
+            now = self.clock()
+            existing_keys = {_norm_key(p) for p in ws.photos}
+            added_paths: list[str] = []
+            skipped = 0
+
+            default_recipe = (
+                _build_default_desktop_recipe_from_preset(record.default_presets.legacy_preset)
+                if request.apply_default_presets and record.default_presets.legacy_preset
+                else {}
+            )
+
+            for file_path, origin in discovered:
+                key = _norm_key(str(file_path))
+                if key in existing_keys:
+                    skipped += 1
+                    continue
+                existing_keys.add(key)
+                path_str = str(file_path)
+                ws.photos[path_str] = ProjectWorkspacePhoto(
+                    source_path=path_str,
+                    filename=file_path.name,
+                    origin="local_folder" if origin == "local_folder" else "local_file",
+                    recipe=dict(default_recipe),
+                    updated_at=now,
+                )
+                added_paths.append(path_str)
+
+            all_dirs = _dedup_paths([*ws.source_dirs, *new_dirs])
+            ws.source_dirs = all_dirs
+            if not ws.input_dir and all_dirs:
+                ws.input_dir = all_dirs[0]
+            if len(all_dirs) > 1:
+                ws.import_scope = "mixed"
+            elif request.paths and not request.folder:
+                ws.import_scope = "files"
+            if not ws.selected_path and added_paths:
+                ws.selected_path = added_paths[0]
+            ws.updated_at = now
+            self._save_workspace_unlocked(ws)
+
+            record.source_dirs = all_dirs
+            record.input_dir = ws.input_dir
+            record.stats = _compute_stats(ws.photos)
+            if record.status == "draft" and record.stats.total_images > 0:
+                record.status = "culling"
+            if not record.has_cover_thumb and added_paths:
+                ok = await asyncio.to_thread(
+                    _generate_cover_thumbnail, Path(added_paths[0]), self._cover_path(project_id),
+                )
+                if ok:
+                    record.cover_image_path = added_paths[0]
+                    record.has_cover_thumb = True
+            record.updated_at = now
+            self._persist_record(record)
+            return ProjectImportResult(
+                project=self._summary(record),
+                added_count=len(added_paths),
+                skipped_count=skipped,
+                added_paths=added_paths,
+            )
+
+    async def relink_directory(
+        self,
+        project_id: str,
+        request: ProjectRelinkRequest,
+    ) -> ProjectRelinkResult:
+        new_root = self.path_guard.validate_readable_path(
+            request.new_dir.strip(), must_exist=True, expect_dir=True,
+        )
+        old_prefix_norm = os.path.normcase(str(Path(request.old_prefix.strip()).resolve(strict=False)))
+        old_prefix_raw = os.path.normcase(request.old_prefix.strip().rstrip("/\\"))
+
+        def remap_path(original: str) -> str | None:
+            orig_norm = os.path.normcase(str(Path(original).resolve(strict=False)))
+            orig_raw = os.path.normcase(original.strip())
+            rel_tail: str | None = None
+            for pref in (old_prefix_norm, old_prefix_raw):
+                if orig_norm == pref or orig_raw == pref:
+                    return str(new_root)
+                sep_pref = pref + os.sep
+                if orig_norm.startswith(sep_pref):
+                    rel_tail = str(Path(original).resolve(strict=False))[len(sep_pref):]
+                    break
+                alt_sep = pref + "/"
+                if orig_raw.startswith(alt_sep):
+                    rel_tail = original.strip()[len(alt_sep):]
+                    break
+            if rel_tail is None:
+                return None
+            return str((new_root / rel_tail).resolve(strict=False))
+
+        async with self._lock:
+            record = self._record(project_id).model_copy(deep=True)
+            ws = self._load_workspace_unlocked(record)
+            now = self.clock()
+
+            new_photos: dict[str, ProjectWorkspacePhoto] = {}
+            relinked = 0
+            for key_path, item in ws.photos.items():
+                mapped = remap_path(item.source_path)
+                if mapped and Path(mapped).is_file():
+                    updated_item = item.model_copy(update={"source_path": mapped, "updated_at": now})
+                    new_photos[mapped] = updated_item
+                    relinked += 1
+                else:
+                    new_photos[key_path] = item
+
+            ws.photos = new_photos
+            if ws.input_dir:
+                mapped_in = remap_path(ws.input_dir)
+                if mapped_in:
+                    ws.input_dir = mapped_in
+            ws.source_dirs = _dedup_paths(
+                [remap_path(d) or d for d in ws.source_dirs] + [str(new_root)],
+            )
+            if ws.selected_path:
+                mapped_sel = remap_path(ws.selected_path)
+                if mapped_sel and mapped_sel in new_photos:
+                    ws.selected_path = mapped_sel
+            ws.updated_at = now
+            self._save_workspace_unlocked(ws)
+
+            record.input_dir = ws.input_dir or str(new_root)
+            record.source_dirs = ws.source_dirs
+            record.stats = _compute_stats(ws.photos)
+            record.updated_at = now
+            self._persist_record(record)
+
+            offline = await asyncio.to_thread(self._compute_offline_paths, ws.photos)
+            return ProjectRelinkResult(
+                project=self._summary(record),
+                relinked_count=relinked,
+                still_missing_count=len(offline),
+                offline_paths=offline,
+            )
+
+    async def sync_mobile_project(self, request: MobileProjectSyncRequest) -> MobileProjectSyncResult:
+        """Idempotently create or update the desktop project paired with a mobile shoot project."""
+        mobile_id = request.mobile_project_id.strip()
+        clean_name = request.project_name.strip()
+        if not mobile_id or not clean_name:
+            raise ValueError("mobile_project_id and project_name are required.")
+
+        async with self._lock:
+            now = self.clock()
+            existing = next(
+                (r for r in self._projects.values() if r.mobile_project_id == mobile_id),
+                None,
+            )
+            if existing is not None:
+                record = existing.model_copy(deep=True)
+                record.project_name = clean_name
+                if request.client_name.strip():
+                    record.client_name = request.client_name.strip()
+                if request.notes.strip():
+                    record.notes = request.notes.strip()
+                if request.backend_preset:
+                    record.default_presets.legacy_preset = request.backend_preset.strip()
+                record.updated_at = now
+                self._persist_record(record)
+                return MobileProjectSyncResult(project=self._summary(record), created=False)
+
+            project_id = uuid4().hex[:16]
+            while project_id in self._projects or self._project_dir(project_id).exists():
+                project_id = uuid4().hex[:16]
+
+            defaults = ProjectDefaultPresets(
+                legacy_preset=(request.backend_preset or "").strip() or None,
+            )
+            ws = ProjectWorkspaceState(
+                project_id=project_id,
+                import_scope="files",
+                updated_at=now,
+            )
+            record = ProjectRecord(
+                schema_version=2,
+                project_id=project_id,
+                project_name=clean_name,
+                client_name=request.client_name.strip(),
+                notes=request.notes.strip(),
+                status="draft",
+                origin="mobile_sync",
+                mobile_project_id=mobile_id,
+                default_presets=defaults,
+                created_at=now,
+                updated_at=now,
+            )
+            self._save_workspace_unlocked(ws)
+            self._persist_record(record)
+            return MobileProjectSyncResult(project=self._summary(record), created=True)
+
+    async def ingest_mobile_photo(
+        self,
+        project_id: str,
+        request: MobileProjectIngestRequest,
+        *,
+        inbox_root: Path,
+    ) -> MobileProjectIngestResult:
+        """Induct a phone-uploaded photo inside `_mobile_remote/inbox` into a desktop project
+        along with all on-phone color grading, retouching sliders, and preset metadata.
+        """
+        staged = self.path_guard.validate_readable_path(
+            request.staged_path.strip(), must_exist=True, expect_dir=False,
+        )
+        resolved_inbox = inbox_root.resolve(strict=False)
+        try:
+            staged.relative_to(resolved_inbox)
+        except ValueError as exc:
+            raise PathSecurityError(
+                "Mobile project ingest only accepts files staged inside the workstation mobile inbox.",
+            ) from exc
+
+        if staged.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported mobile project image format: {staged.suffix}")
+
+        desktop_recipe = _build_default_desktop_recipe_from_preset(
+            request.preset,
+            request.strength_overrides,
+            request.adjustments,
+            request.face_edits,
+        )
+        if request.color_match:
+            desktop_recipe["color_match"] = request.color_match
+        preset_stack = _build_mobile_preset_stack_hint(request, desktop_recipe)
+
+        async with self._lock:
+            record = self._record(project_id).model_copy(deep=True)
+            ws = self._load_workspace_unlocked(record)
+            now = self.clock()
+            staged_str = str(staged)
+            staged_dir = str(staged.parent)
+
+            existing_photo = ws.photos.get(staged_str)
+            if existing_photo is None and request.mobile_photo_id:
+                existing_photo = next(
+                    (p for p in ws.photos.values() if p.mobile_photo_id == request.mobile_photo_id),
+                    None,
+                )
+
+            preserved_desktop = False
+            if (
+                existing_photo is not None
+                and existing_photo.updated_at is not None
+                and request.updated_at is not None
+                and existing_photo.mobile_synced_at is not None
+                and existing_photo.updated_at > existing_photo.mobile_synced_at
+                and request.updated_at <= existing_photo.updated_at
+            ):
+                # Desktop photographer already refined this photo after the phone's timestamp.
+                preserved_desktop = True
+                photo_entry = existing_photo
+            else:
+                photo_entry = ProjectWorkspacePhoto(
+                    source_path=staged_str,
+                    filename=(request.filename or staged.name).strip() or staged.name,
+                    origin="mobile_upload",
+                    mobile_photo_id=request.mobile_photo_id,
+                    source_sha256=request.source_sha256,
+                    recipe=desktop_recipe,
+                    preset_stack=preset_stack,
+                    culling=dict(request.culling) if request.culling else (
+                        dict(existing_photo.culling) if existing_photo else {}
+                    ),
+                    history=existing_photo.history if existing_photo else None,
+                    mobile_synced_at=now,
+                    updated_at=now,
+                )
+                ws.photos[staged_str] = photo_entry
+
+            ws.source_dirs = _dedup_paths([*ws.source_dirs, staged_dir])
+            if not ws.input_dir:
+                ws.input_dir = staged_dir
+            if not ws.selected_path:
+                ws.selected_path = staged_str
+            ws.updated_at = now
+            self._save_workspace_unlocked(ws)
+
+            record.source_dirs = ws.source_dirs
+            record.input_dir = ws.input_dir
+            record.stats = _compute_stats(ws.photos)
+            if record.status == "draft" and record.stats.total_images > 0:
+                record.status = "retouching"
+            if not record.has_cover_thumb:
+                ok = await asyncio.to_thread(
+                    _generate_cover_thumbnail, staged, self._cover_path(project_id),
+                )
+                if ok:
+                    record.cover_image_path = staged_str
+                    record.has_cover_thumb = True
+            record.updated_at = now
+            self._persist_record(record)
+            return MobileProjectIngestResult(
+                project=self._summary(record),
+                staged_path=staged_str,
+                imported=existing_photo is None,
+                preserved_desktop_edits=preserved_desktop,
+            )
 
     def version(self, project_id: str, version_id: str) -> ProjectVersion:
         record = self._record(project_id)
@@ -146,7 +973,11 @@ class ProjectStore:
         input_dir, output_dir = self.path_guard.ensure_non_destructive_batch(
             request.input_dir, request.output_dir,
         )
-        project_id = hashlib.sha256(os.path.normcase(str(input_dir)).encode("utf-8")).hexdigest()[:16]
+        project_id = (
+            request.project_id
+            if request.project_id
+            else hashlib.sha256(os.path.normcase(str(input_dir)).encode("utf-8")).hexdigest()[:16]
+        )
         project_name = request.project_name.strip() or input_dir.name or "Portrait project"
         note = request.note.strip()
         images: list[ProjectImage] = []
@@ -180,8 +1011,15 @@ class ProjectStore:
 
         async with self._lock:
             existing = self._projects.get(project_id)
-            if existing and existing.input_dir != str(input_dir):
+            if (
+                existing
+                and not request.project_id
+                and existing.input_dir
+                and existing.input_dir != str(input_dir)
+            ):
                 raise ValueError("The project path changed; create a new project instead.")
+            if request.project_id and existing is None:
+                raise ProjectNotFoundError("Target project for snapshot does not exist.")
             now = self.clock()
             version = ProjectVersion(
                 version_id=uuid4().hex[:16],
@@ -197,13 +1035,22 @@ class ProjectStore:
                 images=images,
             )
             record = existing.model_copy(deep=True) if existing else ProjectRecord(
+                schema_version=2,
                 project_id=project_id,
                 project_name=project_name,
+                status="retouching",
                 input_dir=str(input_dir),
+                source_dirs=[str(input_dir)],
+                output_dir=str(output_dir),
+                stats=ProjectStats(total_images=len(images)),
                 created_at=now,
                 updated_at=now,
             )
             record.project_name = project_name
+            if not record.input_dir:
+                record.input_dir = str(input_dir)
+            record.source_dirs = _dedup_paths([*record.source_dirs, str(input_dir)])
+            record.output_dir = str(output_dir)
             record.updated_at = now
             record.versions = [*record.versions, version.summary()]
             directory = self.root / project_id

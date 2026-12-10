@@ -359,6 +359,8 @@ export interface MobilePhotoSource {
   uploadedFullRaw?: boolean;
   /** Whether the full original File/Blob is safely persisted in local IndexedDB storage. */
   hasPersistedOriginal?: boolean;
+  /** SHA-256 of the uploaded file returned by the home workstation (used for desktop project ingest). */
+  remoteSha256?: string | null;
   sizeBytes?: number;
   isRaw?: boolean;
   rawExif?: RawExifSummary | null;
@@ -404,6 +406,8 @@ export interface MobileProject {
   watchFolderHint: string;
   photoCount: number;
   coverThumbUrl: string | null;
+  /** Paired desktop project ID (`16-char hex`) once synced to the home workstation. */
+  desktopProjectId?: string | null;
 }
 
 export interface CameraWatchStatus {

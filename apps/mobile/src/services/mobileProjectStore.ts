@@ -176,6 +176,7 @@ export class MobileProjectStore {
       watchFolderHint,
       photoCount: 0,
       coverThumbUrl: null,
+      desktopProjectId: null,
     };
     if (!this.useIndexedDb) {
       this.memoryProjects.set(project.id, cloneValue(project));
@@ -208,7 +209,12 @@ export class MobileProjectStore {
     patch: Partial<
       Pick<
         MobileProject,
-        "name" | "autoPresetId" | "watchFolderHint" | "photoCount" | "coverThumbUrl"
+        | "name"
+        | "autoPresetId"
+        | "watchFolderHint"
+        | "photoCount"
+        | "coverThumbUrl"
+        | "desktopProjectId"
       >
     >,
   ): Promise<MobileProject> {
@@ -423,6 +429,17 @@ export class MobileProjectStore {
     }
     await this.updateProjectMeta(projectId, {});
     return updatedList;
+  }
+
+  public async setProjectDesktopId(
+    projectId: string,
+    desktopProjectId: string | null,
+  ): Promise<MobileProject | null> {
+    try {
+      return await this.updateProjectMeta(projectId, { desktopProjectId });
+    } catch {
+      return null;
+    }
   }
 }
 

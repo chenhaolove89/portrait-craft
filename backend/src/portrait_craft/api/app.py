@@ -92,10 +92,19 @@ from portrait_craft.core.preset_v2 import (
 )
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
+    ProjectCreateRequest,
+    ProjectImportRequest,
+    ProjectImportResult,
+    ProjectRelinkRequest,
+    ProjectRelinkResult,
     ProjectRestoreResult,
     ProjectSnapshotCreated,
+    ProjectStatus,
     ProjectSummary,
+    ProjectUpdateRequest,
     ProjectVersionRequest,
+    ProjectWorkspaceState,
+    ProjectWorkspaceUpdateRequest,
 )
 from portrait_craft.core.projects import ProjectNotFoundError
 from portrait_craft.core.review_models import (
@@ -522,9 +531,94 @@ def create_app(
             return await asyncio.gather(*(fingerprint(path) for path in unique.values()))
 
     @api.get("/projects", response_model=list[ProjectSummary])
-    async def list_projects(request: Request) -> list[ProjectSummary]:
+    async def list_projects(
+        request: Request,
+        status: ProjectStatus | None = None,
+        q: str | None = None,
+        include_archived: bool = True,
+    ) -> list[ProjectSummary]:
         authorize_review_admin(request)
-        return deps.projects.list()
+        return deps.projects.list(status=status, q=q, include_archived=include_archived)
+
+    @api.post("/projects", response_model=ProjectSummary, status_code=201)
+    async def create_project(
+        payload: ProjectCreateRequest,
+        request: Request,
+    ) -> ProjectSummary:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.create_project(payload)
+
+    @api.get("/projects/{project_id}", response_model=ProjectSummary)
+    async def get_project(project_id: str, request: Request) -> ProjectSummary:
+        authorize_review_admin(request)
+        with project_errors():
+            return deps.projects.get(project_id)
+
+    @api.patch("/projects/{project_id}", response_model=ProjectSummary)
+    async def update_project(
+        project_id: str,
+        payload: ProjectUpdateRequest,
+        request: Request,
+    ) -> ProjectSummary:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.update_project(project_id, payload)
+
+    @api.delete("/projects/{project_id}")
+    async def delete_project(project_id: str, request: Request) -> dict[str, Any]:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.delete_project(project_id)
+
+    @api.get("/projects/{project_id}/cover")
+    async def get_project_cover(project_id: str, request: Request) -> FileResponse:
+        authorize_review_admin(request)
+        with project_errors():
+            cover_path = deps.projects.get_cover_path(project_id)
+        if cover_path is None:
+            raise HTTPException(status_code=404, detail="Project cover thumbnail not available.")
+        return FileResponse(
+            cover_path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @api.get("/projects/{project_id}/workspace", response_model=ProjectWorkspaceState)
+    async def get_project_workspace(project_id: str, request: Request) -> ProjectWorkspaceState:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.get_workspace(project_id)
+
+    @api.put("/projects/{project_id}/workspace", response_model=ProjectWorkspaceState)
+    async def save_project_workspace(
+        project_id: str,
+        payload: ProjectWorkspaceUpdateRequest,
+        request: Request,
+    ) -> ProjectWorkspaceState:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.save_workspace(project_id, payload)
+
+    @api.post("/projects/{project_id}/import", response_model=ProjectImportResult)
+    async def import_project_sources(
+        project_id: str,
+        payload: ProjectImportRequest,
+        request: Request,
+    ) -> ProjectImportResult:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.import_sources(project_id, payload)
+
+    @api.post("/projects/{project_id}/relink", response_model=ProjectRelinkResult)
+    async def relink_project_directory(
+        project_id: str,
+        payload: ProjectRelinkRequest,
+        request: Request,
+    ) -> ProjectRelinkResult:
+        authorize_review_admin(request)
+        with project_errors():
+            return await deps.projects.relink_directory(project_id, payload)
 
     @api.post("/projects/snapshots", response_model=ProjectSnapshotCreated, status_code=201)
     async def create_project_snapshot(payload: ProjectVersionRequest, request: Request) -> ProjectSnapshotCreated:

@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   ArrowUpCircle,
   Check,
   CheckCircle2,
@@ -19,6 +20,7 @@ import {
   PackageCheck,
   Redo2,
   RefreshCw,
+  Settings2,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
@@ -100,6 +102,9 @@ interface WorkbenchHeaderProps {
   onOpenModelCenter?: () => void;
   mobileP2pActive?: boolean;
   onOpenMobileP2p?: () => void;
+  activeProjectName?: string;
+  onBackToProjectHub?: () => void;
+  onOpenProjectSettings?: () => void;
   action?: ReactNode;
 }
 
@@ -137,6 +142,9 @@ export function WorkbenchHeader({
   onOpenModelCenter,
   mobileP2pActive = false,
   onOpenMobileP2p,
+  activeProjectName,
+  onBackToProjectHub,
+  onOpenProjectSettings,
   action,
 }: WorkbenchHeaderProps) {
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
@@ -337,6 +345,28 @@ export function WorkbenchHeader({
     <>
       <header className="workbench-header pc-glass-l2">
         <div className="workbench-header-left">
+          {onBackToProjectHub && (
+            <button
+              type="button"
+              className="workbench-project-pill"
+              onClick={onBackToProjectHub}
+              title="保存并返回项目中心"
+            >
+              <ArrowLeft size={13} aria-hidden="true" />
+              <span>项目</span>
+            </button>
+          )}
+          {activeProjectName && onOpenProjectSettings && (
+            <button
+              type="button"
+              className="workbench-project-pill"
+              onClick={onOpenProjectSettings}
+              title={`当前项目：${activeProjectName}（点击编辑项目设置与目录）`}
+            >
+              <span className="workbench-project-pill-name">{activeProjectName}</span>
+              <Settings2 size={12} aria-hidden="true" />
+            </button>
+          )}
           <button
             type="button"
             className="workbench-brand-btn"

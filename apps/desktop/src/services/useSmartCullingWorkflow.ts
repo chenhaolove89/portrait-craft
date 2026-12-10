@@ -35,6 +35,8 @@ export interface UseSmartCullingWorkflowParams {
   inputDir: string;
   recursive: boolean;
   previewSource: string;
+  initialCulling?: ReturnType<typeof loadCulling>;
+  persistToGlobalStorage?: boolean;
   inspectionVersionRef: MutableRefObject<number>;
   restoredSnapshotScopeRef: MutableRefObject<boolean>;
   setPreviewPath: (path: string) => void;
@@ -50,6 +52,8 @@ export function useSmartCullingWorkflow({
   inputDir,
   recursive,
   previewSource,
+  initialCulling,
+  persistToGlobalStorage = true,
   inspectionVersionRef,
   restoredSnapshotScopeRef,
   setPreviewPath,
@@ -57,7 +61,7 @@ export function useSmartCullingWorkflow({
   clearSelection,
   setEditorFeedback,
 }: UseSmartCullingWorkflowParams) {
-  const [culling, setCulling] = useState(loadCulling);
+  const [culling, setCulling] = useState(() => initialCulling ?? loadCulling());
   const cullingRef = useRef(culling);
   cullingRef.current = culling;
   const [cullFilter, setCullFilter] = useState<CullFilter>("all");
@@ -302,6 +306,7 @@ export function useSmartCullingWorkflow({
   }, [clearSelection, culling, images, previewSource, setEditorFeedback, setMode]);
 
   useEffect(() => {
+    if (!persistToGlobalStorage) return;
     try {
       storeCulling(culling);
     } catch {
@@ -310,7 +315,7 @@ export function useSmartCullingWorkflow({
         setEditorFeedback("Culling decisions could not be saved. Keep this window open and free some browser storage.");
       }
     }
-  }, [culling, setEditorFeedback]);
+  }, [culling, persistToGlobalStorage, setEditorFeedback]);
 
   return {
     culling,

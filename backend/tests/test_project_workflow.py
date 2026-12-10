@@ -1,0 +1,263 @@
+"""Tests for Project Hub v2 lifecycle, isolated workspaces, relink, and mobile project sync."""
+
+from __future__ import annotations
+
+import base64
+from io import BytesIO
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from portrait_craft.api.app import create_app
+from portrait_craft.runtime import create_container
+
+
+def _make_jpeg_bytes(color: tuple[int, int, int], size: tuple[int, int] = (96, 72)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, color).save(buf, format="JPEG", quality=90)
+    return buf.getvalue()
+
+
+def _setup(tmp_path: Path) -> tuple[TestClient, Path, Path, dict[str, str]]:
+    workspace = tmp_path / "workspace"
+    exports = tmp_path / "exports"
+    workspace.mkdir(parents=True, exist_ok=True)
+    exports.mkdir(parents=True, exist_ok=True)
+    token = "project_workflow_admin_token_0123456789abcdef012"
+    container = create_container(
+        read_roots=[workspace, exports],
+        write_roots=[exports],
+        asset_dir=tmp_path / "luts",
+        project_dir=tmp_path / "project-store",
+    )
+    app = create_app(container, review_admin_token=token, require_admin_token=True)
+    return TestClient(app), workspace, exports, {"X-Review-Admin-Token": token}
+
+
+def test_empty_project_create_multi_folder_import_isolation_and_safe_delete(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    folder_a = workspace / "shoot_a"
+    folder_b = workspace / "shoot_b"
+    folder_a.mkdir()
+    folder_b.mkdir()
+    p1 = folder_a / "IMG_0001.jpg"
+    p2 = folder_b / "IMG_0002.jpg"
+    p1.write_bytes(_make_jpeg_bytes((210, 160, 140)))
+    p2.write_bytes(_make_jpeg_bytes((120, 150, 210)))
+
+    with client:
+        # 1. Create empty project first (draft status)
+        created_a = client.post(
+            "/projects",
+            headers=headers,
+            json={
+                "project_name": "2026-12-10 林女士外拍",
+                "client_name": "林女士",
+                "output_dir": str(exports / "lin_out"),
+                "default_presets": {
+                    "portrait_preset_id": "builtin_portrait_editorial",
+                    "portrait_strength": 0.85,
+                    "legacy_preset": "cool_glow_portrait",
+                },
+            },
+        )
+        assert created_a.status_code == 201, created_a.text
+        proj_a = created_a.json()
+        pid_a = proj_a["project_id"]
+        assert proj_a["status"] == "draft"
+        assert proj_a["stats"]["total_images"] == 0
+        assert proj_a["has_cover_thumb"] is False
+
+        # 2. Import two distinct folders into Project A without copying originals
+        imp1 = client.post(
+            f"/projects/{pid_a}/import",
+            headers=headers,
+            json={"folder": str(folder_a)},
+        )
+        assert imp1.status_code == 200, imp1.text
+        assert imp1.json()["added_count"] == 1
+        assert imp1.json()["project"]["status"] == "culling"
+        assert imp1.json()["project"]["has_cover_thumb"] is True
+
+        # Cover JPEG should be served
+        cover = client.get(f"/projects/{pid_a}/cover", headers=headers)
+        assert cover.status_code == 200
+        assert cover.headers["content-type"] == "image/jpeg"
+        assert len(cover.content) > 200
+
+        imp2 = client.post(
+            f"/projects/{pid_a}/import",
+            headers=headers,
+            json={"folder": str(folder_b)},
+        )
+        assert imp2.status_code == 200, imp2.text
+        assert imp2.json()["added_count"] == 1
+        assert imp2.json()["project"]["stats"]["total_images"] == 2
+
+        # 3. Create Project B pointing to folder_b; verify workspaces stay 100% isolated
+        created_b = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "商业棚拍 B", "input_dir": str(folder_b)},
+        )
+        assert created_b.status_code == 201, created_b.text
+        pid_b = created_b.json()["project_id"]
+        assert pid_b != pid_a
+
+        ws_a = client.get(f"/projects/{pid_a}/workspace", headers=headers).json()
+        ws_b = client.get(f"/projects/{pid_b}/workspace", headers=headers).json()
+        assert len(ws_a["photos"]) == 2
+        assert len(ws_b["photos"]) == 1
+
+        # Edit Project A culling & exposure, verify Project B unaffected
+        ws_a["photos"][str(p2.resolve())]["culling"] = {"flag": "keep", "rating": 5}
+        ws_a["photos"][str(p2.resolve())]["recipe"] = {"preset": "studio_portrait", "adjustments": {"color": {"exposure": 0.9}}}
+        saved_a = client.put(f"/projects/{pid_a}/workspace", headers=headers, json=ws_a)
+        assert saved_a.status_code == 200, saved_a.text
+
+        ws_b_after = client.get(f"/projects/{pid_b}/workspace", headers=headers).json()
+        assert ws_b_after["photos"][str(p2.resolve())]["culling"] == {}
+        assert client.get(f"/projects/{pid_a}", headers=headers).json()["stats"]["kept_images"] == 1
+
+        # 4. Filter/search & status update
+        patched = client.patch(
+            f"/projects/{pid_a}",
+            headers=headers,
+            json={"status": "delivered", "notes": "已发网盘"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["status"] == "delivered"
+
+        delivered_list = client.get("/projects?status=delivered&q=林女士", headers=headers).json()
+        assert [p["project_id"] for p in delivered_list] == [pid_a]
+
+        # 5. Delete Project A: metadata removed, originals on disk MUST remain untouched
+        deleted = client.delete(f"/projects/{pid_a}", headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert p1.is_file() and p2.is_file()
+        assert client.get(f"/projects/{pid_a}", headers=headers).status_code == 404
+
+
+def test_project_relink_recovers_moved_folder(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    old_dir = workspace / "sd_card_old"
+    new_dir = workspace / "nas_archive_new"
+    old_dir.mkdir()
+    orig_file = old_dir / "DSC0100.jpg"
+    orig_file.write_bytes(_make_jpeg_bytes((180, 140, 120)))
+
+    with client:
+        pid = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "迁移测试项目", "input_dir": str(old_dir)},
+        ).json()["project_id"]
+
+        # Simulate moving the folder on disk
+        old_dir.rename(new_dir)
+        ws_offline = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        assert len(ws_offline["offline_paths"]) == 1
+
+        relinked = client.post(
+            f"/projects/{pid}/relink",
+            headers=headers,
+            json={"old_prefix": str(old_dir), "new_dir": str(new_dir)},
+        )
+        assert relinked.status_code == 200, relinked.text
+        assert relinked.json()["relinked_count"] == 1
+        assert relinked.json()["still_missing_count"] == 0
+
+        ws_fixed = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        assert ws_fixed["offline_paths"] == []
+        assert str((new_dir / "DSC0100.jpg").resolve()) in ws_fixed["photos"]
+
+
+def test_mobile_sync_creates_idempotent_project_ingests_edits_and_blocks_escape(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    outside_secret = workspace / "desktop_private.jpg"
+    outside_secret.write_bytes(_make_jpeg_bytes((50, 50, 50)))
+
+    with client:
+        # 1. Phone creates project while tethered -> desktop creates matching project idempotently
+        sync1 = client.post(
+            "/api/remote/projects/sync",
+            headers=headers,
+            json={
+                "mobile_project_id": "mproj_20261210_01",
+                "project_name": "2026-12-10 公园日系外拍",
+                "auto_preset_id": "fresh_jp",
+                "backend_preset": "cool_glow_portrait",
+            },
+        )
+        assert sync1.status_code == 200, sync1.text
+        assert sync1.json()["created"] is True
+        pid = sync1.json()["project"]["project_id"]
+        assert sync1.json()["project"]["origin"] == "mobile_sync"
+
+        # Repeating sync with same mobile_project_id updates in-place (zero duplicates)
+        sync2 = client.post(
+            "/api/remote/projects/sync",
+            headers=headers,
+            json={
+                "mobile_project_id": "mproj_20261210_01",
+                "project_name": "2026-12-10 公园日系外拍（重命名）",
+                "backend_preset": "cool_glow_portrait",
+            },
+        )
+        assert sync2.status_code == 200
+        assert sync2.json()["created"] is False
+        assert sync2.json()["project"]["project_id"] == pid
+        assert sync2.json()["project"]["project_name"] == "2026-12-10 公园日系外拍（重命名）"
+
+        # 2. Phone uploads photo scoped to project_id
+        img_b64 = base64.b64encode(_make_jpeg_bytes((220, 185, 165))).decode("ascii")
+        up = client.post(
+            "/api/remote/upload",
+            headers=headers,
+            json={"filename": "ZV_E10_0042.jpg", "data_b64": img_b64, "project_id": pid},
+        )
+        assert up.status_code == 200, up.text
+        staged_path = up.json()["staged_path"]
+        assert pid in staged_path
+
+        # 3. Phone ingests photo + its on-phone grading & preset into desktop project
+        ingest = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={
+                "staged_path": staged_path,
+                "mobile_photo_id": "mphoto_42",
+                "filename": "ZV_E10_0042.jpg",
+                "source_sha256": up.json()["sha256"],
+                "preset": "cool_glow_portrait",
+                "mobile_preset_id": "fresh_jp",
+                "mobile_preset_name": "日系清透",
+                "strength_overrides": {"skin_smoothing": 0.42, "jaw_slim": 0.18, "allow_face_reshape": True},
+                "adjustments": {"color": {"exposure": 0.45, "temperature": -0.15}},
+                "face_edits": [{"face_index": 0, "overrides": {"eye_size": 0.12}}],
+            },
+        )
+        assert ingest.status_code == 200, ingest.text
+        assert ingest.json()["imported"] is True
+        assert ingest.json()["project"]["stats"]["total_images"] == 1
+        assert ingest.json()["project"]["has_cover_thumb"] is True
+
+        # Verify desktop workspace faithfully restored mobile sliders + preset stack
+        ws = client.get(f"/projects/{pid}/workspace", headers=headers).json()
+        photo = ws["photos"][staged_path]
+        assert photo["origin"] == "mobile_upload"
+        assert photo["recipe"]["preset"] == "cool_glow_portrait"
+        assert photo["recipe"]["strength_overrides"]["skin_smoothing"] == 0.42
+        assert photo["recipe"]["strength_overrides"]["jaw_slim"] == 0.18
+        assert photo["recipe"]["adjustments"]["color"]["exposure"] == 0.45
+        assert photo["preset_stack"]["scene"]["name"] == "日系清透 (手机同步)"
+
+        # 4. Security check: mobile ingest MUST reject arbitrary desktop file outside mobile inbox
+        escape = client.post(
+            f"/api/remote/projects/{pid}/ingest",
+            headers=headers,
+            json={"staged_path": str(outside_secret)},
+        )
+        assert escape.status_code == 403

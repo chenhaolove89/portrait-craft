@@ -37,8 +37,10 @@ import {
   connectWithManualP2p,
   connectWithPairingCode,
   encodePairingCode,
+  ingestPhotoToHomeProject,
   parsePairingCode,
   reconnectSavedHomeRig,
+  syncMobileProjectToHomeRig,
   uploadMobilePhotoToHomeRig,
 } from "./homeRigClient";
 import {
@@ -1497,5 +1499,222 @@ describe("PCM3 unified multi-channel routing, embedded tsnet & resumable chunk u
     expect(result.staged_path).toBe("D:/Inbox/DSC01234_abc.arw");
     expect(result.is_raw).toBe(true);
     expect(progressEvents[progressEvents.length - 1]).toBe(100);
+  });
+});
+
+describe("Mobile <-> Desktop project auto-sync & edit ingest", () => {
+  const DESKTOP_PROJ_ID = "0123456789abcdef";
+  const CONN = { baseUrl: "http://127.0.0.1:41234", token: "mobile_sync_token_123456" };
+
+  it("idempotently syncs a mobile shoot project and persists desktopProjectId in MobileProjectStore", async () => {
+    const store = new MobileProjectStore(true);
+    const localProj = await store.createProject("2026-12-10 外景写真", "golden_film");
+    expect(localProj.desktopProjectId).toBeNull();
+
+    let capturedBody: Record<string, unknown> | null = null;
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("http://127.0.0.1:41234/api/remote/projects/sync");
+      expect(init?.method).toBe("POST");
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          created: true,
+          project: {
+            project_id: DESKTOP_PROJ_ID,
+            project_name: "2026-12-10 外景写真",
+            status: "retouching",
+            source: "mobile_tether",
+            mobile_project_id: localProj.id,
+            photo_count: 0,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+
+    const synced = await syncMobileProjectToHomeRig(
+      CONN,
+      {
+        mobileProjectId: localProj.id,
+        projectName: localProj.name,
+        autoPresetId: localProj.autoPresetId,
+        backendPreset: "warm_editorial",
+      },
+      mockFetch as unknown as typeof fetch,
+    );
+
+    expect(synced.created).toBe(true);
+    expect(synced.project.project_id).toBe(DESKTOP_PROJ_ID);
+    expect(capturedBody).toMatchObject({
+      mobile_project_id: localProj.id,
+      project_name: "2026-12-10 外景写真",
+      auto_preset_id: "golden_film",
+      backend_preset: "warm_editorial",
+    });
+
+    const updated = await store.setProjectDesktopId(localProj.id, synced.project.project_id);
+    expect(updated?.desktopProjectId).toBe(DESKTOP_PROJ_ID);
+    const reloaded = (await store.listProjects()).find((p) => p.id === localProj.id);
+    expect(reloaded?.desktopProjectId).toBe(DESKTOP_PROJ_ID);
+  });
+
+  it("forwards valid 16-hex project_id on both single and chunked uploads while ignoring invalid IDs", async () => {
+    const singleBodies: Array<Record<string, unknown>> = [];
+    const singleFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      expect(String(input)).toBe("http://127.0.0.1:41234/api/remote/upload");
+      singleBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          staged_path: `D:/Inbox/${DESKTOP_PROJ_ID}/shot1.jpg`,
+          filename: "shot1.jpg",
+          size_bytes: 16,
+          sha256: "a".repeat(64),
+          is_raw: false,
+        }),
+        { status: 200 },
+      );
+    });
+
+    await uploadMobilePhotoToHomeRig(
+      CONN,
+      { name: "shot1.jpg", dataBase64: "data:image/jpeg;base64,/9j/4AAQ" },
+      singleFetch as unknown as typeof fetch,
+      { projectId: DESKTOP_PROJ_ID },
+    );
+    await uploadMobilePhotoToHomeRig(
+      CONN,
+      { name: "shot2.jpg", dataBase64: "data:image/jpeg;base64,/9j/4AAQ" },
+      singleFetch as unknown as typeof fetch,
+      { projectId: "../bad_id" },
+    );
+    expect(singleBodies[0].project_id).toBe(DESKTOP_PROJ_ID);
+    expect(singleBodies[1].project_id).toBeUndefined();
+
+    // Chunked init path also forwards project_id
+    let initBody: Record<string, unknown> | null = null;
+    const chunkedFile = new File([new Uint8Array(128 * 1024)], "DSC09999.ARW");
+    const chunkedFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/remote/upload/init")) {
+        initBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({ upload_id: "up_proj_01", chunk_size: 64 * 1024, total_chunks: 2 }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/chunk")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          staged_path: `D:/Inbox/${DESKTOP_PROJ_ID}/DSC09999.arw`,
+          filename: "DSC09999.arw",
+          size_bytes: 128 * 1024,
+          sha256: "b".repeat(64),
+          is_raw: true,
+        }),
+        { status: 200 },
+      );
+    });
+
+    await uploadMobilePhotoToHomeRig(CONN, chunkedFile, chunkedFetch as unknown as typeof fetch, {
+      projectId: DESKTOP_PROJ_ID,
+      chunkThresholdBytes: 64 * 1024,
+      chunkSizeBytes: 64 * 1024,
+      retryBaseDelayMs: 0,
+    });
+    expect(initBody).toMatchObject({
+      filename: "DSC09999.ARW",
+      project_id: DESKTOP_PROJ_ID,
+    });
+  });
+
+  it("ingests uploaded photo with color grading, portrait retouch, reshape, scene AI, per-face edits, and preset info", async () => {
+    const recipe = createDefaultColorRecipe();
+    recipe.exposure = 0.45;
+    recipe.temperature = 0.2;
+    recipe.vignette = -18;
+    recipe.hsl.orange = { hue: 4, saturation: -0.1, lightness: 0.15 };
+
+    const strengths = createDefaultPortraitStrengths();
+    strengths.skin_smoothing = 0.55;
+    strengths.blemish_removal = 0.7;
+
+    const reshape = createDefaultReshapeStrengths();
+    reshape.jaw_slim = 0.25;
+
+    const sceneAi = createDefaultSceneAiSettings();
+    sceneAi.relightPreset = "warm_sunset";
+    sceneAi.relightStrength = 40;
+
+    let ingestBody: Record<string, unknown> | null = null;
+    const mockFetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      expect(String(input)).toBe(
+        `http://127.0.0.1:41234/api/remote/projects/${DESKTOP_PROJ_ID}/ingest`,
+      );
+      expect(init?.method).toBe("POST");
+      ingestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          project: {
+            project_id: DESKTOP_PROJ_ID,
+            project_name: "2026-12-10 外景写真",
+            status: "retouching",
+            photo_count: 1,
+          },
+          staged_path: `D:/Inbox/${DESKTOP_PROJ_ID}/DSC09999.arw`,
+          imported: true,
+          preserved_desktop_edits: false,
+        }),
+        { status: 200 },
+      );
+    });
+
+    const result = await ingestPhotoToHomeProject(
+      CONN,
+      DESKTOP_PROJ_ID,
+      {
+        stagedPath: `D:/Inbox/${DESKTOP_PROJ_ID}/DSC09999.arw`,
+        mobilePhotoId: "camera_watch_001",
+        filename: "DSC09999.ARW",
+        sourceSha256: "c".repeat(64),
+        recipe,
+        strengths,
+        reshape,
+        sceneAi,
+        perFaceOverrides: { 0: { skin_smoothing: 0.65, eye_size: 0.12 } },
+        presetId: "golden_film",
+        presetName: "暖阳胶片",
+        backendPreset: "warm_editorial",
+      },
+      mockFetch as unknown as typeof fetch,
+    );
+
+    expect(result.imported).toBe(true);
+    expect(result.preserved_desktop_edits).toBe(false);
+    expect(ingestBody).not.toBeNull();
+    const body = ingestBody as unknown as Record<string, unknown>;
+    expect(body).toMatchObject({
+      staged_path: `D:/Inbox/${DESKTOP_PROJ_ID}/DSC09999.arw`,
+      mobile_photo_id: "camera_watch_001",
+      filename: "DSC09999.ARW",
+      source_sha256: "c".repeat(64),
+      preset: "warm_editorial",
+      mobile_preset_id: "golden_film",
+      mobile_preset_name: "暖阳胶片",
+    });
+    expect(body.strength_overrides).toMatchObject({
+      skin_smoothing: 0.55,
+      blemish_removal: 0.7,
+      jaw_slim: 0.25,
+      allow_face_reshape: true,
+    });
+    expect(body.face_edits).toEqual([
+      { face_index: 0, overrides: { skin_smoothing: 0.65, eye_size: 0.12 } },
+    ]);
+    const adj = body.adjustments as Record<string, unknown>;
+    expect((adj.color as Record<string, unknown>).exposure).toBe(0.45);
+    expect(adj.vignette_amount).toBe(-18);
+    expect((adj.relight as Record<string, unknown>).preset).toBe("warm_sunset");
   });
 });

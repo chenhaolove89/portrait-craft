@@ -9,6 +9,8 @@ import type { ProjectRestoreResult, ProjectSummary } from "../types/project";
 import "../styles/project.css";
 
 interface ProjectVersionPanelProps {
+  activeProjectId?: string;
+  activeProjectName?: string;
   inputDir: string;
   outputDir: string;
   computeMode: ComputeMode;
@@ -26,10 +28,10 @@ function message(error: unknown): string {
 }
 
 export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
-  const { inputDir, outputDir, computeMode, images, culling, histories, fallbackRecipe, previewPath } = props;
+  const { activeProjectId, activeProjectName, inputDir, outputDir, computeMode, images, culling, histories, fallbackRecipe, previewPath } = props;
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [name, setName] = useState("人像项目");
+  const [selectedId, setSelectedId] = useState<string | null>(activeProjectId ?? null);
+  const [name, setName] = useState(activeProjectName || "人像项目");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -60,6 +62,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     setBlocked(null);
     try {
       const created = await createProjectSnapshot({
+        ...(activeProjectId ? { project_id: activeProjectId } : {}),
         project_name: name,
         note,
         input_dir: inputDir,

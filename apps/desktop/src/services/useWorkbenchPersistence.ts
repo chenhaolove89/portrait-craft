@@ -1,0 +1,131 @@
+/** Encapsulates either per-project backend workspace autosave or legacy standalone workbench save. */
+
+import { useEffect } from "react";
+import type { MutableRefObject } from "react";
+import type { CullingState } from "./culling";
+import type { ImportScope } from "./delivery";
+import { saveWorkbench } from "./desktopWorkspace";
+import { buildProjectWorkspaceUpdatePayload } from "./projectWorkspaceAdapter";
+import type { RecipeSyncBatch } from "./recipeSync";
+import type { ImageEditHistory } from "./workspace";
+import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
+import type {
+  ProjectSummary,
+  ProjectWorkspacePhoto,
+  ProjectWorkspaceUpdateRequest,
+} from "../types/project";
+
+export function useWorkbenchPersistence(params: {
+  workspaceError: string | null;
+  activeProject?: ProjectSummary | null;
+  existingProjectPhotos?: Record<string, ProjectWorkspacePhoto>;
+  onPersistProjectWorkspace?: (payload: ProjectWorkspaceUpdateRequest) => void;
+  inputDir: string;
+  outputDir: string;
+  computeMode: ComputeMode;
+  previewSource: string;
+  importScope: ImportScope;
+  importedPaths: string[];
+  images: FolderInspection["images"] | undefined;
+  recipe: WorkbenchRecipe;
+  histories: Record<string, ImageEditHistory>;
+  culling: CullingState;
+  lastSync: RecipeSyncBatch | null;
+  persistenceTrimShown: MutableRefObject<boolean>;
+  persistenceErrorShown: MutableRefObject<boolean>;
+  setEditorFeedback: (msg: string | null) => void;
+}) {
+  const {
+    workspaceError,
+    activeProject,
+    existingProjectPhotos,
+    onPersistProjectWorkspace,
+    inputDir,
+    outputDir,
+    computeMode,
+    previewSource,
+    importScope,
+    importedPaths,
+    images,
+    recipe,
+    histories,
+    culling,
+    lastSync,
+    persistenceTrimShown,
+    persistenceErrorShown,
+    setEditorFeedback,
+  } = params;
+
+  useEffect(() => {
+    if (workspaceError) return;
+    if (activeProject && onPersistProjectWorkspace) {
+      onPersistProjectWorkspace(
+        buildProjectWorkspaceUpdatePayload({
+          inputDir,
+          sourceDirs: activeProject.source_dirs,
+          outputDir,
+          computeMode,
+          previewPath: previewSource,
+          importScope,
+          importedPaths,
+          images: images ?? [],
+          activeRecipe: recipe,
+          histories,
+          culling,
+          existingPhotos: existingProjectPhotos,
+        }),
+      );
+      return;
+    }
+
+    let active = true;
+    void saveWorkbench({
+      version: 1,
+      input_dir: inputDir,
+      output_dir: outputDir,
+      compute_mode: computeMode,
+      preview_path: previewSource,
+      import_scope: importScope,
+      ...(importScope === "paths" && importedPaths.length ? { imported_paths: importedPaths } : {}),
+      active_recipe: recipe,
+      histories,
+      last_sync: lastSync ?? undefined,
+    })
+      .then((saved) => {
+        if (active && saved.trimmed && !persistenceTrimShown.current) {
+          persistenceTrimShown.current = true;
+          setEditorFeedback("本地存储空间不足。部分较旧的修图记录已从保存范围中移除。");
+        }
+      })
+      .catch((error) => {
+        if (active && !persistenceErrorShown.current) {
+          persistenceErrorShown.current = true;
+          setEditorFeedback(
+            `无法保存本机修图记录。 ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [
+    activeProject,
+    computeMode,
+    culling,
+    existingProjectPhotos,
+    histories,
+    images,
+    importScope,
+    importedPaths,
+    inputDir,
+    lastSync,
+    onPersistProjectWorkspace,
+    outputDir,
+    persistenceErrorShown,
+    persistenceTrimShown,
+    previewSource,
+    recipe,
+    setEditorFeedback,
+    workspaceError,
+  ]);
+}

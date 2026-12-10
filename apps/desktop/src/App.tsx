@@ -41,9 +41,9 @@ import {
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
-import type { CullFilter } from "./services/culling";
+import type { CullFilter, CullingState } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
-import { saveWorkbench } from "./services/desktopWorkspace";
+import { useWorkbenchPersistence } from "./services/useWorkbenchPersistence";
 import { FALLBACK_PRESETS } from "./services/fallbackPresets";
 import { computeSlotBaselineRecipe, createEmptyPresetStack } from "./services/presetStack";
 import { usePresetV2Stack, usePresetV2Thumbnails } from "./services/usePresetV2Stack";
@@ -90,7 +90,7 @@ import {
   mergeProjectHistories,
   snapshotRestoreScope,
 } from "./services/projectSnapshots";
-import type { ProjectRestoreResult } from "./types/project";
+import type { ProjectRestoreResult, ProjectStatus, ProjectSummary, ProjectWorkspacePhoto, ProjectWorkspaceUpdateRequest } from "./types/project";
 import type {
   AccelerationStatus,
   ComputeMode,
@@ -135,9 +135,20 @@ function manualRenderKey(recipe: WorkbenchRecipe): string {
 interface AppProps {
   initialWorkspace: PersistedWorkspace | null;
   workspaceError: string | null;
+  activeProject?: ProjectSummary | null;
+  initialProjectCulling?: CullingState;
+  projectOfflinePaths?: string[];
+  existingProjectPhotos?: Record<string, ProjectWorkspacePhoto>;
+  onPersistProjectWorkspace?: (payload: ProjectWorkspaceUpdateRequest) => void;
+  onBackToProjectHub?: () => void;
+  onOpenProjectSettings?: () => void;
+  onChangeProjectStatus?: (status: ProjectStatus) => void;
 }
 
-export function App({ initialWorkspace, workspaceError }: AppProps) {
+export function App({
+  initialWorkspace, workspaceError, activeProject = null, initialProjectCulling,
+  projectOfflinePaths = [], existingProjectPhotos, onPersistProjectWorkspace, onBackToProjectHub, onOpenProjectSettings,
+}: AppProps) {
   const [initialRecipe] = useState(() => {
     const key = initialWorkspace?.preview_path || "__workspace__";
     const history = initialWorkspace?.histories[key];
@@ -279,6 +290,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     inputDir,
     recursive,
     previewSource,
+    initialCulling: initialProjectCulling,
+    persistToGlobalStorage: !activeProject,
     inspectionVersionRef: inspectionVersion,
     restoredSnapshotScopeRef,
     setPreviewPath,
@@ -766,33 +779,11 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     }
   }, [commit, histories, previewSource, recipe, resetCanvasToolsOnPhotoChange]);
 
-  useEffect(() => {
-    if (workspaceError) return;
-    let active = true;
-    void saveWorkbench({
-      version: 1,
-      input_dir: inputDir,
-      output_dir: outputDir,
-      compute_mode: computeMode,
-      preview_path: previewSource,
-      import_scope: importScope,
-      ...(importScope === "paths" && importedPaths.length ? { imported_paths: importedPaths } : {}),
-      active_recipe: recipe,
-      histories,
-      last_sync: lastSync ?? undefined,
-    }).then((saved) => {
-      if (active && saved.trimmed && !persistenceTrimShown.current) {
-        persistenceTrimShown.current = true;
-        setEditorFeedback("本地存储空间不足。部分较旧的修图记录已从保存范围中移除。");
-      }
-    }).catch((error) => {
-      if (active && !persistenceErrorShown.current) {
-        persistenceErrorShown.current = true;
-        setEditorFeedback(`无法保存本机修图记录。 ${error instanceof Error ? error.message : String(error)}`);
-      }
-    });
-    return () => { active = false; };
-  }, [computeMode, histories, importScope, importedPaths, inputDir, lastSync, outputDir, previewSource, recipe, workspaceError]);
+  useWorkbenchPersistence({
+    workspaceError, activeProject, existingProjectPhotos, onPersistProjectWorkspace,
+    inputDir, outputDir, computeMode, previewSource, importScope, importedPaths,
+    images, recipe, histories, culling, lastSync, persistenceTrimShown, persistenceErrorShown, setEditorFeedback,
+  });
 
   useEffect(() => {
     if (syncNotice) setEditorFeedback(syncNotice.text);
@@ -1372,6 +1363,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
         onOpenModelCenter={() => setAiModelCenterOpen(true)}
         mobileP2pActive={mobileP2pActive}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
+        activeProjectName={activeProject?.project_name}
+        onBackToProjectHub={onBackToProjectHub}
+        onOpenProjectSettings={onOpenProjectSettings}
         action={mode === "library" ? (
           <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
             onClick={() => setMode("edit")}>精修当前 <ArrowRight size={14} aria-hidden="true" /></button>
@@ -1382,6 +1376,15 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
             }])}><Upload size={13} aria-hidden="true" /> 导出当前</button>
         ) : undefined}
       />
+
+      {projectOfflinePaths.length > 0 && onOpenProjectSettings && (
+        <div className="workbench-project-offline-banner" role="alert">
+          <span>当前项目有 {projectOfflinePaths.length} 张原片路径离线（可能移动了文件夹或更换了盘符）。</span>
+          <button type="button" className="btn btn-glass btn-xs" onClick={onOpenProjectSettings}>
+            重新定位源目录
+          </button>
+        </div>
+      )}
 
       {visibleNotice && <div className="workbench-notice">
         <span role="status">{visibleNotice}</span>
@@ -1624,7 +1627,8 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
                   void handleStartTether(watchDir, sessionDir, recursiveWatch, liveOverride)}
                 onStop={() => void handleStopTether()}
               />
-              <ProjectVersionPanel inputDir={inputDir} outputDir={outputDir} computeMode={computeMode}
+              <ProjectVersionPanel activeProjectId={activeProject?.project_id} activeProjectName={activeProject?.project_name}
+                inputDir={inputDir} outputDir={outputDir} computeMode={computeMode}
                 images={images ?? []} culling={culling} histories={histories} fallbackRecipe={recipe}
                 previewPath={previewSource} onRestore={handleRestoreProject} onNotice={setEditorFeedback} />
               <CollaborationPanel workspace={collaboration} />

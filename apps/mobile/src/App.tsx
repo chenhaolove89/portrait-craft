@@ -46,6 +46,7 @@ import {
   connectWithPairingCode,
   connectWithUnifiedTicket,
   downloadHomeRigFullExport,
+  ingestPhotoToHomeProject,
   inspectHomeFolder,
   loadSavedHomeRigConfig,
   probeHomeRig,
@@ -55,6 +56,7 @@ import {
   saveHomeRigConfig,
   startHomeTetherSession,
   stopHomeTetherSession,
+  syncMobileProjectToHomeRig,
   uploadMobilePhotoToHomeRig,
   type MobileUploadProgress,
   type PreferredTransportChannel,
@@ -192,6 +194,9 @@ export const App: React.FC = () => {
   const remoteAbortRef = useRef<AbortController | null>(null);
   const roiAbortRef = useRef<AbortController | null>(null);
   const saveDebounceRef = useRef<number | null>(null);
+  const desktopSyncDebounceRef = useRef<number | null>(null);
+  const desktopProjectSyncInFlightRef = useRef<Map<string, Promise<string | null>>>(new Map());
+  const autoUploadQueueRef = useRef<Promise<void>>(Promise.resolve());
   const tetherWsRef = useRef<WebSocket | null>(null);
 
   const [activeView, setActiveView] = useState<"projects" | "workspace">("projects");
@@ -281,6 +286,8 @@ export const App: React.FC = () => {
   const nextPhotoEffectRef = useRef<NextPhotoEffectMode>(nextPhotoEffect);
   const followLatestRef = useRef<boolean>(followLatestPhoto);
   const importFormatRef = useRef<ImportFormatMode>(importFormat);
+  const homeRigRef = useRef<HomeRigConnection>(homeRig);
+  const uploadModeRef = useRef<UploadBandwidthMode>(uploadMode);
 
   activeProjectRef.current = activeProject;
   recipeRef.current = recipe;
@@ -294,6 +301,8 @@ export const App: React.FC = () => {
   nextPhotoEffectRef.current = nextPhotoEffect;
   followLatestRef.current = followLatestPhoto;
   importFormatRef.current = importFormat;
+  homeRigRef.current = homeRig;
+  uploadModeRef.current = uploadMode;
 
   const photo = useMemo(
     () => photos.find((item) => item.id === activePhotoId) ?? photos[0] ?? null,
@@ -441,6 +450,154 @@ export const App: React.FC = () => {
     [],
   );
 
+  const ensureDesktopProjectSynced = useCallback(
+    async (
+      proj: MobileProject | null,
+      connOverride?: HomeRigConnection,
+    ): Promise<string | null> => {
+      const conn = connOverride ?? homeRigRef.current;
+      if (!conn.connected || !proj) return null;
+
+      const inFlight = desktopProjectSyncInFlightRef.current.get(proj.id);
+      if (inFlight) return inFlight;
+
+      const task = (async (): Promise<string | null> => {
+        try {
+          const matchedPreset = proj.autoPresetId
+            ? presetsRef.current.find((p) => p.id === proj.autoPresetId)
+            : null;
+          const res = await syncMobileProjectToHomeRig(conn, {
+            mobileProjectId: proj.id,
+            projectName: proj.name,
+            autoPresetId: proj.autoPresetId,
+            backendPreset: matchedPreset?.backendPreset ?? null,
+          });
+          const desktopId = res.project.project_id;
+          if (desktopId && proj.desktopProjectId !== desktopId) {
+            const updated = await mobileProjectStore.setProjectDesktopId(proj.id, desktopId);
+            const all = await mobileProjectStore.listProjects();
+            setProjects(all);
+            if (updated && activeProjectRef.current?.id === proj.id) {
+              setActiveProject(updated);
+            }
+          }
+          return desktopId || proj.desktopProjectId || null;
+        } catch {
+          return proj.desktopProjectId ?? null;
+        } finally {
+          desktopProjectSyncInFlightRef.current.delete(proj.id);
+        }
+      })();
+
+      desktopProjectSyncInFlightRef.current.set(proj.id, task);
+      return task;
+    },
+    [],
+  );
+
+  const syncPhotoEditsToDesktopProject = useCallback(
+    async (
+      target: MobilePhotoSource,
+      desktopProjectIdOverride?: string | null,
+      connOverride?: HomeRigConnection,
+    ): Promise<boolean> => {
+      const conn = connOverride ?? homeRigRef.current;
+      if (!conn.connected || !target.remotePath || target.origin === "home_folder") {
+        return false;
+      }
+      const desktopProjectId =
+        desktopProjectIdOverride ?? (await ensureDesktopProjectSynced(activeProjectRef.current, conn));
+      if (!desktopProjectId) return false;
+      const presetId = target.presetId ?? null;
+      const matchedPreset = presetId
+        ? presetsRef.current.find((p) => p.id === presetId) ?? null
+        : null;
+      try {
+        await ingestPhotoToHomeProject(conn, desktopProjectId, {
+          stagedPath: target.remotePath,
+          mobilePhotoId: target.id,
+          filename: target.name,
+          sourceSha256: target.remoteSha256 ?? null,
+          recipe: target.recipe ?? recipeRef.current,
+          strengths: target.strengths ?? strengthsRef.current,
+          reshape: target.reshape ?? reshapeRef.current,
+          sceneAi: target.sceneAi ?? sceneAiRef.current,
+          perFaceOverrides: target.perFaceOverrides ?? perFaceRef.current,
+          presetId,
+          presetName: matchedPreset?.name ?? null,
+          backendPreset: target.backendPreset ?? backendPresetRef.current,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [ensureDesktopProjectSynced],
+  );
+
+  const enqueueAutoSyncCapturedPhoto = useCallback(
+    (capturedItem: MobilePhotoSource, targetProject: MobileProject) => {
+      if (!homeRigRef.current.connected) return;
+      autoUploadQueueRef.current = autoUploadQueueRef.current
+        .then(async () => {
+          const conn = homeRigRef.current;
+          if (!conn.connected) return;
+          const desktopProjectId = await ensureDesktopProjectSynced(targetProject, conn);
+          if (!desktopProjectId) return;
+
+          const latestItem =
+            photosRef.current.find((entry) => entry.id === capturedItem.id) ?? capturedItem;
+          const localFile = await ensureLocalOriginalFile(latestItem);
+          if (!localFile) return;
+
+          const useFullRaw = uploadModeRef.current === "original_raw" || !latestItem.isRaw;
+          const uploadFile = useFullRaw
+            ? localFile
+            : (await buildSmartPreviewUploadFile({ ...latestItem, localFile })) ?? localFile;
+
+          const uploaded = await uploadMobilePhotoToHomeRig(conn, uploadFile, fetch, {
+            projectId: desktopProjectId,
+          });
+
+          const syncedItem: MobilePhotoSource = {
+            ...latestItem,
+            localFile,
+            remotePath: uploaded.staged_path,
+            remoteSha256: uploaded.sha256,
+            uploadedFullRaw: useFullRaw,
+          };
+
+          await syncPhotoEditsToDesktopProject(syncedItem, desktopProjectId, conn);
+
+          setPhotos((prev) =>
+            prev.map((entry) =>
+              entry.id === syncedItem.id
+                ? {
+                    ...entry,
+                    remotePath: uploaded.staged_path,
+                    remoteSha256: uploaded.sha256,
+                    uploadedFullRaw: useFullRaw,
+                  }
+                : entry,
+            ),
+          );
+          await persistPhotoRecord(
+            { ...syncedItem, localFile: null, hasPersistedOriginal: true },
+            targetProject.id,
+          ).catch(() => {});
+        })
+        .catch(() => {
+          // Keep local persisted capture untouched when background upload fails.
+        });
+    },
+    [
+      ensureDesktopProjectSynced,
+      ensureLocalOriginalFile,
+      persistPhotoRecord,
+      syncPhotoEditsToDesktopProject,
+    ],
+  );
+
   const selectPhotoForEditing = useCallback(
     (item: MobilePhotoSource) => {
       setActivePhotoId(item.id);
@@ -533,9 +690,12 @@ export const App: React.FC = () => {
         setActivePresetId(durableItem.presetId ?? null);
         setBackendPreset(durableItem.backendPreset ?? "natural_family");
       }
+      if (durableItem.origin === "camera_watch" && homeRigRef.current.connected) {
+        enqueueAutoSyncCapturedPhoto(durableItem, proj);
+      }
       return true;
     },
-    [persistPhotoRecord, resolveIncomingPhotoGrading],
+    [enqueueAutoSyncCapturedPhoto, persistPhotoRecord, resolveIncomingPhotoGrading],
   );
 
   useEffect(() => {
@@ -586,11 +746,34 @@ export const App: React.FC = () => {
       });
     }, 420);
     saveDebounceRef.current = timer;
+    let desktopTimer: number | null = null;
+    if (desktopSyncDebounceRef.current !== null) {
+      window.clearTimeout(desktopSyncDebounceRef.current);
+      desktopSyncDebounceRef.current = null;
+    }
+    if (homeRig.connected && photo.remotePath && photo.origin !== "home_folder") {
+      const snapPhoto: MobilePhotoSource = { ...photo, ...edits };
+      desktopTimer = window.setTimeout(() => {
+        desktopSyncDebounceRef.current = null;
+        void syncPhotoEditsToDesktopProject(snapPhoto);
+      }, 1200);
+      desktopSyncDebounceRef.current = desktopTimer;
+    }
     return () => {
       window.clearTimeout(timer);
       if (saveDebounceRef.current === timer) saveDebounceRef.current = null;
+      if (desktopTimer !== null) {
+        window.clearTimeout(desktopTimer);
+        if (desktopSyncDebounceRef.current === desktopTimer) desktopSyncDebounceRef.current = null;
+      }
     };
   }, [recipe, strengths, reshape, sceneAi, perFaceOverrides, activePresetId, backendPreset]);
+
+  // Automatically create/link the paired desktop project whenever connected with an active project.
+  useEffect(() => {
+    if (!homeRig.connected || !activeProject) return;
+    void ensureDesktopProjectSynced(activeProject, homeRig);
+  }, [homeRig.connected, homeRig.baseUrl, activeProject?.id, ensureDesktopProjectSynced]);
 
   // Silent reconnect to paired computer
   useEffect(() => {
@@ -1250,6 +1433,13 @@ export const App: React.FC = () => {
       setBackendPreset("natural_family");
     }
     setActiveView("workspace");
+    if (homeRigRef.current.connected) {
+      void ensureDesktopProjectSynced(created).then((desktopId) => {
+        if (desktopId) {
+          setStatusMessage(`已在电脑端同步创建项目 · ${created.name}`);
+        }
+      });
+    }
   };
 
   const handleSelectProject = async (
@@ -1290,6 +1480,9 @@ export const App: React.FC = () => {
     }
     setActiveTab(initialTab);
     setActiveView("workspace");
+    if (homeRigRef.current.connected) {
+      void ensureDesktopProjectSynced(target);
+    }
   };
 
   const handleDeleteProject = async (projectId: string) => {
@@ -1325,6 +1518,28 @@ export const App: React.FC = () => {
         backendPreset,
       })),
     );
+    if (homeRig.connected) {
+      const desktopProjectId = await ensureDesktopProjectSynced(activeProject);
+      if (desktopProjectId) {
+        const uploadedTargets = photos.filter(
+          (item) => item.remotePath && item.origin !== "home_folder",
+        );
+        for (const item of uploadedTargets) {
+          void syncPhotoEditsToDesktopProject(
+            {
+              ...item,
+              recipe,
+              strengths,
+              reshape,
+              sceneAi: { ...sceneAi, repairs: item.sceneAi?.repairs ?? [] },
+              presetId: activePresetId,
+              backendPreset,
+            },
+            desktopProjectId,
+          );
+        }
+      }
+    }
     setStatusMessage("已同步到项目内全部照片");
   };
 
@@ -1545,12 +1760,33 @@ export const App: React.FC = () => {
       ? localFile
       : (await buildSmartPreviewUploadFile(hydratedPhoto)) ?? localFile;
 
+    const desktopProjectId = activeProjectRef.current
+      ? await ensureDesktopProjectSynced(activeProjectRef.current)
+      : null;
+
     const uploaded = await uploadMobilePhotoToHomeRig(homeRig, uploadFile, fetch, {
+      projectId: desktopProjectId,
       onProgress: (p) => {
         onProgress?.(p);
         setStatusMessage(`分片上传 ${p.percent}% (${p.chunkIndex}/${p.totalChunks})`);
       },
     });
+    const updatedPhoto: MobilePhotoSource = {
+      ...hydratedPhoto,
+      remotePath: uploaded.staged_path,
+      remoteSha256: uploaded.sha256,
+      uploadedFullRaw: useFullRaw,
+      recipe,
+      strengths,
+      reshape,
+      sceneAi,
+      perFaceOverrides,
+      presetId: activePresetId,
+      backendPreset,
+    };
+    const syncedToDesktopProject = desktopProjectId
+      ? await syncPhotoEditsToDesktopProject(updatedPhoto, desktopProjectId)
+      : false;
     setPhotos((prev) =>
       prev.map((item) =>
         item.id === photo.id
@@ -1558,14 +1794,21 @@ export const App: React.FC = () => {
               ...item,
               localFile,
               remotePath: uploaded.staged_path,
+              remoteSha256: uploaded.sha256,
               uploadedFullRaw: useFullRaw,
             }
           : item,
       ),
     );
+    if (activeProjectRef.current) {
+      await persistPhotoRecord(
+        { ...updatedPhoto, localFile: null, hasPersistedOriginal: true },
+        activeProjectRef.current.id,
+      ).catch(() => {});
+    }
     setLiveMonitorOpen(false);
     setComputeSource("home_rig");
-    setStatusMessage("已发送至电脑");
+    setStatusMessage(syncedToDesktopProject ? "已归档至电脑项目" : "已发送至电脑");
   };
 
   const handleBrowseHomeFolder = async (folder: string): Promise<RemoteFolderImage[]> => {
@@ -1621,8 +1864,29 @@ export const App: React.FC = () => {
     if (homeRig.connected && (target.remotePath || restoredLocalFile)) {
       let exportInputPath = target.remotePath;
       if (restoredLocalFile && (!exportInputPath || (target.isRaw && !target.uploadedFullRaw))) {
-        const up = await uploadMobilePhotoToHomeRig(homeRig, restoredLocalFile);
+        const desktopProjectId = activeProjectRef.current
+          ? await ensureDesktopProjectSynced(activeProjectRef.current)
+          : null;
+        const up = await uploadMobilePhotoToHomeRig(homeRig, restoredLocalFile, fetch, {
+          projectId: desktopProjectId,
+        });
         exportInputPath = up.staged_path;
+        if (desktopProjectId) {
+          void syncPhotoEditsToDesktopProject(
+            {
+              ...target,
+              remotePath: up.staged_path,
+              remoteSha256: up.sha256,
+              recipe: r,
+              strengths: s,
+              reshape: rs,
+              sceneAi: ai,
+              perFaceOverrides: pf,
+              backendPreset: bp,
+            },
+            desktopProjectId,
+          );
+        }
       }
       if (exportInputPath) {
         const exported = await downloadHomeRigFullExport(homeRig, exportInputPath, r, s, {

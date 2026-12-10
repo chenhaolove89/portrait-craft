@@ -153,6 +153,16 @@ func isAllowedUploadCompletePath(path string) bool {
 	return IsSafeSegment(mid)
 }
 
+func isAllowedMobileProjectIngestPath(path string) bool {
+	const prefix = "/api/remote/projects/"
+	const suffix = "/ingest"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return false
+	}
+	mid := path[len(prefix) : len(path)-len(suffix)]
+	return IsSafeSegment(mid)
+}
+
 func isAllowedTetherSessionPath(path string) bool {
 	const prefix = "/api/remote/tether/sessions/"
 	if !strings.HasPrefix(path, prefix) {
@@ -190,12 +200,14 @@ func IsAllowedMobileRoute(method, path, rawPath string, isWSUpgrade bool) bool {
 			"/api/remote/upload/init",
 			"/api/remote/preview-webp",
 			"/api/remote/render-download",
-			"/api/remote/tether/start":
+			"/api/remote/tether/start",
+			"/api/remote/projects/sync":
 			return true
 		default:
 			return isAllowedTetherSessionPath(path) ||
 				isAllowedUploadChunkPath(path) ||
-				isAllowedUploadCompletePath(path)
+				isAllowedUploadCompletePath(path) ||
+				isAllowedMobileProjectIngestPath(path)
 		}
 	}
 
@@ -213,10 +225,12 @@ func IsAllowedMobileRoute(method, path, rawPath string, isWSUpgrade bool) bool {
 			"/api/remote/preview-webp",
 			"/api/remote/render-download",
 			"/api/remote/tether/start",
+			"/api/remote/projects/sync",
 			"/inspect":
 			return true
 		default:
-			return isAllowedUploadCompletePath(path)
+			return isAllowedUploadCompletePath(path) ||
+				isAllowedMobileProjectIngestPath(path)
 		}
 	case http.MethodPut:
 		return isAllowedUploadChunkPath(path)

@@ -1,0 +1,229 @@
+/** Pure adapters bridging backend isolated `ProjectWorkspaceState` and desktop `App` state. */
+
+import type { CullRating, CullingState, ImageCulling } from "./culling";
+import { FALLBACK_PRESETS } from "./fallbackPresets";
+import { fromPreset, normalizeRecipe } from "./recipes";
+import type { ImageEditHistory, PersistedWorkspace } from "./workspace";
+import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
+import type {
+  ProjectSummary,
+  ProjectWorkspacePhoto,
+  ProjectWorkspaceState,
+  ProjectWorkspaceUpdateRequest,
+} from "../types/project";
+
+function defaultFallbackRecipe(presetName?: string | null): WorkbenchRecipe {
+  const found =
+    (presetName && FALLBACK_PRESETS.find((p) => p.name === presetName)) ||
+    FALLBACK_PRESETS.find((p) => p.name === "natural_family") ||
+    FALLBACK_PRESETS[0];
+  return fromPreset(found);
+}
+
+function coercePhotoRecipe(raw: unknown, fallback: WorkbenchRecipe): WorkbenchRecipe {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
+  const rec = raw as Record<string, unknown>;
+  if (!rec.preset && !rec.adjustments && !rec.strength_overrides) return fallback;
+  return normalizeRecipe({
+    ...fallback,
+    ...rec,
+    preset: typeof rec.preset === "string" && rec.preset.trim() ? rec.preset : fallback.preset,
+    strength_overrides: {
+      ...fallback.strength_overrides,
+      ...((rec.strength_overrides as Record<string, number | boolean> | undefined) ?? {}),
+    },
+    adjustments: {
+      ...fallback.adjustments,
+      ...((rec.adjustments as Record<string, unknown> | undefined) ?? {}),
+    },
+  } as WorkbenchRecipe);
+}
+
+function coerceCullingEntry(raw: unknown, fallbackUpdatedAt: string): ImageCulling | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const rating = (
+    typeof rec.rating === "number" && Number.isFinite(rec.rating)
+      ? Math.max(0, Math.min(5, Math.round(rec.rating)))
+      : 0
+  ) as CullRating;
+  const flag =
+    rec.flag === "keep" || rec.flag === "reject" || rec.flag === "none" ? rec.flag : "none";
+  const colorLabel =
+    rec.color_label === "red" ||
+    rec.color_label === "yellow" ||
+    rec.color_label === "green" ||
+    rec.color_label === "blue" ||
+    rec.color_label === "purple" ||
+    rec.color_label === "none"
+      ? rec.color_label
+      : "none";
+  const comment = typeof rec.comment === "string" ? rec.comment : "";
+  if (rating === 0 && flag === "none" && colorLabel === "none" && !comment) return null;
+  return {
+    rating,
+    flag,
+    color_label: colorLabel,
+    comment,
+    updated_at: typeof rec.updated_at === "string" ? rec.updated_at : fallbackUpdatedAt,
+  };
+}
+
+/** Hydrate `PersistedWorkspace` + isolated `CullingState` when entering a desktop project. */
+export function projectWorkspaceToAppInitialState(
+  project: ProjectSummary,
+  ws: ProjectWorkspaceState,
+): {
+  workspace: PersistedWorkspace;
+  culling: CullingState;
+  offlinePaths: string[];
+} {
+  const fallback = defaultFallbackRecipe(project.default_presets?.legacy_preset);
+  const histories: Record<string, ImageEditHistory> = {};
+  const culling: CullingState = {};
+  const photoEntries = Object.values(ws.photos ?? {});
+  const importedPaths: string[] = [];
+
+  for (const photo of photoEntries) {
+    if (!photo?.source_path) continue;
+    importedPaths.push(photo.source_path);
+
+    const coercedRecipe = coercePhotoRecipe(photo.recipe, fallback);
+    if (
+      photo.history &&
+      typeof photo.history === "object" &&
+      Array.isArray((photo.history as { entries?: unknown }).entries) &&
+      ((photo.history as { entries: unknown[] }).entries.length > 0)
+    ) {
+      histories[photo.source_path] = photo.history as unknown as ImageEditHistory;
+    } else if (
+      photo.origin === "mobile_upload" ||
+      photo.preset_stack ||
+      Object.keys(photo.recipe ?? {}).length > 0
+    ) {
+      histories[photo.source_path] = {
+        index: 0,
+        updated_at: photo.updated_at || ws.updated_at,
+        entries: [
+          {
+            id: `proj_${photo.filename || "init"}`,
+            label: photo.origin === "mobile_upload" ? "手机同步初始配方" : "项目配方",
+            created_at: photo.updated_at || ws.updated_at,
+            recipe: coercedRecipe,
+            ...(photo.preset_stack ? { preset_stack: photo.preset_stack } : {}),
+          },
+        ],
+      };
+    }
+
+    const c = coerceCullingEntry(photo.culling, photo.updated_at || ws.updated_at);
+    if (c) culling[photo.source_path] = c;
+  }
+
+  const useExplicitPaths =
+    importedPaths.length > 0 &&
+    (ws.import_scope === "files" || ws.import_scope === "mixed" || !ws.input_dir);
+  const selectedPath = ws.selected_path || importedPaths[0] || "";
+  const activeRecipe = ws.active_recipe
+    ? coercePhotoRecipe(ws.active_recipe, fallback)
+    : selectedPath && histories[selectedPath]
+      ? histories[selectedPath].entries[histories[selectedPath].index]?.recipe ?? fallback
+      : fallback;
+
+  return {
+    workspace: {
+      version: 1,
+      input_dir: ws.input_dir || project.input_dir || "",
+      output_dir: ws.output_dir || project.output_dir || "",
+      compute_mode: ws.compute_mode || "local",
+      preview_path: selectedPath,
+      import_scope: useExplicitPaths ? "paths" : "folder",
+      ...(useExplicitPaths ? { imported_paths: importedPaths } : {}),
+      active_recipe: activeRecipe,
+      histories,
+    },
+    culling,
+    offlinePaths: ws.offline_paths ?? [],
+  };
+}
+
+/** Package live desktop workbench state back into an isolated backend project workspace update. */
+export function buildProjectWorkspaceUpdatePayload(params: {
+  inputDir: string;
+  sourceDirs?: string[];
+  outputDir: string;
+  computeMode: ComputeMode;
+  previewPath: string;
+  importScope: "folder" | "paths";
+  importedPaths: string[];
+  images: FolderInspection["images"];
+  activeRecipe: WorkbenchRecipe;
+  histories: Record<string, ImageEditHistory>;
+  culling: CullingState;
+  existingPhotos?: Record<string, ProjectWorkspacePhoto>;
+}): ProjectWorkspaceUpdateRequest {
+  const photos: Record<string, ProjectWorkspacePhoto> = {};
+  const knownPaths = new Set<string>();
+  const nowIso = new Date().toISOString();
+
+  for (const img of params.images) knownPaths.add(img.path);
+  for (const p of params.importedPaths) {
+    if (p.trim()) knownPaths.add(p);
+  }
+  for (const p of Object.keys(params.histories)) {
+    if (p && p !== "__workspace__") knownPaths.add(p);
+  }
+  if (params.existingPhotos) {
+    for (const p of Object.keys(params.existingPhotos)) knownPaths.add(p);
+  }
+
+  for (const sourcePath of knownPaths) {
+    const prev = params.existingPhotos?.[sourcePath];
+    const hist = params.histories[sourcePath];
+    const activeEntry = hist?.entries?.[hist.index];
+    const recipe =
+      activeEntry?.recipe ??
+      (sourcePath === params.previewPath ? params.activeRecipe : undefined) ??
+      prev?.recipe ??
+      {};
+    const presetStack = activeEntry?.preset_stack ?? prev?.preset_stack ?? null;
+    const cull = params.culling[sourcePath] ?? prev?.culling ?? {};
+    const filename =
+      prev?.filename ||
+      params.images.find((i) => i.path === sourcePath)?.filename ||
+      sourcePath.split(/[/\\]/).pop() ||
+      "photo";
+
+    photos[sourcePath] = {
+      source_path: sourcePath,
+      filename,
+      origin: prev?.origin ?? (params.importScope === "paths" ? "local_file" : "local_folder"),
+      mobile_photo_id: prev?.mobile_photo_id ?? null,
+      source_sha256: prev?.source_sha256 ?? null,
+      recipe: recipe as unknown as Record<string, unknown>,
+      preset_stack: presetStack,
+      culling: cull as unknown as Record<string, unknown>,
+      history: (hist as unknown as Record<string, unknown>) ?? prev?.history ?? null,
+      mobile_synced_at: prev?.mobile_synced_at ?? null,
+      updated_at: hist?.updated_at ?? prev?.updated_at ?? nowIso,
+    };
+  }
+
+  const dirs = new Set<string>();
+  if (params.inputDir.trim()) dirs.add(params.inputDir.trim());
+  for (const d of params.sourceDirs ?? []) {
+    if (d.trim()) dirs.add(d.trim());
+  }
+
+  return {
+    input_dir: params.inputDir.trim(),
+    source_dirs: Array.from(dirs),
+    output_dir: params.outputDir.trim(),
+    compute_mode: params.computeMode,
+    selected_path: params.previewPath,
+    import_scope:
+      dirs.size > 1 ? "mixed" : params.importScope === "paths" ? "files" : "folder",
+    active_recipe: params.activeRecipe as unknown as Record<string, unknown>,
+    photos,
+  };
+}

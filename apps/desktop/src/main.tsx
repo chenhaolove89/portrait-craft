@@ -13,6 +13,7 @@ import "./styles/liquid-glass.css";
 import "./styles/studio.css";
 import "./styles/workbench.css";
 import "./styles/culling.css";
+import "./styles/projectHub.css";
 
 const initialReducedTransparency = prefersReducedTransparency();
 applyGlassMaterialToDocument(
@@ -35,12 +36,16 @@ if (shareToken) {
   );
 } else {
   const Workbench = lazy(async () => {
-    const [{ default: App }, { workspace, error }] = await Promise.all([
-      import("./App"),
+    const [{ DesktopProjectShell }, { workspace, error }] = await Promise.all([
+      import("./components/DesktopProjectShell"),
       import("./services/desktopWorkspace").then(({ openWorkbench }) => openWorkbench()),
       initializeNativeBackend(),
     ]);
-    return { default: () => <App initialWorkspace={workspace} workspaceError={error} /> };
+    return {
+      default: () => (
+        <DesktopProjectShell legacyWorkspace={workspace} legacyWorkspaceError={error} />
+      ),
+    };
   });
   root.render(
     <StrictMode>

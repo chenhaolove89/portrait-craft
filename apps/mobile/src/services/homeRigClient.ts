@@ -897,6 +897,12 @@ function fileToDataUrl(file: File): Promise<string> {
 
 export const CHUNKED_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+const DESKTOP_PROJECT_ID_RE = /^[0-9a-f]{16}$/;
+
+function normalizeDesktopProjectId(projectId?: string | null): string | null {
+  const cleaned = typeof projectId === "string" ? projectId.trim().toLowerCase() : "";
+  return DESKTOP_PROJECT_ID_RE.test(cleaned) ? cleaned : null;
+}
 
 export interface MobileUploadProgress {
   uploadedBytes: number;
@@ -907,6 +913,7 @@ export interface MobileUploadProgress {
 }
 
 export interface MobileUploadOptions {
+  projectId?: string | null;
   chunkSizeBytes?: number;
   chunkThresholdBytes?: number;
   maxChunkRetries?: number;
@@ -948,6 +955,7 @@ async function uploadFileChunkedResumable(
   const maxRetries = Math.max(1, options.maxChunkRetries ?? 3);
   const retryBaseDelayMs = options.retryBaseDelayMs ?? 300;
 
+  const normalizedProjectId = normalizeDesktopProjectId(options.projectId);
   const initRes = await fetchImpl(`${baseUrl}/api/remote/upload/init`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
@@ -956,6 +964,7 @@ async function uploadFileChunkedResumable(
       total_bytes: totalBytes,
       chunk_size: chunkSize,
       total_chunks: totalChunks,
+      ...(normalizedProjectId ? { project_id: normalizedProjectId } : {}),
     }),
   });
 
@@ -1066,10 +1075,15 @@ export async function uploadMobilePhotoToHomeRig(
 
   const filename = input.name;
   const data_b64 = "dataBase64" in input ? input.dataBase64 : await fileToDataUrl(input);
+  const normalizedProjectId = normalizeDesktopProjectId(options?.projectId);
   const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/upload`, {
     method: "POST",
     headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
-    body: JSON.stringify({ filename, data_b64 }),
+    body: JSON.stringify({
+      filename,
+      data_b64,
+      ...(normalizedProjectId ? { project_id: normalizedProjectId } : {}),
+    }),
   });
   if (!res.ok) {
     throw new Error(await readErrorDetail(res));
@@ -1358,4 +1372,121 @@ export function buildHomeTetherWsUrl(
     ? `?admin_token=${encodeURIComponent(conn.token.trim())}`
     : "";
   return `${wsOrigin}/ws/tether/${encodeURIComponent(sessionId)}${query}`;
+}
+
+export interface RemoteSyncedProjectSummary {
+  project_id: string;
+  project_name: string;
+  status: string;
+  source?: string;
+  mobile_project_id?: string | null;
+  photo_count: number;
+  updated_at?: string;
+}
+
+export interface RemoteProjectSyncResponse {
+  project: RemoteSyncedProjectSummary;
+  created: boolean;
+}
+
+export interface RemoteProjectIngestResponse {
+  project: RemoteSyncedProjectSummary;
+  staged_path: string;
+  imported: boolean;
+  preserved_desktop_edits: boolean;
+}
+
+/** Idempotently create or update the paired desktop project for a mobile shoot project. */
+export async function syncMobileProjectToHomeRig(
+  conn: Pick<HomeRigConnection, "baseUrl" | "token">,
+  params: {
+    mobileProjectId: string;
+    projectName: string;
+    clientName?: string;
+    notes?: string;
+    autoPresetId?: string | null;
+    backendPreset?: string | null;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<RemoteProjectSyncResponse> {
+  const mobileProjectId = params.mobileProjectId.trim();
+  const projectName = params.projectName.trim();
+  if (!mobileProjectId || !projectName) {
+    throw new Error("同步项目缺少有效的手机项目标识或名称。");
+  }
+  const res = await fetchImpl(`${normalizeBaseUrl(conn.baseUrl)}/api/remote/projects/sync`, {
+    method: "POST",
+    headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
+    body: JSON.stringify({
+      mobile_project_id: mobileProjectId,
+      project_name: projectName,
+      client_name: params.clientName ?? "",
+      notes: params.notes ?? "",
+      ...(params.autoPresetId ? { auto_preset_id: params.autoPresetId } : {}),
+      ...(params.backendPreset ? { backend_preset: params.backendPreset } : {}),
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res));
+  }
+  return (await res.json()) as RemoteProjectSyncResponse;
+}
+
+/** Ingest an uploaded photo and its on-phone grading/preset edits into the paired desktop project. */
+export async function ingestPhotoToHomeProject(
+  conn: Pick<HomeRigConnection, "baseUrl" | "token">,
+  desktopProjectId: string,
+  params: {
+    stagedPath: string;
+    mobilePhotoId?: string | null;
+    filename?: string | null;
+    sourceSha256?: string | null;
+    recipe: MobileColorRecipe;
+    strengths: MobilePortraitStrengths;
+    reshape?: MobileReshapeStrengths;
+    sceneAi?: MobileSceneAiSettings;
+    perFaceOverrides?: PerFaceOverrideMap;
+    presetId?: string | null;
+    presetName?: string | null;
+    backendPreset?: string;
+    updatedAt?: string;
+  },
+  fetchImpl: typeof fetch = fetch,
+): Promise<RemoteProjectIngestResponse> {
+  const safeProjectId = normalizeDesktopProjectId(desktopProjectId);
+  if (!safeProjectId) {
+    throw new Error("无效的桌面端项目 ID，无法归档照片。");
+  }
+  const backendPayload = buildBackendEditPayload(params.recipe, params.strengths, {
+    backendPreset: params.backendPreset,
+    reshape: params.reshape,
+    sceneAi: params.sceneAi,
+    perFaceOverrides: params.perFaceOverrides,
+  });
+  const res = await fetchImpl(
+    `${normalizeBaseUrl(conn.baseUrl)}/api/remote/projects/${encodeURIComponent(safeProjectId)}/ingest`,
+    {
+      method: "POST",
+      headers: buildHomeRigHeaders(conn.token, { "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        staged_path: params.stagedPath,
+        ...(params.mobilePhotoId ? { mobile_photo_id: params.mobilePhotoId } : {}),
+        ...(params.filename ? { filename: params.filename } : {}),
+        ...(params.sourceSha256 ? { source_sha256: params.sourceSha256 } : {}),
+        preset: backendPayload.preset,
+        ...(params.presetId ? { mobile_preset_id: params.presetId } : {}),
+        ...(params.presetName ? { mobile_preset_name: params.presetName } : {}),
+        strength_overrides: backendPayload.strength_overrides,
+        adjustments: backendPayload.adjustments,
+        face_edits: backendPayload.face_edits,
+        ...(backendPayload.color_match ? { color_match: backendPayload.color_match } : {}),
+        culling: {},
+        updated_at: params.updatedAt ?? new Date().toISOString(),
+      }),
+    },
+  );
+  if (!res.ok) {
+    throw new Error(await readErrorDetail(res));
+  }
+  return (await res.json()) as RemoteProjectIngestResponse;
 }
