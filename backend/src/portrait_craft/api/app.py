@@ -45,6 +45,7 @@ from portrait_craft.core.community import (
 )
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.exif_meta import compute_rgb_histogram_256, extract_photo_exif_summary
+from portrait_craft.core.ftp_tether import FtpTetherStartRequest, FtpTetherStatus
 from portrait_craft.core.id_photo import (
     IdPhotoAutoFrameResult,
     IdPhotoExportFormat,
@@ -460,6 +461,7 @@ def create_app(
             yield
         finally:
             await deps.tether_manager.close()
+            await deps.ftp_tether.stop()
 
     api = FastAPI(
         title="Portrait Craft API",
@@ -2025,6 +2027,42 @@ def create_app(
             return await deps.tether_manager.stop_session(session_id)
         except TetherNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.get("/tether/ftp/status", response_model=FtpTetherStatus)
+    async def get_ftp_tether_status(request: Request) -> FtpTetherStatus:
+        authorize_review_admin(request)
+        return deps.ftp_tether.get_status()
+
+    @api.post("/tether/ftp/start", response_model=FtpTetherStatus)
+    async def start_ftp_tether(
+        payload: FtpTetherStartRequest,
+        request: Request,
+    ) -> FtpTetherStatus:
+        authorize_review_admin(request)
+        try:
+            resolved_target_dir = payload.target_dir
+            if payload.project_id:
+                proj = deps.projects.get(payload.project_id)
+                if (not resolved_target_dir or not resolved_target_dir.strip()) and proj.input_dir:
+                    resolved_target_dir = proj.input_dir
+            return await deps.ftp_tether.start(
+                target_dir=resolved_target_dir,
+                project_id=payload.project_id,
+                port=payload.port,
+                username=payload.username,
+                password=payload.password,
+            )
+        except ProjectNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @api.post("/tether/ftp/stop", response_model=FtpTetherStatus)
+    async def stop_ftp_tether(request: Request) -> FtpTetherStatus:
+        authorize_review_admin(request)
+        return await deps.ftp_tether.stop()
 
     @api.websocket("/ws/tether/{session_id}")
     async def ws_tether_updates(websocket: WebSocket, session_id: str) -> None:

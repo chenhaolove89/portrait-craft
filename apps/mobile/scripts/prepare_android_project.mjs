@@ -1,12 +1,13 @@
 /**
  * Idempotent patcher applied after `tauri android init` to configure Portrait Craft Mobile
  * for real Android devices:
- * 1. Camera + USB Host (OTG) + Photo library + REQUEST_INSTALL_PACKAGES permissions for
- *    Sony ZV-E10 PC Remote (PTP) tethering, QR pairing scanner, local RAW loading, and in-app updates.
+ * 1. Camera + USB Host (OTG) + Wi-Fi state + Photo library + REQUEST_INSTALL_PACKAGES permissions for
+ *    multi-brand USB PTP tethering (Sony/Canon/Nikon/Fujifilm/Panasonic/Generic), embedded wireless FTP,
+ *    QR pairing scanner, local RAW loading, and in-app updates.
  * 2. Enables `usesCleartextTraffic="true"` in both AndroidManifest.xml and app/build.gradle.kts
- *    so the release APK's WebView can talk to local loopback proxies (iroh P2P + Sony USB HTTP stream).
- * 3. Injects USB_DEVICE_ATTACHED intent filter + usb_device_filter.xml (Sony decimal VID 1356 + PTP class 6).
- * 4. Copies native Kotlin bridge files (`SonyPtpUsbDriver.kt` & `PortraitCraftAndroidBridge.kt`)
+ *    so the release APK's WebView can talk to local loopback proxies (iroh/tsnet + local camera HTTP stream).
+ * 3. Injects USB_DEVICE_ATTACHED intent filter + usb_device_filter.xml (multi-brand camera VIDs + PTP class 6).
+ * 4. Copies all native Kotlin bridge & protocol adapter files from `apps/mobile/android-bridge/*.kt`
  *    and wires lazy `ensureBridge()` into `MainActivity.kt` (`onCreate`, `onWebViewCreate`, `onNewIntent`, `onDestroy`).
  */
 
@@ -22,6 +23,10 @@ const REQUIRED_MANIFEST_ENTRIES = [
   {
     needle: 'android:name="android.permission.ACCESS_NETWORK_STATE"',
     tag: '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+  },
+  {
+    needle: 'android:name="android.permission.ACCESS_WIFI_STATE"',
+    tag: '    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
   },
   {
     needle: 'android:name="android.permission.CAMERA"',
@@ -222,6 +227,29 @@ export function rewriteKotlinPackage(sourceText, packageName) {
   return `package ${pkg}\n\n${text}`;
 }
 
+/**
+ * List all production Kotlin source files under `android-bridge/` in deterministic sorted order.
+ * Excludes `*Test.kt` files and enforces that core bridge entrypoints exist.
+ */
+export function listNativeBridgeKotlinFiles(bridgeSrcDir) {
+  const dir =
+    bridgeSrcDir ||
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../android-bridge");
+  if (!fs.existsSync(dir)) return [];
+  const files = fs
+    .readdirSync(dir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isFile() &&
+        entry.name.endsWith(".kt") &&
+        !entry.name.endsWith("Test.kt") &&
+        !entry.name.endsWith("Tests.kt"),
+    )
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+  return files;
+}
+
 function findFileRecursive(rootDir, targetFilename) {
   if (!fs.existsSync(rootDir)) return null;
   const entries = fs.readdirSync(rootDir, { withFileTypes: true });
@@ -309,13 +337,17 @@ function runCli() {
   const packageName = pkgMatch ? pkgMatch[1] : "dev.portraitcraft.mobile";
   const ktTargetDir = path.dirname(mainActivityPath);
 
-  for (const ktFile of ["SonyPtpUsbDriver.kt", "PortraitCraftAndroidBridge.kt"]) {
-    const src = path.join(bridgeSrcDir, ktFile);
-    const dst = path.join(ktTargetDir, ktFile);
-    if (!fs.existsSync(src)) {
-      console.error(`[prepare_android_project] 缺少原生桥接文件：${src}`);
+  const ktFiles = listNativeBridgeKotlinFiles(bridgeSrcDir);
+  for (const required of ["SonyPtpUsbDriver.kt", "PortraitCraftAndroidBridge.kt"]) {
+    if (!ktFiles.includes(required)) {
+      console.error(`[prepare_android_project] 缺少核心原生桥接文件：${path.join(bridgeSrcDir, required)}`);
       process.exit(1);
     }
+  }
+
+  for (const ktFile of ktFiles) {
+    const src = path.join(bridgeSrcDir, ktFile);
+    const dst = path.join(ktTargetDir, ktFile);
     const content = rewriteKotlinPackage(fs.readFileSync(src, "utf8"), packageName);
     fs.writeFileSync(dst, content, "utf8");
     console.log(`[prepare_android_project] 已注入原生 Kotlin 桥接类：${dst}`);

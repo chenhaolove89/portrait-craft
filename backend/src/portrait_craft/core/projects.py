@@ -154,6 +154,39 @@ def _preset_v2_to_stack_slot(item: PresetV2) -> dict[str, Any]:
     }
 
 
+def _resolve_project_default_recipe_and_stack(
+    defaults: ProjectDefaultPresets,
+    preset_lookup: dict[str, PresetV2] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Resolve a project's default V2 (portrait/scene) or legacy preset into recipe + preset_stack."""
+    if preset_lookup and (defaults.portrait_preset_id or defaults.scene_preset_id):
+        v2_resolved = resolve_preset_v2_slots_to_config(
+            preset_lookup,
+            portrait_id=defaults.portrait_preset_id,
+            scene_id=defaults.scene_preset_id,
+        )
+        if v2_resolved is not None:
+            v2_cfg, portrait_item, scene_item = v2_resolved
+            recipe = ExportRecipe(
+                preset=defaults.legacy_preset or "natural_family",
+                strength_overrides=v2_cfg.strengths.model_dump(mode="json"),
+                adjustments=v2_cfg.adjustments,
+            ).model_dump(mode="json")
+            stack: dict[str, Any] = {"schemaVersion": 2}
+            if portrait_item is not None:
+                slot = _preset_v2_to_stack_slot(portrait_item)
+                slot["strength"] = defaults.portrait_strength
+                stack["portrait"] = slot
+            if scene_item is not None:
+                slot = _preset_v2_to_stack_slot(scene_item)
+                slot["strength"] = defaults.scene_strength
+                stack["scene"] = slot
+            return recipe, stack
+    if defaults.legacy_preset:
+        return _build_default_desktop_recipe_from_preset(defaults.legacy_preset), None
+    return {}, None
+
+
 def _build_mobile_preset_stack_hint(
     req: MobileProjectIngestRequest,
     desktop_recipe: dict[str, Any],
@@ -245,12 +278,14 @@ class ProjectStore:
         path_guard: PathGuard,
         pipeline: RetouchPipeline,
         lut_library: LutLibrary,
+        preset_library: Any | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.root = root.resolve(strict=False)
         self.path_guard = path_guard
         self.pipeline = pipeline
         self.lut_library = lut_library
+        self.preset_library = preset_library
         self.clock = clock or (lambda: datetime.now(UTC))
         self._projects: dict[str, ProjectRecord] = {}
         self._lock = asyncio.Lock()
@@ -463,10 +498,14 @@ class ProjectStore:
                 project_id = uuid4().hex[:16]
 
             photos: dict[str, ProjectWorkspacePhoto] = {}
-            default_recipe = (
-                _build_default_desktop_recipe_from_preset(request.default_presets.legacy_preset)
-                if request.default_presets.legacy_preset
-                else {}
+            preset_lookup = (
+                self.preset_library.all_by_id()
+                if self.preset_library is not None and hasattr(self.preset_library, "all_by_id")
+                else None
+            )
+            default_recipe, default_stack = _resolve_project_default_recipe_and_stack(
+                request.default_presets,
+                preset_lookup,
             )
             for file_path in initial_files:
                 photos[str(file_path)] = ProjectWorkspacePhoto(
@@ -474,6 +513,7 @@ class ProjectStore:
                     filename=file_path.name,
                     origin="local_folder",
                     recipe=dict(default_recipe),
+                    preset_stack=dict(default_stack) if default_stack is not None else None,
                     updated_at=now,
                 )
 
@@ -668,10 +708,15 @@ class ProjectStore:
             added_paths: list[str] = []
             skipped = 0
 
-            default_recipe = (
-                _build_default_desktop_recipe_from_preset(record.default_presets.legacy_preset)
-                if request.apply_default_presets and record.default_presets.legacy_preset
-                else {}
+            preset_lookup = (
+                self.preset_library.all_by_id()
+                if self.preset_library is not None and hasattr(self.preset_library, "all_by_id")
+                else None
+            )
+            default_recipe, default_stack = (
+                _resolve_project_default_recipe_and_stack(record.default_presets, preset_lookup)
+                if request.apply_default_presets
+                else ({}, None)
             )
 
             for file_path, origin in discovered:
@@ -686,6 +731,7 @@ class ProjectStore:
                     filename=file_path.name,
                     origin="local_folder" if origin == "local_folder" else "local_file",
                     recipe=dict(default_recipe),
+                    preset_stack=dict(default_stack) if default_stack is not None else None,
                     updated_at=now,
                 )
                 added_paths.append(path_str)

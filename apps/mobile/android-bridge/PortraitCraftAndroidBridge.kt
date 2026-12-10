@@ -44,6 +44,11 @@ import java.util.concurrent.atomic.AtomicInteger
 class PortraitCraftAndroidBridge(private val activity: Activity) {
 
     private val sonyDriver = SonyPtpUsbDriver(activity)
+    private val ftpReceiver = EmbeddedFtpReceiver(
+        captureDir = sonyDriver.captureDir,
+        shouldKeepByFilter = { isRaw -> sonyDriver.shouldKeepCaptureByFilter(isRaw) },
+        onCaptureReceived = { cap -> sonyDriver.enqueueExternalCapture(cap) },
+    )
     private val updateDir = File(activity.cacheDir, "updates").apply { mkdirs() }
     private val tsnetStateDir = File(activity.filesDir, "tsnet-mobile").apply { mkdirs() }
     private val httpRunning = AtomicBoolean(false)
@@ -207,6 +212,8 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
             }
         } catch (_: Exception) {
         }
+        // Stop FTP first so no late upload races into captureDir while sonyDriver clears stale cache.
+        ftpReceiver.stop()
         sonyDriver.shutdown()
     }
 
@@ -306,7 +313,7 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                         continue
                     }
 
-                    if (method == "GET" && pathOnly == "/sony/live.jpg") {
+                    if (method == "GET" && (pathOnly == "/sony/live.jpg" || pathOnly == "/camera/live.jpg")) {
                         val frame = sonyDriver.getLatestLiveJpeg()
                         if (frame == null || frame.isEmpty()) {
                             writeHttpEmpty(out, 204, "No Content", keepAlive)
@@ -331,9 +338,12 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
                         continue
                     }
 
-                    if (method == "GET" && pathOnly.startsWith("/sony/capture/")) {
+                    if (method == "GET" && (pathOnly.startsWith("/sony/capture/") || pathOnly.startsWith("/camera/capture/"))) {
                         sock.soTimeout = 30000
-                        val captureId = pathOnly.removePrefix("/sony/capture/").trim()
+                        val captureId = pathOnly
+                            .removePrefix("/sony/capture/")
+                            .removePrefix("/camera/capture/")
+                            .trim()
                         val cap = sonyDriver.getCaptureFile(captureId)
                         if (cap == null || !cap.file.exists()) {
                             writeHttpEmpty(out, 404, "Not Found", keepAlive)
@@ -410,11 +420,13 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     @JavascriptInterface
     fun getBridgeInfo(): String {
         return JSONObject().apply {
-            put("bridgeVersion", 3)
+            put("bridgeVersion", 4)
             put("localHttpPort", localHttpPort)
             put("appVersionName", getAppVersionName())
             put("canInstallPackages", canInstallPackages())
             put("tsnetAvailable", resolveTsnetBridgeClass() != null)
+            put("multiBrandUsb", true)
+            put("ftpReceiverAvailable", true)
         }.toString()
     }
 
@@ -523,6 +535,48 @@ class PortraitCraftAndroidBridge(private val activity: Activity) {
     fun ackCapture(captureId: String): String {
         val ok = sonyDriver.ackCapture(captureId)
         return JSONObject().apply { put("ok", ok) }.toString()
+    }
+
+    @JavascriptInterface
+    fun getCameraDiagnostics(): String {
+        return sonyDriver.buildDiagnosticsJson().toString()
+    }
+
+    private fun serializeFtpStatus(st: EmbeddedFtpReceiver.FtpStatus): String {
+        return JSONObject().apply {
+            put("running", st.running)
+            put("port", st.port)
+            put("hostIps", org.json.JSONArray(st.hostIps))
+            put("username", st.username)
+            put("password", st.password)
+            put("receivedCount", st.receivedCount)
+            put("lastFilename", st.lastFilename)
+            put("lastError", st.lastError)
+        }.toString()
+    }
+
+    @JavascriptInterface
+    fun getFtpReceiverStatus(): String {
+        return serializeFtpStatus(ftpReceiver.getStatus())
+    }
+
+    @JavascriptInterface
+    fun startFtpReceiver(configJson: String): String {
+        return try {
+            val obj = if (configJson.isBlank()) JSONObject() else JSONObject(configJson)
+            val port = obj.optInt("port", EmbeddedFtpReceiver.DEFAULT_FTP_PORT)
+            val user = obj.optString("username", "").ifBlank { null }
+            val pass = obj.optString("password", "").ifBlank { null }
+            serializeFtpStatus(ftpReceiver.start(preferredPort = port, customUsername = user, customPassword = pass))
+        } catch (ex: Exception) {
+            val st = ftpReceiver.getStatus()
+            serializeFtpStatus(st.copy(lastError = ex.message ?: "启动无线 FTP 失败"))
+        }
+    }
+
+    @JavascriptInterface
+    fun stopFtpReceiver(): String {
+        return serializeFtpStatus(ftpReceiver.stop())
     }
 
     private fun isAllowedApkDownloadUrl(rawUrl: String): Boolean {

@@ -4,6 +4,7 @@ import {
   Camera,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Cpu,
   FileUp,
   FlipHorizontal2,
@@ -14,8 +15,13 @@ import {
   Sparkles,
   Sun,
   Video,
+  Wifi,
 } from "lucide-react";
-import type { SonyUsbStatus } from "../services/sonyUsbCamera";
+import {
+  formatCameraProtocolLabel,
+  type SonyUsbStatus,
+  type WirelessFtpStatus,
+} from "../services/sonyUsbCamera";
 import { buildPresetPreviewFilter } from "../services/xmpMobile";
 import type {
   MobileComputeSource,
@@ -80,6 +86,11 @@ export interface MobileBottomControlsProps {
   onClearPreset: () => void;
   onImportXmpClick: () => void;
   sonyUsbStatus: SonyUsbStatus;
+  wirelessFtpStatus?: WirelessFtpStatus | null;
+  wirelessFtpSupported?: boolean;
+  onToggleWirelessFtp?: () => void;
+  onCopyWirelessFtpConfig?: () => void;
+  onCopyCameraDiagnostics?: () => void;
   liveMonitorOpen: boolean;
   assist: MonitorAssistSettings;
   onToggleAssist: (key: keyof MonitorAssistSettings) => void;
@@ -120,6 +131,11 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   onClearPreset,
   onImportXmpClick,
   sonyUsbStatus,
+  wirelessFtpStatus = null,
+  wirelessFtpSupported = false,
+  onToggleWirelessFtp,
+  onCopyWirelessFtpConfig,
+  onCopyCameraDiagnostics,
   liveMonitorOpen,
   assist,
   onToggleAssist,
@@ -199,16 +215,29 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
   const thumbSrc = previewThumbUrl || "/assets/sample-portrait.jpg";
 
   const isCameraConnected = sonyUsbStatus.pcRemoteActive;
+  const isWirelessFtpRunning = Boolean(wirelessFtpStatus?.running);
+  const protocolLabel = formatCameraProtocolLabel(sonyUsbStatus);
   const cameraDisplayName = isCameraConnected
     ? sonyUsbStatus.model || "OTG 相机"
     : sonyUsbStatus.model || "未连接相机";
   const tetherStatusNote = !isCameraConnected
     ? sonyUsbStatus.lastError ||
-      (sonyUsbStatus.state !== "idle" ? sonyUsbStatus.hintMessage : "")
+      (isWirelessFtpRunning && sonyUsbStatus.state === "no_device"
+        ? ""
+        : sonyUsbStatus.state !== "idle"
+          ? sonyUsbStatus.hintMessage || sonyUsbStatus.menuSetupTip
+          : "")
     : sonyUsbStatus.lastError ||
       (sonyUsbStatus.protocolMode === "generic_ptp"
         ? "已开启拍一张传一张（按相机机身快门自动导原片）"
         : "");
+  const showDiagAction =
+    Boolean(onCopyCameraDiagnostics) &&
+    (isCameraConnected ||
+      sonyUsbStatus.state === "error" ||
+      sonyUsbStatus.state === "need_pc_remote_menu" ||
+      sonyUsbStatus.vendorId > 0);
+  const primaryFtpIp = wirelessFtpStatus?.hostIps?.[0] ?? "";
 
   const handleTabPress = (tab: ControlTab) => {
     if (tab === activeTab && drawerCollapsed) {
@@ -246,7 +275,7 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                   <strong className="pc-camera-name">{cameraDisplayName}</strong>
                   <span className={`pc-conn-tag ${isCameraConnected ? "is-connected" : ""}`}>
                     {isCameraConnected
-                      ? "已连接"
+                      ? `${protocolLabel} · 已连接`
                       : sonyUsbStatus.state === "connecting"
                         ? "连接中"
                         : "未连接"}
@@ -256,22 +285,26 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                 <div className="pc-camera-quick-actions">
                   {isCameraConnected ? (
                     <>
-                      <button
-                        type="button"
-                        className={`pc-mini-pill ${liveMonitorOpen ? "is-active" : ""}`}
-                        onClick={onToggleLiveMonitor}
-                      >
-                        <Video size={12} />
-                        <span>{liveMonitorOpen ? "看照片" : "取景"}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="pc-mini-pill is-shutter"
-                        onClick={onTriggerShutter}
-                      >
-                        <Aperture size={12} />
-                        <span>快门</span>
-                      </button>
+                      {sonyUsbStatus.supportsLiveView && (
+                        <button
+                          type="button"
+                          className={`pc-mini-pill ${liveMonitorOpen ? "is-active" : ""}`}
+                          onClick={onToggleLiveMonitor}
+                        >
+                          <Video size={12} />
+                          <span>{liveMonitorOpen ? "看照片" : "取景"}</span>
+                        </button>
+                      )}
+                      {sonyUsbStatus.supportsRemoteShutter && (
+                        <button
+                          type="button"
+                          className="pc-mini-pill is-shutter"
+                          onClick={onTriggerShutter}
+                        >
+                          <Aperture size={12} />
+                          <span>快门</span>
+                        </button>
+                      )}
                     </>
                   ) : (
                     <>
@@ -295,13 +328,28 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                 </div>
               </div>
 
-              {tetherStatusNote && (
-                <p
-                  className={`pc-tether-status-note ${sonyUsbStatus.lastError ? "is-error" : ""}`}
-                  role="status"
-                >
-                  {tetherStatusNote}
-                </p>
+              {(tetherStatusNote || showDiagAction) && (
+                <div className="pc-tether-note-row">
+                  {tetherStatusNote && (
+                    <p
+                      className={`pc-tether-status-note ${sonyUsbStatus.lastError ? "is-error" : ""}`}
+                      role="status"
+                    >
+                      {tetherStatusNote}
+                    </p>
+                  )}
+                  {showDiagAction && onCopyCameraDiagnostics && (
+                    <button
+                      type="button"
+                      className="pc-mini-pill pc-diag-pill"
+                      onClick={onCopyCameraDiagnostics}
+                      title="复制当前相机的 PTP 协议诊断信息（已脱敏）"
+                    >
+                      <Copy size={11} />
+                      <span>诊断</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               {liveMonitorOpen && (
@@ -377,6 +425,70 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
                     <ChevronRight size={14} />
                   </span>
                 </button>
+
+                {onToggleWirelessFtp && (
+                  <div className={`pc-ftp-tether-card ${isWirelessFtpRunning ? "is-active" : ""}`}>
+                    <button
+                      type="button"
+                      className="pc-setting-row pc-ftp-toggle-row"
+                      onClick={onToggleWirelessFtp}
+                    >
+                      <span className="pc-setting-key pc-ftp-key">
+                        <Wifi size={13} />
+                        <span>无线 FTP 直传</span>
+                      </span>
+                      <span className="pc-setting-val">
+                        <span className={isWirelessFtpRunning ? "pc-ftp-live-text" : ""}>
+                          {isWirelessFtpRunning
+                            ? `运行中 · 已收 ${wirelessFtpStatus?.receivedCount ?? 0} 张`
+                            : wirelessFtpSupported
+                              ? "未开启（全品牌免线）"
+                              : "仅手机安装包支持"}
+                        </span>
+                        <ChevronRight size={14} />
+                      </span>
+                    </button>
+
+                    {isWirelessFtpRunning && wirelessFtpStatus && (
+                      <div className="pc-ftp-details">
+                        <div className="pc-ftp-kv-grid">
+                          <span>地址</span>
+                          <strong>
+                            {primaryFtpIp
+                              ? `${primaryFtpIp}:${wirelessFtpStatus.port}`
+                              : `请先开启手机热点或连 Wi-Fi（端口 ${wirelessFtpStatus.port}）`}
+                          </strong>
+                          <span>账号 / 密码</span>
+                          <strong>
+                            {wirelessFtpStatus.username} / {wirelessFtpStatus.password}
+                          </strong>
+                        </div>
+                        {wirelessFtpStatus.lastError && (
+                          <p className="pc-ftp-error">{wirelessFtpStatus.lastError}</p>
+                        )}
+                        <div className="pc-ftp-actions">
+                          {onCopyWirelessFtpConfig && (
+                            <button
+                              type="button"
+                              className="pc-mini-pill"
+                              onClick={onCopyWirelessFtpConfig}
+                            >
+                              <Copy size={11} />
+                              <span>复制 FTP 配置</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="pc-mini-pill"
+                            onClick={onToggleWirelessFtp}
+                          >
+                            <span>关闭服务</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -624,7 +736,9 @@ export const MobileBottomControls: React.FC<MobileBottomControlsProps> = ({
           >
             <Camera size={18} />
             <span>联机</span>
-            {isCameraConnected && <span className="pc-bar-dot is-online" />}
+            {(isCameraConnected || isWirelessFtpRunning) && (
+              <span className="pc-bar-dot is-online" />
+            )}
           </button>
 
           <button

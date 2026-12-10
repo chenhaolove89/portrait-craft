@@ -1,20 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Android USB device filter requires decimal Vendor IDs. -->
-    <!-- Sony Alpha / ZV-E10 (0x054C = 1356) -->
+    <!-- Sony Alpha / ZV-E10 / FX (0x054C = 1356) -->
     <usb-device vendor-id="1356" />
-    <!-- Canon EOS (0x04A9 = 1193) -->
+    <!-- Canon EOS R / 5D / M (0x04A9 = 1193) -->
     <usb-device vendor-id="1193" />
-    <!-- Nikon (0x04B0 = 1200) -->
+    <!-- Nikon Z / D (0x04B0 = 1200) -->
     <usb-device vendor-id="1200" />
-    <!-- Fujifilm (0x04CB = 1227) -->
+    <!-- Fujifilm X / GFX (0x04CB = 1227) -->
     <usb-device vendor-id="1227" />
-    <!-- Panasonic Lumix (0x04DA = 1242) -->
+    <!-- Panasonic Lumix S / GH / G (0x04DA = 1242) -->
     <usb-device vendor-id="1242" />
     <!-- Olympus / OM System (0x07B4 = 1972) -->
     <usb-device vendor-id="1972" />
     <!-- Ricoh / Pentax (0x05CA = 1482) -->
     <usb-device vendor-id="1482" />
+    <!-- Leica SL / Q / M (0x1A98 = 6808, 0x1993 = 6547) -->
+    <usb-device vendor-id="6808" />
+    <usb-device vendor-id="6547" />
+    <!-- Hasselblad X / H (0x270A = 9994) -->
+    <usb-device vendor-id="9994" />
+    <!-- Sigma fp (0x0586 = 1414) -->
+    <usb-device vendor-id="1414" />
     <!-- Generic PTP / Still Image Class (0x06, subclass 1, protocol 1) -->
     <usb-device class="6" subclass="1" protocol="1" />
 </resources>

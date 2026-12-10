@@ -55,6 +55,7 @@ import type {
   SourcePoint,
   TetherSession,
   TetherUpdate,
+  FtpTetherStatus,
   WhiteBalanceSampleResponse,
   WorkbenchRecipe,
   PortraitMask,
@@ -748,6 +749,35 @@ export function listTetherSessions(): Promise<TetherSession[]> {
 export function stopTetherSession(sessionId: string): Promise<TetherSession> {
   return requestJson<TetherSession>(`/tether/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
+  });
+}
+
+export function getFtpTetherStatus(): Promise<FtpTetherStatus> {
+  return requestJson<FtpTetherStatus>("/tether/ftp/status");
+}
+
+export function startFtpTether(params?: {
+  targetDir?: string;
+  projectId?: string | null;
+  port?: number;
+  username?: string;
+  password?: string;
+}): Promise<FtpTetherStatus> {
+  return requestJson<FtpTetherStatus>("/tether/ftp/start", {
+    method: "POST",
+    body: JSON.stringify({
+      ...(params?.targetDir ? { target_dir: params.targetDir } : {}),
+      ...(params?.projectId ? { project_id: params.projectId } : {}),
+      ...(params?.port !== undefined ? { port: params.port } : {}),
+      ...(params?.username ? { username: params.username } : {}),
+      ...(params?.password ? { password: params.password } : {}),
+    }),
+  });
+}
+
+export function stopFtpTether(): Promise<FtpTetherStatus> {
+  return requestJson<FtpTetherStatus>("/tether/ftp/stop", {
+    method: "POST",
   });
 }
 
