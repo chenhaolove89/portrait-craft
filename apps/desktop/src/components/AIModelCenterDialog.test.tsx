@@ -248,6 +248,8 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
 
     expect(html).toContain("pc-glass-dialog");
     expect(html).toContain("AI 模型与硬件加速中心");
+    expect(html).toMatch(/aria-pressed="true"[^>]*>质量优先<\/button>/);
+    expect(html).toMatch(/aria-pressed="false"[^>]*>效率优先<\/button>/);
     expect(html).toContain("NVIDIA GeForce RTX 2080");
     expect(html).toContain("1800 MB / 5632 MB 预算上限");
     expect(html).toContain("BiRefNet Portrait FP16");
@@ -344,11 +346,11 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
   });
 
   it("calls v4 acceleration and model center API endpoints with expected paths and methods", async () => {
-    const calls: Array<{ url: string; method: string }> = [];
+    const calls: Array<{ url: string; method: string; body: BodyInit | null | undefined }> = [];
     globalThis.fetch = vi.fn(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = init?.method ?? "GET";
-      calls.push({ url, method });
+      calls.push({ url, method, body: init?.body });
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -356,7 +358,7 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     }) as typeof fetch;
 
     await fetchAccelerationStatus();
-    await updateAccelerationConfig({ tier_override: "pro" });
+    await updateAccelerationConfig({ tier_override: "pro", model_preference: "efficiency" });
     await unloadVramModels();
     await fetchAIModels();
     await downloadAIModel("birefnet-portrait-fp16");
@@ -365,6 +367,7 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     await deleteAIModel("birefnet-portrait-fp16");
     await precomputeEditMaps("D:/photos/demo.jpg");
 
+    expect(calls[1].body).toBe(JSON.stringify({ tier_override: "pro", model_preference: "efficiency" }));
     expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
       "GET /api/system/acceleration",
       "POST /api/system/acceleration",

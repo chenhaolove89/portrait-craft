@@ -355,7 +355,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         image: RGBImage,
         existing: list[Landmarks],
     ) -> list[Landmarks]:
-        """Use SCRFD multi-scale boxes to recover small/distant/profile faces missed by full-frame FaceMesh."""
+        """Recover missed faces from supplemental detector crops with full FaceMesh landmarks."""
         if self._vision_suite is None or len(existing) >= self.max_faces:
             return existing
         detected = self._vision_suite.detect_faces(image)
@@ -398,7 +398,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             if already_found:
                 continue
 
-            # Expand 1.9x around SCRFD box and upsample small faces to >=384px for accurate 478-pt FaceMesh.
+            # Expand the detection box and upsample small crops for FaceMesh.
             cx = 0.5 * (dx0 + dx1)
             cy = 0.5 * (dy0 + dy1)
             side = max(float(dw), float(dh)) * 1.9

@@ -92,6 +92,7 @@ interface CenterViewportProps {
   onHoldingBefore: (holding: boolean) => void;
   panKeyActive: boolean;
   onRequestRoi: (cropRect: PreviewCropRect) => void;
+  onRequestSemanticMask?: () => void;
   onDropFiles: (paths: string[], rawFiles?: File[]) => void;
   isDraggingOver?: boolean;
   recipe: WorkbenchRecipe;
@@ -164,6 +165,7 @@ export function CenterViewport({
   onHoldingBefore,
   panKeyActive,
   onRequestRoi,
+  onRequestSemanticMask,
   onDropFiles,
   isDraggingOver = false,
   recipe,
@@ -607,11 +609,12 @@ export function CenterViewport({
     basePreview?.local_mask && basePreview.local_mask_layer_id
       ? basePreview.local_mask_layer_id
       : null;
-  const gpuDelta = useMemo(
+  const canRequestSemanticMask = Boolean(fitPreview?.semantic_mask_key && onRequestSemanticMask);
+  const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
         disabled: cropActive || (freqSepState?.soloView ?? "composite") !== "composite",
-        hasSemanticMask: Boolean(semanticMaskSrc),
+        hasSemanticMask: Boolean(semanticMaskSrc) || canRequestSemanticMask,
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
         localMaskLayerId: activeLocalMaskLayerId,
@@ -620,6 +623,7 @@ export function CenterViewport({
       activeLocalMaskLayerId,
       activeLocalMaskSrc,
       baseBeforeSrc,
+      canRequestSemanticMask,
       cropActive,
       freqSepState?.soloView,
       recipe,
@@ -627,6 +631,12 @@ export function CenterViewport({
       semanticMaskSrc,
     ],
   );
+  const waitingForSemanticMask = !semanticMaskSrc && canRequestSemanticMask &&
+    Boolean(desiredGpuDelta?.needsSemanticMask || desiredGpuDelta?.retouchDelta?.useSemanticMask);
+  const gpuDelta = waitingForSemanticMask ? null : desiredGpuDelta;
+  useEffect(() => {
+    if (waitingForSemanticMask) onRequestSemanticMask?.();
+  }, [onRequestSemanticMask, waitingForSemanticMask]);
 
   function updateWipeFromClientX(clientX: number) {
     const rect = splitWrapRef.current?.getBoundingClientRect();

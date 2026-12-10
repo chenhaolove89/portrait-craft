@@ -158,6 +158,7 @@ export interface EditWorkbenchProps {
   clothingMaskAvailable: boolean;
   showClothingMask: boolean;
   onShowClothingMask: (visible: boolean) => void;
+  onRequestSemanticMask?: () => void;
   syncAvailableCount: number;
   onOpenSync: () => void;
   onGoDelivery: () => void;
@@ -236,6 +237,7 @@ export function EditWorkbench({
   clothingMaskAvailable,
   showClothingMask,
   onShowClothingMask,
+  onRequestSemanticMask,
   syncAvailableCount,
   onOpenSync,
   onGoDelivery,
@@ -283,6 +285,12 @@ export function EditWorkbench({
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
   const gradeDetailsRef = useRef<HTMLDetailsElement>(null);
+
+  useEffect(() => {
+    if (scope !== "color" && (gradeTab === "tone" || gradeTab === "regions")) {
+      onRequestSemanticMask?.();
+    }
+  }, [gradeTab, onRequestSemanticMask, scope]);
 
   const focusStageSection = (stage: AtelierStageKey) => {
     setActiveStage(stage);

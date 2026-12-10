@@ -306,21 +306,38 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
             spec = mgr.catalog.get(mid)
             assert spec is not None and spec.commercial_ok is True
     assert rec_safe["depth"] == "depth-anything-v2-small-fp16"
-    assert rec_safe["face_parsing"] == "bisenet-face-parsing"
-    assert rec_safe["relight"] == "moge-2-vits-normal"
+    assert rec_safe["face_parsing"] is None
+    assert rec_safe["face_detector"] == "yunet-face-detector"
+    assert rec_safe["demographics"] is None
+    assert rec_safe["relight"] == "moge-2-vitb-normal"
     assert rec_safe["face_restore"] is None
+
+    mgr.set_runtime_config(model_preference="efficiency")
+    assert mgr.snapshot.effective_tier == "ultra"
+    assert mgr.recommended_models_for_tier()["relight"] == "moge-2-vits-normal"
+    assert mgr.recommended_models_for_tier()["matte"] == "birefnet-lite-fp16"
+    restarted = ModelManager(models_dir=mgr.models_dir, cache_dir=tmp_path / "cache", profiler=profiler)
+    assert restarted.config.model_preference == "efficiency"
+    mgr.set_runtime_config(model_preference="quality")
 
     # Blocking non-commercial slot override while commercial_only=True
     with pytest.raises(ModelSecurityError, match="non-commercial"):
         mgr.set_runtime_config(slot_overrides={"depth": "depth-anything-v2-base-fp16"})
 
-    # Even if a non-commercial weight exists on disk, commercial_only=True hides it from routing
-    nc_spec = mgr.catalog.get("depth-anything-v2-base-fp16")
-    assert nc_spec is not None
-    nc_path = mgr.resolve_model_path(nc_spec)
-    nc_path.parent.mkdir(parents=True, exist_ok=True)
-    nc_path.write_bytes(b"fake-nc-weight")
-    assert mgr.resolve_slot_candidates("depth") == []
+    for model_id in (
+        "depth-anything-v2-base-fp16",
+        "bisenet-face-parsing",
+        "scrfd-2-5g-kps",
+        "scrfd-10g-kps",
+        "scrfd-34g-kps",
+        "vit-age-gender-base",
+    ):
+        spec = mgr.catalog.get(model_id)
+        assert spec is not None and not spec.commercial_ok
+        path = mgr.resolve_model_path(spec)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fake-nc-weight")
+        assert mgr.resolve_slot_candidates(spec.slot) == []
 
     # Manual unlock (commercial_only=False) exposes all models and permits non-commercial override
     mgr.set_runtime_config(commercial_only=False, slot_overrides={"depth": "depth-anything-v2-base-fp16"})
@@ -330,6 +347,17 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
     assert rec_all["face_restore"] == "codeformer-fp32"
     candidates = mgr.resolve_slot_candidates("depth")
     assert candidates and candidates[0][0].id == "depth-anything-v2-base-fp16"
+
+    # Older commercial configs could explicitly select SCRFD before its license was corrected.
+    legacy = mgr.config.model_copy(update={
+        "commercial_only": True, "slot_overrides": {"face_detector": "scrfd-10g-kps"},
+    })
+    (mgr.models_dir / "ai_runtime_config.json").write_text(legacy.model_dump_json(), encoding="utf-8")
+    migrated = ModelManager(models_dir=mgr.models_dir, cache_dir=tmp_path / "cache", profiler=profiler)
+    assert migrated.config.slot_overrides == {}
+    detector = migrated.active_slot_states()["face_detector"]
+    assert detector["target_model_id"] == "yunet-face-detector"
+    assert detector["active_model_id"] is None
 
 
 def test_ws_agent_plain_text_does_not_crash_or_leak_previous_context(tmp_path: Path) -> None:

@@ -176,14 +176,24 @@ def test_edit_preview_and_lens_profile_endpoints_return_route_e_fields(tmp_path:
         assert "50mm" in lens_data["profile"]["profile_name"]
 
         # 2) Edit preview payload includes 256-bin histogram_rgb, exif, auto_lens_profile & packed semantic_mask
-        prev_res = client.post(
-            "/edit/preview",
-            json={
-                "input_path": str(photo),
-                "preset": "natural_portrait",
-                "adjustments": {"framing": {"aspect_ratio": "1:1"}},
-            },
-        )
+        request = {
+            "input_path": str(photo),
+            "preset": "natural_portrait",
+            "adjustments": {"framing": {"aspect_ratio": "1:1"}},
+        }
+        deferred = client.post("/edit/preview?include_semantic_mask=false", json=request)
+        assert deferred.status_code == 200
+        deferred_payload = deferred.json()
+        assert deferred_payload["semantic_mask"] is None
+        mask_key = deferred_payload["semantic_mask_key"]
+        assert isinstance(mask_key, str) and len(mask_key) == 64
+        mask_request = {**request, "semantic_mask_key": mask_key}
+        mask_result = client.post("/edit/semantic-mask", json=mask_request)
+        assert mask_result.status_code == 200
+        stale = client.post("/edit/semantic-mask", json={**mask_request, "adjustments": {}})
+        assert stale.status_code == 200 and stale.json()["semantic_mask"] is None
+
+        prev_res = client.post("/edit/preview", json=request)
         assert prev_res.status_code == 200
         payload = prev_res.json()
         assert len(payload["histogram"]) == 64
@@ -193,6 +203,9 @@ def test_edit_preview_and_lens_profile_endpoints_return_route_e_fields(tmp_path:
 
         sem_mask_uri = payload["semantic_mask"]
         assert isinstance(sem_mask_uri, str) and sem_mask_uri.startswith("data:image/png;base64,")
+        assert mask_result.json()["semantic_mask"] == sem_mask_uri
+        assert payload["before"] == deferred_payload["before"]
+        assert payload["after"] == deferred_payload["after"]
         mask_bytes = b64decode(sem_mask_uri.split(",", 1)[1])
         with Image.open(BytesIO(mask_bytes)) as mask_im:
             # 1:1 crop must be applied identically to semantic mask

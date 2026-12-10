@@ -778,6 +778,7 @@ export interface EditPreview {
   exif?: PhotoExifSummary | null;
   auto_lens_profile?: LensProfileMatch | null;
   semantic_mask?: string | null;
+  semantic_mask_key?: string | null;
   faces: number;
   face_regions: FaceRegion[];
   face_diagnostics?: FaceDiagnostic[];
@@ -1282,9 +1283,11 @@ export interface AIModelSpec {
 }
 
 export type DownloadMirrorMode = "auto" | "official" | "hf_mirror";
+export type ModelPreference = "quality" | "efficiency";
 
 export interface RuntimeAccelerationConfig {
   tier_override: TierMode;
+  model_preference?: ModelPreference;
   slot_overrides: Partial<Record<CapabilitySlot, string | null>>;
   idle_unload_seconds: number;
   download_mirror?: DownloadMirrorMode;

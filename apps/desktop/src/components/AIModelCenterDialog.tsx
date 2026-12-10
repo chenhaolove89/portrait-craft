@@ -26,6 +26,7 @@ import type {
   CapabilitySlot,
   DownloadMirrorMode,
   HardwareTier,
+  ModelPreference,
   TierMode,
 } from "../types/api";
 
@@ -59,6 +60,11 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
   { value: "pro", code: "T2", label: "专业高画质", hint: "8~12GB 独显" },
   { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 常驻" },
+];
+
+const MODEL_PREFERENCES: ReadonlyArray<{ value: ModelPreference; label: string }> = [
+  { value: "quality", label: "质量优先" },
+  { value: "efficiency", label: "效率优先" },
 ];
 
 const MIRROR_OPTIONS: ReadonlyArray<{
@@ -103,8 +109,8 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
     fallback: "MediaPipe 6 类分割",
   },
   face_detector: {
-    title: "SCRFD 多尺度金字塔人脸检测",
-    subtitle: "全身远景小脸、边缘侧脸与多人大合照高召回补检",
+    title: "人脸补检",
+    subtitle: "补检远景小脸与合照人脸",
     fallback: "FaceMesh 全图检测",
   },
   demographics: {
@@ -159,6 +165,9 @@ const BACKEND_LABELS: Record<string, string> = {
 };
 
 function formatMb(mb: number): string {
+  if (mb > 0 && mb < 1) {
+    return `${Math.round(mb * 1024)} KB`;
+  }
   if (mb >= 1024) {
     return `${(mb / 1024).toFixed(1)} GB`;
   }
@@ -285,7 +294,24 @@ export function AIModelCenterDialog({
     }
   };
 
+  const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
   const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
+
+  const handleModelPreferenceChange = async (preference: ModelPreference) => {
+    if (modelPreference === preference) return;
+    setBusyAction(`preference:${preference}`);
+    setError(null);
+    try {
+      const next = await api.updateConfig({ model_preference: preference });
+      setAcceleration(next);
+      onAccelerationChange?.(next);
+      await refresh(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换模型偏好失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleLicensePolicyChange = async (nextCommercialOnly: boolean) => {
     setBusyAction(`license:${nextCommercialOnly ? "commercial" : "all"}`);
@@ -296,8 +322,8 @@ export function AIModelCenterDialog({
       await refresh(true);
       onNotice?.(
         nextCommercialOnly
-          ? "已切换为商用安全模式：推荐包与自动选模仅使用可商用开源权重（MIT / Apache-2.0）"
-          : "已解锁全部模型（含 CC-BY-NC / 非商用研究权重，请留意商业使用限制）",
+          ? "模型推荐和自动选用已限制为商用权重"
+          : "已开放科研权重，请留意使用限制",
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "切换模型授权策略失败");
@@ -538,11 +564,31 @@ export function AIModelCenterDialog({
           </section>
         )}
 
+        <section className="ai-tier-section" aria-label="模型偏好">
+          <div className="ai-section-head">
+            <span className="ai-section-title">模型偏好</span>
+            <div className="ai-filter-tabs" role="group" aria-label="质量与效率">
+              {MODEL_PREFERENCES.map(({ value, label }) => (
+                <button
+                  key={value}
+                  type="button"
+                  className={`ai-filter-tab ${modelPreference === value ? "active" : ""}`}
+                  aria-pressed={modelPreference === value}
+                  disabled={busyAction !== null || !activeAccel}
+                  onClick={() => void handleModelPreferenceChange(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </section>
+
         <section className="ai-tier-section" aria-label="硬件运行档位切换">
           <div className="ai-section-head">
-            <span className="ai-section-title">运行档位策略</span>
+            <span className="ai-section-title">硬件档位</span>
             <span className="ai-section-caption">
-              未安装某档权重或显存不足时，将自动无缝降级至可用模型或工程 v3 引擎
+              权重未安装或显存不足时自动回退
             </span>
           </div>
           <div className="ai-tier-pills" role="group" aria-label="AI 引擎性能档位">
@@ -674,7 +720,7 @@ export function AIModelCenterDialog({
                         const blockedByPolicy = commercialOnly && !m.commercial_ok;
                         return (
                           <option key={m.id} value={m.id} disabled={blockedByPolicy}>
-                            {m.name} ({m.installed ? "已安装" : `${m.size_mb.toFixed(0)} MB 未下载`}
+                            {m.name} ({m.installed ? "已安装" : `${formatMb(m.size_bytes / 1048576)} 未下载`}
                             {!m.commercial_ok ? " · 非商用" : ""})
                           </option>
                         );
@@ -742,7 +788,7 @@ export function AIModelCenterDialog({
                       <strong>{model.name}</strong>
                       <span className="ai-model-tag">{TIER_BADGE_LABELS[model.tier]}</span>
                       <span className="ai-model-tag">{model.precision.toUpperCase()}</span>
-                      <span className="ai-model-tag">{model.size_mb.toFixed(0)} MB</span>
+                      <span className="ai-model-tag">{formatMb(model.size_bytes / 1048576)}</span>
                       {model.est_vram_mb > 0 && (
                         <span className="ai-model-tag">~{model.est_vram_mb} MB VRAM</span>
                       )}

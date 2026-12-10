@@ -212,6 +212,7 @@ class ModelPool:
         self._evictions = 0
         self._last_fallback_reason: str | None = None
         self._model_locks: dict[str, threading.Lock] = {}
+        self._lama_dml_fallbacks: set[tuple[Path, str]] = set()
 
     def _pin_session(self, loaded: LoadedSession) -> None:
         with self._lock:
@@ -434,17 +435,24 @@ class ModelPool:
 
         for idx, (spec, model_path) in enumerate(candidates):
             model_lock = self._lock_for(spec.id)
-            provider_attempts: list[Sequence[str]] = [providers]
+            weight_key = (model_path, spec.sha256)
+            provider_chain = providers
+            with self._lock:
+                if weight_key in self._lama_dml_fallbacks:
+                    provider_chain = tuple(p for p in providers if p != "DmlExecutionProvider")
+            provider_attempts: list[Sequence[str]] = [provider_chain] if provider_chain else []
             if (
-                "CPUExecutionProvider" not in providers
-                or providers[0] != "CPUExecutionProvider"
+                "CPUExecutionProvider" not in provider_chain
+                or provider_chain[0] != "CPUExecutionProvider"
             ):
                 provider_attempts.append(("CPUExecutionProvider",))
 
+            lama_dml_failure = False
             for attempt_providers in provider_attempts:
                 force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
                 needs_dml_lock = "DmlExecutionProvider" in attempt_providers
                 for tile in dedup_tiles:
+                    loaded = None
                     try:
                         with contextlib.ExitStack() as stack:
                             if needs_dml_lock:
@@ -461,6 +469,9 @@ class ModelPool:
                                 value = runner(loaded, tile)
                             finally:
                                 self._unpin_session(loaded)
+                            if lama_dml_failure and loaded.provider == "CPUExecutionProvider":
+                                with self._lock:
+                                    self._lama_dml_fallbacks.add(weight_key)
                             return PoolExecutionResult(
                                 value=value,
                                 model_id=spec.id,
@@ -479,6 +490,15 @@ class ModelPool:
                             continue
                         with self._lock:
                             self._last_fallback_reason = f"Inference error on {spec.id}: {exc}"
+                        # The fixed-shape LaMa graph can fail with E_INVALIDARG on DirectML.
+                        # ORT can also fail while decoding that driver's localized error message.
+                        if (
+                            spec.id == "lama-inpaint-large"
+                            and loaded is not None
+                            and loaded.provider == "DmlExecutionProvider"
+                            and (isinstance(exc, UnicodeDecodeError) or "80070057" in str(exc))
+                        ):
+                            lama_dml_failure = True
                         break
         return None
 

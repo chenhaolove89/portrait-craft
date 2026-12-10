@@ -37,6 +37,7 @@ from portrait_craft.ai_runtime.manifest import (
 from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
 
 DownloadMirrorMode = Literal["auto", "official", "hf_mirror"]
+ModelPreference = Literal["quality", "efficiency"]
 _DEFAULT_HF_MIRROR_HOST = "hf-mirror.com"
 _FALLBACK_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -98,6 +99,7 @@ class RuntimeConfig(BaseModel):
     """Persisted user runtime configuration for hardware tier and per-slot overrides."""
 
     tier_override: TierMode = "auto"
+    model_preference: ModelPreference = "quality"
     slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
     idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
     download_mirror: DownloadMirrorMode = "auto"
@@ -188,7 +190,10 @@ class ModelManager:
         if self._config_path.is_file():
             try:
                 raw = json.loads(self._config_path.read_text(encoding="utf-8"))
-                return RuntimeConfig.model_validate(raw)
+                config = RuntimeConfig.model_validate(raw)
+                if config.commercial_only:
+                    config.slot_overrides = self._commercial_overrides(config.slot_overrides)
+                return config
             except (OSError, ValueError):
                 pass
         return RuntimeConfig()
@@ -198,6 +203,18 @@ class ModelManager:
         tmp = self._config_path.with_suffix(".tmp.json")
         tmp.write_text(self._config.model_dump_json(indent=2), encoding="utf-8")
         os.replace(tmp, self._config_path)
+
+    def _commercial_overrides(
+        self, overrides: dict[CapabilitySlot, str | None],
+    ) -> dict[CapabilitySlot, str | None]:
+        return {
+            slot: model_id
+            for slot, model_id in overrides.items()
+            if model_id is not None
+            and (spec := self.catalog.get(model_id)) is not None
+            and spec.slot == slot
+            and spec.commercial_ok
+        }
 
     def refresh_hardware(self) -> HardwareSnapshot:
         with self._snapshot_lock:
@@ -261,11 +278,13 @@ class ModelManager:
         *,
         commercial_only: bool | None = None,
     ) -> dict[CapabilitySlot, str | None]:
-        """Resolve per-slot recommended model IDs honoring commercial-license policy."""
+        """Resolve model recommendations within the selected hardware tier and user preference."""
         snap = self.snapshot
         chosen_tier: HardwareTier = tier or snap.effective_tier
         if chosen_tier not in TIER_ORDER:
             raise ModelSecurityError(f"Invalid tier: {chosen_tier!r}")
+        if self._config.model_preference == "efficiency" and chosen_tier in ("pro", "ultra"):
+            chosen_tier = "standard"
         enforce_commercial = self._config.commercial_only if commercial_only is None else commercial_only
         raw_map = dict(snap.profiles[chosen_tier].recommended_models)
         if not enforce_commercial:
@@ -306,6 +325,7 @@ class ModelManager:
         self,
         *,
         tier_override: TierMode | None = None,
+        model_preference: ModelPreference | None = None,
         slot_overrides: dict[CapabilitySlot, str | None] | None = None,
         clear_slot_overrides: bool = False,
         download_mirror: DownloadMirrorMode | None = None,
@@ -319,13 +339,15 @@ class ModelManager:
             update_data["commercial_only"] = next_commercial_only
         if tier_override is not None:
             update_data["tier_override"] = tier_override
+        if model_preference is not None:
+            update_data["model_preference"] = model_preference
         if download_mirror is not None:
             update_data["download_mirror"] = download_mirror
         if clear_slot_overrides:
             update_data["slot_overrides"] = {}
-        elif slot_overrides is not None:
+        elif slot_overrides is not None or commercial_only is True:
             merged = dict(self._config.slot_overrides)
-            for slot, mid in slot_overrides.items():
+            for slot, mid in (slot_overrides or {}).items():
                 if mid is None or mid == "auto":
                     merged.pop(slot, None)
                 else:
@@ -340,15 +362,7 @@ class ModelManager:
                             "Disable 'commercial_only' to unlock non-commercial research weights."
                         )
                     merged[slot] = mid
-            update_data["slot_overrides"] = merged
-        elif commercial_only is True:
-            # Drop any previously selected non-commercial slot overrides when re-enabling commercial mode
-            cleaned = {
-                slot: mid
-                for slot, mid in self._config.slot_overrides.items()
-                if mid is None or ((spec := self.catalog.get(mid)) is not None and spec.commercial_ok)
-            }
-            update_data["slot_overrides"] = cleaned
+            update_data["slot_overrides"] = self._commercial_overrides(merged) if next_commercial_only else merged
         self._config = self._config.model_copy(update=update_data)
         self._save_config()
         return self.refresh_hardware()
@@ -384,7 +398,7 @@ class ModelManager:
         candidates: list[tuple[ModelSpec, Path]] = []
         for mid in ordered_ids:
             spec = self.catalog.get(mid)
-            if spec is None:
+            if spec is None or spec.slot != slot:
                 continue
             if enforce_commercial and not spec.commercial_ok:
                 continue
@@ -636,7 +650,13 @@ class ModelManager:
                 self._downloads[model_id] = failed
             raise
 
-    def start_download_task(self, model_id: str, *, force: bool = False) -> DownloadProgress:
+    def start_download_task(
+        self,
+        model_id: str,
+        *,
+        force: bool = False,
+        on_installed: Callable[[], None] | None = None,
+    ) -> DownloadProgress:
         """Schedule an asynchronous download task if not already running."""
         spec = self._validate_model_id(model_id)
         with self._download_lock:
@@ -659,6 +679,8 @@ class ModelManager:
                 with contextlib.suppress(Exception):
                     # Error state is already recorded on self._downloads[model_id]
                     await self.download_model(model_id, force=force)
+                    if on_installed is not None:
+                        on_installed()
 
             self._download_tasks[model_id] = asyncio.create_task(_runner())
             return initial
@@ -668,6 +690,7 @@ class ModelManager:
         tier: HardwareTier | None = None,
         *,
         commercial_only: bool | None = None,
+        on_installed: Callable[[], None] | None = None,
     ) -> list[DownloadProgress]:
         """Queue downloads for all uninstalled models recommended for the target tier."""
         snap = self.snapshot
@@ -694,7 +717,7 @@ class ModelManager:
                     )
                 )
                 continue
-            queued.append(self.start_download_task(model_id))
+            queued.append(self.start_download_task(model_id, on_installed=on_installed))
         return queued
 
     def list_models_status(self) -> list[dict[str, Any]]:

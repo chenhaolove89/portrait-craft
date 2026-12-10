@@ -95,6 +95,7 @@ from portrait_craft.core.preview_cache import (
     _roi_halo_pixels,
     build_packed_semantic_mask_b64,
     build_stage1_retouch_signature,
+    preview_semantic_mask_key,
 )
 from portrait_craft.core.proofs import (
     _clothing_coverage,
@@ -191,7 +192,7 @@ class RetouchPipeline:
         self._source_thumb_cache: OrderedDict[tuple[str, int, int, int], Image.Image] = OrderedDict()
         self._disk_thumb_cache = DiskThumbnailCache()
         self._preview_cache_lock = threading.Lock()
-        self._precompute_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._semantic_mask_builds: dict[str, asyncio.Task[str | None]] = {}
         self._foreground_generation = 0
         self._prefetch_lock = asyncio.Lock()
 
@@ -230,6 +231,7 @@ class RetouchPipeline:
             self._cache_epoch += 1
             self._preview_builds.clear()
             self._fullres_builds.clear()
+            self._semantic_mask_builds.clear()
             self._preview_cache.clear()
             self._fullres_cache.clear()
             self._color_match_cache.clear()
@@ -237,46 +239,10 @@ class RetouchPipeline:
             self._preset_thumb_cache.clear()
             self._source_thumb_cache.clear()
 
-    def _schedule_precompute(
+    def _share_preview_build[K, T](
         self,
-        cache_key_str: str,
-        view: Image.Image,
-        faces: list[AnalyzedFace],
-        source_sha256: str,
-    ) -> None:
-        mgr = self.local_compute.model_manager
-        has_any_model = any(
-            mgr.resolve_slot_candidates(slot)
-            for slot in ("matte", "face_parsing", "depth")
-        )
-        if not has_any_model:
-            return
-        existing = self._precompute_tasks.get(cache_key_str)
-        if existing is not None and not existing.done():
-            return
-
-        def precompute() -> None:
-            self.local_compute.vision_suite.precompute_image_assets(
-                np.asarray(view, dtype=np.uint8), faces, source_sha256=source_sha256,
-            )
-
-        async def run() -> None:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(precompute)
-
-        task = asyncio.create_task(run())
-        self._precompute_tasks[cache_key_str] = task
-
-        def cleanup(done: asyncio.Task[None]) -> None:
-            if self._precompute_tasks.get(cache_key_str) is done:
-                self._precompute_tasks.pop(cache_key_str, None)
-
-        task.add_done_callback(cleanup)
-
-    def _share_preview_build[T](
-        self,
-        builds: dict[tuple[str, int, int], asyncio.Task[T]],
-        key: tuple[str, int, int],
+        builds: dict[K, asyncio.Task[T]],
+        key: K,
         build: Callable[[], Coroutine[Any, Any, T]],
     ) -> asyncio.Task[T]:
         """Called under the cache lock so concurrent requests can join a single build."""
@@ -350,11 +316,6 @@ class RetouchPipeline:
                 self._preview_cache.move_to_end(key)
                 while len(self._preview_cache) > self._preview_cache_size:
                     self._preview_cache.popitem(last=False)
-        if self._cache_epoch == epoch and entry.source_sha256 is not None:
-            self._schedule_precompute(
-                f"preview:{source}:{key[1]}", entry.view,
-                entry.analyzed_faces, entry.source_sha256,
-            )
         return entry
 
     async def _get_or_build_fullres_entry(self, source: Path) -> _FullResCacheEntry:
@@ -668,6 +629,35 @@ class RetouchPipeline:
                 "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
             }
 
+    async def _build_preview_semantic_mask(
+        self, entry: _PreviewCacheEntry, preset: PresetConfig, mask_key: str,
+    ) -> str | None:
+        epoch = self._cache_epoch
+
+        async def build() -> str | None:
+            return await asyncio.to_thread(
+                build_packed_semantic_mask_b64,
+                entry, preset.adjustments.framing, self.local_compute.subject_masker,
+                self.local_compute.clothing_segmenter, _geometry_signature(preset),
+            )
+
+        with self._preview_cache_lock:
+            task = self._share_preview_build(self._semantic_mask_builds, mask_key, build)
+        mask = await asyncio.shield(task)
+        return mask if epoch == self._cache_epoch else None
+
+    async def render_preview_semantic_mask(
+        self, path: str, preset: PresetConfig, mask_key: str,
+    ) -> str | None:
+        """Return the packed mask for an existing fit preview without rendering the photo again."""
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        stat = source.stat()
+        with self._preview_cache_lock:
+            entry = self._preview_cache.get((str(source), stat.st_mtime_ns, stat.st_size))
+        if entry is None or preview_semantic_mask_key(entry, preset, self._cache_epoch) != mask_key:
+            return None
+        return await self._build_preview_semantic_mask(entry, preset, mask_key)
+
     async def render_preview_details(
         self,
         path: str,
@@ -679,6 +669,7 @@ class RetouchPipeline:
         crop_rect: PreviewCropRect | None = None,
         full_resolution_roi: bool = False,
         freq_sep_view: FreqSepSoloView = "composite",
+        include_semantic_mask: bool = True,
     ) -> PreviewRender:
         self._foreground_generation += 1
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
@@ -695,6 +686,7 @@ class RetouchPipeline:
                 freq_sep_view=freq_sep_view,
             )
 
+        epoch = self._cache_epoch
         entry = await self._get_or_build_preview_entry(source)
         before = WorkingImage(entry.before.rgb.copy())
         view = entry.view
@@ -706,6 +698,9 @@ class RetouchPipeline:
         )
 
         geometry_key = _geometry_signature(preset)
+        geometry_active = _geometry_is_active(preset)
+        source_sha = None if geometry_active else entry.source_sha256
+        view_arr = np.asarray(view, dtype=np.uint8)
 
         def cached_subject_matte(image: RGBImage) -> NDArray[np.float32]:
             if (
@@ -713,9 +708,10 @@ class RetouchPipeline:
                 or entry.subject_matte.shape != image.shape[:2]
                 or entry.subject_geometry_key != geometry_key
             ):
-                sha = entry.source_sha256 if not _geometry_is_active(preset) else None
                 entry.subject_matte = _invoke_subject_matte(
-                    self.local_compute.subject_masker, image, source_sha256=sha,
+                    self.local_compute.subject_masker,
+                    image if geometry_active else view_arr,
+                    source_sha256=source_sha,
                 )
                 entry.subject_geometry_key = geometry_key
             return entry.subject_matte
@@ -726,8 +722,9 @@ class RetouchPipeline:
                 or entry.depth_map.shape != image.shape[:2]
                 or entry.depth_geometry_key != geometry_key
             ):
-                sha = entry.source_sha256 if not _geometry_is_active(preset) else None
-                entry.depth_map = self.local_compute.depth_map(image, source_sha256=sha)
+                entry.depth_map = self.local_compute.depth_map(
+                    image if geometry_active else view_arr, source_sha256=source_sha,
+                )
                 entry.depth_geometry_key = geometry_key
             return entry.depth_map
 
@@ -737,8 +734,9 @@ class RetouchPipeline:
                 or entry.surface_normals.shape[:2] != image.shape[:2]
                 or entry.surface_normals_geometry_key != geometry_key
             ):
-                sha = entry.source_sha256 if not _geometry_is_active(preset) else None
-                entry.surface_normals = self.local_compute.surface_normals(image, source_sha256=sha)
+                entry.surface_normals = self.local_compute.surface_normals(
+                    image if geometry_active else view_arr, source_sha256=source_sha,
+                )
                 entry.surface_normals_geometry_key = geometry_key
             return entry.surface_normals
 
@@ -770,7 +768,6 @@ class RetouchPipeline:
                 entry.clothing_geometry_key = geometry_key
             return entry.clothing_matte
 
-        view_arr = np.asarray(view, dtype=np.uint8)
         if _outer_flyaway_requested(preset):
             if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != view_arr.shape[:2]:
                 entry.pre_subject_matte = self.local_compute.subject_masker.matte(view_arr)
@@ -814,12 +811,12 @@ class RetouchPipeline:
             semantic_matte_fn=cached_semantic_matte,
             depth_map_fn=cached_depth_map,
             surface_normals_fn=cached_surface_normals,
-            source_sha256=entry.source_sha256 if not _geometry_is_active(preset) else None,
+            source_sha256=source_sha,
             precomputed_subject_matte=pre_subject,
             precomputed_clothing_matte=pre_clothing,
             atmospheric_light=entry.atmospheric_light,
             apply_post_crop_vignette=False,
-            stage1_cache_entry=entry if mask_preview is None else None,
+            stage1_cache_entry=entry,
         )
         stat = source.stat()
         preset_sig = preset.model_dump_json()
@@ -884,9 +881,18 @@ class RetouchPipeline:
             depth_map_fn=cached_depth_map,
             faces=entry.analyzed_faces,
             vision_suite=self.local_compute.vision_suite,
-            source_sha256=entry.source_sha256 if not _geometry_is_active(preset) else None,
+            source_sha256=source_sha,
         )
 
+        include_semantic_mask = include_semantic_mask or self._preview_cache_size == 0
+        semantic_mask_key = (
+            preview_semantic_mask_key(entry, preset, epoch)
+            if epoch == self._cache_epoch and (include_semantic_mask or freq_sep_view == "composite") else None
+        )
+        semantic_mask = (
+            await self._build_preview_semantic_mask(entry, preset, semantic_mask_key)
+            if include_semantic_mask and semantic_mask_key is not None else None
+        )
         return PreviewRender(
             before=framed_before,
             after=framed_after.to_image(),
@@ -909,10 +915,8 @@ class RetouchPipeline:
                 _clothing_preview_mask(clothing_results[-1].clothing, frame)
                 if clothing_results else None
             ),
-            semantic_mask=build_packed_semantic_mask_b64(
-                entry, preset.adjustments.framing, self.local_compute.subject_masker,
-                self.local_compute.clothing_segmenter, geometry_key,
-            ),
+            semantic_mask=semantic_mask,
+            semantic_mask_key=semantic_mask_key,
         )
 
     async def _render_fullres_roi_preview(
@@ -1003,6 +1007,20 @@ class RetouchPipeline:
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         raw_subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
+        raw_depth_map = depth_map_fn or self.local_compute.depth_map
+        raw_surface_normals = surface_normals_fn or self.local_compute.surface_normals
+        geometry_active = _geometry_is_active(preset)
+        original_u8: RGBImage | None = None
+
+        def map_source(image: RGBImage) -> RGBImage:
+            nonlocal original_u8
+            if geometry_active or image.shape[:2] != base.rgb.shape[:2]:
+                return image
+            if original_u8 is None:
+                view = stage1_cache_entry.view if stage1_cache_entry is not None else base.to_image()
+                original_u8 = np.asarray(view, dtype=np.uint8)
+            return original_u8
+
         cached_matte_holder: list[NDArray[np.float32]] = (
             [precomputed_subject_matte] if precomputed_subject_matte is not None else []
         )
@@ -1010,12 +1028,15 @@ class RetouchPipeline:
         def subject_matte(arr: RGBImage) -> NDArray[np.float32]:
             if cached_matte_holder and cached_matte_holder[0].shape == arr.shape[:2]:
                 return cached_matte_holder[0]
-            computed = raw_subject_matte(arr)
+            computed = raw_subject_matte(map_source(arr))
             cached_matte_holder[:] = [computed]
             return computed
 
-        depth_map = depth_map_fn or self.local_compute.depth_map
-        surface_normals = surface_normals_fn or self.local_compute.surface_normals
+        def depth_map(image: RGBImage) -> NDArray[np.float32] | None:
+            return raw_depth_map(map_source(image))
+
+        def surface_normals(image: RGBImage) -> NDArray[np.float32] | None:
+            return raw_surface_normals(map_source(image))
         resolved_semantic_matte_fn = semantic_matte_fn or self._semantic_matte_resolver()
         lut = self._selected_lut(preset)
         effective_provider = (
@@ -1126,7 +1147,7 @@ class RetouchPipeline:
                         vision_suite=effective_provider.vision_suite,
                         faces=resolved_faces,
                         full_source_u8=np.asarray(working_base.to_image(), dtype=np.uint8),
-                        source_sha256=source_sha256,
+                        source_sha256=None if pre_restored else source_sha256,
                         lut=lut,
                         atmospheric_light=atmospheric_light,
                         apply_post_crop_vignette=apply_post_crop_vignette,

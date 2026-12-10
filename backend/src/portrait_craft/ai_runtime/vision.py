@@ -16,7 +16,7 @@ from portrait_craft.ai_runtime.heavy_perception import (
     DetectedFaceBox,
     HumanParsingMaps,
     SceneParsingMaps,
-    detect_faces_scrfd,
+    detect_faces,
     predict_face_demographics,
     predict_human_parsing,
     predict_scene_parsing,
@@ -456,12 +456,14 @@ class HeavyAIVisionSuite:
 
         sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
-        cached = self.manager.map_cache.get(sha, "matte", primary_id, f"{image.shape[0]}x{image.shape[1]}")
+        h, w = image.shape[:2]
+        # Older previews could cache edited pixels under the original image hash.
+        variant = f"source-v2_{h}x{w}"
+        cached = self.manager.map_cache.get(sha, "matte", primary_id, variant)
         if cached is not None and "matte" in cached:
             return cached["matte"].astype(np.float32), primary_id
 
         snap = self.manager.snapshot
-        h, w = image.shape[:2]
 
         def _run_matte(loaded: LoadedSession, tile_size: int) -> FloatMap:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -505,7 +507,7 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         matte = res.value
-        self.manager.map_cache.put(sha, "matte", res.model_id, {"matte": matte}, f"{h}x{w}")
+        self.manager.map_cache.put(sha, "matte", res.model_id, {"matte": matte}, variant)
         return matte, res.model_id
 
     def predict_depth(
@@ -521,7 +523,8 @@ class HeavyAIVisionSuite:
         sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
         h, w = image.shape[:2]
-        cached = self.manager.map_cache.get(sha, "depth", primary_id, f"{h}x{w}")
+        variant = f"source-v2_{h}x{w}"
+        cached = self.manager.map_cache.get(sha, "depth", primary_id, variant)
         if cached is not None and "depth" in cached:
             return cached["depth"].astype(np.float32), primary_id
 
@@ -553,7 +556,7 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         depth_map = res.value
-        self.manager.map_cache.put(sha, "depth", res.model_id, {"depth": depth_map}, f"{h}x{w}")
+        self.manager.map_cache.put(sha, "depth", res.model_id, {"depth": depth_map}, variant)
         return depth_map, res.model_id
 
     @staticmethod
@@ -716,7 +719,8 @@ class HeavyAIVisionSuite:
         sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
         h, w = image.shape[:2]
-        cached = self.manager.map_cache.get(sha, "relight", primary_id, f"{h}x{w}")
+        variant = f"source-v2_{h}x{w}"
+        cached = self.manager.map_cache.get(sha, "relight", primary_id, variant)
         if cached is not None and "normals" in cached:
             return cached["normals"].astype(np.float32), primary_id
 
@@ -812,7 +816,7 @@ class HeavyAIVisionSuite:
             return None
         normals = res.value
         self.manager.map_cache.put(
-            sha, "relight", res.model_id, {"normals": normals.astype(np.float16)}, f"{h}x{w}",
+            sha, "relight", res.model_id, {"normals": normals.astype(np.float16)}, variant,
         )
         return normals, res.model_id
 
@@ -1032,10 +1036,10 @@ class HeavyAIVisionSuite:
         image: RGBImage,
         *,
         source_sha256: str | None = None,
-        score_thresh: float = 0.38,
+        score_thresh: float | None = None,
         nms_thresh: float = 0.40,
     ) -> list[DetectedFaceBox] | None:
-        return detect_faces_scrfd(
+        return detect_faces(
             self.manager,
             self._providers(),
             image,
