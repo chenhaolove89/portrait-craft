@@ -552,6 +552,28 @@ describe("Portrait Craft Mobile offline RAW decoder, auto-import & shoot project
     expect(photosB).toHaveLength(1);
     expect(photosB[0].recipe.exposure).toBe(-0.3);
   });
+
+  it("saves edit fields without rewriting capture metadata or another project", async () => {
+    const store = new MobileProjectStore(true);
+    const first = await store.createProject("外景");
+    const second = await store.createProject("棚拍");
+    const recipe = createDefaultColorRecipe();
+    const strengths = createDefaultPortraitStrengths();
+    const addedAt = "2026-12-09T01:00:00Z";
+    await store.upsertProjectPhoto({
+      id: "capture", projectId: first.id, name: "capture.JPG", origin: "phone_local", isRaw: false,
+      recipe, strengths, presetId: null, backendPreset: "natural_family", addedAt,
+      persistedPreviewDataUrl: "data:image/jpeg;base64,preview",
+    });
+
+    const edits = { recipe: { ...recipe, exposure: 0.6 }, strengths, presetId: null, backendPreset: "natural_family" };
+    expect(await store.savePhotoEdits(second.id, "capture", edits)).toBeNull();
+    const updated = await store.savePhotoEdits(first.id, "capture", edits);
+    expect(updated).toMatchObject({ photoCount: 1, coverThumbUrl: "data:image/jpeg;base64,preview" });
+    expect(await store.loadProjectPhotos(first.id)).toMatchObject([{
+      name: "capture.JPG", addedAt, persistedPreviewDataUrl: "data:image/jpeg;base64,preview", recipe: edits.recipe,
+    }]);
+  });
 });
 
 describe("Portrait Craft Mobile QUIC P2P hole-punching (PCM2)", () => {

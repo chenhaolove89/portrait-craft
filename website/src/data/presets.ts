@@ -3,6 +3,7 @@ import {
   decodePc2ShareCode,
   downloadPcPresetFile,
   encodePc2ShareCode,
+  presetRecord,
   type Pc2PresetData,
   type PresetKindV2,
 } from "./shareCodeV2";
@@ -28,6 +29,7 @@ export interface PresetItem {
   preset: string;
   strengths: Record<string, number | boolean | string>;
   adjustments?: Record<string, unknown>;
+  pc2?: Pc2PresetData;
 }
 
 export const PARAM_LABELS: Record<string, string> = {
@@ -246,21 +248,44 @@ const base64UrlToUtf8 = (b64url: string): string => {
 
 export function toPc2PresetData(item: PresetItem): Pc2PresetData {
   return {
+    ...item.pc2,
     kind: item.kind || "combo",
     name: item.name,
     category: item.category || "社区分享",
     description: item.description || item.metaTag || "",
     tags: item.tags || [],
-    author: { name: item.author || "Portrait Craft Community", license: "CC0-1.0" },
+    author: item.pc2?.author ?? {
+      name: item.author || "Portrait Craft Community",
+      license: item.source === "official" ? "CC0-1.0" : null,
+    },
     scopes: item.scopes?.length
       ? item.scopes
       : item.kind === "scene"
         ? ["scene.tone_color"]
         : ["portrait.skin"],
-    default_strength: 1.0,
+    default_strength: item.pc2?.default_strength ?? 1.0,
     child_safe: Boolean(item.childSafe || item.preset === "child_safe"),
     strengths: item.strengths || {},
     adjustments: item.adjustments || {},
+  };
+}
+
+function toPresetCard(data: Pc2PresetData, id: string): PresetItem {
+  return {
+    id,
+    name: data.name,
+    kind: data.kind,
+    scopes: data.scopes,
+    childSafe: data.child_safe,
+    tags: data.tags,
+    category: data.category,
+    description: data.description,
+    source: "community",
+    author: data.author.name,
+    preset: data.child_safe ? "child_safe" : "natural_portrait",
+    strengths: data.strengths,
+    adjustments: data.adjustments,
+    pc2: data,
   };
 }
 
@@ -342,28 +367,15 @@ function inferKindAndScopes(
   return { kind, scopes };
 }
 
+const PRESET_JSON_START = /^(?:```(?:json)?\s*)?\{/i;
+
 /** Async parser supporting PC2- (zlib), PC1-, deep links, .pcpreset v2 JSON, and legacy v1 JSON. */
 export async function parsePresetInputAsync(rawInput: string): Promise<PresetItem> {
   const trimmed = String(rawInput || "").trim();
   if (!trimmed) throw new Error("请输入分享码（PC2-/PC1-）、分享链接或 .pcpreset / .json 配方。");
 
-  if (/PC2-[A-Za-z0-9_-]{12,}/.test(trimmed)) {
-    const decoded = await decodePc2ShareCode(trimmed);
-    return {
-      id: `decoded-v2-${Date.now()}`,
-      name: decoded.name,
-      kind: decoded.kind,
-      scopes: decoded.scopes,
-      childSafe: decoded.child_safe,
-      tags: decoded.tags,
-      category: decoded.category,
-      description: decoded.description,
-      source: "community",
-      author: decoded.author.name,
-      preset: decoded.child_safe ? "child_safe" : "natural_portrait",
-      strengths: decoded.strengths,
-      adjustments: decoded.adjustments,
-    };
+  if (!PRESET_JSON_START.test(trimmed) && /PC2-[A-Za-z0-9_-]{12,}/.test(trimmed)) {
+    return toPresetCard(await decodePc2ShareCode(trimmed), `decoded-v2-${Date.now()}`);
   }
   return parsePresetInput(trimmed);
 }
@@ -383,7 +395,7 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
       // fallthrough
     }
   }
-  if (!token) {
+  if (!token && !PRESET_JSON_START.test(trimmed)) {
     const m = trimmed.match(/PC1-[A-Za-z0-9_-]{12,}/);
     if (m) token = m[0];
   }
@@ -416,33 +428,34 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
 
   // Native `.pcpreset` v2 JSON
   if (parsed.schema === "portrait-craft.preset" && parsed.version === 2) {
-    const payload = (parsed.payload && typeof parsed.payload === "object" ? parsed.payload : {}) as Record<string, unknown>;
+    const payload = presetRecord(parsed.payload) ?? {};
     const kindRaw = String(parsed.kind || "scene");
     const kind: PresetKindV2 =
       kindRaw === "portrait" || kindRaw === "scene" || kindRaw === "combo" || kindRaw === "modifier"
         ? kindRaw
         : "scene";
-    const rawAuthor = (parsed.author && typeof parsed.author === "object" ? parsed.author : {}) as Record<string, unknown>;
-    return {
-      id: String(parsed.id || `pcpreset-${Date.now()}`),
+    const rawAuthor = presetRecord(parsed.author) ?? {};
+    return toPresetCard({
       name: String(parsed.name || "开放预设").slice(0, 60),
       kind,
       scopes: Array.isArray(parsed.scopes) ? parsed.scopes.map(String) : ["scene.tone_color"],
-      childSafe: Boolean(parsed.child_safe),
+      child_safe: Boolean(parsed.child_safe),
       tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
       category: String(parsed.category || "社区分享").slice(0, 40),
       description: String(parsed.description || ""),
-      source: "community",
-      author: String(rawAuthor.name || "local"),
-      preset: parsed.child_safe ? "child_safe" : "natural_portrait",
-      strengths: (payload.strengths && typeof payload.strengths === "object"
-        ? payload.strengths
-        : {}) as Record<string, number | boolean | string>,
-      adjustments:
-        payload.adjustments && typeof payload.adjustments === "object"
-          ? (payload.adjustments as Record<string, unknown>)
-          : undefined,
-    };
+      author: {
+        name: String(rawAuthor.name || "local"),
+        url: typeof rawAuthor.url === "string" && rawAuthor.url.startsWith("https://")
+          ? rawAuthor.url : undefined,
+        license: typeof rawAuthor.license === "string" ? rawAuthor.license : null,
+      },
+      default_strength: typeof parsed.default_strength === "number" ? parsed.default_strength : 1,
+      strengths: (presetRecord(payload.strengths) ?? {}) as Record<string, number | boolean | string>,
+      adjustments: presetRecord(payload.adjustments) ?? {},
+      role_profiles: presetRecord(parsed.role_profiles),
+      combo_refs: presetRecord(parsed.combo_refs),
+      lut_bundle: presetRecord(payload.lut_bundle),
+    }, String(parsed.id || `pcpreset-${Date.now()}`));
   }
 
   if (parsed.kind === "portrait-craft.preset-library" && Array.isArray(parsed.presets) && parsed.presets.length > 0) {

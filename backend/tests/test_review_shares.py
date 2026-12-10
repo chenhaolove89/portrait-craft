@@ -56,8 +56,14 @@ def _make_client(tmp_path: Path, *, token: str | None = None) -> tuple[TestClien
 def test_real_jpeg_previews_independent_clients_apply_revoke_and_reload(tmp_path: Path) -> None:
     client, first, second = _make_client(tmp_path)
     originals = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in [first, second]}
+    reference_path = first.with_name("reference.jpg")
+    Image.new("RGB", (72, 48), (35, 115, 190)).save(reference_path)
+    payload = _payload(first, second)
+    payload["items"][0]["recipe"]["color_match"] = {
+        "reference_path": str(reference_path), "strength": 1.0, "protect_skin": False,
+    }
     with client:
-        created = client.post("/reviews", json=_payload(first, second))
+        created = client.post("/reviews", json=payload)
         assert created.status_code == 201, created.text
         share_url = created.json()["share_url"]
         token = share_url.rsplit("/", 1)[1]
@@ -81,7 +87,7 @@ def test_real_jpeg_previews_independent_clients_apply_revoke_and_reload(tmp_path
                 actual = np.asarray(decoded, dtype=np.float32)
             reference = client.post("/edit/preview", json={
                 "input_path": str([first, second][index]),
-                **_payload(first, second)["items"][index]["recipe"],
+                **payload["items"][index]["recipe"],
             })
             assert reference.status_code == 200, reference.text
             with Image.open(BytesIO(b64decode(reference.json()["after"].split(",", 1)[1]))) as expected:

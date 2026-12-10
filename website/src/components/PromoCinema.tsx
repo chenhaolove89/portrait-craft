@@ -10,11 +10,17 @@ interface PromoCinemaProps {
   onCopy: (text: string, msg?: string) => void;
 }
 
+function playFilm(video: HTMLVideoElement, src: string) {
+  if (!video.hasAttribute("src")) video.src = src;
+  void video.play().catch(() => {});
+}
+
 export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
   const t = COPY[lang];
   const isEn = lang === "en";
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const qrDialogRef = useRef<HTMLDialogElement>(null);
 
   const [activeIndex, setActiveIndex] = useState(0);
@@ -22,35 +28,48 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
   const [muted, setMuted] = useState(true);
   const [playing, setPlaying] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const [visible, setVisible] = useState(false);
+  const [canAutoplay, setCanAutoplay] = useState(false);
+  const [playback, setPlayback] = useState<"auto" | "play" | "pause">("auto");
 
   const activeFilm = PROMO_FILMS[activeIndex] || PROMO_FILMS[0];
-  const prefersReducedMotion =
-    typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 
-  // Autoplay cleanly (respecting prefers-reduced-motion) while keeping poster visible until frames play
   useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    setVideoReady(false);
-
-    if (prefersReducedMotion) {
-      v.pause();
-      setPlaying(false);
+    const stage = stageRef.current;
+    if (!stage || typeof IntersectionObserver === "undefined") {
+      setVisible(true);
       return;
     }
+    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, []);
 
-    v.muted = muted;
-    v.play()
-      .then(() => setPlaying(true))
-      .catch(() => {
-        // Fallback if browser still blocks unmuted autoplay
-        v.muted = true;
-        setMuted(true);
-        v.play()
-          .then(() => setPlaying(true))
-          .catch(() => setPlaying(false));
-      });
-  }, [activeIndex, prefersReducedMotion]);
+  useEffect(() => {
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
+    const sync = () => setCanAutoplay(!reducedMotion.matches && !connection?.saveData);
+    sync();
+    reducedMotion.addEventListener("change", sync);
+    connection?.addEventListener("change", sync);
+    return () => {
+      reducedMotion.removeEventListener("change", sync);
+      connection?.removeEventListener("change", sync);
+    };
+  }, []);
+
+  const shouldPlay = visible && (playback === "play" || (playback === "auto" && canAutoplay));
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (!shouldPlay) video.pause();
+    else if (video.paused) playFilm(video, activeFilm.src);
+  }, [activeFilm.src, shouldPlay]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    return () => video?.pause();
+  }, [activeFilm.src]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -69,15 +88,14 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
   }, [qrOpen]);
 
   const togglePlay = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      v.play()
-        .then(() => setPlaying(true))
-        .catch(() => {});
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) {
+      setPlayback("play");
+      playFilm(video, activeFilm.src);
     } else {
-      v.pause();
-      setPlaying(false);
+      setPlayback("pause");
+      video.pause();
     }
   };
 
@@ -87,11 +105,6 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
     const v = videoRef.current;
     if (v) {
       v.muted = next;
-      if (!next && v.paused) {
-        v.play()
-          .then(() => setPlaying(true))
-          .catch(() => {});
-      }
     }
   };
 
@@ -103,7 +116,7 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
       <div className="container">
         <div className="hero-cinema-shell">
           {/* Main Auto-Playing 16:9 Film Stage (Zero Title / Zero Clutter) */}
-          <div className="hero-video-frame">
+          <div ref={stageRef} className="hero-video-frame">
             {/* High-priority crisp poster shown until video stream frames are actually playing */}
             <img
               src={activeFilm.poster}
@@ -118,18 +131,20 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
               ref={videoRef}
               key={activeFilm.id}
               className={`hero-video-el${videoReady ? " is-ready" : ""}`}
-              src={activeFilm.src}
               poster={activeFilm.poster}
-              autoPlay={!prefersReducedMotion}
               muted={muted}
               loop
               playsInline
-              preload="auto"
+              preload="none"
               onPlaying={() => {
                 setVideoReady(true);
                 setPlaying(true);
               }}
               onPause={() => setPlaying(false)}
+              onError={() => {
+                setPlaying(false);
+                setVideoReady(false);
+              }}
               onClick={togglePlay}
             />
 
@@ -205,7 +220,13 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
                     role="tab"
                     aria-selected={active}
                     className={`hero-reel-pill${active ? " is-active" : ""}`}
-                    onClick={() => setActiveIndex(idx)}
+                    onClick={() => {
+                      if (active) return;
+                      setVideoReady(false);
+                      setPlaying(false);
+                      setPlayback("auto");
+                      setActiveIndex(idx);
+                    }}
                   >
                     <img src={film.poster} alt="" width={44} height={25} loading="lazy" aria-hidden="true" />
                     <span>{isEn ? film.tagEn : film.tagZh}</span>

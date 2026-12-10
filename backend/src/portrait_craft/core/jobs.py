@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,6 +58,8 @@ from portrait_craft.retouch.session_balance import (
 )
 
 TERMINAL_JOB_STATUSES = frozenset({"completed", "partial_failed", "failed", "cancelled"})
+PROGRESS_INTERVAL_SECONDS = 0.1
+logger = logging.getLogger(__name__)
 
 
 class JobNotFoundError(KeyError):
@@ -85,13 +89,14 @@ class JobManager:
     ) -> None:
         self.pipeline = pipeline
         self.path_guard = path_guard
-        self._max_concurrency = _resolve_batch_concurrency(max_concurrency)
+        self._workers = asyncio.Semaphore(_resolve_batch_concurrency(max_concurrency))
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
         self._jobs: dict[str, BatchJobStatus] = {}
         self._requests: dict[str, tuple[str, dict[str, object]]] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancelled: set[str] = set()
-        self._subscribers: dict[str, set[asyncio.Queue[BatchJobStatus]]] = {}
+        self._subscribers: dict[str, set[asyncio.Queue[None]]] = {}
+        self._active_outputs: set[str] = set()
         self._session_tone_cache: dict[
             tuple[tuple[str, ...], float, float], dict[str, list[SessionToneTarget]]
         ] = {}
@@ -105,7 +110,7 @@ class JobManager:
     def _init_state_db(self) -> None:
         assert self._state_db_path is not None
         self._state_db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self._state_db_path) as conn:
+        with contextlib.closing(sqlite3.connect(self._state_db_path)) as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.execute(
                 """
@@ -123,7 +128,7 @@ class JobManager:
     def _load_persisted_jobs(self) -> None:
         assert self._state_db_path is not None
         try:
-            with sqlite3.connect(self._state_db_path) as conn:
+            with contextlib.closing(sqlite3.connect(self._state_db_path)) as conn:
                 rows = conn.execute(
                     "SELECT job_id, status_json, request_kind, request_json FROM job_snapshots "
                     "ORDER BY updated_at DESC LIMIT 200"
@@ -158,7 +163,9 @@ class JobManager:
         req_entry = self._requests.get(job.job_id)
         req_kind = req_entry[0] if req_entry else None
         req_json = json.dumps(req_entry[1]) if req_entry else None
-        with contextlib.suppress(sqlite3.Error), sqlite3.connect(self._state_db_path) as conn:
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(
+            sqlite3.connect(self._state_db_path),
+        ) as conn:
             conn.execute(
                 """
                 INSERT INTO job_snapshots (job_id, updated_at, status_json, request_kind, request_json)
@@ -254,7 +261,9 @@ class JobManager:
                 resolved_session.append(validated)
         return resolved_session if len(resolved_session) >= 2 else None
 
-    async def submit_batch(self, request: BatchRequest) -> BatchJobStatus:
+    async def submit_batch(
+        self, request: BatchRequest, *, preferred_stems: list[str | None] | None = None,
+    ) -> BatchJobStatus:
         preset = resolve_preset(
             request.preset,
             request.strength_overrides,
@@ -338,9 +347,12 @@ class JobManager:
             session_exposure_wb_strength=request.session_exposure_wb_strength,
             session_sources=session_sources,
             input_seq_offsets=input_seq_offsets,
+            preferred_stems=preferred_stems,
         )
 
-    async def submit_delivery(self, request: DeliveryRequest) -> BatchJobStatus:
+    async def submit_delivery(
+        self, request: DeliveryRequest, *, preferred_stems: list[str | None] | None = None,
+    ) -> BatchJobStatus:
         any_template_enabled = any(
             item.recipe.filename_template.enabled for item in request.items
         )
@@ -398,6 +410,7 @@ class JobManager:
             session_exposure_wb_strength=request.session_exposure_wb_strength,
             session_sources=session_sources,
             session_whitening_override=request.session_whitening_strength,
+            preferred_stems=preferred_stems,
         )
 
     async def verify_delivery(self, job_id: str) -> DeliveryVerification:
@@ -406,7 +419,9 @@ class JobManager:
             raise ValueError("This job has no delivery manifest.")
         return await verify_manifest(Path(job.delivery_manifest_path), self.path_guard)
 
-    async def submit_single(self, request: SingleRetouchRequest) -> BatchJobStatus:
+    async def submit_single(
+        self, request: SingleRetouchRequest, *, preferred_stem: str | None = None,
+    ) -> BatchJobStatus:
         src_file, dst_dir = self.path_guard.ensure_non_destructive_file(
             request.input_path,
             request.output_dir,
@@ -443,7 +458,47 @@ class JobManager:
             request=request,
             color_match=color_match,
             source_root=None,
+            preferred_stems=[preferred_stem],
         )
+
+    def _plan_outputs(
+        self,
+        entries: list[tuple[Path, PresetConfig, str]],
+    ) -> tuple[list[tuple[Path, str]], set[str]]:
+        """Choose free artifact names before the task can yield to another submission."""
+        planned: list[tuple[Path, str]] = []
+        reserved: set[str] = set()
+        used_stems: dict[Path, set[str]] = {}
+        next_suffixes: dict[Path, dict[str, int]] = {}
+        for directory, preset, stem in entries:
+            used = used_stems.setdefault(directory, set())
+            suffixes = next_suffixes.setdefault(directory, {})
+            while True:
+                candidate = deduplicate_stem(stem, used, suffixes)
+                ext = preset.export_format.lower()
+                targets = [directory / "exports" / f"{candidate}.{ext}"]
+                if preset.export_before_after:
+                    targets.append(directory / "exports" / f"{candidate}_compare.{ext}")
+                if preset.create_proof:
+                    targets.extend((
+                        directory / "proofs" / f"{candidate}_proof.jpg",
+                        directory / "proofs" / f"{candidate}_face_100.jpg",
+                    ))
+                if preset.create_psd:
+                    targets.append(directory / "psd" / f"{candidate}.psd")
+                resolved = [self.path_guard.validate_write_path(path) for path in targets]
+                keys = {str(path).casefold() for path in resolved}
+                if (
+                    len(keys) == len(targets)
+                    and keys.isdisjoint(reserved)
+                    and keys.isdisjoint(self._active_outputs)
+                    and not any(path.exists() for path in resolved)
+                    and not any(path.is_symlink() for path in targets)
+                ):
+                    reserved.update(keys)
+                    planned.append((directory, candidate))
+                    break
+        return planned, reserved
 
     def _enqueue(
         self,
@@ -464,7 +519,30 @@ class JobManager:
         session_sources: list[Path] | None = None,
         session_whitening_override: float | None = None,
         input_seq_offsets: list[int] | None = None,
+        preferred_stems: list[str | None] | None = None,
     ) -> BatchJobStatus:
+        entries: list[tuple[Path, PresetConfig, str]] = []
+        for index, source in enumerate(image_paths):
+            item = delivery[index] if delivery is not None else None
+            item_preset = item.preset if item is not None else preset
+            tpl = item_preset.filename_template
+            offset = input_seq_offsets[index] if input_seq_offsets is not None else index
+            if item is not None and item.request.seq_offset is not None:
+                offset = item.request.seq_offset
+            directory = output_dir
+            if source_root is not None:
+                directory /= source.parent.relative_to(source_root)
+            stem = preferred_stems[index] if preferred_stems is not None else None
+            if stem is None:
+                stem = source.stem
+                if tpl.enabled:
+                    stem = render_export_stem(
+                        tpl, orig_stem=stem, seq=tpl.seq_start + offset,
+                        preset_name=item_preset.name, rating=item.request.rating if item else 0,
+                    )
+            entries.append((directory, item_preset, stem))
+        planned, reserved = self._plan_outputs(entries)
+
         job_id = uuid4().hex[:12]
         now = datetime.now(UTC)
         job = BatchJobStatus(
@@ -477,44 +555,59 @@ class JobManager:
             input_target=input_target,
             output_dir=str(output_dir),
             total_images=len(image_paths),
-            results=[ImageTaskResult(source_path=str(path)) for path in image_paths],
+            results=[
+                ImageTaskResult(source_path=str(path), planned_output_stem=stem)
+                for path, (_, stem) in zip(image_paths, planned, strict=True)
+            ],
             created_at=now,
             updated_at=now,
         )
         self._jobs[job_id] = job
         self._requests[job_id] = (kind, request.model_dump(mode="json"))
         self._persist_job(job)
-        execution = (
-            self._execute_delivery_job(
-                job_id,
-                delivery,
-                output_dir,
-                request.compute_mode,
-                session_tone_consistency=session_tone_consistency,
-                session_tone_strength=session_tone_strength,
-                session_exposure_wb_sync=session_exposure_wb_sync,
-                session_exposure_wb_strength=session_exposure_wb_strength,
-                session_sources=session_sources,
-                session_whitening_override=session_whitening_override,
-            )
-            if delivery is not None
-            else self._execute_job(
-                job_id,
-                image_paths,
-                output_dir,
-                preset,
-                request.compute_mode,
-                color_match,
-                source_root,
-                session_tone_consistency=session_tone_consistency,
-                session_tone_strength=session_tone_strength,
-                session_exposure_wb_sync=session_exposure_wb_sync,
-                session_exposure_wb_strength=session_exposure_wb_strength,
-                session_sources=session_sources,
-                input_seq_offsets=input_seq_offsets,
-            )
-        )
-        task = asyncio.create_task(execution, name=f"portrait-craft-job-{job_id}")
+
+        async def run() -> None:
+            try:
+                if delivery is not None:
+                    await self._execute_delivery_job(
+                        job_id, delivery, output_dir, request.compute_mode, planned,
+                        session_tone_consistency=session_tone_consistency,
+                        session_tone_strength=session_tone_strength,
+                        session_exposure_wb_sync=session_exposure_wb_sync,
+                        session_exposure_wb_strength=session_exposure_wb_strength,
+                        session_sources=session_sources,
+                        session_whitening_override=session_whitening_override,
+                    )
+                else:
+                    await self._execute_job(
+                        job_id, image_paths, output_dir, preset, request.compute_mode,
+                        color_match, planned,
+                        session_tone_consistency=session_tone_consistency,
+                        session_tone_strength=session_tone_strength,
+                        session_exposure_wb_sync=session_exposure_wb_sync,
+                        session_exposure_wb_strength=session_exposure_wb_strength,
+                        session_sources=session_sources,
+                    )
+            except Exception as exc:
+                logger.exception("Job %s aborted", job_id)
+                job.error = str(exc) or type(exc).__name__
+                for result in job.results:
+                    if result.status in {"pending", "running"}:
+                        result.status = "failed"
+                        result.error = job.error
+                job.failed_images = sum(result.status == "failed" for result in job.results)
+                job.completed_images = job.succeeded_images + job.failed_images
+                job.status = "failed"
+                job.current_file = None
+                job.updated_at = datetime.now(UTC)
+                self._notify(job)
+            finally:
+                self._active_outputs.difference_update(reserved)
+                self._tasks.pop(job_id, None)
+                self._cancelled.discard(job_id)
+
+        self._active_outputs.update(reserved)
+        task = asyncio.create_task(run(), name=f"portrait-craft-job-{job_id}")
         self._tasks[job_id] = task
         return job.model_copy(deep=True)
 
@@ -616,6 +709,9 @@ class JobManager:
             if job.status == "queued":
                 job.status = "cancelled"
                 job.updated_at = datetime.now(UTC)
+                task = self._tasks.get(job_id)
+                if task is not None:
+                    await asyncio.shield(task)
                 self._notify(job)
         return job.model_copy(deep=True)
 
@@ -633,6 +729,7 @@ class JobManager:
         ]
         if not failed_entries:
             raise ValueError("This job has no failed or incomplete images to retry.")
+        retry_stems = [job.results[idx].planned_output_stem for idx, _ in failed_entries]
         req_entry = self._requests.get(job_id)
         if req_entry is None:
             raise ValueError("Original request parameters are unavailable for retry.")
@@ -681,10 +778,13 @@ class JobManager:
                     delivery_updates["session_whitening_strength"] = round(
                         sum(whitening_values) / max(1, len(whitening_values)), 4
                     )
-            return await self.submit_delivery(original.model_copy(update=delivery_updates))
+            return await self.submit_delivery(
+                original.model_copy(update=delivery_updates),
+                preferred_stems=retry_stems if len(job.results) == len(original.items) else None,
+            )
         if req_kind == "single":
             original_single = SingleRetouchRequest.model_validate(req_data)
-            return await self.submit_single(original_single)
+            return await self.submit_single(original_single, preferred_stem=retry_stems[0])
         original_batch = BatchRequest.model_validate(req_data)
         retry_paths = [path for _, path in failed_entries]
         retry_offsets = [
@@ -717,7 +817,8 @@ class JobManager:
                     "input_seq_offsets": retry_offsets,
                     "session_source_paths": batch_session_sources,
                 }
-            )
+            ),
+            preferred_stems=retry_stems,
         )
 
     async def wait_for_job(self, job_id: str, *, timeout: float = 30.0) -> BatchJobStatus:
@@ -729,14 +830,23 @@ class JobManager:
     async def subscribe(self, job_id: str) -> AsyncIterator[BatchJobStatus]:
         """Yield current snapshot and live updates until the job reaches a terminal state."""
         current = self.get_job(job_id)
-        queue: asyncio.Queue[BatchJobStatus] = asyncio.Queue()
+        queue: asyncio.Queue[None] = asyncio.Queue(maxsize=1)
         self._subscribers.setdefault(job_id, set()).add(queue)
         try:
             yield current
             if current.status in TERMINAL_JOB_STATUSES:
                 return
+            last_emitted = time.monotonic()
             while True:
-                update = await queue.get()
+                await queue.get()
+                if self._jobs[job_id].status not in TERMINAL_JOB_STATUSES:
+                    remaining = PROGRESS_INTERVAL_SECONDS - (time.monotonic() - last_emitted)
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                    if not queue.empty():
+                        queue.get_nowait()
+                update = self.get_job(job_id)
+                last_emitted = time.monotonic()
                 yield update
                 if update.status in TERMINAL_JOB_STATUSES:
                     return
@@ -744,12 +854,15 @@ class JobManager:
             subs = self._subscribers.get(job_id)
             if subs is not None:
                 subs.discard(queue)
+                if not subs:
+                    self._subscribers.pop(job_id, None)
 
-    def _notify(self, job: BatchJobStatus) -> None:
-        self._persist_job(job)
-        snapshot = job.model_copy(deep=True)
+    def _notify(self, job: BatchJobStatus, *, persist: bool = True) -> None:
+        if persist:
+            self._persist_job(job)
         for queue in list(self._subscribers.get(job.job_id, ())):
-            queue.put_nowait(snapshot)
+            if not queue.full():
+                queue.put_nowait(None)
 
     async def _execute_delivery_job(
         self,
@@ -757,6 +870,7 @@ class JobManager:
         items: list[PreparedDeliveryItem],
         output_dir: Path,
         compute_mode,
+        planned: list[tuple[Path, str]],
         *,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
@@ -833,37 +947,16 @@ class JobManager:
                 target_sources,
                 strength=session_exposure_wb_strength,
             )
-        used_stems: set[str] = set()
-        planned_stems: list[str] = []
-        for index, item in enumerate(items):
-            tpl = item.preset.filename_template
-            eff_offset = (
-                item.request.seq_offset if item.request.seq_offset is not None else index
-            )
-            raw_stem = (
-                render_export_stem(
-                    tpl,
-                    orig_stem=item.source_path.stem,
-                    seq=tpl.seq_start + eff_offset,
-                    preset_name=item.preset.name,
-                    rating=item.request.rating,
-                )
-                if tpl.enabled
-                else item.source_path.stem
-            )
-            planned_stems.append(deduplicate_stem(raw_stem, used_stems) if tpl.enabled else raw_stem)
-
-        semaphore = asyncio.Semaphore(self._max_concurrency)
 
         async def _process_delivery_item(index: int, item: PreparedDeliveryItem, resolved_stem: str) -> None:
-            async with semaphore:
+            async with self._workers:
                 if job_id in self._cancelled:
                     return
                 job.current_file = str(item.source_path)
                 job.results[index].status = "running"
                 manifest.items[index].status = "running"
                 job.updated_at = datetime.now(UTC)
-                await save()
+                self._notify(job, persist=False)
                 try:
                     size, original_digest = await file_fingerprint(item.source_path)
                     manifest.items[index].source_size_bytes = size
@@ -890,12 +983,14 @@ class JobManager:
                         result, output_dir, sources, self.path_guard,
                     )
                     manifest.items[index].status = "succeeded"
+                    result.planned_output_stem = resolved_stem
                     job.results[index] = result
                     job.succeeded_images += 1
                 except Exception as exc:
                     message = str(exc)
                     job.results[index] = ImageTaskResult(
                         source_path=str(item.source_path), status="failed", error=message,
+                        planned_output_stem=resolved_stem,
                     )
                     manifest.items[index].status = "failed"
                     manifest.items[index].error = message
@@ -906,25 +1001,32 @@ class JobManager:
                     job.updated_at = datetime.now(UTC)
                     await save()
 
-        await asyncio.gather(
+        outcomes = await asyncio.gather(
             *(
-                _process_delivery_item(index, item, planned_stems[index])
+                _process_delivery_item(index, item, planned[index][1])
                 for index, item in enumerate(items)
-            )
+            ),
+            return_exceptions=True,
         )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
 
         job.current_file = None
         if job_id in self._cancelled:
-            job.status = "cancelled"
+            manifest.status = "cancelled"
         elif job.failed_images == 0:
-            job.status = "completed"
+            manifest.status = "completed"
         elif job.succeeded_images > 0:
-            job.status = "partial_failed"
+            manifest.status = "partial_failed"
         else:
-            job.status = "failed"
+            manifest.status = "failed"
             job.error = "All images in the delivery failed."
         job.updated_at = datetime.now(UTC)
-        await save()
+        manifest.updated_at = job.updated_at
+        await write_manifest(manifest_path, manifest, sources, self.path_guard)
+        job.status = manifest.status
+        self._notify(job)
 
     async def _execute_job(
         self,
@@ -934,16 +1036,17 @@ class JobManager:
         preset: PresetConfig,
         compute_mode,
         color_match: PreparedColorMatch | None,
-        source_root: Path | None,
+        planned: list[tuple[Path, str]],
         *,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
         session_exposure_wb_sync: bool = False,
         session_exposure_wb_strength: float = 0.65,
         session_sources: list[Path] | None = None,
-        input_seq_offsets: list[int] | None = None,
     ) -> None:
         job = self._jobs[job_id]
+        if job_id in self._cancelled:
+            return
         try:
             output_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
@@ -979,46 +1082,19 @@ class JobManager:
                 strength=session_exposure_wb_strength,
             )
 
-        used_stems_by_dir: dict[Path, set[str]] = {}
-        planned_items: list[tuple[Path, str | None]] = []
-        for idx, img_path in enumerate(image_paths):
-            item_output_dir = output_dir
-            if source_root is not None:
-                item_output_dir = output_dir / img_path.parent.relative_to(source_root)
-            tpl = preset.filename_template
-            resolved_stem: str | None = None
-            if tpl.enabled:
-                used_set = used_stems_by_dir.setdefault(item_output_dir, set())
-                eff_offset = (
-                    input_seq_offsets[idx]
-                    if input_seq_offsets is not None and idx < len(input_seq_offsets)
-                    else idx
-                )
-                raw_stem = render_export_stem(
-                    tpl,
-                    orig_stem=img_path.stem,
-                    seq=tpl.seq_start + eff_offset,
-                    preset_name=preset.name,
-                    rating=0,
-                )
-                resolved_stem = deduplicate_stem(raw_stem, used_set)
-            planned_items.append((item_output_dir, resolved_stem))
-
-        semaphore = asyncio.Semaphore(self._max_concurrency)
-
         async def _process_batch_item(
             idx: int,
             img_path: Path,
             item_output_dir: Path,
-            resolved_stem: str | None,
+            resolved_stem: str,
         ) -> None:
-            async with semaphore:
+            async with self._workers:
                 if job_id in self._cancelled:
                     return
                 job.current_file = str(img_path)
                 job.results[idx].status = "running"
                 job.updated_at = datetime.now(UTC)
-                self._notify(job)
+                self._notify(job, persist=False)
                 try:
                     effective_preset = apply_balance_delta_to_preset(
                         preset,
@@ -1033,6 +1109,7 @@ class JobManager:
                         session_tone_targets=session_targets.get(str(img_path)),
                         output_stem_override=resolved_stem,
                     )
+                    result.planned_output_stem = resolved_stem
                     job.results[idx] = result
                     job.succeeded_images += 1
                 except Exception as exc:
@@ -1041,6 +1118,7 @@ class JobManager:
                         source_path=str(img_path),
                         status="failed",
                         error=str(exc),
+                        planned_output_stem=resolved_stem,
                     )
                     job.failed_images += 1
                 finally:
@@ -1048,12 +1126,16 @@ class JobManager:
                     job.updated_at = datetime.now(UTC)
                     self._notify(job)
 
-        await asyncio.gather(
+        outcomes = await asyncio.gather(
             *(
-                _process_batch_item(idx, img_path, planned_items[idx][0], planned_items[idx][1])
+                _process_batch_item(idx, img_path, *planned[idx])
                 for idx, img_path in enumerate(image_paths)
-            )
+            ),
+            return_exceptions=True,
         )
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
 
         job.current_file = None
         if job_id in self._cancelled:

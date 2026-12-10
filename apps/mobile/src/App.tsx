@@ -179,6 +179,7 @@ export const App: React.FC = () => {
   const remoteDebounceRef = useRef<number | null>(null);
   const roiDebounceRef = useRef<number | null>(null);
   const saveDebounceRef = useRef<number | null>(null);
+  const pendingPhotoImports = useRef(new Map<string, Promise<void>>());
   const tetherWsRef = useRef<WebSocket | null>(null);
 
   const [activeView, setActiveView] = useState<"projects" | "workspace">("projects");
@@ -377,7 +378,7 @@ export const App: React.FC = () => {
       const refreshed = await mobileProjectStore.listProjects();
       setProjects(refreshed);
       const curr = refreshed.find((p) => p.id === targetProjectId) ?? null;
-      if (curr) setActiveProject(curr);
+      if (curr) setActiveProject((current) => current?.id === curr.id ? curr : current);
     },
     [],
   );
@@ -458,7 +459,13 @@ export const App: React.FC = () => {
         setActivePresetId(enriched.presetId ?? null);
         setBackendPreset(enriched.backendPreset ?? "natural_family");
       }
-      persistPhotoRecord(enriched, proj.id).catch(() => {});
+      const pending = persistPhotoRecord(enriched, proj.id);
+      pendingPhotoImports.current.set(enriched.id, pending);
+      void pending.catch(() => {}).finally(() => {
+        if (pendingPhotoImports.current.get(enriched.id) === pending) {
+          pendingPhotoImports.current.delete(enriched.id);
+        }
+      });
     },
     [persistPhotoRecord, resolveIncomingPhotoGrading],
   );
@@ -479,28 +486,8 @@ export const App: React.FC = () => {
 
   // Persist per-photo edits into active project (debounced)
   useEffect(() => {
-    if (!photo || !activeProject) return;
-    setPhotos((prev) =>
-      prev.map((item) =>
-        item.id === photo.id
-          ? {
-              ...item,
-              recipe,
-              strengths,
-              reshape,
-              sceneAi,
-              perFaceOverrides,
-              presetId: activePresetId,
-              backendPreset,
-            }
-          : item,
-      ),
-    );
-    if (saveDebounceRef.current !== null) {
-      window.clearTimeout(saveDebounceRef.current);
-    }
-    const snapPhoto: MobilePhotoSource = {
-      ...photo,
+    if (!photo || !activeProject || photo.projectId !== activeProject.id) return;
+    const edits = {
       recipe,
       strengths,
       reshape,
@@ -509,14 +496,32 @@ export const App: React.FC = () => {
       presetId: activePresetId,
       backendPreset,
     };
-    const projId = activeProject.id;
-    saveDebounceRef.current = window.setTimeout(() => {
-      persistPhotoRecord(snapPhoto, projId).catch(() => {});
+    const projectId = activeProject.id;
+    const photoId = photo.id;
+    setPhotos((prev) => prev.map((item) => item.id === photoId ? { ...item, ...edits } : item));
+
+    const save = async () => {
+      await pendingPhotoImports.current.get(photoId);
+      const updated = await mobileProjectStore.savePhotoEdits(projectId, photoId, edits);
+      if (!updated) return;
+      setProjects((current) => current
+        .map((item) => item.id === projectId && item.updatedAt <= updated.updatedAt ? updated : item)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)));
+      setActiveProject((current) =>
+        current?.id === projectId && current.updatedAt <= updated.updatedAt ? updated : current,
+      );
+    };
+    if (saveDebounceRef.current !== null) window.clearTimeout(saveDebounceRef.current);
+    const timer = window.setTimeout(() => {
+      saveDebounceRef.current = null;
+      void save().catch(() => {
+        if (activeProjectRef.current?.id === projectId) setStatusMessage("编辑自动保存失败");
+      });
     }, 420);
+    saveDebounceRef.current = timer;
     return () => {
-      if (saveDebounceRef.current !== null) {
-        window.clearTimeout(saveDebounceRef.current);
-      }
+      window.clearTimeout(timer);
+      if (saveDebounceRef.current === timer) saveDebounceRef.current = null;
     };
   }, [recipe, strengths, reshape, sceneAi, perFaceOverrides, activePresetId, backendPreset]);
 

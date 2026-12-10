@@ -168,7 +168,9 @@ class ReviewShareStore:
                 self.pipeline.validate_export_preset(preset)
                 _, source_digest = await file_fingerprint(source)
                 image_id = uuid4().hex[:16]
-                preview = await self.pipeline.render_preview_details(str(source), preset)
+                preview = await self.pipeline.render_preview_details(
+                    str(source), preset, color_match_settings=recipe.color_match,
+                )
                 if (await file_fingerprint(source))[1] != source_digest:
                     raise ValueError(f"The source changed while preparing {source.name}; try again.")
                 target = images_dir / f"{image_id}.jpg"

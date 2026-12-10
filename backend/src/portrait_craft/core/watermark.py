@@ -98,14 +98,18 @@ def render_export_stem(
     return sanitize_filename_stem(rendered, fallback=safe_orig)
 
 
-def deduplicate_stem(stem: str, used_casefold: set[str]) -> str:
+def deduplicate_stem(
+    stem: str,
+    used_casefold: set[str],
+    next_suffixes: dict[str, int] | None = None,
+) -> str:
     """Guarantee unique case-insensitive stems within one batch delivery."""
     candidate = stem
     key = candidate.casefold()
     if key not in used_casefold:
         used_casefold.add(key)
         return candidate
-    suffix_num = 2
+    suffix_num = next_suffixes.get(key, 2) if next_suffixes is not None else 2
     while True:
         suffix = f"_{suffix_num}"
         trimmed = candidate[: max(1, 140 - len(suffix))]
@@ -113,6 +117,8 @@ def deduplicate_stem(stem: str, used_casefold: set[str]) -> str:
         next_key = next_candidate.casefold()
         if next_key not in used_casefold:
             used_casefold.add(next_key)
+            if next_suffixes is not None:
+                next_suffixes[key] = suffix_num + 1
             return next_candidate
         suffix_num += 1
 

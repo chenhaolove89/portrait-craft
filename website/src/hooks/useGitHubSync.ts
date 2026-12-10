@@ -162,23 +162,16 @@ export function useGitHubSync(): GitHubSyncState {
               body;
             const decoded = await parsePresetInputAsync(payloadField);
             communityItems.push({
+              ...decoded,
               id: `gh-issue-${issue.number}`,
               name:
                 parseIssueField(body, "预设名称") ||
                 String(issue.title || "").replace(/^\[[^\]]+\]\s*/, "") ||
                 decoded.name,
-              kind: decoded.kind,
-              scopes: decoded.scopes,
-              childSafe: decoded.childSafe,
-              tags: decoded.tags,
               category: parseIssueField(body, "风格分类") || decoded.category || "商业精修",
               metaTag: `社区投稿 · #${issue.number}`,
-              description: decoded.description,
-              preset: decoded.preset,
-              strengths: decoded.strengths,
-              adjustments: decoded.adjustments,
               source: "community",
-              author: issue.user?.login || "community",
+              author: decoded.pc2?.author.name || issue.user?.login || decoded.author,
               previewImage: extractSafeImageUrl(parseIssueField(body, "效果对比样张（可选）") || body),
             });
           } catch {

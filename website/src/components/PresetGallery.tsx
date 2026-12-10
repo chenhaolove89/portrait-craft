@@ -29,6 +29,9 @@ interface PresetGalleryProps {
 
 export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }: PresetGalleryProps) {
   const t = COPY[lang];
+  const shareCodeError = lang === "zh"
+    ? "无法生成分享码，请下载 .pcpreset 文件。"
+    : "Could not generate the share code. Download the .pcpreset file instead.";
   const drawerRef = useRef<HTMLDetailsElement>(null);
 
   const [filter, setFilter] = useState("all");
@@ -89,13 +92,20 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
   const generatePc2OrFallback = async (item: PresetItem): Promise<string> => {
     try {
       return await encodePc2ShareCode(toPc2PresetData(item));
-    } catch {
+    } catch (error) {
+      if (item.pc2) throw error;
       return encodeShareCode(item);
     }
   };
 
   const launchDesktopInstall = async (item: PresetItem) => {
-    const code = await generatePc2OrFallback(item);
+    let code: string;
+    try {
+      code = await generatePc2OrFallback(item);
+    } catch {
+      onToast(shareCodeError);
+      return;
+    }
     const deepLink = buildDeepLinkInstallUrl(code);
     setDecoded(item);
     // Launch portraitcraft:// protocol handler
@@ -107,7 +117,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
     document.body.removeChild(link);
     onToast(
       lang === "zh"
-        ? `已唤起桌面端安装「${item.name}」（未安装桌面端可点「复制 PC2 码」或下载 .pcpreset）`
+        ? `已唤起桌面端安装「${item.name}」（也可复制分享码或下载 .pcpreset）`
         : `Launching Portrait Craft Desktop to install "${item.name}"`,
     );
   };
@@ -258,9 +268,9 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                       className="card-action-btn"
                       onClick={() => {
                         void generatePc2OrFallback(item).then((code) => {
-                          onCopy(code, `已复制「${item.name}」PC2 分享码`);
+                          onCopy(code, `已复制「${item.name}」${code.slice(0, 3)} 分享码`);
                           setDecoded(item);
-                        });
+                        }).catch(() => onToast(shareCodeError));
                       }}
                     >
                       {t.copyCode}
@@ -346,7 +356,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                           void generatePc2OrFallback(OFFICIAL_PRESETS[3]).then((sample) => {
                             setDecodeInput(sample);
                             void runDecode(sample);
-                          });
+                          }).catch(() => onToast(shareCodeError));
                         }}
                       >
                         {t.wbSample}
@@ -428,8 +438,8 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                         className="btn btn--surface btn--sm"
                         onClick={() => {
                           void generatePc2OrFallback(decoded).then((code) =>
-                            onCopy(buildShareUrl(code), "已复制 PC2 分享链接"),
-                          );
+                            onCopy(buildShareUrl(code), lang === "zh" ? "已复制分享链接" : "Share link copied"),
+                          ).catch(() => onToast(shareCodeError));
                         }}
                       >
                         {t.wbCopyLink}

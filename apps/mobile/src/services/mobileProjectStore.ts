@@ -21,6 +21,11 @@ const STORE_PROJECTS = "projects";
 const STORE_PHOTOS = "project_photos";
 const ACTIVE_PROJECT_KEY = "portrait_craft_mobile_active_project_v1";
 
+type PhotoEdits = Pick<
+  MobileProjectPhotoRecord,
+  "recipe" | "strengths" | "reshape" | "sceneAi" | "perFaceOverrides" | "presetId" | "backendPreset"
+>;
+
 function cloneValue<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -83,7 +88,12 @@ export class MobileProjectStore {
     const db = await this.openDb();
     try {
       const tx = db.transaction(stores, mode);
-      return await work(tx);
+      const committed = new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
+      });
+      const [result] = await Promise.all([work(tx), committed]);
+      return result;
     } finally {
       db.close();
     }
@@ -263,6 +273,31 @@ export class MobileProjectStore {
     await this.updateProjectMeta(clean.projectId, {
       photoCount: list.length,
       coverThumbUrl: cover,
+    });
+  }
+
+  public async savePhotoEdits(projectId: string, photoId: string, edits: PhotoEdits): Promise<MobileProject | null> {
+    const updatedAt = new Date().toISOString();
+    if (!this.useIndexedDb) {
+      const photo = this.memoryPhotos.get(photoId);
+      const project = this.memoryProjects.get(projectId);
+      if (!project || photo?.projectId !== projectId) return null;
+      const updatedProject = { ...project, updatedAt };
+      this.memoryPhotos.set(photoId, cloneValue({ ...photo, ...edits }));
+      this.memoryProjects.set(projectId, updatedProject);
+      return cloneValue(updatedProject);
+    }
+
+    return this.runTx([STORE_PHOTOS, STORE_PROJECTS], "readwrite", async (tx) => {
+      const photos = tx.objectStore(STORE_PHOTOS);
+      const projects = tx.objectStore(STORE_PROJECTS);
+      const photo = (await this.idbReq(photos.get(photoId))) as MobileProjectPhotoRecord | undefined;
+      const project = (await this.idbReq(projects.get(projectId))) as MobileProject | undefined;
+      if (!project || photo?.projectId !== projectId) return null;
+      const updatedProject = { ...project, updatedAt };
+      await this.idbReq(photos.put({ ...photo, ...edits }));
+      await this.idbReq(projects.put(updatedProject));
+      return updatedProject;
     });
   }
 

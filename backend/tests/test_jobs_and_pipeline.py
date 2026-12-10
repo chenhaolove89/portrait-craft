@@ -7,6 +7,7 @@ import hashlib
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import ExifTags, Image
 
 from portrait_craft.adapters.photocraft import PhotoCraftAdapter
@@ -38,6 +39,27 @@ def _write_synthetic_portrait(path: Path, color: tuple[int, int, int]) -> None:
         for x in range(45, 115):
             img.putpixel((x, y), color)
     img.save(path, format="JPEG", quality=92)
+
+
+async def test_same_stem_raw_decodes_use_separate_intermediates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SyntheticRawDeveloper:
+        async def develop_to_tiff(self, source: Path, target: Path, *, xmp_path: Path | None) -> Path:
+            color = (160, 100, 70) if source.parent.name == "card-a" else (110, 150, 180)
+            Image.new("RGB", (16, 16), color).save(target)
+            return target
+
+    pipeline = create_container().pipeline
+    monkeypatch.setattr(pipeline, "darktable", SyntheticRawDeveloper())
+    first, second = await asyncio.gather(
+        pipeline._stage_raw_decode(tmp_path / "card-a" / "frame.arw", tmp_path),
+        pipeline._stage_raw_decode(tmp_path / "card-b" / "frame.arw", tmp_path),
+    )
+    assert first[0] != second[0]
+    with Image.open(first[0]) as red, Image.open(second[0]) as blue:
+        assert red.getpixel((0, 0)) == (160, 100, 70)
+        assert blue.getpixel((0, 0)) == (110, 150, 180)
 
 
 async def test_end_to_end_synthetic_batch_and_fault_isolation(tmp_path: Path) -> None:
