@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import { ArrowLeftRight, Download, Play, Smartphone, ZoomIn } from "lucide-react";
+import { ArrowLeftRight, ZoomIn } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { MOODS, RAW_FILTER, SCENES, type MoodKey, type SceneKey } from "../data/showcase";
 
@@ -129,28 +129,11 @@ export function HeroDarkroom({ lang, latestTag, onToast }: HeroDarkroomProps) {
   const contSigned = contrast - 40;
 
   return (
-    <section className="hero" id="top">
+    <section className="section section--tinted" id="darkroom">
       <div className="container">
-        <div className="hero-bar">
-          <div className="hero-bar-left">
-            <h1 className="hero-title">{t.heroTitle}</h1>
-            <p className="hero-tagline">{t.heroTagline}</p>
-          </div>
-
-          <div className="hero-cta-row">
-            <a href="#download" className="btn btn--primary">
-              <Download size={16} aria-hidden="true" />
-              <span>{t.heroDlWin}</span>
-            </a>
-            <a href="#download-mobile" className="btn btn--surface">
-              <Smartphone size={16} aria-hidden="true" />
-              <span>{t.heroDlMobile}</span>
-            </a>
-            <a href="#films" className="btn btn--ghost">
-              <Play size={14} fill="currentColor" aria-hidden="true" />
-              <span>{t.heroWatchFilm}</span>
-            </a>
-          </div>
+        <div className="section-header-inline">
+          <h2 className="section-title">{t.darkroomTitle}</h2>
+          <p className="section-desc">{t.darkroomDesc}</p>
         </div>
 
         <div className="darkroom-theater" aria-label={lang === "en" ? "Interactive portrait darkroom" : "交互式商业人像暗房工作台"}>
@@ -232,7 +215,7 @@ export function HeroDarkroom({ lang, latestTag, onToast }: HeroDarkroomProps) {
                     alt={lang === "en" ? "Unretouched linear RAW portrait" : "未修饰的商业人像 RAW 原片"}
                     width={1152}
                     height={864}
-                    fetchPriority="high"
+                    loading="lazy"
                   />
                 </div>
 
@@ -246,7 +229,7 @@ export function HeroDarkroom({ lang, latestTag, onToast }: HeroDarkroomProps) {
                     alt={lang === "en" ? "Commercial retouched portrait" : "经 Portrait Craft 商业级中性灰精修后的人像效果"}
                     width={1152}
                     height={864}
-                    fetchPriority="high"
+                    loading="lazy"
                     style={{ filter: afterFilter }}
                   />
                 </div>

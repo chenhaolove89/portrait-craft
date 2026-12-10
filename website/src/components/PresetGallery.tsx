@@ -1,17 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Download, ExternalLink } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import {
+  buildDeepLinkInstallUrl,
   buildShareUrl,
   CATEGORY_COVER_MAP,
+  downloadPcPresetFile,
   downloadPresetJsonFile,
+  encodePc2ShareCode,
   encodeShareCode,
   getTopStrengthEntries,
   OFFICIAL_PRESETS,
   PARAM_LABELS,
-  parsePresetInput,
+  parsePresetInputAsync,
+  toPc2PresetData,
   type PresetItem,
 } from "../data/presets";
+import { KIND_LABELS, SCOPE_LABELS } from "../data/shareCodeV2";
 import { NEW_PRESET_ISSUE_URL, REPO_URL } from "../hooks/useGitHubSync";
 
 interface PresetGalleryProps {
@@ -44,42 +49,73 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
     const param = new URLSearchParams(window.location.search).get("preset");
     if (!param) return;
     setDecodeInput(param);
-    try {
-      const parsed = parsePresetInput(param);
-      setDecoded(parsed);
-      setHighlighted(true);
-      if (drawerRef.current) drawerRef.current.open = true;
-      window.setTimeout(() => {
-        drawerRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, 300);
-    } catch {
-      setDecodeError("链接中的预设分享码无效。");
-    }
+    void parsePresetInputAsync(param)
+      .then((parsed) => {
+        setDecoded(parsed);
+        setHighlighted(true);
+        if (drawerRef.current) drawerRef.current.open = true;
+        window.setTimeout(() => {
+          drawerRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 300);
+      })
+      .catch(() => {
+        setDecodeError("链接中的预设分享码无效。");
+      });
   }, []);
 
   const filtered = useMemo(
     () =>
       presets.filter((item) => {
         if (filter === "all") return true;
+        if (filter === "portrait") return item.kind === "portrait";
+        if (filter === "scene") return item.kind === "scene";
+        if (filter === "combo") return item.kind === "combo";
+        if (filter === "child_safe") return Boolean(item.childSafe || item.category === "儿童安全");
         if (filter === "community") return item.source === "community";
         return item.category === filter;
       }),
-    [presets, filter]
+    [presets, filter],
   );
 
   const filterButtons = [
     { key: "all", label: t.pfAll },
-    { key: "商业精修", label: t.pfCom },
-    { key: "影棚氛围", label: t.pfStu },
-    { key: "原生自然", label: t.pfNat },
-    { key: "儿童安全", label: t.pfChi },
+    { key: "portrait", label: t.pfPortrait },
+    { key: "scene", label: t.pfScene },
+    { key: "combo", label: t.pfCombo },
+    { key: "child_safe", label: t.pfChi },
     { key: "community", label: t.pfComm },
   ];
 
-  const runDecode = (raw: string) => {
+  const generatePc2OrFallback = async (item: PresetItem): Promise<string> => {
+    try {
+      return await encodePc2ShareCode(toPc2PresetData(item));
+    } catch {
+      return encodeShareCode(item);
+    }
+  };
+
+  const launchDesktopInstall = async (item: PresetItem) => {
+    const code = await generatePc2OrFallback(item);
+    const deepLink = buildDeepLinkInstallUrl(code);
+    setDecoded(item);
+    // Launch portraitcraft:// protocol handler
+    const link = document.createElement("a");
+    link.href = deepLink;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    onToast(
+      lang === "zh"
+        ? `已唤起桌面端安装「${item.name}」（未安装桌面端可点「复制 PC2 码」或下载 .pcpreset）`
+        : `Launching Portrait Craft Desktop to install "${item.name}"`,
+    );
+  };
+
+  const runDecode = async (raw: string) => {
     setDecodeError("");
     try {
-      const item = parsePresetInput(raw);
+      const item = await parsePresetInputAsync(raw);
       setDecoded(item);
       setHighlighted(true);
       if (drawerRef.current) drawerRef.current.open = true;
@@ -89,31 +125,37 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
     }
   };
 
-  const runEncode = () => {
+  const runEncode = async () => {
     setEncodeError("");
     try {
-      const parsed = parsePresetInput(encodeJson);
+      const parsed = await parsePresetInputAsync(encodeJson);
       const finalPreset: PresetItem = {
         ...parsed,
         name: encodeName.trim() || parsed.name,
         category: encodeCategory || parsed.category || "商业精修",
       };
-      const code = encodeShareCode(finalPreset);
+      const code = await generatePc2OrFallback(finalPreset);
       setEncodedCode(code);
+      const kindTitle = KIND_LABELS[finalPreset.kind]?.zh || "预设";
       const params = new URLSearchParams({
         template: "preset-share.yml",
         labels: "preset-share",
-        title: `[预设] ${finalPreset.name}`,
+        title: `[${kindTitle}] ${finalPreset.name}`,
         preset_name: finalPreset.name,
         category: finalPreset.category,
         payload: code,
       });
       setSubmitHref(`${REPO_URL}/issues/new?${params.toString()}`);
-      onToast("分享码已生成");
+      onToast("PC2 压缩分享码已生成");
     } catch (err) {
       setEncodeError(err instanceof Error ? err.message : "生成失败");
     }
   };
+
+  const feedUrl =
+    typeof window !== "undefined"
+      ? `${window.location.origin}${window.location.pathname.replace(/\/$/, "")}/community-presets-feed.json`
+      : "https://portraitcraft.dev/community-presets-feed.json";
 
   return (
     <section className="section" id="presets">
@@ -133,6 +175,13 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              className="btn btn--surface btn--sm"
+              onClick={() => onCopy(feedUrl, lang === "zh" ? "已复制开放 Feed 订阅源地址" : "Copied Open Feed URL")}
+            >
+              Open Feed
+            </button>
             <a href={NEW_PRESET_ISSUE_URL} target="_blank" rel="noopener noreferrer" className="btn btn--surface btn--sm">
               {t.pfSubmit}
             </a>
@@ -147,7 +196,8 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
               const isCommunity = item.source === "community";
               const coverSrc =
                 item.previewImage || item.cover || CATEGORY_COVER_MAP[item.category] || "./assets/portrait-studio.jpg";
-              const metaLine = item.metaTag || `基准 ${item.preset}`;
+              const metaLine = item.metaTag || item.description || `基准 ${item.preset}`;
+              const kindBadge = KIND_LABELS[item.kind]?.[lang] || item.kind;
 
               return (
                 <article key={item.id} className="preset-card">
@@ -170,6 +220,9 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                       style={item.coverFilter ? { filter: item.coverFilter } : undefined}
                     />
                     <div className="preset-media-top">
+                      <span className={`preset-kind-badge preset-kind-badge--${item.kind}`}>
+                        {kindBadge}
+                      </span>
                       <span className={`preset-source-badge${isCommunity ? " preset-source-badge--community" : ""}`}>
                         {isCommunity ? `@${item.author}` : item.category}
                       </span>
@@ -179,13 +232,35 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                       <span>{metaLine}</span>
                     </div>
                   </div>
-                  <div className="preset-card-footer">
+                  <div className="preset-scope-strip">
+                    {(item.scopes || []).slice(0, 3).map((scope) => (
+                      <span key={scope} className="preset-scope-pill">
+                        {SCOPE_LABELS[scope]?.[lang] || scope}
+                      </span>
+                    ))}
+                    {item.childSafe && (
+                      <span className="preset-scope-pill preset-scope-pill--safe">
+                        {lang === "zh" ? "护童锁" : "Child Safe"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="preset-card-footer preset-card-footer--triple">
                     <button
                       type="button"
                       className="card-action-btn card-action-btn--accent"
+                      onClick={() => void launchDesktopInstall(item)}
+                    >
+                      <ExternalLink size={12} aria-hidden="true" />
+                      <span>{t.installDesktop}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="card-action-btn"
                       onClick={() => {
-                        onCopy(encodeShareCode(item), `已复制「${item.name}」分享码`);
-                        setDecoded(item);
+                        void generatePc2OrFallback(item).then((code) => {
+                          onCopy(code, `已复制「${item.name}」PC2 分享码`);
+                          setDecoded(item);
+                        });
                       }}
                     >
                       {t.copyCode}
@@ -193,12 +268,14 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                     <button
                       type="button"
                       className="card-action-btn"
+                      title={t.downloadPcPreset}
                       onClick={() => {
-                        downloadPresetJsonFile(item);
-                        onToast(`已下载「${item.name}」.json 配方`);
+                        downloadPcPresetFile(toPc2PresetData(item));
+                        onToast(`已下载「${item.name}」.pcpreset 开放预设`);
                       }}
                     >
-                      {t.downloadJson}
+                      <Download size={12} aria-hidden="true" />
+                      <span>.pcpreset</span>
                     </button>
                   </div>
                 </article>
@@ -236,7 +313,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                 </button>
               </div>
               <span className="sync-status">
-                {communityCount > 0 ? `已同步 ${communityCount} 套社区投稿` : "已加载官方旗舰预设"}
+                {communityCount > 0 ? `已同步 ${communityCount} 套社区投稿 · 支持 PC2/PC1` : "已加载官方开放预设 · 支持 PC2/PC1"}
               </span>
             </div>
 
@@ -255,20 +332,21 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                         autoComplete="off"
                         spellCheck={false}
                         className="dark-textarea"
-                        placeholder="粘贴 PC1-… 分享码或 .json 内容…"
+                        placeholder="粘贴 PC2-… / PC1-… 分享码、portraitcraft:// 深度链接或 .pcpreset 内容…"
                       />
                     </div>
                     <div className="workbench-actions">
-                      <button type="button" className="btn btn--primary btn--sm" onClick={() => runDecode(decodeInput)}>
+                      <button type="button" className="btn btn--primary btn--sm" onClick={() => void runDecode(decodeInput)}>
                         {t.wbParse}
                       </button>
                       <button
                         type="button"
                         className="btn btn--surface btn--sm"
                         onClick={() => {
-                          const sample = encodeShareCode(OFFICIAL_PRESETS[0]);
-                          setDecodeInput(sample);
-                          runDecode(sample);
+                          void generatePc2OrFallback(OFFICIAL_PRESETS[3]).then((sample) => {
+                            setDecodeInput(sample);
+                            void runDecode(sample);
+                          });
                         }}
                       >
                         {t.wbSample}
@@ -285,8 +363,15 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                     <div className="decoded-header">
                       <span className="decoded-title">{decoded.name}</span>
                       <span className="decoded-meta">
-                        {decoded.category} · {decoded.preset}
+                        {KIND_LABELS[decoded.kind]?.[lang] || decoded.kind} · {decoded.category}
                       </span>
+                    </div>
+                    <div className="preset-scope-strip preset-scope-strip--inline">
+                      {(decoded.scopes || []).map((scope) => (
+                        <span key={scope} className="preset-scope-pill">
+                          {SCOPE_LABELS[scope]?.[lang] || scope}
+                        </span>
+                      ))}
                     </div>
                     <div className="param-bars">
                       {getTopStrengthEntries(decoded.strengths, 6).map(([k, val]) => {
@@ -304,14 +389,36 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                           </div>
                         );
                       })}
+                      {getTopStrengthEntries(decoded.strengths, 6).length === 0 && (
+                        <div className="sync-status">
+                          纯场景/色彩白盒预设（不修改任何人像磨皮与液化参数，安装后可直接在场景槽位调节强度与右侧滑块）。
+                        </div>
+                      )}
                     </div>
                     <div className="workbench-actions">
                       <button
                         type="button"
                         className="btn btn--primary btn--sm"
+                        onClick={() => void launchDesktopInstall(decoded)}
+                      >
+                        {t.installDesktop}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--surface btn--sm"
+                        onClick={() => {
+                          downloadPcPresetFile(toPc2PresetData(decoded));
+                          onToast(`已下载「${decoded.name}」.pcpreset`);
+                        }}
+                      >
+                        {t.downloadPcPreset}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--surface btn--sm"
                         onClick={() => {
                           downloadPresetJsonFile(decoded);
-                          onToast(`已下载「${decoded.name}」.json 配方`);
+                          onToast(`已下载「${decoded.name}」.json 兼容配方`);
                         }}
                       >
                         {t.downloadJson}
@@ -319,14 +426,11 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                       <button
                         type="button"
                         className="btn btn--surface btn--sm"
-                        onClick={() => onCopy(encodeShareCode(decoded), "已复制分享码")}
-                      >
-                        {t.copyCode}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn--surface btn--sm"
-                        onClick={() => onCopy(buildShareUrl(encodeShareCode(decoded)), "已复制分享链接")}
+                        onClick={() => {
+                          void generatePc2OrFallback(decoded).then((code) =>
+                            onCopy(buildShareUrl(code), "已复制 PC2 分享链接"),
+                          );
+                        }}
                       >
                         {t.wbCopyLink}
                       </button>
@@ -363,8 +467,9 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                           className="dark-select"
                         >
                           <option value="商业精修">商业精修</option>
+                          <option value="场景色彩">场景色彩</option>
+                          <option value="一键组合">一键组合</option>
                           <option value="原生自然">原生自然</option>
-                          <option value="影棚氛围">影棚氛围</option>
                           <option value="儿童安全">儿童安全</option>
                         </select>
                       </div>
@@ -380,7 +485,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                           <input
                             id="encode-file"
                             type="file"
-                            accept=".json,application/json"
+                            accept=".pcpreset,.json,application/json"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
                               if (!file) return;
@@ -389,7 +494,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                                 if (typeof reader.result === "string") {
                                   setEncodeJson(reader.result);
                                   if (!encodeName.trim()) {
-                                    setEncodeName(file.name.replace(/\.portrait-craft\.json$|\.json$/i, ""));
+                                    setEncodeName(file.name.replace(/\.pcpreset$|\.portrait-craft\.json$|\.json$/i, ""));
                                   }
                                 }
                               };
@@ -405,12 +510,12 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                         autoComplete="off"
                         spellCheck={false}
                         className="dark-textarea"
-                        placeholder='{"version": 1, "preset": "commercial_portrait", "strengths": {"preserve_texture": 0.95}}…'
+                        placeholder='粘贴 .pcpreset v2 文件或旧版 v1 .json 配方…'
                       />
                     </div>
 
                     <div className="workbench-actions">
-                      <button type="button" className="btn btn--primary btn--sm" onClick={runEncode}>
+                      <button type="button" className="btn btn--primary btn--sm" onClick={() => void runEncode()}>
                         {t.wbGen}
                       </button>
                       {encodeError && (
@@ -425,7 +530,7 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                     <div className="decoded-header">
                       <span className="decoded-title">{t.wbOutTitle}</span>
                       <span className="decoded-meta" translate="no">
-                        {encodedCode ? `PC1 · ${encodedCode.length} chars` : "PC1 · Base64URL"}
+                        {encodedCode ? `${encodedCode.slice(0, 3)} · ${encodedCode.length} chars` : "PC2 · Zlib + Base64URL"}
                       </span>
                     </div>
                     <div className="share-code-output">{encodedCode || "填写左侧配方后点击「生成分享码」。"}</div>
@@ -434,9 +539,16 @@ export function PresetGallery({ lang, presets, communityCount, onCopy, onToast }
                         <button
                           type="button"
                           className="btn btn--primary btn--sm"
-                          onClick={() => onCopy(encodedCode, "已复制分享码")}
+                          onClick={() => onCopy(encodedCode, "已复制 PC2 分享码")}
                         >
                           {t.copyCode}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn--surface btn--sm"
+                          onClick={() => onCopy(buildDeepLinkInstallUrl(encodedCode), "已复制桌面一键安装链接")}
+                        >
+                          {t.installDesktop}
                         </button>
                         <button
                           type="button"

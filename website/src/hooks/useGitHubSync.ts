@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { OFFICIAL_PRESETS, parsePresetInput, type PresetItem } from "../data/presets";
+import { OFFICIAL_PRESETS, parsePresetInputAsync, type PresetItem } from "../data/presets";
 
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const LATEST_RELEASE_URL = `${RELEASES_URL}/latest`;
+export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.2.2/Portrait.Craft_0.2.2_x64_en-US.msi`;
+export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.2.2/Portrait.Craft_0.2.2_x64-setup.exe`;
 export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
 export const NEW_PRESET_ISSUE_URL = `${REPO_URL}/issues/new?template=preset-share.yml&labels=preset-share`;
 
@@ -71,9 +73,9 @@ export function useGitHubSync(): GitHubSyncState {
   const [state, setState] = useState<GitHubSyncState>({
     latestTag: "v0.2.2",
     apkTag: "v0.2.2",
-    msiUrl: LATEST_RELEASE_URL,
+    msiUrl: LATEST_MSI_FALLBACK_URL,
     msiSize: "",
-    exeUrl: LATEST_RELEASE_URL,
+    exeUrl: LATEST_EXE_FALLBACK_URL,
     exeSize: "",
     shaUrl: RELEASES_URL,
     shaName: "",
@@ -147,22 +149,31 @@ export function useGitHubSync(): GitHubSyncState {
       signal: controller.signal,
     })
       .then((r) => (r.ok ? r.json() : null))
-      .then((issues: GhIssue[] | null) => {
+      .then(async (issues: GhIssue[] | null) => {
         if (!Array.isArray(issues)) return;
         const communityItems: PresetItem[] = [];
         for (const issue of issues) {
           if (issue.pull_request) continue;
           const body = String(issue.body || "");
           try {
-            const decoded = parsePresetInput(parseIssueField(body, "分享码 (PC1-...) 或配方 JSON") || body);
+            const payloadField =
+              parseIssueField(body, "分享码 (PC2-/PC1-...) 或配方 JSON") ||
+              parseIssueField(body, "分享码 (PC1-...) 或配方 JSON") ||
+              body;
+            const decoded = await parsePresetInputAsync(payloadField);
             communityItems.push({
               id: `gh-issue-${issue.number}`,
               name:
                 parseIssueField(body, "预设名称") ||
-                String(issue.title || "").replace(/^\[预设\]\s*/, "") ||
+                String(issue.title || "").replace(/^\[[^\]]+\]\s*/, "") ||
                 decoded.name,
+              kind: decoded.kind,
+              scopes: decoded.scopes,
+              childSafe: decoded.childSafe,
+              tags: decoded.tags,
               category: parseIssueField(body, "风格分类") || decoded.category || "商业精修",
               metaTag: `社区投稿 · #${issue.number}`,
+              description: decoded.description,
               preset: decoded.preset,
               strengths: decoded.strengths,
               adjustments: decoded.adjustments,

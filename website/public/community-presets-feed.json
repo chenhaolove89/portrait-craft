@@ -1,0 +1,198 @@
+{
+  "schema": "portrait-craft.preset-feed",
+  "version": 1,
+  "id": "portrait-craft-official",
+  "name": "Portrait Craft 官方开放预设源",
+  "description": "100% 白盒可微调开放预设，支持双槽位叠加与一键安装到桌面端。",
+  "homepage": "https://portraitcraft.dev/#presets",
+  "updated_at": "2026-12-10T04:07:49Z",
+  "entries": [
+    {
+      "id": "official-plaza:bridal_radiance",
+      "name": "社区精选 · 晨袍新娘通透肌",
+      "kind": "portrait",
+      "category": "婚纱婚礼",
+      "tags": [
+        "婚纱",
+        "新娘",
+        "全身",
+        "礼服",
+        "官方精选"
+      ],
+      "description": "柔和全身肤色统一 + 礼服祛褶 + 轻水光高光，保留 93% 真实毛孔。",
+      "author": {
+        "name": "Portrait Craft 摄影师共创",
+        "url": "https://github.com/chenhaolove89/portrait-craft",
+        "license": "CC0-1.0"
+      },
+      "scopes": [
+        "portrait.skin",
+        "portrait.wrinkle_detail",
+        "portrait.makeup",
+        "portrait.clothing"
+      ],
+      "child_safe": false,
+      "preview_image": null,
+      "swatch": "bridal_luminous",
+      "share_code": "PC2-eNqVVF1rG0cU_StioU9VZEWWU9uv_gN9L2UZ7c5qp5qd2c7MShXGIEwNMTiUlqQkcVpDccEltI1DaYPzUehfaVaSn_oXeu7OaitDG-iDxMyd-3HuuefufjAOdnvtYBTsBrk2zjDhgnagcF2cvylPrhbP31zPjlt__NaaP7pYfndv_vWz8uLh9ezx9eyL5eEJfCP4lj88Xlxd0v_5K5gsbB81-Tp2JBSszX1ihBpJHsbcMSHXXzI24kW-bomkdqlQw-DjdhCj0vzsfvnVSXl0sbx6ujw8Xx4_X7w8e_ti1nq_hdrzJ_cW358uz3_Fdfn65fzZL-XR8fXTh_j_69XJ29-_WTx41NrZfK-1eHJW_vTt_OfT8sf7f84OUdERZN8Hbr5NHHwlHHx2gsGC3f1AsYwDzoc1ztaeYYlrzb_8vHx9Wb64Wx5dlndPEVYYCbfUudzubmwMhUuLQSfS2UaUcpUyLfWYb-9srPq9FVEexEkRcWWpxN5e99btTjc4aAcmp9KscDpkMcsB2ZmCt4OskE7kUnBjySHhGZMIRRTeqmO3c2cLo0qFjOmyiYvlSmhTPVFqjYEAizEi5lUWH7gPJLl1IhqRJ_INZGHT-syn3KYs1pP6zvhwqkPLZHU_aAoCs5R6EiYs4qGhmBypEyYtwPungY6n__EkxaeFSKaN1WYamvDJIq2cLoyvd4CKeYWdFBd6P9IOdQxR8wIcy3Bo2JRMfei-cpykwoEM79hYnVY8LFRVudvZ2kbrhLF5I-sHvXXrjYK9GwF8zJXi1q4qpEzF4YBjlHX-TRgLFXPDTBZGkjOFPSDnPlisdwALU6_OKqJ5kUI50JfpsSe_16dJ8UzYdN1MXVgE8BvGXjXJcMCG62aqrJjVkg0EWEt0LR2YE8qw2uL1EBqOgE2Sg40KSRoFmjvEfjT6t5jNuu-QIKw1TvzFOh4CV2HUqvIE9GD26CGpMneJSzFMJX5EQEQSbgj14gSapIGRQ2PcjHno-GeuMBWTO1uegEoHNSaoHuKSfkE8m7Xub68uIaWnDTUaiwq0fFJPu0G08k-ZMGFFfGVBa9US22LwCY-cX2bmhFZ-o0nH1VcGGifu_YfS77acsgmb_sPgfsAVw6jj1cfAOsPV0Hms20ilCwd6_19gv49Axzm4XtuOd4b0aN-Zi1adv9t5-4Z3aN2UVA3BYShAh13-G8gNc-M",
+      "preset_url": null,
+      "sha256": null,
+      "has_external_lut": false
+    },
+    {
+      "id": "official-plaza:male_sculpt",
+      "name": "社区精选 · 男士商拍骨相",
+      "kind": "portrait",
+      "category": "男士专属",
+      "tags": [
+        "男士",
+        "商务",
+        "零女妆",
+        "硬朗",
+        "官方精选"
+      ],
+      "description": "保留胡茬与原生肌理，只做控油与立体光影，绝不娘化磨皮。",
+      "author": {
+        "name": "Portrait Craft 摄影师共创",
+        "url": "https://github.com/chenhaolove89/portrait-craft",
+        "license": "CC0-1.0"
+      },
+      "scopes": [
+        "portrait.skin",
+        "portrait.wrinkle_detail",
+        "portrait.clothing"
+      ],
+      "child_safe": false,
+      "preview_image": null,
+      "swatch": "studio_portrait",
+      "share_code": "PC2-eNqVU9tOE0EYfpVmr0tPHCy95QW8N2Yz3Z3ujp2d2czMtjYNCaIQkIIawAOIhOCBADEBE6kHMPFV7HThylfwn90Wi3detNn5D9___d9807YaVqWUtepWxQq5UAIRZWUtBsf47YXufI1PL67mljM_zzLxxpneP9Kbi_2V1avDg3i7C4WOKUwSve66PnkDIQmxO9dgOVknDKLX56YgrE6x7WKFCB3NOJQrnzDPupu1XMDt_diJN19dPty77Bz3umt6bTfe2L2c78RPF39_7-gnh_rBVn_tQ__0C2Tjo5Xe-bpeWNbnJ5CNv-30uqv64KXuPI_3D-Ktj7_m5mGYMtxSwnCCZfTjPfi42v6s333S7xfhO9477r9-YUggq9K2GAowkLk9YJmZEaimMv1nj2CQ7i7phRO9tA1tkaBQ5isVyko-7xHlR9Wcw4O842PmI055A5en88NtxxyDA32UOJhJM2JmpjBWzBWs2awlQjMaRYrbyEUhsFYiwlkriKgiISVYSFNQwwGi0FrIlSchmXwDAlyLT6hr4uMQl5gRLszp1qTB5qA-kBGCuDiBSRvbQCWUijh1UwogVRpJf_CNW1j6yOXNwRlhr8VtiWhynp0F3DDBMtdty4APrhKyRbATjmBpansCtUyoNJVNC5s-UcAuLSwMo4ozbEeM1JLiccMEB0T6tsABb6QzJyagGEbg0eDkVMLUo0hKG_7FjazRArJ2FXk3wtDEkOQUVQlwrPFUuWI5a9UM_tCwIy1FGO7yCGjZoDQbTcFbipiLhW0mORQjFoVJvGRaXA_GR4IlG0CkiUSgfBsWAS8YCQDYJ55P4acA1jH3lEpWNvuaG7DpoNgwDAWWWDSwrfB9FYnEC9PlZM-qgNrBKxsQGL4wCA-2GgpwnaGEqRvqAKPEhzKq3sOOSv2IFOEsNaW5-eSh1JBj9EsnpvakLdRErb9wbQszBKq5Qz9LJTDzVOKyYgmgeKRAu_9rLE1Ao8IYhBzx00hLDVH5T08BWhyknFTp_6u2pWoZ5cA1IDnQA_v_AehmA2Y",
+      "preset_url": null,
+      "sha256": null,
+      "has_external_lut": false
+    },
+    {
+      "id": "official-plaza:child_safe",
+      "name": "社区精选 · 亲子幼童柔护",
+      "kind": "portrait",
+      "category": "护童专属",
+      "tags": [
+        "儿童",
+        "护童锁",
+        "自然",
+        "官方精选"
+      ],
+      "description": "强制护童锁，禁用液化与瘦脸，仅柔化泛红与碎发。",
+      "author": {
+        "name": "Portrait Craft 摄影师共创",
+        "url": "https://github.com/chenhaolove89/portrait-craft",
+        "license": "CC0-1.0"
+      },
+      "scopes": [
+        "portrait.skin",
+        "portrait.wrinkle_detail"
+      ],
+      "child_safe": true,
+      "preview_image": null,
+      "swatch": "child_safe",
+      "share_code": "PC2-eNqVU91qE0EYfZUw19v8FFvb3OYFvBdZJruT7NDZmXV2JnEphVZSrFKqxSJCQaHUIooXrVBjrBV8FbPZ9spX8OxuEnuj4sXCzPnOd873M7tOeqS56JA10iSR0kZTbohDJK7Z8WW6O8rOLq83H1e-f6qMR2fph2fp54vs_ZvJ64PJk2MQPRBxAjQePk9PXwGKgd2di1XjNS6Bzu99zeWaYK7PDOWC3HOID430YpTunJdK1wdbPy92s5Ot7ODt5Pws3X0xHu5lL0-uBkPg4y_bcAc4-XiYjY7y0NFe-nT_x-ZD2JjcOx18gwxucz2crx69ywbnuR8lzXUiacjge2daVqWlacdUJvuD9OtpOtxJt0_TnUOkWS1AC4yJ4mat1uUmsO2qp8KaFzAZUCVUj62s1mbtLXi5DvIE95iMc4tWq77QqNbJBqYVk6bRljlER3kR1BrlUp9GZoaHVhgeCc50nBM6LKQCIvXqyhKC0_NtnL2ACwwOwpg4k1zpIgITrTBdVKU191mhMuXCTwjVdzvUY65mcUAjyHWoiGFchtrKT_4QEvy-5Z1kjsahUiYoxTwljbJFBfWNDdQQFb756t2Sx2W3iK7gbTGLUQm3q2lSYMtOyewH3KCTKXNpiholmWtlYV2vNhzSFizkcYAyQ9WjokBBttJn2mUJqhGMShvN_Hzld5nbtlpOBfpUh6g8Djg2lZNuOSTg3UDgM5D18uEVbouIYBZ-0X5JbkAxwoSY7jHXsAfG6mInq8t528XTwkg4-isfeLlGkdA-TX6XvE6YpGjEn-09NprJrgkKCygpa9DN3_Jma7iRWEeiYQy93Rjlv1M8aryy-f9ju7FJ8geJfwlTQHlY_S8Fm6xp",
+      "preset_url": null,
+      "sha256": null,
+      "has_external_lut": false
+    },
+    {
+      "id": "official-plaza:fuji_classic_chrome",
+      "name": "社区精选 · 富士青绿街拍",
+      "kind": "scene",
+      "category": "胶片复古",
+      "tags": [
+        "富士",
+        "胶片",
+        "青绿",
+        "扫街",
+        "官方精选"
+      ],
+      "description": "经典低饱和胶片绿调 + 硬朗暗部层次，套用后右侧滑块全可手调。",
+      "author": {
+        "name": "Portrait Craft 调色组",
+        "url": "https://github.com/chenhaolove89/portrait-craft",
+        "license": "CC0-1.0"
+      },
+      "scopes": [
+        "scene.tone_color",
+        "scene.hsl_grading",
+        "scene.detail_effects"
+      ],
+      "child_safe": false,
+      "preview_image": null,
+      "swatch": "forest_fresh",
+      "share_code": "PC2-eNp1U9FqGkEU_RWZ167ras3G-OoP9D0UGdeJO2ScldnRNAQhxIYiMbENAaE0D1JDhQTSpNCW2lrorzSzq0_9hd7ZEUti87DLnbvnnHvuvbN7qIWKOQttoyIKPcIJshCHOB5NVe9bfDud73dTv76k1HVPvb-cn5_Gk5-z4SA6OgagB8BZ53PcfaVGx6o_glQIuU2jZMuAk7IXsEAkH3TKD1m5JnCV8toyVyUSU1YmW1vEkyF6bqGqNjDpq8Ovdz9O5hc36rRnyujiHzupJ6l4eBW9G0RvB_POWN0cRFfDP9976mIQn43V6xPV_3Q3_RBN3qjzgTocq_511D0C4u_9A6gqtUPTD5yMMASmNwii7iV0qH1gVNxDHNcJ-HkWCCkwlamSwFsyBWqz7m08eQmEpmAA8KVshMVMpkal36zYXlDPeD7hPoYBtEhhI9NYKKQ9rQA8RqH_UIuXSk46azuobaFGUtRMDQLyohGETQEgx3ZgT17AQSSU-py1kE9rPoMH5lZMO3YOEKGPq8FOmADyFqow7G0nJ8eF3km9QQSWiSIQnKeQo1yaA7BbtCIw90w9oIcaiyUNeALJagtN0YLvmwkbaubhtQbPuguvDRfmBlvW3ncJY8GOjvwmELLOqlxBTwHscxKaDu7XLDNap0mv6y7MpiYI4f_0Cit6OXdFr_CIXr6tZ6N1FnLp__lb1Vt71F-7bZm9LW84SC-3sTTt2g_qZPM6w5p1ys3k0znbad_f7YKdLzwkrz_gZhNqhRFuHLhGy_xjyc1iWFC5u9yvj0WD8ARrpgXmKTe3B1r6C8Zehn8",
+      "preset_url": null,
+      "sha256": null,
+      "has_external_lut": false
+    },
+    {
+      "id": "official-plaza:forest_wedding",
+      "name": "社区精选 · 森系婚礼白纱",
+      "kind": "scene",
+      "category": "外景光影",
+      "tags": [
+        "森系",
+        "草坪",
+        "婚礼",
+        "外景",
+        "官方精选"
+      ],
+      "description": "干净白纱高光 + 温柔青绿草木 HSL，叠加任意人物预设不串味。",
+      "author": {
+        "name": "Portrait Craft 调色组",
+        "url": "https://github.com/chenhaolove89/portrait-craft",
+        "license": "CC0-1.0"
+      },
+      "scopes": [
+        "scene.hsl_grading",
+        "scene.regions",
+        "scene.detail_effects"
+      ],
+      "child_safe": false,
+      "preview_image": null,
+      "swatch": "forest_fresh",
+      "share_code": "PC2-eNp1k0FrE0EUx7_KMlc3yWZJY5prLh48CB5FwmR3ujt2MxtmZlOlBIJGJNJSLCJWLBbNwShUTQ_GpI3gVzGbTU5-Bd_slIREPCzMvHn_33vvP7P7qInKtol2URkJhzCCTMRgnfQm8cEoGUwW7a7x67sx-3CeXIzj_pukd5mcXCWjb5DoQGLcezU7-RI_7cZXKiQgdk-Tsr4Iqh7HLmVeeqJinHg0ZGK5d4nENKiSnR3iSIHum8hV0B-D-Flb11l8fg1044YxG_Zn714uTo-T8c_5YXf29qNx6-7tP5cH8dFZ_PxsOh7POkfT0Sjp9hfvO_PzyXR4OB0O4hcXv9uPoaBUnek5YAeE-PQTLPRMapFOolrAqLyPGK4TaOVOyCXHVBoVjnekMf_6ZN4dJOMOCCIeQIIvZUOUczmPSj-qZZ2wnnN8wnwcBmGTlLZzjWtCxlEE0AUURhcKXqlYmXzWQi0TNdKiDoj40jQICB-74Z5QSz8CSb5YylpgHpYRxxKshJClIkFUpwwzB3IydtYCok89P4BPrtSF4qa4tKHV0lpAmO6gaKUBEdUewAUpEHnYCEXEIReOSuaqQyubL4LLpN4gXFXQGQUIUSbT9ZaJmrTGdSXYF1Up7Ox6PIyYuw7PqHN4YiED84TWwx7elMp7RIIg3Fu5UlqfCsR2QRkN0zMihMatJVUDWqcp9uYWtOFxQtiSZ9v_8uxNXt7-L68FRP2yr--QNwhL_YQ2tuEPC6kgVU7cyNEFlFEt5Y7HiJSkiuvgCNAy6nJbrb-Bo2SG",
+      "preset_url": null,
+      "sha256": null,
+      "has_external_lut": false
+    },
+    {
+      "id": "official-plaza:sunset_backlit_editorial",
+      "name": "社区精选 · 落日逆光人像套装",
+      "kind": "combo",
+      "category": "外景光影",
+      "tags": [
+        "一键组合",
+        "逆光",
+        "夕阳",
+        "官方精选"
+      ],
+      "description": "一键同步装配人物 + 暖阳逆光场景两槽位，双滑块独立控强度。",
+      "author": {
+        "name": "Portrait Craft 摄影师共创",
+        "url": "https://github.com/chenhaolove89/portrait-craft",
+        "license": "CC0-1.0"
+      },
+      "scopes": [
+        "portrait.skin",
+        "portrait.wrinkle_detail",
+        "scene.tone_color",
+        "scene.hsl_grading",
+        "scene.lighting_backdrop",
+        "scene.detail_effects"
+      ],
+      "child_safe": false,
+      "preview_image": null,
+      "swatch": "backlit_warm",
+      "share_code": "PC2-eNqVVctuHEUU_ZVRb_FjPB4GZ7b-AfYItWq6a6YL11Q1VdWejCxLFsTIVhziSBDzXGETIV4KLLAmcRb8Cu6ZeMUvcG5Vd2ccBIhd1637OPfec6r3ot2o31mJdqJ-lOjxQEcrkcL34vxFeTJb_PLi5uC49ftvrZenV_Ozi5uDj8rD4-vZrPzwYXlx9vKbQ7gncC_PH88__xl35dVTmCxs70S5Ns4w4dbsjlCwNueJEWpH8jjljgnp_bnia04rHidaatOYMivjkWGpUKPGJsUoczDEA5bspEbnzU3IF_PhkCfORu-uRCmwXV8e3HzyU3l6Mv_xAohvDh-ggcXxd603WvMvHt989mvoqvxqhhauL8_nT66urx78-fykfHgyf_ao_Ppscf-Hxff35x8_KZ_Pytm3fxx8gJKOWgy5F8_uladHsIVM-CjPP0ViQsCi_l6k2JgDydvVAFrbhg1da_7oHsZVXh6Vh0_Loy8RVhgJt8y53PbX10fCZcVgDWtZTzKuMobR7PKtO-v1IFcTyoM4KdC_pRLb2-3VjbV2tL8SmZxKs8LpmKUsB15nCr4SjQvpRC4FN5YchnzMJEIRhTv_2V7rvYm9ZkKmdNjEwXIlsBe6otQa2wMWY0TKfZYQuAckuXUi2SFP5BvIwmbVN59ym7FUT6oz46Opji2T_rzfFARmKfUkHrKEx4ZicqQeMmkBPlwNdDr9hysp3i_EcNpY7Vhrl4VkiVZOFybU26eKhsrV44wF0WVQCMxH9WtrXzFXGCZjwyZLJI6tM1yNXFZNzjPwdgZv6o-0TLnyZJXC1Vy9HQ4ouR8jKSUOkInyALrRgyB54QgBlDAlG_TqHSeZcNhL5ditrF5GhfJDgG-XtsDHwmaY2Fjvhnl3kdaiBl82dnp-S8A6umVGPcWslmwggGKoAy0I2ZAy1HJeDqHBC9gkOdikkMS_ALJQKTcx1UkkZ6rIq4BUpyPULoyqDBNmxlgdYA59cBvBGcTvHwBUS4iB0xp44BYKBueNLcwUFOFml8eO38UOPbPvwNVrwhaD9_BMBG0wJ7QKAqFdeNGCMtRueFSCVOSUTdj0VaN7EVcM001rbb3aKvWKVLpwaPbfAmueLkUSHxzn6H1pw_8dkjCXhOH8P29wcUrqjSqm0-MRnmFKczfXtppdu0cXCly0KLH62kasN2126lVY_3ZQJ-OcG1YvYAMOUEfYKL53xcAwlYS7unLz6JMm6mx7UVbAbbPj9eaxhrVtkUEWY6FCoo5vcBlYFdr9W-hG77XYro_F5FSo3-t5g-HNYD2r8OX5CRopOi3Pt9OlnIG9OIWay-wMDg076WkYGQ1doJUtX676M6JaIpkRbtqMG4lM3oi-_RakqYUl8aVFEnoiRzxvfwEgsOFP",
+      "preset_url": null,
+      "sha256": null,
+      "has_external_lut": false
+    }
+  ]
+}

@@ -1,6 +1,22 @@
+import {
+  buildDeepLinkInstallUrl,
+  decodePc2ShareCode,
+  downloadPcPresetFile,
+  encodePc2ShareCode,
+  type Pc2PresetData,
+  type PresetKindV2,
+} from "./shareCodeV2";
+
+export { buildDeepLinkInstallUrl, downloadPcPresetFile, encodePc2ShareCode };
+export type { PresetKindV2 };
+
 export interface PresetItem {
   id: string;
   name: string;
+  kind: PresetKindV2;
+  scopes: string[];
+  childSafe?: boolean;
+  tags?: string[];
   category: string;
   source: "official" | "community";
   author: string;
@@ -10,7 +26,7 @@ export interface PresetItem {
   metaTag?: string;
   description?: string;
   preset: string;
-  strengths: Record<string, number | boolean>;
+  strengths: Record<string, number | boolean | string>;
   adjustments?: Record<string, unknown>;
 }
 
@@ -35,18 +51,24 @@ export const CATEGORY_COVER_MAP: Record<string, string> = {
   原生自然: "./assets/portrait-studio.jpg",
   影棚氛围: "./assets/portrait-backlit.jpg",
   儿童安全: "./assets/portrait-child.jpg",
+  场景色彩: "./assets/portrait-backlit.jpg",
+  一键组合: "./assets/portrait-studio.jpg",
 };
 
 export const OFFICIAL_PRESETS: PresetItem[] = [
   {
-    id: "official-commercial",
+    id: "official-commercial-portrait",
     name: "商业旗舰 · Commercial",
+    kind: "portrait",
+    scopes: ["portrait.skin", "portrait.wrinkle_detail", "portrait.face_reshape"],
+    tags: ["人物", "商业棚拍", "白盒"],
     category: "商业精修",
     source: "official",
     author: "Portrait Craft",
     cover: "./assets/portrait-studio.jpg",
     coverFilter: "brightness(1.04) contrast(1.05) saturate(1.02)",
-    metaTag: "毛孔保留 95% · 商业棚拍",
+    metaTag: "人物槽位 · 毛孔保留 95% · 商业棚拍",
+    description: "专注人物肤质与五官立体，不改动场景色彩，可自由叠加任意场景预设。",
     preset: "commercial_portrait",
     strengths: {
       skin_smoothing: 0.36,
@@ -60,14 +82,18 @@ export const OFFICIAL_PRESETS: PresetItem[] = [
     },
   },
   {
-    id: "official-studio",
+    id: "official-studio-portrait",
     name: "影棚高定 · Studio",
+    kind: "portrait",
+    scopes: ["portrait.skin", "portrait.wrinkle_detail"],
+    tags: ["人物", "杂志骨相", "控油"],
     category: "商业精修",
     source: "official",
     author: "Portrait Craft",
     cover: "./assets/portrait-studio.jpg",
     coverFilter: "brightness(0.98) contrast(1.1) saturate(0.9) sepia(0.05)",
-    metaTag: "毛孔保留 97% · 杂志骨相",
+    metaTag: "人物槽位 · 毛孔保留 97% · 杂志骨相",
+    description: "中性灰控油匀肤，保留 97% 真实毛孔纹理，适合高级棚拍肖像。",
     preset: "studio_portrait",
     strengths: {
       skin_smoothing: 0.14,
@@ -75,68 +101,7 @@ export const OFFICIAL_PRESETS: PresetItem[] = [
       skin_tone_unify: 0.58,
       preserve_texture: 0.97,
       blemish_removal: 0.36,
-      jaw_slim: 0.18,
-      allow_liquify: false,
-      allow_face_reshape: true,
-    },
-  },
-  {
-    id: "official-cool-glow",
-    name: "清透冷白 · Cool Glow",
-    category: "影棚氛围",
-    source: "official",
-    author: "Portrait Craft",
-    cover: "./assets/portrait-idphoto.jpg",
-    coverFilter: "brightness(1.06) contrast(1.03) saturate(0.95) hue-rotate(4deg)",
-    metaTag: "毛孔保留 92% · 证件形象",
-    preset: "cool_glow_portrait",
-    strengths: {
-      skin_smoothing: 0.28,
-      skin_whitening: 0.68,
-      skin_tone_unify: 0.72,
-      preserve_texture: 0.92,
-      blemish_removal: 0.55,
-      warmth_shift: -0.08,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-  },
-  {
-    id: "official-natural",
-    name: "原生质感 · Natural",
-    category: "原生自然",
-    source: "official",
-    author: "Portrait Craft",
-    cover: "./assets/portrait-backlit.jpg",
-    coverFilter: "brightness(1.01) contrast(1.01) saturate(0.96)",
-    metaTag: "毛孔保留 94% · 纪实自然",
-    preset: "natural_portrait",
-    strengths: {
-      skin_smoothing: 0.2,
-      preserve_texture: 0.94,
-      blemish_removal: 0.48,
-      under_eye_cleanup: 0.24,
-      shine_removal: 0.3,
-      allow_liquify: false,
-      allow_face_reshape: false,
-    },
-  },
-  {
-    id: "official-backlit",
-    name: "暖阳逆光 · Backlit Warm",
-    category: "影棚氛围",
-    source: "official",
-    author: "Portrait Craft",
-    cover: "./assets/portrait-backlit.jpg",
-    coverFilter: "brightness(1.05) contrast(1.04) saturate(1.12) sepia(0.09)",
-    metaTag: "毛孔保留 94% · 落日外景",
-    preset: "backlit_warm",
-    strengths: {
-      skin_smoothing: 0.26,
-      preserve_texture: 0.94,
-      blemish_removal: 0.5,
-      dodge_burn: 0.46,
-      warmth_shift: 0.18,
+      shine_removal: 0.42,
       allow_liquify: false,
       allow_face_reshape: false,
     },
@@ -144,12 +109,17 @@ export const OFFICIAL_PRESETS: PresetItem[] = [
   {
     id: "official-child-safe",
     name: "幼童柔护 · Child Safe",
+    kind: "portrait",
+    scopes: ["portrait.skin"],
+    childSafe: true,
+    tags: ["护童锁", "亲子", "零液化"],
     category: "儿童安全",
     source: "official",
     author: "Portrait Craft",
     cover: "./assets/portrait-child.jpg",
     coverFilter: "brightness(1.03) contrast(1.02) saturate(1.02)",
-    metaTag: "毛孔保留 96% · 液化锁定",
+    metaTag: "人物槽位 · 强制护童锁 · 液化锁定",
+    description: "强制启用护童锁，禁止美型与液化，仅温和整理碎发与泛红。",
     preset: "child_safe",
     strengths: {
       skin_smoothing: 0.18,
@@ -158,6 +128,100 @@ export const OFFICIAL_PRESETS: PresetItem[] = [
       dodge_burn: 0.18,
       allow_liquify: false,
       allow_face_reshape: false,
+    },
+  },
+  {
+    id: "official-scene-fuji-chrome",
+    name: "富士青绿 · Classic Chrome",
+    kind: "scene",
+    scopes: ["scene.tone_color", "scene.hsl_grading", "scene.detail_effects"],
+    tags: ["场景", "胶片", "青绿"],
+    category: "场景色彩",
+    source: "official",
+    author: "Portrait Craft",
+    cover: "./assets/portrait-backlit.jpg",
+    coverFilter: "brightness(0.99) contrast(1.08) saturate(0.86) hue-rotate(-8deg)",
+    metaTag: "场景槽位 · 100% 白盒可手调 · 不冲人像",
+    description: "低饱和胶片绿调 + 硬朗暗部层次与轻颗粒，套用后右侧滑块均可微调。",
+    preset: "natural_portrait",
+    strengths: {},
+    adjustments: {
+      color: {
+        contrast: 0.18,
+        highlights: -0.22,
+        shadows: -0.1,
+        temperature: -0.06,
+        saturation: -0.14,
+        vibrance: 0.1,
+        hsl: {
+          green: { hue: -18, saturation: -0.35, lightness: -0.12, saturation_limit: 1 },
+          blue: { hue: -10, saturation: -0.18, lightness: -0.08, saturation_limit: 1 },
+        },
+      },
+      detail: { clarity: 0.08, grain: 0.18 },
+    },
+  },
+  {
+    id: "official-scene-forest-wedding",
+    name: "婚礼森系 · Forest Wedding",
+    kind: "scene",
+    scopes: ["scene.tone_color", "scene.hsl_grading"],
+    tags: ["场景", "婚礼", "森系"],
+    category: "场景色彩",
+    source: "official",
+    author: "Portrait Craft",
+    cover: "./assets/portrait-idphoto.jpg",
+    coverFilter: "brightness(1.05) contrast(1.02) saturate(0.94) hue-rotate(5deg)",
+    metaTag: "场景槽位 · 干净白纱 · 柔青草木",
+    description: "柔化高光保留婚纱质感，温和压暗草木荧光绿，通透奶油影调。",
+    preset: "natural_portrait",
+    strengths: {},
+    adjustments: {
+      color: {
+        exposure: 0.18,
+        contrast: -0.06,
+        highlights: -0.32,
+        shadows: 0.24,
+        temperature: 0.04,
+        hsl: {
+          green: { hue: -24, saturation: -0.38, lightness: -0.08, saturation_limit: 1 },
+          yellow: { hue: -12, saturation: -0.22, lightness: 0.06, saturation_limit: 1 },
+        },
+      },
+    },
+  },
+  {
+    id: "official-combo-backlit-warm",
+    name: "落日逆光写真 · Backlit Combo",
+    kind: "combo",
+    scopes: ["portrait.skin", "scene.tone_color", "scene.lighting_backdrop"],
+    tags: ["组合", "逆光", "暖阳"],
+    category: "一键组合",
+    source: "official",
+    author: "Portrait Craft",
+    cover: "./assets/portrait-backlit.jpg",
+    coverFilter: "brightness(1.05) contrast(1.04) saturate(1.12) sepia(0.09)",
+    metaTag: "人物 + 场景组合 · 独立双滑块可调",
+    description: "一键展开人物通透精修 + 暖阳夕阳重打光场景双槽位，互不锁死。",
+    preset: "backlit_warm",
+    strengths: {
+      skin_smoothing: 0.26,
+      preserve_texture: 0.94,
+      blemish_removal: 0.5,
+      dodge_burn: 0.42,
+      warmth_shift: 0.14,
+      allow_liquify: false,
+      allow_face_reshape: false,
+    },
+    adjustments: {
+      color: {
+        exposure: 0.12,
+        highlights: -0.36,
+        shadows: 0.28,
+        temperature: 0.18,
+        vibrance: 0.16,
+      },
+      relight: { preset: "warm_sunset", strength: 36, warmth: 24, shadow_lift: 18, preserve_background: 82 },
     },
   },
 ];
@@ -180,7 +244,30 @@ const base64UrlToUtf8 = (b64url: string): string => {
   return new TextDecoder().decode(bytes);
 };
 
-export const encodeShareCode = (item: Pick<PresetItem, "name" | "category" | "description" | "metaTag" | "preset" | "strengths" | "adjustments">): string => {
+export function toPc2PresetData(item: PresetItem): Pc2PresetData {
+  return {
+    kind: item.kind || "combo",
+    name: item.name,
+    category: item.category || "社区分享",
+    description: item.description || item.metaTag || "",
+    tags: item.tags || [],
+    author: { name: item.author || "Portrait Craft Community", license: "CC0-1.0" },
+    scopes: item.scopes?.length
+      ? item.scopes
+      : item.kind === "scene"
+        ? ["scene.tone_color"]
+        : ["portrait.skin"],
+    default_strength: 1.0,
+    child_safe: Boolean(item.childSafe || item.preset === "child_safe"),
+    strengths: item.strengths || {},
+    adjustments: item.adjustments || {},
+  };
+}
+
+/** Legacy synchronous PC1 encoder kept for backward compatibility. */
+export const encodeShareCode = (
+  item: Pick<PresetItem, "name" | "category" | "description" | "metaTag" | "preset" | "strengths" | "adjustments">,
+): string => {
   const compact: Record<string, unknown> = {
     v: 1,
     n: String(item.name || "未命名预设").slice(0, 48),
@@ -217,7 +304,7 @@ export const buildRecipeBundleJson = (item: PresetItem): string => {
       ],
     },
     null,
-    2
+    2,
   );
 };
 
@@ -241,14 +328,56 @@ export const downloadPresetJsonFile = (item: PresetItem): void => {
 export const buildShareUrl = (code: string): string =>
   `${window.location.origin}${window.location.pathname}?preset=${encodeURIComponent(code)}#presets`;
 
+function inferKindAndScopes(
+  strengths: Record<string, unknown>,
+  adjustments?: Record<string, unknown>,
+): { kind: PresetKindV2; scopes: string[] } {
+  const hasPortrait = Object.keys(strengths).length > 0;
+  const hasScene = Boolean(adjustments && Object.keys(adjustments).length > 0);
+  const scopes: string[] = [];
+  if (hasPortrait) scopes.push("portrait.skin");
+  if (hasScene) scopes.push("scene.tone_color");
+  if (!scopes.length) scopes.push("portrait.skin");
+  const kind: PresetKindV2 = hasPortrait && hasScene ? "combo" : hasScene ? "scene" : "portrait";
+  return { kind, scopes };
+}
+
+/** Async parser supporting PC2- (zlib), PC1-, deep links, .pcpreset v2 JSON, and legacy v1 JSON. */
+export async function parsePresetInputAsync(rawInput: string): Promise<PresetItem> {
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) throw new Error("请输入分享码（PC2-/PC1-）、分享链接或 .pcpreset / .json 配方。");
+
+  if (/PC2-[A-Za-z0-9_-]{12,}/.test(trimmed)) {
+    const decoded = await decodePc2ShareCode(trimmed);
+    return {
+      id: `decoded-v2-${Date.now()}`,
+      name: decoded.name,
+      kind: decoded.kind,
+      scopes: decoded.scopes,
+      childSafe: decoded.child_safe,
+      tags: decoded.tags,
+      category: decoded.category,
+      description: decoded.description,
+      source: "community",
+      author: decoded.author.name,
+      preset: decoded.child_safe ? "child_safe" : "natural_portrait",
+      strengths: decoded.strengths,
+      adjustments: decoded.adjustments,
+    };
+  }
+  return parsePresetInput(trimmed);
+}
+
+/** Synchronous parser for PC1-, .pcpreset v2 JSON, and legacy v1 JSON. */
 export const parsePresetInput = (rawInput: string): PresetItem => {
   const trimmed = String(rawInput || "").trim();
-  if (!trimmed) throw new Error("请输入分享码（PC1-…）、分享链接或 JSON 配方。");
+  if (!trimmed) throw new Error("请输入分享码（PC2- / PC1-）、分享链接或 JSON 配方。");
 
   let token: string | null = null;
-  if (/^https?:\/\//i.test(trimmed)) {
+  if (/^(?:https?|portraitcraft):\/\//i.test(trimmed)) {
     try {
-      const qp = new URL(trimmed).searchParams.get("preset");
+      const url = new URL(trimmed);
+      const qp = url.searchParams.get("code") || url.searchParams.get("preset");
       if (qp && qp.startsWith("PC1-")) token = qp.trim();
     } catch {
       // fallthrough
@@ -263,54 +392,107 @@ export const parsePresetInput = (rawInput: string): PresetItem => {
     if (!data || data.v !== 1 || typeof data.p !== "string") {
       throw new Error("分享码格式无效或版本不受支持。");
     }
+    const strengths = (data.s && typeof data.s === "object" ? data.s : {}) as Record<string, number | boolean | string>;
+    const adjustments = data.a && typeof data.a === "object" ? (data.a as Record<string, unknown>) : undefined;
+    const inferred = inferKindAndScopes(strengths, adjustments);
     return {
       id: `decoded-${Date.now()}`,
       name: String(data.n || "分享预设").slice(0, 48),
+      kind: inferred.kind,
+      scopes: inferred.scopes,
+      childSafe: data.p === "child_safe",
       category: String(data.c || "商业精修").slice(0, 24),
       source: "community",
       author: "shared",
       preset: data.p,
-      strengths: (data.s && typeof data.s === "object" ? data.s : {}) as Record<string, number | boolean>,
-      adjustments: data.a && typeof data.a === "object" ? (data.a as Record<string, unknown>) : undefined,
+      strengths,
+      adjustments,
     };
   }
 
   const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) throw new Error("未识别到有效的 PC1- 分享码或 JSON 配方。");
+  if (!jsonMatch) throw new Error("未识别到有效的 PC2-/PC1- 分享码或 JSON 配方。");
   const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
+
+  // Native `.pcpreset` v2 JSON
+  if (parsed.schema === "portrait-craft.preset" && parsed.version === 2) {
+    const payload = (parsed.payload && typeof parsed.payload === "object" ? parsed.payload : {}) as Record<string, unknown>;
+    const kindRaw = String(parsed.kind || "scene");
+    const kind: PresetKindV2 =
+      kindRaw === "portrait" || kindRaw === "scene" || kindRaw === "combo" || kindRaw === "modifier"
+        ? kindRaw
+        : "scene";
+    const rawAuthor = (parsed.author && typeof parsed.author === "object" ? parsed.author : {}) as Record<string, unknown>;
+    return {
+      id: String(parsed.id || `pcpreset-${Date.now()}`),
+      name: String(parsed.name || "开放预设").slice(0, 60),
+      kind,
+      scopes: Array.isArray(parsed.scopes) ? parsed.scopes.map(String) : ["scene.tone_color"],
+      childSafe: Boolean(parsed.child_safe),
+      tags: Array.isArray(parsed.tags) ? parsed.tags.map(String) : [],
+      category: String(parsed.category || "社区分享").slice(0, 40),
+      description: String(parsed.description || ""),
+      source: "community",
+      author: String(rawAuthor.name || "local"),
+      preset: parsed.child_safe ? "child_safe" : "natural_portrait",
+      strengths: (payload.strengths && typeof payload.strengths === "object"
+        ? payload.strengths
+        : {}) as Record<string, number | boolean | string>,
+      adjustments:
+        payload.adjustments && typeof payload.adjustments === "object"
+          ? (payload.adjustments as Record<string, unknown>)
+          : undefined,
+    };
+  }
 
   if (parsed.kind === "portrait-craft.preset-library" && Array.isArray(parsed.presets) && parsed.presets.length > 0) {
     const first = parsed.presets[0] as Record<string, unknown>;
     const rec = (first.recipe || {}) as Record<string, unknown>;
+    const strengths = (rec.strength_overrides || rec.strengths || {}) as Record<string, number | boolean | string>;
+    const adjustments = rec.adjustments as Record<string, unknown> | undefined;
+    const inferred = inferKindAndScopes(strengths, adjustments);
     return {
       id: `json-${Date.now()}`,
       name: String(first.name || "导入预设").slice(0, 48),
+      kind: inferred.kind,
+      scopes: inferred.scopes,
       category: String(first.category || "商业精修").slice(0, 24),
       source: "community",
       author: "local",
       preset: String(rec.preset || "commercial_portrait"),
-      strengths: ((rec.strength_overrides || rec.strengths || {}) as Record<string, number | boolean>),
-      adjustments: rec.adjustments as Record<string, unknown> | undefined,
+      strengths,
+      adjustments,
     };
   }
 
-  const singleStrengths = (parsed.strength_overrides || parsed.strengths || null) as Record<string, number | boolean> | null;
+  const singleStrengths = (parsed.strength_overrides || parsed.strengths || null) as Record<
+    string,
+    number | boolean | string
+  > | null;
   if (typeof parsed.preset === "string" || singleStrengths) {
+    const strengths = singleStrengths || {};
+    const adjustments = parsed.adjustments as Record<string, unknown> | undefined;
+    const inferred = inferKindAndScopes(strengths, adjustments);
     return {
       id: `json-${Date.now()}`,
       name: String(parsed.name || parsed.display_name || "自定义配方").slice(0, 48),
+      kind: inferred.kind,
+      scopes: inferred.scopes,
       category: String(parsed.category || "商业精修").slice(0, 24),
       source: "community",
       author: "local",
       preset: String(parsed.preset || "commercial_portrait"),
-      strengths: singleStrengths || {},
-      adjustments: parsed.adjustments as Record<string, unknown> | undefined,
+      strengths,
+      adjustments,
     };
   }
-  throw new Error("JSON 缺少 preset 或 strengths 字段。");
+  throw new Error("JSON 缺少 preset / payload 或 strengths 字段。");
 };
 
-export const getTopStrengthEntries = (strengths: Record<string, number | boolean>, limit = 6): [string, number][] => {
+export const getTopStrengthEntries = (
+  strengths: Record<string, number | boolean | string>,
+  limit = 6,
+): [string, number][] => {
   const priority = [
     "preserve_texture",
     "skin_smoothing",

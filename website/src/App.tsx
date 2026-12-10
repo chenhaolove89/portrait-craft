@@ -79,8 +79,8 @@ export default function App() {
       <Navbar lang={lang} onToggleLang={handleToggleLang} stars={gh.stars} />
 
       <main id="main-content" tabIndex={-1}>
+        <PromoCinema lang={lang} gh={gh} onCopy={copyText} />
         <HeroDarkroom lang={lang} latestTag={gh.latestTag} onToast={showToast} />
-        <PromoCinema lang={lang} />
         <EngineShowcase lang={lang} />
         <EcosystemSection lang={lang} onCopy={copyText} />
         <PresetGallery
