@@ -45,7 +45,7 @@ import type {
 export { ExportSettings };
 
 type GradeTab = "tone" | "regions" | "lutMatch" | "brushFrame";
-type PresetTierFilter = "all" | "natural" | "studio" | "flagship" | "child";
+type PresetTierFilter = "all" | "flagship" | "studio" | "outdoor" | "film" | "natural" | "child";
 type AtelierStageKey = "preset" | "skin" | "detail" | "makeup" | "reshape" | "grade";
 
 const ATELIER_STAGES: ReadonlyArray<{ key: AtelierStageKey; label: string }> = [
@@ -91,14 +91,32 @@ const DEFAULT_DODGE_BURN_STATE: DodgeBurnEditorState = {
 };
 
 export function classifyPresetTier(preset: PresetConfig): { id: Exclude<PresetTierFilter, "all">; label: string } {
-  if (preset.name === "commercial_portrait") return { id: "flagship", label: "商业旗舰" };
+  if (preset.name === "commercial_portrait" || preset.name === "bridal_luminous") {
+    return { id: "flagship", label: "商业婚纱" };
+  }
   if (preset.name === "child_safe") return { id: "child", label: "护童" };
   if (
     preset.name === "studio_portrait" ||
+    preset.name === "korean_studio" ||
     preset.name === "cool_glow_portrait" ||
     preset.name === "vivid_portrait"
   ) {
-    return { id: "studio", label: "影棚质感" };
+    return { id: "studio", label: "影棚韩系" };
+  }
+  if (
+    preset.name === "japanese_airy" ||
+    preset.name === "forest_fresh" ||
+    preset.name === "backlit_warm"
+  ) {
+    return { id: "outdoor", label: "外景清新" };
+  }
+  if (
+    preset.name === "film_editorial" ||
+    preset.name === "vintage_hk" ||
+    preset.name === "night_neon_portrait" ||
+    preset.name === "monochrome_editorial"
+  ) {
+    return { id: "film", label: "胶片氛围" };
   }
   return { id: "natural", label: "真实自然" };
 }
@@ -116,6 +134,8 @@ export interface EditWorkbenchProps {
   historyIndex: number;
   onHistorySelect: (index: number) => void;
   presetLibraryControls: ReactNode;
+  presetStackControls?: ReactNode;
+  activeSlotSummary?: string;
   colorMatchControls: ReactNode;
   histogram?: number[];
   histogramRgb?: RgbHistogram256 | null;
@@ -192,6 +212,8 @@ export function EditWorkbench({
   historyIndex,
   onHistorySelect,
   presetLibraryControls,
+  presetStackControls,
+  activeSlotSummary,
   colorMatchControls,
   histogram,
   histogramRgb = null,
@@ -402,58 +424,122 @@ export function EditWorkbench({
         <details className="edit-details panel-section workbench-preset" data-stage-section="preset" open>
           <summary>
             <span className="summary-title-text">风格预设</span>
-            <small>{activePresetTitle}</small>
+            <small>{activeSlotSummary || activePresetTitle}</small>
           </summary>
-          <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
-            {([
-              ["all", "全部"],
-              ["natural", "真实自然"],
-              ["studio", "影棚质感"],
-              ["flagship", "商业旗舰"],
-              ["child", "护童"],
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={tierFilter === key}
-                onClick={() => setTierFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="preset-grid" role="group" aria-label="内置人像预设">
-            {filteredPresets.map((preset) => {
-              const tier = classifyPresetTier(preset);
-              const thumbUrl = presetThumbnails?.[preset.name];
-              const isCurrent = recipe.preset === preset.name;
-              const title = getPresetTitle(preset);
-              return (
-                <button
-                  type="button"
-                  key={preset.name}
-                  className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
-                  aria-pressed={isCurrent}
-                  title={`${title} · ${preset.description}`}
-                  onClick={() => onSelectPreset(preset.name)}
-                >
-                  <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
-                    {thumbUrl ? (
-                      <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
-                    ) : (
-                      <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
-                    )}
-                    <span className="preset-active-dot" aria-hidden="true" />
-                    <span className="preset-caption">
-                      <strong className="preset-name">{title}</strong>
-                      <span className="preset-tier-sub">{tier.label}</span>
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {presetLibraryControls}
+          {presetStackControls ? (
+            <>
+              {presetStackControls}
+              <details className="preset-classic-drawer">
+                <summary>经典全包预设 ({presets.length})</summary>
+                <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
+                  {([
+                    ["all", "全部"],
+                    ["flagship", "商业婚纱"],
+                    ["studio", "影棚韩系"],
+                    ["outdoor", "外景清新"],
+                    ["film", "胶片氛围"],
+                    ["natural", "真实自然"],
+                    ["child", "护童"],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      aria-pressed={tierFilter === key}
+                      onClick={() => setTierFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div className="preset-grid" role="group" aria-label="内置人像预设">
+                  {filteredPresets.map((preset) => {
+                    const tier = classifyPresetTier(preset);
+                    const thumbUrl = presetThumbnails?.[preset.name];
+                    const isCurrent = recipe.preset === preset.name;
+                    const title = getPresetTitle(preset);
+                    return (
+                      <button
+                        type="button"
+                        key={preset.name}
+                        className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
+                        aria-pressed={isCurrent}
+                        title={`${title} · ${preset.description}`}
+                        onClick={() => onSelectPreset(preset.name)}
+                      >
+                        <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
+                          {thumbUrl ? (
+                            <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
+                          ) : (
+                            <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
+                          )}
+                          <span className="preset-active-dot" aria-hidden="true" />
+                          <span className="preset-caption">
+                            <strong className="preset-name">{title}</strong>
+                            <span className="preset-tier-sub">{tier.label}</span>
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </details>
+            </>
+          ) : (
+            <>
+              <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
+                {([
+                  ["all", "全部"],
+                  ["flagship", "商业婚纱"],
+                  ["studio", "影棚韩系"],
+                  ["outdoor", "外景清新"],
+                  ["film", "胶片氛围"],
+                  ["natural", "真实自然"],
+                  ["child", "护童"],
+                ] as const).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    aria-pressed={tierFilter === key}
+                    onClick={() => setTierFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <div className="preset-grid" role="group" aria-label="内置人像预设">
+                {filteredPresets.map((preset) => {
+                  const tier = classifyPresetTier(preset);
+                  const thumbUrl = presetThumbnails?.[preset.name];
+                  const isCurrent = recipe.preset === preset.name;
+                  const title = getPresetTitle(preset);
+                  return (
+                    <button
+                      type="button"
+                      key={preset.name}
+                      className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
+                      aria-pressed={isCurrent}
+                      title={`${title} · ${preset.description}`}
+                      onClick={() => onSelectPreset(preset.name)}
+                    >
+                      <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
+                        {thumbUrl ? (
+                          <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
+                        ) : (
+                          <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
+                        )}
+                        <span className="preset-active-dot" aria-hidden="true" />
+                        <span className="preset-caption">
+                          <strong className="preset-name">{title}</strong>
+                          <span className="preset-tier-sub">{tier.label}</span>
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {presetLibraryControls}
+            </>
+          )}
         </details>
 
         {/* Stage 1 人像精修、美妆与五官体态塑形面板 */}

@@ -464,6 +464,7 @@ class JobManager:
     def _plan_outputs(
         self,
         entries: list[tuple[Path, PresetConfig, str]],
+        source_keys: frozenset[str],
     ) -> tuple[list[tuple[Path, str]], set[str]]:
         """Choose free artifact names before the task can yield to another submission."""
         planned: list[tuple[Path, str]] = []
@@ -486,7 +487,10 @@ class JobManager:
                     ))
                 if preset.create_psd:
                     targets.append(directory / "psd" / f"{candidate}.psd")
-                resolved = [self.path_guard.validate_write_path(path) for path in targets]
+                resolved = [
+                    self.path_guard.assert_target_not_source(path, (), resolved_source_keys=source_keys)
+                    for path in targets
+                ]
                 keys = {str(path).casefold() for path in resolved}
                 if (
                     len(keys) == len(targets)
@@ -526,7 +530,11 @@ class JobManager:
             item = delivery[index] if delivery is not None else None
             item_preset = item.preset if item is not None else preset
             tpl = item_preset.filename_template
-            offset = input_seq_offsets[index] if input_seq_offsets is not None else index
+            offset = (
+                input_seq_offsets[index]
+                if input_seq_offsets is not None and index < len(input_seq_offsets)
+                else index
+            )
             if item is not None and item.request.seq_offset is not None:
                 offset = item.request.seq_offset
             directory = output_dir
@@ -541,7 +549,8 @@ class JobManager:
                         preset_name=item_preset.name, rating=item.request.rating if item else 0,
                     )
             entries.append((directory, item_preset, stem))
-        planned, reserved = self._plan_outputs(entries)
+        source_keys = self.path_guard.resolve_source_keys(image_paths)
+        planned, reserved = self._plan_outputs(entries, source_keys)
 
         job_id = uuid4().hex[:12]
         now = datetime.now(UTC)
@@ -570,7 +579,7 @@ class JobManager:
             try:
                 if delivery is not None:
                     await self._execute_delivery_job(
-                        job_id, delivery, output_dir, request.compute_mode, planned,
+                        job_id, delivery, output_dir, request.compute_mode, planned, source_keys,
                         session_tone_consistency=session_tone_consistency,
                         session_tone_strength=session_tone_strength,
                         session_exposure_wb_sync=session_exposure_wb_sync,
@@ -581,7 +590,7 @@ class JobManager:
                 else:
                     await self._execute_job(
                         job_id, image_paths, output_dir, preset, request.compute_mode,
-                        color_match, planned,
+                        color_match, planned, source_keys,
                         session_tone_consistency=session_tone_consistency,
                         session_tone_strength=session_tone_strength,
                         session_exposure_wb_sync=session_exposure_wb_sync,
@@ -871,6 +880,7 @@ class JobManager:
         output_dir: Path,
         compute_mode,
         planned: list[tuple[Path, str]],
+        source_keys: frozenset[str],
         *,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
@@ -974,6 +984,7 @@ class JobManager:
                         color_match=color_match,
                         session_tone_targets=session_targets.get(str(item.source_path)),
                         output_stem_override=resolved_stem,
+                        protected_source_keys=source_keys,
                     )
                     if await file_fingerprint(item.source_path) != (size, original_digest):
                         raise ValueError("Source changed during delivery; its outputs are not certified.")
@@ -1037,6 +1048,7 @@ class JobManager:
         compute_mode,
         color_match: PreparedColorMatch | None,
         planned: list[tuple[Path, str]],
+        source_keys: frozenset[str],
         *,
         session_tone_consistency: bool = False,
         session_tone_strength: float = 0.65,
@@ -1108,6 +1120,7 @@ class JobManager:
                         color_match=color_match,
                         session_tone_targets=session_targets.get(str(img_path)),
                         output_stem_override=resolved_stem,
+                        protected_source_keys=source_keys,
                     )
                     result.planned_output_stem = resolved_stem
                     job.results[idx] = result

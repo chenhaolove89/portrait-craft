@@ -7,13 +7,24 @@ import contextlib
 import json
 import mimetypes
 import os
+import re
 import secrets
 from base64 import b64encode
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from PIL import Image
@@ -27,6 +38,11 @@ from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
+from portrait_craft.core.community import (
+    build_community_publish_bundle,
+    build_deep_link_url,
+    encode_pc2_share_code,
+)
 from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.exif_meta import compute_rgb_histogram_256, extract_photo_exif_summary
 from portrait_craft.core.id_photo import (
@@ -61,6 +77,19 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.pipeline import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.precision import WorkingImage, extract_source_exif, save_working_image
+from portrait_craft.core.preset_library import MAX_PACK_ZIP_BYTES
+from portrait_craft.core.preset_v2 import (
+    LegacyMigrationRequest,
+    PresetKind,
+    PresetLutBundle,
+    PresetOrigin,
+    PresetPackExportRequest,
+    PresetPayload,
+    PresetV2CreateRequest,
+    PresetV2ThumbnailsRequest,
+    PresetV2UpdateRequest,
+    resolve_preset_v2_to_config,
+)
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.project_models import (
     ProjectRestoreResult,
@@ -97,6 +126,21 @@ from portrait_craft.culling.ai_cull import (
     CullingDecisionSnapshot,
     CullStrategy,
     PhotoCullAnalysis,
+)
+from portrait_craft.importers import (
+    MAX_BATCH_FILES,
+    SUPPORTED_EXTENSIONS,
+    ImporterRegistry,
+)
+from portrait_craft.migration import (
+    PairInferMode,
+    SoftwareProfile,
+    decompose_lut_to_whitebox,
+    extract_lut_from_hald_image,
+    generate_hald_clut_png,
+    infer_presets_from_image_pair,
+    load_param_map,
+    parse_commercial_panel,
 )
 from portrait_craft.retouch.autopilot import AutoPilotResult
 from portrait_craft.retouch.foundation_models import (
@@ -174,6 +218,7 @@ class AccelerationConfigRequest(BaseModel):
     slot_overrides: dict[CapabilitySlot, str | None] | None = None
     clear_slot_overrides: bool = False
     download_mirror: DownloadMirrorMode | None = None
+    commercial_only: bool | None = None
 
 
 class ModelDownloadRequest(BaseModel):
@@ -187,6 +232,7 @@ class InstallRecommendedPackRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tier: HardwareTier | None = None
+    commercial_only: bool | None = None
 
 
 class UnloadModelRequest(BaseModel):
@@ -237,6 +283,38 @@ class IdPhotoExportSheetRequest(EditRecipe):
     color_match: ColorMatchSettings | None = None
 
 
+class ShareCodeEncodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preset_id: str | None = Field(default=None, max_length=96)
+    preset: PresetV2CreateRequest | None = None
+
+
+class CommunityInstallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str | None = Field(default=None, max_length=65_536)
+    url: str | None = Field(default=None, max_length=1024)
+    deep_link: str | None = Field(default=None, max_length=65_536)
+    expected_sha256: str | None = Field(default=None, max_length=64)
+
+
+class CommunityFeedSubscribeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=8, max_length=1024)
+    name: str | None = Field(default=None, max_length=80)
+
+
+class LutDecomposeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    asset_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    name: str | None = Field(default=None, max_length=60)
+    keep_residual_lut: bool = True
+    save: bool = True
+
+
 class SocialCardExportRequest(ExportRecipe):
     """Preview or export a Master EXIF Art Frame or Before/After social promo card."""
 
@@ -261,6 +339,26 @@ def _encoded_mask(image: Image.Image | None) -> str | None:
     return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
+_TRUSTED_WS_EXACT_ORIGINS: frozenset[str] = frozenset({
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+})
+_TRUSTED_WS_LOOPBACK_ORIGIN_RE = re.compile(
+    r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$",
+    re.IGNORECASE,
+)
+
+
+def _is_trusted_ws_origin(origin: str) -> bool:
+    candidate = origin.strip()
+    if not candidate:
+        return False
+    if candidate.lower() in _TRUSTED_WS_EXACT_ORIGINS:
+        return True
+    return bool(_TRUSTED_WS_LOOPBACK_ORIGIN_RE.fullmatch(candidate))
+
+
 def create_app(
     container: AppContainer | None = None,
     *,
@@ -279,10 +377,7 @@ def create_app(
     default_web_dist = Path(__file__).resolve().parents[4] / "apps" / "desktop" / "dist"
     frontend = Path(web_dist or os.getenv("PORTRAIT_CRAFT_WEB_DIST", default_web_dist)).resolve()
 
-    def authorize_review_admin(request: Request | WebSocket) -> None:
-        host = request.client.host if request.client else ""
-        if is_loopback_host(host) and not admin_required:
-            return
+    def _has_valid_admin_token(request: Request | WebSocket) -> bool:
         supplied = request.headers.get("X-Review-Admin-Token", "").strip()
         if not supplied:
             auth_header = request.headers.get("Authorization", "").strip()
@@ -290,7 +385,13 @@ def create_app(
                 supplied = auth_header[7:].strip()
         if not supplied and isinstance(request, WebSocket):
             supplied = request.query_params.get("admin_token", "").strip()
-        if not admin_token or not secrets.compare_digest(supplied, admin_token):
+        return bool(admin_token and supplied and secrets.compare_digest(supplied, admin_token))
+
+    def authorize_review_admin(request: Request | WebSocket) -> None:
+        host = request.client.host if request.client else ""
+        if is_loopback_host(host) and not admin_required:
+            return
+        if not _has_valid_admin_token(request):
             detail = (
                 "Photographer administration requires X-Review-Admin-Token."
                 if admin_required else
@@ -299,6 +400,16 @@ def create_app(
             raise HTTPException(status_code=403, detail=detail)
 
     async def authorize_review_websocket(websocket: WebSocket) -> bool:
+        origin = websocket.headers.get("Origin")
+        # Browser cross-site WebSocket hijacking defense: untrusted Origin headers
+        # are never allowed to ride loopback trust without an explicit valid admin token.
+        if (
+            origin is not None
+            and not _is_trusted_ws_origin(origin)
+            and not _has_valid_admin_token(websocket)
+        ):
+            await websocket.close(code=1008)
+            return False
         try:
             authorize_review_admin(websocket)
         except HTTPException:
@@ -541,6 +652,7 @@ def create_app(
                 slot_overrides=payload.slot_overrides,
                 clear_slot_overrides=payload.clear_slot_overrides,
                 download_mirror=payload.download_mirror,
+                commercial_only=payload.commercial_only,
             )
             deps.pipeline.clear_preview_cache()
             return deps.local_compute.model_manager.acceleration_status()
@@ -619,6 +731,7 @@ def create_app(
         try:
             tasks = deps.local_compute.model_manager.install_recommended_pack(
                 payload.tier if payload else None,
+                commercial_only=payload.commercial_only if payload else None,
             )
             return {"tasks": [item.model_dump(mode="json") for item in tasks]}
         except ModelSecurityError as exc:
@@ -675,6 +788,571 @@ def create_app(
     @api.get("/presets")
     async def get_presets() -> dict[str, Any]:
         return await deps.tools.list_presets()
+
+    @api.get("/presets/v2")
+    @api.get("/api/presets/v2")
+    async def list_presets_v2(
+        kind: Annotated[PresetKind | None, Query()] = None,
+        category: Annotated[str | None, Query()] = None,
+        source: Annotated[str | None, Query()] = None,
+        tag: Annotated[str | None, Query()] = None,
+        include_builtin: Annotated[bool, Query()] = True,
+    ) -> dict[str, Any]:
+        items = deps.preset_library.list(
+            kind=kind,
+            category=category,
+            source=source,
+            tag=tag,
+            include_builtin=include_builtin,
+        )
+        return {
+            "count": len(items),
+            "library_root": str(deps.preset_library.root),
+            "presets": [item.dump_public() for item in items],
+        }
+
+    @api.post("/presets/v2", status_code=201)
+    @api.post("/api/presets/v2", status_code=201)
+    async def create_preset_v2(payload: PresetV2CreateRequest) -> dict[str, Any]:
+        try:
+            created = deps.preset_library.create(payload)
+            return created.dump_public()
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/rescan")
+    @api.post("/api/presets/v2/rescan")
+    async def rescan_presets_v2() -> dict[str, Any]:
+        deps.preset_library.rescan()
+        items = deps.preset_library.list()
+        return {
+            "count": len(items),
+            "library_root": str(deps.preset_library.root),
+            "presets": [item.dump_public() for item in items],
+        }
+
+    @api.post("/presets/v2/migrate-legacy")
+    @api.post("/api/presets/v2/migrate-legacy")
+    async def migrate_legacy_presets_v2(payload: LegacyMigrationRequest) -> dict[str, Any]:
+        return deps.preset_library.migrate_legacy_entries(payload.entries)
+
+    @api.post("/presets/v2/export-pack")
+    @api.post("/api/presets/v2/export-pack")
+    async def export_preset_pack_v2(payload: PresetPackExportRequest) -> Response:
+        try:
+            archive = deps.preset_library.export_pack_zip(
+                payload.preset_ids,
+                pack_name=payload.pack_name,
+            )
+            safe_name = "".join(
+                ch if ch.isalnum() or ch in ("-", "_") else "_"
+                for ch in payload.pack_name
+            ).strip("_") or "portrait-craft-pack"
+            return Response(
+                content=archive,
+                media_type="application/zip",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{safe_name}.pcpack.zip"'
+                },
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/import-pack")
+    @api.post("/api/presets/v2/import-pack")
+    async def import_preset_pack_v2(request: Request) -> dict[str, Any]:
+        raw_body = await request.body()
+        if not raw_body:
+            raise HTTPException(status_code=422, detail="Preset pack archive body is empty.")
+        if len(raw_body) > MAX_PACK_ZIP_BYTES:
+            raise HTTPException(status_code=413, detail="Preset pack exceeds the 32 MB limit.")
+        try:
+            return deps.preset_library.import_pack_zip(raw_body)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/presets/v2/import/formats")
+    @api.get("/api/presets/v2/import/formats")
+    async def list_supported_import_formats() -> dict[str, Any]:
+        return {
+            "extensions": list(SUPPORTED_EXTENSIONS),
+            "max_batch_files": MAX_BATCH_FILES,
+            "ecosystems": [
+                {"id": "lightroom", "label": "Lightroom / ACR", "extensions": [".xmp", ".lrtemplate", ".dng"]},
+                {"id": "photoshop", "label": "Photoshop", "extensions": [".acv", ".amp", ".cube", ".3dl"]},
+                {"id": "davinci", "label": "DaVinci Resolve", "extensions": [".cube", ".3dl", ".look", ".drx"]},
+                {"id": "capture_one", "label": "Capture One", "extensions": [".costyle", ".copreset"]},
+                {"id": "portrait_craft", "label": "Portrait Craft", "extensions": [".pcpreset", ".json", ".zip"]},
+            ],
+        }
+
+    @api.post("/presets/v2/import")
+    @api.post("/api/presets/v2/import")
+    async def import_commercial_presets_v2(
+        files: Annotated[list[UploadFile], File(...)],
+    ) -> dict[str, Any]:
+        if not files:
+            raise HTTPException(status_code=422, detail="请至少选择一个待导入的预设文件。")
+        if len(files) > MAX_BATCH_FILES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"单次批量导入最多支持 {MAX_BATCH_FILES} 个文件，请分批拖入。",
+            )
+        max_total_bytes = 96_000_000
+        chunk_size = 262_144
+        total_read = 0
+        items: list[tuple[str, bytes]] = []
+        for upload in files:
+            chunks: list[bytes] = []
+            try:
+                while True:
+                    chunk = await upload.read(chunk_size)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if total_read > max_total_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="单次批量上传总大小超出 96 MB 限制，请分批导入。",
+                        )
+                    chunks.append(chunk)
+            finally:
+                await upload.close()
+            items.append((upload.filename or "unnamed", b"".join(chunks)))
+
+        registry = ImporterRegistry(deps.preset_library, deps.lut_library)
+        try:
+            result = await asyncio.to_thread(registry.import_batch, items)
+            return result.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/share-code/encode")
+    @api.post("/api/presets/v2/share-code/encode")
+    async def encode_preset_share_code_v2(payload: ShareCodeEncodeRequest) -> dict[str, Any]:
+        try:
+            if payload.preset_id:
+                preset = deps.preset_library.get(payload.preset_id)
+                return build_community_publish_bundle(preset)
+            if payload.preset is not None:
+                code = encode_pc2_share_code(payload.preset)
+                return {
+                    "preset_id": None,
+                    "preset_name": payload.preset.name,
+                    "kind": payload.preset.kind,
+                    "scopes": list(payload.preset.scopes),
+                    "share_code": code,
+                    "code_length": len(code),
+                    "deep_link": build_deep_link_url(code),
+                    "sanitized": True,
+                }
+            raise ValueError("请提供 preset_id 或 preset 对象。")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/share-code/decode")
+    @api.post("/api/presets/v2/share-code/decode")
+    async def decode_preset_share_code_v2(payload: CommunityInstallRequest) -> dict[str, Any]:
+        try:
+            preview = await deps.community_presets.preview_install(
+                code=payload.code,
+                url=payload.url,
+                deep_link=payload.deep_link,
+                expected_sha256=payload.expected_sha256,
+            )
+            return preview.model_dump(mode="json")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"拉取远程预设失败：{exc}") from exc
+
+    @api.post("/presets/v2/community/install", status_code=201)
+    @api.post("/api/presets/v2/community/install", status_code=201)
+    async def install_community_preset_v2(payload: CommunityInstallRequest) -> dict[str, Any]:
+        try:
+            return await deps.community_presets.confirm_install(
+                code=payload.code,
+                url=payload.url,
+                deep_link=payload.deep_link,
+                expected_sha256=payload.expected_sha256,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"安装远程预设失败：{exc}") from exc
+
+    @api.get("/presets/v2/community/catalog")
+    @api.get("/api/presets/v2/community/catalog")
+    async def get_community_preset_catalog(
+        refresh: Annotated[bool, Query()] = False,
+    ) -> dict[str, Any]:
+        return await deps.community_presets.get_catalog(refresh=refresh)
+
+    @api.get("/presets/v2/community/feeds")
+    @api.get("/api/presets/v2/community/feeds")
+    async def list_community_feeds() -> dict[str, Any]:
+        feeds = deps.community_presets.list_feeds()
+        return {"count": len(feeds), "feeds": [f.model_dump(mode="json") for f in feeds]}
+
+    @api.post("/presets/v2/community/feeds", status_code=201)
+    @api.post("/api/presets/v2/community/feeds", status_code=201)
+    async def subscribe_community_feed(payload: CommunityFeedSubscribeRequest) -> dict[str, Any]:
+        try:
+            return await deps.community_presets.add_feed(payload.url, name=payload.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"无法订阅该预设源：{exc}") from exc
+
+    @api.delete("/presets/v2/community/feeds/{feed_id}")
+    @api.delete("/api/presets/v2/community/feeds/{feed_id}")
+    async def unsubscribe_community_feed(feed_id: str) -> dict[str, Any]:
+        try:
+            deleted = deps.community_presets.remove_feed(feed_id)
+            if not deleted:
+                raise HTTPException(status_code=404, detail="未找到对应的订阅源。")
+            return {"deleted": True, "id": feed_id}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    async def _read_upload_bounded(upload: UploadFile, max_bytes: int, label: str) -> bytes:
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            while True:
+                chunk = await upload.read(262_144)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"{label}超出 {max_bytes // 1_000_000} MB 安全大小限制。",
+                    )
+                chunks.append(chunk)
+        finally:
+            await upload.close()
+        return b"".join(chunks)
+
+    @api.get("/presets/v2/migration/hald-clut")
+    @api.get("/api/presets/v2/migration/hald-clut")
+    async def download_hald_clut_card(
+        level: Annotated[int, Query(ge=6, le=8)] = 6,
+        markers: Annotated[bool, Query()] = True,
+    ) -> Response:
+        if level not in (6, 8):
+            raise HTTPException(status_code=422, detail="Hald CLUT level 仅支持 6（216×216）或 8（512×512）。")
+        png_bytes = await asyncio.to_thread(
+            generate_hald_clut_png,
+            level=level,  # type: ignore[arg-type]
+            with_markers=markers,
+        )
+        filename = f"portrait-craft-hald-clut-L{level}.png"
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @api.post("/presets/v2/migration/hald-clut/extract")
+    @api.post("/api/presets/v2/migration/hald-clut/extract")
+    async def extract_hald_clut_preset(
+        file: Annotated[UploadFile, File(...)],
+        name: Annotated[str, Form()] = "色卡克隆调色",
+        target_size: Annotated[int, Form()] = 33,
+        decompose_whitebox: Annotated[bool, Form()] = True,
+        keep_residual_lut: Annotated[bool, Form()] = True,
+        save: Annotated[bool, Form()] = True,
+    ) -> dict[str, Any]:
+        raw_bytes = await _read_upload_bounded(file, 32_000_000, "色卡图片")
+        clean_name = name.strip()[:60] or "色卡克隆调色"
+        try:
+            extracted = await asyncio.to_thread(
+                extract_lut_from_hald_image,
+                raw_bytes,
+                target_size=target_size,
+                title=clean_name,
+            )
+            decomposed = (
+                await asyncio.to_thread(decompose_lut_to_whitebox, extracted.lut)
+                if decompose_whitebox
+                else None
+            )
+
+            lut_asset_id: str | None = None
+            scopes = list(decomposed.scopes) if decomposed else ["scene.lut"]
+            adjustments: dict[str, Any] = dict(decomposed.adjustments) if decomposed else {}
+            lut_bundle: PresetLutBundle | None = None
+
+            if not decompose_whitebox:
+                asset = deps.lut_library.import_cube(extracted.cube_text, name=clean_name)
+                lut_asset_id = asset.id
+                adjustments["lut"] = {"asset_id": asset.id, "strength": 1.0}
+                lut_bundle = PresetLutBundle(asset_id=asset.id, name=asset.name, strength=1.0)
+            elif keep_residual_lut and decomposed is not None:
+                res_asset = deps.lut_library.import_cube(
+                    decomposed.residual_cube_text,
+                    name=f"{clean_name} 残差",
+                )
+                lut_asset_id = res_asset.id
+                if "scene.lut" not in scopes:
+                    scopes.append("scene.lut")
+                adjustments["lut"] = {"asset_id": res_asset.id, "strength": 1.0}
+                lut_bundle = PresetLutBundle(asset_id=res_asset.id, name=res_asset.name, strength=1.0)
+
+            fidelity_note = (
+                f"Hald CLUT L{extracted.detected_level} 白盒拆解"
+                f"（组合 ΔE2000={decomposed.combined_delta_e:.2f} / 白盒 ΔE2000={decomposed.whitebox_delta_e:.2f}）"
+                if decomposed
+                else f"Hald CLUT L{extracted.detected_level} 1:1 克隆（{extracted.lut.size}³ 3D LUT）"
+            )
+            req = PresetV2CreateRequest(
+                kind="scene",
+                name=clean_name,
+                category="色卡克隆迁移",
+                tags=["色卡克隆", "像素蛋糕迁移", "白盒拆解" if decompose_whitebox else "3D LUT"],
+                description=fidelity_note + "，套用后右侧滑块可随时手工微调。",
+                origin=PresetOrigin(
+                    source="hald_clut",
+                    fidelity_note=fidelity_note[:200],
+                    source_filename=(file.filename or "hald.png")[:160],
+                ),
+                scopes=scopes,  # type: ignore[arg-type]
+                payload=PresetPayload(strengths={}, adjustments=adjustments, lut_bundle=lut_bundle),
+            )
+            saved_preset = deps.preset_library.create(req).dump_public() if save else None
+            return {
+                "saved": save,
+                "preset": saved_preset,
+                "draft_preset": req.model_dump(mode="json"),
+                "lut_asset_id": lut_asset_id,
+                "detected_level": extracted.detected_level,
+                "marker_detected": extracted.marker_detected,
+                "compression_noise": extracted.compression_noise,
+                "warnings": extracted.warnings,
+                "decomposition": (
+                    {
+                        "whitebox_delta_e": decomposed.whitebox_delta_e,
+                        "whitebox_r2": decomposed.whitebox_r2,
+                        "combined_delta_e": decomposed.combined_delta_e,
+                        "combined_r2": decomposed.combined_r2,
+                        "residual_energy": decomposed.residual_energy,
+                        "mapped_summary": decomposed.mapped_summary,
+                    }
+                    if decomposed
+                    else None
+                ),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/migration/decompose-lut")
+    @api.post("/api/presets/v2/migration/decompose-lut")
+    async def decompose_existing_lut_endpoint(payload: LutDecomposeRequest) -> dict[str, Any]:
+        try:
+            lut = deps.lut_library.get(payload.asset_id)
+            decomposed = await asyncio.to_thread(decompose_lut_to_whitebox, lut)
+            clean_name = (payload.name or "").strip()[:60] or f"{lut.title or 'LUT'} · 白盒拆解"
+            scopes = list(decomposed.scopes)
+            adjustments = dict(decomposed.adjustments)
+            lut_bundle: PresetLutBundle | None = None
+            residual_asset_id: str | None = None
+
+            if payload.keep_residual_lut:
+                res_asset = deps.lut_library.import_cube(
+                    decomposed.residual_cube_text,
+                    name=f"{clean_name} 残差",
+                )
+                residual_asset_id = res_asset.id
+                if "scene.lut" not in scopes:
+                    scopes.append("scene.lut")
+                adjustments["lut"] = {"asset_id": res_asset.id, "strength": 1.0}
+                lut_bundle = PresetLutBundle(asset_id=res_asset.id, name=res_asset.name, strength=1.0)
+
+            fidelity_note = (
+                f"3D LUT 白盒拆解：白盒 ΔE2000={decomposed.whitebox_delta_e:.2f} (R²={decomposed.whitebox_r2:.3f}) · "
+                f"白盒+轻残差 ΔE2000={decomposed.combined_delta_e:.2f} (R²={decomposed.combined_r2:.3f})"
+            )
+            req = PresetV2CreateRequest(
+                kind="scene",
+                name=clean_name,
+                category="LUT 白盒拆解",
+                tags=["白盒拆解", "可微调LUT", "场景色彩"],
+                description=fidelity_note,
+                origin=PresetOrigin(source="davinci_lut", fidelity_note=fidelity_note[:200]),
+                scopes=scopes,  # type: ignore[arg-type]
+                payload=PresetPayload(strengths={}, adjustments=adjustments, lut_bundle=lut_bundle),
+            )
+            saved_preset = deps.preset_library.create(req).dump_public() if payload.save else None
+            return {
+                "saved": payload.save,
+                "preset": saved_preset,
+                "draft_preset": req.model_dump(mode="json"),
+                "residual_lut_asset_id": residual_asset_id,
+                "decomposition": {
+                    "whitebox_delta_e": decomposed.whitebox_delta_e,
+                    "whitebox_r2": decomposed.whitebox_r2,
+                    "combined_delta_e": decomposed.combined_delta_e,
+                    "combined_r2": decomposed.combined_r2,
+                    "residual_energy": decomposed.residual_energy,
+                    "mapped_summary": decomposed.mapped_summary,
+                },
+            }
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/migration/pair-infer")
+    @api.post("/api/presets/v2/migration/pair-infer")
+    async def pair_infer_presets_endpoint(
+        before: Annotated[UploadFile, File(...)],
+        after: Annotated[UploadFile, File(...)],
+        mode: Annotated[PairInferMode, Form()] = "both",
+        child_safe: Annotated[bool, Form()] = False,
+        name_prefix: Annotated[str, Form()] = "像素蛋糕反推",
+        save: Annotated[bool, Form()] = False,
+    ) -> dict[str, Any]:
+        before_bytes = await _read_upload_bounded(before, 32_000_000, "原图")
+        after_bytes = await _read_upload_bounded(after, 32_000_000, "成片")
+        try:
+            result = await asyncio.to_thread(
+                infer_presets_from_image_pair,
+                before_bytes,
+                after_bytes,
+                face_analyzer=deps.local_compute.engine.face_analyzer,
+                mode=mode,
+                child_safe=child_safe,
+                name_prefix=name_prefix.strip() or "像素蛋糕反推",
+            )
+            saved_portrait = (
+                deps.preset_library.create(result.portrait_request).dump_public()
+                if (save and result.portrait_request is not None)
+                else None
+            )
+            saved_scene = (
+                deps.preset_library.create(result.scene_request).dump_public()
+                if (save and result.scene_request is not None)
+                else None
+            )
+            return {
+                "saved": save,
+                "face_detected_before": result.face_detected_before,
+                "face_detected_after": result.face_detected_after,
+                "portrait_preset": saved_portrait,
+                "scene_preset": saved_scene,
+                "portrait_draft": result.portrait_request.model_dump(mode="json") if result.portrait_request else None,
+                "scene_draft": result.scene_request.model_dump(mode="json") if result.scene_request else None,
+                "metrics": result.metrics,
+                "warnings": result.warnings,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/presets/v2/migration/panel-parse")
+    @api.post("/api/presets/v2/migration/panel-parse")
+    async def parse_commercial_panel_endpoint(
+        screenshot: Annotated[UploadFile | None, File()] = None,
+        recipe_text: Annotated[str, Form()] = "",
+        software: Annotated[SoftwareProfile, Form()] = "pixcake",
+        child_safe: Annotated[bool, Form()] = False,
+        preset_name: Annotated[str, Form()] = "像素蛋糕参数迁移",
+        save: Annotated[bool, Form()] = False,
+    ) -> dict[str, Any]:
+        img_bytes = (
+            await _read_upload_bounded(screenshot, 20_000_000, "参数面板截图")
+            if screenshot is not None
+            else None
+        )
+        try:
+            parsed = await asyncio.to_thread(
+                parse_commercial_panel,
+                screenshot_bytes=img_bytes,
+                recipe_text=recipe_text,
+                software=software,
+                child_safe=child_safe,
+                preset_name=preset_name,
+            )
+            saved_preset = (
+                deps.preset_library.create(parsed.draft_preset).dump_public()
+                if (save and parsed.draft_preset is not None)
+                else None
+            )
+            return {
+                **parsed.model_dump(mode="json"),
+                "saved": save,
+                "preset": saved_preset,
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/presets/v2/migration/param-map")
+    @api.get("/api/presets/v2/migration/param-map")
+    async def get_commercial_param_map() -> dict[str, Any]:
+        return load_param_map()
+
+    @api.post("/presets/v2/thumbnails")
+    @api.post("/api/presets/v2/thumbnails")
+    async def preset_thumbnails_v2(payload: PresetV2ThumbnailsRequest) -> dict[str, Any]:
+        try:
+            lookup = deps.preset_library.all_by_id()
+            configs = []
+            cache_tokens: list[str] = []
+            for pid in payload.preset_ids:
+                item = lookup.get(pid)
+                if item is None:
+                    raise FileNotFoundError(f"Preset '{pid}' not found.")
+                configs.append(resolve_preset_v2_to_config(item, preset_lookup=lookup))
+                cache_tokens.append(f"{item.id}@{item.updated_at}")
+            source, thumbnails = await deps.pipeline.render_preset_configs_thumbnails(
+                payload.input_path,
+                configs,
+                max_edge=payload.max_edge,
+                cache_tokens=tuple(cache_tokens),
+            )
+            return {"input_path": str(source), "thumbnails": thumbnails}
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/presets/v2/{preset_id:path}")
+    @api.get("/api/presets/v2/{preset_id:path}")
+    async def get_preset_v2(preset_id: str) -> dict[str, Any]:
+        try:
+            return deps.preset_library.get(preset_id).dump_public()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @api.put("/presets/v2/{preset_id:path}")
+    @api.put("/api/presets/v2/{preset_id:path}")
+    async def update_preset_v2(
+        preset_id: str,
+        payload: PresetV2UpdateRequest,
+    ) -> dict[str, Any]:
+        try:
+            return deps.preset_library.update(preset_id, payload).dump_public()
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.delete("/presets/v2/{preset_id:path}")
+    @api.delete("/api/presets/v2/{preset_id:path}")
+    async def delete_preset_v2(preset_id: str) -> dict[str, Any]:
+        try:
+            deleted = deps.preset_library.delete(preset_id)
+            if not deleted:
+                raise HTTPException(status_code=404, detail=f"Preset '{preset_id}' not found.")
+            return {"deleted": True, "id": preset_id}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.post("/presets/thumbnails")
     @api.post("/api/presets/thumbnails")
@@ -1000,18 +1678,31 @@ def create_app(
                 before_after_layout=payload.before_after_layout,
             )
             deps.pipeline.validate_export_preset(preset)
-            preview = await deps.pipeline.render_preview_details(
-                payload.input_path,
-                preset,
-                color_match_settings=payload.color_match,
-            )
             source = deps.path_guard.validate_readable_path(
                 payload.input_path, must_exist=True, expect_dir=False,
             )
             exif_summary = await asyncio.to_thread(extract_photo_exif_summary, source)
-            after_working = WorkingImage.from_image(preview.after)
-            if payload.mode == "before_after":
+            disk_export = bool(
+                not payload.preview_only and payload.output_dir and payload.output_dir.strip()
+            )
+            if disk_export:
+                # Disk export uses the full-resolution float32 pipeline so 16-bit PNG/TIFF
+                # retains true >8-bit tonal precision instead of upscaling the 1440px 8-bit preview.
+                before_working, after_working = await deps.pipeline.render_full_precision_pair(
+                    payload.input_path,
+                    preset,
+                    color_match_settings=payload.color_match,
+                )
+            else:
+                preview = await deps.pipeline.render_preview_details(
+                    payload.input_path,
+                    preset,
+                    color_match_settings=payload.color_match,
+                )
                 before_working = WorkingImage.from_image(preview.before)
+                after_working = WorkingImage.from_image(preview.after)
+
+            if payload.mode == "before_after":
                 card_working = await asyncio.to_thread(
                     build_before_after_promo,
                     before_working,
@@ -1036,7 +1727,7 @@ def create_app(
 
             output_path_str: str | None = None
             has_icc = True
-            if not payload.preview_only and payload.output_dir and payload.output_dir.strip():
+            if disk_export and payload.output_dir:
                 _, dst_dir = deps.path_guard.ensure_non_destructive_file(
                     payload.input_path, payload.output_dir,
                 )
@@ -1422,6 +2113,7 @@ def create_app(
         try:
             while True:
                 raw_text = await websocket.receive_text()
+                parsed: Any = None
                 try:
                     parsed = json.loads(raw_text)
                     if isinstance(parsed, dict):
@@ -1433,6 +2125,7 @@ def create_app(
                         history = None
                         session_id = None
                 except json.JSONDecodeError:
+                    parsed = None
                     message = raw_text
                     history = None
                     session_id = None

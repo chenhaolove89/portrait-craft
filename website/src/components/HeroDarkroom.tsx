@@ -258,7 +258,9 @@ export function HeroDarkroom({ lang, latestTag, onToast }: HeroDarkroomProps) {
 
                 <span className="compare-badge compare-badge--before">{t.compareRaw}</span>
                 <span className="compare-badge compare-badge--after">
-                  {lang === "en" ? activeMood.labelEn : activeMood.labelZh}
+                  {lang === "en"
+                    ? `${activeMood.labelEn} · Web Demo`
+                    : `${activeMood.labelZh} · 交互演示`}
                 </span>
 
                 <div className="compare-divider" style={{ left: `${split.toFixed(1)}%` }} aria-hidden="true">
@@ -369,18 +371,30 @@ export function HeroDarkroom({ lang, latestTag, onToast }: HeroDarkroomProps) {
               </div>
 
               <div className="inspector-block inspector-telemetry">
+                <div className="inspector-head">
+                  <span className="inspector-title">
+                    {lang === "en" ? "Interactive Demo Preview" : "网页交互演示示意"}
+                  </span>
+                </div>
                 <div className="telemetry-row">
-                  <span translate="no">CIE LAB ITA°</span>
+                  <span translate="no">
+                    {lang === "en" ? "Simulated ITA°" : "模拟 CIE LAB ITA°"}
+                  </span>
                   <strong>{liveIta}°</strong>
                 </div>
                 <div className="telemetry-row">
-                  <span>{t.telPores}</span>
+                  <span>{lang === "en" ? `Simulated ${t.telPores}` : `模拟${t.telPores}`}</span>
                   <strong>{livePores}%</strong>
                 </div>
                 <div className="telemetry-row">
                   <span>{t.telEye}</span>
                   <strong>{lang === "en" ? activeScene.catchlightEn : activeScene.catchlightZh}</strong>
                 </div>
+                <p className="telemetry-demo-note" style={{ margin: "6px 0 0", fontSize: "11px", opacity: 0.72, lineHeight: 1.45 }}>
+                  {lang === "en"
+                    ? "Browser-side CSS demo for quick preview; download the desktop app for true 16-bit local AI retouching and measured CIE LAB metrics."
+                    : "注：本区为浏览器端 CSS 实时交互演示与滑块模拟读数；真实 16-bit 本地精修对比与实测指标请使用桌面客户端体验。"}
+                </p>
               </div>
             </aside>
           </div>

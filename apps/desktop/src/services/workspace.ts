@@ -1,4 +1,4 @@
-import type { ComputeMode, WorkbenchRecipe } from "../types/api";
+import type { ActivePresetSlot, ComputeMode, PresetScope, PresetStackState, WorkbenchRecipe } from "../types/api";
 import type { ImportScope } from "./delivery";
 import { normalizeRecipe } from "./recipes";
 import { parseRecipeSyncBatch } from "./recipeSync";
@@ -15,6 +15,7 @@ export interface EditHistoryEntry {
   label: string;
   created_at: string;
   recipe: WorkbenchRecipe;
+  preset_stack?: PresetStackState;
 }
 
 export interface ImageEditHistory {
@@ -61,6 +62,65 @@ function isRecipe(value: unknown): value is WorkbenchRecipe {
     (value.export_max_edge === null || typeof value.export_max_edge === "number");
 }
 
+function sanitizePresetSlot(raw: unknown, expectedKind: "portrait" | "scene"): ActivePresetSlot | null {
+  if (!isRecord(raw)) return null;
+  if (
+    typeof raw.presetId !== "string" || !raw.presetId.trim() ||
+    typeof raw.name !== "string" || !raw.name.trim() ||
+    raw.kind !== expectedKind ||
+    !Array.isArray(raw.scopes) ||
+    !isRecord(raw.baseline)
+  ) {
+    return null;
+  }
+  const scopes = raw.scopes.filter((item): item is PresetScope => typeof item === "string");
+  if (!scopes.length) return null;
+  const strength = typeof raw.strength === "number" && Number.isFinite(raw.strength)
+    ? Math.max(0, Math.min(1.5, raw.strength))
+    : 1;
+  const manualDelta = isRecord(raw.manualDelta)
+    ? (raw.manualDelta as ActivePresetSlot["manualDelta"])
+    : {};
+  return {
+    presetId: raw.presetId.slice(0, 96),
+    name: raw.name.slice(0, 60),
+    kind: expectedKind,
+    scopes,
+    strength,
+    enabled: raw.enabled !== false,
+    childSafe: raw.childSafe === true,
+    baseline: {
+      strengths: isRecord(raw.baseline.strengths) ? (raw.baseline.strengths as ActivePresetSlot["baseline"]["strengths"]) : {},
+      adjustments: isRecord(raw.baseline.adjustments) ? (raw.baseline.adjustments as ActivePresetSlot["baseline"]["adjustments"]) : {},
+      ...(isRecord(raw.baseline.lut_bundle) &&
+      typeof raw.baseline.lut_bundle.asset_id === "string" &&
+      typeof raw.baseline.lut_bundle.name === "string" &&
+      typeof raw.baseline.lut_bundle.strength === "number"
+        ? {
+            lut_bundle: {
+              asset_id: raw.baseline.lut_bundle.asset_id,
+              name: raw.baseline.lut_bundle.name,
+              strength: raw.baseline.lut_bundle.strength,
+              ...(typeof raw.baseline.lut_bundle.embedded_cube_relpath === "string"
+                ? { embedded_cube_relpath: raw.baseline.lut_bundle.embedded_cube_relpath }
+                : {}),
+            },
+          }
+        : {}),
+    },
+    manualDelta,
+    modified: raw.modified === true && Object.keys(manualDelta).length > 0,
+  };
+}
+
+function sanitizePresetStack(raw: unknown): PresetStackState | undefined {
+  if (!isRecord(raw)) return undefined;
+  const portrait = sanitizePresetSlot(raw.portrait, "portrait");
+  const scene = sanitizePresetSlot(raw.scene, "scene");
+  if (!portrait && !scene) return undefined;
+  return { portrait, scene };
+}
+
 function parseHistories(value: unknown): Record<string, ImageEditHistory> {
   if (!value || typeof value !== "object") return {};
   const histories: Record<string, ImageEditHistory> = {};
@@ -72,10 +132,15 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
       !!entry && typeof entry.id === "string" && typeof entry.label === "string" &&
       typeof entry.created_at === "string" && isRecipe(entry.recipe),
     );
-    const entries = allEntries.slice(-MAX_STORED_ENTRIES).map((entry) => ({
-      ...entry,
-      recipe: normalizeRecipe(entry.recipe),
-    }));
+    const entries = allEntries.slice(-MAX_STORED_ENTRIES).map((entry) => {
+      const cleanedStack = sanitizePresetStack(entry.preset_stack);
+      const { preset_stack: _raw, ...rest } = entry;
+      return {
+        ...rest,
+        recipe: normalizeRecipe(entry.recipe),
+        ...(cleanedStack ? { preset_stack: cleanedStack } : {}),
+      };
+    });
     if (!entries.length) continue;
     const dropped = allEntries.length - entries.length;
     histories[path] = {

@@ -66,7 +66,7 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
 
         presets = client.get("/presets")
         assert presets.status_code == 200
-        assert presets.json()["count"] == 8
+        assert presets.json()["count"] == 16
         assert presets.json()["presets"][0]["name"] == "cool_glow_portrait"
 
         inspect_resp = client.post("/inspect", json={"folder": str(in_dir)})

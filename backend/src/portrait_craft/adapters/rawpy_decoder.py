@@ -11,7 +11,15 @@ from typing import Any, Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from portrait_craft.adapters.camera_profiles import (
+    CameraColorProfile,
+    CameraProfileMode,
+    apply_camera_color_profile_linear,
+    list_camera_color_profiles,
+    resolve_camera_color_profile,
+)
 from portrait_craft.adapters.photocraft import AdapterExecutionError
+from portrait_craft.core.exif_meta import extract_photo_exif_summary
 from portrait_craft.core.precision import (
     _PROPHOTO_TO_SRGB_MAT,
     WorkingImage,
@@ -61,11 +69,15 @@ def linear_prophoto_to_working_srgb(
     lin_prophoto: NDArray[np.float32],
     *,
     shoulder_threshold: float = HIGHLIGHT_SHOULDER_THRESHOLD,
+    camera_profile: CameraColorProfile | None = None,
 ) -> WorkingImage:
     """Convert linear ProPhoto RGB float data to display-referred sRGB WorkingImage."""
     rolled = soft_highlight_rolloff(lin_prophoto, threshold=shoulder_threshold)
     linear_srgb = np.tensordot(rolled, _PROPHOTO_TO_SRGB_MAT.T, axes=1)
-    linear_srgb = np.clip(linear_srgb, 0.0, 1.0).astype(np.float32)
+    if camera_profile is not None:
+        linear_srgb = apply_camera_color_profile_linear(linear_srgb, camera_profile)
+    else:
+        linear_srgb = np.clip(linear_srgb, 0.0, 1.0).astype(np.float32)
     srgb = np.clip(_linear_to_srgb(linear_srgb), 0.0, 1.0).astype(np.float32)
     return WorkingImage(np.ascontiguousarray(srgb))
 
@@ -100,6 +112,7 @@ class RawpyAdapter:
             "version": str(version),
             "libraw_version": libraw_str,
             "highlight_reconstruction": True,
+            "camera_profiles": list_camera_color_profiles(),
             "error": None,
         }
 
@@ -110,6 +123,7 @@ class RawpyAdapter:
         highlight_mode: HighlightRecoveryMode = "reconstruct",
         use_camera_wb: bool = True,
         half_size: bool = False,
+        camera_profile: CameraProfileMode = "auto",
     ) -> WorkingImage:
         """Decode a camera RAW file into a 16-bit-derived float32 sRGB WorkingImage."""
         rawpy_mod = _import_rawpy()
@@ -154,7 +168,24 @@ class RawpyAdapter:
         else:
             lin_prophoto = arr.astype(np.float32)
 
-        return linear_prophoto_to_working_srgb(lin_prophoto)
+        active_profile: CameraColorProfile | None = None
+        if camera_profile != "linear_neutral":
+            exif_make: str | None = None
+            exif_model: str | None = None
+            try:
+                exif = extract_photo_exif_summary(raw_path)
+                exif_make = exif.camera_make
+                exif_model = exif.camera_model
+            except Exception:
+                pass
+            active_profile = resolve_camera_color_profile(
+                camera_profile,
+                make=exif_make,
+                model=exif_model,
+                raw_path=raw_path,
+            )
+
+        return linear_prophoto_to_working_srgb(lin_prophoto, camera_profile=active_profile)
 
     async def develop_to_tiff(
         self,
@@ -163,6 +194,7 @@ class RawpyAdapter:
         *,
         highlight_mode: HighlightRecoveryMode = "reconstruct",
         use_camera_wb: bool = True,
+        camera_profile: CameraProfileMode = "auto",
     ) -> Path:
         """Decode a RAW file to a 16-bit sRGB deflate TIFF outside the RAW source folder."""
         raw_resolved = raw_path.resolve(strict=False)
@@ -178,6 +210,7 @@ class RawpyAdapter:
                 highlight_mode=highlight_mode,
                 use_camera_wb=use_camera_wb,
                 half_size=False,
+                camera_profile=camera_profile,
             )
             output_tiff_path.parent.mkdir(parents=True, exist_ok=True)
             staged = output_tiff_path.parent / f".{output_tiff_path.stem}.{uuid.uuid4().hex}.tmp.tif"

@@ -44,6 +44,7 @@ import {
   clearSavedHomeRigConfig,
   connectWithManualP2p,
   connectWithPairingCode,
+  connectWithUnifiedTicket,
   downloadHomeRigFullExport,
   inspectHomeFolder,
   loadSavedHomeRigConfig,
@@ -55,8 +56,15 @@ import {
   startHomeTetherSession,
   stopHomeTetherSession,
   uploadMobilePhotoToHomeRig,
+  type MobileUploadProgress,
+  type PreferredTransportChannel,
 } from "./services/homeRigClient";
 import { closeP2pTunnel } from "./services/p2pTunnelClient";
+import {
+  formatHomeRigRouteBadge,
+  notifyEmbeddedTsnetNetworkChange,
+  stopEmbeddedTsnetClient,
+} from "./services/tsnetTunnelClient";
 import { mobileProjectStore } from "./services/mobileProjectStore";
 import { exportOfflineCanvasBlob } from "./services/mobileWebgl";
 import {
@@ -157,6 +165,7 @@ function recordToPhotoSource(rec: MobileProjectPhotoRecord): MobilePhotoSource {
     origin: rec.origin,
     localPreviewUrl: rec.persistedPreviewDataUrl ?? null,
     localFile: null,
+    hasPersistedOriginal: Boolean(rec.hasPersistedOriginal),
     remotePath: rec.remotePath ?? null,
     remoteAfterUrl: null,
     remoteBeforeUrl: null,
@@ -178,8 +187,11 @@ export const App: React.FC = () => {
   const xmpInputRef = useRef<HTMLInputElement | null>(null);
   const remoteDebounceRef = useRef<number | null>(null);
   const roiDebounceRef = useRef<number | null>(null);
+  const remotePreviewSeqRef = useRef<number>(0);
+  const roiPreviewSeqRef = useRef<number>(0);
+  const remoteAbortRef = useRef<AbortController | null>(null);
+  const roiAbortRef = useRef<AbortController | null>(null);
   const saveDebounceRef = useRef<number | null>(null);
-  const pendingPhotoImports = useRef(new Map<string, Promise<void>>());
   const tetherWsRef = useRef<WebSocket | null>(null);
 
   const [activeView, setActiveView] = useState<"projects" | "workspace">("projects");
@@ -351,7 +363,17 @@ export const App: React.FC = () => {
   }, []);
 
   const persistPhotoRecord = useCallback(
-    async (item: MobilePhotoSource, targetProjectId: string) => {
+    async (item: MobilePhotoSource, targetProjectId: string): Promise<boolean> => {
+      let hasPersistedOriginal = Boolean(item.hasPersistedOriginal);
+      if (item.localFile) {
+        await mobileProjectStore.savePhotoOriginalBlob(
+          item.id,
+          targetProjectId,
+          item.localFile,
+          item.name,
+        );
+        hasPersistedOriginal = true;
+      }
       const thumb = item.localPreviewUrl
         ? await buildCompactThumbDataUrl(item.localPreviewUrl)
         : null;
@@ -365,6 +387,7 @@ export const App: React.FC = () => {
         rawExif: item.rawExif ?? null,
         remotePath: item.remotePath ?? null,
         persistedPreviewDataUrl: thumb,
+        hasPersistedOriginal,
         recipe: item.recipe ?? recipeRef.current,
         strengths: item.strengths ?? strengthsRef.current,
         reshape: item.reshape ?? reshapeRef.current,
@@ -379,6 +402,41 @@ export const App: React.FC = () => {
       setProjects(refreshed);
       const curr = refreshed.find((p) => p.id === targetProjectId) ?? null;
       if (curr) setActiveProject((current) => current?.id === curr.id ? curr : current);
+      return hasPersistedOriginal;
+    },
+    [],
+  );
+
+  const ensureLocalOriginalFile = useCallback(
+    async (target: MobilePhotoSource): Promise<File | null> => {
+      if (target.localFile) return target.localFile;
+      if (!target.hasPersistedOriginal) return null;
+      const restored = await mobileProjectStore.loadPhotoOriginalFile(target.id);
+      if (!restored) return null;
+      let restoredPreviewUrl: string | null = null;
+      try {
+        if (target.isRaw) {
+          const decoded = await loadLocalRawPreviewUrl(restored, restored.name);
+          restoredPreviewUrl = decoded.previewUrl;
+        } else {
+          restoredPreviewUrl = URL.createObjectURL(restored);
+        }
+      } catch {
+        restoredPreviewUrl = null;
+      }
+      setPhotos((prev) =>
+        prev.map((entry) =>
+          entry.id === target.id
+            ? {
+                ...entry,
+                localFile: restored,
+                hasPersistedOriginal: true,
+                localPreviewUrl: restoredPreviewUrl ?? entry.localPreviewUrl,
+              }
+            : entry,
+        ),
+      );
+      return restored;
     },
     [],
   );
@@ -401,14 +459,20 @@ export const App: React.FC = () => {
       } else {
         setComputeSource("offline_local");
       }
+      if (!item.localFile && item.hasPersistedOriginal) {
+        void ensureLocalOriginalFile(item).catch(() => {});
+      }
     },
-    [homeRig.connected],
+    [ensureLocalOriginalFile, homeRig.connected],
   );
 
   const appendAndSelectPhoto = useCallback(
-    (item: MobilePhotoSource, options?: { forceSelect?: boolean }) => {
+    async (
+      item: MobilePhotoSource,
+      options?: { forceSelect?: boolean },
+    ): Promise<boolean> => {
       const proj = activeProjectRef.current;
-      if (!proj) return;
+      if (!proj) return false;
       const grading = resolveIncomingPhotoGrading(proj);
       const enriched: MobilePhotoSource = {
         ...item,
@@ -420,6 +484,12 @@ export const App: React.FC = () => {
         perFaceOverrides: item.perFaceOverrides ?? {},
         presetId: item.presetId !== undefined ? item.presetId : grading.presetId,
         backendPreset: item.backendPreset ?? grading.backendPreset,
+      };
+      const persistedOriginal = await persistPhotoRecord(enriched, proj.id);
+      if (activeProjectRef.current?.id !== proj.id) return true;
+      const durableItem: MobilePhotoSource = {
+        ...enriched,
+        hasPersistedOriginal: persistedOriginal,
       };
       const shouldFocus = Boolean(
         options?.forceSelect || followLatestRef.current || photosRef.current.length === 0,
@@ -436,36 +506,34 @@ export const App: React.FC = () => {
             }
           }
         }
-        const combined = [...prev.slice(-59), enriched];
-        // Keep full multi-megabyte RAW File blobs only for the latest 6 captures to prevent Android WebView OOM
-        // during long tethered bursts (decoded localPreviewUrl + IndexedDB thumbnails stay intact for all 60 photos).
+        const combined = [...prev.slice(-59), durableItem];
+        // Keep full multi-megabyte RAW File objects in RAM only for the latest 6 captures to avoid
+        // Android WebView OOM; older items remain safely persisted in IndexedDB photo_blobs and
+        // reload on demand via ensureLocalOriginalFile().
         const keepHeavyFrom = Math.max(0, combined.length - 6);
         return combined.map((entry, idx) =>
-          idx < keepHeavyFrom && entry.localFile && entry.localFile.size > 8 * 1024 * 1024
+          idx < keepHeavyFrom &&
+          entry.hasPersistedOriginal &&
+          entry.localFile &&
+          entry.localFile.size > 8 * 1024 * 1024
             ? { ...entry, localFile: null }
             : entry,
         );
       });
 
       if (shouldFocus) {
-        setActivePhotoId(enriched.id);
+        setActivePhotoId(durableItem.id);
         setZoom(1);
         setPan({ x: 0, y: 0 });
-        setRecipe(enriched.recipe!);
-        setStrengths(enriched.strengths!);
-        setReshape(enriched.reshape!);
-        setSceneAi(enriched.sceneAi!);
-        setPerFaceOverrides(enriched.perFaceOverrides!);
-        setActivePresetId(enriched.presetId ?? null);
-        setBackendPreset(enriched.backendPreset ?? "natural_family");
+        setRecipe(durableItem.recipe!);
+        setStrengths(durableItem.strengths!);
+        setReshape(durableItem.reshape!);
+        setSceneAi(durableItem.sceneAi!);
+        setPerFaceOverrides(durableItem.perFaceOverrides!);
+        setActivePresetId(durableItem.presetId ?? null);
+        setBackendPreset(durableItem.backendPreset ?? "natural_family");
       }
-      const pending = persistPhotoRecord(enriched, proj.id);
-      pendingPhotoImports.current.set(enriched.id, pending);
-      void pending.catch(() => {}).finally(() => {
-        if (pendingPhotoImports.current.get(enriched.id) === pending) {
-          pendingPhotoImports.current.delete(enriched.id);
-        }
-      });
+      return true;
     },
     [persistPhotoRecord, resolveIncomingPhotoGrading],
   );
@@ -501,7 +569,6 @@ export const App: React.FC = () => {
     setPhotos((prev) => prev.map((item) => item.id === photoId ? { ...item, ...edits } : item));
 
     const save = async () => {
-      await pendingPhotoImports.current.get(photoId);
       const updated = await mobileProjectStore.savePhotoEdits(projectId, photoId, edits);
       if (!updated) return;
       setProjects((current) => current
@@ -593,7 +660,7 @@ export const App: React.FC = () => {
           if ((fmt === "jpeg_only" && cap.is_raw) || (fmt === "raw_only" && !cap.is_raw)) {
             return;
           }
-          appendAndSelectPhoto({
+          void appendAndSelectPhoto({
             id: `tether_${cap.capture_id}`,
             name: cap.filename,
             origin: "home_folder",
@@ -605,7 +672,7 @@ export const App: React.FC = () => {
             uploadedFullRaw: true,
             sizeBytes: cap.size_bytes,
             isRaw: cap.is_raw,
-          });
+          }).catch(() => {});
           setLiveMonitorOpen(false);
           setComputeSource("home_rig");
           setStatusMessage(`已导入 ${cap.filename}`);
@@ -621,7 +688,7 @@ export const App: React.FC = () => {
     };
   }, [activeTether?.session_id, homeRig.baseUrl, homeRig.token, homeRig.connected, appendAndSelectPhoto]);
 
-  // Remote WebP preview sync
+  // Remote WebP preview sync (monotonic sequence + AbortController prevents stale response overwrites)
   useEffect(() => {
     if (
       activeView !== "workspace" ||
@@ -630,13 +697,25 @@ export const App: React.FC = () => {
       !homeRig.connected ||
       !photo?.remotePath
     ) {
+      remotePreviewSeqRef.current += 1;
+      remoteAbortRef.current?.abort();
+      remoteAbortRef.current = null;
+      setIsRenderingRemote(false);
       return;
     }
     if (remoteDebounceRef.current !== null) {
       window.clearTimeout(remoteDebounceRef.current);
     }
+    const reqSeq = ++remotePreviewSeqRef.current;
+    remoteAbortRef.current?.abort();
+    const controller = new AbortController();
+    remoteAbortRef.current = controller;
+    let effectCancelled = false;
+    const targetPhotoId = photo.id;
     const targetPath = photo.remotePath;
+
     remoteDebounceRef.current = window.setTimeout(() => {
+      if (effectCancelled || remotePreviewSeqRef.current !== reqSeq) return;
       setIsRenderingRemote(true);
       requestHomeRigWebpPreview(homeRig, targetPath, recipe, strengths, {
         backendPreset,
@@ -645,11 +724,13 @@ export const App: React.FC = () => {
         perFaceOverrides,
         maxEdge: adaptiveMaxEdge,
         webpQuality: 82,
+        signal: controller.signal,
       })
         .then((res) => {
+          if (effectCancelled || remotePreviewSeqRef.current !== reqSeq) return;
           setPhotos((prev) =>
             prev.map((item) =>
-              item.remotePath === targetPath
+              item.id === targetPhotoId && item.remotePath === targetPath
                 ? {
                     ...item,
                     remoteAfterUrl: res.after,
@@ -664,16 +745,33 @@ export const App: React.FC = () => {
           );
         })
         .catch((err) => {
+          if (
+            effectCancelled ||
+            remotePreviewSeqRef.current !== reqSeq ||
+            controller.signal.aborted ||
+            (err instanceof Error && err.name === "AbortError")
+          ) {
+            return;
+          }
           setStatusMessage(err instanceof Error ? err.message : "预览同步失败");
         })
         .finally(() => {
-          setIsRenderingRemote(false);
+          if (!effectCancelled && remotePreviewSeqRef.current === reqSeq) {
+            setIsRenderingRemote(false);
+          }
         });
     }, 260);
 
     return () => {
+      effectCancelled = true;
+      remotePreviewSeqRef.current += 1;
+      controller.abort();
+      if (remoteAbortRef.current === controller) {
+        remoteAbortRef.current = null;
+      }
       if (remoteDebounceRef.current !== null) {
         window.clearTimeout(remoteDebounceRef.current);
+        remoteDebounceRef.current = null;
       }
     };
   }, [
@@ -681,6 +779,7 @@ export const App: React.FC = () => {
     liveMonitorOpen,
     computeSource,
     homeRig,
+    photo?.id,
     photo?.remotePath,
     recipe,
     strengths,
@@ -691,7 +790,7 @@ export const App: React.FC = () => {
     adaptiveMaxEdge,
   ]);
 
-  // Zoomed-in ROI patch fetch
+  // Zoomed-in ROI patch fetch (monotonic sequence + AbortController prevents stale viewport overwrites)
   useEffect(() => {
     if (
       activeView !== "workspace" ||
@@ -701,6 +800,10 @@ export const App: React.FC = () => {
       !photo?.remotePath ||
       zoom < ROI_ZOOM_THRESHOLD
     ) {
+      roiPreviewSeqRef.current += 1;
+      roiAbortRef.current?.abort();
+      roiAbortRef.current = null;
+      setIsRenderingRoi(false);
       if (photo?.remoteRoiUrl) {
         setPhotos((prev) =>
           prev.map((item) =>
@@ -725,8 +828,16 @@ export const App: React.FC = () => {
     if (roiDebounceRef.current !== null) {
       window.clearTimeout(roiDebounceRef.current);
     }
+    const reqSeq = ++roiPreviewSeqRef.current;
+    roiAbortRef.current?.abort();
+    const controller = new AbortController();
+    roiAbortRef.current = controller;
+    let effectCancelled = false;
+    const targetPhotoId = photo.id;
     const targetPath = photo.remotePath;
+
     roiDebounceRef.current = window.setTimeout(() => {
+      if (effectCancelled || roiPreviewSeqRef.current !== reqSeq) return;
       setIsRenderingRoi(true);
       requestHomeRigWebpPreview(homeRig, targetPath, recipe, strengths, {
         backendPreset,
@@ -737,12 +848,14 @@ export const App: React.FC = () => {
         webpQuality: 88,
         cropRect,
         fullResolutionRoi: true,
+        signal: controller.signal,
       })
         .then((res) => {
+          if (effectCancelled || roiPreviewSeqRef.current !== reqSeq) return;
           if (res.full_resolution_roi && res.roi_box) {
             setPhotos((prev) =>
               prev.map((item) =>
-                item.remotePath === targetPath
+                item.id === targetPhotoId && item.remotePath === targetPath
                   ? {
                       ...item,
                       remoteRoiUrl: res.after,
@@ -756,13 +869,22 @@ export const App: React.FC = () => {
         })
         .catch(() => {})
         .finally(() => {
-          setIsRenderingRoi(false);
+          if (!effectCancelled && roiPreviewSeqRef.current === reqSeq) {
+            setIsRenderingRoi(false);
+          }
         });
     }, 320);
 
     return () => {
+      effectCancelled = true;
+      roiPreviewSeqRef.current += 1;
+      controller.abort();
+      if (roiAbortRef.current === controller) {
+        roiAbortRef.current = null;
+      }
       if (roiDebounceRef.current !== null) {
         window.clearTimeout(roiDebounceRef.current);
+        roiDebounceRef.current = null;
       }
     };
   }, [
@@ -770,6 +892,7 @@ export const App: React.FC = () => {
     liveMonitorOpen,
     computeSource,
     homeRig,
+    photo?.id,
     photo?.remotePath,
     zoom,
     pan.x,
@@ -804,7 +927,7 @@ export const App: React.FC = () => {
       if (raw) {
         setStatusMessage(`读取 ${file.name}…`);
         const decoded = await loadLocalRawPreviewUrl(file, file.name);
-        appendAndSelectPhoto(
+        const persisted = await appendAndSelectPhoto(
           {
             id: `${origin}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             name: file.name,
@@ -821,6 +944,7 @@ export const App: React.FC = () => {
           },
           { forceSelect: origin === "phone_local" },
         );
+        if (!persisted) return false;
         if (!keepMonitor) setLiveMonitorOpen(false);
         setComputeSource("offline_local");
         setStatusMessage(`已导入 ${file.name}`);
@@ -828,7 +952,7 @@ export const App: React.FC = () => {
       }
 
       const objectUrl = URL.createObjectURL(file);
-      appendAndSelectPhoto(
+      const persisted = await appendAndSelectPhoto(
         {
           id: `${origin}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           name: file.name,
@@ -844,6 +968,7 @@ export const App: React.FC = () => {
         },
         { forceSelect: origin === "phone_local" },
       );
+      if (!persisted) return false;
       if (!keepMonitor) setLiveMonitorOpen(false);
       setComputeSource("offline_local");
       setStatusMessage(`已导入 ${file.name}`);
@@ -1228,7 +1353,7 @@ export const App: React.FC = () => {
   };
 
   const handleMonitorCapture = (dataUrl: string, name: string) => {
-    appendAndSelectPhoto(
+    void appendAndSelectPhoto(
       {
         id: `live_${Date.now()}`,
         name,
@@ -1240,32 +1365,123 @@ export const App: React.FC = () => {
         remoteBeforeUrl: null,
       },
       { forceSelect: followLatestRef.current },
-    );
+    ).catch(() => {});
     setComputeSource("offline_local");
     setStatusMessage(`已保存 ${name}`);
   };
 
+  // Poll embedded Tailscale / P2P route telemetry every 3s while active or awaiting login,
+  // and listen for Android Wi-Fi <-> 5G network transitions for seamless self-healing.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    let handoffTimer: number | null = null;
+
+    const onNetworkChanged = () => {
+      void notifyEmbeddedTsnetNetworkChange().catch(() => {});
+      if (handoffTimer !== null) window.clearTimeout(handoffTimer);
+      handoffTimer = window.setTimeout(() => {
+        const saved = loadSavedHomeRigConfig();
+        if (!saved || cancelled) return;
+        void reconnectSavedHomeRig()
+          .then((conn) => {
+            if (!cancelled && conn) {
+              setHomeRig(conn);
+              if (conn.connected) {
+                setStatusMessage(`网络切换已自愈 · ${formatHomeRigRouteBadge(conn)}`);
+              }
+            }
+          })
+          .catch(() => {});
+      }, 900);
+    };
+
+    window.addEventListener("portraitcraft:network-changed", onNetworkChanged);
+    window.addEventListener("online", onNetworkChanged);
+    return () => {
+      cancelled = true;
+      if (handoffTimer !== null) window.clearTimeout(handoffTimer);
+      window.removeEventListener("portraitcraft:network-changed", onNetworkChanged);
+      window.removeEventListener("online", onNetworkChanged);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const shouldPoll =
+      (homeRig.transportMode === "embedded_tsnet" && (homeRig.connected || homeRig.tsnetNeedsLogin)) ||
+      (homeRig.transportMode === "p2p_hole_punch" && homeRig.connected);
+    if (!shouldPoll) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void refreshHomeRigP2pStatus(homeRig)
+        .then((updated) => {
+          if (!cancelled) setHomeRig(updated);
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [homeRig]);
+
   const scheduleP2pRouteUpgradeCheck = (conn: HomeRigConnection) => {
-    if (conn.transportMode !== "p2p_hole_punch" || typeof window === "undefined") return;
+    if (
+      (conn.transportMode !== "p2p_hole_punch" && conn.transportMode !== "embedded_tsnet") ||
+      typeof window === "undefined"
+    ) {
+      return;
+    }
     window.setTimeout(() => {
       refreshHomeRigP2pStatus(conn)
         .then((updated) => {
           setHomeRig((prev) =>
-            prev.connected && prev.p2pEndpointId === updated.p2pEndpointId ? updated : prev,
+            prev.transportMode === updated.transportMode ? updated : prev,
           );
         })
         .catch(() => {});
     }, 2500);
   };
 
-  const handleConnectPairingCode = async (code: string, customRelayUrl?: string) => {
-    const conn = await connectWithPairingCode(code, fetch, { customRelayUrl });
-    if (conn.transportMode !== "p2p_hole_punch") {
+  const handleConnectPairingCode = async (
+    code: string,
+    customRelayUrl?: string,
+    extra?: { customControlUrl?: string; tsnetAuthKey?: string },
+  ) => {
+    const conn = await connectWithPairingCode(code, fetch, {
+      customRelayUrl,
+      customControlUrl: extra?.customControlUrl,
+      tsnetAuthKey: extra?.tsnetAuthKey,
+    });
+    if (conn.transportMode === "direct_http") {
       saveHomeRigConfig(conn.baseUrl, conn.token);
     }
     setHomeRig(conn);
     scheduleP2pRouteUpgradeCheck(conn);
-    setStatusMessage("电脑已连接");
+    setStatusMessage(
+      conn.tsnetNeedsLogin
+        ? "请在浏览器完成 Tailscale 首次授权登录"
+        : `电脑已连接 · ${formatHomeRigRouteBadge(conn)}`,
+    );
+  };
+
+  const handleSwitchTransportChannel = async (channel: PreferredTransportChannel) => {
+    const ticket = homeRig.unifiedTicket ?? loadSavedHomeRigConfig()?.unifiedTicket;
+    if (!ticket) {
+      throw new Error("当前连接不含多通道 PCM3 票据，请重新扫描桌面端 PCM3 二维码。");
+    }
+    const conn = await connectWithUnifiedTicket(ticket, fetch, {
+      preferredChannel: channel,
+      customControlUrl: homeRig.tsnetControlUrl ?? undefined,
+    });
+    setHomeRig(conn);
+    scheduleP2pRouteUpgradeCheck(conn);
+    setStatusMessage(
+      conn.tsnetNeedsLogin
+        ? "请完成 Tailscale 账号授权登录"
+        : `已切换通道 · ${formatHomeRigRouteBadge(conn)}`,
+    );
   };
 
   const handleConnectManualP2p = async (params: {
@@ -1304,27 +1520,43 @@ export const App: React.FC = () => {
     clearSavedHomeRigConfig();
     tetherWsRef.current?.close();
     void closeP2pTunnel().catch(() => {});
+    void stopEmbeddedTsnetClient().catch(() => {});
     setActiveTether(null);
     setHomeRig(INITIAL_CONNECTION);
     setComputeSource("offline_local");
     setStatusMessage("已断开电脑");
   };
 
-  const handleUploadCurrentPhoto = async (forceOriginalRaw = false) => {
-    if (!homeRig.connected || !photo?.localFile) {
+  const handleUploadCurrentPhoto = async (
+    forceOriginalRaw = false,
+    onProgress?: (progress: MobileUploadProgress) => void,
+  ) => {
+    if (!homeRig.connected || !photo) {
       throw new Error("请先连接电脑并选择本地照片");
     }
+    const localFile = await ensureLocalOriginalFile(photo);
+    if (!localFile) {
+      throw new Error("该照片本地原片未保存，仅剩缩略图，请重新导入原图后再发送到电脑。");
+    }
+    const hydratedPhoto: MobilePhotoSource = { ...photo, localFile };
+    // Always respect user's manual upload mode (never silently downgrade on DERP/5G).
     const useFullRaw = forceOriginalRaw || uploadMode === "original_raw" || !photo.isRaw;
     const uploadFile = useFullRaw
-      ? photo.localFile
-      : (await buildSmartPreviewUploadFile(photo)) ?? photo.localFile;
+      ? localFile
+      : (await buildSmartPreviewUploadFile(hydratedPhoto)) ?? localFile;
 
-    const uploaded = await uploadMobilePhotoToHomeRig(homeRig, uploadFile);
+    const uploaded = await uploadMobilePhotoToHomeRig(homeRig, uploadFile, fetch, {
+      onProgress: (p) => {
+        onProgress?.(p);
+        setStatusMessage(`分片上传 ${p.percent}% (${p.chunkIndex}/${p.totalChunks})`);
+      },
+    });
     setPhotos((prev) =>
       prev.map((item) =>
         item.id === photo.id
           ? {
               ...item,
+              localFile,
               remotePath: uploaded.staged_path,
               uploadedFullRaw: useFullRaw,
             }
@@ -1342,7 +1574,7 @@ export const App: React.FC = () => {
   };
 
   const handleSelectRemoteImage = async (img: RemoteFolderImage) => {
-    appendAndSelectPhoto(
+    await appendAndSelectPhoto(
       {
         id: `remote_${Date.now()}`,
         name: img.filename,
@@ -1384,10 +1616,12 @@ export const App: React.FC = () => {
     const pf = target.perFaceOverrides ?? perFaceOverrides;
     const bp = target.backendPreset ?? backendPreset;
 
-    if (homeRig.connected && (target.remotePath || target.localFile)) {
+    const restoredLocalFile = await ensureLocalOriginalFile(target);
+
+    if (homeRig.connected && (target.remotePath || restoredLocalFile)) {
       let exportInputPath = target.remotePath;
-      if (target.localFile && (!exportInputPath || (target.isRaw && !target.uploadedFullRaw))) {
-        const up = await uploadMobilePhotoToHomeRig(homeRig, target.localFile);
+      if (restoredLocalFile && (!exportInputPath || (target.isRaw && !target.uploadedFullRaw))) {
+        const up = await uploadMobilePhotoToHomeRig(homeRig, restoredLocalFile);
         exportInputPath = up.staged_path;
       }
       if (exportInputPath) {
@@ -1404,23 +1638,48 @@ export const App: React.FC = () => {
       }
     }
 
-    if (target.localPreviewUrl) {
-      const img = new Image();
-      img.crossOrigin = "anonymous";
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error("读取图片失败"));
-        img.src = target.localPreviewUrl!;
-      });
-      const blob = await exportOfflineCanvasBlob(img, r, {
-        maxEdge: 2400,
-        mimeType: "image/jpeg",
-        quality: 0.93,
-      });
-      const stem = target.name.replace(/\.[^.]+$/, "") || "photo";
-      const outName = `${stem}.jpg`;
-      triggerBrowserDownload(blob, outName);
-      return outName;
+    let exportImageUrl: string | null = null;
+    let revokeExportUrl = false;
+    if (restoredLocalFile) {
+      if (target.isRaw) {
+        const decoded = await loadLocalRawPreviewUrl(restoredLocalFile, restoredLocalFile.name);
+        exportImageUrl = decoded.previewUrl;
+        revokeExportUrl = decoded.previewUrl.startsWith("blob:");
+      } else {
+        exportImageUrl = URL.createObjectURL(restoredLocalFile);
+        revokeExportUrl = true;
+      }
+    } else if (target.origin === "live_capture" && target.localPreviewUrl) {
+      exportImageUrl = target.localPreviewUrl;
+    } else {
+      throw new Error(
+        "当前照片仅存有 480px 项目缩略图，缺少本地原片或工作站原图连接，已阻止低清导出。请重新导入原图或连接电脑工作站。",
+      );
+    }
+
+    if (exportImageUrl) {
+      try {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        await new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error("读取图片失败"));
+          img.src = exportImageUrl!;
+        });
+        const blob = await exportOfflineCanvasBlob(img, r, {
+          maxEdge: 2400,
+          mimeType: "image/jpeg",
+          quality: 0.93,
+        });
+        const stem = target.name.replace(/\.[^.]+$/, "") || "photo";
+        const outName = `${stem}.jpg`;
+        triggerBrowserDownload(blob, outName);
+        return outName;
+      } finally {
+        if (revokeExportUrl && exportImageUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(exportImageUrl);
+        }
+      }
     }
     return null;
   };
@@ -1536,6 +1795,16 @@ export const App: React.FC = () => {
               >
                 <ImagePlus size={18} />
               </button>
+              {homeRig.connected && (
+                <button
+                  type="button"
+                  className="pc-ws-route-pill"
+                  onClick={() => setConnectSheetOpen(true)}
+                  title="查看与切换家庭电脑连接通道"
+                >
+                  {formatHomeRigRouteBadge(homeRig)}
+                </button>
+              )}
               <button
                 type="button"
                 className={`pc-ws-icon-btn ${homeRig.connected ? "is-online" : ""}`}
@@ -1682,6 +1951,7 @@ export const App: React.FC = () => {
         onConnectPairingCode={handleConnectPairingCode}
         onConnectManualP2p={handleConnectManualP2p}
         onConnectManual={handleConnectManual}
+        onSwitchTransportChannel={handleSwitchTransportChannel}
         onRefreshP2pStatus={handleRefreshP2pStatus}
         onDisconnect={handleDisconnect}
         onSwitchComputeSource={(src) => setComputeSource(src)}

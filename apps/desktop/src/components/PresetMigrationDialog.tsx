@@ -1,0 +1,1180 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowRightLeft,
+  Check,
+  Download,
+  Eye,
+  FileSliders,
+  ImagePlus,
+  Palette,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Upload,
+  Wand2,
+  X,
+} from "lucide-react";
+import {
+  createPresetV2,
+  decomposeLutAsset,
+  downloadHaldClutBlob,
+  extractHaldClutPreset,
+  fetchCommercialParamMap,
+  inferPresetsFromImagePair,
+  listLutAssets,
+  parseCommercialPanel,
+} from "../services/client";
+import { PRESET_SCOPE_META } from "../services/presetStack";
+import type {
+  CommercialParamMap,
+  CommercialSoftwareProfile,
+  HaldExtractResponse,
+  LutAsset,
+  LutDecomposeResponse,
+  PairInferMode,
+  PairInferResponse,
+  PanelParseResponse,
+  PresetV2,
+  PresetV2CreatePayload,
+} from "../types/api";
+
+type MigrationTab = "hald" | "pair" | "panel";
+
+const SCOPE_LABELS = new Map(PRESET_SCOPE_META.map((item) => [item.scope, item.label]));
+
+const PIXCAKE_PORTRAIT_TEMPLATE = [
+  "中性灰磨皮 55",
+  "磨皮 45",
+  "肤色美白 50",
+  "祛黑眼圈 45",
+  "祛法令纹 35",
+  "祛眼袋 40",
+  "瘦脸 25",
+  "衣服祛褶 45",
+].join("\n");
+
+const PIXCAKE_SCENE_TEMPLATE = [
+  "曝光 18",
+  "对比度 12",
+  "高光 -25",
+  "阴影 22",
+  "色温 15",
+  "色调 6",
+  "自然饱和度 14",
+  "清晰度 -10",
+].join("\n");
+
+function notifyLutLibraryChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event("portrait-craft:luts-changed"));
+  }
+}
+
+function buildPreviewPresetFromDraft(draft: PresetV2CreatePayload, idPrefix: string): PresetV2 {
+  const now = new Date().toISOString();
+  return {
+    schema: "portrait-craft.preset",
+    version: 2,
+    id: `${idPrefix}_${Date.now()}`,
+    kind: draft.kind,
+    name: draft.name,
+    category: draft.category || "迁移预览",
+    tags: draft.tags || [],
+    description: draft.description || "",
+    builtin: false,
+    favorite: false,
+    swatch: draft.swatch ?? null,
+    author: draft.author || { name: "Local Migration", license: "CC0-1.0" },
+    origin: draft.origin || { source: "image_pair_infer" },
+    scopes: draft.scopes,
+    default_strength: draft.default_strength ?? 1.0,
+    child_safe: Boolean(draft.child_safe),
+    look: draft.look ?? null,
+    role_profiles: draft.role_profiles ?? null,
+    payload: draft.payload,
+    combo_refs: draft.combo_refs ?? null,
+    thumbnail: draft.thumbnail ?? null,
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+interface PresetMigrationDialogProps {
+  open: boolean;
+  onClose: () => void;
+  onPresetsImported: (created: PresetV2[], applyImmediately: boolean) => void;
+  onTrialPreset?: (trialId: string, preset: PresetV2) => void;
+  onCancelTrial?: () => void;
+}
+
+export function PresetMigrationDialog({
+  open,
+  onClose,
+  onPresetsImported,
+  onTrialPreset,
+  onCancelTrial,
+}: PresetMigrationDialogProps) {
+  const titleId = useId();
+  const [activeTab, setActiveTab] = useState<MigrationTab>("hald");
+
+  // --- Tab 1: Hald CLUT & Existing LUT White-box Decompose ---
+  const [haldLevel, setHaldLevel] = useState<6 | 8>(6);
+  const [haldDownloading, setHaldDownloading] = useState(false);
+  const [haldFile, setHaldFile] = useState<File | null>(null);
+  const [haldName, setHaldName] = useState("像素蛋糕色卡克隆");
+  const [decomposeWhitebox, setDecomposeWhitebox] = useState(true);
+  const [keepResidualLut, setKeepResidualLut] = useState(true);
+  const [haldBusy, setHaldBusy] = useState(false);
+  const [haldResult, setHaldResult] = useState<HaldExtractResponse | null>(null);
+  const [haldError, setHaldError] = useState("");
+  const haldInputRef = useRef<HTMLInputElement>(null);
+
+  const [lutAssets, setLutAssets] = useState<LutAsset[]>([]);
+  const [selectedLutId, setSelectedLutId] = useState("");
+  const [lutDecomposeName, setLutDecomposeName] = useState("");
+  const [lutDecomposeBusy, setLutDecomposeBusy] = useState(false);
+  const [lutDecomposeResult, setLutDecomposeResult] = useState<LutDecomposeResponse | null>(null);
+
+  // --- Tab 2: Before/After Pair Inference ---
+  const [beforeFile, setBeforeFile] = useState<File | null>(null);
+  const [afterFile, setAfterFile] = useState<File | null>(null);
+  const [pairMode, setPairMode] = useState<PairInferMode>("both");
+  const [pairChildSafe, setPairChildSafe] = useState(false);
+  const [pairNamePrefix, setPairNamePrefix] = useState("像素蛋糕反推");
+  const [pairBusy, setPairBusy] = useState(false);
+  const [pairSaving, setPairSaving] = useState(false);
+  const [pairResult, setPairResult] = useState<PairInferResponse | null>(null);
+  const [pairError, setPairError] = useState("");
+  const beforeInputRef = useRef<HTMLInputElement>(null);
+  const afterInputRef = useRef<HTMLInputElement>(null);
+
+  // --- Tab 3: Commercial Panel Screenshot / Recipe Text Mapping ---
+  const [panelSoftware, setPanelSoftware] = useState<CommercialSoftwareProfile>("pixcake");
+  const [panelPresetName, setPanelPresetName] = useState("像素蛋糕参数迁移");
+  const [panelChildSafe, setPanelChildSafe] = useState(false);
+  const [panelScreenshot, setPanelScreenshot] = useState<File | null>(null);
+  const [panelRecipeText, setPanelRecipeText] = useState("");
+  const [panelBusy, setPanelBusy] = useState(false);
+  const [panelSaving, setPanelSaving] = useState(false);
+  const [panelResult, setPanelResult] = useState<PanelParseResponse | null>(null);
+  const [panelError, setPanelError] = useState("");
+  const [paramMap, setParamMap] = useState<CommercialParamMap | null>(null);
+  const panelInputRef = useRef<HTMLInputElement>(null);
+
+  const [toast, setToast] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    let alive = true;
+    listLutAssets()
+      .then((assets) => {
+        if (!alive) return;
+        setLutAssets(assets);
+        setSelectedLutId((prev) => prev || assets[0]?.id || "");
+      })
+      .catch(() => {});
+    fetchCommercialParamMap()
+      .then((map) => {
+        if (alive) setParamMap(map);
+      })
+      .catch(() => {});
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      alive = false;
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open, onClose]);
+
+  const beforePreviewUrl = useMemo(
+    () => (beforeFile ? URL.createObjectURL(beforeFile) : ""),
+    [beforeFile],
+  );
+  const afterPreviewUrl = useMemo(
+    () => (afterFile ? URL.createObjectURL(afterFile) : ""),
+    [afterFile],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (beforePreviewUrl) URL.revokeObjectURL(beforePreviewUrl);
+    };
+  }, [beforePreviewUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (afterPreviewUrl) URL.revokeObjectURL(afterPreviewUrl);
+    };
+  }, [afterPreviewUrl]);
+
+  if (!open) return null;
+
+  async function handleDownloadHaldCard() {
+    setHaldDownloading(true);
+    setHaldError("");
+    setToast("");
+    try {
+      const blob = await downloadHaldClutBlob(haldLevel, true);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `portrait-craft-hald-clut-L${haldLevel}.png`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setToast(
+        `已下载标准 Hald CLUT L${haldLevel} 色卡 PNG。请拖入像素蛋糕/达芬奇/PS 套用调色后以无损 PNG 导出再传回。`,
+      );
+    } catch (problem) {
+      setHaldError(problem instanceof Error ? problem.message : "下载标准色卡失败。");
+    } finally {
+      setHaldDownloading(false);
+    }
+  }
+
+  async function handleExtractHald() {
+    if (!haldFile) return;
+    setHaldBusy(true);
+    setHaldError("");
+    setToast("");
+    try {
+      const res = await extractHaldClutPreset({
+        file: haldFile,
+        name: haldName.trim() || "色卡克隆调色",
+        targetSize: 33,
+        decomposeWhitebox,
+        keepResidualLut,
+        save: true,
+      });
+      setHaldResult(res);
+      if (res.lut_asset_id) {
+        notifyLutLibraryChanged();
+        listLutAssets().then(setLutAssets).catch(() => {});
+      }
+      if (res.preset) {
+        onPresetsImported([res.preset], true);
+        setToast(`已克隆并入库场景预设「${res.preset.name}」，已自动叠入场景槽位且滑块均可微调。`);
+      }
+    } catch (problem) {
+      setHaldError(problem instanceof Error ? problem.message : "色卡提取失败，请确认未裁剪且导出为 PNG。");
+    } finally {
+      setHaldBusy(false);
+    }
+  }
+
+  async function handleDecomposeExistingLut() {
+    if (!selectedLutId) return;
+    setLutDecomposeBusy(true);
+    setHaldError("");
+    setToast("");
+    try {
+      const res = await decomposeLutAsset({
+        assetId: selectedLutId,
+        name: lutDecomposeName.trim() || undefined,
+        keepResidualLut,
+        save: true,
+      });
+      setLutDecomposeResult(res);
+      if (res.residual_lut_asset_id) {
+        notifyLutLibraryChanged();
+      }
+      if (res.preset) {
+        onPresetsImported([res.preset], true);
+        setToast(`已将 LUT 白盒拆解为可调场景预设「${res.preset.name}」，右侧滑块可直接二次微调。`);
+      }
+    } catch (problem) {
+      setHaldError(problem instanceof Error ? problem.message : "LUT 白盒拆解失败。");
+    } finally {
+      setLutDecomposeBusy(false);
+    }
+  }
+
+  async function handleRunPairInfer() {
+    if (!beforeFile || !afterFile) return;
+    setPairBusy(true);
+    setPairError("");
+    setToast("");
+    try {
+      const res = await inferPresetsFromImagePair({
+        before: beforeFile,
+        after: afterFile,
+        mode: pairMode,
+        childSafe: pairChildSafe,
+        namePrefix: pairNamePrefix.trim() || "像素蛋糕反推",
+        save: false,
+      });
+      setPairResult(res);
+      setToast("已完成双图样片反推分析，请核对测量参数后试看或入库。");
+    } catch (problem) {
+      setPairError(problem instanceof Error ? problem.message : "双图反推失败，请确认上传了两张有效图片。");
+    } finally {
+      setPairBusy(false);
+    }
+  }
+
+  function handleTrialPairDraft(draft: PresetV2CreatePayload, key: string) {
+    if (!onTrialPreset) return;
+    const previewPreset = buildPreviewPresetFromDraft(draft, `migration_${key}`);
+    onTrialPreset(previewPreset.id, previewPreset);
+    setToast(`已在当前画布免安装试看「${draft.name}」，退出试看不会污染原有配方。`);
+  }
+
+  async function handleSavePairDrafts(applyImmediately: boolean) {
+    if (!pairResult) return;
+    const drafts = [pairResult.portrait_draft, pairResult.scene_draft].filter(
+      (item): item is PresetV2CreatePayload => Boolean(item),
+    );
+    if (!drafts.length) return;
+    setPairSaving(true);
+    setPairError("");
+    try {
+      const created: PresetV2[] = [];
+      for (const draft of drafts) {
+        const saved = await createPresetV2(draft);
+        created.push(saved);
+      }
+      onCancelTrial?.();
+      onPresetsImported(created, applyImmediately);
+      setToast(
+        `已入库 ${created.length} 个白盒预设（${created.map((p) => p.name).join(" + ")}）${applyImmediately ? "并立即叠加套用" : ""}。`,
+      );
+    } catch (problem) {
+      setPairError(problem instanceof Error ? problem.message : "保存反推预设失败。");
+    } finally {
+      setPairSaving(false);
+    }
+  }
+
+  async function handleParsePanel() {
+    if (!panelScreenshot && !panelRecipeText.trim()) return;
+    setPanelBusy(true);
+    setPanelError("");
+    setToast("");
+    try {
+      const res = await parseCommercialPanel({
+        screenshot: panelScreenshot,
+        recipeText: panelRecipeText,
+        software: panelSoftware,
+        childSafe: panelChildSafe,
+        presetName: panelPresetName.trim() || "商业软件参数迁移",
+        save: false,
+      });
+      setPanelResult(res);
+      if (res.mapped_rows.length) {
+        setToast(`已匹配 ${res.mapped_rows.length} 项真实滑块参数，请核对下方对照表后确认入库。`);
+      }
+    } catch (problem) {
+      setPanelError(problem instanceof Error ? problem.message : "参数解析失败。");
+    } finally {
+      setPanelBusy(false);
+    }
+  }
+
+  async function handleSavePanelDraft(applyImmediately: boolean) {
+    if (!panelResult?.draft_preset) return;
+    setPanelSaving(true);
+    setPanelError("");
+    try {
+      const created = await createPresetV2(panelResult.draft_preset);
+      onCancelTrial?.();
+      onPresetsImported([created], applyImmediately);
+      setToast(`已将「${created.name}」入库${applyImmediately ? "并叠加套用" : ""}，所有滑块均为真实可微调数值。`);
+    } catch (problem) {
+      setPanelError(problem instanceof Error ? problem.message : "入库参数映射预设失败。");
+    } finally {
+      setPanelSaving(false);
+    }
+  }
+
+  const pairMetricItems = useMemo(() => {
+    if (!pairResult) return [];
+    const m = pairResult.metrics;
+    const rows: Array<{ label: string; value: string }> = [];
+    if (typeof m.skin_hf_attenuation === "number") {
+      rows.push({ label: "皮肤高频平滑比", value: `${Math.round(m.skin_hf_attenuation * 100)}%` });
+    }
+    if (typeof m.skin_delta_l === "number") {
+      rows.push({ label: "肤色明度 ΔL*", value: `${m.skin_delta_l >= 0 ? "+" : ""}${m.skin_delta_l}` });
+    }
+    if (typeof m.skin_delta_ita_deg === "number") {
+      rows.push({ label: "肤色通透 ΔITA°", value: `${m.skin_delta_ita_deg >= 0 ? "+" : ""}${m.skin_delta_ita_deg}°` });
+    }
+    if (typeof m.jaw_shrink_ratio === "number") {
+      rows.push({ label: "下颌宽度变化", value: `${(m.jaw_shrink_ratio * 100).toFixed(1)}%` });
+    }
+    if (typeof m.eye_height_gain === "number") {
+      rows.push({ label: "眼裂高度变化", value: `${(m.eye_height_gain * 100).toFixed(1)}%` });
+    }
+    if (typeof m.scene_delta_l === "number") {
+      rows.push({ label: "画面明度 ΔL*", value: `${m.scene_delta_l >= 0 ? "+" : ""}${m.scene_delta_l}` });
+    }
+    if (typeof m.scene_delta_b === "number") {
+      rows.push({ label: "全局色温倾向 Δb*", value: `${m.scene_delta_b >= 0 ? "+" : ""}${m.scene_delta_b}` });
+    }
+    return rows;
+  }, [pairResult]);
+
+  return (
+    <div
+      className="modal-backdrop preset-migration-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="modal-card preset-migration-dialog">
+        <header className="preset-migration-head">
+          <div className="preset-migration-title-wrap">
+            <Wand2 size={16} aria-hidden="true" />
+            <div>
+              <h3 id={titleId}>迁移像素蛋糕 / 封闭商业软件预设</h3>
+              <p className="preset-migration-sub">
+                完全离线 · 合规零逆向 · 所有迁移结果写入真实白盒滑块，套用后仍可自由微调
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="preset-slot-icon-btn"
+            aria-label="关闭迁移向导"
+            onClick={onClose}
+          >
+            <X size={15} />
+          </button>
+        </header>
+
+        <div className="preset-migration-tabs" role="tablist" aria-label="迁移方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "hald"}
+            className={`preset-migration-tab ${activeTab === "hald" ? "active" : ""}`}
+            onClick={() => setActiveTab("hald")}
+          >
+            <Palette size={13} aria-hidden="true" />
+            <span>色卡 1:1 克隆色彩</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "pair"}
+            className={`preset-migration-tab ${activeTab === "pair" ? "active" : ""}`}
+            onClick={() => setActiveTab("pair")}
+          >
+            <ArrowRightLeft size={13} aria-hidden="true" />
+            <span>双图样片反推人物/色彩</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "panel"}
+            className={`preset-migration-tab ${activeTab === "panel" ? "active" : ""}`}
+            onClick={() => setActiveTab("panel")}
+          >
+            <FileSliders size={13} aria-hidden="true" />
+            <span>参数截图 / 配方映射</span>
+          </button>
+        </div>
+
+        <div className="preset-migration-body">
+          {/* ===================== Tab 1: Hald CLUT + LUT Whitebox Decompose ===================== */}
+          {activeTab === "hald" && (
+            <div className="migration-pane" role="tabpanel" aria-label="色卡 1:1 克隆色彩">
+              <div className="migration-step-card">
+                <div className="migration-step-head">
+                  <span className="migration-step-num">1</span>
+                  <div>
+                    <strong>下载标准 Hald CLUT 色卡 PNG</strong>
+                    <p>
+                      将色卡导入像素蛋糕 / 美图云修 / 醒图 / 达芬奇，套用目标调色预设后请<strong>不要裁剪</strong>并以无损 PNG 导出。
+                    </p>
+                  </div>
+                </div>
+                <div className="migration-inline-controls">
+                  <div className="migration-pill-group" role="group" aria-label="色卡精度选择">
+                    <button
+                      type="button"
+                      className={`preset-kind-pill ${haldLevel === 6 ? "active" : ""}`}
+                      aria-pressed={haldLevel === 6}
+                      onClick={() => setHaldLevel(6)}
+                    >
+                      Level 6 (216×216 · 通用)
+                    </button>
+                    <button
+                      type="button"
+                      className={`preset-kind-pill ${haldLevel === 8 ? "active" : ""}`}
+                      aria-pressed={haldLevel === 8}
+                      onClick={() => setHaldLevel(8)}
+                    >
+                      Level 8 (512×512 · 超精)
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={haldDownloading}
+                    onClick={() => void handleDownloadHaldCard()}
+                  >
+                    <Download size={12} aria-hidden="true" />
+                    {haldDownloading ? "生成中…" : `下载 L${haldLevel} 标准色卡 PNG`}
+                  </button>
+                </div>
+              </div>
+
+              <div className="migration-step-card">
+                <div className="migration-step-head">
+                  <span className="migration-step-num">2</span>
+                  <div>
+                    <strong>传回套色后的色卡并自动白盒拆解</strong>
+                    <p>
+                      系统自动反算 33³ 3D LUT 并逆向拟合曝光/对比/白平衡/5点曲线/三向色轮/8色 HSL 真实滑块，确保套用后仍可逐项微调。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="migration-form-grid">
+                  <label className="migration-field">
+                    <span>生成预设名称</span>
+                    <input
+                      aria-label="色卡克隆预设名称"
+                      value={haldName}
+                      maxLength={60}
+                      onChange={(event) => setHaldName(event.target.value)}
+                      placeholder="例如：像素蛋糕清透日系暖调"
+                    />
+                  </label>
+
+                  <div className="migration-upload-row">
+                    <input
+                      ref={haldInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/tiff"
+                      hidden
+                      onChange={(event) => {
+                        const file = event.target.files?.[0] || null;
+                        setHaldFile(file);
+                        setHaldResult(null);
+                        setHaldError("");
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-glass btn-xs"
+                      onClick={() => haldInputRef.current?.click()}
+                    >
+                      <Upload size={12} aria-hidden="true" />
+                      {haldFile ? `已选：${haldFile.name}` : "选择已套色的色卡 PNG / JPG"}
+                    </button>
+                  </div>
+
+                  <div className="migration-checks">
+                    <label className="migration-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={decomposeWhitebox}
+                        onChange={(event) => setDecomposeWhitebox(event.target.checked)}
+                      />
+                      <span>白盒拆解为可调滑块（影调 + 白平衡 + 曲线 + 三向色轮 + 8色 HSL）</span>
+                    </label>
+                    {decomposeWhitebox && (
+                      <label className="migration-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={keepResidualLut}
+                          onChange={(event) => setKeepResidualLut(event.target.checked)}
+                        />
+                        <span>保留轻量残差 LUT（锁死 ΔE2000 &lt; 1.0 级电影胶片还原度）</span>
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="migration-action-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      disabled={!haldFile || haldBusy}
+                      onClick={() => void handleExtractHald()}
+                    >
+                      <Sparkles size={12} aria-hidden="true" />
+                      {haldBusy ? "正在反算与白盒拆解…" : "提取并入库套用"}
+                    </button>
+                  </div>
+                </div>
+
+                {haldResult && (
+                  <div className="migration-result-box">
+                    <div className="migration-result-head">
+                      <strong>
+                        <Check size={13} aria-hidden="true" /> 色卡提取完成（Level {haldResult.detected_level}
+                        {haldResult.marker_detected ? " · 角标对齐" : ""}）
+                      </strong>
+                      {haldResult.decomposition && (
+                        <span className="migration-metric-pill is-good tnum">
+                          组合 ΔE2000 = {haldResult.decomposition.combined_delta_e.toFixed(2)} · R² ={" "}
+                          {(haldResult.decomposition.combined_r2 * 100).toFixed(1)}%
+                        </span>
+                      )}
+                    </div>
+                    {haldResult.decomposition && (
+                      <div className="migration-metrics-strip tnum">
+                        <span>纯白盒滑块 ΔE2000：{haldResult.decomposition.whitebox_delta_e.toFixed(2)}</span>
+                        <span>白盒解释度 R²：{(haldResult.decomposition.whitebox_r2 * 100).toFixed(1)}%</span>
+                        <span>已拆解：{haldResult.decomposition.mapped_summary.join(" / ")}</span>
+                      </div>
+                    )}
+                    {haldResult.warnings.map((w, idx) => (
+                      <div key={idx} className="migration-warn-line">
+                        <AlertTriangle size={12} aria-hidden="true" /> <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <details className="migration-lut-decompose-drawer">
+                <summary>
+                  <SlidersHorizontal size={12} aria-hidden="true" /> 已有 3D LUT 一键白盒拆解（把黑盒 .cube 变成可调滑块）
+                </summary>
+                <div className="migration-lut-decompose-body">
+                  {lutAssets.length > 0 ? (
+                    <>
+                      <div className="migration-inline-controls">
+                        <select
+                          aria-label="选择要拆解的 3D LUT 资产"
+                          value={selectedLutId}
+                          onChange={(event) => setSelectedLutId(event.target.value)}
+                        >
+                          {lutAssets.map((asset) => (
+                            <option key={asset.id} value={asset.id}>
+                              {asset.name} ({asset.size}³)
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          aria-label="拆解后场景预设名称"
+                          value={lutDecomposeName}
+                          maxLength={60}
+                          onChange={(event) => setLutDecomposeName(event.target.value)}
+                          placeholder="预设名称（留空自动命名）"
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={!selectedLutId || lutDecomposeBusy}
+                          onClick={() => void handleDecomposeExistingLut()}
+                        >
+                          {lutDecomposeBusy ? "拆解中…" : "拆解为白盒预设"}
+                        </button>
+                      </div>
+                      {lutDecomposeResult && (
+                        <div className="migration-metrics-strip tnum">
+                          <span>纯白盒 ΔE2000：{lutDecomposeResult.decomposition.whitebox_delta_e.toFixed(2)}</span>
+                          <span>白盒+轻残差 ΔE2000：{lutDecomposeResult.decomposition.combined_delta_e.toFixed(2)}</span>
+                          <span>R²：{(lutDecomposeResult.decomposition.combined_r2 * 100).toFixed(1)}%</span>
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="migration-muted">
+                      本地 LUT 库暂无外部 `.cube` 文件。拖入 `.cube/.3dl/.look` 到左侧预设面板后即可在此白盒拆解。
+                    </p>
+                  )}
+                </div>
+              </details>
+
+              {haldError && (
+                <div className="text-warn migration-alert" role="alert">
+                  {haldError}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ===================== Tab 2: Before/After Pair Inference ===================== */}
+          {activeTab === "pair" && (
+            <div className="migration-pane" role="tabpanel" aria-label="双图样片反推人物/色彩">
+              <div className="migration-step-card">
+                <div className="migration-step-head">
+                  <span className="migration-step-num">1</span>
+                  <div>
+                    <strong>上传一对同构图样片（原图 vs 像素蛋糕成片）</strong>
+                    <p>
+                      系统基于 478 人脸关键点与皮肤频率分析，本地反推磨皮/美白/祛眼袋/美型等<strong>人物预设</strong>与色温/影调<strong>场景色彩</strong>。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="migration-pair-grid">
+                  <div className="migration-pair-slot">
+                    <input
+                      ref={beforeInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      hidden
+                      onChange={(event) => {
+                        setBeforeFile(event.target.files?.[0] || null);
+                        setPairResult(null);
+                        setPairError("");
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="migration-pair-drop"
+                      onClick={() => beforeInputRef.current?.click()}
+                    >
+                      {beforePreviewUrl ? (
+                        <img src={beforePreviewUrl} alt="原图预览" className="migration-pair-thumb" />
+                      ) : (
+                        <ImagePlus size={20} aria-hidden="true" />
+                      )}
+                      <span>{beforeFile ? `原图：${beforeFile.name}` : "选择原图（未修）"}</span>
+                    </button>
+                  </div>
+
+                  <div className="migration-pair-slot">
+                    <input
+                      ref={afterInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      hidden
+                      onChange={(event) => {
+                        setAfterFile(event.target.files?.[0] || null);
+                        setPairResult(null);
+                        setPairError("");
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="migration-pair-drop"
+                      onClick={() => afterInputRef.current?.click()}
+                    >
+                      {afterPreviewUrl ? (
+                        <img src={afterPreviewUrl} alt="成片预览" className="migration-pair-thumb" />
+                      ) : (
+                        <ImagePlus size={20} aria-hidden="true" />
+                      )}
+                      <span>{afterFile ? `成片：${afterFile.name}` : "选择成片（外部软件修后）"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="migration-form-grid">
+                  <div className="migration-inline-controls">
+                    <label className="migration-field">
+                      <span>预设名称前缀</span>
+                      <input
+                        aria-label="双图反推预设名称前缀"
+                        value={pairNamePrefix}
+                        maxLength={40}
+                        onChange={(event) => setPairNamePrefix(event.target.value)}
+                      />
+                    </label>
+                    <label className="migration-field">
+                      <span>反推目标</span>
+                      <select
+                        aria-label="双图反推目标模式"
+                        value={pairMode}
+                        onChange={(event) => setPairMode(event.target.value as PairInferMode)}
+                      >
+                        <option value="both">人物预设 + 场景色彩（双反推）</option>
+                        <option value="portrait">仅反推人物预设（磨皮/美白/美型）</option>
+                        <option value="scene">仅反推场景色彩（影调/白平衡）</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className="migration-checkbox is-safe-toggle">
+                    <input
+                      type="checkbox"
+                      checked={pairChildSafe}
+                      onChange={(event) => setPairChildSafe(event.target.checked)}
+                    />
+                    <ShieldCheck size={13} aria-hidden="true" />
+                    <span>启用护童锁（严格禁用瘦脸/大眼/液化，并限制磨皮与美白上限）</span>
+                  </label>
+
+                  <div className="migration-action-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      disabled={!beforeFile || !afterFile || pairBusy}
+                      onClick={() => void handleRunPairInfer()}
+                    >
+                      <ArrowRightLeft size={12} aria-hidden="true" />
+                      {pairBusy ? "正在测量人脸与肤色差异…" : "分析并反推白盒参数"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {pairResult && (
+                <div className="migration-result-box">
+                  <div className="migration-result-head">
+                    <strong>反推测量结果</strong>
+                    <span className="migration-metric-pill">
+                      人脸检测：原图 {pairResult.face_detected_before ? "✓" : "未检出"} / 成片{" "}
+                      {pairResult.face_detected_after ? "✓" : "未检出"}
+                    </span>
+                  </div>
+
+                  {pairMetricItems.length > 0 && (
+                    <div className="migration-metrics-grid tnum">
+                      {pairMetricItems.map((item) => (
+                        <div key={item.label} className="migration-metric-cell">
+                          <small>{item.label}</small>
+                          <strong>{item.value}</strong>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="migration-draft-cards">
+                    {pairResult.portrait_draft && (
+                      <div className="migration-draft-card">
+                        <div>
+                          <strong>人物预设：{pairResult.portrait_draft.name}</strong>
+                          <div className="deep-link-scopes-chips">
+                            {pairResult.portrait_draft.scopes.map((scope) => (
+                              <span key={scope} className="deep-link-scope-chip">
+                                {SCOPE_LABELS.get(scope) || scope}
+                              </span>
+                            ))}
+                            {pairResult.portrait_draft.child_safe && (
+                              <span className="deep-link-scope-chip is-safe">护童锁</span>
+                            )}
+                          </div>
+                        </div>
+                        {onTrialPreset && (
+                          <button
+                            type="button"
+                            className="btn btn-glass btn-xs"
+                            onClick={() => handleTrialPairDraft(pairResult.portrait_draft!, "portrait")}
+                          >
+                            <Eye size={11} aria-hidden="true" /> 画布试看
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {pairResult.scene_draft && (
+                      <div className="migration-draft-card">
+                        <div>
+                          <strong>场景色彩：{pairResult.scene_draft.name}</strong>
+                          <div className="deep-link-scopes-chips">
+                            {pairResult.scene_draft.scopes.map((scope) => (
+                              <span key={scope} className="deep-link-scope-chip">
+                                {SCOPE_LABELS.get(scope) || scope}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                        {onTrialPreset && (
+                          <button
+                            type="button"
+                            className="btn btn-glass btn-xs"
+                            onClick={() => handleTrialPairDraft(pairResult.scene_draft!, "scene")}
+                          >
+                            <Eye size={11} aria-hidden="true" /> 画布试看
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {pairResult.warnings.map((w, idx) => (
+                    <div key={idx} className="migration-warn-line">
+                      <AlertTriangle size={12} aria-hidden="true" /> <span>{w}</span>
+                    </div>
+                  ))}
+
+                  <div className="migration-action-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      disabled={pairSaving}
+                      onClick={() => void handleSavePairDrafts(true)}
+                    >
+                      <Check size={12} aria-hidden="true" />
+                      {pairSaving ? "保存中…" : "确认入库并叠加应用"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-glass btn-xs"
+                      disabled={pairSaving}
+                      onClick={() => void handleSavePairDrafts(false)}
+                    >
+                      仅保存到预设库
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pairError && (
+                <div className="text-warn migration-alert" role="alert">
+                  {pairError}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ===================== Tab 3: Commercial Panel OCR & Recipe Text Map ===================== */}
+          {activeTab === "panel" && (
+            <div className="migration-pane" role="tabpanel" aria-label="参数截图 / 配方映射">
+              <div className="migration-step-card">
+                <div className="migration-step-head">
+                  <span className="migration-step-num">1</span>
+                  <div>
+                    <strong>粘贴商业软件修图参数配方，或上传滑块面板截图</strong>
+                    <p>
+                      按开放 JSON 校准映射表转换为 Portrait Craft 真实白盒滑块数值，生成可逐项核验的对照表。
+                    </p>
+                  </div>
+                </div>
+
+                <div className="migration-form-grid">
+                  <div className="migration-inline-controls">
+                    <label className="migration-field">
+                      <span>源软件参数体系</span>
+                      <select
+                        aria-label="源软件参数体系"
+                        value={panelSoftware}
+                        onChange={(event) => setPanelSoftware(event.target.value as CommercialSoftwareProfile)}
+                      >
+                        <option value="pixcake">像素蛋糕 (PixCake)</option>
+                        <option value="meitu">美图云修</option>
+                        <option value="xingtu">醒图</option>
+                        <option value="generic">通用商业修图面板</option>
+                      </select>
+                    </label>
+                    <label className="migration-field">
+                      <span>生成预设名称</span>
+                      <input
+                        aria-label="参数映射预设名称"
+                        value={panelPresetName}
+                        maxLength={60}
+                        onChange={(event) => setPanelPresetName(event.target.value)}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="migration-template-bar">
+                    <span className="migration-muted">快速示例模板：</span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => {
+                        setPanelRecipeText(PIXCAKE_PORTRAIT_TEMPLATE);
+                        setPanelPresetName("像素蛋糕商业底妆");
+                      }}
+                    >
+                      填入像素蛋糕人像底妆配方
+                    </button>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => {
+                        setPanelRecipeText(PIXCAKE_SCENE_TEMPLATE);
+                        setPanelPresetName("像素蛋糕日系通透色彩");
+                      }}
+                    >
+                      填入清透日系调色配方
+                    </button>
+                  </div>
+
+                  <label className="migration-field">
+                    <span>参数配方文本（每行「参数名 数值」，例如：中性灰磨皮 55）</span>
+                    <textarea
+                      aria-label="商业软件参数配方文本"
+                      rows={5}
+                      value={panelRecipeText}
+                      onChange={(event) => setPanelRecipeText(event.target.value)}
+                      placeholder={"中性灰磨皮 55\n肤色美白 50\n祛黑眼圈 45\n瘦脸 25"}
+                    />
+                  </label>
+
+                  <div className="migration-upload-row">
+                    <input
+                      ref={panelInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      hidden
+                      onChange={(event) => {
+                        setPanelScreenshot(event.target.files?.[0] || null);
+                        setPanelError("");
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-glass btn-xs"
+                      onClick={() => panelInputRef.current?.click()}
+                    >
+                      <Upload size={12} aria-hidden="true" />
+                      {panelScreenshot ? `已选截图：${panelScreenshot.name}` : "可选：附加参数面板截图 (OCR)"}
+                    </button>
+                    {panelScreenshot && (
+                      <button
+                        type="button"
+                        className="link-btn"
+                        onClick={() => setPanelScreenshot(null)}
+                      >
+                        清除截图
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="migration-checkbox is-safe-toggle">
+                    <input
+                      type="checkbox"
+                      checked={panelChildSafe}
+                      onChange={(event) => setPanelChildSafe(event.target.checked)}
+                    />
+                    <ShieldCheck size={13} aria-hidden="true" />
+                    <span>启用护童锁（自动过滤瘦脸/美型并钳制磨皮与美白上限）</span>
+                  </label>
+
+                  <div className="migration-action-row">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-xs"
+                      disabled={(!panelScreenshot && !panelRecipeText.trim()) || panelBusy}
+                      onClick={() => void handleParsePanel()}
+                    >
+                      <FileSliders size={12} aria-hidden="true" />
+                      {panelBusy ? "正在解析与校准映射…" : "解析生成对照核验表"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {panelResult && (
+                <div className="migration-result-box">
+                  <div className="migration-result-head">
+                    <strong>
+                      参数对照核验表（已匹配 {panelResult.mapped_rows.length} 项
+                      {panelResult.unmatched_items.length ? ` · 未匹配 ${panelResult.unmatched_items.length} 项` : ""}）
+                    </strong>
+                    <span className="migration-metric-pill">解析引擎：{panelResult.ocr_engine}</span>
+                  </div>
+
+                  {panelResult.mapped_rows.length > 0 && (
+                    <div className="migration-table-wrap">
+                      <table className="migration-map-table">
+                        <thead>
+                          <tr>
+                            <th>原软件项</th>
+                            <th>原数值</th>
+                            <th>Portrait Craft 滑块</th>
+                            <th>转换真值</th>
+                            <th>状态</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {panelResult.mapped_rows.map((row, idx) => (
+                            <tr key={`${row.target_field}-${idx}`}>
+                              <td>{row.source_label}</td>
+                              <td className="tnum">{row.source_value}</td>
+                              <td>{row.target_label}</td>
+                              <td className="tnum">{row.mapped_value}</td>
+                              <td>
+                                {row.child_safe_clamped ? (
+                                  <span className="migration-status-tag is-clamped">
+                                    {row.note || "护童钳制"}
+                                  </span>
+                                ) : (
+                                  <span className="migration-status-tag is-ok">已校准</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {panelResult.unmatched_items.length > 0 && (
+                    <div className="migration-muted">
+                      未匹配项（已跳过）：
+                      {panelResult.unmatched_items.map((u) => `${u.label}=${u.value}`).join("、")}
+                    </div>
+                  )}
+
+                  {panelResult.warnings.map((w, idx) => (
+                    <div key={idx} className="migration-warn-line">
+                      <AlertTriangle size={12} aria-hidden="true" /> <span>{w}</span>
+                    </div>
+                  ))}
+
+                  {panelResult.draft_preset && (
+                    <div className="migration-action-row">
+                      {onTrialPreset && (
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          onClick={() => handleTrialPairDraft(panelResult.draft_preset!, "panel")}
+                        >
+                          <Eye size={12} aria-hidden="true" /> 画布试看
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        disabled={panelSaving}
+                        onClick={() => void handleSavePanelDraft(true)}
+                      >
+                        <Check size={12} aria-hidden="true" />
+                        {panelSaving ? "保存中…" : "确认入库并叠加应用"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-glass btn-xs"
+                        disabled={panelSaving}
+                        onClick={() => void handleSavePanelDraft(false)}
+                      >
+                        仅保存到预设库
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {paramMap && (
+                <details className="migration-lut-decompose-drawer">
+                  <summary>
+                    查看开放校准映射表（共 {paramMap.rules.length} 条明文规则 · v{paramMap.version}）
+                  </summary>
+                  <div className="migration-param-map-preview">
+                    {paramMap.rules.slice(0, 14).map((rule, idx) => (
+                      <span key={idx} className="deep-link-scope-chip">
+                        {rule.aliases[0]} → {rule.target_label}
+                      </span>
+                    ))}
+                    {paramMap.rules.length > 14 && (
+                      <span className="migration-muted">…等共 {paramMap.rules.length} 项（本地开放 JSON 可自由校准）</span>
+                    )}
+                  </div>
+                </details>
+              )}
+
+              {panelError && (
+                <div className="text-warn migration-alert" role="alert">
+                  {panelError}
+                </div>
+              )}
+            </div>
+          )}
+
+          {toast && (
+            <div className="preset-status migration-toast" role="status">
+              {toast}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

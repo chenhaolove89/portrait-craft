@@ -28,7 +28,10 @@ pub const PCM2_PAIRING_PREFIX: &str = "PCM2:";
 const STREAM_AUTH_MAGIC: &[u8; 4] = b"PCM2";
 const MIN_TOKEN_LEN: usize = 8;
 const MAX_TOKEN_LEN: usize = 512;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const FORBIDDEN_HTTP_RESPONSE: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 45\r\nConnection: close\r\n\r\n{\"detail\":\"P2P tunnel authentication failed\"}";
+const FORBIDDEN_ROUTE_HTTP_RESPONSE: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 73\r\nConnection: close\r\n\r\n{\"detail\":\"Route is outside mobile P2P scope; desktop management denied\"}";
+const BAD_REQUEST_HTTP_RESPONSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"detail\":\"Malformed P2P tunneled request\"}";
 const BAD_GATEWAY_HTTP_RESPONSE: &[u8] = b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 47\r\nConnection: close\r\n\r\n{\"detail\":\"P2P tunnel upstream is unreachable\"}";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -692,6 +695,167 @@ async fn handle_host_connection(
     }
 }
 
+fn is_safe_session_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 64
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_allowed_upload_chunk_path(path: &str) -> bool {
+    path.strip_prefix("/api/remote/upload/")
+        .and_then(|rest| rest.strip_suffix("/chunk"))
+        .is_some_and(is_safe_session_segment)
+}
+
+fn is_allowed_upload_complete_path(path: &str) -> bool {
+    path.strip_prefix("/api/remote/upload/")
+        .and_then(|rest| rest.strip_suffix("/complete"))
+        .is_some_and(is_safe_session_segment)
+}
+
+fn is_allowed_mobile_p2p_route(method: &str, path: &str, is_ws_upgrade: bool) -> bool {
+    if !path.starts_with('/') {
+        return false;
+    }
+    let lowered = path.to_ascii_lowercase();
+    if lowered.contains("..")
+        || lowered.contains('\\')
+        || lowered.contains("%2e")
+        || lowered.contains("%2f")
+        || lowered.contains("%5c")
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if method == "OPTIONS" {
+        return matches!(
+            path,
+            "/health"
+                | "/inspect"
+                | "/api/remote/node-info"
+                | "/api/remote/upload"
+                | "/api/remote/upload/init"
+                | "/api/remote/preview-webp"
+                | "/api/remote/render-download"
+                | "/api/remote/tether/start"
+        ) || path
+            .strip_prefix("/api/remote/tether/sessions/")
+            .is_some_and(is_safe_session_segment)
+            || is_allowed_upload_chunk_path(path)
+            || is_allowed_upload_complete_path(path);
+    }
+    if is_ws_upgrade {
+        return method == "GET"
+            && path
+                .strip_prefix("/ws/tether/")
+                .is_some_and(is_safe_session_segment);
+    }
+    match (method, path) {
+        ("GET", "/health")
+        | ("GET", "/api/remote/node-info")
+        | ("POST", "/api/remote/upload")
+        | ("POST", "/api/remote/upload/init")
+        | ("POST", "/api/remote/preview-webp")
+        | ("POST", "/api/remote/render-download")
+        | ("POST", "/api/remote/tether/start")
+        | ("POST", "/inspect") => true,
+        ("PUT", p) => is_allowed_upload_chunk_path(p),
+        ("POST", p) => is_allowed_upload_complete_path(p),
+        ("DELETE", p) => p
+            .strip_prefix("/api/remote/tether/sessions/")
+            .is_some_and(is_safe_session_segment),
+        _ => false,
+    }
+}
+
+fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'static [u8]> {
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| BAD_REQUEST_HTTP_RESPONSE)?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    let target = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    let version = parts.next().ok_or(BAD_REQUEST_HTTP_RESPONSE)?;
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return Err(BAD_REQUEST_HTTP_RESPONSE);
+    }
+
+    let path = target.split('?').next().unwrap_or(target);
+    let mut header_lines: Vec<&str> = Vec::new();
+    let mut is_ws_upgrade = false;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(BAD_REQUEST_HTTP_RESPONSE);
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let value_trim = value.trim();
+        if name_lower == "upgrade" && value_trim.eq_ignore_ascii_case("websocket") {
+            is_ws_upgrade = true;
+        }
+        if name_lower == "x-portrait-craft-client" {
+            continue;
+        }
+        header_lines.push(line);
+    }
+
+    if !is_allowed_mobile_p2p_route(method, path, is_ws_upgrade) {
+        return Err(FORBIDDEN_ROUTE_HTTP_RESPONSE);
+    }
+
+    let mut out = Vec::with_capacity(head_bytes.len() + 64);
+    out.extend_from_slice(request_line.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for line in header_lines {
+        if !is_ws_upgrade {
+            if let Some((name, _)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("connection") {
+                    continue;
+                }
+            }
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if !is_ws_upgrade {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"X-Portrait-Craft-Client: mobile-p2p\r\n\r\n");
+    Ok(out)
+}
+
+async fn read_http_head_from_quic(
+    quic_recv: &mut iroh::endpoint::RecvStream,
+) -> Result<(Vec<u8>, Vec<u8>), &'static [u8]> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 2048];
+    let header_end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(pos + 4);
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                return Err(BAD_REQUEST_HTTP_RESPONSE);
+            }
+            match quic_recv.read(&mut chunk).await {
+                Ok(Some(n)) if n > 0 => {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                _ => return Err(BAD_REQUEST_HTTP_RESPONSE),
+            }
+        }
+    })
+    .await
+    .map_err(|_| BAD_REQUEST_HTTP_RESPONSE)??;
+
+    let trailing = buf.split_off(header_end);
+    Ok((buf, trailing))
+}
+
 async fn handle_host_bi_stream(
     mut quic_send: iroh::endpoint::SendStream,
     mut quic_recv: iroh::endpoint::RecvStream,
@@ -725,6 +889,24 @@ async fn handle_host_bi_stream(
         return;
     }
 
+    let (raw_head, trailing_body) = match read_http_head_from_quic(&mut quic_recv).await {
+        Ok(parts) => parts,
+        Err(err_resp) => {
+            let _ = quic_send.write_all(err_resp).await;
+            let _ = quic_send.finish();
+            return;
+        }
+    };
+
+    let sanitized_head = match sanitize_and_authorize_p2p_http_head(&raw_head) {
+        Ok(bytes) => bytes,
+        Err(err_resp) => {
+            let _ = quic_send.write_all(err_resp).await;
+            let _ = quic_send.finish();
+            return;
+        }
+    };
+
     let backend_stream = match TcpStream::connect(backend_addr).await {
         Ok(s) => s,
         Err(_) => {
@@ -735,6 +917,17 @@ async fn handle_host_bi_stream(
     };
     let _ = backend_stream.set_nodelay(true);
     let (mut backend_read, mut backend_write) = backend_stream.into_split();
+
+    if backend_write.write_all(&sanitized_head).await.is_err() {
+        let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
+        let _ = quic_send.finish();
+        return;
+    }
+    if !trailing_body.is_empty() && backend_write.write_all(&trailing_body).await.is_err() {
+        let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;
+        let _ = quic_send.finish();
+        return;
+    }
 
     let from_client = async move {
         let res = tokio::io::copy(&mut quic_recv, &mut backend_write).await;

@@ -11,6 +11,8 @@ dist/
 target/
 apps/desktop/src-tauri/binaries/*.exe
 apps/desktop/src-tauri/binaries/portrait-craft-backend*
+apps/desktop/src-tauri/binaries/portrait-craft-tsnet*
+apps/mobile/android-bridge/libs/*.aar
 apps/mobile/src-tauri/gen/android/
 *.apk
 *.aab

@@ -2,15 +2,29 @@
 
 from __future__ import annotations
 
+import os
+import re
+import secrets
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Literal
 
+import uvicorn
 from mcp.server.fastmcp import FastMCP
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from portrait_craft.agent.tools import PortraitTools
+from portrait_craft.core.security import is_loopback_host
 from portrait_craft.culling.ai_cull import CullStrategy
 from portrait_craft.runtime import create_container
+
+_MCP_MIN_TOKEN_LEN = 32
+_LOOPBACK_ORIGIN_RE = re.compile(
+    r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$",
+    re.IGNORECASE,
+)
 
 
 def create_mcp_server(
@@ -137,15 +151,84 @@ def create_mcp_server(
     return mcp
 
 
+def resolve_mcp_http_auth_token(host: str, explicit_token: str | None = None) -> str | None:
+    """Resolve and validate the required authentication token for FastMCP HTTP mode."""
+    token = (
+        explicit_token.strip()
+        if explicit_token is not None
+        else (
+            os.getenv("PORTRAIT_CRAFT_MCP_TOKEN", "").strip()
+            or os.getenv("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN", "").strip()
+        )
+    )
+    if not token:
+        token = None
+    if not is_loopback_host(host):
+        if token is None or len(token) < _MCP_MIN_TOKEN_LEN:
+            raise ValueError(
+                "Binding FastMCP streamable-http to a non-loopback address requires an auth token "
+                f"of at least {_MCP_MIN_TOKEN_LEN} characters via --auth-token or PORTRAIT_CRAFT_MCP_TOKEN."
+            )
+    elif token is not None and len(token) < _MCP_MIN_TOKEN_LEN:
+        raise ValueError(
+            f"FastMCP auth token must be at least {_MCP_MIN_TOKEN_LEN} characters when configured."
+        )
+    return token
+
+
+def build_mcp_http_app(
+    mcp: FastMCP,
+    *,
+    host: str = "127.0.0.1",
+    auth_token: str | None = None,
+) -> Any:
+    """Wrap FastMCP's streamable HTTP Starlette app with mandatory auth & origin checks."""
+    resolved_token = resolve_mcp_http_auth_token(host, auth_token)
+    starlette_app = mcp.streamable_http_app()
+
+    class _McpHttpAuthMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next: Any) -> Any:
+            origin = request.headers.get("Origin")
+            if origin is not None and not _LOOPBACK_ORIGIN_RE.fullmatch(origin.strip()):
+                return JSONResponse(
+                    {"detail": "Untrusted browser Origin is not permitted for MCP HTTP endpoints."},
+                    status_code=403,
+                )
+            if resolved_token is not None:
+                supplied = request.headers.get("X-MCP-Token", "").strip()
+                if not supplied:
+                    auth_header = request.headers.get("Authorization", "").strip()
+                    if auth_header.lower().startswith("bearer "):
+                        supplied = auth_header[7:].strip()
+                if not supplied or not secrets.compare_digest(supplied, resolved_token):
+                    return JSONResponse(
+                        {"detail": "Valid Bearer or X-MCP-Token authentication is required."},
+                        status_code=401,
+                        headers={"WWW-Authenticate": "Bearer"},
+                    )
+            return await call_next(request)
+
+    starlette_app.add_middleware(_McpHttpAuthMiddleware)
+    return starlette_app
+
+
 def run_mcp_server(
     *,
     transport: Literal["stdio", "streamable-http"] = "stdio",
     host: str = "127.0.0.1",
     port: int = 8766,
+    auth_token: str | None = None,
     read_roots: Iterable[str | Path] | None = None,
     write_roots: Iterable[str | Path] | None = None,
 ) -> None:
     """Create container with PathGuard roots and run the FastMCP server."""
+    if transport == "streamable-http":
+        # Validate bind host + auth token BEFORE creating the container or opening a socket.
+        resolve_mcp_http_auth_token(host, auth_token)
     container = create_container(read_roots=read_roots, write_roots=write_roots)
     mcp = create_mcp_server(container.tools, host=host, port=port)
+    if transport == "streamable-http":
+        http_app = build_mcp_http_app(mcp, host=host, auth_token=auth_token)
+        uvicorn.run(http_app, host=host, port=port)
+        return
     mcp.run(transport=transport)

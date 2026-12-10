@@ -114,13 +114,27 @@ export function patchAndroidManifestXml(xmlText) {
 
 /**
  * Idempotently ensure Tauri's generated app/build.gradle.kts does not flip
- * usesCleartextTraffic back to "false" in release builds.
+ * usesCleartextTraffic back to "false" in release builds, and when `portrait_tsnet.aar`
+ * is present, wires `implementation(files("libs/portrait_tsnet.aar"))` into dependencies.
+ * @param {string} ktsText
+ * @param {{ includeTsnetAar?: boolean }} [options]
  */
-export function patchAppBuildGradleKts(ktsText) {
-  return String(ktsText).replace(
+export function patchAppBuildGradleKts(ktsText, options = {}) {
+  let out = String(ktsText).replace(
     /manifestPlaceholders\s*\[\s*"usesCleartextTraffic"\s*\]\s*=\s*"false"/g,
     'manifestPlaceholders["usesCleartextTraffic"] = "true"',
   );
+  if (options?.includeTsnetAar && !out.includes('files("libs/portrait_tsnet.aar")')) {
+    const depIdx = out.indexOf("dependencies {");
+    if (depIdx !== -1) {
+      const insertAt = depIdx + "dependencies {".length;
+      out =
+        out.slice(0, insertAt) +
+        '\n    implementation(files("libs/portrait_tsnet.aar"))' +
+        out.slice(insertAt);
+    }
+  }
+  return out;
 }
 
 /**
@@ -245,13 +259,24 @@ function runCli() {
   fs.writeFileSync(manifestPath, nextManifest, "utf8");
   console.log(`[prepare_android_project] 已修补权限、USB 过滤与本地回环策略：${manifestPath}`);
 
-  // 2. Patch app/build.gradle.kts
+  // 2. Copy optional gomobile portrait_tsnet.aar & patch app/build.gradle.kts
+  const tsnetAarSrc = path.join(bridgeSrcDir, "libs/portrait_tsnet.aar");
+  const hasTsnetAar = fs.existsSync(tsnetAarSrc);
+  if (hasTsnetAar) {
+    const appLibsDir = path.join(androidRoot, "app/libs");
+    fs.mkdirSync(appLibsDir, { recursive: true });
+    const tsnetAarDst = path.join(appLibsDir, "portrait_tsnet.aar");
+    fs.copyFileSync(tsnetAarSrc, tsnetAarDst);
+    console.log(`[prepare_android_project] 已注入内嵌 Tailscale AAR：${tsnetAarDst}`);
+  }
   if (fs.existsSync(gradlePath)) {
     const origGradle = fs.readFileSync(gradlePath, "utf8");
-    const nextGradle = patchAppBuildGradleKts(origGradle);
+    const nextGradle = patchAppBuildGradleKts(origGradle, { includeTsnetAar: hasTsnetAar });
     if (nextGradle !== origGradle) {
       fs.writeFileSync(gradlePath, nextGradle, "utf8");
-      console.log(`[prepare_android_project] 已更新 Release usesCleartextTraffic：${gradlePath}`);
+      console.log(
+        `[prepare_android_project] 已更新 app/build.gradle.kts（cleartext=${true}, tsnetAar=${hasTsnetAar}）：${gradlePath}`,
+      );
     }
   }
 

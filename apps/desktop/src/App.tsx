@@ -11,13 +11,15 @@ import { DeliveryPanel } from "./components/DeliveryPanel";
 import { EditWorkbench } from "./components/EditWorkbench";
 import { Filmstrip } from "./components/Filmstrip";
 import { PhotoLibrary } from "./components/PhotoLibrary";
-import { PresetLibrary } from "./components/PresetLibrary";
+import { DeepLinkInstallDialog } from "./components/DeepLinkInstallDialog";
+import { PresetStackPanel } from "./components/PresetStackPanel";
 import { ProjectVersionPanel } from "./components/ProjectVersionPanel";
 import { RecipeSyncDialog } from "./components/RecipeSyncDialog";
 import type { SyncRunOptions } from "./components/RecipeSyncDialog";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import {
   fetchMobileP2pStatus,
+  fetchMobileTsnetStatus,
   isDesktopP2pSupported,
 } from "./services/mobileP2pHost";
 import { TetherPanel } from "./components/TetherPanel";
@@ -29,7 +31,6 @@ import {
   fetchAccelerationStatus,
   fetchHealth,
   fetchPresets,
-  fetchPresetThumbnails,
   inspectFolder,
   inspectPaths,
   inspectSessionIdentitiesForSync,
@@ -44,6 +45,8 @@ import type { CullFilter } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { saveWorkbench } from "./services/desktopWorkspace";
 import { FALLBACK_PRESETS } from "./services/fallbackPresets";
+import { computeSlotBaselineRecipe, createEmptyPresetStack } from "./services/presetStack";
+import { usePresetV2Stack, usePresetV2Thumbnails } from "./services/usePresetV2Stack";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
 import { syncRecipeFields } from "./services/recipeSync";
@@ -167,9 +170,6 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const [sessionToneConsistency, setSessionToneConsistency] = useState(false);
   const [sessionExposureWbSync, setSessionExposureWbSync] = useState(false);
   const [deliveryRule, setDeliveryRule] = useState<DeliveryRule>("keep");
-  const [presetThumbsByPath, setPresetThumbsByPath] = useState<Record<string, Record<string, string>>>({});
-  const [presetThumbsLoading, setPresetThumbsLoading] = useState(false);
-  const thumbAbortRef = useRef<AbortController | null>(null);
   const [health, setHealth] = useState<HealthReport | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [editorFeedback, setEditorFeedback] = useState<string | null>(workspaceError);
@@ -198,9 +198,12 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   useEffect(() => {
     if (!isDesktopP2pSupported()) return;
     let cancelled = false;
-    void fetchMobileP2pStatus()
-      .then((status) => {
-        if (!cancelled) setMobileP2pActive(status.running);
+    void Promise.allSettled([fetchMobileTsnetStatus(), fetchMobileP2pStatus()])
+      .then(([tsRes, irohRes]) => {
+        if (cancelled) return;
+        const tsOn = tsRes.status === "fulfilled" && ((tsRes.value.running && tsRes.value.backendState === "Running") || tsRes.value.systemTailscale.running);
+        const irohOn = irohRes.status === "fulfilled" && irohRes.value.running;
+        setMobileP2pActive(tsOn || irohOn);
       })
       .catch(() => {});
     return () => {
@@ -300,21 +303,9 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   }, [previewSource, selection, visiblePaths]);
   const fallbackRecipeRef = useRef(initialRecipe);
   const {
-    recipe,
-    histories,
-    historyEntries,
-    historyIndex,
-    canUndo,
-    canRedo,
-    commit,
-    undo,
-    redo,
-    jump,
-    replaceHistories,
-    lastSync,
-    syncNotice,
-    syncSelected,
-    undoLastSync,
+    recipe, presetStack, committedRecipe, committedPresetStack, isTrialActive, setTrialPreview, clearTrialPreview,
+    histories, historyEntries, historyIndex, canUndo, canRedo, commit, undo, redo, jump, replaceHistories,
+    lastSync, syncNotice, syncSelected, undoLastSync,
   } = useEditHistory(previewSource, fallbackRecipeRef.current, initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync);
   fallbackRecipeRef.current = recipe;
 
@@ -477,6 +468,16 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
   const hydrateContextRef = useRef({ commit, initialWorkspace, preset: recipe.preset });
   hydrateContextRef.current = { commit, initialWorkspace, preset: recipe.preset };
 
+  const cancelPrefetch = useCallback(() => {
+    prefetchSchedulerRef.current?.cancelAll();
+  }, []);
+
+  const presetV2 = usePresetV2Stack({
+    recipe, activeStack: presetStack, committedRecipe, committedStack: committedPresetStack, isTrialActive,
+    onSetTrialPreview: setTrialPreview, onClearTrialPreview: clearTrialPreview,
+    onCancelPrefetch: cancelPrefetch, onCommitRecipe: commit, onNotice: setEditorFeedback,
+  });
+
   const hydrateBackendData = useCallback(() => {
     void fetchPresets()
       .then((loaded) => {
@@ -491,6 +492,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       .catch(() => {
         // retain fallback preset metadata while offline
       });
+    presetV2.hydratePresetsV2();
     void listJobs()
       .then((loadedJobs) => {
         hydrateLoadedJobs(loadedJobs);
@@ -503,7 +505,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       .catch(() => {
         // ignore offline acceleration probe
       });
-  }, [hydrateLoadedJobs]);
+  }, [hydrateLoadedJobs, presetV2.hydratePresetsV2]);
 
   useEffect(() => {
     let active = true;
@@ -548,13 +550,16 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const changeRecipe = useCallback((updated: WorkbenchRecipe, label = "调节") => {
     prefetchSchedulerRef.current?.cancelAll();
-    commit(updated, label);
-  }, [commit]);
+    const nextStack = presetV2.computeReconciledStack(recipe, updated);
+    commit(updated, label, true, nextStack);
+  }, [commit, presetV2.computeReconciledStack, recipe]);
 
   const changeLocalSettings = useCallback((settings: EditSettings, label = "Local adjustment") => {
     prefetchSchedulerRef.current?.cancelAll();
-    commit({ ...recipe, adjustments: settings }, label);
-  }, [commit, recipe]);
+    const updated = { ...recipe, adjustments: settings };
+    const nextStack = presetV2.computeReconciledStack(recipe, updated);
+    commit(updated, label, true, nextStack);
+  }, [commit, presetV2.computeReconciledStack, recipe]);
 
   const effectiveGlassMaterial = resolveEffectiveGlassMaterial(glassMaterial, reducedTransparency);
 
@@ -581,7 +586,14 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
 
   const selectPreset = (name: string) => {
     const selected = presets.find((preset) => preset.name === name);
-    if (selected) changeRecipe(fromPreset(selected), `预设：${localizePresetName(selected.name, selected.display_name)}`);
+    if (selected) {
+      commit(
+        fromPreset(selected),
+        `预设：${localizePresetName(selected.name, selected.display_name)}`,
+        false,
+        createEmptyPresetStack(),
+      );
+    }
   };
 
   const focusPhoto = (path: string) => {
@@ -1014,47 +1026,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     return () => window.clearTimeout(timer);
   }, [health, healthError, mode, previewBusy, previewCurrent, previewSource]);
 
-  useEffect(() => {
-    if (mode !== "edit" || !health || healthError || !previewSource) {
-      thumbAbortRef.current?.abort();
-      setPresetThumbsLoading(false);
-      return;
-    }
-    if (presetThumbsByPath[previewSource]) {
-      setPresetThumbsLoading(false);
-      return;
-    }
-    if (!previewCurrent || previewBusy) return;
-
-    thumbAbortRef.current?.abort();
-    const controller = new AbortController();
-    thumbAbortRef.current = controller;
-    setPresetThumbsLoading(true);
-    const targetPath = previewSource;
-    const timer = window.setTimeout(() => {
-      void fetchPresetThumbnails(targetPath, { maxEdge: 180, signal: controller.signal })
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          setPresetThumbsByPath((prev) => {
-            const entries = Object.entries(prev).slice(-15);
-            return { ...Object.fromEntries(entries), [targetPath]: res.thumbnails };
-          });
-        })
-        .catch(() => {
-          // Fallback gradient swatches stay displayed if thumbnail generation fails or aborts.
-        })
-        .finally(() => {
-          if (thumbAbortRef.current === controller) {
-            thumbAbortRef.current = null;
-            setPresetThumbsLoading(false);
-          }
-        });
-    }, 60);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [health, healthError, mode, presetThumbsByPath, previewBusy, previewCurrent, previewSource]);
+  const presetThumbs = usePresetV2Thumbnails({
+    mode, previewSource, health, healthError, previewCurrent, previewBusy,
+    presetsV2: presetV2.presetsV2, activeTab: presetV2.activeTab,
+  });
 
   const prepareAgentEdit = useCallback(async (proposal: AgentEditProposal) => {
     if (proposal.sourcePath !== previewSource) {
@@ -1193,6 +1168,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     ...fromPreset(presets.find((preset) => preset.name === recipe.preset) ?? FALLBACK_PRESETS[0]),
     face_edits: [],
   }), [presets, recipe.preset]);
+  const activePresetDefaults = useMemo(
+    () => computeSlotBaselineRecipe(defaultPhotoRecipe, presetStack),
+    [defaultPhotoRecipe, presetStack],
+  );
 
   async function applyPhotoSync(
     fields: SyncField[],
@@ -1297,7 +1276,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     );
     if (!targetRecipe || !target) return;
     setVirtualCopiesStore(store);
-    commit(targetRecipe, `切换虚拟副本 · ${target.name}`);
+    commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, createEmptyPresetStack());
   }, [commit, previewSource, recipe, virtualCopiesStore]);
 
   const handleRenameVirtualCopy = useCallback((copyId: string, name: string) => {
@@ -1310,7 +1289,7 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
     const { store, nextRecipe } = deleteVirtualCopy(virtualCopiesStore, previewSource, copyId);
     setVirtualCopiesStore(store);
     if (nextRecipe) {
-      commit(nextRecipe, "删除虚拟副本并切回保留方案");
+      commit(nextRecipe, "删除虚拟副本并切回保留方案", false, createEmptyPresetStack());
     }
   }, [commit, previewSource, virtualCopiesStore]);
 
@@ -1654,21 +1633,28 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
           <div className="inspector-page edit-inspector" hidden={mode !== "edit"}>
             <EditWorkbench
               recipe={recipe}
-              presetDefaults={defaultPhotoRecipe}
+              presetDefaults={activePresetDefaults}
               presets={presets}
-              presetThumbnails={presetThumbsByPath[previewSource]}
-              presetThumbnailsLoading={presetThumbsLoading}
+              presetThumbnails={presetThumbs.classicThumbs}
+              presetThumbnailsLoading={presetThumbs.classicLoading}
               onSelectPreset={selectPreset}
               onChange={changeRecipe}
-              onReset={() => selectPreset(recipe.preset)}
+              onReset={() => { if (!presetV2.resetAllActiveSlots()) selectPreset(recipe.preset); }}
               historyEntries={historyEntries}
               historyIndex={historyIndex}
               onHistorySelect={jump}
-              presetLibraryControls={
-                <PresetLibrary
-                  recipe={recipe}
-                  onApply={changeRecipe}
+              presetLibraryControls={null}
+              activeSlotSummary={presetV2.activeSlotSummary || undefined}
+              presetStackControls={
+                <PresetStackPanel
+                  recipe={recipe} stack={presetV2.activeStack} presetsV2={presetV2.presetsV2}
+                  libraryRoot={presetV2.libraryRoot || undefined} presetThumbnails={presetThumbs.v2Thumbs}
                   previewImage={activeFitPreview?.after ?? activePreview?.after}
+                  onApplyPresetV2={presetV2.applyPresetV2} onSetSlotStrength={presetV2.setSlotStrength}
+                  onToggleSlotEnabled={presetV2.toggleSlotEnabled} onResetSlot={presetV2.resetSlot}
+                  onClearSlot={presetV2.clearSlot} onPresetsChanged={presetV2.updatePresetsV2}
+                  onApplyLegacyRecipe={(r, l) => commit(r, l || "导入预设", false, createEmptyPresetStack())}
+                  onActiveTabChange={presetV2.setActiveTab} community={presetV2.community}
                 />
               }
               colorMatchControls={
@@ -1834,9 +1820,10 @@ export function App({ initialWorkspace, workspaceError }: AppProps) {
       <MobileP2pDialog
         open={mobileP2pOpen}
         onClose={() => setMobileP2pOpen(false)}
-        onStatusChange={(next) => setMobileP2pActive(next.running)}
+        onAnyOnlineChange={setMobileP2pActive}
         onNotice={setEditorFeedback}
       />
+      <DeepLinkInstallDialog preview={presetV2.deepLink.preview} installing={presetV2.deepLink.installing} error={presetV2.deepLink.error} onConfirm={() => void presetV2.deepLink.confirmInstall()} onCancel={presetV2.deepLink.dismiss} />
       <div id="workbench-assistant" className="workbench-assistant pc-glass-l1" hidden={!assistantOpen}>
         <RightAgentDrawer health={health} healthError={healthError} onRefreshHealth={() => void refreshHealth()}
           inputPath={previewSource} recipe={recipe} onPrepareEdit={prepareAgentEdit} onApplyEdit={applyAgentEdit} />

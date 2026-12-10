@@ -53,6 +53,12 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri
 
+      - name: Set up Go (for embedded Tailscale sidecar)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/tsnet-bridge/go.mod
+          cache-dependency-path: native/tsnet-bridge/go.sum
+
       - name: Build standalone sidecar & Tauri offline installer
         shell: pwsh
         run: ./scripts/build_offline_installer.ps1
@@ -77,6 +83,83 @@ jobs:
         with:
           name: portrait-craft-windows-installers
           path: release-windows/*
+          retention-days: 14
+          if-no-files-found: error
+
+  build-macos-installer:
+    name: macOS Apple Silicon Offline Installer (CoreML Sidecar + Tauri DMG)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync backend dependencies
+        working-directory: backend
+        run: uv sync --frozen
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Set up Go (for embedded Tailscale sidecar)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/tsnet-bridge/go.mod
+          cache-dependency-path: native/tsnet-bridge/go.sum
+
+      - name: Build standalone macOS sidecar & Tauri DMG installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./scripts/build_offline_installer_macos.sh
+          ./scripts/build_offline_installer_macos.sh
+
+      - name: Collect macOS DMG installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="release-macos"
+          mkdir -p "$OUT_DIR"
+          BUNDLE_DIR="apps/desktop/src-tauri/target/release/bundle"
+          FOUND=0
+          while IFS= read -r -d '' file; do
+            cp -f "$file" "$OUT_DIR/$(basename "$file")"
+            FOUND=1
+          done < <(find "$BUNDLE_DIR" -type f -name '*.dmg' -print0)
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No .dmg installers found under $BUNDLE_DIR" >&2
+            exit 1
+          fi
+          ls -lh "$OUT_DIR"
+
+      - name: Upload macOS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: portrait-craft-macos-installers
+          path: release-macos/*.dmg
           retention-days: 14
           if-no-files-found: error
 
@@ -153,6 +236,19 @@ jobs:
         working-directory: apps/mobile
         run: npm ci
 
+      - name: Set up Go (for gomobile portrait_tsnet.aar)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/tsnet-bridge/go.mod
+          cache-dependency-path: native/tsnet-bridge/go.sum
+
+      - name: Build embedded Tailscale Android AAR (arm64-v8a)
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x native/tsnet-bridge/scripts/build_android_aar.sh
+          ./native/tsnet-bridge/scripts/build_android_aar.sh
+
       - name: Initialize & patch Android project (Camera, USB OTG, P2P loopback)
         working-directory: apps/mobile
         shell: bash
@@ -178,12 +274,20 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ secrets.ANDROID_SIGNING_CERT_SHA256 || vars.ANDROID_SIGNING_CERT_SHA256 || '' }}
         run: |
           set -euo pipefail
           APP_VER="$(node -p "require('./apps/mobile/package.json').version")"
           RAW_APK="$(find apps/mobile/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)"
           if [ -z "$RAW_APK" ]; then
             echo "No APK artifact found under apps/mobile/src-tauri/gen/android/app/build/outputs/apk" >&2
+            exit 1
+          fi
+
+          # Official releases MUST use the persistent release signing keystore so Android
+          # devices can perform in-place upgrades across v0.2.x+ without uninstalling.
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+            echo "::error::Missing required Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS). Refusing to generate an ephemeral certificate for an official release." >&2
             exit 1
           fi
 
@@ -195,28 +299,11 @@ jobs:
 
           "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED_APK"
 
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ]; then
-            KS_FILE="$RUNNER_TEMP/release-signing.jks"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
-            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
-            KEY_ALIAS="$ANDROID_KEY_ALIAS"
-            KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
-          else
-            KS_FILE="$RUNNER_TEMP/auto-release.jks"
-            KS_PASS="portraitcraft123"
-            KEY_ALIAS="portraitcraft"
-            KEY_PASS="portraitcraft123"
-            keytool -genkeypair -v \
-              -keystore "$KS_FILE" \
-              -storetype PKCS12 \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -alias "$KEY_ALIAS" \
-              -storepass "$KS_PASS" \
-              -keypass "$KEY_PASS" \
-              -dname "CN=Portrait Craft Mobile, O=Portrait Craft Open Source, C=CN"
-          fi
+          KS_FILE="$RUNNER_TEMP/release-signing.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+          KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+          KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
 
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$KS_FILE" \
@@ -229,7 +316,25 @@ jobs:
             --out "$OUT_APK" \
             "$ALIGNED_APK"
 
-          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT_APK"
+          VERIFY_OUT="$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT_APK")"
+          echo "$VERIFY_OUT"
+          ACTUAL_SHA256="$(printf '%s\n' "$VERIFY_OUT" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n 1 | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+          if [ -z "$ACTUAL_SHA256" ]; then
+            echo "::error::Unable to extract Signer #1 SHA-256 fingerprint from signed APK." >&2
+            exit 1
+          fi
+          echo "Verified APK Signer #1 SHA-256: $ACTUAL_SHA256"
+          if [ -n "${EXPECTED_CERT_SHA256:-}" ]; then
+            NORM_EXPECTED="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr '[:upper:]' '[:lower:]' | tr -d ':[:space:]')"
+            if [ "$ACTUAL_SHA256" != "$NORM_EXPECTED" ]; then
+              echo "::error::APK signing certificate fingerprint mismatch! Expected $NORM_EXPECTED, got $ACTUAL_SHA256. Refusing to publish an un-upgradable APK." >&2
+              exit 1
+            fi
+            echo "Signing certificate SHA-256 matches pinned baseline."
+          else
+            echo "::warning::ANDROID_SIGNING_CERT_SHA256 is not pinned in repository secrets/vars; pin '$ACTUAL_SHA256' to enforce upgrade continuity."
+          fi
+
           cp "$OUT_APK" "$OUT_DIR/Portrait-Craft-Mobile-android-arm64.apk"
           ls -lh "$OUT_DIR"
 
@@ -243,13 +348,19 @@ jobs:
 
   publish-release:
     name: Assemble SHA256SUMS & Publish Release
-    needs: [build-windows-installer, build-android-apk]
+    needs: [build-windows-installer, build-macos-installer, build-android-apk]
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows installers
         uses: actions/download-artifact@v4
         with:
           name: portrait-craft-windows-installers
+          path: release-artifacts
+
+      - name: Download macOS installers
+        uses: actions/download-artifact@v4
+        with:
+          name: portrait-craft-macos-installers
           path: release-artifacts
 
       - name: Download Android APK
@@ -264,7 +375,7 @@ jobs:
           set -euo pipefail
           cd release-artifacts
           shopt -s nullglob
-          FILES=(*.msi *.exe *.apk)
+          FILES=(*.msi *.exe *.dmg *.apk)
           if [ "${#FILES[@]}" -eq 0 ]; then
             echo "No release artifacts collected!" >&2
             exit 1
@@ -288,5 +399,6 @@ jobs:
           files: |
             release-artifacts/*.msi
             release-artifacts/*.exe
+            release-artifacts/*.dmg
             release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt

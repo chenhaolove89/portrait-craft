@@ -5,6 +5,7 @@ import type { DarkroomGpuDelta, WebglDarkroomRenderer } from "../services/webglD
 
 export interface WebglDarkroomCanvasProps {
   baseSrc: string | null;
+  beforeSrc?: string | null;
   semanticMaskSrc?: string | null;
   localMaskSrc?: string | null;
   delta: DarkroomGpuDelta | null;
@@ -17,6 +18,7 @@ export interface WebglDarkroomCanvasProps {
 
 export function WebglDarkroomCanvas({
   baseSrc,
+  beforeSrc = null,
   semanticMaskSrc = null,
   localMaskSrc = null,
   delta,
@@ -30,6 +32,7 @@ export function WebglDarkroomCanvas({
   const rendererRef = useRef<WebglDarkroomRenderer | null>(null);
   const [supported, setSupported] = useState<boolean>(true);
   const [readySrc, setReadySrc] = useState<string | null>(null);
+  const [readyBeforeSrc, setReadyBeforeSrc] = useState<string | null>(null);
   const [readyMaskSrc, setReadyMaskSrc] = useState<string | null>(null);
   const [readyLocalMaskSrc, setReadyLocalMaskSrc] = useState<string | null>(null);
   const uv0 = uvRect?.[0] ?? 0;
@@ -91,6 +94,34 @@ export function WebglDarkroomCanvas({
   }, [baseSrc, supported]);
 
   useEffect(() => {
+    if (!supported || !beforeSrc) {
+      rendererRef.current?.uploadBeforeImage(null);
+      setReadyBeforeSrc(null);
+      return;
+    }
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled || !rendererRef.current) return;
+      if ((img.naturalWidth || img.width) > 0) {
+        rendererRef.current.uploadBeforeImage(img);
+        setReadyBeforeSrc(beforeSrc);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) {
+        rendererRef.current?.uploadBeforeImage(null);
+        setReadyBeforeSrc(null);
+      }
+    };
+    img.src = beforeSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [beforeSrc, supported]);
+
+  useEffect(() => {
     if (!supported || !semanticMaskSrc) {
       rendererRef.current?.uploadSemanticMask(null);
       setReadyMaskSrc(null);
@@ -146,9 +177,18 @@ export function WebglDarkroomCanvas({
     };
   }, [localMaskSrc, supported]);
 
+  const beforeSatisfied = !delta?.needsBeforeImage || Boolean(beforeSrc && readyBeforeSrc === beforeSrc);
   const maskSatisfied = !delta?.needsSemanticMask || Boolean(semanticMaskSrc && readyMaskSrc === semanticMaskSrc);
   const localMaskSatisfied = !delta?.needsLocalMask || Boolean(localMaskSrc && readyLocalMaskSrc === localMaskSrc);
-  const active = Boolean(supported && delta !== null && baseSrc && readySrc === baseSrc && maskSatisfied && localMaskSatisfied);
+  const active = Boolean(
+    supported &&
+    delta !== null &&
+    baseSrc &&
+    readySrc === baseSrc &&
+    beforeSatisfied &&
+    maskSatisfied &&
+    localMaskSatisfied,
+  );
 
   useEffect(() => {
     onActiveChange?.(active);

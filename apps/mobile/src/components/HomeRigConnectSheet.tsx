@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import {
   CheckCircle2,
   Cpu,
+  ExternalLink,
   FolderSearch,
   Globe,
   KeyRound,
@@ -11,6 +12,7 @@ import {
   QrCode,
   RefreshCw,
   Server,
+  ShieldCheck,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -22,6 +24,8 @@ import type {
   RemoteTetherSession,
   UploadBandwidthMode,
 } from "../types/mobile";
+import type { MobileUploadProgress, PreferredTransportChannel } from "../services/homeRigClient";
+import { formatHomeRigRouteBadge, openMobileExternalBrowser } from "../services/tsnetTunnelClient";
 import { QrPairingScanner } from "./QrPairingScanner";
 
 interface HomeRigConnectSheetProps {
@@ -32,17 +36,25 @@ interface HomeRigConnectSheetProps {
   currentPhoto: MobilePhotoSource | null;
   uploadMode: UploadBandwidthMode;
   onChangeUploadMode: (mode: UploadBandwidthMode) => void;
-  onConnectPairingCode: (code: string, customRelayUrl?: string) => Promise<void>;
+  onConnectPairingCode: (
+    code: string,
+    customRelayUrl?: string,
+    extra?: { customControlUrl?: string; tsnetAuthKey?: string },
+  ) => Promise<void>;
   onConnectManualP2p: (params: {
     endpointId: string;
     token: string;
     customRelayUrl?: string;
   }) => Promise<void>;
   onConnectManual: (url: string, token: string) => Promise<void>;
+  onSwitchTransportChannel?: (channel: PreferredTransportChannel) => Promise<void>;
   onRefreshP2pStatus: () => Promise<void>;
   onDisconnect: () => void;
   onSwitchComputeSource: (source: MobileComputeSource) => void;
-  onUploadCurrentPhoto: (forceOriginalRaw?: boolean) => Promise<void>;
+  onUploadCurrentPhoto: (
+    forceOriginalRaw?: boolean,
+    onProgress?: (progress: MobileUploadProgress) => void,
+  ) => Promise<void>;
   onBrowseHomeFolder: (folder: string) => Promise<RemoteFolderImage[]>;
   onSelectRemoteImage: (img: RemoteFolderImage) => Promise<void>;
   activeTether: RemoteTetherSession | null;
@@ -61,6 +73,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   onConnectPairingCode,
   onConnectManualP2p,
   onConnectManual,
+  onSwitchTransportChannel,
   onRefreshP2pStatus,
   onDisconnect,
   onSwitchComputeSource,
@@ -72,8 +85,10 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   const [pairingCode, setPairingCode] = useState("");
   const [p2pEndpointId, setP2pEndpointId] = useState(connection.p2pEndpointId || "");
   const [p2pToken, setP2pToken] = useState(connection.token || "");
+  const [customControlUrl, setCustomControlUrl] = useState(connection.tsnetControlUrl || "");
+  const [tsnetAuthKey, setTsnetAuthKey] = useState("");
   const [customRelayUrl, setCustomRelayUrl] = useState("");
-  const [showRelayConfig, setShowRelayConfig] = useState(false);
+  const [showAdvancedConfig, setShowAdvancedConfig] = useState(false);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualUrl, setManualUrl] = useState(connection.baseUrl || "http://192.168.1.20:8765");
   const [manualToken, setManualToken] = useState(connection.token || "");
@@ -84,12 +99,18 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
 
   if (!open) return null;
 
+  const routeBadge = formatHomeRigRouteBadge(connection);
+
   const runPairingConnect = async (rawCode: string) => {
     setErrorText(null);
-    setBusyText("正在连接…");
+    setBusyText("正在多通道择优连接（局域网 / Tailscale / 备用 iroh）…");
     try {
-      await onConnectPairingCode(rawCode.trim(), customRelayUrl.trim() || undefined);
+      await onConnectPairingCode(rawCode.trim(), customRelayUrl.trim() || undefined, {
+        customControlUrl: customControlUrl.trim() || undefined,
+        tsnetAuthKey: tsnetAuthKey.trim() || undefined,
+      });
       setPairingCode("");
+      setTsnetAuthKey("");
       setScannerOpen(false);
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -112,7 +133,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   const handleManualP2pSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorText(null);
-    setBusyText("正在连接…");
+    setBusyText("正在通过备用 iroh 连接…");
     try {
       await onConnectManualP2p({
         endpointId: p2pEndpointId,
@@ -129,7 +150,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorText(null);
-    setBusyText("正在连接…");
+    setBusyText("正在直连…");
     try {
       await onConnectManual(manualUrl, manualToken);
     } catch (err) {
@@ -141,9 +162,28 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
 
   const handleRefreshRoute = async () => {
     setErrorText(null);
-    setBusyText("刷新中…");
+    setBusyText("刷新通道状态…");
     try {
       await onRefreshP2pStatus();
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyText(null);
+    }
+  };
+
+  const handleSwitchChannel = async (channel: PreferredTransportChannel) => {
+    if (!onSwitchTransportChannel) return;
+    setErrorText(null);
+    setBusyText(
+      channel === "p2p_hole_punch"
+        ? "正在切换到备用 iroh 通道…"
+        : channel === "embedded_tsnet"
+          ? "正在切换到内嵌 Tailscale 通道…"
+          : "正在自动重新择优最佳通道…",
+    );
+    try {
+      await onSwitchTransportChannel(channel);
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
@@ -155,7 +195,11 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
     setErrorText(null);
     setBusyText("正在上传…");
     try {
-      await onUploadCurrentPhoto(forceOriginalRaw);
+      await onUploadCurrentPhoto(forceOriginalRaw, (progress) => {
+        setBusyText(
+          `分片续传中 ${progress.percent}% (${progress.chunkIndex}/${progress.totalChunks})…`,
+        );
+      });
       onClose();
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -210,7 +254,51 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
         </header>
 
         <div className="pc-sheet-body">
-          {connection.connected && connection.nodeInfo ? (
+          {connection.tsnetNeedsLogin ? (
+            <div className="pc-workflow-card">
+              <div className="pc-workflow-head">
+                <ShieldCheck size={15} />
+                <strong>首次连接需授权您的 Tailscale 账号</strong>
+              </div>
+              <p className="pc-tsnet-auth-hint">
+                纯用户态内嵌，无需安装系统 VPN 客户端、不与现有梯子冲突。授权完成后登录态永久保存在手机端。
+              </p>
+              {connection.tsnetAuthUrl && (
+                <button
+                  type="button"
+                  className="pc-btn pc-btn-primary"
+                  onClick={() => openMobileExternalBrowser(connection.tsnetAuthUrl!)}
+                >
+                  <ExternalLink size={14} />
+                  <span>前往浏览器授权登录 Tailscale</span>
+                </button>
+              )}
+              <div className="pc-inline-actions pc-tsnet-auth-actions">
+                <button
+                  type="button"
+                  className="pc-btn pc-btn-secondary"
+                  disabled={Boolean(busyText)}
+                  onClick={() => void handleRefreshRoute()}
+                >
+                  <RefreshCw size={13} />
+                  <span>我已完成授权，立即连通</span>
+                </button>
+                {connection.unifiedTicket?.iroh && onSwitchTransportChannel && (
+                  <button
+                    type="button"
+                    className="pc-btn pc-btn-secondary"
+                    disabled={Boolean(busyText)}
+                    onClick={() => void handleSwitchChannel("p2p_hole_punch")}
+                  >
+                    <span>先用备用 iroh 通道</span>
+                  </button>
+                )}
+                <button type="button" className="pc-link-danger" onClick={onDisconnect}>
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : connection.connected && connection.nodeInfo ? (
             <>
               <div className="pc-mode-switch">
                 <button
@@ -238,27 +326,65 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                     <span>{connection.nodeInfo.hostname}</span>
                   </span>
                   <div className="pc-inline-actions">
-                    {connection.transportMode === "p2p_hole_punch" && (
-                      <button
-                        type="button"
-                        className="pc-link-refresh"
-                        disabled={Boolean(busyText)}
-                        onClick={handleRefreshRoute}
-                      >
-                        <RefreshCw size={12} />
-                        <span>刷新</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="pc-link-refresh"
+                      disabled={Boolean(busyText)}
+                      onClick={handleRefreshRoute}
+                    >
+                      <RefreshCw size={12} />
+                      <span>刷新</span>
+                    </button>
                     <button type="button" className="pc-link-danger" onClick={onDisconnect}>
                       断开
                     </button>
                   </div>
                 </div>
 
+                <div className="pc-route-badge-row">
+                  <span className="pc-route-badge">{routeBadge}</span>
+                  {connection.tsnetControlUrl && (
+                    <span className="pc-route-subbadge">自定义 Headscale</span>
+                  )}
+                </div>
+
                 <div className="pc-node-meta">
                   <span>{connection.nodeInfo.gpu_name}</span>
                   <span>延迟 {connection.latencyMs ?? "-"} ms</span>
                 </div>
+
+                {connection.unifiedTicket && onSwitchTransportChannel && (
+                  <div className="pc-channel-switch-row">
+                    <button
+                      type="button"
+                      className="pc-channel-chip"
+                      disabled={Boolean(busyText)}
+                      onClick={() => void handleSwitchChannel("auto")}
+                    >
+                      自动择优
+                    </button>
+                    {connection.unifiedTicket.tailscale && (
+                      <button
+                        type="button"
+                        className={`pc-channel-chip ${connection.transportMode === "embedded_tsnet" ? "is-active" : ""}`}
+                        disabled={Boolean(busyText)}
+                        onClick={() => void handleSwitchChannel("embedded_tsnet")}
+                      >
+                        内嵌 Tailscale
+                      </button>
+                    )}
+                    {connection.unifiedTicket.iroh && (
+                      <button
+                        type="button"
+                        className={`pc-channel-chip ${connection.transportMode === "p2p_hole_punch" ? "is-active" : ""}`}
+                        disabled={Boolean(busyText)}
+                        onClick={() => void handleSwitchChannel("p2p_hole_punch")}
+                      >
+                        备用 iroh
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="pc-workflow-card">
@@ -279,7 +405,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                     className={uploadMode === "original_raw" ? "is-active" : ""}
                     onClick={() => onChangeUploadMode("original_raw")}
                   >
-                    <span>原片</span>
+                    <span>原片（支持 2MB 分片续传）</span>
                   </button>
                 </div>
                 <button
@@ -348,7 +474,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                   onClick={() => setConnectMode("p2p_manual")}
                 >
                   <Globe size={13} />
-                  <span>公钥直连</span>
+                  <span>备用 iroh</span>
                 </button>
                 <button
                   type="button"
@@ -363,7 +489,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
               {connectMode === "pairing" && (
                 <form className="pc-form" onSubmit={handlePairingSubmit}>
                   <div className="pc-form-toolbar">
-                    <span className="pc-form-label">配对码</span>
+                    <span className="pc-form-label">配对码（支持 PCM3 多通道 / PCM2 / PCM1）</span>
                     <button
                       type="button"
                       className="pc-btn pc-btn-secondary pc-btn-sm"
@@ -384,7 +510,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                   <label className="pc-field">
                     <textarea
                       rows={3}
-                      placeholder="粘贴配对码"
+                      placeholder="粘贴 PCM3: / PCM2: / PCM1: 配对码"
                       value={pairingCode}
                       onChange={(e) => setPairingCode(e.target.value)}
                       required
@@ -394,20 +520,43 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                   <button
                     type="button"
                     className="pc-relay-toggle"
-                    onClick={() => setShowRelayConfig((v) => !v)}
+                    onClick={() => setShowAdvancedConfig((v) => !v)}
                   >
-                    {showRelayConfig ? "隐藏中继地址" : "自定义中继 (可选)"}
+                    {showAdvancedConfig
+                      ? "隐藏 Headscale / 中继高级设置"
+                      : "高级：自定义 Headscale URL / Auth Key / iroh 中继 (可选)"}
                   </button>
 
-                  {showRelayConfig && (
-                    <label className="pc-field">
-                      <input
-                        type="url"
-                        placeholder="https://relay.example.com"
-                        value={customRelayUrl}
-                        onChange={(e) => setCustomRelayUrl(e.target.value)}
-                      />
-                    </label>
+                  {showAdvancedConfig && (
+                    <div className="pc-advanced-stack">
+                      <label className="pc-field">
+                        <span>自定义 Headscale 控制面 URL（可选）</span>
+                        <input
+                          type="url"
+                          placeholder="留空走 Tailscale 官方云，或填 https://hs.example.com"
+                          value={customControlUrl}
+                          onChange={(e) => setCustomControlUrl(e.target.value)}
+                        />
+                      </label>
+                      <label className="pc-field">
+                        <span>Tailscale / Headscale Auth Key（可选，免浏览器登录）</span>
+                        <input
+                          type="password"
+                          placeholder="tskey-auth-..."
+                          value={tsnetAuthKey}
+                          onChange={(e) => setTsnetAuthKey(e.target.value)}
+                        />
+                      </label>
+                      <label className="pc-field">
+                        <span>备用 iroh 自定义中继 URL（可选）</span>
+                        <input
+                          type="url"
+                          placeholder="https://relay.example.com"
+                          value={customRelayUrl}
+                          onChange={(e) => setCustomRelayUrl(e.target.value)}
+                        />
+                      </label>
+                    </div>
                   )}
 
                   <button
@@ -415,7 +564,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
                     className="pc-btn pc-btn-primary"
                     disabled={Boolean(busyText) || !pairingCode.trim()}
                   >
-                    <span>连接</span>
+                    <span>智能连接电脑</span>
                   </button>
                 </form>
               )}
@@ -423,7 +572,7 @@ export const HomeRigConnectSheet: React.FC<HomeRigConnectSheetProps> = ({
               {connectMode === "p2p_manual" && (
                 <form className="pc-form" onSubmit={handleManualP2pSubmit}>
                   <label className="pc-field">
-                    <span>节点公钥</span>
+                    <span>节点公钥 (iroh EndpointId)</span>
                     <input
                       type="text"
                       placeholder="输入电脑公钥"

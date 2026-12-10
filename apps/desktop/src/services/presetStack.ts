@@ -1,0 +1,1693 @@
+/**
+ * White-box composable Preset v2 slot engine (Phase 1).
+ *
+ * Enforces:
+ * 1. Strict orthogonality between `portrait` and `scene` slots (zero cross-domain overwrite).
+ * 2. White-box apply-to-sliders: applying a preset writes real values into `WorkbenchRecipe`.
+ * 3. Non-destructive coexistence of slot strength (0%–150%) and user manual tweaks:
+ *    V_k = clamp(N_k + (B_k - N_k) * s + delta_k, min_k, max_k)
+ * 4. Child-safe invariants whenever a child-safe portrait preset is active.
+ */
+
+import {
+  BODY_GEOMETRY_FIELDS,
+  CHILD_SAFE_MAX_SKIN_SMOOTHING,
+  CHILD_SAFE_MAX_WHITENING,
+  CHILD_SAFE_MAX_WRINKLE_SCULPT,
+  FACE_GEOMETRY_FIELDS,
+  normalizeRetouchStrengths,
+} from "./parameterRegistry";
+import {
+  defaultBackdropSettings,
+  defaultCameraCalibration,
+  defaultColorGrading,
+  defaultDefringe,
+  defaultRelightSettings,
+  defaultRestoreSettings,
+  normalizeRecipe,
+} from "./recipes";
+import type {
+  ActivePresetSlot,
+  CatchlightStyle,
+  ColorAdjustments,
+  EditSettings,
+  FacialDetailSettings,
+  Hue,
+  HueBand,
+  PresetKind,
+  PresetPayload,
+  PresetScope,
+  PresetStackState,
+  PresetV2,
+  RetouchStrengths,
+  ToneCurve,
+  VirtualLightSource,
+  WorkbenchRecipe,
+} from "../types/api";
+
+export interface PresetScopeDescriptor {
+  scope: PresetScope;
+  slot: "portrait" | "scene";
+  label: string;
+  hint: string;
+}
+
+export const PORTRAIT_SCOPES: readonly PresetScope[] = [
+  "portrait.skin",
+  "portrait.wrinkle_detail",
+  "portrait.makeup",
+  "portrait.face_reshape",
+  "portrait.body_reshape",
+  "portrait.clothing",
+];
+
+export const SCENE_SCOPES: readonly PresetScope[] = [
+  "scene.tone_color",
+  "scene.hsl_grading",
+  "scene.regions",
+  "scene.lighting_backdrop",
+  "scene.lut",
+  "scene.detail_effects",
+];
+
+export const PRESET_SCOPE_META: readonly PresetScopeDescriptor[] = [
+  { scope: "portrait.skin", slot: "portrait", label: "皮肤与美白", hint: "中性灰、磨皮、美白、肤色统一、祛瑕疵、全身肤色" },
+  { scope: "portrait.wrinkle_detail", slot: "portrait", label: "祛纹与面部细节", hint: "眼袋、法令纹、油光、颈纹、碎发、牙齿与眼神光" },
+  { scope: "portrait.makeup", slot: "portrait", label: "精致美妆", hint: "口红、腮红、眼影、卧蚕、修容、美瞳与水光肌" },
+  { scope: "portrait.face_reshape", slot: "portrait", label: "五官与脸型美型", hint: "收下颌、脸型流畅、大眼、瘦鼻、微笑嘴角等 16 项" },
+  { scope: "portrait.body_reshape", slot: "portrait", label: "体态与全身美型", hint: "小头、天鹅颈、斜方肌、瘦腰、长腿等 12 项" },
+  { scope: "portrait.clothing", slot: "portrait", label: "衣物整理", hint: "衣物祛褶与去毛屑" },
+  { scope: "scene.tone_color", slot: "scene", label: "基础曝光与曲线", hint: "曝光、对比、高光阴影、白平衡、饱和度与 RGB 曲线" },
+  { scope: "scene.hsl_grading", slot: "scene", label: "HSL、色轮与校准", hint: "8 色 HSL、三向色彩分级、相机校准与去紫边" },
+  { scope: "scene.regions", slot: "scene", label: "分区调色", hint: "主体、背景、衣物三分区独立调色与 HSL" },
+  { scope: "scene.lighting_backdrop", slot: "scene", label: "重打光与背景", hint: "虚拟重打光、背景板净化/替换、景深虚化" },
+  { scope: "scene.lut", slot: "scene", label: "3D LUT 滤镜", hint: "绑定 3D .cube LUT 及强度" },
+  { scope: "scene.detail_effects", slot: "scene", label: "画质、暗角与颗粒", hint: "清晰度、锐化、降噪、胶片颗粒、去雾、暗角与修复" },
+];
+
+const HUES: readonly Hue[] = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"];
+const IDENTITY_CURVE: ToneCurve = [0, 0.25, 0.5, 0.75, 1];
+const EPSILON = 1e-4;
+
+const SIGNED_STRENGTH_FIELDS = new Set<string>([
+  "warmth_shift",
+  "eye_size",
+  "nose_width",
+  "mouth_width",
+  "chin_length",
+  "face_scale",
+  "hairline_height",
+  "eye_distance",
+  "head_scale",
+  "shoulder_width",
+  "hip_width",
+  "leg_length",
+]);
+
+const ENUM_STRENGTH_FIELDS = new Set<string>([
+  "lipstick_shade",
+  "lipstick_finish",
+  "blush_shade",
+  "contact_lens_shade",
+]);
+
+const BOOL_STRENGTH_FIELDS = new Set<string>([
+  "allow_liquify",
+  "allow_face_reshape",
+  "allow_body_reshape",
+  "auto_subject_adaptation",
+]);
+
+export const SCOPE_STRENGTH_FIELDS: Record<PresetScope, readonly (keyof RetouchStrengths)[]> = {
+  "portrait.skin": [
+    "skin_smoothing",
+    "neutral_gray",
+    "skin_whitening",
+    "skin_tone_unify",
+    "body_skin_tone",
+    "body_skin_smoothing",
+    "body_skin_evenness",
+    "hand_beautify",
+    "blemish_removal",
+    "freckle_reduction",
+    "mole_removal",
+    "preserve_texture",
+    "warmth_shift",
+    "highlight_recovery",
+    "shadow_lift",
+    "auto_subject_adaptation",
+  ],
+  "portrait.wrinkle_detail": [
+    "shine_removal",
+    "eyeglass_glare_removal",
+    "eye_bag_removal",
+    "nasolabial_fold",
+    "fine_wrinkle_removal",
+    "smile_line_sculpt",
+    "double_chin_removal",
+    "neck_wrinkle_removal",
+    "under_eye_cleanup",
+    "dodge_burn",
+    "eye_white",
+    "eye_redness_removal",
+    "teeth_whitening",
+    "teeth_neatness",
+    "gummy_smile_reduce",
+    "lip_color",
+    "lip_wrinkle_smooth",
+    "eyebrow_detail",
+    "hair_part_fill",
+    "hairline_fluff_fill",
+    "hair_shine",
+    "white_hair_darken",
+    "hair_root_touchup",
+    "underarm_cleanup",
+  ],
+  "portrait.makeup": [
+    "lipstick",
+    "lipstick_shade",
+    "lipstick_finish",
+    "blush",
+    "blush_shade",
+    "eyeshadow",
+    "aegyo_sal",
+    "contour",
+    "eyebrow_fill",
+    "iris_clarity",
+    "contact_lens_tint",
+    "contact_lens_shade",
+    "dewy_skin_highlight",
+  ],
+  "portrait.face_reshape": [
+    "allow_face_reshape",
+    "allow_liquify",
+    ...FACE_GEOMETRY_FIELDS,
+  ],
+  "portrait.body_reshape": [
+    "allow_body_reshape",
+    ...BODY_GEOMETRY_FIELDS,
+  ],
+  "portrait.clothing": [
+    "clothing_dewrinkle",
+    "clothing_lint_removal",
+  ],
+  "scene.tone_color": [],
+  "scene.hsl_grading": [],
+  "scene.regions": [],
+  "scene.lighting_backdrop": [],
+  "scene.lut": [],
+  "scene.detail_effects": [],
+};
+
+const COLOR_SCALAR_BOUNDS: ReadonlyArray<{
+  key: keyof Omit<ColorAdjustments, "curve" | "curve_red" | "curve_green" | "curve_blue" | "hsl">;
+  min: number;
+  max: number;
+  neutral: number;
+}> = [
+  { key: "exposure", min: -4, max: 4, neutral: 0 },
+  { key: "contrast", min: -1, max: 1, neutral: 0 },
+  { key: "highlights", min: -1, max: 1, neutral: 0 },
+  { key: "shadows", min: -1, max: 1, neutral: 0 },
+  { key: "whites", min: -1, max: 1, neutral: 0 },
+  { key: "blacks", min: -1, max: 1, neutral: 0 },
+  { key: "temperature", min: -1, max: 1, neutral: 0 },
+  { key: "tint", min: -1, max: 1, neutral: 0 },
+  { key: "vibrance", min: -1, max: 1, neutral: 0 },
+  { key: "saturation", min: -1, max: 1, neutral: 0 },
+  { key: "black_point", min: 0, max: 0.45, neutral: 0 },
+  { key: "white_point", min: 0.55, max: 1, neutral: 1 },
+  { key: "gamma", min: 0.5, max: 2, neutral: 1 },
+];
+
+const CURVE_KEYS = ["curve", "curve_red", "curve_green", "curve_blue"] as const;
+
+type DeltaValue = number | boolean | string | number[] | VirtualLightSource | null;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function round4(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+export function createEmptyPresetStack(): PresetStackState {
+  return { portrait: null, scene: null };
+}
+
+export function neutralRetouchStrengths(): RetouchStrengths {
+  return normalizeRetouchStrengths({
+    skin_smoothing: 0,
+    blemish_removal: 0,
+    under_eye_cleanup: 0,
+    dodge_burn: 0,
+    warmth_shift: 0,
+    highlight_recovery: 0,
+    shadow_lift: 0,
+    preserve_texture: 0.92,
+  });
+}
+
+function neutralColorBlock(): ColorAdjustments {
+  return {
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    temperature: 0,
+    tint: 0,
+    vibrance: 0,
+    saturation: 0,
+    black_point: 0,
+    white_point: 1,
+    gamma: 1,
+    curve: [...IDENTITY_CURVE],
+    curve_red: [...IDENTITY_CURVE],
+    curve_green: [...IDENTITY_CURVE],
+    curve_blue: [...IDENTITY_CURVE],
+    hsl: {},
+  };
+}
+
+function neutralFacialDetailsBlock(): FacialDetailSettings {
+  return {
+    flyaway_removal: { enabled: false, strength: 0 },
+    outer_flyaway_removal: { enabled: false, strength: 0 },
+    teeth_whitening: { enabled: false, strength: 0 },
+    catchlight: { enabled: false, strength: 0 },
+    catchlight_style: "natural" as CatchlightStyle,
+  };
+}
+
+function strengthBounds(key: keyof RetouchStrengths): { min: number; max: number; neutral: number } {
+  if (key === "preserve_texture") return { min: 0.72, max: 1, neutral: 0.92 };
+  if (SIGNED_STRENGTH_FIELDS.has(key)) return { min: -1, max: 1, neutral: 0 };
+  return { min: 0, max: 1, neutral: 0 };
+}
+
+function scaleScalar(neutral: number, baseline: number, s: number, delta: number, min: number, max: number): number {
+  return round4(clamp(neutral + (baseline - neutral) * s + delta, min, max));
+}
+
+function scaleCurve(baseline: ToneCurve | undefined, s: number, delta: number[] | undefined): ToneCurve {
+  const b = baseline ?? IDENTITY_CURVE;
+  const d = delta ?? [0, 0, 0, 0, 0];
+  return [
+    round4(clamp(IDENTITY_CURVE[0] + (b[0] - IDENTITY_CURVE[0]) * s + (d[0] ?? 0), 0, 1)),
+    round4(clamp(IDENTITY_CURVE[1] + (b[1] - IDENTITY_CURVE[1]) * s + (d[1] ?? 0), 0, 1)),
+    round4(clamp(IDENTITY_CURVE[2] + (b[2] - IDENTITY_CURVE[2]) * s + (d[2] ?? 0), 0, 1)),
+    round4(clamp(IDENTITY_CURVE[3] + (b[3] - IDENTITY_CURVE[3]) * s + (d[3] ?? 0), 0, 1)),
+    round4(clamp(IDENTITY_CURVE[4] + (b[4] - IDENTITY_CURVE[4]) * s + (d[4] ?? 0), 0, 1)),
+  ];
+}
+
+function applyHslBlock(
+  baseHsl: Partial<Record<Hue, HueBand>> | undefined,
+  s: number,
+  prefix: string,
+  deltas: Record<string, DeltaValue>,
+): Partial<Record<Hue, HueBand>> {
+  const out: Partial<Record<Hue, HueBand>> = {};
+  for (const hue of HUES) {
+    const b = baseHsl?.[hue];
+    const dh = typeof deltas[`${prefix}.hsl.${hue}.hue`] === "number" ? (deltas[`${prefix}.hsl.${hue}.hue`] as number) : 0;
+    const ds = typeof deltas[`${prefix}.hsl.${hue}.saturation`] === "number" ? (deltas[`${prefix}.hsl.${hue}.saturation`] as number) : 0;
+    const dl = typeof deltas[`${prefix}.hsl.${hue}.lightness`] === "number" ? (deltas[`${prefix}.hsl.${hue}.lightness`] as number) : 0;
+    const dlim = typeof deltas[`${prefix}.hsl.${hue}.saturation_limit`] === "number" ? (deltas[`${prefix}.hsl.${hue}.saturation_limit`] as number) : 0;
+
+    if (!b && dh === 0 && ds === 0 && dl === 0 && dlim === 0) continue;
+    const hVal = scaleScalar(0, b?.hue ?? 0, s, dh, -45, 45);
+    const sVal = scaleScalar(0, b?.saturation ?? 0, s, ds, -1, 1);
+    const lVal = scaleScalar(0, b?.lightness ?? 0, s, dl, -1, 1);
+    const limVal = scaleScalar(1, b?.saturation_limit ?? 1, s, dlim, 0, 1);
+    if (
+      Math.abs(hVal) > EPSILON ||
+      Math.abs(sVal) > EPSILON ||
+      Math.abs(lVal) > EPSILON ||
+      Math.abs(limVal - 1) > EPSILON
+    ) {
+      out[hue] = {
+        hue: hVal,
+        saturation: sVal,
+        lightness: lVal,
+        saturation_limit: limVal,
+      };
+    }
+  }
+  return out;
+}
+
+function applyColorBlock(
+  baseColor: Partial<ColorAdjustments> | undefined,
+  s: number,
+  prefix: string,
+  deltas: Record<string, DeltaValue>,
+  includeTone: boolean,
+  includeHsl: boolean,
+  existing: ColorAdjustments,
+): ColorAdjustments {
+  const next: ColorAdjustments = {
+    ...existing,
+    hsl: { ...(existing.hsl ?? {}) },
+  };
+  if (includeTone) {
+    for (const { key, min, max, neutral } of COLOR_SCALAR_BOUNDS) {
+      const bVal = typeof baseColor?.[key] === "number" ? (baseColor[key] as number) : neutral;
+      const dVal = typeof deltas[`${prefix}.${key}`] === "number" ? (deltas[`${prefix}.${key}`] as number) : 0;
+      next[key] = scaleScalar(neutral, bVal, s, dVal, min, max);
+    }
+    for (const curveKey of CURVE_KEYS) {
+      const bCurve = baseColor?.[curveKey] as ToneCurve | undefined;
+      const rawDelta = deltas[`${prefix}.${curveKey}`];
+      const dCurve = Array.isArray(rawDelta) ? rawDelta : undefined;
+      next[curveKey] = scaleCurve(bCurve, s, dCurve);
+    }
+  }
+  if (includeHsl) {
+    next.hsl = applyHslBlock(baseColor?.hsl, s, prefix, deltas);
+  }
+  return next;
+}
+
+function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boolean): WorkbenchRecipe {
+  if (!childSafe && recipe.preset !== "child_safe") return recipe;
+  const s = recipe.strength_overrides;
+  const clamped: RetouchStrengths = {
+    ...s,
+    allow_liquify: false,
+    allow_face_reshape: false,
+    allow_body_reshape: false,
+    smooth_face_contour: 0,
+    skin_smoothing: Math.min(s.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING),
+    fine_wrinkle_removal: Math.min(s.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT),
+    smile_line_sculpt: Math.min(s.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT),
+    skin_whitening: Math.min(s.skin_whitening, CHILD_SAFE_MAX_WHITENING),
+  };
+  return { ...recipe, strength_overrides: clamped };
+}
+
+/** Reset only the fields owned by `scopes` to neutral values (leaving all other scopes untouched). */
+export function resetScopesToNeutral(
+  recipe: WorkbenchRecipe,
+  scopes: readonly PresetScope[],
+): WorkbenchRecipe {
+  const neutralS = neutralRetouchStrengths();
+  const nextStrengths: RetouchStrengths = { ...recipe.strength_overrides };
+  const nextAdj: EditSettings = structuredClone(recipe.adjustments);
+
+  for (const scope of scopes) {
+    for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
+      (nextStrengths as unknown as Record<string, unknown>)[field] = neutralS[field];
+    }
+    switch (scope) {
+      case "portrait.wrinkle_detail":
+        nextAdj.facial_details = neutralFacialDetailsBlock();
+        break;
+      case "scene.tone_color":
+        nextAdj.color = {
+          ...neutralColorBlock(),
+          hsl: nextAdj.color.hsl ?? {},
+        };
+        break;
+      case "scene.hsl_grading":
+        nextAdj.color = { ...nextAdj.color, hsl: {} };
+        nextAdj.color_grading = defaultColorGrading();
+        nextAdj.camera_calibration = defaultCameraCalibration();
+        nextAdj.defringe = defaultDefringe();
+        break;
+      case "scene.regions":
+        nextAdj.subject = neutralColorBlock();
+        nextAdj.background = neutralColorBlock();
+        nextAdj.clothing = neutralColorBlock();
+        break;
+      case "scene.lighting_backdrop":
+        nextAdj.relight = defaultRelightSettings();
+        nextAdj.backdrop = defaultBackdropSettings();
+        nextAdj.background_blur = 0;
+        nextAdj.background_blur_mode = "depth_3d";
+        nextAdj.depth_focal_plane = 0.78;
+        nextAdj.depth_auto_focus = true;
+        nextAdj.depth_aperture = 0.65;
+        break;
+      case "scene.lut":
+        nextAdj.lut = null;
+        break;
+      case "scene.detail_effects":
+        nextAdj.detail = { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 };
+        nextAdj.dehaze = 0;
+        nextAdj.vignette_amount = 0;
+        nextAdj.vignette_midpoint = 50;
+        nextAdj.vignette_feather = 50;
+        nextAdj.restore = defaultRestoreSettings();
+        break;
+      default:
+        break;
+    }
+  }
+
+  return normalizeRecipe({
+    ...recipe,
+    strength_overrides: nextStrengths,
+    adjustments: nextAdj,
+  });
+}
+
+/** Materialize one active slot (baseline * strength + manualDelta) into the white-box recipe. */
+export function materializeSlotIntoRecipe(
+  recipe: WorkbenchRecipe,
+  slot: ActivePresetSlot,
+): WorkbenchRecipe {
+  const s = slot.enabled ? clamp(slot.strength, 0, 1.5) : 0;
+  const deltas = slot.manualDelta;
+  const baseStrengths = slot.baseline.strengths ?? {};
+  const baseAdj = slot.baseline.adjustments ?? {};
+  const neutralS = neutralRetouchStrengths();
+
+  const nextStrengths: RetouchStrengths = { ...recipe.strength_overrides };
+  const nextAdj: EditSettings = structuredClone(recipe.adjustments);
+  const scopeSet = new Set(slot.scopes);
+
+  // 1) Portrait RetouchStrengths fields inside declared scopes
+  for (const scope of slot.scopes) {
+    for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
+      const deltaKey = `s.${field}`;
+      const baseVal = baseStrengths[field];
+      const neutralVal = neutralS[field];
+
+      if (BOOL_STRENGTH_FIELDS.has(field)) {
+        const delta = deltas[deltaKey];
+        if (typeof delta === "boolean") {
+          (nextStrengths as unknown as Record<string, unknown>)[field] = delta;
+        } else {
+          const bBool = typeof baseVal === "boolean" ? baseVal : Boolean(neutralVal);
+          (nextStrengths as unknown as Record<string, unknown>)[field] = s > 0 ? bBool : false;
+        }
+      } else if (ENUM_STRENGTH_FIELDS.has(field)) {
+        const delta = deltas[deltaKey];
+        if (typeof delta === "string") {
+          (nextStrengths as unknown as Record<string, unknown>)[field] = delta;
+        } else {
+          (nextStrengths as unknown as Record<string, unknown>)[field] =
+            typeof baseVal === "string" ? baseVal : neutralVal;
+        }
+      } else {
+        const { min, max, neutral } = strengthBounds(field);
+        const bNum = typeof baseVal === "number" ? baseVal : neutral;
+        const dNum = typeof deltas[deltaKey] === "number" ? (deltas[deltaKey] as number) : 0;
+        (nextStrengths as unknown as Record<string, unknown>)[field] = scaleScalar(
+          neutral,
+          bNum,
+          s,
+          dNum,
+          min,
+          max,
+        );
+      }
+    }
+  }
+
+  // 2) Portrait facial details
+  if (scopeSet.has("portrait.wrinkle_detail")) {
+    const baseFd = baseAdj.facial_details ?? neutralFacialDetailsBlock();
+    const nextFd = neutralFacialDetailsBlock();
+    for (const key of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+      const mod = baseFd[key] ?? { enabled: false, strength: 0 };
+      const dEn = deltas[`a.facial_details.${key}.enabled`];
+      const dStr = typeof deltas[`a.facial_details.${key}.strength`] === "number"
+        ? (deltas[`a.facial_details.${key}.strength`] as number)
+        : 0;
+      const baseStr = mod.enabled ? mod.strength : 0;
+      const effStr = scaleScalar(0, baseStr, s, dStr, 0, 1);
+      const effEn = typeof dEn === "boolean" ? dEn : (mod.enabled && s > 0) || effStr > EPSILON;
+      nextFd[key] = { enabled: effEn, strength: effStr };
+    }
+    const dStyle = deltas["a.facial_details.catchlight_style"];
+    nextFd.catchlight_style = typeof dStyle === "string"
+      ? (dStyle as typeof nextFd.catchlight_style)
+      : (baseFd.catchlight_style ?? "natural");
+    nextAdj.facial_details = nextFd;
+  }
+
+  // 3) Scene tone_color & hsl_grading
+  if (scopeSet.has("scene.tone_color") || scopeSet.has("scene.hsl_grading")) {
+    nextAdj.color = applyColorBlock(
+      baseAdj.color,
+      s,
+      "a.color",
+      deltas,
+      scopeSet.has("scene.tone_color"),
+      scopeSet.has("scene.hsl_grading"),
+      nextAdj.color,
+    );
+  }
+
+  if (scopeSet.has("scene.hsl_grading")) {
+    const defCg = defaultColorGrading();
+    const baseCg = baseAdj.color_grading ?? defCg;
+    const nextCg = defaultColorGrading();
+    for (const wheel of ["shadows", "midtones", "highlights"] as const) {
+      const bw = baseCg[wheel] ?? defCg[wheel];
+      const dh = deltas[`a.color_grading.${wheel}.hue`];
+      const ds = typeof deltas[`a.color_grading.${wheel}.saturation`] === "number"
+        ? (deltas[`a.color_grading.${wheel}.saturation`] as number)
+        : 0;
+      const dl = typeof deltas[`a.color_grading.${wheel}.luminance`] === "number"
+        ? (deltas[`a.color_grading.${wheel}.luminance`] as number)
+        : 0;
+      nextCg[wheel] = {
+        hue: typeof dh === "number" ? clamp(dh, 0, 360) : (bw.hue ?? 0),
+        saturation: scaleScalar(0, bw.saturation ?? 0, s, ds, 0, 100),
+        luminance: scaleScalar(0, bw.luminance ?? 0, s, dl, -100, 100),
+      };
+    }
+    nextCg.blending = scaleScalar(
+      50,
+      baseCg.blending ?? 50,
+      s,
+      typeof deltas["a.color_grading.blending"] === "number" ? (deltas["a.color_grading.blending"] as number) : 0,
+      0,
+      100,
+    );
+    nextCg.balance = scaleScalar(
+      0,
+      baseCg.balance ?? 0,
+      s,
+      typeof deltas["a.color_grading.balance"] === "number" ? (deltas["a.color_grading.balance"] as number) : 0,
+      -100,
+      100,
+    );
+    nextAdj.color_grading = nextCg;
+
+    const baseCal = baseAdj.camera_calibration ?? defaultCameraCalibration();
+    const nextCal = defaultCameraCalibration();
+    for (const calKey of [
+      "shadow_tint",
+      "red_hue",
+      "red_saturation",
+      "green_hue",
+      "green_saturation",
+      "blue_hue",
+      "blue_saturation",
+    ] as const) {
+      const dCal = typeof deltas[`a.camera_calibration.${calKey}`] === "number"
+        ? (deltas[`a.camera_calibration.${calKey}`] as number)
+        : 0;
+      nextCal[calKey] = scaleScalar(0, baseCal[calKey] ?? 0, s, dCal, -100, 100);
+    }
+    nextAdj.camera_calibration = nextCal;
+
+    const defDef = defaultDefringe();
+    const baseDef = baseAdj.defringe ?? defDef;
+    nextAdj.defringe = {
+      ...defDef,
+      ...baseDef,
+      purple_amount: scaleScalar(
+        0,
+        baseDef.purple_amount ?? 0,
+        s,
+        typeof deltas["a.defringe.purple_amount"] === "number" ? (deltas["a.defringe.purple_amount"] as number) : 0,
+        0,
+        100,
+      ),
+      green_amount: scaleScalar(
+        0,
+        baseDef.green_amount ?? 0,
+        s,
+        typeof deltas["a.defringe.green_amount"] === "number" ? (deltas["a.defringe.green_amount"] as number) : 0,
+        0,
+        100,
+      ),
+    };
+  }
+
+  // 4) Scene regions
+  if (scopeSet.has("scene.regions")) {
+    for (const region of ["subject", "background", "clothing"] as const) {
+      nextAdj[region] = applyColorBlock(
+        baseAdj[region],
+        s,
+        `a.${region}`,
+        deltas,
+        true,
+        true,
+        nextAdj[region],
+      );
+    }
+  }
+
+  // 5) Scene lighting & backdrop
+  if (scopeSet.has("scene.lighting_backdrop")) {
+    const defRelight = defaultRelightSettings();
+    const baseRelight = baseAdj.relight ?? defRelight;
+    const dPreset = deltas["a.relight.preset"];
+    const effRelightStrength = scaleScalar(
+      0,
+      baseRelight.strength ?? 0,
+      s,
+      typeof deltas["a.relight.strength"] === "number" ? (deltas["a.relight.strength"] as number) : 0,
+      0,
+      100,
+    );
+    const presetMode = typeof dPreset === "string"
+      ? (dPreset as typeof defRelight.preset)
+      : (s > 0 || effRelightStrength > EPSILON ? (baseRelight.preset ?? "none") : "none");
+    nextAdj.relight = {
+      ...defRelight,
+      ...baseRelight,
+      preset: presetMode,
+      strength: effRelightStrength,
+      warmth: scaleScalar(
+        0,
+        baseRelight.warmth ?? 0,
+        s,
+        typeof deltas["a.relight.warmth"] === "number" ? (deltas["a.relight.warmth"] as number) : 0,
+        -100,
+        100,
+      ),
+      shadow_lift: scaleScalar(
+        0,
+        baseRelight.shadow_lift ?? 0,
+        s,
+        typeof deltas["a.relight.shadow_lift"] === "number" ? (deltas["a.relight.shadow_lift"] as number) : 0,
+        0,
+        100,
+      ),
+      preserve_background: scaleScalar(
+        85,
+        baseRelight.preserve_background ?? 85,
+        s,
+        typeof deltas["a.relight.preserve_background"] === "number"
+          ? (deltas["a.relight.preserve_background"] as number)
+          : 0,
+        0,
+        100,
+      ),
+      ...(deltas["a.relight.key_light"] && typeof deltas["a.relight.key_light"] === "object" && !Array.isArray(deltas["a.relight.key_light"])
+        ? { key_light: structuredClone(deltas["a.relight.key_light"] as VirtualLightSource) }
+        : {}),
+      ...(deltas["a.relight.rim_light"] && typeof deltas["a.relight.rim_light"] === "object" && !Array.isArray(deltas["a.relight.rim_light"])
+        ? { rim_light: structuredClone(deltas["a.relight.rim_light"] as VirtualLightSource) }
+        : {}),
+    };
+
+    const defBd = defaultBackdropSettings();
+    const baseBd = baseAdj.backdrop ?? defBd;
+    nextAdj.backdrop = {
+      ...defBd,
+      ...baseBd,
+      cleanup_strength: scaleScalar(
+        0,
+        baseBd.cleanup_strength ?? 0,
+        s,
+        typeof deltas["a.backdrop.cleanup_strength"] === "number" ? (deltas["a.backdrop.cleanup_strength"] as number) : 0,
+        0,
+        1,
+      ),
+      edge_extend: scaleScalar(
+        0,
+        baseBd.edge_extend ?? 0,
+        s,
+        typeof deltas["a.backdrop.edge_extend"] === "number" ? (deltas["a.backdrop.edge_extend"] as number) : 0,
+        0,
+        1,
+      ),
+      replace_mode: typeof deltas["a.backdrop.replace_mode"] === "string"
+        ? (deltas["a.backdrop.replace_mode"] as typeof defBd.replace_mode)
+        : (s > 0 ? (baseBd.replace_mode ?? "none") : "none"),
+      replace_color: typeof deltas["a.backdrop.replace_color"] === "string"
+        ? (deltas["a.backdrop.replace_color"] as string)
+        : (baseBd.replace_color ?? defBd.replace_color),
+      gradient_edge_darken: scaleScalar(
+        defBd.gradient_edge_darken,
+        baseBd.gradient_edge_darken ?? defBd.gradient_edge_darken,
+        s,
+        typeof deltas["a.backdrop.gradient_edge_darken"] === "number"
+          ? (deltas["a.backdrop.gradient_edge_darken"] as number)
+          : 0,
+        0,
+        1,
+      ),
+      decontaminate_edges: scaleScalar(
+        defBd.decontaminate_edges,
+        baseBd.decontaminate_edges ?? defBd.decontaminate_edges,
+        s,
+        typeof deltas["a.backdrop.decontaminate_edges"] === "number"
+          ? (deltas["a.backdrop.decontaminate_edges"] as number)
+          : 0,
+        0,
+        1,
+      ),
+      edge_match_strength: scaleScalar(
+        defBd.edge_match_strength,
+        baseBd.edge_match_strength ?? defBd.edge_match_strength,
+        s,
+        typeof deltas["a.backdrop.edge_match_strength"] === "number"
+          ? (deltas["a.backdrop.edge_match_strength"] as number)
+          : 0,
+        0,
+        1,
+      ),
+    };
+
+    nextAdj.background_blur = scaleScalar(
+      0,
+      baseAdj.background_blur ?? 0,
+      s,
+      typeof deltas["a.background_blur"] === "number" ? (deltas["a.background_blur"] as number) : 0,
+      0,
+      1,
+    );
+    nextAdj.background_blur_mode = typeof deltas["a.background_blur_mode"] === "string"
+      ? (deltas["a.background_blur_mode"] as "gaussian_2d" | "depth_3d")
+      : (baseAdj.background_blur_mode ?? "depth_3d");
+    nextAdj.depth_focal_plane = scaleScalar(
+      0.78,
+      baseAdj.depth_focal_plane ?? 0.78,
+      s,
+      typeof deltas["a.depth_focal_plane"] === "number" ? (deltas["a.depth_focal_plane"] as number) : 0,
+      0,
+      1,
+    );
+    nextAdj.depth_auto_focus = typeof deltas["a.depth_auto_focus"] === "boolean"
+      ? (deltas["a.depth_auto_focus"] as boolean)
+      : (baseAdj.depth_auto_focus ?? true);
+    nextAdj.depth_aperture = scaleScalar(
+      0.65,
+      baseAdj.depth_aperture ?? 0.65,
+      s,
+      typeof deltas["a.depth_aperture"] === "number" ? (deltas["a.depth_aperture"] as number) : 0,
+      0,
+      1,
+    );
+  }
+
+  // 6) Scene LUT
+  if (scopeSet.has("scene.lut")) {
+    const baseLut = baseAdj.lut ?? (slot.baseline.lut_bundle
+      ? { asset_id: slot.baseline.lut_bundle.asset_id, strength: slot.baseline.lut_bundle.strength }
+      : null);
+    const dLutId = deltas["a.lut.asset_id"];
+    const dLutStr = typeof deltas["a.lut.strength"] === "number" ? (deltas["a.lut.strength"] as number) : 0;
+    const effId = dLutId === null
+      ? null
+      : (typeof dLutId === "string" ? dLutId : baseLut?.asset_id ?? null);
+    if (effId) {
+      const effStr = scaleScalar(0, baseLut?.strength ?? 0, s, dLutStr, 0, 1);
+      nextAdj.lut = effStr > EPSILON ? { asset_id: effId, strength: effStr } : null;
+    } else {
+      nextAdj.lut = null;
+    }
+  }
+
+  // 7) Scene detail & effects
+  if (scopeSet.has("scene.detail_effects")) {
+    const baseDet = baseAdj.detail ?? { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0 };
+    nextAdj.detail = {
+      clarity: scaleScalar(
+        0,
+        baseDet.clarity ?? 0,
+        s,
+        typeof deltas["a.detail.clarity"] === "number" ? (deltas["a.detail.clarity"] as number) : 0,
+        -1,
+        1,
+      ),
+      sharpening: scaleScalar(
+        0,
+        baseDet.sharpening ?? 0,
+        s,
+        typeof deltas["a.detail.sharpening"] === "number" ? (deltas["a.detail.sharpening"] as number) : 0,
+        0,
+        1,
+      ),
+      noise_reduction: scaleScalar(
+        0,
+        baseDet.noise_reduction ?? 0,
+        s,
+        typeof deltas["a.detail.noise_reduction"] === "number" ? (deltas["a.detail.noise_reduction"] as number) : 0,
+        0,
+        1,
+      ),
+      grain: scaleScalar(
+        0,
+        baseDet.grain ?? 0,
+        s,
+        typeof deltas["a.detail.grain"] === "number" ? (deltas["a.detail.grain"] as number) : 0,
+        0,
+        1,
+      ),
+    };
+    nextAdj.dehaze = scaleScalar(
+      0,
+      baseAdj.dehaze ?? 0,
+      s,
+      typeof deltas["a.dehaze"] === "number" ? (deltas["a.dehaze"] as number) : 0,
+      -100,
+      100,
+    );
+    nextAdj.vignette_amount = scaleScalar(
+      0,
+      baseAdj.vignette_amount ?? 0,
+      s,
+      typeof deltas["a.vignette_amount"] === "number" ? (deltas["a.vignette_amount"] as number) : 0,
+      -100,
+      100,
+    );
+    nextAdj.vignette_midpoint = scaleScalar(
+      50,
+      baseAdj.vignette_midpoint ?? 50,
+      s,
+      typeof deltas["a.vignette_midpoint"] === "number" ? (deltas["a.vignette_midpoint"] as number) : 0,
+      0,
+      100,
+    );
+    nextAdj.vignette_feather = scaleScalar(
+      50,
+      baseAdj.vignette_feather ?? 50,
+      s,
+      typeof deltas["a.vignette_feather"] === "number" ? (deltas["a.vignette_feather"] as number) : 0,
+      0,
+      100,
+    );
+    const defRes = defaultRestoreSettings();
+    const baseRes = baseAdj.restore ?? defRes;
+    nextAdj.restore = {
+      ...defRes,
+      ...baseRes,
+      mode: typeof deltas["a.restore.mode"] === "string"
+        ? (deltas["a.restore.mode"] as typeof defRes.mode)
+        : (s > 0 ? (baseRes.mode ?? "off") : "off"),
+      strength: scaleScalar(
+        0,
+        baseRes.strength ?? 0,
+        s,
+        typeof deltas["a.restore.strength"] === "number" ? (deltas["a.restore.strength"] as number) : 0,
+        0,
+        100,
+      ),
+    };
+  }
+
+  const nextPresetName = slot.kind === "portrait"
+    ? (slot.childSafe ? "child_safe" : (recipe.preset === "child_safe" ? "natural_portrait" : recipe.preset))
+    : recipe.preset;
+
+  const normalized = normalizeRecipe({
+    ...recipe,
+    preset: nextPresetName,
+    strength_overrides: nextStrengths,
+    adjustments: nextAdj,
+  });
+
+  return enforceChildSafeOnRecipe(normalized, slot.kind === "portrait" ? slot.childSafe : recipe.preset === "child_safe");
+}
+
+function buildSlot(preset: PresetV2, slotKind: "portrait" | "scene", strengthOverride?: number): ActivePresetSlot {
+  const allowedSet = new Set(slotKind === "portrait" ? PORTRAIT_SCOPES : SCENE_SCOPES);
+  const scopes = preset.scopes.filter((sc) => allowedSet.has(sc));
+  const finalScopes = scopes.length ? scopes : (slotKind === "portrait" ? ["portrait.skin"] : ["scene.tone_color"]);
+  return {
+    presetId: preset.id,
+    name: preset.name,
+    kind: slotKind,
+    scopes: finalScopes as PresetScope[],
+    strength: clamp(strengthOverride ?? preset.default_strength ?? 1.0, 0, 1.5),
+    enabled: true,
+    childSafe: slotKind === "portrait" ? preset.child_safe : false,
+    baseline: structuredClone(preset.payload),
+    manualDelta: {},
+    modified: false,
+  };
+}
+
+const VIVID_LEGACY_PRESETS = new Set([
+  "cool_glow_portrait",
+  "vivid_portrait",
+  "vintage_hk",
+  "night_neon_portrait",
+]);
+
+export function applyPresetV2ToRecipe(
+  recipe: WorkbenchRecipe,
+  stack: PresetStackState,
+  preset: PresetV2,
+  presetLookup?: ReadonlyMap<string, PresetV2> | Record<string, PresetV2>,
+): { recipe: WorkbenchRecipe; stack: PresetStackState; label: string } {
+  const findById = (id?: string | null): PresetV2 | undefined => {
+    if (!id || !presetLookup) return undefined;
+    if (presetLookup instanceof Map) return presetLookup.get(id);
+    return (presetLookup as Record<string, PresetV2>)[id];
+  };
+
+  if (preset.kind === "portrait") {
+    // Always clear the entire portrait domain first so legacy presets never bleed into the new portrait slot,
+    // while keeping the entire scene domain 100% untouched.
+    let nextRecipe = resetScopesToNeutral(recipe, PORTRAIT_SCOPES);
+    const nextSlot = buildSlot(preset, "portrait");
+    nextRecipe = materializeSlotIntoRecipe(nextRecipe, nextSlot);
+    return {
+      recipe: nextRecipe,
+      stack: { ...stack, portrait: nextSlot },
+      label: `人物预设：${preset.name}`,
+    };
+  }
+
+  if (preset.kind === "scene") {
+    // Always clear the entire scene domain first (and strip implicit legacy `vivid` look black-box)
+    // so switching from legacy full-package presets or another scene preset never leaves stale grading,
+    // while keeping the entire portrait domain 100% untouched.
+    let nextRecipe = resetScopesToNeutral(recipe, SCENE_SCOPES);
+    if (VIVID_LEGACY_PRESETS.has(nextRecipe.preset)) {
+      nextRecipe = { ...nextRecipe, preset: "natural_portrait" };
+    }
+    const nextSlot = buildSlot(preset, "scene");
+    nextRecipe = materializeSlotIntoRecipe(nextRecipe, nextSlot);
+    return {
+      recipe: nextRecipe,
+      stack: { ...stack, scene: nextSlot },
+      label: `场景预设：${preset.name}`,
+    };
+  }
+
+  if (preset.kind === "combo") {
+    const pRef = findById(preset.combo_refs?.portrait_id);
+    const sRef = findById(preset.combo_refs?.scene_id);
+
+    let nextRecipe = recipe;
+    let nextStack: PresetStackState = { ...stack };
+
+    if (pRef || preset.scopes.some((sc) => sc.startsWith("portrait."))) {
+      nextRecipe = resetScopesToNeutral(nextRecipe, PORTRAIT_SCOPES);
+      const pSlot = pRef
+        ? buildSlot(pRef, "portrait", preset.combo_refs?.portrait_strength ?? 1.0)
+        : buildSlot(preset, "portrait", preset.default_strength);
+      nextRecipe = materializeSlotIntoRecipe(nextRecipe, pSlot);
+      nextStack = { ...nextStack, portrait: pSlot };
+    }
+
+    if (sRef || preset.scopes.some((sc) => sc.startsWith("scene."))) {
+      nextRecipe = resetScopesToNeutral(nextRecipe, SCENE_SCOPES);
+      if (VIVID_LEGACY_PRESETS.has(nextRecipe.preset)) {
+        nextRecipe = { ...nextRecipe, preset: "natural_portrait" };
+      }
+      const sSlot = sRef
+        ? buildSlot(sRef, "scene", preset.combo_refs?.scene_strength ?? 1.0)
+        : buildSlot(preset, "scene", preset.default_strength);
+      nextRecipe = materializeSlotIntoRecipe(nextRecipe, sSlot);
+      nextStack = { ...nextStack, scene: sSlot };
+    }
+
+    return {
+      recipe: nextRecipe,
+      stack: nextStack,
+      label: `组合预设：${preset.name}`,
+    };
+  }
+
+  // kind === "modifier": patch only declared scopes without discarding other active slot parameters
+  const tempSlot: ActivePresetSlot = {
+    presetId: preset.id,
+    name: preset.name,
+    kind: preset.scopes.some((sc) => sc.startsWith("scene.")) ? "scene" : "portrait",
+    scopes: preset.scopes,
+    strength: clamp(preset.default_strength ?? 1.0, 0, 1.5),
+    enabled: true,
+    childSafe: preset.child_safe,
+    baseline: structuredClone(preset.payload),
+    manualDelta: {},
+    modified: false,
+  };
+  const patched = materializeSlotIntoRecipe(recipe, tempSlot);
+  const reconciledStack = reconcileManualEdit(recipe, patched, stack);
+  return {
+    recipe: patched,
+    stack: reconciledStack,
+    label: `专项微调：${preset.name}`,
+  };
+}
+
+export function setPresetSlotStrength(
+  recipe: WorkbenchRecipe,
+  stack: PresetStackState,
+  slotKind: "portrait" | "scene",
+  strength: number,
+): { recipe: WorkbenchRecipe; stack: PresetStackState } {
+  const existing = stack[slotKind];
+  if (!existing) return { recipe, stack };
+  const clamped = round4(clamp(strength, 0, 1.5));
+  const updatedSlot: ActivePresetSlot = { ...existing, strength: clamped };
+  const nextRecipe = materializeSlotIntoRecipe(recipe, updatedSlot);
+  return {
+    recipe: nextRecipe,
+    stack: { ...stack, [slotKind]: updatedSlot },
+  };
+}
+
+export function togglePresetSlotEnabled(
+  recipe: WorkbenchRecipe,
+  stack: PresetStackState,
+  slotKind: "portrait" | "scene",
+  enabled: boolean,
+): { recipe: WorkbenchRecipe; stack: PresetStackState } {
+  const existing = stack[slotKind];
+  if (!existing || existing.enabled === enabled) return { recipe, stack };
+  const updatedSlot: ActivePresetSlot = { ...existing, enabled };
+  const nextRecipe = materializeSlotIntoRecipe(recipe, updatedSlot);
+  return {
+    recipe: nextRecipe,
+    stack: { ...stack, [slotKind]: updatedSlot },
+  };
+}
+
+export function resetPresetSlotToBaseline(
+  recipe: WorkbenchRecipe,
+  stack: PresetStackState,
+  slotKind: "portrait" | "scene",
+): { recipe: WorkbenchRecipe; stack: PresetStackState } {
+  const existing = stack[slotKind];
+  if (!existing) return { recipe, stack };
+  const clearedSlot: ActivePresetSlot = {
+    ...existing,
+    manualDelta: {},
+    modified: false,
+  };
+  const nextRecipe = materializeSlotIntoRecipe(recipe, clearedSlot);
+  return {
+    recipe: nextRecipe,
+    stack: { ...stack, [slotKind]: clearedSlot },
+  };
+}
+
+export function clearPresetSlot(
+  recipe: WorkbenchRecipe,
+  stack: PresetStackState,
+  slotKind: "portrait" | "scene",
+): { recipe: WorkbenchRecipe; stack: PresetStackState } {
+  const existing = stack[slotKind];
+  if (!existing) return { recipe, stack };
+  let nextRecipe = resetScopesToNeutral(recipe, existing.scopes);
+  if (slotKind === "portrait" && nextRecipe.preset === "child_safe") {
+    nextRecipe = { ...nextRecipe, preset: "natural_portrait" };
+  }
+  return {
+    recipe: nextRecipe,
+    stack: { ...stack, [slotKind]: null },
+  };
+}
+
+function updateScalarDelta(
+  deltas: Record<string, DeltaValue>,
+  key: string,
+  prevVal: number,
+  nextVal: number,
+  neutral: number,
+  baseline: number,
+  s: number,
+): boolean {
+  if (Math.abs(prevVal - nextVal) <= EPSILON) return false;
+  const baseEffective = neutral + (baseline - neutral) * s;
+  const d = round4(nextVal - baseEffective);
+  if (Math.abs(d) <= EPSILON) {
+    delete deltas[key];
+  } else {
+    deltas[key] = d;
+  }
+  return true;
+}
+
+function reconcileColorBlockDeltas(
+  prevColor: ColorAdjustments,
+  nextColor: ColorAdjustments,
+  baseColor: Partial<ColorAdjustments> | undefined,
+  s: number,
+  prefix: string,
+  includeTone: boolean,
+  includeHsl: boolean,
+  deltas: Record<string, DeltaValue>,
+): boolean {
+  let changed = false;
+  if (includeTone) {
+    for (const { key, neutral } of COLOR_SCALAR_BOUNDS) {
+      const bVal = typeof baseColor?.[key] === "number" ? (baseColor[key] as number) : neutral;
+      if (updateScalarDelta(deltas, `${prefix}.${key}`, prevColor[key], nextColor[key], neutral, bVal, s)) {
+        changed = true;
+      }
+    }
+    for (const curveKey of CURVE_KEYS) {
+      const pc = prevColor[curveKey] ?? IDENTITY_CURVE;
+      const nc = nextColor[curveKey] ?? IDENTITY_CURVE;
+      const diff = pc.some((v, idx) => Math.abs(v - nc[idx]) > EPSILON);
+      if (!diff) continue;
+      changed = true;
+      const bc = (baseColor?.[curveKey] as ToneCurve | undefined) ?? IDENTITY_CURVE;
+      const dCurve = nc.map((v, idx) => round4(v - (IDENTITY_CURVE[idx] + (bc[idx] - IDENTITY_CURVE[idx]) * s)));
+      if (dCurve.every((v) => Math.abs(v) <= EPSILON)) {
+        delete deltas[`${prefix}.${curveKey}`];
+      } else {
+        deltas[`${prefix}.${curveKey}`] = dCurve;
+      }
+    }
+  }
+  if (includeHsl) {
+    for (const hue of HUES) {
+      const ph = prevColor.hsl?.[hue];
+      const nh = nextColor.hsl?.[hue];
+      const bh = baseColor?.hsl?.[hue];
+      const fields: ReadonlyArray<{ k: keyof HueBand; neutral: number }> = [
+        { k: "hue", neutral: 0 },
+        { k: "saturation", neutral: 0 },
+        { k: "lightness", neutral: 0 },
+        { k: "saturation_limit", neutral: 1 },
+      ];
+      for (const { k, neutral } of fields) {
+        const pv = ph?.[k] ?? neutral;
+        const nv = nh?.[k] ?? neutral;
+        const bv = bh?.[k] ?? neutral;
+        if (updateScalarDelta(deltas, `${prefix}.hsl.${hue}.${k}`, pv, nv, neutral, bv, s)) {
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+function reconcileSlotManualEdit(
+  prevRecipe: WorkbenchRecipe,
+  nextRecipe: WorkbenchRecipe,
+  slot: ActivePresetSlot,
+): ActivePresetSlot {
+  const s = slot.enabled ? clamp(slot.strength, 0, 1.5) : 0;
+  const deltas: Record<string, DeltaValue> = { ...slot.manualDelta };
+  const baseStrengths = slot.baseline.strengths ?? {};
+  const baseAdj = slot.baseline.adjustments ?? {};
+  const neutralS = neutralRetouchStrengths();
+  const scopeSet = new Set(slot.scopes);
+  let changed = false;
+
+  for (const scope of slot.scopes) {
+    for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
+      const pv = prevRecipe.strength_overrides[field];
+      const nv = nextRecipe.strength_overrides[field];
+      if (pv === nv) continue;
+      const deltaKey = `s.${field}`;
+      const baseVal = baseStrengths[field];
+      const neutralVal = neutralS[field];
+
+      if (BOOL_STRENGTH_FIELDS.has(field)) {
+        changed = true;
+        const effBase = s > 0 ? (typeof baseVal === "boolean" ? baseVal : Boolean(neutralVal)) : false;
+        if (nv === effBase) delete deltas[deltaKey];
+        else deltas[deltaKey] = Boolean(nv);
+      } else if (ENUM_STRENGTH_FIELDS.has(field)) {
+        changed = true;
+        const effBase = typeof baseVal === "string" ? baseVal : String(neutralVal);
+        if (nv === effBase) delete deltas[deltaKey];
+        else deltas[deltaKey] = String(nv);
+      } else if (typeof pv === "number" && typeof nv === "number") {
+        const { neutral } = strengthBounds(field);
+        const bNum = typeof baseVal === "number" ? baseVal : neutral;
+        if (updateScalarDelta(deltas, deltaKey, pv, nv, neutral, bNum, s)) {
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (scopeSet.has("portrait.wrinkle_detail")) {
+    const pFd = prevRecipe.adjustments.facial_details;
+    const nFd = nextRecipe.adjustments.facial_details;
+    const bFd = baseAdj.facial_details ?? neutralFacialDetailsBlock();
+    for (const key of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
+      const bMod = bFd[key] ?? { enabled: false, strength: 0 };
+      const bStr = bMod.enabled ? bMod.strength : 0;
+      if (pFd[key].enabled !== nFd[key].enabled) {
+        changed = true;
+        const effEn = bMod.enabled && s > 0;
+        if (nFd[key].enabled === effEn) delete deltas[`a.facial_details.${key}.enabled`];
+        else deltas[`a.facial_details.${key}.enabled`] = nFd[key].enabled;
+      }
+      if (updateScalarDelta(deltas, `a.facial_details.${key}.strength`, pFd[key].strength, nFd[key].strength, 0, bStr, s)) {
+        changed = true;
+      }
+    }
+    if (pFd.catchlight_style !== nFd.catchlight_style) {
+      changed = true;
+      const bStyle = bFd.catchlight_style ?? "natural";
+      if (nFd.catchlight_style === bStyle) delete deltas["a.facial_details.catchlight_style"];
+      else deltas["a.facial_details.catchlight_style"] = nFd.catchlight_style ?? "natural";
+    }
+  }
+
+  if (scopeSet.has("scene.tone_color") || scopeSet.has("scene.hsl_grading")) {
+    if (
+      reconcileColorBlockDeltas(
+        prevRecipe.adjustments.color,
+        nextRecipe.adjustments.color,
+        baseAdj.color,
+        s,
+        "a.color",
+        scopeSet.has("scene.tone_color"),
+        scopeSet.has("scene.hsl_grading"),
+        deltas,
+      )
+    ) {
+      changed = true;
+    }
+  }
+
+  if (scopeSet.has("scene.hsl_grading")) {
+    const pCg = prevRecipe.adjustments.color_grading ?? defaultColorGrading();
+    const nCg = nextRecipe.adjustments.color_grading ?? defaultColorGrading();
+    const bCg = baseAdj.color_grading ?? defaultColorGrading();
+    for (const wheel of ["shadows", "midtones", "highlights"] as const) {
+      const bw = { ...defaultColorGrading()[wheel], ...(bCg[wheel] ?? {}) };
+      if (Math.abs(pCg[wheel].hue - nCg[wheel].hue) > EPSILON) {
+        changed = true;
+        if (Math.abs(nCg[wheel].hue - bw.hue) <= EPSILON) delete deltas[`a.color_grading.${wheel}.hue`];
+        else deltas[`a.color_grading.${wheel}.hue`] = round4(nCg[wheel].hue);
+      }
+      if (updateScalarDelta(deltas, `a.color_grading.${wheel}.saturation`, pCg[wheel].saturation, nCg[wheel].saturation, 0, bw.saturation, s)) {
+        changed = true;
+      }
+      if (updateScalarDelta(deltas, `a.color_grading.${wheel}.luminance`, pCg[wheel].luminance, nCg[wheel].luminance, 0, bw.luminance, s)) {
+        changed = true;
+      }
+    }
+    if (updateScalarDelta(deltas, "a.color_grading.blending", pCg.blending, nCg.blending, 50, bCg.blending ?? 50, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.color_grading.balance", pCg.balance, nCg.balance, 0, bCg.balance ?? 0, s)) changed = true;
+
+    const pCal = prevRecipe.adjustments.camera_calibration ?? defaultCameraCalibration();
+    const nCal = nextRecipe.adjustments.camera_calibration ?? defaultCameraCalibration();
+    const bCal = { ...defaultCameraCalibration(), ...(baseAdj.camera_calibration ?? {}) };
+    for (const calKey of [
+      "shadow_tint",
+      "red_hue",
+      "red_saturation",
+      "green_hue",
+      "green_saturation",
+      "blue_hue",
+      "blue_saturation",
+    ] as const) {
+      if (updateScalarDelta(deltas, `a.camera_calibration.${calKey}`, pCal[calKey], nCal[calKey], 0, bCal[calKey], s)) {
+        changed = true;
+      }
+    }
+
+    const pDef = prevRecipe.adjustments.defringe ?? defaultDefringe();
+    const nDef = nextRecipe.adjustments.defringe ?? defaultDefringe();
+    const bDef = { ...defaultDefringe(), ...(baseAdj.defringe ?? {}) };
+    if (updateScalarDelta(deltas, "a.defringe.purple_amount", pDef.purple_amount, nDef.purple_amount, 0, bDef.purple_amount, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.defringe.green_amount", pDef.green_amount, nDef.green_amount, 0, bDef.green_amount, s)) changed = true;
+  }
+
+  if (scopeSet.has("scene.regions")) {
+    for (const region of ["subject", "background", "clothing"] as const) {
+      if (
+        reconcileColorBlockDeltas(
+          prevRecipe.adjustments[region],
+          nextRecipe.adjustments[region],
+          baseAdj[region],
+          s,
+          `a.${region}`,
+          true,
+          true,
+          deltas,
+        )
+      ) {
+        changed = true;
+      }
+    }
+  }
+
+  if (scopeSet.has("scene.lighting_backdrop")) {
+    const pRel = prevRecipe.adjustments.relight ?? defaultRelightSettings();
+    const nRel = nextRecipe.adjustments.relight ?? defaultRelightSettings();
+    const bRel = { ...defaultRelightSettings(), ...(baseAdj.relight ?? {}) };
+    if (pRel.preset !== nRel.preset) {
+      changed = true;
+      const effPreset = s > 0 ? (bRel.preset ?? "none") : "none";
+      if (nRel.preset === effPreset) delete deltas["a.relight.preset"];
+      else deltas["a.relight.preset"] = nRel.preset;
+    }
+    if (updateScalarDelta(deltas, "a.relight.strength", pRel.strength, nRel.strength, 0, bRel.strength, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.relight.warmth", pRel.warmth, nRel.warmth, 0, bRel.warmth, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.relight.shadow_lift", pRel.shadow_lift, nRel.shadow_lift, 0, bRel.shadow_lift, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.relight.preserve_background", pRel.preserve_background, nRel.preserve_background, 85, bRel.preserve_background, s)) changed = true;
+    for (const lightKey of ["key_light", "rim_light"] as const) {
+      if (JSON.stringify(pRel[lightKey] ?? null) !== JSON.stringify(nRel[lightKey] ?? null)) {
+        changed = true;
+        if (JSON.stringify(nRel[lightKey] ?? null) === JSON.stringify(bRel[lightKey] ?? null)) {
+          delete deltas[`a.relight.${lightKey}`];
+        } else if (nRel[lightKey]) {
+          deltas[`a.relight.${lightKey}`] = structuredClone(nRel[lightKey]!);
+        }
+      }
+    }
+
+    const pBd = prevRecipe.adjustments.backdrop ?? defaultBackdropSettings();
+    const nBd = nextRecipe.adjustments.backdrop ?? defaultBackdropSettings();
+    const bBd = { ...defaultBackdropSettings(), ...(baseAdj.backdrop ?? {}) };
+    if (updateScalarDelta(deltas, "a.backdrop.cleanup_strength", pBd.cleanup_strength, nBd.cleanup_strength, 0, bBd.cleanup_strength, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.backdrop.edge_extend", pBd.edge_extend ?? 0, nBd.edge_extend ?? 0, 0, bBd.edge_extend ?? 0, s)) changed = true;
+    if (pBd.replace_mode !== nBd.replace_mode) {
+      changed = true;
+      if (nBd.replace_mode === (s > 0 ? bBd.replace_mode : "none")) delete deltas["a.backdrop.replace_mode"];
+      else deltas["a.backdrop.replace_mode"] = nBd.replace_mode;
+    }
+    if (pBd.replace_color !== nBd.replace_color) {
+      changed = true;
+      if (nBd.replace_color === bBd.replace_color) delete deltas["a.backdrop.replace_color"];
+      else deltas["a.backdrop.replace_color"] = nBd.replace_color;
+    }
+    if (updateScalarDelta(deltas, "a.backdrop.gradient_edge_darken", pBd.gradient_edge_darken, nBd.gradient_edge_darken, 0.25, bBd.gradient_edge_darken, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.backdrop.decontaminate_edges", pBd.decontaminate_edges, nBd.decontaminate_edges, 0.65, bBd.decontaminate_edges, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.backdrop.edge_match_strength", pBd.edge_match_strength, nBd.edge_match_strength, 0.3, bBd.edge_match_strength, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.background_blur", prevRecipe.adjustments.background_blur, nextRecipe.adjustments.background_blur, 0, baseAdj.background_blur ?? 0, s)) {
+      changed = true;
+    }
+    if (prevRecipe.adjustments.background_blur_mode !== nextRecipe.adjustments.background_blur_mode) {
+      changed = true;
+      const bMode = baseAdj.background_blur_mode ?? "depth_3d";
+      if (nextRecipe.adjustments.background_blur_mode === bMode) delete deltas["a.background_blur_mode"];
+      else if (nextRecipe.adjustments.background_blur_mode) deltas["a.background_blur_mode"] = nextRecipe.adjustments.background_blur_mode;
+    }
+    if (updateScalarDelta(deltas, "a.depth_focal_plane", prevRecipe.adjustments.depth_focal_plane ?? 0.78, nextRecipe.adjustments.depth_focal_plane ?? 0.78, 0.78, baseAdj.depth_focal_plane ?? 0.78, s)) changed = true;
+    if ((prevRecipe.adjustments.depth_auto_focus ?? true) !== (nextRecipe.adjustments.depth_auto_focus ?? true)) {
+      changed = true;
+      const bAuto = baseAdj.depth_auto_focus ?? true;
+      if ((nextRecipe.adjustments.depth_auto_focus ?? true) === bAuto) delete deltas["a.depth_auto_focus"];
+      else deltas["a.depth_auto_focus"] = nextRecipe.adjustments.depth_auto_focus ?? true;
+    }
+    if (updateScalarDelta(deltas, "a.depth_aperture", prevRecipe.adjustments.depth_aperture ?? 0.65, nextRecipe.adjustments.depth_aperture ?? 0.65, 0.65, baseAdj.depth_aperture ?? 0.65, s)) changed = true;
+  }
+
+  if (scopeSet.has("scene.lut")) {
+    const pLut = prevRecipe.adjustments.lut;
+    const nLut = nextRecipe.adjustments.lut;
+    const bLut = baseAdj.lut ?? null;
+    if (pLut?.asset_id !== nLut?.asset_id) {
+      changed = true;
+      if ((nLut?.asset_id ?? null) === (bLut?.asset_id ?? null)) delete deltas["a.lut.asset_id"];
+      else deltas["a.lut.asset_id"] = nLut?.asset_id ?? null;
+    }
+    if (updateScalarDelta(deltas, "a.lut.strength", pLut?.strength ?? 0, nLut?.strength ?? 0, 0, bLut?.strength ?? 0, s)) {
+      changed = true;
+    }
+  }
+
+  if (scopeSet.has("scene.detail_effects")) {
+    const pDet = prevRecipe.adjustments.detail;
+    const nDet = nextRecipe.adjustments.detail;
+    const bDet = { clarity: 0, sharpening: 0, noise_reduction: 0, grain: 0, ...(baseAdj.detail ?? {}) };
+    if (updateScalarDelta(deltas, "a.detail.clarity", pDet.clarity, nDet.clarity, 0, bDet.clarity, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.detail.sharpening", pDet.sharpening, nDet.sharpening, 0, bDet.sharpening, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.detail.noise_reduction", pDet.noise_reduction, nDet.noise_reduction, 0, bDet.noise_reduction, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.detail.grain", pDet.grain, nDet.grain, 0, bDet.grain, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.dehaze", prevRecipe.adjustments.dehaze ?? 0, nextRecipe.adjustments.dehaze ?? 0, 0, baseAdj.dehaze ?? 0, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.vignette_amount", prevRecipe.adjustments.vignette_amount ?? 0, nextRecipe.adjustments.vignette_amount ?? 0, 0, baseAdj.vignette_amount ?? 0, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.vignette_midpoint", prevRecipe.adjustments.vignette_midpoint ?? 50, nextRecipe.adjustments.vignette_midpoint ?? 50, 50, baseAdj.vignette_midpoint ?? 50, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.vignette_feather", prevRecipe.adjustments.vignette_feather ?? 50, nextRecipe.adjustments.vignette_feather ?? 50, 50, baseAdj.vignette_feather ?? 50, s)) changed = true;
+    const pRes = prevRecipe.adjustments.restore ?? defaultRestoreSettings();
+    const nRes = nextRecipe.adjustments.restore ?? defaultRestoreSettings();
+    const bRes = { ...defaultRestoreSettings(), ...(baseAdj.restore ?? {}) };
+    if (pRes.mode !== nRes.mode) {
+      changed = true;
+      const effMode = s > 0 ? bRes.mode : "off";
+      if (nRes.mode === effMode) delete deltas["a.restore.mode"];
+      else deltas["a.restore.mode"] = nRes.mode;
+    }
+    if (updateScalarDelta(deltas, "a.restore.strength", pRes.strength, nRes.strength, 0, bRes.strength, s)) changed = true;
+  }
+
+  if (!changed) return slot;
+  return {
+    ...slot,
+    manualDelta: deltas,
+    modified: Object.keys(deltas).length > 0,
+  };
+}
+
+/**
+ * Compute the current active slot baseline recipe (with manualDelta cleared)
+ * so double-clicking any slider resets to the active v2 slot baseline instead of a stale v1 preset.
+ */
+export function computeSlotBaselineRecipe(
+  fallbackDefault: WorkbenchRecipe,
+  stack: PresetStackState,
+): WorkbenchRecipe {
+  if (!stack.portrait && !stack.scene) return fallbackDefault;
+  let result = fallbackDefault;
+  if (stack.portrait) {
+    result = resetScopesToNeutral(result, PORTRAIT_SCOPES);
+    result = materializeSlotIntoRecipe(result, {
+      ...stack.portrait,
+      manualDelta: {},
+      modified: false,
+    });
+  }
+  if (stack.scene) {
+    result = resetScopesToNeutral(result, SCENE_SCOPES);
+    result = materializeSlotIntoRecipe(result, {
+      ...stack.scene,
+      manualDelta: {},
+      modified: false,
+    });
+  }
+  return result;
+}
+
+/** Reconcile manual slider edits into active slot manualDelta maps without losing slot bindings. */
+export function reconcileManualEdit(
+  prevRecipe: WorkbenchRecipe,
+  nextRecipe: WorkbenchRecipe,
+  stack: PresetStackState,
+): PresetStackState {
+  const nextPortrait = stack.portrait
+    ? reconcileSlotManualEdit(prevRecipe, nextRecipe, stack.portrait)
+    : null;
+  const nextScene = stack.scene
+    ? reconcileSlotManualEdit(prevRecipe, nextRecipe, stack.scene)
+    : null;
+  if (nextPortrait === stack.portrait && nextScene === stack.scene) return stack;
+  return { portrait: nextPortrait, scene: nextScene };
+}
+
+function isColorToneNonNeutral(color: ColorAdjustments): boolean {
+  for (const { key, neutral } of COLOR_SCALAR_BOUNDS) {
+    if (Math.abs(color[key] - neutral) > EPSILON) return true;
+  }
+  for (const ck of CURVE_KEYS) {
+    const curveVal = color[ck] ?? IDENTITY_CURVE;
+    if (curveVal.some((v, idx) => Math.abs(v - IDENTITY_CURVE[idx]) > EPSILON)) return true;
+  }
+  return false;
+}
+
+function isHslNonNeutral(hsl?: Partial<Record<Hue, HueBand>>): boolean {
+  if (!hsl) return false;
+  return Object.values(hsl).some(
+    (b) =>
+      b &&
+      (Math.abs(b.hue) > EPSILON ||
+        Math.abs(b.saturation) > EPSILON ||
+        Math.abs(b.lightness) > EPSILON ||
+        Math.abs((b.saturation_limit ?? 1) - 1) > EPSILON),
+  );
+}
+
+/** Automatically detect which scopes have non-neutral edits in the current recipe (for Save dialog defaults). */
+export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
+  const neutralS = neutralRetouchStrengths();
+  const scopes: PresetScope[] = [];
+
+  for (const scope of PORTRAIT_SCOPES) {
+    let changed = SCOPE_STRENGTH_FIELDS[scope].some((key) => {
+      const cur = recipe.strength_overrides[key];
+      const def = neutralS[key];
+      if (typeof cur === "number" && typeof def === "number") return Math.abs(cur - def) > EPSILON;
+      return cur !== def;
+    });
+    if (!changed && scope === "portrait.wrinkle_detail") {
+      const fd = recipe.adjustments.facial_details;
+      changed =
+        fd.flyaway_removal.enabled ||
+        fd.outer_flyaway_removal.enabled ||
+        fd.teeth_whitening.enabled ||
+        fd.catchlight.enabled;
+    }
+    if (changed) scopes.push(scope);
+  }
+
+  const adj = recipe.adjustments;
+  if (isColorToneNonNeutral(adj.color)) scopes.push("scene.tone_color");
+
+  const cg = adj.color_grading ?? defaultColorGrading();
+  const cal = adj.camera_calibration ?? defaultCameraCalibration();
+  const def = adj.defringe ?? defaultDefringe();
+  const hasHslGrading =
+    isHslNonNeutral(adj.color.hsl) ||
+    (["shadows", "midtones", "highlights"] as const).some(
+      (w) => Math.abs(cg[w].saturation) > EPSILON || Math.abs(cg[w].luminance) > EPSILON,
+    ) ||
+    Math.abs(cg.balance) > EPSILON ||
+    Object.values(cal).some((v) => Math.abs(v) > EPSILON) ||
+    def.purple_amount > EPSILON ||
+    def.green_amount > EPSILON;
+  if (hasHslGrading) scopes.push("scene.hsl_grading");
+
+  if (
+    isColorToneNonNeutral(adj.subject) ||
+    isHslNonNeutral(adj.subject.hsl) ||
+    isColorToneNonNeutral(adj.background) ||
+    isHslNonNeutral(adj.background.hsl) ||
+    isColorToneNonNeutral(adj.clothing) ||
+    isHslNonNeutral(adj.clothing.hsl)
+  ) {
+    scopes.push("scene.regions");
+  }
+
+  const rel = adj.relight ?? defaultRelightSettings();
+  const bd = adj.backdrop ?? defaultBackdropSettings();
+  if (
+    (rel.preset !== "none" && rel.strength > EPSILON) ||
+    bd.cleanup_strength > EPSILON ||
+    (bd.edge_extend ?? 0) > EPSILON ||
+    bd.replace_mode !== "none" ||
+    adj.background_blur > EPSILON
+  ) {
+    scopes.push("scene.lighting_backdrop");
+  }
+
+  if (adj.lut && adj.lut.strength > EPSILON) {
+    scopes.push("scene.lut");
+  }
+
+  const det = adj.detail;
+  const res = adj.restore ?? defaultRestoreSettings();
+  if (
+    Math.abs(det.clarity) > EPSILON ||
+    det.sharpening > EPSILON ||
+    det.noise_reduction > EPSILON ||
+    det.grain > EPSILON ||
+    Math.abs(adj.dehaze ?? 0) > EPSILON ||
+    Math.abs(adj.vignette_amount ?? 0) > EPSILON ||
+    (res.mode !== "off" && res.strength > EPSILON)
+  ) {
+    scopes.push("scene.detail_effects");
+  }
+
+  return scopes;
+}
+
+/** Extract a clean, portable white-box PresetPayload for the selected scopes (strips single-photo masks/framing). */
+export function extractPresetPayloadFromRecipe(
+  recipe: WorkbenchRecipe,
+  scopes: readonly PresetScope[],
+): PresetPayload {
+  const scopeSet = new Set(scopes);
+  const strengths: Partial<RetouchStrengths> = {};
+  const adjustments: Partial<EditSettings> = {};
+
+  for (const scope of scopes) {
+    for (const field of SCOPE_STRENGTH_FIELDS[scope]) {
+      (strengths as Record<string, unknown>)[field] = recipe.strength_overrides[field];
+    }
+  }
+
+  if (scopeSet.has("portrait.wrinkle_detail")) {
+    adjustments.facial_details = structuredClone(recipe.adjustments.facial_details);
+  }
+
+  if (scopeSet.has("scene.tone_color") || scopeSet.has("scene.hsl_grading")) {
+    const colorOut = neutralColorBlock();
+    if (scopeSet.has("scene.tone_color")) {
+      for (const { key } of COLOR_SCALAR_BOUNDS) {
+        colorOut[key] = recipe.adjustments.color[key];
+      }
+      for (const ck of CURVE_KEYS) {
+        const cVal = recipe.adjustments.color[ck] ?? IDENTITY_CURVE;
+        colorOut[ck] = [...cVal] as ToneCurve;
+      }
+    }
+    if (scopeSet.has("scene.hsl_grading")) {
+      colorOut.hsl = structuredClone(recipe.adjustments.color.hsl ?? {});
+    }
+    adjustments.color = colorOut;
+  }
+
+  if (scopeSet.has("scene.hsl_grading")) {
+    if (recipe.adjustments.color_grading) {
+      adjustments.color_grading = structuredClone(recipe.adjustments.color_grading);
+    }
+    if (recipe.adjustments.camera_calibration) {
+      adjustments.camera_calibration = structuredClone(recipe.adjustments.camera_calibration);
+    }
+    if (recipe.adjustments.defringe) {
+      adjustments.defringe = structuredClone(recipe.adjustments.defringe);
+    }
+  }
+
+  if (scopeSet.has("scene.regions")) {
+    adjustments.subject = structuredClone(recipe.adjustments.subject);
+    adjustments.background = structuredClone(recipe.adjustments.background);
+    adjustments.clothing = structuredClone(recipe.adjustments.clothing);
+  }
+
+  if (scopeSet.has("scene.lighting_backdrop")) {
+    if (recipe.adjustments.relight) adjustments.relight = structuredClone(recipe.adjustments.relight);
+    if (recipe.adjustments.backdrop) adjustments.backdrop = structuredClone(recipe.adjustments.backdrop);
+    adjustments.background_blur = recipe.adjustments.background_blur;
+    adjustments.background_blur_mode = recipe.adjustments.background_blur_mode;
+    adjustments.depth_focal_plane = recipe.adjustments.depth_focal_plane;
+    adjustments.depth_auto_focus = recipe.adjustments.depth_auto_focus;
+    adjustments.depth_aperture = recipe.adjustments.depth_aperture;
+  }
+
+  if (scopeSet.has("scene.lut")) {
+    adjustments.lut = recipe.adjustments.lut ? { ...recipe.adjustments.lut } : null;
+  }
+
+  if (scopeSet.has("scene.detail_effects")) {
+    adjustments.detail = { ...recipe.adjustments.detail };
+    adjustments.dehaze = recipe.adjustments.dehaze ?? 0;
+    adjustments.vignette_amount = recipe.adjustments.vignette_amount ?? 0;
+    adjustments.vignette_midpoint = recipe.adjustments.vignette_midpoint ?? 50;
+    adjustments.vignette_feather = recipe.adjustments.vignette_feather ?? 50;
+    if (recipe.adjustments.restore) adjustments.restore = { ...recipe.adjustments.restore };
+  }
+
+  return { strengths, adjustments };
+}
+
+export function inferPresetKindFromScopes(scopes: readonly PresetScope[]): PresetKind {
+  const hasPortrait = scopes.some((s) => s.startsWith("portrait."));
+  const hasScene = scopes.some((s) => s.startsWith("scene."));
+  if (hasPortrait && hasScene) return "combo";
+  if (hasScene) return "scene";
+  return "portrait";
+}
+
+export function isLikelyPresetV2File(text: string, filename = ""): boolean {
+  if (filename.trim().toLowerCase().endsWith(".pcpreset")) return true;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith("{")) return false;
+  return trimmed.includes('"portrait-craft.preset"');
+}
+
+export function parsePresetV2Json(text: string): PresetV2 {
+  const parsed = JSON.parse(text) as Partial<PresetV2>;
+  if (
+    !parsed ||
+    parsed.schema !== "portrait-craft.preset" ||
+    parsed.version !== 2 ||
+    typeof parsed.name !== "string" ||
+    !Array.isArray(parsed.scopes) ||
+    parsed.scopes.length === 0
+  ) {
+    throw new Error("无效的 Portrait Craft v2 (.pcpreset) 预设文件。");
+  }
+  return parsed as PresetV2;
+}

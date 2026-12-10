@@ -33,6 +33,14 @@ def test_builtin_presets_enforce_child_safe_defaults() -> None:
         "backlit_warm",
         "studio_portrait",
         "commercial_portrait",
+        "bridal_luminous",
+        "korean_studio",
+        "japanese_airy",
+        "forest_fresh",
+        "film_editorial",
+        "vintage_hk",
+        "night_neon_portrait",
+        "monochrome_editorial",
     ]
     assert get_preset("cool_glow_portrait").adjustments.background.hsl["aqua"].hue > 0
     assert get_preset("vivid_portrait").look == "vivid"
@@ -70,6 +78,14 @@ def test_builtin_presets_enforce_child_safe_defaults() -> None:
     child_safe = get_preset("child_safe")
     assert child_safe.strengths.skin_smoothing < get_preset("natural_family").strengths.skin_smoothing
     assert child_safe.strengths.preserve_texture >= 0.90
+
+    # Verify curated commercial expansion presets have distinct editorial grading signatures
+    assert get_preset("monochrome_editorial").adjustments.color.saturation == pytest.approx(-1.0)
+    assert get_preset("forest_fresh").adjustments.background.hsl["green"].hue > 0
+    assert get_preset("night_neon_portrait").adjustments.detail.noise_reduction >= 0.20
+    assert get_preset("night_neon_portrait").adjustments.relight.preset == "soft_fill"
+    assert get_preset("vintage_hk").adjustments.color_grading.shadows.saturation >= 15.0
+    assert get_preset("bridal_luminous").adjustments.color.highlights <= -0.15
 
 
 def test_resolve_preset_blocks_unsafe_overrides() -> None:

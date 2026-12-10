@@ -1259,9 +1259,31 @@ class RetouchPipeline:
 
         target_names = preset_names if preset_names else [p.name for p in core_list_presets()]
         presets_to_render = [get_preset(name) for name in target_names]
+        return await self.render_preset_configs_thumbnails(
+            path,
+            presets_to_render,
+            max_edge=max_edge,
+            cache_tokens=tuple(target_names),
+        )
+
+    async def render_preset_configs_thumbnails(
+        self,
+        path: str,
+        presets_to_render: list[PresetConfig],
+        *,
+        max_edge: int = 180,
+        cache_tokens: tuple[str, ...] | None = None,
+    ) -> tuple[Path, dict[str, str]]:
+        """Render small real-photo previews for arbitrary PresetConfig objects (v1 or v2)."""
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        if not 80 <= max_edge <= 320:
+            raise ValueError("Preset thumbnail max_edge must be between 80 and 320 pixels.")
 
         stat = source.stat()
-        cache_key = (str(source), stat.st_mtime_ns, stat.st_size, max_edge, tuple(target_names))
+        tokens = cache_tokens or tuple(p.name for p in presets_to_render)
+        cache_key = (str(source), stat.st_mtime_ns, stat.st_size, max_edge, tokens)
         with self._preview_cache_lock:
             cached = self._preset_thumb_cache.get(cache_key)
             if cached is not None:
@@ -1315,6 +1337,115 @@ class RetouchPipeline:
             similarity_threshold=similarity_threshold,
         )
 
+    async def render_full_precision_pair(
+        self,
+        input_path: str | Path,
+        preset: PresetConfig,
+        *,
+        color_match_settings: ColorMatchSettings | None = None,
+    ) -> tuple[WorkingImage, WorkingImage]:
+        """Render full-resolution float32 (16-bit capable) before/after pair for lossless export."""
+        source_path = self.path_guard.validate_readable_path(
+            input_path, must_exist=True, expect_dir=False,
+        )
+        if source_path.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source_path.suffix}")
+        self.validate_export_preset(preset)
+        validated_logo = validate_watermark_settings(preset.watermark, self.path_guard)
+        color_match = (
+            await self.resolve_color_match(color_match_settings)
+            if color_match_settings is not None and color_match_settings.reference_path.strip()
+            else None
+        )
+
+        provider = self.local_compute
+        base_image = await self._load_source_working_srgb(source_path)
+
+        def _inspect_local() -> tuple[list[AnalyzedFace], list[Any], FaceDetectionSummary]:
+            base_u8 = np.asarray(base_image.to_image(), dtype=np.uint8)
+            f_list = provider.engine.analyze(base_u8)
+            b_list = (
+                provider.engine.analyze_bodies(base_u8)
+                if provider.body_pose_available
+                else []
+            )
+            summary = provider.engine.summarize(
+                f_list,
+                base_u8.shape,
+                provider=provider.name,
+                bodies=b_list,
+            )
+            return f_list, b_list, summary
+
+        analyzed_faces, analyzed_bodies, face_summary = await asyncio.to_thread(_inspect_local)
+        clothing_results = [] if preset.adjustments.clothing != ColorAdjustments() else None
+        export_airlight = (
+            estimate_atmospheric_light(base_image.rgb)
+            if (
+                abs(preset.adjustments.dehaze) > 1e-4
+                or local_layers_need_dehaze(preset.adjustments.local_adjustments)
+            )
+            else None
+        )
+        graded_image, _layers = await self._render_precision(
+            provider,
+            base_image,
+            preset,
+            face_summary,
+            clothing_results,
+            analyzed_faces=analyzed_faces,
+            analyzed_bodies=analyzed_bodies,
+            atmospheric_light=export_airlight,
+            apply_post_crop_vignette=False,
+        )
+        if color_match is not None and color_match.settings.strength > 0:
+            base_view = base_image.to_image()
+            skin_mask = (
+                provider.skin_mask(base_view, face_summary)
+                if color_match.settings.protect_skin
+                else None
+            )
+            subject_mask = (
+                provider.subject_masker.matte(np.asarray(base_view, dtype=np.uint8))
+                if color_match.settings.region_match
+                else None
+            )
+            graded_image = apply_color_match_to_working(
+                graded_image,
+                color_match,
+                skin_mask=skin_mask,
+                subject_mask=subject_mask,
+            )
+
+        graded_image, _freq_sep_result, _manual_layers = apply_post_grade_manual_edits(
+            graded_image,
+            preset,
+            inpainter=provider.inpainter,
+            full_size=base_image.size,
+            freq_sep_view="composite",
+            record_layers=False,
+        )
+        frame = Frame.create(base_image.size, preset.adjustments.framing)
+        before_framed = base_image.framed(frame).resized(preset.export_max_edge)
+        after_framed = graded_image.framed(frame)
+        if abs(preset.adjustments.vignette_amount) > 1e-4:
+            after_framed = WorkingImage(
+                apply_vignette(
+                    after_framed.rgb,
+                    preset.adjustments,
+                    full_size=after_framed.size,
+                    origin=(0, 0),
+                )
+            )
+        after_export = after_framed.resized(preset.export_max_edge)
+        if preset.watermark.enabled:
+            after_export = apply_watermark(
+                after_export,
+                preset.watermark,
+                logo_path=validated_logo,
+            )
+        return before_framed, after_export
+
     async def process_image(
         self,
         source_path: Path,
@@ -1325,6 +1456,8 @@ class RetouchPipeline:
         *,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         output_stem_override: str | None = None,
+        protected_sources: Sequence[Path] | None = None,
+        protected_source_keys: frozenset[str] | None = None,
     ) -> ImageTaskResult:
         """Process one portrait image safely without altering the original file."""
         started = time.perf_counter()
@@ -1480,9 +1613,17 @@ class RetouchPipeline:
         if ext in {"jpg", "webp"} and preset.export_bit_depth != 8:
             label = "JPEG" if ext == "jpg" else "WebP"
             raise ValueError(f"{label} supports only 8-bit export; select 16-bit PNG or TIFF instead.")
+        if protected_source_keys is not None:
+            guard_source_keys = protected_source_keys | self.path_guard.resolve_source_keys([source_path])
+        else:
+            guard_sources = list(protected_sources) if protected_sources else [source_path]
+            if source_path not in guard_sources:
+                guard_sources.append(source_path)
+            guard_source_keys = self.path_guard.resolve_source_keys(guard_sources)
         export_path = self.path_guard.assert_target_not_source(
             exports_dir / f"{stem}.{ext}",
-            [source_path],
+            (),
+            resolved_source_keys=guard_source_keys,
         )
         source_exif = extract_source_exif(source_path) if preset.preserve_exif else None
         await asyncio.to_thread(
@@ -1511,7 +1652,8 @@ class RetouchPipeline:
             )
             before_after_path = self.path_guard.assert_target_not_source(
                 exports_dir / f"{stem}_compare.{ext}",
-                [source_path],
+                (),
+                resolved_source_keys=guard_source_keys,
             )
             await asyncio.to_thread(
                 save_working_image,
@@ -1532,7 +1674,8 @@ class RetouchPipeline:
             proofs_dir.mkdir(parents=True, exist_ok=True)
             proof_path = self.path_guard.assert_target_not_source(
                 proofs_dir / f"{stem}_proof.jpg",
-                [source_path],
+                (),
+                resolved_source_keys=guard_source_keys,
             )
             framed_before = base_image.framed(frame).to_image()
             framed_export_view = framed_export.to_image()
@@ -1546,7 +1689,8 @@ class RetouchPipeline:
             if detail_proof is not None:
                 detail_proof_path = self.path_guard.assert_target_not_source(
                     proofs_dir / f"{stem}_face_100.jpg",
-                    [source_path],
+                    (),
+                    resolved_source_keys=guard_source_keys,
                 )
                 detail_proof.save(detail_proof_path, format="JPEG", quality=95, icc_profile=SRGB_ICC)
             else:
@@ -1557,7 +1701,8 @@ class RetouchPipeline:
             psd_dir.mkdir(parents=True, exist_ok=True)
             candidate_psd = self.path_guard.assert_target_not_source(
                 psd_dir / f"{stem}.psd",
-                [source_path],
+                (),
+                resolved_source_keys=guard_source_keys,
             )
             psd_path = await assemble_export_psd(
                 photocraft=self.photocraft,

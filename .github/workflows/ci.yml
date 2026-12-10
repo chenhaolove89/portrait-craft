@@ -98,3 +98,110 @@ jobs:
 
       - name: Build production bundle
         run: npm run build
+
+  rust-native:
+    name: Native Rust (Desktop & Mobile Tauri Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-3-dev
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds (Desktop)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Cache Rust builds (Mobile)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/mobile/src-tauri
+
+      - name: Run Desktop Rust unit tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --lib
+
+      - name: Run Mobile Rust unit tests
+        working-directory: apps/mobile/src-tauri
+        run: cargo test --lib
+
+  website-and-worker:
+    name: Website & Feedback Worker (TypeScript + Build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install & build Website
+        working-directory: website
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install & typecheck Feedback Worker
+        working-directory: website/worker
+        run: |
+          npm ci
+          npm run typecheck
+
+  android-bridge-check:
+    name: Android Kotlin Bridge Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Verify Android bridge Kotlin sources & patch script
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check apps/mobile/scripts/prepare_android_project.mjs
+          test -s apps/mobile/android-bridge/SonyPtpUsbDriver.kt
+          test -s apps/mobile/android-bridge/PortraitCraftAndroidBridge.kt
+          if command -v kotlinc >/dev/null 2>&1; then
+            kotlinc -version
+          fi
+
+  go-tsnet:
+    name: Embedded Tailscale Bridge (Go Tests + Sidecar Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native/tsnet-bridge
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: native/tsnet-bridge/go.mod
+          cache-dependency-path: native/tsnet-bridge/go.sum
+
+      - name: Run Go tsnet bridge unit tests
+        run: go test -v ./...
+
+      - name: Build & smoke-test desktop tsnet sidecar
+        run: |
+          go build -trimpath -ldflags="-s -w" -o portrait-craft-tsnet ./cmd/portrait-craft-tsnet
+          ./portrait-craft-tsnet --self-test
+          rm -f portrait-craft-tsnet

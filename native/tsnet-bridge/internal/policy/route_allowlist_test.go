@@ -1,0 +1,264 @@
+package policy
+
+import (
+	"bufio"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestIsAllowedMobileRoute(t *testing.T) {
+	allowed := []struct {
+		method string
+		path   string
+		ws     bool
+	}{
+		{"GET", "/health", false},
+		{"GET", "/api/remote/node-info", false},
+		{"POST", "/api/remote/upload", false},
+		{"POST", "/api/remote/upload/init", false},
+		{"PUT", "/api/remote/upload/up_abc123-01/chunk", false},
+		{"POST", "/api/remote/upload/up_abc123-01/complete", false},
+		{"POST", "/api/remote/preview-webp", false},
+		{"POST", "/api/remote/render-download", false},
+		{"POST", "/api/remote/tether/start", false},
+		{"POST", "/inspect", false},
+		{"DELETE", "/api/remote/tether/sessions/live_9f8a12", false},
+		{"OPTIONS", "/api/remote/upload/init", false},
+		{"OPTIONS", "/api/remote/upload/up_abc123/chunk", false},
+		{"OPTIONS", "/api/remote/upload/up_abc123/complete", false},
+		{"GET", "/ws/tether/sess_01", true},
+	}
+
+	for _, tc := range allowed {
+		if !IsAllowedMobileRoute(tc.method, tc.path, tc.path, tc.ws) {
+			t.Errorf("expected route %s %s (ws=%v) to be ALLOWED", tc.method, tc.path, tc.ws)
+		}
+	}
+
+	denied := []struct {
+		method string
+		path   string
+		raw    string
+		ws     bool
+	}{
+		{"POST", "/editor/open", "/editor/open", false},
+		{"GET", "/api/remote/pairing-info", "/api/remote/pairing-info", false},
+		{"GET", "/ws/agent", "/ws/agent", true},
+		{"POST", "/batch", "/batch", false},
+		{"GET", "/collaboration/sessions", "/collaboration/sessions", false},
+		{"GET", "/presets", "/presets", false},
+		{"POST", "/api/presets/import", "/api/presets/import", false},
+		{"GET", "/api/remote/../editor/open", "/api/remote/../editor/open", false},
+		{"GET", "/api/remote/node-info", "/api/remote/%2e%2e/editor/open", false},
+		{"DELETE", "/api/remote/tether/sessions/../../etc", "/api/remote/tether/sessions/../../etc", false},
+		{"PUT", "/api/remote/upload/bad%2fid/chunk", "/api/remote/upload/bad%2fid/chunk", false},
+		{"POST", "/api/remote/upload//complete", "/api/remote/upload//complete", false},
+		{"GET", "/ws/tether/sess_01", "/ws/tether/sess_01", false}, // non-WS GET to ws endpoint rejected
+		{"POST", "/ws/tether/sess_01", "/ws/tether/sess_01", true}, // WS must be GET
+	}
+
+	for _, tc := range denied {
+		if IsAllowedMobileRoute(tc.method, tc.path, tc.raw, tc.ws) {
+			t.Errorf("expected route %s %s (raw=%s ws=%v) to be DENIED", tc.method, tc.path, tc.raw, tc.ws)
+		}
+	}
+}
+
+func TestMobileGatewayAuthAllowlistAndScopeHeader(t *testing.T) {
+	const validToken = "portrait_craft_secret_session_token_0123456789ab"
+
+	var lastScopeHeader string
+	var lastPath string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastScopeHeader = r.Header.Get(ClientScopeHeader)
+		lastPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer backend.Close()
+
+	metrics := &Metrics{}
+	gw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr: backend.Listener.Addr().String(),
+		TokenSource: func() string { return validToken },
+		Metrics:     metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway failed: %v", err)
+	}
+
+	gatewaySrv := httptest.NewServer(gw)
+	defer gatewaySrv.Close()
+
+	// 1. Valid token + allowed route + spoofed scope header -> 200 OK & header overwritten.
+	req, _ := http.NewRequest(http.MethodGet, gatewaySrv.URL+"/api/remote/node-info", nil)
+	req.Header.Set("X-Review-Admin-Token", validToken)
+	req.Header.Set(ClientScopeHeader, "desktop-admin-spoof")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("valid request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", resp.StatusCode)
+	}
+	if lastScopeHeader != ClientScopeValue {
+		t.Fatalf("expected %s=%q, got %q", ClientScopeHeader, ClientScopeValue, lastScopeHeader)
+	}
+	if lastPath != "/api/remote/node-info" {
+		t.Fatalf("unexpected backend path %q", lastPath)
+	}
+
+	// 2. Bearer token + chunked upload route -> 200 OK.
+	req2, _ := http.NewRequest(http.MethodPut, gatewaySrv.URL+"/api/remote/upload/up_12345/chunk?index=0", strings.NewReader("rawbytes"))
+	req2.Header.Set("Authorization", "Bearer "+validToken)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("chunk upload request failed: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on chunk upload, got %d", resp2.StatusCode)
+	}
+
+	// 3. Missing token -> 403 Forbidden.
+	resp3, err := http.Get(gatewaySrv.URL + "/health")
+	if err != nil {
+		t.Fatalf("missing-token request failed: %v", err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing token, got %d", resp3.StatusCode)
+	}
+
+	// 4. Wrong token -> 403 Forbidden.
+	req4, _ := http.NewRequest(http.MethodGet, gatewaySrv.URL+"/health", nil)
+	req4.Header.Set("X-Review-Admin-Token", "wrong_token_00000000000000000000000000000000000")
+	resp4, err := http.DefaultClient.Do(req4)
+	if err != nil {
+		t.Fatalf("wrong-token request failed: %v", err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong token, got %d", resp4.StatusCode)
+	}
+
+	// 5. Valid token + forbidden desktop routes -> 403 Forbidden (never hits backend).
+	forbiddenTargets := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/editor/open"},
+		{http.MethodGet, "/api/remote/pairing-info"},
+		{http.MethodPost, "/batch"},
+		{http.MethodGet, "/collaboration/sessions"},
+	}
+	for _, ft := range forbiddenTargets {
+		r, _ := http.NewRequest(ft.method, gatewaySrv.URL+ft.path, nil)
+		r.Header.Set("X-Review-Admin-Token", validToken)
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("forbidden route request %s failed: %v", ft.path, err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s %s, got %d", ft.method, ft.path, res.StatusCode)
+		}
+	}
+
+	snap := metrics.Snapshot()
+	if snap.AuthenticatedRequests != 2 {
+		t.Fatalf("expected 2 authenticated requests, got %d", snap.AuthenticatedRequests)
+	}
+	if snap.RejectedAttempts != 6 {
+		t.Fatalf("expected 6 rejected attempts, got %d", snap.RejectedAttempts)
+	}
+}
+
+func TestMobileGatewayWebSocketPassthroughAndDenyAgentWS(t *testing.T) {
+	const validToken = "portrait_craft_ws_secret_token_0123456789abcdef"
+
+	// Raw TCP echo server simulating WebSocket handshake + bidirectional frames.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock ws backend: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				br := bufio.NewReader(c)
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				scope := req.Header.Get(ClientScopeHeader)
+				_, _ = io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Seen-Scope: "+scope+"\r\n\r\n")
+				_, _ = io.Copy(c, br)
+			}(conn)
+		}
+	}()
+
+	gw, err := NewMobileGateway(GatewayConfig{
+		BackendAddr: ln.Addr().String(),
+		TokenSource: func() string { return validToken },
+	})
+	if err != nil {
+		t.Fatalf("NewMobileGateway: %v", err)
+	}
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	// 1. Allowed /ws/tether/<id> with query admin_token -> 101 + echo frame.
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	defer conn.Close()
+
+	_, _ = io.WriteString(conn, "GET /ws/tether/live_01?admin_token="+validToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read ws handshake response: %v", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %d", resp.StatusCode)
+	}
+	if got := resp.Header.Get("X-Seen-Scope"); got != ClientScopeValue {
+		t.Fatalf("expected X-Seen-Scope=%q, got %q", ClientScopeValue, got)
+	}
+	_, _ = io.WriteString(conn, "ping-frame")
+	buf := make([]byte, len("ping-frame"))
+	if _, err := io.ReadFull(br, buf); err != nil {
+		t.Fatalf("read echoed ws bytes: %v", err)
+	}
+	if string(buf) != "ping-frame" {
+		t.Fatalf("unexpected echoed payload %q", string(buf))
+	}
+
+	// 2. Denied /ws/agent even with valid token -> 403 Forbidden.
+	badConn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial gateway for /ws/agent: %v", err)
+	}
+	defer badConn.Close()
+	_, _ = io.WriteString(badConn, "GET /ws/agent?admin_token="+validToken+" HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+	badStatus, err := ReadHTTPStatusCode(bufio.NewReader(badConn))
+	if err != nil {
+		t.Fatalf("read /ws/agent response: %v", err)
+	}
+	if badStatus != http.StatusForbidden {
+		t.Fatalf("expected 403 on /ws/agent, got %d", badStatus)
+	}
+}

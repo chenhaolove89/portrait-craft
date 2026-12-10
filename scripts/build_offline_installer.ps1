@@ -111,6 +111,36 @@ if (-not $SkipSelfTest) {
     Write-Host "==> Sidecar --self-test passed." -ForegroundColor Green
 }
 
+Write-Host "==> Building embedded Tailscale (tsnet) sidecar binary via Go..." -ForegroundColor Cyan
+$TsnetBridgeDir = Join-Path $RepoRoot "native\tsnet-bridge"
+$TsnetBinaryBase = "portrait-craft-tsnet-$TargetTriple"
+$TsnetTargetPath = Join-Path $TauriBinariesDir "$TsnetBinaryBase$ExeExt"
+
+Push-Location $TsnetBridgeDir
+try {
+    & go build -trimpath -ldflags="-s -w" -o $TsnetTargetPath ./cmd/portrait-craft-tsnet
+    if ($LASTEXITCODE -ne 0) {
+        throw "Go tsnet sidecar build failed with exit code $LASTEXITCODE."
+    }
+}
+finally {
+    Pop-Location
+}
+
+if (-not (Test-Path $TsnetTargetPath)) {
+    throw "Expected tsnet sidecar binary not found at: $TsnetTargetPath"
+}
+Write-Host "==> Embedded Tailscale sidecar built: $TsnetTargetPath" -ForegroundColor Green
+
+if (-not $SkipSelfTest) {
+    Write-Host "==> Running tsnet sidecar --self-test smoke verification..." -ForegroundColor Cyan
+    & $TsnetTargetPath --self-test
+    if ($LASTEXITCODE -ne 0) {
+        throw "tsnet sidecar --self-test failed with exit code $LASTEXITCODE."
+    }
+    Write-Host "==> tsnet sidecar --self-test passed." -ForegroundColor Green
+}
+
 if ($SidecarOnly) {
     Write-Host "==> -SidecarOnly specified; skipping Tauri desktop installer build." -ForegroundColor Yellow
     exit 0

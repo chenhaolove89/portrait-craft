@@ -86,6 +86,7 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
     data_dir.mkdir(parents=True, exist_ok=True)
     container = create_container(
         asset_dir=data_dir / "luts",
+        preset_dir=data_dir / "presets",
         jobs_db=data_dir / "jobs.sqlite3",
     )
     api = create_app(container=container)
@@ -124,6 +125,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     container = create_container(
         asset_dir=data_dir / "luts",
+        preset_dir=data_dir / "presets",
         jobs_db=data_dir / "jobs.sqlite3",
     )
     fastapi_app = create_app(container=container, require_admin_token=admin_required)

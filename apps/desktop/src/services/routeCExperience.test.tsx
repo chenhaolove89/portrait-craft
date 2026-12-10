@@ -93,6 +93,69 @@ describe("Route C — WebGL2 60fps darkroom preview & ID photo print suite", () 
     expect(deltaDown!.lutRgba256[128 * 4]).toBeLessThan(128);
   });
 
+  it("enables 60fps GPU live retouch blending for skin smoothing/neutral gray/whitening while blocking geometry reshape", () => {
+    const base = makeBaseRecipe();
+    const rendered = {
+      ...base,
+      strength_overrides: {
+        ...base.strength_overrides,
+        skin_smoothing: 0.45,
+        neutral_gray: 0.35,
+        skin_whitening: 0.15,
+      },
+    };
+
+    // Increasing smoothing & whitening enables bilateral smoothLift + whitenLift
+    const stronger = {
+      ...rendered,
+      strength_overrides: {
+        ...rendered.strength_overrides,
+        skin_smoothing: 0.85,
+        neutral_gray: 0.65,
+        skin_whitening: 0.45,
+      },
+    };
+    const upDelta = computeDarkroomGpuDelta(stronger, rendered, {
+      hasBeforeImage: true,
+      hasSemanticMask: true,
+    });
+    expect(upDelta).not.toBeNull();
+    expect(upDelta!.retouchDelta).not.toBeNull();
+    expect(upDelta!.retouchDelta!.smoothLift).toBeGreaterThan(0.2);
+    expect(upDelta!.retouchDelta!.blendFactor).toBeGreaterThan(1.0);
+    expect(upDelta!.retouchDelta!.whitenLift).toBeCloseTo(0.3, 4);
+    expect(upDelta!.retouchDelta!.useSemanticMask).toBe(true);
+
+    // Decreasing smoothing pulls blendFactor < 1.0 when before frame is ready, otherwise falls back safely
+    const softer = {
+      ...rendered,
+      strength_overrides: {
+        ...rendered.strength_overrides,
+        skin_smoothing: 0.05,
+        neutral_gray: 0.05,
+      },
+    };
+    expect(computeDarkroomGpuDelta(softer, rendered, { hasBeforeImage: false })).toBeNull();
+    const downDelta = computeDarkroomGpuDelta(softer, rendered, { hasBeforeImage: true });
+    expect(downDelta).not.toBeNull();
+    expect(downDelta!.needsBeforeImage).toBe(true);
+    expect(downDelta!.retouchDelta!.blendFactor).toBeLessThan(1.0);
+    expect(downDelta!.retouchDelta!.smoothLift).toBe(0);
+
+    // Geometric face/body reshape or boolean toggle MUST still fall back to authoritative backend
+    const jawEdited = {
+      ...rendered,
+      strength_overrides: { ...rendered.strength_overrides, jaw_slim: 0.4 },
+    };
+    expect(computeDarkroomGpuDelta(jawEdited, rendered, { hasBeforeImage: true })).toBeNull();
+
+    const flagEdited = {
+      ...rendered,
+      strength_overrides: { ...rendered.strength_overrides, allow_liquify: true },
+    };
+    expect(computeDarkroomGpuDelta(flagEdited, rendered, { hasBeforeImage: true })).toBeNull();
+  });
+
   it("gracefully degrades WebGL2 renderer and canvas when WebGL2 context is unavailable", () => {
     const fakeCanvas = {
       getContext: vi.fn(() => null),

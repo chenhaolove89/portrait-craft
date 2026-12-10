@@ -181,15 +181,26 @@ class PathGuard:
             )
         return src, dst
 
+    def resolve_source_keys(self, source_paths: Iterable[str | Path]) -> frozenset[str]:
+        """Resolve and case-fold a batch of source paths once for O(1) collision checks."""
+        return frozenset(str(self.resolve_safe(src)).casefold() for src in source_paths)
+
     def assert_target_not_source(
         self,
         target_path: str | Path,
         source_paths: Iterable[str | Path],
+        *,
+        resolved_source_keys: frozenset[str] | None = None,
     ) -> Path:
         """Ensure an exact target file never overwrites any known source original."""
         target = self.validate_write_path(target_path)
-        resolved_sources = {self.resolve_safe(src) for src in source_paths}
-        if target in resolved_sources:
+        target_key = str(target).casefold()
+        source_keys = (
+            resolved_source_keys
+            if resolved_source_keys is not None
+            else self.resolve_source_keys(source_paths)
+        )
+        if target_key in source_keys:
             raise PathSecurityError(
                 f"Refusing to overwrite original source image: '{target}'"
             )

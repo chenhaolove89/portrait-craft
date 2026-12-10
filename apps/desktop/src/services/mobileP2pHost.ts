@@ -1,4 +1,4 @@
-/** Tauri IPC client for Portrait Craft Desktop's built-in QUIC P2P hole-punching host. */
+/** Tauri IPC client for Portrait Craft Desktop's embedded Tailscale (`tsnet`) + backup QUIC P2P (`iroh`) host. */
 
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 
@@ -24,6 +24,60 @@ export interface DesktopP2pStartOptions {
   autoStart?: boolean;
 }
 
+export interface TsnetPeerSummary {
+  hostName: string;
+  dnsName?: string | null;
+  ips: string[];
+  online: boolean;
+  active: boolean;
+  curAddr?: string | null;
+  relay?: string | null;
+  routeMode: string;
+  os?: string | null;
+}
+
+export interface SystemTailscaleInfo {
+  installed: boolean;
+  running: boolean;
+  hostname?: string | null;
+  dnsName?: string | null;
+  ips: string[];
+}
+
+export interface DesktopTsnetHostStatus {
+  sidecarAvailable: boolean;
+  sidecarPath: string | null;
+  running: boolean;
+  backendState: string;
+  needsLogin: boolean;
+  authUrl: string | null;
+  hostname: string;
+  dnsName: string | null;
+  tailscaleIps: string[];
+  listenPort: number;
+  controlUrl: string | null;
+  backendAddr: string;
+  backendReachable: boolean;
+  autoStart: boolean;
+  usingEnvToken: boolean;
+  activeStreams: number;
+  authenticatedRequests: number;
+  rejectedAttempts: number;
+  peers: TsnetPeerSummary[];
+  lanUrls: string[];
+  systemTailscale: SystemTailscaleInfo;
+  unifiedPairingCode: string | null;
+  unifiedQrSvgDataUrl: string | null;
+  lastError: string | null;
+}
+
+export interface DesktopTsnetStartOptions {
+  hostname?: string;
+  controlUrl?: string;
+  authKey?: string;
+  autoStart?: boolean;
+}
+
 export type DesktopInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
 export function isDesktopP2pSupported(): boolean {
@@ -44,7 +98,7 @@ export function formatDesktopEndpointFingerprint(endpointId?: string | null): st
 function resolveInvoke(invokeImpl?: DesktopInvokeFn): DesktopInvokeFn {
   if (invokeImpl) return invokeImpl;
   if (!isDesktopP2pSupported()) {
-    throw new Error("请在 Portrait Craft 桌面客户端中开启原生 QUIC P2P 手机异地互联。");
+    throw new Error("请在 Portrait Craft 桌面客户端中开启手机异地互联服务。");
   }
   return tauriInvoke as DesktopInvokeFn;
 }
@@ -86,4 +140,66 @@ export async function rotateMobileP2pToken(
 ): Promise<DesktopP2pHostStatus> {
   const fn = resolveInvoke(invokeImpl);
   return fn<DesktopP2pHostStatus>("mobile_p2p_rotate_token");
+}
+
+export async function fetchMobileTsnetStatus(
+  invokeImpl?: DesktopInvokeFn,
+): Promise<DesktopTsnetHostStatus> {
+  const fn = resolveInvoke(invokeImpl);
+  return fn<DesktopTsnetHostStatus>("mobile_tsnet_status");
+}
+
+export async function startMobileTsnetHost(
+  options?: DesktopTsnetStartOptions,
+  invokeImpl?: DesktopInvokeFn,
+): Promise<DesktopTsnetHostStatus> {
+  const fn = resolveInvoke(invokeImpl);
+  return fn<DesktopTsnetHostStatus>("mobile_tsnet_start", {
+    options: options
+      ? {
+          hostname: options.hostname?.trim() || null,
+          controlUrl: options.controlUrl?.trim() || null,
+          authKey: options.authKey?.trim() || null,
+          autoStart: options.autoStart ?? null,
+        }
+      : null,
+  });
+}
+
+export async function stopMobileTsnetHost(
+  disableAutoStart?: boolean,
+  invokeImpl?: DesktopInvokeFn,
+): Promise<DesktopTsnetHostStatus> {
+  const fn = resolveInvoke(invokeImpl);
+  return fn<DesktopTsnetHostStatus>("mobile_tsnet_stop", {
+    disableAutoStart: disableAutoStart ?? null,
+  });
+}
+
+export async function logoutMobileTsnetHost(
+  invokeImpl?: DesktopInvokeFn,
+): Promise<DesktopTsnetHostStatus> {
+  const fn = resolveInvoke(invokeImpl);
+  return fn<DesktopTsnetHostStatus>("mobile_tsnet_logout");
+}
+
+export async function rotateMobileTsnetToken(
+  invokeImpl?: DesktopInvokeFn,
+): Promise<DesktopTsnetHostStatus> {
+  const fn = resolveInvoke(invokeImpl);
+  return fn<DesktopTsnetHostStatus>("mobile_tsnet_rotate_token");
+}
+
+export async function openDesktopExternalUrl(
+  url: string,
+  invokeImpl?: DesktopInvokeFn,
+): Promise<void> {
+  const clean = url.trim();
+  if (!clean) return;
+  if (invokeImpl || isDesktopP2pSupported()) {
+    const fn = resolveInvoke(invokeImpl);
+    await fn<void>("open_external_url", { url: clean });
+    return;
+  }
+  window.open(clean, "_blank", "noopener,noreferrer");
 }

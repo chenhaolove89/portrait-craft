@@ -5,7 +5,9 @@ import { WorkbenchHeader } from "./WorkbenchPanels";
 import {
   formatDesktopEndpointFingerprint,
   startMobileP2pHost,
+  startMobileTsnetHost,
   type DesktopP2pHostStatus,
+  type DesktopTsnetHostStatus,
 } from "../services/mobileP2pHost";
 
 const SAMPLE_STATUS: DesktopP2pHostStatus = {
@@ -25,7 +27,44 @@ const SAMPLE_STATUS: DesktopP2pHostStatus = {
   rejectedAttempts: 0,
 };
 
-describe("Desktop Mobile P2P hole-punching UI & IPC client", () => {
+const SAMPLE_TSNET_RUNNING: DesktopTsnetHostStatus = {
+  sidecarAvailable: true,
+  sidecarPath: "binaries/portrait-craft-tsnet.exe",
+  running: true,
+  backendState: "Running",
+  needsLogin: false,
+  authUrl: null,
+  hostname: "portrait-studio-4090",
+  dnsName: "portrait-studio-4090.tail9999.ts.net",
+  tailscaleIps: ["100.88.12.34"],
+  listenPort: 8765,
+  controlUrl: null,
+  backendAddr: "127.0.0.1:8765",
+  backendReachable: true,
+  autoStart: true,
+  usingEnvToken: false,
+  activeStreams: 1,
+  authenticatedRequests: 42,
+  rejectedAttempts: 2,
+  peers: [
+    {
+      hostName: "portrait-craft-mobile",
+      ips: ["100.88.12.99"],
+      online: true,
+      active: true,
+      curAddr: "114.22.10.5:41641",
+      routeMode: "tailscale_p2p",
+      os: "android",
+    },
+  ],
+  lanUrls: ["http://192.168.1.88:8765"],
+  systemTailscale: { installed: false, running: false, ips: [] },
+  unifiedPairingCode: "PCM3:eyJ2IjozLCJ0b2tlbiI6InRlc3R0b2tlbjEyMzQ1NiJ9",
+  unifiedQrSvgDataUrl: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+  lastError: null,
+};
+
+describe("Desktop Mobile P2P + Embedded Tailscale UI & IPC client", () => {
   it("renders the header Mobile P2P button with online indicator dot when active", () => {
     const html = renderToStaticMarkup(
       <WorkbenchHeader
@@ -60,7 +99,51 @@ describe("Desktop Mobile P2P hole-punching UI & IPC client", () => {
     expect(html).toContain("mobile-p2p-live-dot");
   });
 
-  it("renders QR code SVG, PCM2 pairing code, fingerprint, and live metrics when running", () => {
+  it("renders embedded Tailscale PCM3 unified QR code, Tailscale IP, and gateway metrics when running", () => {
+    const html = renderToStaticMarkup(
+      <MobileP2pDialog
+        open
+        onClose={vi.fn()}
+        initialTsnetStatus={SAMPLE_TSNET_RUNNING}
+        loaders={{ isSupported: () => true }}
+      />,
+    );
+
+    expect(html).toContain("手机异地互联 (内嵌 Tailscale · 多通道)");
+    expect(html).toContain("Tailscale 在线");
+    expect(html).toContain(SAMPLE_TSNET_RUNNING.unifiedQrSvgDataUrl!);
+    expect(html).toContain(SAMPLE_TSNET_RUNNING.unifiedPairingCode!);
+    expect(html).toContain("100.88.12.34");
+    expect(html).toContain("portrait-studio-4090.tail9999.ts.net");
+    expect(html).toContain("已响应 42 次");
+    expect(html).toContain("已拦截 2 次");
+  });
+
+  it("renders interactive Tailscale OAuth authorization prompt when tsnet needs login", () => {
+    const needsLoginStatus: DesktopTsnetHostStatus = {
+      ...SAMPLE_TSNET_RUNNING,
+      backendState: "NeedsLogin",
+      needsLogin: true,
+      authUrl: "https://login.tailscale.com/a/abc123def456",
+      tailscaleIps: [],
+      unifiedPairingCode: null,
+      unifiedQrSvgDataUrl: null,
+    };
+    const html = renderToStaticMarkup(
+      <MobileP2pDialog
+        open
+        onClose={vi.fn()}
+        initialTsnetStatus={needsLoginStatus}
+        loaders={{ isSupported: () => true }}
+      />,
+    );
+
+    expect(html).toContain("等待扫码授权登录");
+    expect(html).toContain("前往浏览器授权登录 Tailscale");
+    expect(html).toContain("复制授权链接");
+  });
+
+  it("preserves backup iroh QR code SVG, PCM2 pairing code, fingerprint, and live metrics when running", () => {
     const html = renderToStaticMarkup(
       <MobileP2pDialog
         open
@@ -70,7 +153,6 @@ describe("Desktop Mobile P2P hole-punching UI & IPC client", () => {
       />,
     );
 
-    expect(html).toContain("手机异地互联 (QUIC P2P 打洞)");
     expect(html).toContain("在线监听中");
     expect(html).toContain(SAMPLE_STATUS.qrSvgDataUrl!);
     expect(html).toContain(SAMPLE_STATUS.pairingCode!);
@@ -94,5 +176,29 @@ describe("Desktop Mobile P2P hole-punching UI & IPC client", () => {
     });
     expect(res.running).toBe(true);
     expect(res.authenticatedRequests).toBe(17);
+  });
+
+  it("forwards Headscale controlUrl, authKey, and hostname through startMobileTsnetHost IPC", async () => {
+    const invokeMock = vi.fn(async () => SAMPLE_TSNET_RUNNING);
+    const res = await startMobileTsnetHost(
+      {
+        hostname: "studio-pc",
+        controlUrl: "https://hs.studio.cn",
+        authKey: "tskey-auth-12345",
+        autoStart: true,
+      },
+      invokeMock as unknown as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+    );
+
+    expect(invokeMock).toHaveBeenCalledWith("mobile_tsnet_start", {
+      options: {
+        hostname: "studio-pc",
+        controlUrl: "https://hs.studio.cn",
+        authKey: "tskey-auth-12345",
+        autoStart: true,
+      },
+    });
+    expect(res.backendState).toBe("Running");
+    expect(res.unifiedPairingCode).toContain("PCM3:");
   });
 });
