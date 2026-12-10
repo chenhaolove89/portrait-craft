@@ -1294,41 +1294,6 @@ pre {
   filter: brightness(1.01) contrast(1.12) saturate(0.84) hue-rotate(-6deg);
 }
 
-.showcase-backdrop-tint {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 240ms var(--ease-expo), background-color 240ms var(--ease-expo);
-}
-
-.showcase-media-wrap[data-bg="white"] img {
-  filter: brightness(1.14) contrast(1.04) saturate(0.82);
-}
-.showcase-media-wrap[data-bg="white"] .showcase-backdrop-tint {
-  opacity: 0.44;
-  background-color: #f4f6f9;
-  mix-blend-mode: screen;
-  mask-image: radial-gradient(ellipse 30% 54% at 50% 46%, transparent 52%, black 82%);
-  -webkit-mask-image: radial-gradient(ellipse 30% 54% at 50% 46%, transparent 52%, black 82%);
-}
-
-.showcase-media-wrap[data-bg="red"] .showcase-backdrop-tint {
-  opacity: 0.88;
-  background-color: #c8332c;
-  mix-blend-mode: color;
-  mask-image: radial-gradient(ellipse 30% 54% at 50% 46%, transparent 48%, black 78%);
-  -webkit-mask-image: radial-gradient(ellipse 30% 54% at 50% 46%, transparent 48%, black 78%);
-}
-
-.showcase-media-wrap[data-bg="gray"] .showcase-backdrop-tint {
-  opacity: 0.88;
-  background-color: #7c838d;
-  mix-blend-mode: saturation;
-  mask-image: radial-gradient(ellipse 30% 54% at 50% 46%, transparent 48%, black 78%);
-  -webkit-mask-image: radial-gradient(ellipse 30% 54% at 50% 46%, transparent 48%, black 78%);
-}
-
 .showcase-bottom-scrim {
   position: absolute;
   inset: 0;
@@ -2796,4 +2761,67 @@ pre {
   .cinema-poster-meta p {
     display: none;
   }
+}
+
+
+/* === Phase 3 Open Preset Plaza Badges & Triple Actions === */
+.preset-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(15, 16, 20, 0.72);
+  color: #f3f4f6;
+}
+.preset-kind-badge--portrait {
+  border-color: rgba(214, 184, 141, 0.55);
+  color: #f5dfb8;
+}
+.preset-kind-badge--scene {
+  border-color: rgba(96, 165, 250, 0.5);
+  color: #bfdbfe;
+}
+.preset-kind-badge--combo {
+  border-color: rgba(167, 139, 250, 0.5);
+  color: #ddd6fe;
+}
+.preset-scope-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 12px 0;
+}
+.preset-scope-strip--inline {
+  padding: 0 0 8px;
+}
+.preset-scope-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: rgba(236, 238, 242, 0.78);
+}
+.preset-scope-pill--safe {
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.35);
+  color: #a7f3d0;
+}
+.preset-card-footer--triple {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr 0.9fr;
+  gap: 6px;
+}
+.preset-card-footer--triple .card-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding-inline: 6px;
+  font-size: 11.5px;
+  white-space: nowrap;
 }

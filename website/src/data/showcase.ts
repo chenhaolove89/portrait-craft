@@ -211,11 +211,11 @@ export const RAW_GRADES: { key: RawGradeKey; zh: string; en: string }[] = [
   { key: "editorial", zh: "杂志冷调", en: "Cool Editorial" },
 ];
 
-export const ID_BACKDROPS: { key: IdBackdropKey; zh: string; en: string; color: string }[] = [
-  { key: "blue", zh: "证件蓝", en: "Studio Blue", color: "#3e6e9c" },
-  { key: "white", zh: "纯白", en: "Pure White", color: "#f3f5f8" },
-  { key: "red", zh: "证件红", en: "ID Red", color: "#c93b34" },
-  { key: "gray", zh: "形象灰", en: "Pro Gray", color: "#6c7582" },
+export const ID_BACKDROPS: { key: IdBackdropKey; zh: string; en: string; color: string; src: string }[] = [
+  { key: "blue", zh: "证件蓝", en: "Studio Blue", color: "#3e6e9c", src: "./assets/portrait-idphoto.jpg" },
+  { key: "white", zh: "纯白", en: "Pure White", color: "#f3f5f8", src: "./assets/portrait-idphoto-white.jpg" },
+  { key: "red", zh: "证件红", en: "ID Red", color: "#c93b34", src: "./assets/portrait-idphoto-red.jpg" },
+  { key: "gray", zh: "形象灰", en: "Pro Gray", color: "#6c7582", src: "./assets/portrait-idphoto-gray.jpg" },
 ];
 
 export const ID_SPECS = [

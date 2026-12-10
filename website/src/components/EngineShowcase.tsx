@@ -23,6 +23,8 @@ export function EngineShowcase({ lang }: EngineShowcaseProps) {
   const [backdrop, setBackdrop] = useState<IdBackdropKey>("blue");
 
   const active = SHOWCASE_ITEMS.find((item) => item.key === mode) || SHOWCASE_ITEMS[0];
+  const activeBackdrop = ID_BACKDROPS.find((b) => b.key === backdrop) || ID_BACKDROPS[0];
+  const displaySrc = mode === "idphoto" ? activeBackdrop.src : active.src;
 
   return (
     <section className="section" id="engine">
@@ -54,16 +56,14 @@ export function EngineShowcase({ lang }: EngineShowcaseProps) {
             className={`showcase-media-wrap${rawHold && mode === "skin" ? " is-raw-hold" : ""}`}
             data-mode={mode}
             data-grade={mode === "raw" ? grade : undefined}
-            data-bg={mode === "idphoto" ? backdrop : undefined}
           >
             <img
-              src={active.src}
+              src={displaySrc}
               alt={lang === "en" ? active.altEn : active.altZh}
               width={1152}
               height={864}
               loading="lazy"
             />
-            <div className="showcase-backdrop-tint" aria-hidden="true" />
             <div className="showcase-bottom-scrim" aria-hidden="true" />
 
             <div className="showcase-hud">
