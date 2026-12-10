@@ -851,13 +851,15 @@ class HeavyAIVisionSuite:
                 + [c for c in others if c[0].id != override_id]
             )
 
-        sha = source_sha256 or compute_array_sha256(image_float_rgb)
+        # A parent-image hash can identify several equal-sized crops or edits.
+        # Always include the model's actual float pixels and keep cold and warm outputs lossless.
+        input_sha = compute_array_sha256(image_float_rgb)
+        sha = source_sha256 or input_sha
         primary_id = candidates[0][0].id
-        h, w = image_float_rgb.shape[:2]
-        cached = self.manager.map_cache.get(sha, "restore", primary_id, f"{mode}_{h}x{w}")
-        if cached is not None and "restored_u8" in cached:
-            restored = cached["restored_u8"].astype(np.float32) / 255.0
-            return restored, primary_id, self.manager.snapshot.active_profile.tile_size
+        variant = f"float32_v2_{mode}_{input_sha}"
+        cached = self.manager.map_cache.get(sha, "restore", primary_id, variant)
+        if cached is not None and "restored_rgb" in cached:
+            return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
 
         snap = self.manager.snapshot
 
@@ -868,11 +870,18 @@ class HeavyAIVisionSuite:
             dtype = _input_numpy_dtype(input_meta)
             align = int(spec.preprocess.get("align_multiple", 16))
             avail_mb = self.manager.pool.available_vram_mb + loaded.est_vram_mb
+            # The fused SCUNet graph can exhaust an 8 GiB DirectML adapter on a 512px tile.
+            # Keep its input at native scale and cover larger photos with overlapping tiles.
+            small_dml_tiles = (
+                loaded.model_id == "scunet-psnr-denoise"
+                and loaded.provider == "DmlExecutionProvider"
+                and snap.gpu.vram_total_mb <= 8192
+            )
             tile_sz, overlap = select_adaptive_tile_size(
                 avail_mb,
                 requested_tile,
                 min_tile=max(256, align * 4),
-                max_tile=1024,
+                max_tile=256 if small_dml_tiles else 1024,
             )
             shape = getattr(input_meta, "shape", None)
             fixed_hw = (
@@ -925,9 +934,8 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         restored_f32 = res.value
-        restored_u8 = np.rint(np.clip(restored_f32, 0.0, 1.0) * 255.0).astype(np.uint8)
         self.manager.map_cache.put(
-            sha, "restore", res.model_id, {"restored_u8": restored_u8}, f"{mode}_{h}x{w}",
+            sha, "restore", res.model_id, {"restored_rgb": restored_f32.copy()}, variant,
         )
         return restored_f32, res.model_id, res.tile_size
 

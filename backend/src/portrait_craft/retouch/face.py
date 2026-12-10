@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
@@ -123,7 +124,8 @@ class LandmarkSkinMaskBuilder:
         points = points.copy()
         points[:, 0] = np.clip(points[:, 0], 0, width - 1)
         points[:, 1] = np.clip(points[:, 1], 0, height - 1)
-        oval_points = np.rint(points[list(FACE_OVAL)]).astype(np.int32)
+        raster_points = np.rint(points[:468]).astype(np.int32)
+        oval_points = raster_points[list(FACE_OVAL)]
         ox, oy, ow, oh = cv2.boundingRect(oval_points)
         # On 3/4 profile faces, MediaPipe's ear-to-chin FACE_OVAL ring can recede behind the
         # far-side cheek/brow/nose silhouette due to 3D self-occlusion. Unioning with the 2D
@@ -141,7 +143,7 @@ class LandmarkSkinMaskBuilder:
         )
         hull_points: NDArray[np.int32] | None = None
         if int(np.count_nonzero(valid_mesh)) >= 3:
-            hull_points = cv2.convexHull(np.rint(mesh_pts[valid_mesh]).astype(np.int32))
+            hull_points = cv2.convexHull(raster_points[valid_mesh])
             hx, hy, hw, hh = cv2.boundingRect(hull_points)
             x0 = min(ox, hx)
             y0 = min(oy, hy)
@@ -152,18 +154,27 @@ class LandmarkSkinMaskBuilder:
             x, y, w, h = ox, oy, ow, oh
         bounds = (x, y, x + w, y + h)
 
-        oval = np.zeros((height, width), dtype=np.uint8)
-        cv2.fillPoly(oval, [oval_points], 255)
-        if hull_points is not None:
-            cv2.fillConvexPoly(oval, hull_points, 255)
+        # Round in full-image coordinates first (half-to-even rounding depends on the origin).
+        # Include every feature plus the widest blur/dilation support. Clipping only at the
+        # physical frame edge preserves OpenCV's border behavior on partially visible faces.
         feather = max(1.0, h * 0.012)
+        halo = math.ceil(4 * feather) + 2
+        mx, my, mw, mh = cv2.boundingRect(raster_points)
+        left, top = max(0, mx - halo), max(0, my - halo)
+        right, bottom = min(width, mx + mw + halo), min(height, my + mh + halo)
+        origin = np.array([left, top], dtype=np.int32)
+        local_points = raster_points - origin
+        oval = np.zeros((bottom - top, right - left), dtype=np.uint8)
+        cv2.fillPoly(oval, [oval_points - origin], 255)
+        if hull_points is not None:
+            cv2.fillConvexPoly(oval, hull_points - origin, 255)
         soft_oval = cv2.GaussianBlur(oval, (0, 0), feather).astype(np.float32) / 255.0
 
         # The upper oval approaches the hairline; keep a tight soft top taper so forehead skin
         # isn't harshly sliced off while still keeping the hairline edge strictly protected.
         hairline_start = y + h * 0.032
         hairline_end = y + h * 0.095
-        rows = np.arange(height, dtype=np.float32)[:, None]
+        rows = np.arange(top, bottom, dtype=np.float32)[:, None]
         hairline_weight = np.clip(
             (rows - hairline_start) / max(1.0, hairline_end - hairline_start),
             0.0,
@@ -171,7 +182,7 @@ class LandmarkSkinMaskBuilder:
         )
         soft_oval *= hairline_weight
 
-        exclusions = np.zeros((height, width), dtype=np.uint8)
+        exclusions = np.zeros_like(oval)
         for connections in (
             FACEMESH_LEFT_EYE,
             FACEMESH_RIGHT_EYE,
@@ -179,26 +190,20 @@ class LandmarkSkinMaskBuilder:
             FACEMESH_RIGHT_EYEBROW,
         ):
             indices = sorted({index for edge in connections for index in edge})
-            feature_points = np.rint(points[indices]).astype(np.int32)
-            hull = cv2.convexHull(feature_points)
-            feature = np.zeros((height, width), dtype=np.uint8)
-            cv2.fillConvexPoly(feature, hull, 255)
-            padding = max(1, int(round(h * 0.012)))
-            kernel = cv2.getStructuringElement(
-                cv2.MORPH_ELLIPSE,
-                (padding * 2 + 1, padding * 2 + 1),
-            )
-            exclusions = cv2.max(exclusions, cv2.dilate(feature, kernel))
+            cv2.fillConvexPoly(exclusions, cv2.convexHull(local_points[indices]), 255)
+        padding = max(1, int(round(h * 0.012)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (padding * 2 + 1, padding * 2 + 1))
+        exclusions = cv2.dilate(exclusions, kernel)
 
         # Exclude lips strictly along the concave Cupid's-bow outer lip contour with zero outward
         # dilation so perioral philtrum / mouth-corner skin stays inside tone_skin_mask (no dark ring).
         lip_indices = sorted({index for edge in FACEMESH_LIPS for index in edge})
-        lip_points = np.rint(points[lip_indices]).astype(np.int32)
-        lip_hull_mask = np.zeros((height, width), dtype=np.uint8)
+        lip_points = local_points[lip_indices]
+        lip_hull_mask = np.zeros_like(oval)
         if len(np.unique(lip_points, axis=0)) >= 3:
             cv2.fillConvexPoly(lip_hull_mask, cv2.convexHull(lip_points), 255)
-        lip_outer_pts = np.rint(points[list(_OUTER_LIP_RING)]).astype(np.int32)
-        lip_outer_mask = np.zeros((height, width), dtype=np.uint8)
+        lip_outer_pts = local_points[list(_OUTER_LIP_RING)]
+        lip_outer_mask = np.zeros_like(oval)
         if len(np.unique(lip_outer_pts, axis=0)) >= 8:
             cv2.fillPoly(lip_outer_mask, [lip_outer_pts], 255)
         hull_area = int(np.count_nonzero(lip_hull_mask))
@@ -213,7 +218,8 @@ class LandmarkSkinMaskBuilder:
         lip_soft = cv2.GaussianBlur(lip_exact, (0, 0), max(0.7, h * 0.0028))
         combined_excl = np.maximum(exclusion_soft, lip_soft)
         skin = soft_oval * (1.0 - combined_excl.astype(np.float32) / 255.0)
-        skin_mask = np.rint(np.clip(skin, 0.0, 1.0) * 255.0).astype(np.uint8)
+        skin_mask = np.zeros((height, width), dtype=np.uint8)
+        skin_mask[top:bottom, left:right] = np.rint(np.clip(skin, 0.0, 1.0) * 255.0).astype(np.uint8)
         return AnalyzedFace(landmarks=points, skin_mask=skin_mask, bounds=bounds)
 
 

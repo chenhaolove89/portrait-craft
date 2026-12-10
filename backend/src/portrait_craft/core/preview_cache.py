@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import math
@@ -32,7 +33,7 @@ from portrait_craft.core.models import (
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.clothing import SemanticMatte
-from portrait_craft.retouch.engine import face_crop_bounds
+from portrait_craft.retouch.engine import CachedFaceCrop, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
@@ -117,7 +118,7 @@ class _FullResCacheEntry:
     bodies: list[BodyPose]
     background_luma: float
     base_face_metrics: list[SkinToneMetrics]
-    face_crop_cache: OrderedDict[tuple[object, ...], RGBImage] = field(default_factory=OrderedDict)
+    face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
     retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)
@@ -134,6 +135,13 @@ class _FullResCacheEntry:
     source_sha256: str | None = None
     body_skin_small: NDArray[np.float32] | None = None
     atmospheric_light: tuple[float, float, float] | None = None
+    restored: tuple[tuple[str, float, float], _FullResCacheEntry] | None = None
+    restore_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def base_buffer_bytes(self) -> int:
+        total = self.before.rgb.nbytes + self.source_u8.nbytes + self.view.width * self.view.height * 4
+        return total + (self.restored[1].base_buffer_bytes if self.restored else 0)
 
 
 def _compute_face_metrics(array: RGBImage, faces: list[AnalyzedFace]) -> list[SkinToneMetrics]:

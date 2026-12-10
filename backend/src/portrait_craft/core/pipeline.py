@@ -371,17 +371,17 @@ class RetouchPipeline:
             if self._cache_epoch == epoch:
                 self._fullres_cache[key] = entry
                 self._fullres_cache.move_to_end(key)
-                # Bound the decoded base buffers while retaining the active image at native size.
-                while len(self._fullres_cache) > 1:
-                    bytes_in_cache = sum(
-                        cached.before.rgb.nbytes + cached.source_u8.nbytes
-                        + cached.view.width * cached.view.height * 4
-                        for cached in self._fullres_cache.values()
-                    )
-                    if len(self._fullres_cache) <= 3 and bytes_in_cache <= 768 * 1024**2:
-                        break
-                    self._fullres_cache.popitem(last=False)
+                self._trim_fullres_cache()
         return entry
+
+    def _trim_fullres_cache(self) -> None:
+        # Called under the preview lock. Keep at least the active native image.
+        while len(self._fullres_cache) > 1:
+            if len(self._fullres_cache) <= 3 and sum(
+                item.base_buffer_bytes for item in self._fullres_cache.values()
+            ) <= 768 * 1024**2:
+                break
+            self._fullres_cache.popitem(last=False)
 
     async def resolve_color_match(
         self,
@@ -1074,7 +1074,6 @@ class RetouchPipeline:
                             base.rgb,
                             preset.adjustments.restore,
                             vision_suite=effective_provider.vision_suite,
-                            source_sha256=source_sha256,
                         )
                         working_base = WorkingImage(np.ascontiguousarray(restored_rgb, dtype=np.float32))
                         pre_restored = True

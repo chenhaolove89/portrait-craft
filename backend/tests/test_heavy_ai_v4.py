@@ -397,6 +397,8 @@ def test_model_pool_lru_180s_idle_and_oom_downgrade_chain(tmp_path: Path) -> Non
     assert stats.oom_events >= 1
     assert "OOM on" in (stats.last_fallback_reason or "")
     assert is_oom_error(RuntimeError("DML device removed 0x887A0005"))
+    assert is_oom_error(RuntimeError("DmlGraphFusionHelper: 8007000E"))
+    assert is_oom_error(UnicodeDecodeError("utf-8", b"8007000E \xff", 9, 10, "invalid byte"))
 
     # If every candidate exhausts OOM, return None cleanly (caller falls back to v3)
     res_none = oom_pool.run_with_oom_guard(

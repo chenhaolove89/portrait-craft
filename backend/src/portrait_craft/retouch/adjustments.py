@@ -711,7 +711,6 @@ def _apply_adjustment_array(
             working,
             settings.restore,
             vision_suite=vision_suite,
-            source_sha256=source_sha256,
         )
     if face_restore_is_active(settings.restore) and faces:
         working, _ = apply_face_restore(

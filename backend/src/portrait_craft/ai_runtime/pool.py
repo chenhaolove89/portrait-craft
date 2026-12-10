@@ -28,6 +28,9 @@ def is_oom_error(exc: BaseException) -> bool:
     """Detect CUDA / DirectML / host memory allocation errors across runtimes."""
     if isinstance(exc, (MemoryError, ModelOomError)):
         return True
+    # Windows ORT can fail to decode the localized text following the HRESULT.
+    if isinstance(exc, UnicodeDecodeError) and b"8007000e" in exc.object.lower():
+        return True
     msg = str(exc).lower()
     keywords = (
         "out of memory",
@@ -39,6 +42,7 @@ def is_oom_error(exc: BaseException) -> bool:
         "not enough memory",
         "insufficient memory",
         "e_outofmemory",
+        "8007000e",
         "dml_error_out_of_memory",
         "dxgi_error_device_removed",
         "dxgi_error_device_hung",
@@ -89,6 +93,53 @@ SessionFactory = Callable[[Path, Sequence[str]], Any]
 
 def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> Any:
     """Create an ONNX Runtime InferenceSession with graceful CPU fallback."""
+    session = _open_onnx_session(model_path, providers)
+    if model_path.name == "scunet_psnr.onnx" and session.get_providers()[0] == "DmlExecutionProvider":
+        input_meta = session.get_inputs()[0]
+        if any(isinstance(dim, str) for dim in input_meta.shape):
+            return _ScunetDirectMLSession(model_path, session.get_providers(), input_meta)
+    return session
+
+
+class _ScunetDirectMLSession:
+    """Bind the dynamic SCUNet graph to the actual NCHW tile before executing it on DirectML."""
+
+    def __init__(self, path: Path, providers: Sequence[str], input_meta: Any) -> None:
+        self._path = path
+        self._providers = list(providers)
+        self._input = input_meta
+        self._session: Any = None
+        self._shape: tuple[int, ...] = ()
+
+    def get_inputs(self) -> list[Any]:
+        # The tiler needs the original dynamic dimensions when the next photo or tile size changes.
+        return [self._input]
+
+    def get_providers(self) -> list[str]:
+        return self._providers
+
+    def run(self, outputs: list[str] | None, feeds: dict[str, Any]) -> Any:
+        shape = feeds[self._input.name].shape
+        if self._session is None or shape != self._shape:
+            dimensions = {
+                name: size for name, size in zip(self._input.shape, shape, strict=True)
+                if isinstance(name, str)
+            }
+            # Drop the old graph before allocating the new one, including on an OOM retry.
+            self._session = None
+            bound = _open_onnx_session(self._path, self._providers, dimensions)
+            if bound.get_providers()[0] != "DmlExecutionProvider":
+                raise RuntimeError("SCUNet DirectML session unavailable for this tile shape")
+            if tuple(bound.get_inputs()[0].shape) != shape:
+                raise RuntimeError("Could not bind SCUNet DirectML input dimensions")
+            self._session = bound
+            self._shape = shape
+        return self._session.run(outputs, feeds)
+
+
+def _open_onnx_session(
+    model_path: Path, providers: Sequence[str], dimensions: dict[str, int] | None = None,
+) -> Any:
     import onnxruntime as ort  # type: ignore[import-not-found]
 
     preload = getattr(ort, "preload_dlls", None)
@@ -102,6 +153,9 @@ def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> 
     cpu_only = not selected or selected[0] == "CPUExecutionProvider"
     uses_dml = "DmlExecutionProvider" in selected
     opts = ort.SessionOptions()
+    if dimensions:
+        for name, size in dimensions.items():
+            opts.add_free_dimension_override_by_name(name, size)
     # DirectML requires disabling mem_pattern and running sequentially; CPU-only also avoids BFC hoarding.
     opts.enable_mem_pattern = not (cpu_only or uses_dml)
     opts.enable_cpu_mem_arena = not cpu_only
