@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.matting import OptionalOnnxMattingSegmenter
 from portrait_craft.retouch.mediapipe_runtime import load_solution
+from portrait_craft.retouch.tonal_math import smoothstep
 
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
@@ -77,10 +78,14 @@ class MediaPipeSubjectMasker:
         if confidence is None:
             return np.zeros((height, width), dtype=np.float32)
 
-        alpha = np.clip((confidence - 0.14) / 0.61, 0.0, 1.0)
+        # Tighten MediaPipe's soft 256px probability tail and snap with a scale-aware guided radius
+        # so background walls outside shoulders and arms never inherit bright foreground halo weights.
+        alpha = smoothstep(confidence.astype(np.float32), 0.36, 0.78)
         guide = cv2.cvtColor(thumbnail, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        refined = cv2.ximgproc.guidedFilter(guide, alpha, 5, 0.002)
-        return cv2.resize(np.clip(refined, 0.0, 1.0), (width, height), interpolation=cv2.INTER_LINEAR)
+        gf_radius = max(6, round(min(size) / 48))
+        refined = cv2.ximgproc.guidedFilter(guide, alpha, gf_radius, 0.001)
+        refined = np.clip((refined - 0.06) / 0.90, 0.0, 1.0).astype(np.float32)
+        return cv2.resize(refined, (width, height), interpolation=cv2.INTER_LINEAR).astype(np.float32)
 
     def close(self) -> None:
         with self._lock:

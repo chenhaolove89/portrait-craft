@@ -95,7 +95,12 @@ def test_fastapi_rest_and_websockets(tmp_path: Path) -> None:
         assert checked.status_code == 200
         assert checked.json()["adjustments"]["color"]["exposure"] == 0.6
         assert checked.json()["face_edits"][0]["overrides"]["skin_smoothing"] == 0.25
-        rejected = client.post("/edit/recipe", json={**recipe, "strength_overrides": {"allow_liquify": True}})
+        allowed_liquify = client.post("/edit/recipe", json={**recipe, "strength_overrides": {"allow_liquify": True}})
+        assert allowed_liquify.status_code == 200
+        rejected = client.post(
+            "/edit/recipe",
+            json={**recipe, "preset": "child_safe", "strength_overrides": {"allow_liquify": True}},
+        )
         assert rejected.status_code == 422
         rendered = client.post("/edit/preview", json={"input_path": str(heif_path), **recipe})
         assert rendered.status_code == 200

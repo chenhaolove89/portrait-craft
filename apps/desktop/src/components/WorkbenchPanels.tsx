@@ -15,7 +15,6 @@ import {
   FileImage,
   FolderOpen,
   Keyboard,
-  Layers,
   LayoutGrid,
   PackageCheck,
   Redo2,
@@ -344,7 +343,9 @@ export function WorkbenchHeader({
             onClick={() => setHealthDialogOpen(true)}
             title={offline ? "引擎未连接 · 点击查看诊断" : "查看引擎与模型健康状态"}
           >
-            <span className="workbench-mark"><Layers size={15} aria-hidden="true" /></span>
+            <span className="workbench-mark">
+              <img src="/assets/logo-mark.svg" alt="" width={24} height={24} className="workbench-mark-img" />
+            </span>
             <span className="brand-name" translate="no">Portrait<strong>Craft</strong></span>
             <span className="brand-tier" translate="no">STUDIO</span>
             <span
@@ -481,100 +482,102 @@ export function WorkbenchHeader({
             </button>
           )}
 
-          <div className="glass-material-picker" ref={materialMenuRef}>
-            <button
-              type="button"
-              className={`btn btn-glass btn-xs material-trigger ${materialMenuOpen ? "is-open" : ""}`}
-              aria-haspopup="menu"
-              aria-expanded={materialMenuOpen}
-              aria-label={`界面材质：${activeMaterialOption.shortLabel}`}
-              title={`切换界面材质 · 当前：${activeMaterialOption.label}`}
-              onClick={() => setMaterialMenuOpen((open) => !open)}
-            >
-              <Droplets size={13} aria-hidden="true" />
-              <span className="material-trigger-label">{activeMaterialOption.shortLabel}</span>
-            </button>
+          <div className="header-utility-cluster" role="group" aria-label="系统与互联状态">
+            <div className="glass-material-picker" ref={materialMenuRef}>
+              <button
+                type="button"
+                className={`btn btn-glass btn-xs material-trigger ${materialMenuOpen ? "is-open" : ""}`}
+                aria-haspopup="menu"
+                aria-expanded={materialMenuOpen}
+                aria-label={`界面材质：${activeMaterialOption.shortLabel}`}
+                title={`切换界面材质 · 当前：${activeMaterialOption.label}`}
+                onClick={() => setMaterialMenuOpen((open) => !open)}
+              >
+                <Droplets size={13} aria-hidden="true" />
+                <span className="material-trigger-label">{activeMaterialOption.shortLabel}</span>
+              </button>
 
-            {materialMenuOpen && (
-              <div className="glass-material-menu pc-glass-l2" role="menu" aria-label="界面材质偏好">
-                <div className="glass-material-menu-head">
-                  <span>工作台材质质感</span>
-                  {reducedTransparency && <small>已跟随系统降透明</small>}
+              {materialMenuOpen && (
+                <div className="glass-material-menu pc-glass-l2" role="menu" aria-label="界面材质偏好">
+                  <div className="glass-material-menu-head">
+                    <span>工作台材质质感</span>
+                    {reducedTransparency && <small>已跟随系统降透明</small>}
+                  </div>
+                  {GLASS_MATERIAL_OPTIONS.map((option) => {
+                    const selected = glassMaterial === option.mode;
+                    const effectiveSelected = effectiveGlassMaterial === option.mode;
+                    return (
+                      <button
+                        key={option.mode}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={selected}
+                        data-glass-choice={option.mode}
+                        className={`glass-material-option ${effectiveSelected ? "is-active" : ""}`}
+                        onClick={() => {
+                          onChangeGlassMaterial(option.mode);
+                          setMaterialMenuOpen(false);
+                        }}
+                      >
+                        <span className="glass-material-check" aria-hidden="true">
+                          {selected && <Check size={12} />}
+                        </span>
+                        <span className="glass-material-copy">
+                          <strong>{option.label}</strong>
+                          <small>{option.description}</small>
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
-                {GLASS_MATERIAL_OPTIONS.map((option) => {
-                  const selected = glassMaterial === option.mode;
-                  const effectiveSelected = effectiveGlassMaterial === option.mode;
-                  return (
-                    <button
-                      key={option.mode}
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={selected}
-                      data-glass-choice={option.mode}
-                      className={`glass-material-option ${effectiveSelected ? "is-active" : ""}`}
-                      onClick={() => {
-                        onChangeGlassMaterial(option.mode);
-                        setMaterialMenuOpen(false);
-                      }}
-                    >
-                      <span className="glass-material-check" aria-hidden="true">
-                        {selected && <Check size={12} />}
-                      </span>
-                      <span className="glass-material-copy">
-                        <strong>{option.label}</strong>
-                        <small>{option.description}</small>
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+              )}
+            </div>
 
-          {onOpenMobileP2p && (
+            {onOpenMobileP2p && (
+              <button
+                type="button"
+                className={`btn btn-glass btn-xs mobile-p2p-header-btn ${mobileP2pActive ? "is-online" : ""}`}
+                onClick={onOpenMobileP2p}
+                title={
+                  mobileP2pActive
+                    ? "手机异地 P2P 打洞互联在线监听中 · 点击查看配对二维码"
+                    : "开启手机异地 P2P 打洞互联，户外 5G 直连本机显卡精修"
+                }
+              >
+                <Smartphone size={13} aria-hidden="true" />
+                <span>手机互联</span>
+                {mobileP2pActive && <span className="mobile-p2p-live-dot" aria-hidden="true" />}
+              </button>
+            )}
+
             <button
               type="button"
-              className={`btn btn-glass btn-xs mobile-p2p-header-btn ${mobileP2pActive ? "is-online" : ""}`}
-              onClick={onOpenMobileP2p}
+              className="btn btn-glass btn-xs ai-engine-header-btn"
+              onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
               title={
-                mobileP2pActive
-                  ? "手机异地 P2P 打洞互联在线监听中 · 点击查看配对二维码"
-                  : "开启手机异地 P2P 打洞互联，户外 5G 直连本机显卡精修"
+                acceleration
+                  ? `AI 引擎档位：${acceleration.hardware.active_profile.tier_code} (${acceleration.hardware.gpu.name})`
+                  : "打开本地重型 AI 引擎与模型中心"
               }
             >
-              <Smartphone size={13} aria-hidden="true" />
-              <span>手机互联</span>
-              {mobileP2pActive && <span className="mobile-p2p-live-dot" aria-hidden="true" />}
+              <Cpu size={13} aria-hidden="true" />
+              <span>
+                {acceleration
+                  ? `AI ${acceleration.hardware.active_profile.tier_code}`
+                  : "AI 模型中心"}
+              </span>
             </button>
-          )}
 
-          <button
-            type="button"
-            className="btn btn-glass btn-xs ai-engine-header-btn"
-            onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
-            title={
-              acceleration
-                ? `AI 引擎档位：${acceleration.hardware.active_profile.tier_code} (${acceleration.hardware.gpu.name})`
-                : "打开本地重型 AI 引擎与模型中心"
-            }
-          >
-            <Cpu size={13} aria-hidden="true" />
-            <span>
-              {acceleration
-                ? `AI ${acceleration.hardware.active_profile.tier_code}`
-                : "AI 模型中心"}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-glass btn-icon"
-            onClick={onOpenShortcuts}
-            title="快捷键速查 (?)"
-            aria-label="快捷键速查"
-          >
-            <Keyboard size={14} aria-hidden="true" />
-          </button>
+            <button
+              type="button"
+              className="btn btn-glass btn-icon"
+              onClick={onOpenShortcuts}
+              title="快捷键速查 (?)"
+              aria-label="快捷键速查"
+            >
+              <Keyboard size={14} aria-hidden="true" />
+            </button>
+          </div>
 
           <button
             type="button"

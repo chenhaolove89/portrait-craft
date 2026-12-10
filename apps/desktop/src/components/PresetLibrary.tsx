@@ -247,26 +247,38 @@ export function PresetLibrary({
 
   return (
     <div className="preset-library">
-      <div className="preset-actions">
-        <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor()}>保存预设</button>
+      <div className="preset-primary-bar">
+        <button type="button" className="btn btn-glass btn-xs preset-bar-btn" disabled={busy} onClick={() => openEditor()}>
+          保存预设
+        </button>
         <button
           type="button"
-          className="link-btn"
+          className="btn btn-glass btn-xs preset-bar-btn"
           disabled={busy}
           title="支持导入 Portrait Craft (.json) 与 Adobe Lightroom / Camera Raw (.xmp) 调色预设"
           onClick={() => fileInput.current?.click()}
         >
           {importing ? "正在导入…" : "导入 (.json / .xmp)"}
         </button>
-        <button type="button" className="link-btn" disabled={busy} onClick={() => {
-          setShareCodeOpen((prev) => !prev);
-          setError("");
-        }}>分享码导入</button>
-        <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode()}>复制分享码</button>
-        <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>导出</button>
-        <button type="button" className="link-btn" disabled={busy || !saved.length}
-          onClick={() => download(saved, "portrait-craft-presets")}>导出全部</button>
       </div>
+      <details className="preset-transfer-drawer">
+        <summary>预设分享与导出</summary>
+        <div className="preset-transfer-body">
+          <div className="preset-actions">
+            <button type="button" className="link-btn" disabled={busy} onClick={() => {
+              setShareCodeOpen((prev) => !prev);
+              setError("");
+            }}>分享码导入</button>
+            <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode()}>复制分享码</button>
+            <button type="button" className="link-btn" disabled={busy} onClick={exportCurrent}>导出</button>
+            <button type="button" className="link-btn" disabled={busy || !saved.length}
+              onClick={() => download(saved, "portrait-craft-presets")}>导出全部</button>
+          </div>
+          <label className="geometry-toggle preset-mask-export"><input type="checkbox" checked={includeLocalMasks}
+            onChange={(event) => setIncludeLocalMasks(event.target.checked)} /> 导出包含局部画笔蒙版</label>
+          {includeLocalMasks && <small className="person-hint">局部画笔蒙版与构图位置绑定，仅建议用于构图一致的照片。</small>}
+        </div>
+      </details>
       <input ref={fileInput} type="file" accept=".json,.xmp,application/json,application/rdf+xml,text/xml" multiple hidden
         onChange={(event) => { if (event.target.files?.length) void importFiles([...event.target.files]); }} />
       {shareCodeOpen && (
@@ -357,9 +369,6 @@ export function PresetLibrary({
           </div>
         </details>
       )}
-      <label className="geometry-toggle preset-mask-export"><input type="checkbox" checked={includeLocalMasks}
-        onChange={(event) => setIncludeLocalMasks(event.target.checked)} /> 导出包含局部画笔蒙版</label>
-      {includeLocalMasks && <small className="person-hint">局部画笔蒙版与构图位置绑定，仅建议用于构图一致的照片。</small>}
       {status && <div role="status" className="preset-status">{status}</div>}
       {error && <div role="alert" className="text-warn">{error}</div>}
     </div>

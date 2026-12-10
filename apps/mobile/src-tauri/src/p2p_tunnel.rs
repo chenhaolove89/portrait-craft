@@ -472,19 +472,14 @@ impl P2pTunnelManager {
         let loop_shared = shared_conn.clone();
         let loop_token = token.clone();
         let accept_task = tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _)) => {
-                        let ep = loop_endpoint.clone();
-                        let target = loop_target.clone();
-                        let conn_slot = loop_shared.clone();
-                        let tok = loop_token.clone();
-                        tokio::spawn(async move {
-                            handle_local_proxy_stream(stream, ep, target, conn_slot, tok).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((stream, _)) = listener.accept().await {
+                let ep = loop_endpoint.clone();
+                let target = loop_target.clone();
+                let conn_slot = loop_shared.clone();
+                let tok = loop_token.clone();
+                tokio::spawn(async move {
+                    handle_local_proxy_stream(stream, ep, target, conn_slot, tok).await;
+                });
             }
         });
 

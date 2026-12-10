@@ -125,11 +125,30 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
     try {
-      const payload = (await response.json()) as { detail?: string | Array<{ msg?: string }> };
+      const payload = (await response.json()) as {
+        detail?: string | Array<{ msg?: string; loc?: Array<string | number>; type?: string }>;
+      };
       if (typeof payload.detail === "string" && payload.detail) {
         detail = payload.detail;
       } else if (Array.isArray(payload.detail)) {
-        detail = payload.detail.map((entry) => entry.msg).filter(Boolean).join(" ") || detail;
+        const extraCount = payload.detail.filter((entry) => entry.type === "extra_forbidden").length;
+        const formatted = Array.from(
+          new Set(
+            payload.detail
+              .map((entry) => {
+                const field = Array.isArray(entry.loc)
+                  ? entry.loc.filter((part) => part !== "body").join(".")
+                  : "";
+                if (!entry.msg) return "";
+                return field ? `${field}: ${entry.msg}` : entry.msg;
+              })
+              .filter(Boolean),
+          ),
+        );
+        const summary = formatted.slice(0, 3).join("；") + (formatted.length > 3 ? ` 等共 ${formatted.length} 项` : "");
+        detail = extraCount >= 3
+          ? `前后端版本不匹配（本地 8765 端口可能残留旧版后台引擎，请完全退出后重启桌面端）：${summary}`
+          : summary || detail;
       }
     } catch {
       // ignore non-JSON body

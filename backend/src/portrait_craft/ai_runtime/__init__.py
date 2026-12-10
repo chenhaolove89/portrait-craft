@@ -12,6 +12,12 @@ from portrait_craft.ai_runtime.hardware import (
     TierProfile,
     build_tier_profiles,
 )
+from portrait_craft.ai_runtime.heavy_perception import (
+    DemographicsPrediction,
+    DetectedFaceBox,
+    HumanParsingMaps,
+    SceneParsingMaps,
+)
 from portrait_craft.ai_runtime.manager import (
     DownloadProgress,
     ModelManager,
@@ -39,11 +45,14 @@ __all__ = [
     "ALL_CAPABILITY_SLOTS",
     "AssetMapCache",
     "CapabilitySlot",
+    "DemographicsPrediction",
+    "DetectedFaceBox",
     "DownloadProgress",
     "GPUDeviceInfo",
     "HardwareProfiler",
     "HardwareSnapshot",
     "HardwareTier",
+    "HumanParsingMaps",
     "LoadedSession",
     "ModelCatalog",
     "ModelManager",
@@ -53,6 +62,7 @@ __all__ = [
     "ModelSpec",
     "PoolStats",
     "RuntimeConfig",
+    "SceneParsingMaps",
     "TierMode",
     "TierProfile",
     "build_tier_profiles",

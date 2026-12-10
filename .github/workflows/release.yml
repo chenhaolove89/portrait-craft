@@ -77,6 +77,7 @@ jobs:
         with:
           name: portrait-craft-windows-installers
           path: release-windows/*
+          retention-days: 14
           if-no-files-found: error
 
   build-android-apk:
@@ -160,7 +161,7 @@ jobs:
           if [ ! -d src-tauri/gen/android ]; then
             npx tauri android init --ci --skip-targets-install
           fi
-          npx tauri icon src-tauri/icons/128x128@2x.png || true
+          npx tauri icon src-tauri/icons/icon.png || true
           node scripts/prepare_android_project.mjs
 
       - name: Build ARM64 Release APK
@@ -237,6 +238,7 @@ jobs:
         with:
           name: portrait-craft-android-apk
           path: release-android/*.apk
+          retention-days: 14
           if-no-files-found: error
 
   publish-release:
@@ -275,6 +277,7 @@ jobs:
         with:
           name: portrait-craft-release-bundle
           path: release-artifacts/*
+          retention-days: 14
           if-no-files-found: error
 
       - name: Publish GitHub Release

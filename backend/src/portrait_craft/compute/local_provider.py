@@ -198,7 +198,9 @@ class LocalComputeProvider(ComputeProvider):
             onnx_manifest=self.model_hooks.manifest_path("matting"),
             vision_suite=self.vision_suite,
         )
-        self.clothing_segmenter = clothing_segmenter or MediaPipeClothingSegmenter()
+        self.clothing_segmenter = clothing_segmenter or MediaPipeClothingSegmenter(
+            vision_suite=self.vision_suite,
+        )
 
     def depth_map(
         self,

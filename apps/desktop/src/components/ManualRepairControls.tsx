@@ -58,7 +58,7 @@ export function ManualRepairControls({
   else if (tool === "protect") instruction = "涂抹酒窝、美人痣、贴纸、眼妆或胡茬，绿色保护区彻底免疫 AI 误修。";
   else if (tool === "hairline" &&
     (!settings.facial_details.flyaway_removal.enabled || !settings.facial_details.flyaway_removal.strength))
-    instruction = "请先在「祛纹、护妆与细节」中启用祛额前碎发。";
+    instruction = "请先在「面部瑕疵与细节」中开启祛额前碎发。";
   else if (atLimit) instruction = "已达 64 笔。撤销或清空笔刷后可继续。";
   else if (tool === "clone" && !state.cloneSource) instruction = "点击照片取样，按住 Alt 可重新取样。";
 

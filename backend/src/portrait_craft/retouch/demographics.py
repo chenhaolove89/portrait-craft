@@ -29,7 +29,7 @@ from portrait_craft.retouch.skin_sculpt import face_axes
 from portrait_craft.retouch.tonal_math import rgb_to_lab, smoothstep
 
 if TYPE_CHECKING:
-    from portrait_craft.ai_runtime.vision import FaceParsingMaps
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps, HeavyAIVisionSuite
 
 AgeGroup = Literal["child", "adult", "senior"]
 GenderHint = Literal["female", "male", "neutral"]
@@ -63,6 +63,41 @@ class FaceAttributeClassifier(Protocol):
     def name(self) -> str: ...
 
     def classify(self, image: RGBImage, face: AnalyzedFace) -> FaceDemographics | None: ...
+
+
+class VisionSuiteFaceAttributeClassifier:
+    """Neural ViT-Base age & gender classifier backed by HeavyAIVisionSuite."""
+
+    name = "onnx-vit-age-gender"
+
+    def __init__(self, vision_suite: HeavyAIVisionSuite) -> None:
+        self._vision_suite = vision_suite
+
+    def classify(self, image: RGBImage, face: AnalyzedFace) -> FaceDemographics | None:
+        h, w = image.shape[:2]
+        x0, y0, x1, y1 = face.bounds
+        bw, bh = x1 - x0, y1 - y0
+        if bw < 8 or bh < 8:
+            return None
+        cx = 0.5 * (x0 + x1)
+        cy = 0.5 * (y0 + y1)
+        side = max(float(bw), float(bh)) * 1.30
+        half = 0.5 * side
+        rx0 = max(0, int(round(cx - half)))
+        ry0 = max(0, int(round(cy - half)))
+        rx1 = min(w, int(round(cx + half)))
+        ry1 = min(h, int(round(cy + half)))
+        if rx1 <= rx0 or ry1 <= ry0:
+            return None
+        pred = self._vision_suite.predict_face_demographics(image[ry0:ry1, rx0:rx1])
+        if pred is None:
+            return None
+        return FaceDemographics(
+            age_group=pred.age_group,
+            gender_hint=pred.gender_hint,
+            has_facial_hair=False,
+            confidence=pred.confidence,
+        )
 
 
 def _poly_mask(shape: tuple[int, int], pts: NDArray[np.float32]) -> NDArray[np.uint8]:
@@ -216,8 +251,13 @@ def estimate_face_demographics(
     if classifier is not None:
         pred = classifier.classify(image, face)
         if pred is not None:
-            if pred.facial_hair_mask is None and full_stubble is not None:
-                pred.facial_hair_mask = full_stubble
+            if has_stubble and full_stubble is not None:
+                if pred.facial_hair_mask is None:
+                    pred.facial_hair_mask = full_stubble
+                if pred.gender_hint != "female" or pred.confidence < 0.72:
+                    pred.has_facial_hair = True
+                    if pred.gender_hint == "neutral":
+                        pred.gender_hint = "male"
             return pred
 
     if len(local_lm) < max(FACE_OVAL) + 1 or face_width < 24.0:

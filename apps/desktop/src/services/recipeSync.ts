@@ -33,12 +33,7 @@ const CHILD_SAFE_FACE_OVERRIDE_KEYS = [
   "smile_line_sculpt",
   "skin_whitening",
 ] as const satisfies readonly (keyof FaceRetouchOverrides)[];
-const DEFAULT_CHILD_SAFE_PRESETS = new Set([
-  "natural_family",
-  "natural_portrait",
-  "child_safe",
-  "backlit_warm",
-]);
+const DEFAULT_CHILD_SAFE_PRESETS = new Set(["child_safe"]);
 
 export interface SyncRecipeOptions {
   childSafePresets?: ReadonlySet<string>;

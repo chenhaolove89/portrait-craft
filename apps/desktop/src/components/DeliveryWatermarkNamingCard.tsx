@@ -297,8 +297,10 @@ export function DeliveryWatermarkNamingCard({
                 min={0.012}
                 max={0.14}
                 step={0.002}
+                suffix="%"
                 defaultValue={0.036}
                 value={watermark.font_scale}
+                hint="水印相对画面宽度的尺寸比例"
                 onChange={(val) => updateWatermark({ font_scale: val })}
               />
               <OpticalSlider
@@ -315,8 +317,10 @@ export function DeliveryWatermarkNamingCard({
                 min={0}
                 max={0.2}
                 step={0.01}
+                suffix="%"
                 defaultValue={0.04}
                 value={watermark.margin_ratio}
+                hint="水印距画面四边的安全留白比例"
                 onChange={(val) => updateWatermark({ margin_ratio: val })}
               />
               <OpticalSlider

@@ -6,6 +6,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
@@ -21,6 +22,9 @@ from mediapipe.python.solutions.face_mesh_connections import (
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.mediapipe_runtime import load_solution
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 RGBImage = NDArray[np.uint8]
 Mask = NDArray[np.uint8]
@@ -65,6 +69,10 @@ FACE_OVAL: tuple[int, ...] = (
     109,
 )
 EYE_REGIONS = (FACEMESH_LEFT_EYE, FACEMESH_RIGHT_EYE)
+_OUTER_LIP_RING: tuple[int, ...] = (
+    61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291,
+    375, 321, 405, 314, 17, 84, 181, 91, 146,
+)
 
 
 @dataclass(slots=True)
@@ -169,7 +177,6 @@ class LandmarkSkinMaskBuilder:
             FACEMESH_RIGHT_EYE,
             FACEMESH_LEFT_EYEBROW,
             FACEMESH_RIGHT_EYEBROW,
-            FACEMESH_LIPS,
         ):
             indices = sorted({index for edge in connections for index in edge})
             feature_points = np.rint(points[indices]).astype(np.int32)
@@ -183,8 +190,29 @@ class LandmarkSkinMaskBuilder:
             )
             exclusions = cv2.max(exclusions, cv2.dilate(feature, kernel))
 
+        # Exclude lips strictly along the concave Cupid's-bow outer lip contour with zero outward
+        # dilation so perioral philtrum / mouth-corner skin stays inside tone_skin_mask (no dark ring).
+        lip_indices = sorted({index for edge in FACEMESH_LIPS for index in edge})
+        lip_points = np.rint(points[lip_indices]).astype(np.int32)
+        lip_hull_mask = np.zeros((height, width), dtype=np.uint8)
+        if len(np.unique(lip_points, axis=0)) >= 3:
+            cv2.fillConvexPoly(lip_hull_mask, cv2.convexHull(lip_points), 255)
+        lip_outer_pts = np.rint(points[list(_OUTER_LIP_RING)]).astype(np.int32)
+        lip_outer_mask = np.zeros((height, width), dtype=np.uint8)
+        if len(np.unique(lip_outer_pts, axis=0)) >= 8:
+            cv2.fillPoly(lip_outer_mask, [lip_outer_pts], 255)
+        hull_area = int(np.count_nonzero(lip_hull_mask))
+        outer_area = int(np.count_nonzero(lip_outer_mask))
+        lip_exact = (
+            lip_outer_mask
+            if hull_area >= 16 and outer_area >= int(hull_area * 0.62)
+            else lip_hull_mask
+        )
+
         exclusion_soft = cv2.GaussianBlur(exclusions, (0, 0), max(0.8, h * 0.004))
-        skin = soft_oval * (1.0 - exclusion_soft.astype(np.float32) / 255.0)
+        lip_soft = cv2.GaussianBlur(lip_exact, (0, 0), max(0.7, h * 0.0028))
+        combined_excl = np.maximum(exclusion_soft, lip_soft)
+        skin = soft_oval * (1.0 - combined_excl.astype(np.float32) / 255.0)
         skin_mask = np.rint(np.clip(skin, 0.0, 1.0) * 255.0).astype(np.uint8)
         return AnalyzedFace(landmarks=points, skin_mask=skin_mask, bounds=bounds)
 
@@ -202,6 +230,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         min_detection_confidence: float = 0.5,
         refine_landmarks: bool = True,
         mask_builder: LandmarkSkinMaskBuilder | None = None,
+        vision_suite: HeavyAIVisionSuite | None = None,
     ) -> None:
         self.max_faces = max_faces
         self.detection_max_side = detection_max_side
@@ -209,6 +238,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         self.refine_landmarks = refine_landmarks
         self.name = f"mediapipe-facemesh-{478 if refine_landmarks else 468}"
         self.mask_builder = mask_builder or LandmarkSkinMaskBuilder()
+        self._vision_suite = vision_suite
         self._mesh: SolutionBase | None = None
         self._lock = threading.Lock()
 
@@ -309,6 +339,111 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         kept_indices = cv2.dnn.NMSBoxes(boxes, scores, 0.0, 0.4)
         return [groups[int(index)] for index in kept_indices[: self.max_faces]]
 
+    @staticmethod
+    def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+        ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+        if ix1 <= ix0 or iy1 <= iy0:
+            return 0.0
+        inter = (ix1 - ix0) * (iy1 - iy0)
+        area_a = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+        area_b = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+        return float(inter / max(1.0, area_a + area_b - inter))
+
+    def _recover_missed_faces_with_detector(
+        self,
+        image: RGBImage,
+        existing: list[Landmarks],
+    ) -> list[Landmarks]:
+        """Use SCRFD multi-scale boxes to recover small/distant/profile faces missed by full-frame FaceMesh."""
+        if self._vision_suite is None or len(existing) >= self.max_faces:
+            return existing
+        detected = self._vision_suite.detect_faces(image)
+        if not detected:
+            return existing
+
+        height, width = image.shape[:2]
+        groups = list(existing)
+        existing_boxes: list[tuple[float, float, float, float]] = []
+        for pts in groups:
+            bx, by, bw, bh = cv2.boundingRect(np.rint(pts[list(FACE_OVAL)]).astype(np.int32))
+            existing_boxes.append((float(bx), float(by), float(bx + bw), float(by + bh)))
+
+        expected_count = face_mesh.FACEMESH_NUM_LANDMARKS + (10 if self.refine_landmarks else 0)
+        ordered = sorted(detected, key=lambda item: item.score, reverse=True)
+        for det in ordered:
+            if len(groups) >= self.max_faces:
+                break
+            dx0, dy0, dx1, dy1 = det.bounds
+            dw, dh = dx1 - dx0, dy1 - dy0
+            if dw < 12 or dh < 12:
+                continue
+            det_box = (float(dx0), float(dy0), float(dx1), float(dy1))
+            det_area = float(dw * dh)
+            already_found = False
+            for ex in existing_boxes:
+                if self._box_iou(det_box, ex) >= 0.28:
+                    already_found = True
+                    break
+                ecx = 0.5 * (ex[0] + ex[2])
+                ecy = 0.5 * (ex[1] + ex[3])
+                ex_area = max(1.0, (ex[2] - ex[0]) * (ex[3] - ex[1]))
+                if (
+                    dx0 <= ecx <= dx1
+                    and dy0 <= ecy <= dy1
+                    and 0.35 <= (ex_area / max(1.0, det_area)) <= 2.8
+                ):
+                    already_found = True
+                    break
+            if already_found:
+                continue
+
+            # Expand 1.9x around SCRFD box and upsample small faces to >=384px for accurate 478-pt FaceMesh.
+            cx = 0.5 * (dx0 + dx1)
+            cy = 0.5 * (dy0 + dy1)
+            side = max(float(dw), float(dh)) * 1.9
+            half = 0.5 * side
+            rx0 = max(0, int(round(cx - half)))
+            ry0 = max(0, int(round(cy - half)))
+            rx1 = min(width, int(round(cx + half)))
+            ry1 = min(height, int(round(cy + half)))
+            cw, ch = rx1 - rx0, ry1 - ry0
+            if cw < 16 or ch < 16:
+                continue
+            crop = image[ry0:ry1, rx0:rx1]
+            min_side = min(cw, ch)
+            if min_side < 384:
+                up_scale = 384.0 / float(min_side)
+                crop_in = np.ascontiguousarray(
+                    cv2.resize(
+                        crop,
+                        (max(1, round(cw * up_scale)), max(1, round(ch * up_scale))),
+                        interpolation=cv2.INTER_CUBIC,
+                    ),
+                    dtype=np.uint8,
+                )
+            else:
+                crop_in = np.ascontiguousarray(crop, dtype=np.uint8)
+
+            res = self._get_mesh().process(crop_in)
+            scale_xy = np.array([max(1, cw - 1), max(1, ch - 1)], dtype=np.float32)
+            offset_xy = np.array([rx0, ry0], dtype=np.float32)
+            for landmark_list in res.multi_face_landmarks or []:
+                if len(landmark_list.landmark) != expected_count:
+                    continue
+                norm = np.array([(p.x, p.y) for p in landmark_list.landmark], dtype=np.float32)
+                pts = norm * scale_xy + offset_xy
+                fx, fy, fw_f, fh_f = cv2.boundingRect(np.rint(pts[list(FACE_OVAL)]).astype(np.int32))
+                cand_box = (float(fx), float(fy), float(fx + fw_f), float(fy + fh_f))
+                if any(self._box_iou(cand_box, ex) >= 0.35 for ex in existing_boxes):
+                    continue
+                groups.append(pts)
+                existing_boxes.append(cand_box)
+                if len(groups) >= self.max_faces:
+                    break
+
+        return groups
+
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
         if image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Face analysis requires an RGB image")
@@ -316,6 +451,7 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             groups = self._detect_landmarks(image)
             if max(image.shape[:2]) > self.detection_max_side:
                 groups = self._detect_from_tiles(image, initial=groups)
+            groups = self._recover_missed_faces_with_detector(image, groups)
         return [self.mask_builder.build(image.shape, points) for points in groups]
 
     def from_landmarks(

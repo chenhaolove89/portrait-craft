@@ -38,6 +38,10 @@ function buildAcceleration(): AccelerationStatus {
     recommended_models: {
       matte: "birefnet-portrait-fp16",
       face_parsing: "segformer-b5-face-parsing-fp16",
+      human_parsing: "sapiens-seg-03b-fp16",
+      face_detector: "scrfd-10g-kps",
+      demographics: "vit-age-gender-base",
+      scene_parsing: "segformer-b5-ade20k-fp16",
       depth: "depth-anything-v2-base-fp16",
       inpaint: "lama-inpaint-large",
       relight: "moge-2-vits-normal",
@@ -111,6 +115,46 @@ function buildAcceleration(): AccelerationStatus {
         installed: false,
         loaded_in_vram: false,
         fallback_engine: "v3-mediapipe-opencv",
+      },
+      human_parsing: {
+        slot: "human_parsing",
+        target_model_id: "sapiens-seg-03b-fp16",
+        override_model_id: null,
+        active_model_id: null,
+        active_model_name: null,
+        installed: false,
+        loaded_in_vram: false,
+        fallback_engine: "v3-mediapipe-multiclass",
+      },
+      face_detector: {
+        slot: "face_detector",
+        target_model_id: "scrfd-10g-kps",
+        override_model_id: null,
+        active_model_id: null,
+        active_model_name: null,
+        installed: false,
+        loaded_in_vram: false,
+        fallback_engine: "v3-mediapipe-facemesh",
+      },
+      demographics: {
+        slot: "demographics",
+        target_model_id: "vit-age-gender-base",
+        override_model_id: null,
+        active_model_id: null,
+        active_model_name: null,
+        installed: false,
+        loaded_in_vram: false,
+        fallback_engine: "v3-geometric-demographics",
+      },
+      scene_parsing: {
+        slot: "scene_parsing",
+        target_model_id: "segformer-b5-ade20k-fp16",
+        override_model_id: null,
+        active_model_id: null,
+        active_model_name: null,
+        installed: false,
+        loaded_in_vram: false,
+        fallback_engine: "v4-depth-color-sky",
       },
       depth: {
         slot: "depth",
@@ -203,7 +247,7 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     );
 
     expect(html).toContain("pc-glass-dialog");
-    expect(html).toContain("本地重型 AI 引擎与模型中心");
+    expect(html).toContain("AI 模型与硬件加速中心");
     expect(html).toContain("NVIDIA GeForce RTX 2080");
     expect(html).toContain("1800 MB / 5632 MB 预算上限");
     expect(html).toContain("BiRefNet Portrait FP16");
@@ -212,10 +256,10 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("T2");
     expect(html).toContain("T3");
     expect(html).toContain("回退 v3");
-    expect(html).toContain("七大重型 AI 能力槽位");
-    expect(html).toContain("AI 低频重打光 (3D 法线)");
-    expect(html).toContain("AI 分块去噪 / 去模糊");
-    expect(html).toContain("CodeFormer 糊片人脸挽救");
+    expect(html).toContain("AI 核心能力模型");
+    expect(html).toContain("3D 立体补光模型");
+    expect(html).toContain("AI 智能降噪与去模糊");
+    expect(html).toContain("CodeFormer 人脸清晰化");
   });
 
   it("renders AI tier chip inside WorkbenchHeader without breaking Dark Glass header constraints", () => {
@@ -431,14 +475,14 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
       />,
     );
 
-    expect(html).toContain("AI 低频重打光（100% 保留毛孔）");
+    expect(html).toContain("3D 立体补光（保留原生肤质）");
     expect(html).toContain("左侧棚拍");
     expect(html).toContain("暖金夕阳");
     expect(html).toContain("背景隔离保护");
-    expect(html).toContain("AI 高保真画质挽救（去噪 / 糊片）");
+    expect(html).toContain("AI 画质修复（降噪 / 清晰化）");
     expect(html).toContain("AI 高保真去噪");
-    expect(html).toContain("糊片 / 微信低清人脸挽救");
-    expect(html).toContain("高保真防换脸权重 (w)");
+    expect(html).toContain("模糊人脸清晰化");
+    expect(html).toContain("原貌保真度");
     expect(html).toContain("CodeFormer 就绪");
   });
 });

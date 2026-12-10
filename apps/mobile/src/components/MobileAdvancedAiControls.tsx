@@ -106,7 +106,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
             }}
           >
             <Palette size={12} />
-            <span>AI仿色</span>
+            <span>AI追色</span>
             {colorMatchActive && <span className="pc-subtab-dot" />}
           </button>
         </div>
@@ -267,7 +267,7 @@ export const MobileAdvancedAiControls: React.FC<MobileAdvancedAiControlsProps> =
       {subMode === "color_match" && (
         <div className="pc-pixcake-stack">
           <PixCakeTickSlider
-            label="AI 仿色浓度"
+            label="AI 追色强度"
             value={sceneAi.colorMatchStrength}
             min={0}
             max={1}

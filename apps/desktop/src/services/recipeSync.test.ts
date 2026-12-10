@@ -159,9 +159,9 @@ describe("group retouching", () => {
 
   it("reconciles child-safe reshape and strength limits when syncing presetBase without reshape", () => {
     const childSafeSource = makeRecipe(0.2);
-    childSafeSource.preset = "natural_portrait";
-    childSafeSource.strength_overrides.skin_smoothing = 0.18;
-    childSafeSource.strength_overrides.skin_whitening = 0.18;
+    childSafeSource.preset = "child_safe";
+    childSafeSource.strength_overrides.skin_smoothing = 0.08;
+    childSafeSource.strength_overrides.skin_whitening = 0.0;
 
     const adultTarget = makeRecipe(-0.1);
     adultTarget.preset = "commercial_portrait";
@@ -194,7 +194,7 @@ describe("group retouching", () => {
     }, now);
 
     const synced = histories.second.entries[histories.second.index].recipe;
-    expect(synced.preset).toBe("natural_portrait");
+    expect(synced.preset).toBe("child_safe");
     expect(synced.strength_overrides.allow_liquify).toBe(false);
     expect(synced.strength_overrides.allow_face_reshape).toBe(false);
     expect(synced.strength_overrides.allow_body_reshape).toBe(false);
@@ -219,7 +219,7 @@ describe("group retouching", () => {
 
     // Syncing excessive adult skin/reshape controls onto an already child-safe photo also clamps safely.
     const fromAdult = syncRecipeFields(childSafeSource, adultTarget, ["skinAndWhitening", "wrinklesAndDetails", "reshape"]);
-    expect(fromAdult.preset).toBe("natural_portrait");
+    expect(fromAdult.preset).toBe("child_safe");
     expect(fromAdult.strength_overrides.allow_face_reshape).toBe(false);
     expect(fromAdult.strength_overrides.allow_body_reshape).toBe(false);
     expect(fromAdult.strength_overrides.allow_liquify).toBe(false);
@@ -257,6 +257,12 @@ describe("group retouching", () => {
       skin_whitening: 0.8,
       jaw_slim: 0.35,
     });
+
+    // Regular portrait presets (e.g. natural_portrait) do not clamp whitening to 0.25.
+    const regularTarget = makeRecipe(0);
+    regularTarget.preset = "natural_portrait";
+    const syncedRegular = syncRecipeFields(regularTarget, adultTarget, ["skinAndWhitening"]);
+    expect(syncedRegular.strength_overrides.skin_whitening).toBe(0.74);
   });
 
   it("remaps per-face edits by person_id when photo subjects swap left-right positions and undoes cleanly", () => {

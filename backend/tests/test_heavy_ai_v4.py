@@ -68,6 +68,18 @@ class _FakeOnnxSession:
         elif "depth" in name:
             self.kind = "depth"
             self._inputs = [_FakeIO("pixel_values", [1, 3, 280, 280], "tensor(float)")]
+        elif "sapiens_seg" in name:
+            self.kind = "sapiens_seg"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, 256, 192], "tensor(float16)")]
+        elif "scrfd" in name:
+            self.kind = "scrfd"
+            self._inputs = [_FakeIO("input.1", [1, 3, 640, 640], "tensor(float)")]
+        elif "vit_age_gender" in name:
+            self.kind = "vit_age_gender"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, 224, 224], "tensor(float)")]
+        elif "ade20k" in name:
+            self.kind = "ade20k"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, 256, 256], "tensor(float)")]
         elif "bisenet" in name:
             self.kind = "parsing_bisenet"
             self._inputs = [_FakeIO("input", [1, 3, 256, 256], "tensor(float)")]
@@ -104,6 +116,31 @@ class _FakeOnnxSession:
             depth = np.broadcast_to(y_grad, (h, w)).copy()
             depth[int(h * 0.25) : int(h * 0.75), int(w * 0.3) : int(w * 0.7)] = 0.88
             return [depth[None, ...]]
+
+        if self.kind == "sapiens_seg":
+            tensor = next(iter(feeds.values()))
+            _, _, h, w = tensor.shape
+            logits = np.full((1, 28, max(16, h // 4), max(16, w // 4)), -6.0, dtype=np.float32)
+            logits[0, 0, :, :] = 4.0
+            return [logits]
+
+        if self.kind == "scrfd":
+            tensor = next(iter(feeds.values()))
+            _, _, h, w = tensor.shape
+            scores = [np.zeros(((h // s) * (w // s) * 2, 1), dtype=np.float32) for s in (8, 16, 32)]
+            boxes = [np.zeros(((h // s) * (w // s) * 2, 4), dtype=np.float32) for s in (8, 16, 32)]
+            kps = [np.zeros(((h // s) * (w // s) * 2, 10), dtype=np.float32) for s in (8, 16, 32)]
+            return scores + boxes + kps
+
+        if self.kind == "vit_age_gender":
+            return [np.array([[28.0, 0.85]], dtype=np.float32)]
+
+        if self.kind == "ade20k":
+            tensor = next(iter(feeds.values()))
+            _, _, h, w = tensor.shape
+            logits = np.full((1, 150, max(16, h // 4), max(16, w // 4)), -6.0, dtype=np.float32)
+            logits[0, 2, :, :] = 4.0
+            return [logits]
 
         if self.kind in {"parsing_segformer", "parsing_bisenet"}:
             tensor = next(iter(feeds.values()))
@@ -759,3 +796,135 @@ def test_api_acceleration_and_model_center_endpoints(tmp_path: Path, monkeypatch
         r_pre = client.post("/api/edit/precompute", json={"input_path": str(sample_img)})
         assert r_pre.status_code == 200
         assert "source_sha256" in r_pre.json()["precomputed"]
+
+
+def test_default_onnx_session_factory_enforces_directml_safe_options(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from portrait_craft.ai_runtime.pool import default_onnx_session_factory
+
+    captured: dict[str, object] = {}
+
+    class _FakeExecMode:
+        ORT_SEQUENTIAL = "ORT_SEQUENTIAL"
+
+    class _FakeSessionOptions:
+        def __init__(self) -> None:
+            self.enable_mem_pattern = True
+            self.enable_cpu_mem_arena = True
+            self.execution_mode = "DEFAULT"
+            self.log_severity_level = 2
+
+    class _CapturingSession:
+        def __init__(self, path: str, *, sess_options: _FakeSessionOptions, providers: object) -> None:
+            captured["path"] = path
+            captured["sess_options"] = sess_options
+            captured["providers"] = providers
+
+    fake_ort = ModuleType("onnxruntime")
+    fake_ort.ExecutionMode = _FakeExecMode  # type: ignore[attr-defined]
+    fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = _CapturingSession  # type: ignore[attr-defined]
+    fake_ort.get_available_providers = lambda: ["DmlExecutionProvider", "CPUExecutionProvider"]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    model_file = tmp_path / "birefnet.onnx"
+    model_file.write_bytes(b"fake")
+    default_onnx_session_factory(model_file, ["DmlExecutionProvider", "CPUExecutionProvider"])
+
+    opts = captured["sess_options"]
+    assert isinstance(opts, _FakeSessionOptions)
+    assert opts.enable_mem_pattern is False
+    assert opts.enable_cpu_mem_arena is True
+    assert opts.execution_mode == _FakeExecMode.ORT_SEQUENTIAL
+
+
+def test_model_pool_defers_eviction_and_unload_while_inference_active(tmp_path: Path) -> None:
+    import threading
+
+    model_a = tmp_path / "birefnet_a.onnx"
+    model_b = tmp_path / "depth_b.onnx"
+    model_a.write_bytes(b"a")
+    model_b.write_bytes(b"b")
+    spec_a = ModelSpec(
+        id="matte-a",
+        name="Matte A",
+        slot="matte",
+        tier="pro",
+        min_vram_gb=4.0,
+        size_mb=10.0,
+        size_bytes=1024,
+        filename="birefnet_a.onnx",
+        license="MIT",
+        url="https://huggingface.co/test/a.onnx",
+        sha256="a" * 64,
+        est_vram_mb=2048,
+        input_size=256,
+    )
+    spec_b = ModelSpec(
+        id="depth-b",
+        name="Depth B",
+        slot="depth",
+        tier="pro",
+        min_vram_gb=4.0,
+        size_mb=10.0,
+        size_bytes=1024,
+        filename="depth_b.onnx",
+        license="MIT",
+        url="https://huggingface.co/test/b.onnx",
+        sha256="b" * 64,
+        est_vram_mb=2048,
+        input_size=256,
+    )
+
+    created_sessions: dict[str, _FakeOnnxSession] = {}
+
+    def factory(path: Path, providers: list[str] | tuple[str, ...]) -> _FakeOnnxSession:
+        sess = _FakeOnnxSession(path, providers)
+        created_sessions[path.name] = sess
+        return sess
+
+    pool = ModelPool(vram_budget_mb=2500, max_loaded_models=1, session_factory=factory)
+    entered_a = threading.Event()
+    release_a = threading.Event()
+    observed: dict[str, bool] = {}
+
+    def run_a() -> None:
+        def runner_a(loaded, _tile: int) -> str:
+            entered_a.set()
+            assert release_a.wait(timeout=5.0)
+            observed["session_present_inside_runner"] = loaded.session is not None
+            observed["session_open_inside_runner"] = bool(
+                loaded.session is not None and not loaded.session.closed
+            )
+            return "ok-a"
+
+        res = pool.run_with_oom_guard(
+            [(spec_a, model_a)],
+            runner_a,
+            providers=("CPUExecutionProvider",),
+        )
+        assert res is not None and res.value == "ok-a"
+
+    worker = threading.Thread(target=run_a)
+    worker.start()
+    assert entered_a.wait(timeout=5.0)
+
+    # Trigger both LRU budget pressure (via model_b) and explicit unload_all while model_a is mid-inference.
+    pool.acquire(spec_b, model_b, providers=("CPUExecutionProvider",))
+    assert not created_sessions["birefnet_a.onnx"].closed
+    pool.unload_all()
+    assert not created_sessions["birefnet_a.onnx"].closed
+
+    release_a.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+    assert observed == {
+        "session_present_inside_runner": True,
+        "session_open_inside_runner": True,
+    }
+    assert created_sessions["birefnet_a.onnx"].closed is True

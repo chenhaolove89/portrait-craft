@@ -62,7 +62,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "cool_glow_portrait": PresetConfig(
         name="cool_glow_portrait",
         display_name="Cool Glow Portrait",
-        description="Cool architectural blues, brighter facial shadows, and warm natural skin.",
+        description="清透冷白肤调，提亮面部暗影并净澈背景冷蓝层次，适合室内棚拍与气质写真。",
         strengths=RetouchStrengths(
             skin_smoothing=0.28,
             neutral_gray=0.32,
@@ -82,6 +82,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             preserve_texture=0.96,
         ),
         look="vivid",
+        child_safe=False,
         adjustments=EditSettings(
             subject=ColorAdjustments(exposure=0.045, shadows=0.16, highlights=-0.075),
             background=ColorAdjustments(
@@ -97,7 +98,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "vivid_portrait": PresetConfig(
         name="vivid_portrait",
         display_name="Vivid Portrait",
-        description="Deeper backgrounds, warmer skin, and a separate light adjustment for each face.",
+        description="肤色红润通透，背景层次深邃立体，适合外景人像与旅拍客片。",
         strengths=RetouchStrengths(
             skin_smoothing=0.29,
             neutral_gray=0.34,
@@ -117,15 +118,13 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             preserve_texture=0.96,
         ),
         look="vivid",
+        child_safe=False,
         adjustments=EditSettings(facial_details=_detail_pack(0.18, outer_enabled=True, outer_strength=0.28)),
     ),
     "natural_family": PresetConfig(
         name="natural_family",
         display_name="Natural Family",
-        description=(
-            "Balanced family-documentary look with natural skin texture preservation, "
-            "gentle blemish cleanup, and warm daylight tones."
-        ),
+        description="自然暖调光影，轻柔修饰瑕疵并完整保留真实肤质，适合家庭纪实与亲子合影。",
         strengths=RetouchStrengths(
             skin_smoothing=0.22,
             neutral_gray=0.18,
@@ -146,17 +145,14 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             allow_liquify=False,
             allow_face_reshape=False,
         ),
-        child_safe=True,
+        child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
         adjustments=EditSettings(facial_details=_detail_pack(0.18)),
     ),
     "natural_portrait": PresetConfig(
         name="natural_portrait",
         display_name="Natural Portrait",
-        description=(
-            "Authentic natural-texture portrait preset: lightly softens under-eye fatigue "
-            "and distractions while retaining lifelike skin relief and micro-pores."
-        ),
+        description="原生清透质感，轻度淡化眼周倦容与油光，保留真实毛孔与立体骨相。",
         strengths=RetouchStrengths(
             skin_smoothing=0.18,
             neutral_gray=0.20,
@@ -177,17 +173,14 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             allow_liquify=False,
             allow_face_reshape=False,
         ),
-        child_safe=True,
+        child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
         adjustments=EditSettings(facial_details=_detail_pack(0.16)),
     ),
     "child_safe": PresetConfig(
         name="child_safe",
         display_name="Child Safe",
-        description=(
-            "Extra-conservative preset for children and infants: preserves freckles, pores, "
-            "and facial proportions while removing only temporary surface distractions."
-        ),
+        description="儿童专属柔护方案：锁定美型液化并严控磨皮美白上限，守护原生肤质与童真神态。",
         strengths=RetouchStrengths(
             skin_smoothing=0.08,
             blemish_removal=0.15,
@@ -207,10 +200,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "backlit_warm": PresetConfig(
         name="backlit_warm",
         display_name="Backlit Warm",
-        description=(
-            "Golden-hour and backlit portrait preset that recovers highlights, lifts "
-            "facial shadows, and adds a clean warm finish without orange-teal distortion."
-        ),
+        description="针对逆光与夕阳场景优化，柔和压回高光、提亮面部暗部，呈现温润通透肤色。",
         strengths=RetouchStrengths(
             skin_smoothing=0.24,
             neutral_gray=0.24,
@@ -231,17 +221,14 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
             allow_liquify=False,
             allow_face_reshape=False,
         ),
-        child_safe=True,
+        child_safe=False,
         recommended_compute=ComputeMode.LOCAL,
         adjustments=EditSettings(facial_details=_detail_pack(0.16)),
     ),
     "studio_portrait": PresetConfig(
         name="studio_portrait",
         display_name="Studio Portrait",
-        description=(
-            "Adult studio portrait retouching with balanced graduated crease sculpting, ITA-adaptive "
-            "brightening, high pore texture retention, and subtle natural jawline slimming."
-        ),
+        description="商业棚拍标准精修，均衡融合中性灰磨皮、肤色统一与自然颌线修饰，呈现杂志级质感。",
         strengths=RetouchStrengths(
             skin_smoothing=0.14,
             neutral_gray=0.36,
@@ -277,11 +264,7 @@ BUILTIN_PRESETS: dict[str, PresetConfig] = {
     "commercial_portrait": PresetConfig(
         name="commercial_portrait",
         display_name="Commercial Glamour",
-        description=(
-            "Flagship commercial finish: full-subject low-frequency optical fill & warm peach "
-            "vitality, dual-track full-face/neck semantic tone matching, creamy mid-frequency "
-            "skin polish preserving 3D facial depth & micro-pores, and golden oval contour smoothing."
-        ),
+        description="旗舰级商业成片方案：全身肤色统一、高保真中性灰磨皮、精致妆容立体度与柔和脸型流畅修饰。",
         strengths=RetouchStrengths(
             skin_smoothing=0.38,
             neutral_gray=0.46,

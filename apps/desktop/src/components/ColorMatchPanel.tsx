@@ -34,7 +34,7 @@ export function ColorMatchPanel({
     setPathError(null);
   }, [match?.reference_path]);
 
-  const update = (patch: Partial<ColorMatchSettings>, label = "AI 参考仿色") => {
+  const update = (patch: Partial<ColorMatchSettings>, label = "AI 追色") => {
     onChange(
       {
         ...recipe,
@@ -98,17 +98,17 @@ export function ColorMatchPanel({
     if (!cleaned) {
       setDraftPath("");
       setPathError(null);
-      if (match) onChange({ ...recipe, color_match: null }, "清除参考仿色");
+      if (match) onChange({ ...recipe, color_match: null }, "清除 AI 追色");
       return;
     }
     if (isNetworkOrDevicePath(cleaned)) {
-      setPathError("不支持网络、UNC 或设备路径，请重新选择本地参考照片。");
+      setPathError("不支持网络、UNC 或设备路径，请重新选择本地参考样片。");
       return;
     }
     setPathError(null);
     setDraftPath(cleaned);
     if (cleaned !== match?.reference_path) {
-      update({ reference_path: cleaned }, "设置参考仿色图");
+      update({ reference_path: cleaned }, "设置参考样片");
     }
   };
 
@@ -116,7 +116,7 @@ export function ColorMatchPanel({
     setPicking(true);
     try {
       const picked = await open({
-        title: "选择参考仿色照片",
+        title: "选择参考样片",
         multiple: false,
         directory: false,
         filters: [{
@@ -137,10 +137,10 @@ export function ColorMatchPanel({
     <div className="color-match-controls">
       <div className="folder-field">
         <label className="field">
-          <span>参考照片路径</span>
+          <span>参考样片路径</span>
           <input
             type="text"
-            aria-label="参考照片路径"
+            aria-label="参考样片路径"
             value={draftPath}
             onChange={(event) => setDraftPath(event.target.value)}
             onBlur={() => applyPath(draftPath)}
@@ -194,37 +194,37 @@ export function ColorMatchPanel({
 
       {match && (
         <>
-          <div className="edit-tabs" role="group" aria-label="仿色算法模式">
+          <div className="edit-tabs" role="group" aria-label="追色模式">
             {([
-              ["lut_3d", "3D 语义追色"],
-              ["reinhard", "经典统计仿色"],
+              ["lut_3d", "3D 智能追色"],
+              ["reinhard", "经典色彩匹配"],
             ] as const satisfies ReadonlyArray<[ColorMatchMethod, string]>).map(([mode, label]) => (
               <button
                 key={mode}
                 type="button"
                 aria-pressed={match.method === mode}
-                onClick={() => update({ method: mode }, `仿色算法：${label}`)}
+                onClick={() => update({ method: mode }, `追色模式：${label}`)}
               >
                 {label}
               </button>
             ))}
           </div>
           <OpticalSlider
-            label="仿色强度"
+            label="追色强度"
             min={0}
             max={1}
             step={0.05}
             defaultValue={0.75}
             suffix="%"
             value={match.strength}
-            onChange={(val) => update({ strength: val }, "仿色强度")}
+            onChange={(val) => update({ strength: val }, "追色强度")}
           />
           <div className="edit-checks">
             <label>
               <input
                 type="checkbox"
                 checked={match.protect_skin}
-                onChange={(event) => update({ protect_skin: event.target.checked }, "仿色肤色保护")}
+                onChange={(event) => update({ protect_skin: event.target.checked }, "追色肤色保护")}
               />
               保护肤色
             </label>
@@ -232,7 +232,7 @@ export function ColorMatchPanel({
               <input
                 type="checkbox"
                 checked={match.histogram_match}
-                onChange={(event) => update({ histogram_match: event.target.checked }, "仿色直方图匹配")}
+                onChange={(event) => update({ histogram_match: event.target.checked }, "追色直方图匹配")}
               />
               匹配直方图
             </label>
@@ -240,9 +240,9 @@ export function ColorMatchPanel({
               <input
                 type="checkbox"
                 checked={!!match.region_match}
-                onChange={(event) => update({ region_match: event.target.checked }, "仿色主体/背景分区")}
+                onChange={(event) => update({ region_match: event.target.checked }, "人物与背景分区追色")}
               />
-              主体/背景分区仿色
+              人物与背景分区追色
             </label>
           </div>
           <div className="color-match-actions-row">

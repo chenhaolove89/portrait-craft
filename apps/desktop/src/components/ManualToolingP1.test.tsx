@@ -219,10 +219,10 @@ describe("P1 Manual Tooling & Delivery UI", () => {
       />,
     );
 
-    for (const label of ["流畅轮廓", "瘦颧骨", "下巴长短", "整体小脸", "微笑唇角", "发际线高低", "眼距微调"]) {
+    for (const label of ["脸型流畅", "收颧骨", "下巴长短", "小脸", "微笑嘴角", "发际线高低", "眼距"]) {
       expect(html).toContain(label);
     }
-    for (const label of ["手调彩妆与立体修容", "唇色增强", "温柔豆沙", "复古正红", "腮红提气色", "蜜桃元气", "眼影加深立体", "立体修容 / 鼻影高光"]) {
+    for (const label of ["妆容调整", "口红", "温柔豆沙", "复古正红", "腮红", "蜜桃元气", "眼影", "修容高光"]) {
       expect(html).toContain(label);
     }
   });

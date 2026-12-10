@@ -1,16 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
-  Check,
   Copy,
-  Layers,
-  Pencil,
-  Plus,
   RotateCcw,
   Sparkles,
-  Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
@@ -31,6 +25,7 @@ import { DarkroomTonePanel } from "./workbench/DarkroomTonePanel";
 import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
 import { PortraitRetouchSections } from "./workbench/PortraitRetouchSections";
+import { VirtualCopiesStrip } from "./workbench/VirtualCopiesStrip";
 import type {
   AccelerationStatus,
   ColorAdjustments,
@@ -51,6 +46,16 @@ export { ExportSettings };
 
 type GradeTab = "tone" | "regions" | "lutMatch" | "brushFrame";
 type PresetTierFilter = "all" | "natural" | "studio" | "flagship" | "child";
+type AtelierStageKey = "preset" | "skin" | "detail" | "makeup" | "reshape" | "grade";
+
+const ATELIER_STAGES: ReadonlyArray<{ key: AtelierStageKey; label: string }> = [
+  { key: "preset", label: "预设" },
+  { key: "skin", label: "肤质" },
+  { key: "detail", label: "细节" },
+  { key: "makeup", label: "妆容" },
+  { key: "reshape", label: "美型" },
+  { key: "grade", label: "调色" },
+];
 
 function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): string {
   if (!preset) return localizePresetName(fallbackName, fallbackName);
@@ -88,7 +93,13 @@ const DEFAULT_DODGE_BURN_STATE: DodgeBurnEditorState = {
 export function classifyPresetTier(preset: PresetConfig): { id: Exclude<PresetTierFilter, "all">; label: string } {
   if (preset.name === "commercial_portrait") return { id: "flagship", label: "商业旗舰" };
   if (preset.name === "child_safe") return { id: "child", label: "护童" };
-  if (!preset.child_safe) return { id: "studio", label: "影棚质感" };
+  if (
+    preset.name === "studio_portrait" ||
+    preset.name === "cool_glow_portrait" ||
+    preset.name === "vivid_portrait"
+  ) {
+    return { id: "studio", label: "影棚质感" };
+  }
   return { id: "natural", label: "真实自然" };
 }
 
@@ -244,13 +255,23 @@ export function EditWorkbench({
   onNotice,
 }: EditWorkbenchProps) {
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
+  const [activeStage, setActiveStage] = useState<AtelierStageKey>("preset");
   const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
   const [scope, setScope] = useState<DarkroomColorScope>("color");
   const [hue, setHue] = useState<Hue>("blue");
-  const [editingCopyId, setEditingCopyId] = useState<string | null>(null);
-  const [editingCopyName, setEditingCopyName] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const gradeDetailsRef = useRef<HTMLDetailsElement>(null);
+
+  const focusStageSection = (stage: AtelierStageKey) => {
+    setActiveStage(stage);
+    const root = scrollRef.current;
+    if (!root) return;
+    const target = root.querySelector<HTMLDetailsElement>(`details[data-stage-section="${stage}"]`);
+    if (target) {
+      target.open = true;
+      target.scrollIntoView({ block: "start", behavior: "smooth" });
+    }
+  };
 
   useEffect(() => {
     if (brushFocusRequest <= 0) return;
@@ -321,7 +342,7 @@ export function EditWorkbench({
                 type="button"
                 className="btn btn-glass btn-xs"
                 disabled={autoPilotBusy}
-                title="AI 智能诊断逆光/曝光/白平衡并自动执行一键初修"
+                title="智能分析曝光、白平衡与场景光比，一键匹配初修参数"
                 onClick={onRunAutoPilot}
               >
                 <Sparkles size={12} aria-hidden="true" />
@@ -352,122 +373,33 @@ export function EditWorkbench({
           </select>
         )}
         {virtualCopies && virtualCopies.length > 0 && onCreateVirtualCopy && onSelectVirtualCopy && (
-          <div className="vc-bar" aria-label="同图虚拟副本（A/B 风格快照）">
-            <div className="vc-bar-head">
-              <span className="vc-bar-title">
-                <Layers size={11} aria-hidden="true" /> 虚拟副本 (A/B)
-              </span>
-              <button
-                type="button"
-                className="btn btn-glass btn-xs vc-add-btn"
-                disabled={virtualCopies.length >= 12}
-                title="以当前手调参数派生轻量虚拟副本（绝不复制原片文件）"
-                onClick={onCreateVirtualCopy}
-              >
-                <Plus size={11} aria-hidden="true" /> 新建副本
-              </button>
-            </div>
-            <div className="vc-pills" role="tablist" aria-label="虚拟副本切换条">
-              {virtualCopies.map((copy) => {
-                const isActive = copy.id === activeVirtualCopyId;
-                const isEditing = editingCopyId === copy.id;
-                if (isEditing) {
-                  return (
-                    <form
-                      key={copy.id}
-                      className="vc-rename-form"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        if (editingCopyName.trim()) {
-                          onRenameVirtualCopy?.(copy.id, editingCopyName.trim());
-                        }
-                        setEditingCopyId(null);
-                      }}
-                    >
-                      <input
-                        type="text"
-                        aria-label="重命名虚拟副本"
-                        value={editingCopyName}
-                        maxLength={48}
-                        autoFocus
-                        onChange={(event) => setEditingCopyName(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === "Escape") setEditingCopyId(null);
-                        }}
-                      />
-                      <button type="submit" className="vc-mini-action" aria-label="确认重命名">
-                        <Check size={11} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="vc-mini-action"
-                        aria-label="取消重命名"
-                        onClick={() => setEditingCopyId(null)}
-                      >
-                        <X size={11} aria-hidden="true" />
-                      </button>
-                    </form>
-                  );
-                }
-                return (
-                  <div
-                    key={copy.id}
-                    className={`vc-pill ${isActive ? "is-active" : ""}`}
-                    role="tab"
-                    aria-selected={isActive}
-                  >
-                    <button
-                      type="button"
-                      className="vc-pill-label"
-                      title={`切换到「${copy.name}」· 双击重命名`}
-                      onClick={() => onSelectVirtualCopy(copy.id)}
-                      onDoubleClick={() => {
-                        setEditingCopyId(copy.id);
-                        setEditingCopyName(copy.name);
-                      }}
-                    >
-                      {copy.name}
-                    </button>
-                    {isActive && onRenameVirtualCopy && (
-                      <button
-                        type="button"
-                        className="vc-mini-action"
-                        aria-label={`重命名 ${copy.name}`}
-                        title="重命名副本"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setEditingCopyId(copy.id);
-                          setEditingCopyName(copy.name);
-                        }}
-                      >
-                        <Pencil size={10} aria-hidden="true" />
-                      </button>
-                    )}
-                    {virtualCopies.length > 1 && onDeleteVirtualCopy && (
-                      <button
-                        type="button"
-                        className="vc-mini-action is-danger"
-                        aria-label={`删除 ${copy.name}`}
-                        title="删除虚拟副本"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onDeleteVirtualCopy(copy.id);
-                        }}
-                      >
-                        <Trash2 size={10} aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <VirtualCopiesStrip
+            virtualCopies={virtualCopies}
+            activeVirtualCopyId={activeVirtualCopyId}
+            onCreateVirtualCopy={onCreateVirtualCopy}
+            onSelectVirtualCopy={onSelectVirtualCopy}
+            onRenameVirtualCopy={onRenameVirtualCopy}
+            onDeleteVirtualCopy={onDeleteVirtualCopy}
+          />
         )}
+        <nav className="atelier-stage-rail" aria-label="精修工序快速定位">
+          {ATELIER_STAGES.map((stage) => (
+            <button
+              key={stage.key}
+              type="button"
+              className={`atelier-stage-pill ${activeStage === stage.key ? "is-active" : ""}`}
+              aria-current={activeStage === stage.key ? "step" : undefined}
+              onClick={() => focusStageSection(stage.key)}
+            >
+              {stage.label}
+            </button>
+          ))}
+        </nav>
       </div>
 
       <div className="adjustments-content" ref={scrollRef}>
         {/* 风格预设 */}
-        <details className="edit-details panel-section workbench-preset" open>
+        <details className="edit-details panel-section workbench-preset" data-stage-section="preset" open>
           <summary>
             <span className="summary-title-text">风格预设</span>
             <small>{activePresetTitle}</small>
@@ -502,7 +434,7 @@ export function EditWorkbench({
                   key={preset.name}
                   className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
                   aria-pressed={isCurrent}
-                  title={`${title} (${preset.display_name}) · ${preset.description}`}
+                  title={`${title} · ${preset.description}`}
                   onClick={() => onSelectPreset(preset.name)}
                 >
                   <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
@@ -541,11 +473,11 @@ export function EditWorkbench({
           onSelectFace={onSelectFace}
         />
 
-        {/* 光影调色与局部笔刷 */}
-        <details ref={gradeDetailsRef} className="edit-details panel-section">
+        {/* 色彩调节与局部精修 */}
+        <details ref={gradeDetailsRef} className="edit-details panel-section" data-stage-section="grade">
           <summary>
-            <span className="summary-title-text">光影调色与局部笔刷</span>
-            <small>HSL · 仿色 · 画笔</small>
+            <span className="summary-title-text">色彩调节与局部精修</span>
+            <small>HSL · AI 追色 · 局部</small>
           </summary>
           <div className="slider-stack">
             <DarkroomHistogram
@@ -556,10 +488,10 @@ export function EditWorkbench({
 
             <div className="edit-tabs" role="group" aria-label="调色与工具分组">
               {([
-                ["tone", "光影画质"],
-                ["regions", "分区 HSL"],
-                ["lutMatch", "LUT 仿色"],
-                ["brushFrame", "画笔构图"],
+                ["tone", "色彩光影"],
+                ["regions", "HSL 调色"],
+                ["lutMatch", "LUT 与追色"],
+                ["brushFrame", "局部与裁切"],
               ] as const).map(([key, label]) => (
                 <button
                   key={key}
@@ -691,7 +623,7 @@ export function EditWorkbench({
                   settings={settings.lut}
                   onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
                 />
-                <div className="edit-subdivider">AI 参考图仿色</div>
+                <div className="edit-subdivider">AI 追色</div>
                 {colorMatchControls}
               </div>
             )}

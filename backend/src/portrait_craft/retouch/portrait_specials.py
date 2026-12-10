@@ -167,6 +167,9 @@ def _eye_trough_wrinkle_and_cheek_masks(
     right_axis: NDArray[np.float32],
     down_axis: NDArray[np.float32],
     outward_sign: float,
+    *,
+    source_l: NDArray[np.float32] | None = None,
+    skin_mask: Mask | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]] | None:
     """Return (trough_soft, fine_wrinkle_soft, aegyo_protect, cheek_ref) masks for one eye."""
     eye_pts = landmarks[list(eye_indices)]
@@ -266,22 +269,7 @@ def _eye_trough_wrinkle_and_cheek_masks(
     trough_soft *= 1.0 - 0.95 * lash_shield
 
     # 3) Aegyo-sal highlight & gentle lower-lid contour band hugging lower eyelashes.
-    aegyo_pts = lid_sorted + down_axis[None, :] * (eye_span * 0.14)
-    aegyo_raw = np.zeros(shape, dtype=np.uint8)
-    cv2.polylines(
-        aegyo_raw,
-        [np.rint(aegyo_pts).astype(np.int32)],
-        False,
-        255,
-        max(2, int(round(eye_span * 0.18))),
-        cv2.LINE_AA,
-    )
-    aegyo_soft = cv2.GaussianBlur(aegyo_raw, (0, 0), max(0.8, eye_span * 0.08)).astype(np.float32) / 255.0
-    # Keep natural aegyo-sal crease just beneath eyelashes slightly softer than deep lower crow's feet.
-    wrinkle_soft *= 1.0 - 0.42 * aegyo_soft
-    trough_soft *= 1.0 - 0.58 * aegyo_soft
-
-    # 4) Reference upper-cheek patch below the tear trough.
+    # 4) Reference upper-cheek patch below the tear trough (computed early so we can detect genuine/makeup aegyo-sal).
     cheek_pts = lid_sorted + down_axis[None, :] * (eye_span * 0.66)
     cheek = np.zeros(shape, dtype=np.uint8)
     cv2.polylines(
@@ -293,6 +281,74 @@ def _eye_trough_wrinkle_and_cheek_masks(
         cv2.LINE_AA,
     )
     cheek_soft = cheek.astype(np.float32) / 255.0
+
+    aegyo_pts = lid_sorted + down_axis[None, :] * (eye_span * 0.14)
+    aegyo_raw = np.zeros(shape, dtype=np.uint8)
+    cv2.polylines(
+        aegyo_raw,
+        [np.rint(aegyo_pts).astype(np.int32)],
+        False,
+        255,
+        max(2, int(round(eye_span * 0.18))),
+        cv2.LINE_AA,
+    )
+    aegyo_soft = cv2.GaussianBlur(aegyo_raw, (0, 0), max(0.8, eye_span * 0.08)).astype(np.float32) / 255.0
+
+    has_bipolar_aegyo = False
+    if source_l is not None:
+        cush_m = np.zeros(shape, dtype=np.uint8)
+        shad_m = np.zeros(shape, dtype=np.uint8)
+        cush_pts = lid_sorted + down_axis[None, :] * (eye_span * 0.085)
+        shad_pts = lid_sorted + down_axis[None, :] * (eye_span * 0.165)
+        cv2.polylines(
+            cush_m,
+            [np.rint(cush_pts).astype(np.int32)],
+            False,
+            255,
+            max(2, int(round(eye_span * 0.11))),
+            cv2.LINE_AA,
+        )
+        cv2.polylines(
+            shad_m,
+            [np.rint(shad_pts).astype(np.int32)],
+            False,
+            255,
+            max(2, int(round(eye_span * 0.085))),
+            cv2.LINE_AA,
+        )
+        valid_base = (skin_mask > 60) if skin_mask is not None else np.ones(shape, dtype=bool)
+        cush_valid = (cush_m > 120) & valid_base & (source_l > 30.0)
+        shad_valid = (shad_m > 120) & valid_base & (source_l > 24.0)
+        cheek_valid = (cheek > 120) & valid_base
+        if int(np.count_nonzero(cush_valid)) >= 6 and int(np.count_nonzero(shad_valid)) >= 6:
+            cush_p75 = float(np.percentile(source_l[cush_valid], 75))
+            cush_med = float(np.median(source_l[cush_valid]))
+            shad_p25 = float(np.percentile(source_l[shad_valid], 25))
+            cheek_ref = (
+                float(np.median(source_l[cheek_valid]))
+                if int(np.count_nonzero(cheek_valid)) >= 8
+                else float(np.median(source_l[valid_base]))
+            )
+            has_bipolar_aegyo = (
+                (cush_p75 >= cheek_ref + 2.4 and cush_med >= cheek_ref + 1.0 and (cush_p75 - shad_p25) >= 3.0)
+                or (cush_p75 >= cheek_ref + 4.2 and cush_med >= cheek_ref + 2.0)
+            )
+            if has_bipolar_aegyo:
+                aegyo_dual = np.maximum(cush_m, shad_m)
+                aegyo_soft = (
+                    cv2.GaussianBlur(aegyo_dual, (0, 0), max(0.7, eye_span * 0.045)).astype(np.float32) / 255.0
+                )
+
+    if has_bipolar_aegyo:
+        # Preserve both the luminous cushion AND the drawn/natural lower aegyo-sal shadow arc tightly (< 0.22*eye_span)
+        wrinkle_soft *= 1.0 - 0.94 * aegyo_soft
+        trough_soft *= 1.0 - 0.95 * aegyo_soft
+    else:
+        # Keep natural aegyo-sal crease just beneath eyelashes slightly softer than deep lower crow's feet.
+        wrinkle_soft *= 1.0 - 0.42 * aegyo_soft
+        trough_soft *= 1.0 - 0.58 * aegyo_soft
+        aegyo_soft = aegyo_soft * 0.50
+
     return trough_soft, wrinkle_soft, aegyo_soft, cheek_soft
 
 
@@ -325,10 +381,19 @@ def reduce_eye_bags(
         (_RIGHT_EYE_INDICES, RIGHT_LOWER_LID, -1.0),
         (_LEFT_EYE_INDICES, LEFT_LOWER_LID, 1.0),
     )
+    source_l = rgb_to_lab(image)[:, :, 0]
     per_eye_refs: list[tuple[NDArray[np.float32], NDArray[np.float32]]] = []
     for eye_indices, lid_indices, outward_sign in eye_configs:
         masks = _eye_trough_wrinkle_and_cheek_masks(
-            shape, landmarks, eye_indices, lid_indices, right_axis, down_axis, outward_sign,
+            shape,
+            landmarks,
+            eye_indices,
+            lid_indices,
+            right_axis,
+            down_axis,
+            outward_sign,
+            source_l=source_l,
+            skin_mask=skin_mask,
         )
         if masks is None:
             continue
@@ -433,14 +498,18 @@ def reduce_eye_bags(
         trough_broad = weighted_blur(l_low, np.maximum(region, 1e-4), max(2.5, face_width * 0.032))
         crease_dip = np.clip(trough_broad - l_low, 0.0, 14.0)
 
-        aegyo_att = 1.0 - 0.62 * aegyo_zone
-        # Guard warm coral/peach lower-eyelid & outer-canthus eyeshadow pigments from being washed out.
-        warm_eyeshadow = smoothstep(red - ref_a, 1.3, 3.2)
+        aegyo_att = 1.0 - np.clip(0.92 * aegyo_zone, 0.0, 0.94)
+        # Guard warm coral/peach AND warm earthy-brown eyeshadow (b* >= ref_b) without mistaking
+        # cool bluish-purple dark circles (b* < ref_b) for eyeshadow.
+        warm_eyeshadow = np.maximum(
+            smoothstep(red - ref_a, 1.3, 3.2) * (1.0 - smoothstep(ref_b - yellow, 2.0, 5.5)),
+            smoothstep(yellow - ref_b, 1.5, 4.2) * smoothstep(ref_l - l_low, 1.4, 5.2),
+        )
         if makeup_protect_map is not None:
             warm_eyeshadow = np.maximum(warm_eyeshadow, np.clip(makeup_protect_map, 0.0, 1.0))
 
         raw_lift = (shadow_deficit * 0.36 + crease_dip * 0.66) * region * eff_bag * aegyo_att
-        raw_lift *= 1.0 - 0.55 * warm_eyeshadow
+        raw_lift *= 1.0 - 0.72 * warm_eyeshadow
         # Smooth saturation prevents painted bright crescents inside orbital sockets or behind lenses.
         lift_l = 8.5 * np.tanh(raw_lift / 8.5)
         lift_l = np.minimum(lift_l, np.maximum(0.0, 90.0 - out_l))

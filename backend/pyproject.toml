@@ -1,6 +1,6 @@
 [project]
 name = "portrait-craft"
-version = "0.2.1"
+version = "0.2.2"
 description = "Non-destructive AI-assisted batch portrait retouching studio built around PhotoCraft and darktable"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12,<3.13"
@@ -12,6 +12,8 @@ dependencies = [
     "mcp>=1.2.0,<2.0.0",
     "mediapipe==0.10.21",
     "numpy>=1.26,<2",
+    "onnxruntime-directml>=1.19,<2; sys_platform == 'win32'",
+    "onnxruntime>=1.19,<2; sys_platform != 'win32'",
     "opencv-contrib-python>=4.10,<4.11",
     "pillow>=11.0.0",
     "pillow-heif>=1.9,<2",

@@ -234,7 +234,8 @@ def test_commercial_vs_natural_vs_child_safe_preset_gradient_and_safety() -> Non
     with pytest.raises(ValueError, match="fine_wrinkle_removal"):
         resolve_preset("child_safe", {"fine_wrinkle_removal": 0.9})
     with pytest.raises(ValueError, match="smile_line_sculpt"):
-        resolve_preset("natural_portrait", {"smile_line_sculpt": 0.9})
+        resolve_preset("child_safe", {"smile_line_sculpt": 0.9})
+    assert resolve_preset("natural_portrait", {"smile_line_sculpt": 0.9}).strengths.smile_line_sculpt == 0.9
 
 
 def test_edit_intents_recognize_fine_wrinkles_and_smile_bracket_sculpting() -> None:
@@ -543,3 +544,169 @@ def test_studio_and_commercial_preserve_high_healthy_cheek_pore_texture() -> Non
 
     assert cheek_hf_std(studio_out) / orig_std >= 0.88
     assert cheek_hf_std(comm_out) / orig_std >= 0.80
+
+
+def test_vivid_grade_protects_shaded_white_signage_while_deepening_blue_sky() -> None:
+    from portrait_craft.retouch.look import apply_vivid_grade
+
+    image = np.zeros((120, 240, 3), dtype=np.uint8)
+    # Left third: shaded cool-white storefront sign illuminated by sky bounce (L*~80, b*~-8, low chroma)
+    image[:, :80] = (186, 198, 212)
+    # Middle third: bright pastel blue sky
+    image[:, 80:160] = (165, 218, 248)
+    # Right third: already deep saturated clear blue sky
+    image[:, 160:] = (70, 145, 230)
+    subject = np.zeros((120, 240), dtype=np.float32)
+
+    graded = apply_vivid_grade(image, subject)
+    lab_before = rgb_to_lab(image)
+    lab_after = rgb_to_lab(graded)
+
+    # 1) Shaded white sign must NOT turn blue or muddy gray
+    sign_dl = float(lab_after[60, 40, 0] - lab_before[60, 40, 0])
+    sign_db = float(lab_after[60, 40, 2] - lab_before[60, 40, 2])
+    assert abs(sign_db) < 1.5
+    assert sign_dl > -3.0
+
+    # 2) Pastel blue sky deepens cleanly into richer sky blue
+    assert float(graded[60, 120].mean()) < float(image[60, 120].mean()) - 25.0
+    assert float(lab_after[60, 120, 2]) < float(lab_before[60, 120, 2]) - 5.0
+
+    # 3) Already-saturated sky rolls off smoothly instead of clipping into painted green-teal
+    deep_da = float(lab_after[60, 200, 1] - lab_before[60, 200, 1])
+    assert deep_da > -2.5
+
+
+def test_makeup_brow_tail_and_bipolar_aegyo_sal_survive_commercial_and_vivid_presets() -> None:
+    image, landmarks = _textured_face_image(480, seed=311)
+    s = 480.0 / 400.0
+    lab = rgb_to_lab(image)
+
+    # 1) Draw an elongated makeup eyebrow tail extending ~10px past outer FACEMESH_LEFT_EYEBROW endpoint
+    left_brow_idx = sorted({i for edge in FACEMESH_LEFT_EYEBROW for i in edge})
+    brow_pts = landmarks[left_brow_idx]
+    outer_brow = brow_pts[int(np.argmax(brow_pts[:, 0]))]
+    tail_start = (int(round(float(outer_brow[0]))), int(round(float(outer_brow[1]))))
+    tail_end = (int(round(float(outer_brow[0] + 13.0 * s))), int(round(float(outer_brow[1] + 4.0 * s))))
+    tail_mid_x = (tail_start[0] + tail_end[0]) // 2 + 2
+    tail_mid_y = (tail_start[1] + tail_end[1]) // 2 + 1
+    cv2.line(image, tail_start, tail_end, (72, 54, 46), 3, cv2.LINE_AA)
+
+    # 2) Paint realistic makeup aegyo-sal under left eye: bright pearl cushion (+8.5 L*) + drawn lower shadow arc (-10.5 L*)
+    #    plus a genuine deeper under-eye crease below the aegyo-sal (at ~0.30 * eye_span below lower lid).
+    lab = rgb_to_lab(image)
+    lid_pts = landmarks[list(LEFT_LOWER_LID)]
+    lid_sorted = lid_pts[np.argsort(lid_pts[:, 0])]
+    eye_pts = landmarks[sorted({i for edge in FACEMESH_LEFT_EYE for i in edge})]
+    eye_span = float(np.linalg.norm(eye_pts.max(axis=0) - eye_pts.min(axis=0)))
+
+    cush_mask = np.zeros((480, 480), dtype=np.uint8)
+    shad_mask = np.zeros((480, 480), dtype=np.uint8)
+    wrink_mask = np.zeros((480, 480), dtype=np.uint8)
+    cush_pts = lid_sorted + np.array([[0.0, eye_span * 0.085]], dtype=np.float32)
+    shad_pts = lid_sorted + np.array([[0.0, eye_span * 0.165]], dtype=np.float32)
+    wrink_pts = lid_sorted + np.array([[0.0, eye_span * 0.34]], dtype=np.float32)
+    cv2.polylines(cush_mask, [np.rint(cush_pts).astype(np.int32)], False, 255, max(3, round(eye_span * 0.09)), cv2.LINE_AA)
+    cv2.polylines(shad_mask, [np.rint(shad_pts).astype(np.int32)], False, 255, max(2, round(eye_span * 0.06)), cv2.LINE_AA)
+    cv2.polylines(wrink_mask, [np.rint(wrink_pts).astype(np.int32)], False, 255, 3, cv2.LINE_AA)
+
+    cush_soft = cv2.GaussianBlur(cush_mask, (0, 0), 1.2).astype(np.float32) / 255.0
+    shad_soft = cv2.GaussianBlur(shad_mask, (0, 0), 1.0).astype(np.float32) / 255.0
+    wrink_soft = cv2.GaussianBlur(wrink_mask, (0, 0), 0.9).astype(np.float32) / 255.0
+    lab[:, :, 0] = np.clip(lab[:, :, 0] + cush_soft * 9.0 - shad_soft * 11.0 - wrink_soft * 15.0, 0.0, 100.0)
+    image = lab_to_rgb(lab)
+
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    summary = FaceDetectionSummary(faces_detected=1)
+    engine = LocalRetouchEngine(body_analyzer=StaticBodyAnalyzer())
+
+    cush_cy = int(round(float(np.median(cush_pts[:, 1]))))
+    shad_cy = int(round(float(np.median(shad_pts[:, 1]))))
+    wrink_cy = int(round(float(np.median(wrink_pts[:, 1]))))
+    eye_cx = int(round(float(np.median(lid_sorted[:, 0]))))
+
+    lab_orig = rgb_to_lab(image)
+    orig_tail_contrast = float(lab_orig[tail_mid_y - 12, tail_mid_x, 0] - lab_orig[tail_mid_y, tail_mid_x, 0])
+    orig_aegyo_relief = float(lab_orig[cush_cy, eye_cx, 0] - lab_orig[shad_cy, eye_cx, 0])
+
+    for preset_name in ("commercial_portrait", "vivid_portrait"):
+        edited = np.asarray(
+            engine.retouch(Image.fromarray(image), get_preset(preset_name), summary, faces=[face]).image
+        )
+        lab_edit = rgb_to_lab(edited)
+        after_tail_contrast = float(lab_edit[tail_mid_y - 12, tail_mid_x, 0] - lab_edit[tail_mid_y, tail_mid_x, 0])
+        after_aegyo_relief = float(lab_edit[cush_cy, eye_cx, 0] - lab_edit[shad_cy, eye_cx, 0])
+
+        assert after_tail_contrast / max(orig_tail_contrast, 1e-4) >= 0.85, f"{preset_name} ate brow tail"
+        assert after_aegyo_relief / max(orig_aegyo_relief, 1e-4) >= 0.75, f"{preset_name} ate aegyo-sal"
+        if preset_name == "commercial_portrait":
+            assert float(lab_edit[wrink_cy, eye_cx, 0]) > float(lab_orig[wrink_cy, eye_cx, 0]) + 4.0
+
+
+def test_commercial_portrait_eliminates_perioral_shadow_ring_around_lips() -> None:
+    image, landmarks = _textured_face_image(480, seed=409)
+    s = 480.0 / 400.0
+    lip_indices = sorted({i for edge in FACEMESH_LIPS for i in edge})
+    lip_hull = cv2.convexHull(np.rint(landmarks[lip_indices]).astype(np.int32))
+    lip_mask = np.zeros((480, 480), dtype=np.uint8)
+    cv2.fillConvexPoly(lip_mask, lip_hull, 255)
+
+    # Paint a vivid red lipstick interior and a typical shaded perioral ring (5..14px outside lips,
+    # ~14 L* darker & +2.2 a* warmer than cheek skin) that previously got misclassified as vermilion.
+    outer_ring = cv2.dilate(lip_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (27, 27)))
+    inner_keep = cv2.dilate(lip_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    perioral_ring = (outer_ring > 0) & (inner_keep == 0)
+
+    lab = rgb_to_lab(image)
+    lab[:, :, 0] = np.where(perioral_ring, np.clip(lab[:, :, 0] - 13.5, 0.0, 100.0), lab[:, :, 0])
+    lab[:, :, 1] = np.where(perioral_ring, lab[:, :, 1] + 2.2, lab[:, :, 1])
+    lab[:, :, 0] = np.where(lip_mask > 0, 52.0, lab[:, :, 0])
+    lab[:, :, 1] = np.where(lip_mask > 0, 34.0, lab[:, :, 1])
+    lab[:, :, 2] = np.where(lip_mask > 0, 18.0, lab[:, :, 2])
+    image = lab_to_rgb(lab)
+
+    face = LandmarkSkinMaskBuilder().build(image.shape, landmarks)
+    guards = build_accessory_guards(image, landmarks, face.skin_mask)
+
+    # Sample right below lower lip and outside right mouth corner inside the perioral ring.
+    below_lip_y, below_lip_x = int(round(287.0 * s)), int(round(200.0 * s))
+    assert guards.tone_skin_mask[below_lip_y, below_lip_x] > 200, "Perioral skin was carved out of tone_skin_mask"
+
+    summary = FaceDetectionSummary(faces_detected=1)
+    engine = LocalRetouchEngine(body_analyzer=StaticBodyAnalyzer())
+    edited = np.asarray(
+        engine.retouch(Image.fromarray(image), get_preset("commercial_portrait"), summary, faces=[face]).image
+    )
+    lab_before = rgb_to_lab(image)
+    lab_after = rgb_to_lab(edited)
+    # Perioral shaded skin must lift cleanly instead of staying dark as a ring around the lips.
+    perioral_lift = float(lab_after[below_lip_y, below_lip_x, 0] - lab_before[below_lip_y, below_lip_x, 0])
+    assert perioral_lift > 4.0
+    # True red lipstick interior keeps its rich red chroma untouched by whitening washout.
+    lip_cy, lip_cx = int(round(268.0 * s)), int(round(200.0 * s))
+    assert float(lab_after[lip_cy, lip_cx, 1]) >= float(lab_before[lip_cy, lip_cx, 1]) - 1.5
+
+
+def test_subject_matte_and_cool_glow_produce_zero_bright_halo_on_beige_wall() -> None:
+    from portrait_craft.ai_runtime.vision import _edge_refine_matte
+    from portrait_craft.retouch.look import apply_vivid_grade
+
+    # Exact warm beige textured studio wall from real capture (RGB 190,190,180 -> L* 76.7, a* -1.8, b* +5.0)
+    image = np.full((240, 320, 3), (190, 190, 180), dtype=np.uint8)
+    # Draw crisp portrait arm/shoulder on the left half (x < 160)
+    image[:, :160] = (208, 166, 146)
+
+    # Simulate an upsampled BiRefNet/MediaPipe matte with soft outer mist bleeding 18px into the beige wall
+    raw_matte = np.zeros((240, 320), dtype=np.float32)
+    raw_matte[:, :160] = 1.0
+    blur_matte = cv2.GaussianBlur(raw_matte, (0, 0), 9.0)
+    refined = _edge_refine_matte(image, blur_matte)
+
+    # Outer wall 8..20px away from the crisp arm edge must have negligible matte bleed (< 0.05)
+    assert float(refined[120, 168:185].mean()) < 0.05
+
+    graded = apply_vivid_grade(image, refined)
+    lab_graded = rgb_to_lab(graded)
+    near_arm_wall_l = float(lab_graded[120, 166:182, 0].mean())
+    far_wall_l = float(lab_graded[120, 240:300, 0].mean())
+    assert abs(near_arm_wall_l - far_wall_l) < 1.5

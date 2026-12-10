@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import cv2
 import mediapipe as mp
@@ -19,6 +19,9 @@ from portrait_craft.retouch.foundation_models import resolve_foundation_model_pa
 from portrait_craft.retouch.mediapipe_runtime import task_resources
 from portrait_craft.retouch.skin_sculpt import _normalized_gauss
 from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab, smoothstep
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 HAIR_CLASS_INDEX = 1
 BODY_SKIN_CLASS_INDEX = 2
@@ -38,6 +41,7 @@ class SemanticMatte:
     body_skin: NDArray[np.float32] | None = None
     hair: NDArray[np.float32] | None = None
     face_skin: NDArray[np.float32] | None = None
+    hands_skin: NDArray[np.float32] | None = None
 
 
 class ClothingSegmenter(Protocol):
@@ -139,8 +143,14 @@ def refine_semantic_matte(
 class MediaPipeClothingSegmenter:
     """Lazy, reusable selfie-multiclass segmenter with Unicode-safe model loading."""
 
-    def __init__(self, model_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        *,
+        vision_suite: HeavyAIVisionSuite | None = None,
+    ) -> None:
         self._explicit_model_path = model_path
+        self._vision_suite = vision_suite
         self._segmenter: vision.ImageSegmenter | None = None
         self._lock = threading.Lock()
 
@@ -150,12 +160,36 @@ class MediaPipeClothingSegmenter:
 
     @property
     def available(self) -> bool:
+        if self._vision_suite is not None and bool(
+            self._vision_suite.manager.resolve_slot_candidates("human_parsing")
+        ):
+            return True
         return self.model_path.is_file()
 
     def matte(self, image: RGBImage, *, include_body_skin: bool = False) -> SemanticMatte:
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Clothing segmentation expects an RGB uint8 image.")
-        if not self.available:
+        if self._vision_suite is not None:
+            hp = self._vision_suite.predict_human_parsing(image)
+            if hp is not None:
+                body_skin = (
+                    np.ascontiguousarray(
+                        np.clip(hp.body_skin + hp.face_neck_skin * 0.35, 0.0, 1.0),
+                        dtype=np.float32,
+                    )
+                    if include_body_skin
+                    else None
+                )
+                return SemanticMatte(
+                    clothing=hp.clothing,
+                    person=hp.person,
+                    clothing_coverage=float(np.count_nonzero(hp.clothing >= 0.35) / hp.clothing.size),
+                    body_skin=body_skin,
+                    hair=hp.hair,
+                    face_skin=hp.face_neck_skin,
+                    hands_skin=hp.hands_skin,
+                )
+        if not self.model_path.is_file():
             raise FileNotFoundError(f"Clothing segmentation model not found: {self.model_path}")
         height, width = image.shape[:2]
         scale = min(1.0, 768 / max(height, width))

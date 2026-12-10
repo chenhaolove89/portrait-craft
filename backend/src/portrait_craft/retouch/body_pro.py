@@ -394,6 +394,7 @@ def apply_hand_beautify(
     strength: float,
     face: AnalyzedFace | None = None,
     clothing_matte: NDArray[np.float32] | None = None,
+    hands_skin_mask: NDArray[np.float32] | None = None,
 ) -> tuple[RGBImage, bool]:
     """Soften hand/knuckle creases & redness and align hand skin tone smoothly with the portrait face.
 
@@ -515,6 +516,10 @@ def apply_hand_beautify(
 
     feather = max(1.2, min(6.0, shoulder_width * 0.022))
     hand_soft = cv2.GaussianBlur(hand_raw[y0:y1, x0:x1].astype(np.float32) / 255.0, (0, 0), feather)
+    if hands_skin_mask is not None and hands_skin_mask.shape[:2] == (height, width):
+        s_hand_crop = np.clip(hands_skin_mask[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
+        if float(s_hand_crop.max()) >= 0.20:
+            hand_soft = np.clip(hand_soft * (0.25 + 0.75 * s_hand_crop), 0.0, 1.0).astype(np.float32)
     weight = (
         hand_soft
         * matte_crop

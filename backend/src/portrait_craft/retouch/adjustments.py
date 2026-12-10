@@ -741,6 +741,39 @@ def _apply_adjustment_array(
         matte = subject_matte(analysis_view)
         foreground = _adjust_color(graded, settings.subject) if settings.subject != _NEUTRAL_COLOR else graded
         backdrop = _adjust_color(graded, settings.background) if settings.background != _NEUTRAL_COLOR else graded
+        # When cooling the background (e.g. enhancing sky blue) and ADE20K scene parsing is installed,
+        # keep detected signboards/posters neutral so white street signs never turn cyan-blue.
+        if (
+            backdrop is not graded
+            and settings.background.temperature < -0.02
+            and vision_suite is not None
+        ):
+            scene_src = full_source_u8 if full_source_u8 is not None else analysis_view
+            scene_maps = vision_suite.predict_scene_parsing(scene_src, source_sha256=source_sha256)
+            if scene_maps is not None and float(scene_maps.signboard.max()) > 0.15:
+                ch_h, ch_w = working.shape[:2]
+                ox, oy = origin
+                sign_full = scene_maps.signboard
+                if (
+                    ox >= 0
+                    and oy >= 0
+                    and oy + ch_h <= sign_full.shape[0]
+                    and ox + ch_w <= sign_full.shape[1]
+                    and (reference_size is None or (sign_full.shape[1], sign_full.shape[0]) == reference_size)
+                ):
+                    sign_crop = sign_full[oy : oy + ch_h, ox : ox + ch_w]
+                else:
+                    sign_crop = cv2.resize(sign_full, (ch_w, ch_h), interpolation=cv2.INTER_LINEAR)
+                sign_w = smoothstep(np.clip(sign_crop.astype(np.float32), 0.0, 1.0), 0.15, 0.55)
+                if float(sign_w.max()) > 0.01:
+                    protected_bg = np.empty_like(backdrop)
+                    for top in range(0, ch_h, 192):
+                        sw = sign_w[top : top + 192, :, None]
+                        mixed_bg = backdrop[top : top + 192] * (1.0 - sw) + graded[top : top + 192] * sw
+                        protected_bg[top : top + 192] = (
+                            mixed_bg if working.dtype == np.float32 else np.rint(mixed_bg).astype(np.uint8)
+                        )
+                    backdrop = protected_bg
         # Reuse a newly allocated buffer instead of keeping 4 full-frame float32 buffers live at once.
         blended = foreground if foreground is not graded else (backdrop if backdrop is not graded else np.empty_like(graded))
         for top in range(0, working.shape[0], 192):

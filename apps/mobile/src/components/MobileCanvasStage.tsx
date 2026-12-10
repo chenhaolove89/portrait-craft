@@ -350,9 +350,11 @@ export const MobileCanvasStage: React.FC<MobileCanvasStageProps> = ({
           )}
 
           {(isRenderingRemote || isRenderingRoi) && (
-            <div className="pc-rendering-pill">
-              <Loader2 size={13} className="pc-spin" />
-              <span>处理中…</span>
+            <div className="pc-stage-loading-mask" role="status" aria-live="polite">
+              <div className="pc-stage-loading-card">
+                <Loader2 size={18} className="pc-spin" />
+                <span>{isRenderingRoi ? "正在精修高清细节…" : "正在精修中…"}</span>
+              </div>
             </div>
           )}
 

@@ -52,6 +52,7 @@ def test_builtin_presets_enforce_child_safe_defaults() -> None:
             assert preset.strengths.fine_wrinkle_removal <= 0.45
             assert preset.strengths.smile_line_sculpt <= 0.45
             assert preset.strengths.skin_whitening <= 0.25
+    assert [p.name for p in presets if p.child_safe] == ["child_safe"]
     studio = get_preset("studio_portrait")
     assert studio.child_safe is False
     assert studio.strengths.allow_face_reshape is True
@@ -76,7 +77,7 @@ def test_resolve_preset_blocks_unsafe_overrides() -> None:
         resolve_preset("child_safe", {"allow_liquify": True})
 
     with pytest.raises(ValueError, match="forbids liquify or face reshape"):
-        resolve_preset("natural_family", {"allow_face_reshape": True})
+        resolve_preset("child_safe", {"allow_face_reshape": True})
 
     with pytest.raises(ValueError, match="forbids body reshape"):
         resolve_preset("child_safe", {"allow_body_reshape": True})
@@ -84,8 +85,26 @@ def test_resolve_preset_blocks_unsafe_overrides() -> None:
     with pytest.raises(ValueError, match="skin_smoothing <="):
         resolve_preset("child_safe", {"skin_smoothing": 0.75})
 
+    with pytest.raises(ValueError, match="skin_whitening <="):
+        resolve_preset("child_safe", {"skin_whitening": 0.6})
+
     with pytest.raises(ValueError, match="Unknown strength override"):
         resolve_preset("natural_family", {"nonexistent": 0.5})
+
+    for regular_name in (
+        "cool_glow_portrait",
+        "vivid_portrait",
+        "natural_portrait",
+        "natural_family",
+        "backlit_warm",
+    ):
+        resolved = resolve_preset(
+            regular_name,
+            {"skin_whitening": 0.85, "skin_smoothing": 0.70, "allow_face_reshape": True},
+        )
+        assert resolved.strengths.skin_whitening == 0.85
+        assert resolved.strengths.skin_smoothing == 0.70
+        assert resolved.strengths.allow_face_reshape is True
 
 
 def test_resolve_preset_applies_safe_overrides_without_mutating_builtin() -> None:

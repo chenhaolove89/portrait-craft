@@ -75,6 +75,10 @@ const MIRROR_OPTIONS: ReadonlyArray<{
 const SLOT_ORDER: readonly CapabilitySlot[] = [
   "matte",
   "face_parsing",
+  "human_parsing",
+  "face_detector",
+  "demographics",
+  "scene_parsing",
   "depth",
   "inpaint",
   "relight",
@@ -93,6 +97,26 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
     subtitle: "皮肤/眼镜框/唇妆/耳饰/颈部分离保护",
     fallback: "FaceMesh v3",
   },
+  human_parsing: {
+    title: "Sapiens 28 类全身皮肤与服饰解析",
+    subtitle: "高清分离裸露四肢躯干、双手皮肤与复杂礼服细吊带",
+    fallback: "MediaPipe 6 类分割",
+  },
+  face_detector: {
+    title: "SCRFD 多尺度金字塔人脸检测",
+    subtitle: "全身远景小脸、边缘侧脸与多人大合照高召回补检",
+    fallback: "FaceMesh 全图检测",
+  },
+  demographics: {
+    title: "ViT 人脸年龄与性别识别",
+    subtitle: "儿童、长辈与男女分龄分性别智能精修适配",
+    fallback: "解剖比例属性估计",
+  },
+  scene_parsing: {
+    title: "ADE20K 150 类全景场景分割",
+    subtitle: "精准识别真实天空并隔离白色招牌、建筑墙面与植被",
+    fallback: "景深色彩天空估计",
+  },
   depth: {
     title: "Depth V2 3D 景深",
     subtitle: "近实远虚连续弥散圆光学散景",
@@ -104,18 +128,18 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
     fallback: "OpenCV 纹理补全",
   },
   relight: {
-    title: "AI 低频重打光 (3D 法线)",
-    subtitle: "MoGe-2 / Sapiens 3D 法线驱动低频光照比值场，100% 保留毛孔",
+    title: "3D 立体补光模型",
+    subtitle: "3D 面部与人体法线光影重建，完整保留毛孔质感",
     fallback: "Depth V2 物理法线重打光",
   },
   restore: {
-    title: "AI 分块去噪 / 去模糊",
-    subtitle: "SCUNet / NAFNet 动态分块重叠羽化，防 8G 爆显存",
+    title: "AI 智能降噪与去模糊",
+    subtitle: "大图自动分块无缝降噪，低显存设备流畅运行",
     fallback: "高频保真引导降噪",
   },
   face_restore: {
-    title: "CodeFormer 糊片人脸挽救",
-    subtitle: "按需开启（高保真 w 防换脸，S-Lab 非商用许可）",
+    title: "CodeFormer 人脸清晰化",
+    subtitle: "修复轻度失焦与压缩模糊人脸（非商用开源许可）",
     fallback: "温和轮廓清晰度恢复",
   },
 };
@@ -385,9 +409,9 @@ export function AIModelCenterDialog({
           <div className="ai-center-title-wrap">
             <Cpu size={17} aria-hidden="true" />
             <div>
-              <h2 id="ai-center-title">本地重型 AI 引擎与模型中心</h2>
+              <h2 id="ai-center-title">AI 模型与硬件加速中心</h2>
               <p className="ai-center-subtitle">
-                T0~T3 全硬件显存自适应调度 · 本地离线推理 · SHA-256 白名单校验
+                T0~T3 硬件显存自适应调度 · 纯本地离线推理 · 模型完整性校验
               </p>
             </div>
           </div>
@@ -553,7 +577,7 @@ export function AIModelCenterDialog({
           <section className="ai-slots-section" aria-label="能力槽位路由矩阵">
             <div className="ai-section-head">
               <span className="ai-section-title">
-                <Layers size={13} aria-hidden="true" /> 七大重型 AI 能力槽位（支持单项混搭）
+                <Layers size={13} aria-hidden="true" /> AI 核心能力模型（支持按需组合）
               </span>
             </div>
             <div className="ai-slots-grid">
@@ -616,6 +640,10 @@ export function AIModelCenterDialog({
                   ["all", "全部模型"],
                   ["matte", "发丝抠图"],
                   ["face_parsing", "五官解析"],
+                  ["human_parsing", "全身 28 类"],
+                  ["face_detector", "多尺度人脸"],
+                  ["demographics", "年龄性别"],
+                  ["scene_parsing", "全景场景"],
                   ["depth", "3D 景深"],
                   ["inpaint", "结构消除"],
                   ["relight", "低频重打光"],

@@ -414,9 +414,11 @@ export function LocalBrushControls({
               min={0.005}
               max={0.35}
               step={0.005}
+              suffix="%"
               defaultValue={0.08}
               value={state.brush.size}
               disabled={!layer}
+              hint="相对画面边长的笔刷直径比例"
               onChange={(val) => onState({ brush: { ...state.brush, size: val } })}
             />
             <OpticalSlider

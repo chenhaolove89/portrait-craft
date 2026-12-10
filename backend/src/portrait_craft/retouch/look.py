@@ -23,7 +23,7 @@ from portrait_craft.retouch.tonal_math import (
 
 _LIP_POINTS = sorted({point for edge in FACEMESH_LIPS for point in edge})
 _SCENE_LIGHTNESS = (0, 12, 28, 44, 60, 78, 91, 100)
-_VIVID_LIGHTNESS = (0, 10, 23, 36, 47, 56, 66, 94)
+_VIVID_BASE_LIGHTNESS = (0, 11, 26, 41, 55, 72, 85, 97)
 
 
 def vivid_skin_mask(image: RGBImage, skin_mask: Mask, landmarks: Landmarks) -> Mask:
@@ -100,7 +100,42 @@ def _vivid_face_light_alpha(
         / 255.0
     )
     eye_guard = np.where(eye_exclusion > 0, 0.0, 1.0 - eye_soft)
-    return light_alpha * eye_guard * smoothstep(light, 20, 36)
+
+    # Keep dark eyebrow hairs and extended brow-tail makeup crisp instead of lifting them into gray haze.
+    reliable_skin = skin_mask > 148
+    skin_l_med = float(np.median(light[reliable_skin])) if np.any(reliable_skin) else 62.0
+    brow_zone = brow_region.copy()
+    if len(landmarks) >= 301:
+        r_brow = landmarks[sorted({p for e in FACEMESH_RIGHT_EYEBROW for p in e})]
+        l_brow = landmarks[sorted({p for e in FACEMESH_LEFT_EYEBROW for p in e})]
+        axis = np.mean(l_brow, axis=0) - np.mean(r_brow, axis=0)
+        axis_norm = float(np.linalg.norm(axis))
+        if axis_norm >= 4.0:
+            right_u = axis / axis_norm
+            down_u = np.array([-right_u[1], right_u[0]], dtype=np.float32)
+            if down_u[1] < 0.0:
+                down_u = -down_u
+            tail_w = max(2, round(face_h * 0.030))
+            for pts, out_sign in ((r_brow, -1.0), (l_brow, 1.0)):
+                proj = (pts - np.mean(pts, axis=0)) @ right_u
+                b_span = max(4.0, float(proj.max() - proj.min()))
+                outer_pt = pts[int(np.argmin(proj))] if out_sign < 0.0 else pts[int(np.argmax(proj))]
+                tail_end = outer_pt + right_u * (out_sign * b_span * 0.45) + down_u * (b_span * 0.16)
+                cv2.line(
+                    brow_zone,
+                    (int(round(float(outer_pt[0]))), int(round(float(outer_pt[1])))),
+                    (int(round(float(tail_end[0]))), int(round(float(tail_end[1])))),
+                    255,
+                    tail_w,
+                    cv2.LINE_AA,
+                )
+    brow_zone_soft = (
+        cv2.GaussianBlur(brow_zone, (0, 0), max(1.0, face_h * 0.010)).astype(np.float32) / 255.0
+    )
+    dark_brow_hair = smoothstep(skin_l_med - light, 6.0, 16.0)
+    brow_guard = 1.0 - 0.92 * brow_zone_soft * dark_brow_hair
+
+    return light_alpha * eye_guard * brow_guard * smoothstep(light, 20, 36)
 
 
 def apply_vivid_face_light(
@@ -147,17 +182,40 @@ def _apply_vivid_lab(
 ) -> NDArray[np.float32]:
     light, red, yellow = lab.transpose(2, 0, 1)
     person = subject_matte
-    # Preserve strong warm colors such as signage, and keep skin believable if
-    # part of a person falls outside the segmentation matte.
+    chroma = np.hypot(red, yellow)
+    rel_sat = chroma / np.maximum(light, np.float32(28.0))
+
+    # Preserve warm signage/foliage accents, sunlit highlights, and shaded neutral-white surfaces
+    # (e.g. white storefronts/signage illuminated by cool blue sky bounce) so white signs stay white.
     warm = smoothstep(red, 4, 12) * smoothstep(yellow, 8, 18)
     bright = smoothstep(light, 93, 100)
-    background = (1.0 - person) * (1.0 - 0.79 * warm) * (1.0 - 0.4 * bright)
-    cool = smoothstep(-yellow, 5, 16) * (1.0 - smoothstep(red, 0, 10))
-    cool *= smoothstep(light, 22, 56) * (1.0 - smoothstep(light, 93, 100))
-    mapped_light = np.interp(light, _SCENE_LIGHTNESS, _VIVID_LIGHTNESS).astype(np.float32)
-    light += (mapped_light - light - 7.5 * cool) * background
-    red -= 8.5 * cool * background
-    yellow -= 14.5 * cool * background
+    neutral_white = smoothstep(light, 56.0, 75.0) * (1.0 - smoothstep(chroma, 12.5, 20.0))
+    background = (
+        (1.0 - person)
+        * (1.0 - 0.79 * warm)
+        * (1.0 - 0.45 * bright)
+        * (1.0 - 0.88 * neutral_white)
+    )
+
+    # Require genuine blue/cyan sky chroma & relative saturation before applying cool deepening,
+    # and roll off smoothly on already-saturated skies to avoid painted teal clipping & branch halos.
+    cool_hue = smoothstep(-yellow, 6.0, 16.0) * (1.0 - smoothstep(red, -1.0, 8.0))
+    cool_chroma_gate = smoothstep(chroma, 14.0, 21.5) * smoothstep(rel_sat, 0.17, 0.255)
+    chroma_headroom = 1.0 - 0.76 * smoothstep(chroma, 27.0, 44.0)
+    sky_l_headroom = 0.35 + 0.65 * smoothstep(light, 46.0, 76.0)
+    cool = (
+        cool_hue
+        * cool_chroma_gate
+        * smoothstep(light, 24.0, 54.0)
+        * (1.0 - smoothstep(light, 94.0, 100.0))
+    )
+
+    mapped_light = np.interp(light, _SCENE_LIGHTNESS, _VIVID_BASE_LIGHTNESS).astype(np.float32)
+    sky_depth = (5.0 + 13.5 * chroma_headroom) * sky_l_headroom * cool
+    light += (mapped_light - light - sky_depth) * background
+    red -= 4.2 * cool * chroma_headroom * background
+    yellow -= 13.5 * cool * chroma_headroom * background
+
     skin = warm * (1.0 - smoothstep(red, 24, 39)) * person
     light += 2.35 * skin * (1.0 - smoothstep(light, 78, 96))
     red += 0.65 * skin

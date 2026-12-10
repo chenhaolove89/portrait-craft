@@ -1231,6 +1231,28 @@ export function CenterViewport({
                 )}
               </div>
             )}
+            {previewBusy && !(gpuLiveActive && gpuDelta !== null) && (
+              <div
+                className="viewer-retouch-loading-mask"
+                role="status"
+                aria-live="polite"
+                data-testid="retouch-loading-mask"
+              >
+                <div className="viewer-retouch-loading-card pc-glass-l2">
+                  <span className="viewer-retouch-spinner" aria-hidden="true" />
+                  <div className="viewer-retouch-loading-copy">
+                    <strong>
+                      {!basePreview
+                        ? "正在分析人像与加载预览…"
+                        : highResActive
+                          ? "正在精修 1:1 高清细节…"
+                          : "正在智能精修中…"}
+                    </strong>
+                    <span>请稍候，完成后将自动刷新画面</span>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* ── 画布顶部悬浮像素读数仪（RGB + CIE Lab）、软打样与死白死黑警示徽标 ── */}
@@ -1359,7 +1381,30 @@ export function CenterViewport({
           )}
 
           {/* ── 画布底部居中悬浮毛玻璃工具胶囊 ── */}
-          <div className="floating-canvas-pill pc-glass-l2" role="toolbar" aria-label="画布悬浮工具栏">
+          <div
+            className="floating-canvas-pill pc-glass-l2"
+            role="toolbar"
+            aria-label="画布悬浮工具栏"
+            {...({ focusgroup: "toolbar wrap" } as Record<string, unknown>)}
+            onKeyDown={(event) => {
+              if (typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype) return;
+              if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
+              const buttons = Array.from(
+                event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
+              );
+              if (!buttons.length) return;
+              const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+              if (currentIndex < 0) return;
+              event.preventDefault();
+              const nextIndex =
+                event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                    ? buttons.length - 1
+                    : (currentIndex + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
+              buttons[nextIndex].focus();
+            }}
+          >
             <div className="pill-group" role="group" aria-label="画布缩放">
               <button
                 type="button"
@@ -1399,7 +1444,7 @@ export function CenterViewport({
               )}
             </div>
 
-            <span className="pill-divider" aria-hidden="true" />
+            <span className="pill-divider" role="separator" aria-orientation="vertical" />
 
             <div className="pill-group" role="group" aria-label="比对模式">
               <button
@@ -1461,7 +1506,7 @@ export function CenterViewport({
               )}
             </div>
 
-            <span className="pill-divider" aria-hidden="true" />
+            <span className="pill-divider" role="separator" aria-orientation="vertical" />
 
             <div className="pill-group" role="group" aria-label="画布工具">
               <button
@@ -1690,9 +1735,25 @@ export function CenterViewport({
           </div>
         </div>
       ) : (
-        <div className="library-empty">
-          <div className="empty-icon-ring"><ImageIcon size={26} aria-hidden="true" /></div>
-          <p>将照片或文件夹拖入此处，或在图库点击任意照片开始精修</p>
+        <div className="library-empty empty-atelier-stage">
+          <div className="empty-atelier-frame">
+            <span className="atelier-corner tl" aria-hidden="true" />
+            <span className="atelier-corner tr" aria-hidden="true" />
+            <span className="atelier-corner bl" aria-hidden="true" />
+            <span className="atelier-corner br" aria-hidden="true" />
+            <div className="empty-icon-ring"><ImageIcon size={24} aria-hidden="true" /></div>
+            <h2 className="empty-atelier-title">拖入照片或文件夹，开始人像精修</h2>
+            <p className="empty-atelier-sub">支持相机 RAW 原片极速转档、16-bit 高色深调色与多人独立精修</p>
+            <div className="empty-atelier-formats" aria-label="支持的图像格式">
+              <span>ARW</span>
+              <span>CR3</span>
+              <span>NEF</span>
+              <span>RAF</span>
+              <span>DNG</span>
+              <span>TIFF 16-bit</span>
+              <span>JPEG</span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1701,7 +1762,7 @@ export function CenterViewport({
           <div className="canvas-drop-card">
             <ImageIcon size={28} aria-hidden="true" />
             <strong>松开立即导入照片 / 文件夹</strong>
-            <small>自动加载至底部胶片带 · 绝不修改任何原图文件</small>
+            <small>自动导入底部胶片栏 · 原片全程无损保护</small>
           </div>
         </div>
       )}

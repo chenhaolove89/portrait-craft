@@ -72,9 +72,11 @@ export function ManualLiquifyControls({
           min={0.008}
           max={0.28}
           step={0.004}
+          suffix="%"
           defaultValue={0.06}
           value={state.radius}
           disabled={!previewReady}
+          hint="相对画面边长的液化推拉半径比例"
           onChange={(val) => onState({ radius: val })}
         />
         <OpticalSlider

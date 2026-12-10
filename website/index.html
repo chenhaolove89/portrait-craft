@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Portrait Craft — 本地 AI 商业人像精修与暗房工作站</title>
+  <title>Portrait Craft — 本地 AI 商业人像精修与联机拍摄工作站</title>
   <meta
     name="description"
-    content="Portrait Craft 是一款非破坏性、纯本地运行的 AI 商业人像精修暗房工作站。内置 16-bit LibRaw RAW 解码、WebGL2 60fps 实时预览、4 频段保真磨皮、3D 语义 LUT 仿色与专业证件照 300 DPI 排版。"
+    content="Portrait Craft 是一款纯本地运行的 AI 商业人像精修软件。内置商业级中性灰磨皮、原生毛孔肤质保留、极速 RAW 原片转档、AI 追色、手机相机联机拍摄与 300 DPI 证件照冲印排版。"
   />
   <meta property="og:title" content="Portrait Craft — 本地 AI 商业人像精修工作站" />
   <meta
     property="og:description"
-    content="内置 16-bit LibRaw 解码与 WebGL2 60fps 实时暗房，开箱即用的离线桌面端人像精修工作室。"
+    content="商业级中性灰磨皮、极速 RAW 原片转档、AI 追色与联机即拍即修，100% 本地离线保护原片隐私。"
   />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/png" href="./assets/favicon.png" />
@@ -95,7 +95,7 @@
             <p class="hero-eyebrow" id="hero-version-eyebrow">LOCAL AI DARKROOM STUDIO · V0.1.0</p>
             <h1 class="hero-title" data-i18n-html="hero_title">商业级本地 AI<br />人像精修暗房</h1>
             <p class="hero-subtitle" data-i18n="hero_subtitle">
-              专为摄影师与后期团队打造的离线桌面人像工作站。内置 16-bit LibRaw 线性解码与 WebGL2 60fps 实时暗房，在完整保留毛孔肌理与人物神态的前提下，完成选片、商业精修、证件照排版与高色域交付。
+              专为摄影师与商业后期打造的本地 AI 人像精修工作站。支持极速 RAW 原片转档、商业级中性灰磨皮、AI 追色与手机联机拍摄，完整保留原生毛孔与真实神态，一站完成选片、精修、证件照排版与高色域交付。
             </p>
 
             <div class="hero-cta-group">
@@ -253,38 +253,38 @@
         <div class="features-grid">
           <article class="glass-panel glass-panel--interactive feature-card reveal">
             <span class="feature-index">01 · PRECISION RETOUCH</span>
-            <h3>4 频段保真磨皮与商业人像精修</h3>
+            <h3>商业级中性灰磨皮与全身美型</h3>
             <p>
-              基于 478 点人脸网格与人像宽度自适应 4 频段频率分离，结合 2D 主曲率酒窝保护、CIE LAB ITA° 自适应美白与三路独立瑕疵控制（痘印 / 雀斑 / 原生痣），同步支持 3D 偏航对称微调、光学眼神光与背景锁定美体增高。
+              采用商业级双曲线中性灰匀肤与分频肤质保留技术，智能区分痘印、斑点与个人特征真痣；支持多人分龄分性别独立精修、精细妆容重塑、发际线补发、衣物祛褶去毛屑，以及背景不变形的面部重塑与全身美型。
             </p>
-            <div class="feature-specs">FaceMesh 478 · 4-Band FS · 3-Way Blemish · Background-Locked Warp</div>
+            <div class="feature-specs">中性灰磨皮 · 原生毛孔保留 · 祛痘祛斑祛痣 · 全身美型</div>
           </article>
 
           <article class="glass-panel glass-panel--interactive feature-card reveal">
             <span class="feature-index">02 · REAL-TIME DARKROOM</span>
-            <h3>WebGL2 60fps 暗房与内置 RAW 解码</h3>
+            <h3>极速 RAW 转档与 AI 追色</h3>
             <p>
-              开箱内置 LibRaw（rawpy）16-bit 线性 ProPhoto 解码与高光肩部柔化，无需额外部署 darktable。滑块拖动由 GLSL ES 3.00 实时着色器驱动，松手即刻无缝衔接 16-bit 后端精算，并支持 100%/200% 原生像素放大镜与 3D 语义 LUT AI 仿色。
+              内置 16-bit 相机 RAW 原片直读引擎，主流索尼、佳能、尼康、富士原片拖入即修；支持 60fps 实时调色反馈、100%/200% 高清细节检视，以及带肤色保护的参考样片 AI 追色与 .cube LUT 导出。
             </p>
-            <div class="feature-specs">ARW / CR2 / CR3 / NEF / DNG / RAF · 3D Semantic LUT (.cube)</div>
+            <div class="feature-specs">ARW / CR2 / CR3 / NEF / DNG / RAF · AI 追色 (.cube)</div>
           </article>
 
           <article class="glass-panel glass-panel--interactive feature-card reveal">
             <span class="feature-index">03 · STUDIO WORKFLOW</span>
-            <h3>图库智能选片与批量同步交付</h3>
+            <h3>智能选片与同场次批量交付</h3>
             <p>
-              三标签一体化桌面工作流：在「图库」通过 AI 连拍分组与 100% 眼部锐度放大镜快速初筛；在「精修」调用 8 套内置预设或手工高低频画笔精调；在「交付」按人物身份同步参数，输出 16-bit P3/AdobeRGB、分层 PSD 与 SHA-256 校验清单。
+              集图库选片、人像精修与批量导出于一体：支持连拍分组与 100% 眼部合焦检视快速筛片，支持同场次曝光白平衡与人物肤色自动统一，批量输出高色域 JPG、16-bit TIFF 与分层 PSD。
             </p>
-            <div class="feature-specs">Smart Culling · Session Tone Sync · Layered PSD · EXIF Retention</div>
+            <div class="feature-specs">智能选片 · 同场次肤色统一 · 分层 PSD · EXIF 保留</div>
           </article>
 
           <article class="glass-panel glass-panel--interactive feature-card reveal">
-            <span class="feature-index">04 · ID PHOTO & AGENT</span>
-            <h3>专业证件照排版与 MCP 智能接入</h3>
+            <span class="feature-index">04 · ID PHOTO &amp; TETHER</span>
+            <h3>300 DPI 证件照冲印排版与联机拍摄</h3>
             <p>
-              内置一寸、二寸、身份证、美签及 4:5 职业照等 8 种 300 DPI 标准规格，支持瞳孔智能对齐、头肩自动水平与背景去污染换色，一键拼排 6 寸/5 寸冲印版并附带裁切线；同时提供 CLI 批处理与标准 MCP 服务供 AI Agent 调度。
+              内置一寸、二寸、身份证、签证及职业形象照等 8 种标准规格，支持智能构图对齐、净色换底与 6 寸/5 寸相纸排版；配套 Android 移动端支持相机有线联机监看与异地直连电脑显卡精修。
             </p>
-            <div class="feature-specs">8 Standard Specs · 6-inch 4R 300 DPI Sheet · CLI & FastMCP</div>
+            <div class="feature-specs">8 种证件规格 · 6 寸 300 DPI 排版 · 相机有线联机</div>
           </article>
         </div>
       </div>
@@ -503,7 +503,7 @@
             <div class="step-num">STEP 03 · 交付</div>
             <h3>批量同步与高色域导出</h3>
             <p>
-              一键将当前参数按 5 大类别同步至同场次照片，开启同场次肤色一致性或参考图仿色，批量输出 JPG / 16-bit TIFF / 分层 PSD 或 300 DPI 证件照冲印排版。
+              一键将当前参数按 5 大类别同步至同场次照片，开启同场次肤色统一或参考样片 AI 追色，批量输出 JPG / 16-bit TIFF / 分层 PSD 或 300 DPI 证件照冲印排版。
             </p>
           </article>
         </div>
@@ -541,14 +541,14 @@
 
             <!-- Panel 2: CLI Batch -->
             <div class="console-panel" id="panel-cli" role="tabpanel">
-              <p class="console-note">适合大批量商业图集自动化精修、AI 智能选片与参考图仿色（源码环境运行）：</p>
+              <p class="console-note">适合大批量商业图集自动化精修、AI 智能选片与 AI 追色（源码环境运行）：</p>
               <pre class="code-block" id="code-cli"><span class="tok-comment"># 1. 环境体检（检测 LibRaw、MediaPipe、ONNX 与算力状态）</span>
 <span class="tok-cmd">uv run portrait-craft doctor</span>
 
 <span class="tok-comment"># 2. AI 智能选片（连拍分组、眼部睁开度与锐度优选）</span>
 <span class="tok-cmd">uv run portrait-craft cull</span> D:/Photos/Shoot <span class="tok-flag">--apply --strategy</span> best_per_burst
 
-<span class="tok-comment"># 3. 批量商业精修 + 参考图 3D 语义仿色（自动输出至独立目录，绝不覆盖原片）</span>
+<span class="tok-comment"># 3. 批量商业精修 + AI 追色（自动输出至独立目录，绝不覆盖原片）</span>
 <span class="tok-cmd">uv run portrait-craft batch</span> D:/Photos/Shoot D:/Exports/Final <span class="tok-flag">--preset</span> commercial_portrait <span class="tok-flag">--reference</span> D:/Ref/tone.jpg <span class="tok-flag">--protect-skin</span></pre>
             </div>
 
@@ -942,11 +942,11 @@
               <span class="release-tag">暗房与交付</span>
               <time class="release-date" datetime="2026-12-08">2026-12-08</time>
             </div>
-            <h3 class="release-title">内置 LibRaw 线性 RAW 解码、AI Auto-Pilot 与 3D 语义 LUT 仿色</h3>
+            <h3 class="release-title">内置 LibRaw 线性 RAW 解码、AI 智能初修与 3D 智能 AI 追色</h3>
             <ul class="release-notes">
               <li>内置 <code style="font-family:var(--font-mono)">rawpy</code>（LibRaw）16-bit 线性 ProPhoto 解码与高光肩部柔化，不再强依赖外部 darktable 即可直读主流相机 RAW。</li>
-              <li>新增 AI Auto-Pilot 场景诊断（逆光 / 过曝 / 欠曝 / 暖室 / 冷影），自动给出肤色锚定白平衡与推荐预设。</li>
-              <li>推出 3D 语义 LUT 仿色引擎，内置肤色椭球保护，并支持导出标准 <code style="font-family:var(--font-mono)">.cube</code> LUT 文件。</li>
+              <li>新增 AI 智能初修场景诊断（逆光 / 过曝 / 欠曝 / 暖室 / 冷影），自动给出肤色平衡与推荐预设。</li>
+              <li>推出 3D 智能 AI 追色引擎，内置肤色保护，并支持导出标准 <code style="font-family:var(--font-mono)">.cube</code> LUT 文件。</li>
             </ul>
           </article>
 

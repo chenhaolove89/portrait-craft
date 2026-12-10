@@ -26,9 +26,11 @@ hiddenimports = [
     "portrait_craft.api.app",
     "portrait_craft.core.id_photo",
     "portrait_craft.adapters.rawpy_decoder",
+    "onnxruntime",
+    "onnxruntime.capi.onnxruntime_pybind11_state",
 ]
 
-for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "portrait_craft"):
+for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "onnxruntime", "portrait_craft"):
     try:
         pkg_datas, pkg_bins, pkg_hidden = collect_all(pkg)
         datas.extend(pkg_datas)

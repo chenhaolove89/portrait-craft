@@ -41,7 +41,7 @@ export function RightAgentDrawer({
     {
       id: "welcome",
       role: "assistant",
-      text: "修图助手已就绪。选择照片后可直接描述修图需求（如“祛油光、淡化眼袋并轻度中性灰匀肤”），所有 AI 方案都会先生成实图预览，经你确认后才应用。",
+      text: "修图助手已就绪。选择照片后可直接描述修图需求（如“祛油光、祛黑眼圈眼袋并开启中性灰磨皮”），所有 AI 方案都会先生成实图预览，经你确认后才应用。",
     },
   ]);
   const wsRef = useRef<WebSocket | null>(null);
@@ -74,7 +74,7 @@ export function RightAgentDrawer({
               id: `${Date.now()}-${Math.random()}`,
               role: "tool",
               toolName: event.tool_name || "tool",
-              text: `Calling ${event.tool_name}`,
+              text: `正在调用 ${event.tool_name}`,
               payload: event.tool_args,
             },
           ]);
@@ -85,23 +85,23 @@ export function RightAgentDrawer({
           if (!proposal) {
             setEntries((prev) => [...prev, {
               id, role: "tool", toolName: event.tool_name || "tool",
-              text: `${event.tool_name} result`, payload: event.tool_result,
+              text: `${event.tool_name} 执行完成`, payload: event.tool_result,
             }]);
             return;
           }
           setRenderingId(proposal.id);
           setEntries((prev) => [...prev, {
             id, role: "tool", toolName: "prepare_edit",
-            text: "Rendering the proposed edit…", proposal, previewState: "rendering",
+            text: "正在生成精修预览…", proposal, previewState: "rendering",
           }]);
           void prepareRef.current(proposal).then(() => {
             setEntries((prev) => prev.map((entry) => entry.id === id
-              ? { ...entry, text: "Preview ready. Review it before applying.", previewState: "ready" }
+              ? { ...entry, text: "预览已生成，确认效果后即可应用。", previewState: "ready" }
               : entry));
           }).catch((problem: unknown) => {
             setEntries((prev) => prev.map((entry) => entry.id === id ? {
-              ...entry, text: "Preview was not rendered.", previewState: "error",
-              actionError: problem instanceof Error ? problem.message : "Preview failed",
+              ...entry, text: "预览生成未完成。", previewState: "error",
+              actionError: problem instanceof Error ? problem.message : "预览生成失败",
             } : entry));
           }).finally(() => setRenderingId(null));
         }
@@ -130,7 +130,7 @@ export function RightAgentDrawer({
         {
           id: `${Date.now()}-err`,
           role: "assistant",
-          text: "Agent WebSocket is disconnected. Ensure `portrait-craft serve` is running.",
+          text: "修图助手连接已断开，请确认本地后端服务正在运行。",
         },
       ]);
     }
@@ -170,13 +170,13 @@ export function RightAgentDrawer({
             <div className="health-row">
               <span>PhotoCraft CLI</span>
               <span className={health.tools.photocraft.available ? "pill-ok" : "pill-warn"}>
-                {health.tools.photocraft.available ? "Ready" : "Missing"}
+                {health.tools.photocraft.available ? "已就绪" : "未安装"}
               </span>
             </div>
             <div className="health-row">
               <span>darktable CLI</span>
               <span className={health.tools.darktable.available ? "pill-ok" : "pill-warn"}>
-                {health.tools.darktable.available ? "Ready" : "Missing"}
+                {health.tools.darktable.available ? "已就绪" : "未安装"}
               </span>
             </div>
             <div className="health-row">
@@ -204,7 +204,7 @@ export function RightAgentDrawer({
         <button
           type="button"
           className="chip-btn"
-          onClick={() => sendMessage("list presets")}
+          onClick={() => sendMessage("查看全部预设")}
         >
           查看预设
         </button>
@@ -213,7 +213,7 @@ export function RightAgentDrawer({
           自然精修
         </button>
         <button type="button" className="chip-btn" disabled={!inputPath || !!renderingId}
-          onClick={() => sendMessage("祛油光、淡化眼袋和法令纹，加中性灰匀肤")}>
+          onClick={() => sendMessage("祛油光、祛黑眼圈和法令纹，开启中性灰磨皮")}>
           商业精修专项
         </button>
       </div>

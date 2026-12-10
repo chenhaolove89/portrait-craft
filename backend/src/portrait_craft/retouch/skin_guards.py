@@ -8,15 +8,23 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 from mediapipe.python.solutions.face_mesh_connections import (
-    FACEMESH_LEFT_EYE,
     FACEMESH_LEFT_EYEBROW,
-    FACEMESH_LIPS,
-    FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_EYEBROW,
 )
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import FACE_OVAL, Landmarks, Mask, RGBImage
+from portrait_craft.retouch.skin_guard_accessories import (
+    _LEFT_EYE_INDICES,
+    _LIP_INDICES,
+    _RIGHT_EYE_INDICES,
+    _detect_eyeglass_masks,
+    _detect_sticker_mask,
+    face_axes,
+)
+from portrait_craft.retouch.skin_guard_accessories import (
+    _odd_int as _odd_int,
+)
 from portrait_craft.retouch.tonal_math import rgb_to_lab, smoothstep
 
 if TYPE_CHECKING:
@@ -24,9 +32,6 @@ if TYPE_CHECKING:
 
 FloatMap = NDArray[np.float32]
 
-_LIP_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LIPS for i in edge}))
-_RIGHT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYE for i in edge}))
-_LEFT_EYE_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYE for i in edge}))
 _RIGHT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_RIGHT_EYEBROW for i in edge}))
 _LEFT_BROW_INDICES: tuple[int, ...] = tuple(sorted({i for edge in FACEMESH_LEFT_EYEBROW for i in edge}))
 
@@ -67,30 +72,6 @@ class FacialAccessoryMasks:
     nose_highlight_mask: FloatMap | None = None
     makeup_protect_mask: FloatMap | None = None
     tone_skin_mask: Mask | None = None
-
-
-def face_axes(landmarks: Landmarks) -> tuple[NDArray[np.float32], NDArray[np.float32], float]:
-    """Return unit (right_axis, down_axis, face_width) aligned to eyes and mouth."""
-    right_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
-    left_eye = np.mean(landmarks[list(_LEFT_EYE_INDICES)], axis=0)
-    mouth = np.mean(landmarks[list(_LIP_INDICES)], axis=0)
-
-    axis = left_eye - right_eye
-    span = float(np.linalg.norm(axis))
-    if span < 4.0:
-        right_axis = np.array([1.0, 0.0], dtype=np.float32)
-        down_axis = np.array([0.0, 1.0], dtype=np.float32)
-    else:
-        right_axis = (axis / span).astype(np.float32)
-        down_axis = np.array([-right_axis[1], right_axis[0]], dtype=np.float32)
-        eye_mid = (right_eye + left_eye) * 0.5
-        if float(np.dot(down_axis, mouth - eye_mid)) < 0.0:
-            down_axis = -down_axis
-
-    oval = landmarks[list(FACE_OVAL)]
-    proj_x = oval @ right_axis
-    face_width = max(16.0, float(proj_x.max() - proj_x.min()))
-    return right_axis, down_axis, face_width
 
 
 def effective_face_width(landmarks: Landmarks | None, skin_mask: Mask) -> float:
@@ -147,11 +128,6 @@ def _normalized_gauss(
     total = _fast_gaussian_blur(valid_weight, sigma)
     weighted = _fast_gaussian_blur(values * valid_weight, sigma)
     return np.where(total > 0.04, weighted / np.maximum(total, 1e-4), fallback)
-
-
-def _odd_int(value: float, minimum: int = 3, maximum: int = 31) -> int:
-    k = max(minimum, min(maximum, int(round(value))))
-    return k if k % 2 == 1 else k + 1
 
 
 def _synthetic_landmarks_valid(landmarks: Landmarks, face_width: float) -> bool:
@@ -355,8 +331,9 @@ def _exclude_boundary_hair_and_nostrils(
                     cv2.LINE_AA,
                 )
 
-        # Preserve narrow lower-eyelid lash rim & natural aegyo-sal highlight ridge (~0.016 * face_width below lashes)
-        # while leaving the smile/dry wrinkles below the aegyo-sal completely editable.
+        # Preserve lower-eyelid lash rim & 3D aegyo-sal (highlight cushion + tightly coupled lower shadow line).
+        # Activate full dual-band protection when an actual bright cushion / shadow-line relief is present,
+        # while keeping lower dry wrinkles (>= 0.25 * eye_span) and bare tear-trough bags cleanly editable.
         llid_pts = landmarks[list(llid_idx)]
         llid_spread = float(np.linalg.norm(llid_pts.max(axis=0) - llid_pts.min(axis=0)))
         if llid_spread < eye_span * 0.35:
@@ -374,6 +351,56 @@ def _exclude_boundary_hair_and_nostrils(
             max(2, round(face_width * 0.011)),
             cv2.LINE_AA,
         )
+
+        # Detect genuine / makeup aegyo-sal relief (bright cushion 0.04..0.14*eye_span + shadow arc 0.13..0.21*eye_span)
+        cushion_m = np.zeros((height, width), dtype=np.uint8)
+        shadow_m = np.zeros((height, width), dtype=np.uint8)
+        cheek_m = np.zeros((height, width), dtype=np.uint8)
+        cushion_arc = llid_sorted + down_axis[None, :] * (eye_span * 0.085)
+        shadow_arc = llid_sorted + down_axis[None, :] * (eye_span * 0.165)
+        cheek_arc = llid_sorted + down_axis[None, :] * (eye_span * 0.56)
+        cv2.polylines(
+            cushion_m,
+            [np.rint(cushion_arc).astype(np.int32)],
+            False,
+            255,
+            max(2, round(eye_span * 0.11)),
+            cv2.LINE_AA,
+        )
+        cv2.polylines(
+            shadow_m,
+            [np.rint(shadow_arc).astype(np.int32)],
+            False,
+            255,
+            max(2, round(eye_span * 0.085)),
+            cv2.LINE_AA,
+        )
+        cv2.polylines(
+            cheek_m,
+            [np.rint(cheek_arc).astype(np.int32)],
+            False,
+            255,
+            max(2, round(eye_span * 0.22)),
+            cv2.LINE_AA,
+        )
+        cushion_valid = (cushion_m > 120) & (skin_mask > 80) & (light > 30.0)
+        shadow_valid = (shadow_m > 120) & (skin_mask > 80) & (light > 24.0)
+        cheek_valid = (cheek_m > 120) & (skin_mask > 140)
+        if int(np.count_nonzero(cushion_valid)) >= 6 and int(np.count_nonzero(shadow_valid)) >= 6:
+            cush_p75 = float(np.percentile(light[cushion_valid], 75))
+            cush_med = float(np.median(light[cushion_valid]))
+            shad_p25 = float(np.percentile(light[shadow_valid], 25))
+            cheek_ref = float(np.median(light[cheek_valid])) if int(np.count_nonzero(cheek_valid)) >= 8 else skin_l_med
+            # Genuine / makeup aegyo-sal has an actually brighter lifted cushion above cheek baseline,
+            # distinguishing it from flat under-eye skin sitting above a dark tear-trough bag.
+            has_bipolar_aegyo = (
+                (cush_p75 >= cheek_ref + 2.4 and cush_med >= cheek_ref + 1.0 and (cush_p75 - shad_p25) >= 3.0)
+                or (cush_p75 >= cheek_ref + 4.2 and cush_med >= cheek_ref + 2.0)
+            )
+            if has_bipolar_aegyo:
+                aegyo_struct = np.maximum(cushion_m, shadow_m)
+                aegyo_band = np.maximum(aegyo_band, aegyo_struct)
+                upper_lid_fan = np.maximum(upper_lid_fan, np.rint(aegyo_struct.astype(np.float32) * 0.92).astype(np.uint8))
 
     upper_fan_soft = cv2.GaussianBlur(upper_lid_fan, (0, 0), max(1.8, face_width * 0.014))
     aegyo_band_soft = cv2.GaussianBlur(aegyo_band, (0, 0), max(0.7, face_width * 0.003))
@@ -415,27 +442,47 @@ def _exclude_boundary_hair_and_nostrils(
         * 255.0
     ).astype(np.uint8)
 
-    # Shield true red lip corners / vermilion tissue extending slightly outside FACEMESH_LIPS hull
-    # using chroma + darkness gating so skin retouching never washes out mouth corners.
+    # Shield ONLY genuine high-chroma lipstick/vermilion connected to the exact lip contour,
+    # never excluding shaded perioral skin (philtrum, mouth corners, mentolabial fold) from whitening.
     lip_pts = landmarks[list(_LIP_INDICES)]
     lip_hull = cv2.convexHull(np.rint(lip_pts).astype(np.int32))
-    lip_roi_raw = np.zeros((height, width), dtype=np.uint8)
-    cv2.fillConvexPoly(lip_roi_raw, lip_hull, 255)
-    lip_search_r = max(3, round(face_width * 0.032))
+    lip_hull_raw = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillConvexPoly(lip_hull_raw, lip_hull, 255)
+    outer_lip_ring = (
+        61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291,
+        375, 321, 405, 314, 17, 84, 181, 91, 146,
+    )
+    outer_lip_pts = np.rint(landmarks[list(outer_lip_ring)]).astype(np.int32)
+    lip_exact_raw = np.zeros((height, width), dtype=np.uint8)
+    if len(np.unique(outer_lip_pts, axis=0)) >= 8:
+        cv2.fillPoly(lip_exact_raw, [outer_lip_pts], 255)
+    lip_roi_raw = (
+        lip_exact_raw
+        if int(np.count_nonzero(lip_hull_raw)) >= 16
+        and int(np.count_nonzero(lip_exact_raw)) >= int(np.count_nonzero(lip_hull_raw) * 0.62)
+        else lip_hull_raw
+    )
+    lip_search_r = max(2, round(face_width * 0.012))
     lip_sk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (lip_search_r * 2 + 1, lip_search_r * 2 + 1))
     lip_band = cv2.dilate(lip_roi_raw, lip_sk) > 0
-    # Vermilion tissue & mouth corner creases around lips have noticeably higher redness or lower lightness than cheek skin.
-    vermilion = lip_band & (
-        (red > skin_a_med + 4.2)
-        | ((light < skin_l_med - 13.0) & (red > skin_a_med + 1.0))
-        | (light < min(40.0, skin_l_med - 22.0))
+    # Strict vermilion chroma gate outside the contour; interior dark mouth slits stay strictly inside lip_roi_raw.
+    vermilion_raw = (
+        (lip_band & (red > skin_a_med + 7.5) & ((red - yellow * 0.35) > skin_a_med + 3.5))
+        | ((lip_roi_raw > 0) & (light < min(36.0, skin_l_med - 22.0)))
     )
+    vermilion = np.zeros((height, width), dtype=np.uint8)
+    if np.any(vermilion_raw):
+        lip_seed = lip_roi_raw > 0
+        v_cnt, v_lbls = cv2.connectedComponents(vermilion_raw.astype(np.uint8), connectivity=8)
+        for v_id in range(1, v_cnt):
+            comp = v_lbls == v_id
+            if np.any(comp & lip_seed):
+                vermilion[comp] = 255
     if np.any(vermilion):
-        vk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         lip_excl = cv2.GaussianBlur(
-            cv2.dilate(vermilion.astype(np.uint8) * 255, vk),
+            vermilion,
             (0, 0),
-            max(1.2, face_width * 0.0045),
+            max(0.8, face_width * 0.0022),
         )
         lip_excl_f = lip_excl.astype(np.float32) / 255.0
         compact_excl = np.maximum(compact_excl, lip_excl_f)
@@ -443,304 +490,75 @@ def _exclude_boundary_hair_and_nostrils(
             np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - lip_excl_f), 0.0, 1.0) * 255.0
         ).astype(np.uint8)
 
+    # Shield natural eyebrow edges and drawn/elongated makeup brow tails extending past MediaPipe
+    # eyebrow landmarks toward the temples (strictly above the eye & crow's-feet sector).
+    brow_corridor = np.zeros((height, width), dtype=np.uint8)
+    yy_b, xx_b = np.mgrid[0:height, 0:width].astype(np.float32)
+    brow_groups = (
+        (_RIGHT_BROW_INDICES, _RIGHT_EYE_INDICES, -1.0),
+        (_LEFT_BROW_INDICES, _LEFT_EYE_INDICES, 1.0),
+    )
+    for brow_idx, eye_idx, out_sign in brow_groups:
+        brow_pts = landmarks[list(brow_idx)]
+        eye_pts = landmarks[list(eye_idx)]
+        eye_center = np.mean(eye_pts, axis=0)
+        eye_span = max(8.0, float(np.linalg.norm(eye_pts.max(axis=0) - eye_pts.min(axis=0))))
+        brow_proj = (brow_pts - np.mean(brow_pts, axis=0)) @ right_axis
+        brow_span = float(brow_proj.max() - brow_proj.min())
+        if brow_span < eye_span * 0.55:
+            continue
+        brow_single = np.zeros((height, width), dtype=np.uint8)
+        brow_hull = cv2.convexHull(np.rint(brow_pts).astype(np.int32))
+        cv2.fillConvexPoly(brow_single, brow_hull, 255)
+        b_pad = max(2, round(face_width * 0.016))
+        b_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (b_pad * 2 + 1, b_pad * 2 + 1))
+        brow_single = cv2.dilate(brow_single, b_k)
+
+        outer_pt = brow_pts[int(np.argmin(brow_proj))] if out_sign < 0.0 else brow_pts[int(np.argmax(brow_proj))]
+        tail_end = (
+            outer_pt
+            + right_axis * (out_sign * brow_span * 0.45)
+            + down_axis * (brow_span * 0.16)
+        )
+        cv2.line(
+            brow_single,
+            (int(round(float(outer_pt[0]))), int(round(float(outer_pt[1])))),
+            (int(round(float(tail_end[0]))), int(round(float(tail_end[1])))),
+            255,
+            max(3, round(face_width * 0.036)),
+            cv2.LINE_AA,
+        )
+        # Keep brow tail search strictly above the upper eyelid / crow's-feet corridor
+        eye_top = float(np.min((eye_pts - eye_center) @ down_axis))
+        signed_down_eye = (xx_b - float(eye_center[0])) * down_axis[0] + (yy_b - float(eye_center[1])) * down_axis[1]
+        brow_single[signed_down_eye > eye_top - eye_span * 0.06] = 0
+        brow_corridor = np.maximum(brow_corridor, brow_single)
+
+    if np.any(brow_corridor > 0):
+        close_r = max(3, min(19, round(face_width * 0.026)))
+        close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
+        brow_bg_l = cv2.morphologyEx(light, cv2.MORPH_CLOSE, close_k)
+        # Match dark/brown/taupe brow hairs and pencil tails while rejecting bright red isolated acne spots.
+        brow_makeup = (
+            (brow_corridor > 0)
+            & (((brow_bg_l - light) > 4.5) | ((skin_l_med - light) > 7.0))
+            & ((red - skin_a_med) < 7.5)
+        )
+        if np.any(brow_makeup):
+            bk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            brow_excl = cv2.GaussianBlur(
+                cv2.dilate(brow_makeup.astype(np.uint8) * 255, bk),
+                (0, 0),
+                max(1.0, face_width * 0.0040),
+            )
+            brow_excl_f = brow_excl.astype(np.float32) / 255.0
+            compact_excl = np.maximum(compact_excl, brow_excl_f)
+            prot_soft = np.maximum(prot_soft, brow_excl_f)
+            cleaned = np.rint(
+                np.clip((cleaned.astype(np.float32) / 255.0) * (1.0 - brow_excl_f), 0.0, 1.0) * 255.0
+            ).astype(np.uint8)
+
     return cleaned, lid_structure_guard, np.clip(compact_excl, 0.0, 1.0), np.clip(prot_soft, 0.0, 1.0)
-
-
-def _detect_sticker_mask(
-    image: RGBImage,
-    lab: NDArray[np.float32],
-    skin_mask: Mask,
-    face_width: float,
-) -> Mask:
-    """Detect and solid-fill compact, hard-edged bright decals/sequins (e.g. under-eye star stickers)."""
-    height, width = image.shape[:2]
-    core = skin_mask > 140
-    if int(np.count_nonzero(core)) < 32:
-        return np.zeros((height, width), dtype=np.uint8)
-
-    median_k = _odd_int(face_width * 0.036, minimum=5, maximum=35)
-    if min(height, width) >= 96 and median_k >= 7:
-        half = cv2.resize(
-            image,
-            (max(1, width // 2), max(1, height // 2)),
-            interpolation=cv2.INTER_AREA,
-        )
-        half_k = _odd_int(median_k * 0.5, minimum=5, maximum=23)
-        bg_small = cv2.medianBlur(half, half_k)
-        local_bg = cv2.resize(bg_small, (width, height), interpolation=cv2.INTER_LINEAR)
-    else:
-        local_bg = cv2.medianBlur(image, min(median_k, (min(height, width) - 1) | 1))
-
-    bg_lab = rgb_to_lab(local_bg)
-    light, red, yellow = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
-    l_excess = light - bg_lab[:, :, 0]
-    bg_chroma = np.hypot(bg_lab[:, :, 1], bg_lab[:, :, 2])
-    cur_chroma = np.hypot(red, yellow)
-    chroma_diff = np.hypot(red - bg_lab[:, :, 1], yellow - bg_lab[:, :, 2])
-    lab_diff = np.hypot(l_excess, chroma_diff)
-
-    skin_l_med = float(np.median(light[core]))
-    skin_c_med = float(np.median(cur_chroma[core]))
-    gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
-    gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
-    grad_mag = np.hypot(gx, gy)
-
-    # White sequins have high L + low chroma vs surrounding skin; colorful decals have high chroma jump.
-    # Include pure-white core pixels inside large sequins where medianBlur fills in white as local_bg.
-    pure_white_core = (
-        (skin_mask > 20)
-        & (light > max(82.0, skin_l_med + 14.0))
-        & (cur_chroma < max(6.5, skin_c_med * 0.42))
-    )
-    bright_cand = (
-        (skin_mask > 20)
-        & (light > max(76.0, skin_l_med + 9.0))
-        & ((l_excess > 10.5) | ((bg_chroma - cur_chroma > max(5.0, skin_c_med * 0.35)) & (l_excess > 5.0)))
-    ) | pure_white_core
-    # Colorful non-skin decals must be crisp-edged and distinct from dark reddish skin blemishes.
-    vivid_cand = (
-        (skin_mask > 20)
-        & (chroma_diff > 34.0)
-        & (grad_mag > 8.0)
-        & (light >= bg_lab[:, :, 0] - 8.0)
-    )
-    candidates = bright_cand | vivid_cand
-    if not np.any(candidates):
-        return np.zeros((height, width), dtype=np.uint8)
-
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(candidates.astype(np.uint8), connectivity=8)
-    min_area = max(3, int(round((face_width * 0.0035) ** 2)))
-    max_area = max(48, int(round((face_width * 0.065) ** 2)))
-
-    out = np.zeros((height, width), dtype=np.uint8)
-    edge_kernel = np.ones((3, 3), dtype=np.uint8)
-    for label in range(1, count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        if not min_area <= area <= max_area:
-            continue
-        x0 = max(0, int(stats[label, cv2.CC_STAT_LEFT]) - 2)
-        y0 = max(0, int(stats[label, cv2.CC_STAT_TOP]) - 2)
-        x1 = min(width, x0 + int(stats[label, cv2.CC_STAT_WIDTH]) + 4)
-        y1 = min(height, y0 + int(stats[label, cv2.CC_STAT_HEIGHT]) + 4)
-        roi_comp = (labels[y0:y1, x0:x1] == label).astype(np.uint8)
-        roi_diff = lab_diff[y0:y1, x0:x1]
-        roi_grad = grad_mag[y0:y1, x0:x1]
-
-        ring = (cv2.dilate(roi_comp, edge_kernel) > 0) & (cv2.erode(roi_comp, edge_kernel) == 0)
-        if not np.any(ring):
-            continue
-        peak_diff = float(np.max(roi_diff[roi_comp > 0]))
-        p50_grad = float(np.median(roi_grad[ring]))
-        p85_grad = float(np.percentile(roi_grad[ring], 85))
-        # Physical stickers/sequins have crisp 360-degree borders (high median & p85 edge gradient),
-        # whereas smooth specular skin oil hotspots (e.g. nose tip) fall off gradually (p85 < 10).
-        if (p50_grad > 5.8 or (p50_grad > 4.6 and p85_grad > 11.0)) and (p85_grad / max(peak_diff, 1.0)) > 0.17:
-            # Solid-fill exterior contours so decal centers never become hollow skin targets.
-            contours, _ = cv2.findContours(roi_comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            filled = np.zeros_like(roi_comp)
-            cv2.drawContours(filled, contours, -1, 255, thickness=-1)
-            out[y0:y1, x0:x1] = np.maximum(out[y0:y1, x0:x1], filled)
-
-    if not np.any(out):
-        return out
-
-    # Tight 1px dilation + tight feather keeps adjacent fine under-eye wrinkles completely editable.
-    pad = max(1, min(2, round(face_width * 0.0014)))
-    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
-    tight = cv2.dilate(out, dilate_k)
-    feather = max(0.55, min(1.1, face_width * 0.0013))
-    return np.rint(np.clip(cv2.GaussianBlur(tight, (0, 0), feather), 0, 255)).astype(np.uint8)
-
-
-def _detect_eyeglass_masks(
-    lab: NDArray[np.float32],
-    landmarks: Landmarks,
-    skin_mask: Mask,
-    face_width: float,
-) -> tuple[Mask, FloatMap]:
-    """Detect dark eyeglass frames/temples inside the orbital band and compute cast-shadow zones."""
-    height, width = lab.shape[:2]
-    empty_mask = np.zeros((height, width), dtype=np.uint8)
-    empty_shadow = np.zeros((height, width), dtype=np.float32)
-    if len(landmarks) < max(FACE_OVAL) + 1:
-        return empty_mask, empty_shadow
-
-    right_eye = np.mean(landmarks[list(_RIGHT_EYE_INDICES)], axis=0)
-    left_eye = np.mean(landmarks[list(_LEFT_EYE_INDICES)], axis=0)
-    eye_dist = float(np.linalg.norm(left_eye - right_eye))
-    if eye_dist < 16.0:
-        return empty_mask, empty_shadow
-
-    right_axis, down_axis, _ = face_axes(landmarks)
-    eye_mid = (right_eye + left_eye) * 0.5
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
-    rel_x = xx - eye_mid[0]
-    rel_y = yy - eye_mid[1]
-    along = rel_x * right_axis[0] + rel_y * right_axis[1]
-    down = rel_x * down_axis[0] + rel_y * down_axis[1]
-
-    # Keep dark frame seeding strictly interior away from outer temple hair while letting hysteresis extend outward.
-    eye_roi = (
-        (np.abs(along) <= eye_dist * 1.25)
-        & (down >= -eye_dist * 0.48)
-        & (down <= eye_dist * 0.85)
-    )
-    seed_roi = (
-        (np.abs(along) <= eye_dist * 0.94)
-        & (down >= -eye_dist * 0.40)
-        & (down <= eye_dist * 0.72)
-    )
-    outer_border = skin_mask == 0
-    outer_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max(3, round(face_width * 0.035)) * 2 + 1,) * 2)
-    near_outer = cv2.dilate(outer_border.astype(np.uint8), outer_k) > 0
-    cheek_sample = (skin_mask > 160) & (down > eye_dist * 0.58)
-    if int(np.count_nonzero(cheek_sample)) < 24:
-        cheek_sample = skin_mask > 160
-    if int(np.count_nonzero(cheek_sample)) < 16:
-        return empty_mask, empty_shadow
-
-    light = lab[:, :, 0]
-    chroma = np.hypot(lab[:, :, 1], lab[:, :, 2])
-    cheek_ref_l = float(np.median(light[cheek_sample]))
-    cheek_ref_a = float(np.median(lab[:, :, 1][cheek_sample]))
-    cheek_ref_b = float(np.median(lab[:, :, 2][cheek_sample]))
-    cheek_ref_c = float(np.median(chroma[cheek_sample]))
-    gx = cv2.Sobel(light, cv2.CV_32F, 1, 0, ksize=3) * 0.25
-    gy = cv2.Sobel(light, cv2.CV_32F, 0, 1, ksize=3) * 0.25
-    grad_mag = np.hypot(gx, gy)
-    color_dist_cheek = np.hypot(lab[:, :, 1] - cheek_ref_a, lab[:, :, 2] - cheek_ref_b)
-
-    dark_cand = (
-        seed_roi
-        & (skin_mask > 20)
-        & (~near_outer)
-        & (
-            (
-                (light < min(31.0, cheek_ref_l * 0.46))
-                & ((cheek_ref_l - light) > max(14.0, min(25.0, cheek_ref_l * 0.38)))
-            )
-            | (
-                # Colored, gold-wire, or clear-acrylic crisp rims inside orbital zone
-                (grad_mag > 12.5)
-                & (
-                    (color_dist_cheek > 20.0)
-                    | ((light > cheek_ref_l + 18.0) & (grad_mag > 14.5))
-                )
-            )
-        )
-    )
-    if not np.any(dark_cand):
-        return empty_mask, empty_shadow
-
-    # Morphologically strip thick dark shadow/hair blobs attached to frames so only slender rims remain.
-    max_frame_r = max(2, round(face_width * 0.020))
-    blob_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (max_frame_r * 2 + 1, max_frame_r * 2 + 1))
-    fat_blobs = cv2.morphologyEx(dark_cand.astype(np.uint8) * 255, cv2.MORPH_OPEN, blob_k)
-    if np.any(fat_blobs):
-        fat_blobs = cv2.dilate(fat_blobs, np.ones((5, 5), dtype=np.uint8))
-        dark_cand = dark_cand & (fat_blobs == 0)
-    if not np.any(dark_cand):
-        return empty_mask, empty_shadow
-
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark_cand.astype(np.uint8), connectivity=8)
-    min_area = max(14, int(round((face_width * 0.020) ** 2)))
-    min_span = max(8.0, face_width * 0.095)
-    frame_core = np.zeros((height, width), dtype=np.uint8)
-    edge_kernel = np.ones((3, 3), dtype=np.uint8)
-
-    for label in range(1, count):
-        area = int(stats[label, cv2.CC_STAT_AREA])
-        bx = int(stats[label, cv2.CC_STAT_LEFT])
-        by = int(stats[label, cv2.CC_STAT_TOP])
-        w_box = int(stats[label, cv2.CC_STAT_WIDTH])
-        h_box = int(stats[label, cv2.CC_STAT_HEIGHT])
-        if area < min_area or max(w_box, h_box) < min_span:
-            continue
-        # Reject chunky non-frame blobs; eyeglasses form slender open rings rather than solid ovals.
-        if w_box * h_box > 0 and (area / float(w_box * h_box)) > 0.62:
-            continue
-        px0, py0 = max(0, bx - 1), max(0, by - 1)
-        px1, py1 = min(width, bx + w_box + 1), min(height, by + h_box + 1)
-        sub_comp = labels[py0:py1, px0:px1] == label
-        # True eyeglass frames wrap beneath the eye line (not just upper-temple hair streaks).
-        if float(np.max(down[py0:py1, px0:px1][sub_comp])) <= eye_dist * 0.12:
-            continue
-        ring = (cv2.dilate(sub_comp.astype(np.uint8), edge_kernel) > 0) & (~sub_comp)
-        p80_grad = float(np.percentile(grad_mag[py0:py1, px0:px1][ring], 80)) if np.any(ring) else 0.0
-        p25_l = float(np.percentile(light[py0:py1, px0:px1][sub_comp], 25))
-        if p80_grad >= 5.2 and (p25_l < 25.0 or (cheek_ref_l - p25_l) > 30.0):
-            frame_core[py0:py1, px0:px1][sub_comp] = 255
-
-    if not np.any(frame_core):
-        return empty_mask, empty_shadow
-
-    # Hysteresis growth captures glossy dark-gray frame arcs & nose pads while strictly rejecting
-    # soft under-eye/nose-bridge skin shadows that could create unsmoothed blotch islands inside the lens.
-    glossy_cand = (
-        eye_roi
-        & (skin_mask > 10)
-        & (
-            ((light < min(33.0, cheek_ref_l * 0.48)) & ((cheek_ref_l - light) > 23.0))
-            | (
-                (light < min(52.0, cheek_ref_l - 12.0))
-                & (chroma < min(8.5, cheek_ref_c * 0.36))
-                & ((grad_mag > 3.8) | (light < min(41.0, cheek_ref_l - 18.0)))
-            )
-        )
-    )
-    # Strip any diffuse lens-shadow patches thicker than a slender frame rim.
-    glossy_blob_r = max(4, round(face_width * 0.015))
-    glossy_blob_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (glossy_blob_r * 2 + 1, glossy_blob_r * 2 + 1))
-    glossy_fat = cv2.morphologyEx(glossy_cand.astype(np.uint8) * 255, cv2.MORPH_OPEN, glossy_blob_k)
-    if np.any(glossy_fat):
-        glossy_fat = cv2.dilate(glossy_fat, np.ones((3, 3), dtype=np.uint8))
-        glossy_cand = glossy_cand & (glossy_fat == 0)
-
-    close_r = max(2, round(face_width * 0.007))
-    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
-    glossy_closed = cv2.morphologyEx((glossy_cand | (frame_core > 0)).astype(np.uint8) * 255, cv2.MORPH_CLOSE, close_k)
-    full_cand = ((frame_core > 0) | ((glossy_closed > 0) & (light < min(52.0, cheek_ref_l - 10.0)))).astype(np.uint8)
-    ext_cnt, ext_lbls, _, _ = cv2.connectedComponentsWithStats(full_cand, connectivity=8)
-    extended_core = frame_core.copy()
-    frame_touch = cv2.dilate(frame_core, edge_kernel) > 0
-    for lb in range(1, ext_cnt):
-        comp = ext_lbls == lb
-        if np.any(comp & frame_touch):
-            extended_core[comp] = 255
-
-    pad = max(2, min(5, round(face_width * 0.0052)))
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (pad * 2 + 1, pad * 2 + 1))
-    dilated = cv2.dilate(extended_core, k)
-    rim = (dilated > 0) & (
-        (extended_core > 0)
-        | (light < min(41.0, cheek_ref_l * 0.56))
-        | ((light < min(53.0, cheek_ref_l - 10.0)) & (chroma < min(9.5, cheek_ref_c * 0.42)) & (grad_mag > 3.0))
-    )
-    frame_raw = rim.astype(np.uint8) * 255
-    frame_soft = np.rint(
-        np.clip(cv2.GaussianBlur(frame_raw, (0, 0), max(0.85, face_width * 0.0024)), 0, 255)
-    ).astype(np.uint8)
-
-    frame_float = frame_raw.astype(np.float32) / 255.0
-    dx = int(round(float(down_axis[0]) * face_width * 0.032))
-    dy = int(round(float(down_axis[1]) * face_width * 0.032))
-    shift_mat = np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]], dtype=np.float32)
-    shifted = cv2.warpAffine(frame_float, shift_mat, (width, height), borderValue=0.0)
-    shadow_zone = cv2.GaussianBlur(
-        np.maximum(frame_float * 0.45, shifted * 0.90),
-        (0, 0),
-        max(3.5, face_width * 0.045),
-    )
-    inner_lens = smoothstep(
-        (eye_dist * 0.62 - np.abs(down - eye_dist * 0.16)) / max(4.0, eye_dist * 0.36),
-        0.0,
-        1.0,
-    ) * smoothstep((eye_dist * 1.02 - np.abs(along)) / max(4.0, eye_dist * 0.36), 0.0, 1.0)
-    shadow_zone = np.clip(np.maximum(shadow_zone * 1.15, inner_lens * 0.72), 0.0, 0.92)
-    frame_halo = cv2.GaussianBlur(frame_raw, (0, 0), max(1.8, face_width * 0.0045)).astype(np.float32) / 255.0
-    shadow_zone *= 1.0 - np.clip(frame_halo * 1.15, 0.0, 1.0)
-    shadow_zone *= skin_mask.astype(np.float32) / 255.0
-    return frame_soft, shadow_zone
 
 
 def _connected_face_parsing_skin(
@@ -768,6 +586,21 @@ def _connected_face_parsing_skin(
         if face_parsing.ears is not None and face_parsing.ears.shape == (height, width)
         else np.zeros((height, width), dtype=np.float32)
     )
+    if (
+        face_parsing.eyebrows is not None
+        and face_parsing.lips is not None
+        and face_parsing.eyebrows.shape == (height, width)
+        and face_parsing.lips.shape == (height, width)
+    ):
+        # Boost delicate eyebrow tail sensitivity while tightening lip edges to avoid dark perioral rings.
+        brow_excl = np.maximum(face_parsing.eyebrows, smoothstep(face_parsing.eyebrows, 0.10, 0.42))
+        lip_excl_parsed = smoothstep(face_parsing.lips, 0.38, 0.72)
+        brows_lips_boost = np.maximum(brow_excl, lip_excl_parsed)
+    else:
+        brows_lips_boost = np.maximum(
+            face_parsing.lips_and_brows,
+            smoothstep(face_parsing.lips_and_brows, 0.10, 0.42),
+        )
     parsed_excl = np.clip(
         np.maximum.reduce(
             [
@@ -775,7 +608,7 @@ def _connected_face_parsing_skin(
                 face_parsing.hat,
                 face_parsing.earrings,
                 face_parsing.neck_jewelry,
-                face_parsing.lips_and_brows,
+                brows_lips_boost,
                 parsed_eyes,
                 face_parsing.clothing,
             ]
@@ -896,6 +729,20 @@ def build_accessory_guards(
             if face_parsing.eyes is not None and face_parsing.eyes.shape == (height, width)
             else empty_f
         )
+        if (
+            face_parsing.eyebrows is not None
+            and face_parsing.lips is not None
+            and face_parsing.eyebrows.shape == (height, width)
+            and face_parsing.lips.shape == (height, width)
+        ):
+            brow_excl = np.maximum(face_parsing.eyebrows, smoothstep(face_parsing.eyebrows, 0.10, 0.42))
+            lip_excl_parsed = smoothstep(face_parsing.lips, 0.38, 0.72)
+            brows_lips_boost = np.maximum(brow_excl, lip_excl_parsed)
+        else:
+            brows_lips_boost = np.maximum(
+                face_parsing.lips_and_brows,
+                smoothstep(face_parsing.lips_and_brows, 0.10, 0.42),
+            )
         parsed_excl = np.clip(
             np.maximum.reduce(
                 [
@@ -903,7 +750,7 @@ def build_accessory_guards(
                     face_parsing.hat,
                     face_parsing.earrings,
                     face_parsing.neck_jewelry,
-                    face_parsing.lips_and_brows,
+                    brows_lips_boost,
                     parsed_eyes,
                 ]
             ),

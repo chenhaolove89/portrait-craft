@@ -49,12 +49,12 @@ describe("Route A desktop foundation (3D LUT color match & AI Auto-Pilot)", () =
         inputPath="D:\\Photos\\portrait.arw"
       />,
     );
-    expect(html).toContain('aria-label="仿色算法模式"');
-    expect(html).toContain("3D 语义追色");
-    expect(html).toContain("经典统计仿色");
+    expect(html).toContain('aria-label="追色模式"');
+    expect(html).toContain("3D 智能追色");
+    expect(html).toContain("经典色彩匹配");
     expect(html).toContain("存入 LUT 库");
     expect(html).toContain("导出 .cube");
-    expect(html).toMatch(/aria-pressed="true"[^>]*>3D 语义追色/);
+    expect(html).toMatch(/aria-pressed="true"[^>]*>3D 智能追色/);
   });
 
   it("renders AI Auto-Pilot trigger in EditWorkbench when onRunAutoPilot is supplied", () => {

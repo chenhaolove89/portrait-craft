@@ -11,6 +11,16 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.heavy_perception import (
+    DemographicsPrediction,
+    DetectedFaceBox,
+    HumanParsingMaps,
+    SceneParsingMaps,
+    detect_faces_scrfd,
+    predict_face_demographics,
+    predict_human_parsing,
+    predict_scene_parsing,
+)
 from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import ModelSpec
 from portrait_craft.ai_runtime.pool import LoadedSession
@@ -19,6 +29,7 @@ from portrait_craft.ai_runtime.tiled import (
     select_adaptive_tile_size,
 )
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
+from portrait_craft.retouch.tonal_math import smoothstep
 
 FloatMap = NDArray[np.float32]
 
@@ -196,6 +207,21 @@ def _build_face_parsing_maps(
         canonical_probs[10] + canonical_probs[11] + canonical_probs[12], 0.0, 1.0,
     ).astype(np.float32)
     lips_only = np.clip(canonical_probs[11] + canonical_probs[12], 0.0, 1.0).astype(np.float32)
+    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter") and float(lips_only.max()) > 0.15:
+        # Snap 512px upsampled lip probability tightly onto true physical vermilion edges so
+        # soft lip blur never leaks outward onto perioral skin and creates a dark ring around lips.
+        rg_guide = np.clip(
+            (crop_rgb[:, :, 0].astype(np.float32) - crop_rgb[:, :, 1].astype(np.float32) * 0.72 + 80.0) / 260.0,
+            0.0,
+            1.0,
+        ).astype(np.float32)
+        lip_r = max(2, min(8, round(min(h, w) / 96)))
+        lips_only = np.clip(
+            cv2.ximgproc.guidedFilter(rg_guide, lips_only, lip_r, 8e-4),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+        mouth_lips = np.clip(np.maximum(lips_only, canonical_probs[10]), 0.0, 1.0).astype(np.float32)
     hair = np.clip(canonical_probs[13], 0.0, 1.0).astype(np.float32)
     hat = np.clip(canonical_probs[14], 0.0, 1.0).astype(np.float32)
     earrings = np.clip(canonical_probs[15], 0.0, 1.0).astype(np.float32)
@@ -389,15 +415,18 @@ def _normalize_depth(raw_depth: NDArray[np.float32], target_hw: tuple[int, int])
 
 
 def _edge_refine_matte(image: RGBImage, matte: FloatMap) -> FloatMap:
-    """Light edge-guided refinement preserving fine transparent hair strands."""
+    """Edge-guided matte snapping that preserves hair strands while stripping outer shoulder halos."""
+    clipped = np.clip(matte.astype(np.float32), 0.0, 1.0)
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
         guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        r = max(1, min(4, round(min(image.shape[:2]) / 480)))
-        refined = cv2.ximgproc.guidedFilter(guide, matte, r, 1e-4)
-        # Keep confident core and soft hair halos intact, suppress faint background noise.
-        blended = 0.72 * matte + 0.28 * np.clip(refined, 0.0, 1.0)
-        return np.ascontiguousarray(np.clip(blended, 0.0, 1.0), dtype=np.float32)
-    return np.ascontiguousarray(np.clip(matte, 0.0, 1.0), dtype=np.float32)
+        r = max(2, min(16, round(min(image.shape[:2]) / 220)))
+        refined = cv2.ximgproc.guidedFilter(guide, clipped, r, 5e-4)
+        # Blend edge-snapped matte and gently suppress faint outer background mist (< 0.08) that
+        # causes bright halos around shoulders and arms when grading background vs subject.
+        blended = 0.42 * clipped + 0.58 * np.clip(refined, 0.0, 1.0)
+        snapped = smoothstep(blended, 0.08, 0.92)
+        return np.ascontiguousarray(np.clip(snapped, 0.0, 1.0), dtype=np.float32)
+    return np.ascontiguousarray(np.clip(smoothstep(clipped, 0.08, 0.92), 0.0, 1.0), dtype=np.float32)
 
 
 class HeavyAIVisionSuite:
@@ -445,7 +474,21 @@ class HeavyAIVisionSuite:
             std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
             tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
             outputs = loaded.session.run(None, {input_meta.name: tensor})
-            raw = np.asarray(outputs[-1], dtype=np.float32).squeeze()
+            # Multi-scale BiRefNet exports may emit auxiliary coarse maps alongside the final high-res head.
+            # Pick the last output that attains the maximum 2D spatial resolution.
+            best_area = -1
+            chosen = None
+            for out_arr in outputs:
+                cand = np.asarray(out_arr, dtype=np.float32).squeeze()
+                if cand.ndim == 3:
+                    cand = cand[-1]
+                if cand.ndim != 2:
+                    continue
+                area = int(cand.shape[0]) * int(cand.shape[1])
+                if area >= best_area:
+                    best_area = area
+                    chosen = cand
+            raw = chosen if chosen is not None else np.asarray(outputs[-1], dtype=np.float32).squeeze()
             if raw.ndim == 3:
                 raw = raw[-1]
             if float(raw.min()) < 0.0 or float(raw.max()) > 1.0:
@@ -971,6 +1014,62 @@ class HeavyAIVisionSuite:
         self.manager.map_cache.put(sha, "face_restore", res.model_id, {"face_u8": face_u8}, variant)
         return face_u8, res.model_id
 
+    def predict_human_parsing(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> HumanParsingMaps | None:
+        return predict_human_parsing(
+            self.manager,
+            self._providers(),
+            image,
+            source_sha256=source_sha256,
+        )
+
+    def detect_faces(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+        score_thresh: float = 0.38,
+        nms_thresh: float = 0.40,
+    ) -> list[DetectedFaceBox] | None:
+        return detect_faces_scrfd(
+            self.manager,
+            self._providers(),
+            image,
+            source_sha256=source_sha256,
+            score_thresh=score_thresh,
+            nms_thresh=nms_thresh,
+        )
+
+    def predict_face_demographics(
+        self,
+        face_crop_rgb: RGBImage,
+        *,
+        crop_sha256: str | None = None,
+    ) -> DemographicsPrediction | None:
+        return predict_face_demographics(
+            self.manager,
+            self._providers(),
+            face_crop_rgb,
+            crop_sha256=crop_sha256,
+        )
+
+    def predict_scene_parsing(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> SceneParsingMaps | None:
+        return predict_scene_parsing(
+            self.manager,
+            self._providers(),
+            image,
+            source_sha256=source_sha256,
+        )
+
     def precompute_image_assets(
         self,
         image: RGBImage,
@@ -978,7 +1077,7 @@ class HeavyAIVisionSuite:
         *,
         source_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Synchronously (or via asyncio.to_thread) warm matte, depth, and face parsing caches."""
+        """Synchronously (or via asyncio.to_thread) warm matte, depth, human/scene & face parsing caches."""
         sha = source_sha256 or compute_array_sha256(image)
         computed: dict[str, Any] = {"source_sha256": sha}
         matte_res = self.predict_matte(image, source_sha256=sha)
@@ -987,6 +1086,12 @@ class HeavyAIVisionSuite:
         depth_res = self.predict_depth(image, source_sha256=sha)
         if depth_res is not None:
             computed["depth_model"] = depth_res[1]
+        human_res = self.predict_human_parsing(image, source_sha256=sha)
+        if human_res is not None:
+            computed["human_parsing_model"] = human_res.model_id
+        scene_res = self.predict_scene_parsing(image, source_sha256=sha)
+        if scene_res is not None:
+            computed["scene_parsing_model"] = scene_res.model_id
         parsed_count = 0
         for face in faces:
             x0, y0, x1, y1 = self.face_parsing_crop_bounds(face, image.shape)

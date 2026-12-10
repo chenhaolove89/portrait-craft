@@ -1,17 +1,12 @@
 name: Build Android Mobile APK
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "apps/mobile/**"
-      - ".github/workflows/mobile-apk.yml"
   workflow_dispatch:
     inputs:
       build_note:
-        description: "Optional note for manual Android APK build"
+        description: "Optional note for on-demand Android APK build"
         required: false
-        default: "Manual signed Android arm64-v8a APK build"
+        default: "On-demand signed Android arm64-v8a APK build"
       release_tag:
         description: "Optional existing GitHub Release tag (e.g. v0.1.0) to attach the signed APK & stable latest alias"
         required: false
@@ -108,7 +103,7 @@ jobs:
           if [ ! -d src-tauri/gen/android ]; then
             npx tauri android init --ci --skip-targets-install
           fi
-          npx tauri icon src-tauri/icons/128x128@2x.png || true
+          npx tauri icon src-tauri/icons/icon.png || true
           node scripts/prepare_android_project.mjs
 
       - name: Build ARM64 Release APK
@@ -189,6 +184,7 @@ jobs:
         with:
           name: portrait-craft-android-apk
           path: release-android/*
+          retention-days: 14
           if-no-files-found: error
 
   publish-apk-to-release:

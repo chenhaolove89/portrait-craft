@@ -16,6 +16,7 @@ import useTetherDeliverySource from "./useTetherAndDeliveryJobs.ts?raw";
 import useShortcutsSource from "./useWorkbenchShortcuts.ts?raw";
 import { AIModelCenterDialog } from "../components/AIModelCenterDialog";
 import { EditWorkbench } from "../components/EditWorkbench";
+import { OpticalSlider } from "../components/OpticalSlider";
 import { updateAccelerationConfig } from "./client";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import {
@@ -60,6 +61,10 @@ function makeAcceleration(downloadMirror?: "auto" | "official" | "hf_mirror"): A
     recommended_models: {
       matte: "birefnet-portrait-fp16",
       face_parsing: "segformer-b5-face-parsing-fp16",
+      human_parsing: "sapiens-seg-03b-fp16",
+      face_detector: "scrfd-10g-kps",
+      demographics: "vit-age-gender-base",
+      scene_parsing: "segformer-b5-ade20k-fp16",
       depth: "depth-anything-v2-base-fp16",
       inpaint: "lama-inpaint-large",
       relight: "moge-2-vits-normal",
@@ -110,6 +115,10 @@ function makeAcceleration(downloadMirror?: "auto" | "official" | "hf_mirror"): A
     slots: {
       matte: { slot: "matte", target_model_id: "birefnet-portrait-fp16", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-mediapipe-opencv" },
       face_parsing: { slot: "face_parsing", target_model_id: "segformer-b5-face-parsing-fp16", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-mediapipe-opencv" },
+      human_parsing: { slot: "human_parsing", target_model_id: "sapiens-seg-03b-fp16", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-mediapipe-multiclass" },
+      face_detector: { slot: "face_detector", target_model_id: "scrfd-10g-kps", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-mediapipe-facemesh" },
+      demographics: { slot: "demographics", target_model_id: "vit-age-gender-base", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-geometric-demographics" },
+      scene_parsing: { slot: "scene_parsing", target_model_id: "segformer-b5-ade20k-fp16", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v4-depth-color-sky" },
       depth: { slot: "depth", target_model_id: "depth-anything-v2-base-fp16", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-mediapipe-opencv" },
       inpaint: { slot: "inpaint", target_model_id: "lama-inpaint-large", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v3-mediapipe-opencv" },
       relight: { slot: "relight", target_model_id: "moge-2-vits-normal", override_model_id: null, active_model_id: null, active_model_name: null, installed: false, loaded_in_vram: false, fallback_engine: "v4-depth-physics-relight" },
@@ -229,6 +238,95 @@ describe("Phase 2 frontend architecture guardrails", () => {
     expect(childWorkbenchHtml).toContain(`max="${CHILD_SAFE_MAX_BY_FIELD.skin_smoothing}"`);
     expect(childWorkbenchHtml).toContain(`max="${CHILD_SAFE_MAX_BY_FIELD.skin_whitening}"`);
     expect(childWorkbenchHtml).toContain(`max="${CHILD_SAFE_MAX_BY_FIELD.fine_wrinkle_removal}"`);
+    expect(childWorkbenchHtml).toContain("护童 ≤25");
+
+    // All 7 regular portrait presets must keep child_safe=false and full 0–100 slider range (max="1").
+    const regularNames = [
+      "cool_glow_portrait",
+      "vivid_portrait",
+      "natural_portrait",
+      "natural_family",
+      "backlit_warm",
+      "studio_portrait",
+      "commercial_portrait",
+    ];
+    for (const presetName of regularNames) {
+      const preset = FALLBACK_PRESETS.find((p) => p.name === presetName);
+      expect(preset, `FALLBACK_PRESETS must include ${presetName}`).toBeDefined();
+      expect(preset!.child_safe, `${presetName} must not lock sliders with child_safe`).toBe(false);
+    }
+    const coolPreset = FALLBACK_PRESETS.find((p) => p.name === "cool_glow_portrait")!;
+    const coolRecipe = fromPreset(coolPreset);
+    const coolHtml = renderToStaticMarkup(
+      <EditWorkbench
+        recipe={coolRecipe}
+        presetDefaults={coolRecipe}
+        presets={FALLBACK_PRESETS}
+        onSelectPreset={vi.fn()}
+        onChange={vi.fn()}
+        onReset={vi.fn()}
+        historyEntries={[]}
+        historyIndex={0}
+        onHistorySelect={vi.fn()}
+        presetLibraryControls={null}
+        colorMatchControls={null}
+        faceRegions={[]}
+        bodyFaceIndices={[]}
+        bodyToneAvailable={true}
+        selectedFace={null}
+        geometryAvailable={!coolPreset.child_safe}
+        onSelectFace={vi.fn()}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          showMask: true,
+          brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+        }}
+        onLocalEditorState={vi.fn()}
+        onLocalSettings={vi.fn()}
+        manualRepair={{
+          state: {
+            tool: null,
+            brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
+            cloneSource: null,
+            showMask: true,
+            healEngine: "auto",
+          },
+          onState: vi.fn(),
+          onUndo: vi.fn(),
+          onClear: vi.fn(),
+        }}
+        previewReady={true}
+        clothingCoverage={null}
+        clothingMaskAvailable={false}
+        showClothingMask={false}
+        onShowClothingMask={vi.fn()}
+        syncAvailableCount={0}
+        onOpenSync={vi.fn()}
+        onGoDelivery={vi.fn()}
+      />,
+    );
+    expect(coolHtml).toMatch(/aria-label="皮肤美白"[^>]*max="1"/);
+    expect(coolHtml).toMatch(/aria-label="水润磨皮"[^>]*max="1"/);
+    expect(coolHtml).toMatch(/aria-label="祛眼周细纹"[^>]*max="1"/);
+    expect(coolHtml).not.toContain("护童 ≤25");
+
+    // Precision fractional percentage sliders must preserve decimal resolution instead of rounding to integers.
+    const fineSliderHtml = renderToStaticMarkup(
+      <OpticalSlider
+        label="拆分半径"
+        min={0.002}
+        max={0.025}
+        step={0.0005}
+        scale={100}
+        suffix="%"
+        defaultValue={0.008}
+        value={0.008}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(fineSliderHtml).toContain(">0.80%</output>");
+    expect(fineSliderHtml).toContain('aria-valuetext="0.80%"');
   });
 
   it("renders AI Model Center mirror selector UI and sends download_mirror via updateAccelerationConfig", async () => {

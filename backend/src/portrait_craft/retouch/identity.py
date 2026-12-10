@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,12 +96,13 @@ class OptionalOnnxArcFaceEmbedder:
         self._session: Any | None = None
         self._input_name: str | None = None
         self._load_attempted = False
+        self._lock = threading.Lock()
 
     @property
     def name(self) -> str:
         return f"onnx-arcface({self.model_path.name})" if self.model_path else "onnx-arcface(disabled)"
 
-    def _ensure_session(self) -> bool:
+    def _ensure_session_locked(self) -> bool:
         if self._session is not None:
             return True
         if self._load_attempted or self.model_path is None or not self.model_path.is_file():
@@ -109,7 +111,17 @@ class OptionalOnnxArcFaceEmbedder:
         try:
             import onnxruntime as ort
 
-            sess = ort.InferenceSession(str(self.model_path), providers=self._providers)
+            opts = ort.SessionOptions()
+            if "DmlExecutionProvider" in self._providers:
+                opts.enable_mem_pattern = False
+                exec_mode = getattr(ort, "ExecutionMode", None)
+                if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
+                    opts.execution_mode = exec_mode.ORT_SEQUENTIAL
+            sess = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=opts,
+                providers=self._providers,
+            )
             self._input_name = sess.get_inputs()[0].name
             self._session = sess
             return True
@@ -117,21 +129,26 @@ class OptionalOnnxArcFaceEmbedder:
             self._session = None
             return False
 
+    def _ensure_session(self) -> bool:
+        with self._lock:
+            return self._ensure_session_locked()
+
     def embed(self, image: RGBImage, face: AnalyzedFace) -> NDArray[np.float32] | None:
-        if not self._ensure_session() or self._session is None or self._input_name is None:
-            return None
         aligned = align_face_112(image, face)
         if aligned is None:
             return None
         blob = (aligned.astype(np.float32) - 127.5) / 128.0
         nchw = np.transpose(blob, (2, 0, 1))[None, ...].astype(np.float32)
-        try:
-            outputs = self._session.run(None, {self._input_name: nchw})
-            vec = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
-            norm = _l2_normalize(vec)
-            return norm if float(np.linalg.norm(norm)) > 0.5 else None
-        except Exception:
-            return None
+        with self._lock:
+            if not self._ensure_session_locked() or self._session is None or self._input_name is None:
+                return None
+            try:
+                outputs = self._session.run(None, {self._input_name: nchw})
+            except Exception:
+                return None
+        vec = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
+        norm = _l2_normalize(vec)
+        return norm if float(np.linalg.norm(norm)) > 0.5 else None
 
 
 @dataclass(slots=True)

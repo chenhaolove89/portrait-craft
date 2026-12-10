@@ -1159,6 +1159,10 @@ export type TierMode = "auto" | HardwareTier;
 export type CapabilitySlot =
   | "matte"
   | "face_parsing"
+  | "human_parsing"
+  | "face_detector"
+  | "demographics"
+  | "scene_parsing"
   | "depth"
   | "inpaint"
   | "relight"

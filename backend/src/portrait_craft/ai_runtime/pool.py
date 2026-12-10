@@ -60,6 +60,8 @@ class LoadedSession:
     loaded_at: float
     last_used_at: float
     use_count: int = 0
+    pin_count: int = 0
+    pending_close: bool = False
 
 
 class PoolStats(BaseModel):
@@ -93,10 +95,15 @@ def default_onnx_session_factory(model_path: Path, providers: Sequence[str]) -> 
     if "CPUExecutionProvider" in available and "CPUExecutionProvider" not in selected:
         selected.append("CPUExecutionProvider")
     cpu_only = not selected or selected[0] == "CPUExecutionProvider"
+    uses_dml = "DmlExecutionProvider" in selected
     opts = ort.SessionOptions()
-    # Avoid permanent multi-GB BFC CPU arena hoarding across heavy models on CPU-only hosts.
-    opts.enable_mem_pattern = not cpu_only
+    # DirectML requires disabling mem_pattern and running sequentially; CPU-only also avoids BFC hoarding.
+    opts.enable_mem_pattern = not (cpu_only or uses_dml)
     opts.enable_cpu_mem_arena = not cpu_only
+    if uses_dml:
+        exec_mode = getattr(ort, "ExecutionMode", None)
+        if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
+            opts.execution_mode = exec_mode.ORT_SEQUENTIAL
     # Prevent verbose stdout noise in FastAPI/desktop runtime.
     opts.log_severity_level = 3
     configured_providers: list[Any] = []
@@ -174,11 +181,28 @@ class ModelPool:
         self._session_factory = session_factory or default_onnx_session_factory
         self._clock = clock or time.monotonic
         self._lock = threading.RLock()
+        self._dml_lock = threading.RLock()
         self._sessions: OrderedDict[str, LoadedSession] = OrderedDict()
         self._oom_events = 0
         self._evictions = 0
         self._last_fallback_reason: str | None = None
         self._model_locks: dict[str, threading.Lock] = {}
+
+    def _pin_session(self, loaded: LoadedSession) -> None:
+        with self._lock:
+            loaded.pin_count += 1
+
+    def _unpin_session(self, loaded: LoadedSession) -> None:
+        should_close = False
+        with self._lock:
+            loaded.pin_count = max(0, loaded.pin_count - 1)
+            loaded.last_used_at = self._clock()
+            if loaded.pin_count == 0 and loaded.pending_close:
+                loaded.pending_close = False
+                should_close = True
+        if should_close:
+            _close_session(loaded)
+            gc.collect()
 
     def _lock_for(self, model_id: str) -> threading.Lock:
         with self._lock:
@@ -215,12 +239,14 @@ class ModelPool:
             return max(0, self.vram_budget_mb - used)
 
     def _evict_oldest_locked(self) -> bool:
-        if not self._sessions:
-            return False
-        _, evicted = self._sessions.popitem(last=False)
-        _close_session(evicted)
-        self._evictions += 1
-        return True
+        for model_id, item in list(self._sessions.items()):
+            if item.pin_count > 0:
+                continue
+            evicted = self._sessions.pop(model_id)
+            _close_session(evicted)
+            self._evictions += 1
+            return True
+        return False
 
     def _enforce_budget_locked(self, *, required_mb: int, reserve_slot: bool = False) -> None:
         target_slots = self.max_loaded_models - (1 if reserve_slot else 0)
@@ -234,7 +260,9 @@ class ModelPool:
                 > self.vram_budget_mb
             )
         ):
-            evicted_any = self._evict_oldest_locked() or evicted_any
+            if not self._evict_oldest_locked():
+                break
+            evicted_any = True
         if evicted_any:
             gc.collect()
 
@@ -248,7 +276,7 @@ class ModelPool:
             stale = [
                 model_id
                 for model_id, item in self._sessions.items()
-                if now - item.last_used_at >= self.idle_unload_seconds
+                if item.pin_count == 0 and now - item.last_used_at >= self.idle_unload_seconds
             ]
             for model_id in stale:
                 item = self._sessions.pop(model_id)
@@ -264,19 +292,28 @@ class ModelPool:
             item = self._sessions.pop(model_id, None)
             if item is None:
                 return False
-            _close_session(item)
             self._evictions += 1
+            if item.pin_count > 0:
+                item.pending_close = True
+                return True
+            _close_session(item)
             gc.collect()
             return True
 
     def unload_all(self) -> int:
         with self._lock:
             count = len(self._sessions)
+            closed_any = False
             for item in self._sessions.values():
-                _close_session(item)
+                if item.pin_count > 0:
+                    item.pending_close = True
+                else:
+                    _close_session(item)
+                    closed_any = True
             self._sessions.clear()
             if count:
                 self._evictions += count
+            if closed_any:
                 gc.collect()
             return count
 
@@ -381,18 +418,24 @@ class ModelPool:
 
             for attempt_providers in provider_attempts:
                 force_cpu = list(attempt_providers) == ["CPUExecutionProvider"]
+                needs_dml_lock = "DmlExecutionProvider" in attempt_providers
                 for tile in dedup_tiles:
                     try:
-                        with model_lock:
+                        with contextlib.ExitStack() as stack:
+                            if needs_dml_lock:
+                                stack.enter_context(self._dml_lock)
+                            stack.enter_context(model_lock)
                             loaded = self.acquire(
                                 spec,
                                 model_path,
                                 providers=attempt_providers,
                                 force_provider="CPUExecutionProvider" if force_cpu else None,
                             )
-                            value = runner(loaded, tile)
-                            with self._lock:
-                                loaded.last_used_at = self._clock()
+                            self._pin_session(loaded)
+                            try:
+                                value = runner(loaded, tile)
+                            finally:
+                                self._unpin_session(loaded)
                             return PoolExecutionResult(
                                 value=value,
                                 model_id=spec.id,

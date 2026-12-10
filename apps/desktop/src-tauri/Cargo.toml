@@ -1,6 +1,6 @@
 [package]
 name = "portrait-craft-desktop"
-version = "0.2.1"
+version = "0.2.2"
 description = "Non-destructive AI-assisted portrait retouching studio desktop shell"
 authors = ["Portrait Craft Contributors"]
 license = "Apache-2.0"

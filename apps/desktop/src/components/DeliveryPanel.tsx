@@ -73,7 +73,7 @@ export function DeliveryPanel({
             checked={sessionToneConsistency}
             onChange={(event) => onSessionToneConsistency(event.target.checked)}
           />
-          同场次人物肤色一致（跨图自动聚类对齐 L* / ITA°）
+          同场次人物肤色统一（跨照片自动对齐同一人物肤色）
         </label>
       )}
       {onSessionExposureWbSync && (

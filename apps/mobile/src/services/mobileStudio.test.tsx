@@ -121,7 +121,16 @@ describe("Portrait Craft Mobile pairing & home rig client", () => {
     expect(payload.adjustments.vignette_amount).toBe(-18);
     expect((payload.adjustments.backdrop as { edge_extend: number }).edge_extend).toBe(0.4);
 
-    // Enabling face/body reshape or high smoothing on a child_safe preset auto-upgrades to studio_portrait.
+    // Regular presets (e.g. cool_glow_portrait) stay on their own look even with whitening > 0.25.
+    const coolPayload = buildBackendEditPayload(
+      recipe,
+      { ...strengths, skin_whitening: 0.65 },
+      { backendPreset: "cool_glow_portrait" },
+    );
+    expect(coolPayload.preset).toBe("cool_glow_portrait");
+    expect(coolPayload.strength_overrides.skin_whitening).toBe(0.65);
+
+    // Enabling face/body reshape or high smoothing on the dedicated child_safe preset auto-upgrades to studio_portrait.
     const reshape = createDefaultReshapeStrengths();
     reshape.jaw_slim = 0.28;
     reshape.waist_slim = 0.22;
@@ -133,7 +142,7 @@ describe("Portrait Craft Mobile pairing & home rig client", () => {
       { kind: "heal", size: 0.03, feather: 0.5, flow: 0.85, points: [[0.5, 0.4]], engine: "auto" },
     ];
     const upgraded = buildBackendEditPayload(recipe, { ...strengths, skin_smoothing: 0.5 }, {
-      backendPreset: "natural_family",
+      backendPreset: "child_safe",
       reshape,
       sceneAi,
       perFaceOverrides: { 0: { skin_whitening: 0.4, backdrop_edge_extend: 0.5 } },

@@ -99,19 +99,19 @@ describe("Route H — couture makeup, dark-suit lint removal, and M-hairline mic
       />,
     );
 
-    expect(html).toContain("手调彩妆与立体修容");
-    expect(html).toContain("高定妆容 · 护瞳");
-    expect(html).toContain("断眉 / 淡眉尾浓密补缺");
-    expect(html).toContain("虹膜立体增透");
-    expect(html).toContain("克制美瞳着色");
-    expect(html).toContain("水光肌立体高光");
+    expect(html).toContain("妆容调整");
+    expect(html).toContain("口红 · 腮红 · 修容 · 美瞳");
+    expect(html).toContain("浓眉补缺");
+    expect(html).toContain("眼神通透");
+    expect(html).toContain("美瞳");
+    expect(html).toContain("水光肌");
     expect(html).toContain("美瞳色系");
     expect(html).toContain("原生清透");
     expect(html).toContain("琥珀暖棕");
     expect(html).toContain("冷灰褐");
     expect(html).toContain("柔雾黑茶");
-    expect(html).toContain("M字额发际线微绒补缺");
-    expect(html).toContain("服饰精修与去毛屑");
-    expect(html).toContain("西装/礼服去头屑粘毛");
+    expect(html).toContain("发际线补发");
+    expect(html).toContain("服饰美化");
+    expect(html).toContain("衣物去毛屑");
   });
 });

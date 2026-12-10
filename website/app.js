@@ -479,20 +479,20 @@
   const NEW_PRESET_ISSUE_BASE = `https://github.com/${GITHUB_REPO}/issues/new`;
 
   const PARAM_LABELS = {
-    skin_smoothing: '保真磨皮',
-    skin_whitening: 'ITA° 美白',
-    skin_tone_unify: '肤色均化',
-    preserve_texture: '毛孔保留',
-    blemish_removal: '瑕疵祛痘',
-    under_eye_cleanup: '黑眼圈提亮',
-    eye_bag_removal: '眼袋修饰',
-    nasolabial_fold: '法令纹柔化',
-    fine_wrinkle_removal: '细纹淡化',
-    shine_removal: '油光抑制',
-    dodge_burn: '中性灰光影',
-    warmth_shift: '暖调偏移',
-    jaw_slim: '自然颌线',
-    body_skin_tone: '全身肤色同步',
+    skin_smoothing: '水润磨皮',
+    skin_whitening: '皮肤美白',
+    skin_tone_unify: '肤色统一',
+    preserve_texture: '肤质保留',
+    blemish_removal: '祛痘祛印',
+    under_eye_cleanup: '泪沟提亮',
+    eye_bag_removal: '祛黑眼圈眼袋',
+    nasolabial_fold: '祛法令纹',
+    fine_wrinkle_removal: '祛眼周细纹',
+    shine_removal: '祛油光',
+    dodge_burn: '五官立体',
+    warmth_shift: '肤色冷暖',
+    jaw_slim: '收下颌',
+    body_skin_tone: '全身肤色统一',
   };
 
   const OFFICIAL_PRESETS = [
@@ -502,7 +502,7 @@
       category: '商业精修',
       source: 'official',
       author: 'Portrait Craft',
-      description: 'ITA° 自适应美白、酒窝保护分级祛纹、自然颌线微调与 80%+ 毛孔质感保留，适合商业棚拍与精修交付。',
+      description: '商业级中性灰磨皮、全身肤色统一与自然颌线微调，完整保留真实毛孔质感，适合棚拍与商业客片交付。',
       preset: 'commercial_portrait',
       strengths: {
         skin_smoothing: 0.36,
@@ -526,7 +526,7 @@
       category: '商业精修',
       source: 'official',
       author: 'Portrait Craft',
-      description: '克制的成人棚拍精修，重点平衡面部高光与分级皱纹修饰，保持高级杂志质感。',
+      description: '克制的商业棚拍精修，重点柔化眼周与面部细纹、控油提亮，呈现自然高级的杂志人像质感。',
       preset: 'studio_portrait',
       strengths: {
         skin_smoothing: 0.14,
@@ -550,7 +550,7 @@
       category: '影棚氛围',
       source: 'official',
       author: 'Portrait Craft',
-      description: '高通透冷白肌调与干净背景反差，适合室内冷调棚拍、证件照及高端形象照。',
+      description: '清透冷白肤调配干净背景层次，适合室内冷调写真、证件照及高端职业形象照。',
       preset: 'cool_glow_portrait',
       strengths: {
         skin_smoothing: 0.28,
@@ -572,7 +572,7 @@
       category: '原生自然',
       source: 'official',
       author: 'Portrait Craft',
-      description: '极致保留真实皮肤肌理与原生骨骼结构，仅清除临时瑕疵与轻微油光，适合纪实与日常人像。',
+      description: '保留原生皮肤肌理与立体骨相，仅轻度祛痘祛油光，适合纪实人像与日常清透客片。',
       preset: 'natural_portrait',
       strengths: {
         skin_smoothing: 0.2,
@@ -592,7 +592,7 @@
       category: '影棚氛围',
       source: 'official',
       author: 'Portrait Craft',
-      description: '针对户外逆光与黄金时刻优化，柔和拉回面部暗部并赋予温润通透的肤色光泽。',
+      description: '专为外景逆光与落日时分调校，柔和压回高光并提亮面部暗影，赋予肤色温润通透光泽。',
       preset: 'backlit_warm',
       strengths: {
         skin_smoothing: 0.26,
@@ -613,7 +613,7 @@
       category: '儿童安全',
       source: 'official',
       author: 'Portrait Craft',
-      description: '内置儿童安全约束：自动禁用液化与面部形变，严控磨皮上限，完整守护自然雀斑与童真神态。',
+      description: '儿童专属柔护方案：自动锁定美型液化并严控磨皮美白上限，守护真实雀斑与童真神态。',
       preset: 'child_safe',
       strengths: {
         skin_smoothing: 0.18,

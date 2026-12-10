@@ -268,13 +268,16 @@ def sculpt_skin_bands(
         local_valley = valley_w * ridge_gate
         local_zone = zone_w * ridge_gate
 
+    # Strong bipolar aegyo-sal guard (> 0.55) preserves both the bright cushion AND its paired shadow line.
+    aegyo_shadow_guard = 1.0 - 0.90 * smoothstep(aegyo_prot, 0.52, 0.82)
+
     # Suppress high-frequency dark lines ONLY along linear creases / anatomical wrinkle zones.
     ridge_suppress = np.clip(ridge_map * 0.95 + local_zone * 0.85, 0.0, 1.0)
     erase_w = np.clip(
         np.maximum(s_wrinkle * ridge_suppress, local_zone * (0.62 + 0.38 * ridge_map)),
         0.0,
         0.97,
-    ) * (1.0 - 0.97 * anat_prot) * (1.0 - 0.88 * dimple_prot)
+    ) * (1.0 - 0.97 * anat_prot) * (1.0 - 0.88 * dimple_prot) * aegyo_shadow_guard
 
     # --- Band H: Preserve fine micro-pores cleanly (no reverse noise amplification > 100%) ---
     clean_non_ridge = core & (ridge_map < 0.20)
@@ -319,12 +322,12 @@ def sculpt_skin_bands(
     fine_texture_room = 0.68 + 0.32 * np.clip(ridge_map * 1.35 + zone_w * 0.85, 0.0, 1.0)
     eff_mid_fine = s_mid * fine_texture_room
     att_fine_neg = np.clip(
-        (0.56 * eff_mid_fine + 0.80 * local_valley + 0.56 * erase_w) * damp_protect,
+        (0.56 * eff_mid_fine + 0.80 * local_valley + 0.56 * erase_w) * damp_protect * aegyo_shadow_guard,
         0.0,
         0.92,
     )
     att_fine_pos = np.clip(
-        (0.40 * eff_mid_fine + 0.36 * local_valley) * (1.0 - 0.65 * aegyo_prot) * damp_protect,
+        (0.40 * eff_mid_fine + 0.36 * local_valley) * (1.0 - 0.82 * aegyo_prot) * damp_protect,
         0.0,
         0.70,
     )
@@ -342,11 +345,13 @@ def sculpt_skin_bands(
     # --- Band M_struct: Preserve 3D cheek/jaw/nose shading; target only narrow folds & subtle mottle ---
     contour_guard = 1.0 - smoothstep(np.abs(m_struct_l), 4.2, 10.5) * (1.0 - np.clip(valley_w * 1.05, 0.0, 1.0))
     att_struct_neg = np.clip(
-        (0.50 * s_mid * contour_guard + 0.78 * valley_w + 0.42 * s_wrinkle * ridge_map) * damp_protect,
+        (0.50 * s_mid * contour_guard + 0.78 * valley_w + 0.42 * s_wrinkle * ridge_map)
+        * damp_protect
+        * aegyo_shadow_guard,
         0.0,
         0.84,
     )
-    att_struct_pos = np.clip(0.40 * s_mid * contour_guard * damp_protect, 0.0, 0.46) * (1.0 - 0.75 * aegyo_prot)
+    att_struct_pos = np.clip(0.40 * s_mid * contour_guard * damp_protect, 0.0, 0.46) * (1.0 - 0.85 * aegyo_prot)
     new_m_struct_l = np.where(
         m_struct_l < 0.0,
         m_struct_l * (1.0 - att_struct_neg),

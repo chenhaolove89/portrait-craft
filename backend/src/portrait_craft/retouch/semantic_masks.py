@@ -504,6 +504,17 @@ class SemanticMaskContext:
         fw, fh = self.full_size
         if self.full_source_u8 is None:
             return np.zeros((fh, fw), dtype=np.float32)
+        if self.vision_suite is not None:
+            scene = self.vision_suite.predict_scene_parsing(
+                self.full_source_u8,
+                source_sha256=self.source_sha256,
+            )
+            if scene is not None and scene.sky.shape == (fh, fw):
+                if self.subject_matte_full is not None and self.subject_matte_full.shape == (fh, fw):
+                    bg_weight = np.clip(1.0 - self.subject_matte_full, 0.0, 1.0).astype(np.float32)
+                else:
+                    bg_weight = np.ones((fh, fw), dtype=np.float32)
+                return np.ascontiguousarray(np.clip(scene.sky * bg_weight, 0.0, 1.0), dtype=np.float32)
         return _estimate_sky_mask_full(
             self.full_source_u8,
             self.subject_matte_full,

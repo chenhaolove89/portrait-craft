@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Deep obsidian darkroom backdrop -->
+    <radialGradient id="bgGlow" cx="35%" cy="22%" r="82%">
+      <stop offset="0%" stop-color="#222531"/>
+      <stop offset="52%" stop-color="#12141B"/>
+      <stop offset="100%" stop-color="#090A0E"/>
+    </radialGradient>
+
+    <!-- Warm amber champagne gold metallic gradient -->
+    <linearGradient id="goldMain" x1="110" y1="90" x2="405" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCE4B3"/>
+      <stop offset="35%" stop-color="#E5AE5B"/>
+      <stop offset="72%" stop-color="#C98635"/>
+      <stop offset="100%" stop-color="#9A5D1D"/>
+    </linearGradient>
+
+    <!-- Subtle bright platinum-gold highlight -->
+    <linearGradient id="goldBright" x1="160" y1="120" x2="360" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF4DA"/>
+      <stop offset="50%" stop-color="#F0C070"/>
+      <stop offset="100%" stop-color="#C27E2E"/>
+    </linearGradient>
+
+    <!-- Subtle bezel rim -->
+    <linearGradient id="rimStroke" x1="64" y1="24" x2="448" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F6D59B" stop-opacity="0.48"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#C98635" stop-opacity="0.24"/>
+    </linearGradient>
+
+    <!-- Ambient warm darkroom aura behind aperture -->
+    <radialGradient id="centerAura" cx="50%" cy="46%" r="42%">
+      <stop offset="0%" stop-color="#E5AE5B" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#C98635" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#090A0E" stop-opacity="0"/>
+    </radialGradient>
+
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- App icon squircle container -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bgGlow)"/>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" stroke="url(#rimStroke)" stroke-width="3"/>
+
+  <!-- Soft ambient darkroom light -->
+  <circle cx="256" cy="248" r="185" fill="url(#centerAura)"/>
+
+  <!-- Precision optical viewfinder corner brackets -->
+  <g stroke="#E9BC72" stroke-opacity="0.48" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M96 144 V108 Q96 96 108 96 H144"/>
+    <path d="M368 96 H404 Q416 96 416 108 V144"/>
+    <path d="M96 368 V404 Q96 416 108 416 H144"/>
+    <path d="M368 416 H404 Q416 416 416 404 V368"/>
+  </g>
+
+  <!-- Subtle optical lens ticks (top / bottom / right) -->
+  <g stroke="#F3D39B" stroke-opacity="0.32" stroke-width="3" stroke-linecap="round">
+    <line x1="256" y1="112" x2="256" y2="124"/>
+    <line x1="256" y1="388" x2="256" y2="400"/>
+    <line x1="388" y1="256" x2="400" y2="256"/>
+    <line x1="112" y1="256" x2="124" y2="256"/>
+  </g>
+
+  <!-- Outer open optical ring ("C" for Craft / Camera Lens) -->
+  <path
+    d="M342 162 A122 122 0 1 0 348 344"
+    stroke="url(#goldMain)"
+    stroke-width="22"
+    stroke-linecap="round"
+  />
+
+  <!-- Inner geometric "P" (Portrait + Signature Darkroom Split Line) -->
+  <g filter="url(#softGlow)">
+    <!-- Vertical darkroom split stem -->
+    <line
+      x1="218" y1="168" x2="218" y2="354"
+      stroke="url(#goldBright)"
+      stroke-width="20"
+      stroke-linecap="round"
+    />
+    <!-- Sculpted P bowl forming an optical iris curve -->
+    <path
+      d="M218 178 H274 C314 178 342 204 342 238 C342 272 314 298 274 298 H228"
+      stroke="url(#goldBright)"
+      stroke-width="20"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+  </g>
+
+  <!-- Signature optical catchlight (4-point studio specular star) -->
+  <path
+    d="M294 214 L299 229 L314 234 L299 239 L294 254 L289 239 L274 234 L289 229 Z"
+    fill="#FFF8E9"
+  />
+  <circle cx="294" cy="234" r="3.5" fill="#FFFFFF"/>
+</svg>

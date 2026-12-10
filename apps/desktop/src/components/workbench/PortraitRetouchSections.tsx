@@ -223,17 +223,20 @@ export function PortraitRetouchSections({
     specs.map(({ field, max, ...range }) => {
       const childSafeCap = !geometryAvailable ? CHILD_SAFE_MAX_BY_FIELD[field] : undefined;
       const boundedMax = childSafeCap !== undefined ? Math.min(max, childSafeCap) : max;
+      const cappedByChildSafe = childSafeCap !== undefined && childSafeCap < max;
       const disabled =
         field === "body_skin_tone" ? bodyToneDisabled
           : BODY_DEPENDENT_PORTRAIT_FIELDS.has(field) ? bodyUnavailable
             : false;
       const defaultVal = Math.min(boundedMax, portraitDefault(field));
       const val = Math.min(boundedMax, portraitValue(field));
+      const displayScale = range.scale ?? 100;
       return (
         <OpticalSlider
           key={field}
           {...range}
           max={boundedMax}
+          capLabel={cappedByChildSafe ? `护童 ≤${Math.round(boundedMax * displayScale)}` : undefined}
           defaultValue={defaultVal}
           value={val}
           disabled={disabled}
@@ -243,6 +246,26 @@ export function PortraitRetouchSections({
       );
     });
 
+  const countModified = (specs: ReadonlyArray<{ field: PortraitField; step?: number }>) => {
+    let modified = 0;
+    for (const spec of specs) {
+      const tol = (spec.step ?? 0.01) * 0.45;
+      if (Math.abs(portraitValue(spec.field) - portraitDefault(spec.field)) > tol) {
+        modified += 1;
+      }
+    }
+    return modified;
+  };
+
+  const skinModCount =
+    countModified(SKIN_WHITENING_SPECS) +
+    (selectedFace === null ? countModified(SKIN_GLOBAL_TONE_SPECS) : 0);
+  const detailModCount = countModified(WRINKLE_MAKEUP_SPECS);
+  const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS);
+  const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
+  const reshapeModCount =
+    countModified(FACE_RESHAPE_SPECS) + countModified(BODY_RESHAPE_SPECS);
+
   const diagMap = useMemo(() => {
     const map = new Map<number, FaceDiagnostic>();
     for (const item of faceDiagnostics) map.set(item.face_index, item);
@@ -250,14 +273,22 @@ export function PortraitRetouchSections({
   }, [faceDiagnostics]);
 
   const activeDiagnostic = selectedFace !== null ? diagMap.get(selectedFace) : faceDiagnostics[0];
+  const faceSummaryText = activeDiagnostic
+    ? `ITA ${activeDiagnostic.ita_deg}° · ${faceRegions.length} 人`
+    : faceRegions.length
+      ? `${faceRegions.length} 张人脸`
+      : "待检测";
 
   return (
     <>
-      {/* 人脸识别与肤色锚定 */}
-      <details className="edit-details panel-section face-switcher-card" open>
+      {/* 人脸识别与分人精修 */}
+      <details
+        className="edit-details panel-section face-switcher-card"
+        open={faceRegions.length > 1 || selectedFace !== null}
+      >
         <summary>
-          <span className="summary-title-text">人脸识别与肤色锚定</span>
-          <small className="tnum">{faceRegions.length ? `${faceRegions.length} 张人脸` : "待检测"}</small>
+          <span className="summary-title-text">人脸识别与分人精修</span>
+          <small className="tnum">{faceSummaryText}</small>
         </summary>
 
         <div className="face-card-strip" role="group" aria-label="人物精修对象选择">
@@ -270,7 +301,7 @@ export function PortraitRetouchSections({
             <span className="face-avatar-box face-avatar-all"><Sparkles size={15} aria-hidden="true" /></span>
             <span className="face-card-meta">
               <strong>全部人物</strong>
-              <small>多脸肤色联动保护</small>
+              <small>同步调整全员</small>
             </span>
             <span className="face-scope-tag">全局</span>
           </button>
@@ -289,7 +320,7 @@ export function PortraitRetouchSections({
                 <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
                 <span className="face-card-meta">
                   <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
-                  <small className="tnum">{diag ? `ITA ${diag.ita_deg}° · L* ${diag.l_med}` : "肤色采样就绪"}</small>
+                  <small className="tnum">{diag ? `ITA ${diag.ita_deg}° · L* ${diag.l_med}` : "可独立精修"}</small>
                 </span>
               </button>
             );
@@ -308,7 +339,7 @@ export function PortraitRetouchSections({
           </div>
         )}
 
-        <label className="geometry-toggle" title="大合影与亲子照自动分级：保护幼童、保护男士胡茬并抑制男性误施女妆，单人手调永远优先。">
+        <label className="geometry-toggle" title="多人合影自动识别年龄与性别：儿童温和护肤、男士保留胡茬并免上女妆，单人手动调节始终优先。">
           <input
             type="checkbox"
             checked={recipe.strength_overrides.auto_subject_adaptation === true}
@@ -318,16 +349,16 @@ export function PortraitRetouchSections({
                 ...recipe.strength_overrides,
                 auto_subject_adaptation: event.target.checked,
               },
-            }, event.target.checked ? "开启智能人群适配" : "关闭智能人群适配")}
+            }, event.target.checked ? "开启多人智能精修" : "关闭多人智能精修")}
           />
-          智能人群适配（护童 / 男士护胡茬去女妆）
+          多人智能分龄分性别精修（护童 / 男士免女妆）
         </label>
 
         {selectedFace !== null && (
           <label className="field">
-            <span>人物 {selectedFace + 1} 属性覆盖</span>
+            <span>人物 {selectedFace + 1} 角色设定</span>
             <select
-              aria-label={`人物 ${selectedFace + 1} 属性覆盖`}
+              aria-label={`人物 ${selectedFace + 1} 角色设定`}
               value={currentFaceEdit?.overrides.subject_role_override ?? "auto"}
               onChange={(event) => {
                 const role = event.target.value as SubjectRoleOverride;
@@ -365,28 +396,36 @@ export function PortraitRetouchSections({
         )}
       </details>
 
-      {/* 皮肤与自适应美白 */}
-      <details className="edit-details panel-section" open>
+      {/* 磨皮与肤色调整 */}
+      <details className="edit-details panel-section" data-stage-section="skin" open>
         <summary>
-          <span className="summary-title-text">皮肤与自适应美白</span>
-          <small>双击复位</small>
+          <span className="summary-title-text">磨皮与肤色调整</span>
+          {skinModCount > 0 ? (
+            <small className="section-mod-count tnum">已调 {skinModCount} 项</small>
+          ) : (
+            <small>单击键入 · 双击复位</small>
+          )}
         </summary>
         <div className="slider-stack">
           {renderPortraitSpecs(SKIN_WHITENING_SPECS)}
           {selectedFace === null && renderPortraitSpecs(SKIN_GLOBAL_TONE_SPECS)}
           {!bodyToneAvailable && (
             <div role="status" className="person-hint text-warn">
-              全身肤色统一需要姿态模型 (pose_landmarker_full.task) 与分割模型就绪。
+              全身肤色统一需待人体姿态与分割模型就绪后启用。
             </div>
           )}
         </div>
       </details>
 
-      {/* 祛纹、护妆与细节 */}
-      <details className="edit-details panel-section" open>
+      {/* 面部瑕疵与细节 */}
+      <details className="edit-details panel-section" data-stage-section="detail">
         <summary>
-          <span className="summary-title-text">祛纹、护妆与细节</span>
-          <small>护眼 · 酒窝</small>
+          <span className="summary-title-text">面部瑕疵与细节</span>
+          {detailModCount > 0 ? (
+            <small className="section-mod-count tnum">已调 {detailModCount} 项</small>
+          ) : (
+            <small>黑眼圈 · 法令纹 · 眼神光</small>
+          )}
         </summary>
         <div className="slider-stack">
           {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
@@ -434,11 +473,15 @@ export function PortraitRetouchSections({
         </div>
       </details>
 
-      {/* 手调彩妆与立体修容 */}
-      <details className="edit-details panel-section makeup-section">
+      {/* 妆容调整 */}
+      <details className="edit-details panel-section makeup-section" data-stage-section="makeup">
         <summary>
-          <span className="summary-title-text">手调彩妆与立体修容</span>
-          <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "高定妆容 · 护瞳"}</small>
+          <span className="summary-title-text">妆容调整</span>
+          {makeupModCount > 0 ? (
+            <small className="section-mod-count tnum">已调 {makeupModCount} 项</small>
+          ) : (
+            <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "口红 · 腮红 · 修容 · 美瞳"}</small>
+          )}
         </summary>
         <div className="slider-stack">
           {MAKEUP_STRENGTH_SPECS.map((spec) => {
@@ -537,29 +580,37 @@ export function PortraitRetouchSections({
         </div>
       </details>
 
-      {/* 服饰精修与去毛屑 */}
+      {/* 服饰美化 */}
       <details className="edit-details panel-section clothing-section">
         <summary>
-          <span className="summary-title-text">服饰精修与去毛屑</span>
-          <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "护条纹 · 护珠宝"}</small>
+          <span className="summary-title-text">服饰美化</span>
+          {clothingModCount > 0 ? (
+            <small className="section-mod-count tnum">已调 {clothingModCount} 项</small>
+          ) : (
+            <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "衣物祛褶 · 去毛屑"}</small>
+          )}
         </summary>
         <div className="slider-stack">
           {renderPortraitSpecs(CLOTHING_RETOUCH_SPECS)}
         </div>
       </details>
 
-      {/* 五官与体态塑形 */}
-      <details className="edit-details panel-section">
+      {/* 面部重塑与全身美型 */}
+      <details className="edit-details panel-section" data-stage-section="reshape">
         <summary>
-          <span className="summary-title-text">五官与体态塑形</span>
-          <small className={geometryAvailable ? "tag-unlocked" : "tag-locked"}>
-            {geometryAvailable ? <><Unlock size={11} aria-hidden="true" /> 已解锁</> : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
+          <span className="summary-title-text">面部重塑与全身美型</span>
+          <small className={geometryAvailable ? (reshapeModCount > 0 ? "section-mod-count tnum" : "tag-unlocked") : "tag-locked"}>
+            {geometryAvailable
+              ? reshapeModCount > 0
+                ? `已调 ${reshapeModCount} 项`
+                : <><Unlock size={11} aria-hidden="true" /> 已解锁</>
+              : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
           </small>
         </summary>
         <div className="slider-stack">
           {!geometryAvailable && (
             <div className="child-safe-guard-box">
-              <p className="person-hint">当前预设启用了 child_safe 保护锁，禁止面部与体型液化。成人照片可切换预设解锁：</p>
+              <p className="person-hint">当前为「幼童柔护」预设，已启用儿童安全上限并锁定美型；成人照片切换常规预设即可解锁全部调节范围：</p>
               <div className="guard-switch-btns">
                 <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
                   切换「影棚高定」
@@ -570,7 +621,7 @@ export function PortraitRetouchSections({
               </div>
             </div>
           )}
-          <label className="geometry-toggle" title="成人影棚/商业预设可用，儿童安全预设禁用。">
+          <label className="geometry-toggle" title="常规预设可用，幼童柔护预设默认锁定。">
             <input
               type="checkbox"
               disabled={!geometryAvailable}
@@ -578,9 +629,9 @@ export function PortraitRetouchSections({
               onChange={(event) => onChange({
                 ...recipe,
                 strength_overrides: { ...recipe.strength_overrides, allow_face_reshape: event.target.checked },
-              }, "启用脸部塑形")}
+              }, "开启面部重塑")}
             />
-            启用成人脸部塑形
+            开启面部重塑
           </label>
           {geometryEnabled && (
             <div className="slider-stack">
@@ -588,7 +639,7 @@ export function PortraitRetouchSections({
             </div>
           )}
 
-          <label className="geometry-toggle" title="成人影棚/商业预设可用，儿童安全预设禁用。">
+          <label className="geometry-toggle" title="常规预设可用，幼童柔护预设默认锁定。">
             <input
               type="checkbox"
               disabled={!geometryAvailable || bodyUnavailable}
@@ -596,9 +647,9 @@ export function PortraitRetouchSections({
               onChange={(event) => onChange({
                 ...recipe,
                 strength_overrides: { ...recipe.strength_overrides, allow_body_reshape: event.target.checked },
-              }, "启用体态塑形")}
+              }, "开启全身美型")}
             />
-            启用成人体态塑形
+            开启全身美型
           </label>
           {bodyGeometryEnabled && (
             <div className="slider-stack">

@@ -66,14 +66,14 @@ describe("Route B commercial portrait retouch UI & normalization", () => {
     );
 
     // 3-way blemish classification controls
-    expect(html).toContain("祛痘与痘印");
-    expect(html).toContain("淡化雀斑 / 晒斑");
-    expect(html).toContain("真痣消除");
+    expect(html).toContain("祛痘祛印");
+    expect(html).toContain("祛斑");
+    expect(html).toContain("祛痣");
 
     // Eye redness, multi-shape catchlight & oral care
-    expect(html).toContain("眼白去红血丝");
-    expect(html).toContain("牙缝修补与规整");
-    expect(html).toContain("露龈笑自然收敛");
+    expect(html).toContain("祛红血丝");
+    expect(html).toContain("牙齿修补");
+    expect(html).toContain("微笑露龈调整");
     expect(html).toContain('aria-label="眼神光形态"');
     for (const opt of CATCHLIGHT_STYLE_OPTIONS) {
       expect(html).toContain(opt.label);
@@ -81,15 +81,15 @@ describe("Route B commercial portrait retouch UI & normalization", () => {
     expect(html).toMatch(/aria-pressed="true"[^>]*><span>八角柔光箱<\/span>/);
 
     // Facial symmetry & head tilt
-    expect(html).toContain("大小眼对称校准");
-    expect(html).toContain("高低眉对称校准");
-    expect(html).toContain("歪头姿态摆正");
+    expect(html).toContain("大小眼调整");
+    expect(html).toContain("高低眉调整");
+    expect(html).toContain("歪头矫正");
 
     // Commercial body sculpting & background-locked height
-    expect(html).toContain("天鹅颈拉长");
-    expect(html).toContain("斜方肌下压（直角肩）");
-    expect(html).toContain("副乳消除与紧致");
-    expect(html).toContain("高低肩自动摆正");
-    expect(html).toContain("防弯背景全身增高");
+    expect(html).toContain("天鹅颈");
+    expect(html).toContain("消除斜方肌");
+    expect(html).toContain("消除副乳");
+    expect(html).toContain("高低肩矫正");
+    expect(html).toContain("全身增高");
   });
 });

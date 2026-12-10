@@ -212,6 +212,53 @@ describe("P2 Manual Frequency Separation UI & Services", () => {
     expect(viewportHtml).toContain('aria-label="高低频 (F)"');
     expect(viewportHtml).toContain("高低频 · 高频 · 克隆图章 (Alt取源) · 仅高频纹理 (50%灰)");
     expect(viewportHtml).toContain("切回合成");
+    expect(viewportHtml).not.toContain('data-testid="retouch-loading-mask"');
+
+    const busyViewportHtml = renderToStaticMarkup(
+      <CenterViewport
+        sourcePath="D:/photos/portrait.jpg"
+        editPreview={SAMPLE_PREVIEW}
+        fitPreview={SAMPLE_PREVIEW}
+        renderedFraming={recipe.adjustments.framing}
+        previewBusy={true}
+        previewCurrent={false}
+        previewReady={true}
+        livePreview={true}
+        onLivePreview={vi.fn()}
+        onPreview={vi.fn()}
+        zoomMode="fit"
+        onZoomMode={vi.fn()}
+        holdingBefore={false}
+        onHoldingBefore={vi.fn()}
+        panKeyActive={false}
+        onRequestRoi={vi.fn()}
+        onDropFiles={vi.fn()}
+        recipe={recipe}
+        localEditorState={{
+          layerId: null,
+          toolActive: false,
+          showMask: false,
+          brushRefine: false,
+          colorRangePicker: false,
+          brush: { mode: "paint", size: 0.08, feather: 0.5, flow: 0.7 },
+        }}
+        showClothingMask={false}
+        onLocalStroke={vi.fn()}
+        repairEditor={{
+          tool: null,
+          brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
+          cloneSource: null,
+          showMask: true,
+        }}
+        onRepairStroke={vi.fn()}
+        onPickCloneSource={vi.fn()}
+        selectedFace={null}
+        onSelectFace={vi.fn()}
+        onQuickToolAction={vi.fn()}
+      />,
+    );
+    expect(busyViewportHtml).toContain('data-testid="retouch-loading-mask"');
+    expect(busyViewportHtml).toContain("正在智能精修中…");
   });
 
   it("forwards freq_sep_view in previewEdits POST request body", async () => {

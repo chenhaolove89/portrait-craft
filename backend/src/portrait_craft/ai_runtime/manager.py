@@ -330,6 +330,10 @@ class ModelManager:
         fallback_labels: dict[CapabilitySlot, str] = {
             "matte": "v3-mediapipe-opencv",
             "face_parsing": "v3-mediapipe-opencv",
+            "human_parsing": "v3-mediapipe-multiclass",
+            "face_detector": "v3-mediapipe-facemesh",
+            "demographics": "v3-geometric-demographics",
+            "scene_parsing": "v4-depth-color-sky",
             "depth": "v3-mediapipe-opencv",
             "inpaint": "v3-mediapipe-opencv",
             "relight": "v4-depth-physics-relight",

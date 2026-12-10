@@ -94,10 +94,10 @@ describe("Route F — studio flagship retouch controls & parameter sync", () => 
       />,
     );
 
-    expect(workbenchHtml).toContain("手部美肤与关节匀色");
-    expect(workbenchHtml).toContain("祛唇纹与干裂死皮");
-    expect(workbenchHtml).toContain("白发自然转黑");
-    expect(workbenchHtml).toContain("染发发根补色");
+    expect(workbenchHtml).toContain("手部美肤");
+    expect(workbenchHtml).toContain("祛唇纹");
+    expect(workbenchHtml).toContain("白发变黑");
+    expect(workbenchHtml).toContain("发根补色");
 
     const bgPanelHtml = renderToStaticMarkup(
       <DarkroomTonePanel
@@ -112,6 +112,6 @@ describe("Route F — studio flagship retouch controls & parameter sync", () => 
         updateFraming={vi.fn()}
       />,
     );
-    expect(bgPanelHtml).toContain("背景纸穿帮自动延展");
+    expect(bgPanelHtml).toContain("背景穿帮自动延展");
   });
 });

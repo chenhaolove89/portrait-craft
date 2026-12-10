@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 
 export interface OpticalSliderProps {
@@ -8,7 +9,9 @@ export interface OpticalSliderProps {
   max: number;
   step?: number;
   scale?: number;
+  decimals?: number;
   suffix?: string;
+  capLabel?: string;
   disabled?: boolean;
   defaultValue?: number;
   hint?: string;
@@ -17,10 +20,10 @@ export interface OpticalSliderProps {
 }
 
 /**
- * 2px 精密光学滑块组件：
- * - 保留原生 <input type="range"> 保障键盘及无障碍体验
- * - 支持单向与双向 0 点中心微刻度
- * - 等宽 tabular-nums 右对齐数值显示，双击标题/数值/轨道均可复位
+ * 精密暗房光学滑块组件：
+ * - 保留原生 <input type="range"> 与 aria-valuetext 保障键盘及无障碍体验
+ * - 根据 scaledStep 智能推导显示小数位，避免 0.2%–2.5% 等精细滑块截断为整数
+ * - 支持单击数值直接键入精确数值（Enter/失焦提交、Esc 取消），双击标题/轨道/数值一键复位
  */
 export function OpticalSlider({
   label,
@@ -30,13 +33,35 @@ export function OpticalSlider({
   max,
   step = 0.01,
   scale = 100,
+  decimals,
   suffix = "",
+  capLabel,
   disabled = false,
   defaultValue = 0,
   hint,
   onChange,
   onResetDefault,
 }: OpticalSliderProps) {
+  const [editing, setEditing] = useState(false);
+  const [draftText, setDraftText] = useState("");
+  const clickTimerRef = useRef<number | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (editing && inputRef.current) {
+      inputRef.current.focus();
+      inputRef.current.select();
+    }
+  }, [editing]);
+
   const clampedDefault = Math.max(min, Math.min(max, defaultValue));
   const span = Math.max(1e-6, max - min);
   const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
@@ -46,14 +71,59 @@ export function OpticalSlider({
   const fillEnd = bipolar ? Math.max(zeroPct, pct) : pct;
   const modifiedFromDefault = Math.abs(value - clampedDefault) > step * 0.45;
   const active = Math.abs(value - (bipolar ? 0 : clampedDefault)) > step * 0.45 || modifiedFromDefault;
-  const decimals = scale === 1 && step < 1 ? 2 : 0;
-  const formatted = (value * scale).toFixed(decimals);
-  const defaultFormatted = (clampedDefault * scale).toFixed(decimals);
+
+  const scaledStep = Math.abs(step * scale);
+  const resolvedDecimals =
+    decimals !== undefined
+      ? decimals
+      : Math.abs(scaledStep - Math.round(scaledStep)) < 1e-6
+        ? 0
+        : scaledStep >= 0.095
+          ? 1
+          : 2;
+
+  const formatted = (value * scale).toFixed(resolvedDecimals);
+  const defaultFormatted = (clampedDefault * scale).toFixed(resolvedDecimals);
+  const valueText = `${bipolar && value > 0 ? `+${formatted}` : formatted}${suffix}`;
+
+  const cancelPendingClick = () => {
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+  };
 
   const handleReset = () => {
+    cancelPendingClick();
+    setEditing(false);
     if (disabled) return;
     if (onResetDefault) onResetDefault();
     else if (Math.abs(value - clampedDefault) > 1e-6) onChange(clampedDefault);
+  };
+
+  const handleOutputClick = () => {
+    if (disabled) return;
+    cancelPendingClick();
+    clickTimerRef.current = window.setTimeout(() => {
+      clickTimerRef.current = null;
+      setDraftText(formatted);
+      setEditing(true);
+    }, 180);
+  };
+
+  const commitDraft = () => {
+    setEditing(false);
+    const cleaned = draftText.trim().replace(/[%°+]/g, "");
+    if (!cleaned) return;
+    const parsed = Number.parseFloat(cleaned);
+    if (!Number.isFinite(parsed)) return;
+    const scaled = scale !== 0 ? parsed / scale : parsed;
+    const clamped = Math.max(min, Math.min(max, scaled));
+    const snapped = step > 0 ? Math.round((clamped - min) / step) * step + min : clamped;
+    const finalVal = Math.max(min, Math.min(max, Number(snapped.toFixed(6))));
+    if (Math.abs(finalVal - value) > 1e-6) {
+      onChange(finalVal);
+    }
   };
 
   const sliderStyle = {
@@ -62,14 +132,22 @@ export function OpticalSlider({
   } as CSSProperties;
 
   const showZeroTick = bipolar || (clampedDefault > min + span * 0.03 && clampedDefault < max - span * 0.03);
+  const baseHint = hint
+    ? `${hint} · 单击数值直接输入 · 双击复位 (${defaultFormatted}${suffix})`
+    : `单击数值直接输入 · 双击名称或轨道恢复默认 (${defaultFormatted}${suffix})`;
 
   return (
     <div
-      className={`edit-range pc-optical-range ${active ? "is-active" : ""} ${modifiedFromDefault ? "is-modified" : ""}`}
-      title={hint ? `${hint} · 双击名称或数值恢复默认 (${defaultFormatted}${suffix})` : `双击名称或数值恢复默认 (${defaultFormatted}${suffix})`}
+      className={`edit-range pc-optical-range ${active ? "is-active" : ""} ${modifiedFromDefault ? "is-modified" : ""} ${bipolar ? "is-bipolar" : ""}`}
+      title={capLabel ? `${baseHint} · 当前受「幼童柔护」保护上限 (${capLabel})` : baseHint}
     >
       <span className="range-label-wrap" onDoubleClick={handleReset}>
         <span>{label}</span>
+        {capLabel && (
+          <span className="pc-slider-cap-tag" title="专属「幼童柔护」预设保护上限，切换任意常规预设可解锁 0–100 满量程">
+            {capLabel}
+          </span>
+        )}
         {modifiedFromDefault && !disabled && (
           <button
             type="button"
@@ -81,10 +159,37 @@ export function OpticalSlider({
           />
         )}
       </span>
-      <output className={modifiedFromDefault ? "active-value" : undefined} onDoubleClick={handleReset}>
-        {bipolar && value > 0 ? `+${formatted}` : formatted}{suffix}
-      </output>
+      {editing ? (
+        <input
+          ref={inputRef}
+          type="text"
+          inputMode="decimal"
+          className="pc-slider-num-input tnum"
+          aria-label={`直接输入 ${label} 数值`}
+          value={draftText}
+          onChange={(event) => setDraftText(event.target.value)}
+          onBlur={commitDraft}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              commitDraft();
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              setEditing(false);
+            }
+          }}
+        />
+      ) : (
+        <output
+          className={modifiedFromDefault ? "active-value" : undefined}
+          onClick={handleOutputClick}
+          onDoubleClick={handleReset}
+        >
+          {valueText}
+        </output>
+      )}
       <div className="pc-slider-track-wrap" onDoubleClick={handleReset}>
+        <span className="pc-slider-ticks" aria-hidden="true" />
         {showZeroTick && (
           <span
             className="pc-slider-zero-tick"
@@ -95,6 +200,7 @@ export function OpticalSlider({
         <input
           type="range"
           aria-label={ariaLabel ?? label}
+          aria-valuetext={valueText}
           min={min}
           max={max}
           step={step}

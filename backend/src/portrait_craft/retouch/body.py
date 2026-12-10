@@ -98,6 +98,7 @@ def build_body_skin_mask(
     face: AnalyzedFace | None = None,
     *,
     clothing_matte: NDArray[np.float32] | None = None,
+    body_skin_mask: NDArray[np.float32] | None = None,
 ) -> Mask:
     """Gate limb, hand, and exposed chest/collarbone/back skin by pose matte, clothing exclusion & skin chroma."""
     anatomical = np.zeros(image.shape[:2], dtype=np.uint8)
@@ -199,6 +200,10 @@ def build_body_skin_mask(
     matte = smoothstep(pose.segmentation[y0:y1, x0:x1].astype(np.float32), 0.20, 0.78)
     anatomical_soft = cv2.GaussianBlur(anatomical[y0:y1, x0:x1], (0, 0), feather).astype(np.float32) / 255.0
     alpha = anatomical_soft * matte * skin_color
+    if body_skin_mask is not None and body_skin_mask.shape[:2] == image.shape[:2]:
+        s_body_crop = np.clip(body_skin_mask[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
+        if float(s_body_crop.max()) >= 0.20:
+            alpha *= 0.20 + 0.80 * smoothstep(s_body_crop, 0.15, 0.65)
     if clothing_matte is not None and clothing_matte.shape[:2] == image.shape[:2]:
         cloth_excl = smoothstep(clothing_matte[y0:y1, x0:x1].astype(np.float32), 0.18, 0.62)
         alpha *= 1.0 - cloth_excl
@@ -235,9 +240,16 @@ def apply_body_skin(
     face: AnalyzedFace | None = None,
     *,
     clothing_matte: NDArray[np.float32] | None = None,
+    body_skin_mask: NDArray[np.float32] | None = None,
 ) -> tuple[RGBImage, bool]:
     """Even limb, hand, and exposed torso skin while preserving fine texture and clothing/jewelry."""
-    mask = build_body_skin_mask(image, pose, face, clothing_matte=clothing_matte)
+    mask = build_body_skin_mask(
+        image,
+        pose,
+        face,
+        clothing_matte=clothing_matte,
+        body_skin_mask=body_skin_mask,
+    )
     if not np.any(mask) or max(strengths.body_skin_smoothing, strengths.body_skin_evenness) <= 0:
         return image.copy(), False
     result = image
@@ -781,6 +793,8 @@ def apply_body_retouch(
     geometry_allowed: bool,
     skin_allowed: bool = True,
     clothing_matte: NDArray[np.float32] | None = None,
+    body_skin_mask: NDArray[np.float32] | None = None,
+    hands_skin_mask: NDArray[np.float32] | None = None,
 ) -> BodyRetouchResult:
     """Resolve body parameters per matched face, falling back to global settings."""
     output = image.copy()
@@ -805,7 +819,12 @@ def apply_body_retouch(
     if skin_allowed:
         for pose, face, strengths in resolved_plans:
             output, skin_changed = apply_body_skin(
-                output, pose, strengths, face, clothing_matte=clothing_matte,
+                output,
+                pose,
+                strengths,
+                face,
+                clothing_matte=clothing_matte,
+                body_skin_mask=body_skin_mask,
             )
             underarm_changed = False
             if strengths.underarm_cleanup > 0:
@@ -820,7 +839,12 @@ def apply_body_retouch(
             hand_changed = False
             if strengths.hand_beautify > 0:
                 output, hand_changed = apply_hand_beautify(
-                    output, pose, strengths.hand_beautify, face, clothing_matte=clothing_matte,
+                    output,
+                    pose,
+                    strengths.hand_beautify,
+                    face,
+                    clothing_matte=clothing_matte,
+                    hands_skin_mask=hands_skin_mask,
                 )
             skin_poses += int(skin_changed or underarm_changed or acc_changed or hand_changed)
 

@@ -1,0 +1,797 @@
+"""v5.3 Heavy perception inference: Sapiens 28-class human parsing, SCRFD, ViT age-gender, ADE20K scene."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from portrait_craft.ai_runtime.cache import compute_array_sha256
+from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.ai_runtime.pool import LoadedSession
+from portrait_craft.retouch.face import RGBImage
+
+FloatMap = NDArray[np.float32]
+AgeGroupLiteral = Literal["child", "adult", "senior"]
+GenderHintLiteral = Literal["female", "male", "neutral"]
+
+# Meta Sapiens-Seg 28-class official id2label indices
+_SAPIENS_APPAREL_IDS: tuple[int, ...] = (1, 12, 22)  # Apparel, Lower Clothing, Upper Clothing
+_SAPIENS_FOOTWEAR_IDS: tuple[int, ...] = (8, 9, 17, 18)  # Left/Right Shoe & Sock
+_SAPIENS_HANDS_IDS: tuple[int, ...] = (5, 14)  # Left Hand, Right Hand
+_SAPIENS_BODY_SKIN_IDS: tuple[int, ...] = (
+    4,   # Left Foot
+    5,   # Left Hand
+    6,   # Left Lower Arm
+    7,   # Left Lower Leg
+    10,  # Left Upper Arm
+    11,  # Left Upper Leg
+    13,  # Right Foot
+    14,  # Right Hand
+    15,  # Right Lower Arm
+    16,  # Right Lower Leg
+    19,  # Right Upper Arm
+    20,  # Right Upper Leg
+    21,  # Torso
+)
+_SAPIENS_FACE_NECK_ID = 2
+_SAPIENS_HAIR_ID = 3
+
+# ADE20K 150-class official id2label indices (SegFormer-B5)
+_ADE_SKY_ID = 2
+_ADE_SIGNBOARD_IDS: tuple[int, ...] = (43, 100, 130, 141)  # signboard, poster, screen, crt screen
+_ADE_BUILDING_IDS: tuple[int, ...] = (0, 1, 8, 48)  # wall, building, windowpane, skyscraper
+_ADE_VEGETATION_IDS: tuple[int, ...] = (4, 9, 17)  # tree, grass, plant
+_ADE_WATER_IDS: tuple[int, ...] = (21, 26, 113)  # water, sea, waterfall
+_ADE_PERSON_ID = 12
+
+
+@dataclass(slots=True)
+class HumanParsingMaps:
+    """High-resolution 28-class Sapiens human parsing masks aligned to the source image."""
+
+    clothing: FloatMap
+    body_skin: FloatMap
+    hands_skin: FloatMap
+    face_neck_skin: FloatMap
+    hair: FloatMap
+    footwear: FloatMap
+    person: FloatMap
+    model_id: str
+
+
+@dataclass(slots=True)
+class DetectedFaceBox:
+    """One multi-scale face detection box with optional 5 facial keypoints."""
+
+    bounds: tuple[int, int, int, int]
+    score: float
+    keypoints_5: NDArray[np.float32] | None
+    model_id: str
+
+
+@dataclass(slots=True)
+class DemographicsPrediction:
+    """Neural age regression & gender classification output for one face crop."""
+
+    age_years: float
+    age_group: AgeGroupLiteral
+    gender_hint: GenderHintLiteral
+    female_prob: float
+    confidence: float
+    model_id: str
+
+
+@dataclass(slots=True)
+class SceneParsingMaps:
+    """ADE20K 150-class semantic scene masks aligned to the source image."""
+
+    sky: FloatMap
+    signboard: FloatMap
+    building_structure: FloatMap
+    vegetation: FloatMap
+    water: FloatMap
+    person: FloatMap
+    model_id: str
+
+
+def _input_numpy_dtype(input_meta: Any) -> np.dtype[Any]:
+    type_str = str(getattr(input_meta, "type", "tensor(float)")).lower()
+    if "float16" in type_str:
+        return np.dtype(np.float16)
+    if "uint8" in type_str:
+        return np.dtype(np.uint8)
+    return np.dtype(np.float32)
+
+
+def _resolve_input_hw(
+    input_meta: Any,
+    fallback_hw: tuple[int, int],
+    *,
+    multiple_of: int = 32,
+) -> tuple[int, int, bool]:
+    """Return `(target_h, target_w, is_static)` from ONNX input shape metadata."""
+    shape = getattr(input_meta, "shape", None)
+    if isinstance(shape, (list, tuple)) and len(shape) >= 4:
+        h_dim, w_dim = shape[2], shape[3]
+        if isinstance(h_dim, int) and isinstance(w_dim, int) and h_dim >= 64 and w_dim >= 64:
+            return int(h_dim), int(w_dim), True
+    th = max(multiple_of, (int(fallback_hw[0]) // multiple_of) * multiple_of)
+    tw = max(multiple_of, (int(fallback_hw[1]) // multiple_of) * multiple_of)
+    return th, tw, False
+
+
+def _softmax_logits(logits: NDArray[np.float32]) -> NDArray[np.float32]:
+    shifted = logits - np.max(logits, axis=0, keepdims=True)
+    exp = np.exp(np.clip(shifted, -30.0, 30.0))
+    return (exp / np.maximum(np.sum(exp, axis=0, keepdims=True), 1e-6)).astype(np.float32)
+
+
+def _letterbox_rgb(
+    image: RGBImage,
+    target_hw: tuple[int, int],
+    *,
+    pad_rgb: tuple[int, int, int] = (124, 116, 104),
+) -> tuple[RGBImage, float, int, int]:
+    """Aspect-preserving top-left letterbox resize into `(target_h, target_w)`."""
+    h, w = image.shape[:2]
+    th, tw = target_hw
+    scale = min(tw / max(1, w), th / max(1, h))
+    nw = max(1, min(tw, int(round(w * scale))))
+    nh = max(1, min(th, int(round(h * scale))))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(image, (nw, nh), interpolation=interp)
+    canvas = np.empty((th, tw, 3), dtype=np.uint8)
+    canvas[:, :] = np.array(pad_rgb, dtype=np.uint8)
+    canvas[:nh, :nw] = resized
+    return canvas, float(scale), nh, nw
+
+
+def _unletterbox_mask(
+    mask_small: FloatMap,
+    orig_hw: tuple[int, int],
+    target_hw: tuple[int, int],
+    nh: int,
+    nw: int,
+) -> FloatMap:
+    """Crop padded region on low-res mask and bilinearly resize back to original `(H, W)`."""
+    orig_h, orig_w = orig_hw
+    th, tw = target_hw
+    mh, mw = mask_small.shape[:2]
+    crop_h = max(1, min(mh, int(round(mh * (nh / max(1, th))))))
+    crop_w = max(1, min(mw, int(round(mw * (nw / max(1, tw))))))
+    valid = np.clip(mask_small[:crop_h, :crop_w], 0.0, 1.0).astype(np.float32)
+    if valid.shape == (orig_h, orig_w):
+        return np.ascontiguousarray(valid, dtype=np.float32)
+    resized = cv2.resize(valid, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+    return np.ascontiguousarray(np.clip(resized, 0.0, 1.0), dtype=np.float32)
+
+
+def _guided_snap(guide_gray: FloatMap, mask: FloatMap, *, radius: int, eps: float = 1e-3) -> FloatMap:
+    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+        refined = cv2.ximgproc.guidedFilter(guide_gray, mask.astype(np.float32), radius, eps)
+        return np.ascontiguousarray(np.clip(refined, 0.0, 1.0), dtype=np.float32)
+    return np.ascontiguousarray(np.clip(mask, 0.0, 1.0), dtype=np.float32)
+
+
+def _imagenet_nchw_from_canvas(
+    canvas_rgb: RGBImage,
+    dtype: np.dtype[Any],
+    *,
+    mean: Sequence[float] = (0.485, 0.456, 0.406),
+    std: Sequence[float] = (0.229, 0.224, 0.225),
+) -> NDArray[Any]:
+    arr = canvas_rgb.astype(np.float32).transpose(2, 0, 1)[None, ...] / 255.0
+    m = np.array(mean, dtype=np.float32).reshape(1, 3, 1, 1)
+    s = np.array(std, dtype=np.float32).reshape(1, 3, 1, 1)
+    return np.ascontiguousarray(((arr - m) / s).astype(dtype))
+
+
+def _quantize_u8(mask: FloatMap) -> NDArray[np.uint8]:
+    return np.rint(np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+
+def _dequantize_u8(arr: NDArray[Any]) -> FloatMap:
+    return np.ascontiguousarray(arr.astype(np.float32) / 255.0, dtype=np.float32)
+
+
+def _sum_channels(probs: NDArray[np.float32], indices: Sequence[int]) -> FloatMap:
+    total = np.zeros(probs.shape[1:], dtype=np.float32)
+    c_count = probs.shape[0]
+    for idx in indices:
+        if 0 <= idx < c_count:
+            total += probs[idx]
+    return np.clip(total, 0.0, 1.0).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# 1. Meta Sapiens-Seg 28-class High-Res Human / Body Skin / Hands / Apparel
+# ---------------------------------------------------------------------------
+
+
+def predict_human_parsing(
+    manager: ModelManager,
+    providers: tuple[str, ...],
+    image: RGBImage,
+    *,
+    source_sha256: str | None = None,
+) -> HumanParsingMaps | None:
+    """Run Sapiens-Seg 28-class parsing (`1024x768`) with aspect-safe letterbox & cache."""
+    candidates = manager.resolve_slot_candidates("human_parsing")
+    if not candidates or image.size == 0:
+        return None
+
+    h, w = image.shape[:2]
+    sha = source_sha256 or compute_array_sha256(image)
+    primary_id = candidates[0][0].id
+    variant = f"{h}x{w}"
+    cached = manager.map_cache.get(sha, "human_parsing", primary_id, variant)
+    if cached is not None and {"clothing", "body_skin", "hands_skin", "person"}.issubset(cached):
+        return HumanParsingMaps(
+            clothing=_dequantize_u8(cached["clothing"]),
+            body_skin=_dequantize_u8(cached["body_skin"]),
+            hands_skin=_dequantize_u8(cached["hands_skin"]),
+            face_neck_skin=_dequantize_u8(cached["face_neck_skin"]),
+            hair=_dequantize_u8(cached["hair"]),
+            footwear=_dequantize_u8(cached["footwear"]),
+            person=_dequantize_u8(cached["person"]),
+            model_id=primary_id,
+        )
+
+    snap = manager.snapshot
+
+    def _run_sapiens(loaded: LoadedSession, _tile: int) -> HumanParsingMaps:
+        spec = manager.catalog.get(loaded.model_id)
+        assert spec is not None
+        input_meta = loaded.session.get_inputs()[0]
+        dtype = _input_numpy_dtype(input_meta)
+        default_hw_raw = spec.preprocess.get("input_hw", (1024, 768))
+        fallback_hw = (int(default_hw_raw[0]), int(default_hw_raw[1]))
+        th, tw, _ = _resolve_input_hw(input_meta, fallback_hw, multiple_of=16)
+        mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
+        std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
+        canvas, _scale, nh, nw = _letterbox_rgb(image, (th, tw))
+        tensor = _imagenet_nchw_from_canvas(canvas, dtype, mean=mean, std=std)
+        outputs = loaded.session.run(None, {input_meta.name: tensor})
+        logits = np.asarray(outputs[0], dtype=np.float32).squeeze()
+        if logits.ndim == 4:
+            logits = logits[0]
+        if logits.ndim != 3 or logits.shape[0] < 23:
+            raise ValueError(f"Expected 28-class Sapiens logits, got shape {logits.shape}")
+
+        # Aggregate on low-res model output grid before resizing to prevent OOM on 24MP+ images.
+        probs = _softmax_logits(logits)
+        clothing_s = _sum_channels(probs, _SAPIENS_APPAREL_IDS)
+        footwear_s = _sum_channels(probs, _SAPIENS_FOOTWEAR_IDS)
+        hands_s = _sum_channels(probs, _SAPIENS_HANDS_IDS)
+        body_raw_s = _sum_channels(probs, _SAPIENS_BODY_SKIN_IDS)
+        body_s = np.clip(body_raw_s * np.clip(1.0 - (clothing_s + footwear_s), 0.0, 1.0), 0.0, 1.0)
+        face_neck_s = np.clip(probs[_SAPIENS_FACE_NECK_ID], 0.0, 1.0).astype(np.float32)
+        hair_s = np.clip(probs[_SAPIENS_HAIR_ID], 0.0, 1.0).astype(np.float32)
+        person_s = np.clip(1.0 - probs[0], 0.0, 1.0).astype(np.float32)
+
+        orig_hw = (h, w)
+        target_hw = (th, tw)
+        clothing = _unletterbox_mask(clothing_s, orig_hw, target_hw, nh, nw)
+        footwear = _unletterbox_mask(footwear_s, orig_hw, target_hw, nh, nw)
+        hands_skin = _unletterbox_mask(hands_s, orig_hw, target_hw, nh, nw)
+        body_skin = _unletterbox_mask(body_s, orig_hw, target_hw, nh, nw)
+        face_neck_skin = _unletterbox_mask(face_neck_s, orig_hw, target_hw, nh, nw)
+        hair = _unletterbox_mask(hair_s, orig_hw, target_hw, nh, nw)
+        person = _unletterbox_mask(person_s, orig_hw, target_hw, nh, nw)
+
+        guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        radius = max(2, min(10, round(min(h, w) / 240)))
+        clothing = _guided_snap(guide, clothing, radius=radius, eps=1e-3)
+        body_skin = _guided_snap(guide, body_skin, radius=radius, eps=1e-3)
+        hands_skin = _guided_snap(guide, hands_skin, radius=max(2, radius - 1), eps=8e-4)
+        hair = _guided_snap(guide, hair, radius=radius, eps=1e-3)
+        person = _guided_snap(guide, person, radius=radius + 1, eps=1.5e-3)
+        body_skin = np.clip(body_skin * np.clip(1.0 - (clothing + footwear) * 0.9, 0.0, 1.0), 0.0, 1.0).astype(
+            np.float32
+        )
+
+        return HumanParsingMaps(
+            clothing=clothing,
+            body_skin=body_skin,
+            hands_skin=hands_skin,
+            face_neck_skin=face_neck_skin,
+            hair=hair,
+            footwear=footwear,
+            person=person,
+            model_id=loaded.model_id,
+        )
+
+    res = manager.pool.run_with_oom_guard(
+        candidates,
+        _run_sapiens,
+        providers=providers,
+        initial_tile_size=snap.active_profile.tile_size,
+    )
+    if res is None:
+        return None
+    maps = res.value
+    manager.map_cache.put(
+        sha,
+        "human_parsing",
+        res.model_id,
+        {
+            "clothing": _quantize_u8(maps.clothing),
+            "body_skin": _quantize_u8(maps.body_skin),
+            "hands_skin": _quantize_u8(maps.hands_skin),
+            "face_neck_skin": _quantize_u8(maps.face_neck_skin),
+            "hair": _quantize_u8(maps.hair),
+            "footwear": _quantize_u8(maps.footwear),
+            "person": _quantize_u8(maps.person),
+        },
+        variant,
+    )
+    return maps
+
+
+# ---------------------------------------------------------------------------
+# 2. SCRFD Multi-Scale Pyramid Face + 5-Keypoint Detector
+# ---------------------------------------------------------------------------
+
+
+def _decode_scrfd_single_view(
+    loaded: LoadedSession,
+    view_rgb: RGBImage,
+    *,
+    target_hw: tuple[int, int],
+    strides: tuple[int, ...],
+    score_thresh: float,
+    offset_xy: tuple[int, int] = (0, 0),
+) -> tuple[list[tuple[float, float, float, float]], list[float], list[NDArray[np.float32] | None]]:
+    input_meta = loaded.session.get_inputs()[0]
+    dtype = _input_numpy_dtype(input_meta)
+    th, tw = target_hw
+    vh, vw = view_rgb.shape[:2]
+    canvas, scale, _nh, _nw = _letterbox_rgb(view_rgb, (th, tw), pad_rgb=(0, 0, 0))
+    arr = (canvas.astype(np.float32) - 127.5) / 128.0
+    tensor = np.ascontiguousarray(arr.transpose(2, 0, 1)[None, ...].astype(dtype))
+    outputs = loaded.session.run(None, {input_meta.name: tensor})
+
+    fmc = len(strides)
+    if len(outputs) < fmc * 2:
+        return [], [], []
+    has_kps = len(outputs) >= fmc * 3
+
+    ox, oy = offset_xy
+    boxes: list[tuple[float, float, float, float]] = []
+    scores_out: list[float] = []
+    kps_out: list[NDArray[np.float32] | None] = []
+
+    for idx, stride in enumerate(strides):
+        raw_scores = np.asarray(outputs[idx], dtype=np.float32).reshape(-1)
+        if raw_scores.size == 0:
+            continue
+        if float(raw_scores.min()) < -0.05 or float(raw_scores.max()) > 1.05:
+            raw_scores = 1.0 / (1.0 + np.exp(-np.clip(raw_scores, -20.0, 20.0)))
+
+        bbox_preds = np.asarray(outputs[idx + fmc], dtype=np.float32).reshape(-1, 4) * float(stride)
+        kps_preds = (
+            np.asarray(outputs[idx + fmc * 2], dtype=np.float32).reshape(-1, 10) * float(stride)
+            if has_kps
+            else None
+        )
+
+        fh = max(1, th // stride)
+        fw = max(1, tw // stride)
+        grid_count = fh * fw
+        if raw_scores.size < grid_count or bbox_preds.shape[0] != raw_scores.size:
+            continue
+        num_anchors = max(1, raw_scores.size // grid_count)
+        if num_anchors * grid_count != raw_scores.size:
+            continue
+
+        keep = np.where(raw_scores >= score_thresh)[0]
+        if keep.size == 0:
+            continue
+
+        yv, xv = np.mgrid[:fh, :fw]
+        centers = np.stack([xv, yv], axis=-1).astype(np.float32).reshape(-1, 2) * float(stride)
+        if num_anchors > 1:
+            centers = np.repeat(centers, num_anchors, axis=0)
+
+        sel_centers = centers[keep]
+        sel_bbox = bbox_preds[keep]
+        sel_scores = raw_scores[keep]
+        sel_kps = kps_preds[keep] if kps_preds is not None and kps_preds.shape[0] == raw_scores.size else None
+
+        inv_scale = 1.0 / max(1e-6, scale)
+        x1 = np.clip((sel_centers[:, 0] - sel_bbox[:, 0]) * inv_scale, 0.0, float(vw)) + ox
+        y1 = np.clip((sel_centers[:, 1] - sel_bbox[:, 1]) * inv_scale, 0.0, float(vh)) + oy
+        x2 = np.clip((sel_centers[:, 0] + sel_bbox[:, 2]) * inv_scale, 0.0, float(vw)) + ox
+        y2 = np.clip((sel_centers[:, 1] + sel_bbox[:, 3]) * inv_scale, 0.0, float(vh)) + oy
+
+        for k_i in range(keep.size):
+            bx1, by1, bx2, by2 = float(x1[k_i]), float(y1[k_i]), float(x2[k_i]), float(y2[k_i])
+            if bx2 - bx1 < 6.0 or by2 - by1 < 6.0:
+                continue
+            boxes.append((bx1, by1, bx2, by2))
+            scores_out.append(float(sel_scores[k_i]))
+            if sel_kps is not None:
+                kp = np.empty((5, 2), dtype=np.float32)
+                kp[:, 0] = np.clip((sel_centers[k_i, 0] + sel_kps[k_i, 0::2]) * inv_scale, 0.0, float(vw)) + ox
+                kp[:, 1] = np.clip((sel_centers[k_i, 1] + sel_kps[k_i, 1::2]) * inv_scale, 0.0, float(vh)) + oy
+                kps_out.append(kp)
+            else:
+                kps_out.append(None)
+
+    return boxes, scores_out, kps_out
+
+
+def detect_faces_scrfd(
+    manager: ModelManager,
+    providers: tuple[str, ...],
+    image: RGBImage,
+    *,
+    source_sha256: str | None = None,
+    score_thresh: float = 0.38,
+    nms_thresh: float = 0.40,
+) -> list[DetectedFaceBox] | None:
+    """Detect faces + 5 keypoints with SCRFD multi-scale pyramid and optional large-image tiling."""
+    candidates = manager.resolve_slot_candidates("face_detector")
+    if not candidates or image.size == 0:
+        return None
+
+    h, w = image.shape[:2]
+    sha = source_sha256 or compute_array_sha256(image)
+    primary_id = candidates[0][0].id
+    variant = f"{h}x{w}_s{int(round(score_thresh * 100))}"
+    cached = manager.map_cache.get(sha, "face_detector", primary_id, variant)
+    if cached is not None and "boxes" in cached and "scores" in cached:
+        c_boxes = cached["boxes"]
+        c_scores = cached["scores"]
+        c_kps = cached.get("kps")
+        results: list[DetectedFaceBox] = []
+        for idx in range(len(c_scores)):
+            b = c_boxes[idx]
+            kp = c_kps[idx].astype(np.float32) if c_kps is not None and idx < len(c_kps) and np.all(np.isfinite(c_kps[idx])) else None
+            results.append(
+                DetectedFaceBox(
+                    bounds=(int(b[0]), int(b[1]), int(b[2]), int(b[3])),
+                    score=float(c_scores[idx]),
+                    keypoints_5=kp,
+                    model_id=primary_id,
+                )
+            )
+        return results
+
+    snap = manager.snapshot
+
+    def _run_scrfd(loaded: LoadedSession, _tile: int) -> list[DetectedFaceBox]:
+        spec = manager.catalog.get(loaded.model_id)
+        assert spec is not None
+        input_meta = loaded.session.get_inputs()[0]
+        th, tw, is_static = _resolve_input_hw(
+            input_meta,
+            (spec.input_size, spec.input_size),
+            multiple_of=32,
+        )
+        strides_raw = spec.preprocess.get("strides", (8, 16, 32))
+        strides = tuple(int(s) for s in strides_raw)
+
+        all_boxes, all_scores, all_kps = _decode_scrfd_single_view(
+            loaded,
+            image,
+            target_hw=(th, tw),
+            strides=strides,
+            score_thresh=score_thresh,
+        )
+
+        # For fixed 640px flagship detectors (e.g. SCRFD-34G) on large group shots, run 2x2 tiles.
+        if (
+            is_static
+            and max(th, tw) <= 640
+            and bool(spec.preprocess.get("multi_tile_large_image", False))
+            and max(h, w) >= 1600
+        ):
+            tile_h = max(320, int(round(h * 0.62)))
+            tile_w = max(320, int(round(w * 0.62)))
+            for top in (0, max(0, h - tile_h)):
+                for left in (0, max(0, w - tile_w)):
+                    sub = image[top : top + tile_h, left : left + tile_w]
+                    tb, ts, tk = _decode_scrfd_single_view(
+                        loaded,
+                        sub,
+                        target_hw=(th, tw),
+                        strides=strides,
+                        score_thresh=score_thresh,
+                        offset_xy=(left, top),
+                    )
+                    all_boxes.extend(tb)
+                    all_scores.extend(ts)
+                    all_kps.extend(tk)
+
+        if not all_boxes:
+            return []
+
+        xywh = [
+            [int(round(b[0])), int(round(b[1])), max(1, int(round(b[2] - b[0]))), max(1, int(round(b[3] - b[1])))]
+            for b in all_boxes
+        ]
+        kept = cv2.dnn.NMSBoxes(xywh, all_scores, score_thresh, nms_thresh)
+        if len(kept) == 0:
+            return []
+
+        kept_indices = [int(i) for i in np.asarray(kept).reshape(-1)]
+        kept_indices.sort(key=lambda idx: all_scores[idx], reverse=True)
+        out: list[DetectedFaceBox] = []
+        for idx in kept_indices:
+            bx1, by1, bx2, by2 = all_boxes[idx]
+            x0 = max(0, min(w - 1, int(round(bx1))))
+            y0 = max(0, min(h - 1, int(round(by1))))
+            x1 = max(x0 + 1, min(w, int(round(bx2))))
+            y1 = max(y0 + 1, min(h, int(round(by2))))
+            out.append(
+                DetectedFaceBox(
+                    bounds=(x0, y0, x1, y1),
+                    score=float(all_scores[idx]),
+                    keypoints_5=all_kps[idx],
+                    model_id=loaded.model_id,
+                )
+            )
+        return out
+
+    res = manager.pool.run_with_oom_guard(
+        candidates,
+        _run_scrfd,
+        providers=providers,
+        initial_tile_size=snap.active_profile.tile_size,
+    )
+    if res is None:
+        return None
+    detected = res.value
+    boxes_arr = (
+        np.array([item.bounds for item in detected], dtype=np.int32)
+        if detected
+        else np.zeros((0, 4), dtype=np.int32)
+    )
+    scores_arr = (
+        np.array([item.score for item in detected], dtype=np.float32)
+        if detected
+        else np.zeros((0,), dtype=np.float32)
+    )
+    kps_arr = (
+        np.stack(
+            [
+                item.keypoints_5 if item.keypoints_5 is not None else np.full((5, 2), np.nan, dtype=np.float32)
+                for item in detected
+            ],
+            axis=0,
+        )
+        if detected
+        else np.zeros((0, 5, 2), dtype=np.float32)
+    )
+    manager.map_cache.put(
+        sha,
+        "face_detector",
+        res.model_id,
+        {"boxes": boxes_arr, "scores": scores_arr, "kps": kps_arr},
+        variant,
+    )
+    return detected
+
+
+# ---------------------------------------------------------------------------
+# 3. ViT-Base Dual-Head Age Regression + Gender Classification
+# ---------------------------------------------------------------------------
+
+
+def _decode_demographics_logits(
+    raw_logits: NDArray[np.float32],
+    *,
+    model_id: str,
+) -> DemographicsPrediction:
+    flat = np.asarray(raw_logits, dtype=np.float32).reshape(-1)
+    if flat.size < 2:
+        raise ValueError(f"Expected >= 2 demographics outputs (age, female_prob), got shape {raw_logits.shape}")
+    age_years = float(np.clip(flat[0], 0.0, 100.0))
+    raw_gender = float(flat[1])
+    if raw_gender < -0.05 or raw_gender > 1.05:
+        female_prob = float(1.0 / (1.0 + np.exp(-np.clip(raw_gender, -20.0, 20.0))))
+    else:
+        female_prob = float(np.clip(raw_gender, 0.0, 1.0))
+
+    if age_years < 13.5:
+        age_group: AgeGroupLiteral = "child"
+    elif age_years >= 58.0:
+        age_group = "senior"
+    else:
+        age_group = "adult"
+
+    if female_prob >= 0.55:
+        gender_hint: GenderHintLiteral = "female"
+    elif female_prob <= 0.45:
+        gender_hint = "male"
+    else:
+        gender_hint = "neutral"
+
+    confidence = float(max(female_prob, 1.0 - female_prob))
+    return DemographicsPrediction(
+        age_years=age_years,
+        age_group=age_group,
+        gender_hint=gender_hint,
+        female_prob=female_prob,
+        confidence=confidence,
+        model_id=model_id,
+    )
+
+
+def predict_face_demographics(
+    manager: ModelManager,
+    providers: tuple[str, ...],
+    face_crop_rgb: RGBImage,
+    *,
+    crop_sha256: str | None = None,
+) -> DemographicsPrediction | None:
+    """Predict real age (years) and gender probability from one RGB face crop via ViT ONNX."""
+    candidates = manager.resolve_slot_candidates("demographics")
+    if not candidates or face_crop_rgb.size == 0:
+        return None
+
+    sha = crop_sha256 or compute_array_sha256(face_crop_rgb)
+    primary_id = candidates[0][0].id
+    cached = manager.map_cache.get(sha, "demographics", primary_id, "v1")
+    if cached is not None and "pred" in cached and cached["pred"].size >= 2:
+        return _decode_demographics_logits(cached["pred"].astype(np.float32), model_id=primary_id)
+
+    snap = manager.snapshot
+
+    def _run_vit(loaded: LoadedSession, _tile: int) -> DemographicsPrediction:
+        spec = manager.catalog.get(loaded.model_id)
+        assert spec is not None
+        input_meta = loaded.session.get_inputs()[0]
+        dtype = _input_numpy_dtype(input_meta)
+        th, tw, _ = _resolve_input_hw(input_meta, (spec.input_size, spec.input_size), multiple_of=16)
+        mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
+        std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
+        interp = cv2.INTER_AREA if max(face_crop_rgb.shape[:2]) > max(th, tw) else cv2.INTER_CUBIC
+        resized = cv2.resize(face_crop_rgb, (tw, th), interpolation=interp)
+        tensor = _imagenet_nchw_from_canvas(resized, dtype, mean=mean, std=std)
+        outputs = loaded.session.run(None, {input_meta.name: tensor})
+        return _decode_demographics_logits(np.asarray(outputs[0], dtype=np.float32), model_id=loaded.model_id)
+
+    res = manager.pool.run_with_oom_guard(
+        candidates,
+        _run_vit,
+        providers=providers,
+        initial_tile_size=snap.active_profile.tile_size,
+    )
+    if res is None:
+        return None
+    pred = res.value
+    manager.map_cache.put(
+        sha,
+        "demographics",
+        res.model_id,
+        {"pred": np.array([pred.age_years, pred.female_prob], dtype=np.float32)},
+        "v1",
+    )
+    return pred
+
+
+# ---------------------------------------------------------------------------
+# 4. SegFormer-B5 ADE20K 150-Class Panoramic Scene Parsing
+# ---------------------------------------------------------------------------
+
+
+def predict_scene_parsing(
+    manager: ModelManager,
+    providers: tuple[str, ...],
+    image: RGBImage,
+    *,
+    source_sha256: str | None = None,
+) -> SceneParsingMaps | None:
+    """Run ADE20K 150-class scene parsing (`640x640`) to separate true sky from signboards & buildings."""
+    candidates = manager.resolve_slot_candidates("scene_parsing")
+    if not candidates or image.size == 0:
+        return None
+
+    h, w = image.shape[:2]
+    sha = source_sha256 or compute_array_sha256(image)
+    primary_id = candidates[0][0].id
+    variant = f"{h}x{w}"
+    cached = manager.map_cache.get(sha, "scene_parsing", primary_id, variant)
+    if cached is not None and {"sky", "signboard", "building_structure"}.issubset(cached):
+        return SceneParsingMaps(
+            sky=_dequantize_u8(cached["sky"]),
+            signboard=_dequantize_u8(cached["signboard"]),
+            building_structure=_dequantize_u8(cached["building_structure"]),
+            vegetation=_dequantize_u8(cached["vegetation"]),
+            water=_dequantize_u8(cached["water"]),
+            person=_dequantize_u8(cached["person"]),
+            model_id=primary_id,
+        )
+
+    snap = manager.snapshot
+
+    def _run_ade20k(loaded: LoadedSession, _tile: int) -> SceneParsingMaps:
+        spec = manager.catalog.get(loaded.model_id)
+        assert spec is not None
+        input_meta = loaded.session.get_inputs()[0]
+        dtype = _input_numpy_dtype(input_meta)
+        th, tw, _ = _resolve_input_hw(input_meta, (spec.input_size, spec.input_size), multiple_of=32)
+        mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
+        std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
+        canvas, _scale, nh, nw = _letterbox_rgb(image, (th, tw))
+        tensor = _imagenet_nchw_from_canvas(canvas, dtype, mean=mean, std=std)
+        outputs = loaded.session.run(None, {input_meta.name: tensor})
+        logits = np.asarray(outputs[0], dtype=np.float32).squeeze()
+        if logits.ndim == 4:
+            logits = logits[0]
+        if logits.ndim != 3 or logits.shape[0] < 50:
+            raise ValueError(f"Expected 150-class ADE20K logits, got shape {logits.shape}")
+
+        # Aggregate 150 classes on low-res 160x160 grid to avoid huge memory allocation.
+        probs = _softmax_logits(logits)
+        sky_raw_s = np.clip(probs[_ADE_SKY_ID], 0.0, 1.0).astype(np.float32)
+        sign_s = _sum_channels(probs, _ADE_SIGNBOARD_IDS)
+        bldg_s = _sum_channels(probs, _ADE_BUILDING_IDS)
+        veg_s = _sum_channels(probs, _ADE_VEGETATION_IDS)
+        water_s = _sum_channels(probs, _ADE_WATER_IDS)
+        person_s = np.clip(probs[_ADE_PERSON_ID], 0.0, 1.0).astype(np.float32)
+
+        # Strictly suppress signboards, walls, buildings, and people from sky probabilities.
+        clean_sky_s = (
+            sky_raw_s
+            * np.clip(1.0 - (sign_s + bldg_s) * 1.4, 0.0, 1.0)
+            * np.clip(1.0 - person_s * 1.3, 0.0, 1.0)
+        ).astype(np.float32)
+
+        orig_hw = (h, w)
+        target_hw = (th, tw)
+        sky = _unletterbox_mask(clean_sky_s, orig_hw, target_hw, nh, nw)
+        signboard = _unletterbox_mask(sign_s, orig_hw, target_hw, nh, nw)
+        building = _unletterbox_mask(bldg_s, orig_hw, target_hw, nh, nw)
+        vegetation = _unletterbox_mask(veg_s, orig_hw, target_hw, nh, nw)
+        water = _unletterbox_mask(water_s, orig_hw, target_hw, nh, nw)
+        person = _unletterbox_mask(person_s, orig_hw, target_hw, nh, nw)
+
+        guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        radius = max(2, min(12, round(min(h, w) / 200)))
+        sky = _guided_snap(guide, sky, radius=radius, eps=1e-3)
+        signboard = _guided_snap(guide, signboard, radius=max(2, radius - 1), eps=8e-4)
+        # Re-enforce hard suppression after edge snapping so bright white signs never leak back in.
+        sky = np.clip(sky * np.clip(1.0 - signboard * 1.5, 0.0, 1.0), 0.0, 1.0).astype(np.float32)
+
+        return SceneParsingMaps(
+            sky=sky,
+            signboard=signboard,
+            building_structure=building,
+            vegetation=vegetation,
+            water=water,
+            person=person,
+            model_id=loaded.model_id,
+        )
+
+    res = manager.pool.run_with_oom_guard(
+        candidates,
+        _run_ade20k,
+        providers=providers,
+        initial_tile_size=snap.active_profile.tile_size,
+    )
+    if res is None:
+        return None
+    maps = res.value
+    manager.map_cache.put(
+        sha,
+        "scene_parsing",
+        res.model_id,
+        {
+            "sky": _quantize_u8(maps.sky),
+            "signboard": _quantize_u8(maps.signboard),
+            "building_structure": _quantize_u8(maps.building_structure),
+            "vegetation": _quantize_u8(maps.vegetation),
+            "water": _quantize_u8(maps.water),
+            "person": _quantize_u8(maps.person),
+        },
+        variant,
+    )
+    return maps

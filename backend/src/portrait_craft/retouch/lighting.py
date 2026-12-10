@@ -56,16 +56,22 @@ def _under_eye_mask(shape: tuple[int, int], landmarks: Landmarks) -> Mask:
         perp = rel @ down_unit
         eye_width = max(2.0, float(along.max() - along.min()))
         lower_edge = float(perp.max())
-        ellipse_center = center_eye + down_unit * (lower_edge + eye_width * 0.13)
+        ellipse_center = center_eye + down_unit * (lower_edge + eye_width * 0.22)
         center = (int(round(float(ellipse_center[0]))), int(round(float(ellipse_center[1]))))
         axes = (
             max(1, int(round(eye_width * 0.55))),
-            max(1, int(round(eye_width * 0.20))),
+            max(1, int(round(eye_width * 0.22))),
         )
         eye = np.zeros(shape, dtype=np.uint8)
         cv2.ellipse(eye, center, axes, angle_deg, 0, 360, 255, -1)
         signed_down = (xx - center_eye[0]) * down_unit[0] + (yy - center_eye[1]) * down_unit[1]
-        eye[signed_down < lower_edge] = 0
+        # Smoothly clear the immediate aegyo-sal ridge hugging lower lashes before lifting lower dark circles.
+        aegyo_fade = np.clip(
+            (signed_down - (lower_edge + eye_width * 0.08)) / max(1.0, eye_width * 0.12),
+            0.0,
+            1.0,
+        )
+        eye = np.rint(eye.astype(np.float32) * aegyo_fade).astype(np.uint8)
         eye = cv2.GaussianBlur(eye, (0, 0), max(1.0, eye_width * 0.08))
         mask = cv2.max(mask, eye)
     return mask

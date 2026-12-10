@@ -54,9 +54,9 @@ const COLOR: PortraitRangeSpec<NumberField<ColorAdjustments>>[] = [
 ];
 
 const DETAIL: PortraitRangeSpec<keyof DetailAdjustments>[] = [
-  { field: "clarity", label: "结构清晰度", min: -1, max: 1 },
-  { field: "sharpening", label: "质感锐化", min: 0, max: 1 },
-  { field: "noise_reduction", label: "明度降噪", min: 0, max: 1 },
+  { field: "clarity", label: "清晰度", min: -1, max: 1 },
+  { field: "sharpening", label: "锐化", min: 0, max: 1 },
+  { field: "noise_reduction", label: "降噪", min: 0, max: 1 },
   { field: "grain", label: "胶片颗粒", min: 0, max: 1 },
 ];
 
@@ -334,27 +334,27 @@ export function DarkroomTonePanel({
             )}
           </div>
           <details className="edit-subdetails" open={hasBackdrop}>
-            <summary>棚拍净背与精准换背（Backdrop）</summary>
+            <summary>纯净背景与智能换底</summary>
             <div className="slider-stack">
               <OpticalSlider
-                label="棚拍背景去脏痕 / 匀背"
+                label="背景祛瑕疵匀净"
                 min={0}
                 max={1}
                 step={0.01}
                 defaultValue={defaultBackdrop.cleanup_strength}
                 value={backdrop.cleanup_strength}
                 hint="自动清理纯色背景布脚印、褶皱与局部暗斑"
-                onChange={(value) => updateBackdrop({ cleanup_strength: value }, "棚拍背景匀净")}
+                onChange={(value) => updateBackdrop({ cleanup_strength: value }, "背景祛瑕疵匀净")}
               />
               <OpticalSlider
-                label="背景纸穿帮自动延展"
+                label="背景穿帮自动延展"
                 min={0}
                 max={1}
                 step={0.01}
                 defaultValue={defaultBackdrop.edge_extend ?? 0}
                 value={backdrop.edge_extend ?? 0}
-                hint="保留现场真实布光，沿原背景渐变消除四边黑角、灯架脚与接缝杂物"
-                onChange={(value) => updateBackdrop({ edge_extend: value }, "背景纸穿帮自动延展")}
+                hint="保留现场自然布光，沿原背景延展补全边缘穿帮与杂物"
+                onChange={(value) => updateBackdrop({ edge_extend: value }, "背景穿帮自动延展")}
               />
               <div className="edit-tabs" role="group" aria-label="背景替换模式">
                 {([

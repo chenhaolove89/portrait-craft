@@ -1,0 +1,484 @@
+"""Unit & integration tests for v5.3 heavy perception slots (Sapiens 28, SCRFD, ViT Age-Gender, ADE20K)."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from PIL import Image
+
+from portrait_craft.ai_runtime.hardware import (
+    ALL_CAPABILITY_SLOTS,
+    GPUDeviceInfo,
+    HardwareProfiler,
+    build_tier_profiles,
+)
+from portrait_craft.ai_runtime.heavy_perception import (
+    DemographicsPrediction,
+    DetectedFaceBox,
+    HumanParsingMaps,
+    SceneParsingMaps,
+)
+from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.ai_runtime.manifest import (
+    ALLOWED_DOWNLOAD_HOSTS,
+    ModelCatalog,
+    load_builtin_manifest,
+)
+from portrait_craft.ai_runtime.pool import ModelPool
+from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+from portrait_craft.core.edit_settings import ColorAdjustments, EditSettings
+from portrait_craft.retouch.adjustments import apply_adjustments
+from portrait_craft.retouch.body import build_body_skin_mask
+from portrait_craft.retouch.body_pro import apply_hand_beautify
+from portrait_craft.retouch.clothing import MediaPipeClothingSegmenter
+from portrait_craft.retouch.demographics import (
+    VisionSuiteFaceAttributeClassifier,
+    estimate_face_demographics,
+)
+from portrait_craft.retouch.face import AnalyzedFace, MediaPipeFaceAnalyzer
+from portrait_craft.retouch.pose import BodyPose
+from portrait_craft.retouch.semantic_masks import SemanticMaskContext
+
+
+class _FakeIO:
+    def __init__(self, name: str, shape: list[int | str], type_str: str = "tensor(float)") -> None:
+        self.name = name
+        self.shape = shape
+        self.type = type_str
+
+
+class _HeavyPerceptionFakeSession:
+    """In-memory mock ONNX session covering Sapiens-Seg 28, SCRFD (static/dynamic), ViT Age-Gender, ADE20K."""
+
+    def __init__(self, model_path: Path, providers: list[str] | tuple[str, ...]) -> None:
+        self.model_path = model_path
+        self.providers = list(providers)
+        self.closed = False
+        name = str(model_path).lower()
+        if "sapiens_seg" in name:
+            self.kind = "sapiens_seg"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, 256, 192], "tensor(float16)")]
+        elif "scrfd_10g" in name:
+            self.kind = "scrfd_dynamic"
+            self._inputs = [_FakeIO("input.1", [1, 3, "?", "?"], "tensor(float)")]
+        elif "scrfd_2_5g" in name:
+            self.kind = "scrfd_batched"
+            self._inputs = [_FakeIO("input.1", [1, 3, 640, 640], "tensor(float)")]
+        elif "scrfd" in name:
+            self.kind = "scrfd_static"
+            self._inputs = [_FakeIO("input.1", [1, 3, 640, 640], "tensor(float)")]
+        elif "vit_age_gender" in name:
+            self.kind = "vit_age_gender"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, 224, 224], "tensor(float)")]
+        elif "ade20k" in name:
+            self.kind = "ade20k"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, 640, 640], "tensor(float)")]
+        else:
+            raise AssertionError(f"Unexpected mock model path: {model_path}")
+
+    def get_inputs(self) -> list[_FakeIO]:
+        return self._inputs
+
+    def get_providers(self) -> list[str]:
+        return self.providers
+
+    def run(self, _output_names: None, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+        tensor = next(iter(feeds.values()))
+        _, _, h, w = tensor.shape
+
+        if self.kind == "sapiens_seg":
+            # 28-class logits at 1/4 spatial grid (matches Sapiens output contract)
+            gh, gw = max(16, h // 4), max(16, w // 4)
+            logits = np.full((1, 28, gh, gw), -6.0, dtype=np.float32)
+            logits[0, 0, :, :] = 4.0  # Background default
+            # Hair band at top-center
+            logits[0, 3, : gh // 6, gw // 4 : (3 * gw) // 4] = 9.0
+            # Face Neck
+            logits[0, 2, gh // 6 : gh // 3, gw // 3 : (2 * gw) // 3] = 9.0
+            # Exposed torso/arm body skin (id=21 Torso, id=6 Left Lower Arm)
+            logits[0, 21, gh // 3 : gh // 2, gw // 4 : (3 * gw) // 4] = 9.0
+            # Upper Clothing dress strap / bodice (id=22)
+            logits[0, 22, gh // 2 : (3 * gh) // 4, gw // 4 : (3 * gw) // 4] = 9.5
+            # Left Hand & Right Hand (id=5, id=14)
+            logits[0, 5, gh // 2 : (2 * gh) // 3, gw // 8 : gw // 4] = 9.5
+            logits[0, 14, gh // 2 : (2 * gh) // 3, (3 * gw) // 4 : (7 * gw) // 8] = 9.5
+            # Left Shoe (id=8) at bottom
+            logits[0, 8, (3 * gh) // 4 : gh - 2, gw // 3 : (2 * gw) // 3] = 9.0
+            return [logits]
+
+        if self.kind in {"scrfd_dynamic", "scrfd_batched", "scrfd_static"}:
+            strides = (8, 16, 32)
+            scores_list: list[np.ndarray] = []
+            bbox_list: list[np.ndarray] = []
+            kps_list: list[np.ndarray] = []
+            for stride in strides:
+                fh, fw = h // stride, w // stride
+                n = fh * fw * 2
+                sc = np.zeros((n, 1), dtype=np.float32)
+                bb = np.zeros((n, 4), dtype=np.float32)
+                kp = np.zeros((n, 10), dtype=np.float32)
+                if stride == 16:
+                    # Place a crisp face detection centered around (w * 0.25, h * 0.30)
+                    r = min(fh - 1, max(1, int(round((h * 0.30) / stride))))
+                    c = min(fw - 1, max(1, int(round((w * 0.25) / stride))))
+                    anchor_idx = (r * fw + c) * 2
+                    sc[anchor_idx, 0] = 0.93
+                    # Distance in stride units: half-width ~ 40px, half-height ~ 48px
+                    bb[anchor_idx] = [40.0 / stride, 48.0 / stride, 40.0 / stride, 48.0 / stride]
+                    kp[anchor_idx] = [
+                        -15.0 / stride, -12.0 / stride,
+                        15.0 / stride, -12.0 / stride,
+                        0.0, 2.0 / stride,
+                        -12.0 / stride, 18.0 / stride,
+                        12.0 / stride, 18.0 / stride,
+                    ]
+                if self.kind == "scrfd_batched":
+                    scores_list.append(sc[None, ...])
+                    bbox_list.append(bb[None, ...])
+                    kps_list.append(kp[None, ...])
+                else:
+                    scores_list.append(sc)
+                    bbox_list.append(bb)
+                    kps_list.append(kp)
+            return scores_list + bbox_list + kps_list
+
+        if self.kind == "vit_age_gender":
+            # Use mean red channel intensity on normalized tensor to deterministically control test cases:
+            # bright (>0.5) => child (8.2 yrs, female 0.78), mid => adult male (31.5 yrs, female 0.12), dark => senior (67.0 yrs, female 0.88)
+            r_mean = float(np.mean(tensor[0, 0]))
+            if r_mean > 0.6:
+                return [np.array([[8.2, 0.78]], dtype=np.float32)]
+            if r_mean < -0.6:
+                return [np.array([[67.0, 0.88]], dtype=np.float32)]
+            return [np.array([[31.5, 0.12]], dtype=np.float32)]
+
+        if self.kind == "ade20k":
+            gh, gw = max(16, h // 4), max(16, w // 4)
+            logits = np.full((1, 150, gh, gw), -6.0, dtype=np.float32)
+            logits[0, 1, :, :] = 3.0  # building default
+            # True sky in top-right quadrant (id=2)
+            logits[0, 2, : gh // 2, gw // 2 :] = 9.0
+            # White street signboard in top-left quadrant (id=43 signboard)
+            logits[0, 43, : gh // 2, : gw // 2] = 9.5
+            # Grass/trees in lower-right (id=4 tree)
+            logits[0, 4, gh // 2 :, gw // 2 :] = 8.5
+            return [logits]
+
+        raise AssertionError(f"Unhandled mock kind: {self.kind}")
+
+
+def _build_manager(tmp_path: Path, model_ids: list[str]) -> tuple[ModelManager, ModelPool]:
+    base_catalog = load_builtin_manifest()
+    blobs: dict[str, bytes] = {}
+    patched_specs = []
+    for spec in base_catalog.models:
+        if spec.id in model_ids:
+            payload = f"fake-onnx-v53-{spec.id}".encode()
+            blobs[spec.id] = payload
+            patched_specs.append(
+                spec.model_copy(
+                    update={
+                        "size_bytes": len(payload),
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                    }
+                )
+            )
+        else:
+            patched_specs.append(spec)
+    catalog = ModelCatalog(version=base_catalog.version, models=patched_specs)
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (32768, 22000),
+        ort_probe=lambda: (True, "1.20.0", ["DmlExecutionProvider", "CPUExecutionProvider"]),
+        gpu_probe=lambda _r, _p: GPUDeviceInfo(
+            name="NVIDIA GeForce RTX 2080",
+            vendor="nvidia",
+            vram_total_mb=8192,
+            vram_free_mb=7200,
+            discrete=True,
+            compute_capability="7.5",
+            fp16_supported=True,
+            bf16_supported=False,
+            backend="directml",
+        ),
+    )
+    pool = ModelPool(
+        vram_budget_mb=5632,
+        max_loaded_models=4,
+        session_factory=lambda path, provs: _HeavyPerceptionFakeSession(path, provs),
+    )
+    mgr = ModelManager(
+        models_dir=tmp_path / "models",
+        cache_dir=tmp_path / "cache",
+        profiler=profiler,
+        catalog=catalog,
+        pool=pool,
+    )
+    for mid in model_ids:
+        spec = mgr.catalog.get(mid)
+        assert spec is not None
+        path = mgr.resolve_model_path(spec)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(blobs[mid])
+    return mgr, pool
+
+
+def test_eleven_slots_manifest_and_tier_profiles_contract() -> None:
+    assert len(ALL_CAPABILITY_SLOTS) == 11
+    for new_slot in ("human_parsing", "face_detector", "demographics", "scene_parsing"):
+        assert new_slot in ALL_CAPABILITY_SLOTS
+
+    catalog = load_builtin_manifest()
+    present_slots = {spec.slot for spec in catalog.models}
+    assert set(ALL_CAPABILITY_SLOTS).issubset(present_slots)
+
+    expected_new_ids = {
+        "sapiens-seg-03b-int8",
+        "sapiens-seg-03b-fp16",
+        "sapiens-seg-06b-fp16",
+        "scrfd-2-5g-kps",
+        "scrfd-10g-kps",
+        "scrfd-34g-kps",
+        "vit-age-gender-base",
+        "segformer-b5-ade20k-q8",
+        "segformer-b5-ade20k-fp16",
+    }
+    catalog_ids = {spec.id for spec in catalog.models}
+    assert expected_new_ids.issubset(catalog_ids)
+
+    for mid in expected_new_ids:
+        spec = catalog.get(mid)
+        assert spec is not None
+        assert len(spec.sha256) == 64
+        assert spec.url.startswith("https://")
+        assert any(host in spec.url for host in ALLOWED_DOWNLOAD_HOSTS)
+
+    gpu = GPUDeviceInfo(name="RTX 2080", vendor="nvidia", vram_total_mb=8192, discrete=True, backend="directml")
+    profiles = build_tier_profiles(gpu)
+    for tier_name, profile in profiles.items():
+        assert set(profile.recommended_models.keys()) == set(ALL_CAPABILITY_SLOTS), f"Tier {tier_name} missing slots"
+        for slot, rec_id in profile.recommended_models.items():
+            if rec_id is not None:
+                rec_spec = catalog.get(rec_id)
+                assert rec_spec is not None and rec_spec.slot == slot
+    assert profiles["pro"].recommended_models["human_parsing"] == "sapiens-seg-03b-fp16"
+    assert profiles["pro"].recommended_models["face_detector"] == "scrfd-10g-kps"
+    assert profiles["pro"].recommended_models["demographics"] == "vit-age-gender-base"
+    assert profiles["pro"].recommended_models["scene_parsing"] == "segformer-b5-ade20k-fp16"
+    assert profiles["ultra"].recommended_models["human_parsing"] == "sapiens-seg-06b-fp16"
+    assert profiles["ultra"].recommended_models["face_detector"] == "scrfd-34g-kps"
+
+
+def test_sapiens_28_human_parsing_clothing_body_and_hands_integration(tmp_path: Path) -> None:
+    mgr, pool = _build_manager(tmp_path, ["sapiens-seg-03b-fp16"])
+    suite = HeavyAIVisionSuite(mgr)
+
+    # 3:4 portrait test image matching Sapiens aspect ratio cleanly
+    img = np.full((192, 144, 3), 180, dtype=np.uint8)
+    img[96:144, 36:108] = (45, 55, 85)  # dark dress
+    img[64:96, 36:108] = (210, 175, 155)  # exposed collarbone/torso skin
+    img[96:128, 18:36] = (205, 165, 148)  # left hand skin
+
+    hp = suite.predict_human_parsing(img)
+    assert isinstance(hp, HumanParsingMaps)
+    assert hp.model_id == "sapiens-seg-03b-fp16"
+    assert hp.clothing.shape == (192, 144)
+    # Torso skin vs dress vs hands vs footwear cleanly separated
+    assert float(hp.body_skin[80, 72]) > 0.70
+    assert float(hp.clothing[120, 72]) > 0.70
+    assert float(hp.body_skin[120, 72]) < 0.15  # dress strictly excluded from body skin
+    assert float(hp.hands_skin[112, 27]) > 0.65
+    assert float(hp.footwear[165, 72]) > 0.65
+    assert float(hp.body_skin[165, 72]) < 0.15  # shoe strictly excluded from body skin
+
+    # Second call hits AssetMapCache without incrementing ONNX session use_count
+    uses_before = pool.status().loaded_models[0]["use_count"]
+    hp_cached = suite.predict_human_parsing(img)
+    assert hp_cached is not None
+    assert pool.status().loaded_models[0]["use_count"] == uses_before
+
+    # ClothingSegmenter upgrades transparently via Sapiens without needing local MediaPipe tflite
+    seg = MediaPipeClothingSegmenter(model_path=tmp_path / "missing.tflite", vision_suite=suite)
+    assert seg.available is True
+    matte = seg.matte(img, include_body_skin=True)
+    assert matte.body_skin is not None
+    assert matte.hands_skin is not None
+    assert float(matte.clothing[120, 72]) > 0.70
+    assert float(matte.hands_skin[112, 27]) > 0.65
+
+    # Verify body_skin_mask and apply_hand_beautify accept Sapiens masks cleanly
+    landmarks = np.zeros((33, 3), dtype=np.float32)
+    landmarks[11] = [44.0, 68.0, 0.95]
+    landmarks[12] = [100.0, 68.0, 0.95]
+    landmarks[13] = [32.0, 92.0, 0.95]
+    landmarks[14] = [112.0, 92.0, 0.95]
+    landmarks[15] = [27.0, 108.0, 0.95]
+    landmarks[17] = [24.0, 118.0, 0.95]
+    landmarks[19] = [27.0, 120.0, 0.95]
+    landmarks[21] = [30.0, 116.0, 0.95]
+    landmarks[23] = [52.0, 136.0, 0.95]
+    landmarks[24] = [92.0, 136.0, 0.95]
+    pose = BodyPose(
+        landmarks=landmarks,
+        bounds=(16, 40, 128, 180),
+        segmentation=np.ones((192, 144), dtype=np.float32),
+    )
+    body_mask = build_body_skin_mask(
+        img,
+        pose,
+        clothing_matte=hp.clothing,
+        body_skin_mask=hp.body_skin,
+    )
+    assert int(body_mask[80, 72]) > 80
+    assert int(body_mask[120, 72]) < 25
+
+    hand_out, hand_changed = apply_hand_beautify(
+        img,
+        pose,
+        strength=0.75,
+        clothing_matte=hp.clothing,
+        hands_skin_mask=hp.hands_skin,
+    )
+    assert hand_out.shape == img.shape
+    assert hand_changed is True
+
+
+def test_scrfd_static_batched_dynamic_decode_and_missed_face_recovery(tmp_path: Path) -> None:
+    # Verify both dynamic 10g (unbatched outputs) and static 2.5g (batched [1, N, C] outputs)
+    for mid in ("scrfd-10g-kps", "scrfd-2-5g-kps"):
+        mgr, _ = _build_manager(tmp_path / mid, [mid])
+        suite = HeavyAIVisionSuite(mgr)
+        img = np.full((320, 320, 3), 130, dtype=np.uint8)
+        boxes = suite.detect_faces(img)
+        assert boxes is not None and len(boxes) == 1
+        det = boxes[0]
+        assert isinstance(det, DetectedFaceBox)
+        assert det.model_id == mid
+        assert det.score > 0.90
+        assert det.keypoints_5 is not None and det.keypoints_5.shape == (5, 2)
+        cx = 0.5 * (det.bounds[0] + det.bounds[2])
+        cy = 0.5 * (det.bounds[1] + det.bounds[3])
+        assert abs(cx - 80.0) < 12.0
+        assert abs(cy - 96.0) < 12.0
+
+    # Verify MediaPipeFaceAnalyzer recovers a small face missed by full-frame FaceMesh via SCRFD box
+    mgr, _ = _build_manager(tmp_path / "recover", ["scrfd-10g-kps"])
+    suite = HeavyAIVisionSuite(mgr)
+    analyzer = MediaPipeFaceAnalyzer(vision_suite=suite)
+    calls: list[tuple[int, int]] = []
+
+    class _MockMesh:
+        def process(self, crop_img: np.ndarray) -> SimpleNamespace:
+            calls.append((crop_img.shape[0], crop_img.shape[1]))
+            # Generate valid 478 normalized points tightly around crop center
+            pts = [SimpleNamespace(x=0.5 + 0.14 * np.cos(i), y=0.5 + 0.16 * np.sin(i)) for i in range(478)]
+            return SimpleNamespace(multi_face_landmarks=[SimpleNamespace(landmark=pts)])
+
+    analyzer._mesh = _MockMesh()  # type: ignore[assignment]
+    # Simulate full-frame detection returning 0 faces (missed small face) while SCRFD finds 1 face
+    img = np.full((640, 640, 3), 120, dtype=np.uint8)
+    recovered = analyzer._recover_missed_faces_with_detector(img, existing=[])
+    assert len(recovered) == 1
+    assert recovered[0].shape == (478, 2)
+    # Small SCRFD crop was upsampled to >=384px before calling FaceMesh
+    assert len(calls) == 1 and min(calls[0]) >= 384
+
+
+def test_vit_age_gender_polarity_and_stubble_fusion(tmp_path: Path) -> None:
+    mgr, _ = _build_manager(tmp_path, ["vit-age-gender-base"])
+    suite = HeavyAIVisionSuite(mgr)
+
+    child_crop = np.full((128, 128, 3), 235, dtype=np.uint8)
+    pred_child = suite.predict_face_demographics(child_crop)
+    assert isinstance(pred_child, DemographicsPrediction)
+    assert pred_child.age_group == "child"
+    assert pred_child.gender_hint == "female"
+    assert pred_child.confidence > 0.75
+
+    adult_male_crop = np.full((128, 128, 3), 128, dtype=np.uint8)
+    pred_male = suite.predict_face_demographics(adult_male_crop)
+    assert pred_male is not None
+    assert pred_male.age_group == "adult"
+    assert pred_male.gender_hint == "male"
+    assert pred_male.confidence > 0.85
+
+    senior_crop = np.full((128, 128, 3), 25, dtype=np.uint8)
+    pred_senior = suite.predict_face_demographics(senior_crop)
+    assert pred_senior is not None
+    assert pred_senior.age_group == "senior"
+    assert pred_senior.gender_hint == "female"
+
+    # End-to-end estimate_face_demographics with VisionSuiteFaceAttributeClassifier
+    classifier = VisionSuiteFaceAttributeClassifier(suite)
+    lm = np.zeros((478, 2), dtype=np.float32)
+    angles = np.linspace(0, 2 * np.pi, 478, endpoint=False)
+    lm[:, 0] = 64.0 + 30.0 * np.cos(angles)
+    lm[:, 1] = 64.0 + 36.0 * np.sin(angles)
+    skin = np.zeros((128, 128), dtype=np.uint8)
+    skin[28:100, 34:94] = 255
+    face = AnalyzedFace(landmarks=lm, skin_mask=skin, bounds=(34, 28, 94, 100))
+    demo = estimate_face_demographics(adult_male_crop, face, classifier=classifier)
+    assert demo.age_group == "adult"
+    assert demo.gender_hint == "male"
+    assert demo.confidence > 0.85
+
+
+def test_ade20k_scene_parsing_sky_excludes_white_signboard_and_protects_bg_grade(tmp_path: Path) -> None:
+    mgr, _ = _build_manager(tmp_path, ["segformer-b5-ade20k-fp16"])
+    suite = HeavyAIVisionSuite(mgr)
+
+    # Top-left: bright white street signboard; top-right: light blue sky
+    img = np.full((160, 160, 3), 120, dtype=np.uint8)
+    img[:80, :80] = (242, 242, 242)  # white signboard
+    img[:80, 80:] = (165, 200, 238)  # true sky
+    img[80:, 80:] = (90, 145, 72)    # trees
+
+    scene = suite.predict_scene_parsing(img)
+    assert isinstance(scene, SceneParsingMaps)
+    assert scene.model_id == "segformer-b5-ade20k-fp16"
+    assert float(scene.sky[30, 125]) > 0.75
+    assert float(scene.signboard[30, 35]) > 0.75
+    assert float(scene.sky[30, 35]) < 0.05  # signboard strictly excluded from sky mask!
+
+    # SemanticMaskContext._build_sky_full routes through ADE20K scene parsing
+    ctx = SemanticMaskContext(
+        full_size=(160, 160),
+        full_source_u8=img,
+        subject_matte_full=np.zeros((160, 160), dtype=np.float32),
+        vision_suite=suite,
+    )
+    sky_mask = ctx.get_full("sky")
+    assert float(sky_mask[30, 125]) > 0.75
+    assert float(sky_mask[30, 35]) < 0.05
+
+    # Cooling the background (sky blue enhancement) must keep the white signboard neutral (B - R stays small)
+    graded_pil = apply_adjustments(
+        Image.fromarray(img),
+        EditSettings(background=ColorAdjustments(temperature=-0.65, saturation=0.25)),
+        lambda _rgb: np.zeros((160, 160), dtype=np.float32),
+        vision_suite=suite,
+    )
+    graded = np.asarray(graded_pil)
+    sign_pixel = graded[30, 35].astype(np.float32)
+    sky_pixel = graded[30, 125].astype(np.float32)
+    # White signboard stays neutral (blue channel does not surge ahead of red), while sky cools noticeably
+    assert abs(float(sign_pixel[2]) - float(sign_pixel[0])) < 6.0
+    assert float(sky_pixel[2]) - float(sky_pixel[0]) > 45.0
+
+
+def test_four_new_slots_graceful_fallback_without_installed_weights(tmp_path: Path) -> None:
+    mgr, _ = _build_manager(tmp_path, [])
+    suite = HeavyAIVisionSuite(mgr)
+    img = np.full((128, 128, 3), 150, dtype=np.uint8)
+
+    assert suite.predict_human_parsing(img) is None
+    assert suite.detect_faces(img) is None
+    assert suite.predict_face_demographics(img) is None
+    assert suite.predict_scene_parsing(img) is None
+    slots = mgr.active_slot_states()
+    assert slots["human_parsing"]["fallback_engine"] == "v3-mediapipe-multiclass"
+    assert slots["face_detector"]["fallback_engine"] == "v3-mediapipe-facemesh"
+    assert slots["demographics"]["fallback_engine"] == "v3-geometric-demographics"
+    assert slots["scene_parsing"]["fallback_engine"] == "v4-depth-color-sky"

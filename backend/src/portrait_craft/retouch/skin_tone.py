@@ -56,24 +56,24 @@ def classify_ita_tier(
     ita = metrics.ita_deg
     if ita > 55.0:
         tier = "very_light"
-        hint = "白皙肤色 · 微匀护妆" if metrics.l_med >= 74.0 else "清透提亮 · 护妆匀净"
+        hint = "冷白肤色 · 清透护妆" if metrics.l_med >= 74.0 else "白皙肤色 · 自然匀净"
     elif ita > 41.0:
         tier = "light"
-        hint = "清透亮肤 · 均衡提亮"
+        hint = "白皙偏暖 · 均衡提亮"
     elif ita > 28.0:
         tier = "intermediate"
-        hint = "中性暖调 · 温和提亮"
+        hint = "自然暖肤 · 通透提亮"
     elif ita > 10.0:
         tier = "tan"
-        hint = "偏暖暗肤 · 柔和提亮"
+        hint = "小麦肤色 · 柔和提亮"
     elif ita > -30.0:
         tier = "brown"
-        hint = "深暖肤色 · 保真提亮"
+        hint = "深暖肤色 · 质感提亮"
     else:
         tier = "dark"
-        hint = "深肤色 · 本色高光保护"
+        hint = "深色肌肤 · 原生光泽保护"
     if child_safe:
-        hint = f"护童限幅 · {hint}"
+        hint = f"儿童柔护 · {hint}"
     return tier, hint
 
 
@@ -238,10 +238,12 @@ def detect_makeup_and_contour_mask(
     if not np.any(core):
         return MakeupAndContourGuard(zeros, zeros, zeros, zeros, zeros)
 
-    # Use smoothly blurred chroma to ignore isolated pinhole blemishes while isolating genuine makeup washes.
+    # Use smoothly blurred chroma & lightness to isolate genuine makeup washes (warm coral, earthy brown, pearl aegyo-sal).
     chroma_sigma = max(1.8, face_width * 0.022)
+    l_smooth = weighted_blur(light, np.maximum(skin_weight, 1e-4), chroma_sigma)
     a_smooth = weighted_blur(red, np.maximum(skin_weight, 1e-4), chroma_sigma)
     b_smooth = weighted_blur(yellow, np.maximum(skin_weight, 1e-4), chroma_sigma)
+    l_base = float(np.median(l_smooth[core]))
     a_base = float(np.percentile(a_smooth[core], 40))
     b_base = float(np.percentile(b_smooth[core], 40))
 
@@ -262,8 +264,14 @@ def detect_makeup_and_contour_mask(
         (a_smooth - a_base) + 0.35 * np.maximum(0.0, b_smooth - b_base),
         0.75,
         2.8,
+    ) * (1.0 - smoothstep(b_base - b_smooth, 2.2, 5.5))
+    earth_pigment = (
+        smoothstep(b_smooth - b_base, 1.5, 4.2)
+        * smoothstep(l_base - l_smooth, 1.6, 5.8)
     )
-    eyeshadow_mask = np.clip(eye_zone_soft * warm_pigment * skin_weight * 1.25, 0.0, 1.0)
+    pearl_highlight = smoothstep(l_smooth - l_base, 2.8, 7.0)
+    eye_pigment = np.maximum.reduce([warm_pigment, earth_pigment * 0.95, pearl_highlight * 0.85])
+    eyeshadow_mask = np.clip(eye_zone_soft * eye_pigment * skin_weight * 1.25, 0.0, 1.0)
 
     # 2) Cheek blush zone: wide warm-rose washes over the zygomatic apple cheeks, avoiding perioral/alar redness.
     blush_zone = np.zeros(shape, dtype=np.uint8)
@@ -470,8 +478,8 @@ def apply_adaptive_skin_tone(
             tone_lift = (
                 target_lift * (0.88 + shadow_wrap * shadow_room) * highlight_headroom * dark_floor * fine_crease_keep
             )
-            # Slightly restrain brightening directly over vivid eye shadow so pigment stays rich.
-            tone_lift *= 1.0 - 0.35 * guard.eyeshadow_mask
+            # Restrain brightening over eye shadow & lower-lid makeup so earthy/warm pigment stays rich.
+            tone_lift *= 1.0 - 0.72 * guard.eyeshadow_mask
             out_l_low = np.clip(out_l_low + tone_lift, 0.0, 100.0)
 
             makeup_chroma_keep = 1.0 - 0.85 * guard.makeup_mask
@@ -501,7 +509,7 @@ def apply_adaptive_skin_tone(
     new_b = out_b_low + b_high
 
     converted = lab_to_rgb(np.stack((new_l, new_a, new_b), axis=-1))
-    alpha = smoothstep(skin_weight, 0.08, 0.72)[..., None]
+    alpha = smoothstep(skin_weight, 0.04, 0.46)[..., None]
     blended = image.astype(np.float32) * (1.0 - alpha) + converted.astype(np.float32) * alpha
     out = image.copy()
     changed = skin_weight > 0.02

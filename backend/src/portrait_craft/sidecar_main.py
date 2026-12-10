@@ -74,6 +74,15 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
     import rawpy
     from PIL import Image
 
+    try:
+        import onnxruntime as ort
+
+        ort_version = getattr(ort, "__version__", "unknown")
+        ort_providers = list(ort.get_available_providers())
+    except Exception:
+        ort_version = "missing"
+        ort_providers = []
+
     data_dir.mkdir(parents=True, exist_ok=True)
     container = create_container(
         asset_dir=data_dir / "luts",
@@ -91,6 +100,8 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
             "mediapipe": getattr(mediapipe, "__version__", "unknown"),
             "pillow": getattr(Image, "__version__", "unknown"),
             "rawpy": getattr(rawpy, "__version__", "unknown"),
+            "onnxruntime": ort_version,
+            "ort_providers": ort_providers,
         },
     }
 

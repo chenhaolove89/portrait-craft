@@ -88,9 +88,11 @@ export function ManualDodgeBurnControls({
           min={0.004}
           max={0.28}
           step={0.004}
+          suffix="%"
           defaultValue={0.04}
           value={state.radius}
           disabled={!previewReady}
+          hint="相对画面边长的中性灰画笔半径比例"
           onChange={(val) => onState({ radius: val })}
         />
         <OpticalSlider

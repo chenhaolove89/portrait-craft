@@ -25,14 +25,7 @@ import {
   type P2pTunnelConnectRequest,
 } from "./p2pTunnelClient";
 
-const CHILD_SAFE_PRESETS = new Set([
-  "natural_family",
-  "natural_portrait",
-  "child_safe",
-  "backlit_warm",
-  "cool_glow_portrait",
-  "vivid_portrait",
-]);
+const CHILD_SAFE_PRESETS = new Set(["child_safe"]);
 
 const FACE_RESHAPE_KEYS: readonly (keyof MobileReshapeStrengths)[] = [
   "jaw_slim",
@@ -276,8 +269,10 @@ export function buildBackendEditPayload(
       strengthOverrides[k] = reshape[k];
     }
   }
-  if (hasFaceReshape || effectivePreset === "studio_portrait") {
-    strengthOverrides.allow_face_reshape = hasFaceReshape;
+  if (hasFaceReshape) {
+    strengthOverrides.allow_face_reshape = true;
+  } else if (reshape && effectivePreset === "studio_portrait") {
+    strengthOverrides.allow_face_reshape = false;
   }
   if (hasBodyReshape) {
     strengthOverrides.allow_body_reshape = true;

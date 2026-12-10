@@ -225,9 +225,11 @@ export function FrequencySeparationControls({
           min={0.004}
           max={highActive ? 0.25 : 0.30}
           step={0.002}
+          suffix="%"
           defaultValue={highActive ? 0.018 : 0.042}
           value={Math.min(highActive ? 0.25 : 0.30, state.radius)}
           disabled={!previewReady}
+          hint="相对画面边长的双频画笔半径比例"
           onChange={(val) => onState({ radius: val })}
         />
         <OpticalSlider

@@ -101,10 +101,10 @@ export function DarkroomAiEnhancePanels({
         className="edit-subdetails ai-v42-panel"
         open={relight.preset !== "none"}
       >
-        <summary>AI 低频重打光（100% 保留毛孔）· 3D 双灯</summary>
+        <summary>3D 立体补光（保留原生肤质）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
-            <span>3D 双光源低频追光</span>
+            <span>3D 双光源虚拟布光</span>
             <button
               type="button"
               className={`ai-mini-badge ${relightSlot?.installed ? "ready" : "fallback"}`}
@@ -440,10 +440,10 @@ export function DarkroomAiEnhancePanels({
         className="edit-subdetails ai-v42-panel"
         open={restore.mode !== "off" || restore.face_restore_enabled}
       >
-        <summary>AI 高保真画质挽救（去噪 / 糊片）</summary>
+        <summary>AI 画质修复（降噪 / 清晰化）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
-            <span>动态分块去噪 / 去模糊</span>
+            <span>智能降噪 / 去模糊</span>
             <button
               type="button"
               className={`ai-mini-badge ${restoreSlot?.installed ? "ready" : "fallback"}`}
@@ -516,7 +516,7 @@ export function DarkroomAiEnhancePanels({
           <div className="ai-v42-divider" />
 
           <div className="ai-v42-head">
-            <span>糊片 / 微信低清人脸挽救</span>
+            <span>模糊人脸清晰化</span>
             <button
               type="button"
               className={`ai-mini-badge ${faceRestoreSlot?.installed ? "ready" : "fallback"}`}
@@ -546,7 +546,7 @@ export function DarkroomAiEnhancePanels({
           </p>
           <div className="slider-stack">
             <OpticalSlider
-              label="高保真防换脸权重 (w)"
+              label="原貌保真度"
               min={0.65}
               max={0.95}
               step={0.01}
@@ -554,7 +554,7 @@ export function DarkroomAiEnhancePanels({
               defaultValue={defaultRestore.face_restore_fidelity}
               disabled={!restore.face_restore_enabled}
               value={restore.face_restore_fidelity}
-              hint="越高越忠实原貌（默认 0.80 防换脸）"
+              hint="数值越高越贴近本人真实五官特征"
               onChange={(value) =>
                 updateRestore(
                   { face_restore_fidelity: Math.round(value * 100) / 100 },

@@ -3522,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "portrait-craft-desktop"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "iroh",
  "qrcodegen",

@@ -39,6 +39,7 @@ from portrait_craft.retouch.commercial_specials import (
 )
 from portrait_craft.retouch.demographics import (
     FaceDemographics,
+    VisionSuiteFaceAttributeClassifier,
     adapt_strengths_for_demographics,
     estimate_face_demographics,
 )
@@ -328,10 +329,13 @@ class LocalRetouchEngine:
         inpainter: OptionalOnnxLamaInpainter | None = None,
         vision_suite: HeavyAIVisionSuite | None = None,
     ) -> None:
-        self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer()
+        self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer(vision_suite=vision_suite)
         self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer()
         self.inpainter = inpainter
         self.vision_suite = vision_suite
+        self.attribute_classifier = (
+            VisionSuiteFaceAttributeClassifier(vision_suite) if vision_suite is not None else None
+        )
 
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
         return sorted(
@@ -456,6 +460,11 @@ class LocalRetouchEngine:
                 key=lambda body: body.center_x,
             )
             associations = associate_bodies_to_faces(resolved_bodies, faces)
+            human_maps = (
+                self.vision_suite.predict_human_parsing(source)
+                if self.vision_suite is not None
+                else None
+            )
             # Defer body geometry until after clothing dewrinkle and outer-hair cleanup so
             # unwarped segmentation/pose masks never misalign on reshaped body pixels.
             body_result = apply_body_retouch(
@@ -468,6 +477,8 @@ class LocalRetouchEngine:
                 geometry_allowed=False,
                 skin_allowed=True,
                 clothing_matte=clothing_matte,
+                body_skin_mask=human_maps.body_skin if human_maps is not None else None,
+                hands_skin_mask=human_maps.hands_skin if human_maps is not None else None,
             )
             output = body_result.image
         if clothing_dewrinkle_requested and clothing_matte is not None:
@@ -606,7 +617,12 @@ class LocalRetouchEngine:
                     strengths = strengths.model_copy(update=ov_dict)
             face_demo: FaceDemographics | None = None
             if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
-                face_demo = estimate_face_demographics(source, face, role_override=role_override)
+                face_demo = estimate_face_demographics(
+                    source,
+                    face,
+                    classifier=self.attribute_classifier,
+                    role_override=role_override,
+                )
                 demographics_by_face[face_index] = face_demo
                 if strengths.auto_subject_adaptation or (role_override is not None and role_override != "auto"):
                     eff_for_adapt = (
