@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Portrait Craft — Official Website Interactions & GitHub Release Sync
+   Portrait Craft — Official Website Interactions & Live GitHub Sync
    ========================================================================== */
 
 (() => {
@@ -7,12 +7,55 @@
 
   const GITHUB_REPO = 'chenhaolove89/portrait-craft';
   const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=8`;
+  const REPO_API = `https://api.github.com/repos/${GITHUB_REPO}`;
+  const PRESET_ISSUES_API = `https://api.github.com/repos/${GITHUB_REPO}/issues?labels=preset-share&state=open&per_page=30`;
+  const NEW_PRESET_ISSUE_BASE = `https://github.com/${GITHUB_REPO}/issues/new`;
   const LATEST_APK_FALLBACK_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
+
   let syncedApkSizeText = '';
-  let syncedApkTag = 'v0.1.0';
+  let syncedApkTag = 'v0.2.2';
+  let currentLang = 'zh';
+
+  const escapeHtml = (str) =>
+    String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+
+  const formatNumber = (num) => new Intl.NumberFormat(currentLang === 'en' ? 'en-US' : 'zh-CN').format(num);
 
   /* ------------------------------------------------------------------------
-     1. Header Scroll State & Mobile Navigation
+     1. Toast & Clipboard Helpers
+     ------------------------------------------------------------------------ */
+  let toastTimer = null;
+  const showToast = (msg) => {
+    const el = document.getElementById('site-toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('is-visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('is-visible'), 2400);
+  };
+
+  const copyText = async (text, successMsg) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    if (successMsg) showToast(successMsg);
+  };
+
+  /* ------------------------------------------------------------------------
+     2. Header Scroll State, Scroll-Spy & Mobile Drawer
      ------------------------------------------------------------------------ */
   const header = document.getElementById('site-header');
   const mobileToggle = document.getElementById('nav-mobile-toggle');
@@ -20,101 +63,228 @@
 
   const updateHeaderScroll = () => {
     if (!header) return;
-    header.classList.toggle('is-scrolled', window.scrollY > 24);
+    header.classList.toggle('is-scrolled', window.scrollY > 20);
   };
-
   window.addEventListener('scroll', updateHeaderScroll, { passive: true });
   updateHeaderScroll();
 
   if (mobileToggle && navLinks) {
+    const closeNav = () => {
+      navLinks.classList.remove('is-open');
+      mobileToggle.setAttribute('aria-expanded', 'false');
+    };
+
     mobileToggle.addEventListener('click', () => {
       const open = navLinks.classList.toggle('is-open');
       mobileToggle.setAttribute('aria-expanded', String(open));
     });
 
     navLinks.querySelectorAll('a').forEach((link) => {
-      link.addEventListener('click', () => {
-        navLinks.classList.remove('is-open');
-        mobileToggle.setAttribute('aria-expanded', 'false');
-      });
+      link.addEventListener('click', closeNav);
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && navLinks.classList.contains('is-open')) {
+        closeNav();
+        mobileToggle.focus();
+      }
     });
   }
 
+  // Highlight active navigation link while scrolling
+  const navAnchors = Array.from(document.querySelectorAll('.nav-links a[href^="#"]'));
+  if ('IntersectionObserver' in window && navAnchors.length > 0) {
+    const sectionMap = new Map();
+    navAnchors.forEach((a) => {
+      const id = a.getAttribute('href')?.slice(1);
+      const sec = id ? document.getElementById(id) : null;
+      if (sec) sectionMap.set(sec, a);
+    });
+
+    const spyObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            navAnchors.forEach((a) => a.classList.remove('is-active'));
+            sectionMap.get(entry.target)?.classList.add('is-active');
+          }
+        });
+      },
+      { rootMargin: '-32% 0px -56% 0px', threshold: 0 }
+    );
+    sectionMap.forEach((_a, sec) => spyObserver.observe(sec));
+  }
+
   /* ------------------------------------------------------------------------
-     2. Interactive Before / After Darkroom Wipe-Split & Preset Switcher
+     3. Interactive Darkroom Theater (Split Compare + Live Sliders + 200% Loupe)
      ------------------------------------------------------------------------ */
   const compareStage = document.getElementById('compare-stage');
   const afterLabel = document.getElementById('compare-after-label');
   const telIta = document.getElementById('tel-ita');
   const telPores = document.getElementById('tel-pores');
   const telCatchlight = document.getElementById('tel-catchlight');
-
   const darkroomFilename = document.getElementById('darkroom-filename');
   const compareImgBefore = document.getElementById('compare-img-before');
   const compareImgAfter = document.getElementById('compare-img-after');
+
+  const sliderLuma = document.getElementById('slider-luma');
+  const sliderContrast = document.getElementById('slider-contrast');
+  const sliderWarmth = document.getElementById('slider-warmth');
+  const valLuma = document.getElementById('val-luma');
+  const valContrast = document.getElementById('val-contrast');
+  const valWarmth = document.getElementById('val-warmth');
+  const btnInspectorReset = document.getElementById('btn-inspector-reset');
+
+  const btnLoupeToggle = document.getElementById('btn-loupe-toggle');
+  const opticalLoupe = document.getElementById('optical-loupe');
+  const loupeLens = document.getElementById('loupe-lens');
+  const loupeReadout = document.getElementById('loupe-readout');
+
+  const RAW_FILTER = 'brightness(0.81) contrast(0.83) saturate(0.72) sepia(0.11) hue-rotate(-3deg)';
 
   const SCENES = {
     studio: {
       src: './assets/portrait-studio.jpg',
       filename: 'STUDIO_85MM_042.ARW · 16-BIT PROPHOTO',
       defaultPreset: 'commercial',
-      label: '商业精修 · Commercial',
-      ita: '54.2°',
-      pores: '84%',
-      catchlight: '光学 4 层',
+      labelZh: '商业精修 · Commercial',
+      labelEn: 'Commercial Retouch',
+      ita: 54.2,
+      pores: 84,
+      catchlightZh: '光学 4 层',
+      catchlightEn: '4-Layer Optical',
     },
     backlit: {
       src: './assets/portrait-backlit.jpg',
       filename: 'GOLDEN_85MM_118.ARW · BACKLIT WARM',
       defaultPreset: 'natural',
-      label: '暖阳逆光 · Backlit Warm',
-      ita: '51.6°',
-      pores: '88%',
-      catchlight: '自然微光',
+      labelZh: '暖阳逆光 · Backlit Warm',
+      labelEn: 'Backlit Warm',
+      ita: 51.6,
+      pores: 88,
+      catchlightZh: '自然微光',
+      catchlightEn: 'Natural Rim',
     },
     idphoto: {
       src: './assets/portrait-idphoto.jpg',
       filename: 'ID_300DPI_2INCH.CR3 · STUDIO BLUE',
       defaultPreset: 'cool_glow',
-      label: '专业证件 · 300 DPI ID',
-      ita: '56.8°',
-      pores: '86%',
-      catchlight: '八角柔光',
+      labelZh: '专业证件 · 300 DPI ID',
+      labelEn: '300 DPI Studio ID',
+      ita: 56.8,
+      pores: 86,
+      catchlightZh: '八角柔光',
+      catchlightEn: 'Octabox Soft',
     },
     child: {
       src: './assets/portrait-child.jpg',
       filename: 'FAMILY_50MM_019.DNG · CHILD SAFE',
       defaultPreset: 'natural',
-      label: '幼童柔护 · Child Safe',
-      ita: '52.4°',
-      pores: '96%',
-      catchlight: '自然窗光',
+      labelZh: '幼童柔护 · Child Safe',
+      labelEn: 'Child Safe Guard',
+      ita: 52.4,
+      pores: 96,
+      catchlightZh: '自然窗光',
+      catchlightEn: 'Window Light',
     },
   };
 
   const PRESETS = {
     commercial: {
-      label: '商业精修 · Commercial',
-      ita: '54.2°',
-      pores: '84%',
-      catchlight: '光学 4 层',
+      labelZh: '商业精修 · Commercial',
+      labelEn: 'Commercial Retouch',
+      luma: 54,
+      contrast: 52,
+      warmth: -4,
+      ita: 54.2,
+      pores: 84,
+      catchlightZh: '光学 4 层',
+      catchlightEn: '4-Layer Optical',
     },
     natural: {
-      label: '原生质感 · Natural',
-      ita: '49.8°',
-      pores: '92%',
-      catchlight: '自然微光',
+      labelZh: '原生质感 · Natural',
+      labelEn: 'Natural Texture',
+      luma: 48,
+      contrast: 50,
+      warmth: 6,
+      ita: 50.4,
+      pores: 92,
+      catchlightZh: '自然微光',
+      catchlightEn: 'Natural Soft',
     },
     cool_glow: {
-      label: '冷白通透 · Cool Glow',
-      ita: '61.5°',
-      pores: '81%',
-      catchlight: '八角柔光',
+      labelZh: '冷白通透 · Cool Glow',
+      labelEn: 'Cool Translucent',
+      luma: 74,
+      contrast: 54,
+      warmth: -14,
+      ita: 61.5,
+      pores: 82,
+      catchlightZh: '八角柔光',
+      catchlightEn: 'Octabox Soft',
     },
   };
 
+  let activeSceneKey = 'studio';
+  let activePresetKey = 'commercial';
+  let splitPercent = 50;
+  let loupeActive = false;
+  let currentAfterFilter = '';
+
+  const buildAfterFilter = () => {
+    const lumaVal = Number(sliderLuma?.value ?? 62);
+    const contVal = Number(sliderContrast?.value ?? 58);
+    const warmVal = Number(sliderWarmth?.value ?? 0);
+
+    const brightness = (0.92 + (lumaVal / 100) * 0.19).toFixed(3);
+    const contrast = (0.93 + (contVal / 100) * 0.2).toFixed(3);
+    const saturate = (0.98 + (contVal - 50) * 0.0018 - Math.abs(warmVal) * 0.0015).toFixed(3);
+    const sepia = warmVal > 0 ? (warmVal * 0.0026).toFixed(3) : '0';
+    const hue = (warmVal * -0.1).toFixed(1);
+
+    currentAfterFilter = `brightness(${brightness}) contrast(${contrast}) saturate(${saturate}) sepia(${sepia}) hue-rotate(${hue}deg)`;
+    if (compareImgAfter) {
+      compareImgAfter.style.filter = currentAfterFilter;
+    }
+
+    // Update slider readouts
+    const lumaSigned = lumaVal - 38;
+    const contSigned = contVal - 40;
+    if (valLuma) valLuma.textContent = lumaSigned > 0 ? `+${lumaSigned}` : String(lumaSigned);
+    if (valContrast) valContrast.textContent = contSigned > 0 ? `+${contSigned}` : String(contSigned);
+    if (valWarmth) valWarmth.textContent = warmVal > 0 ? `+${warmVal}` : String(warmVal);
+
+    // Live subtle telemetry response
+    const scene = SCENES[activeSceneKey] || SCENES.studio;
+    const preset = PRESETS[activePresetKey] || PRESETS.commercial;
+    const liveIta = (preset.ita + (lumaVal - preset.luma) * 0.14 - warmVal * 0.08).toFixed(1);
+    const livePores = Math.min(98, Math.max(76, Math.round(scene.pores - (lumaVal - 50) * 0.08)));
+    if (telIta) telIta.textContent = `${liveIta}°`;
+    if (telPores) telPores.textContent = `${livePores}%`;
+  };
+
+  const applyPresetMood = (presetKey, sceneOverride) => {
+    const cfg = PRESETS[presetKey] || PRESETS.commercial;
+    activePresetKey = presetKey;
+    document.querySelectorAll('.mood-btn').forEach((b) => {
+      b.classList.toggle('is-active', b.dataset.preset === presetKey);
+    });
+    if (compareStage) compareStage.dataset.preset = presetKey;
+    if (sliderLuma) sliderLuma.value = String(cfg.luma);
+    if (sliderContrast) sliderContrast.value = String(cfg.contrast);
+    if (sliderWarmth) sliderWarmth.value = String(cfg.warmth);
+
+    const meta = sceneOverride || cfg;
+    if (afterLabel) {
+      afterLabel.textContent = currentLang === 'en' ? meta.labelEn : meta.labelZh;
+    }
+    if (telCatchlight) {
+      telCatchlight.textContent = currentLang === 'en' ? meta.catchlightEn : meta.catchlightZh;
+    }
+    buildAfterFilter();
+  };
+
   if (compareStage) {
-    let splitPercent = 52;
     let isDragging = false;
 
     const setSplit = (pct) => {
@@ -130,21 +300,81 @@
       setSplit(pct);
     };
 
+    const updateLoupePosition = (clientX, clientY) => {
+      if (!loupeActive || !opticalLoupe || !loupeLens || !compareImgAfter) return;
+      const rect = compareStage.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      if (x < 0 || y < 0 || x > rect.width || y > rect.height) {
+        opticalLoupe.classList.remove('is-visible');
+        return;
+      }
+
+      const loupeSize = 160;
+      const zoom = 2.15;
+      opticalLoupe.style.transform = `translate(${x - loupeSize / 2}px, ${y - loupeSize / 2}px)`;
+      opticalLoupe.classList.add('is-visible');
+
+      // Map coordinates accurately for object-fit: cover + object-position: center 20%
+      const natW = compareImgAfter.naturalWidth || 1152;
+      const natH = compareImgAfter.naturalHeight || 864;
+      const stageRatio = rect.width / rect.height;
+      const imgRatio = natW / natH;
+
+      let renderW = rect.width;
+      let renderH = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+
+      if (stageRatio > imgRatio) {
+        renderW = rect.width;
+        renderH = rect.width / imgRatio;
+        offsetY = (rect.height - renderH) * 0.2;
+      } else {
+        renderH = rect.height;
+        renderW = rect.height * imgRatio;
+        offsetX = (rect.width - renderW) * 0.5;
+      }
+
+      const bgW = renderW * zoom;
+      const bgH = renderH * zoom;
+      const bgX = -((x - offsetX) * zoom - loupeSize / 2);
+      const bgY = -((y - offsetY) * zoom - loupeSize / 2);
+
+      const isRawSide = (x / rect.width) * 100 < splitPercent;
+      loupeLens.style.backgroundImage = `url("${compareImgAfter.currentSrc || compareImgAfter.src}")`;
+      loupeLens.style.backgroundSize = `${bgW}px ${bgH}px`;
+      loupeLens.style.backgroundPosition = `${bgX}px ${bgY}px`;
+      loupeLens.style.filter = isRawSide ? RAW_FILTER : currentAfterFilter;
+
+      if (loupeReadout) {
+        loupeReadout.textContent = isRawSide ? '200% · RAW' : '200% · PORES';
+      }
+    };
+
     compareStage.addEventListener('pointerdown', (e) => {
+      if (loupeActive) return;
       isDragging = true;
       compareStage.setPointerCapture(e.pointerId);
       updateFromClientX(e.clientX);
     });
 
     compareStage.addEventListener('pointermove', (e) => {
+      if (loupeActive) {
+        updateLoupePosition(e.clientX, e.clientY);
+        return;
+      }
       if (!isDragging) return;
       updateFromClientX(e.clientX);
+    });
+
+    compareStage.addEventListener('pointerleave', () => {
+      if (opticalLoupe) opticalLoupe.classList.remove('is-visible');
     });
 
     const stopDragging = () => {
       isDragging = false;
     };
-
     compareStage.addEventListener('pointerup', stopDragging);
     compareStage.addEventListener('pointercancel', stopDragging);
 
@@ -158,31 +388,44 @@
       }
     });
 
-    const applyPresetMood = (presetKey, overrideTelemetry) => {
-      const cfg = overrideTelemetry || PRESETS[presetKey];
-      if (!cfg) return;
-      document.querySelectorAll('.preset-btn').forEach((b) => {
-        b.classList.toggle('is-active', b.dataset.preset === presetKey);
-      });
-      compareStage.dataset.preset = presetKey;
-      if (afterLabel) afterLabel.textContent = cfg.label;
-      if (telIta) telIta.textContent = cfg.ita;
-      if (telPores) telPores.textContent = cfg.pores;
-      if (telCatchlight) telCatchlight.textContent = cfg.catchlight;
-    };
+    btnLoupeToggle?.addEventListener('click', () => {
+      loupeActive = !loupeActive;
+      btnLoupeToggle.classList.toggle('is-active', loupeActive);
+      btnLoupeToggle.setAttribute('aria-pressed', String(loupeActive));
+      compareStage.classList.toggle('loupe-enabled', loupeActive);
+      if (!loupeActive && opticalLoupe) {
+        opticalLoupe.classList.remove('is-visible');
+      } else {
+        showToast(
+          currentLang === 'en'
+            ? 'Move cursor over portrait to inspect 200% pores'
+            : '移动鼠标至人像面部即可 200% 检视原生毛孔细节'
+        );
+      }
+    });
 
-    document.querySelectorAll('.preset-btn').forEach((btn) => {
+    [sliderLuma, sliderContrast, sliderWarmth].forEach((sl) => {
+      sl?.addEventListener('input', buildAfterFilter);
+    });
+
+    btnInspectorReset?.addEventListener('click', () => {
+      applyPresetMood(activePresetKey);
+      showToast(currentLang === 'en' ? 'Reset to preset baseline' : '已复位至当前预设基准');
+    });
+
+    document.querySelectorAll('.mood-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        applyPresetMood(btn.dataset.preset);
+        applyPresetMood(btn.dataset.preset || 'commercial');
       });
     });
 
-    document.querySelectorAll('.scene-btn').forEach((btn) => {
+    document.querySelectorAll('.film-thumb').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sceneKey = btn.dataset.scene;
         const scene = SCENES[sceneKey];
         if (!scene) return;
-        document.querySelectorAll('.scene-btn').forEach((b) => {
+        activeSceneKey = sceneKey;
+        document.querySelectorAll('.film-thumb').forEach((b) => {
           b.classList.toggle('is-active', b === btn);
         });
         if (compareImgBefore) compareImgBefore.src = scene.src;
@@ -191,12 +434,131 @@
         applyPresetMood(scene.defaultPreset, scene);
       });
     });
+
+    applyPresetMood('commercial', SCENES.studio);
   }
 
   /* ------------------------------------------------------------------------
-     3. Usage Console Tabs & One-Click Copy
+     4. Interactive Capability Showcase (PixCake-Style Proof Stage)
      ------------------------------------------------------------------------ */
-  const consoleTabs = document.querySelectorAll('#usage .console-tab');
+  const showcaseTabs = document.querySelectorAll('.showcase-tab');
+  const showcaseMediaWrap = document.getElementById('showcase-media-wrap');
+  const showcaseImg = document.getElementById('showcase-img');
+  const showcaseCaption = document.getElementById('showcase-caption');
+
+  const SHOWCASE_DATA = {
+    skin: {
+      src: './assets/portrait-studio.jpg',
+      alt: '商业棚拍人像中性灰精修效果预览',
+      capZh: '高频纹理层 86% 保留 · 商业中性灰双曲线匀肤',
+      capEn: '86% micro-pore layer preserved · Neutral-gray frequency retouch',
+    },
+    raw: {
+      src: './assets/portrait-backlit.jpg',
+      alt: '逆光外景 RAW 线性转档与 3D 语义 LUT AI 追色预览',
+      capZh: '16-bit ProPhoto 线性高光滚降 · 肤色保护 3D AI 追色',
+      capEn: '16-bit ProPhoto highlight roll-off · Skin-protected 3D LUT match',
+    },
+    idphoto: {
+      src: './assets/portrait-idphoto.jpg',
+      alt: '300 DPI 专业证件照与净色换底实时预览',
+      capZh: '瞳孔智能对齐 · 边缘去污染净色换底与 6 寸自动排版',
+      capEn: 'Smart pupil framing · Decontaminated backdrop & 6-inch print sheet',
+    },
+    safety: {
+      src: './assets/portrait-child.jpg',
+      alt: '幼童柔护模式自然人像与雀斑保护效果',
+      capZh: '幼童安全模式锁定液化形变 · PathGuard 严格禁止覆盖原片',
+      capEn: 'Child-safe liquify lock · PathGuard read-only original protection',
+    },
+  };
+
+  let activeShowcaseKey = 'skin';
+
+  const setShowcaseMode = (key) => {
+    const item = SHOWCASE_DATA[key];
+    if (!item || !showcaseMediaWrap) return;
+    activeShowcaseKey = key;
+
+    showcaseTabs.forEach((tab) => {
+      const active = tab.dataset.showcase === key;
+      tab.classList.toggle('is-active', active);
+      tab.setAttribute('aria-selected', String(active));
+    });
+
+    showcaseMediaWrap.dataset.mode = key;
+    showcaseMediaWrap.classList.remove('is-raw-hold');
+    delete showcaseMediaWrap.dataset.grade;
+    delete showcaseMediaWrap.dataset.bg;
+
+    if (key === 'raw') {
+      const activeGrade = document.querySelector('.showcase-ctrl[data-ctrl="raw"] .pill-action.is-active');
+      showcaseMediaWrap.dataset.grade = activeGrade?.dataset.grade || 'warm';
+    } else if (key === 'idphoto') {
+      const activeBg = document.querySelector('.showcase-ctrl[data-ctrl="idphoto"] .swatch-btn.is-active');
+      showcaseMediaWrap.dataset.bg = activeBg?.dataset.bg || 'blue';
+    }
+
+    if (showcaseImg) {
+      showcaseImg.src = item.src;
+      showcaseImg.alt = item.alt;
+    }
+    if (showcaseCaption) {
+      showcaseCaption.textContent = currentLang === 'en' ? item.capEn : item.capZh;
+    }
+
+    document.querySelectorAll('.showcase-ctrl').forEach((ctrl) => {
+      ctrl.classList.toggle('is-active', ctrl.dataset.ctrl === key);
+    });
+  };
+
+  showcaseTabs.forEach((tab) => {
+    tab.addEventListener('click', () => setShowcaseMode(tab.dataset.showcase || 'skin'));
+  });
+
+  // Hold to view RAW original in Skin Showcase
+  const btnRawHold = document.getElementById('btn-showcase-raw-hold');
+  if (btnRawHold && showcaseMediaWrap) {
+    const setRawHold = (holding) => {
+      showcaseMediaWrap.classList.toggle('is-raw-hold', holding);
+      btnRawHold.classList.toggle('is-active', holding);
+    };
+    btnRawHold.addEventListener('pointerdown', () => setRawHold(true));
+    btnRawHold.addEventListener('pointerup', () => setRawHold(false));
+    btnRawHold.addEventListener('pointerleave', () => setRawHold(false));
+    btnRawHold.addEventListener('pointercancel', () => setRawHold(false));
+    btnRawHold.addEventListener('keydown', (e) => {
+      if (e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        setRawHold(!showcaseMediaWrap.classList.contains('is-raw-hold'));
+      }
+    });
+  }
+
+  // AI Color Grade Swatches
+  document.querySelectorAll('.showcase-ctrl[data-ctrl="raw"] .pill-action').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.showcase-ctrl[data-ctrl="raw"] .pill-action').forEach((b) => {
+        b.classList.toggle('is-active', b === btn);
+      });
+      if (showcaseMediaWrap) showcaseMediaWrap.dataset.grade = btn.dataset.grade || 'warm';
+    });
+  });
+
+  // ID Photo Backdrop Swatches
+  document.querySelectorAll('.showcase-ctrl[data-ctrl="idphoto"] .swatch-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.showcase-ctrl[data-ctrl="idphoto"] .swatch-btn').forEach((b) => {
+        b.classList.toggle('is-active', b === btn);
+      });
+      if (showcaseMediaWrap) showcaseMediaWrap.dataset.bg = btn.dataset.bg || 'blue';
+    });
+  });
+
+  /* ------------------------------------------------------------------------
+     5. Usage Console Tabs & One-Click Copy
+     ------------------------------------------------------------------------ */
+  const consoleTabs = document.querySelectorAll('#workflow .console-tab');
   const consoleCopyBtn = document.getElementById('console-copy-btn');
   let activeTabKey = 'desktop';
 
@@ -217,7 +579,7 @@
         t.setAttribute('aria-selected', String(active));
       });
 
-      document.querySelectorAll('#usage .console-panel').forEach((panel) => {
+      document.querySelectorAll('#workflow .console-panel').forEach((panel) => {
         panel.classList.toggle('is-active', panel.id === `panel-${target}`);
       });
 
@@ -225,274 +587,58 @@
         consoleCopyBtn.hidden = !COPY_TARGETS[target];
         consoleCopyBtn.classList.remove('is-copied');
         const label = consoleCopyBtn.querySelector('span');
-        if (label) label.textContent = target === 'mcp' ? '复制配置' : '复制命令';
-      }
-    });
-  });
-
-  if (consoleCopyBtn) {
-    consoleCopyBtn.addEventListener('click', async () => {
-      const codeEl = document.getElementById(COPY_TARGETS[activeTabKey]);
-      if (!codeEl) return;
-      const text = codeEl.textContent || '';
-
-      try {
-        await navigator.clipboard.writeText(text);
-      } catch {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
-
-      consoleCopyBtn.classList.add('is-copied');
-      const label = consoleCopyBtn.querySelector('span');
-      if (label) label.textContent = '已复制';
-      setTimeout(() => {
-        consoleCopyBtn.classList.remove('is-copied');
-        if (label) label.textContent = activeTabKey === 'mcp' ? '复制配置' : '复制命令';
-      }, 1800);
-    });
-  }
-
-  /* ------------------------------------------------------------------------
-     4. Changelog Category Filter
-     ------------------------------------------------------------------------ */
-  const filterBtns = document.querySelectorAll('.filter-btn');
-  let activeFilter = 'all';
-
-  const applyChangelogFilter = (filter) => {
-    activeFilter = filter;
-    document.querySelectorAll('#changelog-timeline .release-entry').forEach((entry) => {
-      const cat = entry.dataset.category || 'release';
-      const show = filter === 'all' || cat === filter;
-      entry.classList.toggle('is-hidden', !show);
-    });
-  };
-
-  filterBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const filter = btn.dataset.filter || 'all';
-      filterBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
-      applyChangelogFilter(filter);
-    });
-  });
-
-  /* ------------------------------------------------------------------------
-     5. Live GitHub Releases Sync (Download Links + Release Notes)
-     ------------------------------------------------------------------------ */
-  const formatBytes = (bytes) => {
-    if (!bytes || bytes <= 0) return '';
-    const mb = bytes / (1024 * 1024);
-    return `${mb.toFixed(1)} MB`;
-  };
-
-  const formatDate = (iso) => {
-    if (!iso) return '';
-    return iso.slice(0, 10);
-  };
-
-  const parseReleaseBullets = (body) => {
-    if (!body) return ['完整更新说明请查看 GitHub Release 页面。'];
-    const lines = body
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => /^[-*•]\s+/.test(l))
-      .map((l) => l.replace(/^[-*•]\s+/, '').replace(/\*\*(.*?)\*\*/g, '$1'))
-      .slice(0, 6);
-    if (lines.length > 0) return lines;
-    const summary = body.replace(/\s+/g, ' ').trim().slice(0, 180);
-    return [summary || '完整更新说明请查看 GitHub Release 页面。'];
-  };
-
-  const syncGitHubReleases = async () => {
-    const syncStatus = document.getElementById('changelog-sync-status');
-    try {
-      const res = await fetch(RELEASES_API, {
-        headers: { Accept: 'application/vnd.github+json' },
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const releases = await res.json();
-
-      if (!Array.isArray(releases) || releases.length === 0) {
-        const dlStat = document.getElementById('stat-downloads');
-        if (dlStat) dlStat.textContent = '0';
-        if (syncStatus) syncStatus.textContent = '当前展示仓库里程碑记录 · 首个 Release 发布后自动同步';
-        return;
-      }
-
-      const totalDownloads = releases.reduce((sum, rel) => {
-        const list = Array.isArray(rel.assets) ? rel.assets : [];
-        return sum + list.reduce((s, a) => s + (typeof a.download_count === 'number' ? a.download_count : 0), 0);
-      }, 0);
-      const dlStat = document.getElementById('stat-downloads');
-      if (dlStat) dlStat.textContent = totalDownloads.toLocaleString();
-
-      const latest = releases.find((r) => !r.draft) || releases[0];
-      const tag = latest.tag_name || 'v0.1.0';
-      const pubDate = formatDate(latest.published_at);
-      const assets = Array.isArray(latest.assets) ? latest.assets : [];
-
-      const msiAsset = assets.find((a) => /\.msi$/i.test(a.name));
-      const exeAsset = assets.find((a) => /\.exe$/i.test(a.name));
-      const shaAsset = assets.find((a) => /sha256/i.test(a.name));
-      const apkRelease =
-        releases.find((r) => !r.draft && Array.isArray(r.assets) && r.assets.some((a) => /\.apk$/i.test(a.name))) ||
-        latest;
-      const apkCandidates = (Array.isArray(apkRelease.assets) ? apkRelease.assets : []).filter((a) =>
-        /\.apk$/i.test(a.name)
-      );
-      const apkAsset =
-        apkCandidates.find((a) => /_\d+\.\d+/i.test(a.name)) || apkCandidates[0];
-
-      // Update Hero & Download Card metadata
-      const heroEyebrow = document.getElementById('hero-version-eyebrow');
-      if (heroEyebrow) heroEyebrow.textContent = `LOCAL AI DARKROOM STUDIO · ${tag.toUpperCase()}`;
-
-      const versionPill = document.getElementById('dl-version-pill');
-      if (versionPill) versionPill.textContent = `${tag} · 独立离线版`;
-
-      const dateInfo = document.getElementById('dl-date-info');
-      if (dateInfo && pubDate) dateInfo.textContent = `发布日期：${pubDate} · GitHub Releases`;
-
-      const msiBtn = document.getElementById('dl-btn-msi');
-      const msiText = document.getElementById('dl-btn-msi-text');
-      if (msiBtn && msiAsset) {
-        msiBtn.href = msiAsset.browser_download_url;
-        if (msiText) msiText.textContent = `下载 .msi (${formatBytes(msiAsset.size)})`;
-      } else if (msiBtn && latest.html_url) {
-        msiBtn.href = latest.html_url;
-      }
-
-      const exeBtn = document.getElementById('dl-btn-exe');
-      const exeText = document.getElementById('dl-btn-exe-text');
-      if (exeBtn && exeAsset) {
-        exeBtn.href = exeAsset.browser_download_url;
-        if (exeText) exeText.textContent = `下载 -setup.exe (${formatBytes(exeAsset.size)})`;
-      } else if (exeBtn && latest.html_url) {
-        exeBtn.href = latest.html_url;
-      }
-
-      const shaLink = document.getElementById('dl-sha-link');
-      if (shaLink && shaAsset) {
-        shaLink.href = shaAsset.browser_download_url;
-        shaLink.textContent = `下载 ${shaAsset.name}`;
-      }
-
-      const apkBtn = document.getElementById('dl-btn-apk');
-      if (apkBtn) {
-        apkBtn.href = apkAsset ? apkAsset.browser_download_url : LATEST_APK_FALLBACK_URL;
-      }
-      if (apkAsset) {
-        syncedApkSizeText = formatBytes(apkAsset.size);
-        syncedApkTag = apkRelease.tag_name || tag;
-        updateMobileDownloadLabels();
-      }
-
-      // Prepend live GitHub releases not already matching static v0.1.0
-      const timeline = document.getElementById('changelog-timeline');
-      if (timeline) {
-        const existingVersions = new Set(
-          Array.from(timeline.querySelectorAll('.release-version')).map((el) =>
-            (el.textContent || '').trim().toLowerCase()
-          )
-        );
-
-        const newReleases = releases.filter(
-          (r) => !r.draft && !existingVersions.has((r.tag_name || '').trim().toLowerCase())
-        );
-
-        if (newReleases.length > 0) {
-          timeline.querySelectorAll('.release-entry--latest').forEach((el) => {
-            el.classList.remove('release-entry--latest');
-          });
+        if (label) {
+          label.textContent =
+            currentLang === 'en'
+              ? target === 'mcp' ? 'Copy JSON' : 'Copy CLI'
+              : target === 'mcp' ? '复制配置' : '复制命令';
         }
-
-        newReleases.reverse().forEach((rel, idx) => {
-          const isNewest = idx === newReleases.length - 1;
-          const article = document.createElement('article');
-          article.className = `glass-panel release-entry reveal is-visible${isNewest ? ' release-entry--latest' : ''}`;
-          article.dataset.category = 'release';
-
-          const bullets = parseReleaseBullets(rel.body);
-          const notesHtml = bullets.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
-
-          article.innerHTML = `
-            <div class="release-head">
-              <span class="release-version">${escapeHtml(rel.tag_name || '')}</span>
-              ${isNewest ? '<span class="release-tag release-tag--highlight">最新正式版</span>' : '<span class="release-tag">GitHub Release</span>'}
-              <time class="release-date" datetime="${escapeHtml(formatDate(rel.published_at))}">${escapeHtml(formatDate(rel.published_at))}</time>
-            </div>
-            <h3 class="release-title">${escapeHtml(rel.name || rel.tag_name || '新版本发布')}</h3>
-            <ul class="release-notes">${notesHtml}</ul>
-          `;
-          timeline.prepend(article);
-        });
-
-        applyChangelogFilter(activeFilter);
       }
+    });
+  });
 
-      if (syncStatus) syncStatus.textContent = `已同步 GitHub Releases · 最新版本 ${tag}`;
-    } catch {
-      if (syncStatus) syncStatus.textContent = '已加载内置里程碑 · 可前往 GitHub Releases 查看最新安装包';
-    }
-  };
-
-  const escapeHtml = (str) =>
-    String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-
-  syncGitHubReleases();
-
-  /* ------------------------------------------------------------------------
-     6. Scroll Reveal Observer
-     ------------------------------------------------------------------------ */
-  const revealEls = document.querySelectorAll('.reveal');
-  if ('IntersectionObserver' in window && revealEls.length > 0) {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            entry.target.classList.add('is-visible');
-            observer.unobserve(entry.target);
-          }
-        });
-      },
-      { threshold: 0.12, rootMargin: '0px 0px -36px 0px' }
-    );
-    revealEls.forEach((el) => observer.observe(el));
-  } else {
-    revealEls.forEach((el) => el.classList.add('is-visible'));
-  }
+  consoleCopyBtn?.addEventListener('click', async () => {
+    const codeEl = document.getElementById(COPY_TARGETS[activeTabKey]);
+    if (!codeEl) return;
+    await copyText(codeEl.textContent || '');
+    consoleCopyBtn.classList.add('is-copied');
+    const label = consoleCopyBtn.querySelector('span');
+    if (label) label.textContent = currentLang === 'en' ? 'Copied' : '已复制';
+    setTimeout(() => {
+      consoleCopyBtn.classList.remove('is-copied');
+      if (label) {
+        label.textContent =
+          currentLang === 'en'
+            ? activeTabKey === 'mcp' ? 'Copy JSON' : 'Copy CLI'
+            : activeTabKey === 'mcp' ? '复制配置' : '复制命令';
+      }
+    }, 1800);
+  });
 
   /* ------------------------------------------------------------------------
-     7. Preset Plaza & PC1 Share Code Workbench (预设广场与分享码引擎)
+     6. Visual Preset Plaza & PC1 Share Code Workbench
      ------------------------------------------------------------------------ */
-  const PRESET_ISSUES_API = `https://api.github.com/repos/${GITHUB_REPO}/issues?labels=preset-share&state=open&per_page=30`;
-  const NEW_PRESET_ISSUE_BASE = `https://github.com/${GITHUB_REPO}/issues/new`;
-
   const PARAM_LABELS = {
     skin_smoothing: '水润磨皮',
     skin_whitening: '皮肤美白',
     skin_tone_unify: '肤色统一',
-    preserve_texture: '肤质保留',
+    preserve_texture: '毛孔保留',
     blemish_removal: '祛痘祛印',
     under_eye_cleanup: '泪沟提亮',
-    eye_bag_removal: '祛黑眼圈眼袋',
+    eye_bag_removal: '祛黑眼圈',
     nasolabial_fold: '祛法令纹',
-    fine_wrinkle_removal: '祛眼周细纹',
+    fine_wrinkle_removal: '眼周细纹',
     shine_removal: '祛油光',
     dodge_burn: '五官立体',
     warmth_shift: '肤色冷暖',
     jaw_slim: '收下颌',
-    body_skin_tone: '全身肤色统一',
+  };
+
+  const CATEGORY_COVER_MAP = {
+    商业精修: './assets/portrait-studio.jpg',
+    原生自然: './assets/portrait-studio.jpg',
+    影棚氛围: './assets/portrait-backlit.jpg',
+    儿童安全: './assets/portrait-child.jpg',
   };
 
   const OFFICIAL_PRESETS = [
@@ -502,7 +648,9 @@
       category: '商业精修',
       source: 'official',
       author: 'Portrait Craft',
-      description: '商业级中性灰磨皮、全身肤色统一与自然颌线微调，完整保留真实毛孔质感，适合棚拍与商业客片交付。',
+      cover: './assets/portrait-studio.jpg',
+      coverFilter: 'brightness(1.05) contrast(1.06) saturate(1.04)',
+      description: '商业级中性灰匀肤、全身肤色统一与自然颌线微调，保留 95% 毛孔肌理，适合高定棚拍与商业客片。',
       preset: 'commercial_portrait',
       strengths: {
         skin_smoothing: 0.36,
@@ -526,7 +674,9 @@
       category: '商业精修',
       source: 'official',
       author: 'Portrait Craft',
-      description: '克制的商业棚拍精修，重点柔化眼周与面部细纹、控油提亮，呈现自然高级的杂志人像质感。',
+      cover: './assets/portrait-studio.jpg',
+      coverFilter: 'brightness(0.98) contrast(1.1) saturate(0.92) sepia(0.05)',
+      description: '克制的时尚杂志级棚拍方案，重点柔化眼周细纹与控油提亮，突出电影级立体骨相。',
       preset: 'studio_portrait',
       strengths: {
         skin_smoothing: 0.14,
@@ -550,7 +700,9 @@
       category: '影棚氛围',
       source: 'official',
       author: 'Portrait Craft',
-      description: '清透冷白肤调配干净背景层次，适合室内冷调写真、证件照及高端职业形象照。',
+      cover: './assets/portrait-idphoto.jpg',
+      coverFilter: 'brightness(1.07) contrast(1.03) saturate(0.96) hue-rotate(4deg)',
+      description: '清透冷白肤调配干净背景层次，适合室内冷调写真、证件照及高端职场形象照。',
       preset: 'cool_glow_portrait',
       strengths: {
         skin_smoothing: 0.28,
@@ -572,7 +724,9 @@
       category: '原生自然',
       source: 'official',
       author: 'Portrait Craft',
-      description: '保留原生皮肤肌理与立体骨相，仅轻度祛痘祛油光，适合纪实人像与日常清透客片。',
+      cover: './assets/portrait-backlit.jpg',
+      coverFilter: 'brightness(1.01) contrast(1.01) saturate(0.96)',
+      description: '完整保留原生皮肤肌理与面部特征，仅轻度祛痘祛油光，适合纪实人像与清透日常客片。',
       preset: 'natural_portrait',
       strengths: {
         skin_smoothing: 0.2,
@@ -592,7 +746,9 @@
       category: '影棚氛围',
       source: 'official',
       author: 'Portrait Craft',
-      description: '专为外景逆光与落日时分调校，柔和压回高光并提亮面部暗影，赋予肤色温润通透光泽。',
+      cover: './assets/portrait-backlit.jpg',
+      coverFilter: 'brightness(1.05) contrast(1.04) saturate(1.12) sepia(0.09)',
+      description: '针对外景逆光与落日时分调校，柔和滚降高光并提亮面部暗影，赋予肤色温润通透光泽。',
       preset: 'backlit_warm',
       strengths: {
         skin_smoothing: 0.26,
@@ -613,7 +769,9 @@
       category: '儿童安全',
       source: 'official',
       author: 'Portrait Craft',
-      description: '儿童专属柔护方案：自动锁定美型液化并严控磨皮美白上限，守护真实雀斑与童真神态。',
+      cover: './assets/portrait-child.jpg',
+      coverFilter: 'brightness(1.03) contrast(1.02) saturate(1.02)',
+      description: '儿童专属柔护方案：自动锁定液化形变并严控磨皮上限，真实守护童年雀斑与灵动神态。',
       preset: 'child_safe',
       strengths: {
         skin_smoothing: 0.18,
@@ -628,35 +786,7 @@
     },
   ];
 
-  // Toast helper
-  let toastTimer = null;
-  const showToast = (msg) => {
-    const el = document.getElementById('site-toast');
-    if (!el) return;
-    el.textContent = msg;
-    el.classList.add('is-visible');
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('is-visible'), 2400);
-  };
-
-  // Clipboard helper
-  const copyText = async (text, successMsg) => {
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.opacity = '0';
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
-    if (successMsg) showToast(successMsg);
-  };
-
-  // UTF-8 Base64URL encode / decode (no external libs)
+  // UTF-8 Base64URL encode / decode
   const utf8ToBase64Url = (str) => {
     const bytes = new TextEncoder().encode(str);
     let binary = '';
@@ -677,7 +807,6 @@
     return new TextDecoder().decode(bytes);
   };
 
-  // Encode preset object -> PC1-... share code
   const encodeShareCode = (item) => {
     const compact = {
       v: 1,
@@ -693,16 +822,13 @@
     return `PC1-${utf8ToBase64Url(JSON.stringify(compact))}`;
   };
 
-  // Build Portrait Craft parseRecipeBundle-compatible JSON string
   const buildRecipeBundleJson = (item) => {
     const recipe = {
       version: 1,
       preset: item.preset || 'commercial_portrait',
       strength_overrides: item.strengths || {},
     };
-    if (item.adjustments) {
-      recipe.adjustments = item.adjustments;
-    }
+    if (item.adjustments) recipe.adjustments = item.adjustments;
     return JSON.stringify(
       {
         kind: 'portrait-craft.preset-library',
@@ -746,12 +872,10 @@
     return `${base}?preset=${encodeURIComponent(code)}#presets`;
   };
 
-  // Parse PC1 share code, URL with ?preset=, or Portrait Craft JSON recipe/bundle
   const parsePresetInput = (rawInput) => {
     const trimmed = String(rawInput || '').trim();
-    if (!trimmed) throw new Error('请输入分享码（PC1-...）、分享链接或 JSON 配方。');
+    if (!trimmed) throw new Error('请输入分享码（PC1-…）、分享链接或 JSON 配方。');
 
-    // 1. Extract PC1-... token from raw text or URL
     let token = null;
     if (/^https?:\/\//i.test(trimmed)) {
       try {
@@ -759,7 +883,7 @@
         const qp = u.searchParams.get('preset');
         if (qp && qp.startsWith('PC1-')) token = qp.trim();
       } catch {
-        // fall through to regex match
+        // fallback to regex match
       }
     }
     if (!token) {
@@ -771,7 +895,7 @@
       const jsonStr = base64UrlToUtf8(token.slice(4));
       const data = JSON.parse(jsonStr);
       if (!data || data.v !== 1 || typeof data.p !== 'string') {
-        throw new Error('分享码格式无效或版本不受支持。');
+        throw new Error('分享码格式无效或版本不受支持，请确认来源为 Portrait Craft。');
       }
       return {
         name: String(data.n || '分享预设').slice(0, 48),
@@ -783,11 +907,9 @@
       };
     }
 
-    // 2. Try parsing JSON (either preset-library bundle or single recipe)
     const jsonMatch = trimmed.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) {
-      throw new Error('未识别到有效的 PC1- 分享码或 JSON 配方。');
-    }
+    if (!jsonMatch) throw new Error('未识别到有效的 PC1- 分享码或 JSON 配方，请重新粘贴。');
+
     const parsed = JSON.parse(jsonMatch[0]);
     if (parsed && parsed.kind === 'portrait-craft.preset-library' && Array.isArray(parsed.presets) && parsed.presets.length > 0) {
       const first = parsed.presets[0];
@@ -806,6 +928,7 @@
         adjustments: rec.adjustments && typeof rec.adjustments === 'object' ? rec.adjustments : undefined,
       };
     }
+
     const singleStrengths = parsed && parsed.strength_overrides && typeof parsed.strength_overrides === 'object'
       ? parsed.strength_overrides
       : parsed && parsed.strengths && typeof parsed.strengths === 'object'
@@ -821,21 +944,20 @@
         adjustments: parsed.adjustments && typeof parsed.adjustments === 'object' ? parsed.adjustments : undefined,
       };
     }
-    throw new Error('JSON 缺少 preset 或 strengths 字段，请确认来自 Portrait Craft 导出文件。');
+    throw new Error('JSON 缺少 preset 或 strengths 字段，请确认文件导出自 Portrait Craft。');
   };
 
-  // Plaza state & rendering
   let allPresets = [...OFFICIAL_PRESETS];
   let activePlazaFilter = 'all';
   let currentDecodedPreset = null;
   let currentEncodedCode = '';
 
-  const getTopStrengthEntries = (strengths, limit = 4) => {
+  const getTopStrengthEntries = (strengths, limit = 3) => {
     if (!strengths || typeof strengths !== 'object') return [];
     const priority = [
+      'preserve_texture',
       'skin_smoothing',
       'skin_whitening',
-      'preserve_texture',
       'blemish_removal',
       'skin_tone_unify',
       'jaw_slim',
@@ -872,7 +994,7 @@
     if (barsEl) {
       const entries = getTopStrengthEntries(item.strengths, 6);
       if (entries.length === 0) {
-        barsEl.innerHTML = '<span style="font-size:12px;color:var(--ink-tertiary)">使用基准预设默认强度参数</span>';
+        barsEl.innerHTML = '<span style="font-size:12px;color:var(--ink-muted)">使用基准预设默认强度参数</span>';
       } else {
         barsEl.innerHTML = entries
           .map(([key, val]) => {
@@ -910,8 +1032,8 @@
 
     if (filtered.length === 0) {
       grid.innerHTML = `
-        <div class="glass-panel plaza-empty">
-          当前分类暂无社区投稿预设。点击右上角「投稿我的预设」，通过 GitHub 成为第一位分享者吧！
+        <div class="surface-panel plaza-empty">
+          当前分类暂无社区投稿预设。点击右上角「投稿我的预设」，分享你的第一套商业人像配方。
         </div>
       `;
       return;
@@ -920,37 +1042,39 @@
     grid.innerHTML = filtered
       .map((item) => {
         const isCommunity = item.source === 'community';
-        const badgeText = isCommunity ? `社区 · @${item.author}` : '官方精选';
-        const chips = getTopStrengthEntries(item.strengths, 4)
+        const badgeText = isCommunity ? `社区 · @${item.author}` : '官方旗舰';
+        const coverSrc = item.previewImage || item.cover || CATEGORY_COVER_MAP[item.category] || './assets/portrait-studio.jpg';
+        const filterStyle = item.coverFilter ? ` style="filter:${escapeHtml(item.coverFilter)}"` : '';
+
+        const meters = getTopStrengthEntries(item.strengths, 3)
           .map(([k, v]) => {
             const label = PARAM_LABELS[k] || k;
             const valStr = k === 'preserve_texture' ? `${Math.round(v * 100)}%` : v.toFixed(2);
-            return `<span class="preset-param-chip">${escapeHtml(label)}<strong>${escapeHtml(valStr)}</strong></span>`;
+            return `<div class="preset-meter"><span>${escapeHtml(label)}</span><strong>${escapeHtml(valStr)}</strong></div>`;
           })
           .join('');
 
-        const previewHtml = item.previewImage
-          ? `<div class="preset-card-preview"><img src="${escapeHtml(item.previewImage)}" alt="${escapeHtml(item.name)} 效果图" loading="lazy" /></div>`
-          : '';
-
-        const issueLinkHtml = item.issueUrl
-          ? `<a href="${escapeHtml(item.issueUrl)}" target="_blank" rel="noopener noreferrer" class="preset-category-tag" title="查看原帖">#${escapeHtml(String(item.issueNumber || ''))} · ${escapeHtml(item.category)}</a>`
+        const categoryBadge = item.issueUrl
+          ? `<a href="${escapeHtml(item.issueUrl)}" target="_blank" rel="noopener noreferrer" class="preset-category-tag">#${escapeHtml(String(item.issueNumber || ''))} · ${escapeHtml(item.category)}</a>`
           : `<span class="preset-category-tag">${escapeHtml(item.category)}</span>`;
 
         return `
-          <article class="glass-panel glass-panel--interactive preset-card" data-preset-id="${escapeHtml(item.id)}">
-            <div class="preset-card-head">
-              <span class="preset-source-badge${isCommunity ? ' preset-source-badge--community' : ''}">${escapeHtml(badgeText)}</span>
-              ${issueLinkHtml}
+          <article class="preset-card" data-preset-id="${escapeHtml(item.id)}">
+            <div class="preset-card-media">
+              <img src="${escapeHtml(coverSrc)}" alt="${escapeHtml(item.name)} 调色风格预览" width="1152" height="864" loading="lazy"${filterStyle} />
+              <div class="preset-media-badges">
+                <span class="preset-source-badge${isCommunity ? ' preset-source-badge--community' : ''}">${escapeHtml(badgeText)}</span>
+                ${categoryBadge}
+              </div>
             </div>
-            ${previewHtml}
-            <h3>${escapeHtml(item.name)}</h3>
-            <p class="preset-card-desc">${escapeHtml(item.description)}</p>
-            <div class="preset-params">${chips}</div>
-            <div class="preset-card-actions">
-              <button type="button" class="card-action-btn card-action-btn--accent" data-action="copy-code" data-id="${escapeHtml(item.id)}">复制分享码</button>
-              <button type="button" class="card-action-btn" data-action="copy-url" data-id="${escapeHtml(item.id)}">分享链接</button>
-              <button type="button" class="card-action-btn" data-action="download-json" data-id="${escapeHtml(item.id)}">下载 .json</button>
+            <div class="preset-card-body">
+              <h3>${escapeHtml(item.name)}</h3>
+              <p class="preset-card-desc">${escapeHtml(item.description)}</p>
+              <div class="preset-meter-list">${meters}</div>
+              <div class="preset-card-actions">
+                <button type="button" class="card-action-btn card-action-btn--accent" data-action="copy-code" data-id="${escapeHtml(item.id)}">复制分享码</button>
+                <button type="button" class="card-action-btn" data-action="download-json" data-id="${escapeHtml(item.id)}">下载 .json</button>
+              </div>
             </div>
           </article>
         `;
@@ -958,29 +1082,33 @@
       .join('');
   };
 
-  // Delegate preset card button clicks
   const presetGridEl = document.getElementById('preset-grid');
-  if (presetGridEl) {
-    presetGridEl.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[data-action]');
-      if (!btn) return;
+  presetGridEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-action]');
+    if (btn) {
       const item = allPresets.find((p) => p.id === btn.dataset.id);
       if (!item) return;
-
       const code = encodeShareCode(item);
       if (btn.dataset.action === 'copy-code') {
         copyText(code, `已复制「${item.name}」分享码`);
         renderDecodedPreview(item, true);
-      } else if (btn.dataset.action === 'copy-url') {
-        copyText(buildShareUrl(code), `已复制「${item.name}」分享链接`);
-        renderDecodedPreview(item, true);
       } else if (btn.dataset.action === 'download-json') {
         downloadPresetJson(item);
+        renderDecodedPreview(item, true);
       }
-    });
-  }
+      return;
+    }
 
-  // Plaza filter buttons
+    const card = e.target.closest('.preset-card');
+    if (card && !e.target.closest('a')) {
+      const item = allPresets.find((p) => p.id === card.dataset.presetId);
+      if (item) {
+        renderDecodedPreview(item, true);
+        showToast(`已在下方工作台载入「${item.name}」详细参数`);
+      }
+    }
+  });
+
   document.querySelectorAll('.plaza-filter-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       activePlazaFilter = btn.dataset.plazaFilter || 'all';
@@ -991,7 +1119,7 @@
     });
   });
 
-  // Workbench tab switching (Decode vs Encode)
+  // Workbench tabs (Decode vs Encode)
   document.querySelectorAll('.workbench-tab').forEach((tab) => {
     tab.addEventListener('click', () => {
       const target = tab.dataset.workbench;
@@ -1006,7 +1134,6 @@
     });
   });
 
-  // Decode workbench actions
   const decodeInput = document.getElementById('decode-input');
   const decodeError = document.getElementById('decode-error');
 
@@ -1021,31 +1148,22 @@
     }
   };
 
-  document.getElementById('btn-decode-run')?.addEventListener('click', () => {
-    runDecode(decodeInput?.value || '');
-  });
-
+  document.getElementById('btn-decode-run')?.addEventListener('click', () => runDecode(decodeInput?.value || ''));
   document.getElementById('btn-decode-sample')?.addEventListener('click', () => {
     const sampleCode = encodeShareCode(OFFICIAL_PRESETS[0]);
     if (decodeInput) decodeInput.value = sampleCode;
     runDecode(sampleCode);
   });
-
   document.getElementById('btn-decoded-download')?.addEventListener('click', () => {
     if (currentDecodedPreset) downloadPresetJson(currentDecodedPreset);
   });
-
   document.getElementById('btn-decoded-copy-code')?.addEventListener('click', () => {
-    if (!currentDecodedPreset) return;
-    copyText(encodeShareCode(currentDecodedPreset), '已复制分享码');
+    if (currentDecodedPreset) copyText(encodeShareCode(currentDecodedPreset), '已复制分享码');
   });
-
   document.getElementById('btn-decoded-copy-url')?.addEventListener('click', () => {
-    if (!currentDecodedPreset) return;
-    copyText(buildShareUrl(encodeShareCode(currentDecodedPreset)), '已复制分享链接');
+    if (currentDecodedPreset) copyText(buildShareUrl(encodeShareCode(currentDecodedPreset)), '已复制分享链接');
   });
 
-  // Encode workbench actions
   const encodeFile = document.getElementById('encode-file');
   const encodeJson = document.getElementById('encode-json');
   const encodeName = document.getElementById('encode-name');
@@ -1088,7 +1206,7 @@
       const submitBtn = document.getElementById('btn-encoded-submit-gh');
 
       if (outEl) outEl.textContent = code;
-      if (sizeEl) sizeEl.textContent = `PC1 · ${code.length} 字符`;
+      if (sizeEl) sizeEl.textContent = `PC1 · ${code.length} chars`;
       if (actionsEl) actionsEl.hidden = false;
 
       if (submitBtn) {
@@ -1103,8 +1221,7 @@
         });
         submitBtn.href = `${NEW_PRESET_ISSUE_BASE}?${params.toString()}`;
       }
-
-      showToast('分享码已生成，可一键复制或投稿到 GitHub 广场');
+      showToast('分享码已生成，可复制或投稿到 GitHub 广场');
     } catch (err) {
       if (encodeError) encodeError.textContent = err instanceof Error ? err.message : '生成失败，请检查 JSON 格式。';
     }
@@ -1113,12 +1230,10 @@
   document.getElementById('btn-encoded-copy-code')?.addEventListener('click', () => {
     if (currentEncodedCode) copyText(currentEncodedCode, '已复制分享码');
   });
-
   document.getElementById('btn-encoded-copy-url')?.addEventListener('click', () => {
     if (currentEncodedCode) copyText(buildShareUrl(currentEncodedCode), '已复制分享链接');
   });
 
-  // Parse GitHub Issue Form body into a community preset entry
   const parseIssueField = (body, heading) => {
     const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(`###\\s*${escaped}\\s*\\r?\\n+([\\s\\S]*?)(?=\\r?\\n###\\s|$)`, 'i');
@@ -1145,7 +1260,7 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const issues = await res.json();
-      if (!Array.isArray(issues)) throw new Error('Invalid issues response');
+      if (!Array.isArray(issues)) throw new Error('Invalid response');
 
       const communityItems = [];
       for (const issue of issues) {
@@ -1174,7 +1289,7 @@
             previewImage: extractSafeImageUrl(previewField || body),
           });
         } catch {
-          // Skip issues that do not contain a valid PC1 code or JSON recipe
+          // Ignore non-preset issues
         }
       }
 
@@ -1184,16 +1299,16 @@
       if (statusEl) {
         statusEl.textContent =
           communityItems.length > 0
-            ? `已同步 ${communityItems.length} 个社区投稿 · 共 ${allPresets.length} 套预设`
-            : `已加载 ${OFFICIAL_PRESETS.length} 套官方精选 · 欢迎投稿首个社区预设`;
+            ? `已同步 ${communityItems.length} 套社区投稿 · 共 ${allPresets.length} 套预设`
+            : `已加载 ${OFFICIAL_PRESETS.length} 套官方旗舰预设`;
       }
     } catch {
-      if (statusEl) statusEl.textContent = `已加载 ${OFFICIAL_PRESETS.length} 套官方精选 · 社区投稿将自动同步`;
+      if (statusEl) statusEl.textContent = `已加载 ${OFFICIAL_PRESETS.length} 套官方旗舰预设`;
     }
   };
 
-  // Initial render + check URL ?preset=PC1-... deep link
   renderPresetGrid();
+  renderDecodedPreview(OFFICIAL_PRESETS[0], false);
   syncCommunityPresets();
 
   const urlPresetParam = new URLSearchParams(window.location.search).get('preset');
@@ -1204,142 +1319,76 @@
       renderDecodedPreview(decoded, true);
       setTimeout(() => {
         document.getElementById('share-workbench')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }, 350);
+      }, 320);
     } catch {
-      if (decodeError) decodeError.textContent = '链接中的预设分享码无效。';
+      if (decodeError) decodeError.textContent = '链接中的预设分享码无效，请检查是否完整复制。';
     }
   }
 
   /* ------------------------------------------------------------------------
-     8. GitHub Repo Stars, Analytics Hook & ZH/EN Bilingual Engine
+     7. Changelog Filter, Collapse Toggle & Live GitHub Releases Sync
      ------------------------------------------------------------------------ */
-  const REPO_API = `https://api.github.com/repos/${GITHUB_REPO}`;
+  const clFilterBtns = document.querySelectorAll('.cl-filter-btn');
+  const timelineEl = document.getElementById('changelog-timeline');
+  const btnChangelogToggle = document.getElementById('btn-changelog-toggle');
+  let activeClFilter = 'all';
 
-  const trackEvent = (name, props = {}) => {
-    try {
-      if (typeof window.umami?.track === 'function') window.umami.track(name, props);
-      if (typeof window.plausible === 'function') window.plausible(name, { props });
-      if (typeof window.gtag === 'function') window.gtag('event', name, props);
-    } catch {
-      // Analytics is strictly optional and non-blocking
+  const applyChangelogFilter = (filter) => {
+    activeClFilter = filter;
+    const isFiltered = filter !== 'all';
+    if (timelineEl && isFiltered) {
+      timelineEl.classList.add('is-expanded');
     }
+    document.querySelectorAll('#changelog-timeline .release-entry').forEach((entry) => {
+      const cat = entry.dataset.category || 'release';
+      const show = filter === 'all' || cat === filter;
+      entry.classList.toggle('is-hidden', !show);
+    });
   };
 
-  document.getElementById('dl-btn-msi')?.addEventListener('click', () => trackEvent('download_click', { asset: 'msi' }));
-  document.getElementById('dl-btn-exe')?.addEventListener('click', () => trackEvent('download_click', { asset: 'exe' }));
-  document.getElementById('dl-btn-apk')?.addEventListener('click', () => trackEvent('download_click', { asset: 'apk' }));
-  document.getElementById('dl-copy-apk-link')?.addEventListener('click', () => {
-    const apkBtn = document.getElementById('dl-btn-apk');
-    const url = apkBtn?.getAttribute('href') || LATEST_APK_FALLBACK_URL;
-    copyText(
-      url,
-      currentLang === 'en' ? 'Copied Android APK download link' : '已复制 Android APK 下载直链'
-    );
+  clFilterBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const filter = btn.dataset.filter || 'all';
+      clFilterBtns.forEach((b) => b.classList.toggle('is-active', b === btn));
+      applyChangelogFilter(filter);
+    });
   });
 
-  const syncRepoStats = async () => {
-    try {
-      const res = await fetch(REPO_API, {
-        headers: { Accept: 'application/vnd.github+json' },
-      });
-      if (!res.ok) return;
-      const repo = await res.json();
-      if (typeof repo.stargazers_count === 'number') {
-        const formatted = repo.stargazers_count.toLocaleString();
-        const navStar = document.getElementById('nav-star-count');
-        const statStars = document.getElementById('stat-stars');
-        if (navStar) navStar.textContent = formatted;
-        if (statStars) statStars.textContent = formatted;
-      }
-    } catch {
-      // Keep graceful default labels
-    }
-  };
-  syncRepoStats();
+  btnChangelogToggle?.addEventListener('click', () => {
+    if (!timelineEl) return;
+    const expanded = timelineEl.classList.toggle('is-expanded');
+    btnChangelogToggle.setAttribute('aria-expanded', String(expanded));
+    btnChangelogToggle.textContent =
+      currentLang === 'en'
+        ? expanded ? 'Collapse earlier milestones' : 'Show earlier milestones'
+        : expanded ? '收起更早里程碑' : '展开更早里程碑';
+  });
 
-  // Bilingual ZH / EN dictionary
-  const I18N_EN = {
-    nav_features: 'Features',
-    nav_presets: 'Preset Plaza',
-    nav_idspecs: 'ID Specs',
-    nav_download: 'Download',
-    nav_faq: 'FAQ',
-    nav_cta: 'Download',
-    hero_title: 'Local AI Commercial<br />Portrait Darkroom',
-    hero_subtitle:
-      'An offline desktop retouching workstation built for photographers and studios. Ships with built-in 16-bit LibRaw RAW decoding and a 60fps WebGL2 darkroom—preserving authentic skin pores while delivering culling, retouching, ID print sheets, and wide-gamut exports.',
-    hero_cta_dl: 'Download for Windows',
-    hero_cta_mobile: 'Android App & QR',
-    hero_cta_plaza: 'Explore Preset Plaza',
-    metric_raw: 'Built-in LibRaw Linear RAW',
-    metric_webgl: 'Zero-Latency WebGL2 Darkroom',
-    metric_local: '100% Local & Non-Destructive',
-    scene_studio: 'Studio Glamour',
-    scene_backlit: 'Backlit Warm',
-    scene_idphoto: 'ID & Corporate',
-    scene_child: 'Child Safe',
-    compare_raw: 'RAW Original',
-    mood_commercial: 'Commercial',
-    mood_natural: 'Natural',
-    mood_cool: 'Cool Glow',
-    tel_pores_label: 'Pores',
-    tel_eye_label: 'Catchlight',
-    idspecs_title: '8 Built-in 300 DPI ID Photo & Print Sheet Specs',
-    idspecs_desc:
-      'Smart pupil-aligned framing, auto-leveling, decontaminated backdrop replacement, and automatic maximum-yield 6-inch (4R · 1800×1200 px) or 5-inch 300 DPI print sheets with exterior cut guides.',
-    th_spec: 'Specification',
-    th_mm: 'Physical Size (mm)',
-    th_px: '300 DPI Pixels',
-    th_yield: '6-inch (4R) Yield',
-    th_backdrop: 'Backdrops',
-    th_scene: 'Typical Usage',
-    dl_title: 'Get Portrait Craft',
-    dl_desc:
-      'Standalone offline installers bundle the frozen Python AI engine, LibRaw RAW decoder, and MediaPipe portrait models—zero Python/Node setup required, with built-in GitHub Release update checks.',
-    dl_win_title: 'Windows Desktop Installer',
-    dl_win_desc:
-      'Zero Python/Node dependencies. Bundles the native Tauri 2 desktop client and local AI sidecar (portrait-craft-backend.exe) with automatic 4-hour throttled update checks.',
-    dl_android_title: 'Android Mobile & Field Monitor',
-    dl_android_desc:
-      'PixCake-style single-hand precision tick darkroom, offline camera RAW (.ARW/.CR3/.DNG) decoding, 60fps Sony ZV-E10 / UVC live monitor, and built-in QUIC P2P hole-punching to your home PC GPU.',
-    dl_qr_caption: 'Scan to download .apk',
-    dl_btn_apk: 'Download Android .apk',
-    dl_copy_apk: 'Copy Direct APK Link',
-    dl_qr_tip:
-      'Scan with your phone camera or browser for direct download (in WeChat, tap ··· → Open in Browser).',
-    dl_mobile_meta: 'arm64-v8a · V2/V3 Signed · Always-Latest Direct Link',
-    dl_mobile_guide: 'Mobile P2P & ZV-E10 Setup Guide',
-    stat_downloads_label: 'Downloads',
-    faq_title: 'Frequently Asked Questions',
-    faq_desc: 'Quick answers on hardware requirements, local privacy, BYO Google Cloud GPU compute, and first-time installation.',
-    faq_q1: 'Are my photos uploaded to the cloud? Can I connect my own Google Cloud GPU later?',
-    faq_a1:
-      'By default, Portrait Craft runs <strong>100% locally offline</strong>—your photos never leave your machine. For heavy batches or ultrabooks without a discrete GPU, the backend includes a <code>CloudComputeProvider</code> interface: you can deploy the open-source compute container to <strong>your own Google Cloud GPU (Cloud Run L4 / Compute Engine)</strong> and plug in your private <code>PORTRAIT_CRAFT_CLOUD_URL</code> and token so photos only ever touch your own cloud project.',
-    faq_q2: 'Can it run without a dedicated GPU? What specs are recommended?',
-    faq_a2:
-      'Yes. The precision engineered retouching pipeline, LibRaw RAW decoding, MediaPipe FaceMesh, and 60fps WebGL2 preview run smoothly on standard CPUs and integrated graphics (16GB RAM recommended). For optional heavy local ONNX restoration/super-res models, an NVIDIA GPU with 8GB+ VRAM or your own cloud GPU node is recommended.',
-    faq_q3: 'Which camera RAW formats are supported? Do I need darktable installed?',
-    faq_a3:
-      'No external darktable or PhotoCraft installation is required. Built-in <code>rawpy</code> (LibRaw) decodes 16-bit linear ProPhoto RAW directly from Sony <code>.arw</code>, Canon <code>.cr2/.cr3</code>, Nikon <code>.nef</code>, Fujifilm <code>.raf</code>, Leica/Adobe <code>.dng</code>, Olympus <code>.orf</code>, Panasonic <code>.rw2</code>, plus HEIC/HEIF and 16-bit TIFF/PNG.',
-    faq_q4: 'Windows SmartScreen says "Windows protected your PC" on first install—why?',
-    faq_a4:
-      'Community open-source installers are not signed with a paid commercial EV certificate, so Windows SmartScreen may show a warning on first launch. Click "More info" → "Run anyway" to proceed, and feel free to verify installer integrity against <code>SHA256SUMS.txt</code> on GitHub Releases.',
-    faq_q5: 'How do I use PC1 share codes from the Preset Plaza in the desktop app?',
-    faq_a5:
-      'Two easy ways: 1) In the desktop app under Edit → My Presets, click "Share Code Import" and paste any PC1-... code or website share URL to import and apply immediately; 2) Download the standard .json recipe file from the website and click "Import" in the desktop app.',
+  const formatBytes = (bytes) => {
+    if (!bytes || bytes <= 0) return '';
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
-  // Capture original Chinese text once on load for lossless round-trip toggling
-  const I18N_ZH = {};
-  document.querySelectorAll('[data-i18n]').forEach((el) => {
-    I18N_ZH[el.dataset.i18n] = el.textContent;
-  });
-  document.querySelectorAll('[data-i18n-html]').forEach((el) => {
-    I18N_ZH[el.dataset.i18nHtml] = el.innerHTML;
-  });
+  const formatDate = (iso) => (iso ? iso.slice(0, 10) : '');
 
-  const langToggleBtn = document.getElementById('lang-toggle');
-  let currentLang = 'zh';
+  const parseReleaseBullets = (body) => {
+    if (!body) return ['完整更新说明请查看 GitHub Release 页面。'];
+    const cleaned = body
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !/^#{1,4}\s/.test(l) && !/^\*\*Full Changelog\*\*/i.test(l) && !/^Full Changelog:/i.test(l))
+      .map((l) =>
+        l
+          .replace(/^[-*•]\s+/, '')
+          .replace(/\*\*(.*?)\*\*/g, '$1')
+          .replace(/\s+by\s+@[\w-]+\s+in\s+https?:\/\/\S+/gi, '')
+          .replace(/https?:\/\/github\.com\/\S+/gi, '')
+          .trim()
+      )
+      .filter((l) => l.length > 4)
+      .slice(0, 5);
+    return cleaned.length > 0 ? cleaned : ['性能优化与稳定性改进，详情见 GitHub Release 页面。'];
+  };
 
   const updateMobileDownloadLabels = () => {
     const apkText = document.getElementById('dl-btn-apk-text');
@@ -1354,6 +1403,423 @@
     }
   };
 
+  const syncGitHubReleases = async () => {
+    const syncStatus = document.getElementById('changelog-sync-status');
+    try {
+      const res = await fetch(RELEASES_API, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const releases = await res.json();
+
+      if (!Array.isArray(releases) || releases.length === 0) {
+        const dlStat = document.getElementById('stat-downloads');
+        if (dlStat) dlStat.textContent = '0';
+        if (syncStatus) syncStatus.textContent = '已加载内置里程碑记录';
+        return;
+      }
+
+      const totalDownloads = releases.reduce((sum, rel) => {
+        const list = Array.isArray(rel.assets) ? rel.assets : [];
+        return sum + list.reduce((s, a) => s + (typeof a.download_count === 'number' ? a.download_count : 0), 0);
+      }, 0);
+      const dlStat = document.getElementById('stat-downloads');
+      if (dlStat) dlStat.textContent = formatNumber(totalDownloads);
+
+      const latest = releases.find((r) => !r.draft) || releases[0];
+      const tag = latest.tag_name || 'v0.2.2';
+      const pubDate = formatDate(latest.published_at);
+      const assets = Array.isArray(latest.assets) ? latest.assets : [];
+
+      const msiAsset = assets.find((a) => /\.msi$/i.test(a.name));
+      const exeAsset = assets.find((a) => /\.exe$/i.test(a.name));
+      const shaAsset = assets.find((a) => /sha256/i.test(a.name));
+      const apkRelease =
+        releases.find((r) => !r.draft && Array.isArray(r.assets) && r.assets.some((a) => /\.apk$/i.test(a.name))) ||
+        latest;
+      const apkCandidates = (Array.isArray(apkRelease.assets) ? apkRelease.assets : []).filter((a) =>
+        /\.apk$/i.test(a.name)
+      );
+      const apkAsset = apkCandidates.find((a) => /_\d+\.\d+/i.test(a.name)) || apkCandidates[0];
+
+      const versionPill = document.getElementById('dl-version-pill');
+      if (versionPill) {
+        versionPill.textContent = currentLang === 'en' ? `${tag} · Offline Build` : `${tag} · 独立离线版`;
+      }
+
+      const heroVersionText = document.getElementById('hero-version-text');
+      if (heroVersionText) {
+        heroVersionText.textContent =
+          currentLang === 'en'
+            ? `${tag} Released · Native Sony USB Tethering & Local Heavy AI Engine`
+            : `${tag} 现已发布 · 支持 Sony USB 联机取景与本地重型 AI 引擎`;
+      }
+
+      const dateInfo = document.getElementById('dl-date-info');
+      if (dateInfo && pubDate) dateInfo.textContent = `发布日期：${pubDate} · GitHub Releases`;
+
+      const msiBtn = document.getElementById('dl-btn-msi');
+      const msiText = document.getElementById('dl-btn-msi-text');
+      if (msiBtn && msiAsset) {
+        msiBtn.href = msiAsset.browser_download_url;
+        if (msiText) msiText.textContent = `下载 .msi (${formatBytes(msiAsset.size)})`;
+      } else if (msiBtn && latest.html_url) {
+        msiBtn.href = latest.html_url;
+      }
+
+      const exeBtn = document.getElementById('dl-btn-exe');
+      const exeText = document.getElementById('dl-btn-exe-text');
+      if (exeBtn && exeAsset) {
+        exeBtn.href = exeAsset.browser_download_url;
+        if (exeText) exeText.textContent = `下载 -setup.exe (${formatBytes(exeAsset.size)})`;
+      } else if (exeBtn && latest.html_url) {
+        exeBtn.href = latest.html_url;
+      }
+
+      const shaLink = document.getElementById('dl-sha-link');
+      if (shaLink && shaAsset) {
+        shaLink.href = shaAsset.browser_download_url;
+        shaLink.textContent = `下载 ${shaAsset.name}`;
+      }
+
+      const apkBtn = document.getElementById('dl-btn-apk');
+      if (apkBtn) {
+        apkBtn.href = apkAsset ? apkAsset.browser_download_url : LATEST_APK_FALLBACK_URL;
+      }
+      if (apkAsset) {
+        syncedApkSizeText = formatBytes(apkAsset.size);
+        syncedApkTag = apkRelease.tag_name || tag;
+        updateMobileDownloadLabels();
+      }
+
+      // Only prepend truly newer GitHub releases not yet in our curated timeline
+      if (timelineEl) {
+        const existingVersions = new Set(
+          Array.from(timelineEl.querySelectorAll('.release-version')).map((el) =>
+            (el.textContent || '').trim().toLowerCase()
+          )
+        );
+        const newReleases = releases.filter(
+          (r) => !r.draft && !existingVersions.has((r.tag_name || '').trim().toLowerCase())
+        );
+
+        if (newReleases.length > 0) {
+          timelineEl.querySelectorAll('.release-entry--latest').forEach((el) => {
+            el.classList.remove('release-entry--latest');
+          });
+
+          newReleases.reverse().forEach((rel, idx) => {
+            const isNewest = idx === newReleases.length - 1;
+            const article = document.createElement('article');
+            article.className = `surface-panel release-entry${isNewest ? ' release-entry--latest' : ''}`;
+            article.dataset.category = 'release';
+
+            const bullets = parseReleaseBullets(rel.body);
+            const notesHtml = bullets.map((item) => `<li>${escapeHtml(item)}</li>`).join('');
+
+            article.innerHTML = `
+              <div class="release-head">
+                <span class="release-version" translate="no">${escapeHtml(rel.tag_name || '')}</span>
+                ${isNewest ? '<span class="release-tag release-tag--highlight">最新正式版</span>' : '<span class="release-tag">GitHub Release</span>'}
+                <time class="release-date" datetime="${escapeHtml(formatDate(rel.published_at))}">${escapeHtml(formatDate(rel.published_at))}</time>
+              </div>
+              <h3 class="release-title">${escapeHtml(rel.name || rel.tag_name || '新版本发布')}</h3>
+              <ul class="release-notes">${notesHtml}</ul>
+            `;
+            timelineEl.prepend(article);
+          });
+          applyChangelogFilter(activeClFilter);
+        }
+      }
+
+      if (syncStatus) syncStatus.textContent = `已同步 GitHub Releases · 最新 ${tag}`;
+    } catch {
+      if (syncStatus) syncStatus.textContent = '已加载最新里程碑 · 前往 GitHub Releases 获取完整包';
+    }
+  };
+
+  const syncRepoStats = async () => {
+    try {
+      const res = await fetch(REPO_API, {
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return;
+      const repo = await res.json();
+      if (typeof repo.stargazers_count === 'number') {
+        const formatted = repo.stargazers_count > 0 ? formatNumber(repo.stargazers_count) : 'GitHub';
+        const statText = repo.stargazers_count > 0 ? formatNumber(repo.stargazers_count) : 'Open';
+        const navStar = document.getElementById('nav-star-count');
+        const statStars = document.getElementById('stat-stars');
+        if (navStar) navStar.textContent = formatted;
+        if (statStars) statStars.textContent = statText;
+      }
+    } catch {
+      // keep defaults
+    }
+  };
+
+  syncGitHubReleases();
+  syncRepoStats();
+
+  // Optional Analytics & Copy APK Direct Link
+  const trackEvent = (name, props = {}) => {
+    try {
+      if (typeof window.umami?.track === 'function') window.umami.track(name, props);
+      if (typeof window.plausible === 'function') window.plausible(name, { props });
+      if (typeof window.gtag === 'function') window.gtag('event', name, props);
+    } catch {
+      // non-blocking
+    }
+  };
+
+  document.getElementById('dl-btn-msi')?.addEventListener('click', () => trackEvent('download_click', { asset: 'msi' }));
+  document.getElementById('dl-btn-exe')?.addEventListener('click', () => trackEvent('download_click', { asset: 'exe' }));
+  document.getElementById('dl-btn-apk')?.addEventListener('click', () => trackEvent('download_click', { asset: 'apk' }));
+  document.getElementById('dl-copy-apk-link')?.addEventListener('click', () => {
+    const apkBtn = document.getElementById('dl-btn-apk');
+    const url = apkBtn?.getAttribute('href') || LATEST_APK_FALLBACK_URL;
+    copyText(
+      url,
+      currentLang === 'en' ? 'Copied Android APK direct link' : '已复制 Android APK 下载直链'
+    );
+  });
+
+  /* ------------------------------------------------------------------------
+     8. Progressive Scroll Reveal (Content visible by default; animates below fold)
+     ------------------------------------------------------------------------ */
+  const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const revealEls = document.querySelectorAll('.reveal');
+  if (!prefersReduced && 'IntersectionObserver' in window && revealEls.length > 0) {
+    const revealObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.remove('is-pending');
+            entry.target.classList.add('is-visible');
+            revealObserver.unobserve(entry.target);
+          }
+        });
+      },
+      { threshold: 0.08, rootMargin: '0px 0px -24px 0px' }
+    );
+
+    const vh = window.innerHeight || 900;
+    revealEls.forEach((el) => {
+      if (el.getBoundingClientRect().top > vh * 0.95) {
+        el.classList.add('is-pending');
+        revealObserver.observe(el);
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------------
+     9. Bilingual ZH / EN Engine
+     ------------------------------------------------------------------------ */
+  const I18N_EN = {
+    skip_main: 'Skip to main content',
+    nav_features: 'Retouch Engine',
+    nav_workflow: 'Tethering',
+    nav_presets: 'Presets',
+    nav_idspecs: 'ID Specs',
+    nav_download: 'Download',
+    nav_cta: 'Free Download',
+    hero_release_pill: 'v0.2.2 Released · Native Sony USB Tethering & Local Heavy AI Engine',
+    hero_title: 'Local AI Commercial Retouching<br />Keep Every Real Skin Pore',
+    hero_subtitle:
+      'A 100% offline portrait darkroom built for photographers and studios. Ships with built-in 16-bit LibRaw decoding, neutral-gray skin sculpting, 3D AI color matching, and wired camera tethering—originals never leave your device.',
+    hero_cta_dl: 'Download for Windows',
+    hero_cta_mobile: 'Android App & QR',
+    hero_trust_note:
+      'Open Source (Apache 2.0) · Zero Subscriptions · 100% Offline Non-Destructive · Windows 10/11 & Android 9+',
+    tool_loupe: '200% Pore Loupe',
+    compare_raw: 'RAW Original',
+    scene_studio: 'Studio Glamour',
+    scene_backlit: 'Backlit Warm',
+    scene_idphoto: 'ID & Corporate',
+    scene_child: 'Child Safe',
+    insp_preset_title: 'Darkroom Preset',
+    insp_reset: 'Reset',
+    mood_commercial: 'Commercial',
+    mood_natural: 'Natural',
+    mood_cool: 'Cool Glow',
+    insp_sliders_title: 'Live Optics',
+    insp_sliders_hint: 'Drag to preview',
+    sl_luma: 'Skin Clarity & Lift',
+    sl_contrast: 'Facial Sculpt Depth',
+    sl_warmth: 'Skin Tone Warmth',
+    tel_pores_label: 'Micro-Pore Retention',
+    tel_eye_label: 'Optical Catchlight',
+    insp_footnote:
+      'Web preview simulates optical filters. The desktop engine computes 4-band frequency skin & 3D landmarks in 16-bit linear space.',
+    eng_title: 'Built for Authentic Texture & Commercial Delivery',
+    eng_desc:
+      'Say goodbye to plastic smoothing and cloud privacy risks. Portrait Craft fuses optical color science with local AI inference for pixel-level control from culling to layered PSD handoff.',
+    cap_skin_t: 'Neutral-Gray Skin & Background-Locked Body Sculpt',
+    cap_skin_d:
+      '4-band frequency separation removes blemishes, eye bags, and folds while sparing true moles and 85%+ natural pores—paired with zero-distortion 3D body reshaping.',
+    cap_skin_m: 'Neutral-Gray · 3-Way Blemish Control · 4-Layer Catchlights · Locked Warp',
+    cap_raw_t: '16-bit LibRaw Decoding & 3D Semantic AI Color Match',
+    cap_raw_d:
+      'Reads Sony, Canon, Nikon, and Fujifilm RAW files natively at 60fps via WebGL2; matches reference grades with skin-ellipsoid protection and exports standard .cube LUTs.',
+    cap_raw_m: 'ARW / CR3 / NEF / RAF / DNG · 3D LUT Transfer · WebGL2 60fps',
+    cap_id_t: '300 DPI ID Photo Suite & Clean Backdrop Swap',
+    cap_id_d:
+      '8 built-in passport, visa, and corporate specs with automatic pupil alignment, decontaminated hair edges, and maximum-yield 6-inch (4R) print sheets.',
+    cap_id_m: 'Smart Pupil Framing · Decontaminated Cutout · 4R Print Sheet',
+    cap_safe_t: 'Child-Safe Guard & Zero-Overwrite Original Protection',
+    cap_safe_d:
+      'PathGuard physically blocks writing back to source folders; child_safe presets lock reshaping and cap smoothing to protect authentic freckles and expressions.',
+    cap_safe_m: 'PathGuard Read-Only · child_safe Lock · 100% Local Offline',
+    sc_hold_raw: 'Hold for Original',
+    sc_grade_warm: 'Sunset Amber',
+    sc_grade_film: 'Clean Film',
+    sc_grade_ed: 'Cool Editorial',
+    bg_blue: 'Studio Blue',
+    bg_white: 'Pure White',
+    bg_red: 'ID Red',
+    bg_gray: 'Pro Gray',
+    sc_safe_badge: 'Liquify Locked · Smoothing Cap 0.35',
+    wf_title: 'From Wired Field Tethering to Studio Batch Delivery',
+    wf_desc:
+      'Desktop and Android share one non-destructive darkroom architecture: monitor and transfer shots over USB on location, then tap your home GPU over encrypted P2P.',
+    eco_win_t: 'Desktop Workstation · AI Culling & Batch Sync',
+    eco_win_d:
+      'Unifies library culling, 60fps darkroom editing, and batch export: AI burst grouping with 100% eye-sharpness compare, 5-category batch sync, session skin consistency, and layered PSD export.',
+    eco_win_h1: 'AI burst grouping & 100% eye-sharpness loupe',
+    eco_win_h2: 'Session-wide exposure & multi-person skin tone matching',
+    eco_win_h3: 'Manual frequency separation brushes & 17-model local ONNX hub',
+    eco_win_h4: 'PhotoCraft layered PSD handoff & client review share links',
+    eco_mob_t: 'Field Camera Monitor & Remote Home GPU P2P',
+    eco_mob_d:
+      'Connect Sony cameras over a single USB-C OTG cable for native PTP live view, focus peaking, and shoot-and-transfer. Away from home? Punch straight through NAT via iroh QUIC P2P to retouch on your home GPU.',
+    teth_n1_t: 'Camera USB OTG',
+    teth_n1_d: 'Sony PTP / UVC live view & auto-transfer',
+    teth_n2_t: 'One-Hand Darkroom',
+    teth_n2_d: 'Offline RAW decoding & WebGL2 grading',
+    teth_n3_t: 'QUIC P2P Home GPU',
+    teth_n3_d: 'Zero public IP · Full desktop AI power',
+    eco_mob_cta: 'Get Android Tether App',
+    eco_mob_doc: 'View USB & P2P Setup Guide →',
+    st1_tag: 'Import & Cull',
+    st1_t: 'Drop Folder · Pick Best Frames Fast',
+    st1_d: 'Import RAW/JPEG/HEIC or watch tether folders; use P, X, and 1–5 shortcuts to lock keepers in seconds.',
+    st2_tag: 'Retouch & Grade',
+    st2_t: 'Start with Presets · Inspect at 200%',
+    st2_d: 'Apply commercial or child-safe recipes, hold \\ to compare originals, and zoom to 200% for pore-level fidelity.',
+    st3_tag: 'Sync & Deliver',
+    st3_t: 'Consistent Batch · Wide-Gamut Export',
+    st3_d: 'Sync parameters across shoots with unified skin tones and batch export JPG, 16-bit TIFF, PSD, or 300 DPI ID sheets.',
+    tab_shortcuts: 'Shortcuts',
+    tab_cli: 'CLI Batch',
+    tab_mcp: 'MCP Agent',
+    sc_k1: 'Hold to view original',
+    sc_k2: 'Pan canvas',
+    sc_k3: 'Keep / Reject / Clear',
+    sc_k4: 'Star rating / Color tag',
+    sc_k5: 'Previous / Next photo',
+    sc_k6: 'Reset slider to preset',
+    cli_note: 'Automate high-volume commercial culling, retouching, and AI color matching from source:',
+    mcp_note: 'Connect Claude Desktop, Cursor, or Antigravity to drive culling and batch retouching in natural language:',
+    plaza_title: 'Commercial Preset Gallery & Share Codes',
+    plaza_desc:
+      'Curated studio recipes plus automatic sync from GitHub issues tagged <code translate="no">preset-share</code>. Exchange exact recipes across workstations via <code translate="no">PC1-</code> codes or <code translate="no">.json</code> files.',
+    pf_all: 'All Presets',
+    pf_comm: 'Community',
+    pf_com: 'Commercial',
+    pf_nat: 'Natural',
+    pf_stu: 'Studio Mood',
+    pf_chi: 'Child Safe',
+    pf_submit: 'Submit Preset',
+    wb_decode: 'Decode Share Code',
+    wb_encode: 'Create Code & Submit',
+    wb_compat: 'Portrait Craft v1 recipe format',
+    wb_decode_lbl: 'Paste PC1-… share code, share URL, or exported JSON',
+    wb_btn_parse: 'Parse Preset',
+    wb_btn_sample: 'Load Sample Code',
+    wb_dl_json: 'Download .json',
+    wb_copy_code: 'Copy Code',
+    wb_copy_url: 'Copy Link',
+    wb_name: 'Preset Name',
+    wb_cat: 'Category',
+    wb_desc: 'Usage Notes (Optional)',
+    wb_json: 'Paste exported .json recipe',
+    wb_pick_file: 'Choose .json File',
+    wb_btn_gen: 'Generate Code',
+    wb_out_title: 'Generated Share Code & Submission',
+    wb_out_desc: 'Share codes store lightweight parameters only—never personal photos.',
+    wb_submit_gh: 'Submit to GitHub Plaza',
+    idspecs_title: '8 Built-in 300 DPI ID Photo & Print Specs',
+    idspecs_desc:
+      'Smart pupil alignment, auto-leveling, decontaminated backdrop replacement, and maximum-yield 6-inch (4R · 1800×1200 px) print sheets with exterior cut guides.',
+    th_spec: 'Specification',
+    th_mm: 'Physical Size (mm)',
+    th_px: '300 DPI Pixels',
+    th_yield: '6-inch (4R) Yield',
+    th_backdrop: 'Backdrops',
+    th_scene: 'Typical Usage',
+    dl_title: 'Download Portrait Craft',
+    dl_desc:
+      'Standalone offline installers bundle the local AI engine, LibRaw RAW decoder, and portrait models—zero environment setup with built-in update checks.',
+    dl_win_title: 'Windows Desktop Workstation',
+    dl_win_desc:
+      'Bundles the native Tauri 2 desktop app and local AI engine with built-in RAW decoding, on-demand ONNX acceleration, and 4-hour throttled update checks.',
+    stat_downloads_label: 'Downloads',
+    stat_license_label: 'License',
+    dl_android_title: 'Android Mobile & Field Monitor',
+    dl_android_desc:
+      'Precision single-hand darkroom with native Sony USB PTP / UVC live monitoring, shoot-and-transfer, offline RAW editing, and encrypted QUIC P2P home GPU tunneling.',
+    dl_qr_caption: 'Scan for latest .apk',
+    dl_btn_apk: 'Download Android .apk',
+    dl_copy_apk: 'Copy Direct APK Link',
+    dl_qr_tip: 'Scan with your camera or browser (in WeChat, tap ··· → Open in Browser).',
+    dl_mobile_meta: 'arm64-v8a · V2/V3 Signed · In-App Auto Update',
+    dl_mobile_guide: 'Mobile P2P & Camera Tether Guide',
+    dev_title: 'Developers & Self-Hosted Builds',
+    dev_specs: 'Apache 2.0 · Python 3.12 · React 18 · Rust (Tauri 2) · Optional BYO Google Cloud GPU compute',
+    dev_repo: 'GitHub Repo',
+    dev_docs: 'Architecture Docs',
+    cl_title: 'Release Changelog',
+    cl_desc: 'Continuous improvements across local AI perception, camera tethering stability, and darkroom precision.',
+    cf_all: 'All',
+    cf_rel: 'Releases',
+    cf_ret: 'Retouch Engine',
+    cf_dr: 'Darkroom & Tether',
+    cl_show_more: 'Show earlier milestones',
+    faq_title: 'Frequently Asked Questions',
+    faq_desc: 'Quick answers on offline privacy, hardware specs, RAW formats, SmartScreen, and preset share codes.',
+    faq_q1: 'Are my photos uploaded to the cloud? Can I connect my own Google Cloud GPU?',
+    faq_a1:
+      'By default, Portrait Craft runs <strong>100% locally offline</strong>—originals never leave your machine. For massive batches or thin laptops, deploy the open-source container to <strong>your own Google Cloud GPU (Cloud Run L4 / Compute Engine)</strong> and enter your private endpoint and token so photos remain strictly inside your own project.',
+    faq_q2: 'Can it run without a discrete GPU? What specs are recommended?',
+    faq_a2:
+      'Yes. The engineered retouching pipeline, LibRaw RAW decoder, MediaPipe FaceMesh, and 60fps WebGL2 darkroom run smoothly on integrated graphics and modern CPUs (16 GB RAM recommended). For optional heavy ONNX restoration/super-res models, an 8 GB+ NVIDIA GPU or private cloud GPU node is recommended.',
+    faq_q3: 'Which camera RAW formats are supported? Do I need darktable?',
+    faq_a3:
+      'No external darktable or PhotoCraft installation is needed. Built-in <code translate="no">rawpy</code> (LibRaw) decodes 16-bit linear ProPhoto RAW directly from Sony <code translate="no">.arw</code>, Canon <code translate="no">.cr2/.cr3</code>, Nikon <code translate="no">.nef</code>, Fujifilm <code translate="no">.raf</code>, Leica/Adobe <code translate="no">.dng</code>, Olympus <code translate="no">.orf</code>, Panasonic <code translate="no">.rw2</code>, plus HEIC and 16-bit TIFF/PNG.',
+    faq_q4: 'Why does Windows SmartScreen warn on first install?',
+    faq_a4:
+      'Community open-source installers are not signed with a paid commercial EV certificate. Click "More info" → "Run anyway" to install, and verify integrity anytime against <code translate="no">SHA256SUMS.txt</code> published by GitHub Actions.',
+    faq_q5: 'How do I import PC1 share codes into the desktop app?',
+    faq_a5:
+      'Two quick options: 1) In Edit → My Presets, click "Share Code Import" and paste any PC1-… code or URL; 2) Download the .json recipe file here and click "Import" inside the desktop app.',
+    footer_copy: 'Apache License 2.0 · 100% Local Offline Commercial Portrait & Tethering Studio',
+    ft_repo: 'GitHub',
+    ft_rel: 'Releases',
+    ft_submit: 'Submit Preset',
+    ft_docs: 'Docs',
+    ft_lic: 'License',
+  };
+
+  const I18N_ZH = {};
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    I18N_ZH[el.dataset.i18n] = el.textContent;
+  });
+  document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+    I18N_ZH[el.dataset.i18nHtml] = el.innerHTML;
+  });
+
+  const langToggleBtn = document.getElementById('lang-toggle');
+
   const applyLanguage = (lang) => {
     currentLang = lang === 'en' ? 'en' : 'zh';
     document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-CN';
@@ -1367,11 +1833,15 @@
       const key = el.dataset.i18nHtml;
       if (key && dict[key] !== undefined) el.innerHTML = dict[key];
     });
+
+    // Re-sync dynamic UI labels
+    applyPresetMood(activePresetKey, SCENES[activeSceneKey]);
+    setShowcaseMode(activeShowcaseKey);
     updateMobileDownloadLabels();
 
     if (langToggleBtn) {
       langToggleBtn.textContent = currentLang === 'en' ? '中' : 'EN';
-      langToggleBtn.setAttribute('aria-label', currentLang === 'en' ? '切换到中文' : 'Switch to English');
+      langToggleBtn.setAttribute('aria-label', currentLang === 'en' ? '切换到简体中文' : 'Switch to English');
     }
     try {
       localStorage.setItem('pc-site-lang', currentLang);
@@ -1392,5 +1862,3 @@
     // ignore storage errors
   }
 })();
-
-
