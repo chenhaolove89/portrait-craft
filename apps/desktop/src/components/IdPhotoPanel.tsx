@@ -464,21 +464,21 @@ export function IdPhotoPanel({
       </div>
 
       <div className="edit-checks framing-flips-row">
-        <label>
+        <label className="atelier-switch-row">
+          <span>自动瞳孔水平摆正</span>
           <input
             type="checkbox"
             checked={autoStraighten}
             onChange={(event) => setAutoStraighten(event.target.checked)}
           />
-          自动瞳孔水平摆正
         </label>
-        <label>
+        <label className="atelier-switch-row">
+          <span>冲印裁切引导线</span>
           <input
             type="checkbox"
             checked={cutGuides}
             onChange={(event) => setCutGuides(event.target.checked)}
           />
-          冲印裁切引导线
         </label>
       </div>
 

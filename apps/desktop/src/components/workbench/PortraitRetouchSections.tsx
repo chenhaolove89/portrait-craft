@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { Lock, Sparkles, Unlock } from "lucide-react";
+import { Lock, SlidersHorizontal, Sparkles, Unlock } from "lucide-react";
 import {
   BODY_DEPENDENT_PORTRAIT_FIELDS,
   BODY_RESHAPE_SPECS,
@@ -35,6 +35,8 @@ import type {
   SubjectRoleOverride,
   WorkbenchRecipe,
 } from "../../types/api";
+
+export type PortraitSubTab = "skin" | "detail" | "face" | "body";
 
 function FaceAvatar({
   previewSrc,
@@ -84,6 +86,7 @@ function FaceAvatar({
 }
 
 export interface PortraitRetouchSectionsProps {
+  activeCategory?: "all" | "portrait" | "makeup" | "clothing" | "none";
   recipe: WorkbenchRecipe;
   presetDefaults: WorkbenchRecipe;
   onSelectPreset: (name: string) => void;
@@ -97,9 +100,15 @@ export interface PortraitRetouchSectionsProps {
   selectedFace: number | null;
   geometryAvailable: boolean;
   onSelectFace: (faceIndex: number | null) => void;
+  clothingCoverage?: number | null;
+  clothingMaskAvailable?: boolean;
+  showClothingMask?: boolean;
+  onShowClothingMask?: (visible: boolean) => void;
+  onJumpClothingColor?: () => void;
 }
 
 export function PortraitRetouchSections({
+  activeCategory = "all",
   recipe,
   presetDefaults,
   onSelectPreset,
@@ -113,7 +122,13 @@ export function PortraitRetouchSections({
   selectedFace,
   geometryAvailable,
   onSelectFace,
+  clothingCoverage = null,
+  clothingMaskAvailable = false,
+  showClothingMask = false,
+  onShowClothingMask,
+  onJumpClothingColor,
 }: PortraitRetouchSectionsProps) {
+  const [portraitSubTab, setPortraitSubTab] = useState<PortraitSubTab>("skin");
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
 
@@ -263,8 +278,8 @@ export function PortraitRetouchSections({
   const detailModCount = countModified(WRINKLE_MAKEUP_SPECS);
   const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS);
   const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
-  const reshapeModCount =
-    countModified(FACE_RESHAPE_SPECS) + countModified(BODY_RESHAPE_SPECS);
+  const faceReshapeModCount = countModified(FACE_RESHAPE_SPECS);
+  const bodyReshapeModCount = countModified(BODY_RESHAPE_SPECS);
 
   const diagMap = useMemo(() => {
     const map = new Map<number, FaceDiagnostic>();
@@ -297,215 +312,344 @@ export function PortraitRetouchSections({
     ? `${faceRegions.length} 位人物${activeDiagnostic ? ` · ${skinTierShortLabel(activeDiagnostic.skin_tone_tier)}` : ""}`
     : "待检测";
 
-  return (
-    <>
-      {/* 人脸识别与分人精修 */}
-      <details
-        className="edit-details panel-section face-switcher-card"
-        open={faceRegions.length > 1 || selectedFace !== null}
-      >
-        <summary>
-          <span className="summary-title-text">人脸识别与分人精修</span>
-          <small className="tnum">{faceSummaryText}</small>
-        </summary>
+  const showPortraitPane = activeCategory === "all" || activeCategory === "portrait";
+  const showMakeupPane = activeCategory === "all" || activeCategory === "makeup";
+  const showClothingPane = activeCategory === "all" || activeCategory === "clothing";
 
-        <div className="face-card-strip" role="group" aria-label="人物精修对象选择">
+  const renderFaceQuickBar = () => (
+    <div className="face-card-strip" role="group" aria-label="人物精修对象选择">
+      <button
+        type="button"
+        className={`face-card face-card-all ${selectedFace === null ? "active" : ""}`}
+        aria-pressed={selectedFace === null}
+        onClick={() => onSelectFace(null)}
+      >
+        <span className="face-avatar-box face-avatar-all"><Sparkles size={15} aria-hidden="true" /></span>
+        <span className="face-card-meta">
+          <strong>全部人物</strong>
+          <small>同步调整全员</small>
+        </span>
+        <span className="face-scope-tag">全局</span>
+      </button>
+
+      {faceRegions.map((region) => {
+        const diag = diagMap.get(region.face_index);
+        const hasOverride = recipe.face_edits.some((edit) => edit.face_index === region.face_index);
+        return (
           <button
             type="button"
-            className={`face-card face-card-all ${selectedFace === null ? "active" : ""}`}
-            aria-pressed={selectedFace === null}
-            onClick={() => onSelectFace(null)}
+            key={region.face_index}
+            className={`face-card ${selectedFace === region.face_index ? "active" : ""}`}
+            aria-pressed={selectedFace === region.face_index}
+            onClick={() => onSelectFace(region.face_index)}
           >
-            <span className="face-avatar-box face-avatar-all"><Sparkles size={15} aria-hidden="true" /></span>
+            <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
             <span className="face-card-meta">
-              <strong>全部人物</strong>
-              <small>同步调整全员</small>
+              <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
+              <small>{diag ? skinTierShortLabel(diag.skin_tone_tier) : "可独立精修"}</small>
             </span>
-            <span className="face-scope-tag">全局</span>
           </button>
+        );
+      })}
+    </div>
+  );
 
-          {faceRegions.map((region) => {
-            const diag = diagMap.get(region.face_index);
-            const hasOverride = recipe.face_edits.some((edit) => edit.face_index === region.face_index);
-            return (
+  return (
+    <>
+      {/* ================= 大类：人像美化（分人 + 肤质 / 祛瑕 / 面部 / 美型） ================= */}
+      <div className="inspector-category-pane" hidden={!showPortraitPane}>
+        {/* 人脸识别与分人精修 */}
+        <details
+          className="edit-details panel-section face-switcher-card"
+          open={faceRegions.length > 0 || selectedFace !== null}
+        >
+          <summary>
+            <span className="summary-title-text">人像对象与智能识别</span>
+            <small className="tnum">{faceSummaryText}</small>
+          </summary>
+
+          {renderFaceQuickBar()}
+
+          {activeDiagnostic && (
+            <details className="ita-diagnostic-details">
+              <summary className="ita-diagnostic-summary">
+                <span className="ita-banner-main">
+                  <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
+                  <strong>{activeDiagnostic.whitening_hint}</strong>
+                </span>
+                <span className="ita-details-toggle-hint">专业数据</span>
+              </summary>
+              <div className="ita-diagnostic-banner" role="status">
+                <span className="ita-banner-metrics tnum">
+                  ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · 增益 {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
+                </span>
+              </div>
+            </details>
+          )}
+
+          <label
+            className="geometry-toggle atelier-switch-row"
+            title="多人合影自动识别年龄与性别：儿童温和护肤、男士保留胡茬并免上女妆，单人手动调节始终优先。"
+          >
+            <span>多人智能分龄分性别精修</span>
+            <input
+              type="checkbox"
+              checked={recipe.strength_overrides.auto_subject_adaptation === true}
+              onChange={(event) => onChange({
+                ...recipe,
+                strength_overrides: {
+                  ...recipe.strength_overrides,
+                  auto_subject_adaptation: event.target.checked,
+                },
+              }, event.target.checked ? "开启多人智能精修" : "关闭多人智能精修")}
+            />
+          </label>
+
+          {selectedFace !== null && (
+            <label className="field">
+              <span>人物 {selectedFace + 1} 角色设定</span>
+              <select
+                aria-label={`人物 ${selectedFace + 1} 角色设定`}
+                value={currentFaceEdit?.overrides.subject_role_override ?? "auto"}
+                onChange={(event) => {
+                  const role = event.target.value as SubjectRoleOverride;
+                  if (role === "auto") {
+                    onChange(
+                      clearFaceStrengthField(recipe, selectedFace, "subject_role_override"),
+                      `人物 ${selectedFace + 1} 属性恢复自动`,
+                    );
+                  } else {
+                    onChange(
+                      setFaceStrength(recipe, selectedFace, "subject_role_override", role),
+                      `人物 ${selectedFace + 1} 设为${SUBJECT_ROLE_OPTIONS.find((o) => o.id === role)?.label ?? role}`,
+                    );
+                  }
+                }}
+              >
+                {SUBJECT_ROLE_OPTIONS.map((opt) => (
+                  <option key={opt.id} value={opt.id}>{opt.label}</option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {selectedFace !== null && currentFaceEdit && (
+            <div className="face-override-actions">
+              <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
               <button
                 type="button"
-                key={region.face_index}
-                className={`face-card ${selectedFace === region.face_index ? "active" : ""}`}
-                aria-pressed={selectedFace === region.face_index}
-                onClick={() => onSelectFace(region.face_index)}
+                className="btn btn-glass btn-xs"
+                onClick={() => onChange(clearFaceStrengths(recipe, selectedFace), `重置人物 ${selectedFace + 1}`)}
               >
-                <FaceAvatar previewSrc={previewImage} box={region} index={region.face_index} />
-                <span className="face-card-meta">
-                  <strong>人物 {region.face_index + 1}{hasOverride ? " · 独立" : ""}</strong>
-                  <small>{diag ? skinTierShortLabel(diag.skin_tone_tier) : "可独立精修"}</small>
-                </span>
+                恢复全局参数
               </button>
-            );
-          })}
-        </div>
-
-        {activeDiagnostic && (
-          <details className="ita-diagnostic-details">
-            <summary className="ita-diagnostic-summary">
-              <span className="ita-banner-main">
-                <span className={`ita-tier-dot tier-${activeDiagnostic.skin_tone_tier}`} aria-hidden="true" />
-                <strong>{activeDiagnostic.whitening_hint}</strong>
-              </span>
-              <span className="ita-details-toggle-hint">专业数据</span>
-            </summary>
-            <div className="ita-diagnostic-banner" role="status">
-              <span className="ita-banner-metrics tnum">
-                ITA {activeDiagnostic.ita_deg}° · L* {activeDiagnostic.l_med} · 增益 {Math.round(activeDiagnostic.effective_whitening_gain * 100)}%
-              </span>
             </div>
-          </details>
-        )}
+          )}
+        </details>
 
-        <label className="geometry-toggle" title="多人合影自动识别年龄与性别：儿童温和护肤、男士保留胡茬并免上女妆，单人手动调节始终优先。">
-          <input
-            type="checkbox"
-            checked={recipe.strength_overrides.auto_subject_adaptation === true}
-            onChange={(event) => onChange({
-              ...recipe,
-              strength_overrides: {
-                ...recipe.strength_overrides,
-                auto_subject_adaptation: event.target.checked,
-              },
-            }, event.target.checked ? "开启多人智能精修" : "关闭多人智能精修")}
-          />
-          多人智能分龄分性别精修（护童 / 男士免女妆）
-        </label>
-
-        {selectedFace !== null && (
-          <label className="field">
-            <span>人物 {selectedFace + 1} 角色设定</span>
-            <select
-              aria-label={`人物 ${selectedFace + 1} 角色设定`}
-              value={currentFaceEdit?.overrides.subject_role_override ?? "auto"}
-              onChange={(event) => {
-                const role = event.target.value as SubjectRoleOverride;
-                if (role === "auto") {
-                  onChange(
-                    clearFaceStrengthField(recipe, selectedFace, "subject_role_override"),
-                    `人物 ${selectedFace + 1} 属性恢复自动`,
-                  );
-                } else {
-                  onChange(
-                    setFaceStrength(recipe, selectedFace, "subject_role_override", role),
-                    `人物 ${selectedFace + 1} 设为${SUBJECT_ROLE_OPTIONS.find((o) => o.id === role)?.label ?? role}`,
-                  );
-                }
-              }}
-            >
-              {SUBJECT_ROLE_OPTIONS.map((opt) => (
-                <option key={opt.id} value={opt.id}>{opt.label}</option>
-              ))}
-            </select>
-          </label>
-        )}
-
-        {selectedFace !== null && currentFaceEdit && (
-          <div className="face-override-actions">
-            <span className="person-hint">当前调节仅针对人物 {selectedFace + 1} 生效</span>
+        {/* 人像美化 4 项清晰子分类标签 */}
+        <div className="atelier-subtabs" role="tablist" aria-label="人像精修子分类">
+          {([
+            { id: "skin", label: "肤质匀净", count: skinModCount },
+            { id: "detail", label: "祛瑕细节", count: detailModCount },
+            { id: "face", label: "面部重塑", count: faceReshapeModCount },
+            { id: "body", label: "全身美型", count: bodyReshapeModCount },
+          ] as const).map((tab) => (
             <button
+              key={tab.id}
               type="button"
-              className="link-btn"
-              onClick={() => onChange(clearFaceStrengths(recipe, selectedFace), `重置人物 ${selectedFace + 1}`)}
+              role="tab"
+              aria-selected={portraitSubTab === tab.id}
+              className={`atelier-subtab-btn ${portraitSubTab === tab.id ? "is-active" : ""}`}
+              onClick={() => setPortraitSubTab(tab.id)}
             >
-              恢复全局参数
+              <span>{tab.label}</span>
+              {tab.count > 0 && <span className="subtab-mod-dot" aria-hidden="true" />}
             </button>
-          </div>
-        )}
-      </details>
-
-      {/* 磨皮与肤色调整 */}
-      <details className="edit-details panel-section" data-stage-section="skin" open>
-        <summary>
-          <span className="summary-title-text">磨皮与肤色调整</span>
-          {skinModCount > 0 ? (
-            <small className="section-mod-count tnum">已调 {skinModCount} 项</small>
-          ) : (
-            <small>单击键入 · 双击复位</small>
-          )}
-        </summary>
-        <div className="slider-stack">
-          {renderPortraitSpecs(SKIN_WHITENING_SPECS)}
-          {selectedFace === null && renderPortraitSpecs(SKIN_GLOBAL_TONE_SPECS)}
-          {!bodyToneAvailable && (
-            <div role="status" className="person-hint text-warn">
-              全身肤色统一需待人体姿态与分割模型就绪后启用。
-            </div>
-          )}
+          ))}
         </div>
-      </details>
 
-      {/* 面部瑕疵与细节 */}
-      <details className="edit-details panel-section" data-stage-section="detail">
-        <summary>
-          <span className="summary-title-text">面部瑕疵与细节</span>
-          {detailModCount > 0 ? (
-            <small className="section-mod-count tnum">已调 {detailModCount} 项</small>
-          ) : (
-            <small>黑眼圈 · 法令纹 · 眼神光</small>
-          )}
-        </summary>
-        <div className="slider-stack">
-          {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
-          <div className="facial-detail-pack">
-            {FACIAL_DETAILS.map(({ field, label }) => (
-              <div className="facial-detail-control" key={field}>
-                <label className="detail-toggle">
-                  <input
-                    type="checkbox"
-                    checked={settings.facial_details[field].enabled}
-                    onChange={(event) => updateFacial(field, { enabled: event.target.checked })}
-                  />
-                  <span>{label}</span>
-                </label>
-                <OpticalSlider
-                  label={`${label}强度`}
-                  min={0}
-                  max={1}
-                  defaultValue={defaultSettings.facial_details[field].strength}
-                  value={settings.facial_details[field].strength}
-                  disabled={!settings.facial_details[field].enabled}
-                  onChange={(value) => updateFacial(field, { strength: value })}
-                />
-                {field === "catchlight" && settings.facial_details.catchlight.enabled && (
-                  <div className="makeup-shade-row" role="group" aria-label="眼神光形态">
-                    <span className="makeup-shade-label">眼神光形态</span>
-                    <div className="makeup-shade-chips">
-                      {CATCHLIGHT_STYLE_OPTIONS.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className={`makeup-shade-chip ${currentCatchlightStyle === opt.id ? "active" : ""}`}
-                          aria-pressed={currentCatchlightStyle === opt.id}
-                          onClick={() => updateCatchlightStyle(opt.id, opt.label)}
-                        >
-                          <span>{opt.label}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
+        {/* 子类 1：磨皮与肤色调整 */}
+        <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "skin"}>
+          <div className="atelier-group-head">
+            <span className="atelier-group-title">磨皮与肤色调整</span>
+            {skinModCount > 0 ? (
+              <small className="section-mod-count tnum">已调 {skinModCount} 项</small>
+            ) : (
+              <small>单击输值 · 双击复位</small>
+            )}
+          </div>
+          <div className="slider-stack">
+            {renderPortraitSpecs(SKIN_WHITENING_SPECS)}
+            {selectedFace === null && renderPortraitSpecs(SKIN_GLOBAL_TONE_SPECS)}
+            {!bodyToneAvailable && (
+              <div role="status" className="person-hint text-warn">
+                全身肤色统一需待人体姿态与分割模型就绪后启用。
               </div>
-            ))}
+            )}
           </div>
         </div>
-      </details>
 
-      {/* 妆容调整 */}
-      <details className="edit-details panel-section makeup-section" data-stage-section="makeup">
-        <summary>
-          <span className="summary-title-text">妆容调整</span>
+        {/* 子类 2：面部瑕疵与细节 */}
+        <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "detail"}>
+          <div className="atelier-group-head">
+            <span className="atelier-group-title">面部瑕疵与细节</span>
+            {detailModCount > 0 ? (
+              <small className="section-mod-count tnum">已调 {detailModCount} 项</small>
+            ) : (
+              <small>黑眼圈 · 法令纹 · 眼神光</small>
+            )}
+          </div>
+          <div className="slider-stack">
+            {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
+            <div className="edit-subdivider">五官精修与眼神光开关</div>
+            <div className="facial-detail-pack">
+              {FACIAL_DETAILS.map(({ field, label }) => (
+                <div className="facial-detail-control" key={field}>
+                  <label className="detail-toggle atelier-switch-row">
+                    <span>{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.facial_details[field].enabled}
+                      onChange={(event) => updateFacial(field, { enabled: event.target.checked })}
+                    />
+                  </label>
+                  <OpticalSlider
+                    label={`${label}强度`}
+                    min={0}
+                    max={1}
+                    defaultValue={defaultSettings.facial_details[field].strength}
+                    value={settings.facial_details[field].strength}
+                    disabled={!settings.facial_details[field].enabled}
+                    onChange={(value) => updateFacial(field, { strength: value })}
+                  />
+                  {field === "catchlight" && settings.facial_details.catchlight.enabled && (
+                    <div className="makeup-shade-row" role="group" aria-label="眼神光形态">
+                      <span className="makeup-shade-label">眼神光形态</span>
+                      <div className="makeup-shade-chips">
+                        {CATCHLIGHT_STYLE_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`makeup-shade-chip ${currentCatchlightStyle === opt.id ? "active" : ""}`}
+                            aria-pressed={currentCatchlightStyle === opt.id}
+                            onClick={() => updateCatchlightStyle(opt.id, opt.label)}
+                          >
+                            <span>{opt.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* 子类 3：面部重塑 */}
+        <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "face"}>
+          <div className="atelier-group-head">
+            <span className="atelier-group-title">面部重塑</span>
+            <small className={geometryAvailable ? (faceReshapeModCount > 0 ? "section-mod-count tnum" : "tag-unlocked") : "tag-locked"}>
+              {geometryAvailable
+                ? faceReshapeModCount > 0
+                  ? `已调 ${faceReshapeModCount} 项`
+                  : <><Unlock size={11} aria-hidden="true" /> 已解锁</>
+                : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
+            </small>
+          </div>
+          <div className="slider-stack">
+            {!geometryAvailable && (
+              <div className="child-safe-guard-box">
+                <p className="person-hint">当前为「幼童柔护」预设，已锁定美型；成人照片切换常规预设即可解锁：</p>
+                <div className="guard-switch-btns">
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
+                    切换「影棚高定」
+                  </button>
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
+                    切换「商业旗舰」
+                  </button>
+                </div>
+              </div>
+            )}
+            <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
+              <span>开启面部重塑</span>
+              <input
+                type="checkbox"
+                disabled={!geometryAvailable}
+                checked={geometryEnabled}
+                onChange={(event) => onChange({
+                  ...recipe,
+                  strength_overrides: { ...recipe.strength_overrides, allow_face_reshape: event.target.checked },
+                }, "开启面部重塑")}
+              />
+            </label>
+            {geometryEnabled && (
+              <div className="slider-stack">
+                {renderPortraitSpecs(FACE_RESHAPE_SPECS)}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* 子类 4：全身美型 */}
+        <div className="atelier-subpane" hidden={activeCategory !== "all" && portraitSubTab !== "body"}>
+          <div className="atelier-group-head">
+            <span className="atelier-group-title">全身美型与体态雕塑</span>
+            <small className={geometryAvailable ? (bodyReshapeModCount > 0 ? "section-mod-count tnum" : "tag-unlocked") : "tag-locked"}>
+              {geometryAvailable
+                ? bodyReshapeModCount > 0
+                  ? `已调 ${bodyReshapeModCount} 项`
+                  : <><Unlock size={11} aria-hidden="true" /> 已解锁</>
+                : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
+            </small>
+          </div>
+          <div className="slider-stack">
+            {!geometryAvailable && (
+              <div className="child-safe-guard-box">
+                <p className="person-hint">「幼童柔护」预设下已禁止体态液化与拉伸。</p>
+                <div className="guard-switch-btns">
+                  <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
+                    切换「商业旗舰」
+                  </button>
+                </div>
+              </div>
+            )}
+            <label className="geometry-toggle atelier-switch-row" title="常规预设可用，幼童柔护预设默认锁定。">
+              <span>开启全身美型</span>
+              <input
+                type="checkbox"
+                disabled={!geometryAvailable || bodyUnavailable}
+                checked={bodyGeometryEnabled}
+                onChange={(event) => onChange({
+                  ...recipe,
+                  strength_overrides: { ...recipe.strength_overrides, allow_body_reshape: event.target.checked },
+                }, "开启全身美型")}
+              />
+            </label>
+            {bodyGeometryEnabled && (
+              <div className="slider-stack">
+                {renderPortraitSpecs(BODY_RESHAPE_SPECS)}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ================= 大类：精致妆容 ================= */}
+      <div className="inspector-category-pane makeup-section" hidden={!showMakeupPane}>
+        {faceRegions.length > 1 && (
+          <div className="atelier-compact-faces">{renderFaceQuickBar()}</div>
+        )}
+        <div className="atelier-group-head">
+          <span className="atelier-group-title">妆容调整</span>
           {makeupModCount > 0 ? (
             <small className="section-mod-count tnum">已调 {makeupModCount} 项</small>
           ) : (
             <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "口红 · 腮红 · 修容 · 美瞳"}</small>
           )}
-        </summary>
+        </div>
         <div className="slider-stack">
           {MAKEUP_STRENGTH_SPECS.map((spec) => {
             const historyLabel = spec.historyLabel ?? spec.label;
@@ -601,86 +745,57 @@ export function PortraitRetouchSections({
             );
           })}
         </div>
-      </details>
+      </div>
 
-      {/* 服饰美化 */}
-      <details className="edit-details panel-section clothing-section">
-        <summary>
-          <span className="summary-title-text">服饰美化</span>
+      {/* ================= 大类：服饰美化 ================= */}
+      <div className="inspector-category-pane clothing-section" hidden={!showClothingPane}>
+        <div className="atelier-group-head">
+          <span className="atelier-group-title">服饰美化</span>
           {clothingModCount > 0 ? (
             <small className="section-mod-count tnum">已调 {clothingModCount} 项</small>
           ) : (
             <small>{selectedFace !== null ? `人物 ${selectedFace + 1}` : "衣物祛褶 · 去毛屑"}</small>
           )}
-        </summary>
+        </div>
         <div className="slider-stack">
           {renderPortraitSpecs(CLOTHING_RETOUCH_SPECS)}
-        </div>
-      </details>
 
-      {/* 面部重塑与全身美型 */}
-      <details className="edit-details panel-section" data-stage-section="reshape">
-        <summary>
-          <span className="summary-title-text">面部重塑与全身美型</span>
-          <small className={geometryAvailable ? (reshapeModCount > 0 ? "section-mod-count tnum" : "tag-unlocked") : "tag-locked"}>
-            {geometryAvailable
-              ? reshapeModCount > 0
-                ? `已调 ${reshapeModCount} 项`
-                : <><Unlock size={11} aria-hidden="true" /> 已解锁</>
-              : <><Lock size={11} aria-hidden="true" /> 护童锁定</>}
-          </small>
-        </summary>
-        <div className="slider-stack">
-          {!geometryAvailable && (
-            <div className="child-safe-guard-box">
-              <p className="person-hint">当前为「幼童柔护」预设，已启用儿童安全上限并锁定美型；成人照片切换常规预设即可解锁全部调节范围：</p>
-              <div className="guard-switch-btns">
-                <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("studio_portrait")}>
-                  切换「影棚高定」
-                </button>
-                <button type="button" className="btn btn-glass btn-xs" onClick={() => onSelectPreset("commercial_portrait")}>
-                  切换「商业旗舰」
-                </button>
+          {onShowClothingMask && (
+            <>
+              <div className="edit-subdivider">衣物区域语义识别</div>
+              <div className="semantic-clothing-controls">
+                <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
+                  {clothingCoverage === null
+                    ? "刷新预览以检测衣物区域。"
+                    : clothingCoverage < 0.001
+                      ? "未检测到可靠的衣物区域。"
+                      : `已识别衣物区域，覆盖画面 ${(clothingCoverage * 100).toFixed(1)}%。`}
+                </div>
+                <label className="geometry-toggle atelier-switch-row">
+                  <span>显示衣物蒙版叠加</span>
+                  <input
+                    type="checkbox"
+                    aria-label="显示衣物蒙版叠加"
+                    disabled={!clothingMaskAvailable}
+                    checked={showClothingMask}
+                    onChange={(event) => onShowClothingMask(event.target.checked)}
+                  />
+                </label>
+                {onJumpClothingColor && (
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-sm"
+                    onClick={onJumpClothingColor}
+                  >
+                    <SlidersHorizontal size={13} aria-hidden="true" />
+                    <span>前往「调色 · 衣物」独立调色</span>
+                  </button>
+                )}
               </div>
-            </div>
-          )}
-          <label className="geometry-toggle" title="常规预设可用，幼童柔护预设默认锁定。">
-            <input
-              type="checkbox"
-              disabled={!geometryAvailable}
-              checked={geometryEnabled}
-              onChange={(event) => onChange({
-                ...recipe,
-                strength_overrides: { ...recipe.strength_overrides, allow_face_reshape: event.target.checked },
-              }, "开启面部重塑")}
-            />
-            开启面部重塑
-          </label>
-          {geometryEnabled && (
-            <div className="slider-stack">
-              {renderPortraitSpecs(FACE_RESHAPE_SPECS)}
-            </div>
-          )}
-
-          <label className="geometry-toggle" title="常规预设可用，幼童柔护预设默认锁定。">
-            <input
-              type="checkbox"
-              disabled={!geometryAvailable || bodyUnavailable}
-              checked={bodyGeometryEnabled}
-              onChange={(event) => onChange({
-                ...recipe,
-                strength_overrides: { ...recipe.strength_overrides, allow_body_reshape: event.target.checked },
-              }, "开启全身美型")}
-            />
-            开启全身美型
-          </label>
-          {bodyGeometryEnabled && (
-            <div className="slider-stack">
-              {renderPortraitSpecs(BODY_RESHAPE_SPECS)}
-            </div>
+            </>
           )}
         </div>
-      </details>
+      </div>
     </>
   );
 }
