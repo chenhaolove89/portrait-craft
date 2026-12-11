@@ -75,7 +75,11 @@ import type {
   PersonalCatalogResponse,
   PersonalCloudPreviewResult,
   PersonalCloudStatus,
+  PersonalCloudUnloadResult,
   PersonalDoctorReport,
+  PersonalExportPsdRequest,
+  PersonalExportPsdResult,
+  PersonalGenerativeCancelResult,
   PersonalGenerativeRunRequest,
   PersonalGenerativeRunResult,
   PersonalSaveLayerRequest,
@@ -1011,6 +1015,15 @@ export function configurePersonalCloud(
   });
 }
 
+export function unloadPersonalCloudModels(
+  modelId?: string,
+): Promise<PersonalCloudUnloadResult> {
+  return requestJson<PersonalCloudUnloadResult>("/api/models/personal/cloud/unload", {
+    method: "POST",
+    body: JSON.stringify(modelId ? { model_id: modelId } : {}),
+  });
+}
+
 export function previewPersonalCloudSlot(
   slot: string,
   inputPath: string,
@@ -1040,10 +1053,18 @@ export function previewPersonalCloudSlot(
 
 export function runPersonalGenerativeEdit(
   payload: PersonalGenerativeRunRequest,
+  options?: { signal?: AbortSignal },
 ): Promise<PersonalGenerativeRunResult> {
   return requestJson<PersonalGenerativeRunResult>("/api/models/personal/generative/run", {
     method: "POST",
     body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+}
+
+export function cancelPersonalGenerativeEdit(): Promise<PersonalGenerativeCancelResult> {
+  return requestJson<PersonalGenerativeCancelResult>("/api/models/personal/generative/cancel", {
+    method: "POST",
   });
 }
 
@@ -1051,6 +1072,15 @@ export function savePersonalGenerativeLayer(
   payload: PersonalSaveLayerRequest,
 ): Promise<PersonalSaveLayerResult> {
   return requestJson<PersonalSaveLayerResult>("/api/models/personal/generative/save-layer", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function exportPersonalGenerativePsd(
+  payload: PersonalExportPsdRequest,
+): Promise<PersonalExportPsdResult> {
+  return requestJson<PersonalExportPsdResult>("/api/models/personal/generative/export-psd", {
     method: "POST",
     body: JSON.stringify(payload),
   });

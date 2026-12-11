@@ -145,6 +145,10 @@ async def run_local_self_check(
         else:
             checks["multi_ref_roundtrip"] = "skipped_low_vram"
 
+        # 6. Explicit VRAM unload check
+        r_unload = await client.post("/v1/unload", headers=headers, json={})
+        checks["unload"] = r_unload.status_code == 200 and bool(r_unload.json().get("ok"))
+
     all_passed = all(v is True or isinstance(v, str) for v in checks.values())
     return {
         "mode": "local",

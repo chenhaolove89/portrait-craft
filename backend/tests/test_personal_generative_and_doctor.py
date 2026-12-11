@@ -221,15 +221,30 @@ def test_generative_run_local_qwen21_rgba_layer_writeback_and_save_layer(
     photo = tmp_path / "subject.png"
     Image.new("RGB", (64, 48), (150, 130, 120)).save(photo)
 
-    def fake_sdcli_run(cmd, **_kwargs):
-        out_path = Path(cmd[cmd.index("-o") + 1])
-        w = int(cmd[cmd.index("--width") + 1])
-        h = int(cmd[cmd.index("--height") + 1])
-        rgba = Image.new("RGBA", (w, h), (190, 160, 140, 165))
-        rgba.save(out_path, format="PNG")
-        return subprocess.CompletedProcess(cmd, 0, stdout=b"ok", stderr=b"")
+    class FakePopen:
+        def __init__(self, cmd, stdout=None, **_kwargs):
+            out_path = Path(cmd[cmd.index("-o") + 1])
+            w = int(cmd[cmd.index("--width") + 1])
+            h = int(cmd[cmd.index("--height") + 1])
+            rgba = Image.new("RGBA", (w, h), (190, 160, 140, 165))
+            rgba.save(out_path, format="PNG")
+            if stdout is not None:
+                stdout.write(b"ok")
+            self.returncode = 0
 
-    monkeypatch.setattr(subprocess, "run", fake_sdcli_run)
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+
+        def kill(self):
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
 
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 44002)) as client:
         assert client.put(

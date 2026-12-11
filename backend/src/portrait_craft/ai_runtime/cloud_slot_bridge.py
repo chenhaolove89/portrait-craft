@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import threading
 import time
 from collections.abc import Coroutine
 from typing import Any
@@ -22,6 +23,20 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
+from portrait_craft.ai_runtime.heavy_perception import (
+    _SAPIENS_APPAREL_IDS,
+    _SAPIENS_BODY_SKIN_IDS,
+    _SAPIENS_FACE_NECK_ID,
+    _SAPIENS_FOOTWEAR_IDS,
+    _SAPIENS_HAIR_ID,
+    _SAPIENS_HANDS_IDS,
+    _SCHP_ATR_APPAREL_IDS,
+    _SCHP_ATR_BODY_SKIN_IDS,
+    _SCHP_ATR_FACE_ID,
+    _SCHP_ATR_FOOTWEAR_IDS,
+    _SCHP_ATR_HAIR_ID,
+    HumanParsingMaps,
+)
 from portrait_craft.compute.cloud_provider import (
     CloudCapabilities,
     CloudComputeProvider,
@@ -45,6 +60,24 @@ def _run_async_sync[T](coro: Coroutine[Any, Any, T]) -> T:
         return executor.submit(asyncio.run, coro).result()
 
 
+def _is_host_level_failure(exc: Exception) -> bool:
+    """Return True for tunnel/network outages so remaining slots fail over locally immediately."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "failed after retries",
+            "http 502",
+            "http 503",
+            "http 504",
+            "http 401",
+            "connection refused",
+            "connecterror",
+            "connecttimeout",
+        )
+    )
+
+
 class CloudSlotBridge:
     """Thread-safe slot offload adapter with cooldown-guarded auto-fallback to local GPU."""
 
@@ -58,15 +91,25 @@ class CloudSlotBridge:
         self.cloud = cloud_provider
         self.enabled = enabled
         self.failure_cooldown_seconds = failure_cooldown_seconds
+        self._lock = threading.Lock()
         self._last_failure_at: float = 0.0
+        self._slot_failures: dict[str, float] = {}
 
-    def _in_cooldown(self) -> bool:
-        if self._last_failure_at <= 0.0:
-            return False
-        return (time.monotonic() - self._last_failure_at) < self.failure_cooldown_seconds
+    def _in_cooldown(self, slot: str | None = None) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._last_failure_at > 0.0 and (now - self._last_failure_at) < self.failure_cooldown_seconds:
+                return True
+            if slot is not None:
+                slot_failed_at = self._slot_failures.get(slot, 0.0)
+                if slot_failed_at > 0.0 and (now - slot_failed_at) < self.failure_cooldown_seconds:
+                    return True
+        return False
 
     def reset_cooldown(self) -> None:
-        self._last_failure_at = 0.0
+        with self._lock:
+            self._last_failure_at = 0.0
+            self._slot_failures.clear()
 
     def _get_capabilities(self) -> CloudCapabilities | None:
         if not self.enabled or not self.cloud.is_configured or self._in_cooldown():
@@ -78,7 +121,8 @@ class CloudSlotBridge:
             return _run_async_sync(self.cloud.fetch_slot_capabilities(force=True))
         except CloudProviderError as exc:
             _LOG.warning("Cloud capabilities probe failed; falling back to local GPU: %s", exc)
-            self._last_failure_at = time.monotonic()
+            with self._lock:
+                self._last_failure_at = time.monotonic()
             return None
 
     def resolve_slot_model(
@@ -88,6 +132,8 @@ class CloudSlotBridge:
         commercial_only: bool = False,
     ) -> CloudSlotModelInfo | None:
         """Return the highest-quality cloud model advertised for `slot`, honoring license policy."""
+        if self._in_cooldown(slot):
+            return None
         caps = self._get_capabilities()
         if caps is None:
             return None
@@ -112,7 +158,7 @@ class CloudSlotBridge:
         mask: Image.Image | None = None,
     ) -> CloudSlotResult | None:
         try:
-            return _run_async_sync(
+            result = _run_async_sync(
                 self.cloud.invoke_slot(
                     slot,
                     image,
@@ -121,9 +167,16 @@ class CloudSlotBridge:
                     mask=mask,
                 )
             )
+            with self._lock:
+                self._slot_failures.pop(slot, None)
+            return result
         except CloudProviderError as exc:
             _LOG.warning("Cloud slot '%s' failed; falling back to local GPU: %s", slot, exc)
-            self._last_failure_at = time.monotonic()
+            now = time.monotonic()
+            with self._lock:
+                self._slot_failures[slot] = now
+                if _is_host_level_failure(exc):
+                    self._last_failure_at = now
             return None
 
     def predict_matte(
@@ -209,6 +262,64 @@ class CloudSlotBridge:
         if float(np.median(normals[:, :, 2])) < 0.0:
             normals[:, :, 2] = -normals[:, :, 2]
         return np.ascontiguousarray(normals, dtype=np.float32), f"cloud:{res.model_id}"
+
+    def predict_human_parsing(
+        self,
+        image: RGBImage,
+        *,
+        commercial_only: bool = False,
+    ) -> HumanParsingMaps | None:
+        """Offload 28-class Sapiens2 / 18-class SCHP human parsing to Cloud GPU worker."""
+        spec = self.resolve_slot_model("human_parsing", commercial_only=commercial_only)
+        if spec is None:
+            return None
+        h, w = image.shape[:2]
+        res = self._invoke(
+            "human_parsing",
+            Image.fromarray(image, mode="RGB"),
+            model_id=spec.model_id,
+            params={"input_size": spec.max_input_size},
+        )
+        if res is None or res.array is None:
+            return None
+        labels = np.asarray(res.array)
+        if labels.ndim == 3:
+            labels = labels[..., 0]
+        labels_u8 = labels.astype(np.uint8)
+        if labels_u8.shape[:2] != (h, w):
+            labels_u8 = cv2.resize(labels_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+
+        schema = str(res.metadata.get("schema", "sapiens_28")).lower()
+        is_schp = "schp" in schema
+        if is_schp:
+            clothing = np.isin(labels_u8, _SCHP_ATR_APPAREL_IDS).astype(np.float32)
+            footwear = np.isin(labels_u8, _SCHP_ATR_FOOTWEAR_IDS).astype(np.float32)
+            hands_skin = np.zeros((h, w), dtype=np.float32)
+            body_raw = np.isin(labels_u8, _SCHP_ATR_BODY_SKIN_IDS).astype(np.float32)
+            face_neck_skin = (labels_u8 == _SCHP_ATR_FACE_ID).astype(np.float32)
+            hair = (labels_u8 == _SCHP_ATR_HAIR_ID).astype(np.float32)
+        else:
+            clothing = np.isin(labels_u8, _SAPIENS_APPAREL_IDS).astype(np.float32)
+            footwear = np.isin(labels_u8, _SAPIENS_FOOTWEAR_IDS).astype(np.float32)
+            hands_skin = np.isin(labels_u8, _SAPIENS_HANDS_IDS).astype(np.float32)
+            body_raw = np.isin(labels_u8, _SAPIENS_BODY_SKIN_IDS).astype(np.float32)
+            face_neck_skin = (labels_u8 == _SAPIENS_FACE_NECK_ID).astype(np.float32)
+            hair = (labels_u8 == _SAPIENS_HAIR_ID).astype(np.float32)
+
+        person = (labels_u8 > 0).astype(np.float32)
+        body_skin = np.clip(body_raw * np.clip(1.0 - (clothing + footwear), 0.0, 1.0), 0.0, 1.0).astype(
+            np.float32
+        )
+        return HumanParsingMaps(
+            clothing=np.ascontiguousarray(clothing, dtype=np.float32),
+            body_skin=np.ascontiguousarray(body_skin, dtype=np.float32),
+            hands_skin=np.ascontiguousarray(hands_skin, dtype=np.float32),
+            face_neck_skin=np.ascontiguousarray(face_neck_skin, dtype=np.float32),
+            hair=np.ascontiguousarray(hair, dtype=np.float32),
+            footwear=np.ascontiguousarray(footwear, dtype=np.float32),
+            person=np.ascontiguousarray(person, dtype=np.float32),
+            model_id=f"cloud:{res.model_id}",
+        )
 
     def inpaint_roi(
         self,

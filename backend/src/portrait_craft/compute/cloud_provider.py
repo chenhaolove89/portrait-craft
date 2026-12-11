@@ -160,6 +160,48 @@ class CloudSlotResult:
     elapsed_ms: float = 0.0
 
 
+_HEAVY_GEN_SLOTS = frozenset(
+    {
+        "generative_edit",
+        "generative_relight",
+        "generative_retouch",
+        "restore",
+        "inpaint",
+    }
+)
+_HIGH_RES_PERCEPTION_SLOTS = frozenset({"matte", "restore"})
+
+
+def _downscale_for_upload(
+    image: Image.Image,
+    max_edge: int,
+    *,
+    resample: Image.Resampling = Image.Resampling.LANCZOS,
+) -> Image.Image:
+    """Downscale an image proportionally if its longest edge exceeds `max_edge`."""
+    if max_edge <= 0 or max(image.size) <= max_edge:
+        return image
+    resized = image.copy()
+    resized.thumbnail((max_edge, max_edge), resample)
+    return resized
+
+
+def _extract_http_error_detail(response: httpx.Response) -> str:
+    """Extract a concise, actionable error message from a cloud worker HTTP error response."""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            detail = data.get("detail") or data.get("error") or data.get("message")
+            if detail:
+                return str(detail).strip()[:300]
+    except ValueError:
+        pass
+    text = (response.text or "").strip()
+    if text and "<html" not in text.lower():
+        return text[:200]
+    return ""
+
+
 def _encode_image_b64(image: Image.Image) -> str:
     buf = io.BytesIO()
     image.convert("RGB").save(buf, format="PNG")
@@ -366,6 +408,10 @@ class CloudComputeProvider(ComputeProvider):
                     if not isinstance(data, dict):
                         raise CloudProviderError("Cloud endpoint returned non-object JSON")
                     return data
+                except httpx.ReadTimeout as exc:
+                    raise CloudProviderError(
+                        f"Cloud request timed out waiting for GPU response: {exc}"
+                    ) from exc
                 except (httpx.TransportError, httpx.TimeoutException) as exc:
                     last_exc = exc
                     if attempt < self.max_retries:
@@ -373,8 +419,10 @@ class CloudComputeProvider(ComputeProvider):
                         continue
                     raise CloudProviderError(f"Cloud request failed after retries: {exc}") from exc
                 except httpx.HTTPStatusError as exc:
+                    detail = _extract_http_error_detail(exc.response)
+                    suffix = f": {detail}" if detail else ""
                     raise CloudProviderError(
-                        f"Cloud endpoint returned HTTP {exc.response.status_code}"
+                        f"Cloud endpoint returned HTTP {exc.response.status_code}{suffix}"
                     ) from exc
             raise CloudProviderError(f"Cloud request failed: {last_exc}")
 
@@ -548,6 +596,15 @@ class CloudComputeProvider(ComputeProvider):
         self._cached_capabilities = caps
         return caps
 
+    async def unload_models(self, model_id: str | None = None) -> dict[str, Any]:
+        """Request the remote cloud worker to evict cached models from VRAM via `POST /v1/unload`."""
+        body: dict[str, Any] = {}
+        if model_id:
+            body["model_id"] = model_id
+        result = await self._request("POST", "/v1/unload", body)
+        self._cached_capabilities = None
+        return result
+
     async def invoke_slot(
         self,
         slot: str,
@@ -557,24 +614,50 @@ class CloudComputeProvider(ComputeProvider):
         params: dict[str, Any] | None = None,
         mask: Image.Image | None = None,
         extra_refs: Sequence[Image.Image] = (),
+        max_upload_edge: int | None = None,
     ) -> CloudSlotResult:
         """Dispatch a single heavy capability slot to the remote GPU worker via binary PNG upload.
 
         Local 16-bit RAW decoding, 3-band pore locking, illumination ratio fusion, ArcFace
         identity gating, and PSD assembly stay completely on the user's local machine.
+        Oversized source photos (e.g. 45-60MP camera RAWs) are downscaled proportionally
+        before upload to stay comfortably within Cloudflare Tunnel's 100 MB payload limit
+        while keeping native full-resolution fusion local.
         """
         self._require_configured()
         url = f"{self.base_url}/v1/slots/{slot}"
+
+        if max_upload_edge is None:
+            raw_input_size = params.get("input_size") if params else None
+            if isinstance(raw_input_size, (int, float)) and raw_input_size > 0:
+                eff_max_edge = max(1024, min(4096, int(raw_input_size)))
+            elif slot in _HIGH_RES_PERCEPTION_SLOTS:
+                eff_max_edge = 3072
+            else:
+                eff_max_edge = 2048
+        else:
+            eff_max_edge = int(max_upload_edge)
+
+        upload_image = _downscale_for_upload(image, eff_max_edge)
+        upload_mask = mask
+        if upload_mask is not None and upload_image.size != image.size:
+            upload_mask = upload_mask.resize(upload_image.size, Image.Resampling.BILINEAR)
+
+        ref_max_edge = min(eff_max_edge, 2048) if eff_max_edge > 0 else 0
         files: list[tuple[str, tuple[str, bytes, str]]] = [
-            ("image", ("input.png", _encode_image_png_bytes(image), "image/png")),
+            ("image", ("input.png", _encode_image_png_bytes(upload_image), "image/png")),
         ]
-        if mask is not None:
+        if upload_mask is not None:
             files.append(
-                ("mask", ("mask.png", _encode_image_png_bytes(mask, preserve_mode=True), "image/png"))
+                (
+                    "mask",
+                    ("mask.png", _encode_image_png_bytes(upload_mask, preserve_mode=True), "image/png"),
+                )
             )
         for idx, ref in enumerate(extra_refs, start=1):
+            upload_ref = _downscale_for_upload(ref, ref_max_edge)
             files.append(
-                (f"ref_{idx}", (f"ref_{idx}.png", _encode_image_png_bytes(ref), "image/png"))
+                (f"ref_{idx}", (f"ref_{idx}.png", _encode_image_png_bytes(upload_ref), "image/png"))
             )
 
         form_data: dict[str, str] = {}
@@ -607,7 +690,13 @@ class CloudComputeProvider(ComputeProvider):
                         valid_kinds = {"rgb", "rgba", "mask16", "depth16", "normal_rgb", "json"}
                         output_kind = raw_kind if raw_kind in valid_kinds else "rgb"
                         raw_meta = response.headers.get("x-slot-metadata")
-                        meta = json.loads(raw_meta) if raw_meta else {}
+                        meta: Any = {}
+                        if raw_meta:
+                            with contextlib.suppress(ValueError):
+                                meta = json.loads(raw_meta)
+                        elapsed_val = 0.0
+                        with contextlib.suppress(ValueError):
+                            elapsed_val = float(response.headers.get("x-slot-elapsed-ms", "0") or 0.0)
                         return CloudSlotResult(
                             slot=slot,
                             model_id=response.headers.get("x-slot-model-id", model_id or slot),
@@ -615,7 +704,7 @@ class CloudComputeProvider(ComputeProvider):
                             image=out_image,
                             array=out_arr,
                             metadata=meta if isinstance(meta, dict) else {},
-                            elapsed_ms=float(response.headers.get("x-slot-elapsed-ms", "0") or 0.0),
+                            elapsed_ms=elapsed_val,
                         )
 
                     payload = response.json()
@@ -641,6 +730,10 @@ class CloudComputeProvider(ComputeProvider):
                         metadata=dict(payload.get("metadata", {})),
                         elapsed_ms=float(payload.get("elapsed_ms", 0.0)),
                     )
+                except httpx.ReadTimeout as exc:
+                    raise CloudProviderError(
+                        f"Cloud slot '{slot}' timed out waiting for GPU inference: {exc}"
+                    ) from exc
                 except (httpx.TransportError, httpx.TimeoutException) as exc:
                     last_exc = exc
                     if attempt < self.max_retries:
@@ -648,15 +741,27 @@ class CloudComputeProvider(ComputeProvider):
                         continue
                     raise CloudProviderError(f"Cloud slot '{slot}' failed after retries: {exc}") from exc
                 except httpx.HTTPStatusError as exc:
+                    detail = _extract_http_error_detail(exc.response)
+                    suffix = f": {detail}" if detail else ""
                     raise CloudProviderError(
-                        f"Cloud slot '{slot}' returned HTTP {exc.response.status_code}"
+                        f"Cloud slot '{slot}' returned HTTP {exc.response.status_code}{suffix}"
                     ) from exc
             raise CloudProviderError(f"Cloud slot '{slot}' failed: {last_exc}")
 
         if self._injected_client is not None:
             return await _send_with(self._injected_client)
 
-        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+        read_timeout = max(
+            self.timeout_seconds,
+            300.0 if slot in _HEAVY_GEN_SLOTS else 120.0,
+        )
+        split_timeout = httpx.Timeout(
+            connect=15.0,
+            read=read_timeout,
+            write=60.0,
+            pool=15.0,
+        )
+        async with httpx.AsyncClient(timeout=split_timeout) as client:
             return await _send_with(client)
 
     async def fetch_capabilities(

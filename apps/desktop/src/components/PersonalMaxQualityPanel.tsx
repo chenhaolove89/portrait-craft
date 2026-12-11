@@ -1,18 +1,30 @@
-import { Cloud, Cpu, Download, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  Cloud,
+  Cpu,
+  Download,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Stethoscope,
+  Trash2,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   configurePersonalCloud,
   configurePersonalSdCpp,
   fetchPersonalCatalog,
   fetchPersonalCloudStatus,
+  fetchPersonalDoctor,
   fetchPersonalSdCppStatus,
   previewPersonalCloudSlot,
+  unloadPersonalCloudModels,
 } from "../services/client";
 import type {
   LicenseTier,
   PersonalCatalogResponse,
   PersonalCloudPreviewResult,
   PersonalCloudStatus,
+  PersonalDoctorReport,
   SdCppEngineStatus,
 } from "../types/api";
 
@@ -22,13 +34,17 @@ export interface PersonalMaxQualityLoaders {
   configureSdCpp?: typeof configurePersonalSdCpp;
   fetchCloud?: typeof fetchPersonalCloudStatus;
   configureCloud?: typeof configurePersonalCloud;
+  unloadCloud?: typeof unloadPersonalCloudModels;
   previewCloudSlot?: typeof previewPersonalCloudSlot;
+  fetchDoctor?: typeof fetchPersonalDoctor;
 }
 
 export interface PersonalMaxQualityPanelProps {
   photoPath?: string;
   commercialOnly?: boolean;
   onNotice?: (message: string) => void;
+  syncVersion?: number;
+  onCloudChanged?: () => void;
   initialCatalog?: PersonalCatalogResponse | null;
   initialSdCpp?: SdCppEngineStatus | null;
   initialCloud?: PersonalCloudStatus | null;
@@ -89,6 +105,8 @@ export function PersonalMaxQualityPanel({
   photoPath = "",
   commercialOnly = false,
   onNotice,
+  syncVersion = 0,
+  onCloudChanged,
   initialCatalog = null,
   initialSdCpp = null,
   initialCloud = null,
@@ -99,7 +117,9 @@ export function PersonalMaxQualityPanel({
   const saveSdCpp = loaders?.configureSdCpp ?? configurePersonalSdCpp;
   const loadCloud = loaders?.fetchCloud ?? fetchPersonalCloudStatus;
   const saveCloud = loaders?.configureCloud ?? configurePersonalCloud;
+  const unloadCloud = loaders?.unloadCloud ?? unloadPersonalCloudModels;
   const runCloudPreview = loaders?.previewCloudSlot ?? previewPersonalCloudSlot;
+  const loadDoctor = loaders?.fetchDoctor ?? fetchPersonalDoctor;
 
   const [catalog, setCatalog] = useState<PersonalCatalogResponse | null>(initialCatalog);
   const [sdcpp, setSdCpp] = useState<SdCppEngineStatus | null>(initialSdCpp);
@@ -114,6 +134,8 @@ export function PersonalMaxQualityPanel({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cloudPreview, setCloudPreview] = useState<PersonalCloudPreviewResult | null>(null);
+  const [doctorReport, setDoctorReport] = useState<PersonalDoctorReport | null>(null);
+  const [doctorVerifySha, setDoctorVerifySha] = useState<boolean>(false);
 
   const refreshAll = useCallback(
     async (probeCloud = false) => {
@@ -132,15 +154,23 @@ export function PersonalMaxQualityPanel({
       }
       if (cloudRes.status === "fulfilled") {
         setCloud(cloudRes.value);
-        setCloudUrlDraft((prev) => prev || cloudRes.value.base_url || "");
+        setCloudUrlDraft(cloudRes.value.base_url || "");
       }
     },
     [commercialOnly, loadCatalog, loadCloud, loadSdCpp],
   );
 
+  const prevPhotoPathRef = useRef<string>(photoPath);
+  useEffect(() => {
+    if (prevPhotoPathRef.current !== photoPath) {
+      prevPhotoPathRef.current = photoPath;
+      setCloudPreview(null);
+    }
+  }, [photoPath]);
+
   useEffect(() => {
     void refreshAll(false);
-  }, [refreshAll]);
+  }, [refreshAll, syncVersion]);
 
   const handleSaveCloud = async (disconnect = false) => {
     setError(null);
@@ -150,6 +180,7 @@ export function PersonalMaxQualityPanel({
         ? await saveCloud("", "")
         : await saveCloud(cloudUrlDraft.trim(), cloudTokenDraft.trim() || undefined);
       setCloud(next);
+      onCloudChanged?.();
       if (disconnect) {
         setCloudUrlDraft("");
         setCloudTokenDraft("");
@@ -177,6 +208,7 @@ export function PersonalMaxQualityPanel({
     try {
       const next = await loadCloud(true);
       setCloud(next);
+      onCloudChanged?.();
       if (next.status === "unreachable" && next.error) {
         setError(`云端探测失败：${next.error}`);
       } else if (next.status === "ready") {
@@ -190,18 +222,55 @@ export function PersonalMaxQualityPanel({
     }
   };
 
+  const handleUnloadCloud = async () => {
+    setError(null);
+    setBusyAction("cloud_unload");
+    try {
+      const res = await unloadCloud();
+      onNotice?.(res.message ?? `已卸载 ${res.unloaded.length} 个云端模型。`);
+      const next = await loadCloud(true);
+      setCloud(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "释放云端显存失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunDoctor = async () => {
+    setError(null);
+    setBusyAction("doctor");
+    try {
+      const report = await loadDoctor({
+        verifySha256: doctorVerifySha,
+        probeCloud: Boolean(cloud?.configured),
+      });
+      setDoctorReport(report);
+      onNotice?.(
+        `体检完成：${report.gpu_name}（${report.local_tier_code}）· ${report.recipes.filter((r) => r.ready).length}/${report.recipes.length} 配方就绪`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "执行环境体检失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handlePreviewCloudSlot = async (slot: string, modelId?: string) => {
     if (!photoPath) return;
+    const targetPhoto = photoPath;
     setError(null);
     setBusyAction(`cloud_preview:${slot}`);
     setCloudPreview(null);
     try {
-      const res = await runCloudPreview(slot, photoPath, { modelId });
+      const res = await runCloudPreview(slot, targetPhoto, { modelId });
+      if (prevPhotoPathRef.current !== targetPhoto) return;
       setCloudPreview(res);
       if (!res.applied && res.message) {
         setError(res.message);
       }
     } catch (err) {
+      if (prevPhotoPathRef.current !== targetPhoto) return;
       setError(err instanceof Error ? err.message : `云端槽位 ${slot} 预览失败`);
     } finally {
       setBusyAction(null);
@@ -215,6 +284,7 @@ export function PersonalMaxQualityPanel({
     try {
       const next = await saveSdCpp(runtimeDirDraft.trim(), weightsDirDraft.trim() || undefined);
       setSdCpp(next);
+      onCloudChanged?.();
       onNotice?.(
         next.state === "ready"
           ? "已接入统一 sd-cli (GGUF) 个人生成式运行库。"
@@ -237,6 +307,9 @@ export function PersonalMaxQualityPanel({
   const photoName = photoPath ? photoPath.split(/[\\/]/).pop() || photoPath : "";
   const caps = cloud?.capabilities ?? null;
   const plan = sdcpp?.hardware_plan ?? null;
+  const hasFilteredPersonalCloudSlots = Boolean(
+    commercialOnly && cloud?.status === "ready" && caps?.slots.some((s) => !s.commercial_ok),
+  );
 
   return (
     <section
@@ -266,10 +339,17 @@ export function PersonalMaxQualityPanel({
               <Cloud size={14} aria-hidden="true" />
               <strong>Google AI Ultra / 云端 GPU 直连</strong>
               {cloud?.status === "ready" && caps ? (
-                <span className="ai-verified-ok">
-                  {caps.tier_code} · {caps.gpu_name} · {Math.round(caps.vram_total_mb / 1024)}GB
-                  {caps.resident_mode ? " · 热驻留" : ""}
-                </span>
+                <>
+                  <span className="ai-verified-ok">
+                    {caps.tier_code} · {caps.gpu_name} · {Math.round(caps.vram_total_mb / 1024)}GB
+                    {caps.resident_mode ? " · 热驻留" : ""}
+                  </span>
+                  {caps.vram_free_mb > 0 && (
+                    <span className="ai-model-tag resident">
+                      剩余显存 {(caps.vram_free_mb / 1024).toFixed(1)} GB
+                    </span>
+                  )}
+                </>
               ) : cloud?.status === "unreachable" ? (
                 <span className="ai-dl-error">云端连接不可达</span>
               ) : (
@@ -286,6 +366,17 @@ export function PersonalMaxQualityPanel({
                 >
                   <RefreshCw size={12} aria-hidden="true" /> 重新探测
                 </button>
+                {cloud.status === "ready" && (
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleUnloadCloud()}
+                  >
+                    <Trash2 size={12} aria-hidden="true" />{" "}
+                    {busyAction === "cloud_unload" ? "释放中…" : "释放云端显存"}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-glass btn-xs"
@@ -302,6 +393,14 @@ export function PersonalMaxQualityPanel({
             在 Google Colab（L4 24G / A100 40G / G4 RTX PRO 6000 96G / H100 80G）运行
             <code>cloud_worker/colab_launcher.ipynb</code>，粘贴隧道地址即可自动升级重型槽位。
           </p>
+
+          {hasFilteredPersonalCloudSlots && (
+            <p className="ai-personal-message" role="note">
+              当前处于「仅商用安全权重」模式：常规修图自动卸载仅调用云端 MIT / Apache-2.0
+              槽位；如需在常规修图中同时启用云端 BiRefNet-V2 4K / Sapiens2-5B / Depth Pro 2 /
+              ObjectClear / OSDFace，请将上方「模型商业授权筛选」切换为「ALL · 扩展协议」。
+            </p>
+          )}
 
           <form
             className="ai-personal-form-row"
@@ -341,7 +440,7 @@ export function PersonalMaxQualityPanel({
                 <div key={`${slotInfo.slot}-${slotInfo.model_id}`} className="ai-personal-chip">
                   <div className="ai-personal-chip-head">
                     <strong>{SLOT_LABELS[slotInfo.slot] ?? slotInfo.slot}</strong>
-                    {photoPath && (
+                    {photoPath && slotInfo.slot !== "inpaint" ? (
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
@@ -350,13 +449,18 @@ export function PersonalMaxQualityPanel({
                       >
                         {busyAction === `cloud_preview:${slotInfo.slot}` ? "推理中…" : "云端预览"}
                       </button>
-                    )}
+                    ) : slotInfo.slot === "inpaint" ? (
+                      <span className="ai-model-tag">需涂抹掩码 · 消除笔刷自动调用</span>
+                    ) : null}
                   </div>
                   <div className="ai-model-title-row">
                     <span>{slotInfo.name}</span>
                     <span className="ai-model-tag">{slotInfo.precision.toUpperCase()}</span>
                     {slotInfo.loaded_in_vram && (
                       <span className="ai-model-tag resident">显存常驻</span>
+                    )}
+                    {commercialOnly && !slotInfo.commercial_ok && (
+                      <span className="ai-model-tag conditional-community">常规管线受商用策略过滤</span>
                     )}
                   </div>
                   <div className="ai-model-title-row">
@@ -478,6 +582,110 @@ export function PersonalMaxQualityPanel({
                   </span>
                 </div>
               ))}
+            </div>
+          )}
+        </div>
+
+        {/* 2.5 One-Click Personal RTX 2080 / Environment Doctor */}
+        <div className="ai-model-row ai-personal-model" data-testid="personal-doctor-card">
+          <div className="ai-personal-model-line">
+            <div className="ai-model-title-row">
+              <Stethoscope size={14} aria-hidden="true" />
+              <strong>一键本机 RTX 2080 / 个人画质环境体检</strong>
+              {doctorReport && (
+                <span className="ai-verified-ok">
+                  {doctorReport.gpu_name} · {doctorReport.local_tier_code}
+                  {doctorReport.compute_capability ? ` (${doctorReport.compute_capability})` : ""}
+                </span>
+              )}
+            </div>
+            <div className="ai-model-actions">
+              <label className="ai-doctor-sha-toggle">
+                <input
+                  type="checkbox"
+                  checked={doctorVerifySha}
+                  disabled={busyAction !== null}
+                  onChange={(e) => setDoctorVerifySha(e.currentTarget.checked)}
+                />
+                <span>深度校验 SHA-256</span>
+              </label>
+              <button
+                type="button"
+                className="btn btn-glass btn-xs"
+                disabled={busyAction !== null}
+                onClick={() => void handleRunDoctor()}
+              >
+                <Stethoscope size={12} aria-hidden="true" />{" "}
+                {busyAction === "doctor" ? "体检扫描中…" : "一键本机 RTX 2080 体检"}
+              </button>
+            </div>
+          </div>
+
+          {doctorReport && (
+            <div className="ai-doctor-report" role="region" aria-label="本机体检诊断报告">
+              <div className="ai-model-title-row">
+                <span
+                  className={`ai-model-tag ${doctorReport.turing_guard_active ? "conditional-community" : "resident"}`}
+                >
+                  {doctorReport.turing_guard_active
+                    ? "Turing sm_75 安全护栏已启用"
+                    : "标准 CUDA / GPU 路径"}
+                </span>
+                <span className={doctorReport.sdcpp_runtime_ready ? "ai-verified-ok" : "ai-model-tag"}>
+                  {doctorReport.sdcpp_runtime_ready ? "sd-cli 就绪" : "未配置 sd-cli"}
+                </span>
+                <span className={doctorReport.arcface.ready ? "ai-verified-ok" : "ai-model-tag"}>
+                  {doctorReport.arcface.ready
+                    ? "ArcFace 身份门禁已就绪"
+                    : "未检测到 ArcFace (glintr100.onnx)"}
+                </span>
+                {doctorReport.runtime_manifest_present && (
+                  <span
+                    className={
+                      doctorReport.runtime_manifest_ok === false ? "ai-dl-error" : "ai-verified-ok"
+                    }
+                  >
+                    {doctorReport.runtime_manifest_ok === false
+                      ? "运行库哈希校验异常"
+                      : "运行库哈希校验通过"}
+                  </span>
+                )}
+              </div>
+
+              {doctorReport.runtime_error && (
+                <p className="ai-personal-message ai-dl-error">{doctorReport.runtime_error}</p>
+              )}
+
+              {doctorReport.recipes.length > 0 && (
+                <div className="ai-personal-chips" aria-label="体检配方权重清单">
+                  {doctorReport.recipes.map((rc) => {
+                    const missingWeights = rc.weights.filter((w) => !w.optional && !w.exists);
+                    return (
+                      <div key={rc.recipe_id} className="ai-personal-chip">
+                        <div className="ai-personal-chip-head">
+                          <strong>{rc.name}</strong>
+                          <span className={rc.ready ? "ai-verified-ok" : "ai-model-tag"}>
+                            {rc.ready ? "完整就绪" : `缺 ${rc.missing_count} 个必填权重`}
+                          </span>
+                        </div>
+                        {missingWeights.length > 0 && (
+                          <span className="ai-model-desc">
+                            缺失：{missingWeights.map((w) => w.relative_path).join("、")}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {doctorReport.recommendations.length > 0 && (
+                <ul className="ai-doctor-recs" aria-label="优化建议">
+                  {doctorReport.recommendations.map((rec, idx) => (
+                    <li key={idx}>{rec}</li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
         </div>

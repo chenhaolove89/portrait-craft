@@ -4,16 +4,23 @@ import {
   Cloud,
   Cpu,
   Download,
+  FileStack,
   ImagePlus,
   Layers,
+  Maximize2,
+  RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
+  X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  cancelPersonalGenerativeEdit,
+  exportPersonalGenerativePsd,
   fetchPersonalCloudStatus,
   fetchPersonalSdCppStatus,
   runPersonalGenerativeEdit,
@@ -22,6 +29,7 @@ import {
 import type {
   IdentityGatePayload,
   PersonalCloudStatus,
+  PersonalExportPsdResult,
   PersonalGenerativeFusionMode,
   PersonalGenerativeRunResult,
   PersonalGenerativeSlot,
@@ -32,12 +40,17 @@ export interface GenerativeStudioLoaders {
   fetchCloud?: typeof fetchPersonalCloudStatus;
   fetchSdCpp?: typeof fetchPersonalSdCppStatus;
   runGenerative?: typeof runPersonalGenerativeEdit;
+  cancelGenerative?: typeof cancelPersonalGenerativeEdit;
   saveLayer?: typeof savePersonalGenerativeLayer;
+  exportPsd?: typeof exportPersonalGenerativePsd;
 }
 
 export interface GenerativeStudioPanelProps {
   inputPath?: string;
   outputDir?: string;
+  externalMaskDataUrl?: string | null;
+  isActive?: boolean;
+  syncVersion?: number;
   onOpenModelCenter?: () => void;
   onNotice?: (message: string) => void;
   initialCloud?: PersonalCloudStatus | null;
@@ -54,7 +67,7 @@ const SLOT_OPTIONS: ReadonlyArray<{
 }> = [
   { value: "generative_edit", label: "指令精修/换装", hint: "MiniMax H3 / Qwen-2.1 / Qwen-2511" },
   { value: "generative_relight", label: "生成式重打光", hint: "LBM Relighting + 光照比值场锁毛孔" },
-  { value: "generative_retouch", label: "生成式美颜", hint: "FLUX.2 / FLUX.3 Klein / Krea 2" },
+  { value: "generative_retouch", label: "生成式美颜", hint: "FLUX.2 / FLUX.3 Klein / Krea 2 + 3-Band 锁毛孔" },
   { value: "restore", label: "无损超分修复", hint: "SeedVR2 7B/3B 一步修复" },
   { value: "face_restore", label: "人脸挽救", hint: "OSDFace + ArcFace 身份门控" },
 ];
@@ -125,6 +138,9 @@ function renderIdentityGateBadge(gate: IdentityGatePayload) {
 export function GenerativeStudioPanel({
   inputPath = "",
   outputDir = "",
+  externalMaskDataUrl = null,
+  isActive = true,
+  syncVersion = 0,
   onOpenModelCenter,
   onNotice,
   initialCloud = null,
@@ -136,7 +152,9 @@ export function GenerativeStudioPanel({
   const loadCloud = loaders?.fetchCloud ?? fetchPersonalCloudStatus;
   const loadSdCpp = loaders?.fetchSdCpp ?? fetchPersonalSdCppStatus;
   const execGenerative = loaders?.runGenerative ?? runPersonalGenerativeEdit;
+  const cancelGenerative = loaders?.cancelGenerative ?? cancelPersonalGenerativeEdit;
   const persistLayer = loaders?.saveLayer ?? savePersonalGenerativeLayer;
+  const runExportPsd = loaders?.exportPsd ?? exportPersonalGenerativePsd;
 
   const [cloud, setCloud] = useState<PersonalCloudStatus | null>(initialCloud);
   const [sdcpp, setSdCpp] = useState<SdCppEngineStatus | null>(initialSdCpp);
@@ -151,22 +169,95 @@ export function GenerativeStudioPanel({
   const [enforceIdentityGate, setEnforceIdentityGate] = useState<boolean>(true);
   const [autoSaveRgba, setAutoSaveRgba] = useState<boolean>(false);
 
+  const [uploadedMaskUrl, setUploadedMaskUrl] = useState<string | null>(null);
+  const [uploadedMaskName, setUploadedMaskName] = useState<string>("");
+  const [useLocalMask, setUseLocalMask] = useState<boolean>(false);
+
   const [refPaths, setRefPaths] = useState<string[]>(initialRefPaths);
   const [refDraft, setRefDraft] = useState<string>("");
-  const [busy, setBusy] = useState<"run" | "save" | null>(null);
+  const [busy, setBusy] = useState<"run" | "save" | "psd" | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PersonalGenerativeRunResult | null>(initialResult);
   const [savedPath, setSavedPath] = useState<string | null>(initialResult?.saved_layer_path ?? null);
+  const [psdResult, setPsdResult] = useState<PersonalExportPsdResult | null>(null);
 
-  const refreshEngines = useCallback(async () => {
-    const [cloudRes, sdRes] = await Promise.allSettled([loadCloud(false), loadSdCpp()]);
-    if (cloudRes.status === "fulfilled") setCloud(cloudRes.value);
-    if (sdRes.status === "fulfilled") setSdCpp(sdRes.value);
-  }, [loadCloud, loadSdCpp]);
+  const [compareMode, setCompareMode] = useState<"curtain" | "side">("curtain");
+  const [splitPct, setSplitPct] = useState<number>(50);
+  const [lightboxOpen, setLightboxOpen] = useState<boolean>(false);
+  const [lightboxZoom, setLightboxZoom] = useState<1 | 1.5 | 2>(1);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const lightboxRef = useRef<HTMLDialogElement | null>(null);
+  const prevInputPathRef = useRef<string>(inputPath);
+
+  const activeMaskDataUrl = uploadedMaskUrl ?? externalMaskDataUrl ?? null;
 
   useEffect(() => {
-    void refreshEngines();
-  }, [refreshEngines]);
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevInputPathRef.current !== inputPath) {
+      prevInputPathRef.current = inputPath;
+      abortRef.current?.abort();
+      setResult(null);
+      setSavedPath(null);
+      setPsdResult(null);
+      setError(null);
+      setLightboxOpen(false);
+      setUploadedMaskUrl(null);
+      setUploadedMaskName("");
+      setUseLocalMask(false);
+    }
+  }, [inputPath]);
+
+  const refreshEngines = useCallback(
+    async (probeCloud = false) => {
+      setRefreshing(true);
+      try {
+        const [cloudRes, sdRes] = await Promise.allSettled([loadCloud(probeCloud), loadSdCpp()]);
+        if (cloudRes.status === "fulfilled") setCloud(cloudRes.value);
+        if (sdRes.status === "fulfilled") setSdCpp(sdRes.value);
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [loadCloud, loadSdCpp],
+  );
+
+  useEffect(() => {
+    if (isActive) {
+      void refreshEngines(false);
+    }
+  }, [isActive, refreshEngines, syncVersion]);
+
+  useEffect(() => {
+    if (busy !== "run") {
+      setElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      setElapsedSec((Date.now() - startedAt) / 1000);
+    }, 250);
+    return () => clearInterval(timer);
+  }, [busy]);
+
+  useEffect(() => {
+    const dlg = lightboxRef.current;
+    if (!dlg) return;
+    if (lightboxOpen) {
+      if (!dlg.open && typeof dlg.showModal === "function") {
+        dlg.showModal();
+      }
+    } else if (dlg.open && typeof dlg.close === "function") {
+      dlg.close();
+    }
+  }, [lightboxOpen]);
 
   const modelChoices = useMemo(() => {
     const items: Array<{
@@ -220,7 +311,12 @@ export function GenerativeStudioPanel({
       const picked = await open({
         title: "选择参考图片（最多 16 张）",
         multiple: true,
-        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff"] }],
+        filters: [
+          {
+            name: "Images",
+            extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff", "heic", "dng", "cr3", "nef", "arw"],
+          },
+        ],
       });
       if (!picked) return;
       const list = Array.isArray(picked) ? picked : [picked];
@@ -234,35 +330,91 @@ export function GenerativeStudioPanel({
     }
   };
 
+  const handleMaskFileChange = (file: File | null) => {
+    if (!file) return;
+    if (file.size > 16 * 1024 * 1024) {
+      setError("掩码文件超过 16 MB 限制，请使用压缩后的灰度 PNG 掩码。");
+      return;
+    }
+    setError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setUploadedMaskUrl(reader.result);
+        setUploadedMaskName(file.name);
+        setUseLocalMask(true);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleCancel = async () => {
+    if (busy !== "run") return;
+    abortRef.current?.abort();
+    try {
+      const res = await cancelGenerative();
+      onNotice?.(res.message);
+    } catch {
+      onNotice?.("已请求中止当前生成式推理。");
+    }
+  };
+
   const handleRun = async () => {
     if (!inputPath || busy !== null) return;
+    const runInputPath = inputPath;
     setError(null);
+    setPsdResult(null);
     setBusy("run");
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const next = await execGenerative({
-        input_path: inputPath,
-        backend,
-        slot,
-        model_id: selectedModelId || undefined,
-        prompt: prompt.trim(),
-        ref_paths: refPaths,
-        fusion_mode: fusionMode,
-        strength,
-        seed,
-        enforce_identity_gate: enforceIdentityGate,
-        save_rgba_layer: autoSaveRgba,
-        output_dir: outputDir || undefined,
-      });
+      const next = await execGenerative(
+        {
+          input_path: runInputPath,
+          backend,
+          slot,
+          model_id: selectedModelId || undefined,
+          prompt: prompt.trim(),
+          ref_paths: refPaths,
+          mask_data_url: useLocalMask && activeMaskDataUrl ? activeMaskDataUrl : undefined,
+          fusion_mode: fusionMode,
+          strength,
+          seed: Math.min(2_147_483_647, Math.max(0, Math.floor(seed))),
+          enforce_identity_gate: enforceIdentityGate,
+          save_rgba_layer: autoSaveRgba,
+          output_dir: outputDir || undefined,
+        },
+        { signal: controller.signal },
+      );
+      if (prevInputPathRef.current !== runInputPath) {
+        return;
+      }
+      if (next.cancelled) {
+        onNotice?.(next.message ?? "已中止当前生成式推理。");
+        return;
+      }
       setResult(next);
       setSavedPath(next.saved_layer_path);
       if (!next.applied && next.message) {
         setError(next.message);
       } else if (next.saved_layer_path) {
         onNotice?.(`已自动写入图层文件：${next.saved_layer_path}`);
+      } else if (next.message) {
+        onNotice?.(next.message);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "生成式推理执行失败");
+      if (prevInputPathRef.current !== runInputPath) {
+        return;
+      }
+      if (err instanceof DOMException && err.name === "AbortError") {
+        onNotice?.("已中止当前生成式推理。");
+      } else {
+        setError(err instanceof Error ? err.message : "生成式推理执行失败");
+      }
     } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setBusy(null);
     }
   };
@@ -272,10 +424,11 @@ export function GenerativeStudioPanel({
     setError(null);
     setBusy("save");
     try {
-      const suffix = `${result.model_id || result.slot}${result.has_alpha ? "-rgba" : "-ai"}`;
+      const suffix = `${result.model_id || result.slot}-s${seed}${result.has_alpha ? "-rgba" : "-ai"}`;
       const saved = await persistLayer({
         source_path: inputPath,
         image_data_url: result.evaluated,
+        result_id: result.result_id ?? undefined,
         output_dir: outputDir || undefined,
         suffix,
       });
@@ -290,6 +443,29 @@ export function GenerativeStudioPanel({
     }
   };
 
+  const handleExportPsd = async () => {
+    if (!inputPath || !result?.evaluated || busy !== null) return;
+    setError(null);
+    setBusy("psd");
+    try {
+      const suffix = `${result.model_id || result.slot}-s${seed}`;
+      const res = await runExportPsd({
+        source_path: inputPath,
+        image_data_url: result.evaluated,
+        result_id: result.result_id ?? undefined,
+        output_dir: outputDir || undefined,
+        layer_name: `AI ${result.model_id || result.slot} (seed ${seed})`,
+        suffix,
+      });
+      setPsdResult(res);
+      onNotice?.(res.message ?? `已导出：${res.path}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "导出多层 PSD 失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   return (
     <div className="slider-stack ai-gen-studio" data-testid="generative-studio-panel">
       {/* Engine Status Banner */}
@@ -298,11 +474,21 @@ export function GenerativeStudioPanel({
           <span>
             <Sparkles size={13} aria-hidden="true" /> 个人极致生成式引擎
           </span>
-          {onOpenModelCenter && (
-            <button type="button" className="btn btn-glass btn-xs" onClick={onOpenModelCenter}>
-              配置云端 / 权重
+          <div className="ai-model-actions">
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              disabled={busy !== null || refreshing}
+              onClick={() => void refreshEngines(true)}
+            >
+              <RefreshCw size={11} aria-hidden="true" /> {refreshing ? "刷新中…" : "刷新状态"}
             </button>
-          )}
+            {onOpenModelCenter && (
+              <button type="button" className="btn btn-glass btn-xs" onClick={onOpenModelCenter}>
+                配置云端 / 权重
+              </button>
+            )}
+          </div>
         </div>
         <div className="ai-model-title-row">
           {cloudReady && cloud?.capabilities ? (
@@ -337,7 +523,10 @@ export function GenerativeStudioPanel({
             className="ai-slot-select"
             value={backend}
             disabled={busy !== null}
-            onChange={(e) => setBackend(e.currentTarget.value as "auto" | "cloud" | "sdcpp")}
+            onChange={(e) => {
+              setBackend(e.currentTarget.value as "auto" | "cloud" | "sdcpp");
+              setSelectedModelId("");
+            }}
           >
             <option value="auto">自动优选（云端优先）</option>
             <option value="cloud">强制云端 GPU</option>
@@ -396,6 +585,7 @@ export function GenerativeStudioPanel({
               disabled={busy !== null}
               onClick={() => {
                 setSlot(item.slot);
+                setSelectedModelId("");
                 setPrompt(item.prompt);
               }}
             >
@@ -479,10 +669,10 @@ export function GenerativeStudioPanel({
         )}
       </div>
 
-      {/* Fusion Mode, ArcFace Identity Gate & RGBA Writeback Controls */}
+      {/* Fusion Mode, Local Mask, ArcFace Identity Gate & RGBA Writeback Controls */}
       <div className="ai-v42-box">
         <div className="ai-v42-head">
-          <span>无损融合护栏 &amp; RGBA 图层设置</span>
+          <span>无损融合护栏 &amp; 局部掩码设置</span>
         </div>
 
         <div className="ai-gen-controls-grid">
@@ -496,6 +686,7 @@ export function GenerativeStudioPanel({
               onChange={(e) => setFusionMode(e.currentTarget.value as PersonalGenerativeFusionMode)}
             >
               <option value="auto">自动匹配（推荐）</option>
+              <option value="multiband_skin">3-Band CIE-LAB 锁毛孔皮肤融合</option>
               <option value="illumination_ratio">光照比值场（零重绘毛孔）</option>
               <option value="identity_gated_restore">ArcFace 门控修复</option>
               <option value="rgba_layer">原生 RGBA 透明图层</option>
@@ -510,9 +701,12 @@ export function GenerativeStudioPanel({
               aria-label="随机种子"
               min={0}
               max={2147483647}
+              step={1}
               value={seed}
               disabled={busy !== null}
-              onChange={(e) => setSeed(Math.max(0, Number(e.currentTarget.value) || 0))}
+              onChange={(e) =>
+                setSeed(Math.min(2_147_483_647, Math.max(0, Math.floor(Number(e.currentTarget.value) || 0))))
+              }
             />
           </label>
         </div>
@@ -530,6 +724,52 @@ export function GenerativeStudioPanel({
             onChange={(e) => setStrength(Number(e.currentTarget.value))}
           />
         </label>
+
+        {/* Localized mask upload / toggle */}
+        <div className="ai-gen-mask-row" data-testid="generative-mask-controls">
+          <label className="ai-gen-check">
+            <input
+              type="checkbox"
+              checked={useLocalMask && Boolean(activeMaskDataUrl)}
+              disabled={busy !== null || !activeMaskDataUrl}
+              onChange={(e) => setUseLocalMask(e.currentTarget.checked)}
+            />
+            <span>
+              仅限局部掩码区重绘（黑区 100% 锁定原图）
+              {uploadedMaskName ? ` · ${uploadedMaskName}` : externalMaskDataUrl ? " · 已同步画笔掩码" : ""}
+            </span>
+          </label>
+          <div className="ai-personal-form-row">
+            <label className="btn btn-glass btn-xs ai-gen-file-btn">
+              上传灰度掩码 PNG
+              <input
+                type="file"
+                aria-label="上传局部重绘灰度掩码"
+                accept="image/png,image/jpeg,image/webp"
+                disabled={busy !== null}
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0] ?? null;
+                  handleMaskFileChange(file);
+                  e.currentTarget.value = "";
+                }}
+              />
+            </label>
+            {uploadedMaskUrl && (
+              <button
+                type="button"
+                className="btn btn-glass btn-xs"
+                disabled={busy !== null}
+                onClick={() => {
+                  setUploadedMaskUrl(null);
+                  setUploadedMaskName("");
+                  if (!externalMaskDataUrl) setUseLocalMask(false);
+                }}
+              >
+                清除掩码
+              </button>
+            )}
+          </div>
+        </div>
 
         <label className="ai-gen-check">
           <input
@@ -551,15 +791,28 @@ export function GenerativeStudioPanel({
           <span>生成后自动将透明 RGBA / PNG 图层落盘到输出目录</span>
         </label>
 
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={!inputPath || busy !== null}
-          onClick={() => void handleRun()}
-        >
-          <Sparkles size={14} aria-hidden="true" />
-          {busy === "run" ? "正在执行生成式推理与无损融合…" : "执行 AI 生成式精修"}
-        </button>
+        <div className="ai-gen-run-row">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!inputPath || busy !== null}
+            onClick={() => void handleRun()}
+          >
+            <Sparkles size={14} aria-hidden="true" />
+            {busy === "run"
+              ? `正在推理与融合（已耗时 ${elapsedSec.toFixed(1)}s）…`
+              : "执行 AI 生成式精修"}
+          </button>
+          {busy === "run" && (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs ai-gen-cancel-btn"
+              onClick={() => void handleCancel()}
+            >
+              <Square size={12} aria-hidden="true" /> 中止推理
+            </button>
+          )}
+        </div>
       </div>
 
       {error && (
@@ -568,7 +821,7 @@ export function GenerativeStudioPanel({
         </p>
       )}
 
-      {/* Result Preview, ArcFace Telemetry, RGBA Checkerboard & Disk Layer Writeback */}
+      {/* Result Preview, Curtain Comparison, Lightbox, ArcFace Telemetry, RGBA & PSD Export */}
       {result?.applied && result.baseline && result.evaluated && (
         <div className="ai-v42-box" data-testid="generative-result-card">
           <div className="ai-v42-head">
@@ -593,16 +846,84 @@ export function GenerativeStudioPanel({
 
           {result.identity_gate && renderIdentityGateBadge(result.identity_gate)}
 
-          <div className="ai-personal-comparison">
-            <figure>
-              <img src={result.baseline} alt="生成前原图" />
-              <figcaption>原图</figcaption>
-            </figure>
-            <figure className={result.has_alpha ? "ai-rgba-checkerboard" : undefined}>
-              <img src={result.evaluated} alt="AI 生成式精修结果" />
-              <figcaption>{result.has_alpha ? "RGBA 透明图层" : "生成结果"}</figcaption>
-            </figure>
+          <div className="ai-gen-compare-toolbar">
+            <div className="ai-personal-filter-row" role="group" aria-label="生成结果对比视图切换">
+              <button
+                type="button"
+                className={`btn btn-xs ${compareMode === "curtain" ? "btn-accent" : "btn-glass"}`}
+                onClick={() => setCompareMode("curtain")}
+              >
+                卷帘对比
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs ${compareMode === "side" ? "btn-accent" : "btn-glass"}`}
+                onClick={() => setCompareMode("side")}
+              >
+                双图并排
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={() => {
+                setLightboxZoom(1);
+                setLightboxOpen(true);
+              }}
+            >
+              <Maximize2 size={12} aria-hidden="true" /> 100% / 200% 审片灯箱
+            </button>
           </div>
+
+          {compareMode === "curtain" ? (
+            <div className="ai-gen-curtain-wrap" data-testid="generative-split-curtain">
+              <div
+                className={`ai-gen-curtain-stage ${result.has_alpha ? "ai-rgba-checkerboard" : ""}`}
+              >
+                <img
+                  className="ai-gen-curtain-base"
+                  src={result.baseline}
+                  alt="生成前原图"
+                  style={result.has_alpha ? { clipPath: `inset(0 0 0 ${splitPct}%)` } : undefined}
+                />
+                <img
+                  className="ai-gen-curtain-after"
+                  src={result.evaluated}
+                  alt="AI 生成式精修结果"
+                  style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                />
+                <div
+                  className="ai-gen-curtain-divider"
+                  style={{ left: `${splitPct}%` }}
+                  aria-hidden="true"
+                />
+                <span className="ai-gen-curtain-tag is-left">
+                  {result.has_alpha ? "RGBA 透明图层" : "生成结果"}
+                </span>
+                <span className="ai-gen-curtain-tag is-right">原图</span>
+              </div>
+              <input
+                type="range"
+                className="ai-gen-curtain-slider"
+                aria-label="原图与生成结果对比卷帘"
+                min={0}
+                max={100}
+                value={splitPct}
+                onChange={(e) => setSplitPct(Number(e.currentTarget.value))}
+              />
+            </div>
+          ) : (
+            <div className="ai-personal-comparison">
+              <figure>
+                <img src={result.baseline} alt="生成前原图" />
+                <figcaption>原图</figcaption>
+              </figure>
+              <figure className={result.has_alpha ? "ai-rgba-checkerboard" : undefined}>
+                <img src={result.evaluated} alt="AI 生成式精修结果" />
+                <figcaption>{result.has_alpha ? "RGBA 透明图层" : "生成结果"}</figcaption>
+              </figure>
+            </div>
+          )}
 
           <div className="ai-personal-form-row">
             <button
@@ -618,10 +939,19 @@ export function GenerativeStudioPanel({
                   ? "写入透明 RGBA 图层文件"
                   : "写入 PNG 图层到磁盘"}
             </button>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              disabled={busy !== null}
+              onClick={() => void handleExportPsd()}
+            >
+              <FileStack size={12} aria-hidden="true" />
+              {busy === "psd" ? "导出 PSD 中…" : "导出多层 PSD"}
+            </button>
             <a
               className="btn btn-glass btn-xs"
               href={result.evaluated}
-              download={`${(photoName || "portrait").replace(/\.[^.]+$/, "")}-${result.model_id || result.slot}.png`}
+              download={`${(photoName || "portrait").replace(/\.[^.]+$/, "")}-${result.model_id || result.slot}-s${seed}.png`}
             >
               <Download size={12} aria-hidden="true" /> 下载 PNG
             </a>
@@ -632,6 +962,77 @@ export function GenerativeStudioPanel({
               已落盘图层：{savedPath}
             </p>
           )}
+          {psdResult && (
+            <p className="ai-verified-ok" role="status">
+              {psdResult.format === "psd" ? "已导出多层 PSD：" : "已保存回退图层："}
+              {psdResult.path}
+              {psdResult.message ? `（${psdResult.message}）` : ""}
+            </p>
+          )}
+
+          <dialog
+            ref={lightboxRef}
+            className="pc-glass-dialog ai-gen-lightbox"
+            aria-label="生成结果高清审片灯箱"
+            onClose={() => setLightboxOpen(false)}
+          >
+            <div className="ai-gen-lightbox-head">
+              <strong>高清审片灯箱 · {result.model_id}</strong>
+              <div className="ai-personal-filter-row">
+                {([1, 1.5, 2] as const).map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    className={`btn btn-xs ${lightboxZoom === z ? "btn-accent" : "btn-glass"}`}
+                    onClick={() => setLightboxZoom(z)}
+                  >
+                    {z === 1 ? "适应 (100%)" : `${Math.round(z * 100)}%`}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className="btn btn-glass btn-xs"
+                  aria-label="关闭审片灯箱"
+                  onClick={() => setLightboxOpen(false)}
+                >
+                  <X size={13} aria-hidden="true" /> 关闭
+                </button>
+              </div>
+            </div>
+            <div className="ai-gen-lightbox-body">
+              <div
+                className={`ai-gen-curtain-stage ${result.has_alpha ? "ai-rgba-checkerboard" : ""}`}
+                style={{ width: `${lightboxZoom * 100}%` }}
+              >
+                <img
+                  className="ai-gen-curtain-base"
+                  src={result.baseline}
+                  alt="灯箱原图"
+                  style={result.has_alpha ? { clipPath: `inset(0 0 0 ${splitPct}%)` } : undefined}
+                />
+                <img
+                  className="ai-gen-curtain-after"
+                  src={result.evaluated}
+                  alt="灯箱生成结果"
+                  style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                />
+                <div
+                  className="ai-gen-curtain-divider"
+                  style={{ left: `${splitPct}%` }}
+                  aria-hidden="true"
+                />
+              </div>
+            </div>
+            <input
+              type="range"
+              className="ai-gen-curtain-slider"
+              aria-label="灯箱原图与生成结果对比卷帘"
+              min={0}
+              max={100}
+              value={splitPct}
+              onChange={(e) => setSplitPct(Number(e.currentTarget.value))}
+            />
+          </dialog>
         </div>
       )}
     </div>

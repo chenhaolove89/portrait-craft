@@ -11,8 +11,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,6 +98,42 @@ class SdCppRunResult:
     recipe_id: str
     size_used: int
     command: list[str]
+    width_used: int = 0
+    height_used: int = 0
+
+
+def compute_aspect_aligned_dimensions(
+    src_width: int,
+    src_height: int,
+    target_size: int,
+    *,
+    align: int = 32,
+    min_edge: int = 256,
+    max_edge: int = 2048,
+    aspect_mode: Literal["preserve", "square"] = "preserve",
+) -> tuple[int, int]:
+    """Compute equal-area 32px-aligned `(width, height)` preserving source aspect ratio.
+
+    For `aspect_mode="preserve"`, keeps `w * h ≈ target_size^2` (e.g. 2:3 @ 1024 -> 832x1248)
+    so portrait/landscape photos avoid square border-padding pixel waste and VRAM overhead.
+    For `aspect_mode="square"`, returns `(S, S)` aligned to `align`.
+    """
+    step = max(8, int(align))
+    effective_max = max(max_edge, int(round(target_size / step)) * step)
+
+    def _snap(val: float) -> int:
+        aligned = int(round(val / step)) * step
+        return max(min_edge, min(effective_max, aligned))
+
+    if aspect_mode == "square" or src_width <= 0 or src_height <= 0:
+        side = _snap(float(target_size))
+        return side, side
+
+    ratio = max(0.25, min(4.0, float(src_width) / float(src_height)))
+    root_ratio = math.sqrt(ratio)
+    w = _snap(float(target_size) * root_ratio)
+    h = _snap(float(target_size) / root_ratio)
+    return w, h
 
 
 def build_hardware_plan(
@@ -306,6 +345,95 @@ def inspect_recipe_readiness(
     )
 
 
+def _build_subprocess_env(
+    cli_path: Path,
+    *,
+    is_windows: bool | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Build subprocess environment for `sd-cli` safely across pinned and user-supplied Windows runtimes."""
+    use_windows = (os.name == "nt") if is_windows is None else is_windows
+    if not use_windows:
+        return None
+    env = dict(os.environ if base_env is None else base_env)
+    windows_dir = Path(env.get("SYSTEMROOT", r"C:\Windows"))
+    system32 = str(windows_dir / "System32")
+    manifest_present = (cli_path.parent / "runtime_manifest.json").is_file()
+    if manifest_present:
+        # Pinned self-contained bundle with verified DLLs in cli.parent
+        env["PATH"] = f"{cli_path.parent};{system32}"
+        return env
+
+    # User-supplied sd-cli.exe may dynamically link system CUDA Toolkit DLLs (cudart64/cublas64).
+    path_parts: list[str] = [str(cli_path.parent)]
+    cuda_path = env.get("CUDA_PATH", "").strip()
+    if cuda_path:
+        cuda_bin = f"{cuda_path.rstrip('\\/')}\\bin"
+        if cuda_bin not in path_parts:
+            path_parts.append(cuda_bin)
+    existing_path = env.get("PATH", "").strip()
+    if existing_path:
+        path_parts.append(existing_path)
+    elif system32 not in path_parts:
+        path_parts.append(system32)
+    env["PATH"] = ";".join(path_parts)
+    return env
+
+
+def _select_ascii_safe_temp_parent(
+    cli_dir: Path,
+    *,
+    is_windows: bool | None = None,
+    system_temp_dir: str | None = None,
+) -> Path | None:
+    """Return an ASCII-safe temp parent dir on Windows when %TEMP% has non-ASCII characters.
+
+    `stable-diffusion.cpp` uses narrow ANSI `fopen`/`stbi_load`/`stbi_write_png` on Windows,
+    which can fail to open or save images under non-ASCII Chinese user profile temp folders.
+    """
+    use_windows = (os.name == "nt") if is_windows is None else is_windows
+    if not use_windows:
+        return None
+    import tempfile
+
+    sys_tmp = system_temp_dir if system_temp_dir is not None else tempfile.gettempdir()
+    if sys_tmp.isascii():
+        return None
+    candidates: list[Path] = []
+    if str(cli_dir).isascii():
+        candidates.append(cli_dir)
+    public_dir = os.environ.get("PUBLIC", "").strip()
+    if public_dir and public_dir.isascii():
+        candidates.append(Path(public_dir) / "Temp")
+    candidates.append(Path("C:/Temp"))
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _summarize_sdcpp_failure(returncode: int, stdout_bytes: bytes) -> str:
+    """Extract a concise, actionable failure summary from sd-cli exit code and output logs."""
+    # Windows STATUS_DLL_NOT_FOUND (0xC0000135 / signed -1073741515)
+    if returncode in (3221225781, -1073741515):
+        return "sd-cli.exe 缺少 CUDA/C++ 运行库 DLL (0xC0000135)，请将 cudart64/cublas64 复制到 sd-cli 同目录或安装 CUDA Runtime。"
+    text = stdout_bytes.decode("utf-8", errors="replace")
+    lower = text.lower()
+    if "out of memory" in lower or "cudaerroroutofmemory" in lower or "ggml_backend_cuda_buffer_type_alloc_buffer" in lower:
+        return "本机显存不足 (CUDA OOM)：请在模型中心确认已启用 Turing 8GB 安全护栏或降低输出尺寸后重试。"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if any(k in ln.lower() for k in ("error", "fail", "invalid", "unknown argument", "exception", "cannot")):
+            return f"sd-cli 退出码 {returncode}：{ln[:220]}"
+    if lines:
+        return f"sd-cli 退出码 {returncode}：{lines[-1][:220]}"
+    return f"sd-cli 异常退出（退出码 {returncode}）"
+
+
 class SdCppRunner:
     """Unified recipe-driven `sd-cli` (GGUF) executor with supply-chain & VRAM safety."""
 
@@ -329,13 +457,11 @@ class SdCppRunner:
         self.gpu = gpu
         self.tier = tier
         self.verify_hashes = verify_hashes
+        self.last_error: str | None = None
         if verify_hashes:
             verify_runtime_directory(self.runtime_root, self.cli)
 
-        self._env: dict[str, str] | None = None
-        if os.name == "nt":
-            windows_dir = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
-            self._env = {**os.environ, "PATH": str(windows_dir / "System32")}
+        self._env: dict[str, str] | None = _build_subprocess_env(self.cli)
 
     def _resolve_weight(self, weight: SdCppWeightFile) -> Path | None:
         candidate = (self.weights_root / weight.relative_path).resolve()
@@ -359,6 +485,8 @@ class SdCppRunner:
         output_path: Path,
         prompt: str | None = None,
         size: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
         steps: int | None = None,
         seed: int = 42,
     ) -> tuple[list[str], SdCppHardwarePlan]:
@@ -368,13 +496,15 @@ class SdCppRunner:
         recipe: SdCppRecipeSpec = spec.sdcpp_recipe
         raw_size = int(size or recipe.default_size)
         # Qwen-Image-2.1, FLUX, and SeedVR2 in stable-diffusion.cpp require 32px-aligned dimensions.
-        target_size = max(256, int(round(raw_size / 32.0)) * 32)
+        fallback_size = max(256, int(round(raw_size / 32.0)) * 32)
+        target_w = max(256, int(round(int(width) / 32.0)) * 32) if width is not None else fallback_size
+        target_h = max(256, int(round(int(height) / 32.0)) * 32) if height is not None else fallback_size
         target_steps = int(steps or recipe.steps)
         plan = build_hardware_plan(
             self.gpu,
             self.tier,
             est_vram_mb=spec.est_vram_mb,
-            size=target_size,
+            size=max(target_w, target_h),
         )
 
         cmd: list[str] = [str(self.cli)]
@@ -459,14 +589,93 @@ class SdCppRunner:
             "--scheduler", recipe.scheduler,
             "--steps", str(target_steps),
             "--seed", str(seed),
-            "--width", str(target_size),
-            "--height", str(target_size),
+            "--width", str(target_w),
+            "--height", str(target_h),
             "-o", str(output_path),
         ])
         if recipe.guidance is not None:
             cmd.extend(["--guidance", str(recipe.guidance)])
 
         return cmd, plan
+
+    def _execute_command(
+        self,
+        command: list[str],
+        *,
+        tmp_dir: Path,
+        recipe_id: str,
+        timeout_seconds: int,
+        cancel_event: threading.Event | None,
+    ) -> tuple[int, bytes] | None:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if cancel_event is None:
+            try:
+                proc = subprocess.run(
+                    command,
+                    cwd=self.cli.parent,
+                    env=self._env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout_seconds,
+                    check=False,
+                    creationflags=creationflags,
+                )
+            except subprocess.TimeoutExpired:
+                self.last_error = f"sd-cli 推理超时（>{timeout_seconds}s），可尝试降低分辨率或步数。"
+                _LOG.warning("sd-cli recipe %s timed out after %ss", recipe_id, timeout_seconds)
+                return None
+            except OSError as exc:
+                self.last_error = f"启动 sd-cli 进程失败：{exc}"
+                _LOG.warning("sd-cli recipe %s failed: %s", recipe_id, exc)
+                return None
+            return proc.returncode, proc.stdout
+
+        if cancel_event.is_set():
+            _LOG.info("sd-cli recipe %s cancelled before launch", recipe_id)
+            return None
+
+        log_path = tmp_dir / "sdcli.log"
+        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+        try:
+            with log_path.open("wb") as log_handle:
+                proc = subprocess.Popen(
+                    command,
+                    cwd=self.cli.parent,
+                    env=self._env,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    creationflags=creationflags,
+                )
+                while proc.poll() is None:
+                    if cancel_event.is_set():
+                        _LOG.info("sd-cli recipe %s cancelled by user; terminating subprocess", recipe_id)
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                        return None
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.last_error = f"sd-cli 推理超时（>{timeout_seconds}s），已自动终止子进程。"
+                        _LOG.warning("sd-cli recipe %s timed out after %ss", recipe_id, timeout_seconds)
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                        return None
+                    cancel_event.wait(min(0.15, remaining))
+                returncode = int(proc.returncode or 0)
+        except OSError as exc:
+            self.last_error = f"启动 sd-cli 进程失败：{exc}"
+            _LOG.warning("sd-cli recipe %s failed to launch: %s", recipe_id, exc)
+            return None
+
+        stdout_bytes = log_path.read_bytes() if log_path.is_file() else b""
+        return returncode, stdout_bytes
 
     def run(
         self,
@@ -479,39 +688,64 @@ class SdCppRunner:
         steps: int | None = None,
         seed: int = 42,
         timeout_seconds: int = 900,
+        cancel_event: threading.Event | None = None,
     ) -> SdCppRunResult | None:
-        """Execute a recipe on `source` (square-padded & cleanly restored to exact aspect)."""
+        """Execute a recipe on `source` using native 32px-aligned aspect buckets (or square pad)."""
         if spec.sdcpp_recipe is None:
             raise ValueError(f"Model {spec.id!r} has no sdcpp_recipe.")
+        self.last_error = None
         recipe = spec.sdcpp_recipe
         raw_size = int(size or recipe.default_size)
-        target_size = max(256, int(round(raw_size / 32.0)) * 32)
 
         height, width = source.shape[:2]
-        side = max(height, width)
-        top, left = (side - height) // 2, (side - width) // 2
-        square = cv2.copyMakeBorder(
-            source,
-            top,
-            side - height - top,
-            left,
-            side - width - left,
-            cv2.BORDER_REPLICATE,
+        use_square = recipe.aspect_mode == "square"
+        target_w, target_h = compute_aspect_aligned_dimensions(
+            width,
+            height,
+            raw_size,
+            aspect_mode=recipe.aspect_mode,
         )
 
-        with TemporaryDirectory(prefix=f"portrait-craft-{recipe.recipe_id}-") as directory:
+        side = max(height, width)
+        top, left = (side - height) // 2, (side - width) // 2
+        temp_parent = _select_ascii_safe_temp_parent(self.cli.parent)
+
+        with TemporaryDirectory(
+            prefix=f"pc-{recipe.recipe_id}-",
+            dir=str(temp_parent) if temp_parent is not None else None,
+        ) as directory:
             tmp_dir = Path(directory)
             ref_paths: list[Path] = []
             primary_ref = tmp_dir / "reference_0.png"
-            Image.fromarray(square).resize(
-                (target_size, target_size), Image.Resampling.LANCZOS
-            ).save(primary_ref)
+            if use_square:
+                square = cv2.copyMakeBorder(
+                    source,
+                    top,
+                    side - height - top,
+                    left,
+                    side - width - left,
+                    cv2.BORDER_REPLICATE,
+                )
+                Image.fromarray(square).resize(
+                    (target_w, target_h), Image.Resampling.LANCZOS
+                ).save(primary_ref)
+            else:
+                Image.fromarray(source).resize(
+                    (target_w, target_h), Image.Resampling.LANCZOS
+                ).save(primary_ref)
             ref_paths.append(primary_ref)
 
             for idx, extra in enumerate(extra_refs, start=1):
                 extra_path = tmp_dir / f"reference_{idx}.png"
+                eh, ew = extra.shape[:2]
+                rw, rh = compute_aspect_aligned_dimensions(
+                    ew,
+                    eh,
+                    raw_size,
+                    aspect_mode=recipe.aspect_mode,
+                )
                 Image.fromarray(extra).resize(
-                    (target_size, target_size), Image.Resampling.LANCZOS
+                    (rw, rh), Image.Resampling.LANCZOS
                 ).save(extra_path)
                 ref_paths.append(extra_path)
 
@@ -521,32 +755,35 @@ class SdCppRunner:
                 ref_images=ref_paths,
                 output_path=output_path,
                 prompt=prompt,
-                size=target_size,
+                size=raw_size,
+                width=target_w,
+                height=target_h,
                 steps=steps,
                 seed=seed,
             )
 
-            try:
-                proc = subprocess.run(
-                    command,
-                    cwd=self.cli.parent,
-                    env=self._env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=timeout_seconds,
-                    check=False,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                _LOG.warning("sd-cli recipe %s failed: %s", recipe.recipe_id, exc)
+            exec_result = self._execute_command(
+                command,
+                tmp_dir=tmp_dir,
+                recipe_id=recipe.recipe_id,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            )
+            if exec_result is None:
                 return None
+            returncode, stdout_bytes = exec_result
 
-            if proc.returncode != 0 or not output_path.is_file():
+            if returncode != 0 or not output_path.is_file():
+                self.last_error = _summarize_sdcpp_failure(returncode, stdout_bytes)
                 _LOG.warning(
-                    "sd-cli recipe %s exited with %s", recipe.recipe_id, proc.returncode
+                    "sd-cli recipe %s exited with %s: %s",
+                    recipe.recipe_id,
+                    returncode,
+                    self.last_error,
                 )
                 return None
-            if recipe.expected_log_marker and recipe.expected_log_marker.encode() not in proc.stdout:
+            if recipe.expected_log_marker and recipe.expected_log_marker.encode() not in stdout_bytes:
+                self.last_error = f"sd-cli 未触发预期权重加载标记（{recipe.expected_log_marker}），请检查 LoRA/权重匹配。"
                 _LOG.warning(
                     "sd-cli recipe %s missing expected log marker %r",
                     recipe.recipe_id,
@@ -554,7 +791,8 @@ class SdCppRunner:
                 )
                 return None
             for forbidden in recipe.forbidden_log_markers:
-                if forbidden.encode() in proc.stdout:
+                if forbidden.encode() in stdout_bytes:
+                    self.last_error = f"sd-cli 触发不兼容权重标记（{forbidden}），请核对 GGUF 与 LoRA 版本。"
                     _LOG.warning(
                         "sd-cli recipe %s triggered forbidden log marker %r",
                         recipe.recipe_id,
@@ -563,30 +801,44 @@ class SdCppRunner:
                     return None
 
             with Image.open(output_path) as raw_out:
-                if recipe.input_mode != "vid_upscale" and raw_out.size != (target_size, target_size):
+                if recipe.input_mode != "vid_upscale" and raw_out.size != (target_w, target_h):
+                    self.last_error = (
+                        f"sd-cli 输出尺寸异常（实际 {raw_out.size}，预期 {(target_w, target_h)}）。"
+                    )
                     _LOG.warning(
                         "Unexpected sd-cli output size %s (expected %s)",
                         raw_out.size,
-                        (target_size, target_size),
+                        (target_w, target_h),
                     )
                     return None
                 has_alpha = recipe.supports_rgba_output and "A" in raw_out.getbands()
-                rgb_resized = np.asarray(
-                    raw_out.convert("RGB").resize((side, side), Image.Resampling.LANCZOS)
-                )
                 alpha_crop: np.ndarray | None = None
-                if has_alpha:
-                    alpha_resized = np.asarray(
-                        raw_out.getchannel("A").resize((side, side), Image.Resampling.LANCZOS)
+                if use_square:
+                    rgb_resized = np.asarray(
+                        raw_out.convert("RGB").resize((side, side), Image.Resampling.LANCZOS)
                     )
-                    alpha_crop = alpha_resized[top : top + height, left : left + width].copy()
+                    rgb_crop = rgb_resized[top : top + height, left : left + width].copy()
+                    if has_alpha:
+                        alpha_resized = np.asarray(
+                            raw_out.getchannel("A").resize((side, side), Image.Resampling.LANCZOS)
+                        )
+                        alpha_crop = alpha_resized[top : top + height, left : left + width].copy()
+                else:
+                    rgb_crop = np.asarray(
+                        raw_out.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+                    ).copy()
+                    if has_alpha:
+                        alpha_crop = np.asarray(
+                            raw_out.getchannel("A").resize((width, height), Image.Resampling.LANCZOS)
+                        ).copy()
 
-        rgb_crop = rgb_resized[top : top + height, left : left + width].copy()
         return SdCppRunResult(
             image=rgb_crop,
             alpha=alpha_crop,
             recipe_id=recipe.recipe_id,
-            size_used=target_size,
+            size_used=max(target_w, target_h),
+            width_used=target_w,
+            height_used=target_h,
             command=command,
         )
 
@@ -599,6 +851,7 @@ class SdCppRunner:
         size: int | None = None,
         steps: int | None = None,
         seed: int = 42,
+        cancel_event: threading.Event | None = None,
     ) -> Callable[[RGBImage], RGBImage | None]:
         """Return a `BeautyGuide`-compatible callback guarded by `exclusive_vram_lease`."""
         recipe_id = spec.sdcpp_recipe.recipe_id if spec.sdcpp_recipe else spec.id
@@ -606,9 +859,25 @@ class SdCppRunner:
         def _invoke(source: RGBImage) -> RGBImage | None:
             if pool is not None:
                 with pool.exclusive_vram_lease(f"sdcpp:{recipe_id}"):
-                    res = self.run(spec, source, prompt=prompt, size=size, steps=steps, seed=seed)
+                    res = self.run(
+                        spec,
+                        source,
+                        prompt=prompt,
+                        size=size,
+                        steps=steps,
+                        seed=seed,
+                        cancel_event=cancel_event,
+                    )
             else:
-                res = self.run(spec, source, prompt=prompt, size=size, steps=steps, seed=seed)
+                res = self.run(
+                    spec,
+                    source,
+                    prompt=prompt,
+                    size=size,
+                    steps=steps,
+                    seed=seed,
+                    cancel_event=cancel_event,
+                )
             return res.image if res is not None else None
 
         return _invoke

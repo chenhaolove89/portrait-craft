@@ -2,6 +2,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GenerativeStudioPanel } from "./GenerativeStudioPanel";
 import {
+  cancelPersonalGenerativeEdit,
+  exportPersonalGenerativePsd,
   fetchPersonalDoctor,
   runPersonalGenerativeEdit,
   savePersonalGenerativeLayer,
@@ -34,7 +36,7 @@ function buildCloudStatus(): PersonalCloudStatus {
       tier_code: "T6",
       commercial_only: false,
       resident_mode: true,
-      worker_version: "0.1.0",
+      worker_version: "1.1.0",
       slots: [
         {
           slot: "generative_edit",
@@ -92,7 +94,7 @@ function buildSdCppStatus(): SdCppEngineStatus {
 }
 
 describe("GenerativeStudioPanel", () => {
-  it("renders Cloud T6 + local sd-cli status, multi-ref list, ArcFace identity gate, and RGBA checkerboard layer writeback", () => {
+  it("renders Cloud T6 + local sd-cli status, multiband_skin, local mask, split curtain, lightbox, ArcFace gate, RGBA and PSD export", () => {
     const rgbaResult: PersonalGenerativeRunResult = {
       applied: true,
       backend_used: "sdcpp",
@@ -110,7 +112,7 @@ describe("GenerativeStudioPanel", () => {
         reject_threshold: 0.72,
         message: "身份一致性校验通过",
       },
-      saved_layer_path: "/exports/portrait-qwen-image-2.1-7b-q4-layer.png",
+      saved_layer_path: "/exports/portrait-qwen-image-2.1-7b-q4-s42-layer.png",
       baseline: "data:image/png;base64,AAA",
       evaluated: "data:image/png;base64,BBB",
       message: null,
@@ -129,14 +131,22 @@ describe("GenerativeStudioPanel", () => {
 
     expect(html).toContain("云端 T6 · 96GB 就绪");
     expect(html).toContain("本机 sd-cli (1 配方就绪)");
+    expect(html).toContain("刷新状态");
     expect(html).toContain("dress.jpg");
     expect(html).toContain("studio-bg.jpg");
+    expect(html).toContain("3-Band CIE-LAB 锁毛孔皮肤融合");
+    expect(html).toContain("上传灰度掩码 PNG");
+    expect(html).toContain("卷帘对比");
+    expect(html).toContain("100% / 200% 审片灯箱");
+    expect(html).toContain("高清审片灯箱");
     expect(html).toContain("原生 RGBA 透明通道");
     expect(html).toContain("ai-rgba-checkerboard");
+    expect(html).toContain("clip-path:inset(0 0 0 50%)");
     expect(html).toContain("ArcFace 身份门控通过");
     expect(html).toContain("0.914");
     expect(html).toContain("写入透明 RGBA 图层文件");
-    expect(html).toContain("已落盘图层：/exports/portrait-qwen-image-2.1-7b-q4-layer.png");
+    expect(html).toContain("导出多层 PSD");
+    expect(html).toContain("已落盘图层：/exports/portrait-qwen-image-2.1-7b-q4-s42-layer.png");
   });
 
   it("renders ArcFace face-drift interception alert cleanly when blocked", () => {
@@ -174,23 +184,25 @@ describe("GenerativeStudioPanel", () => {
     expect(html).toContain("0.610");
   });
 
-  it("calls generative run, save-layer, and doctor client endpoints with expected payloads", async () => {
+  it("calls generative run, cancel, save-layer, export-psd, and doctor client endpoints", async () => {
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith("/api/models/personal/generative/run")) {
         const body = JSON.parse(String(init?.body ?? "{}"));
         expect(body.ref_paths).toEqual(["/refs/1.png", "/refs/2.png"]);
+        expect(body.fusion_mode).toBe("multiband_skin");
         expect(body.enforce_identity_gate).toBe(true);
         return new Response(
           JSON.stringify({
             applied: true,
             backend_used: "cloud",
-            slot: "generative_edit",
-            model_id: "minimax-h3-image-33b-cloud",
-            fusion_mode: "none",
+            slot: "generative_retouch",
+            model_id: "flux2-dev-32b-bf16-cloud",
+            fusion_mode: "multiband_skin",
             has_alpha: false,
             ref_count: 2,
             elapsed_ms: 900,
+            result_id: "fullres-cache-token-001",
             identity_gate: {
               status: "pass",
               similarity: 0.93,
@@ -207,15 +219,36 @@ describe("GenerativeStudioPanel", () => {
           { status: 200 },
         );
       }
+      if (url.endsWith("/api/models/personal/generative/cancel")) {
+        return new Response(JSON.stringify({ cancelled: true, message: "已中止" }), { status: 200 });
+      }
       if (url.endsWith("/api/models/personal/generative/save-layer")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.result_id).toBe("fullres-cache-token-001");
         return new Response(
           JSON.stringify({
             saved: true,
             path: "/exports/portrait-qwen21-rgba.png",
-            width: 1024,
-            height: 1024,
+            width: 6000,
+            height: 4000,
             has_alpha: true,
             size_bytes: 123456,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/models/personal/generative/export-psd")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.result_id).toBe("fullres-cache-token-001");
+        return new Response(
+          JSON.stringify({
+            exported: true,
+            format: "psd",
+            path: "/exports/portrait-flux2.psd",
+            layer_png_path: null,
+            placed_layers: 2,
+            size_bytes: 654321,
+            message: "已导出多层 PSD",
           }),
           { status: 200 },
         );
@@ -256,26 +289,44 @@ describe("GenerativeStudioPanel", () => {
 
     const runRes = await runPersonalGenerativeEdit({
       input_path: "/photos/portrait.jpg",
-      slot: "generative_edit",
+      slot: "generative_retouch",
+      fusion_mode: "multiband_skin",
       ref_paths: ["/refs/1.png", "/refs/2.png"],
       enforce_identity_gate: true,
     });
     expect(runRes.applied).toBe(true);
     expect(runRes.ref_count).toBe(2);
+    expect(runRes.fusion_mode).toBe("multiband_skin");
+    expect(runRes.result_id).toBe("fullres-cache-token-001");
+
+    const cancelRes = await cancelPersonalGenerativeEdit();
+    expect(cancelRes.cancelled).toBe(true);
 
     const saveRes = await savePersonalGenerativeLayer({
       source_path: "/photos/portrait.jpg",
+      result_id: runRes.result_id,
       image_data_url: "data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
       output_dir: "/exports",
       suffix: "qwen21-rgba",
     });
     expect(saveRes.saved).toBe(true);
+    expect(saveRes.width).toBe(6000);
     expect(saveRes.has_alpha).toBe(true);
+
+    const psdRes = await exportPersonalGenerativePsd({
+      source_path: "/photos/portrait.jpg",
+      result_id: runRes.result_id,
+      image_data_url: "data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+      output_dir: "/exports",
+      layer_name: "AI Layer",
+    });
+    expect(psdRes.exported).toBe(true);
+    expect(psdRes.format).toBe("psd");
 
     const doc = await fetchPersonalDoctor({ verifySha256: true, probeCloud: true });
     expect(doc.turing_guard_active).toBe(true);
     expect(doc.arcface.ready).toBe(true);
-    expect(mockFetch.mock.calls[2]?.[0]).toContain("verify_sha256=true");
-    expect(mockFetch.mock.calls[2]?.[0]).toContain("probe_cloud=true");
+    expect(mockFetch.mock.calls[4]?.[0]).toContain("verify_sha256=true");
+    expect(mockFetch.mock.calls[4]?.[0]).toContain("probe_cloud=true");
   });
 });

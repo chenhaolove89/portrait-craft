@@ -206,6 +206,7 @@ export function App({
   const [filmstripCollapsed, setFilmstripCollapsed] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aiModelCenterOpen, setAiModelCenterOpen] = useState(false);
+  const [personalEngineVersion, setPersonalEngineVersion] = useState(0);
   const [mobileP2pOpen, setMobileP2pOpen] = useState(false);
   const [mobileP2pActive, setMobileP2pActive] = useState(false);
 
@@ -1776,6 +1777,7 @@ export function App({
               onDeleteVirtualCopy={handleDeleteVirtualCopy}
               inputPath={previewSource}
               outputDir={outputDir}
+              personalEngineVersion={personalEngineVersion}
               onNotice={setEditorFeedback}
             />
           </div>
@@ -1825,6 +1827,7 @@ export function App({
         onNotice={setEditorFeedback}
         photoPath={previewSource}
         recipe={recipe}
+        onPersonalEngineChanged={() => setPersonalEngineVersion((v) => v + 1)}
       />
       <MobileP2pDialog
         open={mobileP2pOpen}
