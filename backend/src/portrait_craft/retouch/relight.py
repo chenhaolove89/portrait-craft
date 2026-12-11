@@ -133,38 +133,288 @@ _LIGHT_RIGS: dict[str, _LightRig] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class _ModifierOptics:
+    """Cleanroom physical area-light optical shaping profile."""
+
+    wrap: float  # Lambertian wrap parameter (larger = softer wrap around cheek/jaw)
+    spec_exp: float  # Blinn-Phong microfacet shininess exponent
+    spec_gain: float  # Low-frequency specular sheen gain
+    aspect_x: float  # Horizontal beam envelope stretch (anisotropic area shape)
+    aspect_y: float  # Vertical beam envelope stretch
+    depth_falloff: float  # Inverse-square 3D depth attenuation strength
+    shadow_penumbra: float  # Depth-shadow penumbra blur multiplier
+    shadow_gain: float  # Depth-shadow occlusion contrast weight
+    rim_boost: float  # Edge/Fresnel contour response multiplier
+    sss_warmth: float  # Warm subsurface scatter tint along diffuse terminator
+
+
+_MODIFIER_OPTICS: dict[str, _ModifierOptics] = {
+    "direct_flash": _ModifierOptics(
+        wrap=0.14,
+        spec_exp=26.0,
+        spec_gain=0.38,
+        aspect_x=1.0,
+        aspect_y=1.0,
+        depth_falloff=1.55,
+        shadow_penumbra=0.38,
+        shadow_gain=0.92,
+        rim_boost=0.85,
+        sss_warmth=0.18,
+    ),
+    "softbox": _ModifierOptics(
+        wrap=0.48,
+        spec_exp=11.0,
+        spec_gain=0.22,
+        aspect_x=1.24,
+        aspect_y=0.84,
+        depth_falloff=0.72,
+        shadow_penumbra=1.15,
+        shadow_gain=0.52,
+        rim_boost=1.0,
+        sss_warmth=0.45,
+    ),
+    "octabox": _ModifierOptics(
+        wrap=0.58,
+        spec_exp=12.5,
+        spec_gain=0.26,
+        aspect_x=1.0,
+        aspect_y=1.0,
+        depth_falloff=0.62,
+        shadow_penumbra=1.35,
+        shadow_gain=0.42,
+        rim_boost=0.95,
+        sss_warmth=0.52,
+    ),
+    "strip_rim": _ModifierOptics(
+        wrap=0.28,
+        spec_exp=18.0,
+        spec_gain=0.32,
+        aspect_x=0.48,
+        aspect_y=1.78,
+        depth_falloff=0.85,
+        shadow_penumbra=0.72,
+        shadow_gain=0.60,
+        rim_boost=1.42,
+        sss_warmth=0.25,
+    ),
+    "ring_light": _ModifierOptics(
+        wrap=0.78,
+        spec_exp=14.0,
+        spec_gain=0.30,
+        aspect_x=1.0,
+        aspect_y=1.0,
+        depth_falloff=0.95,
+        shadow_penumbra=1.80,
+        shadow_gain=0.06,
+        rim_boost=0.65,
+        sss_warmth=0.32,
+    ),
+    "point": _ModifierOptics(
+        wrap=0.20,
+        spec_exp=22.0,
+        spec_gain=0.34,
+        aspect_x=1.0,
+        aspect_y=1.0,
+        depth_falloff=1.25,
+        shadow_penumbra=0.46,
+        shadow_gain=0.82,
+        rim_boost=1.05,
+        sss_warmth=0.24,
+    ),
+}
+
+PHYSICAL_STUDIO_PRESETS: frozenset[str] = frozenset(
+    {
+        "direct_flash",
+        "softbox_key",
+        "octabox_beauty",
+        "rim_contour",
+        "ring_fill",
+    }
+)
+
+
 def preset_virtual_lights(preset: str) -> tuple[VirtualLightSource, VirtualLightSource]:
-    """Return canonical 3D (key_light, rim_light) coordinates for each classic studio preset."""
+    """Return canonical 3D (key_light, rim_light) rigs for classic and physical studio/flash presets."""
+    if preset == "direct_flash":
+        return (
+            VirtualLightSource(
+                enabled=True,
+                modifier="direct_flash",
+                x=0.50,
+                y=0.36,
+                z=0.92,
+                intensity=84.0,
+                cone_angle=76.0,
+                falloff=68.0,
+                softness=14.0,
+                specular=52.0,
+                warmth=-4.0,
+            ),
+            VirtualLightSource(
+                enabled=False,
+                modifier="strip_rim",
+                x=0.84,
+                y=0.30,
+                z=0.26,
+                intensity=20.0,
+                cone_angle=56.0,
+                falloff=50.0,
+                softness=42.0,
+                specular=26.0,
+                warmth=0.0,
+            ),
+        )
+    if preset == "softbox_key":
+        return (
+            VirtualLightSource(
+                enabled=True,
+                modifier="softbox",
+                x=0.16,
+                y=0.26,
+                z=0.64,
+                intensity=74.0,
+                cone_angle=74.0,
+                falloff=36.0,
+                softness=72.0,
+                specular=26.0,
+                warmth=8.0,
+            ),
+            VirtualLightSource(
+                enabled=True,
+                modifier="strip_rim",
+                x=0.86,
+                y=0.30,
+                z=0.24,
+                intensity=30.0,
+                cone_angle=52.0,
+                falloff=48.0,
+                softness=45.0,
+                specular=34.0,
+                warmth=-6.0,
+            ),
+        )
+    if preset == "octabox_beauty":
+        return (
+            VirtualLightSource(
+                enabled=True,
+                modifier="octabox",
+                x=0.50,
+                y=0.14,
+                z=0.72,
+                intensity=74.0,
+                cone_angle=82.0,
+                falloff=30.0,
+                softness=84.0,
+                specular=34.0,
+                warmth=6.0,
+            ),
+            VirtualLightSource(
+                enabled=True,
+                modifier="softbox",
+                x=0.50,
+                y=0.86,
+                z=0.82,
+                intensity=26.0,
+                cone_angle=92.0,
+                falloff=28.0,
+                softness=90.0,
+                specular=12.0,
+                warmth=4.0,
+            ),
+        )
+    if preset == "rim_contour":
+        return (
+            VirtualLightSource(
+                enabled=True,
+                modifier="strip_rim",
+                x=0.08,
+                y=0.26,
+                z=0.26,
+                intensity=68.0,
+                cone_angle=48.0,
+                falloff=44.0,
+                softness=38.0,
+                specular=42.0,
+                warmth=10.0,
+                color_hex="#FFD8B0",
+            ),
+            VirtualLightSource(
+                enabled=True,
+                modifier="strip_rim",
+                x=0.92,
+                y=0.26,
+                z=0.24,
+                intensity=64.0,
+                cone_angle=48.0,
+                falloff=44.0,
+                softness=38.0,
+                specular=42.0,
+                warmth=-18.0,
+                color_hex="#8CC8FF",
+            ),
+        )
+    if preset == "ring_fill":
+        return (
+            VirtualLightSource(
+                enabled=True,
+                modifier="ring_light",
+                x=0.50,
+                y=0.44,
+                z=1.08,
+                intensity=66.0,
+                cone_angle=102.0,
+                falloff=24.0,
+                softness=88.0,
+                specular=38.0,
+                warmth=4.0,
+            ),
+            VirtualLightSource(
+                enabled=False,
+                modifier="strip_rim",
+                x=0.84,
+                y=0.30,
+                z=0.26,
+                intensity=20.0,
+                cone_angle=58.0,
+                falloff=50.0,
+                softness=45.0,
+                specular=24.0,
+                warmth=0.0,
+            ),
+        )
     if preset == "studio_right":
         return (
-            VirtualLightSource(enabled=True, x=0.82, y=0.28, z=0.62, intensity=65.0, cone_angle=68.0, falloff=42.0, warmth=4.0),
-            VirtualLightSource(enabled=True, x=0.16, y=0.34, z=0.26, intensity=24.0, cone_angle=58.0, falloff=52.0, warmth=-8.0),
+            VirtualLightSource(enabled=True, modifier="octabox", x=0.82, y=0.28, z=0.62, intensity=65.0, cone_angle=68.0, falloff=42.0, warmth=4.0),
+            VirtualLightSource(enabled=True, modifier="strip_rim", x=0.16, y=0.34, z=0.26, intensity=24.0, cone_angle=58.0, falloff=52.0, warmth=-8.0),
         )
     if preset == "top_rim":
         return (
-            VirtualLightSource(enabled=True, x=0.50, y=0.10, z=0.54, intensity=42.0, cone_angle=74.0, falloff=48.0, warmth=4.0),
-            VirtualLightSource(enabled=True, x=0.50, y=0.05, z=0.18, intensity=74.0, cone_angle=56.0, falloff=40.0, warmth=8.0),
+            VirtualLightSource(enabled=True, modifier="softbox", x=0.50, y=0.10, z=0.54, intensity=42.0, cone_angle=74.0, falloff=48.0, warmth=4.0),
+            VirtualLightSource(enabled=True, modifier="strip_rim", x=0.50, y=0.05, z=0.18, intensity=74.0, cone_angle=56.0, falloff=40.0, warmth=8.0),
         )
     if preset == "warm_sunset":
         return (
-            VirtualLightSource(enabled=True, x=0.86, y=0.24, z=0.50, intensity=72.0, cone_angle=70.0, falloff=38.0, warmth=58.0, color_hex="#FFB36B"),
-            VirtualLightSource(enabled=True, x=0.18, y=0.22, z=0.24, intensity=48.0, cone_angle=62.0, falloff=45.0, warmth=32.0, color_hex="#FFD29D"),
+            VirtualLightSource(enabled=True, modifier="softbox", x=0.86, y=0.24, z=0.50, intensity=72.0, cone_angle=70.0, falloff=38.0, warmth=58.0, color_hex="#FFB36B"),
+            VirtualLightSource(enabled=True, modifier="strip_rim", x=0.18, y=0.22, z=0.24, intensity=48.0, cone_angle=62.0, falloff=45.0, warmth=32.0, color_hex="#FFD29D"),
         )
     if preset == "soft_fill":
         return (
-            VirtualLightSource(enabled=True, x=0.50, y=0.38, z=1.10, intensity=52.0, cone_angle=96.0, falloff=20.0, warmth=6.0),
-            VirtualLightSource(enabled=False, x=0.82, y=0.26, z=0.30, intensity=20.0, cone_angle=65.0, falloff=50.0, warmth=0.0),
+            VirtualLightSource(enabled=True, modifier="ring_light", x=0.50, y=0.38, z=1.10, intensity=52.0, cone_angle=96.0, falloff=20.0, warmth=6.0),
+            VirtualLightSource(enabled=False, modifier="strip_rim", x=0.82, y=0.26, z=0.30, intensity=20.0, cone_angle=65.0, falloff=50.0, warmth=0.0),
         )
     # Default & studio_left
     return (
-        VirtualLightSource(enabled=True, x=0.18, y=0.28, z=0.62, intensity=65.0, cone_angle=68.0, falloff=42.0, warmth=4.0),
-        VirtualLightSource(enabled=True, x=0.84, y=0.34, z=0.26, intensity=24.0, cone_angle=58.0, falloff=52.0, warmth=-8.0),
+        VirtualLightSource(enabled=True, modifier="octabox", x=0.18, y=0.28, z=0.62, intensity=65.0, cone_angle=68.0, falloff=42.0, warmth=4.0),
+        VirtualLightSource(enabled=True, modifier="strip_rim", x=0.84, y=0.34, z=0.26, intensity=24.0, cone_angle=58.0, falloff=52.0, warmth=-8.0),
     )
 
 
 def _uses_dual_3d_lights(settings: RelightSettings) -> bool:
     return (
         settings.preset == "custom"
+        or settings.preset in PHYSICAL_STUDIO_PRESETS
         or settings.key_light is not None
         or settings.rim_light is not None
     )
@@ -180,9 +430,12 @@ def relight_is_active(settings: RelightSettings) -> bool:
         any_light_on = (key.enabled and key.intensity > 1e-3) or (rim.enabled and rim.intensity > 1e-3)
         if settings.strength > 1e-3 and any_light_on:
             return True
-        return settings.shadow_lift > 1e-3 or abs(settings.warmth) > 1e-3
+        return settings.shadow_lift > 1e-3 or abs(settings.warmth) > 1e-3 or settings.ambient_dim > 1e-3
     return (
-        settings.strength > 1e-3 or settings.shadow_lift > 1e-3 or abs(settings.warmth) > 1e-3
+        settings.strength > 1e-3
+        or settings.shadow_lift > 1e-3
+        or abs(settings.warmth) > 1e-3
+        or settings.ambient_dim > 1e-3
     )
 
 
@@ -226,6 +479,80 @@ def estimate_normals_from_depth(
     normals = np.stack([nx, ny, nz], axis=-1)
     norm_len = np.sqrt(np.sum(normals * normals, axis=-1, keepdims=True))
     return (normals / np.maximum(norm_len, 1e-5)).astype(np.float32)
+
+
+def fuse_normals_with_depth(
+    neural_normals: NormalMap,
+    depth_map: FloatMap,
+    *,
+    smooth_sigma: float = 4.0,
+    detail_weight: float = 0.26,
+) -> NormalMap:
+    """Enrich neural surface normals with mid-scale 3D geometric relief derived from Depth V2."""
+    depth_normals = estimate_normals_from_depth(depth_map, smooth_sigma=smooth_sigma)
+    macro_depth_normals = _low_freq_blur(depth_normals, max(4.0, smooth_sigma * 2.5))
+    relief = depth_normals - macro_depth_normals
+    w = float(np.clip(detail_weight, 0.0, 0.5))
+    fused = neural_normals.astype(np.float32) + relief * np.float32(w)
+    norm_len = np.sqrt(np.sum(fused * fused, axis=-1, keepdims=True))
+    return (fused / np.maximum(norm_len, 1e-5)).astype(np.float32)
+
+
+def _compute_depth_shadow_occlusion(
+    depth_map: FloatMap,
+    *,
+    lx_pos: float,
+    ly_pos: float,
+    lz_pos: float,
+    focus_xy: tuple[float, float],
+    penumbra_scale: float,
+    ref_min: float,
+) -> FloatMap:
+    """Compute soft screen-space depth ray-marched shadow occlusion in [0, 1].
+
+    Marches 6 short steps along the 2D direction toward the virtual light in proxy depth space
+    to capture realistic directional nose/cheek/subject-backdrop shadow separation without
+    disturbing high-frequency skin pores.
+    """
+    h, w = depth_map.shape
+    fx, fy = focus_xy
+    dir_x = lx_pos - fx
+    dir_y = ly_pos - fy
+    dir_len = math.hypot(dir_x, dir_y)
+    if dir_len < 0.03:
+        # Coaxial frontal light (e.g. direct on-axis flash): cast subtle radial drop shadow around edges
+        smooth_d = _low_freq_blur(depth_map, max(2.0, ref_min * 0.012 * max(0.35, penumbra_scale)))
+        rim_drop = np.clip((smooth_d - depth_map - 0.025) * 4.5, 0.0, 1.0).astype(np.float32)
+        return _low_freq_blur(rim_drop, max(1.8, ref_min * 0.008 * max(0.35, penumbra_scale)))
+
+    ux = dir_x / dir_len
+    uy = dir_y / dir_len
+    max_reach = max(4.0, min(float(min(h, w)) * 0.12, ref_min * 0.042))
+    elevation_atten = 1.0 / (0.35 + max(0.08, lz_pos) * 1.15)
+
+    depth_f = np.clip(depth_map, 0.0, 1.0).astype(np.float32)
+    yy_base = np.arange(h, dtype=np.int32)[:, None]
+    xx_base = np.arange(w, dtype=np.int32)[None, :]
+    occlusion = np.zeros((h, w), dtype=np.float32)
+
+    for step_idx in range(1, 7):
+        frac = step_idx / 6.0
+        dx_px = int(round(ux * max_reach * frac))
+        dy_px = int(round(uy * max_reach * frac))
+        if dx_px == 0 and dy_px == 0:
+            continue
+        sy = np.clip(yy_base + dy_px, 0, h - 1)
+        sx = np.clip(xx_base + dx_px, 0, w - 1)
+        occluder_d = depth_f[sy, sx]
+        # Require occluder to sit meaningfully closer to camera than current surface along ray slope
+        slope_bias = 0.018 + 0.048 * frac * max(0.15, lz_pos)
+        step_occ = np.clip((occluder_d - depth_f - slope_bias) * (4.2 * elevation_atten), 0.0, 1.0)
+        # Attenuate distant steps slightly for natural umbra-to-penumbra falloff
+        step_occ *= float(1.0 - 0.28 * frac)
+        np.maximum(occlusion, step_occ, out=occlusion)
+
+    penumbra_sigma = max(1.8, min(32.0, ref_min * 0.0085 * max(0.35, penumbra_scale)))
+    return np.clip(_low_freq_blur(occlusion, penumbra_sigma), 0.0, 1.0).astype(np.float32)
 
 
 def _fallback_portrait_normals(
@@ -322,13 +649,20 @@ def _evaluate_virtual_light(
     focus_xy: tuple[float, float],
     shadow_lift: float,
     master_strength: float,
-) -> tuple[FloatMap, FloatMap, tuple[float, float]]:
-    """Compute low-frequency EV delta, chroma weight map, and Lab chroma bias for one 3D light."""
+    depth_small: FloatMap | None = None,
+    shadow_contrast: float = 0.35,
+    ref_min: float = 512.0,
+) -> tuple[FloatMap, FloatMap, tuple[float, float], FloatMap]:
+    """Compute low-frequency EV delta, chroma weight, Lab gel bias, and SSS terminator map."""
     h, w = px.shape
     eff_intensity = float(np.clip(light.intensity / 100.0, 0.0, 1.0)) * master_strength
     if not light.enabled or eff_intensity <= 1e-4:
         zero = np.zeros((h, w), dtype=np.float32)
-        return zero, zero, (0.0, 0.0)
+        return zero, zero, (0.0, 0.0), zero
+
+    optics = _MODIFIER_OPTICS.get(light.modifier, _MODIFIER_OPTICS["softbox"])
+    softness_n = float(np.clip(light.softness / 100.0, 0.0, 1.0))
+    specular_n = float(np.clip(light.specular / 100.0, 0.0, 1.0))
 
     lx_pos = float(light.x)
     ly_pos = float(light.y)
@@ -343,7 +677,7 @@ def _evaluate_virtual_light(
     ly = ry * inv_len
     lz = rz * inv_len
 
-    # Spotlight beam axis directed from light toward portrait focus anchor
+    # Spotlight / modifier beam axis directed from light toward portrait focus anchor
     fx, fy = focus_xy
     ax = fx - lx_pos
     ay = fy - ly_pos
@@ -354,14 +688,18 @@ def _evaluate_virtual_light(
     beam_cos = (-lx) * ax + (-ly) * ay + (-lz) * az
     half_cone_rad = math.radians(float(np.clip(light.cone_angle, 15.0, 120.0)) * 0.5)
     cos_outer = math.cos(half_cone_rad)
-    cos_inner = math.cos(half_cone_rad * 0.48)
-    spot_cone = smoothstep(beam_cos, cos_outer - 0.14, max(cos_outer + 0.02, cos_inner + 0.04))
+    cos_inner = math.cos(half_cone_rad * (0.36 + 0.28 * softness_n))
+    spot_cone = smoothstep(beam_cos, cos_outer - (0.08 + 0.10 * softness_n), max(cos_outer + 0.02, cos_inner + 0.04))
 
-    d2 = (px - lx_pos) ** 2 + (py - ly_pos) ** 2
+    # Anisotropic area-light 2D envelope + 3D inverse-square depth falloff (closer subject pops under flash)
+    dx_a = (px - lx_pos) / optics.aspect_x
+    dy_a = (py - ly_pos) / optics.aspect_y
+    dz_rel = np.maximum(0.0, np.float32(0.14) - pz)  # deeper background has larger positive dz_rel
+    d3_sq = dx_a * dx_a + dy_a * dy_a + np.float32(optics.depth_falloff * 1.45) * (dz_rel * dz_rel)
     falloff_norm = float(np.clip(light.falloff / 100.0, 0.0, 1.0))
-    falloff_k = (falloff_norm ** 1.35) * 3.8
-    dist_atten = 1.0 / (1.0 + falloff_k * d2)
-    spatial_env = np.clip((0.26 + 0.74 * spot_cone) * dist_atten, 0.0, 1.0).astype(np.float32)
+    falloff_k = (falloff_norm ** 1.35) * 3.8 + optics.depth_falloff * 0.45
+    dist_atten = 1.0 / (1.0 + falloff_k * d3_sq)
+    spatial_env = np.clip((0.24 + 0.76 * spot_cone) * dist_atten, 0.0, 1.0).astype(np.float32)
 
     ndotl = (
         normals_lf[:, :, 0] * lx
@@ -369,26 +707,90 @@ def _evaluate_virtual_light(
         + normals_lf[:, :, 2] * lz
     ).astype(np.float32)
 
+    # Low-frequency Blinn-Phong microfacet specular catchlight sheen (view vector V = (0, 0, 1))
+    hx = lx
+    hy = ly
+    hz = lz + np.float32(1.0)
+    h_inv = 1.0 / np.sqrt(np.maximum(1e-5, hx * hx + hy * hy + hz * hz))
+    ndoth = np.clip(
+        normals_lf[:, :, 0] * (hx * h_inv)
+        + normals_lf[:, :, 1] * (hy * h_inv)
+        + normals_lf[:, :, 2] * (hz * h_inv),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+    eff_exp = max(4.0, optics.spec_exp * (1.28 - 0.56 * softness_n))
+    spec_lobe = np.power(ndoth, np.float32(eff_exp)) * np.float32(optics.spec_gain * specular_n)
+    spec_lobe *= spatial_env * np.clip(subj * 1.2, 0.25, 1.0)
+
+    # Optional screen-space depth shadow occlusion for key light when depth map is available
+    shadow_occ: FloatMap | None = None
+    if (
+        role == "key"
+        and depth_small is not None
+        and shadow_contrast > 1e-3
+        and optics.shadow_gain > 0.05
+    ):
+        penumbra = optics.shadow_penumbra * (0.45 + 0.85 * softness_n)
+        shadow_occ = _compute_depth_shadow_occlusion(
+            depth_small,
+            lx_pos=lx_pos,
+            ly_pos=ly_pos,
+            lz_pos=lz_pos,
+            focus_xy=focus_xy,
+            penumbra_scale=penumbra,
+            ref_min=ref_min,
+        )
+
+    eff_wrap = float(np.clip(optics.wrap * (0.65 + 0.70 * softness_n), 0.08, 0.92))
+    wrap_diff = np.clip((ndotl + eff_wrap) / (1.0 + eff_wrap), 0.0, 1.0)
+
+    # Warm subsurface scatter (SSS) along the diffuse terminator so shadowed skin stays lifelike
+    terminator = (
+        smoothstep(ndotl, -0.28, 0.14)
+        * (1.0 - smoothstep(ndotl, 0.14, 0.58))
+        * spatial_env
+        * subj
+        * np.float32(optics.sss_warmth * eff_intensity)
+    ).astype(np.float32)
+
     if role == "key":
-        wrap_diff = np.clip((ndotl + 0.44) / 1.44, 0.0, 1.0)
-        # Spatial alignment along lateral light offset strengthens directional falloff across frame
         dir_xy_norm = math.hypot(lx_pos - fx, ly_pos - fy)
         if dir_xy_norm > 0.04:
             ux = (lx_pos - fx) / dir_xy_norm
             uy = (ly_pos - fy) / dir_xy_norm
             side_align = np.clip(0.5 + 0.5 * ((px - fx) * ux + (py - fy) * uy) * 1.9, 0.0, 1.0)
         else:
-            side_align = np.full((h, w), 0.75, dtype=np.float32)
+            side_align = np.full((h, w), 0.78 if light.modifier == "ring_light" else 0.74, dtype=np.float32)
 
-        directional = (0.68 * wrap_diff + 0.32 * side_align) * (0.42 + 0.58 * spatial_env)
-        side_contrast = max(0.04, 0.24 * (1.0 - min(1.0, lz_pos / 1.35)))
-        key_lift = (directional - 0.35) * 0.86
+        if light.modifier == "ring_light":
+            # Coaxial annular fill lifts center face and minimizes nose/under-eye shadows
+            directional = (0.78 * wrap_diff + 0.22 * side_align) * (0.50 + 0.50 * spatial_env)
+        else:
+            directional = (0.68 * wrap_diff + 0.32 * side_align) * (0.40 + 0.60 * spatial_env)
+
+        if shadow_occ is not None:
+            occ_strength = float(
+                np.clip(shadow_contrast * optics.shadow_gain * (1.0 - 0.55 * shadow_lift), 0.0, 0.78)
+            )
+            directional = directional * (1.0 - shadow_occ * np.float32(occ_strength))
+
+        hardness_boost = 1.0 + (1.0 - softness_n) * 0.28
+        side_contrast = max(
+            0.03,
+            (0.24 * (1.0 - min(1.0, lz_pos / 1.35)) + (0.09 if light.modifier == "direct_flash" else 0.0))
+            * hardness_boost,
+        )
+        if light.modifier == "direct_flash":
+            key_lift = (directional - 0.27) * 0.96
+        else:
+            key_lift = (directional - 0.34) * 0.86
         shadow_sculpt = -(1.0 - directional) * side_contrast * (1.0 - 0.7 * shadow_lift)
-        ev_map = (key_lift + shadow_sculpt) * eff_intensity
+        ev_map = (key_lift + shadow_sculpt + spec_lobe * 0.55) * eff_intensity
         chroma_weight = np.clip(0.22 + 0.78 * directional, 0.0, 1.0) * eff_intensity
     else:
         # Rim / Fill light: low Z produces crisp silhouette rim light; high Z smoothly acts as soft fill
-        rim_factor = float(np.clip((1.05 - lz_pos) / 0.85, 0.14, 1.0))
+        rim_factor = float(np.clip((1.05 - lz_pos) / 0.85, 0.14, 1.0)) * optics.rim_boost
         fill_factor = float(np.clip((lz_pos - 0.28) / 0.92, 0.0, 1.0))
         xy_len = np.maximum(1e-4, np.hypot(lx, ly))
         rim_align = np.clip(
@@ -402,7 +804,7 @@ def _evaluate_virtual_light(
             rim_geo = fresnel
         rim_hit = rim_geo * rim_align * (0.36 + 0.64 * spatial_env)
         fill_hit = np.clip((ndotl + 0.52) / 1.52, 0.0, 1.0) * spatial_env * fill_factor * 0.44
-        ev_map = (rim_hit * 0.68 * rim_factor + fill_hit) * eff_intensity
+        ev_map = (rim_hit * 0.68 * rim_factor + fill_hit + spec_lobe * 0.35) * eff_intensity
         chroma_weight = np.clip(rim_hit * 1.15 * rim_factor + fill_hit * 1.05, 0.0, 1.0) * eff_intensity
 
     warmth_n = float(np.clip(light.warmth / 100.0, -1.0, 1.0))
@@ -410,7 +812,7 @@ def _evaluate_virtual_light(
     gel_a, gel_b = _hex_to_lab_chroma(light.color_hex)
     da = warmth_n * 3.8 + tint_n * 7.5 + gel_a * 0.36
     db = warmth_n * 12.5 + gel_b * 0.36
-    return ev_map.astype(np.float32), chroma_weight.astype(np.float32), (da, db)
+    return ev_map.astype(np.float32), chroma_weight.astype(np.float32), (da, db), terminator
 
 
 def apply_low_frequency_relight(
@@ -424,7 +826,7 @@ def apply_low_frequency_relight(
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
 ) -> NDArray[np.float32] | RGBImage:
-    """Apply non-destructive low-frequency studio relighting preserving 100% high-freq detail."""
+    """Apply non-destructive low-frequency studio/flash relighting preserving 100% high-freq detail."""
     if not relight_is_active(settings):
         return rgb
 
@@ -505,14 +907,14 @@ def apply_low_frequency_relight(
             else None
         )
 
-    # 1. Resolve strictly low-frequency 3D surface normals on the proxy grid
-    if normals_small is not None:
+    # 1. Resolve strictly low-frequency 3D surface normals on the proxy grid (with depth-normal fusion)
+    depth_smooth_sigma = max(1.5, s_ref_min * 0.008)
+    if normals_small is not None and depth_small is not None:
+        normals = fuse_normals_with_depth(normals_small, depth_small, smooth_sigma=depth_smooth_sigma)
+    elif normals_small is not None:
         normals = normals_small
     elif depth_small is not None:
-        normals = estimate_normals_from_depth(
-            depth_small,
-            smooth_sigma=max(1.5, s_ref_min * 0.008),
-        )
+        normals = estimate_normals_from_depth(depth_small, smooth_sigma=depth_smooth_sigma)
     else:
         normals = _fallback_portrait_normals(
             sh, sw, subj_small, s_face_boxes, full_size=(s_ref_w, s_ref_h), origin=s_origin,
@@ -542,6 +944,10 @@ def apply_low_frequency_relight(
     shadow_lift = float(np.clip(settings.shadow_lift / 100.0, 0.0, 1.0))
     preserve_bg = float(np.clip(settings.preserve_background / 100.0, 0.0, 1.0))
     user_warmth = float(np.clip(settings.warmth / 100.0, -1.0, 1.0))
+    ambient_dim = float(np.clip(settings.ambient_dim / 100.0, 0.0, 1.0))
+    if settings.preset == "direct_flash" and ambient_dim <= 1e-3:
+        ambient_dim = 0.48 * strength
+    shadow_contrast = float(np.clip(settings.shadow_contrast / 100.0, 0.0, 1.0))
 
     region_weight = (subj + (1.0 - subj) * (1.0 - preserve_bg)).astype(np.float32)
     region_weight = _low_freq_blur(region_weight, max(1.0, min(14.0 * grid_scale, s_ref_min * 0.005)))
@@ -560,7 +966,7 @@ def apply_low_frequency_relight(
     delta_b_small: FloatMap | None = None
 
     if dual_mode:
-        # 2A. Interactive 3D Dual Studio Lights (Key Light + Rim/Fill Light)
+        # 2A. Interactive 3D Physical Studio / Flash Dual Lights (Key Light + Rim/Fill Light)
         default_key, default_rim = preset_virtual_lights(settings.preset)
         key_cfg = settings.key_light if settings.key_light is not None else default_key
         rim_cfg = settings.rim_light if settings.rim_light is not None else default_rim
@@ -581,7 +987,7 @@ def apply_low_frequency_relight(
             focus_x = float(np.clip(np.mean(fx_list), 0.12, 0.88))
             focus_y = float(np.clip(np.mean(fy_list), 0.12, 0.88))
 
-        key_ev, key_w, (key_da, key_db) = _evaluate_virtual_light(
+        key_ev, key_w, (key_da, key_db), key_sss = _evaluate_virtual_light(
             key_cfg,
             "key",
             px=px,
@@ -594,8 +1000,11 @@ def apply_low_frequency_relight(
             focus_xy=(focus_x, focus_y),
             shadow_lift=shadow_lift,
             master_strength=strength,
+            depth_small=depth_small,
+            shadow_contrast=shadow_contrast,
+            ref_min=s_ref_min,
         )
-        rim_ev, rim_w, (rim_da, rim_db) = _evaluate_virtual_light(
+        rim_ev, rim_w, (rim_da, rim_db), rim_sss = _evaluate_virtual_light(
             rim_cfg,
             "rim",
             px=px,
@@ -608,13 +1017,29 @@ def apply_low_frequency_relight(
             focus_xy=(focus_x, focus_y),
             shadow_lift=shadow_lift,
             master_strength=strength,
+            depth_small=depth_small,
+            shadow_contrast=shadow_contrast,
+            ref_min=s_ref_min,
         )
 
         fill_delta = (0.48 * shadow_lift) * shadow_zone
         raw_delta_ev = (key_ev + rim_ev + fill_delta) * highlight_guard * region_weight
 
-        raw_da = key_w * np.float32(key_da) + rim_w * np.float32(rim_da)
-        raw_db = key_w * np.float32(key_db) + rim_w * np.float32(rim_db)
+        if ambient_dim > 1e-3:
+            # Flash-drag ambient suppression darkens distant background & unlit shadows naturally
+            lit_coverage = np.clip(key_w + rim_w * 0.65, 0.0, 1.0)
+            depth_far = (
+                (1.0 - np.clip(depth_small, 0.0, 1.0))
+                if depth_small is not None
+                else np.float32(1.0)
+            )
+            bg_drag = (1.0 - subj) * (0.65 + 0.35 * depth_far)
+            unlit_drag = subj * (1.0 - lit_coverage) * 0.28
+            raw_delta_ev = raw_delta_ev - np.float32(0.78 * ambient_dim) * (bg_drag + unlit_drag)
+
+        sss_total = np.clip(key_sss + rim_sss * 0.5, 0.0, 1.0)
+        raw_da = key_w * np.float32(key_da) + rim_w * np.float32(rim_da) + sss_total * np.float32(1.4)
+        raw_db = key_w * np.float32(key_db) + rim_w * np.float32(rim_db) + sss_total * np.float32(2.2)
         if abs(user_warmth) > 1e-3:
             total_lw = np.clip(0.35 + 0.65 * np.maximum(key_w, rim_w), 0.0, 1.0)
             raw_da = raw_da + total_lw * np.float32(user_warmth * 0.72 * 3.8)
@@ -672,6 +1097,8 @@ def apply_low_frequency_relight(
 
         raw_delta_ev = (key_delta + shadow_sculpt + rim_delta) * strength + fill_delta
         raw_delta_ev *= highlight_guard * region_weight
+        if ambient_dim > 1e-3:
+            raw_delta_ev = raw_delta_ev - np.float32(0.55 * ambient_dim) * (1.0 - subj)
 
         effective_warmth = float(np.clip(rig.warmth_bias * strength + user_warmth * 0.72, -1.0, 1.0))
         if abs(effective_warmth) > 1e-3:
@@ -690,10 +1117,10 @@ def apply_low_frequency_relight(
         raw_delta_ev.astype(np.float32),
         max(2.0, min(48.0 * grid_scale, s_ref_min * 0.020)),
     )
-    if preserve_bg > 0.05 and subj_small is not None:
+    if preserve_bg > 0.05 and subj_small is not None and ambient_dim <= 1e-3:
         smooth_ev_small = smooth_ev_small * region_weight
 
-    gain_map_small = np.power(2.0, np.clip(smooth_ev_small * 1.25, -0.85, 0.88)).astype(np.float32)
+    gain_map_small = np.power(2.0, np.clip(smooth_ev_small * 1.25, -0.95, 0.92)).astype(np.float32)
     has_chroma_shift = delta_a_small is not None and delta_b_small is not None
 
     # 4 & 5. Apply low-frequency gain & dual color gels in bounded horizontal strips to keep peak RAM tiny.

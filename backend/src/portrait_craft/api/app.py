@@ -42,6 +42,10 @@ from portrait_craft.ai_runtime.manager import (
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.api.personal_models import register_personal_model_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
+from portrait_craft.compute.cloud_provider import (
+    CloudEndpointValidationError,
+    CloudProviderKind,
+)
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
 from portrait_craft.core.color import SRGB_ICC, detect_image_format
 from portrait_craft.core.community import (
@@ -257,6 +261,26 @@ class UnloadModelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_id: str | None = Field(default=None, min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+
+class CloudComputeConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    provider_kind: CloudProviderKind | None = None
+    base_url: str | None = Field(default=None, max_length=1024)
+    token: str | None = Field(default=None, max_length=2048)
+    clear_token: bool = False
+    timeout_seconds: float | None = Field(default=None, ge=5.0, le=600.0)
+    fallback_to_local: bool | None = None
+
+
+class CloudComputeTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str | None = Field(default=None, max_length=1024)
+    token: str | None = Field(default=None, max_length=2048)
+    timeout_seconds: float = Field(default=15.0, ge=3.0, le=60.0)
 
 
 class PrecomputeRequest(BaseModel):
@@ -799,6 +823,60 @@ def create_app(
             "unloaded": unloaded,
             "pool": mgr.pool.status().model_dump(mode="json"),
         }
+
+    def _require_local_cloud_admin(request: Request) -> None:
+        if not is_local_personal_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="云算力节点配置与连通性探测仅限本机桌面端操作。",
+            )
+
+    @api.get("/system/cloud-compute")
+    @api.get("/api/system/cloud-compute")
+    async def get_cloud_compute_config(request: Request, response: Response) -> dict[str, Any]:
+        _require_local_cloud_admin(request)
+        response.headers["Cache-Control"] = "no-store"
+        return deps.cloud_compute.public_status()
+
+    @api.put("/system/cloud-compute")
+    @api.put("/api/system/cloud-compute")
+    async def update_cloud_compute_config(
+        payload: CloudComputeConfigRequest,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        _require_local_cloud_admin(request)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return deps.cloud_compute.configure(
+                enabled=payload.enabled,
+                provider_kind=payload.provider_kind,
+                base_url=payload.base_url,
+                token=payload.token,
+                clear_token=payload.clear_token,
+                timeout_seconds=payload.timeout_seconds,
+                fallback_to_local=payload.fallback_to_local,
+            )
+        except CloudEndpointValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.post("/system/cloud-compute/test")
+    @api.post("/api/system/cloud-compute/test")
+    async def test_cloud_compute_connection(
+        payload: CloudComputeTestRequest | None,
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        _require_local_cloud_admin(request)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await deps.cloud_compute.test_connection(
+                base_url=payload.base_url if payload else None,
+                token=payload.token if payload else None,
+                timeout_seconds=payload.timeout_seconds if payload else 15.0,
+            )
+        except CloudEndpointValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @api.get("/system/update-check", response_model=UpdateCheckResult)
     @api.get("/api/system/update-check", response_model=UpdateCheckResult)

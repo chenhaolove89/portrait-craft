@@ -9,10 +9,13 @@ import {
   downloadAIModel,
   fetchAccelerationStatus,
   fetchAIModels,
+  fetchCloudComputeConfig,
   installRecommendedPack,
   precomputeEditMaps,
+  testCloudComputeConnection,
   unloadVramModels,
   updateAccelerationConfig,
+  updateCloudComputeConfig,
   verifyAIModel,
 } from "../services/client";
 import { normalizeRecipe } from "../services/recipes";
@@ -256,6 +259,8 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("显存调度模式");
     expect(html).toContain("严格串行");
     expect(html).toContain("全部模型（默认）");
+    expect(html).toContain("可选：自带云算力");
+    expect(html).toContain("默认关闭（纯本地）");
     expect(html).toContain("T0");
     expect(html).toContain("T1");
     expect(html).toContain("T2");
@@ -492,6 +497,15 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     );
 
     expect(html).toContain("3D 立体补光（保留原生肤质）");
+    expect(html).toContain("机顶直闪");
+    expect(html).toContain("方形柔光箱");
+    expect(html).toContain("八角美妆光");
+    expect(html).toContain("双侧轮廓光");
+    expect(html).toContain("环形无影光");
+    expect(html).toContain("环境压暗（闪光压背景）");
+    expect(html).toContain("深度微阴影反差");
+    expect(html).toContain("光线柔硬度");
+    expect(html).toContain("肌肤高光光泽");
     expect(html).toContain("左侧棚拍");
     expect(html).toContain("暖金夕阳");
     expect(html).toContain("背景隔离保护");
@@ -500,5 +514,32 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("模糊人脸清晰化");
     expect(html).toContain("原貌保真度");
     expect(html).toContain("CodeFormer 就绪");
+  });
+
+  it("calls optional BYO cloud GPU endpoints cleanly", async () => {
+    const calls: Array<{ url: string; method: string; body: BodyInit | null | undefined }> = [];
+    globalThis.fetch = vi.fn(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      calls.push({ url, method, body: init?.body });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    await fetchCloudComputeConfig();
+    await updateCloudComputeConfig({
+      enabled: true,
+      provider_kind: "gcp_cloud_run",
+      base_url: "https://portrait-craft-gpu.a.run.app",
+    });
+    await testCloudComputeConnection({ base_url: "https://portrait-craft-gpu.a.run.app" });
+
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "GET /api/system/cloud-compute",
+      "PUT /api/system/cloud-compute",
+      "POST /api/system/cloud-compute/test",
+    ]);
   });
 });

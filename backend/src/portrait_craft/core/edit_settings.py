@@ -408,6 +408,15 @@ class LutSettings(BaseModel):
     strength: Unit = 1
 
 
+LightModifier = Literal[
+    "softbox",
+    "octabox",
+    "direct_flash",
+    "strip_rim",
+    "ring_light",
+    "point",
+]
+
 RelightPreset = Literal[
     "none",
     "studio_left",
@@ -415,23 +424,31 @@ RelightPreset = Literal[
     "top_rim",
     "warm_sunset",
     "soft_fill",
+    "direct_flash",
+    "softbox_key",
+    "octabox_beauty",
+    "rim_contour",
+    "ring_fill",
     "custom",
 ]
 RestoreMode = Literal["off", "denoise", "deblur"]
 
 
 class VirtualLightSource(BaseModel):
-    """Interactive 3D studio light source (Key Light or Rim/Fill Light)."""
+    """Interactive 3D studio / flash light source (Key Light or Rim/Fill Light)."""
 
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
+    modifier: LightModifier = "softbox"
     x: Annotated[float, Field(ge=-0.25, le=1.25, allow_inf_nan=False)] = 0.22
     y: Annotated[float, Field(ge=-0.25, le=1.25, allow_inf_nan=False)] = 0.28
     z: Annotated[float, Field(ge=0.05, le=1.5, allow_inf_nan=False)] = 0.62
     intensity: PercentUnit = 55.0
     cone_angle: Annotated[float, Field(ge=15.0, le=120.0, allow_inf_nan=False)] = 65.0
     falloff: PercentUnit = 45.0
+    softness: PercentUnit = 55.0
+    specular: PercentUnit = 28.0
     warmth: PercentSigned = 0.0
     tint: PercentSigned = 0.0
     color_hex: str | None = Field(default=None, pattern=r"^#[0-9A-Fa-f]{6}$")
@@ -445,6 +462,8 @@ class RelightSettings(BaseModel):
     warmth: PercentSigned = 0.0
     shadow_lift: PercentUnit = 0.0
     preserve_background: PercentUnit = 85.0
+    ambient_dim: PercentUnit = 0.0
+    shadow_contrast: PercentUnit = 35.0
     key_light: VirtualLightSource | None = None
     rim_light: VirtualLightSource | None = None
 
