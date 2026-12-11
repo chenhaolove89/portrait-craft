@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Monitor, Pause, Play, QrCode, Smartphone, Volume2, VolumeX } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from "react";
+import { Monitor, QrCode, Smartphone } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { PROMO_FILMS } from "../data/showcase";
 import type { GitHubSyncState } from "../hooks/useGitHubSync";
@@ -20,6 +20,14 @@ function playSafe(video: HTMLVideoElement | null) {
   }
 }
 
+function handleButtonSpotlight(e: PointerEvent<HTMLElement>) {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const x = ((e.clientX - rect.left) / rect.width) * 100;
+  const y = ((e.clientY - rect.top) / rect.height) * 100;
+  e.currentTarget.style.setProperty("--spot-x", `${x.toFixed(1)}%`);
+  e.currentTarget.style.setProperty("--spot-y", `${y.toFixed(1)}%`);
+}
+
 export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
   const t = COPY[lang];
   const isEn = lang === "en";
@@ -34,8 +42,6 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
   const [slotFilms, setSlotFilms] = useState<[number, number]>([0, 1 % TOTAL_FILMS]);
   const [preloadNext, setPreloadNext] = useState(false);
 
-  const [muted, setMuted] = useState(true);
-  const [playing, setPlaying] = useState(false);
   const [visible, setVisible] = useState(true);
   const [canAutoplay, setCanAutoplay] = useState(true);
   const [playbackMode, setPlaybackMode] = useState<"auto" | "play" | "pause">("auto");
@@ -74,7 +80,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
 
   const shouldPlay = visible && (playbackMode === "play" || (playbackMode === "auto" && canAutoplay));
 
-  // Sync play/pause and mute on the active slot
+  // Sync play/pause on the active slot
   useEffect(() => {
     const activeVideo = videoRefs.current[activeSlot];
     const inactiveVideo = videoRefs.current[activeSlot === 0 ? 1 : 0];
@@ -82,20 +88,13 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
       inactiveVideo.pause();
     }
     if (!activeVideo) return;
-    activeVideo.muted = muted;
+    activeVideo.muted = true;
     if (!shouldPlay) {
       activeVideo.pause();
     } else if (activeVideo.paused) {
       playSafe(activeVideo);
     }
-  }, [activeSlot, slotFilms, shouldPlay, muted]);
-
-  // Keep muted property synchronized across both slots
-  useEffect(() => {
-    videoRefs.current.forEach((v) => {
-      if (v) v.muted = muted;
-    });
-  }, [muted]);
+  }, [activeSlot, slotFilms, shouldPlay]);
 
   useEffect(() => {
     return () => {
@@ -110,7 +109,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
 
     const nextVideo = videoRefs.current[nextSlot];
     if (nextVideo) {
-      nextVideo.muted = muted;
+      nextVideo.muted = true;
       try {
         nextVideo.currentTime = 0;
       } catch {
@@ -133,7 +132,7 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
         return updated;
       });
     }, 460);
-  }, [activeSlot, muted, slotFilms]);
+  }, [activeSlot, slotFilms]);
 
   const togglePlay = () => {
     const activeVideo = videoRefs.current[activeSlot];
@@ -145,10 +144,6 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
       setPlaybackMode("pause");
       activeVideo.pause();
     }
-  };
-
-  const toggleMute = () => {
-    setMuted((prev) => !prev);
   };
 
   const handleTimeUpdate = (slot: 0 | 1, video: HTMLVideoElement) => {
@@ -166,6 +161,8 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
       aria-label={isEn ? activeFilm.titleEn : activeFilm.titleZh}
     >
       <div className="container">
+        <h1 className="visually-hidden">{t.heroTitle}</h1>
+
         <div className="hero-stage-wrap">
           <div ref={stageRef} className="cinema-frame">
             {([0, 1] as const).map((slot) => {
@@ -183,18 +180,14 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                   className={`cinema-video${isActive ? " is-active" : ""}`}
                   src={shouldAttachSrc ? film.src : undefined}
                   poster={film.poster}
-                  muted={muted}
+                  muted
                   playsInline
                   preload={isActive ? "auto" : preloadNext ? "auto" : "none"}
                   aria-hidden={!isActive}
                   onPlaying={() => {
-                    if (isActive) {
-                      setPlaying(true);
-                      if (!preloadNext) setPreloadNext(true);
+                    if (isActive && !preloadNext) {
+                      setPreloadNext(true);
                     }
-                  }}
-                  onPause={() => {
-                    if (isActive) setPlaying(false);
                   }}
                   onTimeUpdate={(e) => handleTimeUpdate(slot, e.currentTarget)}
                   onEnded={() => {
@@ -202,7 +195,6 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                   }}
                   onError={() => {
                     if (isActive) {
-                      setPlaying(false);
                       advanceToNext();
                     }
                   }}
@@ -211,52 +203,22 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
               );
             })}
 
-            <div className="cinema-controls">
-              <button
-                type="button"
-                className="cinema-ctrl-btn"
-                onClick={togglePlay}
-                aria-label={playing ? t.videoPause : t.videoPlay}
-              >
-                {playing ? (
-                  <Pause size={14} aria-hidden="true" />
-                ) : (
-                  <Play size={14} fill="currentColor" aria-hidden="true" />
-                )}
-                <span>{playing ? t.videoPause : t.videoPlay}</span>
-              </button>
-
-              <button
-                type="button"
-                className={`cinema-ctrl-btn${!muted ? " is-active" : ""}`}
-                onClick={toggleMute}
-                aria-label={muted ? t.videoUnmute : t.videoMute}
-              >
-                {muted ? <VolumeX size={14} aria-hidden="true" /> : <Volume2 size={14} aria-hidden="true" />}
-                <span>{muted ? t.videoUnmute : t.videoMute}</span>
-              </button>
-            </div>
-
             <div className="cinema-progress-track" aria-hidden="true">
               <div ref={progressBarRef} className="cinema-progress-fill" />
             </div>
           </div>
 
           <div className="cinema-bar">
-            <div className="cinema-copy">
-              <h1 className="hero-title">{t.heroTitle}</h1>
-              <p className="hero-subtitle">{t.heroSubtitle}</p>
-            </div>
-
             <div className="cinema-actions">
               <a
                 href={gh.msiUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="btn btn--primary"
+                className="btn btn--primary btn--hero"
+                onPointerMove={handleButtonSpotlight}
                 aria-label={isEn ? "Download Windows installer" : "下载 Windows 桌面安装包"}
               >
-                <Monitor size={15} aria-hidden="true" />
+                <Monitor size={16} strokeWidth={2.1} aria-hidden="true" />
                 <span>{t.btnWindows}</span>
               </a>
 
@@ -264,21 +226,23 @@ export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
                 href={gh.apkUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="btn btn--surface"
+                className="btn btn--surface btn--hero"
+                onPointerMove={handleButtonSpotlight}
                 aria-label={isEn ? "Download Android APK" : "下载 Android APK"}
               >
-                <Smartphone size={15} aria-hidden="true" />
+                <Smartphone size={16} strokeWidth={1.9} aria-hidden="true" />
                 <span>{t.btnAndroid}</span>
               </a>
 
               <button
                 type="button"
-                className="btn btn--icon"
+                className="btn btn--icon btn--hero-icon"
+                onPointerMove={handleButtonSpotlight}
                 onClick={onOpenQr}
                 aria-label={t.btnQrAria}
                 title={t.btnQrAria}
               >
-                <QrCode size={16} aria-hidden="true" />
+                <QrCode size={17} strokeWidth={1.9} aria-hidden="true" />
               </button>
             </div>
           </div>

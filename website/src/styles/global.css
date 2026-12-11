@@ -6,26 +6,35 @@
 :root {
   color-scheme: dark;
 
-  --bg-canvas: #060709;
-  --bg-elevated: #0d0f13;
-  --bg-surface: #13161c;
-  --bg-surface-hover: #1a1e26;
+  --in-oklab: ;
+
+  --bg-canvas: #08080a;
+  --bg-elevated: #111114;
+  --bg-surface: #18181d;
+  --bg-surface-hover: #222229;
 
   --line-hairline: rgba(255, 255, 255, 0.085);
-  --line-strong: rgba(255, 255, 255, 0.17);
+  --line-strong: rgba(255, 255, 255, 0.19);
+  --line-top-sheen: rgba(255, 255, 255, 0.14);
 
-  --chrome-bg: rgba(6, 7, 9, 0.78);
-  --chrome-bg-scrolled: rgba(6, 7, 9, 0.92);
+  --chrome-bg: rgba(8, 8, 10, 0.76);
+  --chrome-bg-scrolled: rgba(8, 8, 10, 0.92);
 
   --ink-primary: #f5f4f0;
-  --ink-secondary: #a1a6b0;
-  --ink-muted: #828894;
+  --ink-secondary: #a8a6a1;
+  --ink-muted: #7f7e79;
 
-  --accent: #d8bc93;
-  --accent-hover: #e8d2ae;
-  --accent-dim: rgba(216, 188, 147, 0.12);
-  --accent-border: rgba(216, 188, 147, 0.4);
-  --accent-ink: #0f0d0a;
+  --btn-primary-top: #faf8f4;
+  --btn-primary-bottom: #e7e3d9;
+  --btn-primary-hover-top: #ffffff;
+  --btn-primary-hover-bottom: #f2eee6;
+  --btn-primary-ink: #0b0b0e;
+
+  --accent: #e4b468;
+  --accent-hover: #f2cb8a;
+  --accent-dim: rgba(228, 180, 104, 0.12);
+  --accent-border: rgba(228, 180, 104, 0.44);
+  --accent-ink: #120e07;
 
   --status-ok: #72c89f;
   --status-err: #ec928e;
@@ -34,14 +43,22 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
   --container-max: 1080px;
-  --radius-stage: 12px;
+  --radius-stage: 14px;
   --radius-dialog: 14px;
+  --radius-btn: 10px;
+  --radius-btn-sm: 8px;
   --radius-md: 8px;
   --radius-pill: 999px;
 
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
-  --t-fast: 160ms var(--ease-expo);
+  --t-fast: 170ms var(--ease-expo);
   --t-med: 320ms var(--ease-expo);
+}
+
+@supports (background: linear-gradient(in oklab, white, black)) {
+  :root {
+    --in-oklab: in oklab;
+  }
 }
 
 *,
@@ -55,7 +72,7 @@
 html {
   background-color: var(--bg-canvas);
   scroll-behavior: smooth;
-  -webkit-tap-highlight-color: rgba(216, 188, 147, 0.16);
+  -webkit-tap-highlight-color: rgba(228, 180, 104, 0.16);
 }
 
 @media (pointer: fine) {
@@ -82,7 +99,7 @@ body {
 }
 
 ::selection {
-  background: rgba(216, 188, 147, 0.28);
+  background: rgba(228, 180, 104, 0.28);
   color: var(--ink-primary);
 }
 
@@ -108,7 +125,7 @@ select {
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(216, 188, 147, 0.38);
+  background: rgba(228, 180, 104, 0.42);
 }
 
 img {
@@ -178,54 +195,153 @@ button {
 }
 
 /* ==========================================================================
-   Buttons
+   Buttons — Precision Darkroom Hardware Controls
    ========================================================================== */
 .btn {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 8px;
   min-height: 40px;
   padding: 0 18px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-btn);
   font-size: 13.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   white-space: nowrap;
   transition:
     background-color var(--t-fast),
     border-color var(--t-fast),
     color var(--t-fast),
+    box-shadow var(--t-fast),
     transform var(--t-fast);
 }
 
+.btn > * {
+  position: relative;
+  z-index: 1;
+}
+
+.btn--hero {
+  min-height: 44px;
+  padding: 0 22px;
+  font-size: 14px;
+  gap: 9px;
+}
+
 .btn--sm {
-  min-height: 34px;
+  min-height: 36px;
   padding: 0 14px;
+  border-radius: var(--radius-btn-sm);
   font-size: 12.5px;
+  gap: 6px;
 }
 
 .btn--primary {
-  background-color: var(--accent);
-  color: var(--accent-ink);
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    var(--btn-primary-top) 0%,
+    var(--btn-primary-bottom) 100%
+  );
+  color: var(--btn-primary-ink);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 8px 22px -6px rgba(0, 0, 0, 0.65),
+    0 2px 6px rgba(0, 0, 0, 0.4);
+}
+
+.btn--primary::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: radial-gradient(
+    110px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    rgba(228, 180, 104, 0.28),
+    transparent 70%
+  );
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-med);
 }
 
 .btn--primary:hover {
-  background-color: var(--accent-hover);
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    var(--btn-primary-hover-top) 0%,
+    var(--btn-primary-hover-bottom) 100%
+  );
+  border-color: rgba(255, 255, 255, 0.96);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    0 12px 26px -6px rgba(0, 0, 0, 0.75),
+    0 3px 8px rgba(0, 0, 0, 0.45);
+}
+
+.btn--primary:hover::before {
+  opacity: 1;
 }
 
 .btn--primary:active {
-  transform: translateY(1px);
+  transform: translateY(0.5px) scale(0.99);
+  box-shadow:
+    inset 0 1px 1px rgba(0, 0, 0, 0.12),
+    0 3px 10px -3px rgba(0, 0, 0, 0.55);
 }
 
 .btn--surface {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--line-hairline);
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgba(32, 32, 39, 0.92) 0%,
+    rgba(22, 22, 27, 0.96) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.13);
   color: var(--ink-primary);
+  box-shadow:
+    inset 0 1px 0 var(--line-top-sheen),
+    0 6px 18px -6px rgba(0, 0, 0, 0.55);
+}
+
+.btn--surface::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: radial-gradient(
+    120px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    rgba(228, 180, 104, 0.18),
+    transparent 72%
+  );
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-med);
 }
 
 .btn--surface:hover {
-  background-color: var(--bg-surface-hover);
-  border-color: var(--line-strong);
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgba(40, 40, 48, 0.96) 0%,
+    rgba(28, 28, 34, 0.98) 100%
+  );
+  border-color: var(--accent-border);
+  color: #ffffff;
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 10px 22px -6px rgba(0, 0, 0, 0.68);
+}
+
+.btn--surface:hover::before {
+  opacity: 1;
+}
+
+.btn--surface:active {
+  transform: translateY(0.5px) scale(0.99);
 }
 
 .btn--ghost {
@@ -237,23 +353,83 @@ button {
 .btn--ghost:hover {
   color: var(--ink-primary);
   border-color: var(--line-strong);
-  background-color: rgba(255, 255, 255, 0.04);
+  background-color: rgba(255, 255, 255, 0.045);
 }
 
 .btn--icon {
   width: 40px;
   height: 40px;
   padding: 0;
-  border-radius: var(--radius-pill);
-  background-color: var(--bg-surface);
-  border: 1px solid var(--line-hairline);
+  border-radius: var(--radius-btn);
+  background: linear-gradient(
+    180deg var(--in-oklab),
+    rgba(32, 32, 39, 0.92) 0%,
+    rgba(22, 22, 27, 0.96) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.13);
   color: var(--ink-secondary);
+  box-shadow:
+    inset 0 1px 0 var(--line-top-sheen),
+    0 6px 18px -6px rgba(0, 0, 0, 0.55);
+}
+
+.btn--hero-icon {
+  width: 44px;
+  height: 44px;
+}
+
+.btn--icon::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background: radial-gradient(
+    70px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    rgba(228, 180, 104, 0.22),
+    transparent 74%
+  );
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--t-med);
 }
 
 .btn--icon:hover {
   color: var(--accent-hover);
   border-color: var(--accent-border);
-  background-color: var(--accent-dim);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 10px 22px -6px rgba(0, 0, 0, 0.68);
+}
+
+.btn--icon:hover::before {
+  opacity: 1;
+}
+
+.btn--icon:active {
+  transform: translateY(0.5px) scale(0.99);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .btn::before {
+    transition: none;
+  }
+
+  .btn:hover,
+  .btn:active {
+    transform: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .btn,
+  .btn--primary,
+  .btn--surface,
+  .btn--icon {
+    border: 1px solid ButtonText;
+    box-shadow: none;
+  }
 }
 
 /* ==========================================================================
@@ -265,15 +441,18 @@ button {
   left: 0;
   right: 0;
   z-index: 100;
-  background-color: var(--chrome-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background-color: transparent;
   border-bottom: 1px solid transparent;
-  transition: background-color var(--t-med), border-color var(--t-med);
+  transition:
+    background-color var(--t-med),
+    border-color var(--t-med),
+    backdrop-filter var(--t-med);
 }
 
 .site-header.is-scrolled {
   background-color: var(--chrome-bg-scrolled);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border-bottom-color: var(--line-hairline);
 }
 
@@ -359,29 +538,36 @@ button {
 }
 
 /* ==========================================================================
-   Part 1 — Auto-Cycling Hero Cinema Stage
+   Part 1 — Auto-Cycling Widescreen Hero Cinema Stage (2.35:1 Scope)
    ========================================================================== */
 .hero-cinema {
-  padding: 72px 0 48px;
+  position: relative;
+  padding: 76px 0 56px;
   min-height: 100svh;
   display: flex;
   align-items: center;
+  background: radial-gradient(
+    ellipse 78% 52% at 50% 42%,
+    rgba(228, 180, 104, 0.055) 0%,
+    rgba(255, 255, 255, 0.015) 42%,
+    transparent 74%
+  );
 }
 
 .hero-stage-wrap {
   width: 100%;
-  max-width: min(100%, max(640px, calc((100svh - 176px) * 16 / 9)));
+  max-width: min(100%, max(740px, calc((100svh - 210px) * 2.35)));
   margin-inline: auto;
 }
 
 .cinema-frame {
   position: relative;
   width: 100%;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 2.35 / 1;
   border-radius: var(--radius-stage);
   overflow: hidden;
-  background-color: #030406;
-  border: 1px solid var(--line-hairline);
+  background-color: #040406;
+  border: 1px solid rgba(255, 255, 255, 0.1);
 }
 
 .cinema-video {
@@ -390,6 +576,7 @@ button {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: 50% 0%;
   opacity: 0;
   z-index: 1;
   pointer-events: none;
@@ -401,51 +588,6 @@ button {
   z-index: 2;
   pointer-events: auto;
   cursor: pointer;
-}
-
-.cinema-controls {
-  position: absolute;
-  right: 14px;
-  bottom: 16px;
-  z-index: 4;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  opacity: 0.72;
-  transition: opacity var(--t-fast);
-}
-
-.cinema-frame:hover .cinema-controls,
-.cinema-frame:focus-within .cinema-controls {
-  opacity: 1;
-}
-
-.cinema-ctrl-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 11px;
-  border-radius: var(--radius-pill);
-  font-size: 11.5px;
-  font-weight: 600;
-  color: rgba(245, 244, 240, 0.9);
-  background-color: rgba(6, 7, 9, 0.68);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast);
-}
-
-.cinema-ctrl-btn:hover {
-  color: var(--ink-primary);
-  background-color: rgba(14, 16, 22, 0.88);
-  border-color: rgba(255, 255, 255, 0.28);
-}
-
-.cinema-ctrl-btn.is-active {
-  color: var(--accent-hover);
-  border-color: var(--accent-border);
 }
 
 .cinema-progress-track {
@@ -462,47 +604,29 @@ button {
 .cinema-progress-fill {
   width: 100%;
   height: 100%;
-  background-color: var(--accent);
+  background: linear-gradient(
+    90deg var(--in-oklab),
+    var(--accent) 0%,
+    var(--accent-hover) 100%
+  );
   transform-origin: left center;
   transform: scaleX(var(--film-progress, 0));
   transition: transform 220ms linear;
 }
 
 .cinema-bar {
-  margin-top: 22px;
+  margin-top: 28px;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 18px 28px;
-}
-
-.cinema-copy {
-  min-width: 0;
-}
-
-.hero-title {
-  font-size: clamp(22px, 2.3vw, 28px);
-  font-weight: 600;
-  line-height: 1.22;
-  letter-spacing: -0.025em;
-  color: var(--ink-primary);
-  text-wrap: balance;
-}
-
-.hero-subtitle {
-  margin-top: 5px;
-  font-size: 13.5px;
-  color: var(--ink-secondary);
-  line-height: 1.5;
+  justify-content: center;
 }
 
 .cinema-actions {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  justify-content: center;
+  gap: 10px;
 }
 
 /* ==========================================================================
@@ -1259,27 +1383,6 @@ button {
 
   .nav-sep {
     display: none;
-  }
-
-  .cinema-controls {
-    right: 10px;
-    bottom: 12px;
-  }
-
-  .cinema-ctrl-btn span {
-    display: none;
-  }
-
-  .cinema-ctrl-btn {
-    width: 32px;
-    height: 32px;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .hero-subtitle {
-    font-size: 13px;
-    line-height: 1.55;
   }
 
   .download-aux-links {
