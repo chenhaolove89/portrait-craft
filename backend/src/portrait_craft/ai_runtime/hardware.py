@@ -1,4 +1,4 @@
-"""Cross-platform GPU/RAM/ORT hardware profiling and T0-T3 tier auto-routing."""
+"""Cross-platform GPU/RAM/ORT hardware profiling and T0-T6 local/cloud tier auto-routing."""
 
 from __future__ import annotations
 
@@ -12,8 +12,27 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-HardwareTier = Literal["lite", "standard", "pro", "ultra"]
-TierMode = Literal["auto", "lite", "standard", "pro", "ultra"]
+HardwareTier = Literal[
+    "lite",
+    "standard",
+    "pro",
+    "pro_max",
+    "ultra",
+    "cloud_studio",
+    "cloud_flagship",
+]
+TierMode = Literal[
+    "auto",
+    "lite",
+    "standard",
+    "pro",
+    "pro_max",
+    "ultra",
+    "cloud_studio",
+    "cloud_flagship",
+]
+TierCode = Literal["T0", "T1", "T2", "T3", "T4", "T5", "T6"]
+UltraMemoryClass = Literal["16gb", "24gb_plus"]
 CapabilitySlot = Literal[
     "matte",
     "face_parsing",
@@ -41,12 +60,17 @@ ALL_CAPABILITY_SLOTS: tuple[CapabilitySlot, ...] = (
     "face_restore",
 )
 
-TIER_ORDER: tuple[HardwareTier, ...] = ("lite", "standard", "pro", "ultra")
-TIER_CODE_MAP: dict[HardwareTier, Literal["T0", "T1", "T2", "T3"]] = {
+LOCAL_TIER_ORDER: tuple[HardwareTier, ...] = ("lite", "standard", "pro", "pro_max", "ultra")
+CLOUD_TIER_ORDER: tuple[HardwareTier, ...] = ("cloud_studio", "cloud_flagship")
+TIER_ORDER: tuple[HardwareTier, ...] = (*LOCAL_TIER_ORDER, *CLOUD_TIER_ORDER)
+TIER_CODE_MAP: dict[HardwareTier, TierCode] = {
     "lite": "T0",
     "standard": "T1",
     "pro": "T2",
-    "ultra": "T3",
+    "pro_max": "T3",
+    "ultra": "T4",
+    "cloud_studio": "T5",
+    "cloud_flagship": "T6",
 }
 
 
@@ -64,17 +88,42 @@ class GPUDeviceInfo(BaseModel):
     backend: Literal["cuda", "directml", "coreml", "cpu"] = "cpu"
 
 
+def parse_compute_capability(raw: str | None) -> tuple[int, int] | None:
+    """Parse CUDA compute capability string like '7.5' or '8.9' into (major, minor)."""
+    if not raw:
+        return None
+    parts = raw.strip().split(".")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def is_turing_or_older(gpu: GPUDeviceInfo) -> bool:
+    """Return True when NVIDIA GPU is Turing (sm_75, e.g. RTX 2080) or older without native BF16/FA2."""
+    if gpu.vendor != "nvidia":
+        return False
+    cc = parse_compute_capability(gpu.compute_capability)
+    if cc is not None:
+        return cc < (8, 0)
+    return not gpu.bf16_supported
+
+
 class TierProfile(BaseModel):
     """Execution parameters, VRAM budget, and default slot model IDs for a tier."""
 
     tier: HardwareTier
-    tier_code: Literal["T0", "T1", "T2", "T3"]
+    tier_code: TierCode
     label: str
     summary: str
     vram_budget_mb: int = Field(ge=0)
     max_loaded_models: int = Field(ge=1)
     keep_resident: bool = False
     tile_size: int = Field(ge=256, le=2048)
+    ultra_memory_class: UltraMemoryClass | None = None
+    is_cloud: bool = False
     recommended_models: dict[CapabilitySlot, str | None]
 
 
@@ -393,7 +442,15 @@ def select_execution_provider(
 
 
 def recommend_tier(gpu: GPUDeviceInfo, ram_total_mb: int) -> HardwareTier:
-    """Classify hardware into T0 (lite) .. T3 (ultra) without hardcoding any single GPU."""
+    """Classify local hardware into T0 (lite) .. T4 (ultra) without hardcoding any single GPU.
+
+    Agreed dual-track thresholds:
+      - < 3.5 GB / no dGPU -> lite (T0)
+      - 4-6 GB             -> standard (T1)
+      - 8 GB               -> pro (T2)
+      - 12 GB              -> pro_max (T3)
+      - 16 GB & 24 GB+     -> ultra (T4, differentiated via TierProfile.ultra_memory_class)
+    """
     if ram_total_mb > 0 and ram_total_mb < 12288 and gpu.vram_total_mb < 4096:
         return "lite"
 
@@ -401,6 +458,8 @@ def recommend_tier(gpu: GPUDeviceInfo, ram_total_mb: int) -> HardwareTier:
     if gpu.vendor == "apple":
         if ram_total_mb >= 32768 and gpu.backend == "coreml":
             return "ultra"
+        if ram_total_mb >= 24576 and gpu.backend == "coreml":
+            return "pro_max"
         if ram_total_mb >= 16384:
             return "pro"
         if ram_total_mb >= 12288:
@@ -409,33 +468,67 @@ def recommend_tier(gpu: GPUDeviceInfo, ram_total_mb: int) -> HardwareTier:
 
     if not gpu.discrete and vram < 3584:
         return "lite"
-    if vram >= 15360:
+    if vram >= 14848:
         return "ultra"
-    if vram >= 7680:
+    if vram >= 10752:
+        return "pro_max"
+    if vram >= 7168:
         return "pro"
     if vram >= 3584:
         return "standard"
     return "lite"
 
 
-def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
-    """Build hardware-adapted T0-T3 profiles including dynamic VRAM budgets."""
-    vram = gpu.vram_total_mb
-    # Pro tier (8-12GB): cap at <= 5632 MB (5.5 GB) for 8 GB GPUs like RTX 2080,
-    # or <= 8704 MB (8.5 GB) for 10-12 GB cards.
-    if vram >= 10240:
-        pro_budget = 8704
-    elif vram > 0:
-        pro_budget = min(5632, max(4096, int(vram * 0.70)))
-    else:
-        pro_budget = 5632
+def recommend_cloud_tier(vram_total_mb: int) -> HardwareTier:
+    """Classify a connected remote/cloud GPU (e.g. Google AI Ultra Colab L4/A100/G4 96G/H100) into T0-T6."""
+    if vram_total_mb >= 77824:  # >= 76 GB: A100 80G, H100 80G, Colab G4 RTX PRO 6000 96G, H200 141G
+        return "cloud_flagship"
+    if vram_total_mb >= 36864:  # >= 36 GB: Colab A100 40G, A6000 48G, L40S 48G, RTX 6000 Ada 48G
+        return "cloud_studio"
+    if vram_total_mb >= 14848:  # 16-24 GB: Colab L4 24G, T4 16G
+        return "ultra"
+    if vram_total_mb >= 10752:
+        return "pro_max"
+    if vram_total_mb >= 7168:
+        return "pro"
+    if vram_total_mb >= 3584:
+        return "standard"
+    return "lite"
 
-    if vram >= 20480:
-        ultra_budget = min(20480, int(vram * 0.82))
-    elif vram >= 15360:
+
+def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
+    """Build hardware-adapted T0-T6 profiles including dynamic VRAM budgets."""
+    vram = gpu.vram_total_mb
+    # T2 Pro (8 GB): cap LRU budget at <= 5632 MB (5.5 GB) for 8 GB cards like RTX 2080
+    # (strict serial mode in ModelManager lifts single-model headroom to ~6.5 GB).
+    pro_budget = min(5632, max(4096, int(vram * 0.70))) if 0 < vram < 10752 else 5632
+
+    # T3 Pro Max (12 GB): up to 8704 MB (8.5 GB) LRU budget.
+    pro_max_budget = min(8704, max(7168, int(vram * 0.72))) if 10752 <= vram < 14848 else 8704
+
+    # T4 Ultra (16 GB & 24 GB): differentiate sub-profile memory class dynamically.
+    is_24g_ultra = vram >= 21504 or (gpu.vendor == "apple" and vram >= 49152)
+    ultra_memory_class: UltraMemoryClass = "24gb_plus" if is_24g_ultra else "16gb"
+    if is_24g_ultra:
+        ultra_budget = min(21504, max(16384, int(vram * 0.85)))
+    elif vram >= 14848:
         ultra_budget = min(14336, int(vram * 0.85))
     else:
         ultra_budget = 14336
+
+    ultra_models: dict[CapabilitySlot, str | None] = {
+        "matte": "birefnet-hr-matting",
+        "face_parsing": "segformer-b5-face-parsing-fp16",
+        "human_parsing": "sapiens-seg-06b-fp16",
+        "face_detector": "yunet-face-detector",
+        "demographics": "vit-age-gender-base",
+        "scene_parsing": "segformer-b5-ade20k-fp16",
+        "depth": "depth-anything-v2-large-fp16",
+        "inpaint": "lama-inpaint-large",
+        "relight": "sapiens-normal-03b-fp16",
+        "restore": "nafnet-sidd-width64",
+        "face_restore": "codeformer-fp32",
+    }
 
     return {
         "lite": TierProfile(
@@ -487,10 +580,10 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
         "pro": TierProfile(
             tier="pro",
             tier_code="T2",
-            label="T2 · 专业高画质档 (Pro)",
-            summary="8～12 GB 显存，按显存预算调度多组模型。",
+            label="T2 · 专业高画质档 (Pro · 8GB)",
+            summary="8 GB 显存（如 RTX 2080 / 3070 / 4060），支持严格串行高画质推理。",
             vram_budget_mb=pro_budget,
-            max_loaded_models=4 if vram >= 10240 else 3,
+            max_loaded_models=3,
             keep_resident=False,
             tile_size=768,
             recommended_models={
@@ -507,14 +600,14 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
                 "face_restore": "codeformer-fp16",
             },
         ),
-        "ultra": TierProfile(
-            tier="ultra",
+        "pro_max": TierProfile(
+            tier="pro_max",
             tier_code="T3",
-            label="T3 · 旗舰满血档 (Ultra)",
-            summary="16 GB 以上显存，支持更多推理会话常驻。",
-            vram_budget_mb=ultra_budget,
-            max_loaded_models=6,
-            keep_resident=True,
+            label="T3 · 进阶高画质档 (Pro Max · 12GB)",
+            summary="12 GB 显存（如 RTX 3060 12G / 4070），兼顾大分辨率抠图与轻量常驻。",
+            vram_budget_mb=pro_max_budget,
+            max_loaded_models=4,
+            keep_resident=False,
             tile_size=1024,
             recommended_models={
                 "matte": "birefnet-hr-matting",
@@ -525,16 +618,52 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
                 "scene_parsing": "segformer-b5-ade20k-fp16",
                 "depth": "depth-anything-v2-large-fp16",
                 "inpaint": "lama-inpaint-large",
-                "relight": "sapiens-normal-03b-fp16",
+                "relight": "moge-2-vitb-normal",
                 "restore": "nafnet-sidd-width64",
-                "face_restore": "codeformer-fp32",
+                "face_restore": "codeformer-fp16",
             },
+        ),
+        "ultra": TierProfile(
+            tier="ultra",
+            tier_code="T4",
+            label="T4 · 旗舰满血档 (Ultra · 16–24GB)",
+            summary="16 GB 与 24 GB 显存（含云端 Colab L4 24G），支持多会话常驻与全精度推理。",
+            vram_budget_mb=ultra_budget,
+            max_loaded_models=6,
+            keep_resident=True,
+            tile_size=1024,
+            ultra_memory_class=ultra_memory_class,
+            recommended_models=dict(ultra_models),
+        ),
+        "cloud_studio": TierProfile(
+            tier="cloud_studio",
+            tier_code="T5",
+            label="T5 · 云端无损工作室档 (Cloud Studio · 40–48GB)",
+            summary="云端 40–48 GB 显卡（Colab A100 40G / A6000 / L40S），全精度 BF16/FP16 无分块推理。",
+            vram_budget_mb=40960,
+            max_loaded_models=8,
+            keep_resident=True,
+            tile_size=1536,
+            is_cloud=True,
+            recommended_models=dict(ultra_models),
+        ),
+        "cloud_flagship": TierProfile(
+            tier="cloud_flagship",
+            tier_code="T6",
+            label="T6 · 云端旗舰怪兽档 (Cloud Flagship · 80–96GB+)",
+            summary="云端 80–141 GB 显卡（Colab G4 RTX PRO 6000 96G / A100 80G / H100），零换出热驻留全栈大模型。",
+            vram_budget_mb=81920,
+            max_loaded_models=12,
+            keep_resident=True,
+            tile_size=2048,
+            is_cloud=True,
+            recommended_models=dict(ultra_models),
         ),
     }
 
 
 class HardwareProfiler:
-    """Detects hardware capabilities and resolves active T0-T3 profiles."""
+    """Detects hardware capabilities and resolves active T0-T6 profiles."""
 
     def __init__(
         self,

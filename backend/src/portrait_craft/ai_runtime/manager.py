@@ -196,8 +196,10 @@ class ModelManager:
         if mode == "serial":
             vram = snapshot.gpu.vram_total_mb
             # Strict serial mode only runs one heavy GPU model at a time, so 8 GB cards
-            # (e.g. RTX 2080) can safely dedicate ~82% VRAM to a single T2/T3 flagship model.
-            if vram >= 7680:
+            # (e.g. RTX 2080) can safely dedicate ~82% VRAM (~6.5 GB) and 12 GB cards ~9.5 GB.
+            if vram >= 10752:
+                serial_budget = max(active.vram_budget_mb, min(9728, int(vram * 0.82)))
+            elif vram >= 7168:
                 serial_budget = max(active.vram_budget_mb, min(6656, int(vram * 0.82)))
             else:
                 serial_budget = active.vram_budget_mb
@@ -304,7 +306,13 @@ class ModelManager:
         chosen_tier: HardwareTier = tier or snap.effective_tier
         if chosen_tier not in TIER_ORDER:
             raise ModelSecurityError(f"Invalid tier: {chosen_tier!r}")
-        if self._config.model_preference == "efficiency" and chosen_tier in ("pro", "ultra"):
+        if self._config.model_preference == "efficiency" and chosen_tier in (
+            "pro",
+            "pro_max",
+            "ultra",
+            "cloud_studio",
+            "cloud_flagship",
+        ):
             chosen_tier = "standard"
         enforce_commercial = self._config.commercial_only if commercial_only is None else commercial_only
         raw_map = dict(snap.profiles[chosen_tier].recommended_models)

@@ -69,6 +69,9 @@ import type {
   ModelPreference,
   PersonalBeautyGRPOComparison,
   PersonalBeautyGRPOStatus,
+  PersonalCatalogResponse,
+  PersonalCloudStatus,
+  SdCppEngineStatus,
   PrecomputeResponse,
   TierMode,
   UnloadVramResponse,
@@ -897,6 +900,74 @@ export function comparePersonalBeautyGRPO(
       strength_overrides,
       adjustments,
       face_edits,
+    }),
+  });
+}
+
+export function fetchPersonalCatalog(params?: {
+  commercialOnly?: boolean;
+  cloudTier?: HardwareTier;
+}): Promise<PersonalCatalogResponse> {
+  const qs = new URLSearchParams();
+  if (params?.commercialOnly) qs.set("commercial_only", "true");
+  if (params?.cloudTier) qs.set("cloud_tier", params.cloudTier);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<PersonalCatalogResponse>(`/api/models/personal/catalog${suffix}`);
+}
+
+export function fetchPersonalSdCppStatus(): Promise<SdCppEngineStatus> {
+  return requestJson<SdCppEngineStatus>("/api/models/personal/sdcpp");
+}
+
+export function configurePersonalSdCpp(
+  runtimeDir: string,
+  weightsDir?: string,
+): Promise<SdCppEngineStatus> {
+  return requestJson<SdCppEngineStatus>("/api/models/personal/sdcpp", {
+    method: "PUT",
+    body: JSON.stringify({
+      runtime_dir: runtimeDir,
+      ...(weightsDir ? { weights_dir: weightsDir } : {}),
+    }),
+  });
+}
+
+export function comparePersonalSdCppRecipe(
+  recipeId: string,
+  inputPath: string,
+  { preset, strength_overrides, adjustments, face_edits }: WorkbenchRecipe,
+  options?: { prompt?: string; size?: number; steps?: number; seed?: number },
+): Promise<PersonalBeautyGRPOComparison> {
+  return requestJson<PersonalBeautyGRPOComparison>(
+    `/api/models/personal/sdcpp/${encodeURIComponent(recipeId)}/compare`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        input_path: inputPath,
+        adult_confirmed: true,
+        preset,
+        strength_overrides,
+        adjustments,
+        face_edits,
+        ...options,
+      }),
+    },
+  );
+}
+
+export function fetchPersonalCloudStatus(probe = true): Promise<PersonalCloudStatus> {
+  return requestJson<PersonalCloudStatus>(`/api/models/personal/cloud?probe=${probe ? "true" : "false"}`);
+}
+
+export function configurePersonalCloud(
+  baseUrl: string,
+  token?: string,
+): Promise<PersonalCloudStatus> {
+  return requestJson<PersonalCloudStatus>("/api/models/personal/cloud", {
+    method: "PUT",
+    body: JSON.stringify({
+      base_url: baseUrl,
+      ...(token !== undefined ? { token } : {}),
     }),
   });
 }

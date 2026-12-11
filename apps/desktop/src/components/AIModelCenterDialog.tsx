@@ -64,8 +64,11 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "auto", code: "AUTO", label: "自动推荐", hint: "按硬件自动匹配" },
   { value: "lite", code: "T0", label: "轻量兼容", hint: "<4GB 核显/CPU" },
   { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
-  { value: "pro", code: "T2", label: "专业高画质", hint: "8~12GB 独显" },
-  { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 或 8GB 串行" },
+  { value: "pro", code: "T2", label: "专业高画质", hint: "8GB 独显 (RTX 2080/4060)" },
+  { value: "pro_max", code: "T3", label: "进阶高画质", hint: "12GB 独显 (RTX 4070)" },
+  { value: "ultra", code: "T4", label: "旗舰满血", hint: "16~24GB 独显 / 8GB 串行" },
+  { value: "cloud_studio", code: "T5", label: "云端工作室", hint: "40~48GB 云卡 (A100 40G/L40S)" },
+  { value: "cloud_flagship", code: "T6", label: "云端旗舰", hint: "80~96GB+ 云卡 (Colab G4/H100)" },
 ];
 
 const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
@@ -74,7 +77,7 @@ const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡稳跑 T3 旗舰" },
+  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡稳跑旗舰模型" },
   { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位显存预算 LRU 缓存多个模型" },
   { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "16GB+ 大显存零切换开销" },
 ];
@@ -170,8 +173,11 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
 const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
   lite: "T0 轻量",
   standard: "T1 标准",
-  pro: "T2 专业",
-  ultra: "T3 旗舰",
+  pro: "T2 专业 8G",
+  pro_max: "T3 进阶 12G",
+  ultra: "T4 旗舰",
+  cloud_studio: "T5 云端工作室",
+  cloud_flagship: "T6 云端旗舰",
 };
 
 const BACKEND_LABELS: Record<string, string> = {

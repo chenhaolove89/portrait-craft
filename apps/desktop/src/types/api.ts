@@ -1169,8 +1169,17 @@ export interface CullApplyResponse {
   rejected_count: number;
 }
 
-export type HardwareTier = "lite" | "standard" | "pro" | "ultra";
+export type HardwareTier =
+  | "lite"
+  | "standard"
+  | "pro"
+  | "pro_max"
+  | "ultra"
+  | "cloud_studio"
+  | "cloud_flagship";
 export type TierMode = "auto" | HardwareTier;
+export type TierCode = "T0" | "T1" | "T2" | "T3" | "T4" | "T5" | "T6";
+export type UltraMemoryClass = "16gb" | "24gb_plus";
 export type CapabilitySlot =
   | "matte"
   | "face_parsing"
@@ -1198,13 +1207,15 @@ export interface GPUDeviceInfo {
 
 export interface TierProfile {
   tier: HardwareTier;
-  tier_code: "T0" | "T1" | "T2" | "T3";
+  tier_code: TierCode;
   label: string;
   summary: string;
   vram_budget_mb: number;
   max_loaded_models: number;
   keep_resident: boolean;
   tile_size: number;
+  ultra_memory_class?: UltraMemoryClass | null;
+  is_cloud?: boolean;
   recommended_models: Record<CapabilitySlot, string | null>;
 }
 
@@ -1342,6 +1353,104 @@ export interface PersonalBeautyGRPOComparison {
   message: string | null;
   baseline: string | null;
   evaluated: string | null;
+}
+
+export type LicenseTier = "commercial_safe" | "conditional_community" | "personal_non_commercial";
+
+export interface SdCppHardwarePlan {
+  backend: "cuda0" | "vulkan" | "metal" | "cpu";
+  params_backend: "vram" | "cpu" | "disk";
+  max_vram: string | null;
+  max_ram: string | null;
+  use_mmap: boolean;
+  vae_tiling: boolean;
+  attention_arg: string;
+  turing_guard_active: boolean;
+}
+
+export interface SdCppRecipeStatus {
+  model_id: string;
+  recipe_id: string;
+  name: string;
+  slot: string;
+  license: string;
+  license_tier: LicenseTier;
+  commercial_ok: boolean;
+  fusion_mode: string;
+  runtime_ready: boolean;
+  weights_ready: boolean;
+  ready: boolean;
+  missing_weights: string[];
+  default_size: number;
+  supports_ref_images: number;
+  supports_rgba_output: boolean;
+  turing_notes: string;
+}
+
+export interface SdCppEngineStatus {
+  state: "needs_runtime" | "ready";
+  runtime_dir: string | null;
+  weights_dir: string | null;
+  cli_path: string | null;
+  hardware_plan: SdCppHardwarePlan;
+  recipes: SdCppRecipeStatus[];
+}
+
+export interface CloudSlotModelInfo {
+  slot: string;
+  model_id: string;
+  name: string;
+  precision: string;
+  license: string;
+  license_tier: LicenseTier;
+  commercial_ok: boolean;
+  loaded_in_vram: boolean;
+  max_input_size: number;
+}
+
+export interface CloudCapabilities {
+  status: string;
+  gpu_name: string;
+  vram_total_mb: number;
+  vram_free_mb: number;
+  cloud_tier: HardwareTier;
+  tier_code: TierCode;
+  commercial_only: boolean;
+  resident_mode: boolean;
+  worker_version: string;
+  slots: CloudSlotModelInfo[];
+}
+
+export interface PersonalCloudStatus {
+  configured: boolean;
+  base_url: string;
+  has_token: boolean;
+  status: "unconfigured" | "ready" | "unreachable";
+  capabilities: CloudCapabilities | null;
+  error: string | null;
+}
+
+export interface PersonalCatalogResponse {
+  version: number;
+  local_tier: HardwareTier;
+  local_tier_code: TierCode;
+  local_gpu: GPUDeviceInfo;
+  turing_guard_active: boolean;
+  cloud_tier: HardwareTier | null;
+  license_summary: Record<LicenseTier, number>;
+  recommended_matrix: Record<string, {
+    model_id: string;
+    name: string;
+    runtime: string;
+    precision: string;
+    license: string;
+    license_tier: LicenseTier;
+    commercial_ok: boolean;
+    fusion_mode: string;
+    execution_target: "local" | "cloud";
+    turing_notes: string;
+  }>;
+  models: Array<Record<string, unknown>>;
 }
 
 export interface UnloadVramResponse {

@@ -1,0 +1,596 @@
+"""Unified recipe-driven `sd-cli` (stable-diffusion.cpp / GGUF) generative engine.
+
+Generalizes the single-model BeautyGRPO subprocess adapter into a cross-platform,
+manifest-driven GGUF runner supporting BeautyGRPO, FLUX.3 Image Klein, Qwen-Image-2.1
+(2K + native RGBA), Qwen-Image-Edit-2511, SeedVR2 (3B/7B), and Krea 2 — with automatic
+Turing (RTX 2080 sm_75) safety tuning and `ModelPool.exclusive_vram_lease` integration.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Literal
+
+import cv2
+import numpy as np
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from portrait_craft.ai_runtime.hardware import (
+    GPUDeviceInfo,
+    HardwareTier,
+    is_turing_or_older,
+)
+from portrait_craft.ai_runtime.personal_catalog import (
+    PersonalModelSpec,
+    SdCppRecipeSpec,
+    SdCppWeightFile,
+)
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.pool import ModelPool
+
+_LOG = logging.getLogger(__name__)
+RGBImage = np.ndarray
+
+_BINARY_NAMES = ("sd-cli.exe", "sd-cli")
+_RUNTIME_SUBDIRS = (
+    Path("."),
+    Path("runtime/cuda"),
+    Path("runtime/vulkan"),
+    Path("runtime/metal"),
+    Path("bin"),
+)
+_SHARED_LIB_SUFFIXES = frozenset({".dll", ".so", ".dylib"})
+
+
+class SdCppHardwarePlan(BaseModel):
+    """Hardware-adapted CLI execution strategy for `sd-cli`."""
+
+    backend: Literal["cuda0", "vulkan", "metal", "cpu"] = "cuda0"
+    params_backend: Literal["vram", "cpu", "disk"] = "disk"
+    max_vram: str | None = "-0.5"
+    max_ram: str | None = "3.5"
+    use_mmap: bool = True
+    vae_tiling: bool = True
+    attention_arg: str = "auto"
+    turing_guard_active: bool = False
+
+
+class SdCppRecipeStatus(BaseModel):
+    """Readiness inspection report for one `sd-cli` recipe."""
+
+    model_id: str
+    recipe_id: str
+    name: str
+    slot: str
+    license: str
+    license_tier: str
+    commercial_ok: bool
+    fusion_mode: str
+    runtime_ready: bool
+    weights_ready: bool
+    ready: bool
+    missing_weights: list[str] = Field(default_factory=list)
+    default_size: int
+    supports_ref_images: int
+    supports_rgba_output: bool
+    turing_notes: str = ""
+
+
+@dataclass(slots=True)
+class SdCppRunResult:
+    """Output returned from a unified `sd-cli` invocation."""
+
+    image: RGBImage
+    alpha: np.ndarray | None
+    recipe_id: str
+    size_used: int
+    command: list[str]
+
+
+def build_hardware_plan(
+    gpu: GPUDeviceInfo | None,
+    tier: HardwareTier,
+    *,
+    est_vram_mb: int = 6800,
+    size: int = 1024,
+) -> SdCppHardwarePlan:
+    """Compute safe, fast `sd-cli` offload & attention settings for the detected GPU.
+
+    Special care is taken for NVIDIA Turing (sm_75, e.g. RTX 2080 8 GB):
+      - Keeps FP16/GGUF Q4 path without Ampere-only FlashAttention-2 assumptions.
+      - Uses disk/RAM streaming offload + VAE tiling on 8 GB cards to prevent OOM.
+    """
+    if gpu is None:
+        backend: Literal["cuda0", "vulkan", "metal", "cpu"] = "cuda0"
+        turing = False
+        vram_mb = 8192
+    else:
+        if gpu.backend == "cuda" or gpu.vendor == "nvidia":
+            backend = "cuda0"
+        elif gpu.backend == "coreml" or gpu.vendor == "apple":
+            backend = "metal"
+        elif gpu.vendor in ("amd", "intel") and gpu.discrete:
+            backend = "vulkan"
+        else:
+            backend = "cpu"
+        turing = is_turing_or_older(gpu)
+        vram_mb = gpu.vram_total_mb
+
+    # FlashAttention-2 diffusion kernel requires Ampere (sm_80+); Turing uses safe auto kernel.
+    attn = "auto" if (turing or backend != "cuda0") else "auto,diffusion=flash"
+
+    if backend == "cpu" or tier in ("lite", "standard"):
+        return SdCppHardwarePlan(
+            backend="cpu",
+            params_backend="disk",
+            max_vram=None,
+            max_ram="4.0",
+            use_mmap=True,
+            vae_tiling=True,
+            attention_arg="auto",
+            turing_guard_active=turing,
+        )
+
+    if tier == "pro" or (0 < vram_mb < 10752):
+        # 8 GB class (e.g. RTX 2080 8 GB): conservative disk/RAM streaming + VAE tiling
+        return SdCppHardwarePlan(
+            backend=backend,
+            params_backend="disk",
+            max_vram="-0.5",
+            max_ram="3.5",
+            use_mmap=True,
+            vae_tiling=True,
+            attention_arg=attn,
+            turing_guard_active=turing,
+        )
+
+    if tier == "pro_max" or (10752 <= vram_mb < 14848):
+        # 12 GB class (RTX 4070 / 3060 12G): RAM offload is dramatically faster than disk
+        return SdCppHardwarePlan(
+            backend=backend,
+            params_backend="cpu",
+            max_vram="-0.5",
+            max_ram="8.0",
+            use_mmap=True,
+            vae_tiling=size >= 1536,
+            attention_arg=attn,
+            turing_guard_active=turing,
+        )
+
+    # 16 GB & 24 GB+ Ultra / Cloud
+    if vram_mb >= 21504 and est_vram_mb <= int(vram_mb * 0.78):
+        return SdCppHardwarePlan(
+            backend=backend,
+            params_backend="vram",
+            max_vram=None,
+            max_ram=None,
+            use_mmap=True,
+            vae_tiling=size >= 2048,
+            attention_arg=attn,
+            turing_guard_active=turing,
+        )
+
+    return SdCppHardwarePlan(
+        backend=backend,
+        params_backend="cpu",
+        max_vram="-0.5",
+        max_ram="12.0",
+        use_mmap=True,
+        vae_tiling=size >= 1536,
+        attention_arg=attn,
+        turing_guard_active=turing,
+    )
+
+
+def resolve_sdcpp_binary(runtime_root: Path) -> Path | None:
+    """Locate `sd-cli` / `sd-cli.exe` strictly inside `runtime_root`."""
+    try:
+        root = runtime_root.resolve(strict=True)
+    except OSError:
+        return None
+    if not root.is_dir():
+        return None
+
+    preferred_names = ("sd-cli.exe", "sd-cli") if os.name == "nt" else ("sd-cli", "sd-cli.exe")
+    for subdir in _RUNTIME_SUBDIRS:
+        base = (root / subdir).resolve()
+        if not base.is_relative_to(root) or not base.is_dir():
+            continue
+        for binary_name in preferred_names:
+            candidate = (base / binary_name).resolve()
+            if candidate.is_relative_to(root) and candidate.is_file():
+                return candidate
+    return None
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def verify_runtime_directory(runtime_root: Path, cli_path: Path) -> None:
+    """Verify `sd-cli` runtime integrity when a `runtime_manifest.json` lockfile is present."""
+    root = runtime_root.resolve(strict=True)
+    cli = cli_path.resolve(strict=True)
+    if not cli.is_relative_to(root):
+        raise ValueError(f"sd-cli 二进制必须位于运行库目录内：{cli_path}")
+
+    manifest_path = cli.parent / "runtime_manifest.json"
+    if not manifest_path.is_file():
+        return
+
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not isinstance(raw.get("files"), dict):
+        raise ValueError("runtime_manifest.json 格式无效，缺少 files 哈希表。")
+    pinned: dict[str, str] = {
+        str(k): str(v).strip().lower() for k, v in raw["files"].items()
+    }
+    allowed_lower = {name.lower() for name in pinned}
+
+    # Reject unexpected shared libraries dropped into the runtime directory.
+    for entry in cli.parent.iterdir():
+        if (
+            entry.is_file()
+            and entry.suffix.lower() in _SHARED_LIB_SUFFIXES
+            and entry.name.lower() not in allowed_lower
+        ):
+            raise ValueError(f"sd-cli 运行库目录含有未经校验的动态库：{entry.name}")
+
+    for filename, expected_sha in pinned.items():
+        target = (cli.parent / filename).resolve()
+        if not target.is_relative_to(cli.parent) or not target.is_file():
+            raise ValueError(f"缺少 runtime_manifest.json 声明的文件：{filename}")
+        actual = _sha256_file(target)
+        if actual != expected_sha:
+            raise ValueError(f"sd-cli 运行库哈希校验失败：{filename}")
+
+
+def inspect_recipe_readiness(
+    runtime_root: Path | None,
+    weights_root: Path | None,
+    spec: PersonalModelSpec,
+) -> SdCppRecipeStatus:
+    """Check whether `sd-cli` binary and all required GGUF weights exist for a recipe."""
+    if spec.sdcpp_recipe is None:
+        raise ValueError(f"Model {spec.id!r} is not an sdcpp_gguf recipe.")
+    recipe = spec.sdcpp_recipe
+    cli_path = resolve_sdcpp_binary(runtime_root) if runtime_root is not None else None
+    runtime_ready = cli_path is not None
+
+    missing: list[str] = []
+    resolved_weights: Path | None = None
+    if weights_root is not None:
+        try:
+            resolved_weights = weights_root.resolve(strict=True)
+        except OSError:
+            resolved_weights = None
+
+    for weight in recipe.weights:
+        if weight.optional:
+            continue
+        if resolved_weights is None:
+            missing.append(weight.relative_path)
+            continue
+        candidate = (resolved_weights / weight.relative_path).resolve()
+        if not candidate.is_relative_to(resolved_weights) or not candidate.is_file():
+            missing.append(weight.relative_path)
+
+    weights_ready = len(missing) == 0
+    return SdCppRecipeStatus(
+        model_id=spec.id,
+        recipe_id=recipe.recipe_id,
+        name=spec.name,
+        slot=spec.slot,
+        license=spec.license,
+        license_tier=spec.license_tier,
+        commercial_ok=spec.commercial_ok,
+        fusion_mode=spec.fusion_mode,
+        runtime_ready=runtime_ready,
+        weights_ready=weights_ready,
+        ready=runtime_ready and weights_ready,
+        missing_weights=missing,
+        default_size=recipe.default_size,
+        supports_ref_images=recipe.supports_ref_images,
+        supports_rgba_output=recipe.supports_rgba_output,
+        turing_notes=spec.turing_notes,
+    )
+
+
+class SdCppRunner:
+    """Unified recipe-driven `sd-cli` (GGUF) executor with supply-chain & VRAM safety."""
+
+    def __init__(
+        self,
+        runtime_root: Path,
+        weights_root: Path | None = None,
+        *,
+        gpu: GPUDeviceInfo | None = None,
+        tier: HardwareTier = "pro",
+        verify_hashes: bool = True,
+    ) -> None:
+        self.runtime_root = runtime_root.resolve(strict=True)
+        self.weights_root = (weights_root or runtime_root).resolve(strict=True)
+        cli = resolve_sdcpp_binary(self.runtime_root)
+        if cli is None:
+            raise FileNotFoundError(
+                f"未在目录 {self.runtime_root} 中找到 sd-cli 可执行文件。"
+            )
+        self.cli = cli
+        self.gpu = gpu
+        self.tier = tier
+        self.verify_hashes = verify_hashes
+        if verify_hashes:
+            verify_runtime_directory(self.runtime_root, self.cli)
+
+        self._env: dict[str, str] | None = None
+        if os.name == "nt":
+            windows_dir = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
+            self._env = {**os.environ, "PATH": str(windows_dir / "System32")}
+
+    def _resolve_weight(self, weight: SdCppWeightFile) -> Path | None:
+        candidate = (self.weights_root / weight.relative_path).resolve()
+        if not candidate.is_relative_to(self.weights_root):
+            raise ValueError(f"权重路径越界：{weight.relative_path}")
+        if not candidate.is_file():
+            if weight.optional:
+                return None
+            raise FileNotFoundError(f"缺少模型权重文件：{weight.relative_path}")
+        if self.verify_hashes and weight.sha256 is not None:
+            actual = _sha256_file(candidate)
+            if actual != weight.sha256:
+                raise ValueError(f"模型权重 SHA-256 校验失败：{weight.relative_path}")
+        return candidate
+
+    def build_command(
+        self,
+        spec: PersonalModelSpec,
+        *,
+        ref_images: Sequence[Path],
+        output_path: Path,
+        prompt: str | None = None,
+        size: int | None = None,
+        steps: int | None = None,
+        seed: int = 42,
+    ) -> tuple[list[str], SdCppHardwarePlan]:
+        """Construct the full `sd-cli` argument vector for a declarative recipe."""
+        if spec.sdcpp_recipe is None:
+            raise ValueError(f"Model {spec.id!r} has no sdcpp_recipe.")
+        recipe: SdCppRecipeSpec = spec.sdcpp_recipe
+        target_size = int(size or recipe.default_size)
+        target_steps = int(steps or recipe.steps)
+        plan = build_hardware_plan(
+            self.gpu,
+            self.tier,
+            est_vram_mb=spec.est_vram_mb,
+            size=target_size,
+        )
+
+        cmd: list[str] = [str(self.cli)]
+        role_flags: dict[str, str] = {
+            "diffusion_model": "--diffusion-model",
+            "vae": "--vae",
+            "clip_l": "--clip_l",
+            "t5xxl": "--t5xxl",
+            "llm_encoder": "--llm",
+            "controlnet": "--control-net",
+            "upscaler": "--upscale-model",
+        }
+
+        for weight in recipe.weights:
+            resolved = self._resolve_weight(weight)
+            if resolved is None:
+                continue
+            if weight.role == "lora":
+                continue
+            flag = role_flags.get(weight.role)
+            if flag:
+                cmd.extend([flag, str(resolved)])
+
+        # Hardware & VRAM flags
+        cmd.extend(["--backend", plan.backend])
+        if plan.params_backend != "vram":
+            cmd.extend(["--params-backend", plan.params_backend])
+        if plan.max_vram is not None:
+            cmd.extend(["--max-vram", plan.max_vram])
+        if plan.max_ram is not None:
+            cmd.extend(["--max-ram", plan.max_ram])
+        if plan.use_mmap:
+            cmd.append("--mmap")
+        if plan.vae_tiling:
+            cmd.append("--vae-tiling")
+        cmd.extend(["--attn-type", plan.attention_arg])
+
+        # LoRA directory if specified
+        if recipe.lora_dir:
+            lora_root = (self.weights_root / recipe.lora_dir).resolve()
+            if not lora_root.is_relative_to(self.weights_root):
+                raise ValueError(f"LoRA 目录越界：{recipe.lora_dir}")
+            if lora_root.is_dir():
+                cmd.extend(["--lora-model-dir", str(lora_root)])
+
+        # Extra recipe-specific flags
+        if recipe.extra_args:
+            cmd.extend(recipe.extra_args)
+
+        # Reference images (bounded by recipe capability)
+        max_refs = recipe.supports_ref_images
+        for ref_path in list(ref_images)[:max_refs]:
+            cmd.extend(["--ref-image", str(ref_path)])
+
+        # Prompt + optional LoRA tag
+        base_prompt = (prompt if prompt is not None else recipe.default_prompt).strip()
+        if recipe.lora_tag and recipe.lora_tag not in base_prompt:
+            final_prompt = f"{base_prompt} {recipe.lora_tag}".strip()
+        else:
+            final_prompt = base_prompt
+        if final_prompt:
+            cmd.extend(["-p", final_prompt])
+
+        cmd.extend([
+            "--cfg-scale", str(recipe.cfg_scale),
+            "--sampling-method", recipe.sampling_method,
+            "--scheduler", recipe.scheduler,
+            "--steps", str(target_steps),
+            "--seed", str(seed),
+            "--width", str(target_size),
+            "--height", str(target_size),
+            "-o", str(output_path),
+        ])
+        if recipe.guidance is not None:
+            cmd.extend(["--guidance", str(recipe.guidance)])
+
+        return cmd, plan
+
+    def run(
+        self,
+        spec: PersonalModelSpec,
+        source: RGBImage,
+        *,
+        extra_refs: Sequence[RGBImage] = (),
+        prompt: str | None = None,
+        size: int | None = None,
+        steps: int | None = None,
+        seed: int = 42,
+        timeout_seconds: int = 900,
+    ) -> SdCppRunResult | None:
+        """Execute a recipe on `source` (square-padded & cleanly restored to exact aspect)."""
+        if spec.sdcpp_recipe is None:
+            raise ValueError(f"Model {spec.id!r} has no sdcpp_recipe.")
+        recipe = spec.sdcpp_recipe
+        target_size = int(size or recipe.default_size)
+
+        height, width = source.shape[:2]
+        side = max(height, width)
+        top, left = (side - height) // 2, (side - width) // 2
+        square = cv2.copyMakeBorder(
+            source,
+            top,
+            side - height - top,
+            left,
+            side - width - left,
+            cv2.BORDER_REPLICATE,
+        )
+
+        with TemporaryDirectory(prefix=f"portrait-craft-{recipe.recipe_id}-") as directory:
+            tmp_dir = Path(directory)
+            ref_paths: list[Path] = []
+            primary_ref = tmp_dir / "reference_0.png"
+            Image.fromarray(square).resize(
+                (target_size, target_size), Image.Resampling.LANCZOS
+            ).save(primary_ref)
+            ref_paths.append(primary_ref)
+
+            for idx, extra in enumerate(extra_refs, start=1):
+                extra_path = tmp_dir / f"reference_{idx}.png"
+                Image.fromarray(extra).resize(
+                    (target_size, target_size), Image.Resampling.LANCZOS
+                ).save(extra_path)
+                ref_paths.append(extra_path)
+
+            output_path = tmp_dir / "output.png"
+            command, _plan = self.build_command(
+                spec,
+                ref_images=ref_paths,
+                output_path=output_path,
+                prompt=prompt,
+                size=target_size,
+                steps=steps,
+                seed=seed,
+            )
+
+            try:
+                proc = subprocess.run(
+                    command,
+                    cwd=self.cli.parent,
+                    env=self._env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout_seconds,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                _LOG.warning("sd-cli recipe %s failed: %s", recipe.recipe_id, exc)
+                return None
+
+            if proc.returncode != 0 or not output_path.is_file():
+                _LOG.warning(
+                    "sd-cli recipe %s exited with %s", recipe.recipe_id, proc.returncode
+                )
+                return None
+            if recipe.expected_log_marker and recipe.expected_log_marker.encode() not in proc.stdout:
+                _LOG.warning(
+                    "sd-cli recipe %s missing expected log marker %r",
+                    recipe.recipe_id,
+                    recipe.expected_log_marker,
+                )
+                return None
+            for forbidden in recipe.forbidden_log_markers:
+                if forbidden.encode() in proc.stdout:
+                    _LOG.warning(
+                        "sd-cli recipe %s triggered forbidden log marker %r",
+                        recipe.recipe_id,
+                        forbidden,
+                    )
+                    return None
+
+            with Image.open(output_path) as raw_out:
+                if raw_out.size != (target_size, target_size):
+                    _LOG.warning(
+                        "Unexpected sd-cli output size %s (expected %s)",
+                        raw_out.size,
+                        (target_size, target_size),
+                    )
+                    return None
+                has_alpha = recipe.supports_rgba_output and "A" in raw_out.getbands()
+                rgb_resized = np.asarray(
+                    raw_out.convert("RGB").resize((side, side), Image.Resampling.LANCZOS)
+                )
+                alpha_crop: np.ndarray | None = None
+                if has_alpha:
+                    alpha_resized = np.asarray(
+                        raw_out.getchannel("A").resize((side, side), Image.Resampling.LANCZOS)
+                    )
+                    alpha_crop = alpha_resized[top : top + height, left : left + width].copy()
+
+        rgb_crop = rgb_resized[top : top + height, left : left + width].copy()
+        return SdCppRunResult(
+            image=rgb_crop,
+            alpha=alpha_crop,
+            recipe_id=recipe.recipe_id,
+            size_used=target_size,
+            command=command,
+        )
+
+    def make_guide_callable(
+        self,
+        spec: PersonalModelSpec,
+        *,
+        pool: ModelPool | None = None,
+        prompt: str | None = None,
+        size: int | None = None,
+        steps: int | None = None,
+        seed: int = 42,
+    ) -> Callable[[RGBImage], RGBImage | None]:
+        """Return a `BeautyGuide`-compatible callback guarded by `exclusive_vram_lease`."""
+        recipe_id = spec.sdcpp_recipe.recipe_id if spec.sdcpp_recipe else spec.id
+
+        def _invoke(source: RGBImage) -> RGBImage | None:
+            if pool is not None:
+                with pool.exclusive_vram_lease(f"sdcpp:{recipe_id}"):
+                    res = self.run(spec, source, prompt=prompt, size=size, steps=steps, seed=seed)
+            else:
+                res = self.run(spec, source, prompt=prompt, size=size, steps=steps, seed=seed)
+            return res.image if res is not None else None
+
+        return _invoke

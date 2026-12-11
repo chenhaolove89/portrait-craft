@@ -245,8 +245,8 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
     assert t2_2080.active_profile.vram_budget_mb <= 5632
     assert t2_2080.active_profile.keep_resident is False
 
-    # T2 (12 GB): Higher budget up to 8.5 GB
-    t2_12g = HardwareProfiler(
+    # T3 (12 GB): Pro Max tier with up to 8.5 GB LRU budget
+    t3_12g = HardwareProfiler(
         ram_probe=lambda: (32768, 22000),
         ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
         gpu_probe=lambda _ram, _p: GPUDeviceInfo(
@@ -259,11 +259,12 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
             backend="cuda",
         ),
     ).profile()
-    assert t2_12g.recommended_tier == "pro"
-    assert t2_12g.active_profile.vram_budget_mb == 8704
+    assert t3_12g.recommended_tier == "pro_max"
+    assert t3_12g.active_profile.tier_code == "T3"
+    assert t3_12g.active_profile.vram_budget_mb == 8704
 
-    # T3 (24 GB): Ultra resident mode
-    t3_prof = HardwareProfiler(
+    # T4 (24 GB): Ultra resident mode with 24gb_plus sub-class
+    t4_prof = HardwareProfiler(
         ram_probe=lambda: (65536, 48000),
         ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
         gpu_probe=lambda _ram, _p: GPUDeviceInfo(
@@ -276,8 +277,10 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
             backend="cuda",
         ),
     ).profile()
-    assert t3_prof.recommended_tier == "ultra"
-    assert t3_prof.active_profile.keep_resident is True
+    assert t4_prof.recommended_tier == "ultra"
+    assert t4_prof.active_profile.tier_code == "T4"
+    assert t4_prof.active_profile.ultra_memory_class == "24gb_plus"
+    assert t4_prof.active_profile.keep_resident is True
 
     # Apple CoreML & AMD DirectML vendor diversity checks
     apple_gpu = GPUDeviceInfo(
