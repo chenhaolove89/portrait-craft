@@ -143,11 +143,13 @@ interface AppProps {
   onBackToProjectHub?: () => void;
   onOpenProjectSettings?: () => void;
   onChangeProjectStatus?: (status: ProjectStatus) => void;
+  initialAssistantOpen?: boolean;
 }
 
 export function App({
   initialWorkspace, workspaceError, activeProject = null, initialProjectCulling,
   projectOfflinePaths = [], existingProjectPhotos, onPersistProjectWorkspace, onBackToProjectHub, onOpenProjectSettings,
+  initialAssistantOpen,
 }: AppProps) {
   const [initialRecipe] = useState(() => {
     const key = initialWorkspace?.preview_path || "__workspace__";
@@ -159,7 +161,7 @@ export function App({
   const [inputDir, setInputDir] = useState(initialWorkspace?.input_dir ?? "");
   const [outputDir, setOutputDir] = useState(initialWorkspace?.output_dir ?? "");
   const [mode, setMode] = useState<WorkbenchMode>("library");
-  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(Boolean(initialAssistantOpen));
   const [livePreview, setLivePreview] = useState(true);
   const [inspecting, setInspecting] = useState(false);
   const [recursive, setRecursive] = useState(false);

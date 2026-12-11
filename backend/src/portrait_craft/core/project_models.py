@@ -119,7 +119,9 @@ class ProjectRecord(BaseModel):
     output_dir: str = Field(default="", max_length=4096)
     default_presets: ProjectDefaultPresets = Field(default_factory=ProjectDefaultPresets)
     cover_image_path: str = Field(default="", max_length=4096)
+    cover_image_paths: list[str] = Field(default_factory=list)
     has_cover_thumb: bool = False
+    cover_thumb_count: int = Field(default=0, ge=0, le=3)
     stats: ProjectStats = Field(default_factory=ProjectStats)
     created_at: datetime
     updated_at: datetime
@@ -143,6 +145,7 @@ class ProjectSummary(BaseModel):
     default_presets: ProjectDefaultPresets = Field(default_factory=ProjectDefaultPresets)
     has_cover_thumb: bool = False
     cover_url: str | None = None
+    cover_urls: list[str] = Field(default_factory=list)
     stats: ProjectStats = Field(default_factory=ProjectStats)
     created_at: datetime
     updated_at: datetime

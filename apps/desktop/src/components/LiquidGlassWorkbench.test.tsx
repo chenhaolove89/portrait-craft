@@ -244,6 +244,12 @@ describe("Liquid Glass UI architecture and controls", () => {
     expect(html).not.toContain("preset-tier-tag");
     expect(html).toContain("pc-optical-range");
     expect(html).toContain("pc-slider-zero-tick");
+    expect(html).toContain("atelier-icon-rail");
+    expect(html).toContain("精修功能分类栏");
+    expect(html).toContain("人像美化");
+    expect(html).toContain("精致妆容");
+    expect(html).toContain("色彩调色");
+    expect(html).toContain("构图与证件照");
     expect(html).toContain("商业旗舰");
     expect(html).toContain("导出成片");
   });
