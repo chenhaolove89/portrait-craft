@@ -1437,3 +1437,461 @@ def test_personal_doctor_warns_when_cloud_ready_under_commercial_only(tmp_path: 
         commercial_only=False,
     )
     assert not any("ALL · 扩展协议" in r for r in report_all.recommendations)
+
+
+def test_cloud_worker_fp8_dtype_birefnet_unpack_exif_and_gated_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from cloud_worker.model_registry import CLOUD_SLOT_SPECS, CloudSlotManager
+
+    # 1) MiniMax H3 distilled spec uses default_steps == 6
+    specs = {s.model_id: s for s in CLOUD_SLOT_SPECS}
+    assert specs["minimax-h3-image-33b-cloud"].default_steps == 6
+
+    # 2) precision="fp8" MUST resolve to bfloat16 (or float16 on Turing), NEVER 132GB float32!
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_bf16_supported=lambda: True,
+    )
+    fake_torch = types.SimpleNamespace(
+        cuda=fake_cuda,
+        bfloat16="BF16",
+        float16="FP16",
+        float32="FP32",
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    assert CloudSlotManager._resolve_torch_dtype("fp8") == "BF16"
+    fake_cuda.is_bf16_supported = lambda: False
+    assert CloudSlotManager._resolve_torch_dtype("fp8") == "FP16"
+
+    # 3) _unpack_birefnet_prediction handles both list-of-tensors and single 4D tensor cleanly
+    class FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+            self.ndim = arr.ndim
+
+        def sigmoid(self) -> FakeTensor:
+            return FakeTensor(1.0 / (1.0 + np.exp(-self._arr)))
+
+        def float(self) -> FakeTensor:
+            return self
+
+        def cpu(self) -> FakeTensor:
+            return self
+
+        def __getitem__(self, idx: int) -> FakeTensor:
+            return FakeTensor(self._arr[idx])
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    single_4d = FakeTensor(np.zeros((1, 1, 8, 6), dtype=np.float32))
+    out_single = CloudSlotManager._unpack_birefnet_prediction(single_4d)
+    assert out_single.shape == (8, 6)
+    assert np.allclose(out_single, 0.5)
+
+    out_list = CloudSlotManager._unpack_birefnet_prediction([single_4d, FakeTensor(np.ones((1, 1, 8, 6), dtype=np.float32) * 4.0)])
+    assert out_list.shape == (8, 6)
+    assert float(out_list.mean()) > 0.95
+
+    # 4) Server applies EXIF orientation on direct uploads and emits HF_TOKEN hint on gated 401/403
+    seen_sizes: list[tuple[int, int]] = []
+
+    def _size_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        seen_sizes.append(image.size)
+        return SlotInferenceOutput(image=image.copy(), output_kind="rgb")
+
+    def _gated_runner(*_args: Any) -> SlotInferenceOutput:
+        raise RuntimeError("401 Client Error: Access to gated repo black-forest-labs/FLUX.2-dev denied")
+
+    worker = create_worker_app(
+        auth_token="tok-l3",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _size_runner, "generative_retouch": _gated_runner},
+    )
+    # Create a 60x40 landscape JPEG with EXIF Orientation=6 (90° CW -> should become 40x60 portrait!)
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 40), (120, 140, 160)).save(buf, format="JPEG", exif=exif.tobytes())
+    with TestClient(worker) as wc:
+        resp_ok = wc.post(
+            "/v1/slots/generative_edit",
+            headers={"Authorization": "Bearer tok-l3"},
+            files={"image": ("rot.jpg", buf.getvalue(), "image/jpeg")},
+        )
+        assert resp_ok.status_code == 200
+        assert seen_sizes == [(40, 60)]
+
+        resp_gated = wc.post(
+            "/v1/slots/generative_retouch",
+            headers={"Authorization": "Bearer tok-l3"},
+            files={"image": ("rot.jpg", buf.getvalue(), "image/jpeg")},
+        )
+        assert resp_gated.status_code == 500
+        assert "HF_TOKEN" in resp_gated.json()["detail"]
+
+
+def test_local_mask_runs_before_arcface_and_decodes_rgba_transparent_brush_mask(tmp_path: Path) -> None:
+    import base64
+
+    from portrait_craft.api.personal_models import _decode_data_url_mask
+    from portrait_craft.retouch.face import AnalyzedFace
+
+    # 1) Transparent RGBA PNG with white brush on lower half -> upper half 0, lower half 255
+    rgba_white_brush = np.zeros((160, 160, 4), dtype=np.uint8)
+    rgba_white_brush[90:155, 20:140] = [255, 255, 255, 255]
+    buf1 = io.BytesIO()
+    Image.fromarray(rgba_white_brush, mode="RGBA").save(buf1, format="PNG")
+    mask_url_white = "data:image/png;base64," + base64.b64encode(buf1.getvalue()).decode("ascii")
+    dec_white = np.asarray(_decode_data_url_mask(mask_url_white), dtype=np.uint8)
+    assert int(dec_white[20, 80]) == 0
+    assert int(dec_white[120, 80]) == 255
+
+    # 2) Transparent RGBA PNG with black brush stroke (0,0,0,255) on transparent (0,0,0,0)
+    rgba_black_brush = np.zeros((160, 160, 4), dtype=np.uint8)
+    rgba_black_brush[90:155, 20:140] = [0, 0, 0, 255]
+    buf2 = io.BytesIO()
+    Image.fromarray(rgba_black_brush, mode="RGBA").save(buf2, format="PNG")
+    mask_url_black = "data:image/png;base64," + base64.b64encode(buf2.getvalue()).decode("ascii")
+    dec_black = np.asarray(_decode_data_url_mask(mask_url_black), dtype=np.uint8)
+    assert int(dec_black[20, 80]) == 0
+    assert int(dec_black[120, 80]) == 255
+
+    # 3) Dress-only mask locks the face BEFORE ArcFace runs -> zero false-positive face-drift block!
+    def _edit_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        # Drastically modifies BOTH face and dress regions
+        return SlotInferenceOutput(image=Image.new("RGB", image.size, (240, 60, 60)), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="tok-mask-arc",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _edit_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-mask-arc.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+
+    face = AnalyzedFace(
+        bounds=(40, 10, 120, 70),
+        landmarks=np.full((468, 2), [80.0, 40.0], dtype=np.float32),
+        skin_mask=np.zeros((160, 160), dtype=np.uint8),
+    )
+
+    class FacePixelEmbedder:
+        def embed(self, image: np.ndarray, f: AnalyzedFace) -> np.ndarray:
+            x0, y0, x1, y1 = f.bounds
+            crop = image[y0:y1, x0:x1]
+            # Returns [1, 0] if face matches original blue-gray (~110), [0, 1] if altered red (>180)
+            return np.array([0.0, 1.0] if float(crop[..., 0].mean()) > 160.0 else [1.0, 0.0], dtype=np.float32)
+
+    app.state.personal_arcface_embedder = FacePixelEmbedder()
+    app.state.container.local_compute.engine.face_analyzer.analyze = lambda _arr: [face]
+
+    photo = tmp_path / "dress_edit.png"
+    Image.new("RGB", (160, 160), (100, 110, 120)).save(photo)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45020)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-mask-arc.trycloudflare.com", "token": "tok-mask-arc"},
+        ).status_code == 200
+        resp = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo),
+                "backend": "cloud",
+                "slot": "generative_edit",
+                "fusion_mode": "none",
+                "strength": 1.0,
+                "mask_data_url": mask_url_white,
+                "enforce_identity_gate": True,
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["applied"] is True
+        assert body["identity_gate"]["status"] == "pass"
+        assert body["identity_gate"]["similarity"] >= 0.99
+
+        # Save layer and verify face stayed exact (100, 110, 120) while dress center updated to red (240, 60, 60)
+        save_resp = client.post(
+            "/api/models/personal/generative/save-layer",
+            json={
+                "source_path": str(photo),
+                "result_id": body["result_id"],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert save_resp.status_code == 200
+        saved_arr = np.asarray(Image.open(save_resp.json()["path"]).convert("RGB"))
+        assert tuple(int(c) for c in saved_arr[40, 80]) == (100, 110, 120)
+        assert tuple(int(c) for c in saved_arr[125, 80]) == (240, 60, 60)
+
+
+def test_generative_run_honors_strength_fullres_alignment_and_autosave_failure_preservation(
+    tmp_path: Path,
+) -> None:
+    def _small_runner(
+        _spec: CloudSlotSpec,
+        _image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        # Deliberately return half-resolution (100x60) for a 200x120 source
+        return SlotInferenceOutput(image=Image.new("RGB", (100, 60), (200, 200, 200)), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="tok-str",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _small_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-str.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+
+    photo = tmp_path / "src_200.png"
+    Image.new("RGB", (200, 120), (100, 100, 100)).save(photo)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45021)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-str.trycloudflare.com", "token": "tok-str"},
+        ).status_code == 200
+        resp = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo),
+                "backend": "cloud",
+                "slot": "generative_edit",
+                "fusion_mode": "none",
+                "strength": 0.5,
+                "enforce_identity_gate": False,
+                "save_rgba_layer": True,
+                "output_dir": str(tmp_path / "does-not-exist"),
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        # Completed render is preserved even though auto-save dir failed!
+        assert body["applied"] is True
+        assert body["result_id"] is not None
+        assert body["saved_layer_path"] is None
+        assert body["message"] and "自动写入图层失败" in body["message"]
+
+        # Saving via cached result_id writes native 200x120 blended 50% -> RGB (150, 150, 150)
+        save_resp = client.post(
+            "/api/models/personal/generative/save-layer",
+            json={
+                "source_path": str(photo),
+                "result_id": body["result_id"],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert save_resp.status_code == 200
+        saved = save_resp.json()
+        assert saved["width"] == 200 and saved["height"] == 120
+        arr = np.asarray(Image.open(saved["path"]).convert("RGB"))
+        assert abs(int(arr[60, 100, 0]) - 150) <= 1
+
+
+def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
+    tmp_path: Path,
+) -> None:
+    import base64
+
+    from portrait_craft.adapters.photocraft import AdapterExecutionError
+
+    def _parsing_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        labels = np.zeros((image.height, image.width), dtype=np.uint8)
+        labels[10:40, 10:40] = 2   # face
+        labels[40:70, 10:50] = 12  # clothing
+        return SlotInferenceOutput(image=Image.fromarray(labels, mode="L"), output_kind="mask16")
+
+    worker = create_worker_app(
+        auth_token="tok-hp",
+        gpu_info=_g4_gpu(),
+        custom_runners={"human_parsing": _parsing_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-hp.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+
+    photo = tmp_path / "parse_src.png"
+    Image.new("RGB", (80, 80), (90, 90, 90)).save(photo)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45022)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-hp.trycloudflare.com", "token": "tok-hp"},
+        ).status_code == 200
+        prev_resp = client.post(
+            "/api/models/personal/cloud/slots/human_parsing/preview",
+            json={"input_path": str(photo)},
+        )
+        assert prev_resp.status_code == 200
+        prev_body = prev_resp.json()
+        assert prev_body["fusion_mode"] == "semantic_mask"
+        raw_png = base64.b64decode(prev_body["evaluated"].split(",", 1)[1])
+        eval_arr = np.asarray(Image.open(io.BytesIO(raw_png)).convert("RGB"))
+        # Face & clothing regions should be vividly colorized (distinct from gray 90 and NOT pitch-black 2/12!)
+        assert int(eval_arr[25, 25].max()) > 100
+        assert not np.array_equal(eval_arr[25, 25], eval_arr[55, 25])
+
+        # Honest PSD fallback error when photocraft-cli IS present but fails
+        app.state.container.photocraft.discover_cli = lambda: tmp_path / "fake-photocraft-cli"
+
+        async def _fail_psd(**_kwargs: Any) -> dict[str, Any]:
+            raise AdapterExecutionError("disk full during psd write")
+
+        app.state.container.photocraft.assemble_layered_psd = _fail_psd
+        psd_resp = client.post(
+            "/api/models/personal/generative/export-psd",
+            json={
+                "source_path": str(photo),
+                "image_data_url": prev_body["evaluated"],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert psd_resp.status_code == 200
+        psd_body = psd_resp.json()
+        assert psd_body["format"] == "png_fallback"
+        assert "disk full during psd write" in psd_body["message"]
+        assert "未检测到 photocraft-cli" not in psd_body["message"]
+
+
+def test_cloud_slot_bridge_fast_failover_on_host_outage_and_corrupted_headers() -> None:
+    from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
+    from portrait_craft.compute.cloud_provider import (
+        CloudCapabilities,
+        CloudComputeProvider,
+        CloudSlotModelInfo,
+    )
+
+    # 1) Host-level 503 outage triggers global cooldown so second slot fails over immediately (0 requests)
+    calls = 0
+
+    def _outage_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503, text="tunnel disconnected")
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_outage_handler),
+        base_url="https://colab-down.trycloudflare.com",
+    )
+    provider = CloudComputeProvider(
+        base_url="https://colab-down.trycloudflare.com",
+        token="tok",
+        client=client,
+        max_retries=0,
+    )
+    provider._cached_capabilities = CloudCapabilities(
+        slots=[
+            CloudSlotModelInfo(slot="matte", model_id="m1", commercial_ok=True, license_tier="commercial_safe"),
+            CloudSlotModelInfo(slot="depth", model_id="d1", commercial_ok=True, license_tier="commercial_safe"),
+        ]
+    )
+    bridge = CloudSlotBridge(provider, failure_cooldown_seconds=60.0)
+    assert bridge.predict_matte(np.full((16, 16, 3), 128, dtype=np.uint8)) is None
+    assert calls == 1
+    # Depth immediately short-circuits locally without hitting dead tunnel
+    assert bridge.predict_depth(np.full((16, 16, 3), 128, dtype=np.uint8)) is None
+    assert calls == 1
+
+    # 2) Corrupted x-slot-metadata / x-slot-elapsed-ms headers must NOT crash image return
+    png_buf = io.BytesIO()
+    Image.new("RGB", (16, 16), (80, 90, 100)).save(png_buf, format="PNG")
+
+    def _bad_header_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=png_buf.getvalue(),
+            headers={
+                "content-type": "image/png",
+                "x-slot-model-id": "m1",
+                "x-slot-output-kind": "rgb",
+                "x-slot-metadata": "{truncated-json",
+                "x-slot-elapsed-ms": "not-a-float",
+            },
+        )
+
+    async def _check_bad_headers() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_bad_header_handler),
+            base_url="https://colab-hdr.trycloudflare.com",
+        ) as hdr_client:
+            hdr_provider = CloudComputeProvider(
+                base_url="https://colab-hdr.trycloudflare.com",
+                token="tok",
+                client=hdr_client,
+                max_retries=0,
+            )
+            res = await hdr_provider.invoke_slot("generative_edit", Image.new("RGB", (16, 16)))
+            assert res.image is not None
+            assert res.metadata == {}
+            assert res.elapsed_ms == 0.0
+
+    asyncio.run(_check_bad_headers())
+
+
+def test_sdcpp_runner_ascii_temp_fallback_and_diagnostic_error_summary(tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.sdcpp_runner import (
+        _select_ascii_safe_temp_parent,
+        _summarize_sdcpp_failure,
+    )
+
+    ascii_cli_dir = tmp_path / "sdcpp_bin"
+    ascii_cli_dir.mkdir()
+    # Non-ASCII Chinese Windows %TEMP% falls back to ASCII cli_dir so stb_image fopen succeeds
+    picked = _select_ascii_safe_temp_parent(
+        ascii_cli_dir,
+        is_windows=True,
+        system_temp_dir=r"C:\Users\陈浩\AppData\Local\Temp",
+    )
+    assert picked == ascii_cli_dir
+    # Pure ASCII %TEMP% returns None (uses system default)
+    assert (
+        _select_ascii_safe_temp_parent(
+            ascii_cli_dir,
+            is_windows=True,
+            system_temp_dir=r"C:\Users\alice\AppData\Local\Temp",
+        )
+        is None
+    )
+
+    # Diagnostic summary surfaces Windows 0xC0000135 missing CUDA DLL and CUDA OOM clearly
+    dll_msg = _summarize_sdcpp_failure(3221225781, b"")
+    assert "0xC0000135" in dll_msg and "CUDA" in dll_msg
+    oom_msg = _summarize_sdcpp_failure(1, b"ggml_backend_cuda_buffer_type_alloc_buffer: out of memory")
+    assert "CUDA OOM" in oom_msg
+    generic_msg = _summarize_sdcpp_failure(2, b"loading...\nerror: unknown argument --bad-flag\n")
+    assert "unknown argument --bad-flag" in generic_msg

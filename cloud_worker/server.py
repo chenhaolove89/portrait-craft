@@ -20,7 +20,7 @@ import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from PIL import Image
+from PIL import Image, ImageOps
 
 from cloud_worker.model_registry import (
     CloudGpuInfo,
@@ -42,7 +42,8 @@ def _decode_png_bytes(raw: bytes, label: str) -> Image.Image:
     try:
         with Image.open(io.BytesIO(raw)) as opened:
             opened.load()
-            return opened.copy()
+            transposed = ImageOps.exif_transpose(opened)
+            return transposed.copy()
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid {label}: {exc}") from exc
 
@@ -90,7 +91,7 @@ def create_worker_app(
 
     @app.get("/v1/health", dependencies=[Depends(verify_bearer)])
     async def health() -> dict[str, Any]:
-        manager.refresh_vram()
+        await asyncio.to_thread(manager.refresh_vram)
         return {
             "status": "ready",
             "worker_version": WORKER_VERSION,
@@ -105,7 +106,7 @@ def create_worker_app(
 
     @app.get("/v1/capabilities", dependencies=[Depends(verify_bearer)])
     async def capabilities() -> dict[str, Any]:
-        manager.refresh_vram()
+        await asyncio.to_thread(manager.refresh_vram)
         loaded = manager.loaded_model_ids()
         specs = manager.available_specs()
         return {
@@ -288,7 +289,16 @@ def create_worker_app(
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except Exception as exc:
             manager._release_cuda_cache()
-            raise HTTPException(status_code=500, detail=f"Cloud slot '{slot}' inference failed: {exc}") from exc
+            err_msg = str(exc)
+            lower = err_msg.lower()
+            if "gated" in lower or "401" in lower or "403" in lower or "unauthorized" in lower:
+                detail = (
+                    f"Cloud slot '{slot}' ({spec.hf_repo}) 需要 HuggingFace 访问授权："
+                    f"请在 Colab 第 2 个单元格填入已通过协议审批的 HF_TOKEN 后重启 Worker。（原始错误：{err_msg}）"
+                )
+            else:
+                detail = f"Cloud slot '{slot}' inference failed: {err_msg}"
+            raise HTTPException(status_code=500, detail=detail) from exc
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
         if is_json_request:

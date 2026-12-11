@@ -295,7 +295,7 @@ def _decode_data_url_png(data_url: str) -> Image.Image:
 
 
 def _decode_data_url_mask(data_url: str) -> Image.Image:
-    """Decode a grayscale PNG/WebP data URL into an `L`-mode mask (white=edit, black=keep)."""
+    """Decode a grayscale or transparent RGBA PNG/WebP mask into `L` mode (white=edit, black=keep)."""
     if not data_url.startswith("data:image/"):
         raise ValueError("局部掩码必须是 data:image/png;base64,... 格式。")
     comma = data_url.find(",")
@@ -303,7 +303,55 @@ def _decode_data_url_mask(data_url: str) -> Image.Image:
         raise ValueError("无效的 Base64 掩码数据。")
     raw = b64decode(data_url[comma + 1 :], validate=True)
     with Image.open(BytesIO(raw)) as img:
+        img.load()
+        if "A" in img.getbands():
+            rgba = img.convert("RGBA")
+            arr = np.asarray(rgba, dtype=np.uint8)
+            alpha = arr[..., 3]
+            if int(alpha.min()) < 250:
+                opaque = alpha > 16
+                luma = (
+                    0.299 * arr[..., 0].astype(np.float32)
+                    + 0.587 * arr[..., 1].astype(np.float32)
+                    + 0.114 * arr[..., 2].astype(np.float32)
+                )
+                if np.any(opaque) and float(luma[opaque].max()) > 8.0:
+                    # White/colored brush strokes on transparent canvas: premultiply onto black
+                    masked = np.clip(np.rint(luma * (alpha.astype(np.float32) / 255.0)), 0, 255).astype(np.uint8)
+                    return Image.fromarray(masked, mode="L")
+                # Dark/black strokes painted on transparent canvas: alpha itself defines the mask
+                return Image.fromarray(alpha.copy(), mode="L")
         return img.convert("L")
+
+
+def _colorize_human_parsing_overlay(src_arr: RGBImage, label_img: Image.Image) -> Image.Image:
+    """Render a readable color-coded semantic overlay for integer human-parsing label maps (0..28)."""
+    import cv2
+
+    h, w = src_arr.shape[:2]
+    labels = np.asarray(label_img)
+    if labels.ndim == 3:
+        labels = labels[..., 0]
+    if labels.shape[:2] != (h, w):
+        labels = cv2.resize(labels.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
+    else:
+        labels = labels.astype(np.uint8)
+
+    palette = np.zeros((256, 3), dtype=np.uint8)
+    # High-contrast semantic palette for Sapiens-28 / SCHP-18 body, face, hair, and clothing classes
+    for cid in range(1, 256):
+        palette[cid] = (
+            (cid * 67 + 45) % 210 + 40,
+            (cid * 113 + 75) % 210 + 40,
+            (cid * 157 + 95) % 210 + 40,
+        )
+    color_map = palette[labels]
+    fg = labels > 0
+    out = src_arr.copy()
+    if np.any(fg):
+        blended = src_arr[fg].astype(np.float32) * 0.45 + color_map[fg].astype(np.float32) * 0.55
+        out[fg] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    return Image.fromarray(out, mode="RGB")
 
 
 def _allocate_unique_path(
@@ -984,6 +1032,25 @@ def register_personal_model_routes(
                 strength=payload.strength,
             )
             eval_img = Image.fromarray(fused_arr, mode="RGB")
+        elif slot == "generative_retouch":
+            fusion_mode = "multiband_skin"
+            guide_arr = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
+            fused_arr = await asyncio.to_thread(
+                lambda: fuse_multiband_skin_generative(
+                    src_arr,
+                    guide_arr,
+                    faces=deps.local_compute.engine.face_analyzer.analyze(src_arr),
+                    strength=payload.strength,
+                    preserve_texture=0.90,
+                )
+            )
+            eval_img = Image.fromarray(fused_arr, mode="RGB")
+        elif slot == "human_parsing":
+            fusion_mode = "semantic_mask"
+            eval_img = await asyncio.to_thread(_colorize_human_parsing_overlay, src_arr, slot_res.image)
+        elif slot == "relight":
+            fusion_mode = "normal_map"
+            eval_img = slot_res.image.convert("RGB")
         elif slot in ("matte", "depth"):
             fusion_mode = "alpha_matte" if slot == "matte" else "depth_map"
             arr = np.asarray(slot_res.image)
@@ -1292,6 +1359,8 @@ def register_personal_model_routes(
             cancel_ev = threading.Event()
             active_cancel_state["event"] = cancel_ev
 
+            sdcpp_error_holder: list[str] = []
+
             def _exec_sdcpp() -> Any:
                 runner = SdCppRunner(
                     runtime_dir,
@@ -1302,7 +1371,7 @@ def register_personal_model_routes(
                 with deps.local_compute.model_manager.pool.exclusive_vram_lease(
                     f"sdcpp:{sdcpp_spec.id}"
                 ):
-                    return runner.run(
+                    out = runner.run(
                         sdcpp_spec,
                         src_arr_local,
                         extra_refs=ref_arrays,
@@ -1312,6 +1381,9 @@ def register_personal_model_routes(
                         seed=payload.seed,
                         cancel_event=cancel_ev,
                     )
+                    if out is None and runner.last_error:
+                        sdcpp_error_holder.append(runner.last_error)
+                    return out
 
             try:
                 async with action_lock:
@@ -1324,6 +1396,7 @@ def register_personal_model_routes(
 
             if sd_res is None:
                 was_cancelled = cancel_ev.is_set()
+                detail_hint = sdcpp_error_holder[0] if sdcpp_error_holder else ""
                 return PersonalGenerativeRunResult(
                     applied=False,
                     backend_used="sdcpp",
@@ -1335,7 +1408,11 @@ def register_personal_model_routes(
                     message=(
                         "已中止当前本地 sd-cli 生成式推理。"
                         if was_cancelled
-                        else f"本地 sd-cli 配方 {resolved_model_id} 推理失败，请检查显存与权重文件。"
+                        else (
+                            f"本地 sd-cli 配方 {resolved_model_id} 推理失败：{detail_hint}"
+                            if detail_hint
+                            else f"本地 sd-cli 配方 {resolved_model_id} 推理失败，请检查显存与权重文件。"
+                        )
                     ),
                 )
             raw_rgb = sd_res.image
@@ -1343,6 +1420,7 @@ def register_personal_model_routes(
 
         assert raw_rgb is not None
         src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+        src_h, src_w = src_arr.shape[:2]
         has_alpha = raw_alpha is not None
 
         # Resolve effective lossless fusion mode
@@ -1359,6 +1437,22 @@ def register_personal_model_routes(
             else:
                 eff_fusion = "none"
 
+        def _align_and_blend_rgb(gen_arr: RGBImage, *, blend_strength: float) -> RGBImage:
+            import cv2
+
+            aligned = (
+                cv2.resize(gen_arr, (src_w, src_h), interpolation=cv2.INTER_CUBIC)
+                if gen_arr.shape[:2] != (src_h, src_w)
+                else gen_arr
+            )
+            eff = float(np.clip(blend_strength, 0.0, 1.0))
+            if eff <= 0.0:
+                return src_arr.copy()
+            if eff >= 0.999:
+                return aligned
+            mixed = src_arr.astype(np.float32) * (1.0 - eff) + aligned.astype(np.float32) * eff
+            return np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
+
         fused_rgb = raw_rgb
         if eff_fusion == "illumination_ratio":
             fused_rgb = await asyncio.to_thread(
@@ -1374,16 +1468,17 @@ def register_personal_model_routes(
                 raw_rgb,
                 strength=payload.strength,
             )
-
-        identity_gate: IdentityGatePayload | None = None
-        if payload.enforce_identity_gate and eff_fusion != "rgba_layer":
-            fused_rgb, identity_gate = await asyncio.to_thread(
-                _apply_identity_gate_sync,
-                src_arr,
-                fused_rgb,
+        elif eff_fusion == "rgba_layer":
+            fused_rgb = await asyncio.to_thread(_align_and_blend_rgb, raw_rgb, blend_strength=1.0)
+        else:
+            # Honor full source resolution AND strength slider for `none` / `identity_gated_restore`
+            fused_rgb = await asyncio.to_thread(
+                _align_and_blend_rgb, raw_rgb, blend_strength=payload.strength
             )
 
-        # If a local mask was supplied, lock every black (0) pixel byte-exact to `src_arr`.
+        # Apply localized mask BEFORE ArcFace gate so masking dress/background locks the face
+        # byte-exact from `src_arr` (zero false-positive face-drift blocks), while masked face
+        # edits are still strictly verified & attenuated by ArcFace.
         if mask_img is not None and eff_fusion != "rgba_layer":
             mask_u8 = np.asarray(mask_img, dtype=np.uint8)
             fused_rgb = await asyncio.to_thread(
@@ -1393,12 +1488,26 @@ def register_personal_model_routes(
                 mask_u8,
             )
 
+        identity_gate: IdentityGatePayload | None = None
+        if payload.enforce_identity_gate and eff_fusion != "rgba_layer":
+            fused_rgb, identity_gate = await asyncio.to_thread(
+                _apply_identity_gate_sync,
+                src_arr,
+                fused_rgb,
+            )
+
         if has_alpha and raw_alpha is not None:
-            h, w = fused_rgb.shape[:2]
             alpha_img = Image.fromarray(raw_alpha, mode="L")
-            if alpha_img.size != (w, h):
-                alpha_img = alpha_img.resize((w, h), Image.Resampling.LANCZOS)
-            eval_img = Image.merge("RGBA", (*Image.fromarray(fused_rgb, mode="RGB").split(), alpha_img))
+            if alpha_img.size != (src_w, src_h):
+                alpha_img = alpha_img.resize((src_w, src_h), Image.Resampling.LANCZOS)
+            if mask_img is not None:
+                m_resized = mask_img.resize((src_w, src_h), Image.Resampling.BILINEAR)
+                a_f = np.asarray(alpha_img, dtype=np.float32) * (np.asarray(m_resized, dtype=np.float32) / 255.0)
+                alpha_img = Image.fromarray(np.clip(np.rint(a_f), 0, 255).astype(np.uint8), mode="L")
+            rgb_img = Image.fromarray(fused_rgb, mode="RGB")
+            if rgb_img.size != (src_w, src_h):
+                rgb_img = rgb_img.resize((src_w, src_h), Image.Resampling.LANCZOS)
+            eval_img = Image.merge("RGBA", (*rgb_img.split(), alpha_img))
         else:
             eval_img = Image.fromarray(fused_rgb, mode="RGB")
 
@@ -1407,6 +1516,7 @@ def register_personal_model_routes(
         result_id = _cache_fullres_result(photo_path, eval_img)
 
         saved_layer_path: str | None = None
+        run_notice: str | None = None
         if payload.save_rgba_layer:
             try:
                 target_dir = (
@@ -1425,10 +1535,9 @@ def register_personal_model_routes(
                 )
                 await asyncio.to_thread(_atomic_write_png, layer_candidate, eval_img)
                 saved_layer_path = str(layer_candidate)
-            except PathSecurityError as exc:
-                raise HTTPException(403, str(exc)) from exc
-            except OSError as exc:
-                raise HTTPException(422, f"写入图层文件失败：{exc}") from exc
+            except (PathSecurityError, OSError) as exc:
+                # Never discard a completed heavy render if auto-save dir is read-only/unavailable.
+                run_notice = f"推理已完成并保留在缓存中，但自动写入图层失败（可手动另存或下载）：{exc}"
 
         baseline_b64, evaluated_b64 = await asyncio.to_thread(
             lambda: (
@@ -1451,6 +1560,7 @@ def register_personal_model_routes(
             saved_layer_path=saved_layer_path,
             baseline=baseline_b64,
             evaluated=evaluated_b64,
+            message=run_notice,
         )
 
     @api.post(
@@ -1534,6 +1644,7 @@ def register_personal_model_routes(
             )
 
         cli_path = deps.photocraft.discover_cli()
+        psd_error: str | None = None
         if cli_path is not None:
             try:
                 psd_path = _allocate_unique_path(
@@ -1572,9 +1683,9 @@ def register_personal_model_routes(
                         size_bytes=psd_path.stat().st_size,
                         message="已导出无损分层 PSD（原图底图 + AI 生成图层）。",
                     )
-            except (AdapterExecutionError, OSError, PathSecurityError):
-                # Fall through gracefully to lossless PNG layer writeback
-                pass
+                psd_error = "photocraft-cli 未生成目标 PSD 文件"
+            except (AdapterExecutionError, OSError) as exc:
+                psd_error = str(exc)
 
         try:
             fallback_png = _allocate_unique_path(
@@ -1596,7 +1707,11 @@ def register_personal_model_routes(
             layer_png_path=str(fallback_png),
             placed_layers=1,
             size_bytes=size_bytes,
-            message="本机未检测到 photocraft-cli，已自动回退保存无损 PNG 图层，可直接拖入 Photoshop / PhotoCraft 叠层。",
+            message=(
+                f"photocraft-cli 装配 PSD 失败（{psd_error}），已自动回退保存无损 PNG 图层。"
+                if psd_error
+                else "本机未检测到 photocraft-cli，已自动回退保存无损 PNG 图层，可直接拖入 Photoshop / PhotoCraft 叠层。"
+            ),
         )
 
     @api.get(

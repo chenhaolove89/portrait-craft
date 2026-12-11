@@ -203,11 +203,15 @@ export function GenerativeStudioPanel({
   useEffect(() => {
     if (prevInputPathRef.current !== inputPath) {
       prevInputPathRef.current = inputPath;
+      abortRef.current?.abort();
       setResult(null);
       setSavedPath(null);
       setPsdResult(null);
       setError(null);
       setLightboxOpen(false);
+      setUploadedMaskUrl(null);
+      setUploadedMaskName("");
+      setUseLocalMask(false);
     }
   }, [inputPath]);
 
@@ -357,6 +361,7 @@ export function GenerativeStudioPanel({
 
   const handleRun = async () => {
     if (!inputPath || busy !== null) return;
+    const runInputPath = inputPath;
     setError(null);
     setPsdResult(null);
     setBusy("run");
@@ -365,7 +370,7 @@ export function GenerativeStudioPanel({
     try {
       const next = await execGenerative(
         {
-          input_path: inputPath,
+          input_path: runInputPath,
           backend,
           slot,
           model_id: selectedModelId || undefined,
@@ -374,13 +379,16 @@ export function GenerativeStudioPanel({
           mask_data_url: useLocalMask && activeMaskDataUrl ? activeMaskDataUrl : undefined,
           fusion_mode: fusionMode,
           strength,
-          seed,
+          seed: Math.min(2_147_483_647, Math.max(0, Math.floor(seed))),
           enforce_identity_gate: enforceIdentityGate,
           save_rgba_layer: autoSaveRgba,
           output_dir: outputDir || undefined,
         },
         { signal: controller.signal },
       );
+      if (prevInputPathRef.current !== runInputPath) {
+        return;
+      }
       if (next.cancelled) {
         onNotice?.(next.message ?? "已中止当前生成式推理。");
         return;
@@ -391,15 +399,22 @@ export function GenerativeStudioPanel({
         setError(next.message);
       } else if (next.saved_layer_path) {
         onNotice?.(`已自动写入图层文件：${next.saved_layer_path}`);
+      } else if (next.message) {
+        onNotice?.(next.message);
       }
     } catch (err) {
+      if (prevInputPathRef.current !== runInputPath) {
+        return;
+      }
       if (err instanceof DOMException && err.name === "AbortError") {
         onNotice?.("已中止当前生成式推理。");
       } else {
         setError(err instanceof Error ? err.message : "生成式推理执行失败");
       }
     } finally {
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
       setBusy(null);
     }
   };
@@ -686,9 +701,12 @@ export function GenerativeStudioPanel({
               aria-label="随机种子"
               min={0}
               max={2147483647}
+              step={1}
               value={seed}
               disabled={busy !== null}
-              onChange={(e) => setSeed(Math.max(0, Number(e.currentTarget.value) || 0))}
+              onChange={(e) =>
+                setSeed(Math.min(2_147_483_647, Math.max(0, Math.floor(Number(e.currentTarget.value) || 0))))
+              }
             />
           </label>
         </div>

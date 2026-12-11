@@ -218,20 +218,33 @@ describe("PersonalMaxQualityPanel", () => {
     expect(html).toContain("已启用 RTX 2080 / Turing 兼容过滤");
   });
 
-  it("shows actionable license-policy guidance when cloud is ready under commercialOnly mode", () => {
+  it("shows actionable license-policy guidance when cloud is ready under commercialOnly mode and avoids mask-less preview on inpaint", () => {
+    const cloudWithInpaint = buildSampleCloud();
+    cloudWithInpaint.capabilities?.slots.push({
+      slot: "inpaint",
+      model_id: "objectclear-cvpr26-cloud",
+      name: "ObjectClear",
+      precision: "fp16",
+      license: "NTU S-Lab License 1.0",
+      license_tier: "personal_non_commercial",
+      commercial_ok: false,
+      loaded_in_vram: false,
+      max_input_size: 1024,
+    });
     const html = renderToStaticMarkup(
       <PersonalMaxQualityPanel
         photoPath="/photos/portrait.jpg"
         commercialOnly={true}
         initialCatalog={buildSampleCatalog()}
         initialSdCpp={buildSampleSdCpp()}
-        initialCloud={buildSampleCloud()}
+        initialCloud={cloudWithInpaint}
       />,
     );
 
     expect(html).toContain("当前处于「仅商用安全权重」模式");
     expect(html).toContain("ALL · 扩展协议");
     expect(html).toContain("常规管线受商用策略过滤");
+    expect(html).toContain("需涂抹掩码 · 消除笔刷自动调用");
   });
 
   it("wires personal catalog, sd-cli, cloud config, cloud unload, and cloud slot preview client helpers", async () => {

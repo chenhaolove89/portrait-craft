@@ -380,6 +380,60 @@ def _build_subprocess_env(
     return env
 
 
+def _select_ascii_safe_temp_parent(
+    cli_dir: Path,
+    *,
+    is_windows: bool | None = None,
+    system_temp_dir: str | None = None,
+) -> Path | None:
+    """Return an ASCII-safe temp parent dir on Windows when %TEMP% has non-ASCII characters.
+
+    `stable-diffusion.cpp` uses narrow ANSI `fopen`/`stbi_load`/`stbi_write_png` on Windows,
+    which can fail to open or save images under non-ASCII Chinese user profile temp folders.
+    """
+    use_windows = (os.name == "nt") if is_windows is None else is_windows
+    if not use_windows:
+        return None
+    import tempfile
+
+    sys_tmp = system_temp_dir if system_temp_dir is not None else tempfile.gettempdir()
+    if sys_tmp.isascii():
+        return None
+    candidates: list[Path] = []
+    if str(cli_dir).isascii():
+        candidates.append(cli_dir)
+    public_dir = os.environ.get("PUBLIC", "").strip()
+    if public_dir and public_dir.isascii():
+        candidates.append(Path(public_dir) / "Temp")
+    candidates.append(Path("C:/Temp"))
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            if cand.is_dir():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _summarize_sdcpp_failure(returncode: int, stdout_bytes: bytes) -> str:
+    """Extract a concise, actionable failure summary from sd-cli exit code and output logs."""
+    # Windows STATUS_DLL_NOT_FOUND (0xC0000135 / signed -1073741515)
+    if returncode in (3221225781, -1073741515):
+        return "sd-cli.exe 缺少 CUDA/C++ 运行库 DLL (0xC0000135)，请将 cudart64/cublas64 复制到 sd-cli 同目录或安装 CUDA Runtime。"
+    text = stdout_bytes.decode("utf-8", errors="replace")
+    lower = text.lower()
+    if "out of memory" in lower or "cudaerroroutofmemory" in lower or "ggml_backend_cuda_buffer_type_alloc_buffer" in lower:
+        return "本机显存不足 (CUDA OOM)：请在模型中心确认已启用 Turing 8GB 安全护栏或降低输出尺寸后重试。"
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if any(k in ln.lower() for k in ("error", "fail", "invalid", "unknown argument", "exception", "cannot")):
+            return f"sd-cli 退出码 {returncode}：{ln[:220]}"
+    if lines:
+        return f"sd-cli 退出码 {returncode}：{lines[-1][:220]}"
+    return f"sd-cli 异常退出（退出码 {returncode}）"
+
+
 class SdCppRunner:
     """Unified recipe-driven `sd-cli` (GGUF) executor with supply-chain & VRAM safety."""
 
@@ -403,6 +457,7 @@ class SdCppRunner:
         self.gpu = gpu
         self.tier = tier
         self.verify_hashes = verify_hashes
+        self.last_error: str | None = None
         if verify_hashes:
             verify_runtime_directory(self.runtime_root, self.cli)
 
@@ -565,7 +620,12 @@ class SdCppRunner:
                     check=False,
                     creationflags=creationflags,
                 )
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except subprocess.TimeoutExpired:
+                self.last_error = f"sd-cli 推理超时（>{timeout_seconds}s），可尝试降低分辨率或步数。"
+                _LOG.warning("sd-cli recipe %s timed out after %ss", recipe_id, timeout_seconds)
+                return None
+            except OSError as exc:
+                self.last_error = f"启动 sd-cli 进程失败：{exc}"
                 _LOG.warning("sd-cli recipe %s failed: %s", recipe_id, exc)
                 return None
             return proc.returncode, proc.stdout
@@ -598,6 +658,7 @@ class SdCppRunner:
                         return None
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
+                        self.last_error = f"sd-cli 推理超时（>{timeout_seconds}s），已自动终止子进程。"
                         _LOG.warning("sd-cli recipe %s timed out after %ss", recipe_id, timeout_seconds)
                         proc.terminate()
                         try:
@@ -609,6 +670,7 @@ class SdCppRunner:
                     cancel_event.wait(min(0.15, remaining))
                 returncode = int(proc.returncode or 0)
         except OSError as exc:
+            self.last_error = f"启动 sd-cli 进程失败：{exc}"
             _LOG.warning("sd-cli recipe %s failed to launch: %s", recipe_id, exc)
             return None
 
@@ -631,6 +693,7 @@ class SdCppRunner:
         """Execute a recipe on `source` using native 32px-aligned aspect buckets (or square pad)."""
         if spec.sdcpp_recipe is None:
             raise ValueError(f"Model {spec.id!r} has no sdcpp_recipe.")
+        self.last_error = None
         recipe = spec.sdcpp_recipe
         raw_size = int(size or recipe.default_size)
 
@@ -645,8 +708,12 @@ class SdCppRunner:
 
         side = max(height, width)
         top, left = (side - height) // 2, (side - width) // 2
+        temp_parent = _select_ascii_safe_temp_parent(self.cli.parent)
 
-        with TemporaryDirectory(prefix=f"portrait-craft-{recipe.recipe_id}-") as directory:
+        with TemporaryDirectory(
+            prefix=f"pc-{recipe.recipe_id}-",
+            dir=str(temp_parent) if temp_parent is not None else None,
+        ) as directory:
             tmp_dir = Path(directory)
             ref_paths: list[Path] = []
             primary_ref = tmp_dir / "reference_0.png"
@@ -707,11 +774,16 @@ class SdCppRunner:
             returncode, stdout_bytes = exec_result
 
             if returncode != 0 or not output_path.is_file():
+                self.last_error = _summarize_sdcpp_failure(returncode, stdout_bytes)
                 _LOG.warning(
-                    "sd-cli recipe %s exited with %s", recipe.recipe_id, returncode
+                    "sd-cli recipe %s exited with %s: %s",
+                    recipe.recipe_id,
+                    returncode,
+                    self.last_error,
                 )
                 return None
             if recipe.expected_log_marker and recipe.expected_log_marker.encode() not in stdout_bytes:
+                self.last_error = f"sd-cli 未触发预期权重加载标记（{recipe.expected_log_marker}），请检查 LoRA/权重匹配。"
                 _LOG.warning(
                     "sd-cli recipe %s missing expected log marker %r",
                     recipe.recipe_id,
@@ -720,6 +792,7 @@ class SdCppRunner:
                 return None
             for forbidden in recipe.forbidden_log_markers:
                 if forbidden.encode() in stdout_bytes:
+                    self.last_error = f"sd-cli 触发不兼容权重标记（{forbidden}），请核对 GGUF 与 LoRA 版本。"
                     _LOG.warning(
                         "sd-cli recipe %s triggered forbidden log marker %r",
                         recipe.recipe_id,
@@ -729,6 +802,9 @@ class SdCppRunner:
 
             with Image.open(output_path) as raw_out:
                 if recipe.input_mode != "vid_upscale" and raw_out.size != (target_w, target_h):
+                    self.last_error = (
+                        f"sd-cli 输出尺寸异常（实际 {raw_out.size}，预期 {(target_w, target_h)}）。"
+                    )
                     _LOG.warning(
                         "Unexpected sd-cli output size %s (expected %s)",
                         raw_out.size,

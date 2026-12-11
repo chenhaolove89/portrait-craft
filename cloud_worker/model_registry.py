@@ -332,7 +332,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="conditional_community",
         commercial_ok=False,
         output_kind="rgb",
-        default_steps=20,
+        default_steps=6,
         default_guidance=3.5,
     ),
     CloudSlotSpec(
@@ -519,7 +519,7 @@ class CloudSlotManager:
     def _resolve_torch_dtype(precision: str) -> Any:
         import torch  # type: ignore[import-not-found]
 
-        if precision == "bf16":
+        if precision in ("bf16", "fp8"):
             if torch.cuda.is_available() and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
                 return torch.bfloat16
             # Turing T4 (sm_75) and CPU fallback do not support native CUDA BF16 reliably.
@@ -555,6 +555,17 @@ class CloudSlotManager:
         model.to(device).eval()
         return (model, device, dtype)
 
+    @staticmethod
+    def _unpack_birefnet_prediction(raw_output: Any) -> np.ndarray:
+        """Normalize BiRefNet list/tuple/ModelOutput/4D-tensor outputs into a 2D [0, 1] probability map."""
+        out = raw_output[-1] if isinstance(raw_output, (list, tuple)) else raw_output
+        if hasattr(out, "logits"):
+            out = out.logits
+        probs = out.sigmoid().float().cpu()
+        while probs.ndim > 2:
+            probs = probs[0]
+        return np.asarray(probs.numpy(), dtype=np.float32)
+
     def _run_birefnet(
         self,
         spec: CloudSlotSpec,
@@ -583,7 +594,7 @@ class CloudSlotManager:
             ])
             tensor = tf(image.convert("RGB")).unsqueeze(0).to(device=device, dtype=dtype)
             with torch.inference_mode():
-                return model(tensor)[-1].sigmoid().float().cpu()[0, 0].numpy()
+                return self._unpack_birefnet_prediction(model(tensor))
 
         try:
             preds = _infer_at(target_size)
@@ -854,7 +865,8 @@ class CloudSlotManager:
             height=target_h,
         )
         try:
-            out_obj = pipe(**kwargs)
+            with torch.inference_mode():
+                out_obj = pipe(**kwargs)
         except RuntimeError as exc:
             self._release_cuda_cache()
             raise exc
@@ -959,7 +971,8 @@ class CloudSlotManager:
             height=target_h,
         )
         try:
-            out_obj = pipe(**kwargs)
+            with torch.inference_mode():
+                out_obj = pipe(**kwargs)
         except RuntimeError as exc:
             self._release_cuda_cache()
             raise exc

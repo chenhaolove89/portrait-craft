@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+import threading
 import time
 from collections.abc import Coroutine
 from typing import Any
@@ -59,6 +60,24 @@ def _run_async_sync[T](coro: Coroutine[Any, Any, T]) -> T:
         return executor.submit(asyncio.run, coro).result()
 
 
+def _is_host_level_failure(exc: Exception) -> bool:
+    """Return True for tunnel/network outages so remaining slots fail over locally immediately."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "failed after retries",
+            "http 502",
+            "http 503",
+            "http 504",
+            "http 401",
+            "connection refused",
+            "connecterror",
+            "connecttimeout",
+        )
+    )
+
+
 class CloudSlotBridge:
     """Thread-safe slot offload adapter with cooldown-guarded auto-fallback to local GPU."""
 
@@ -72,22 +91,25 @@ class CloudSlotBridge:
         self.cloud = cloud_provider
         self.enabled = enabled
         self.failure_cooldown_seconds = failure_cooldown_seconds
+        self._lock = threading.Lock()
         self._last_failure_at: float = 0.0
         self._slot_failures: dict[str, float] = {}
 
     def _in_cooldown(self, slot: str | None = None) -> bool:
         now = time.monotonic()
-        if self._last_failure_at > 0.0 and (now - self._last_failure_at) < self.failure_cooldown_seconds:
-            return True
-        if slot is not None:
-            slot_failed_at = self._slot_failures.get(slot, 0.0)
-            if slot_failed_at > 0.0 and (now - slot_failed_at) < self.failure_cooldown_seconds:
+        with self._lock:
+            if self._last_failure_at > 0.0 and (now - self._last_failure_at) < self.failure_cooldown_seconds:
                 return True
+            if slot is not None:
+                slot_failed_at = self._slot_failures.get(slot, 0.0)
+                if slot_failed_at > 0.0 and (now - slot_failed_at) < self.failure_cooldown_seconds:
+                    return True
         return False
 
     def reset_cooldown(self) -> None:
-        self._last_failure_at = 0.0
-        self._slot_failures.clear()
+        with self._lock:
+            self._last_failure_at = 0.0
+            self._slot_failures.clear()
 
     def _get_capabilities(self) -> CloudCapabilities | None:
         if not self.enabled or not self.cloud.is_configured or self._in_cooldown():
@@ -99,7 +121,8 @@ class CloudSlotBridge:
             return _run_async_sync(self.cloud.fetch_slot_capabilities(force=True))
         except CloudProviderError as exc:
             _LOG.warning("Cloud capabilities probe failed; falling back to local GPU: %s", exc)
-            self._last_failure_at = time.monotonic()
+            with self._lock:
+                self._last_failure_at = time.monotonic()
             return None
 
     def resolve_slot_model(
@@ -144,11 +167,16 @@ class CloudSlotBridge:
                     mask=mask,
                 )
             )
-            self._slot_failures.pop(slot, None)
+            with self._lock:
+                self._slot_failures.pop(slot, None)
             return result
         except CloudProviderError as exc:
             _LOG.warning("Cloud slot '%s' failed; falling back to local GPU: %s", slot, exc)
-            self._slot_failures[slot] = time.monotonic()
+            now = time.monotonic()
+            with self._lock:
+                self._slot_failures[slot] = now
+                if _is_host_level_failure(exc):
+                    self._last_failure_at = now
             return None
 
     def predict_matte(

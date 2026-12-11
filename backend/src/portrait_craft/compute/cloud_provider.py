@@ -690,7 +690,13 @@ class CloudComputeProvider(ComputeProvider):
                         valid_kinds = {"rgb", "rgba", "mask16", "depth16", "normal_rgb", "json"}
                         output_kind = raw_kind if raw_kind in valid_kinds else "rgb"
                         raw_meta = response.headers.get("x-slot-metadata")
-                        meta = json.loads(raw_meta) if raw_meta else {}
+                        meta: Any = {}
+                        if raw_meta:
+                            with contextlib.suppress(ValueError):
+                                meta = json.loads(raw_meta)
+                        elapsed_val = 0.0
+                        with contextlib.suppress(ValueError):
+                            elapsed_val = float(response.headers.get("x-slot-elapsed-ms", "0") or 0.0)
                         return CloudSlotResult(
                             slot=slot,
                             model_id=response.headers.get("x-slot-model-id", model_id or slot),
@@ -698,7 +704,7 @@ class CloudComputeProvider(ComputeProvider):
                             image=out_image,
                             array=out_arr,
                             metadata=meta if isinstance(meta, dict) else {},
-                            elapsed_ms=float(response.headers.get("x-slot-elapsed-ms", "0") or 0.0),
+                            elapsed_ms=elapsed_val,
                         )
 
                     payload = response.json()

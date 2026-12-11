@@ -208,6 +208,7 @@ export function PersonalMaxQualityPanel({
     try {
       const next = await loadCloud(true);
       setCloud(next);
+      onCloudChanged?.();
       if (next.status === "unreachable" && next.error) {
         setError(`云端探测失败：${next.error}`);
       } else if (next.status === "ready") {
@@ -257,16 +258,19 @@ export function PersonalMaxQualityPanel({
 
   const handlePreviewCloudSlot = async (slot: string, modelId?: string) => {
     if (!photoPath) return;
+    const targetPhoto = photoPath;
     setError(null);
     setBusyAction(`cloud_preview:${slot}`);
     setCloudPreview(null);
     try {
-      const res = await runCloudPreview(slot, photoPath, { modelId });
+      const res = await runCloudPreview(slot, targetPhoto, { modelId });
+      if (prevPhotoPathRef.current !== targetPhoto) return;
       setCloudPreview(res);
       if (!res.applied && res.message) {
         setError(res.message);
       }
     } catch (err) {
+      if (prevPhotoPathRef.current !== targetPhoto) return;
       setError(err instanceof Error ? err.message : `云端槽位 ${slot} 预览失败`);
     } finally {
       setBusyAction(null);
@@ -436,7 +440,7 @@ export function PersonalMaxQualityPanel({
                 <div key={`${slotInfo.slot}-${slotInfo.model_id}`} className="ai-personal-chip">
                   <div className="ai-personal-chip-head">
                     <strong>{SLOT_LABELS[slotInfo.slot] ?? slotInfo.slot}</strong>
-                    {photoPath && (
+                    {photoPath && slotInfo.slot !== "inpaint" ? (
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
@@ -445,7 +449,9 @@ export function PersonalMaxQualityPanel({
                       >
                         {busyAction === `cloud_preview:${slotInfo.slot}` ? "推理中…" : "云端预览"}
                       </button>
-                    )}
+                    ) : slotInfo.slot === "inpaint" ? (
+                      <span className="ai-model-tag">需涂抹掩码 · 消除笔刷自动调用</span>
+                    ) : null}
                   </div>
                   <div className="ai-model-title-row">
                     <span>{slotInfo.name}</span>
