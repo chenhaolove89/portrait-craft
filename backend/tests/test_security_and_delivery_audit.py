@@ -297,9 +297,22 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
         cache_dir=tmp_path / "cache",
         profiler=profiler,
     )
+    # Personal/family portrait workstation defaults to maximum visual quality (all 11 slots unlocked)
+    # and strict serial VRAM orchestration, while still offering opt-in commercial-only filtering.
+    assert mgr.config.commercial_only is False
+    assert mgr.config.execution_mode == "serial"
+
+    rec_default = mgr.recommended_models_for_tier("ultra")
+    assert rec_default["depth"] == "depth-anything-v2-large-fp16"
+    assert rec_default["face_parsing"] == "segformer-b5-face-parsing-fp16"
+    assert rec_default["human_parsing"] == "sapiens-seg-06b-fp16"
+    assert rec_default["demographics"] == "vit-age-gender-base"
+    assert rec_default["face_restore"] == "codeformer-fp32"
+
+    # Opting into commercial_only=True must strictly filter recommendations and block NC overrides
+    mgr.set_runtime_config(commercial_only=True)
     assert mgr.config.commercial_only is True
 
-    # Even on Ultra tier, commercial-safe mode must ONLY recommend commercial_ok models
     rec_safe = mgr.recommended_models_for_tier("ultra")
     for mid in rec_safe.values():
         if mid is not None:
@@ -318,6 +331,7 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
     assert mgr.recommended_models_for_tier()["matte"] == "birefnet-lite-fp16"
     restarted = ModelManager(models_dir=mgr.models_dir, cache_dir=tmp_path / "cache", profiler=profiler)
     assert restarted.config.model_preference == "efficiency"
+    assert restarted.config.commercial_only is True
     mgr.set_runtime_config(model_preference="quality")
 
     # Blocking non-commercial slot override while commercial_only=True

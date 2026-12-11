@@ -43,7 +43,7 @@ def compare_beautygrpo(
         working, preset, summary, faces=faces, source_view=view, research_adult_faces=adult_faces,
     )
     applied = any(
-        layer.kind == "retouch_blemish" and "BeautyGRPO contrast repair" in layer.notes
+        layer.kind == "retouch_blemish" and "BeautyGRPO" in layer.notes
         for layer in layers
     )
     return BeautyGRPOComparison(baseline, evaluated if applied else baseline, len(faces), applied)

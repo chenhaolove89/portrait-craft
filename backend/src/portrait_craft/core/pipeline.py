@@ -235,10 +235,16 @@ class RetouchPipeline:
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"不支持的照片格式 {source.suffix}")
         working = await self._load_source_working_srgb(source)
+        pool = self.local_compute.model_manager.pool
+
+        def leased_guide(crop: RGBImage) -> RGBImage | None:
+            with pool.exclusive_vram_lease("beautygrpo"):
+                return guide(crop)
+
         research = LocalComputeProvider(
             self.local_compute.model_hooks,
             model_manager=self.local_compute.model_manager,
-            beautygrpo_guide=guide,
+            beautygrpo_guide=leased_guide,
         )
         return await asyncio.to_thread(
             compare_beautygrpo, research, working, preset, frozenset({0}), single_face_only=True,

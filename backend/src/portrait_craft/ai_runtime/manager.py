@@ -38,6 +38,7 @@ from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
 
 DownloadMirrorMode = Literal["auto", "official", "hf_mirror"]
 ModelPreference = Literal["quality", "efficiency"]
+ExecutionMode = Literal["serial", "auto", "resident"]
 _DEFAULT_HF_MIRROR_HOST = "hf-mirror.com"
 _FALLBACK_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
@@ -96,14 +97,15 @@ def resolve_download_urls(
 
 
 class RuntimeConfig(BaseModel):
-    """Persisted user runtime configuration for hardware tier and per-slot overrides."""
+    """Persisted user runtime configuration for hardware tier, scheduling mode, and per-slot overrides."""
 
     tier_override: TierMode = "auto"
     model_preference: ModelPreference = "quality"
+    execution_mode: ExecutionMode = "serial"
     slot_overrides: dict[CapabilitySlot, str | None] = Field(default_factory=dict)
     idle_unload_seconds: float = Field(default=180.0, ge=15.0, le=3600.0)
     download_mirror: DownloadMirrorMode = "auto"
-    commercial_only: bool = True
+    commercial_only: bool = False
 
 
 class DownloadProgress(BaseModel):
@@ -170,11 +172,12 @@ class ModelManager:
         self._config = self._load_config()
         self._snapshot_lock = threading.Lock()
         self._snapshot = self.profiler.profile(tier_override=self._config.tier_override)
-        active = self._snapshot.active_profile
+        budget_mb, max_loaded, keep_resident, serial_mode = self._resolve_pool_settings(self._snapshot)
         self.pool = pool or ModelPool(
-            vram_budget_mb=active.vram_budget_mb,
-            max_loaded_models=active.max_loaded_models,
-            keep_resident=active.keep_resident,
+            vram_budget_mb=budget_mb,
+            max_loaded_models=max_loaded,
+            keep_resident=keep_resident,
+            serial_mode=serial_mode,
             idle_unload_seconds=self._config.idle_unload_seconds,
         )
         self.map_cache = map_cache or AssetMapCache(cache_dir=resolved_cache)
@@ -185,6 +188,23 @@ class ModelManager:
         self._download_lock = threading.Lock()
         self._downloads: dict[str, DownloadProgress] = {}
         self._download_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def _resolve_pool_settings(self, snapshot: HardwareSnapshot) -> tuple[int, int, bool, bool]:
+        """Derive (vram_budget_mb, max_loaded_models, keep_resident, serial_mode) from execution_mode."""
+        active = snapshot.active_profile
+        mode = self._config.execution_mode
+        if mode == "serial":
+            vram = snapshot.gpu.vram_total_mb
+            # Strict serial mode only runs one heavy GPU model at a time, so 8 GB cards
+            # (e.g. RTX 2080) can safely dedicate ~82% VRAM to a single T2/T3 flagship model.
+            if vram >= 7680:
+                serial_budget = max(active.vram_budget_mb, min(6656, int(vram * 0.82)))
+            else:
+                serial_budget = active.vram_budget_mb
+            return serial_budget, max(3, active.max_loaded_models), False, True
+        if mode == "resident":
+            return active.vram_budget_mb, max(4, active.max_loaded_models), True, False
+        return active.vram_budget_mb, active.max_loaded_models, active.keep_resident, False
 
     def _load_config(self) -> RuntimeConfig:
         if self._config_path.is_file():
@@ -219,11 +239,12 @@ class ModelManager:
     def refresh_hardware(self) -> HardwareSnapshot:
         with self._snapshot_lock:
             self._snapshot = self.profiler.profile(tier_override=self._config.tier_override)
-            active = self._snapshot.active_profile
+            budget_mb, max_loaded, keep_resident, serial_mode = self._resolve_pool_settings(self._snapshot)
             self.pool.configure(
-                vram_budget_mb=active.vram_budget_mb,
-                max_loaded_models=active.max_loaded_models,
-                keep_resident=active.keep_resident,
+                vram_budget_mb=budget_mb,
+                max_loaded_models=max_loaded,
+                keep_resident=keep_resident,
+                serial_mode=serial_mode,
             )
             return self._snapshot
 
@@ -326,6 +347,7 @@ class ModelManager:
         *,
         tier_override: TierMode | None = None,
         model_preference: ModelPreference | None = None,
+        execution_mode: ExecutionMode | None = None,
         slot_overrides: dict[CapabilitySlot, str | None] | None = None,
         clear_slot_overrides: bool = False,
         download_mirror: DownloadMirrorMode | None = None,
@@ -341,6 +363,8 @@ class ModelManager:
             update_data["tier_override"] = tier_override
         if model_preference is not None:
             update_data["model_preference"] = model_preference
+        if execution_mode is not None:
+            update_data["execution_mode"] = execution_mode
         if download_mirror is not None:
             update_data["download_mirror"] = download_mirror
         if clear_slot_overrides:

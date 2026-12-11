@@ -23,7 +23,11 @@ from portrait_craft.core.models import (
     RetouchStrengths,
     SessionToneTarget,
 )
-from portrait_craft.retouch.beautygrpo import BeautyGuide, repair_residual_blemishes
+from portrait_craft.retouch.beautygrpo import (
+    BeautyGuide,
+    fuse_generative_portrait_guide,
+    repair_residual_blemishes,
+)
 from portrait_craft.retouch.body import (
     BodyRetouchResult,
     apply_body_retouch,
@@ -101,6 +105,8 @@ from portrait_craft.retouch.skin_tone import (
     detect_makeup_and_contour_mask,
 )
 from portrait_craft.retouch.tonal_math import rgb_to_lab
+
+_DEFAULT_REPAIR_RESIDUAL_BLEMISHES = repair_residual_blemishes
 
 
 @dataclass(slots=True)
@@ -844,16 +850,35 @@ class LocalRetouchEngine:
                     np.maximum(protection, guards.makeup_protect_mask, out=protection)
                 if blemishes.protected_mole_mask is not None:
                     protection[blemishes.protected_mole_mask > 0] = 1.0
-                improved = repair_residual_blemishes(
-                    source[cy0:cy1, cx0:cx1],
-                    crop,
-                    working_mask,
-                    protection,
-                    face_height=face.face_height,
-                    strength=strengths.blemish_removal,
-                    generate=guide,
-                    blush=makeup_guard.blush_mask,
-                )
+                if repair_residual_blemishes is _DEFAULT_REPAIR_RESIDUAL_BLEMISHES:
+                    gen_strength = max(
+                        strengths.blemish_removal,
+                        strengths.skin_smoothing * 0.85,
+                        strengths.under_eye_cleanup * 0.75,
+                        strengths.nasolabial_fold * 0.75,
+                    )
+                    improved = fuse_generative_portrait_guide(
+                        source[cy0:cy1, cx0:cx1],
+                        crop,
+                        working_mask,
+                        protection,
+                        face_height=face.face_height,
+                        strength=gen_strength,
+                        preserve_texture=strengths.preserve_texture,
+                        generate=guide,
+                        blush=makeup_guard.blush_mask,
+                    )
+                else:
+                    improved = repair_residual_blemishes(
+                        source[cy0:cy1, cx0:cx1],
+                        crop,
+                        working_mask,
+                        protection,
+                        face_height=face.face_height,
+                        strength=strengths.blemish_removal,
+                        generate=guide,
+                        blush=makeup_guard.blush_mask,
+                    )
                 if improved is not None:
                     crop = improved
                     beautygrpo_faces += 1
@@ -1340,12 +1365,12 @@ class LocalRetouchEngine:
                 name="Conservative Blemish Cleanup",
                 kind="retouch_blemish",
                 opacity=round(blemish_opacity, 2),
-                visible=has_faces and blemish_opacity > 0,
+                visible=has_faces and (blemish_opacity > 0 or beautygrpo_faces > 0),
                 notes=(
                     f"{candidate_count} small temporary-looking candidates; "
                     "dark compact moles rejected; texture-preserving inpaint"
                     + (
-                        f"; local BeautyGRPO contrast repair on {beautygrpo_faces} adult face(s)"
+                        f"; local BeautyGRPO multi-band AI retouch fusion on {beautygrpo_faces} adult face(s)"
                         if beautygrpo_faces else ""
                     )
                 ),

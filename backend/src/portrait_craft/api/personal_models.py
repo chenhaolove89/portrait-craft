@@ -136,7 +136,8 @@ def register_personal_model_routes(
             nonlocal runtime, guide_failed
             if runtime is None:
                 runtime = LocalBeautyGRPO(bundle)
-            result = runtime(crop)
+            with deps.local_compute.model_manager.pool.exclusive_vram_lease("beautygrpo"):
+                result = runtime(crop)
             guide_failed = result is None
             return result
 
@@ -157,7 +158,7 @@ def register_personal_model_routes(
         elif guide_failed:
             message = "BeautyGRPO 本地推理失败，请检查 CUDA 运行环境。"
         else:
-            message = "当前照片未通过年龄或局部瑕疵检测，已跳过。"
+            message = "当前照片未通过年龄保护校验或人脸对齐检测，已跳过。"
         return PersonalComparisonResult(applied=False, message=message)
 
     return status

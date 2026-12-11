@@ -25,6 +25,7 @@ import type {
   AIModelSpec,
   CapabilitySlot,
   DownloadMirrorMode,
+  ExecutionMode,
   HardwareTier,
   ModelPreference,
   PersonalBeautyGRPOStatus,
@@ -64,7 +65,18 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "lite", code: "T0", label: "轻量兼容", hint: "<4GB 核显/CPU" },
   { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
   { value: "pro", code: "T2", label: "专业高画质", hint: "8~12GB 独显" },
-  { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 常驻" },
+  { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 或 8GB 串行" },
+];
+
+const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
+  value: ExecutionMode;
+  code: string;
+  label: string;
+  hint: string;
+}> = [
+  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡稳跑 T3 旗舰" },
+  { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位显存预算 LRU 缓存多个模型" },
+  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "16GB+ 大显存零切换开销" },
 ];
 
 const MODEL_PREFERENCES: ReadonlyArray<{ value: ModelPreference; label: string }> = [
@@ -304,7 +316,8 @@ export function AIModelCenterDialog({
   };
 
   const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
-  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
+  const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
+  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? false;
 
   const handleModelPreferenceChange = async (preference: ModelPreference) => {
     if (modelPreference === preference) return;
@@ -322,6 +335,24 @@ export function AIModelCenterDialog({
     }
   };
 
+  const handleExecutionModeChange = async (mode: ExecutionMode) => {
+    if (executionMode === mode) return;
+    setBusyAction(`exec:${mode}`);
+    setError(null);
+    try {
+      const next = await api.updateConfig({ execution_mode: mode });
+      setAcceleration(next);
+      onAccelerationChange?.(next);
+      await refresh(true);
+      const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
+      onNotice?.(`显存调度已切换为：${picked?.label ?? mode}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "切换显存调度模式失败");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleLicensePolicyChange = async (nextCommercialOnly: boolean) => {
     setBusyAction(`license:${nextCommercialOnly ? "commercial" : "all"}`);
     try {
@@ -331,8 +362,8 @@ export function AIModelCenterDialog({
       await refresh(true);
       onNotice?.(
         nextCommercialOnly
-          ? "模型推荐和自动选用已限制为商用权重"
-          : "已开放科研权重，请留意使用限制",
+          ? "已开启仅商用安全权重筛选（仅推荐与调度 MIT / Apache-2.0）"
+          : "已切换为全部最高画质模式（已清晰标注各模型协议）",
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "切换模型授权策略失败");
@@ -553,9 +584,11 @@ export function AIModelCenterDialog({
                   {pool.vram_budget_mb > 0 ? `${pool.vram_budget_mb} MB 预算上限` : "CPU 兼容模式"}
                 </span>
                 <span>
-                  {pool.keep_resident
-                    ? "旗舰常驻模式 · 零切换开销"
-                    : `空闲 ${Math.round(pool.idle_unload_seconds)}s 自动卸载 · 最大 ${pool.max_loaded_models} 会话`}
+                  {pool.serial_mode
+                    ? "严格串行调度 · 单次最多 1 个重模型（8GB 独显可稳跑 T3 旗舰）"
+                    : pool.keep_resident
+                      ? "旗舰常驻模式 · 零切换开销"
+                      : `空闲 ${Math.round(pool.idle_unload_seconds)}s 自动卸载 · 最大 ${pool.max_loaded_models} 会话`}
                 </span>
               </div>
               <div className="ai-progress-track">
@@ -597,7 +630,7 @@ export function AIModelCenterDialog({
           <div className="ai-section-head">
             <span className="ai-section-title">硬件档位</span>
             <span className="ai-section-caption">
-              权重未安装或显存不足时自动回退
+              权重未安装或显存不足时自动回退；严格串行模式下 8GB 显卡亦可手动选 T3 旗舰权重
             </span>
           </div>
           <div className="ai-tier-pills" role="group" aria-label="AI 引擎性能档位">
@@ -621,14 +654,53 @@ export function AIModelCenterDialog({
           </div>
         </section>
 
-        <section className="ai-tier-section ai-license-section" aria-label="模型授权合规策略">
+        <section className="ai-tier-section ai-exec-section" aria-label="显存调度模式">
           <div className="ai-section-head">
-            <span className="ai-section-title">授权合规策略</span>
+            <span className="ai-section-title">显存调度模式</span>
             <span className="ai-section-caption">
-              默认仅推荐并调度可商用许可权重（MIT / Apache-2.0），手动切换可解锁非商用研究模型
+              严格串行按阶段逐个加载并卸载重模型，批处理自动「按模型分批预热」，8GB 显卡不爆显存
+            </span>
+          </div>
+          <div className="ai-tier-pills" role="group" aria-label="显存串行或常驻调度切换">
+            {EXECUTION_MODE_OPTIONS.map((opt) => {
+              const selected = executionMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  className={`ai-tier-pill ${selected ? "selected" : ""}`}
+                  aria-pressed={selected}
+                  disabled={busyAction !== null}
+                  onClick={() => void handleExecutionModeChange(opt.value)}
+                >
+                  <span className="ai-tier-pill-code">{opt.code}</span>
+                  <span className="ai-tier-pill-name">{opt.label}</span>
+                  <span className="ai-tier-pill-hint">{opt.hint}</span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="ai-tier-section ai-license-section" aria-label="模型协议与画质策略">
+          <div className="ai-section-head">
+            <span className="ai-section-title">模型协议与画质策略</span>
+            <span className="ai-section-caption">
+              默认开放全部 11 槽位最高画质模型（列表清晰标注开源/非商用协议）；如需纯商用交付可一键过滤
             </span>
           </div>
           <div className="ai-tier-pills" role="group" aria-label="模型商业授权筛选">
+            <button
+              type="button"
+              className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
+              aria-pressed={!commercialOnly}
+              disabled={busyAction !== null}
+              onClick={() => void handleLicensePolicyChange(false)}
+            >
+              <span className="ai-tier-pill-code">ALL · 最高画质</span>
+              <span className="ai-tier-pill-name">全部模型（默认）</span>
+              <span className="ai-tier-pill-hint">个人/家庭自用推荐 · 解锁全部 11 槽位并清晰标注协议</span>
+            </button>
             <button
               type="button"
               className={`ai-tier-pill ${commercialOnly ? "selected" : ""}`}
@@ -637,19 +709,8 @@ export function AIModelCenterDialog({
               onClick={() => void handleLicensePolicyChange(true)}
             >
               <span className="ai-tier-pill-code">COMMERCIAL</span>
-              <span className="ai-tier-pill-name">仅商用安全推荐</span>
-              <span className="ai-tier-pill-hint">默认 · 仅 MIT / Apache-2.0 可商用权重</span>
-            </button>
-            <button
-              type="button"
-              className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
-              aria-pressed={!commercialOnly}
-              disabled={busyAction !== null}
-              onClick={() => void handleLicensePolicyChange(false)}
-            >
-              <span className="ai-tier-pill-code">ALL</span>
-              <span className="ai-tier-pill-name">解锁全部模型</span>
-              <span className="ai-tier-pill-hint">含非商用研究权重（CC-BY-NC 等）</span>
+              <span className="ai-tier-pill-name">仅商用安全权重</span>
+              <span className="ai-tier-pill-hint">仅推荐与调度 MIT / Apache-2.0 可商用权重</span>
             </button>
           </div>
         </section>

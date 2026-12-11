@@ -63,6 +63,7 @@ import type {
   CapabilitySlot,
   DownloadMirrorMode,
   DownloadProgress,
+  ExecutionMode,
   HardwareTier,
   ModelsListResponse,
   ModelPreference,
@@ -853,6 +854,7 @@ export function checkAppUpdate(force = false): Promise<UpdateCheckResult> {
 export function updateAccelerationConfig(payload: {
   tier_override?: TierMode;
   model_preference?: ModelPreference;
+  execution_mode?: ExecutionMode;
   slot_overrides?: Partial<Record<CapabilitySlot, string | null>>;
   clear_slot_overrides?: boolean;
   download_mirror?: DownloadMirrorMode;
