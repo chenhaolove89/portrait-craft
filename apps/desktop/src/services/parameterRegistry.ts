@@ -242,14 +242,28 @@ export const BACKDROP_SWATCHES: ReadonlyArray<{ label: string; color: string }> 
   { label: "低奢炭黑", color: "#23262B" },
 ];
 
+export const RELIGHT_MODIFIERS: ReadonlyArray<{ id: NonNullable<VirtualLightSource["modifier"]>; label: string; hint: string }> = [
+  { id: "direct_flash", label: "机顶直闪", hint: "氙气硬光闪光灯：高反差逆平方衰减 + 锐利微阴影" },
+  { id: "softbox", label: "方形柔光箱", hint: "宽角度柔和包裹光 + 暖色明暗过渡" },
+  { id: "octabox", label: "八角柔光", hint: "圆形棚拍美妆主光，面颊过渡奶油般顺滑" },
+  { id: "strip_rim", label: "条形轮廓光", hint: "窄束竖直轮廓光，精准勾勒发丝与肩颈边缘" },
+  { id: "ring_light", label: "环形补光", hint: "同轴环形无影补光，弱化鼻影与眼下暗区" },
+  { id: "point", label: "裸灯点光", hint: "紧凑硬调点光源，立体明暗轮廓" },
+];
+
 export const RELIGHT_PRESETS: ReadonlyArray<{ id: RelightPreset; label: string; hint: string }> = [
   { id: "none", label: "关闭", hint: "保持原片自然光影" },
-  { id: "studio_left", label: "左侧棚拍", hint: "左侧 45° 八角柔光箱主光" },
-  { id: "studio_right", label: "右侧棚拍", hint: "右侧 45° 八角柔光箱主光" },
+  { id: "direct_flash", label: "机顶直闪", hint: "物理直打闪光灯：前景提亮 + 逆平方深度衰减 + 压暗背景" },
+  { id: "softbox_key", label: "方形柔光箱", hint: "左侧 45° 柔光箱主光 + 右侧条形轮廓光" },
+  { id: "octabox_beauty", label: "八角美妆光", hint: "高位八角蝴蝶主光 + 底部蚌壳柔光补面" },
+  { id: "rim_contour", label: "双侧轮廓光", hint: "冷暖双侧条形轮廓光勾勒发丝与立体感" },
+  { id: "ring_fill", label: "环形无影光", hint: "正面同轴环形柔光均匀提亮面庞" },
+  { id: "studio_left", label: "左侧棚拍", hint: "经典左侧 45° 棚拍主光" },
+  { id: "studio_right", label: "右侧棚拍", hint: "经典右侧 45° 棚拍主光" },
   { id: "top_rim", label: "顶逆轮廓", hint: "发丝与肩线顶部轮廓光" },
   { id: "warm_sunset", label: "暖金夕阳", hint: "侧逆暖金日落光效与微暖色温" },
   { id: "soft_fill", label: "柔和补面", hint: "逆光人像低频阴影柔和补光" },
-  { id: "custom", label: "3D 双灯追光", hint: "在画布自由拖拽 3D 主光与轮廓/辅光，支持色光片与聚光锥角" },
+  { id: "custom", label: "3D 双灯追光", hint: "在画布自由拖拽 3D 主光与轮廓/辅光，支持塑光罩、色光片与聚光锥角" },
 ];
 
 export const RELIGHT_GEL_SWATCHES: ReadonlyArray<{ label: string; color: string | null; preview: string }> = [
@@ -265,33 +279,63 @@ export function presetVirtualLights(preset: RelightPreset): {
   key: VirtualLightSource;
   rim: VirtualLightSource;
 } {
+  if (preset === "direct_flash") {
+    return {
+      key: { enabled: true, modifier: "direct_flash", x: 0.50, y: 0.36, z: 0.92, intensity: 84, cone_angle: 76, falloff: 68, softness: 14, specular: 52, warmth: -4, tint: 0, color_hex: null },
+      rim: { enabled: false, modifier: "strip_rim", x: 0.84, y: 0.30, z: 0.26, intensity: 20, cone_angle: 56, falloff: 50, softness: 42, specular: 26, warmth: 0, tint: 0, color_hex: null },
+    };
+  }
+  if (preset === "softbox_key") {
+    return {
+      key: { enabled: true, modifier: "softbox", x: 0.16, y: 0.26, z: 0.64, intensity: 74, cone_angle: 74, falloff: 36, softness: 72, specular: 26, warmth: 8, tint: 0, color_hex: null },
+      rim: { enabled: true, modifier: "strip_rim", x: 0.86, y: 0.30, z: 0.24, intensity: 30, cone_angle: 52, falloff: 48, softness: 45, specular: 34, warmth: -6, tint: 0, color_hex: null },
+    };
+  }
+  if (preset === "octabox_beauty") {
+    return {
+      key: { enabled: true, modifier: "octabox", x: 0.50, y: 0.14, z: 0.72, intensity: 74, cone_angle: 82, falloff: 30, softness: 84, specular: 34, warmth: 6, tint: 0, color_hex: null },
+      rim: { enabled: true, modifier: "softbox", x: 0.50, y: 0.86, z: 0.82, intensity: 26, cone_angle: 92, falloff: 28, softness: 90, specular: 12, warmth: 4, tint: 0, color_hex: null },
+    };
+  }
+  if (preset === "rim_contour") {
+    return {
+      key: { enabled: true, modifier: "strip_rim", x: 0.08, y: 0.26, z: 0.26, intensity: 68, cone_angle: 48, falloff: 44, softness: 38, specular: 42, warmth: 10, tint: 0, color_hex: "#FFD8B0" },
+      rim: { enabled: true, modifier: "strip_rim", x: 0.92, y: 0.26, z: 0.24, intensity: 64, cone_angle: 48, falloff: 44, softness: 38, specular: 42, warmth: -18, tint: 0, color_hex: "#8CC8FF" },
+    };
+  }
+  if (preset === "ring_fill") {
+    return {
+      key: { enabled: true, modifier: "ring_light", x: 0.50, y: 0.44, z: 1.08, intensity: 66, cone_angle: 102, falloff: 24, softness: 88, specular: 38, warmth: 4, tint: 0, color_hex: null },
+      rim: { enabled: false, modifier: "strip_rim", x: 0.84, y: 0.30, z: 0.26, intensity: 20, cone_angle: 58, falloff: 50, softness: 45, specular: 24, warmth: 0, tint: 0, color_hex: null },
+    };
+  }
   if (preset === "studio_right") {
     return {
-      key: { enabled: true, x: 0.82, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, warmth: 4, tint: 0, color_hex: null },
-      rim: { enabled: true, x: 0.16, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, warmth: -8, tint: 0, color_hex: null },
+      key: { enabled: true, modifier: "octabox", x: 0.82, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, softness: 55, specular: 28, warmth: 4, tint: 0, color_hex: null },
+      rim: { enabled: true, modifier: "strip_rim", x: 0.16, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, softness: 55, specular: 28, warmth: -8, tint: 0, color_hex: null },
     };
   }
   if (preset === "top_rim") {
     return {
-      key: { enabled: true, x: 0.50, y: 0.10, z: 0.54, intensity: 42, cone_angle: 74, falloff: 48, warmth: 4, tint: 0, color_hex: null },
-      rim: { enabled: true, x: 0.50, y: 0.05, z: 0.18, intensity: 74, cone_angle: 56, falloff: 40, warmth: 8, tint: 0, color_hex: null },
+      key: { enabled: true, modifier: "softbox", x: 0.50, y: 0.10, z: 0.54, intensity: 42, cone_angle: 74, falloff: 48, softness: 55, specular: 28, warmth: 4, tint: 0, color_hex: null },
+      rim: { enabled: true, modifier: "strip_rim", x: 0.50, y: 0.05, z: 0.18, intensity: 74, cone_angle: 56, falloff: 40, softness: 55, specular: 28, warmth: 8, tint: 0, color_hex: null },
     };
   }
   if (preset === "warm_sunset") {
     return {
-      key: { enabled: true, x: 0.86, y: 0.24, z: 0.50, intensity: 72, cone_angle: 70, falloff: 38, warmth: 58, tint: 0, color_hex: "#FFB36B" },
-      rim: { enabled: true, x: 0.18, y: 0.22, z: 0.24, intensity: 48, cone_angle: 62, falloff: 45, warmth: 32, tint: 0, color_hex: "#FFD29D" },
+      key: { enabled: true, modifier: "softbox", x: 0.86, y: 0.24, z: 0.50, intensity: 72, cone_angle: 70, falloff: 38, softness: 55, specular: 28, warmth: 58, tint: 0, color_hex: "#FFB36B" },
+      rim: { enabled: true, modifier: "strip_rim", x: 0.18, y: 0.22, z: 0.24, intensity: 48, cone_angle: 62, falloff: 45, softness: 55, specular: 28, warmth: 32, tint: 0, color_hex: "#FFD29D" },
     };
   }
   if (preset === "soft_fill") {
     return {
-      key: { enabled: true, x: 0.50, y: 0.38, z: 1.10, intensity: 52, cone_angle: 96, falloff: 20, warmth: 6, tint: 0, color_hex: null },
-      rim: { enabled: false, x: 0.82, y: 0.26, z: 0.30, intensity: 20, cone_angle: 65, falloff: 50, warmth: 0, tint: 0, color_hex: null },
+      key: { enabled: true, modifier: "ring_light", x: 0.50, y: 0.38, z: 1.10, intensity: 52, cone_angle: 96, falloff: 20, softness: 55, specular: 28, warmth: 6, tint: 0, color_hex: null },
+      rim: { enabled: false, modifier: "strip_rim", x: 0.82, y: 0.26, z: 0.30, intensity: 20, cone_angle: 65, falloff: 50, softness: 55, specular: 28, warmth: 0, tint: 0, color_hex: null },
     };
   }
   return {
-    key: { enabled: true, x: 0.18, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, warmth: 4, tint: 0, color_hex: null },
-    rim: { enabled: true, x: 0.84, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, warmth: -8, tint: 0, color_hex: null },
+    key: { enabled: true, modifier: "octabox", x: 0.18, y: 0.28, z: 0.62, intensity: 65, cone_angle: 68, falloff: 42, softness: 55, specular: 28, warmth: 4, tint: 0, color_hex: null },
+    rim: { enabled: true, modifier: "strip_rim", x: 0.84, y: 0.34, z: 0.26, intensity: 24, cone_angle: 58, falloff: 52, softness: 55, specular: 28, warmth: -8, tint: 0, color_hex: null },
   };
 }
 

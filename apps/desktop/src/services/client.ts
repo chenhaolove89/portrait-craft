@@ -61,6 +61,9 @@ import type {
   PortraitMask,
   AccelerationStatus,
   CapabilitySlot,
+  CloudComputeStatus,
+  CloudComputeTestResult,
+  CloudProviderKind,
   DownloadMirrorMode,
   DownloadProgress,
   ExecutionMode,
@@ -870,6 +873,36 @@ export function unloadVramModels(modelId?: string): Promise<UnloadVramResponse> 
   return requestJson<UnloadVramResponse>("/api/system/acceleration/unload", {
     method: "POST",
     body: JSON.stringify(modelId ? { model_id: modelId } : {}),
+  });
+}
+
+export function fetchCloudComputeConfig(): Promise<CloudComputeStatus> {
+  return requestJson<CloudComputeStatus>("/api/system/cloud-compute");
+}
+
+export function updateCloudComputeConfig(payload: {
+  enabled?: boolean;
+  provider_kind?: CloudProviderKind;
+  base_url?: string;
+  token?: string;
+  clear_token?: boolean;
+  timeout_seconds?: number;
+  fallback_to_local?: boolean;
+}): Promise<CloudComputeStatus> {
+  return requestJson<CloudComputeStatus>("/api/system/cloud-compute", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testCloudComputeConnection(payload?: {
+  base_url?: string;
+  token?: string;
+  timeout_seconds?: number;
+}): Promise<CloudComputeTestResult> {
+  return requestJson<CloudComputeTestResult>("/api/system/cloud-compute/test", {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
   });
 }
 

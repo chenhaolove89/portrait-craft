@@ -32,6 +32,7 @@ import type {
   TierMode,
   WorkbenchRecipe,
 } from "../types/api";
+import { CloudGpuCard } from "./CloudGpuCard";
 import { PersonalBeautyGRPOCard } from "./PersonalBeautyGRPOCard";
 
 export interface AIModelCenterLoaders {
@@ -723,6 +724,8 @@ export function AIModelCenterDialog({
             onConfigured={setPersonalBeautyGRPO}
           />
         )}
+
+        <CloudGpuCard onNotice={onNotice} />
 
         <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">
           <div className="ai-section-head">
