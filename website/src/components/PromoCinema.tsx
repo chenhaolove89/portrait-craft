@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import { Download, Monitor, Pause, Play, QrCode, Smartphone, Volume2, VolumeX, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Monitor, Pause, Play, QrCode, Smartphone, Volume2, VolumeX } from "lucide-react";
 import { COPY, type Lang } from "../data/i18n";
 import { PROMO_FILMS } from "../data/showcase";
 import type { GitHubSyncState } from "../hooks/useGitHubSync";
@@ -7,44 +7,58 @@ import type { GitHubSyncState } from "../hooks/useGitHubSync";
 interface PromoCinemaProps {
   lang: Lang;
   gh: GitHubSyncState;
-  onCopy: (text: string, msg?: string) => void;
+  onOpenQr: () => void;
 }
 
-function playFilm(video: HTMLVideoElement, src: string) {
-  if (!video.hasAttribute("src")) video.src = src;
-  void video.play().catch(() => {});
+const TOTAL_FILMS = PROMO_FILMS.length;
+
+function playSafe(video: HTMLVideoElement | null) {
+  if (!video) return;
+  const p = video.play();
+  if (p && typeof p.catch === "function") {
+    void p.catch(() => {});
+  }
 }
 
-export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
+export function PromoCinema({ lang, gh, onOpenQr }: PromoCinemaProps) {
   const t = COPY[lang];
   const isEn = lang === "en";
 
-  const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
-  const qrDialogRef = useRef<HTMLDialogElement>(null);
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const videoRefs = useRef<[HTMLVideoElement | null, HTMLVideoElement | null]>([null, null]);
+  const swapTimerRef = useRef<number | null>(null);
 
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [videoReady, setVideoReady] = useState(false);
+  // Double-buffered slot state for seamless auto-cycling through all 4 films
+  const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
+  const [slotFilms, setSlotFilms] = useState<[number, number]>([0, 1 % TOTAL_FILMS]);
+  const [preloadNext, setPreloadNext] = useState(false);
+
   const [muted, setMuted] = useState(true);
   const [playing, setPlaying] = useState(false);
-  const [qrOpen, setQrOpen] = useState(false);
-  const [visible, setVisible] = useState(false);
-  const [canAutoplay, setCanAutoplay] = useState(false);
-  const [playback, setPlayback] = useState<"auto" | "play" | "pause">("auto");
+  const [visible, setVisible] = useState(true);
+  const [canAutoplay, setCanAutoplay] = useState(true);
+  const [playbackMode, setPlaybackMode] = useState<"auto" | "play" | "pause">("auto");
 
-  const activeFilm = PROMO_FILMS[activeIndex] || PROMO_FILMS[0];
+  const activeFilmIndex = slotFilms[activeSlot];
+  const activeFilm = PROMO_FILMS[activeFilmIndex] || PROMO_FILMS[0];
 
+  // Observe viewport visibility to pause offscreen playback
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage || typeof IntersectionObserver === "undefined") {
       setVisible(true);
       return;
     }
-    const observer = new IntersectionObserver(([entry]) => setVisible(entry.isIntersecting));
+    const observer = new IntersectionObserver(
+      ([entry]) => setVisible(entry.isIntersecting),
+      { threshold: 0.15 }
+    );
     observer.observe(stage);
     return () => observer.disconnect();
   }, []);
 
+  // Respect prefers-reduced-motion and Save-Data
   useEffect(() => {
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
@@ -58,250 +72,218 @@ export function PromoCinema({ lang, gh, onCopy }: PromoCinemaProps) {
     };
   }, []);
 
-  const shouldPlay = visible && (playback === "play" || (playback === "auto" && canAutoplay));
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    if (!shouldPlay) video.pause();
-    else if (video.paused) playFilm(video, activeFilm.src);
-  }, [activeFilm.src, shouldPlay]);
+  const shouldPlay = visible && (playbackMode === "play" || (playbackMode === "auto" && canAutoplay));
 
+  // Sync play/pause and mute on the active slot
   useEffect(() => {
-    const video = videoRef.current;
-    return () => video?.pause();
-  }, [activeFilm.src]);
-
-  useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.muted = muted;
+    const activeVideo = videoRefs.current[activeSlot];
+    const inactiveVideo = videoRefs.current[activeSlot === 0 ? 1 : 0];
+    if (inactiveVideo && !inactiveVideo.paused) {
+      inactiveVideo.pause();
     }
+    if (!activeVideo) return;
+    activeVideo.muted = muted;
+    if (!shouldPlay) {
+      activeVideo.pause();
+    } else if (activeVideo.paused) {
+      playSafe(activeVideo);
+    }
+  }, [activeSlot, slotFilms, shouldPlay, muted]);
+
+  // Keep muted property synchronized across both slots
+  useEffect(() => {
+    videoRefs.current.forEach((v) => {
+      if (v) v.muted = muted;
+    });
   }, [muted]);
 
   useEffect(() => {
-    const dlg = qrDialogRef.current;
-    if (!dlg) return;
-    if (qrOpen) {
-      if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
-      dlg.close();
+    return () => {
+      if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    };
+  }, []);
+
+  const advanceToNext = useCallback(() => {
+    const nextSlot: 0 | 1 = activeSlot === 0 ? 1 : 0;
+    const nextFilmIndex = slotFilms[nextSlot];
+    const upcomingFilmIndex = (nextFilmIndex + 1) % TOTAL_FILMS;
+
+    const nextVideo = videoRefs.current[nextSlot];
+    if (nextVideo) {
+      nextVideo.muted = muted;
+      try {
+        nextVideo.currentTime = 0;
+      } catch {
+        // ignore seek error before metadata ready
+      }
+      playSafe(nextVideo);
     }
-  }, [qrOpen]);
+
+    if (progressBarRef.current) {
+      progressBarRef.current.style.setProperty("--film-progress", "0");
+    }
+
+    setActiveSlot(nextSlot);
+
+    if (swapTimerRef.current) window.clearTimeout(swapTimerRef.current);
+    swapTimerRef.current = window.setTimeout(() => {
+      setSlotFilms((prev) => {
+        const updated: [number, number] = [prev[0], prev[1]];
+        updated[activeSlot] = upcomingFilmIndex;
+        return updated;
+      });
+    }, 460);
+  }, [activeSlot, muted, slotFilms]);
 
   const togglePlay = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) {
-      setPlayback("play");
-      playFilm(video, activeFilm.src);
+    const activeVideo = videoRefs.current[activeSlot];
+    if (!activeVideo) return;
+    if (activeVideo.paused) {
+      setPlaybackMode("play");
+      playSafe(activeVideo);
     } else {
-      setPlayback("pause");
-      video.pause();
+      setPlaybackMode("pause");
+      activeVideo.pause();
     }
   };
 
   const toggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    const v = videoRef.current;
-    if (v) {
-      v.muted = next;
+    setMuted((prev) => !prev);
+  };
+
+  const handleTimeUpdate = (slot: 0 | 1, video: HTMLVideoElement) => {
+    if (slot !== activeSlot || !progressBarRef.current) return;
+    if (video.duration > 0 && Number.isFinite(video.duration)) {
+      const ratio = Math.min(1, Math.max(0, video.currentTime / video.duration));
+      progressBarRef.current.style.setProperty("--film-progress", ratio.toFixed(4));
     }
   };
 
   return (
-    <section className="hero-cinema" id="top" aria-label={isEn ? "Portrait Craft showcase film" : "Portrait Craft 官方宣传片"}>
-      <h1 className="visually-hidden">
-        {isEn ? "Portrait Craft — Local AI Commercial Portrait Workstation" : "Portrait Craft — 本地 AI 商业人像精修工作站"}
-      </h1>
+    <section
+      className="hero-cinema"
+      id="top"
+      aria-label={isEn ? activeFilm.titleEn : activeFilm.titleZh}
+    >
       <div className="container">
-        <div className="hero-cinema-shell">
-          {/* Main Auto-Playing 16:9 Film Stage (Zero Title / Zero Clutter) */}
-          <div ref={stageRef} className="hero-video-frame">
-            {/* High-priority crisp poster shown until video stream frames are actually playing */}
-            <img
-              src={activeFilm.poster}
-              alt={isEn ? activeFilm.titleEn : activeFilm.titleZh}
-              width={1280}
-              height={720}
-              fetchPriority="high"
-              className={`hero-video-poster${videoReady ? " is-hidden" : ""}`}
-            />
+        <div className="hero-stage-wrap">
+          <div ref={stageRef} className="cinema-frame">
+            {([0, 1] as const).map((slot) => {
+              const filmIdx = slotFilms[slot];
+              const film = PROMO_FILMS[filmIdx] || PROMO_FILMS[0];
+              const isActive = slot === activeSlot;
+              const shouldAttachSrc = isActive || preloadNext;
 
-            <video
-              ref={videoRef}
-              key={activeFilm.id}
-              className={`hero-video-el${videoReady ? " is-ready" : ""}`}
-              poster={activeFilm.poster}
-              muted={muted}
-              loop
-              playsInline
-              preload="none"
-              onPlaying={() => {
-                setVideoReady(true);
-                setPlaying(true);
-              }}
-              onPause={() => setPlaying(false)}
-              onError={() => {
-                setPlaying(false);
-                setVideoReady(false);
-              }}
-              onClick={togglePlay}
-            />
+              return (
+                <video
+                  key={`${slot}-${film.id}`}
+                  ref={(el) => {
+                    videoRefs.current[slot] = el;
+                  }}
+                  className={`cinema-video${isActive ? " is-active" : ""}`}
+                  src={shouldAttachSrc ? film.src : undefined}
+                  poster={film.poster}
+                  muted={muted}
+                  playsInline
+                  preload={isActive ? "auto" : preloadNext ? "auto" : "none"}
+                  aria-hidden={!isActive}
+                  onPlaying={() => {
+                    if (isActive) {
+                      setPlaying(true);
+                      if (!preloadNext) setPreloadNext(true);
+                    }
+                  }}
+                  onPause={() => {
+                    if (isActive) setPlaying(false);
+                  }}
+                  onTimeUpdate={(e) => handleTimeUpdate(slot, e.currentTarget)}
+                  onEnded={() => {
+                    if (isActive) advanceToNext();
+                  }}
+                  onError={() => {
+                    if (isActive) {
+                      setPlaying(false);
+                      advanceToNext();
+                    }
+                  }}
+                  onClick={isActive ? togglePlay : undefined}
+                />
+              );
+            })}
 
-            {/* Minimal Floating Playback & Sound Controls */}
-            <div className="hero-video-controls">
+            <div className="cinema-controls">
               <button
                 type="button"
-                className="hero-vid-btn"
+                className="cinema-ctrl-btn"
                 onClick={togglePlay}
-                aria-label={playing ? (isEn ? "Pause film" : "暂停宣传片") : isEn ? "Play film" : "播放宣传片"}
+                aria-label={playing ? t.videoPause : t.videoPlay}
               >
-                {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} fill="currentColor" aria-hidden="true" />}
-                <span>{playing ? (isEn ? "Pause" : "暂停") : isEn ? "Play" : "播放"}</span>
+                {playing ? (
+                  <Pause size={14} aria-hidden="true" />
+                ) : (
+                  <Play size={14} fill="currentColor" aria-hidden="true" />
+                )}
+                <span>{playing ? t.videoPause : t.videoPlay}</span>
               </button>
 
               <button
                 type="button"
-                className={`hero-vid-btn${!muted ? " is-active" : ""}`}
+                className={`cinema-ctrl-btn${!muted ? " is-active" : ""}`}
                 onClick={toggleMute}
-                aria-label={muted ? (isEn ? "Unmute film" : "开启声音") : isEn ? "Mute film" : "静音"}
+                aria-label={muted ? t.videoUnmute : t.videoMute}
               >
-                {muted ? <VolumeX size={15} aria-hidden="true" /> : <Volume2 size={15} aria-hidden="true" />}
-                <span>{muted ? (isEn ? "Sound" : "开启声音") : isEn ? "Mute" : "静音"}</span>
+                {muted ? <VolumeX size={14} aria-hidden="true" /> : <Volume2 size={14} aria-hidden="true" />}
+                <span>{muted ? t.videoUnmute : t.videoMute}</span>
               </button>
+            </div>
+
+            <div className="cinema-progress-track" aria-hidden="true">
+              <div ref={progressBarRef} className="cinema-progress-fill" />
             </div>
           </div>
 
-          {/* Bottom Dock: Direct Download Actions (Windows + Android + Expandable QR) & Film Reel Switcher */}
-          <div className="hero-cinema-dock">
-            <div className="hero-dl-cluster">
+          <div className="cinema-bar">
+            <div className="cinema-copy">
+              <h1 className="hero-title">{t.heroTitle}</h1>
+              <p className="hero-subtitle">{t.heroSubtitle}</p>
+            </div>
+
+            <div className="cinema-actions">
               <a
                 href={gh.msiUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="btn btn--primary"
-                aria-label={isEn ? "Download Windows installer" : "直接下载 Windows 安装包"}
+                aria-label={isEn ? "Download Windows installer" : "下载 Windows 桌面安装包"}
               >
-                <Monitor size={16} aria-hidden="true" />
-                <span translate="no">Windows</span>
+                <Monitor size={15} aria-hidden="true" />
+                <span>{t.btnWindows}</span>
               </a>
 
-              <div className="android-dl-group">
-                <a
-                  href={gh.apkUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn--surface"
-                  aria-label={isEn ? "Download Android APK" : "直接下载 Android APK"}
-                >
-                  <Smartphone size={16} aria-hidden="true" />
-                  <span translate="no">Android</span>
-                </a>
-
-                <button
-                  type="button"
-                  className="mini-qr-trigger"
-                  onClick={() => setQrOpen(true)}
-                  aria-label={isEn ? "Enlarge Android APK QR code" : "点击放大 Android 下载二维码"}
-                  title={isEn ? "Click to enlarge QR code" : "点击放大扫码下载"}
-                >
-                  <img src="./assets/mobile-apk-qr.svg" alt="" width={34} height={34} aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-
-            <div className="hero-reel-pills" role="tablist" aria-label={isEn ? "Switch showcase film" : "切换官方宣传片"}>
-              {PROMO_FILMS.map((film, idx) => {
-                const active = idx === activeIndex;
-                return (
-                  <button
-                    key={film.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    className={`hero-reel-pill${active ? " is-active" : ""}`}
-                    onClick={() => {
-                      if (active) return;
-                      setVideoReady(false);
-                      setPlaying(false);
-                      setPlayback("auto");
-                      setActiveIndex(idx);
-                    }}
-                  >
-                    <img src={film.poster} alt="" width={44} height={25} loading="lazy" aria-hidden="true" />
-                    <span>{isEn ? film.tagEn : film.tagZh}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Enlarged Android QR Code Modal Dialog */}
-      <dialog
-        ref={qrDialogRef}
-        className="qr-modal-dialog"
-        aria-labelledby="qr-modal-title"
-        onCancel={(e) => {
-          e.preventDefault();
-          setQrOpen(false);
-        }}
-        onClick={(e) => {
-          if (e.target === qrDialogRef.current) setQrOpen(false);
-        }}
-      >
-        <div className="qr-modal-sheet">
-          <div className="qr-modal-head">
-            <div className="qr-modal-title-wrap">
-              <QrCode size={18} className="platform-icon" aria-hidden="true" />
-              <h2 id="qr-modal-title">{isEn ? "Android APK Download" : "Android 手机扫码下载"}</h2>
-            </div>
-            <button
-              type="button"
-              className="feedback-close"
-              onClick={() => setQrOpen(false)}
-              aria-label={isEn ? "Close QR modal" : "关闭二维码弹窗"}
-            >
-              <X size={18} aria-hidden="true" />
-            </button>
-          </div>
-
-          <div className="qr-modal-body">
-            <a
-              href={gh.apkUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="qr-modal-card"
-              title={isEn ? "Click to download Android APK directly" : "点击直接下载 Android .apk"}
-            >
-              <img
-                src="./assets/mobile-apk-qr.svg"
-                width={220}
-                height={220}
-                alt={isEn ? "Portrait Craft Android APK QR code" : "Portrait Craft Android APK 下载二维码"}
-              />
-              <span>{isEn ? "Scan or click QR to download .apk" : "扫码或点击二维码直接下载 .apk"}</span>
-            </a>
-
-            <p className="qr-modal-tip">{t.dlQrTip}</p>
-
-            <div className="qr-modal-actions">
-              <a href={gh.apkUrl} target="_blank" rel="noopener noreferrer" className="btn btn--primary">
-                <Download size={16} aria-hidden="true" />
-                <span>{gh.apkSize ? `Android .apk (${gh.apkSize})` : "Android .apk"}</span>
+              <a
+                href={gh.apkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn--surface"
+                aria-label={isEn ? "Download Android APK" : "下载 Android APK"}
+              >
+                <Smartphone size={15} aria-hidden="true" />
+                <span>{t.btnAndroid}</span>
               </a>
+
               <button
                 type="button"
-                className="btn btn--surface btn--sm"
-                onClick={() => onCopy(gh.apkUrl, t.toastCopiedApk)}
+                className="btn btn--icon"
+                onClick={onOpenQr}
+                aria-label={t.btnQrAria}
+                title={t.btnQrAria}
               >
-                {t.dlCopyApk}
+                <QrCode size={16} aria-hidden="true" />
               </button>
             </div>
           </div>
         </div>
-      </dialog>
+      </div>
     </section>
   );
 }

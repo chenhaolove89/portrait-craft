@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { DownloadSection } from "./components/DownloadSection";
-import { EcosystemSection } from "./components/EcosystemSection";
-import { EngineShowcase } from "./components/EngineShowcase";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FeedbackWidget } from "./components/FeedbackWidget";
 import { Footer } from "./components/Footer";
-import { HeroDarkroom } from "./components/HeroDarkroom";
+import { HighlightsSection } from "./components/HighlightsSection";
 import { Navbar } from "./components/Navbar";
-import { PresetGallery } from "./components/PresetGallery";
+import { PresetDeepLinkModal } from "./components/PresetDeepLinkModal";
 import { PromoCinema } from "./components/PromoCinema";
+import { QrDownloadDialog } from "./components/QrDownloadDialog";
 import { COPY, type Lang } from "./data/i18n";
 import { useGitHubSync } from "./hooks/useGitHubSync";
 
@@ -20,11 +18,18 @@ export default function App() {
     }
   });
 
+  const [qrOpen, setQrOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState("");
   const [toastVisible, setToastVisible] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
 
   const gh = useGitHubSync();
+
+  const presetParam = useMemo(() => {
+    if (typeof window === "undefined") return "";
+    return new URLSearchParams(window.location.search).get("preset")?.trim() || "";
+  }, []);
 
   useEffect(() => {
     document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
@@ -34,6 +39,12 @@ export default function App() {
       // ignore storage errors
     }
   }, [lang]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -74,28 +85,45 @@ export default function App() {
       <a href="#main-content" className="skip-link">
         {COPY[lang].skipMain}
       </a>
-      <div className="stage-ambient" aria-hidden="true" />
 
       <Navbar lang={lang} onToggleLang={handleToggleLang} stars={gh.stars} />
 
       <main id="main-content" tabIndex={-1}>
-        <PromoCinema lang={lang} gh={gh} onCopy={copyText} />
-        <HeroDarkroom lang={lang} latestTag={gh.latestTag} onToast={showToast} />
-        <EngineShowcase lang={lang} />
-        <EcosystemSection lang={lang} onCopy={copyText} />
-        <PresetGallery
+        <PromoCinema lang={lang} gh={gh} onOpenQr={() => setQrOpen(true)} />
+        <HighlightsSection
           lang={lang}
-          presets={gh.presets}
-          communityCount={gh.communityCount}
+          gh={gh}
+          onOpenQr={() => setQrOpen(true)}
+          onCopy={copyText}
+        />
+      </main>
+
+      <Footer lang={lang} onOpenFeedback={() => setFeedbackOpen(true)} />
+
+      <QrDownloadDialog
+        lang={lang}
+        gh={gh}
+        open={qrOpen}
+        onClose={() => setQrOpen(false)}
+        onCopy={copyText}
+      />
+
+      <FeedbackWidget
+        lang={lang}
+        latestTag={gh.latestTag}
+        open={feedbackOpen}
+        onClose={() => setFeedbackOpen(false)}
+        onToast={showToast}
+      />
+
+      {presetParam && (
+        <PresetDeepLinkModal
+          lang={lang}
+          presetParam={presetParam}
           onCopy={copyText}
           onToast={showToast}
         />
-        <DownloadSection lang={lang} gh={gh} onCopy={copyText} />
-      </main>
-
-      <Footer lang={lang} />
-
-      <FeedbackWidget lang={lang} latestTag={gh.latestTag} onToast={showToast} />
+      )}
 
       <div className={`site-toast${toastVisible ? " is-visible" : ""}`} role="status" aria-live="polite">
         {toastMsg}
