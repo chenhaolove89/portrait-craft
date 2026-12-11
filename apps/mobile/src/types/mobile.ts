@@ -46,6 +46,11 @@ export interface MobileReshapeStrengths {
 export type RelightPresetId =
   | "none"
   | "soft_fill"
+  | "direct_flash"
+  | "softbox_key"
+  | "octabox_beauty"
+  | "rim_contour"
+  | "ring_fill"
   | "studio_left"
   | "studio_right"
   | "top_rim"

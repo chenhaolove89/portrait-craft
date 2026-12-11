@@ -92,6 +92,12 @@ export const HIGHLIGHTS: HighlightItem[] = [
 
 export const RELEASES_STATIC: ReleaseNote[] = [
   {
+    version: "v0.3.0",
+    date: "2026-12-11",
+    zh: "严格串行 8GB 显存调度与 11 槽位全量最高画质 AI 默认解锁、BeautyGRPO 多频段融合精修、物理机顶闪/棚拍 3D 重打光引擎，以及可选自备 Google Cloud GPU 算力。",
+    en: "Strict serial 8 GB VRAM orchestration with all 11 max-quality AI slots unlocked by default, multi-band BeautyGRPO fusion, physical flash/studio 3D relighting, and optional BYO Google Cloud GPU compute.",
+  },
+  {
     version: "v0.2.2",
     date: "2026-12-09",
     zh: "统一双端视觉图标，升级重型本地 AI 感知引擎与签名 Android APK 发布流水线。",

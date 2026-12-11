@@ -316,6 +316,7 @@ export function buildBackendEditPayload(
       warmth: sceneAi.relightWarmth,
       shadow_lift: Math.round(sceneAi.relightStrength * 0.4),
       preserve_background: 88,
+      ...(sceneAi.relightPreset === "direct_flash" ? { ambient_dim: 35 } : {}),
     };
   }
 

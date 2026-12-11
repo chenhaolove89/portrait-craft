@@ -170,6 +170,20 @@ describe("Portrait Craft Mobile pairing & home rig client", () => {
     expect((upgraded.adjustments.relight as { preset: string }).preset).toBe("soft_fill");
     expect((upgraded.adjustments.repairs as unknown[]).length).toBe(1);
     expect((upgraded.color_match as { reference_path: string }).reference_path).toBe("D:/inbox/ref.jpg");
+
+    const flashScene = createDefaultSceneAiSettings();
+    flashScene.relightPreset = "direct_flash";
+    flashScene.relightStrength = 60;
+    const flashPayload = buildBackendEditPayload(recipe, strengths, {
+      backendPreset: "studio_portrait",
+      sceneAi: flashScene,
+    });
+    expect((flashPayload.adjustments.relight as { preset: string; ambient_dim?: number }).preset).toBe(
+      "direct_flash",
+    );
+    expect(
+      (flashPayload.adjustments.relight as { preset: string; ambient_dim?: number }).ambient_dim,
+    ).toBe(35);
   });
 
   it("adapts preview resolution to phone screen DPR and computes valid 1:1 ROI crop boxes", () => {
