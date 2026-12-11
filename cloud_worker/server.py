@@ -119,6 +119,7 @@ def create_worker_app(
 
     @app.post("/v1/slots/{slot}", dependencies=[Depends(verify_bearer)])
     async def run_slot_endpoint(
+        request: Request,
         slot: str,
         image: Annotated[UploadFile, File(...)],
         mask: Annotated[UploadFile | None, File()] = None,
@@ -153,6 +154,32 @@ def create_worker_app(
             except Exception as exc:
                 raise HTTPException(status_code=422, detail=f"Invalid mask upload: {exc}") from exc
 
+        # Extract optional multi-reference images (`ref_1`, `ref_2`, ..., or repeated `refs`)
+        in_refs: list[Image.Image] = []
+        form = await request.form()
+        ref_uploads: list[tuple[str, Any]] = []
+        for field_name, field_value in form.multi_items():
+            if (field_name == "refs" or field_name.startswith("ref_")) and hasattr(field_value, "read"):
+                ref_uploads.append((field_name, field_value))
+        def _ref_sort_key(item: tuple[str, Any]) -> tuple[int, str]:
+            name = item[0]
+            suffix = name.removeprefix("ref_")
+            return (int(suffix), name) if suffix.isdigit() else (10_000, name)
+
+        ref_uploads.sort(key=_ref_sort_key)
+        for field_name, upload in ref_uploads[:16]:
+            raw_ref = await upload.read()
+            if not raw_ref:
+                continue
+            try:
+                with Image.open(io.BytesIO(raw_ref)) as opened_r:
+                    opened_r.load()
+                    in_refs.append(opened_r.copy())
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"Invalid reference image '{field_name}': {exc}"
+                ) from exc
+
         params: dict[str, Any] = {}
         if params_json:
             try:
@@ -165,7 +192,7 @@ def create_worker_app(
 
         started = time.perf_counter()
         try:
-            output = manager.run_slot(spec, in_img, mask=in_mask, params=params)
+            output = manager.run_slot(spec, in_img, mask=in_mask, refs=in_refs, params=params)
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except Exception as exc:

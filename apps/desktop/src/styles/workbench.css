@@ -5907,10 +5907,68 @@
 }
 
 /* v4.2 Heavy AI Relight, Tiled Restoration & CodeFormer Panels */
+.ai-model-tag.commercial-safe {
+  border-color: rgba(112, 206, 152, 0.42);
+  background: rgba(112, 206, 152, 0.12);
+  color: #9de2be;
+}
+
+.ai-model-tag.conditional-community {
+  border-color: rgba(238, 198, 92, 0.42);
+  background: rgba(238, 198, 92, 0.12);
+  color: #f3d482;
+}
+
 .ai-model-tag.noncommercial {
-  border-color: rgba(235, 168, 92, 0.38);
-  background: rgba(235, 168, 92, 0.12);
-  color: #f0c286;
+  border-color: rgba(235, 118, 118, 0.42);
+  background: rgba(235, 118, 118, 0.12);
+  color: #f5a6a6;
+}
+
+.ai-personal-grid {
+  display: grid;
+  gap: 8px;
+}
+
+.ai-personal-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-personal-form-row input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.ai-personal-chips {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 6px;
+}
+
+.ai-personal-chip {
+  display: grid;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--pc-hairline);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11px;
+}
+
+.ai-personal-chip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ai-personal-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .ai-v42-box {

@@ -13,7 +13,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Literal
 
+import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from portrait_craft.ai_runtime.hardware import HardwareTier, is_turing_or_older
@@ -33,13 +35,14 @@ from portrait_craft.compute.cloud_provider import (
     CloudCapabilities,
     CloudProviderError,
 )
-from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.models import EditRecipe
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathSecurityError
 from portrait_craft.retouch.beautygrpo_runtime import LocalBeautyGRPO, windows_bundle_present
 from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.relight_fusion import fuse_illumination_ratio_field
 from portrait_craft.runtime import AppContainer
 
 _PREVIEW_EDGE = 1920
@@ -103,6 +106,27 @@ class PersonalCloudStatus(BaseModel):
     status: Literal["unconfigured", "ready", "unreachable"]
     capabilities: CloudCapabilities | None = None
     error: str | None = None
+
+
+class PersonalCloudPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    input_path: str = Field(min_length=1, max_length=4096)
+    model_id: str | None = Field(default=None, max_length=96)
+    prompt: str | None = Field(default=None, max_length=1000)
+    strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    steps: int | None = Field(default=None, ge=1, le=60)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+
+
+class PersonalCloudPreviewResult(BaseModel):
+    applied: bool
+    slot: str
+    model_id: str = ""
+    fusion_mode: str = "none"
+    elapsed_ms: float = 0.0
+    message: str | None = None
+    baseline: str | None = None
+    evaluated: str | None = None
 
 
 def _encode_comparison_image(working: WorkingImage) -> str:
@@ -474,6 +498,34 @@ def register_personal_model_routes(
 
         async with action_lock:
             try:
+                if spec.fusion_mode in ("identity_gated_restore", "illumination_ratio"):
+                    photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
+                    src_img = await asyncio.to_thread(read_srgb, photo_path)
+                    src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+                    gen_arr = await asyncio.to_thread(generate_guide, src_arr)
+                    if gen_arr is None:
+                        return PersonalComparisonResult(
+                            applied=False,
+                            message=f"sd-cli 配方 {recipe_id} 本地推理失败，请检查显存与权重文件。",
+                        )
+                    if spec.fusion_mode == "illumination_ratio":
+                        fused_arr = await asyncio.to_thread(
+                            fuse_illumination_ratio_field, src_arr, gen_arr
+                        )
+                    else:
+                        fused_arr = gen_arr
+                    baseline, evaluated = await asyncio.to_thread(
+                        lambda: (
+                            _encode_comparison_image(WorkingImage.from_image(src_img)),
+                            _encode_comparison_image(
+                                WorkingImage.from_image(Image.fromarray(fused_arr, mode="RGB"))
+                            ),
+                        )
+                    )
+                    return PersonalComparisonResult(
+                        applied=True, baseline=baseline, evaluated=evaluated
+                    )
+
                 result = await deps.pipeline.render_personal_beautygrpo(
                     payload.input_path, preset, generate_guide
                 )
@@ -505,7 +557,7 @@ def register_personal_model_routes(
         dependencies=[Depends(require_local_desktop)],
     )
     async def get_personal_cloud_status(
-        probe: bool = Query(default=True),
+        probe: Annotated[bool, Query()] = True,
     ) -> PersonalCloudStatus:
         cloud = deps.cloud_compute
         if not cloud.is_configured:
@@ -554,6 +606,8 @@ def register_personal_model_routes(
             cloud.configure(payload.base_url, payload.token)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+        if deps.local_compute.vision_suite.cloud_bridge is not None:
+            deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
 
         if not cloud.is_configured:
             if cloud_config_path.is_file():
@@ -587,5 +641,93 @@ def register_personal_model_routes(
                 status="unreachable",
                 error=str(exc),
             )
+
+    @api.post(
+        "/api/models/personal/cloud/slots/{slot}/preview",
+        response_model=PersonalCloudPreviewResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def preview_cloud_slot(
+        slot: str,
+        payload: PersonalCloudPreviewRequest,
+        response: Response,
+    ) -> PersonalCloudPreviewResult:
+        """Invoke a connected Cloud GPU slot directly and apply local lossless fusion for A/B preview."""
+        response.headers["Cache-Control"] = "no-store"
+        cloud = deps.cloud_compute
+        if not cloud.is_configured:
+            raise HTTPException(409, "请先配置并连接云端 GPU Worker 地址（如 Google AI Ultra Colab）。")
+
+        try:
+            photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
+            src_img = await asyncio.to_thread(read_srgb, photo_path)
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        params: dict[str, Any] = {"seed": payload.seed}
+        if payload.prompt:
+            params["prompt"] = payload.prompt
+        if payload.steps is not None:
+            params["steps"] = payload.steps
+
+        try:
+            slot_res = await cloud.invoke_slot(
+                slot,
+                src_img,
+                model_id=payload.model_id,
+                params=params,
+            )
+        except CloudProviderError as exc:
+            raise HTTPException(502, f"云端槽位 {slot} 推理失败：{exc}") from exc
+
+        if slot_res.image is None:
+            return PersonalCloudPreviewResult(
+                applied=False,
+                slot=slot,
+                model_id=slot_res.model_id,
+                elapsed_ms=slot_res.elapsed_ms,
+                message="云端未返回图像结果。",
+            )
+
+        src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+        fusion_mode = "none"
+        if slot == "generative_relight":
+            fusion_mode = "illumination_ratio"
+            guide_arr = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
+            fused_arr = await asyncio.to_thread(
+                fuse_illumination_ratio_field,
+                src_arr,
+                guide_arr,
+                strength=payload.strength,
+            )
+            eval_img = Image.fromarray(fused_arr, mode="RGB")
+        elif slot in ("matte", "depth"):
+            fusion_mode = "alpha_matte" if slot == "matte" else "depth_map"
+            arr = np.asarray(slot_res.image)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            denom = 65535.0 if arr.dtype == np.uint16 or float(arr.max()) > 255.0 else 255.0
+            gray_u8 = np.clip(np.round((arr.astype(np.float32) / denom) * 255.0), 0, 255).astype(np.uint8)
+            eval_img = Image.fromarray(np.repeat(gray_u8[..., None], 3, axis=2), mode="RGB")
+        else:
+            eval_img = slot_res.image.convert("RGB")
+
+        baseline_b64, evaluated_b64 = await asyncio.to_thread(
+            lambda: (
+                _encode_comparison_image(WorkingImage.from_image(src_img)),
+                _encode_comparison_image(WorkingImage.from_image(eval_img)),
+            )
+        )
+        return PersonalCloudPreviewResult(
+            applied=True,
+            slot=slot,
+            model_id=slot_res.model_id,
+            fusion_mode=fusion_mode,
+            elapsed_ms=slot_res.elapsed_ms,
+            baseline=baseline_b64,
+            evaluated=evaluated_b64,
+        )
 
     return status

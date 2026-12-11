@@ -245,3 +245,204 @@ def test_colab_launcher_notebook_is_valid_nbformat() -> None:
     assert "cloud_worker.server" in joined
     assert "PORTRAIT_CRAFT_CLOUD_TOKEN" in joined
     assert "cloudflared" in joined
+
+
+async def test_cloud_worker_multi_ref_upload_preserves_numeric_order() -> None:
+    """Multi-reference images (ref_1..ref_10) must round-trip in exact numeric order."""
+    received_ref_colors: list[int] = []
+
+    def fake_multi_ref_edit(_spec, image, _mask, refs, _params):
+        for ref in refs:
+            received_ref_colors.append(int(np.asarray(ref.convert("RGB"))[0, 0, 0]))
+        return SlotInferenceOutput(
+            image=image.convert("RGB"),
+            output_kind="rgb",
+            metadata={"ref_count": len(refs)},
+        )
+
+    worker = create_worker_app(
+        auth_token="ref-token",
+        gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
+        custom_runners={"generative_edit": fake_multi_ref_edit},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-ref.trycloudflare.com",
+    ) as client:
+        provider = CloudComputeProvider(
+            base_url="https://colab-ref.trycloudflare.com",
+            token="ref-token",
+            client=client,
+        )
+        src = Image.new("RGB", (32, 32), (50, 50, 50))
+        extra_refs = [Image.new("RGB", (16, 16), (i * 10, 0, 0)) for i in range(1, 12)]
+        res = await provider.invoke_slot(
+            "generative_edit",
+            src,
+            model_id="qwen-image-edit-2511-bf16-cloud",
+            extra_refs=extra_refs,
+        )
+        assert res.metadata["ref_count"] == 11
+        assert received_ref_colors == [i * 10 for i in range(1, 12)]
+
+
+def test_cloud_slot_bridge_wires_heavy_ai_vision_suite_with_cache_and_fallback(
+    tmp_path: Path,
+) -> None:
+    """HeavyAIVisionSuite offloads to CloudSlotBridge, caches under cloud:<id>, and falls back on error."""
+    from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+
+    call_counts: dict[str, int] = {}
+
+    def make_matte(_spec, image, _mask, _refs, _params):
+        call_counts["matte"] = call_counts.get("matte", 0) + 1
+        w, h = image.size
+        return SlotInferenceOutput(image=Image.fromarray(np.full((h, w), 65535, dtype=np.uint16)), output_kind="mask16")
+
+    def make_depth(_spec, image, _mask, _refs, _params):
+        call_counts["depth"] = call_counts.get("depth", 0) + 1
+        w, h = image.size
+        grad = np.tile(np.linspace(0, 65535, w, dtype=np.uint16), (h, 1))
+        return SlotInferenceOutput(image=Image.fromarray(grad), output_kind="depth16")
+
+    def make_relight(_spec, image, _mask, _refs, _params):
+        call_counts["relight"] = call_counts.get("relight", 0) + 1
+        w, h = image.size
+        # Encoded +Z normal: (128, 128, 255)
+        return SlotInferenceOutput(image=Image.new("RGB", (w, h), (128, 128, 255)), output_kind="normal_rgb")
+
+    def make_inpaint(_spec, image, _mask, _refs, _params):
+        call_counts["inpaint"] = call_counts.get("inpaint", 0) + 1
+        return SlotInferenceOutput(image=Image.new("RGB", image.size, (180, 170, 160)), output_kind="rgb")
+
+    def make_restore(_spec, image, _mask, _refs, _params):
+        call_counts["restore"] = call_counts.get("restore", 0) + 1
+        return SlotInferenceOutput(image=Image.new("RGB", image.size, (200, 190, 180)), output_kind="rgb")
+
+    def make_face_restore(_spec, image, _mask, _refs, _params):
+        call_counts["face_restore"] = call_counts.get("face_restore", 0) + 1
+        return SlotInferenceOutput(image=Image.new("RGB", image.size, (210, 185, 175)), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="bridge-secret",
+        gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
+        custom_runners={
+            "matte": make_matte,
+            "depth": make_depth,
+            "relight": make_relight,
+            "inpaint": make_inpaint,
+            "restore": make_restore,
+            "face_restore": make_face_restore,
+        },
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-bridge.trycloudflare.com",
+    )
+    provider = CloudComputeProvider(
+        base_url="https://colab-bridge.trycloudflare.com",
+        token="bridge-secret",
+        client=async_client,
+    )
+    bridge = CloudSlotBridge(provider, failure_cooldown_seconds=60.0)
+    manager = ModelManager(models_dir=tmp_path / "models")
+    suite = HeavyAIVisionSuite(manager, cloud_bridge=bridge)
+
+    img = np.full((64, 64, 3), 120, dtype=np.uint8)
+    matte_res = suite.predict_matte(img, source_sha256="photo-1")
+    assert matte_res is not None
+    matte, matte_id = matte_res
+    assert matte_id == "cloud:birefnet-v2-4k-cloud"
+    assert float(matte.mean()) > 0.99
+
+    # Second call with same source_sha256 hits AssetMapCache (no extra network call)
+    matte_cached = suite.predict_matte(img, source_sha256="photo-1")
+    assert matte_cached is not None and matte_cached[1] == "cloud:birefnet-v2-4k-cloud"
+    assert call_counts["matte"] == 1
+
+    # Depth, normals, inpaint, restore, face_restore all offload seamlessly
+    depth_res = suite.predict_depth(img, source_sha256="photo-1")
+    assert depth_res is not None and depth_res[1] == "cloud:depth-pro-2-h-plus-cloud"
+    norm_res = suite.predict_surface_normals(img, source_sha256="photo-1")
+    assert norm_res is not None and norm_res[1] == "cloud:sapiens2-normal-5b-bf16-cloud"
+    assert float(norm_res[0][:, :, 2].mean()) > 0.95
+
+    inpaint_res = suite.inpaint_roi(img, np.full((64, 64), 255, dtype=np.uint8))
+    assert inpaint_res is not None and inpaint_res[1] == "cloud:objectclear-cvpr26-cloud"
+    assert int(inpaint_res[0][0, 0, 0]) == 180
+
+    restore_res = suite.restore_image_tiled(img.astype(np.float32) / 255.0)
+    assert restore_res is not None and restore_res[1] == "cloud:seedvr2-7b-fp16-cloud"
+    face_res = suite.restore_face_crop(img)
+    assert face_res is not None and face_res[1] == "cloud:osdface-cvpr25-cloud"
+
+    # commercial_only=True selects commercial_safe da3-mono-large-cloud for depth and skips non-commercial face_restore
+    manager.set_runtime_config(commercial_only=True)
+    comm_depth = bridge.resolve_slot_model("depth", commercial_only=True)
+    assert comm_depth is not None and comm_depth.model_id == "da3-mono-large-cloud"
+    assert bridge.resolve_slot_model("face_restore", commercial_only=True) is None
+    assert bridge.resolve_slot_model("restore", commercial_only=True) is not None
+
+    # Disconnecting/failing falls back cleanly to local None (no ONNX installed) without raising
+    provider.configure("", "")
+    assert suite.predict_depth(img, source_sha256="photo-2") is None
+
+
+def test_personal_cloud_slot_preview_api_applies_local_relight_fusion(tmp_path: Path) -> None:
+    """POST /api/models/personal/cloud/slots/generative_relight/preview fuses illumination ratio locally."""
+    def fake_relight(_spec, image, _mask, _refs, _params):
+        w, h = image.size
+        grad = np.linspace(210, 80, w, dtype=np.uint8)[None, :, None]
+        rgb = np.broadcast_to(grad, (h, w, 3)).copy()
+        return SlotInferenceOutput(image=Image.fromarray(rgb, mode="RGB"), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="preview-token",
+        gpu_info=_make_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
+        custom_runners={"generative_relight": fake_relight},
+    )
+    mock_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-preview.trycloudflare.com",
+    )
+    cloud = CloudComputeProvider(base_url="", token="", client=mock_client)
+    local = LocalComputeProvider(model_manager=ModelManager(models_dir=tmp_path / "models"))
+    app = create_app(
+        create_container(
+            local_compute=local,
+            cloud_compute=cloud,
+            asset_dir=tmp_path / "luts",
+            review_dir=tmp_path / "reviews",
+            project_dir=tmp_path / "projects",
+            jobs_db=tmp_path / "jobs.sqlite3",
+            collaboration_db=tmp_path / "collaboration.sqlite3",
+        ),
+        require_admin_token=False,
+    )
+
+    photo = tmp_path / "portrait.png"
+    Image.new("RGB", (64, 64), (145, 125, 115)).save(photo)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 43001)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-preview.trycloudflare.com", "token": "preview-token"},
+        ).status_code == 200
+
+        res = client.post(
+            "/api/models/personal/cloud/slots/generative_relight/preview",
+            json={
+                "input_path": str(photo),
+                "strength": 0.85,
+                "prompt": "warm Rembrandt key light",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["applied"] is True
+        assert body["slot"] == "generative_relight"
+        assert body["model_id"] == "lbm-relighting-cloud"
+        assert body["fusion_mode"] == "illumination_ratio"
+        assert body["baseline"].startswith("data:image/png;base64,")
+        assert body["evaluated"].startswith("data:image/png;base64,")

@@ -70,6 +70,7 @@ import type {
   PersonalBeautyGRPOComparison,
   PersonalBeautyGRPOStatus,
   PersonalCatalogResponse,
+  PersonalCloudPreviewResult,
   PersonalCloudStatus,
   SdCppEngineStatus,
   PrecomputeResponse,
@@ -970,6 +971,33 @@ export function configurePersonalCloud(
       ...(token !== undefined ? { token } : {}),
     }),
   });
+}
+
+export function previewPersonalCloudSlot(
+  slot: string,
+  inputPath: string,
+  options?: {
+    modelId?: string;
+    prompt?: string;
+    strength?: number;
+    steps?: number;
+    seed?: number;
+  },
+): Promise<PersonalCloudPreviewResult> {
+  return requestJson<PersonalCloudPreviewResult>(
+    `/api/models/personal/cloud/slots/${encodeURIComponent(slot)}/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        input_path: inputPath,
+        ...(options?.modelId ? { model_id: options.modelId } : {}),
+        ...(options?.prompt ? { prompt: options.prompt } : {}),
+        ...(options?.strength !== undefined ? { strength: options.strength } : {}),
+        ...(options?.steps !== undefined ? { steps: options.steps } : {}),
+        ...(options?.seed !== undefined ? { seed: options.seed } : {}),
+      }),
+    },
+  );
 }
 
 export function installFoundationModels(force = false): Promise<{

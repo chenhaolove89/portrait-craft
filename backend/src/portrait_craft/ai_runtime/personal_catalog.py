@@ -148,6 +148,7 @@ class SdCppRecipeSpec(BaseModel):
         "krea2",
         "generic",
     ] = "generic"
+    input_mode: Literal["ref_image", "init_img", "vid_upscale"] = "ref_image"
     weights: list[SdCppWeightFile] = Field(min_length=1)
     default_size: int = Field(default=1024, ge=256, le=4096)
     default_prompt: str = ""
@@ -181,6 +182,7 @@ class PersonalModelSpec(BaseModel):
     license: str = Field(min_length=2, max_length=96)
     license_tier: LicenseTier
     commercial_ok: bool
+    conditional_commercial: bool = False
     license_notice: str = ""
     hf_repo: str = ""
     fusion_mode: FusionMode = "none"
@@ -199,11 +201,19 @@ class PersonalModelSpec(BaseModel):
 
     @model_validator(mode="after")
     def _validate_license_consistency(self) -> PersonalModelSpec:
-        if self.license_tier == "commercial_safe" and not self.commercial_ok:
-            raise ValueError(f"Model {self.id!r} marked commercial_safe must set commercial_ok=True")
-        if self.license_tier == "personal_non_commercial" and self.commercial_ok:
+        # Strict unambiguous invariant: commercial_ok=True ONLY for unconditional commercial_safe (MIT/Apache-2.0).
+        if self.license_tier == "commercial_safe":
+            if not self.commercial_ok:
+                raise ValueError(f"Model {self.id!r} marked commercial_safe must set commercial_ok=True")
+        else:
+            if self.commercial_ok:
+                raise ValueError(
+                    f"Model {self.id!r} ({self.license_tier}) must set commercial_ok=False "
+                    "(use conditional_commercial=True for yellow community licenses)."
+                )
+        if self.license_tier == "personal_non_commercial" and self.conditional_commercial:
             raise ValueError(
-                f"Model {self.id!r} marked personal_non_commercial must set commercial_ok=False"
+                f"Model {self.id!r} marked personal_non_commercial cannot set conditional_commercial=True"
             )
         if self.runtime == "sdcpp_gguf" and self.sdcpp_recipe is None:
             raise ValueError(f"sdcpp_gguf model {self.id!r} must include an sdcpp_recipe")
@@ -323,6 +333,7 @@ class PersonalModelCatalog(BaseModel):
                 "license": best.license,
                 "license_tier": best.license_tier,
                 "commercial_ok": best.commercial_ok,
+                "conditional_commercial": best.conditional_commercial,
                 "fusion_mode": best.fusion_mode,
                 "execution_target": "cloud" if (cloud_tier and best.runtime == "cloud_slot") else "local",
                 "turing_notes": best.turing_notes if turing_local else "",

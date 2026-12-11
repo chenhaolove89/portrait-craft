@@ -81,6 +81,10 @@ def create_container(
     guard = PathGuard(read_roots=read_roots, write_roots=write_roots)
     local_provider = local_compute or LocalComputeProvider()
     cloud_provider = cloud_compute or CloudComputeProvider()
+    if local_provider.vision_suite.cloud_bridge is None:
+        from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
+
+        local_provider.vision_suite.cloud_bridge = CloudSlotBridge(cloud_provider)
     registry = ComputeRegistry(
         local_provider=local_provider,
         cloud_provider=cloud_provider,

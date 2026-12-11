@@ -33,6 +33,7 @@ import type {
   WorkbenchRecipe,
 } from "../types/api";
 import { PersonalBeautyGRPOCard } from "./PersonalBeautyGRPOCard";
+import { PersonalMaxQualityPanel } from "./PersonalMaxQualityPanel";
 
 export interface AIModelCenterLoaders {
   fetchModels?: typeof fetchAIModels;
@@ -722,12 +723,19 @@ export function AIModelCenterDialog({
         </section>
 
         {personalBeautyGRPO && (
-          <PersonalBeautyGRPOCard
-            status={personalBeautyGRPO}
-            photoPath={photoPath}
-            recipe={recipe}
-            onConfigured={setPersonalBeautyGRPO}
-          />
+          <>
+            <PersonalBeautyGRPOCard
+              status={personalBeautyGRPO}
+              photoPath={photoPath}
+              recipe={recipe}
+              onConfigured={setPersonalBeautyGRPO}
+            />
+            <PersonalMaxQualityPanel
+              photoPath={photoPath}
+              commercialOnly={commercialOnly}
+              onNotice={onNotice}
+            />
+          </>
         )}
 
         <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">

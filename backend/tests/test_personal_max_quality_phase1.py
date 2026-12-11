@@ -449,3 +449,134 @@ def test_personal_catalog_and_sdcpp_api_endpoints(tmp_path: Path, monkeypatch: p
     with TestClient(app, base_url="http://127.0.0.1", client=("198.51.100.7", 42000)) as remote:
         assert remote.get("/api/models/personal/catalog").status_code == 403
         assert remote.get("/api/models/personal/sdcpp").status_code == 403
+
+
+def test_personal_catalog_strict_license_invariant_and_qwen21_vae() -> None:
+    catalog = load_personal_catalog()
+    for spec in catalog.models:
+        if spec.license_tier == "commercial_safe":
+            assert spec.commercial_ok is True
+        elif spec.license_tier == "conditional_community":
+            assert spec.commercial_ok is False
+            assert spec.conditional_commercial is True
+        else:
+            assert spec.commercial_ok is False
+            assert spec.conditional_commercial is False
+
+    qwen21 = catalog.get("qwen-image-2.1-7b-q4")
+    assert qwen21 is not None and qwen21.sdcpp_recipe is not None
+    vae_files = [w.relative_path for w in qwen21.sdcpp_recipe.weights if w.role == "vae"]
+    assert vae_files == ["qwen-image-2.1/qwen_image_2.1_vae_bf16.safetensors"]
+
+
+def test_sdcpp_seedvr2_vid_upscale_command_and_32px_alignment(tmp_path: Path) -> None:
+    catalog = load_personal_catalog()
+    seedvr2 = catalog.get("seedvr2-3b-q4")
+    qwen21 = catalog.get("qwen-image-2.1-7b-q4")
+    assert seedvr2 is not None and seedvr2.sdcpp_recipe is not None
+    assert qwen21 is not None and qwen21.sdcpp_recipe is not None
+
+    rt = tmp_path / "rt"
+    rt.mkdir()
+    (rt / "sd-cli").write_bytes(b"fake-cli")
+    wt = tmp_path / "wt"
+    for spec in (seedvr2, qwen21):
+        for w in spec.sdcpp_recipe.weights:
+            p = wt / w.relative_path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"fake")
+
+    runner = SdCppRunner(rt, wt, gpu=_rtx2080_gpu(), tier="pro")
+
+    # SeedVR2 must emit `-M vid_upscale -i <input>` and omit sampler / cfg flags
+    cmd_seed, _ = runner.build_command(
+        seedvr2,
+        ref_images=[tmp_path / "in.png"],
+        output_path=tmp_path / "out.png",
+        size=500,
+    )
+    assert "-M" in cmd_seed and cmd_seed[cmd_seed.index("-M") + 1] == "vid_upscale"
+    assert "-i" in cmd_seed and str(tmp_path / "in.png") in cmd_seed
+    assert "-r" not in cmd_seed
+    assert "--cfg-scale" not in cmd_seed
+    assert "--sampling-method" not in cmd_seed
+
+    # Qwen-Image-2.1 must round non-32-multiple size (500 -> 512)
+    cmd_qwen, _ = runner.build_command(
+        qwen21,
+        ref_images=[tmp_path / "in.png"],
+        output_path=tmp_path / "out.png",
+        size=500,
+    )
+    assert cmd_qwen[cmd_qwen.index("--width") + 1] == "512"
+    assert cmd_qwen[cmd_qwen.index("--height") + 1] == "512"
+
+
+def test_sdcpp_compare_dispatches_full_frame_identity_gated_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (32768, 22000),
+        ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
+        gpu_probe=lambda _r, _p: _rtx2080_gpu(),
+    )
+    local = LocalComputeProvider(
+        model_manager=ModelManager(models_dir=tmp_path / "models", profiler=profiler)
+    )
+    app = create_app(
+        create_container(
+            local_compute=local,
+            asset_dir=tmp_path / "luts",
+            review_dir=tmp_path / "reviews",
+            project_dir=tmp_path / "projects",
+            jobs_db=tmp_path / "jobs.sqlite3",
+            collaboration_db=tmp_path / "collaboration.sqlite3",
+        ),
+        require_admin_token=False,
+    )
+
+    rt = tmp_path / "rt"
+    rt.mkdir()
+    (rt / "sd-cli").write_bytes(b"fake-cli")
+    seedvr2 = load_personal_catalog().get("seedvr2-3b-q4")
+    assert seedvr2 is not None and seedvr2.sdcpp_recipe is not None
+    wt = tmp_path / "wt"
+    for w in seedvr2.sdcpp_recipe.weights:
+        p = wt / w.relative_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"fake")
+
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (64, 64), (140, 120, 110)).save(photo)
+
+    def fake_run(cmd, **_kwargs):
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        Image.new("RGB", (64, 64), (155, 135, 125)).save(out_path)
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"ok", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Ensure render_personal_beautygrpo is NOT called for full-frame SeedVR2 restore
+    async def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("render_personal_beautygrpo must not be used for identity_gated_restore")
+
+    monkeypatch.setattr(app.state.container.pipeline, "render_personal_beautygrpo", fail_if_called)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 42001)) as client:
+        assert client.put(
+            "/api/models/personal/sdcpp",
+            json={"runtime_dir": str(rt), "weights_dir": str(wt)},
+        ).status_code == 200
+        res = client.post(
+            "/api/models/personal/sdcpp/seedvr2-3b-q4/compare",
+            json={
+                "input_path": str(photo),
+                "preset": "natural_portrait",
+                "adult_confirmed": True,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["applied"] is True
+        assert body["baseline"].startswith("data:image/png;base64,")
+        assert body["evaluated"].startswith("data:image/png;base64,")

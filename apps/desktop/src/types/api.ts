@@ -1430,6 +1430,40 @@ export interface PersonalCloudStatus {
   error: string | null;
 }
 
+export interface PersonalCloudPreviewResult {
+  applied: boolean;
+  slot: string;
+  model_id: string;
+  fusion_mode: string;
+  elapsed_ms: number;
+  message: string | null;
+  baseline: string | null;
+  evaluated: string | null;
+}
+
+export interface PersonalCatalogModel {
+  id: string;
+  name: string;
+  slot: string;
+  min_tier: HardwareTier;
+  recommended_tiers: HardwareTier[];
+  min_vram_gb: number;
+  est_vram_mb: number;
+  runtime: "onnx" | "sdcpp_gguf" | "cloud_slot" | "torch_local";
+  precision: string;
+  input_size: number;
+  license: string;
+  license_tier: LicenseTier;
+  commercial_ok: boolean;
+  conditional_commercial?: boolean;
+  license_notice: string;
+  fusion_mode: string;
+  turing_compatible: boolean;
+  turing_notes: string;
+  cloud_preferred: boolean;
+  description: string;
+}
+
 export interface PersonalCatalogResponse {
   version: number;
   local_tier: HardwareTier;
@@ -1446,11 +1480,12 @@ export interface PersonalCatalogResponse {
     license: string;
     license_tier: LicenseTier;
     commercial_ok: boolean;
+    conditional_commercial?: boolean;
     fusion_mode: string;
     execution_target: "local" | "cloud";
     turing_notes: string;
   }>;
-  models: Array<Record<string, unknown>>;
+  models: PersonalCatalogModel[];
 }
 
 export interface UnloadVramResponse {

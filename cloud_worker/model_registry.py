@@ -6,7 +6,7 @@ import gc
 import logging
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
@@ -47,7 +47,7 @@ class CloudSlotSpec:
 class SlotInferenceOutput:
     image: Image.Image | None
     output_kind: OutputKind
-    metadata: dict[str, Any]
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 def classify_cloud_tier(vram_total_mb: int) -> tuple[str, str, bool]:
@@ -142,7 +142,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         max_input_size=4096,
         license="MIT + Meta DINOv3 License",
         license_tier="conditional_community",
-        commercial_ok=True,
+        commercial_ok=False,
         output_kind="mask16",
     ),
     CloudSlotSpec(
@@ -169,7 +169,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         max_input_size=1024,
         license="Meta Sapiens2 License",
         license_tier="conditional_community",
-        commercial_ok=True,
+        commercial_ok=False,
         output_kind="mask16",
     ),
     CloudSlotSpec(
@@ -182,7 +182,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         max_input_size=1024,
         license="Meta Sapiens2 License",
         license_tier="conditional_community",
-        commercial_ok=True,
+        commercial_ok=False,
         output_kind="mask16",
     ),
     # ---- Depth ----
@@ -223,7 +223,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         max_input_size=1024,
         license="Meta Sapiens2 License",
         license_tier="conditional_community",
-        commercial_ok=True,
+        commercial_ok=False,
         output_kind="normal_rgb",
     ),
     CloudSlotSpec(
@@ -304,7 +304,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         max_input_size=2048,
         license="Krea 2 Community License",
         license_tier="conditional_community",
-        commercial_ok=True,
+        commercial_ok=False,
         output_kind="rgb",
     ),
     CloudSlotSpec(
@@ -317,7 +317,7 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         max_input_size=4096,
         license="MiniMax-H3-Image Community License",
         license_tier="conditional_community",
-        commercial_ok=True,
+        commercial_ok=False,
         output_kind="rgb",
     ),
     CloudSlotSpec(
@@ -513,6 +513,84 @@ class CloudSlotManager:
         return SlotInferenceOutput(
             image=result.convert("RGB"),
             output_kind="rgb",
+            metadata={"hf_repo": spec.hf_repo, "steps": steps, "seed": seed, "ref_count": len(refs)},
+        )
+
+    def _run_depth(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        from transformers import pipeline as hf_pipeline  # type: ignore[import-not-found]
+
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            device = 0 if torch.cuda.is_available() else -1
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            self._loaded_models[spec.model_id] = hf_pipeline(
+                task="depth-estimation",
+                model=spec.hf_repo,
+                device=device,
+                torch_dtype=dtype,
+            )
+
+        pipe = self._loaded_models[spec.model_id]
+        orig_w, orig_h = image.size
+        out = pipe(image.convert("RGB"))
+        depth_raw = out["predicted_depth"]
+        arr = depth_raw.detach().float().cpu().numpy() if hasattr(depth_raw, "detach") else np.asarray(depth_raw, dtype=np.float32)
+        arr = np.squeeze(arr)
+        p_low, p_high = float(np.percentile(arr, 1.0)), float(np.percentile(arr, 99.0))
+        norm = np.clip((arr - p_low) / max(1e-5, p_high - p_low), 0.0, 1.0)
+        depth16 = np.clip(np.round(norm * 65535.0), 0, 65535).astype(np.uint16)
+        depth_img = Image.fromarray(depth16).resize((orig_w, orig_h), Image.Resampling.BICUBIC)
+        return SlotInferenceOutput(
+            image=depth_img,
+            output_kind="depth16",
+            metadata={"hf_repo": spec.hf_repo, "requested_size": params.get("input_size", spec.max_input_size)},
+        )
+
+    def _run_inpaint(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        mask: Image.Image | None,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        from diffusers import AutoPipelineForInpainting  # type: ignore[import-not-found]
+
+        if mask is None:
+            raise ValueError("inpaint 槽位必须提供 mask 掩码图片。")
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            pipe = AutoPipelineForInpainting.from_pretrained(spec.hf_repo, torch_dtype=dtype)
+            if self.gpu.resident_mode:
+                pipe.to("cuda")
+            else:
+                pipe.enable_model_cpu_offload()
+            self._loaded_models[spec.model_id] = pipe
+
+        pipe = self._loaded_models[spec.model_id]
+        prompt = str(params.get("prompt", "clean natural background seamless continuation"))
+        steps = int(params.get("steps", 20))
+        guidance = float(params.get("guidance", 2.5))
+        seed = int(params.get("seed", 42))
+        generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
+        result = pipe(
+            prompt=prompt,
+            image=image.convert("RGB"),
+            mask_image=mask.convert("L"),
+            num_inference_steps=steps,
+            guidance_scale=guidance,
+            generator=generator,
+        ).images[0]
+        return SlotInferenceOutput(
+            image=result.convert("RGB"),
+            output_kind="rgb",
             metadata={"hf_repo": spec.hf_repo, "steps": steps, "seed": seed},
         )
 
@@ -538,7 +616,11 @@ class CloudSlotManager:
 
         if spec.slot == "matte":
             return self._run_birefnet(spec, image, req_params)
-        if spec.slot in ("generative_retouch", "generative_edit"):
+        if spec.slot == "depth":
+            return self._run_depth(spec, image, req_params)
+        if spec.slot == "inpaint":
+            return self._run_inpaint(spec, image, mask, req_params)
+        if spec.slot in ("generative_retouch", "generative_edit", "generative_relight"):
             return self._run_diffusers_edit(spec, image, extra_refs, req_params)
 
         raise NotImplementedError(

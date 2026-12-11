@@ -366,7 +366,9 @@ class SdCppRunner:
         if spec.sdcpp_recipe is None:
             raise ValueError(f"Model {spec.id!r} has no sdcpp_recipe.")
         recipe: SdCppRecipeSpec = spec.sdcpp_recipe
-        target_size = int(size or recipe.default_size)
+        raw_size = int(size or recipe.default_size)
+        # Qwen-Image-2.1, FLUX, and SeedVR2 in stable-diffusion.cpp require 32px-aligned dimensions.
+        target_size = max(256, int(round(raw_size / 32.0)) * 32)
         target_steps = int(steps or recipe.steps)
         plan = build_hardware_plan(
             self.gpu,
@@ -376,6 +378,9 @@ class SdCppRunner:
         )
 
         cmd: list[str] = [str(self.cli)]
+        if recipe.input_mode == "vid_upscale":
+            cmd.extend(["-M", "vid_upscale"])
+
         role_flags: dict[str, str] = {
             "diffusion_model": "--diffusion-model",
             "vae": "--vae",
@@ -422,10 +427,22 @@ class SdCppRunner:
         if recipe.extra_args:
             cmd.extend(recipe.extra_args)
 
-        # Reference images (bounded by recipe capability)
-        max_refs = recipe.supports_ref_images
-        for ref_path in list(ref_images)[:max_refs]:
-            cmd.extend(["--ref-image", str(ref_path)])
+        # Input image(s) according to model mode
+        if recipe.input_mode in ("vid_upscale", "init_img"):
+            if ref_images:
+                cmd.extend(["-i", str(ref_images[0])])
+        else:
+            max_refs = recipe.supports_ref_images
+            for ref_path in list(ref_images)[:max_refs]:
+                cmd.extend(["--ref-image", str(ref_path)])
+
+        if recipe.input_mode == "vid_upscale":
+            # SeedVR2 / RelayVSR single-image upscale mode does not use CFG/sampler prompts.
+            cmd.extend([
+                "--seed", str(seed),
+                "-o", str(output_path),
+            ])
+            return cmd, plan
 
         # Prompt + optional LoRA tag
         base_prompt = (prompt if prompt is not None else recipe.default_prompt).strip()
@@ -467,7 +484,8 @@ class SdCppRunner:
         if spec.sdcpp_recipe is None:
             raise ValueError(f"Model {spec.id!r} has no sdcpp_recipe.")
         recipe = spec.sdcpp_recipe
-        target_size = int(size or recipe.default_size)
+        raw_size = int(size or recipe.default_size)
+        target_size = max(256, int(round(raw_size / 32.0)) * 32)
 
         height, width = source.shape[:2]
         side = max(height, width)
@@ -545,7 +563,7 @@ class SdCppRunner:
                     return None
 
             with Image.open(output_path) as raw_out:
-                if raw_out.size != (target_size, target_size):
+                if recipe.input_mode != "vid_upscale" and raw_out.size != (target_size, target_size):
                     _LOG.warning(
                         "Unexpected sd-cli output size %s (expected %s)",
                         raw_out.size,
