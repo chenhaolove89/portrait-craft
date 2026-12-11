@@ -80,6 +80,7 @@ class PoolStats(BaseModel):
     used_vram_mb: int
     max_loaded_models: int
     keep_resident: bool
+    serial_mode: bool = False
     idle_unload_seconds: float
     loaded_count: int
     loaded_models: list[dict[str, Any]]
@@ -241,7 +242,7 @@ class PoolExecutionResult:
 
 
 class ModelPool:
-    """Manages ONNX session lifecycle with VRAM budget LRU and OOM auto-downgrade."""
+    """Manages ONNX session lifecycle with VRAM budget LRU, serial mode, and OOM auto-downgrade."""
 
     def __init__(
         self,
@@ -249,6 +250,8 @@ class ModelPool:
         vram_budget_mb: int = 5120,
         max_loaded_models: int = 3,
         keep_resident: bool = False,
+        serial_mode: bool = False,
+        lightweight_vram_mb: int = 200,
         idle_unload_seconds: float = 180.0,
         session_factory: SessionFactory | None = None,
         clock: Callable[[], float] | None = None,
@@ -256,11 +259,14 @@ class ModelPool:
         self.vram_budget_mb = max(0, vram_budget_mb)
         self.max_loaded_models = max(1, max_loaded_models)
         self.keep_resident = keep_resident
+        self.serial_mode = bool(serial_mode)
+        self.lightweight_vram_mb = max(0, int(lightweight_vram_mb))
         self.idle_unload_seconds = max(5.0, float(idle_unload_seconds))
         self._session_factory = session_factory or default_onnx_session_factory
         self._clock = clock or time.monotonic
         self._lock = threading.RLock()
         self._dml_lock = threading.RLock()
+        self._exclusive_lock = threading.RLock()
         self._sessions: OrderedDict[str, LoadedSession] = OrderedDict()
         self._oom_events = 0
         self._evictions = 0
@@ -298,11 +304,16 @@ class ModelPool:
         vram_budget_mb: int,
         max_loaded_models: int,
         keep_resident: bool,
+        serial_mode: bool | None = None,
     ) -> None:
         with self._lock:
             self.vram_budget_mb = max(0, vram_budget_mb)
             self.max_loaded_models = max(1, max_loaded_models)
             self.keep_resident = keep_resident
+            if serial_mode is not None:
+                self.serial_mode = bool(serial_mode)
+            if self.serial_mode:
+                self._evict_extra_heavy_locked()
             self._enforce_budget_locked(required_mb=0)
 
     @property
@@ -317,6 +328,36 @@ class ModelPool:
                 return 0
             used = sum(item.est_vram_mb for item in self._sessions.values())
             return max(0, self.vram_budget_mb - used)
+
+    def _is_heavy_vram(self, est_vram_mb: int) -> bool:
+        return est_vram_mb > self.lightweight_vram_mb
+
+    def _evict_other_heavy_locked(self, *, keep_model_id: str | None = None) -> int:
+        """In strict serial mode, keep at most one heavy model resident in GPU VRAM."""
+        evicted_count = 0
+        for model_id, item in list(self._sessions.items()):
+            if model_id == keep_model_id:
+                continue
+            if not self._is_heavy_vram(item.est_vram_mb):
+                continue
+            if item.pin_count > 0:
+                continue
+            removed = self._sessions.pop(model_id)
+            _close_session(removed)
+            self._evictions += 1
+            evicted_count += 1
+        if evicted_count:
+            gc.collect()
+        return evicted_count
+
+    def _evict_extra_heavy_locked(self) -> int:
+        """Retain only the most recently used heavy model when toggling serial mode on."""
+        heavy_ids = [
+            mid for mid, item in self._sessions.items() if self._is_heavy_vram(item.est_vram_mb)
+        ]
+        if len(heavy_ids) <= 1:
+            return 0
+        return self._evict_other_heavy_locked(keep_model_id=heavy_ids[-1])
 
     def _evict_oldest_locked(self) -> bool:
         for model_id, item in list(self._sessions.items()):
@@ -380,6 +421,25 @@ class ModelPool:
             gc.collect()
             return True
 
+    def unload_slot(self, slot: CapabilitySlot) -> int:
+        """Unload all loaded sessions belonging to a specific capability slot."""
+        with self._lock:
+            matching = [mid for mid, item in self._sessions.items() if item.slot == slot]
+            unloaded = 0
+            closed_any = False
+            for mid in matching:
+                item = self._sessions.pop(mid)
+                self._evictions += 1
+                unloaded += 1
+                if item.pin_count > 0:
+                    item.pending_close = True
+                else:
+                    _close_session(item)
+                    closed_any = True
+            if closed_any:
+                gc.collect()
+            return unloaded
+
     def unload_all(self) -> int:
         with self._lock:
             count = len(self._sessions)
@@ -397,6 +457,17 @@ class ModelPool:
                 gc.collect()
             return count
 
+    @contextlib.contextmanager
+    def exclusive_vram_lease(self, reason: str = "external-heavy-model"):
+        """Temporarily clear all cached GPU sessions so an external heavy runner owns 100% VRAM."""
+        del reason
+        with self._exclusive_lock:
+            self.unload_all()
+            try:
+                yield
+            finally:
+                gc.collect()
+
     def acquire(
         self,
         spec: ModelSpec,
@@ -405,10 +476,10 @@ class ModelPool:
         providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
         force_provider: str | None = None,
     ) -> LoadedSession:
-        """Load or reuse an inference session while enforcing LRU & VRAM budget."""
+        """Load or reuse an inference session while enforcing serial/LRU & VRAM budget."""
         requested = [force_provider] if force_provider else list(providers)
         now = self._clock()
-        with self._lock:
+        with self._exclusive_lock, self._lock:
             self.evict_idle()
             existing = self._sessions.get(spec.id)
             if existing is not None:
@@ -422,6 +493,8 @@ class ModelPool:
                 self.unload(spec.id)
 
             est_mb = 0 if (requested == ["CPUExecutionProvider"]) else spec.est_vram_mb
+            if self.serial_mode and self._is_heavy_vram(est_mb):
+                self._evict_other_heavy_locked(keep_model_id=spec.id)
             self._enforce_budget_locked(required_mb=est_mb, reserve_slot=True)
 
             try:
@@ -440,11 +513,12 @@ class ModelPool:
                     raise
 
             actual_provider = session_active_provider(sess, requested)
+            actual_vram_mb = 0 if actual_provider == "CPUExecutionProvider" else spec.est_vram_mb
             loaded = LoadedSession(
                 model_id=spec.id,
                 slot=spec.slot,
                 tier=spec.tier,
-                est_vram_mb=0 if actual_provider == "CPUExecutionProvider" else spec.est_vram_mb,
+                est_vram_mb=actual_vram_mb,
                 provider=actual_provider,
                 model_path=model_path,
                 session=sess,
@@ -508,31 +582,61 @@ class ModelPool:
                 for tile in dedup_tiles:
                     loaded = None
                     try:
-                        with contextlib.ExitStack() as stack:
-                            if needs_dml_lock:
-                                stack.enter_context(self._dml_lock)
-                            stack.enter_context(model_lock)
-                            loaded = self.acquire(
-                                spec,
-                                model_path,
-                                providers=attempt_providers,
-                                force_provider="CPUExecutionProvider" if force_cpu else None,
-                            )
-                            self._pin_session(loaded)
+                        serial_heavy = (
+                            self.serial_mode
+                            and not force_cpu
+                            and self._is_heavy_vram(spec.est_vram_mb)
+                        )
+                        if serial_heavy:
+                            with contextlib.ExitStack() as stack:
+                                stack.enter_context(self._exclusive_lock)
+                                if needs_dml_lock:
+                                    stack.enter_context(self._dml_lock)
+                                stack.enter_context(model_lock)
+                                loaded = self.acquire(
+                                    spec,
+                                    model_path,
+                                    providers=attempt_providers,
+                                    force_provider="CPUExecutionProvider" if force_cpu else None,
+                                )
+                                self._pin_session(loaded)
+                                try:
+                                    value = runner(loaded, tile)
+                                finally:
+                                    self._unpin_session(loaded)
+                        else:
+                            # Preserve strict global lock order (_exclusive_lock -> _dml_lock -> model_lock -> _lock)
+                            # while releasing _exclusive_lock before running lightweight or non-serial inference.
+                            with contextlib.ExitStack() as acquire_stack:
+                                acquire_stack.enter_context(self._exclusive_lock)
+                                if needs_dml_lock:
+                                    acquire_stack.enter_context(self._dml_lock)
+                                acquire_stack.enter_context(model_lock)
+                                loaded = self.acquire(
+                                    spec,
+                                    model_path,
+                                    providers=attempt_providers,
+                                    force_provider="CPUExecutionProvider" if force_cpu else None,
+                                )
+                                self._pin_session(loaded)
                             try:
-                                value = runner(loaded, tile)
+                                with contextlib.ExitStack() as run_stack:
+                                    if needs_dml_lock:
+                                        run_stack.enter_context(self._dml_lock)
+                                    run_stack.enter_context(model_lock)
+                                    value = runner(loaded, tile)
                             finally:
                                 self._unpin_session(loaded)
-                            if lama_dml_failure and loaded.provider == "CPUExecutionProvider":
-                                with self._lock:
-                                    self._lama_dml_fallbacks.add(weight_key)
-                            return PoolExecutionResult(
-                                value=value,
-                                model_id=spec.id,
-                                provider=loaded.provider,
-                                tile_size=tile,
-                                downgraded_from=primary_id if idx > 0 or force_cpu else None,
-                            )
+                        if lama_dml_failure and loaded.provider == "CPUExecutionProvider":
+                            with self._lock:
+                                self._lama_dml_fallbacks.add(weight_key)
+                        return PoolExecutionResult(
+                            value=value,
+                            model_id=spec.id,
+                            provider=loaded.provider,
+                            tile_size=tile,
+                            downgraded_from=primary_id if idx > 0 or force_cpu else None,
+                        )
                     except Exception as exc:
                         if is_oom_error(exc):
                             with self._lock:
@@ -577,6 +681,7 @@ class ModelPool:
                 used_vram_mb=sum(item.est_vram_mb for item in self._sessions.values()),
                 max_loaded_models=self.max_loaded_models,
                 keep_resident=self.keep_resident,
+                serial_mode=self.serial_mode,
                 idle_unload_seconds=self.idle_unload_seconds,
                 loaded_count=len(loaded_items),
                 loaded_models=loaded_items,

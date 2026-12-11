@@ -16,6 +16,10 @@ from uuid import uuid4
 
 import numpy as np
 
+from portrait_craft.ai_runtime.orchestrator import (
+    determine_batch_perception_slots,
+    prewarm_batch_stage_first,
+)
 from portrait_craft.core.delivery import (
     PreparedDeliveryItem,
     file_fingerprint,
@@ -27,6 +31,7 @@ from portrait_craft.core.models import (
     BatchJobStatus,
     BatchRequest,
     ColorMatchSettings,
+    ComputeMode,
     DeliveryManifest,
     DeliveryManifestItem,
     DeliveryRequest,
@@ -38,9 +43,11 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.pipeline import (
     SUPPORTED_IMAGE_EXTENSIONS,
+    SUPPORTED_RAW_EXTENSIONS,
     RetouchPipeline,
     inspect_directory,
 )
+from portrait_craft.core.precision import read_working_srgb
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathGuard
 from portrait_craft.core.watermark import deduplicate_stem, render_export_stem
@@ -958,6 +965,26 @@ class JobManager:
                 strength=session_exposure_wb_strength,
             )
 
+        if len(items) >= 2:
+            union_slots = sorted(
+                {
+                    slot
+                    for item in items
+                    for slot in determine_batch_perception_slots(
+                        item.preset,
+                        color_match=item.request.recipe.color_match,
+                    )
+                }
+            )
+            if union_slots:
+                await self._maybe_prewarm_serial_batch(
+                    job_id,
+                    sources,
+                    items[0].preset,
+                    compute_mode,
+                    slots_override=union_slots,
+                )
+
         async def _process_delivery_item(index: int, item: PreparedDeliveryItem, resolved_stem: str) -> None:
             async with self._workers:
                 if job_id in self._cancelled:
@@ -1039,6 +1066,66 @@ class JobManager:
         job.status = manifest.status
         self._notify(job)
 
+    async def _maybe_prewarm_serial_batch(
+        self,
+        job_id: str,
+        image_paths: list[Path],
+        preset: PresetConfig,
+        compute_mode,
+        *,
+        color_match: PreparedColorMatch | None = None,
+        slots_override: list | None = None,
+    ) -> None:
+        """Run stage-first serial perception pre-warming on local 8 GB+ GPUs before per-image export."""
+        if len(image_paths) < 2 or compute_mode == ComputeMode.CLOUD or job_id in self._cancelled:
+            return
+        local_compute = getattr(self.pipeline, "local_compute", None)
+        if local_compute is None:
+            return
+        model_manager = getattr(local_compute, "model_manager", None)
+        vision_suite = getattr(local_compute, "vision_suite", None)
+        if model_manager is None or vision_suite is None:
+            return
+        if model_manager.config.execution_mode != "serial":
+            return
+
+        can_in_memory = getattr(self.pipeline, "_can_decode_raw_in_memory", None)
+        prewarm_paths = [
+            path
+            for path in image_paths
+            if path.suffix.lower() not in SUPPORTED_RAW_EXTENSIONS
+            or (callable(can_in_memory) and can_in_memory(path))
+        ]
+        if len(prewarm_paths) < 2:
+            return
+
+        def _load_rgb(path: Path) -> np.ndarray:
+            if path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
+                working = self.pipeline.raw_decoder.decode_to_working_srgb(path, half_size=False)
+            else:
+                working = read_working_srgb(path)
+            return np.asarray(working.to_image(), dtype=np.uint8)
+
+        try:
+            report = await asyncio.to_thread(
+                prewarm_batch_stage_first,
+                prewarm_paths,
+                preset,
+                vision_suite,
+                _load_rgb,
+                color_match=color_match.settings if color_match is not None else None,
+                slots_override=slots_override,
+                cancel_check=lambda: job_id in self._cancelled,
+            )
+            if report.stages:
+                summary = ", ".join(
+                    f"{stage.slot}:{stage.model_id}({stage.processed}/{report.images_total})"
+                    for stage in report.stages
+                )
+                logger.info("Serial stage-first batch prewarm completed for job %s: %s", job_id, summary)
+        except Exception as exc:
+            logger.warning("Serial stage-first batch prewarm skipped for job %s: %s", job_id, exc)
+
     async def _execute_job(
         self,
         job_id: str,
@@ -1093,6 +1180,14 @@ class JobManager:
                 target_sources,
                 strength=session_exposure_wb_strength,
             )
+
+        await self._maybe_prewarm_serial_batch(
+            job_id,
+            image_paths,
+            preset,
+            compute_mode,
+            color_match=color_match,
+        )
 
         async def _process_batch_item(
             idx: int,

@@ -253,6 +253,9 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("NVIDIA GeForce RTX 2080");
     expect(html).toContain("1800 MB / 5632 MB 预算上限");
     expect(html).toContain("BiRefNet Portrait FP16");
+    expect(html).toContain("显存调度模式");
+    expect(html).toContain("严格串行");
+    expect(html).toContain("全部模型（默认）");
     expect(html).toContain("T0");
     expect(html).toContain("T1");
     expect(html).toContain("T2");
@@ -358,7 +361,11 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     }) as typeof fetch;
 
     await fetchAccelerationStatus();
-    await updateAccelerationConfig({ tier_override: "pro", model_preference: "efficiency" });
+    await updateAccelerationConfig({
+      tier_override: "pro",
+      model_preference: "efficiency",
+      execution_mode: "serial",
+    });
     await unloadVramModels();
     await fetchAIModels();
     await downloadAIModel("birefnet-portrait-fp16");
@@ -367,7 +374,13 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     await deleteAIModel("birefnet-portrait-fp16");
     await precomputeEditMaps("D:/photos/demo.jpg");
 
-    expect(calls[1].body).toBe(JSON.stringify({ tier_override: "pro", model_preference: "efficiency" }));
+    expect(calls[1].body).toBe(
+      JSON.stringify({
+        tier_override: "pro",
+        model_preference: "efficiency",
+        execution_mode: "serial",
+      }),
+    );
     expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
       "GET /api/system/acceleration",
       "POST /api/system/acceleration",

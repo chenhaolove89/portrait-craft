@@ -120,18 +120,18 @@ export function PersonalBeautyGRPOCard({
                 <label>
                   <input type="checkbox" checked={confirmed === photo} disabled={action !== null}
                     onChange={(event) => setConfirmed(event.currentTarget.checked ? photo : null)} />
-                  已确认是非老年成年人的单人照
+                  已确认是非老年成年人的单人照（多频段 AI 皮肤/光影融合 · 锁定五官与原生毛孔）
                 </label>
               </div>
               <button type="button" className="btn btn-accent btn-xs" disabled={!canCompare} onClick={() => void compare()}>
-                生成去瑕对照
+                生成 AI 精修对照
               </button>
             </div>
-          ) : <p className="ai-personal-message">选择一张照片后可生成去瑕对照。</p>
+          ) : <p className="ai-personal-message">选择一张照片后可生成 BeautyGRPO 多频段 AI 精修对照（推理前自动释放 ONNX 显存）。</p>
         )}
         {action && (
           <p className="ai-personal-message" role="status">
-            {action === "configure" ? "正在接入本地模型…" : "正在本地处理照片，通常需要几分钟…"}
+            {action === "configure" ? "正在接入本地模型…" : "已释放其他显存模型，正在本地运行 BeautyGRPO 多频段精修，通常需要几分钟…"}
           </p>
         )}
         {error && <p className="ai-personal-message ai-dl-error" role="alert">{error}</p>}
@@ -144,7 +144,7 @@ export function PersonalBeautyGRPOCard({
                 <figcaption>常规修图</figcaption>
               </figure>
               <figure>
-                <img src={result.evaluated} alt="加入 BeautyGRPO 局部去瑕后的效果" />
+                <img src={result.evaluated} alt="加入 BeautyGRPO 多频段 AI 精修融合后的效果" />
                 <figcaption>加入 BeautyGRPO</figcaption>
               </figure>
             </div>

@@ -1242,6 +1242,7 @@ export interface PoolStats {
   used_vram_mb: number;
   max_loaded_models: number;
   keep_resident: boolean;
+  serial_mode?: boolean;
   idle_unload_seconds: number;
   loaded_count: number;
   loaded_models: Array<{
@@ -1298,10 +1299,12 @@ export interface AIModelSpec {
 
 export type DownloadMirrorMode = "auto" | "official" | "hf_mirror";
 export type ModelPreference = "quality" | "efficiency";
+export type ExecutionMode = "serial" | "auto" | "resident";
 
 export interface RuntimeAccelerationConfig {
   tier_override: TierMode;
   model_preference?: ModelPreference;
+  execution_mode?: ExecutionMode;
   slot_overrides: Partial<Record<CapabilitySlot, string | null>>;
   idle_unload_seconds: number;
   download_mirror?: DownloadMirrorMode;
