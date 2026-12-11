@@ -34,6 +34,7 @@ import type {
 } from "../types/api";
 import { CloudGpuCard } from "./CloudGpuCard";
 import { PersonalBeautyGRPOCard } from "./PersonalBeautyGRPOCard";
+import { PersonalMaxQualityPanel } from "./PersonalMaxQualityPanel";
 
 export interface AIModelCenterLoaders {
   fetchModels?: typeof fetchAIModels;
@@ -68,8 +69,8 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "pro", code: "T2", label: "专业 8GB", hint: "8GB 独显 (RTX 2080/4060)" },
   { value: "pro_max", code: "T3", label: "专业进阶 12GB", hint: "12GB 独显 (RTX 3060/4070)" },
   { value: "ultra", code: "T4", label: "旗舰 16-24GB", hint: "16~24GB 本地或云端 L4" },
-  { value: "cloud_studio", code: "T5", label: "云端工作室", hint: "40~48GB 云卡 (A100/L40S)" },
-  { value: "cloud_flagship", code: "T6", label: "云端旗舰", hint: "80~96GB+ (G4/A100/H100)" },
+  { value: "cloud_studio", code: "T5", label: "云端工作室", hint: "40~48GB 云卡 (A100 40G/L40S)" },
+  { value: "cloud_flagship", code: "T6", label: "云端旗舰", hint: "80~96GB+ 云卡 (Colab G4/A100/H100)" },
 ];
 
 const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
@@ -777,12 +778,19 @@ export function AIModelCenterDialog({
         </section>
 
         {personalBeautyGRPO && (
-          <PersonalBeautyGRPOCard
-            status={personalBeautyGRPO}
-            photoPath={photoPath}
-            recipe={recipe}
-            onConfigured={setPersonalBeautyGRPO}
-          />
+          <>
+            <PersonalBeautyGRPOCard
+              status={personalBeautyGRPO}
+              photoPath={photoPath}
+              recipe={recipe}
+              onConfigured={setPersonalBeautyGRPO}
+            />
+            <PersonalMaxQualityPanel
+              photoPath={photoPath}
+              commercialOnly={commercialOnly}
+              onNotice={onNotice}
+            />
+          </>
         )}
 
         <CloudGpuCard onNotice={onNotice} />

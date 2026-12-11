@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
 
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.heavy_perception import (
@@ -458,10 +461,16 @@ def _edge_refine_matte(image: RGBImage, matte: FloatMap) -> FloatMap:
 
 
 class HeavyAIVisionSuite:
-    """Unified high-level inference facade over ModelManager, ModelPool, and AssetMapCache."""
+    """Unified high-level inference facade over ModelManager, ModelPool, AssetMapCache, and optional CloudSlotBridge."""
 
-    def __init__(self, manager: ModelManager) -> None:
+    def __init__(
+        self,
+        manager: ModelManager,
+        *,
+        cloud_bridge: CloudSlotBridge | None = None,
+    ) -> None:
         self.manager = manager
+        self.cloud_bridge = cloud_bridge
 
     def _providers(self) -> tuple[str, ...]:
         snap = self.manager.snapshot
@@ -478,15 +487,30 @@ class HeavyAIVisionSuite:
         *,
         source_sha256: str | None = None,
     ) -> tuple[FloatMap, str] | None:
+        h, w = image.shape[:2]
+        sha = source_sha256 or compute_array_sha256(image)
+        variant = f"source-v2_{h}x{w}"
+
+        if self.cloud_bridge is not None:
+            comm_only = self.manager.config.commercial_only
+            cloud_spec = self.cloud_bridge.resolve_slot_model("matte", commercial_only=comm_only)
+            if cloud_spec is not None:
+                cloud_id = f"cloud:{cloud_spec.model_id}"
+                cached_cloud = self.manager.map_cache.get(sha, "matte", cloud_id, variant)
+                if cached_cloud is not None and "matte" in cached_cloud:
+                    return cached_cloud["matte"].astype(np.float32), cloud_id
+                cloud_out = self.cloud_bridge.predict_matte(image, commercial_only=comm_only)
+                if cloud_out is not None:
+                    refined = _edge_refine_matte(image, cloud_out[0])
+                    self.manager.map_cache.put(sha, "matte", cloud_out[1], {"matte": refined}, variant)
+                    return refined, cloud_out[1]
+
         candidates = self.manager.resolve_slot_candidates("matte")
         if not candidates:
             return None
 
-        sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
-        h, w = image.shape[:2]
         # Older previews could cache edited pixels under the original image hash.
-        variant = f"source-v2_{h}x{w}"
         cached = self.manager.map_cache.get(sha, "matte", primary_id, variant)
         if cached is not None and "matte" in cached:
             return cached["matte"].astype(np.float32), primary_id
@@ -544,14 +568,28 @@ class HeavyAIVisionSuite:
         *,
         source_sha256: str | None = None,
     ) -> tuple[FloatMap, str] | None:
+        h, w = image.shape[:2]
+        sha = source_sha256 or compute_array_sha256(image)
+        variant = f"source-v2_{h}x{w}"
+
+        if self.cloud_bridge is not None:
+            comm_only = self.manager.config.commercial_only
+            cloud_spec = self.cloud_bridge.resolve_slot_model("depth", commercial_only=comm_only)
+            if cloud_spec is not None:
+                cloud_id = f"cloud:{cloud_spec.model_id}"
+                cached_cloud = self.manager.map_cache.get(sha, "depth", cloud_id, variant)
+                if cached_cloud is not None and "depth" in cached_cloud:
+                    return cached_cloud["depth"].astype(np.float32), cloud_id
+                cloud_out = self.cloud_bridge.predict_depth(image, commercial_only=comm_only)
+                if cloud_out is not None:
+                    self.manager.map_cache.put(sha, "depth", cloud_out[1], {"depth": cloud_out[0]}, variant)
+                    return cloud_out
+
         candidates = self.manager.resolve_slot_candidates("depth")
         if not candidates:
             return None
 
-        sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
-        h, w = image.shape[:2]
-        variant = f"source-v2_{h}x{w}"
         cached = self.manager.map_cache.get(sha, "depth", primary_id, variant)
         if cached is not None and "depth" in cached:
             return cached["depth"].astype(np.float32), primary_id
@@ -696,6 +734,12 @@ class HeavyAIVisionSuite:
     ) -> tuple[RGBImage, str] | None:
         if engine_mode == "cv" or not np.any(mask > 0):
             return None
+        if self.cloud_bridge is not None:
+            cloud_out = self.cloud_bridge.inpaint_roi(
+                patch_rgb, mask, commercial_only=self.manager.config.commercial_only
+            )
+            if cloud_out is not None:
+                return cloud_out
         candidates = self.manager.resolve_slot_candidates("inpaint")
         if not candidates:
             return None
@@ -773,14 +817,30 @@ class HeavyAIVisionSuite:
         source_sha256: str | None = None,
     ) -> tuple[NDArray[np.float32], str] | None:
         """Predict per-pixel unit surface normal map (H, W, 3) in [-1, 1] for low-freq relighting."""
+        h, w = image.shape[:2]
+        sha = source_sha256 or compute_array_sha256(image)
+        variant = f"source-v2_{h}x{w}"
+
+        if self.cloud_bridge is not None:
+            comm_only = self.manager.config.commercial_only
+            cloud_spec = self.cloud_bridge.resolve_slot_model("relight", commercial_only=comm_only)
+            if cloud_spec is not None:
+                cloud_id = f"cloud:{cloud_spec.model_id}"
+                cached_cloud = self.manager.map_cache.get(sha, "relight", cloud_id, variant)
+                if cached_cloud is not None and "normals" in cached_cloud:
+                    return cached_cloud["normals"].astype(np.float32), cloud_id
+                cloud_out = self.cloud_bridge.predict_surface_normals(image, commercial_only=comm_only)
+                if cloud_out is not None:
+                    self.manager.map_cache.put(
+                        sha, "relight", cloud_out[1], {"normals": cloud_out[0].astype(np.float16)}, variant
+                    )
+                    return cloud_out
+
         candidates = self.manager.resolve_slot_candidates("relight")
         if not candidates:
             return None
 
-        sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
-        h, w = image.shape[:2]
-        variant = f"source-v2_{h}x{w}"
         cached = self.manager.map_cache.get(sha, "relight", primary_id, variant)
         if cached is not None and "normals" in cached:
             return cached["normals"].astype(np.float32), primary_id
@@ -906,7 +966,28 @@ class HeavyAIVisionSuite:
         mode: Literal["denoise", "deblur"] = "denoise",
         source_sha256: str | None = None,
     ) -> tuple[NDArray[np.float32], str, int] | None:
-        """Run adaptive cosine-feathered tiled denoising/deblurring with OOM tile shrinking."""
+        """Run Cloud GPU (SeedVR2-7B FP16) or adaptive cosine-feathered tiled ONNX restoration."""
+        input_sha = compute_array_sha256(image_float_rgb)
+        sha = source_sha256 or input_sha
+        variant = f"float32_v2_{mode}_{input_sha}"
+
+        if self.cloud_bridge is not None:
+            comm_only = self.manager.config.commercial_only
+            cloud_spec = self.cloud_bridge.resolve_slot_model("restore", commercial_only=comm_only)
+            if cloud_spec is not None:
+                cloud_id = f"cloud:{cloud_spec.model_id}"
+                cached_cloud = self.manager.map_cache.get(sha, "restore", cloud_id, variant)
+                if cached_cloud is not None and "restored_rgb" in cached_cloud:
+                    return cached_cloud["restored_rgb"], cloud_id, cloud_spec.max_input_size
+                cloud_out = self.cloud_bridge.restore_image(
+                    image_float_rgb, mode=mode, commercial_only=comm_only
+                )
+                if cloud_out is not None:
+                    self.manager.map_cache.put(
+                        sha, "restore", cloud_out[1], {"restored_rgb": cloud_out[0].copy()}, variant
+                    )
+                    return cloud_out[0], cloud_out[1], cloud_spec.max_input_size
+
         all_candidates = self.manager.resolve_slot_candidates("restore")
         if not all_candidates:
             return None
@@ -930,12 +1011,8 @@ class HeavyAIVisionSuite:
                 + [c for c in others if c[0].id != override_id]
             )
 
-        # A parent-image hash can identify several equal-sized crops or edits.
-        # Always include the model's actual float pixels and keep cold and warm outputs lossless.
-        input_sha = compute_array_sha256(image_float_rgb)
-        sha = source_sha256 or input_sha
+        # Reuse input_sha/sha/variant computed above so cold and warm outputs stay lossless.
         primary_id = candidates[0][0].id
-        variant = f"float32_v2_{mode}_{input_sha}"
         cached = self.manager.map_cache.get(sha, "restore", primary_id, variant)
         if cached is not None and "restored_rgb" in cached:
             return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
@@ -1025,15 +1102,32 @@ class HeavyAIVisionSuite:
         fidelity_w: float = 0.80,
         crop_sha256: str | None = None,
     ) -> tuple[RGBImage, str] | None:
-        """Restore one 512x512 aligned face crop via CodeFormer ONNX with high-fidelity weight `w`."""
-        candidates = self.manager.resolve_slot_candidates("face_restore")
-        if not candidates or aligned_face_rgb.size == 0:
+        """Restore one 512x512 aligned face crop via Cloud GPU (OSDFace) or CodeFormer ONNX."""
+        if aligned_face_rgb.size == 0:
             return None
 
         w_clamped = float(np.clip(fidelity_w, 0.65, 0.95))
         sha = crop_sha256 or compute_array_sha256(aligned_face_rgb)
-        primary_id = candidates[0][0].id
         variant = f"w{int(round(w_clamped * 100))}"
+
+        if self.cloud_bridge is not None:
+            comm_only = self.manager.config.commercial_only
+            cloud_spec = self.cloud_bridge.resolve_slot_model("face_restore", commercial_only=comm_only)
+            if cloud_spec is not None:
+                cloud_id = f"cloud:{cloud_spec.model_id}"
+                cached_cloud = self.manager.map_cache.get(sha, "face_restore", cloud_id, variant)
+                if cached_cloud is not None and "face_u8" in cached_cloud:
+                    return cached_cloud["face_u8"].astype(np.uint8), cloud_id
+                cloud_out = self.cloud_bridge.restore_face_crop(aligned_face_rgb, commercial_only=comm_only)
+                if cloud_out is not None:
+                    self.manager.map_cache.put(sha, "face_restore", cloud_out[1], {"face_u8": cloud_out[0]}, variant)
+                    return cloud_out
+
+        candidates = self.manager.resolve_slot_candidates("face_restore")
+        if not candidates:
+            return None
+
+        primary_id = candidates[0][0].id
         cached = self.manager.map_cache.get(sha, "face_restore", primary_id, variant)
         if cached is not None and "face_u8" in cached:
             return cached["face_u8"].astype(np.uint8), primary_id

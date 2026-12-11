@@ -83,6 +83,10 @@ def create_container(
     cloud_provider = cloud_compute or CloudComputeProvider(
         config_path=local_provider.model_manager.models_dir / "cloud_compute_config.json",
     )
+    if local_provider.vision_suite.cloud_bridge is None:
+        from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
+
+        local_provider.vision_suite.cloud_bridge = CloudSlotBridge(cloud_provider)
     registry = ComputeRegistry(
         local_provider=local_provider,
         cloud_provider=cloud_provider,

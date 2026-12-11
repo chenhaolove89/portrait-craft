@@ -111,6 +111,7 @@ function buildAcceleration(): AccelerationStatus {
           label: "旗舰 16-24GB 档",
           vram_budget_mb: 14336,
           keep_resident: true,
+          ultra_memory_class: "16gb",
         },
         cloud_studio: {
           ...proProfile,

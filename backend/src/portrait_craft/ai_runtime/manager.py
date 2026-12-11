@@ -204,8 +204,10 @@ class ModelManager:
         if mode == "serial":
             vram = snapshot.gpu.vram_total_mb
             # Strict serial mode only runs one heavy GPU model at a time, so 8 GB cards
-            # (e.g. RTX 2080) can safely dedicate ~82% VRAM to a single flagship model.
-            if vram >= LOCAL_PRO_MIN_MB:
+            # (e.g. RTX 2080) can safely dedicate ~82% VRAM (~6.5 GB) and 12 GB cards ~9.5 GB.
+            if vram >= 10752:
+                serial_budget = max(active.vram_budget_mb, min(9728, int(vram * 0.82)))
+            elif vram >= LOCAL_PRO_MIN_MB:
                 serial_budget = max(active.vram_budget_mb, min(6656, int(vram * 0.82)))
             else:
                 serial_budget = active.vram_budget_mb

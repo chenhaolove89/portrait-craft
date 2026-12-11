@@ -72,6 +72,15 @@ import type {
   ModelPreference,
   PersonalBeautyGRPOComparison,
   PersonalBeautyGRPOStatus,
+  PersonalCatalogResponse,
+  PersonalCloudPreviewResult,
+  PersonalCloudStatus,
+  PersonalDoctorReport,
+  PersonalGenerativeRunRequest,
+  PersonalGenerativeRunResult,
+  PersonalSaveLayerRequest,
+  PersonalSaveLayerResult,
+  SdCppEngineStatus,
   PrecomputeResponse,
   TierMode,
   UnloadVramResponse,
@@ -932,6 +941,130 @@ export function comparePersonalBeautyGRPO(
       face_edits,
     }),
   });
+}
+
+export function fetchPersonalCatalog(params?: {
+  commercialOnly?: boolean;
+  cloudTier?: HardwareTier;
+}): Promise<PersonalCatalogResponse> {
+  const qs = new URLSearchParams();
+  if (params?.commercialOnly) qs.set("commercial_only", "true");
+  if (params?.cloudTier) qs.set("cloud_tier", params.cloudTier);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<PersonalCatalogResponse>(`/api/models/personal/catalog${suffix}`);
+}
+
+export function fetchPersonalSdCppStatus(): Promise<SdCppEngineStatus> {
+  return requestJson<SdCppEngineStatus>("/api/models/personal/sdcpp");
+}
+
+export function configurePersonalSdCpp(
+  runtimeDir: string,
+  weightsDir?: string,
+): Promise<SdCppEngineStatus> {
+  return requestJson<SdCppEngineStatus>("/api/models/personal/sdcpp", {
+    method: "PUT",
+    body: JSON.stringify({
+      runtime_dir: runtimeDir,
+      ...(weightsDir ? { weights_dir: weightsDir } : {}),
+    }),
+  });
+}
+
+export function comparePersonalSdCppRecipe(
+  recipeId: string,
+  inputPath: string,
+  { preset, strength_overrides, adjustments, face_edits }: WorkbenchRecipe,
+  options?: { prompt?: string; size?: number; steps?: number; seed?: number },
+): Promise<PersonalBeautyGRPOComparison> {
+  return requestJson<PersonalBeautyGRPOComparison>(
+    `/api/models/personal/sdcpp/${encodeURIComponent(recipeId)}/compare`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        input_path: inputPath,
+        adult_confirmed: true,
+        preset,
+        strength_overrides,
+        adjustments,
+        face_edits,
+        ...options,
+      }),
+    },
+  );
+}
+
+export function fetchPersonalCloudStatus(probe = true): Promise<PersonalCloudStatus> {
+  return requestJson<PersonalCloudStatus>(`/api/models/personal/cloud?probe=${probe ? "true" : "false"}`);
+}
+
+export function configurePersonalCloud(
+  baseUrl: string,
+  token?: string,
+): Promise<PersonalCloudStatus> {
+  return requestJson<PersonalCloudStatus>("/api/models/personal/cloud", {
+    method: "PUT",
+    body: JSON.stringify({
+      base_url: baseUrl,
+      ...(token !== undefined ? { token } : {}),
+    }),
+  });
+}
+
+export function previewPersonalCloudSlot(
+  slot: string,
+  inputPath: string,
+  options?: {
+    modelId?: string;
+    prompt?: string;
+    strength?: number;
+    steps?: number;
+    seed?: number;
+  },
+): Promise<PersonalCloudPreviewResult> {
+  return requestJson<PersonalCloudPreviewResult>(
+    `/api/models/personal/cloud/slots/${encodeURIComponent(slot)}/preview`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        input_path: inputPath,
+        ...(options?.modelId ? { model_id: options.modelId } : {}),
+        ...(options?.prompt ? { prompt: options.prompt } : {}),
+        ...(options?.strength !== undefined ? { strength: options.strength } : {}),
+        ...(options?.steps !== undefined ? { steps: options.steps } : {}),
+        ...(options?.seed !== undefined ? { seed: options.seed } : {}),
+      }),
+    },
+  );
+}
+
+export function runPersonalGenerativeEdit(
+  payload: PersonalGenerativeRunRequest,
+): Promise<PersonalGenerativeRunResult> {
+  return requestJson<PersonalGenerativeRunResult>("/api/models/personal/generative/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function savePersonalGenerativeLayer(
+  payload: PersonalSaveLayerRequest,
+): Promise<PersonalSaveLayerResult> {
+  return requestJson<PersonalSaveLayerResult>("/api/models/personal/generative/save-layer", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchPersonalDoctor(options?: {
+  verifySha256?: boolean;
+  probeCloud?: boolean;
+}): Promise<PersonalDoctorReport> {
+  const qs = new URLSearchParams();
+  if (options?.verifySha256) qs.set("verify_sha256", "true");
+  if (options?.probeCloud) qs.set("probe_cloud", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<PersonalDoctorReport>(`/api/models/personal/doctor${suffix}`);
 }
 
 export function installFoundationModels(force = false): Promise<{

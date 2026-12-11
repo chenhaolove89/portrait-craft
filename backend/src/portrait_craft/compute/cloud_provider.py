@@ -1,4 +1,4 @@
-"""Optional Cloud GPU compute provider (BYO Google Cloud Run L4 / GCE / custom HTTPS)."""
+"""Optional Cloud GPU compute provider (BYO Google Cloud Run / Colab / custom HTTPS + Slot Offload)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -23,7 +24,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft.ai_runtime.hardware import (
     ALL_CAPABILITY_SLOTS,
+    TIER_CODE_MAP,
     CapabilitySlot,
+    HardwareTier,
     recommend_cloud_tier,
 )
 from portrait_craft.compute.base import ComputeProvider
@@ -115,10 +118,59 @@ class CloudComputeSettings(BaseModel):
     fallback_to_local: bool = True
 
 
+class CloudSlotModelInfo(BaseModel):
+    """Single heavy model advertised as available by a remote cloud GPU worker."""
+
+    slot: str
+    model_id: str
+    name: str = ""
+    precision: str = "bf16"
+    license: str = ""
+    license_tier: str = "personal_non_commercial"
+    commercial_ok: bool = False
+    loaded_in_vram: bool = False
+    max_input_size: int = 2048
+
+
+class CloudCapabilities(BaseModel):
+    """Hardware and slot capability snapshot returned by `GET /v1/capabilities`."""
+
+    status: str = "ready"
+    gpu_name: str = "Unknown Cloud GPU"
+    vram_total_mb: int = Field(default=0, ge=0)
+    vram_free_mb: int = Field(default=0, ge=0)
+    cloud_tier: HardwareTier = "ultra"
+    tier_code: str = "T4"
+    commercial_only: bool = False
+    resident_mode: bool = False
+    worker_version: str = "1.0"
+    slots: list[CloudSlotModelInfo] = Field(default_factory=list)
+
+
+@dataclass(slots=True)
+class CloudSlotResult:
+    """Decoded payload returned from a `POST /v1/slots/{slot}` remote inference call."""
+
+    slot: str
+    model_id: str
+    output_kind: Literal["rgb", "rgba", "mask16", "depth16", "normal_rgb", "json"]
+    image: Image.Image | None = None
+    array: np.ndarray | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    elapsed_ms: float = 0.0
+
+
 def _encode_image_b64(image: Image.Image) -> str:
     buf = io.BytesIO()
     image.convert("RGB").save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _encode_image_png_bytes(image: Image.Image, *, preserve_mode: bool = False) -> bytes:
+    buf = io.BytesIO()
+    target = image if preserve_mode else image.convert("RGB")
+    target.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def _decode_image_b64(payload: str) -> Image.Image:
@@ -128,7 +180,7 @@ def _decode_image_b64(payload: str) -> Image.Image:
 
 
 class CloudComputeProvider(ComputeProvider):
-    """Optional remote GPU inference client communicating over HTTPS JSON contracts."""
+    """Optional remote GPU inference client over HTTPS JSON and binary Slot Offload contracts."""
 
     name = "cloud"
     mode = ComputeMode.CLOUD
@@ -159,6 +211,7 @@ class CloudComputeProvider(ComputeProvider):
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
         self._injected_client = client
+        self._cached_capabilities: CloudCapabilities | None = None
         if base_url is None and token is None and self._config_path is not None:
             self._load_persisted_config()
 
@@ -205,20 +258,23 @@ class CloudComputeProvider(ComputeProvider):
 
     def configure(
         self,
+        base_url: str | None = None,
+        token: str | None = None,
         *,
         enabled: bool | None = None,
         provider_kind: CloudProviderKind | None = None,
-        base_url: str | None = None,
-        token: str | None = None,
         clear_token: bool = False,
         timeout_seconds: float | None = None,
         fallback_to_local: bool | None = None,
     ) -> dict[str, Any]:
-        """Update BYO cloud GPU settings live and persist securely (without echoing secrets)."""
+        """Update BYO / Personal cloud GPU settings live and persist securely (without echoing secrets)."""
         next_url = self.base_url
         if base_url is not None:
             next_url = validate_cloud_endpoint_url(base_url)
-        next_enabled = self.enabled if enabled is None else bool(enabled)
+        if enabled is None:
+            next_enabled = bool(next_url) if base_url is not None else self.enabled
+        else:
+            next_enabled = bool(enabled)
         if next_enabled and not next_url:
             raise CloudEndpointValidationError("请先填写云端 GPU 服务地址，再开启可选云算力。")
 
@@ -228,12 +284,16 @@ class CloudComputeProvider(ComputeProvider):
             self.provider_kind = provider_kind
         if clear_token:
             self._token = ""
-        elif token is not None and token.strip():
-            self._token = token.strip()
+        elif token is not None:
+            if token.strip():
+                self._token = token.strip()
+            elif not next_url:
+                self._token = ""
         if timeout_seconds is not None:
             self.timeout_seconds = float(max(5.0, min(600.0, timeout_seconds)))
         if fallback_to_local is not None:
             self.fallback_to_local = bool(fallback_to_local)
+        self._cached_capabilities = None
         self._save_persisted_config()
         return self.public_status()
 
@@ -253,8 +313,19 @@ class CloudComputeProvider(ComputeProvider):
     def is_configured(self) -> bool:
         return bool(self.enabled and self.base_url)
 
-    def _headers(self, token_override: str | None = None) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    @property
+    def cached_capabilities(self) -> CloudCapabilities | None:
+        return self._cached_capabilities
+
+    def _headers(
+        self,
+        token_override: str | None = None,
+        *,
+        json_content: bool = True,
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {"Accept": "application/json, image/png"}
+        if json_content:
+            headers["Content-Type"] = "application/json"
         tok = self._token if token_override is None else token_override
         if tok:
             headers["Authorization"] = f"Bearer {tok}"
@@ -457,6 +528,136 @@ class CloudComputeProvider(ComputeProvider):
             },
         )
         return _decode_image_b64(data["image_b64"])
+
+    async def fetch_slot_capabilities(self, *, force: bool = False) -> CloudCapabilities:
+        """Query `GET /v1/capabilities` to discover remote GPU VRAM, tier (T4-T6), and ready slots."""
+        if not force and self._cached_capabilities is not None:
+            return self._cached_capabilities
+        raw = await self._request("GET", "/v1/capabilities")
+        vram_mb = int(raw.get("vram_total_mb", 0))
+        inferred_tier = (
+            recommend_cloud_tier(vram_mb)[0] if vram_mb > 0 else raw.get("cloud_tier", "ultra")
+        )
+        tier = raw.get("cloud_tier") or inferred_tier
+        tier_code = raw.get("tier_code") or TIER_CODE_MAP.get(tier, "T4")
+        caps = CloudCapabilities.model_validate({
+            **raw,
+            "cloud_tier": tier,
+            "tier_code": tier_code,
+        })
+        self._cached_capabilities = caps
+        return caps
+
+    async def invoke_slot(
+        self,
+        slot: str,
+        image: Image.Image,
+        *,
+        model_id: str | None = None,
+        params: dict[str, Any] | None = None,
+        mask: Image.Image | None = None,
+        extra_refs: Sequence[Image.Image] = (),
+    ) -> CloudSlotResult:
+        """Dispatch a single heavy capability slot to the remote GPU worker via binary PNG upload.
+
+        Local 16-bit RAW decoding, 3-band pore locking, illumination ratio fusion, ArcFace
+        identity gating, and PSD assembly stay completely on the user's local machine.
+        """
+        self._require_configured()
+        url = f"{self.base_url}/v1/slots/{slot}"
+        files: list[tuple[str, tuple[str, bytes, str]]] = [
+            ("image", ("input.png", _encode_image_png_bytes(image), "image/png")),
+        ]
+        if mask is not None:
+            files.append(
+                ("mask", ("mask.png", _encode_image_png_bytes(mask, preserve_mode=True), "image/png"))
+            )
+        for idx, ref in enumerate(extra_refs, start=1):
+            files.append(
+                (f"ref_{idx}", (f"ref_{idx}.png", _encode_image_png_bytes(ref), "image/png"))
+            )
+
+        form_data: dict[str, str] = {}
+        if model_id:
+            form_data["model_id"] = model_id
+        if params:
+            form_data["params_json"] = json.dumps(params, ensure_ascii=False)
+
+        async def _send_with(client: httpx.AsyncClient) -> CloudSlotResult:
+            last_exc: Exception | None = None
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = await client.post(
+                        url,
+                        files=files,
+                        data=form_data,
+                        headers=self._headers(json_content=False),
+                    )
+                    if response.status_code in {502, 503, 504} and attempt < self.max_retries:
+                        await asyncio.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    response.raise_for_status()
+                    content_type = (response.headers.get("content-type") or "").lower()
+                    if content_type.startswith("image/"):
+                        with Image.open(io.BytesIO(response.content)) as raw_img:
+                            raw_img.load()
+                            out_image = raw_img.copy()
+                            out_arr = np.asarray(out_image)
+                        raw_kind = response.headers.get("x-slot-output-kind", "rgb")
+                        valid_kinds = {"rgb", "rgba", "mask16", "depth16", "normal_rgb", "json"}
+                        output_kind = raw_kind if raw_kind in valid_kinds else "rgb"
+                        raw_meta = response.headers.get("x-slot-metadata")
+                        meta = json.loads(raw_meta) if raw_meta else {}
+                        return CloudSlotResult(
+                            slot=slot,
+                            model_id=response.headers.get("x-slot-model-id", model_id or slot),
+                            output_kind=output_kind,  # type: ignore[arg-type]
+                            image=out_image,
+                            array=out_arr,
+                            metadata=meta if isinstance(meta, dict) else {},
+                            elapsed_ms=float(response.headers.get("x-slot-elapsed-ms", "0") or 0.0),
+                        )
+
+                    payload = response.json()
+                    if not isinstance(payload, dict):
+                        raise CloudProviderError("Cloud slot endpoint returned non-object JSON")
+                    out_image = None
+                    out_arr = None
+                    if "image_b64" in payload and payload["image_b64"]:
+                        raw_bytes = base64.b64decode(payload["image_b64"])
+                        with Image.open(io.BytesIO(raw_bytes)) as decoded:
+                            decoded.load()
+                            out_image = decoded.copy()
+                            out_arr = np.asarray(out_image)
+                    raw_kind = str(payload.get("output_kind", "json" if out_image is None else "rgb"))
+                    valid_kinds = {"rgb", "rgba", "mask16", "depth16", "normal_rgb", "json"}
+                    output_kind = raw_kind if raw_kind in valid_kinds else "json"
+                    return CloudSlotResult(
+                        slot=slot,
+                        model_id=str(payload.get("model_id", model_id or slot)),
+                        output_kind=output_kind,  # type: ignore[arg-type]
+                        image=out_image,
+                        array=out_arr,
+                        metadata=dict(payload.get("metadata", {})),
+                        elapsed_ms=float(payload.get("elapsed_ms", 0.0)),
+                    )
+                except (httpx.TransportError, httpx.TimeoutException) as exc:
+                    last_exc = exc
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(self.retry_backoff_seconds * (2**attempt))
+                        continue
+                    raise CloudProviderError(f"Cloud slot '{slot}' failed after retries: {exc}") from exc
+                except httpx.HTTPStatusError as exc:
+                    raise CloudProviderError(
+                        f"Cloud slot '{slot}' returned HTTP {exc.response.status_code}"
+                    ) from exc
+            raise CloudProviderError(f"Cloud slot '{slot}' failed: {last_exc}")
+
+        if self._injected_client is not None:
+            return await _send_with(self._injected_client)
+
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            return await _send_with(client)
 
     async def fetch_capabilities(
         self,

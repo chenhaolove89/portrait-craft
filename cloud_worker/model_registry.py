@@ -1,0 +1,629 @@
+"""Cloud GPU hardware probing, VRAM-aware slot registry, and lazy PyTorch handlers."""
+
+from __future__ import annotations
+
+import gc
+import logging
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image
+
+_LOG = logging.getLogger(__name__)
+
+LicenseTier = Literal["commercial_safe", "conditional_community", "personal_non_commercial"]
+OutputKind = Literal["rgb", "rgba", "mask16", "depth16", "normal_rgb", "json"]
+
+
+@dataclass(frozen=True, slots=True)
+class CloudGpuInfo:
+    name: str
+    vram_total_mb: int
+    vram_free_mb: int
+    cloud_tier: str
+    tier_code: str
+    resident_mode: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CloudSlotSpec:
+    slot: str
+    model_id: str
+    name: str
+    hf_repo: str
+    min_vram_mb: int
+    precision: str
+    max_input_size: int
+    license: str
+    license_tier: LicenseTier
+    commercial_ok: bool
+    output_kind: OutputKind
+
+
+@dataclass(slots=True)
+class SlotInferenceOutput:
+    image: Image.Image | None
+    output_kind: OutputKind
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def classify_cloud_tier(vram_total_mb: int) -> tuple[str, str, bool]:
+    """Map cloud GPU VRAM to (cloud_tier, tier_code, resident_mode).
+
+    Matches the dual-track agreed thresholds:
+      - >= 76 GB (Colab G4 RTX PRO 6000 96G, A100 80G, H100 80G, H200 141G) -> cloud_flagship (T6, resident)
+      - 36-75 GB (Colab A100 40G, A6000 48G, L40S 48G, RTX 6000 Ada 48G)   -> cloud_studio (T5)
+      - 16-35 GB (Colab L4 24G, T4 16G)                                    -> ultra (T4)
+    """
+    if vram_total_mb >= 77824:
+        return "cloud_flagship", "T6", True
+    if vram_total_mb >= 36864:
+        return "cloud_studio", "T5", False
+    if vram_total_mb >= 14848:
+        return "ultra", "T4", False
+    if vram_total_mb >= 10752:
+        return "pro_max", "T3", False
+    if vram_total_mb >= 7168:
+        return "pro", "T2", False
+    return "standard", "T1", False
+
+
+def probe_cloud_gpu() -> CloudGpuInfo:
+    """Detect NVIDIA GPU via torch.cuda or nvidia-smi fallback."""
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            total_mb = int(total_b // (1024 * 1024))
+            free_mb = int(free_b // (1024 * 1024))
+            tier, code, resident = classify_cloud_tier(total_mb)
+            return CloudGpuInfo(
+                name=props.name,
+                vram_total_mb=total_mb,
+                vram_free_mb=free_mb,
+                cloud_tier=tier,
+                tier_code=code,
+                resident_mode=resident,
+            )
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            timeout=5,
+        ).strip()
+        if out:
+            first_line = out.splitlines()[0]
+            name, total_s, free_s = [part.strip() for part in first_line.split(",")[:3]]
+            total_mb = int(float(total_s))
+            free_mb = int(float(free_s))
+            tier, code, resident = classify_cloud_tier(total_mb)
+            return CloudGpuInfo(
+                name=name,
+                vram_total_mb=total_mb,
+                vram_free_mb=free_mb,
+                cloud_tier=tier,
+                tier_code=code,
+                resident_mode=resident,
+            )
+    except Exception:
+        pass
+
+    return CloudGpuInfo(
+        name="CPU Fallback Worker",
+        vram_total_mb=0,
+        vram_free_mb=0,
+        cloud_tier="lite",
+        tier_code="T0",
+        resident_mode=False,
+    )
+
+
+CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
+    # ---- Matte ----
+    CloudSlotSpec(
+        slot="matte",
+        model_id="birefnet-v2-4k-cloud",
+        name="BiRefNet-V2 Native 4K (DINOv3-L)",
+        hf_repo="ZhengPeng7/BiRefNet-V2-HRSOD",
+        min_vram_mb=16000,
+        precision="bf16",
+        max_input_size=4096,
+        license="MIT + Meta DINOv3 License",
+        license_tier="conditional_community",
+        commercial_ok=False,
+        output_kind="mask16",
+    ),
+    CloudSlotSpec(
+        slot="matte",
+        model_id="birefnet-hr-matting-cloud",
+        name="BiRefNet-HR-Matting Full FP16 (MIT)",
+        hf_repo="ZhengPeng7/BiRefNet_HR-matting",
+        min_vram_mb=8000,
+        precision="fp16",
+        max_input_size=2048,
+        license="MIT",
+        license_tier="commercial_safe",
+        commercial_ok=True,
+        output_kind="mask16",
+    ),
+    # ---- Human & Face Parsing ----
+    CloudSlotSpec(
+        slot="human_parsing",
+        model_id="sapiens2-seg-5b-bf16-cloud",
+        name="Meta Sapiens2-Seg-5B (29-class Full BF16)",
+        hf_repo="facebook/sapiens2-seg-5b",
+        min_vram_mb=36000,
+        precision="bf16",
+        max_input_size=1024,
+        license="Meta Sapiens2 License",
+        license_tier="conditional_community",
+        commercial_ok=False,
+        output_kind="mask16",
+    ),
+    CloudSlotSpec(
+        slot="human_parsing",
+        model_id="sapiens2-seg-1b-bf16-cloud",
+        name="Meta Sapiens2-Seg-1B (29-class BF16)",
+        hf_repo="facebook/sapiens2-seg-1b",
+        min_vram_mb=14000,
+        precision="bf16",
+        max_input_size=1024,
+        license="Meta Sapiens2 License",
+        license_tier="conditional_community",
+        commercial_ok=False,
+        output_kind="mask16",
+    ),
+    # ---- Depth ----
+    CloudSlotSpec(
+        slot="depth",
+        model_id="depth-pro-2-h-plus-cloud",
+        name="Apple Depth Pro 2-H+ (872M Native Boundary SOTA)",
+        hf_repo="apple/DepthPro2-H",
+        min_vram_mb=14000,
+        precision="bf16",
+        max_input_size=1536,
+        license="Apple ML Research Model License",
+        license_tier="personal_non_commercial",
+        commercial_ok=False,
+        output_kind="depth16",
+    ),
+    CloudSlotSpec(
+        slot="depth",
+        model_id="da3-mono-large-cloud",
+        name="Depth Anything 3 Mono-Large (Apache-2.0)",
+        hf_repo="depth-anything/DA3MONO-LARGE",
+        min_vram_mb=8000,
+        precision="fp16",
+        max_input_size=1536,
+        license="Apache-2.0",
+        license_tier="commercial_safe",
+        commercial_ok=True,
+        output_kind="depth16",
+    ),
+    # ---- Normals / Relight Geometry ----
+    CloudSlotSpec(
+        slot="relight",
+        model_id="sapiens2-normal-5b-bf16-cloud",
+        name="Meta Sapiens2-Normal-5B (Studio 3D Normals)",
+        hf_repo="facebook/sapiens2-normal-5b",
+        min_vram_mb=36000,
+        precision="bf16",
+        max_input_size=1024,
+        license="Meta Sapiens2 License",
+        license_tier="conditional_community",
+        commercial_ok=False,
+        output_kind="normal_rgb",
+    ),
+    CloudSlotSpec(
+        slot="relight",
+        model_id="moge3-vitg-cloud",
+        name="Microsoft MoGe-3 ViT-g (MIT)",
+        hf_repo="Ruicheng/moge-3-vitg",
+        min_vram_mb=20000,
+        precision="fp16",
+        max_input_size=1024,
+        license="MIT",
+        license_tier="commercial_safe",
+        commercial_ok=True,
+        output_kind="normal_rgb",
+    ),
+    # ---- Restoration & Face Restoration ----
+    CloudSlotSpec(
+        slot="restore",
+        model_id="seedvr2-7b-fp16-cloud",
+        name="SeedVR2-7B Full FP16 (Untiled · Apache-2.0)",
+        hf_repo="ByteDance-Seed/SeedVR2-7B",
+        min_vram_mb=36000,
+        precision="fp16",
+        max_input_size=2048,
+        license="Apache-2.0",
+        license_tier="commercial_safe",
+        commercial_ok=True,
+        output_kind="rgb",
+    ),
+    CloudSlotSpec(
+        slot="face_restore",
+        model_id="osdface-cvpr25-cloud",
+        name="OSDFace (CVPR 2025 1-Step Face Restoration)",
+        hf_repo="jkwang28/OSDFace",
+        min_vram_mb=12000,
+        precision="fp16",
+        max_input_size=512,
+        license="Academic Research-Only",
+        license_tier="personal_non_commercial",
+        commercial_ok=False,
+        output_kind="rgb",
+    ),
+    # ---- Inpaint / Object + Shadow Removal ----
+    CloudSlotSpec(
+        slot="inpaint",
+        model_id="objectclear-cvpr26-cloud",
+        name="ObjectClear (CVPR 2026 Object + Shadow/Reflection Removal)",
+        hf_repo="zjx0101/ObjectClear",
+        min_vram_mb=14000,
+        precision="fp16",
+        max_input_size=1024,
+        license="NTU S-Lab License 1.0",
+        license_tier="personal_non_commercial",
+        commercial_ok=False,
+        output_kind="rgb",
+    ),
+    # ---- Generative Retouch / Edit / Relight ----
+    CloudSlotSpec(
+        slot="generative_retouch",
+        model_id="flux2-dev-32b-bf16-cloud",
+        name="FLUX.2 [dev] (32B Full BF16 on 80-96GB / FP8 on 40-48GB)",
+        hf_repo="black-forest-labs/FLUX.2-dev",
+        min_vram_mb=36000,
+        precision="bf16",
+        max_input_size=2048,
+        license="FLUX Non-Commercial License",
+        license_tier="personal_non_commercial",
+        commercial_ok=False,
+        output_kind="rgb",
+    ),
+    CloudSlotSpec(
+        slot="generative_retouch",
+        model_id="krea2-raw-12b-bf16-cloud",
+        name="Krea 2 RAW (12B Full BF16 Photographic Base)",
+        hf_repo="krea/Krea-2-Raw",
+        min_vram_mb=36000,
+        precision="bf16",
+        max_input_size=2048,
+        license="Krea 2 Community License",
+        license_tier="conditional_community",
+        commercial_ok=False,
+        output_kind="rgb",
+    ),
+    CloudSlotSpec(
+        slot="generative_edit",
+        model_id="minimax-h3-image-33b-cloud",
+        name="MiniMax H3-Image (33.1B Native 4K 16MP + 16 Refs)",
+        hf_repo="MiniMaxAI/MiniMax-H3-Image",
+        min_vram_mb=76000,
+        precision="fp8",
+        max_input_size=4096,
+        license="MiniMax-H3-Image Community License",
+        license_tier="conditional_community",
+        commercial_ok=False,
+        output_kind="rgb",
+    ),
+    CloudSlotSpec(
+        slot="generative_edit",
+        model_id="qwen-image-edit-2511-bf16-cloud",
+        name="Qwen-Image-Edit-2511 Full BF16 (20B · Apache-2.0)",
+        hf_repo="Qwen/Qwen-Image-Edit-2511",
+        min_vram_mb=36000,
+        precision="bf16",
+        max_input_size=2048,
+        license="Apache-2.0",
+        license_tier="commercial_safe",
+        commercial_ok=True,
+        output_kind="rgb",
+    ),
+    CloudSlotSpec(
+        slot="generative_relight",
+        model_id="lbm-relighting-cloud",
+        name="LBM Relighting (3B 1-Step Studio Relight)",
+        hf_repo="jasperai/LBM_relighting",
+        min_vram_mb=14000,
+        precision="bf16",
+        max_input_size=1024,
+        license="CC-BY-NC-4.0",
+        license_tier="personal_non_commercial",
+        commercial_ok=False,
+        output_kind="rgb",
+    ),
+)
+
+SlotRunnerFn = Callable[
+    [CloudSlotSpec, Image.Image, Image.Image | None, list[Image.Image], dict[str, Any]],
+    SlotInferenceOutput,
+]
+
+
+class CloudSlotManager:
+    """Manages available slot models, license filtering, VRAM residency, and lazy execution."""
+
+    def __init__(
+        self,
+        *,
+        gpu_info: CloudGpuInfo | None = None,
+        commercial_only: bool = False,
+        custom_runners: dict[str, SlotRunnerFn] | None = None,
+    ) -> None:
+        self.gpu = gpu_info or probe_cloud_gpu()
+        self.commercial_only = commercial_only
+        self._loaded_models: dict[str, Any] = {}
+        self._custom_runners: dict[str, SlotRunnerFn] = dict(custom_runners or {})
+
+    def available_specs(self, *, slot: str | None = None) -> list[CloudSlotSpec]:
+        vram = self.gpu.vram_total_mb
+        out: list[CloudSlotSpec] = []
+        for spec in CLOUD_SLOT_SPECS:
+            if slot is not None and spec.slot != slot:
+                continue
+            if self.commercial_only and spec.license_tier != "commercial_safe":
+                continue
+            # Allow listing all models on CPU-fallback only when explicitly mocked,
+            # otherwise filter strictly by detected GPU VRAM.
+            if vram > 0 and spec.min_vram_mb > vram:
+                continue
+            out.append(spec)
+        return out
+
+    def resolve_spec(self, slot: str, model_id: str | None = None) -> CloudSlotSpec | None:
+        candidates = self.available_specs(slot=slot)
+        if not candidates:
+            return None
+        if model_id:
+            for spec in candidates:
+                if spec.model_id == model_id:
+                    return spec
+            return None
+        # Highest VRAM / highest quality eligible model first
+        candidates.sort(key=lambda s: (s.min_vram_mb, s.max_input_size), reverse=True)
+        return candidates[0]
+
+    def loaded_model_ids(self) -> set[str]:
+        return set(self._loaded_models.keys())
+
+    def _evict_if_not_resident(self, keep_model_id: str) -> None:
+        if self.gpu.resident_mode:
+            return
+        to_drop = [mid for mid in self._loaded_models if mid != keep_model_id]
+        for mid in to_drop:
+            self._loaded_models.pop(mid, None)
+        if to_drop:
+            gc.collect()
+            try:
+                import torch  # type: ignore[import-not-found]
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def _load_birefnet_pipeline(self, spec: CloudSlotSpec) -> Any:
+        import torch  # type: ignore[import-not-found]
+        from transformers import AutoModelForImageSegmentation  # type: ignore[import-not-found]
+
+        dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+        model = AutoModelForImageSegmentation.from_pretrained(
+            spec.hf_repo,
+            trust_remote_code=True,
+            torch_dtype=dtype,
+        )
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model.to(device).eval()
+        return (model, device, dtype)
+
+    def _run_birefnet(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        from torchvision import transforms  # type: ignore[import-not-found]
+
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            self._loaded_models[spec.model_id] = self._load_birefnet_pipeline(spec)
+        model, device, dtype = self._loaded_models[spec.model_id]
+        req_size = min(int(params.get("input_size", spec.max_input_size)), spec.max_input_size)
+        # Round to multiple of 32 for ViT / DINOv3 patch alignment
+        target_size = max(512, (req_size // 32) * 32)
+        orig_w, orig_h = image.size
+        tf = transforms.Compose([
+            transforms.Resize((target_size, target_size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        ])
+        tensor = tf(image.convert("RGB")).unsqueeze(0).to(device=device, dtype=dtype)
+        with torch.inference_mode():
+            preds = model(tensor)[-1].sigmoid().float().cpu()[0, 0].numpy()
+        alpha16 = np.clip(np.round(preds * 65535.0), 0, 65535).astype(np.uint16)
+        mask_img = Image.fromarray(alpha16).resize(
+            (orig_w, orig_h), Image.Resampling.BICUBIC
+        )
+        return SlotInferenceOutput(
+            image=mask_img,
+            output_kind="mask16",
+            metadata={"resolved_input_size": target_size, "hf_repo": spec.hf_repo},
+        )
+
+    def _run_diffusers_edit(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        refs: list[Image.Image],
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        from diffusers import AutoPipelineForImage2Image  # type: ignore[import-not-found]
+
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            pipe = AutoPipelineForImage2Image.from_pretrained(
+                spec.hf_repo,
+                torch_dtype=dtype,
+            )
+            if self.gpu.resident_mode:
+                pipe.to("cuda")
+            else:
+                pipe.enable_model_cpu_offload()
+            self._loaded_models[spec.model_id] = pipe
+
+        pipe = self._loaded_models[spec.model_id]
+        prompt = str(
+            params.get(
+                "prompt",
+                "Natural studio portrait retouching preserving exact facial identity and skin pores.",
+            )
+        )
+        steps = int(params.get("steps", 20))
+        guidance = float(params.get("guidance", 3.5))
+        seed = int(params.get("seed", 42))
+        generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
+
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "image": image.convert("RGB"),
+            "num_inference_steps": steps,
+            "guidance_scale": guidance,
+            "generator": generator,
+        }
+        if refs:
+            kwargs["reference_images"] = [r.convert("RGB") for r in refs]
+        result = pipe(**kwargs).images[0]
+        return SlotInferenceOutput(
+            image=result.convert("RGB"),
+            output_kind="rgb",
+            metadata={"hf_repo": spec.hf_repo, "steps": steps, "seed": seed, "ref_count": len(refs)},
+        )
+
+    def _run_depth(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        from transformers import pipeline as hf_pipeline  # type: ignore[import-not-found]
+
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            device = 0 if torch.cuda.is_available() else -1
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            self._loaded_models[spec.model_id] = hf_pipeline(
+                task="depth-estimation",
+                model=spec.hf_repo,
+                device=device,
+                torch_dtype=dtype,
+            )
+
+        pipe = self._loaded_models[spec.model_id]
+        orig_w, orig_h = image.size
+        out = pipe(image.convert("RGB"))
+        depth_raw = out["predicted_depth"]
+        arr = depth_raw.detach().float().cpu().numpy() if hasattr(depth_raw, "detach") else np.asarray(depth_raw, dtype=np.float32)
+        arr = np.squeeze(arr)
+        p_low, p_high = float(np.percentile(arr, 1.0)), float(np.percentile(arr, 99.0))
+        norm = np.clip((arr - p_low) / max(1e-5, p_high - p_low), 0.0, 1.0)
+        depth16 = np.clip(np.round(norm * 65535.0), 0, 65535).astype(np.uint16)
+        depth_img = Image.fromarray(depth16).resize((orig_w, orig_h), Image.Resampling.BICUBIC)
+        return SlotInferenceOutput(
+            image=depth_img,
+            output_kind="depth16",
+            metadata={"hf_repo": spec.hf_repo, "requested_size": params.get("input_size", spec.max_input_size)},
+        )
+
+    def _run_inpaint(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        mask: Image.Image | None,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        from diffusers import AutoPipelineForInpainting  # type: ignore[import-not-found]
+
+        if mask is None:
+            raise ValueError("inpaint 槽位必须提供 mask 掩码图片。")
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            pipe = AutoPipelineForInpainting.from_pretrained(spec.hf_repo, torch_dtype=dtype)
+            if self.gpu.resident_mode:
+                pipe.to("cuda")
+            else:
+                pipe.enable_model_cpu_offload()
+            self._loaded_models[spec.model_id] = pipe
+
+        pipe = self._loaded_models[spec.model_id]
+        prompt = str(params.get("prompt", "clean natural background seamless continuation"))
+        steps = int(params.get("steps", 20))
+        guidance = float(params.get("guidance", 2.5))
+        seed = int(params.get("seed", 42))
+        generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
+        result = pipe(
+            prompt=prompt,
+            image=image.convert("RGB"),
+            mask_image=mask.convert("L"),
+            num_inference_steps=steps,
+            guidance_scale=guidance,
+            generator=generator,
+        ).images[0]
+        return SlotInferenceOutput(
+            image=result.convert("RGB"),
+            output_kind="rgb",
+            metadata={"hf_repo": spec.hf_repo, "steps": steps, "seed": seed},
+        )
+
+    def run_slot(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        *,
+        mask: Image.Image | None = None,
+        refs: list[Image.Image] | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> SlotInferenceOutput:
+        """Dispatch inference to a custom hook or built-in lazy PyTorch loader."""
+        req_params = dict(params or {})
+        extra_refs = list(refs or [])
+
+        # Custom hook (by model_id or by slot) enables pluggable specialized models & unit testing
+        hook = self._custom_runners.get(spec.model_id) or self._custom_runners.get(spec.slot)
+        if hook is not None:
+            self._evict_if_not_resident(spec.model_id)
+            self._loaded_models[spec.model_id] = True
+            return hook(spec, image, mask, extra_refs, req_params)
+
+        if spec.slot == "matte":
+            return self._run_birefnet(spec, image, req_params)
+        if spec.slot == "depth":
+            return self._run_depth(spec, image, req_params)
+        if spec.slot == "inpaint":
+            return self._run_inpaint(spec, image, mask, req_params)
+        if spec.slot in ("generative_retouch", "generative_edit", "generative_relight"):
+            return self._run_diffusers_edit(spec, image, extra_refs, req_params)
+
+        raise NotImplementedError(
+            f"模型 {spec.model_id} ({spec.hf_repo}) 需要先在云端镜像中安装对应的专用推理插件包，"
+            "详见 cloud_worker/README.md。"
+        )

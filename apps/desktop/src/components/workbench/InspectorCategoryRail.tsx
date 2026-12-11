@@ -5,6 +5,7 @@ import {
   Layers,
   Shirt,
   SlidersHorizontal,
+  Sparkles,
   UserRound,
   Wand2,
 } from "lucide-react";
@@ -26,7 +27,8 @@ export type InspectorCategoryKey =
   | "color"
   | "clothing"
   | "local"
-  | "crop";
+  | "crop"
+  | "generative";
 
 export interface InspectorCategoryDef {
   key: InspectorCategoryKey;
@@ -48,6 +50,7 @@ export const INSPECTOR_CATEGORIES: readonly InspectorCategoryDef[] = [
   { key: "clothing", shortLabel: "服饰", title: "服饰美化", description: "衣物祛褶、去毛屑与语义蒙版" },
   { key: "local", shortLabel: "局部", title: "局部精修", description: "画笔蒙版、液化、高低频、中性灰与修瑕" },
   { key: "crop", shortLabel: "构图", title: "构图与证件照", description: "裁切拉直、透视校正与 300DPI 证件照排版" },
+  { key: "generative", shortLabel: "AI 生成", title: "AI 生成式工坊", description: "多图参考指令精修、重打光、RGBA 图层与防换脸身份门控" },
 ];
 
 function renderCategoryIcon(key: InspectorCategoryKey) {
@@ -66,13 +69,15 @@ function renderCategoryIcon(key: InspectorCategoryKey) {
       return <Brush size={18} aria-hidden="true" />;
     case "crop":
       return <Crop size={18} aria-hidden="true" />;
+    case "generative":
+      return <Sparkles size={18} aria-hidden="true" />;
   }
 }
 
 export function computeCategoryDirtyMap(
   recipe: WorkbenchRecipe,
   presetDefaults: WorkbenchRecipe,
-  opts: { activeSlotSummary?: string; showClothingMask?: boolean },
+  opts: { activeSlotSummary?: string; showClothingMask?: boolean; generativeActive?: boolean },
 ): Record<InspectorCategoryKey, boolean> {
   const s = recipe.strength_overrides;
   const ds = presetDefaults.strength_overrides;
@@ -111,6 +116,7 @@ export function computeCategoryDirtyMap(
       settings.framing.aspect_ratio !== defaultSettings.framing.aspect_ratio ||
       settings.framing.rotation !== defaultSettings.framing.rotation ||
       Math.abs((settings.framing.straighten_angle ?? 0) - (defaultSettings.framing.straighten_angle ?? 0)) > 0.05,
+    generative: Boolean(opts.generativeActive),
   };
 }
 

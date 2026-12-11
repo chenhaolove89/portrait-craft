@@ -19,6 +19,7 @@ import { DarkroomHistogram } from "./workbench/DarkroomHistogram";
 import { DarkroomTonePanel } from "./workbench/DarkroomTonePanel";
 import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
+import { GenerativeStudioPanel } from "./workbench/GenerativeStudioPanel";
 import {
   computeCategoryDirtyMap,
   INSPECTOR_CATEGORIES,
@@ -728,6 +729,16 @@ export function EditWorkbench({
           {/* 7. 构图裁切与专业证件照 */}
           <div className="inspector-category-pane" hidden={activeCategory !== "crop"}>
             <BrushFramingPanel section="crop" {...sharedBrushFramingProps} />
+          </div>
+
+          {/* 8. 个人极致 AI 生成式工坊（多图参考 / RGBA 图层 / ArcFace 身份门控） */}
+          <div className="inspector-category-pane" hidden={activeCategory !== "generative"}>
+            <GenerativeStudioPanel
+              inputPath={inputPath}
+              outputDir={outputDir}
+              onOpenModelCenter={onOpenModelCenter}
+              onNotice={onNotice}
+            />
           </div>
         </div>
 

@@ -3,6 +3,7 @@
 from portrait_craft.ai_runtime.cache import AssetMapCache, compute_array_sha256
 from portrait_craft.ai_runtime.hardware import (
     ALL_CAPABILITY_SLOTS,
+    CLOUD_TIER_ORDER,
     LOCAL_TIER_ORDER,
     TIER_CODE_MAP,
     TIER_ORDER,
@@ -17,6 +18,8 @@ from portrait_craft.ai_runtime.hardware import (
     UltraMemoryClass,
     build_tier_profiles,
     is_cloud_tier,
+    is_turing_or_older,
+    parse_compute_capability,
     recommend_cloud_tier,
     resolve_ultra_memory_class,
 )
@@ -69,6 +72,7 @@ from portrait_craft.ai_runtime.vision import (
 
 __all__ = [
     "ALL_CAPABILITY_SLOTS",
+    "CLOUD_TIER_ORDER",
     "LOCAL_TIER_ORDER",
     "SERIAL_BATCH_STAGE_ORDER",
     "TIER_CODE_MAP",
@@ -111,8 +115,10 @@ __all__ = [
     "compute_array_sha256",
     "determine_batch_perception_slots",
     "is_cloud_tier",
+    "is_turing_or_older",
     "load_builtin_manifest",
     "make_cosine_blend_window",
+    "parse_compute_capability",
     "prewarm_batch_stage_first",
     "recommend_cloud_tier",
     "resolve_ultra_memory_class",

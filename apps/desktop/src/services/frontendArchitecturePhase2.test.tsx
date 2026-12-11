@@ -107,7 +107,7 @@ function makeAcceleration(downloadMirror?: "auto" | "official" | "hf_mirror"): A
         standard: { ...proMaxProfile, tier: "standard", tier_code: "T1", label: "均衡标准档", vram_budget_mb: 3276 },
         pro: { ...proMaxProfile, tier: "pro", tier_code: "T2", label: "专业 8GB 档", vram_budget_mb: 6144 },
         pro_max: proMaxProfile,
-        ultra: { ...proMaxProfile, tier: "ultra", tier_code: "T4", label: "旗舰 16-24GB 档", vram_budget_mb: 14336, keep_resident: true },
+        ultra: { ...proMaxProfile, tier: "ultra", tier_code: "T4", label: "旗舰 16-24GB 档", vram_budget_mb: 14336, keep_resident: true, ultra_memory_class: "16gb" },
         cloud_studio: { ...proMaxProfile, tier: "cloud_studio", tier_code: "T5", label: "云端工作室 40-48GB", vram_budget_mb: 40000, keep_resident: true, is_cloud: true },
         cloud_flagship: { ...proMaxProfile, tier: "cloud_flagship", tier_code: "T6", label: "云端旗舰 80-96GB+", vram_budget_mb: 88000, keep_resident: true, is_cloud: true },
       },

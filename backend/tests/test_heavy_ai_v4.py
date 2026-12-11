@@ -280,6 +280,7 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
     assert t4_prof.recommended_tier == "ultra"
     assert t4_prof.active_profile.tier_code == "T4"
     assert t4_prof.ultra_memory_class == "24gb_plus"
+    assert t4_prof.active_profile.ultra_memory_class == "24gb_plus"
     assert t4_prof.active_profile.keep_resident is True
 
     # Apple CoreML & AMD DirectML vendor diversity checks

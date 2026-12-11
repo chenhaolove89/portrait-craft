@@ -79,15 +79,6 @@ ALL_CAPABILITY_SLOTS: tuple[CapabilitySlot, ...] = (
     "vlm_agent",
 )
 
-TIER_ORDER: tuple[HardwareTier, ...] = (
-    "lite",
-    "standard",
-    "pro",
-    "pro_max",
-    "ultra",
-    "cloud_studio",
-    "cloud_flagship",
-)
 LOCAL_TIER_ORDER: tuple[HardwareTier, ...] = (
     "lite",
     "standard",
@@ -95,6 +86,11 @@ LOCAL_TIER_ORDER: tuple[HardwareTier, ...] = (
     "pro_max",
     "ultra",
 )
+CLOUD_TIER_ORDER: tuple[HardwareTier, ...] = (
+    "cloud_studio",
+    "cloud_flagship",
+)
+TIER_ORDER: tuple[HardwareTier, ...] = (*LOCAL_TIER_ORDER, *CLOUD_TIER_ORDER)
 TIER_CODE_MAP: dict[HardwareTier, TierCode] = {
     "lite": "T0",
     "standard": "T1",
@@ -130,6 +126,29 @@ class GPUDeviceInfo(BaseModel):
     backend: Literal["cuda", "directml", "coreml", "cpu"] = "cpu"
 
 
+def parse_compute_capability(raw: str | None) -> tuple[int, int] | None:
+    """Parse CUDA compute capability string like '7.5' or '8.9' into (major, minor)."""
+    if not raw:
+        return None
+    parts = raw.strip().split(".")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def is_turing_or_older(gpu: GPUDeviceInfo) -> bool:
+    """Return True when NVIDIA GPU is Turing (sm_75, e.g. RTX 2080) or older without native BF16/FA2."""
+    if gpu.vendor != "nvidia":
+        return False
+    cc = parse_compute_capability(gpu.compute_capability)
+    if cc is not None:
+        return cc < (8, 0)
+    return not gpu.bf16_supported
+
+
 class TierProfile(BaseModel):
     """Execution parameters, VRAM budget, and default commercial-safe slot model IDs for a tier."""
 
@@ -142,6 +161,7 @@ class TierProfile(BaseModel):
     keep_resident: bool = False
     tile_size: int = Field(ge=256, le=2048)
     ultra_memory_class: UltraMemoryClass | None = None
+    is_cloud: bool = False
     recommended_models: dict[CapabilitySlot, str | None]
 
 
@@ -684,6 +704,7 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
             max_loaded_models=8,
             keep_resident=True,
             tile_size=1536,
+            is_cloud=True,
             recommended_models=_empty_slot_map(
                 matte="birefnet-hr-matting",
                 human_parsing="schp-atr-18-int8",
@@ -709,6 +730,7 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
             max_loaded_models=12,
             keep_resident=True,
             tile_size=2048,
+            is_cloud=True,
             recommended_models=_empty_slot_map(
                 matte="birefnet-hr-matting",
                 human_parsing="schp-atr-18-int8",

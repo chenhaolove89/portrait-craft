@@ -1256,8 +1256,8 @@ export interface TierProfile {
   max_loaded_models: number;
   keep_resident: boolean;
   tile_size: number;
-  is_cloud?: boolean;
   ultra_memory_class?: UltraMemoryClass | null;
+  is_cloud?: boolean;
   recommended_models: Record<CapabilitySlot, string | null>;
 }
 
@@ -1420,6 +1420,266 @@ export interface PersonalBeautyGRPOComparison {
   message: string | null;
   baseline: string | null;
   evaluated: string | null;
+}
+
+export interface SdCppHardwarePlan {
+  backend: "cuda0" | "vulkan" | "metal" | "cpu";
+  params_backend: "vram" | "cpu" | "disk";
+  max_vram: string | null;
+  max_ram: string | null;
+  use_mmap: boolean;
+  vae_tiling: boolean;
+  attention_arg: string;
+  turing_guard_active: boolean;
+}
+
+export interface SdCppRecipeStatus {
+  model_id: string;
+  recipe_id: string;
+  name: string;
+  slot: string;
+  license: string;
+  license_tier: LicenseTier;
+  commercial_ok: boolean;
+  fusion_mode: string;
+  runtime_ready: boolean;
+  weights_ready: boolean;
+  ready: boolean;
+  missing_weights: string[];
+  default_size: number;
+  supports_ref_images: number;
+  supports_rgba_output: boolean;
+  turing_notes: string;
+}
+
+export interface SdCppEngineStatus {
+  state: "needs_runtime" | "ready";
+  runtime_dir: string | null;
+  weights_dir: string | null;
+  cli_path: string | null;
+  hardware_plan: SdCppHardwarePlan;
+  recipes: SdCppRecipeStatus[];
+}
+
+export interface CloudSlotModelInfo {
+  slot: string;
+  model_id: string;
+  name: string;
+  precision: string;
+  license: string;
+  license_tier: LicenseTier;
+  commercial_ok: boolean;
+  loaded_in_vram: boolean;
+  max_input_size: number;
+}
+
+export interface CloudCapabilities {
+  status: string;
+  gpu_name: string;
+  vram_total_mb: number;
+  vram_free_mb: number;
+  cloud_tier: HardwareTier;
+  tier_code: TierCode;
+  commercial_only: boolean;
+  resident_mode: boolean;
+  worker_version: string;
+  slots: CloudSlotModelInfo[];
+}
+
+export interface PersonalCloudStatus {
+  configured: boolean;
+  base_url: string;
+  has_token: boolean;
+  status: "unconfigured" | "ready" | "unreachable";
+  capabilities: CloudCapabilities | null;
+  error: string | null;
+}
+
+export interface PersonalCloudPreviewResult {
+  applied: boolean;
+  slot: string;
+  model_id: string;
+  fusion_mode: string;
+  elapsed_ms: number;
+  message: string | null;
+  baseline: string | null;
+  evaluated: string | null;
+}
+
+export interface IdentityGatePayload {
+  status: "pass" | "attenuated" | "blocked" | "skipped";
+  similarity: number | null;
+  blend_weight: number;
+  pass_threshold: number;
+  reject_threshold: number;
+  message: string;
+}
+
+export type PersonalGenerativeSlot =
+  | "generative_edit"
+  | "generative_relight"
+  | "generative_retouch"
+  | "restore"
+  | "face_restore";
+
+export type PersonalGenerativeFusionMode =
+  | "auto"
+  | "none"
+  | "illumination_ratio"
+  | "identity_gated_restore"
+  | "rgba_layer";
+
+export interface PersonalGenerativeRunRequest {
+  input_path: string;
+  backend?: "auto" | "cloud" | "sdcpp";
+  slot?: PersonalGenerativeSlot;
+  model_id?: string | null;
+  prompt?: string;
+  ref_paths?: string[];
+  fusion_mode?: PersonalGenerativeFusionMode;
+  strength?: number;
+  steps?: number | null;
+  size?: number | null;
+  seed?: number;
+  enforce_identity_gate?: boolean;
+  save_rgba_layer?: boolean;
+  output_dir?: string | null;
+}
+
+export interface PersonalGenerativeRunResult {
+  applied: boolean;
+  backend_used: "cloud" | "sdcpp" | "none";
+  slot: string;
+  model_id: string;
+  fusion_mode: string;
+  has_alpha: boolean;
+  ref_count: number;
+  elapsed_ms: number;
+  identity_gate: IdentityGatePayload | null;
+  saved_layer_path: string | null;
+  baseline: string | null;
+  evaluated: string | null;
+  message: string | null;
+}
+
+export interface PersonalSaveLayerRequest {
+  source_path: string;
+  image_data_url: string;
+  output_dir?: string | null;
+  suffix?: string;
+}
+
+export interface PersonalSaveLayerResult {
+  saved: boolean;
+  path: string;
+  width: number;
+  height: number;
+  has_alpha: boolean;
+  size_bytes: number;
+}
+
+export interface PersonalWeightCheck {
+  role: string;
+  relative_path: string;
+  optional: boolean;
+  exists: boolean;
+  size_mb: number | null;
+  sha256_checked: boolean;
+  sha256_ok: boolean | null;
+  error: string | null;
+}
+
+export interface PersonalRecipeCheck {
+  recipe_id: string;
+  model_id: string;
+  name: string;
+  slot: string;
+  license: string;
+  license_tier: LicenseTier;
+  ready: boolean;
+  missing_count: number;
+  supports_rgba_output: boolean;
+  supports_ref_images: number;
+  weights: PersonalWeightCheck[];
+}
+
+export interface ArcFaceCheck {
+  ready: boolean;
+  model_path: string | null;
+  searched_paths: string[];
+}
+
+export interface PersonalDoctorReport {
+  gpu_name: string;
+  vram_total_mb: number;
+  compute_capability: string | null;
+  local_tier: HardwareTier;
+  local_tier_code: string;
+  turing_guard_active: boolean;
+  hardware_plan: SdCppHardwarePlan;
+  sdcpp_runtime_dir: string | null;
+  sdcpp_weights_dir: string | null;
+  sdcpp_cli_path: string | null;
+  sdcpp_runtime_ready: boolean;
+  runtime_manifest_present: boolean;
+  runtime_manifest_ok: boolean | null;
+  runtime_error: string | null;
+  arcface: ArcFaceCheck;
+  cloud_configured: boolean;
+  cloud_base_url: string;
+  cloud_status: "unconfigured" | "ready" | "unreachable";
+  cloud_tier_code: string | null;
+  cloud_gpu_name: string | null;
+  cloud_error: string | null;
+  recipes: PersonalRecipeCheck[];
+  recommendations: string[];
+}
+
+export interface PersonalCatalogModel {
+  id: string;
+  name: string;
+  slot: string;
+  min_tier: HardwareTier;
+  recommended_tiers: HardwareTier[];
+  min_vram_gb: number;
+  est_vram_mb: number;
+  runtime: "onnx" | "sdcpp_gguf" | "cloud_slot" | "torch_local";
+  precision: string;
+  input_size: number;
+  license: string;
+  license_tier: LicenseTier;
+  commercial_ok: boolean;
+  conditional_commercial?: boolean;
+  license_notice: string;
+  fusion_mode: string;
+  turing_compatible: boolean;
+  turing_notes: string;
+  cloud_preferred: boolean;
+  description: string;
+}
+
+export interface PersonalCatalogResponse {
+  version: number;
+  local_tier: HardwareTier;
+  local_tier_code: TierCode;
+  local_gpu: GPUDeviceInfo;
+  turing_guard_active: boolean;
+  cloud_tier: HardwareTier | null;
+  license_summary: Record<LicenseTier, number>;
+  recommended_matrix: Record<string, {
+    model_id: string;
+    name: string;
+    runtime: string;
+    precision: string;
+    license: string;
+    license_tier: LicenseTier;
+    commercial_ok: boolean;
+    conditional_commercial?: boolean;
+    fusion_mode: string;
+    execution_target: "local" | "cloud";
+    turing_notes: string;
+  }>;
+  models: PersonalCatalogModel[];
 }
 
 export interface UnloadVramResponse {

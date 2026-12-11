@@ -1,31 +1,65 @@
-"""Local desktop access to the non-commercial BeautyGRPO research model."""
+"""Local desktop access to Personal Max-Quality models, unified sd-cli recipes, and Cloud GPU offload."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import sys
-from base64 import b64encode
+import time
+from base64 import b64decode, b64encode
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+import numpy as np
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.ai_runtime.hardware import HardwareTier, is_turing_or_older
+from portrait_craft.ai_runtime.personal_catalog import (
+    LicenseTier,
+    PersonalModelSpec,
+    load_personal_catalog,
+)
+from portrait_craft.ai_runtime.personal_doctor import (
+    PersonalDoctorReport,
+    find_arcface_onnx_path,
+    run_personal_doctor,
+)
+from portrait_craft.ai_runtime.sdcpp_runner import (
+    SdCppHardwarePlan,
+    SdCppRecipeStatus,
+    SdCppRunner,
+    build_hardware_plan,
+    inspect_recipe_readiness,
+    resolve_sdcpp_binary,
+)
+from portrait_craft.compute.cloud_provider import (
+    CloudCapabilities,
+    CloudProviderError,
+)
+from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.models import EditRecipe
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathSecurityError
 from portrait_craft.retouch.beautygrpo_runtime import LocalBeautyGRPO, windows_bundle_present
 from portrait_craft.retouch.face import RGBImage
+from portrait_craft.retouch.identity import OptionalOnnxArcFaceEmbedder
+from portrait_craft.retouch.relight_fusion import (
+    apply_identity_gated_blend,
+    evaluate_generative_identity_gate,
+    fuse_illumination_ratio_field,
+)
 from portrait_craft.runtime import AppContainer
 
 _PREVIEW_EDGE = 1920
+_SAFE_SUFFIX_RE = re.compile(r"[^a-zA-Z0-9._-]+")
 
 
 class PersonalBeautyGRPOStatus(BaseModel):
@@ -44,11 +78,141 @@ class PersonalComparisonRequest(EditRecipe):
     adult_confirmed: StrictBool
 
 
+class PersonalRecipeComparisonRequest(PersonalComparisonRequest):
+    prompt: str | None = Field(default=None, max_length=1000)
+    size: int | None = Field(default=None, ge=256, le=2048)
+    steps: int | None = Field(default=None, ge=1, le=60)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+
+
 class PersonalComparisonResult(BaseModel):
     applied: bool
     message: str | None = None
     baseline: str | None = None
     evaluated: str | None = None
+
+
+class SdCppConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    runtime_dir: str = Field(min_length=1, max_length=4096)
+    weights_dir: str | None = Field(default=None, max_length=4096)
+
+
+class SdCppEngineStatus(BaseModel):
+    state: Literal["needs_runtime", "ready"]
+    runtime_dir: str | None = None
+    weights_dir: str | None = None
+    cli_path: str | None = None
+    hardware_plan: SdCppHardwarePlan
+    recipes: list[SdCppRecipeStatus] = Field(default_factory=list)
+
+
+class PersonalCloudConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_url: str = Field(default="", max_length=2048)
+    token: str | None = Field(default=None, max_length=2048)
+
+
+class PersonalCloudStatus(BaseModel):
+    configured: bool
+    base_url: str
+    has_token: bool
+    status: Literal["unconfigured", "ready", "unreachable"]
+    capabilities: CloudCapabilities | None = None
+    error: str | None = None
+
+
+class PersonalCloudPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    input_path: str = Field(min_length=1, max_length=4096)
+    model_id: str | None = Field(default=None, max_length=96)
+    prompt: str | None = Field(default=None, max_length=1000)
+    strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    steps: int | None = Field(default=None, ge=1, le=60)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+
+
+class PersonalCloudPreviewResult(BaseModel):
+    applied: bool
+    slot: str
+    model_id: str = ""
+    fusion_mode: str = "none"
+    elapsed_ms: float = 0.0
+    message: str | None = None
+    baseline: str | None = None
+    evaluated: str | None = None
+
+
+class IdentityGatePayload(BaseModel):
+    status: Literal["pass", "attenuated", "blocked", "skipped"]
+    similarity: float | None = None
+    blend_weight: float = 1.0
+    pass_threshold: float = 0.85
+    reject_threshold: float = 0.72
+    message: str = ""
+
+
+class PersonalGenerativeRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    input_path: str = Field(min_length=1, max_length=4096)
+    backend: Literal["auto", "cloud", "sdcpp"] = "auto"
+    slot: Literal[
+        "generative_edit",
+        "generative_relight",
+        "generative_retouch",
+        "restore",
+        "face_restore",
+    ] = "generative_edit"
+    model_id: str | None = Field(default=None, max_length=96)
+    prompt: str = Field(default="", max_length=1500)
+    ref_paths: list[str] = Field(default_factory=list, max_length=16)
+    fusion_mode: Literal[
+        "auto",
+        "none",
+        "illumination_ratio",
+        "identity_gated_restore",
+        "rgba_layer",
+    ] = "auto"
+    strength: float = Field(default=0.85, ge=0.0, le=1.0)
+    steps: int | None = Field(default=None, ge=1, le=60)
+    size: int | None = Field(default=None, ge=256, le=4096)
+    seed: int = Field(default=42, ge=0, le=2_147_483_647)
+    enforce_identity_gate: bool = True
+    save_rgba_layer: bool = False
+    output_dir: str | None = Field(default=None, max_length=4096)
+
+
+class PersonalGenerativeRunResult(BaseModel):
+    applied: bool
+    backend_used: Literal["cloud", "sdcpp", "none"] = "none"
+    slot: str
+    model_id: str = ""
+    fusion_mode: str = "none"
+    has_alpha: bool = False
+    ref_count: int = 0
+    elapsed_ms: float = 0.0
+    identity_gate: IdentityGatePayload | None = None
+    saved_layer_path: str | None = None
+    baseline: str | None = None
+    evaluated: str | None = None
+    message: str | None = None
+
+
+class PersonalSaveLayerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_path: str = Field(min_length=1, max_length=4096)
+    image_data_url: str = Field(min_length=32, max_length=48_000_000)
+    output_dir: str | None = Field(default=None, max_length=4096)
+    suffix: str = Field(default="ai-layer", min_length=1, max_length=64)
+
+
+class PersonalSaveLayerResult(BaseModel):
+    saved: bool
+    path: str
+    width: int
+    height: int
+    has_alpha: bool
+    size_bytes: int
 
 
 def _encode_comparison_image(working: WorkingImage) -> str:
@@ -57,19 +221,79 @@ def _encode_comparison_image(working: WorkingImage) -> str:
     return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
+def _encode_pil_png(img: Image.Image, *, max_edge: int = _PREVIEW_EDGE) -> str:
+    target = img
+    if max(target.size) > max_edge:
+        target = target.copy()
+        target.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+    buffer = BytesIO()
+    target.save(buffer, format="PNG", icc_profile=SRGB_ICC)
+    return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _decode_data_url_png(data_url: str) -> Image.Image:
+    if not data_url.startswith("data:image/"):
+        raise ValueError("图层数据必须是 data:image/png;base64,... 格式。")
+    comma = data_url.find(",")
+    if comma < 0:
+        raise ValueError("无效的 Base64 图像数据。")
+    raw = b64decode(data_url[comma + 1 :], validate=True)
+    with Image.open(BytesIO(raw)) as img:
+        return img.convert("RGBA") if "A" in img.getbands() else img.convert("RGB")
+
+
+def _atomic_write_png(path: Path, img: Image.Image) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f"{path.stem}-", dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        img.save(temporary, format="PNG", icc_profile=SRGB_ICC)
+        size_bytes = temporary.stat().st_size
+        os.replace(temporary, path)
+    return size_bytes
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, private: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=f"{path.stem}-", dir=path.parent) as directory:
+        temporary = Path(directory) / path.name
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if private and os.name != "nt":
+            os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+
+
 def register_personal_model_routes(
     api: FastAPI,
     deps: AppContainer,
     *,
     is_local: Callable[[Request], bool],
 ) -> Callable[[], PersonalBeautyGRPOStatus]:
-    config_path = deps.local_compute.model_manager.models_dir / "beautygrpo-personal.json"
+    models_dir = deps.local_compute.model_manager.models_dir
+    config_path = models_dir / "beautygrpo-personal.json"
+    sdcpp_config_path = models_dir / "sdcpp-personal.json"
+    cloud_config_path = models_dir / "cloud-personal.json"
     action_lock = asyncio.Lock()
     prefix = "/api/models/personal/beautygrpo"
+    catalog = load_personal_catalog()
 
-    def require_local(request: Request) -> None:
+    # Restore saved personal cloud endpoint on startup if present (when env is not explicitly set).
+    if not deps.cloud_compute.is_configured and cloud_config_path.is_file():
+        try:
+            saved_cloud = json.loads(cloud_config_path.read_text(encoding="utf-8"))
+            if isinstance(saved_cloud, dict) and saved_cloud.get("base_url"):
+                deps.cloud_compute.configure(
+                    str(saved_cloud["base_url"]),
+                    str(saved_cloud.get("token", "")) or None,
+                )
+        except (OSError, ValueError):
+            pass
+
+    def require_local_desktop(request: Request) -> None:
         if not is_local(request):
             raise HTTPException(403, "个人自用模型仅限本机桌面端使用。")
+
+    def require_local(request: Request) -> None:
+        require_local_desktop(request)
         if sys.platform != "win32":
             raise HTTPException(422, "当前 BeautyGRPO 模型包需要 Windows 和 NVIDIA CUDA。")
 
@@ -78,18 +302,63 @@ def register_personal_model_routes(
             return PersonalBeautyGRPOStatus(state="unsupported")
         try:
             raw_path = json.loads(config_path.read_text(encoding="utf-8"))
-            path = deps.path_guard.validate_read_path(PersonalBundleRequest.model_validate(raw_path).bundle_path)
+            path = deps.path_guard.validate_read_path(
+                PersonalBundleRequest.model_validate(raw_path).bundle_path
+            )
             present = windows_bundle_present(path)
         except (ValueError, OSError):
             return PersonalBeautyGRPOStatus(state="needs_bundle")
-        return PersonalBeautyGRPOStatus(state="ready" if present else "needs_bundle", bundle_path=str(path))
+        return PersonalBeautyGRPOStatus(
+            state="ready" if present else "needs_bundle",
+            bundle_path=str(path),
+        )
+
+    def _load_sdcpp_dirs() -> tuple[Path | None, Path | None]:
+        if sdcpp_config_path.is_file():
+            try:
+                raw = json.loads(sdcpp_config_path.read_text(encoding="utf-8"))
+                parsed = SdCppConfigRequest.model_validate(raw)
+                runtime_dir = deps.path_guard.validate_read_path(parsed.runtime_dir)
+                weights_dir = (
+                    deps.path_guard.validate_read_path(parsed.weights_dir)
+                    if parsed.weights_dir
+                    else runtime_dir
+                )
+                return runtime_dir, weights_dir
+            except (ValueError, OSError):
+                pass
+        # Fall back to legacy BeautyGRPO bundle directory if configured so users don't re-enter paths.
+        legacy = status()
+        if legacy.bundle_path:
+            p = Path(legacy.bundle_path)
+            return p, p
+        return None, None
+
+    def sdcpp_status() -> SdCppEngineStatus:
+        snap = deps.local_compute.model_manager.snapshot
+        runtime_dir, weights_dir = _load_sdcpp_dirs()
+        cli_path = resolve_sdcpp_binary(runtime_dir) if runtime_dir is not None else None
+        plan = build_hardware_plan(snap.gpu, snap.effective_tier)
+        recipes = [
+            inspect_recipe_readiness(runtime_dir, weights_dir, spec)
+            for spec in catalog.sdcpp_recipes()
+        ]
+        return SdCppEngineStatus(
+            state="ready" if cli_path is not None else "needs_runtime",
+            runtime_dir=str(runtime_dir) if runtime_dir is not None else None,
+            weights_dir=str(weights_dir) if weights_dir is not None else None,
+            cli_path=str(cli_path) if cli_path is not None else None,
+            hardware_plan=plan,
+            recipes=recipes,
+        )
 
     def verify_and_save(bundle: Path) -> None:
         LocalBeautyGRPO(bundle)
-        with TemporaryDirectory(prefix="beautygrpo-config-", dir=config_path.parent) as directory:
-            temporary = Path(directory) / config_path.name
-            temporary.write_text(json.dumps({"bundle_path": str(bundle)}, ensure_ascii=False), encoding="utf-8")
-            os.replace(temporary, config_path)
+        _atomic_write_json(config_path, {"bundle_path": str(bundle)})
+
+    # ------------------------------------------------------------------
+    # Legacy BeautyGRPO endpoints (kept 100% backward compatible)
+    # ------------------------------------------------------------------
 
     @api.put(prefix, response_model=PersonalBeautyGRPOStatus, dependencies=[Depends(require_local)])
     async def configure(payload: PersonalBundleRequest) -> PersonalBeautyGRPOStatus:
@@ -97,7 +366,9 @@ def register_personal_model_routes(
             raise HTTPException(409, "BeautyGRPO 正在验证或处理照片。")
         async with action_lock:
             try:
-                bundle = deps.path_guard.validate_read_path(payload.bundle_path, must_exist=True, expect_dir=True)
+                bundle = deps.path_guard.validate_read_path(
+                    payload.bundle_path, must_exist=True, expect_dir=True
+                )
                 await asyncio.to_thread(verify_and_save, bundle)
             except PathSecurityError as exc:
                 raise HTTPException(403, str(exc)) from exc
@@ -105,8 +376,14 @@ def register_personal_model_routes(
                 raise HTTPException(422, str(exc)) from exc
         return PersonalBeautyGRPOStatus(state="ready", bundle_path=str(bundle))
 
-    @api.post(prefix + "/compare", response_model=PersonalComparisonResult, dependencies=[Depends(require_local)])
-    async def compare(payload: PersonalComparisonRequest, response: Response) -> PersonalComparisonResult:
+    @api.post(
+        prefix + "/compare",
+        response_model=PersonalComparisonResult,
+        dependencies=[Depends(require_local)],
+    )
+    async def compare(
+        payload: PersonalComparisonRequest, response: Response
+    ) -> PersonalComparisonResult:
         response.headers["Cache-Control"] = "no-store"
         if not payload.adult_confirmed:
             raise HTTPException(422, "请确认照片为非老年成年人的单人照。")
@@ -115,15 +392,20 @@ def register_personal_model_routes(
 
         try:
             preset = resolve_preset(
-                payload.preset, payload.strength_overrides,
-                adjustments=payload.adjustments, face_edits=payload.face_edits,
+                payload.preset,
+                payload.strength_overrides,
+                adjustments=payload.adjustments,
+                face_edits=payload.face_edits,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if preset.child_safe or any(
-            face.overrides.subject_role_override in ("child", "senior") for face in preset.face_edits
+            face.overrides.subject_role_override in ("child", "senior")
+            for face in preset.face_edits
         ):
-            return PersonalComparisonResult(applied=False, message="当前照片启用了儿童或老人保护。")
+            return PersonalComparisonResult(
+                applied=False, message="当前照片启用了儿童或老人保护。"
+            )
         selected = status()
         if selected.state != "ready" or selected.bundle_path is None:
             raise HTTPException(409, "请先接入完整的 BeautyGRPO 本地模型包。")
@@ -143,12 +425,19 @@ def register_personal_model_routes(
 
         async with action_lock:
             try:
-                result = await deps.pipeline.render_personal_beautygrpo(payload.input_path, preset, generate_guide)
+                result = await deps.pipeline.render_personal_beautygrpo(
+                    payload.input_path, preset, generate_guide
+                )
                 if result.applied:
                     baseline, evaluated = await asyncio.to_thread(
-                        lambda: (_encode_comparison_image(result.baseline), _encode_comparison_image(result.evaluated)),
+                        lambda: (
+                            _encode_comparison_image(result.baseline),
+                            _encode_comparison_image(result.evaluated),
+                        ),
                     )
-                    return PersonalComparisonResult(applied=True, baseline=baseline, evaluated=evaluated)
+                    return PersonalComparisonResult(
+                        applied=True, baseline=baseline, evaluated=evaluated
+                    )
             except PathSecurityError as exc:
                 raise HTTPException(403, str(exc)) from exc
             except (ValueError, OSError) as exc:
@@ -160,5 +449,806 @@ def register_personal_model_routes(
         else:
             message = "当前照片未通过年龄保护校验或人脸对齐检测，已跳过。"
         return PersonalComparisonResult(applied=False, message=message)
+
+    # ------------------------------------------------------------------
+    # Unified Personal Max-Quality Catalog, sd-cli GGUF & Cloud Slot APIs
+    # ------------------------------------------------------------------
+
+    @api.get(
+        "/api/models/personal/catalog",
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def get_personal_catalog(
+        commercial_only: Annotated[bool, Query()] = False,
+        license_tier: Annotated[LicenseTier | None, Query()] = None,
+        cloud_tier: Annotated[HardwareTier | None, Query()] = None,
+    ) -> dict[str, Any]:
+        snap = deps.local_compute.model_manager.snapshot
+        caps = deps.cloud_compute.cached_capabilities
+        active_cloud_tier: HardwareTier | None = cloud_tier or (
+            caps.cloud_tier if caps is not None else None
+        )
+        models = catalog.models
+        if commercial_only:
+            models = [m for m in models if m.license_tier == "commercial_safe"]
+        if license_tier is not None:
+            models = [m for m in models if m.license_tier == license_tier]
+
+        return {
+            "version": catalog.version,
+            "local_tier": snap.effective_tier,
+            "local_tier_code": snap.active_profile.tier_code,
+            "local_gpu": snap.gpu.model_dump(mode="json"),
+            "turing_guard_active": is_turing_or_older(snap.gpu),
+            "cloud_tier": active_cloud_tier,
+            "license_summary": {
+                "commercial_safe": len(catalog.by_license_tier("commercial_safe")),
+                "conditional_community": len(catalog.by_license_tier("conditional_community")),
+                "personal_non_commercial": len(catalog.by_license_tier("personal_non_commercial")),
+            },
+            "recommended_matrix": catalog.recommend_matrix(
+                snap.effective_tier,
+                cloud_tier=active_cloud_tier,
+                gpu=snap.gpu,
+                commercial_only=commercial_only,
+            ),
+            "models": [m.model_dump(mode="json") for m in models],
+        }
+
+    @api.get(
+        "/api/models/personal/sdcpp",
+        response_model=SdCppEngineStatus,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def get_sdcpp_status() -> SdCppEngineStatus:
+        return sdcpp_status()
+
+    @api.put(
+        "/api/models/personal/sdcpp",
+        response_model=SdCppEngineStatus,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def configure_sdcpp(payload: SdCppConfigRequest) -> SdCppEngineStatus:
+        if action_lock.locked():
+            raise HTTPException(409, "个人生成式引擎正在验证或处理照片。")
+        snap = deps.local_compute.model_manager.snapshot
+        async with action_lock:
+            try:
+                runtime_dir = deps.path_guard.validate_read_path(
+                    payload.runtime_dir, must_exist=True, expect_dir=True
+                )
+                weights_dir = (
+                    deps.path_guard.validate_read_path(
+                        payload.weights_dir, must_exist=True, expect_dir=True
+                    )
+                    if payload.weights_dir
+                    else runtime_dir
+                )
+                await asyncio.to_thread(
+                    SdCppRunner,
+                    runtime_dir,
+                    weights_dir,
+                    gpu=snap.gpu,
+                    tier=snap.effective_tier,
+                )
+                _atomic_write_json(
+                    sdcpp_config_path,
+                    {
+                        "runtime_dir": str(runtime_dir),
+                        "weights_dir": str(weights_dir),
+                    },
+                )
+            except PathSecurityError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+        return sdcpp_status()
+
+    @api.post(
+        "/api/models/personal/sdcpp/{recipe_id}/compare",
+        response_model=PersonalComparisonResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def compare_sdcpp_recipe(
+        recipe_id: str,
+        payload: PersonalRecipeComparisonRequest,
+        response: Response,
+    ) -> PersonalComparisonResult:
+        response.headers["Cache-Control"] = "no-store"
+        spec = catalog.get_by_recipe_id(recipe_id) or catalog.get(recipe_id)
+        if spec is None or spec.sdcpp_recipe is None:
+            raise HTTPException(404, f"未找到 sd-cli 配方：{recipe_id}")
+        if not payload.adult_confirmed:
+            raise HTTPException(422, "请确认照片为非老年成年人的单人照。")
+        if action_lock.locked():
+            raise HTTPException(409, "个人生成式引擎正在验证或处理照片。")
+
+        try:
+            preset = resolve_preset(
+                payload.preset,
+                payload.strength_overrides,
+                adjustments=payload.adjustments,
+                face_edits=payload.face_edits,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if preset.child_safe or any(
+            face.overrides.subject_role_override in ("child", "senior")
+            for face in preset.face_edits
+        ):
+            return PersonalComparisonResult(
+                applied=False, message="当前照片启用了儿童或老人保护。"
+            )
+
+        runtime_dir, weights_dir = _load_sdcpp_dirs()
+        readiness = inspect_recipe_readiness(runtime_dir, weights_dir, spec)
+        if not readiness.ready or runtime_dir is None or weights_dir is None:
+            missing_hint = (
+                f"（缺少权重：{', '.join(readiness.missing_weights)}）"
+                if readiness.missing_weights
+                else "（未配置 sd-cli 运行库）"
+            )
+            raise HTTPException(409, f"配方 {recipe_id} 尚未就绪{missing_hint}。")
+
+        snap = deps.local_compute.model_manager.snapshot
+        guide_failed = False
+
+        def generate_guide(crop: RGBImage) -> RGBImage | None:
+            nonlocal guide_failed
+            runner = SdCppRunner(
+                runtime_dir,
+                weights_dir,
+                gpu=snap.gpu,
+                tier=snap.effective_tier,
+            )
+            guide_fn = runner.make_guide_callable(
+                spec,
+                pool=deps.local_compute.model_manager.pool,
+                prompt=payload.prompt,
+                size=payload.size,
+                steps=payload.steps,
+                seed=payload.seed,
+            )
+            out = guide_fn(crop)
+            guide_failed = out is None
+            return out
+
+        async with action_lock:
+            try:
+                if spec.fusion_mode in ("identity_gated_restore", "illumination_ratio"):
+                    photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
+                    src_img = await asyncio.to_thread(read_srgb, photo_path)
+                    src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+                    gen_arr = await asyncio.to_thread(generate_guide, src_arr)
+                    if gen_arr is None:
+                        return PersonalComparisonResult(
+                            applied=False,
+                            message=f"sd-cli 配方 {recipe_id} 本地推理失败，请检查显存与权重文件。",
+                        )
+                    if spec.fusion_mode == "illumination_ratio":
+                        fused_arr = await asyncio.to_thread(
+                            fuse_illumination_ratio_field, src_arr, gen_arr
+                        )
+                    else:
+                        fused_arr = gen_arr
+                    baseline, evaluated = await asyncio.to_thread(
+                        lambda: (
+                            _encode_comparison_image(WorkingImage.from_image(src_img)),
+                            _encode_comparison_image(
+                                WorkingImage.from_image(Image.fromarray(fused_arr, mode="RGB"))
+                            ),
+                        )
+                    )
+                    return PersonalComparisonResult(
+                        applied=True, baseline=baseline, evaluated=evaluated
+                    )
+
+                result = await deps.pipeline.render_personal_beautygrpo(
+                    payload.input_path, preset, generate_guide
+                )
+                if result.applied:
+                    baseline, evaluated = await asyncio.to_thread(
+                        lambda: (
+                            _encode_comparison_image(result.baseline),
+                            _encode_comparison_image(result.evaluated),
+                        ),
+                    )
+                    return PersonalComparisonResult(
+                        applied=True, baseline=baseline, evaluated=evaluated
+                    )
+            except PathSecurityError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if result.face_count != 1:
+            message = f"检测到 {result.face_count} 张人脸。请选择非老年成年人的单人照。"
+        elif guide_failed:
+            message = f"sd-cli 配方 {recipe_id} 本地推理失败，请检查显存与权重文件。"
+        else:
+            message = "当前照片未通过年龄保护校验或人脸对齐检测，已跳过。"
+        return PersonalComparisonResult(applied=False, message=message)
+
+    @api.get(
+        "/api/models/personal/cloud",
+        response_model=PersonalCloudStatus,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def get_personal_cloud_status(
+        probe: Annotated[bool, Query()] = True,
+    ) -> PersonalCloudStatus:
+        cloud = deps.cloud_compute
+        if not cloud.is_configured:
+            return PersonalCloudStatus(
+                configured=False,
+                base_url="",
+                has_token=False,
+                status="unconfigured",
+            )
+        if not probe:
+            return PersonalCloudStatus(
+                configured=True,
+                base_url=cloud.base_url,
+                has_token=bool(cloud._token),
+                status="ready" if cloud.cached_capabilities is not None else "unconfigured",
+                capabilities=cloud.cached_capabilities,
+            )
+        try:
+            caps = await cloud.fetch_slot_capabilities(force=True)
+            return PersonalCloudStatus(
+                configured=True,
+                base_url=cloud.base_url,
+                has_token=bool(cloud._token),
+                status="ready",
+                capabilities=caps,
+            )
+        except CloudProviderError as exc:
+            return PersonalCloudStatus(
+                configured=True,
+                base_url=cloud.base_url,
+                has_token=bool(cloud._token),
+                status="unreachable",
+                error=str(exc),
+            )
+
+    @api.put(
+        "/api/models/personal/cloud",
+        response_model=PersonalCloudStatus,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def configure_personal_cloud(
+        payload: PersonalCloudConfigRequest,
+    ) -> PersonalCloudStatus:
+        cloud = deps.cloud_compute
+        try:
+            cloud.configure(payload.base_url, payload.token)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        if deps.local_compute.vision_suite.cloud_bridge is not None:
+            deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
+
+        if not cloud.is_configured:
+            if cloud_config_path.is_file():
+                cloud_config_path.unlink(missing_ok=True)
+            return PersonalCloudStatus(
+                configured=False,
+                base_url="",
+                has_token=False,
+                status="unconfigured",
+            )
+
+        _atomic_write_json(
+            cloud_config_path,
+            {"base_url": cloud.base_url, "token": cloud._token},
+            private=True,
+        )
+        try:
+            caps = await cloud.fetch_slot_capabilities(force=True)
+            return PersonalCloudStatus(
+                configured=True,
+                base_url=cloud.base_url,
+                has_token=bool(cloud._token),
+                status="ready",
+                capabilities=caps,
+            )
+        except CloudProviderError as exc:
+            return PersonalCloudStatus(
+                configured=True,
+                base_url=cloud.base_url,
+                has_token=bool(cloud._token),
+                status="unreachable",
+                error=str(exc),
+            )
+
+    @api.post(
+        "/api/models/personal/cloud/slots/{slot}/preview",
+        response_model=PersonalCloudPreviewResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def preview_cloud_slot(
+        slot: str,
+        payload: PersonalCloudPreviewRequest,
+        response: Response,
+    ) -> PersonalCloudPreviewResult:
+        """Invoke a connected Cloud GPU slot directly and apply local lossless fusion for A/B preview."""
+        response.headers["Cache-Control"] = "no-store"
+        cloud = deps.cloud_compute
+        if not cloud.is_configured:
+            raise HTTPException(409, "请先配置并连接云端 GPU Worker 地址（如 Google AI Ultra Colab）。")
+
+        try:
+            photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
+            src_img = await asyncio.to_thread(read_srgb, photo_path)
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        params: dict[str, Any] = {"seed": payload.seed}
+        if payload.prompt:
+            params["prompt"] = payload.prompt
+        if payload.steps is not None:
+            params["steps"] = payload.steps
+
+        try:
+            slot_res = await cloud.invoke_slot(
+                slot,
+                src_img,
+                model_id=payload.model_id,
+                params=params,
+            )
+        except CloudProviderError as exc:
+            raise HTTPException(502, f"云端槽位 {slot} 推理失败：{exc}") from exc
+
+        if slot_res.image is None:
+            return PersonalCloudPreviewResult(
+                applied=False,
+                slot=slot,
+                model_id=slot_res.model_id,
+                elapsed_ms=slot_res.elapsed_ms,
+                message="云端未返回图像结果。",
+            )
+
+        src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+        fusion_mode = "none"
+        if slot == "generative_relight":
+            fusion_mode = "illumination_ratio"
+            guide_arr = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
+            fused_arr = await asyncio.to_thread(
+                fuse_illumination_ratio_field,
+                src_arr,
+                guide_arr,
+                strength=payload.strength,
+            )
+            eval_img = Image.fromarray(fused_arr, mode="RGB")
+        elif slot in ("matte", "depth"):
+            fusion_mode = "alpha_matte" if slot == "matte" else "depth_map"
+            arr = np.asarray(slot_res.image)
+            if arr.ndim == 3:
+                arr = arr[..., 0]
+            denom = 65535.0 if arr.dtype == np.uint16 or float(arr.max()) > 255.0 else 255.0
+            gray_u8 = np.clip(np.round((arr.astype(np.float32) / denom) * 255.0), 0, 255).astype(np.uint8)
+            eval_img = Image.fromarray(np.repeat(gray_u8[..., None], 3, axis=2), mode="RGB")
+        else:
+            eval_img = slot_res.image.convert("RGB")
+
+        baseline_b64, evaluated_b64 = await asyncio.to_thread(
+            lambda: (
+                _encode_comparison_image(WorkingImage.from_image(src_img)),
+                _encode_comparison_image(WorkingImage.from_image(eval_img)),
+            )
+        )
+        return PersonalCloudPreviewResult(
+            applied=True,
+            slot=slot,
+            model_id=slot_res.model_id,
+            fusion_mode=fusion_mode,
+            elapsed_ms=slot_res.elapsed_ms,
+            baseline=baseline_b64,
+            evaluated=evaluated_b64,
+        )
+
+    arcface_cache: dict[str, OptionalOnnxArcFaceEmbedder] = {}
+
+    def _resolve_arcface_embedder() -> Any | None:
+        injected = getattr(api.state, "personal_arcface_embedder", None)
+        if injected is not None:
+            return injected
+        model_path = find_arcface_onnx_path(models_dir)
+        if model_path is None:
+            return None
+        key = str(model_path)
+        if key not in arcface_cache:
+            providers = list(deps.local_compute.model_manager.snapshot.available_providers) or [
+                "CPUExecutionProvider"
+            ]
+            arcface_cache[key] = OptionalOnnxArcFaceEmbedder(model_path, providers=providers)
+        return arcface_cache[key]
+
+    def _apply_identity_gate_sync(
+        src_arr: RGBImage,
+        gen_arr: RGBImage,
+    ) -> tuple[RGBImage, IdentityGatePayload]:
+        embedder = _resolve_arcface_embedder()
+        if embedder is None:
+            return (
+                gen_arr,
+                IdentityGatePayload(
+                    status="skipped",
+                    similarity=None,
+                    blend_weight=1.0,
+                    message="未检测到 ArcFace 权重 (glintr100.onnx)，已跳过身份门禁校验。",
+                ),
+            )
+        faces = deps.local_compute.engine.face_analyzer.analyze(src_arr)
+        if not faces:
+            return (
+                gen_arr,
+                IdentityGatePayload(
+                    status="skipped",
+                    similarity=None,
+                    blend_weight=1.0,
+                    message="未在原图中检测到人脸，已跳过 ArcFace 身份门禁校验。",
+                ),
+            )
+        primary_face = max(
+            faces,
+            key=lambda f: max(1, (f.bounds[2] - f.bounds[0]) * (f.bounds[3] - f.bounds[1])),
+        )
+        decision = evaluate_generative_identity_gate(src_arr, gen_arr, primary_face, embedder)
+        blended = apply_identity_gated_blend(src_arr, gen_arr, decision)
+        return (
+            blended,
+            IdentityGatePayload(
+                status=decision.status,
+                similarity=decision.similarity,
+                blend_weight=decision.blend_weight,
+                pass_threshold=decision.pass_threshold,
+                reject_threshold=decision.reject_threshold,
+                message=decision.message,
+            ),
+        )
+
+    def _select_sdcpp_spec(
+        slot: str,
+        model_id: str | None,
+        runtime_dir: Path | None,
+        weights_dir: Path | None,
+    ) -> PersonalModelSpec | None:
+        if model_id:
+            spec = catalog.get_by_recipe_id(model_id) or catalog.get(model_id)
+            if spec is not None and spec.sdcpp_recipe is not None:
+                return spec
+            return None
+        slot_specs = [s for s in catalog.sdcpp_recipes() if s.slot == slot]
+        for spec in slot_specs:
+            if inspect_recipe_readiness(runtime_dir, weights_dir, spec).ready:
+                return spec
+        return slot_specs[0] if slot_specs else None
+
+    @api.post(
+        "/api/models/personal/generative/run",
+        response_model=PersonalGenerativeRunResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def run_personal_generative(
+        payload: PersonalGenerativeRunRequest,
+        response: Response,
+    ) -> PersonalGenerativeRunResult:
+        """Unified workbench generative endpoint supporting Cloud GPU & local sd-cli, multi-refs, RGBA & ArcFace gate."""
+        response.headers["Cache-Control"] = "no-store"
+        started = time.perf_counter()
+
+        try:
+            photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
+            validated_refs = [
+                deps.path_guard.validate_read_path(ref_p, must_exist=True)
+                for ref_p in payload.ref_paths
+            ]
+            src_img = await asyncio.to_thread(read_srgb, photo_path)
+            ref_imgs = [await asyncio.to_thread(read_srgb, rp) for rp in validated_refs]
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        cloud = deps.cloud_compute
+        runtime_dir, weights_dir = _load_sdcpp_dirs()
+        sdcpp_spec = _select_sdcpp_spec(payload.slot, payload.model_id, runtime_dir, weights_dir)
+        sdcpp_ready = (
+            sdcpp_spec is not None
+            and runtime_dir is not None
+            and weights_dir is not None
+            and inspect_recipe_readiness(runtime_dir, weights_dir, sdcpp_spec).ready
+        )
+
+        # Decide execution target cleanly (cloud vs local sd-cli)
+        use_cloud = False
+        if payload.backend == "cloud":
+            if not cloud.is_configured:
+                raise HTTPException(409, "请先配置并连接云端 GPU Worker（如 Google AI Ultra Colab）。")
+            use_cloud = True
+        elif payload.backend == "auto" and cloud.is_configured:
+            # If user explicitly picked a local-only sd-cli recipe, honor local sd-cli
+            local_only_requested = bool(
+                payload.model_id
+                and sdcpp_spec is not None
+                and sdcpp_spec.runtime == "sdcpp_gguf"
+            )
+            if not local_only_requested:
+                caps = cloud.cached_capabilities
+                if caps is None:
+                    try:
+                        caps = await cloud.fetch_slot_capabilities(force=True)
+                    except CloudProviderError:
+                        caps = None
+                if caps is not None:
+                    matching_cloud = [
+                        s
+                        for s in caps.slots
+                        if s.slot == payload.slot
+                        and (payload.model_id is None or s.model_id == payload.model_id)
+                    ]
+                    if matching_cloud:
+                        use_cloud = True
+
+        backend_used: Literal["cloud", "sdcpp", "none"] = "none"
+        resolved_model_id = payload.model_id or ""
+        raw_rgb: RGBImage | None = None
+        raw_alpha: np.ndarray | None = None
+
+        if use_cloud:
+            backend_used = "cloud"
+            params: dict[str, Any] = {"seed": payload.seed}
+            if payload.prompt:
+                params["prompt"] = payload.prompt
+            if payload.steps is not None:
+                params["steps"] = payload.steps
+            if payload.size is not None:
+                params["input_size"] = payload.size
+            try:
+                slot_res = await cloud.invoke_slot(
+                    payload.slot,
+                    src_img,
+                    model_id=payload.model_id,
+                    extra_refs=ref_imgs,
+                    params=params,
+                )
+            except CloudProviderError as exc:
+                raise HTTPException(502, f"云端生成式推理失败：{exc}") from exc
+            resolved_model_id = slot_res.model_id
+            if slot_res.image is None:
+                return PersonalGenerativeRunResult(
+                    applied=False,
+                    backend_used="cloud",
+                    slot=payload.slot,
+                    model_id=resolved_model_id,
+                    ref_count=len(ref_imgs),
+                    elapsed_ms=slot_res.elapsed_ms,
+                    message="云端未返回图像结果。",
+                )
+            if slot_res.output_kind == "rgba" or "A" in slot_res.image.getbands():
+                rgba_img = slot_res.image.convert("RGBA")
+                rgba_arr = np.asarray(rgba_img, dtype=np.uint8)
+                raw_rgb = rgba_arr[..., :3].copy()
+                raw_alpha = rgba_arr[..., 3].copy()
+            else:
+                raw_rgb = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
+        else:
+            if not sdcpp_ready or sdcpp_spec is None or runtime_dir is None or weights_dir is None:
+                raise HTTPException(
+                    409,
+                    "当前槽位未检测到可用的云端 GPU 或已就绪的本地 sd-cli GGUF 配方。"
+                    "请先在「AI 模型中心」连接云端 Colab 或配置 sd-cli 权重目录。",
+                )
+            if action_lock.locked():
+                raise HTTPException(409, "本地个人生成式引擎正在处理另一张照片。")
+            backend_used = "sdcpp"
+            resolved_model_id = sdcpp_spec.id
+            snap = deps.local_compute.model_manager.snapshot
+            src_arr_local = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+            ref_arrays = [np.asarray(r.convert("RGB"), dtype=np.uint8) for r in ref_imgs]
+
+            def _exec_sdcpp() -> Any:
+                runner = SdCppRunner(
+                    runtime_dir,
+                    weights_dir,
+                    gpu=snap.gpu,
+                    tier=snap.effective_tier,
+                )
+                with deps.local_compute.model_manager.pool.exclusive_vram_lease(
+                    f"sdcpp:{sdcpp_spec.id}"
+                ):
+                    return runner.run(
+                        sdcpp_spec,
+                        src_arr_local,
+                        extra_refs=ref_arrays,
+                        prompt=payload.prompt or None,
+                        size=payload.size,
+                        steps=payload.steps,
+                        seed=payload.seed,
+                    )
+
+            async with action_lock:
+                sd_res = await asyncio.to_thread(_exec_sdcpp)
+            if sd_res is None:
+                return PersonalGenerativeRunResult(
+                    applied=False,
+                    backend_used="sdcpp",
+                    slot=payload.slot,
+                    model_id=resolved_model_id,
+                    ref_count=len(ref_imgs),
+                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    message=f"本地 sd-cli 配方 {resolved_model_id} 推理失败，请检查显存与权重文件。",
+                )
+            raw_rgb = sd_res.image
+            raw_alpha = sd_res.alpha
+
+        assert raw_rgb is not None
+        src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
+        has_alpha = raw_alpha is not None
+
+        # Resolve effective lossless fusion mode
+        eff_fusion = payload.fusion_mode
+        if eff_fusion == "auto":
+            if has_alpha:
+                eff_fusion = "rgba_layer"
+            elif payload.slot == "generative_relight":
+                eff_fusion = "illumination_ratio"
+            elif payload.slot in ("restore", "face_restore"):
+                eff_fusion = "identity_gated_restore"
+            else:
+                eff_fusion = "none"
+
+        fused_rgb = raw_rgb
+        if eff_fusion == "illumination_ratio":
+            fused_rgb = await asyncio.to_thread(
+                fuse_illumination_ratio_field,
+                src_arr,
+                raw_rgb,
+                strength=payload.strength,
+            )
+
+        identity_gate: IdentityGatePayload | None = None
+        if payload.enforce_identity_gate and eff_fusion != "rgba_layer":
+            fused_rgb, identity_gate = await asyncio.to_thread(
+                _apply_identity_gate_sync,
+                src_arr,
+                fused_rgb,
+            )
+
+        if has_alpha and raw_alpha is not None:
+            h, w = fused_rgb.shape[:2]
+            alpha_img = Image.fromarray(raw_alpha, mode="L")
+            if alpha_img.size != (w, h):
+                alpha_img = alpha_img.resize((w, h), Image.Resampling.LANCZOS)
+            eval_img = Image.merge("RGBA", (*Image.fromarray(fused_rgb, mode="RGB").split(), alpha_img))
+        else:
+            eval_img = Image.fromarray(fused_rgb, mode="RGB")
+
+        saved_layer_path: str | None = None
+        if payload.save_rgba_layer:
+            try:
+                target_dir = (
+                    deps.path_guard.validate_read_path(
+                        payload.output_dir, must_exist=True, expect_dir=True
+                    )
+                    if payload.output_dir
+                    else photo_path.parent
+                )
+                safe_tag = _SAFE_SUFFIX_RE.sub("-", resolved_model_id or payload.slot).strip("-") or "layer"
+                layer_candidate = deps.path_guard.validate_write_path(
+                    target_dir / f"{photo_path.stem}-{safe_tag}-layer.png"
+                )
+                await asyncio.to_thread(_atomic_write_png, layer_candidate, eval_img)
+                saved_layer_path = str(layer_candidate)
+            except PathSecurityError as exc:
+                raise HTTPException(403, str(exc)) from exc
+            except OSError as exc:
+                raise HTTPException(422, f"写入图层文件失败：{exc}") from exc
+
+        baseline_b64, evaluated_b64 = await asyncio.to_thread(
+            lambda: (
+                _encode_comparison_image(WorkingImage.from_image(src_img)),
+                _encode_pil_png(eval_img),
+            )
+        )
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        return PersonalGenerativeRunResult(
+            applied=True,
+            backend_used=backend_used,
+            slot=payload.slot,
+            model_id=resolved_model_id,
+            fusion_mode=eff_fusion,
+            has_alpha=has_alpha,
+            ref_count=len(ref_imgs),
+            elapsed_ms=elapsed_ms,
+            identity_gate=identity_gate,
+            saved_layer_path=saved_layer_path,
+            baseline=baseline_b64,
+            evaluated=evaluated_b64,
+        )
+
+    @api.post(
+        "/api/models/personal/generative/save-layer",
+        response_model=PersonalSaveLayerResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def save_personal_generative_layer(
+        payload: PersonalSaveLayerRequest,
+    ) -> PersonalSaveLayerResult:
+        """Atomically persist a generated RGBA/RGB PNG layer next to the source photo or into output_dir."""
+        try:
+            source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
+            target_dir = (
+                deps.path_guard.validate_read_path(
+                    payload.output_dir, must_exist=True, expect_dir=True
+                )
+                if payload.output_dir
+                else source.parent
+            )
+            safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-layer"
+            out_path = deps.path_guard.validate_write_path(
+                target_dir / f"{source.stem}-{safe_suffix}.png"
+            )
+            img = await asyncio.to_thread(_decode_data_url_png, payload.image_data_url)
+            size_bytes = await asyncio.to_thread(_atomic_write_png, out_path, img)
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        return PersonalSaveLayerResult(
+            saved=True,
+            path=str(out_path),
+            width=img.width,
+            height=img.height,
+            has_alpha="A" in img.getbands(),
+            size_bytes=size_bytes,
+        )
+
+    @api.get(
+        "/api/models/personal/doctor",
+        response_model=PersonalDoctorReport,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def get_personal_doctor(
+        verify_sha256: Annotated[bool, Query()] = False,
+        probe_cloud: Annotated[bool, Query()] = False,
+    ) -> PersonalDoctorReport:
+        """Run full local RTX 2080 / sd-cli weights / ArcFace / Cloud diagnostics."""
+        runtime_dir, weights_dir = _load_sdcpp_dirs()
+        cloud = deps.cloud_compute
+        cloud_status: Literal["unconfigured", "ready", "unreachable"] = "unconfigured"
+        cloud_tier_code: str | None = None
+        cloud_gpu_name: str | None = None
+        cloud_error: str | None = None
+
+        if cloud.is_configured:
+            caps = cloud.cached_capabilities
+            if probe_cloud or caps is None:
+                try:
+                    caps = await cloud.fetch_slot_capabilities(force=True)
+                except CloudProviderError as exc:
+                    cloud_status = "unreachable"
+                    cloud_error = str(exc)
+            if caps is not None and cloud_error is None:
+                cloud_status = "ready"
+                cloud_tier_code = caps.tier_code
+                cloud_gpu_name = caps.gpu_name
+
+        return await asyncio.to_thread(
+            run_personal_doctor,
+            models_dir=models_dir,
+            runtime_dir=runtime_dir,
+            weights_dir=weights_dir,
+            verify_sha256=verify_sha256,
+            profiler=deps.local_compute.model_manager.profiler,
+            cloud_configured=cloud.is_configured,
+            cloud_base_url=cloud.base_url,
+            cloud_status=cloud_status,
+            cloud_tier_code=cloud_tier_code,
+            cloud_gpu_name=cloud_gpu_name,
+            cloud_error=cloud_error,
+        )
 
     return status
