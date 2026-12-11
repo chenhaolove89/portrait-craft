@@ -53,6 +53,7 @@ from portrait_craft.core.watermark import (
     sanitize_filename_stem,
     validate_watermark_settings,
 )
+from portrait_craft.retouch.brush import render_protect_mask
 from portrait_craft.retouch.dodge_burn import (
     apply_manual_dodge_burn,
     merge_manual_offset_into_psd_gray,
@@ -271,6 +272,34 @@ def test_protect_brush_blocks_ai_skin_whitening_and_blemish_edits() -> None:
     assert protected_delta < 1.5
     assert protected_delta < unprotected_delta * 0.25
     assert int(mask_canvas[by, bx]) > 200
+
+
+def test_protected_eye_obeys_feather_pressure_and_erase_with_warm_face_cache() -> None:
+    source, face = _synthetic_portrait_image()
+    view = Image.fromarray(source)
+    engine = LocalRetouchEngine()
+    summary = engine.summarize([face], source.shape, provider="local")
+    preset = get_preset("natural_family").model_copy(deep=True)
+    preset.strengths = RetouchStrengths(
+        eye_white=1, skin_smoothing=0, blemish_removal=0, under_eye_cleanup=0, dodge_burn=0, shadow_lift=0,
+    )
+    preset.adjustments = EditSettings()
+    cache = {}
+
+    def render(strokes):
+        preset.adjustments.mask_corrections.protect = strokes
+        return np.asarray(engine.retouch(view, preset, summary, faces=[face], bodies=[], face_crop_cache=cache).image)
+
+    edited = render([])
+    stroke = BrushStroke(points=[(0.39, 0.44)], size=0.13, flow=1.0, feather=0.3)
+    assert np.any(source[150:170, 114:140] != edited[150:170, 114:140])
+    for pressure in (1.0, 0.35, 1.0):
+        strokes = [stroke.model_copy(update={"pressures": [pressure]})]
+        mask = render_protect_mask(strokes, view.size, source.shape[:2])[..., None]
+        expected = np.rint(source * mask + edited * (1.0 - mask)).astype(np.uint8)
+        np.testing.assert_array_equal(render(strokes), expected)
+    erase = stroke.model_copy(update={"mode": "erase", "feather": 0.0, "size": 0.20})
+    np.testing.assert_array_equal(render([stroke, erase]), edited)
 
 
 @pytest.mark.asyncio

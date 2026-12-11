@@ -178,7 +178,9 @@ def remove_blemishes(
         connectivity=8,
     )
     max_area = max(6, int(np.pi * max_radius**2))
-    min_area = 2 if face_height < 500 else 15
+    # Area follows the square of a linear face scale. Keep the existing noise
+    # floor for small portraits and the detail limit for large close-ups.
+    min_repair_area = max(2, min(15, round((face_height * 0.004) ** 2)))
     skin_l_median = float(np.median(lab[:, :, 0][core]))
     # Adapt the dark-mole floor for deep skin tones while protecting dark moles on lighter skin.
     mole_floor = min(36.0, max(14.0, skin_l_median * 0.28))
@@ -191,7 +193,7 @@ def remove_blemishes(
 
     for label in range(1, count):
         area = int(stats[label, cv2.CC_STAT_AREA])
-        if not min_area <= area <= max_area:
+        if not 2 <= area <= max_area:
             continue
         bx = int(stats[label, cv2.CC_STAT_LEFT])
         by = int(stats[label, cv2.CC_STAT_TOP])
@@ -202,7 +204,6 @@ def remove_blemishes(
         local_light = float(np.median(local_lab[by : by + bh, bx : bx + bw, 0][sub_comp]))
         contrast = local_light - darkest
         mean_red = float(np.mean(red_delta[by : by + bh, bx : bx + bw][sub_comp]))
-        circ = _component_circularity(sub_comp, area)
 
         is_true_mole = (
             darkest < mole_floor
@@ -211,13 +212,15 @@ def remove_blemishes(
                 darkest < min(88.0, skin_l_median * 0.52)
                 and contrast > max(34.0, contrast_limit * 0.62)
                 and mean_red < 4.5
-                and circ >= 0.45
+                and _component_circularity(sub_comp, area) >= 0.45
             )
         )
         if is_true_mole:
             protected_mole_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
-            if s_mole > 0.0:
+            if s_mole > 0.0 and area >= min_repair_area:
                 mole_accepted.append((contrast, label))
+            continue
+        if area < min_repair_area:
             continue
         # Mild, non-red pigment belongs to the explicit freckle control.
         if s_acne > 0.0 and (mean_red >= threshold * 0.45 or contrast >= threshold * 2.0):
@@ -247,6 +250,7 @@ def remove_blemishes(
         mole_remove_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
 
     candidate_mask = cv2.max(acne_mask, mole_remove_mask)
+    keep_moles = cv2.subtract(protected_mole_mask, mole_remove_mask)
     total_count = len(selected_acne) + len(selected_moles)
     work = image.copy()
 
@@ -272,12 +276,12 @@ def remove_blemishes(
             0.25 + s_mole * 0.75 if s_mole > 0.0 else 0.0
         )
         blend = np.maximum(acne_blend, mole_blend) * (skin_mask.astype(np.float32) / 255.0)
-        # Never bleed acne repair over protected moles when mole_removal == 0
-        if s_mole <= 0.0 and np.any(protected_mole_mask):
+        if np.any(keep_moles):
             mole_guard = cv2.GaussianBlur(
-                cv2.dilate(protected_mole_mask, inpaint_kernel), (0, 0), 0.85,
+                cv2.dilate(keep_moles, inpaint_kernel), (0, 0), 0.85,
             ).astype(np.float32) / 255.0
             blend *= 1.0 - mole_guard
+            blend[keep_moles > 0] = 0.0
         out_f = work.astype(np.float32) * (1.0 - blend[:, :, None]) + cleaned.astype(np.float32) * blend[:, :, None]
         work = np.rint(np.clip(out_f, 0, 255)).astype(np.uint8)
 
@@ -299,8 +303,8 @@ def remove_blemishes(
         f_yellow = f_lab[:, :, 2] - f_local_lab[:, :, 2]
 
         excl = np.zeros(image.shape[:2], dtype=np.uint8)
-        if s_mole <= 0.0 and np.any(protected_mole_mask):
-            excl = cv2.dilate(protected_mole_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        if np.any(keep_moles):
+            excl = cv2.dilate(keep_moles, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
         freckle_raw = (
             core
             & (excl == 0)
@@ -336,6 +340,7 @@ def remove_blemishes(
             if np.any(excl):
                 excl_soft = cv2.GaussianBlur(excl, (0, 0), 0.9).astype(np.float32) / 255.0
                 freckle_soft *= 1.0 - excl_soft
+                freckle_soft[keep_moles > 0] = 0.0
 
             # Preserve fine micro-pore high frequency while lifting warm-brown freckle pigment
             l_orig = f_lab[:, :, 0]

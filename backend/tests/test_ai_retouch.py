@@ -215,6 +215,23 @@ def test_blemish_cleanup_detects_small_spot_and_preserves_dark_mole() -> None:
     np.testing.assert_array_equal(result.image[143, 157], image[143, 157])
 
 
+@pytest.mark.parametrize("height", [499, 500, 501])
+def test_blemish_area_scales_without_losing_small_moles(height: int) -> None:
+    image = np.full((height, 100, 3), (195, 150, 128), np.uint8)
+    skin = np.full(image.shape[:2], 255, np.uint8)
+    image[90:93, 30:33] = (165, 120, 99)
+    image[90:92, 35] = (20, 13, 10)
+    image[200, 30] = (165, 120, 99)
+    for remove_moles in (0.0, 1.0):
+        result = remove_blemishes(image, skin, strength=0.65, child_safe=False, mole_removal=remove_moles)
+        assert result.candidate_count == 1
+        assert np.all(result.candidate_mask[90:93, 30:33] == 255)
+        assert np.all(result.protected_mole_mask[90:92, 35] == 255)
+        assert result.image[91, 31, 0] > image[91, 31, 0]
+        np.testing.assert_array_equal(result.image[90:92, 35], image[90:92, 35])
+        np.testing.assert_array_equal(result.image[200, 30], image[200, 30])
+
+
 def test_blemish_cleanup_can_be_disabled_completely() -> None:
     image = np.full((240, 240, 3), (198, 148, 118), dtype=np.uint8)
     cv2.circle(image, (82, 145), 2, (122, 78, 64), -1)

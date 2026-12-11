@@ -26,9 +26,15 @@ from portrait_craft.ai_runtime.tiled import (
 )
 from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 from portrait_craft.api.app import create_app
-from portrait_craft.core.edit_settings import EditSettings, RelightSettings, RestoreSettings
+from portrait_craft.core.edit_settings import (
+    BrushStroke,
+    EditSettings,
+    RelightSettings,
+    RestoreSettings,
+)
 from portrait_craft.retouch.adjustments import apply_adjustments_float
 from portrait_craft.retouch.face import AnalyzedFace
+from portrait_craft.retouch.liquify import DisplacementPatch
 from portrait_craft.retouch.relight import (
     apply_low_frequency_relight,
     estimate_normals_from_depth,
@@ -534,6 +540,23 @@ def test_codeformer_face_restore_respects_fidelity_w_and_roi_parity(tmp_path: Pa
     assert roi_backend == "codeformer-fp16"
     mae = float(np.mean(np.abs(roi_out - full_out[by0:by1, bx0:bx1])))
     assert mae < 1e-5, f"ROI vs full-frame face_restore mismatch MAE={mae}"
+
+    # A protected feature follows the face warp in both full and cropped coordinates.
+    stroke = BrushStroke(size=0.07, feather=0.0, flow=1.0, points=[(0.5, 0.5)])
+    dx = np.full((100, 100), 20.0, dtype=np.float32)
+    patch = DisplacementPatch((100, 100, 200, 200), dx, np.zeros_like(dx), np.ones_like(dx))
+    inputs = dict(vision_suite=suite, full_source_u8=img_u8, protect_strokes=[stroke], displacement=patch)
+    protected, _ = apply_face_restore(full_f32, cfg, [face], **inputs)
+    protected_roi, _ = apply_face_restore(
+        full_f32[by0:by1, bx0:bx1], cfg, [face], origin=(bx0, by0), **inputs,
+    )
+    center = np.s_[157:164, 137:144]
+    assert np.abs(full_out[center] - full_f32[center]).max() > 0.001
+    np.testing.assert_array_equal(protected[center], full_f32[center])
+    np.testing.assert_array_equal(protected_roi[157-by0:164-by0, 137-bx0:144-bx0], full_f32[center])
+    # Away from the moved brush, each render must retain its own unprotected result.
+    np.testing.assert_array_equal(protected_roi[:, 165-bx0:], roi_out[:, 165-bx0:])
+    assert float(np.abs(protected_roi - protected[by0:by1, bx0:bx1]).mean()) < 1e-5
 
 
 def test_graceful_t0_fallback_without_any_onnx_weights(tmp_path: Path) -> None:

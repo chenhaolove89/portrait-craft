@@ -443,9 +443,9 @@ def apply_adaptive_skin_tone(
         out_b_low = out_b_low + np.clip(ref_b_field - out_b_low, -8.5, 5.5) * chroma_even * 0.66
 
         # Even out patchy dark & grayish-dull areas subtly while preserving natural 3D face shading.
-        l_dip = np.clip(ref_l_field - l_low, 0.0, 9.0)
+        l_dip = ref_l_field - l_low
         l_blotch_gate = smoothstep(l_dip, 1.0, 4.8) * (1.0 - smoothstep(l_dip, 9.0, 17.0)) * pure_w
-        out_l_low = out_l_low + l_dip * 0.32 * l_blotch_gate * unify_protect * s_unify
+        out_l_low = out_l_low + np.clip(l_dip, 0.0, 9.0) * 0.32 * l_blotch_gate * unify_protect * s_unify
         # Neutralize dull greenish-gray shadow casts (low a* in darker lower cheek / perioral zones).
         gray_dull = (
             smoothstep(ref_a_field - a_low, 0.5, 2.6)

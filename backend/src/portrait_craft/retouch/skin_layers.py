@@ -6,7 +6,9 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from portrait_craft.core.edit_settings import BrushStroke
 from portrait_craft.core.precision import FloatRGB
+from portrait_craft.retouch.brush import render_protect_mask
 from portrait_craft.retouch.clothing import ClothingSegmenter
 from portrait_craft.retouch.face import AnalyzedFace, Mask, RGBImage
 from portrait_craft.retouch.pose import BodyAnalyzer, associate_bodies_to_faces
@@ -235,6 +237,7 @@ def match_body_skin_tones(
     body_skin_override: FloatMask | None = None,
     neck_mask_override: FloatMask | None = None,
     per_face_neck_masks: dict[int, tuple[tuple[int, int, int, int], FloatMask]] | None = None,
+    protect_strokes: list[BrushStroke] | None = None,
 ) -> int:
     """Match exposed body & neck skin to the associated person's face, at native pixel precision."""
     full_h, full_w = source.shape[:2]
@@ -377,10 +380,10 @@ def match_body_skin_tones(
         )
         native_shift = cv2.resize(shift, size, interpolation=cv2.INTER_LINEAR)
         native_shift *= hard_skin[..., None]
-        if roi_bounds is None:
-            _add_tone_in_place(rgb[top:bottom, left:right], native_shift)
-        else:
-            crop_shift = native_shift[iy0 - top:iy1 - top, ix0 - left:ix1 - left]
-            _add_tone_in_place(rgb[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0], crop_shift)
+        crop_shift = native_shift[iy0 - top:iy1 - top, ix0 - left:ix1 - left]
+        if protect_strokes:
+            protect = render_protect_mask(protect_strokes, (full_w, full_h), crop_shift.shape[:2], (ix0, iy0))
+            crop_shift *= (1.0 - protect[..., None])
+        _add_tone_in_place(rgb[iy0 - ry0:iy1 - ry0, ix0 - rx0:ix1 - rx0], crop_shift)
         completed += 1
     return completed

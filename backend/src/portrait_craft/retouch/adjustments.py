@@ -47,6 +47,7 @@ from portrait_craft.retouch.tonal_math import (
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
     from portrait_craft.retouch.clothing import SemanticMatte
+    from portrait_craft.retouch.liquify import DisplacementPatch
 
 _NEUTRAL_COLOR = ColorAdjustments()
 _NEUTRAL_DETAIL = DetailAdjustments()
@@ -693,6 +694,7 @@ def _apply_adjustment_array(
     vision_suite: HeavyAIVisionSuite | None = None,
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
+    displacement: DisplacementPatch | None = None,
     source_sha256: str | None = None,
     reference_size: tuple[int, int] | None = None,
     origin: tuple[int, int] = (0, 0),
@@ -721,6 +723,8 @@ def _apply_adjustment_array(
             origin=origin,
             full_source_u8=full_source_u8,
             parsed_by_face=parsed_by_face,
+            protect_strokes=settings.mask_corrections.protect,
+            displacement=displacement,
         )
 
     # 2. Optical defringe (high-contrast edge CA removal) & Camera Calibration (front of color pipeline)
@@ -1015,6 +1019,7 @@ def apply_adjustments_float(
     vision_suite: HeavyAIVisionSuite | None = None,
     faces: Sequence[AnalyzedFace] | None = None,
     full_source_u8: RGBImage | None = None,
+    displacement: DisplacementPatch | None = None,
     source_sha256: str | None = None,
     lut: CubeLUT | None = None,
     reference_size: tuple[int, int] | None = None,
@@ -1041,6 +1046,7 @@ def apply_adjustments_float(
         vision_suite=vision_suite,
         faces=faces,
         full_source_u8=full_source_u8,
+        displacement=displacement,
         source_sha256=source_sha256,
         reference_size=reference_size,
         origin=origin,

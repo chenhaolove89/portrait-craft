@@ -1167,6 +1167,7 @@ class RetouchPipeline:
                         vision_suite=effective_provider.vision_suite,
                         faces=resolved_faces,
                         full_source_u8=np.asarray(working_base.to_image(), dtype=np.uint8),
+                        displacement=geom_outputs.get("displacement_patch"),
                         source_sha256=None if pre_restored else source_sha256,
                         lut=lut,
                         atmospheric_light=atmospheric_light,
