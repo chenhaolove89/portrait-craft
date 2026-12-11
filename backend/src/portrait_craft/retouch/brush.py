@@ -217,7 +217,7 @@ def render_protect_mask(
     if not strokes:
         return mask
     paint_mask(mask, strokes, size, origin)
-    return np.clip(mask, 0.0, 1.0)
+    return np.clip(mask, 0.0, 1.0, out=mask)
 
 
 def exclude_protect_mask(
@@ -234,3 +234,27 @@ def exclude_protect_mask(
         return mask
     attenuated = mask.astype(np.float32) * (1.0 - protect)
     return np.rint(np.clip(attenuated, 0.0, 255.0)).astype(np.uint8)
+
+
+def restore_protected_pixels(
+    before: NDArray[np.uint8], edited: NDArray[np.uint8], strokes: list[BrushStroke],
+) -> None:
+    """Composite source-space protection once, before portrait geometry moves the pixels."""
+    if not strokes:
+        return
+    h, w = edited.shape[:2]
+    boxes = [box for stroke in strokes if (box := stroke_bounds(stroke, (w, h))) is not None]
+    if not boxes:
+        return
+    left = min(box[0] for box in boxes)
+    top = min(box[1] for box in boxes)
+    right = max(box[2] for box in boxes)
+    bottom = max(box[3] for box in boxes)
+    alpha = render_protect_mask(strokes, (w, h), (bottom - top, right - left), (left, top))
+    # Bound RGB workspace even for a long stroke on a full-size RAW.
+    for row in range(top, bottom, 128):
+        end = min(row + 128, bottom)
+        weight = alpha[row - top:end - top, :, None]
+        if np.any(weight):
+            dst = edited[row:end, left:right]
+            dst[:] = np.rint(dst * (1.0 - weight) + before[row:end, left:right] * weight)

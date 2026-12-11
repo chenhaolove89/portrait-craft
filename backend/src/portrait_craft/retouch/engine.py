@@ -32,7 +32,7 @@ from portrait_craft.retouch.body import (
     build_body_geometry_warp,
     render_background_locked_warp,
 )
-from portrait_craft.retouch.brush import correct_mask, exclude_protect_mask, render_protect_mask
+from portrait_craft.retouch.brush import correct_mask, render_protect_mask, restore_protected_pixels
 from portrait_craft.retouch.clothing import apply_clothing_dewrinkle, apply_clothing_lint_removal
 from portrait_craft.retouch.commercial_specials import (
     refine_chin_and_neck,
@@ -281,9 +281,7 @@ def _face_cache_key(
         details.catchlight.enabled,
         details.catchlight.strength,
         details.catchlight_style,
-        tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.skin),
-        tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.hairline),
-        tuple((st.mode, st.size, st.feather, st.flow, tuple(st.points)) for st in corr.protect),
+        corr.model_dump_json(),
     )
 
 
@@ -743,17 +741,19 @@ class LocalRetouchEngine:
             protect_float = render_protect_mask(
                 corrections.protect, source_size, crop.shape[:2], (cx0, cy0),
             )
-            working_mask = exclude_protect_mask(
-                raw_working_mask, corrections.protect, source_size, (cx0, cy0),
-            )
+            # Keep fully protected pixels out of the analysis. Feather/flow is
+            # applied to the combined edit below, including landmark-only effects.
+            working_mask = raw_working_mask
+            tone_mask = raw_tone_mask
+            if corrections.protect:
+                available = protect_float < 1.0 - 1e-6
+                working_mask = raw_working_mask * available
+                tone_mask = raw_tone_mask * available
             if face_demo is not None and face_demo.facial_hair_mask is not None:
                 stubble_crop = face_demo.facial_hair_mask[cy0:cy1, cx0:cx1]
                 working_mask = np.rint(
                     working_mask.astype(np.float32) * (1.0 - np.clip(stubble_crop * 0.88, 0.0, 0.88))
                 ).astype(np.uint8)
-            tone_mask = exclude_protect_mask(
-                raw_tone_mask, corrections.protect, source_size, (cx0, cy0),
-            )
             face_width = effective_face_width(local_landmarks, tone_mask)
             makeup_guard = detect_makeup_and_contour_mask(
                 rgb_to_lab(crop),
@@ -777,7 +777,10 @@ class LocalRetouchEngine:
                 target, destination = mask_preview
                 if target in ("skin", "hairline"):
                     area = destination[cy0:cy1, cx0:cx1]
-                    np.maximum(area, tone_mask if target == "skin" else flyaways.mask, out=area)
+                    shown_mask = tone_mask if target == "skin" else flyaways.mask
+                    if corrections.protect:
+                        shown_mask = np.rint(shown_mask * (1.0 - protect_float)).astype(np.uint8)
+                    np.maximum(area, shown_mask, out=area)
             flyaway_candidates += flyaways.candidates
             crop = flyaways.image
             special_limit = 0.45 if preset.child_safe else 1.0
@@ -956,7 +959,6 @@ class LocalRetouchEngine:
                 strengths,
                 face_width=face_width,
                 face_parsing=crop_parsing,
-                protect_mask=protect_float if corrections.protect else None,
                 child_safe=preset.child_safe,
             )
             teeth = whiten_teeth(
@@ -1209,6 +1211,7 @@ class LocalRetouchEngine:
             if mask_preview is not None and mask_preview[0] == "hairline":
                 np.maximum(mask_preview[1], outer_res.mask, out=mask_preview[1])
 
+        restore_protected_pixels(source, output, corrections.protect)
         if apply_geometry:
             output, reshaped_bodies, _, _ = self.apply_combined_geometry_array(
                 output,

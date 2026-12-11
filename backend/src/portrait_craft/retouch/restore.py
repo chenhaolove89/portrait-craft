@@ -9,8 +9,10 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from portrait_craft.core.edit_settings import RestoreSettings
+from portrait_craft.core.edit_settings import BrushStroke, RestoreSettings
+from portrait_craft.retouch.brush import render_protect_mask
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
+from portrait_craft.retouch.liquify import DisplacementPatch, warp_mask_by_displacement
 from portrait_craft.retouch.tonal_math import lab_to_rgb_float, rgb_to_lab_float
 
 if TYPE_CHECKING:
@@ -226,6 +228,8 @@ def apply_face_restore(
     origin: tuple[int, int] = (0, 0),
     full_source_u8: RGBImage | None = None,
     parsed_by_face: dict[int, tuple[tuple[int, int, int, int], FaceParsingMaps]] | None = None,
+    protect_strokes: list[BrushStroke] | None = None,
+    displacement: DisplacementPatch | None = None,
 ) -> tuple[FloatRGB | RGBImage, str]:
     """On-demand CodeFormer face restoration with 5-point alignment, high-fidelity `w`, and ROI parity.
 
@@ -248,6 +252,13 @@ def apply_face_restore(
         else (np.rint(work * 255.0).astype(np.uint8) if floating else rgb)
     )
     canvas_h, canvas_w = source_canvas.shape[:2]
+    protect = None
+    if protect_strokes:
+        if displacement is None:
+            protect = render_protect_mask(protect_strokes, (canvas_w, canvas_h), (h, w), origin)
+        else:
+            full_mask = render_protect_mask(protect_strokes, (canvas_w, canvas_h), (canvas_h, canvas_w))
+            protect = warp_mask_by_displacement(full_mask, displacement)[oy:oy + h, ox:ox + w]
     strength = float(np.clip(settings.face_restore_strength / 100.0, 0.0, 1.0))
     fidelity_w = float(np.clip(settings.face_restore_fidelity, 0.65, 0.95))
     ellipse_512 = _feathered_face_ellipse_mask(512)
@@ -346,6 +357,8 @@ def apply_face_restore(
                     ]
                     warped_mask = warped_mask * (1.0 - np.clip(occ_roi * 0.95, 0.0, 0.95))
 
+        if protect is not None:
+            warped_mask *= 1.0 - protect
         alpha = np.clip(warped_mask * strength, 0.0, 1.0)[..., None]
         work = work * (1.0 - alpha) + warped_face * alpha
         restored_any = True

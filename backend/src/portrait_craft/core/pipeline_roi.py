@@ -522,6 +522,7 @@ async def render_fullres_roi_preview(
                 vision_suite=pipeline.local_compute.vision_suite,
                 faces=roi_faces,
                 full_source_u8=_segmentation_source_full(),
+                displacement=geom_meta.get("displacement_patch"),
                 source_sha256=entry.source_sha256 if not geometry_active else None,
                 lut=lut,
                 reference_size=native_size,

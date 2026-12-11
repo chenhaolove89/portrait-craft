@@ -497,6 +497,7 @@ class LocalComputeProvider(ComputeProvider):
                 poses_override=bodies,
                 body_skin_override=body_skin_override,
                 per_face_neck_masks=per_face_neck_masks or None,
+                protect_strokes=preset.adjustments.mask_corrections.protect,
             ) if models_ready else 0
             layers.append(LayerPlan(
                 name="Face-to-Body Skin Tone", kind="body_skin_tone", opacity=tone_max,

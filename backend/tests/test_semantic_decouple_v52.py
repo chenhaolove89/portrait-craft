@@ -25,6 +25,7 @@ from mediapipe.python.solutions.face_mesh_connections import (
 from PIL import Image
 
 from portrait_craft.ai_runtime.vision import _SEGFORMER_IDS, _build_face_parsing_maps
+from portrait_craft.core.edit_settings import BrushStroke
 from portrait_craft.core.models import FaceDetectionSummary
 from portrait_craft.core.presets import get_preset
 from portrait_craft.retouch.clothing import SemanticMatte
@@ -262,6 +263,16 @@ def test_per_face_neck_masks_survive_overlapping_group_poses() -> None:
     # BOTH Person 0 and Person 1 (whose pose was overlapped by Pose 0!) must lift smoothly toward their face!
     assert float(np.median(y_after[105:140, 95:125])) > float(np.median(y_before[105:140, 95:125])) + 0.045
     assert float(np.median(y_after[105:140, 205:235])) > float(np.median(y_before[105:140, 205:235])) + 0.045
+
+    # Blocking one neck patch leaves the other subject's correction intact.
+    stroke = BrushStroke(points=[(110 / (w - 1), 120 / (h - 1))], size=0.1, flow=1.0, feather=0.0)
+    guarded = rgb.copy()
+    match_body_skin_tones(
+        guarded, source_u8, faces, [0.88, 0.88], StaticBodyAnalyzer(poses), _EmptyBodySkinSegmenter(),
+        poses_override=poses, per_face_neck_masks=per_face_necks, protect_strokes=[stroke],
+    )
+    np.testing.assert_array_equal(guarded[117:124, 107:114], rgb[117:124, 107:114])
+    np.testing.assert_array_equal(guarded[:, 200:240], out[:, 200:240])
 
 
 def test_skin_tone_preserves_3d_depth_contrast_and_warm_peach_hue() -> None:

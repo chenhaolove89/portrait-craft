@@ -385,6 +385,17 @@ def test_low_strength_edits_scale_eyeglass_shadow_and_texture_proportionally() -
     assert float(np.std(high_edit)) >= float(np.std(high_orig)) * 0.92
 
 
+def test_tone_unification_lifts_mild_dips_and_preserves_deep_shadows() -> None:
+    image = np.full((220, 220, 3), (185, 135, 118), np.uint8)
+    image[:, 55:64] = (169, 119, 102)
+    image[:, 145:154] = (110, 75, 64)
+    skin = np.full(image.shape[:2], 255, np.uint8)
+    edited = apply_adaptive_skin_tone(image, None, skin, whitening_strength=0.0, unify_strength=1.0)
+    delta_l = rgb_to_lab(edited)[:, :, 0] - rgb_to_lab(image)[:, :, 0]
+    assert delta_l[110, 59] > 0.5
+    assert abs(delta_l[110, 149]) < 0.5
+
+
 def test_ita_adaptive_whitening_protects_fair_and_deep_while_brightening_warm_medium() -> None:
     def make_lab_face(l_val: float, a_val: float, b_val: float) -> tuple[np.ndarray, np.ndarray]:
         img, lm = _textured_face_image(400, seed=171)
