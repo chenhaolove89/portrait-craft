@@ -825,13 +825,25 @@ class LocalComputeProvider(ComputeProvider):
         self,
         image: WorkingImage,
         preset: PresetConfig,
+        *,
+        subject_matte: NDArray[np.float32] | None = None,
     ) -> WorkingImage:
         if preset.look == "vivid":
             pixels = image.to_image()
-            matte = self.subject_masker.matte(np.asarray(pixels, dtype=np.uint8))
+            matte = (
+                subject_matte
+                if (subject_matte is not None and subject_matte.shape == image.rgb.shape[:2])
+                else self.subject_masker.matte(np.asarray(pixels, dtype=np.uint8))
+            )
             return WorkingImage(apply_vivid_grade_float(image.rgb, matte))
-        arr = image.rgb.copy()
         strengths = preset.strengths
+        if (
+            strengths.shadow_lift <= 0
+            and strengths.highlight_recovery <= 0
+            and strengths.warmth_shift == 0
+        ):
+            return WorkingImage(image.rgb.copy())
+        arr = image.rgb.copy()
         if strengths.shadow_lift > 0:
             luma = (
                 np.float32(0.2126) * arr[:, :, 0]
@@ -862,6 +874,13 @@ class LocalComputeProvider(ComputeProvider):
             arr[:, :, 0] += np.float32(warmth * 0.06)
             arr[:, :, 1] += np.float32(warmth * 0.015)
             arr[:, :, 2] -= np.float32(warmth * 0.05)
+        if subject_matte is not None and subject_matte.shape == arr.shape[:2]:
+            # Confine portrait-domain lighting & warmth strictly inside the AI foreground subject matte
+            # so background sky, walls, and surroundings remain 100% untouched when only a portrait preset is active.
+            src = image.rgb
+            for y0 in range(0, arr.shape[0], 192):
+                alpha = np.clip(subject_matte[y0 : y0 + 192], np.float32(0.0), np.float32(1.0))[..., None]
+                arr[y0 : y0 + 192] = src[y0 : y0 + 192] * (np.float32(1.0) - alpha) + arr[y0 : y0 + 192] * alpha
         return WorkingImage(arr)
 
     async def color_grade(

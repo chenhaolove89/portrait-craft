@@ -241,4 +241,37 @@ describe("PresetStackPanel", () => {
     expect(s3.recipe.adjustments.lut?.strength).toBeCloseTo(0.6, 3);
     expect(s3.recipe.strength_overrides.skin_smoothing).toBe(s1.recipe.strength_overrides.skin_smoothing);
   });
+
+  it("renders a minimal PixCake-style tab bar and single-column text list without thumbnail cards or empty slot boxes", () => {
+    const html = renderToStaticMarkup(
+      <PresetStackPanel
+        recipe={fromPreset(FALLBACK_PRESETS[0])}
+        stack={createEmptyPresetStack()}
+        presetsV2={FALLBACK_PRESETS_V2}
+        classicPresets={FALLBACK_PRESETS}
+        activeClassicPreset={FALLBACK_PRESETS[0].name}
+        onSelectClassicPreset={vi.fn()}
+        onApplyPresetV2={vi.fn()}
+        onSetSlotStrength={vi.fn()}
+        onToggleSlotEnabled={vi.fn()}
+        onResetSlot={vi.fn()}
+        onClearSlot={vi.fn()}
+        onPresetsChanged={vi.fn()}
+        onApplyLegacyRecipe={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain("preset-tabs-bar");
+    expect(html).toContain("经典");
+    expect(html).toContain("人物");
+    expect(html).toContain("场景");
+    expect(html).toContain("组合");
+    expect(html).toContain("preset-text-list");
+    expect(html).toContain("preset-list-row");
+    // No photo cards, no 2-column thumbnail grid, no empty slot placeholders
+    expect(html).not.toContain("preset-tile");
+    expect(html).not.toContain("preset-thumb-img");
+    expect(html).not.toContain("未叠加");
+    expect(html).not.toContain("preset-tier-tag");
+  });
 });

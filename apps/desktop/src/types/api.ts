@@ -1319,6 +1319,9 @@ export interface DownloadProgress {
   downloaded_bytes: number;
   total_bytes: number;
   progress: number;
+  speed_bytes_per_sec?: number;
+  eta_seconds?: number | null;
+  active_source?: string | null;
   error: string | null;
   verified_sha256: string | null;
 }

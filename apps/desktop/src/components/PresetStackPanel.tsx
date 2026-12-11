@@ -1,20 +1,21 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useMemo, useRef, useState } from "react";
 import {
+  Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   Eye,
   EyeOff,
   FolderSync,
   FolderUp,
-  Globe,
-  Layers,
   Palette,
   Pencil,
   Plus,
   RotateCcw,
+  Search,
   Share2,
-  Sparkles,
   Star,
   Trash2,
   Upload,
@@ -42,11 +43,13 @@ import {
   extractPresetPayloadFromRecipe,
   inferPresetKindFromScopes,
   isLikelyPresetV2File,
+  isRecipeUnretouched,
   parsePresetV2Json,
 } from "../services/presetStack";
 import {
   createPresetThumbnail,
   encodePresetShareCode,
+  localizePresetName,
   parsePresetShareCode,
   parseRecipeBundle,
 } from "../services/recipes";
@@ -58,11 +61,13 @@ import {
 } from "../services/shareCodeV2";
 import { isLikelyXmpPreset, parseXmpToPresetV2 } from "../services/xmpPresetImporter";
 import { CommunityPlazaView } from "./CommunityPlazaView";
+import { classifyPresetTier } from "./EditWorkbench";
 import { PresetImportDiagnosticsCard } from "./PresetImportDiagnosticsCard";
 import { PresetMigrationDialog } from "./PresetMigrationDialog";
 import type {
   ActivePresetSlot,
   PresetBatchImportResponse,
+  PresetConfig,
   PresetKind,
   PresetScope,
   PresetStackState,
@@ -70,6 +75,17 @@ import type {
   PresetV2CreatePayload,
   WorkbenchRecipe,
 } from "../types/api";
+
+type PresetPanelTab = "classic" | PresetKind | "community";
+
+const CLASSIC_TIER_ORDER = [
+  "商业婚纱",
+  "影棚韩系",
+  "外景清新",
+  "胶片氛围",
+  "真实自然",
+  "护童",
+] as const;
 
 const MAX_IMPORT_BYTES = 64_000_000;
 const COMMERCIAL_IMPORT_ACCEPT =
@@ -93,6 +109,9 @@ interface PresetStackPanelProps {
   recipe: WorkbenchRecipe;
   stack: PresetStackState;
   presetsV2: PresetV2[];
+  classicPresets?: PresetConfig[];
+  activeClassicPreset?: string;
+  onSelectClassicPreset?: (name: string) => void;
   libraryRoot?: string;
   presetThumbnails?: Record<string, string>;
   previewImage?: string;
@@ -226,8 +245,10 @@ export function PresetStackPanel({
   recipe,
   stack,
   presetsV2,
+  classicPresets,
+  activeClassicPreset,
+  onSelectClassicPreset,
   libraryRoot,
-  presetThumbnails,
   previewImage,
   onApplyPresetV2,
   onSetSlotStrength,
@@ -239,11 +260,13 @@ export function PresetStackPanel({
   onActiveTabChange,
   community,
 }: PresetStackPanelProps) {
-  const [panelMode, setPanelMode] = useState<"local" | "community">("local");
-  const [activeTab, setActiveTab] = useState<PresetKind>("portrait");
-  const [categoryFilter, setCategoryFilter] = useState("all");
+  const hasClassicPresets = Boolean(classicPresets && classicPresets.length > 0 && onSelectClassicPreset);
+  const [activeTab, setActiveTab] = useState<PresetPanelTab>(
+    hasClassicPresets ? "classic" : "portrait",
+  );
   const [query, setQuery] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   const [saveOpen, setSaveOpen] = useState(false);
   const [saveKind, setSaveKind] = useState<PresetKind>("portrait");
@@ -277,25 +300,63 @@ export function PresetStackPanel({
   }, [presetsV2]);
 
   const tabItems = useMemo(
-    () => presetsV2.filter((item) => item.kind === activeTab),
+    () => (
+      activeTab === "classic" || activeTab === "community"
+        ? []
+        : presetsV2.filter((item) => item.kind === activeTab)
+    ),
     [presetsV2, activeTab],
-  );
-
-  const categories = useMemo(
-    () => [...new Set(tabItems.map((item) => item.category))].sort(),
-    [tabItems],
   );
 
   const visibleItems = useMemo(() => {
     const q = query.trim().toLocaleLowerCase();
     return tabItems.filter((item) => {
       if (favoritesOnly && !item.favorite) return false;
-      if (categoryFilter !== "all" && item.category !== categoryFilter) return false;
       if (!q) return true;
       const hay = `${item.name} ${item.category} ${item.description} ${item.tags.join(" ")}`.toLocaleLowerCase();
       return hay.includes(q);
     });
-  }, [tabItems, favoritesOnly, categoryFilter, query]);
+  }, [tabItems, favoritesOnly, query]);
+
+  const groupedV2Items = useMemo(() => {
+    const map = new Map<string, PresetV2[]>();
+    for (const item of visibleItems) {
+      const group = item.category?.trim() || "未分组";
+      const list = map.get(group);
+      if (list) list.push(item);
+      else map.set(group, [item]);
+    }
+    return [...map.entries()];
+  }, [visibleItems]);
+
+  const groupedClassicPresets = useMemo(() => {
+    if (!classicPresets?.length) return [];
+    const q = query.trim().toLocaleLowerCase();
+    const map = new Map<string, PresetConfig[]>();
+    for (const preset of classicPresets) {
+      const title = localizePresetName(preset.name, preset.display_name);
+      const tier = classifyPresetTier(preset);
+      if (q) {
+        const hay = `${title} ${preset.name} ${tier.label} ${preset.description || ""}`.toLocaleLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      const list = map.get(tier.label);
+      if (list) list.push(preset);
+      else map.set(tier.label, [preset]);
+    }
+    const ordered: Array<[string, PresetConfig[]]> = [];
+    for (const label of CLASSIC_TIER_ORDER) {
+      const list = map.get(label);
+      if (list?.length) {
+        ordered.push([label, list]);
+        map.delete(label);
+      }
+    }
+    for (const entry of map.entries()) {
+      ordered.push(entry);
+    }
+    return ordered;
+  }, [classicPresets, query]);
 
   const userPresets = useMemo(
     () => presetsV2.filter((item) => !item.builtin),
@@ -307,17 +368,26 @@ export function PresetStackPanel({
     [presetsV2],
   );
 
-  function switchTab(next: PresetKind) {
+  function switchTab(next: PresetPanelTab) {
     setActiveTab(next);
-    setCategoryFilter("all");
-    onActiveTabChange?.(next);
+    if (next === "portrait" || next === "scene" || next === "combo" || next === "modifier") {
+      onActiveTabChange?.(next);
+    }
+  }
+
+  function toggleGroupCollapsed(groupKey: string) {
+    setCollapsedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
   }
 
   function openSaveDrawer() {
     const detected = detectChangedScopes(recipe);
+    const fallbackKind: PresetKind =
+      activeTab === "portrait" || activeTab === "scene" || activeTab === "combo" || activeTab === "modifier"
+        ? activeTab
+        : "combo";
     const preferredKind: PresetKind = activeTab === "modifier"
       ? "modifier"
-      : (detected.length ? inferPresetKindFromScopes(detected) : activeTab);
+      : (detected.length ? inferPresetKindFromScopes(detected) : fallbackKind);
     const allowedSet = new Set<PresetScope>(
       preferredKind === "portrait"
         ? PORTRAIT_SCOPES
@@ -956,6 +1026,29 @@ export function PresetStackPanel({
     return PRESET_SCOPE_META;
   }, [saveKind]);
 
+  const navTabs = useMemo<Array<{ key: PresetPanelTab; label: string }>>(() => {
+    const list: Array<{ key: PresetPanelTab; label: string }> = [];
+    if (hasClassicPresets) {
+      list.push({ key: "classic", label: "经典" });
+    }
+    list.push(
+      { key: "portrait", label: "人物" },
+      { key: "scene", label: "场景" },
+      { key: "combo", label: "组合" },
+    );
+    if (countsByKind.modifier > 0) {
+      list.push({ key: "modifier", label: "微调" });
+    }
+    if (community) {
+      list.push({ key: "community", label: "社区" });
+    }
+    return list;
+  }, [hasClassicPresets, countsByKind.modifier, community]);
+
+  const hasAnyActiveSlot = Boolean(stack.portrait || stack.scene);
+  const recipeUnretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
+  const isSearching = query.trim().length > 0;
+
   return (
     <div
       className={`preset-stack-panel ${draggingOver ? "is-drop-active" : ""}`}
@@ -972,33 +1065,55 @@ export function PresetStackPanel({
         });
       }}
     >
-      {/* A 方案：清晰双主槽位状态与独立强度控制 */}
-      <div className="preset-slot-stack" role="region" aria-label="可叠加预设槽位">
-        <SlotStatusCard
-          slotKind="portrait"
-          label="人物预设"
-          slot={stack.portrait}
-          onSetStrength={(val) => onSetSlotStrength("portrait", val)}
-          onToggleEnabled={(en) => onToggleSlotEnabled("portrait", en)}
-          onReset={() => onResetSlot("portrait")}
-          onClear={() => onClearSlot("portrait")}
-        />
-        <SlotStatusCard
-          slotKind="scene"
-          label="场景色彩"
-          slot={stack.scene}
-          onSetStrength={(val) => onSetSlotStrength("scene", val)}
-          onToggleEnabled={(en) => onToggleSlotEnabled("scene", en)}
-          onReset={() => onResetSlot("scene")}
-          onClear={() => onClearSlot("scene")}
-        />
+      {/* 统一精简顶部 Tab 栏（参考像素蛋糕：单行切换，无多层嵌套） */}
+      <div className="preset-tabs-bar" role="tablist" aria-label="风格预设分类">
+        {navTabs.map((tab) => (
+          <button
+            key={tab.key}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.key}
+            className={`preset-tab-btn ${activeTab === tab.key ? "is-active" : ""}`}
+            onClick={() => switchTab(tab.key)}
+          >
+            {tab.label}
+          </button>
+        ))}
       </div>
+
+      {/* 仅在已叠加槽位时展示紧凑强度控制条，未叠加时不占空间 */}
+      {hasAnyActiveSlot && (
+        <div className="preset-slot-stack" role="region" aria-label="可叠加预设槽位">
+          {stack.portrait && (
+            <SlotStatusCard
+              slotKind="portrait"
+              label="人物预设"
+              slot={stack.portrait}
+              onSetStrength={(val) => onSetSlotStrength("portrait", val)}
+              onToggleEnabled={(en) => onToggleSlotEnabled("portrait", en)}
+              onReset={() => onResetSlot("portrait")}
+              onClear={() => onClearSlot("portrait")}
+            />
+          )}
+          {stack.scene && (
+            <SlotStatusCard
+              slotKind="scene"
+              label="场景色彩"
+              slot={stack.scene}
+              onSetStrength={(val) => onSetSlotStrength("scene", val)}
+              onToggleEnabled={(en) => onToggleSlotEnabled("scene", en)}
+              onReset={() => onResetSlot("scene")}
+              onClear={() => onClearSlot("scene")}
+            />
+          )}
+        </div>
+      )}
 
       {/* 正在免安装试看社区预设时的防污染提示横幅 */}
       {community?.activeTrialId && (
         <div className="community-trial-banner" role="status">
           <span>
-            <Eye size={12} aria-hidden="true" /> 正在试看「{community.activeTrialName}」（未入库，取消不污染原配方）
+            <Eye size={12} aria-hidden="true" /> 正在试看「{community.activeTrialName}」（未入库）
           </span>
           <button
             type="button"
@@ -1010,247 +1125,271 @@ export function PresetStackPanel({
         </div>
       )}
 
-      {/* 顶部模式切换：本地开放预设库 vs 开放社区广场 */}
-      <div className="preset-mode-switch" role="tablist" aria-label="预设来源模式">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={panelMode === "local"}
-          className={`preset-mode-tab ${panelMode === "local" ? "active" : ""}`}
-          onClick={() => setPanelMode("local")}
-        >
-          <Layers size={12} aria-hidden="true" /> 本地开放库
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={panelMode === "community"}
-          className={`preset-mode-tab ${panelMode === "community" ? "active" : ""}`}
-          onClick={() => setPanelMode("community")}
-        >
-          <Globe size={12} aria-hidden="true" /> 社区广场
-        </button>
-      </div>
-
-      {panelMode === "community" && community ? (
+      {activeTab === "community" && community ? (
         <CommunityPlazaView
           activeTrialId={community.activeTrialId}
           onStartTrial={community.onStartTrial}
           onCancelTrial={community.onCancelTrial}
           onInstalledPreset={(installed) => {
             community.onInstalledPreset(installed);
-            setPanelMode("local");
             switchTab(installed.kind);
           }}
         />
       ) : (
       <>
-      {/* 分域主切卡：人物 / 场景色彩 / 一键组合 / 专项微调 */}
-      <div className="preset-kind-tabs" role="tablist" aria-label="开放预设分类维度">
-        {([
-          ["portrait", "人物", User],
-          ["scene", "场景色彩", Palette],
-          ["combo", "组合", Layers],
-          ["modifier", "微调", Sparkles],
-        ] as const).map(([kind, label, Icon]) => (
+      {/* 极简搜索行 */}
+      <div className="preset-search-row">
+        <div className="preset-search-box">
+          <Search size={12} className="preset-search-icon" aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="搜索预设"
+            placeholder="搜索预设名称…"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </div>
+        {activeTab !== "classic" && (
           <button
-            key={kind}
             type="button"
-            role="tab"
-            aria-selected={activeTab === kind}
-            className={`preset-kind-tab ${activeTab === kind ? "active" : ""}`}
-            onClick={() => switchTab(kind)}
+            className={`preset-v2-fav-filter ${favoritesOnly ? "active" : ""}`}
+            title="仅显示已收藏"
+            aria-label="仅显示已收藏"
+            aria-pressed={favoritesOnly}
+            onClick={() => setFavoritesOnly((prev) => !prev)}
           >
-            <Icon size={12} aria-hidden="true" />
-            <span>{label}</span>
-            <small className="tnum">{countsByKind[kind]}</small>
+            <Star size={12} fill={favoritesOnly ? "currentColor" : "none"} />
           </button>
-        ))}
-      </div>
-
-      {/* 分组筛选与搜索 */}
-      <div className="preset-v2-filterbar">
-        <input
-          type="search"
-          aria-label="搜索开放预设"
-          placeholder={`搜索${activeTab === "portrait" ? "人物" : activeTab === "scene" ? "场景色彩" : "开放"}预设…`}
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-        />
-        <select
-          aria-label="按分组筛选预设"
-          value={categoryFilter}
-          onChange={(event) => setCategoryFilter(event.target.value)}
-        >
-          <option value="all">全部分组</option>
-          {categories.map((cat) => (
-            <option key={cat} value={cat}>{cat}</option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className={`preset-v2-fav-filter ${favoritesOnly ? "active" : ""}`}
-          title="仅显示已收藏"
-          aria-label="仅显示已收藏"
-          aria-pressed={favoritesOnly}
-          onClick={() => setFavoritesOnly((prev) => !prev)}
-        >
-          <Star size={13} fill={favoritesOnly ? "currentColor" : "none"} />
-        </button>
-      </div>
-
-      {/* 开放预设接触印样网格 */}
-      <div className="preset-grid preset-v2-grid" role="group" aria-label="开放预设列表">
-        {visibleItems.map((item) => {
-          const isCurrent =
-            (item.kind === "portrait" && stack.portrait?.presetId === item.id) ||
-            (item.kind === "scene" && stack.scene?.presetId === item.id) ||
-            (item.kind === "combo" &&
-              item.combo_refs?.portrait_id === stack.portrait?.presetId &&
-              item.combo_refs?.scene_id === stack.scene?.presetId);
-          const thumbUrl = presetThumbnails?.[item.id] || item.thumbnail || undefined;
-          const swatchClass = item.swatch ? `swatch-${item.swatch}` : "swatch-natural_portrait";
-          const originBadge = ORIGIN_BADGES[item.origin.source];
-
-          return (
-            <div key={item.id} className={`preset-v2-card-wrap ${isCurrent ? "active" : ""}`}>
-              <button
-                type="button"
-                className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
-                aria-pressed={isCurrent}
-                title={`${item.name} · ${item.description || item.category}\n板块：${item.scopes.length} 项（套用后右侧滑块真实可调）`}
-                onClick={() => onApplyPresetV2(item)}
-              >
-                <span className="preset-thumb-frame">
-                  {thumbUrl ? (
-                    <img src={thumbUrl} alt={`${item.name} 预览`} className="preset-thumb-img" />
-                  ) : (
-                    <span className={`preset-swatch ${swatchClass}`} aria-hidden="true" />
-                  )}
-                  <span className="preset-active-dot" aria-hidden="true" />
-                  {(originBadge || !item.builtin) && (
-                    <span className="preset-v2-origin-chip">
-                      {originBadge || "自定义"}
-                    </span>
-                  )}
-                  <span className="preset-caption">
-                    <strong className="preset-name">{item.name}</strong>
-                    <span className="preset-tier-sub">{item.category}</span>
-                  </span>
-                </span>
-              </button>
-              <div className="preset-v2-user-bar">
-                {!item.builtin && deleteId === item.id ? (
-                  <>
-                    <button type="button" className="link-btn text-warn" onClick={() => void handleDelete(item)}>
-                      确认删
-                    </button>
-                    <button type="button" className="link-btn" onClick={() => setDeleteId("")}>
-                      取消
-                    </button>
-                  </>
-                ) : !item.builtin && renameId === item.id ? (
-                  <form
-                    className="preset-v2-inline-rename"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      void handleRename(item);
-                    }}
-                  >
-                    <input
-                      aria-label="重命名预设"
-                      value={renameText}
-                      maxLength={60}
-                      onChange={(event) => setRenameText(event.target.value)}
-                    />
-                    <button type="submit" className="link-btn" disabled={!renameText.trim()}>存</button>
-                    <button type="button" className="link-btn" onClick={() => setRenameId("")}>×</button>
-                  </form>
-                ) : (
-                  <>
-                    {!item.builtin && (
-                      <button
-                        type="button"
-                        className={`preset-v2-mini-btn ${item.favorite ? "active" : ""}`}
-                        title={item.favorite ? "取消收藏" : "收藏"}
-                        onClick={() => void handleToggleFavorite(item)}
-                      >
-                        <Star size={11} fill={item.favorite ? "currentColor" : "none"} />
-                      </button>
-                    )}
-                    {!item.builtin && (
-                      <button
-                        type="button"
-                        className="preset-v2-mini-btn"
-                        title="重命名预设"
-                        onClick={() => {
-                          setDeleteId("");
-                          setRenameId(item.id);
-                          setRenameText(item.name);
-                        }}
-                      >
-                        <Pencil size={11} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="preset-v2-mini-btn"
-                      title={item.builtin ? "复制内置预设为可编辑副本" : "复制预设"}
-                      onClick={() => void handleDuplicate(item)}
-                    >
-                      <Copy size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      className="preset-v2-mini-btn"
-                      title="导出为 .pcpreset 文件"
-                      onClick={() => downloadSinglePreset(item)}
-                    >
-                      <Download size={11} />
-                    </button>
-                    {!item.builtin && (
-                      <button
-                        type="button"
-                        className="preset-v2-mini-btn"
-                        title="一键脱敏分享到社区广场（自动生成 PC2 码并剥离本机路径）"
-                        onClick={() => void handleShareToCommunity(item)}
-                      >
-                        <Share2 size={11} />
-                      </button>
-                    )}
-                    {!item.builtin && (
-                      <button
-                        type="button"
-                        className="preset-v2-mini-btn"
-                        title="删除本地预设"
-                        onClick={() => {
-                          setRenameId("");
-                          setDeleteId(item.id);
-                        }}
-                      >
-                        <Trash2 size={11} />
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
-          );
-        })}
-        {!visibleItems.length && (
-          <div className="empty-muted preset-v2-empty">
-            {activeTab === "modifier"
-              ? "暂无专项微调预设。点击下方「保存预设」并仅勾选单个板块（如美妆或重打光）即可创建。"
-              : "暂无匹配的预设，可拖入 LR(.xmp/.lrtemplate/.dng)、PS(.acv/.amp)、达芬奇(.cube/.3dl/.look/.drx)、Capture One(.costyle) 或整个预设文件夹/ZIP 批量导入。"}
-          </div>
         )}
       </div>
 
-      {/* 主操作栏：保存（勾选板块）+ 导入商业预设/目录（多格式 + 拖拽） */}
-      <div className="preset-primary-bar">
+      {/* 单列文字列表（像素蛋糕式分组目录，无图片卡片噪音） */}
+      {activeTab === "classic" && hasClassicPresets ? (
+        <div className="preset-text-list" role="group" aria-label="经典人像预设列表">
+          {groupedClassicPresets.map(([groupName, groupItems]) => {
+            const groupKey = `classic:${groupName}`;
+            const isCollapsed = !isSearching && Boolean(collapsedGroups[groupKey]);
+            return (
+              <div key={groupKey} className="preset-group">
+                <button
+                  type="button"
+                  className="preset-group-head"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggleGroupCollapsed(groupKey)}
+                >
+                  {isCollapsed ? (
+                    <ChevronRight size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={12} aria-hidden="true" />
+                  )}
+                  <span className="preset-group-title">{groupName}</span>
+                  <small className="preset-group-count tnum">{groupItems.length}</small>
+                </button>
+                {!isCollapsed && (
+                  <div className="preset-group-rows">
+                    {groupItems.map((preset) => {
+                      const title = localizePresetName(preset.name, preset.display_name);
+                      const isCurrent =
+                        !recipeUnretouched &&
+                        (activeClassicPreset ?? recipe.preset) === preset.name &&
+                        !hasAnyActiveSlot;
+                      return (
+                        <div key={preset.name} className={`preset-list-row ${isCurrent ? "is-active" : ""}`}>
+                          <button
+                            type="button"
+                            className="preset-list-trigger"
+                            aria-pressed={isCurrent}
+                            title={`${title} · ${preset.description}`}
+                            onClick={() => onSelectClassicPreset?.(preset.name)}
+                          >
+                            <span className="preset-list-check" aria-hidden="true">
+                              {isCurrent ? <Check size={12} /> : null}
+                            </span>
+                            <span className="preset-list-name">{title}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {!groupedClassicPresets.length && (
+            <div className="empty-muted preset-v2-empty">未找到匹配的经典预设。</div>
+          )}
+        </div>
+      ) : (
+        <div className="preset-text-list" role="group" aria-label="开放预设列表">
+          {groupedV2Items.map(([groupName, groupItems]) => {
+            const groupKey = `${activeTab}:${groupName}`;
+            const isCollapsed = !isSearching && Boolean(collapsedGroups[groupKey]);
+            return (
+              <div key={groupKey} className="preset-group">
+                <button
+                  type="button"
+                  className="preset-group-head"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => toggleGroupCollapsed(groupKey)}
+                >
+                  {isCollapsed ? (
+                    <ChevronRight size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={12} aria-hidden="true" />
+                  )}
+                  <span className="preset-group-title">{groupName}</span>
+                  <small className="preset-group-count tnum">{groupItems.length}</small>
+                </button>
+                {!isCollapsed && (
+                  <div className="preset-group-rows">
+                    {groupItems.map((item) => {
+                      const isCurrent =
+                        (item.kind === "portrait" && stack.portrait?.presetId === item.id) ||
+                        (item.kind === "scene" && stack.scene?.presetId === item.id) ||
+                        (item.kind === "combo" &&
+                          item.combo_refs?.portrait_id === stack.portrait?.presetId &&
+                          item.combo_refs?.scene_id === stack.scene?.presetId);
+                      const originBadge = ORIGIN_BADGES[item.origin.source];
+                      const isInlineEditing = !item.builtin && (deleteId === item.id || renameId === item.id);
+
+                      return (
+                        <div key={item.id} className={`preset-list-row ${isCurrent ? "is-active" : ""}`}>
+                          {!item.builtin && renameId === item.id ? (
+                            <form
+                              className="preset-v2-inline-rename"
+                              onSubmit={(event) => {
+                                event.preventDefault();
+                                void handleRename(item);
+                              }}
+                            >
+                              <input
+                                aria-label="重命名预设"
+                                value={renameText}
+                                maxLength={60}
+                                onChange={(event) => setRenameText(event.target.value)}
+                              />
+                              <button type="submit" className="link-btn" disabled={!renameText.trim()}>存</button>
+                              <button type="button" className="link-btn" onClick={() => setRenameId("")}>×</button>
+                            </form>
+                          ) : !item.builtin && deleteId === item.id ? (
+                            <div className="preset-list-confirm">
+                              <span className="preset-list-name">删除「{item.name}」？</span>
+                              <button type="button" className="link-btn text-warn" onClick={() => void handleDelete(item)}>
+                                确认删
+                              </button>
+                              <button type="button" className="link-btn" onClick={() => setDeleteId("")}>
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="preset-list-trigger"
+                                aria-pressed={isCurrent}
+                                title={`${item.name} · ${item.description || item.category}`}
+                                onClick={() => onApplyPresetV2(item)}
+                              >
+                                <span className="preset-list-check" aria-hidden="true">
+                                  {isCurrent ? <Check size={12} /> : null}
+                                </span>
+                                <span className="preset-list-name">{item.name}</span>
+                                {(originBadge || !item.builtin) && (
+                                  <span className="preset-list-tag">{originBadge || "自定义"}</span>
+                                )}
+                              </button>
+                              {!isInlineEditing && (
+                                <div className={`preset-list-actions ${item.favorite ? "has-fav" : ""}`}>
+                                  {!item.builtin && (
+                                    <button
+                                      type="button"
+                                      className={`preset-v2-mini-btn ${item.favorite ? "active is-pinned" : ""}`}
+                                      title={item.favorite ? "取消收藏" : "收藏"}
+                                      onClick={() => void handleToggleFavorite(item)}
+                                    >
+                                      <Star size={11} fill={item.favorite ? "currentColor" : "none"} />
+                                    </button>
+                                  )}
+                                  {!item.builtin && (
+                                    <button
+                                      type="button"
+                                      className="preset-v2-mini-btn"
+                                      title="重命名预设"
+                                      onClick={() => {
+                                        setDeleteId("");
+                                        setRenameId(item.id);
+                                        setRenameText(item.name);
+                                      }}
+                                    >
+                                      <Pencil size={11} />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="preset-v2-mini-btn"
+                                    title={item.builtin ? "复制内置预设为可编辑副本" : "复制预设"}
+                                    onClick={() => void handleDuplicate(item)}
+                                  >
+                                    <Copy size={11} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="preset-v2-mini-btn"
+                                    title="导出为 .pcpreset 文件"
+                                    onClick={() => downloadSinglePreset(item)}
+                                  >
+                                    <Download size={11} />
+                                  </button>
+                                  {!item.builtin && (
+                                    <button
+                                      type="button"
+                                      className="preset-v2-mini-btn"
+                                      title="一键脱敏分享到社区广场"
+                                      onClick={() => void handleShareToCommunity(item)}
+                                    >
+                                      <Share2 size={11} />
+                                    </button>
+                                  )}
+                                  {!item.builtin && (
+                                    <button
+                                      type="button"
+                                      className="preset-v2-mini-btn"
+                                      title="删除本地预设"
+                                      onClick={() => {
+                                        setRenameId("");
+                                        setDeleteId(item.id);
+                                      }}
+                                    >
+                                      <Trash2 size={11} />
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {!groupedV2Items.length && (
+            <div className="empty-muted preset-v2-empty">
+              {activeTab === "modifier"
+                ? "暂无专项微调预设，点击下方「保存预设」即可创建。"
+                : "暂无匹配预设，可点击下方导入或直接拖入预设文件 / ZIP。"}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 精简底部操作条（单行 3 键） */}
+      <div className="preset-footer-bar">
         <button
           type="button"
-          className="btn btn-glass btn-xs preset-bar-btn"
+          className="preset-footer-btn"
           disabled={busy}
           onClick={openSaveDrawer}
         >
@@ -1258,35 +1397,24 @@ export function PresetStackPanel({
         </button>
         <button
           type="button"
-          className="btn btn-glass btn-xs preset-bar-btn"
+          className="preset-footer-btn"
           disabled={busy}
-          title="支持 Lightroom (.xmp/.lrtemplate/.dng)、Photoshop (.acv/.amp)、达芬奇 (.cube/.3dl/.look/.drx)、Capture One (.costyle/.copreset)、.pcpreset 与 .zip 压缩包"
+          title="支持 Lightroom、Photoshop、达芬奇、Capture One、.pcpreset 与 .zip 压缩包"
           onClick={() => fileInputRef.current?.click()}
         >
           <Upload size={12} aria-hidden="true" /> {importing ? "导入中…" : "导入预设 / ZIP"}
         </button>
         <button
           type="button"
-          className="btn btn-glass btn-xs preset-bar-btn preset-folder-import-btn"
+          className="preset-footer-btn"
           disabled={busy}
-          title="批量导入整个商业预设文件夹（自动识别 LR/PS/达芬奇/C1 与 LUT，支持直接拖拽文件夹到面板）"
+          title="批量导入整个商业预设文件夹（支持直接拖拽到列表）"
           aria-label="导入预设文件夹"
           onClick={() => folderInputRef.current?.click()}
         >
           <FolderUp size={12} aria-hidden="true" /> 文件夹
         </button>
       </div>
-
-      <button
-        type="button"
-        className="btn btn-glass btn-xs preset-migration-entry-btn"
-        disabled={busy}
-        title="合法零逆向迁移像素蛋糕、美图云修、醒图、达芬奇等封闭预设：色卡 1:1 克隆 + LUT 白盒拆解 + 双图反推 + 参数映射"
-        onClick={() => setMigrationOpen(true)}
-      >
-        <Wand2 size={12} aria-hidden="true" />
-        <span>迁移像素蛋糕 / 其他软件预设（色卡 · 双图 · 参数映射）</span>
-      </button>
 
       <input
         ref={fileInputRef}
@@ -1328,7 +1456,7 @@ export function PresetStackPanel({
           }}
         >
           <div className="preset-v2-save-head">
-            <strong>保存开放预设（勾选要写入的板块）</strong>
+            <strong>保存预设（勾选要写入的板块）</strong>
             <button type="button" className="link-btn" onClick={() => setSaveOpen(false)}>取消</button>
           </div>
           <div className="preset-v2-save-kind-row" role="group" aria-label="预设保存类型">
@@ -1402,10 +1530,20 @@ export function PresetStackPanel({
         </form>
       )}
 
-      {/* 开放目录、打包分发与分享码抽屉 */}
-      <details className="preset-transfer-drawer">
-        <summary>开放目录、预设包导出与分享码</summary>
+      {/* 收纳次要管理操作：迁移像素蛋糕 / 分享码 / 目录 / 导出 */}
+      <details className="preset-transfer-drawer preset-manage-drawer">
+        <summary>更多管理 · 迁移像素蛋糕 / 分享码 / 导出</summary>
         <div className="preset-transfer-body">
+          <button
+            type="button"
+            className="btn btn-glass btn-xs preset-migration-entry-btn"
+            disabled={busy}
+            title="合法零逆向迁移像素蛋糕、美图云修、醒图、达芬奇等封闭预设：色卡 1:1 克隆 + LUT 白盒拆解 + 双图反推 + 参数映射"
+            onClick={() => setMigrationOpen(true)}
+          >
+            <Wand2 size={12} aria-hidden="true" />
+            <span>迁移像素蛋糕 / 其他软件预设</span>
+          </button>
           {libraryRoot && (
             <div className="preset-root-hint" title={libraryRoot}>
               本地开放库：{libraryRoot}
@@ -1483,7 +1621,6 @@ export function PresetStackPanel({
           onPresetsChanged(merged);
           const last = created[created.length - 1];
           if (last) {
-            setPanelMode("local");
             switchTab(last.kind);
           }
           if (applyImmediately) {

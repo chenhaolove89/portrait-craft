@@ -471,6 +471,8 @@ class LocalRetouchEngine:
         body_result = BodyRetouchResult(output)
         resolved_bodies: list[BodyPose] | None = bodies
         associations: dict[int, int] = {}
+        human_maps: Any = None
+        human_maps_queried = False
         if body_result_override is not None:
             body_result = body_result_override
             output = body_result.image.copy()
@@ -485,6 +487,7 @@ class LocalRetouchEngine:
                 if self.vision_suite is not None
                 else None
             )
+            human_maps_queried = True
             # Defer body geometry until after clothing dewrinkle and outer-hair cleanup so
             # unwarped segmentation/pose masks never misalign on reshaped body pixels.
             body_result = apply_body_retouch(
@@ -1085,6 +1088,31 @@ class LocalRetouchEngine:
                 or eff_white_hair > 0.0
                 or eff_hair_root > 0.0
             ):
+                hair_parsing = wide_parsing
+                if hair_parsing is None and self.vision_suite is not None:
+                    if not human_maps_queried:
+                        human_maps = self.vision_suite.predict_human_parsing(source)
+                        human_maps_queried = True
+                    if human_maps is not None and human_maps.hair.shape == source.shape[:2]:
+                        from portrait_craft.ai_runtime.vision import FaceParsingMaps
+
+                        ch, cw = n_crop.shape[:2]
+                        z_map = np.zeros((ch, cw), dtype=np.float32)
+                        hair_parsing = FaceParsingMaps(
+                            classes_19=np.zeros((ch, cw), dtype=np.uint8),
+                            skin=human_maps.face_neck_skin[ny0:ny1, nx0:nx1],
+                            eyeglass_region=z_map,
+                            eyeglass_frame=z_map,
+                            hair=human_maps.hair[ny0:ny1, nx0:nx1],
+                            makeup_protect=z_map,
+                            lips_and_brows=z_map,
+                            earrings=z_map,
+                            neck=z_map,
+                            neck_jewelry=z_map,
+                            clothing=human_maps.clothing[ny0:ny1, nx0:nx1],
+                            hat=z_map,
+                            model_id=human_maps.model_id,
+                        )
                 n_crop = refine_hair(
                     n_crop,
                     n_lm,
@@ -1094,7 +1122,7 @@ class LocalRetouchEngine:
                     white_hair_darken_strength=eff_white_hair,
                     root_touchup_strength=eff_hair_root,
                     hairline_fluff_fill_strength=eff_hairline_fluff,
-                    face_parsing=wide_parsing,
+                    face_parsing=hair_parsing,
                     protect_mask=n_protect,
                 )
             output[ny0:ny1, nx0:nx1] = n_crop

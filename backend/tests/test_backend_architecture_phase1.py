@@ -420,6 +420,349 @@ async def test_model_manager_mirror_rewrite_and_auto_fallback(
     assert persisted["download_mirror"] == "hf_mirror"
 
 
+async def test_model_manager_parallel_range_download_resume_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import re
+
+    monkeypatch.delenv("PORTRAIT_CRAFT_HF_MIRROR", raising=False)
+    hf_url = "https://huggingface.co/org/repo/resolve/main/large_model.onnx"
+    mirror_url = "https://hf-mirror.com/org/repo/resolve/main/large_model.onnx"
+    payload = bytes((i * 31 + 17) % 251 for i in range(64 * 1024))
+    digest = hashlib.sha256(payload).hexdigest()
+
+    spec = ModelSpec(
+        id="phase1-parallel-model",
+        name="Phase1 Parallel Model",
+        slot="relight",
+        tier="pro_max",
+        recommended_tiers=["pro_max"],
+        min_vram_gb=4.0,
+        est_vram_mb=1200,
+        size_mb=0.06,
+        size_bytes=len(payload),
+        license="BSD-2-Clause",
+        commercial_ok=True,
+        sha256=digest,
+        url=hf_url,
+        filename="large_model.onnx",
+        input_size=518,
+        precision="fp16",
+    )
+    catalog = ModelCatalog(version=1, models=[spec])
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (16384, 12000),
+        ort_probe=lambda: (False, None, []),
+        gpu_probe=lambda _r, _p: GPUDeviceInfo(
+            name="CPU",
+            vendor="cpu",
+            vram_total_mb=0,
+            vram_free_mb=0,
+            discrete=False,
+            fp16_supported=False,
+            backend="cpu",
+        ),
+    )
+
+    range_headers: list[str] = []
+    range_re = re.compile(r"^bytes=(\d+)-(\d*)$")
+
+    def _range_handler(request: httpx.Request) -> httpx.Response:
+        hdr = request.headers.get("range")
+        if hdr:
+            range_headers.append(hdr)
+            m = range_re.match(hdr)
+            assert m is not None
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else len(payload) - 1
+            chunk = payload[start : end + 1]
+            return httpx.Response(
+                206,
+                content=chunk,
+                headers={
+                    "content-range": f"bytes {start}-{end}/{len(payload)}",
+                    "content-length": str(len(chunk)),
+                },
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+            request=request,
+        )
+
+    # 1) Fresh multi-connection parallel download splits file into 4 ranges and verifies SHA-256.
+    mgr = ModelManager(
+        models_dir=tmp_path / "models_parallel",
+        cache_dir=tmp_path / "cache_parallel",
+        catalog=catalog,
+        profiler=profiler,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_range_handler),
+            follow_redirects=True,
+        ),
+    )
+    mgr._parallel_min_bytes = 16 * 1024
+    mgr._parallel_min_segment_bytes = 8 * 1024
+    mgr._parallel_connections_default = 4
+
+    prog = await mgr.download_model(spec.id)
+    assert prog.status == "completed"
+    assert prog.verified_sha256 == digest
+    assert range_headers[0] == "bytes=0-0"
+    assert len(range_headers) == 5  # 1 probe + 4 parallel segments
+    target_path = mgr.resolve_model_path(spec)
+    assert target_path.read_bytes() == payload
+    assert not target_path.with_suffix(".onnx.part").exists()
+    assert not target_path.with_suffix(".onnx.part.meta").exists()
+
+    # 2) Legacy contiguous `.part` file upgrades cleanly into parallel ranged resume for remaining half.
+    range_headers.clear()
+    mgr_resume = ModelManager(
+        models_dir=tmp_path / "models_resume",
+        cache_dir=tmp_path / "cache_resume",
+        catalog=catalog,
+        profiler=profiler,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_range_handler),
+            follow_redirects=True,
+        ),
+    )
+    mgr_resume._parallel_min_bytes = 16 * 1024
+    mgr_resume._parallel_min_segment_bytes = 8 * 1024
+    mgr_resume._parallel_connections_default = 4
+
+    resume_target = mgr_resume.resolve_model_path(spec)
+    resume_target.parent.mkdir(parents=True, exist_ok=True)
+    half = len(payload) // 2
+    resume_target.with_suffix(".onnx.part").write_bytes(payload[:half])
+
+    prog_resume = await mgr_resume.download_model(spec.id)
+    assert prog_resume.status == "completed"
+    assert resume_target.read_bytes() == payload
+    # Only the probe and segments starting at or after `half` should be requested.
+    seg_ranges = range_headers[1:]
+    assert len(seg_ranges) == 4
+    for rh in seg_ranges:
+        m = range_re.match(rh)
+        assert m is not None and int(m.group(1)) >= half
+
+    # 3) Server ignoring Range (returns 200 on probe) finishes cleanly in a single request.
+    no_range_calls = 0
+
+    def _no_range_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal no_range_calls
+        no_range_calls += 1
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+            request=request,
+        )
+
+    mgr_no_range = ModelManager(
+        models_dir=tmp_path / "models_no_range",
+        cache_dir=tmp_path / "cache_no_range",
+        catalog=catalog,
+        profiler=profiler,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_no_range_handler),
+            follow_redirects=True,
+        ),
+    )
+    mgr_no_range._parallel_min_bytes = 16 * 1024
+    prog_no_range = await mgr_no_range.download_model(spec.id)
+    assert prog_no_range.status == "completed"
+    assert no_range_calls == 1
+
+    # 4) Slow stream on huggingface.co auto-switches to hf-mirror.com and remembers mirror affinity.
+    class _SlowByteStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes, delay: float) -> None:
+            self._data = data
+            self._delay = delay
+
+        async def __aiter__(self):
+            step = 1024
+            for pos in range(0, len(self._data), step):
+                await asyncio.sleep(self._delay)
+                yield self._data[pos : pos + step]
+
+    spec2_url = "https://huggingface.co/org/repo/resolve/main/second_model.onnx"
+    spec2_mirror = "https://hf-mirror.com/org/repo/resolve/main/second_model.onnx"
+    spec2 = spec.model_copy(update={"id": "phase1-second-model", "url": spec2_url, "filename": "second.onnx"})
+    catalog_two = ModelCatalog(version=1, models=[spec, spec2])
+    slow_hosts_seen: list[str] = []
+
+    def _slow_hf_handler(request: httpx.Request) -> httpx.Response:
+        host = (request.url.host or "").lower()
+        slow_hosts_seen.append(host)
+        hdr = request.headers.get("range")
+        if hdr == "bytes=0-0":
+            return httpx.Response(
+                206,
+                content=payload[:1],
+                headers={"content-range": f"bytes 0-0/{len(payload)}", "content-length": "1"},
+                request=request,
+            )
+        assert hdr is not None
+        m = range_re.match(hdr)
+        assert m is not None
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else len(payload) - 1
+        chunk = payload[start : end + 1]
+        if host == "huggingface.co":
+            return httpx.Response(
+                206,
+                stream=_SlowByteStream(chunk, delay=0.03),
+                headers={
+                    "content-range": f"bytes {start}-{end}/{len(payload)}",
+                    "content-length": str(len(chunk)),
+                },
+                request=request,
+            )
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={
+                "content-range": f"bytes {start}-{end}/{len(payload)}",
+                "content-length": str(len(chunk)),
+            },
+            request=request,
+        )
+
+    mgr_slow = ModelManager(
+        models_dir=tmp_path / "models_slow",
+        cache_dir=tmp_path / "cache_slow",
+        catalog=catalog_two,
+        profiler=profiler,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_slow_hf_handler),
+            follow_redirects=True,
+        ),
+    )
+    mgr_slow._parallel_min_bytes = 16 * 1024
+    mgr_slow._parallel_min_segment_bytes = 8 * 1024
+    mgr_slow._parallel_connections_default = 2
+    mgr_slow._slow_switch_grace_seconds = 0.04
+    mgr_slow._slow_switch_min_bps = 10 * 1024 * 1024  # force slow failover during test
+
+    prog_slow = await mgr_slow.download_model(spec.id)
+    assert prog_slow.status == "completed"
+    assert "huggingface.co" in slow_hosts_seen
+    assert "hf-mirror.com" in slow_hosts_seen
+    assert mgr_slow._preferred_auto_host == "hf-mirror.com"
+
+    # Subsequent download in the same session should go directly to hf-mirror.com first.
+    slow_hosts_seen.clear()
+    prog_second = await mgr_slow.download_model(spec2.id)
+    assert prog_second.status == "completed"
+    assert slow_hosts_seen and all(h == "hf-mirror.com" for h in slow_hosts_seen)
+    assert spec2_mirror.startswith("https://hf-mirror.com/")
+
+    # 5) Live mid-download mirror switch immediately re-routes to hf-mirror.com and preserves progress.
+    switch_hosts: list[str] = []
+    switched_once = False
+
+    def _live_switch_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal switched_once
+        host = (request.url.host or "").lower()
+        switch_hosts.append(host)
+        hdr = request.headers.get("range")
+        if hdr == "bytes=0-0":
+            return httpx.Response(
+                206,
+                content=payload[:1],
+                headers={"content-range": f"bytes 0-0/{len(payload)}", "content-length": "1"},
+                request=request,
+            )
+        assert hdr is not None
+        m = range_re.match(hdr)
+        assert m is not None
+        start = int(m.group(1))
+        end = int(m.group(2)) if m.group(2) else len(payload) - 1
+        chunk = payload[start : end + 1]
+        if host == "huggingface.co":
+            class _SwitchTriggerStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    nonlocal switched_once
+                    yield chunk[:2048]
+                    if not switched_once:
+                        switched_once = True
+                        mgr_switch.set_runtime_config(download_mirror="hf_mirror")
+                    yield chunk[2048:]
+
+            return httpx.Response(
+                206,
+                stream=_SwitchTriggerStream(),
+                headers={
+                    "content-range": f"bytes {start}-{end}/{len(payload)}",
+                    "content-length": str(len(chunk)),
+                },
+                request=request,
+            )
+        return httpx.Response(
+            206,
+            content=chunk,
+            headers={
+                "content-range": f"bytes {start}-{end}/{len(payload)}",
+                "content-length": str(len(chunk)),
+            },
+            request=request,
+        )
+
+    mgr_switch = ModelManager(
+        models_dir=tmp_path / "models_switch",
+        cache_dir=tmp_path / "cache_switch",
+        catalog=catalog,
+        profiler=profiler,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_live_switch_handler),
+            follow_redirects=True,
+        ),
+    )
+    mgr_switch._parallel_min_bytes = 16 * 1024
+    mgr_switch._parallel_min_segment_bytes = 8 * 1024
+    mgr_switch._parallel_connections_default = 2
+
+    prog_switch = await mgr_switch.download_model(spec.id)
+    assert prog_switch.status == "completed"
+    assert "huggingface.co" in switch_hosts
+    assert "hf-mirror.com" in switch_hosts
+    assert mgr_switch.resolve_model_path(spec).read_bytes() == payload
+
+    # 6) Redirect SSRF protection applies to parallel ranged segments as well.
+    def _ssrf_seg_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("range") == "bytes=0-0":
+            return httpx.Response(
+                206,
+                content=payload[:1],
+                headers={"content-range": f"bytes 0-0/{len(payload)}", "content-length": "1"},
+                request=request,
+            )
+        if request.url.host == "huggingface.co":
+            return httpx.Response(302, headers={"Location": "https://127.0.0.1/steal.onnx"}, request=request)
+        return httpx.Response(206, content=payload[:1024], request=request)
+
+    mgr_ssrf = ModelManager(
+        models_dir=tmp_path / "models_ssrf",
+        cache_dir=tmp_path / "cache_ssrf",
+        catalog=catalog,
+        profiler=profiler,
+        http_client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_ssrf_seg_handler),
+            follow_redirects=True,
+        ),
+    )
+    mgr_ssrf._parallel_min_bytes = 16 * 1024
+    mgr_ssrf._parallel_min_segment_bytes = 8 * 1024
+    with pytest.raises(ModelSecurityError, match="redirect blocked"):
+        await mgr_ssrf.download_model(spec.id)
+    assert mirror_url.startswith("https://hf-mirror.com/")
+
+
 # ---------------------------------------------------------------------------
 # 4. Legacy Facade Compatibility
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import {
   createEmptyPresetStack,
   detectChangedScopes,
   extractPresetPayloadFromRecipe,
+  isRecipeUnretouched,
   reconcileManualEdit,
   resetPresetSlotToBaseline,
   setPresetSlotStrength,
@@ -15,7 +16,7 @@ import {
 } from "./presetStack";
 import { appendHistory, createHistory, jumpHistory, syncPhotoHistories } from "./useEditHistory";
 import { parseWorkspace } from "./workspace";
-import { fromPreset } from "./recipes";
+import { fromPreset, createNeutralRecipe } from "./recipes";
 import { parseXmpToPresetV2 } from "./xmpPresetImporter";
 import type { PresetV2 } from "../types/api";
 
@@ -255,6 +256,52 @@ describe("presetStack white-box composable engine", () => {
     hist = jumpHistory(hist, 2);
     expect(hist.entries[hist.index].preset_stack?.scene?.presetId).toBe(fuji.id);
     expect(hist.entries[hist.index].preset_stack?.scene?.strength).toBeCloseTo(0.5, 4);
+  });
+
+  it("strips stale legacy scene grading & vivid look when entering a portrait preset from a classic preset", () => {
+    const baseHk = fromPreset(FALLBACK_PRESETS.find((p) => p.name === "vintage_hk")!);
+    const classicWithBg = {
+      ...baseHk,
+      adjustments: {
+        ...baseHk.adjustments,
+        background: {
+          ...baseHk.adjustments.background,
+          exposure: -0.25,
+          temperature: -0.18,
+        },
+        vignette_amount: -22,
+      },
+    };
+    const porcelain = lookup.get("builtin:portrait:porcelain_glow")!;
+    const applied = applyPresetV2ToRecipe(classicWithBg, createEmptyPresetStack(), porcelain, lookup);
+
+    // Selecting a portrait preset from a classic preset must NOT leave stale classic background grading or vivid look!
+    expect(applied.recipe.preset).toBe("natural_portrait");
+    expect(applied.recipe.adjustments.background.exposure).toBe(0);
+    expect(applied.recipe.adjustments.background.temperature).toBe(0);
+    expect(applied.recipe.adjustments.vignette_amount).toBe(0);
+    expect(applied.stack.portrait?.presetId).toBe(porcelain.id);
+    expect(applied.stack.scene).toBeNull();
+  });
+
+  it("createNeutralRecipe cancels all retouching and records cleanly in undo history", () => {
+    const start = fromPreset(FALLBACK_PRESETS.find((p) => p.name === "commercial_portrait")!);
+    const hist0 = createHistory(start, "2026-12-10T10:00:00.000Z");
+    const reset = createNeutralRecipe(start);
+    expect(isRecipeUnretouched(reset)).toBe(true);
+    expect(isRecipeUnretouched(start)).toBe(false);
+    expect(reset.preset).toBe("natural_portrait");
+    expect(reset.strength_overrides.skin_smoothing).toBe(0);
+    expect(reset.strength_overrides.skin_whitening).toBe(0);
+    expect(reset.strength_overrides.allow_face_reshape).toBe(false);
+    expect(reset.adjustments.relight?.preset).toBe("none");
+    expect(reset.adjustments.facial_details.flyaway_removal.enabled).toBe(false);
+
+    const hist1 = appendHistory(hist0, reset, "重置全部修图", "2026-12-10T10:00:02.000Z", false, createEmptyPresetStack());
+    expect(hist1.index).toBe(1);
+    const undone = jumpHistory(hist1, hist1.index - 1);
+    expect(undone.index).toBe(0);
+    expect(undone.entries[undone.index].recipe.preset).toBe("commercial_portrait");
   });
 
   it("strips stale legacy scene grading & vivid look when switching from vintage_hk to a v2 scene preset", () => {

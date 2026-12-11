@@ -28,14 +28,88 @@ if TYPE_CHECKING:
 FloatMap = NDArray[np.float32]
 
 
+def _build_forehead_skin_guard(
+    lab: NDArray[np.float32],
+    skin_mask: Mask,
+    oval_mask: Mask,
+    face_width: float,
+    face_parsing: FaceParsingMaps | None,
+) -> FloatMap:
+    """Protect continuous bare forehead skin extending above FACE_OVAL without shielding narrow scalp slits."""
+    h, w = lab.shape[:2]
+    light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    skin_core = (skin_mask > 140) | (oval_mask > 128)
+    if int(np.count_nonzero(skin_core)) < 24:
+        return (oval_mask > 128).astype(np.float32)
+
+    ref_sample = skin_mask > 160
+    if int(np.count_nonzero(ref_sample)) < 24:
+        ref_sample = skin_core
+    skin_l = float(np.median(light[ref_sample]))
+    skin_a = float(np.median(a_ch[ref_sample]))
+    skin_b = float(np.median(b_ch[ref_sample]))
+
+    chroma_dist = np.hypot(a_ch - skin_a, b_ch - skin_b)
+    dark_hair_cut = max(24.0, min(46.0, skin_l - 22.0))
+    skin_like = (
+        (light >= max(34.0, skin_l - 17.0))
+        & (light <= min(96.0, skin_l + 18.0))
+        & (chroma_dist <= 15.5)
+    )
+    has_fp = (
+        face_parsing is not None
+        and face_parsing.skin.shape == (h, w)
+        and face_parsing.hair.shape == (h, w)
+    )
+    if has_fp and face_parsing is not None:
+        fp_skin = np.clip(face_parsing.skin, 0.0, 1.0)
+        fp_hair = np.clip(face_parsing.hair, 0.0, 1.0)
+        skin_like = (skin_like & (fp_hair < 0.55)) | ((fp_skin >= 0.45) & (fp_hair < 0.45))
+
+    skin_domain = (skin_core | skin_like).astype(np.uint8) * 255
+    # Morphological opening strips narrow crown scalp parting slits (width <= ~7% of face_width)
+    # while keeping continuous open forehead skin intact above FACE_OVAL.
+    r_open = max(5, min(16, int(round(face_width * 0.036))))
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r_open * 2 + 1, r_open * 2 + 1))
+    opened = cv2.morphologyEx(skin_domain, cv2.MORPH_OPEN, k_open)
+
+    num_lbl, labels, _, _ = cv2.connectedComponentsWithStats(opened, connectivity=8)
+    forehead_u8 = (oval_mask > 128).astype(np.uint8) * 255
+    if num_lbl > 1:
+        core_labels = labels[skin_core]
+        core_labels = core_labels[core_labels > 0]
+        if len(core_labels) > 0:
+            vals, counts = np.unique(core_labels, return_counts=True)
+            main_lbl = int(vals[int(np.argmax(counts))])
+            forehead_u8 = np.maximum(forehead_u8, (labels == main_lbl).astype(np.uint8) * 255)
+
+    # Restore curved hairline border slightly rounded by MORPH_OPEN without spilling into dark hair
+    # or deep crown parting slits.
+    r_dil = max(3, min(10, int(round(face_width * 0.022))))
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r_dil * 2 + 1, r_dil * 2 + 1))
+    restored = cv2.dilate(forehead_u8, k_dil)
+    if has_fp and face_parsing is not None:
+        not_dark_hair = ((light > dark_hair_cut) & (face_parsing.hair < 0.65)).astype(np.uint8) * 255
+    else:
+        not_dark_hair = (light > dark_hair_cut).astype(np.uint8) * 255
+    forehead_u8 = np.maximum(forehead_u8, cv2.bitwise_and(restored, not_dark_hair))
+
+    blur_sig = max(1.0, face_width * 0.008)
+    return np.clip(
+        cv2.GaussianBlur(forehead_u8.astype(np.float32) / 255.0, (0, 0), blur_sig),
+        0.0,
+        1.0,
+    ).astype(np.float32)
+
+
 def _resolve_hair_mask(
     image: RGBImage,
     landmarks: Landmarks,
     skin_mask: Mask,
     face_width: float,
     face_parsing: FaceParsingMaps | None,
-) -> tuple[FloatMap, FloatMap, NDArray[np.float32], NDArray[np.float32]]:
-    """Return (hair_weight, crown_region, right_axis, down_axis) excluding face oval, hats & clips."""
+) -> tuple[FloatMap, FloatMap, FloatMap, NDArray[np.float32], NDArray[np.float32]]:
+    """Return (hair_weight, crown_region, forehead_guard, right_axis, down_axis) excluding face skin, hats & clips."""
     h, w = image.shape[:2]
     right_axis, down_axis, _ = face_axes(landmarks)
 
@@ -46,7 +120,13 @@ def _resolve_hair_mask(
     ok = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (oval_pad * 2 + 1, oval_pad * 2 + 1))
     oval_soft = cv2.GaussianBlur(cv2.dilate(oval_mask, ok).astype(np.float32) / 255.0, (0, 0), max(1.2, oval_pad * 0.7))
 
-    # Build crown/scalp-part search band above forehead top (landmark 10).
+    lab = rgb_to_lab(image)
+    forehead_guard = np.maximum(
+        oval_soft,
+        _build_forehead_skin_guard(lab, skin_mask, oval_mask, face_width, face_parsing),
+    ).astype(np.float32)
+
+    # Build crown/scalp-part search band above forehead top (landmark 10), strictly outside open forehead skin.
     forehead_top = landmarks[10]
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     rel_x = (xx - forehead_top[0]) * right_axis[0] + (yy - forehead_top[1]) * right_axis[1]
@@ -55,7 +135,7 @@ def _resolve_hair_mask(
         1.0 - smoothstep(rel_up, face_width * 0.45, face_width * 0.75)
     )
     crown_w = 1.0 - smoothstep(np.abs(rel_x), face_width * 0.36, face_width * 0.58)
-    crown_region = (crown_h * crown_w * (1.0 - oval_soft)).astype(np.float32)
+    crown_region = (crown_h * crown_w * (1.0 - forehead_guard)).astype(np.float32)
 
     if face_parsing is not None and float(face_parsing.hair.max()) > 0.25:
         hair_prob = np.clip(face_parsing.hair, 0.0, 1.0)
@@ -67,10 +147,9 @@ def _resolve_hair_mask(
             0.0,
             1.0,
         )
-        hair_w = hair_prob * (1.0 - excl) * (1.0 - oval_soft * 0.92)
+        hair_w = hair_prob * (1.0 - excl) * (1.0 - forehead_guard * 0.92)
     else:
-        # Geometric fallback when SegFormer is not installed: dark/rich hair crown outside face oval.
-        lab = rgb_to_lab(image)
+        # Geometric fallback when SegFormer is not installed: dark/rich hair crown strictly outside bare forehead skin.
         light = lab[:, :, 0]
         core_skin = skin_mask > 170
         skin_l = float(np.median(light[core_skin])) if int(np.count_nonzero(core_skin)) >= 24 else 68.0
@@ -82,17 +161,26 @@ def _resolve_hair_mask(
         ))
         head_bin = np.zeros((h, w), dtype=np.uint8)
         cv2.fillConvexPoly(head_bin, cv2.convexHull(np.rint(head_hull).astype(np.int32)), 255)
-        hair_luma = 1.0 - smoothstep(light, max(28.0, skin_l - 12.0), max(46.0, skin_l + 6.0))
-        head_region = (head_bin.astype(np.float32) / 255.0) * (1.0 - oval_soft)
+        # Strict dark/chestnut luminance threshold so fair or slightly shaded forehead skin is NEVER classified as hair.
+        dark_lo = max(20.0, min(44.0, skin_l - 26.0))
+        dark_hi = max(34.0, min(58.0, skin_l - 13.0))
+        hair_luma = 1.0 - smoothstep(light, dark_lo, dark_hi)
+        head_region = (head_bin.astype(np.float32) / 255.0) * (1.0 - forehead_guard)
         dark_hair = head_region * hair_luma
-        # Close narrow silver/white strands embedded inside darker hair without grabbing open bright sky.
+        # Close narrow silver/white strands embedded inside darker hair without grabbing open bright sky or forehead.
         close_r = max(3, min(14, round(face_width * 0.025)))
         ck_h = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
         closed_bin = cv2.morphologyEx((dark_hair > 0.32).astype(np.uint8) * 255, cv2.MORPH_CLOSE, ck_h)
         closed_soft = cv2.GaussianBlur(closed_bin.astype(np.float32) / 255.0, (0, 0), 1.0)
         hair_w = np.maximum(dark_hair, closed_soft * head_region)
 
-    return np.clip(hair_w, 0.0, 1.0), np.clip(crown_region, 0.0, 1.0), right_axis, down_axis
+    return (
+        np.clip(hair_w, 0.0, 1.0),
+        np.clip(crown_region, 0.0, 1.0),
+        np.clip(forehead_guard, 0.0, 1.0),
+        right_axis,
+        down_axis,
+    )
 
 
 _RIGHT_BROW_TOP_IDX: tuple[int, ...] = (70, 63, 105, 66, 107)
@@ -630,7 +718,7 @@ def refine_hair(
         if s_part <= 0.0 and s_shine <= 0.0 and s_white <= 0.0 and s_root <= 0.0:
             return working.copy() if working is image else working
 
-    hair_w, crown_region, _, _ = _resolve_hair_mask(
+    hair_w, crown_region, forehead_guard, _, _ = _resolve_hair_mask(
         working, landmarks, skin_mask, face_width, face_parsing,
     )
     if float(hair_w.max()) < 0.15:
@@ -647,6 +735,7 @@ def refine_hair(
     sub_img = working[y0:y1, x0:x1]
     sub_hair = hair_w[y0:y1, x0:x1]
     sub_crown = crown_region[y0:y1, x0:x1]
+    sub_forehead_guard = forehead_guard[y0:y1, x0:x1]
 
     lab = rgb_to_lab(sub_img)
     light, a_ch, b_ch = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
@@ -678,20 +767,14 @@ def refine_hair(
         clip_guard = np.zeros_like(light)
     safe_hair = sub_hair * (1.0 - clip_guard)
 
-    # 1) Hair-part scalp gap filling: locate bright skin-toned strips enclosed by hair inside crown_region.
+    # 1) Hair-part scalp gap filling: locate narrow bright scalp slits bilaterally enclosed by dark hair.
     if s_part > 0.0 and float(sub_crown.max()) > 0.15:
+        # Exclude bright scalp pixels when computing true surrounding dark-hair solidity so wide
+        # forehead regions or hairline edges are never mistaken for enclosed hair-part slits.
+        skin_core = skin_mask[y0:y1, x0:x1] > 160
         hair_core = safe_hair > 0.55
         if int(np.count_nonzero(hair_core)) >= 32:
-            hair_l_p50 = float(np.median(light[hair_core]))
-            # Dilate+close hair mask slightly so narrow exposed scalp slits between hair halves are enclosed.
-            close_r = max(3, min(20, round(face_width * 0.032)))
-            ck_part = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
-            hair_closed = cv2.morphologyEx((safe_hair > 0.35).astype(np.uint8) * 255, cv2.MORPH_CLOSE, ck_part)
-            enclosed = (hair_closed.astype(np.float32) / 255.0) * sub_crown * (1.0 - clip_guard)
-
-            # Scalp pixels are visibly brighter than surrounding hair AND exhibit warm skin-like chroma
-            # (or bright low-chroma scalp gleam), surrounded tightly by true hair strands.
-            skin_core = skin_mask[y0:y1, x0:x1] > 160
+            hair_l_p50 = float(np.percentile(light[hair_core], 40))
             if int(np.count_nonzero(skin_core)) >= 16:
                 ref_skin_a = float(np.median(a_ch[skin_core]))
                 ref_skin_b = float(np.median(b_ch[skin_core]))
@@ -699,38 +782,87 @@ def refine_hair(
             else:
                 ref_skin_a, ref_skin_b, ref_skin_l = 10.0, 12.0, max(58.0, hair_l_p50 + 22.0)
 
-            scalp_chroma_dist = np.hypot(a_ch - ref_skin_a, b_ch - ref_skin_b)
-            scalp_color_ok = 1.0 - smoothstep(scalp_chroma_dist, 14.0, 30.0)
-            bright_over_hair = smoothstep(light - hair_l_p50, 9.0, 24.0) * smoothstep(
-                light, max(28.0, ref_skin_l * 0.45), max(45.0, ref_skin_l * 0.72)
-            )
-            # Require nearby hair density so background sky above the head is never misclassified as scalp.
-            hair_neighbor = _fast_gaussian_blur((safe_hair > 0.50).astype(np.float32), max(2.5, face_width * 0.028))
-            surrounded_by_hair = smoothstep(hair_neighbor, 0.38, 0.72)
+            dark_solid_u8 = (
+                (safe_hair > 0.45)
+                & (light < min(max(36.0, hair_l_p50 + 18.0), max(38.0, ref_skin_l - 12.0)))
+            ).astype(np.uint8) * 255
+            if int(np.count_nonzero(dark_solid_u8)) >= 32:
+                # Close narrow parting slits and verify bilateral enclosure (dense dark hair on BOTH
+                # left & right, or BOTH up & down) so single-sided forehead hairline edges stay untouched.
+                close_r = max(4, min(16, round(face_width * 0.032)))
+                ck_part = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_r * 2 + 1, close_r * 2 + 1))
+                hair_closed = cv2.morphologyEx(dark_solid_u8, cv2.MORPH_CLOSE, ck_part)
 
-            part_raw = enclosed * bright_over_hair * scalp_color_ok * surrounded_by_hair
-            part_soft = cv2.GaussianBlur(part_raw, (0, 0), max(0.9, face_width * 0.008)) * enclosed
-            if float(part_soft.max()) >= 0.05:
-                # Sample clean surrounding hair base color (excluding the bright scalp gap itself).
-                clean_hair_w = np.clip(safe_hair * (1.0 - np.clip(part_soft * 2.5, 0.0, 1.0)), 0.0, 1.0)
-                if float(clean_hair_w.max()) > 0.08:
-                    ref_sig = max(4.0, face_width * 0.055)
-                    target_l = weighted_blur(light, clean_hair_w, ref_sig)
-                    target_a = weighted_blur(a_ch, clean_hair_w, ref_sig)
-                    target_b = weighted_blur(b_ch, clean_hair_w, ref_sig)
-                    # Blend scalp pixels smoothly toward natural hair roots while keeping fine strand texture.
-                    fine_sig = max(0.7, min(1.8, face_width * 0.0045))
-                    strand_detail = light - _fast_gaussian_blur(light, fine_sig)
-                    alpha_p = np.clip(part_soft * np.float32(s_part * 0.82), 0.0, 0.82)
-                    filled_l = np.clip(
-                        light + (target_l - light) * alpha_p + strand_detail * (alpha_p * np.float32(0.35)),
+                bi_r = max(5, min(18, round(face_width * 0.038)))
+                k_left = np.zeros((3, bi_r * 2 + 1), dtype=np.uint8)
+                k_left[:, bi_r + 1 :] = 1
+                k_right = np.zeros((3, bi_r * 2 + 1), dtype=np.uint8)
+                k_right[:, :bi_r] = 1
+                k_up = np.zeros((bi_r * 2 + 1, 3), dtype=np.uint8)
+                k_up[bi_r + 1 :, :] = 1
+                k_down = np.zeros((bi_r * 2 + 1, 3), dtype=np.uint8)
+                k_down[:bi_r, :] = 1
+                enc_lr = (
+                    (cv2.dilate(dark_solid_u8, k_left) > 128)
+                    & (cv2.dilate(dark_solid_u8, k_right) > 128)
+                )
+                enc_ud = (
+                    (cv2.dilate(dark_solid_u8, k_up) > 128)
+                    & (cv2.dilate(dark_solid_u8, k_down) > 128)
+                )
+                bilateral_enc = (enc_lr | enc_ud).astype(np.float32)
+
+                enclosed = (
+                    (hair_closed.astype(np.float32) / 255.0)
+                    * bilateral_enc
+                    * sub_crown
+                    * (1.0 - sub_forehead_guard)
+                    * (1.0 - clip_guard)
+                )
+
+                scalp_chroma_dist = np.hypot(a_ch - ref_skin_a, b_ch - ref_skin_b)
+                scalp_color_ok = 1.0 - smoothstep(scalp_chroma_dist, 14.0, 30.0)
+                bright_over_hair = smoothstep(light - hair_l_p50, 9.0, 24.0) * smoothstep(
+                    light, max(28.0, ref_skin_l * 0.45), max(45.0, ref_skin_l * 0.72)
+                )
+                hair_neighbor = _fast_gaussian_blur(
+                    (dark_solid_u8 > 128).astype(np.float32),
+                    max(3.5, face_width * 0.048),
+                )
+                surrounded_by_hair = smoothstep(hair_neighbor, 0.28, 0.54)
+
+                part_raw = enclosed * bright_over_hair * scalp_color_ok * surrounded_by_hair
+                part_soft = cv2.GaussianBlur(part_raw, (0, 0), max(0.9, face_width * 0.008)) * enclosed
+                if protect_mask is not None and protect_mask.shape == (h, w):
+                    p_sub = np.clip(protect_mask[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
+                    part_soft = part_soft * np.where(p_sub > 0.01, 0.0, 1.0 - p_sub).astype(np.float32)
+                if float(part_soft.max()) >= 0.05:
+                    # Sample clean surrounding dark hair base color (excluding the bright scalp gap itself).
+                    clean_hair_w = np.clip(
+                        (dark_solid_u8.astype(np.float32) / 255.0)
+                        * (1.0 - np.clip(part_soft * 2.5, 0.0, 1.0)),
                         0.0,
-                        100.0,
+                        1.0,
                     )
-                    new_l = filled_l
-                    new_a = a_ch + (target_a - a_ch) * alpha_p
-                    new_b = b_ch + (target_b - b_ch) * alpha_p
-                    changed_mask |= alpha_p > 0.005
+                    if float(clean_hair_w.max()) > 0.08:
+                        ref_sig = max(4.0, face_width * 0.055)
+                        target_l = weighted_blur(light, clean_hair_w, ref_sig)
+                        target_a = weighted_blur(a_ch, clean_hair_w, ref_sig)
+                        target_b = weighted_blur(b_ch, clean_hair_w, ref_sig)
+                        # Blend scalp pixels smoothly toward natural hair roots while keeping fine strand texture.
+                        fine_sig = max(0.7, min(1.8, face_width * 0.0045))
+                        strand_detail = light - _fast_gaussian_blur(light, fine_sig)
+                        alpha_p = np.clip(part_soft * np.float32(s_part * 0.82), 0.0, 0.82)
+                        delta_l = np.minimum(np.float32(0.0), target_l - light) * alpha_p
+                        filled_l = np.clip(
+                            light + delta_l + strand_detail * (alpha_p * np.float32(0.35)),
+                            0.0,
+                            100.0,
+                        )
+                        new_l = filled_l
+                        new_a = a_ch + (target_a - a_ch) * alpha_p
+                        new_b = b_ch + (target_b - b_ch) * alpha_p
+                        changed_mask |= alpha_p > 0.005
 
     # 2) White/gray hair natural darkening (silver strands -> local healthy hair tone, keeping strand texture).
     if s_white > 0.0 and float(safe_hair.max()) >= 0.15:

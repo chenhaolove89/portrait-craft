@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import App from "../App";
-import { fetchPresetsV2, inspectPaths } from "../services/client";
+import {
+  fetchPresetsV2,
+  getNativeBackendStatus,
+  inspectPaths,
+  waitForNativeBackendReady,
+} from "../services/client";
 import { FALLBACK_PRESETS_V2 } from "../services/fallbackPresetsV2";
 import {
   fetchMobileP2pStatus,
@@ -61,6 +66,7 @@ export function DesktopProjectShell({
   const [prefs, setPrefs] = useState(() => loadProjectHubPreferences());
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [engineStarting, setEngineStarting] = useState(false);
   const [hubError, setHubError] = useState<string | null>(null);
   const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
   const [importingDrop, setImportingDrop] = useState(false);
@@ -81,21 +87,23 @@ export function DesktopProjectShell({
   const saveTimerRef = useRef<number | null>(null);
   const pendingSaveRef = useRef<{ projectId: string; payload: ProjectWorkspaceUpdateRequest } | null>(null);
   const initializedRef = useRef(false);
+  const presetsLoadedRef = useRef(false);
 
-  useEffect(() => {
+  const loadPresetsV2 = useCallback(() => {
     void fetchPresetsV2()
       .then((res) => {
-        if (Array.isArray(res.presets) && res.presets.length > 0) setPresetsV2(res.presets);
+        if (Array.isArray(res.presets) && res.presets.length > 0) {
+          presetsLoadedRef.current = true;
+          setPresetsV2(res.presets);
+        }
       })
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
+  const loadMobileP2pStatus = useCallback(() => {
     if (!isDesktopP2pSupported()) return;
-    let cancelled = false;
     void Promise.allSettled([fetchMobileTsnetStatus(), fetchMobileP2pStatus()])
       .then(([tsRes, irohRes]) => {
-        if (cancelled) return;
         const tsOn =
           tsRes.status === "fulfilled" &&
           ((tsRes.value.running && tsRes.value.backendState === "Running") ||
@@ -104,29 +112,43 @@ export function DesktopProjectShell({
         setMobileP2pActive(tsOn || irohOn);
       })
       .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
-  const refreshProjects = useCallback(async (silent = false) => {
-    if (!silent) {
-      setLoading(true);
-      setHubError(null);
+  useEffect(() => {
+    if (!isTauri()) {
+      loadPresetsV2();
     }
-    try {
-      const list = await listProjects({ includeArchived: true });
-      setProjects(list);
-      return list;
-    } catch (err) {
+  }, [loadPresetsV2]);
+
+  useEffect(() => {
+    loadMobileP2pStatus();
+  }, [loadMobileP2pStatus]);
+
+  const refreshProjects = useCallback(
+    async (silent = false) => {
       if (!silent) {
-        setHubError(err instanceof Error ? err.message : String(err));
+        setLoading(true);
+        setHubError(null);
       }
-      return null;
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
+      try {
+        const list = await listProjects({ includeArchived: true });
+        setProjects(list);
+        setHubError(null);
+        if (!presetsLoadedRef.current) {
+          loadPresetsV2();
+        }
+        return list;
+      } catch (err) {
+        if (!silent) {
+          setHubError(err instanceof Error ? err.message : String(err));
+        }
+        return null;
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [loadPresetsV2],
+  );
 
   const flushPendingWorkspaceSave = useCallback(async () => {
     if (saveTimerRef.current !== null) {
@@ -186,6 +208,24 @@ export function DesktopProjectShell({
     if (initializedRef.current) return;
     initializedRef.current = true;
     void (async () => {
+      if (isTauri()) {
+        const status = await getNativeBackendStatus();
+        const needsWait = Boolean(
+          status &&
+            (status.starting ||
+              ((status.auto_started || status.managed_running) && !status.reachable)),
+        );
+        if (needsWait) {
+          setEngineStarting(true);
+          setLoading(true);
+          setHubError(null);
+          await waitForNativeBackendReady({ timeoutMs: 45000 });
+          setEngineStarting(false);
+        }
+        loadPresetsV2();
+        loadMobileP2pStatus();
+      }
+
       const loaded = await refreshProjects(false);
       if (!loaded) return;
 
@@ -254,16 +294,16 @@ export function DesktopProjectShell({
         }
       }
     })();
-  }, [legacyWorkspace, openProjectByRecord, refreshProjects]);
+  }, [legacyWorkspace, loadMobileP2pStatus, loadPresetsV2, openProjectByRecord, refreshProjects]);
 
   // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
   useEffect(() => {
-    if (activeSession || quickDraftMode.open) return;
+    if (activeSession || quickDraftMode.open || engineStarting) return;
     const timer = window.setInterval(() => {
       void refreshProjects(true);
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [activeSession, quickDraftMode.open, refreshProjects]);
+  }, [activeSession, engineStarting, quickDraftMode.open, refreshProjects]);
 
   const existingNames = useMemo(() => projects.map((p) => p.project_name), [projects]);
 
@@ -482,6 +522,7 @@ export function DesktopProjectShell({
       <ProjectHubView
         projects={projects}
         loading={loading}
+        engineStarting={engineStarting}
         openingProjectId={openingProjectId}
         importingDrop={importingDrop}
         error={hubError}
@@ -533,6 +574,7 @@ export function DesktopProjectShell({
 
       <AIModelCenterDialog
         open={aiToolboxOpen}
+        engineStarting={engineStarting}
         onClose={() => setAiToolboxOpen(false)}
       />
     </>

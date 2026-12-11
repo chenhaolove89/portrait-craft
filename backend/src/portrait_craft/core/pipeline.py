@@ -1150,7 +1150,22 @@ class RetouchPipeline:
                     matte = subject_matte(np.asarray(pixels, dtype=np.uint8))
                     graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
                 else:
-                    graded = effective_provider.color_grade_precision(retouched, preset)
+                    needs_portrait_grade = (
+                        preset.strengths.shadow_lift > 0
+                        or preset.strengths.highlight_recovery > 0
+                        or preset.strengths.warmth_shift != 0
+                    )
+                    grade_matte = (
+                        subject_matte(np.asarray(retouched.to_image(), dtype=np.uint8))
+                        if needs_portrait_grade
+                        else None
+                    )
+                    try:
+                        graded = effective_provider.color_grade_precision(
+                            retouched, preset, subject_matte=grade_matte,
+                        )
+                    except TypeError:
+                        graded = effective_provider.color_grade_precision(retouched, preset)
                 resolved_faces = geom_outputs.get("warped_faces", analyzed_faces)
                 if resolved_faces is None and (
                     relight_is_active(preset.adjustments.relight)
@@ -1280,7 +1295,22 @@ class RetouchPipeline:
             )
         else:
             patch_img = WorkingImage(entry.before.rgb[y0:y1, x0:x1].copy())
-            graded_patch = self.local_compute.color_grade_precision(patch_img, preset).rgb
+            needs_grade = (
+                preset.strengths.shadow_lift > 0
+                or preset.strengths.highlight_recovery > 0
+                or preset.strengths.warmth_shift != 0
+            )
+            patch_matte = (
+                self.local_compute.subject_masker.matte(np.asarray(entry.view, dtype=np.uint8))[y0:y1, x0:x1]
+                if needs_grade
+                else None
+            )
+            try:
+                graded_patch = self.local_compute.color_grade_precision(
+                    patch_img, preset, subject_matte=patch_matte,
+                ).rgb
+            except TypeError:
+                graded_patch = self.local_compute.color_grade_precision(patch_img, preset).rgb
 
         temp, tint = solve_white_balance_for_patch(graded_patch, preset.adjustments.color)
         med = np.median(graded_patch.reshape(-1, 3), axis=0)

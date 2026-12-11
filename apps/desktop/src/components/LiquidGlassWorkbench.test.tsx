@@ -252,6 +252,13 @@ describe("Liquid Glass UI architecture and controls", () => {
     expect(html).toContain("构图与证件照");
     expect(html).toContain("商业旗舰");
     expect(html).toContain("导出成片");
+    // Opens directly into Presets tab (not Portrait) with explicit Back (返回) and Reset (重置) actions
+    expect(html).toContain('<h2 class="inspector-title">风格预设</h2>');
+    expect(html).toContain('<div class="inspector-category-pane workbench-preset">');
+    expect(html).toContain('aria-label="返回上一步"');
+    expect(html).toContain(">返回</span>");
+    expect(html).toContain('aria-label="重置全部参数"');
+    expect(html).toContain(">重置</span>");
   });
 
   it("applies Liquid Glass modal class to sync and shortcuts dialogs", () => {

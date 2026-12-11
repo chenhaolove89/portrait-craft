@@ -491,7 +491,22 @@ async def render_fullres_roi_preview(
                 ),
             )
         else:
-            graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
+            needs_portrait_grade = (
+                preset.strengths.shadow_lift > 0
+                or preset.strengths.highlight_recovery > 0
+                or preset.strengths.warmth_shift != 0
+            )
+            roi_matte = (
+                cached_subject_matte_full()[by0:by1, bx0:bx1]
+                if needs_portrait_grade
+                else None
+            )
+            try:
+                graded_box = pipeline.local_compute.color_grade_precision(
+                    box_retouched, preset, subject_matte=roi_matte,
+                )
+            except TypeError:
+                graded_box = pipeline.local_compute.color_grade_precision(box_retouched, preset)
 
         local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
         local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)

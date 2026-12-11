@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -37,6 +38,7 @@ from portrait_craft.ai_runtime.manifest import (
     ModelRuntime,
     ModelSpec,
     load_builtin_manifest,
+    load_extended_onnx_manifest,
     validate_commercial_compliance,
 )
 from portrait_craft.ai_runtime.pool import ModelPool, tier_downgrade_order
@@ -46,6 +48,179 @@ ModelPreference = Literal["quality", "efficiency"]
 ExecutionMode = Literal["serial", "auto", "resident"]
 _DEFAULT_HF_MIRROR_HOST = "hf-mirror.com"
 _FALLBACK_HTTP_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+)$", re.IGNORECASE)
+_PARALLEL_MIN_BYTES_DEFAULT = 16 * 1024 * 1024
+_PARALLEL_MIN_SEGMENT_BYTES_DEFAULT = 4 * 1024 * 1024
+_PARALLEL_CONNECTIONS_DEFAULT = 4
+_PARALLEL_CONNECTIONS_LARGE = 6
+_PARALLEL_LARGE_THRESHOLD_BYTES = 256 * 1024 * 1024
+_META_FLUSH_INTERVAL_BYTES = 4 * 1024 * 1024
+_SLOW_SWITCH_GRACE_SECONDS_DEFAULT = 8.0
+_SLOW_SWITCH_MIN_BPS_DEFAULT = 150 * 1024
+
+
+class _SlowDownloadError(RuntimeError):
+    """Raised when a download stream stalls while a fallback mirror is available."""
+
+
+class _MirrorSwitchedError(RuntimeError):
+    """Raised when user changes download_mirror mid-transfer to re-route immediately."""
+
+
+class _RangeNotSupportedError(RuntimeError):
+    """Raised when a remote endpoint declines ranged requests during chunked download."""
+
+
+def _assert_safe_redirect_url(final_url: str) -> None:
+    """Verify final/redirected HTTPS destination is not localhost or private/loopback IP."""
+    parsed_final = urlparse(final_url)
+    final_host = (parsed_final.hostname or "").strip("[]").lower()
+    if parsed_final.scheme != "https" or not final_host or final_host == "localhost":
+        raise ModelSecurityError(f"Insecure redirect blocked: {final_url}")
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+            final_host
+        )
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+    ):
+        raise ModelSecurityError(f"Private/loopback redirect blocked: {final_url}")
+
+
+def _part_meta_path(part_path: Path) -> Path:
+    return part_path.with_suffix(part_path.suffix + ".meta")
+
+
+def _read_part_progress(part_path: Path, meta_path: Path | None = None) -> int:
+    """Return actual downloaded byte count for either a ranged `.part`+`.meta` or legacy `.part`."""
+    resolved_meta = meta_path or _part_meta_path(part_path)
+    if resolved_meta.is_file():
+        try:
+            raw = json.loads(resolved_meta.read_text(encoding="utf-8"))
+            segments = raw.get("segments")
+            if isinstance(segments, list):
+                return sum(max(0, int(seg.get("written", 0))) for seg in segments if isinstance(seg, dict))
+        except (OSError, ValueError, TypeError):
+            return 0
+    return part_path.stat().st_size if part_path.is_file() else 0
+
+
+def _save_part_meta(
+    meta_path: Path,
+    total_bytes: int,
+    expected_sha256: str,
+    segments: list[dict[str, int]],
+) -> None:
+    payload = {
+        "total_bytes": total_bytes,
+        "expected_sha256": expected_sha256,
+        "segments": segments,
+    }
+    tmp_path = meta_path.with_suffix(meta_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
+def _load_valid_segments(
+    part_path: Path,
+    meta_path: Path,
+    file_total: int,
+    expected_sha256: str,
+) -> list[dict[str, int]] | None:
+    if not (meta_path.is_file() and part_path.is_file()):
+        return None
+    try:
+        if part_path.stat().st_size != file_total:
+            return None
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if int(raw.get("total_bytes", -1)) != file_total:
+            return None
+        if raw.get("expected_sha256") != expected_sha256:
+            return None
+        raw_segments = raw.get("segments")
+        if not isinstance(raw_segments, list) or not raw_segments:
+            return None
+        segments: list[dict[str, int]] = []
+        cursor = 0
+        for item in raw_segments:
+            if not isinstance(item, dict):
+                return None
+            start = int(item["start"])
+            end = int(item["end"])
+            written = int(item["written"])
+            seg_len = end - start + 1
+            if start != cursor or seg_len <= 0 or written < 0 or written > seg_len:
+                return None
+            segments.append({"start": start, "end": end, "written": written})
+            cursor = end + 1
+        if cursor != file_total:
+            return None
+        return segments
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _build_segments(
+    file_total: int,
+    num_connections: int,
+    min_segment_bytes: int,
+    *,
+    contiguous_prefix: int = 0,
+) -> list[dict[str, int]]:
+    segments: list[dict[str, int]] = []
+    prefix = max(0, min(contiguous_prefix, file_total))
+    if prefix > 0:
+        segments.append({"start": 0, "end": prefix - 1, "written": prefix})
+    remaining = file_total - prefix
+    if remaining <= 0:
+        return segments
+    seg_count = max(1, min(num_connections, remaining // max(1, min_segment_bytes)))
+    base_size, extra = divmod(remaining, seg_count)
+    offset = prefix
+    for idx in range(seg_count):
+        seg_len = base_size + (1 if idx < extra else 0)
+        segments.append({"start": offset, "end": offset + seg_len - 1, "written": 0})
+        offset += seg_len
+    return segments
+
+
+class _SpeedTracker:
+    """Sliding-window throughput estimator for live UI speed/ETA and slow-mirror detection."""
+
+    def __init__(self, window_seconds: float = 3.0) -> None:
+        self._window = window_seconds
+        self._samples: list[tuple[float, int]] = []
+        self._started_at = time.monotonic()
+        self._session_bytes = 0
+
+    def record(self, delta_bytes: int, now: float | None = None) -> float:
+        ts = time.monotonic() if now is None else now
+        if delta_bytes > 0:
+            self._session_bytes += delta_bytes
+            self._samples.append((ts, delta_bytes))
+        cutoff = ts - self._window
+        while len(self._samples) > 1 and self._samples[0][0] < cutoff:
+            self._samples.pop(0)
+        if not self._samples:
+            return 0.0
+        span = max(0.25, ts - max(self._started_at, cutoff))
+        return sum(b for _, b in self._samples) / span
+
+    def session_elapsed(self, now: float | None = None) -> float:
+        ts = time.monotonic() if now is None else now
+        return max(0.0, ts - self._started_at)
+
+    def session_avg_speed(self, now: float | None = None) -> float:
+        elapsed = self.session_elapsed(now)
+        if elapsed <= 0.0:
+            return 0.0
+        return self._session_bytes / elapsed
 
 
 class ModelSecurityError(ValueError):
@@ -121,6 +296,9 @@ class DownloadProgress(BaseModel):
     downloaded_bytes: int = 0
     total_bytes: int = 0
     progress: float = 0.0
+    speed_bytes_per_sec: float = 0.0
+    eta_seconds: float | None = None
+    active_source: str | None = None
     error: str | None = None
     verified_sha256: str | None = None
 
@@ -173,10 +351,21 @@ class ModelManager:
         self.models_dir.mkdir(parents=True, exist_ok=True)
         resolved_cache = (cache_dir or (self.models_dir.parent / "cache")).resolve()
         self.profiler = profiler or HardwareProfiler()
-        base_catalog = catalog if catalog is not None else load_builtin_manifest(require_commercial=True)
-        self.catalog = base_catalog.merged(extra_catalog) if extra_catalog is not None else base_catalog
+        self._base_catalog = catalog if catalog is not None else load_builtin_manifest(require_commercial=True)
+        self._explicit_extra_catalog = extra_catalog
+        self._extended_overlay_catalog = (
+            load_extended_onnx_manifest()
+            if (catalog is None and extra_catalog is None)
+            else None
+        )
+        self.catalog = (
+            self._base_catalog.merged(extra_catalog)
+            if extra_catalog is not None
+            else self._base_catalog
+        )
         self._config_path = self.models_dir / "ai_runtime_config.json"
         self._config = self._load_config()
+        self._rebuild_active_catalog()
         self._snapshot_lock = threading.Lock()
         self._cloud_vram_total_mb: int | None = None
         self._snapshot = self.profiler.profile(tier_override=self._config.tier_override)
@@ -196,6 +385,26 @@ class ModelManager:
         self._download_lock = threading.Lock()
         self._downloads: dict[str, DownloadProgress] = {}
         self._download_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._download_semaphores: dict[int, asyncio.Semaphore] = {}
+        self._max_concurrent_downloads = 2
+        self._parallel_min_bytes = _PARALLEL_MIN_BYTES_DEFAULT
+        self._parallel_min_segment_bytes = _PARALLEL_MIN_SEGMENT_BYTES_DEFAULT
+        self._parallel_connections_default = _PARALLEL_CONNECTIONS_DEFAULT
+        self._parallel_connections_large = _PARALLEL_CONNECTIONS_LARGE
+        self._slow_switch_grace_seconds = _SLOW_SWITCH_GRACE_SECONDS_DEFAULT
+        self._slow_switch_min_bps = _SLOW_SWITCH_MIN_BPS_DEFAULT
+        self._preferred_auto_host: str | None = None
+
+    def _rebuild_active_catalog(self, *, commercial_only: bool | None = None) -> None:
+        """Overlay optional extended ONNX weights whenever user disables commercial_only."""
+        if self._explicit_extra_catalog is not None:
+            self.catalog = self._base_catalog.merged(self._explicit_extra_catalog)
+            return
+        strict = self._config.commercial_only if commercial_only is None else commercial_only
+        if not strict and self._extended_overlay_catalog is not None:
+            self.catalog = self._base_catalog.merged(self._extended_overlay_catalog)
+        else:
+            self.catalog = self._base_catalog
 
     def _resolve_pool_settings(self, snapshot: HardwareSnapshot) -> tuple[int, int, bool, bool]:
         """Derive (vram_budget_mb, max_loaded_models, keep_resident, serial_mode) from execution_mode."""
@@ -364,6 +573,24 @@ class ModelManager:
         enforce_commercial = self._config.commercial_only if commercial_only is None else commercial_only
         raw_map = dict(snap.profiles[chosen_tier].recommended_models)
         if not enforce_commercial:
+            # Fill slots left empty in commercial-only tier profiles (e.g. face_parsing, face_restore)
+            # from the active extended catalog so personal/extended mode uses real AI models instead of fallback.
+            tier_ladder = [chosen_tier, *tier_downgrade_order(chosen_tier)]
+            for slot in ALL_CAPABILITY_SLOTS:
+                if raw_map.get(slot):
+                    continue
+                slot_specs = self.catalog.for_slot(slot)
+                if not slot_specs:
+                    continue
+                picked_ext: str | None = None
+                for t in tier_ladder:
+                    for spec in slot_specs:
+                        if t in spec.recommended_tiers:
+                            picked_ext = spec.id
+                            break
+                    if picked_ext is not None:
+                        break
+                raw_map[slot] = picked_ext
             return raw_map
 
         safe_map: dict[CapabilitySlot, str | None] = {}
@@ -414,35 +641,50 @@ class ModelManager:
         )
         if commercial_only is not None:
             update_data["commercial_only"] = next_commercial_only
-        if tier_override is not None:
-            update_data["tier_override"] = tier_override
-        if model_preference is not None:
-            update_data["model_preference"] = model_preference
-        if execution_mode is not None:
-            update_data["execution_mode"] = execution_mode
-        if download_mirror is not None:
-            update_data["download_mirror"] = download_mirror
-        if clear_slot_overrides:
-            update_data["slot_overrides"] = {}
-        elif slot_overrides is not None or commercial_only is True:
-            merged = dict(self._config.slot_overrides)
-            for slot, mid in (slot_overrides or {}).items():
-                if mid is None or mid == "auto":
-                    merged.pop(slot, None)
-                else:
-                    spec = self._validate_model_id(mid)
-                    if spec.slot != slot:
-                        raise ModelSecurityError(
-                            f"Model '{mid}' belongs to slot '{spec.slot}', not '{slot}'."
-                        )
-                    if next_commercial_only and not spec.is_commercial_safe:
-                        raise ModelSecurityError(
-                            f"Model '{mid}' ({spec.license}) is non-commercial. "
-                            "Disable 'commercial_only' to unlock non-commercial research weights."
-                        )
-                    merged[slot] = mid
-            update_data["slot_overrides"] = self._commercial_overrides(merged) if next_commercial_only else merged
+        # Refresh catalog visibility before validating slot_overrides so extended models can be selected atomically.
+        self._rebuild_active_catalog(commercial_only=next_commercial_only)
+        try:
+            if tier_override is not None:
+                update_data["tier_override"] = tier_override
+            if model_preference is not None:
+                update_data["model_preference"] = model_preference
+            if execution_mode is not None:
+                update_data["execution_mode"] = execution_mode
+            if download_mirror is not None:
+                update_data["download_mirror"] = download_mirror
+                self._preferred_auto_host = None
+            if clear_slot_overrides:
+                update_data["slot_overrides"] = {}
+            elif slot_overrides is not None or commercial_only is True:
+                merged = dict(self._config.slot_overrides)
+                for slot, mid in (slot_overrides or {}).items():
+                    if mid is None or mid == "auto":
+                        merged.pop(slot, None)
+                    else:
+                        spec = self._validate_model_id(mid)
+                        if spec.slot != slot:
+                            raise ModelSecurityError(
+                                f"Model '{mid}' belongs to slot '{spec.slot}', not '{slot}'."
+                            )
+                        if next_commercial_only and not spec.is_commercial_safe:
+                            raise ModelSecurityError(
+                                f"Model '{mid}' ({spec.license}) is non-commercial. "
+                                "Disable 'commercial_only' to unlock non-commercial research weights."
+                            )
+                        merged[slot] = mid
+                update_data["slot_overrides"] = self._commercial_overrides(merged) if next_commercial_only else merged
+        except Exception:
+            self._rebuild_active_catalog()
+            raise
         self._config = self._config.model_copy(update=update_data)
+        self._rebuild_active_catalog()
+        if next_commercial_only:
+            # Unload any non-commercial model that was previously resident in VRAM.
+            for loaded_item in self.pool.status().loaded_models:
+                lid = str(loaded_item.get("model_id", ""))
+                spec = self.catalog.get(lid)
+                if spec is None or not spec.is_commercial_safe:
+                    self.pool.unload(lid)
         self._save_config()
         return self.refresh_hardware()
 
@@ -623,6 +865,9 @@ class ModelManager:
         part = target.with_suffix(target.suffix + ".part")
         if part.is_file():
             part.unlink()
+        part_meta = _part_meta_path(part)
+        part_meta.unlink(missing_ok=True)
+        part_meta.with_suffix(part_meta.suffix + ".tmp").unlink(missing_ok=True)
         for aux in spec.auxiliary_files:
             aux_path = self.resolve_auxiliary_path(spec, aux)
             if aux_path.is_file():
@@ -631,12 +876,379 @@ class ModelManager:
             aux_part = aux_path.with_suffix(aux_path.suffix + ".part")
             if aux_part.is_file():
                 aux_part.unlink()
+            aux_meta = _part_meta_path(aux_part)
+            aux_meta.unlink(missing_ok=True)
+            aux_meta.with_suffix(aux_meta.suffix + ".tmp").unlink(missing_ok=True)
         model_dir = target.parent
         if model_dir.is_dir() and not any(model_dir.iterdir()):
             model_dir.rmdir()
         with self._download_lock:
             self._downloads.pop(model_id, None)
         return {"model_id": model_id, "deleted": deleted}
+
+    def _order_candidate_urls(self, raw_url: str) -> list[str]:
+        urls = resolve_download_urls(
+            raw_url,
+            self._config.download_mirror,
+            allowed_hosts=self._allowed_hosts,
+        )
+        if (
+            self._config.download_mirror == "auto"
+            and self._preferred_auto_host
+            and len(urls) > 1
+        ):
+            preferred = self._preferred_auto_host
+            promoted = [u for u in urls if (urlparse(u).hostname or "").lower() == preferred]
+            others = [u for u in urls if (urlparse(u).hostname or "").lower() != preferred]
+            if promoted:
+                return promoted + others
+        return urls
+
+    def _should_switch_mirror(self, raw_url: str, active_candidate_url: str) -> bool:
+        mode = self._config.download_mirror
+        if mode == "auto":
+            return False
+        desired = resolve_download_urls(raw_url, mode, allowed_hosts=self._allowed_hosts)
+        return bool(desired) and active_candidate_url != desired[0]
+
+    def _update_download_progress(
+        self,
+        *,
+        model_id: str,
+        agg_written: int,
+        effective_total: int,
+        speed_bps: float,
+        active_source: str | None,
+    ) -> None:
+        remaining = max(0, effective_total - agg_written)
+        eta = round(remaining / speed_bps, 1) if speed_bps > 1024 else None
+        with self._download_lock:
+            self._downloads[model_id] = DownloadProgress(
+                model_id=model_id,
+                status="downloading",
+                downloaded_bytes=agg_written,
+                total_bytes=effective_total,
+                progress=round(min(0.99, agg_written / max(1, effective_total)), 4),
+                speed_bytes_per_sec=round(max(0.0, speed_bps), 1),
+                eta_seconds=eta,
+                active_source=active_source,
+            )
+
+    async def _stream_open_response(
+        self,
+        resp: httpx.Response,
+        *,
+        model_id: str,
+        raw_url: str,
+        candidate_url: str,
+        part_path: Path,
+        resume_from: int,
+        expected_size: int,
+        base_written: int,
+        total_bytes_all: int,
+        has_next: bool,
+    ) -> None:
+        content_len = resp.headers.get("content-length")
+        file_total = (
+            (resume_from + int(content_len))
+            if content_len and content_len.isdigit()
+            else expected_size
+        )
+        effective_total = max(total_bytes_all, base_written + file_total)
+        mode = "ab" if resp.status_code == 206 and resume_from > 0 else "wb"
+        written = resume_from
+        source_host = (urlparse(candidate_url).hostname or "").lower() or None
+        tracker = _SpeedTracker()
+        last_ui_update = time.monotonic()
+        with part_path.open(mode) as handle:
+            async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                if not chunk:
+                    continue
+                if self._should_switch_mirror(raw_url, candidate_url):
+                    raise _MirrorSwitchedError("Download mirror preference changed")
+                handle.write(chunk)
+                chunk_len = len(chunk)
+                written += chunk_len
+                now = time.monotonic()
+                speed_bps = tracker.record(chunk_len, now)
+                if now - last_ui_update >= 0.12 or written >= file_total:
+                    last_ui_update = now
+                    self._update_download_progress(
+                        model_id=model_id,
+                        agg_written=base_written + written,
+                        effective_total=effective_total,
+                        speed_bps=speed_bps,
+                        active_source=source_host,
+                    )
+                if (
+                    has_next
+                    and file_total >= self._parallel_min_bytes
+                    and tracker.session_elapsed(now) >= self._slow_switch_grace_seconds
+                    and tracker.session_avg_speed(now) < self._slow_switch_min_bps
+                ):
+                    raise _SlowDownloadError(
+                        f"Stream from {source_host} too slow ({tracker.session_avg_speed(now):.0f} B/s)"
+                    )
+
+    async def _download_parallel_ranges(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        model_id: str,
+        raw_url: str,
+        candidate_url: str,
+        part_path: Path,
+        meta_path: Path,
+        expected_sha256: str,
+        expected_size: int,
+        base_written: int,
+        total_bytes_all: int,
+        has_next: bool,
+    ) -> bool:
+        """Probe range support and download a large file concurrently across byte ranges.
+
+        Returns True when the file has been fully written to `part_path`, or False to let
+        the caller fall back to sequential streaming.
+        """
+        source_host = (urlparse(candidate_url).hostname or "").lower() or None
+        resolved_url: str | None = None
+        file_total = 0
+
+        async with client.stream("GET", candidate_url, headers={"Range": "bytes=0-0"}) as probe:
+            if probe.status_code == 416:
+                return False
+            if probe.status_code not in (200, 206):
+                probe.raise_for_status()
+            _assert_safe_redirect_url(str(probe.url))
+            if probe.status_code == 200:
+                # Server ignored Range header and started sending full body: consume directly.
+                meta_path.unlink(missing_ok=True)
+                await self._stream_open_response(
+                    probe,
+                    model_id=model_id,
+                    raw_url=raw_url,
+                    candidate_url=candidate_url,
+                    part_path=part_path,
+                    resume_from=0,
+                    expected_size=expected_size,
+                    base_written=base_written,
+                    total_bytes_all=total_bytes_all,
+                    has_next=has_next,
+                )
+                return True
+
+            content_range = probe.headers.get("content-range", "").strip()
+            match = _CONTENT_RANGE_RE.match(content_range)
+            if not match:
+                return False
+            file_total = int(match.group(3))
+            if file_total < self._parallel_min_bytes:
+                return False
+            resolved_url = str(probe.url)
+            # Drain the 1-byte probe cleanly so keep-alive connection can be reused.
+            async for _ in probe.aiter_bytes(chunk_size=1024):
+                break
+
+        effective_total = max(total_bytes_all, base_written + file_total)
+        num_connections = (
+            self._parallel_connections_large
+            if file_total >= _PARALLEL_LARGE_THRESHOLD_BYTES
+            else self._parallel_connections_default
+        )
+
+        segments = _load_valid_segments(part_path, meta_path, file_total, expected_sha256)
+        if segments is None:
+            legacy_prefix = (
+                part_path.stat().st_size
+                if (part_path.is_file() and not meta_path.is_file())
+                else 0
+            )
+            if 0 < legacy_prefix < file_total:
+                segments = _build_segments(
+                    file_total,
+                    num_connections,
+                    self._parallel_min_segment_bytes,
+                    contiguous_prefix=legacy_prefix,
+                )
+                with part_path.open("r+b") as prealloc:
+                    prealloc.truncate(file_total)
+            elif legacy_prefix == file_total:
+                # Legacy sequential download already finished writing all bytes.
+                return True
+            else:
+                segments = _build_segments(
+                    file_total,
+                    num_connections,
+                    self._parallel_min_segment_bytes,
+                )
+                with part_path.open("wb") as prealloc:
+                    prealloc.truncate(file_total)
+            _save_part_meta(meta_path, file_total, expected_sha256, segments)
+
+        initial_written = sum(seg["written"] for seg in segments)
+        if initial_written >= file_total:
+            return True
+
+        tracker = _SpeedTracker()
+        shared = {
+            "written": initial_written,
+            "since_meta_flush": 0,
+            "last_ui_update": time.monotonic(),
+        }
+        self._update_download_progress(
+            model_id=model_id,
+            agg_written=base_written + initial_written,
+            effective_total=effective_total,
+            speed_bps=0.0,
+            active_source=source_host,
+        )
+
+        stop_event = asyncio.Event()
+        write_lock = threading.Lock()
+
+        with part_path.open("r+b") as handle:
+
+            async def _download_segment(seg: dict[str, int]) -> None:
+                seg_len = seg["end"] - seg["start"] + 1
+                if seg["written"] >= seg_len:
+                    return
+                use_resolved = True
+                retries = 0
+                max_retries = 3
+                while seg["written"] < seg_len and not stop_event.is_set():
+                    if self._should_switch_mirror(raw_url, candidate_url):
+                        raise _MirrorSwitchedError("Download mirror preference changed")
+                    req_start = seg["start"] + seg["written"]
+                    req_end = seg["end"]
+                    seg_url = (resolved_url if (use_resolved and resolved_url) else candidate_url)
+                    try:
+                        async with client.stream(
+                            "GET",
+                            seg_url,
+                            headers={"Range": f"bytes={req_start}-{req_end}"},
+                        ) as resp:
+                            if resp.status_code in (401, 403, 410) and seg_url != candidate_url:
+                                use_resolved = False
+                                continue
+                            if resp.status_code == 200:
+                                raise _RangeNotSupportedError("Remote returned 200 for Range request")
+                            if resp.status_code != 206:
+                                resp.raise_for_status()
+                            _assert_safe_redirect_url(str(resp.url))
+                            cr_hdr = resp.headers.get("content-range", "").strip()
+                            if cr_hdr:
+                                cr_match = _CONTENT_RANGE_RE.match(cr_hdr)
+                                if not cr_match or int(cr_match.group(1)) != req_start:
+                                    raise _RangeNotSupportedError(
+                                        f"Unexpected Content-Range '{cr_hdr}' for start {req_start}"
+                                    )
+
+                            async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                                if not chunk:
+                                    continue
+                                if stop_event.is_set():
+                                    return
+                                if self._should_switch_mirror(raw_url, candidate_url):
+                                    raise _MirrorSwitchedError("Download mirror preference changed")
+                                remaining_in_seg = seg["end"] - (seg["start"] + seg["written"]) + 1
+                                if remaining_in_seg <= 0:
+                                    break
+                                if len(chunk) > remaining_in_seg:
+                                    chunk = chunk[:remaining_in_seg]
+                                offset = seg["start"] + seg["written"]
+                                with write_lock:
+                                    handle.seek(offset)
+                                    handle.write(chunk)
+                                chunk_len = len(chunk)
+                                seg["written"] += chunk_len
+                                shared["written"] += chunk_len
+                                shared["since_meta_flush"] += chunk_len
+                                now = time.monotonic()
+                                speed_bps = tracker.record(chunk_len, now)
+                                if (
+                                    now - shared["last_ui_update"] >= 0.12
+                                    or shared["written"] >= file_total
+                                ):
+                                    shared["last_ui_update"] = now
+                                    self._update_download_progress(
+                                        model_id=model_id,
+                                        agg_written=base_written + shared["written"],
+                                        effective_total=effective_total,
+                                        speed_bps=speed_bps,
+                                        active_source=source_host,
+                                    )
+                                if shared["since_meta_flush"] >= _META_FLUSH_INTERVAL_BYTES:
+                                    shared["since_meta_flush"] = 0
+                                    _save_part_meta(meta_path, file_total, expected_sha256, segments)
+                                if (
+                                    has_next
+                                    and tracker.session_elapsed(now) >= self._slow_switch_grace_seconds
+                                    and tracker.session_avg_speed(now) < self._slow_switch_min_bps
+                                ):
+                                    raise _SlowDownloadError(
+                                        f"Parallel stream from {source_host} too slow "
+                                        f"({tracker.session_avg_speed(now):.0f} B/s)"
+                                    )
+                    except (httpx.TransportError, TimeoutError):
+                        use_resolved = False
+                        retries += 1
+                        if retries > max_retries or stop_event.is_set():
+                            raise
+                        await asyncio.sleep(min(2.0, 0.4 * retries))
+                        continue
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code in _FALLBACK_HTTP_STATUSES and retries < max_retries:
+                            use_resolved = False
+                            retries += 1
+                            await asyncio.sleep(min(2.0, 0.4 * retries))
+                            continue
+                        raise
+
+                    if seg["written"] < seg_len and not stop_event.is_set():
+                        # Early EOF before segment end: retry remaining sub-range.
+                        use_resolved = False
+                        retries += 1
+                        if retries > max_retries:
+                            raise httpx.ReadError(
+                                f"Incomplete segment {seg['start']}-{seg['end']} "
+                                f"({seg['written']}/{seg_len} bytes)"
+                            )
+                        await asyncio.sleep(min(1.5, 0.3 * retries))
+
+            pending: set[asyncio.Task[None]] = {
+                asyncio.create_task(_download_segment(seg))
+                for seg in segments
+                if seg["written"] < (seg["end"] - seg["start"] + 1)
+            }
+            first_exc: BaseException | None = None
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_EXCEPTION
+                    )
+                    for task in done:
+                        if task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is not None:
+                            if first_exc is None:
+                                first_exc = exc
+                            stop_event.set()
+                    if first_exc is not None:
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        raise first_exc
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                handle.flush()
+                _save_part_meta(meta_path, file_total, expected_sha256, segments)
+
+        return True
 
     async def _download_single_file(
         self,
@@ -652,95 +1264,110 @@ class ModelManager:
         total_bytes_all: int,
     ) -> tuple[str, int]:
         part_path = target.with_suffix(target.suffix + ".part")
+        meta_path = _part_meta_path(part_path)
         if target.is_file() and not force:
             digest = await asyncio.to_thread(_sha256_file, target)
             if digest == expected_sha256:
+                part_path.unlink(missing_ok=True)
+                meta_path.unlink(missing_ok=True)
                 return digest, target.stat().st_size
-        if force and target.is_file():
-            target.unlink()
+        if force:
+            target.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
 
-        candidate_urls = resolve_download_urls(
-            raw_url,
-            self._config.download_mirror,
-            allowed_hosts=self._allowed_hosts,
-        )
-        for idx, candidate_url in enumerate(candidate_urls):
-            has_next = idx < len(candidate_urls) - 1
-            resume_from = part_path.stat().st_size if part_path.is_file() else 0
-            headers: dict[str, str] = {}
-            if resume_from > 0:
-                headers["Range"] = f"bytes={resume_from}-"
-            try:
-                async with client.stream("GET", candidate_url, headers=headers) as resp:
-                    if resp.status_code == 416 and part_path.is_file():
-                        break
-                    if resp.status_code not in (200, 206):
-                        resp.raise_for_status()
-                    # Verify redirect destination stayed on public HTTPS host
-                    final_url = str(resp.url)
-                    parsed_final = urlparse(final_url)
-                    final_host = (parsed_final.hostname or "").strip("[]").lower()
-                    if parsed_final.scheme != "https" or not final_host or final_host == "localhost":
-                        raise ModelSecurityError(f"Insecure redirect blocked: {final_url}")
-                    try:
-                        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
-                            final_host
-                        )
-                    except ValueError:
-                        ip_obj = None
-                    if ip_obj is not None and (
-                        ip_obj.is_private
-                        or ip_obj.is_loopback
-                        or ip_obj.is_link_local
-                        or ip_obj.is_reserved
-                        or ip_obj.is_multicast
-                    ):
-                        raise ModelSecurityError(
-                            f"Private/loopback redirect blocked: {final_url}"
-                        )
-
-                    if resp.status_code == 200 and resume_from > 0:
-                        resume_from = 0
-                        part_path.unlink(missing_ok=True)
-                    content_len = resp.headers.get("content-length")
-                    file_total = (
-                        (resume_from + int(content_len))
-                        if content_len and content_len.isdigit()
-                        else expected_size
+        mirror_switches = 0
+        max_mirror_switches = 2
+        while True:
+            candidate_urls = self._order_candidate_urls(raw_url)
+            switched_mirror = False
+            for idx, candidate_url in enumerate(candidate_urls):
+                has_next = idx < len(candidate_urls) - 1
+                try:
+                    use_parallel = (
+                        expected_size >= self._parallel_min_bytes or meta_path.is_file()
                     )
-                    effective_total = max(total_bytes_all, base_written + file_total)
-                    mode = "ab" if resp.status_code == 206 and resume_from > 0 else "wb"
-                    written = resume_from
-                    last_ui_update = time.monotonic()
-                    with part_path.open(mode) as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
-                            if not chunk:
-                                continue
-                            handle.write(chunk)
-                            written += len(chunk)
-                            now = time.monotonic()
-                            if now - last_ui_update >= 0.1 or written >= file_total:
-                                last_ui_update = now
-                                agg_written = base_written + written
-                                with self._download_lock:
-                                    self._downloads[model_id] = DownloadProgress(
-                                        model_id=model_id,
-                                        status="downloading",
-                                        downloaded_bytes=agg_written,
-                                        total_bytes=effective_total,
-                                        progress=round(
-                                            min(0.99, agg_written / max(1, effective_total)), 4
-                                        ),
-                                    )
+                    if use_parallel:
+                        try:
+                            completed_parallel = await self._download_parallel_ranges(
+                                client,
+                                model_id=model_id,
+                                raw_url=raw_url,
+                                candidate_url=candidate_url,
+                                part_path=part_path,
+                                meta_path=meta_path,
+                                expected_sha256=expected_sha256,
+                                expected_size=expected_size,
+                                base_written=base_written,
+                                total_bytes_all=total_bytes_all,
+                                has_next=has_next,
+                            )
+                        except _RangeNotSupportedError:
+                            # Endpoint declined Range mid-transfer: drop meta and fall back sequentially.
+                            meta_path.unlink(missing_ok=True)
+                            part_path.unlink(missing_ok=True)
+                            completed_parallel = False
+                        if completed_parallel:
+                            if idx > 0 and self._config.download_mirror == "auto":
+                                self._preferred_auto_host = (
+                                    urlparse(candidate_url).hostname or ""
+                                ).lower() or None
+                            break
+
+                    # Sequential stream download (small files or endpoints without Range support).
+                    if meta_path.is_file():
+                        meta_path.unlink(missing_ok=True)
+                        part_path.unlink(missing_ok=True)
+                    resume_from = part_path.stat().st_size if part_path.is_file() else 0
+                    headers: dict[str, str] = {}
+                    if resume_from > 0:
+                        headers["Range"] = f"bytes={resume_from}-"
+                    async with client.stream("GET", candidate_url, headers=headers) as resp:
+                        if resp.status_code == 416 and part_path.is_file():
+                            break
+                        if resp.status_code not in (200, 206):
+                            resp.raise_for_status()
+                        _assert_safe_redirect_url(str(resp.url))
+                        if resp.status_code == 200 and resume_from > 0:
+                            resume_from = 0
+                            part_path.unlink(missing_ok=True)
+                        await self._stream_open_response(
+                            resp,
+                            model_id=model_id,
+                            raw_url=raw_url,
+                            candidate_url=candidate_url,
+                            part_path=part_path,
+                            resume_from=resume_from,
+                            expected_size=expected_size,
+                            base_written=base_written,
+                            total_bytes_all=total_bytes_all,
+                            has_next=has_next,
+                        )
+                    if idx > 0 and self._config.download_mirror == "auto":
+                        self._preferred_auto_host = (
+                            urlparse(candidate_url).hostname or ""
+                        ).lower() or None
+                    break
+                except _MirrorSwitchedError:
+                    if mirror_switches < max_mirror_switches:
+                        mirror_switches += 1
+                        switched_mirror = True
+                        break
+                    raise
+                except _SlowDownloadError:
+                    if has_next:
+                        continue
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    if has_next and exc.response.status_code in _FALLBACK_HTTP_STATUSES:
+                        continue
+                    raise
+                except (httpx.TransportError, TimeoutError):
+                    if has_next:
+                        continue
+                    raise
+            if not switched_mirror:
                 break
-            except httpx.HTTPStatusError as exc:
-                if has_next and exc.response.status_code in _FALLBACK_HTTP_STATUSES:
-                    continue
-                raise
-            except (httpx.TransportError, TimeoutError):
-                if has_next:
-                    continue
-                raise
 
         with self._download_lock:
             part_size = part_path.stat().st_size if part_path.is_file() else 0
@@ -750,16 +1377,20 @@ class ModelManager:
                 downloaded_bytes=base_written + part_size,
                 total_bytes=total_bytes_all,
                 progress=0.99,
+                speed_bytes_per_sec=0.0,
+                eta_seconds=0.0,
             )
 
         actual_sha = await asyncio.to_thread(_sha256_file, part_path)
         if actual_sha != expected_sha256:
             part_path.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
             raise ValueError(
                 f"SHA-256 mismatch for '{model_id}' ({target.name}): "
                 f"expected {expected_sha256}, got {actual_sha}"
             )
         os.replace(part_path, target)
+        meta_path.unlink(missing_ok=True)
         return actual_sha, target.stat().st_size
 
     async def download_model(
@@ -778,7 +1409,7 @@ class ModelManager:
             self.pool.unload(model_id)
 
         part_path = target.with_suffix(target.suffix + ".part")
-        resume_from = part_path.stat().st_size if part_path.is_file() else 0
+        resume_from = 0 if force else _read_part_progress(part_path)
         progress = DownloadProgress(
             model_id=model_id,
             status="downloading",
@@ -794,7 +1425,8 @@ class ModelManager:
                 return self._http_client_factory()
             return httpx.AsyncClient(
                 follow_redirects=True,
-                timeout=httpx.Timeout(connect=20.0, read=120.0, write=30.0, pool=20.0),
+                limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
+                timeout=httpx.Timeout(connect=10.0, read=45.0, write=30.0, pool=15.0),
             )
 
         try:
@@ -832,23 +1464,36 @@ class ModelManager:
                 downloaded_bytes=cumulative_bytes,
                 total_bytes=cumulative_bytes,
                 progress=1.0,
+                speed_bytes_per_sec=0.0,
+                eta_seconds=0.0,
                 verified_sha256=primary_sha,
             )
             with self._download_lock:
                 self._downloads[model_id] = done
             return done
         except Exception as exc:
+            partial_bytes = _read_part_progress(part_path)
             failed = DownloadProgress(
                 model_id=model_id,
                 status="failed",
-                downloaded_bytes=part_path.stat().st_size if part_path.is_file() else 0,
+                downloaded_bytes=partial_bytes,
                 total_bytes=total_expected,
-                progress=0.0,
+                progress=round(min(0.99, partial_bytes / max(1, total_expected)), 4),
+                speed_bytes_per_sec=0.0,
+                eta_seconds=None,
                 error=str(exc),
             )
             with self._download_lock:
                 self._downloads[model_id] = failed
             raise
+
+    def _get_download_semaphore(self) -> asyncio.Semaphore:
+        loop_id = id(asyncio.get_running_loop())
+        sem = self._download_semaphores.get(loop_id)
+        if sem is None:
+            sem = asyncio.Semaphore(self._max_concurrent_downloads)
+            self._download_semaphores[loop_id] = sem
+        return sem
 
     def start_download_task(
         self,
@@ -860,28 +1505,41 @@ class ModelManager:
         """Schedule an asynchronous download task if not already running."""
         spec = self._validate_model_id(model_id, enforce_commercial=self._config.commercial_only)
         total_expected = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
+        target = self.resolve_model_path(spec)
+        part_path = target.with_suffix(target.suffix + ".part")
+        resumed_bytes = 0 if force else _read_part_progress(part_path)
         with self._download_lock:
             existing_task = self._download_tasks.get(model_id)
             if existing_task is not None and not existing_task.done():
                 return self._downloads.get(
                     model_id,
-                    DownloadProgress(model_id=model_id, status="downloading", total_bytes=total_expected),
+                    DownloadProgress(
+                        model_id=model_id,
+                        status="downloading",
+                        downloaded_bytes=resumed_bytes,
+                        total_bytes=total_expected,
+                        progress=round(min(0.99, resumed_bytes / max(1, total_expected)), 4),
+                    ),
                 )
             initial = DownloadProgress(
                 model_id=model_id,
                 status="queued",
-                downloaded_bytes=0,
+                downloaded_bytes=resumed_bytes,
                 total_bytes=total_expected,
-                progress=0.0,
+                progress=round(min(0.99, resumed_bytes / max(1, total_expected)), 4),
             )
             self._downloads[model_id] = initial
 
+            sem = self._get_download_semaphore()
+
             async def _runner() -> None:
                 with contextlib.suppress(Exception):
-                    # Error state is already recorded on self._downloads[model_id]
-                    await self.download_model(model_id, force=force)
-                    if on_installed is not None:
-                        on_installed()
+                    # Limit concurrent streams so smaller weights finish quickly and become active right away.
+                    async with sem:
+                        # Error state is already recorded on self._downloads[model_id]
+                        await self.download_model(model_id, force=force)
+                        if on_installed is not None:
+                            on_installed()
 
             self._download_tasks[model_id] = asyncio.create_task(_runner())
             return initial
@@ -903,9 +1561,12 @@ class ModelManager:
         )
         allow_cloud_runtime = include_cloud_slots or is_cloud_tier(chosen_tier)
         queued: list[DownloadProgress] = []
+        pending_specs: list[ModelSpec] = []
+        seen_ids: set[str] = set()
         for model_id in recommended_map.values():
-            if not model_id:
+            if not model_id or model_id in seen_ids:
                 continue
+            seen_ids.add(model_id)
             spec = self.catalog.get(model_id)
             if spec is None:
                 continue
@@ -923,7 +1584,13 @@ class ModelManager:
                     )
                 )
                 continue
-            queued.append(self.start_download_task(model_id, on_installed=on_installed))
+            pending_specs.append(spec)
+        # Queue smallest weights first so essential capabilities come online within seconds.
+        pending_specs.sort(
+            key=lambda s: s.size_bytes + sum(aux.size_bytes for aux in s.auxiliary_files)
+        )
+        for spec in pending_specs:
+            queued.append(self.start_download_task(spec.id, on_installed=on_installed))
         return queued
 
     def list_models_status(self) -> list[dict[str, Any]]:

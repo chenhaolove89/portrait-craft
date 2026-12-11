@@ -19,8 +19,12 @@ import {
   verifyAIModel,
 } from "../services/client";
 import { normalizeRecipe } from "../services/recipes";
+import {
+  getDownloadableRecommendedModels,
+  summarizeModelDownloads,
+} from "../services/aiModelStatus";
 import { makeRecipe } from "../services/testFixtures";
-import type { AccelerationStatus } from "../types/api";
+import type { AccelerationStatus, AIModelSpec } from "../types/api";
 
 const originalFetch = globalThis.fetch;
 
@@ -246,7 +250,8 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("BiRefNet Portrait FP16");
     expect(html).toContain("显存调度模式");
     expect(html).toContain("严格串行");
-    expect(html).toContain("仅商用安全权重（默认）");
+    expect(html).toContain("仅商用合规权重");
+    expect(html).toContain("完整扩展 / 个人叠加权重");
     expect(html).toContain("可选：自带云算力");
     expect(html).toContain("默认关闭（纯本地）");
     expect(html).toContain("T0");
@@ -540,5 +545,268 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
       "PUT /api/system/cloud-compute",
       "POST /api/system/cloud-compute/test",
     ]);
+  });
+
+  it("uses 3-tab progressive disclosure, surfaces live download progress and failed retry banner, and excludes cloud_slot from local pack count", () => {
+    const accel = buildAcceleration();
+    const makeModel = (overrides: Partial<AIModelSpec>): AIModelSpec => ({
+      id: "demo-model",
+      name: "Demo Model",
+      slot: "depth",
+      tier: "pro",
+      recommended_tiers: ["pro"],
+      min_vram_gb: 4,
+      est_vram_mb: 1200,
+      size_mb: 100,
+      size_bytes: 100 * 1024 * 1024,
+      license: "Apache-2.0",
+      license_tier: "commercial_safe",
+      commercial_ok: true,
+      sha256: "a".repeat(64),
+      url: "https://huggingface.co/example/model.onnx",
+      filename: "model.onnx",
+      runtime: "onnx",
+      input_size: 512,
+      precision: "fp16",
+      description: "Test model",
+      installed: false,
+      disk_bytes: 0,
+      local_path: null,
+      loaded_in_vram: false,
+      recommended_for_current_tier: true,
+      active_for_slot: false,
+      download: null,
+      ...overrides,
+    });
+
+    const models: AIModelSpec[] = [
+      makeModel({
+        id: "birefnet-portrait-fp16",
+        name: "BiRefNet Portrait FP16",
+        slot: "matte",
+        installed: true,
+        active_for_slot: true,
+        loaded_in_vram: true,
+      }),
+      makeModel({
+        id: "schp-atr-18-int8",
+        name: "SCHP ATR-18 (INT8)",
+        slot: "human_parsing",
+        size_bytes: 69 * 1024 * 1024,
+        download: {
+          model_id: "schp-atr-18-int8",
+          status: "downloading",
+          downloaded_bytes: 24 * 1024 * 1024,
+          total_bytes: 69 * 1024 * 1024,
+          progress: 0.3478,
+          error: null,
+          verified_sha256: null,
+        },
+      }),
+      makeModel({
+        id: "sam2-1-hiera-tiny",
+        name: "SAM 2.1 Hiera-Tiny",
+        slot: "interactive_seg",
+        size_bytes: 130 * 1024 * 1024,
+        download: {
+          model_id: "sam2-1-hiera-tiny",
+          status: "queued",
+          downloaded_bytes: 0,
+          total_bytes: 130 * 1024 * 1024,
+          progress: 0,
+          error: null,
+          verified_sha256: null,
+        },
+      }),
+      makeModel({
+        id: "siglip2-base-vision-fp16",
+        name: "SigLIP 2 Base Vision",
+        slot: "culling_iq",
+        download: {
+          model_id: "siglip2-base-vision-fp16",
+          status: "failed",
+          downloaded_bytes: 0,
+          total_bytes: 186 * 1024 * 1024,
+          progress: 0,
+          error: "ReadTimeout: timed out",
+          verified_sha256: null,
+        },
+      }),
+      makeModel({
+        id: "gemma-4-e4b-q4km",
+        name: "Gemma 4 E4B",
+        slot: "vlm_agent",
+        runtime: "cloud_slot",
+      }),
+    ];
+
+    // cloud_slot must not inflate local T2 recommended download count.
+    const localRecs = getDownloadableRecommendedModels(models, "pro");
+    expect(localRecs.map((m) => m.id)).not.toContain("gemma-4-e4b-q4km");
+    expect(localRecs).toHaveLength(4);
+
+    const summary = summarizeModelDownloads(models);
+    expect(summary.activeCount).toBe(2);
+    expect(summary.failedCount).toBe(1);
+
+    const html = renderToStaticMarkup(
+      <AIModelCenterDialog
+        open
+        onClose={() => undefined}
+        acceleration={accel}
+        initialModels={models}
+      />,
+    );
+
+    // Default tab is capabilities; settings & generative panels are hidden by default.
+    expect(html).toMatch(/id="ai-tab-capabilities"[^>]*aria-selected="true"/);
+    expect(html).toMatch(/id="ai-tab-settings"[^>]*aria-selected="false"/);
+    expect(html).toMatch(/id="ai-tab-generative"[^>]*aria-selected="false"/);
+    expect(html).toMatch(/id="ai-panel-settings"[^>]*hidden=""/);
+    expect(html).toMatch(/id="ai-panel-generative"[^>]*hidden=""/);
+
+    // Clear applied status & live download tray with mirror recovery.
+    expect(html).toContain("当前生效：BiRefNet Portrait FP16（修图时自动调用）");
+    expect(html).toContain("显存驻留 · 已生效");
+    expect(html).toContain("正在后台下载 2 个模型");
+    expect(html).toContain("关闭窗口也会继续下载，完成后自动生效");
+    expect(html).toContain("排队等待中…");
+    expect(html).toContain("有 1 个模型下载失败");
+    expect(html).toContain("切国内镜像并重试");
+
+    // Top bar shows background download progress when downloads are active.
+    const headerDownloadingHtml = renderToStaticMarkup(
+      <WorkbenchHeader
+        mode="edit"
+        onMode={() => undefined}
+        assistantOpen={false}
+        onToggleAssistant={() => undefined}
+        pendingJobs={0}
+        offline={false}
+        health={null}
+        healthError={null}
+        onRefreshHealth={() => undefined}
+        canUndo={false}
+        canRedo={false}
+        onUndo={() => undefined}
+        onRedo={() => undefined}
+        syncCount={0}
+        onOpenShortcuts={() => undefined}
+        onOpenFiles={() => undefined}
+        onOpenFolder={() => undefined}
+        onNotice={() => undefined}
+        glassMaterial="liquid"
+        effectiveGlassMaterial="liquid"
+        reducedTransparency={false}
+        onChangeGlassMaterial={() => undefined}
+        acceleration={accel}
+        aiDownloadSummary={summary}
+        onOpenModelCenter={() => undefined}
+      />,
+    );
+    expect(headerDownloadingHtml).toContain("AI 下载中 12%");
+    expect(headerDownloadingHtml).toContain("正在后台下载 2 个 AI 模型");
+  });
+
+  it("clarifies same-slot upgrade downloads alongside active lower-tier models and shows live speed/ETA", () => {
+    const accel = buildAcceleration();
+    const models: AIModelSpec[] = [
+      {
+        id: "metric3d-v2-vits-normal-fp16",
+        name: "Metric3D v2 ViT-Small 3D 法线 (FP16)",
+        slot: "relight",
+        tier: "standard",
+        recommended_tiers: ["standard", "pro"],
+        min_vram_gb: 2,
+        est_vram_mb: 900,
+        size_mb: 72.3,
+        size_bytes: 75778144,
+        license: "BSD-2-Clause",
+        license_tier: "commercial_safe",
+        commercial_ok: true,
+        sha256: "b".repeat(64),
+        url: "https://huggingface.co/onnx-community/metric3d-vit-small/resolve/main/onnx/model_fp16.onnx",
+        filename: "metric3d_v2_vits_fp16.onnx",
+        runtime: "onnx",
+        input_size: 518,
+        precision: "fp16",
+        description: "ViT-S",
+        installed: true,
+        disk_bytes: 75778144,
+        local_path: "C:\\models\\metric3d_v2_vits_fp16.onnx",
+        loaded_in_vram: false,
+        recommended_for_current_tier: false,
+        active_for_slot: true,
+        download: null,
+      },
+      {
+        id: "metric3d-v2-vitl-normal-fp16",
+        name: "Metric3D v2 ViT-L 3D 表面法线 (FP16)",
+        slot: "relight",
+        tier: "pro_max",
+        recommended_tiers: ["pro_max"],
+        min_vram_gb: 6,
+        est_vram_mb: 2600,
+        size_mb: 787,
+        size_bytes: 825204259,
+        license: "BSD-2-Clause",
+        license_tier: "commercial_safe",
+        commercial_ok: true,
+        sha256: "c".repeat(64),
+        url: "https://huggingface.co/onnx-community/metric3d-vit-large/resolve/main/onnx/model_fp16.onnx",
+        filename: "metric3d_v2_vitl_fp16.onnx",
+        runtime: "onnx",
+        input_size: 518,
+        precision: "fp16",
+        description: "ViT-L",
+        installed: false,
+        disk_bytes: 0,
+        local_path: null,
+        loaded_in_vram: false,
+        recommended_for_current_tier: true,
+        active_for_slot: false,
+        download: {
+          model_id: "metric3d-v2-vitl-normal-fp16",
+          status: "downloading",
+          downloaded_bytes: 412602129,
+          total_bytes: 825204259,
+          progress: 0.5,
+          speed_bytes_per_sec: 12.5 * 1024 * 1024,
+          eta_seconds: 31,
+          active_source: "hf-mirror.com",
+          error: null,
+          verified_sha256: null,
+        },
+      },
+    ];
+
+    const summary = summarizeModelDownloads(models);
+    expect(summary.totalSpeedBytesPerSec).toBeCloseTo(12.5 * 1024 * 1024, 0);
+    expect(summary.etaSeconds).toBeGreaterThan(25);
+
+    const html = renderToStaticMarkup(
+      <AIModelCenterDialog
+        open
+        onClose={() => undefined}
+        acceleration={accel}
+        initialModels={models}
+      />,
+    );
+
+    expect(html).toContain("当前生效：Metric3D v2 ViT-Small 3D 法线 (FP16)（修图时自动调用）");
+    expect(html).toContain("升级下载 50%");
+    expect(html).toContain("正在下载升级版：Metric3D v2 ViT-L 3D 表面法线 (FP16)");
+    expect(html).toContain("12.5 MB/s");
+    expect(html).toContain("hf-mirror.com");
+    expect(html).toContain("切国内镜像加速");
+  });
+
+  it("shows a calm startup loading banner instead of a raw error when the local AI engine is still booting", () => {
+    const html = renderToStaticMarkup(
+      <AIModelCenterDialog open engineStarting onClose={() => undefined} />,
+    );
+
+    expect(html).toContain("本地 AI 引擎正在启动中");
+    expect(html).not.toContain("Failed to fetch");
   });
 });

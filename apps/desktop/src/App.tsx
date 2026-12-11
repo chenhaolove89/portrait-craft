@@ -29,6 +29,7 @@ import { RightAgentDrawer } from "./components/RightAgentDrawer";
 import {
   analyzeAutoPilot,
   fetchAccelerationStatus,
+  fetchAIModels,
   fetchHealth,
   fetchPresets,
   inspectFolder,
@@ -37,6 +38,8 @@ import {
   listJobs,
   previewEdits,
 } from "./services/client";
+import { summarizeModelDownloads } from "./services/aiModelStatus";
+import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
@@ -52,7 +55,7 @@ import type { PhotoSelection, SelectionModifiers } from "./services/photoSelecti
 import { syncRecipeFields } from "./services/recipeSync";
 import type { SyncField } from "./services/recipeSync";
 import { presetVirtualLights } from "./services/parameterRegistry";
-import { defaultRelightSettings, fromPreset, localizePresetName } from "./services/recipes";
+import { createNeutralRecipe, defaultRelightSettings, fromPreset, localizePresetName } from "./services/recipes";
 import {
   createVirtualCopy,
   deleteVirtualCopy,
@@ -226,6 +229,8 @@ export function App({
     };
   }, []);
   const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(null);
+  const [aiDownloadSummary, setAiDownloadSummary] = useState<AIDownloadSummary | null>(null);
+  const prevBgActiveDownloadsRef = useRef(0);
   const [glassMaterial, setGlassMaterial] = useState<GlassMaterialMode>(() => loadGlassMaterial());
   const [reducedTransparency, setReducedTransparency] = useState<boolean>(() => prefersReducedTransparency());
   const [draggingWindow, setDraggingWindow] = useState(false);
@@ -516,12 +521,55 @@ export function App({
       .catch(() => {
         // ignore initial offline state
       });
-    void fetchAccelerationStatus()
-      .then((status) => setAcceleration(status))
+    void fetchAIModels()
+      .then((res) => {
+        setAcceleration(res.acceleration);
+        const summary = summarizeModelDownloads(res.models);
+        prevBgActiveDownloadsRef.current = summary.activeCount;
+        setAiDownloadSummary(summary);
+      })
       .catch(() => {
-        // ignore offline acceleration probe
+        void fetchAccelerationStatus()
+          .then((status) => setAcceleration(status))
+          .catch(() => {
+            // ignore offline acceleration probe
+          });
       });
   }, [hydrateLoadedJobs, presetV2.hydratePresetsV2]);
+
+  useEffect(() => {
+    if (aiModelCenterOpen || (aiDownloadSummary?.activeCount ?? 0) === 0) return undefined;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await fetchAIModels();
+        if (cancelled) return;
+        setAcceleration(res.acceleration);
+        const summary = summarizeModelDownloads(res.models);
+        const prevCount = prevBgActiveDownloadsRef.current;
+        prevBgActiveDownloadsRef.current = summary.activeCount;
+        setAiDownloadSummary(summary);
+        if (prevCount > 0 && summary.activeCount === 0) {
+          if (summary.failedCount > 0) {
+            setEditorFeedback(
+              `有 ${summary.failedCount} 个 AI 模型下载失败，点击右上角「AI 模型中心」可切国内镜像重试。`,
+            );
+          } else {
+            setEditorFeedback("后台 AI 模型已下载完成并自动生效，当前预览已同步更新。");
+          }
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [aiModelCenterOpen, aiDownloadSummary?.activeCount]);
 
   useEffect(() => {
     let active = true;
@@ -1021,6 +1069,7 @@ export function App({
   const presetThumbs = usePresetV2Thumbnails({
     mode, previewSource, health, healthError, previewCurrent, previewBusy,
     presetsV2: presetV2.presetsV2, activeTab: presetV2.activeTab,
+    enabled: false,
   });
 
   const prepareAgentEdit = useCallback(async (proposal: AgentEditProposal) => {
@@ -1361,6 +1410,7 @@ export function App({
         reducedTransparency={reducedTransparency}
         onChangeGlassMaterial={handleChangeGlassMaterial}
         acceleration={acceleration}
+        aiDownloadSummary={aiDownloadSummary}
         onOpenModelCenter={() => setAiModelCenterOpen(true)}
         mobileP2pActive={mobileP2pActive}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
@@ -1647,7 +1697,18 @@ export function App({
               presetThumbnailsLoading={presetThumbs.classicLoading}
               onSelectPreset={selectPreset}
               onChange={changeRecipe}
-              onReset={() => { if (!presetV2.resetAllActiveSlots()) selectPreset(recipe.preset); }}
+              canUndo={canUndo}
+              onUndo={undo}
+              onReset={() => {
+                prefetchSchedulerRef.current?.cancelAll();
+                commit(
+                  createNeutralRecipe(recipe),
+                  "重置全部修图",
+                  false,
+                  createEmptyPresetStack(),
+                );
+                setEditorFeedback("已取消全部修图效果，恢复原图（点击「返回」可撤销）");
+              }}
               historyEntries={historyEntries}
               historyIndex={historyIndex}
               onHistorySelect={jump}
@@ -1656,6 +1717,7 @@ export function App({
               presetStackControls={
                 <PresetStackPanel
                   recipe={recipe} stack={presetV2.activeStack} presetsV2={presetV2.presetsV2}
+                  classicPresets={presets} activeClassicPreset={recipe.preset} onSelectClassicPreset={selectPreset}
                   libraryRoot={presetV2.libraryRoot || undefined} presetThumbnails={presetThumbs.v2Thumbs}
                   previewImage={activeFitPreview?.after ?? activePreview?.after}
                   onApplyPresetV2={presetV2.applyPresetV2} onSetSlotStrength={presetV2.setSlotStrength}
@@ -1824,6 +1886,11 @@ export function App({
         onClose={() => setAiModelCenterOpen(false)}
         acceleration={acceleration}
         onAccelerationChange={setAcceleration}
+        onModelsSync={(syncedModels) => {
+          const summary = summarizeModelDownloads(syncedModels);
+          prevBgActiveDownloadsRef.current = summary.activeCount;
+          setAiDownloadSummary(summary);
+        }}
         onNotice={setEditorFeedback}
         photoPath={previewSource}
         recipe={recipe}

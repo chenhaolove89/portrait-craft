@@ -282,6 +282,10 @@ def default_manifest_path() -> Path:
     return Path(__file__).resolve().with_name("models_manifest.json")
 
 
+def default_extended_manifest_path() -> Path:
+    return Path(__file__).resolve().with_name("extended_onnx_manifest.json")
+
+
 def load_builtin_manifest(
     path: Path | None = None,
     *,
@@ -298,3 +302,12 @@ def load_builtin_manifest(
                 "Commercial manifest compliance check failed:\n- " + "\n- ".join(violations)
             )
     return catalog
+
+
+def load_extended_onnx_manifest(path: Path | None = None) -> ModelCatalog:
+    """Load optional extended/non-commercial ONNX models enabled when commercial_only is False."""
+    target = path or default_extended_manifest_path()
+    if not target.is_file():
+        return ModelCatalog(version=2, models=[])
+    data = json.loads(target.read_text(encoding="utf-8"))
+    return ModelCatalog.model_validate(data)

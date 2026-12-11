@@ -339,6 +339,7 @@ export function usePresetV2Thumbnails({
   previewBusy,
   presetsV2,
   activeTab,
+  enabled = true,
 }: {
   mode: string;
   previewSource: string;
@@ -348,6 +349,7 @@ export function usePresetV2Thumbnails({
   previewBusy: boolean;
   presetsV2: PresetV2[];
   activeTab: PresetKind;
+  enabled?: boolean;
 }): {
   classicThumbs?: Record<string, string>;
   classicLoading: boolean;
@@ -360,7 +362,7 @@ export function usePresetV2Thumbnails({
   const attemptedKeysRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
-    if (mode !== "edit" || !health || healthError || !previewSource) {
+    if (!enabled || mode !== "edit" || !health || healthError || !previewSource) {
       classicAbortRef.current?.abort();
       setClassicLoading(false);
       return;
@@ -399,10 +401,10 @@ export function usePresetV2Thumbnails({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [classicByPath, health, healthError, mode, previewBusy, previewCurrent, previewSource]);
+  }, [classicByPath, enabled, health, healthError, mode, previewBusy, previewCurrent, previewSource]);
 
   useEffect(() => {
-    if (mode !== "edit" || !previewSource || !health || healthError) return;
+    if (!enabled || mode !== "edit" || !previewSource || !health || healthError) return;
     if (!previewCurrent || previewBusy) return;
     const existing = thumbsByPath[previewSource] ?? {};
     const targetIds = presetsV2
@@ -438,7 +440,7 @@ export function usePresetV2Thumbnails({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeTab, health, healthError, mode, presetsV2, previewBusy, previewCurrent, previewSource, thumbsByPath]);
+  }, [activeTab, enabled, health, healthError, mode, presetsV2, previewBusy, previewCurrent, previewSource, thumbsByPath]);
 
   return {
     classicThumbs: classicByPath[previewSource],

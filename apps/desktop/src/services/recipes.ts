@@ -763,7 +763,7 @@ function normalizeDefringe(value: unknown): DefringeSettings {
   };
 }
 
-function neutralEdits(): EditSettings {
+export function neutralEdits(): EditSettings {
   return {
     color: neutralColor(),
     color_grading: defaultColorGrading(),
@@ -794,6 +794,23 @@ function neutralEdits(): EditSettings {
     liquify_strokes: [],
     liquify_freeze_strokes: [],
   };
+}
+
+export function createNeutralRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
+  return normalizeRecipe({
+    ...recipe,
+    preset: "natural_portrait",
+    strength_overrides: normalizeRetouchStrengths({
+      preserve_texture: 0.92,
+      allow_liquify: false,
+      allow_face_reshape: false,
+      allow_body_reshape: false,
+      auto_subject_adaptation: false,
+    }),
+    adjustments: neutralEdits(),
+    face_edits: [],
+    color_match: null,
+  });
 }
 
 export function fromPreset(preset: PresetConfig): WorkbenchRecipe {

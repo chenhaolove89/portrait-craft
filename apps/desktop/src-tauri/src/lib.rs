@@ -4,13 +4,13 @@ pub mod tsnet_host;
 use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptions};
 use tsnet_host::{DesktopTsnetHostManager, DesktopTsnetHostStatus, DesktopTsnetStartOptions};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -98,6 +98,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 struct ManagedBackend {
     child: Mutex<Option<Child>>,
     auto_started: Mutex<bool>,
+    starting: AtomicBool,
+    exiting: AtomicBool,
     launch_mode: Mutex<&'static str>,
 }
 
@@ -106,6 +108,8 @@ impl ManagedBackend {
         Self {
             child: Mutex::new(None),
             auto_started: Mutex::new(false),
+            starting: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
             launch_mode: Mutex::new("none"),
         }
     }
@@ -116,14 +120,49 @@ impl ManagedBackend {
         }
     }
 
+    fn set_auto_started(&self, value: bool) {
+        if let Ok(mut guard) = self.auto_started.lock() {
+            *guard = value;
+        }
+    }
+
+    fn set_starting(&self, value: bool) {
+        self.starting.store(value, Ordering::SeqCst);
+    }
+
+    fn is_starting(&self) -> bool {
+        self.starting.load(Ordering::SeqCst)
+    }
+
+    fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst)
+    }
+
     fn shutdown(&self) {
+        self.exiting.store(true, Ordering::SeqCst);
+        self.set_starting(false);
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_tree(&mut child);
             }
         }
     }
+}
+
+fn terminate_process_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        let pid = child.id().to_string();
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn current_target_triple() -> &'static str {
@@ -210,9 +249,198 @@ fn discover_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
     None
 }
 
+const LOCAL_BACKEND_PORT: u16 = 8765;
+
 fn is_local_backend_reachable() -> bool {
     let addr: SocketAddr = "127.0.0.1:8765".parse().expect("valid loopback addr");
     TcpStream::connect_timeout(&addr, Duration::from_millis(160)).is_ok()
+}
+
+fn looks_like_portrait_craft_health(response: &str) -> bool {
+    let header_end = response.find("\r\n\r\n").or_else(|| response.find("\n\n"));
+    let first_line = response.lines().next().unwrap_or("");
+    if !first_line.contains("200") {
+        return false;
+    }
+    let body = match header_end {
+        Some(idx) => &response[idx..],
+        None => response,
+    };
+    let has_ok = body.contains("\"status\":\"ok\"") || body.contains("\"status\": \"ok\"");
+    let has_signature = body.contains("\"photocraft\"")
+        || body.contains("\"rawpy\"")
+        || body.contains("\"portrait-craft\"")
+        || body.contains("\"mediapipe_version\"");
+    has_ok && has_signature
+}
+
+fn is_portrait_craft_backend_on_local_port() -> bool {
+    let addr: SocketAddr = "127.0.0.1:8765".parse().expect("valid loopback addr");
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nConnection: close\r\n\r\n";
+    if stream.write_all(req).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    while buf.len() < 65_536 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Ok(text) = std::str::from_utf8(&buf) {
+                    if looks_like_portrait_craft_health(text) {
+                        return true;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    looks_like_portrait_craft_health(&text)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn parse_windows_netstat_listening_pids(output: &str, port: u16) -> Vec<u32> {
+    let suffix = format!(":{port}");
+    let self_pid = std::process::id();
+    let mut pids: Vec<u32> = Vec::new();
+    for line in output.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        if !cols[0].eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        if !cols[1].ends_with(&suffix) {
+            continue;
+        }
+        let foreign = cols[2];
+        let is_listening = cols[3].eq_ignore_ascii_case("LISTENING")
+            || foreign == "0.0.0.0:0"
+            || foreign == "[::]:0";
+        if !is_listening {
+            continue;
+        }
+        if let Ok(pid) = cols[4].parse::<u32>() {
+            if pid > 0 && pid != self_pid && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+fn wait_for_local_port_release(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !is_local_backend_reachable() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn stop_existing_local_backend_processes() {
+    #[cfg(target_os = "windows")]
+    {
+        // Step 1: Silently stop any running Portrait Craft sidecar processes (including PyInstaller
+        // bootloader + child Python process trees, even if still unpacking and not yet listening).
+        for image_name in sidecar_candidate_filenames(current_target_triple(), true) {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/F", "/T", "/IM", &image_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let _ = cmd.status();
+        }
+
+        // Step 2: If port 8765 is still occupied by a Portrait Craft backend (e.g. uv/python dev
+        // server), verify via /health signature before terminating its process tree so unrelated
+        // local services are never touched.
+        if is_local_backend_reachable() && is_portrait_craft_backend_on_local_port() {
+            let mut netstat = Command::new("netstat");
+            netstat
+                .args(["-ano", "-p", "tcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = netstat.output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for pid in parse_windows_netstat_listening_pids(&text, LOCAL_BACKEND_PORT) {
+                    let pid_str = pid.to_string();
+                    let mut kill = Command::new("taskkill");
+                    kill.args(["/F", "/T", "/PID", &pid_str])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    let _ = kill.status();
+                }
+            }
+        }
+
+        wait_for_local_port_release(Duration::from_secs(5));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        for name in sidecar_candidate_filenames(current_target_triple(), false) {
+            let _ = Command::new("pkill")
+                .args(["-TERM", "-f", &name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+
+        if is_local_backend_reachable() && is_portrait_craft_backend_on_local_port() {
+            let port_arg = format!("tcp:{LOCAL_BACKEND_PORT}");
+            if let Ok(out) = Command::new("lsof")
+                .args(["-ti", &port_arg, "-sTCP:LISTEN"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+            {
+                let self_pid = std::process::id();
+                let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .filter(|&pid| pid > 0 && pid != self_pid)
+                    .collect();
+                for pid in &pids {
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                wait_for_local_port_release(Duration::from_millis(1800));
+                if is_local_backend_reachable() {
+                    for pid in &pids {
+                        let _ = Command::new("kill")
+                            .args(["-KILL", &pid.to_string()])
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+
+        wait_for_local_port_release(Duration::from_secs(5));
+    }
 }
 
 fn discover_backend_dir() -> Option<PathBuf> {
@@ -249,6 +477,62 @@ fn discover_backend_dir() -> Option<PathBuf> {
     None
 }
 
+fn spawn_backend_process(
+    sidecar_bin: Option<&Path>,
+    backend_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Option<(Child, &'static str)> {
+    if let Some(sidecar) = sidecar_bin {
+        let mut command = Command::new(sidecar);
+        command
+            .args(["--host", "127.0.0.1", "--port", "8765"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = data_dir {
+            let _ = fs::create_dir_all(dir);
+            command
+                .arg("--data-dir")
+                .arg(dir)
+                .env("PORTRAIT_CRAFT_DATA_DIR", dir);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(child) = command.spawn() {
+            return Some((child, "sidecar"));
+        }
+    }
+
+    if let Some(dir) = backend_dir {
+        let mut command = Command::new("uv");
+        command
+            .current_dir(dir)
+            .args([
+                "run",
+                "portrait-craft",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "8765",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(child) = command.spawn() {
+            return Some((child, "uv_dev"));
+        }
+    }
+
+    None
+}
+
 fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     if let Ok(url) = std::env::var("PORTRAIT_CRAFT_API_URL") {
         if !url.is_empty() && !url.contains("127.0.0.1:8765") && !url.contains("localhost:8765") {
@@ -259,73 +543,70 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     if std::env::var("PORTRAIT_CRAFT_NO_AUTOSTART").ok().as_deref() == Some("1") {
         return;
     }
-    if is_local_backend_reachable() {
-        state.set_launch_mode("external");
+
+    let sidecar_bin = discover_sidecar_binary(app);
+    let backend_dir = discover_backend_dir();
+    if sidecar_bin.is_none() && backend_dir.is_none() {
+        if is_local_backend_reachable() {
+            state.set_launch_mode("external");
+        }
         return;
     }
 
-    if let Some(sidecar_bin) = discover_sidecar_binary(app) {
-        let mut command = Command::new(&sidecar_bin);
-        command
-            .args(["--host", "127.0.0.1", "--port", "8765"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(data_dir) = app.path().app_local_data_dir() {
-            let _ = fs::create_dir_all(&data_dir);
-            command
-                .arg("--data-dir")
-                .arg(&data_dir)
-                .env("PORTRAIT_CRAFT_DATA_DIR", &data_dir);
-        }
-        #[cfg(target_os = "windows")]
-        {
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        if let Ok(child) = command.spawn() {
-            if let Ok(mut guard) = state.child.lock() {
-                *guard = Some(child);
-            }
-            if let Ok(mut flag) = state.auto_started.lock() {
-                *flag = true;
-            }
-            state.set_launch_mode("sidecar");
+    let initial_mode = if sidecar_bin.is_some() {
+        "sidecar"
+    } else {
+        "uv_dev"
+    };
+    let data_dir = app.path().app_local_data_dir().ok();
+    state.set_starting(true);
+    state.set_auto_started(true);
+    state.set_launch_mode(initial_mode);
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let managed = app_handle.state::<ManagedBackend>();
+
+        // Always stop any stale local Portrait Craft backend first, then launch a fresh instance
+        // silently so upgrades and restarts never attach to an outdated engine.
+        stop_existing_local_backend_processes();
+
+        if managed.is_exiting() {
+            managed.set_starting(false);
             return;
         }
-    }
 
-    let Some(backend_dir) = discover_backend_dir() else {
-        return;
-    };
-
-    let mut command = Command::new("uv");
-    command
-        .current_dir(&backend_dir)
-        .args([
-            "run",
-            "portrait-craft",
-            "serve",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8765",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    if let Ok(child) = command.spawn() {
-        if let Ok(mut guard) = state.child.lock() {
-            *guard = Some(child);
+        match spawn_backend_process(
+            sidecar_bin.as_deref(),
+            backend_dir.as_deref(),
+            data_dir.as_deref(),
+        ) {
+            Some((mut child, mode)) => {
+                if managed.is_exiting() {
+                    terminate_process_tree(&mut child);
+                    managed.set_starting(false);
+                    return;
+                }
+                if let Ok(mut guard) = managed.child.lock() {
+                    if let Some(mut prev) = guard.take() {
+                        terminate_process_tree(&mut prev);
+                    }
+                    *guard = Some(child);
+                }
+                managed.set_auto_started(true);
+                managed.set_launch_mode(mode);
+            }
+            None => {
+                managed.set_auto_started(false);
+                managed.set_launch_mode(if is_local_backend_reachable() {
+                    "external"
+                } else {
+                    "none"
+                });
+            }
         }
-        if let Ok(mut flag) = state.auto_started.lock() {
-            *flag = true;
-        }
-        state.set_launch_mode("uv_dev");
-    }
+        managed.set_starting(false);
+    });
 }
 
 #[tauri::command]
@@ -335,6 +616,7 @@ fn get_backend_url() -> Option<String> {
 
 #[tauri::command]
 fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Value {
+    let starting = state.is_starting();
     let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
     let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
     let running_child = state
@@ -343,10 +625,14 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         .ok()
         .and_then(|mut g| g.as_mut().map(|c| c.try_wait().ok().flatten().is_none()))
         .unwrap_or(false);
+    // While restarting (tearing down an old engine and spawning the fresh one), report
+    // reachable=false so the frontend never probes or attaches to the dying process.
+    let reachable = !starting && is_local_backend_reachable();
     serde_json::json!({
         "auto_started": auto_started,
         "managed_running": running_child,
-        "reachable": is_local_backend_reachable(),
+        "starting": starting,
+        "reachable": reachable,
         "launch_mode": launch_mode,
     })
 }
@@ -769,9 +1055,35 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_target_triple, sidecar_candidate_filenames, validate_external_https_url,
-        validate_portraitcraft_deep_link,
+        current_target_triple, looks_like_portrait_craft_health,
+        parse_windows_netstat_listening_pids, sidecar_candidate_filenames,
+        validate_external_https_url, validate_portraitcraft_deep_link,
     };
+
+    #[test]
+    fn recognizes_portrait_craft_health_payload_and_rejects_unrelated_services() {
+        let pc_resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\",\"version\":\"0.3.0\",\"tools\":{\"photocraft\":{\"available\":true},\"rawpy\":{\"available\":true}}}";
+        assert!(looks_like_portrait_craft_health(pc_resp));
+
+        let unrelated = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\",\"service\":\"other-app\"}";
+        assert!(!looks_like_portrait_craft_health(unrelated));
+
+        let err_resp = "HTTP/1.1 500 Internal Server Error\r\n\r\n{\"status\":\"ok\",\"rawpy\":{}}";
+        assert!(!looks_like_portrait_craft_health(err_resp));
+    }
+
+    #[test]
+    fn parses_windows_netstat_listening_pids_for_target_port_only() {
+        let sample = "\
+  TCP    127.0.0.1:8533         127.0.0.1:8765         ESTABLISHED     56640
+  TCP    127.0.0.1:8765         0.0.0.0:0              LISTENING       53752
+  TCP    127.0.0.1:8765         127.0.0.1:2659         TIME_WAIT       0
+  TCP    0.0.0.0:8765           0.0.0.0:0              LISTENING       60001
+  TCP    127.0.0.1:18765        0.0.0.0:0              LISTENING       77777
+";
+        let pids = parse_windows_netstat_listening_pids(sample, 8765);
+        assert_eq!(pids, vec![53752, 60001]);
+    }
 
     #[test]
     fn resolves_windows_sidecar_candidates_in_priority_order() {

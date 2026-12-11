@@ -349,6 +349,26 @@ def test_shadow_lift_anchors_pure_blacks_while_softening_shaded_skin() -> None:
     assert float(graded[:16].max()) < 0.005
     assert float(graded[16:].mean() - swatch[16:].mean()) > 0.025
 
+    # 3) When an AI subject_matte is provided, portrait shadow_lift/highlight_recovery/warmth_shift
+    #    apply strictly to the foreground subject and leave background pixels 100% bit-exact untouched.
+    frame = np.zeros((32, 32, 3), dtype=np.float32)
+    frame[:, :16, :] = np.array([0.82, 0.86, 0.92], dtype=np.float32)  # bright sky background
+    frame[:, 16:, :] = np.array([0.36, 0.28, 0.24], dtype=np.float32)  # shaded foreground portrait
+    matte = np.zeros((32, 32), dtype=np.float32)
+    matte[:, 16:] = 1.0
+    portrait_preset = get_preset("commercial_portrait").model_copy(
+        update={
+            "strengths": get_preset("commercial_portrait").strengths.model_copy(
+                update={"shadow_lift": 0.35, "highlight_recovery": 0.35, "warmth_shift": 0.12}
+            )
+        }
+    )
+    masked_graded = provider.color_grade_precision(
+        WorkingImage(frame), portrait_preset, subject_matte=matte,
+    ).rgb
+    np.testing.assert_array_equal(masked_graded[:, :16, :], frame[:, :16, :])
+    assert float(masked_graded[:, 16:, :].mean() - frame[:, 16:, :].mean()) > 0.02
+
 
 def test_optical_catchlight_boosts_specular_and_crescent_without_fogging_pupil() -> None:
     from portrait_craft.retouch.facial_details import enhance_catchlights

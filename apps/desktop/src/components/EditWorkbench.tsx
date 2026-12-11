@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Copy, RotateCcw, Sparkles, Upload } from "lucide-react";
+import { Check, Copy, RotateCcw, Sparkles, Undo2, Upload } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
+import { isRecipeUnretouched } from "../services/presetStack";
 import { localizePresetName } from "../services/recipes";
 import type { VirtualCopy } from "../services/virtualCopies";
 import type { EditHistoryEntry } from "../services/workspace";
@@ -123,6 +124,8 @@ export interface EditWorkbenchProps {
   onSelectPreset: (name: string) => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   onReset: () => void;
+  canUndo?: boolean;
+  onUndo?: () => void;
   historyEntries: EditHistoryEntry[];
   historyIndex: number;
   onHistorySelect: (index: number) => void;
@@ -198,11 +201,11 @@ export function EditWorkbench({
   recipe,
   presetDefaults,
   presets,
-  presetThumbnails,
-  presetThumbnailsLoading = false,
   onSelectPreset,
   onChange,
   onReset,
+  canUndo,
+  onUndo,
   historyEntries,
   historyIndex,
   onHistorySelect,
@@ -273,7 +276,7 @@ export function EditWorkbench({
   personalEngineVersion = 0,
   onNotice,
 }: EditWorkbenchProps) {
-  const [activeCategory, setActiveCategory] = useState<InspectorCategoryKey>("portrait");
+  const [activeCategory, setActiveCategory] = useState<InspectorCategoryKey>("presets");
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
   const [colorSubTab, setColorSubTab] = useState<ColorSubTab>("tone");
   const [scope, setScope] = useState<DarkroomColorScope>("color");
@@ -353,8 +356,17 @@ export function EditWorkbench({
     [presets, tierFilter],
   );
   const activePresetMeta = presets.find((preset) => preset.name === recipe.preset);
-  const activePresetTitle = getPresetTitle(activePresetMeta, recipe.preset);
-  const activeCategoryMeta = INSPECTOR_CATEGORIES.find((c) => c.key === activeCategory) ?? INSPECTOR_CATEGORIES[1];
+  const unretouched = useMemo(() => isRecipeUnretouched(recipe), [recipe]);
+  const activePresetTitle = unretouched ? "原图" : getPresetTitle(activePresetMeta, recipe.preset);
+  const canStepBack = canUndo ?? historyIndex > 0;
+  const handleStepBack = () => {
+    if (onUndo) {
+      onUndo();
+    } else if (historyIndex > 0) {
+      onHistorySelect(historyIndex - 1);
+    }
+  };
+  const activeCategoryMeta = INSPECTOR_CATEGORIES.find((c) => c.key === activeCategory) ?? INSPECTOR_CATEGORIES[0];
 
   const categoryDirtyMap = useMemo(
     () => computeCategoryDirtyMap(recipe, presetDefaults, { activeSlotSummary, showClothingMask }),
@@ -404,56 +416,53 @@ export function EditWorkbench({
     onNotice,
   };
 
-  const renderPresetGrid = () => (
+  const renderPresetList = () => (
     <>
-      <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
+      <div className="preset-tabs-bar" role="tablist" aria-label="预设分档筛选">
         {([
           ["all", "全部"],
-          ["flagship", "商业婚纱"],
-          ["studio", "影棚韩系"],
-          ["outdoor", "外景清新"],
-          ["film", "胶片氛围"],
-          ["natural", "真实自然"],
+          ["flagship", "婚纱"],
+          ["studio", "影棚"],
+          ["outdoor", "外景"],
+          ["film", "胶片"],
+          ["natural", "自然"],
           ["child", "护童"],
         ] as const).map(([key, label]) => (
           <button
             key={key}
             type="button"
-            aria-pressed={tierFilter === key}
+            role="tab"
+            aria-selected={tierFilter === key}
+            className={`preset-tab-btn ${tierFilter === key ? "is-active" : ""}`}
             onClick={() => setTierFilter(key)}
           >
             {label}
           </button>
         ))}
       </div>
-      <div className="preset-grid" role="group" aria-label="内置人像预设">
+      <div className="preset-text-list" role="group" aria-label="内置人像预设">
         {filteredPresets.map((preset) => {
           const tier = classifyPresetTier(preset);
-          const thumbUrl = presetThumbnails?.[preset.name];
-          const isCurrent = recipe.preset === preset.name;
+          const isCurrent = !unretouched && recipe.preset === preset.name;
           const title = getPresetTitle(preset);
           return (
-            <button
-              type="button"
-              key={preset.name}
-              className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
-              aria-pressed={isCurrent}
-              title={`${title} · ${preset.description}`}
-              onClick={() => onSelectPreset(preset.name)}
-            >
-              <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
-                {thumbUrl ? (
-                  <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
-                ) : (
-                  <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
-                )}
-                <span className="preset-active-dot" aria-hidden="true" />
-                <span className="preset-caption">
-                  <strong className="preset-name">{title}</strong>
-                  <span className="preset-tier-sub">{tier.label}</span>
+            <div key={preset.name} className={`preset-list-row ${isCurrent ? "is-active" : ""}`}>
+              <button
+                type="button"
+                className="preset-list-trigger"
+                aria-pressed={isCurrent}
+                title={`${title} · ${preset.description}`}
+                onClick={() => onSelectPreset(preset.name)}
+              >
+                <span className="preset-list-check" aria-hidden="true">
+                  {isCurrent ? <Check size={12} /> : null}
                 </span>
-              </span>
-            </button>
+                <span className="preset-list-name">{title}</span>
+                {tierFilter === "all" && (
+                  <span className="preset-list-sub">{tier.label}</span>
+                )}
+              </button>
+            </div>
           );
         })}
       </div>
@@ -491,12 +500,25 @@ export function EditWorkbench({
               )}
               <button
                 type="button"
-                className="icon-tool-btn"
+                className="btn btn-glass btn-xs atelier-history-btn"
+                disabled={!canStepBack}
+                onClick={handleStepBack}
+                title="返回上一步操作 (Ctrl+Z)"
+                aria-label="返回上一步"
+              >
+                <Undo2 size={13} aria-hidden="true" />
+                <span>返回</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-glass btn-xs atelier-history-btn"
+                disabled={unretouched}
                 onClick={onReset}
-                title="重置当前预设全部参数"
+                title="取消全部修图效果，恢复原图"
                 aria-label="重置全部参数"
               >
-                <RotateCcw size={15} aria-hidden="true" />
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>重置</span>
               </button>
             </div>
           </div>
@@ -530,16 +552,10 @@ export function EditWorkbench({
           {/* 1. 风格预设 */}
           <div className="inspector-category-pane workbench-preset" hidden={activeCategory !== "presets"}>
             {presetStackControls ? (
-              <>
-                {presetStackControls}
-                <details className="preset-classic-drawer" open>
-                  <summary>经典全包预设 ({presets.length})</summary>
-                  {renderPresetGrid()}
-                </details>
-              </>
+              presetStackControls
             ) : (
               <>
-                {renderPresetGrid()}
+                {renderPresetList()}
                 {presetLibraryControls}
               </>
             )}

@@ -312,7 +312,12 @@ def render_preset_thumbnail_batch(
 
             graded = WorkingImage(apply_vivid_grade_float(rendered.rgb, thumb_subject))
         else:
-            graded = local_compute.color_grade_precision(rendered, preset_cfg)
+            try:
+                graded = local_compute.color_grade_precision(
+                    rendered, preset_cfg, subject_matte=thumb_subject,
+                )
+            except TypeError:
+                graded = local_compute.color_grade_precision(rendered, preset_cfg)
         adjusted = WorkingImage(
             apply_adjustments_float(
                 graded.rgb,

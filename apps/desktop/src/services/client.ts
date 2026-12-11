@@ -98,7 +98,14 @@ let nativeApiBase: string | undefined;
 export interface NativeBackendStatus {
   auto_started: boolean;
   managed_running: boolean;
+  starting?: boolean;
   reachable: boolean;
+  launch_mode?: string;
+}
+
+export async function getNativeBackendStatus(): Promise<NativeBackendStatus | null> {
+  if (!isTauri()) return null;
+  return invoke<NativeBackendStatus>("get_backend_status").catch(() => null);
 }
 
 export async function waitForNativeBackendReady(options?: {
@@ -107,11 +114,9 @@ export async function waitForNativeBackendReady(options?: {
   checkStatus?: () => Promise<NativeBackendStatus | null>;
   checkHealth?: () => Promise<boolean>;
 }): Promise<boolean> {
-  const timeoutMs = options?.timeoutMs ?? 8000;
+  const timeoutMs = options?.timeoutMs ?? 30000;
   const pollIntervalMs = options?.pollIntervalMs ?? 180;
-  const checkStatus = options?.checkStatus ?? (async () => (
-    isTauri() ? invoke<NativeBackendStatus>("get_backend_status").catch(() => null) : null
-  ));
+  const checkStatus = options?.checkStatus ?? getNativeBackendStatus;
   const checkHealth = options?.checkHealth ?? (async () => {
     try {
       await fetchHealth();
@@ -125,8 +130,8 @@ export async function waitForNativeBackendReady(options?: {
   while (true) {
     const status = await checkStatus();
     if (!status) return false;
-    if (status.reachable && await checkHealth()) return true;
-    if (!status.auto_started && !status.managed_running && !status.reachable) return false;
+    if (!status.starting && status.reachable && await checkHealth()) return true;
+    if (!status.starting && !status.auto_started && !status.managed_running && !status.reachable) return false;
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
   }
@@ -137,7 +142,9 @@ export async function initializeNativeBackend(): Promise<void> {
   const configured = await invoke<string | null>("get_backend_url").catch(() => null);
   const url = configured?.trim();
   if (url && /^https?:\/\//i.test(url)) nativeApiBase = url;
-  await waitForNativeBackendReady();
+  // Give fast/dev engines a brief head start without stalling initial window paint on a blank screen.
+  // DesktopProjectShell continues waiting silently if the bundled sidecar is still unpacking.
+  await waitForNativeBackendReady({ timeoutMs: 1200 });
 }
 
 export function getApiBaseUrl(): string {

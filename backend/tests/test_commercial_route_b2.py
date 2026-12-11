@@ -123,6 +123,67 @@ def test_hair_part_fill_and_shine_refine_crown_while_protecting_hairpins() -> No
     assert float(lab_out[clip_y, clip_x, 0]) > 92.0
 
 
+def test_hair_part_fill_never_darkens_exposed_upper_forehead_above_face_oval() -> None:
+    """Regression: commercial_portrait hair_part_fill must never cast a dark hairline halo on parted foreheads."""
+    h, w = 520, 520
+    img = np.full((h, w, 3), (225, 228, 232), dtype=np.uint8)
+    cx, cy, rx, ry = 260, 290, 96, 122
+    cv2.ellipse(img, (cx, cy - 24), (rx + 42, ry + 54), 0, 0, 360, (22, 20, 20), -1)
+
+    # Exposed parted upper forehead extending naturally above MediaPipe FACE_OVAL landmark 10
+    forehead_poly = np.array([
+        [cx - 72, cy - ry + 24],
+        [cx - 48, cy - ry - 8],
+        [cx - 12, cy - ry - 26],
+        [cx,      cy - ry - 34],
+        [cx + 12, cy - ry - 26],
+        [cx + 48, cy - ry - 8],
+        [cx + 72, cy - ry + 24],
+    ], dtype=np.int32)
+    skin_layer = np.zeros((h, w), dtype=np.uint8)
+    cv2.ellipse(skin_layer, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
+    cv2.fillPoly(skin_layer, [forehead_poly], 255)
+    alpha = cv2.GaussianBlur(skin_layer.astype(np.float32) / 255.0, (0, 0), 2.2)[..., None]
+    skin_rgb = np.full((h, w, 3), (228, 194, 176), dtype=np.float32)
+    img = np.clip(img.astype(np.float32) * (1.0 - alpha) + skin_rgb * alpha, 0, 255).astype(np.uint8)
+
+    # Also add a real narrow enclosed scalp parting slit high on the crown (must still be fillable)
+    slit_y0, slit_y1 = cy - ry - 58, cy - ry - 44
+    cv2.rectangle(img, (cx - 3, slit_y0), (cx + 3, slit_y1), (212, 176, 158), -1)
+
+    lm = np.zeros((468, 2), dtype=np.float32)
+    angles = np.linspace(-np.pi / 2, 3 * np.pi / 2, len(FACE_OVAL), endpoint=False)
+    for idx, angle in zip(FACE_OVAL, angles, strict=True):
+        lm[idx] = (cx + np.cos(angle) * rx, cy + np.sin(angle) * ry)
+    lm[10] = (cx, cy - ry)
+    lm[152] = (cx, cy + ry)
+    lm[234] = (cx - rx, cy)
+    lm[454] = (cx + rx, cy)
+    face = LandmarkSkinMaskBuilder().build(img.shape, lm)
+
+    out = refine_hair(
+        img,
+        lm,
+        face.skin_mask,
+        part_fill_strength=0.65,
+        shine_strength=0.20,
+        face_parsing=None,
+    )
+    lab_in = rgb_to_lab(img)
+    lab_out = rgb_to_lab(out)
+    diff_l = lab_out[:, :, 0] - lab_in[:, :, 0]
+
+    oval_u8 = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillPoly(oval_u8, [np.rint(lm[list(FACE_OVAL)]).astype(np.int32)], 255)
+    upper_fh = (alpha[:, :, 0] > 0.72) & (oval_u8 == 0)
+    assert int(np.count_nonzero(upper_fh)) > 500
+    assert float(diff_l[upper_fh].min()) > -1.5
+    assert abs(float(diff_l[upper_fh].mean())) < 0.3
+    # Meanwhile, the real narrow enclosed crown parting slit is still darkened cleanly
+    slit_cy = (slit_y0 + slit_y1) // 2
+    assert float(lab_out[slit_cy, cx, 0]) < float(lab_in[slit_cy, cx, 0]) - 8.0
+
+
 def test_hair_volume_lifts_crown_without_distorting_eyes_or_forehead() -> None:
     image, landmarks, _ = _portrait_with_crown(440, seed=209)
     # Mark forehead/eye region and crown border clearly

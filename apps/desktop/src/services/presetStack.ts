@@ -232,6 +232,39 @@ function round4(value: number): number {
   return Math.round(value * 10000) / 10000;
 }
 
+export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
+  if (VIVID_LEGACY_PRESETS.has(recipe.preset)) return false;
+  if (recipe.face_edits && recipe.face_edits.length > 0) return false;
+  if (recipe.color_match && recipe.color_match.strength > EPSILON) return false;
+  const adj = recipe.adjustments;
+  if ((adj.local_adjustments?.length ?? 0) > 0) return false;
+  if ((adj.repairs?.length ?? 0) > 0) return false;
+  if ((adj.dodge_burn_strokes?.length ?? 0) > 0) return false;
+  if ((adj.liquify_strokes?.length ?? 0) > 0) return false;
+  if (
+    adj.frequency_separation &&
+    ((adj.frequency_separation.low_strokes?.length ?? 0) > 0 ||
+      (adj.frequency_separation.high_strokes?.length ?? 0) > 0)
+  ) {
+    return false;
+  }
+  const fr = adj.framing;
+  if (
+    fr &&
+    (Math.abs(fr.straighten_angle ?? 0) > EPSILON ||
+      fr.rotation !== 0 ||
+      fr.flip_horizontal ||
+      Boolean(fr.flip_vertical) ||
+      Math.abs(fr.perspective_horizontal ?? 0) > EPSILON ||
+      Math.abs(fr.perspective_vertical ?? 0) > EPSILON ||
+      Math.abs(fr.lens_distortion ?? 0) > EPSILON ||
+      Boolean(fr.crop_box))
+  ) {
+    return false;
+  }
+  return detectChangedScopes(recipe).length === 0;
+}
+
 export function createEmptyPresetStack(): PresetStackState {
   return { portrait: null, scene: null };
 }
@@ -942,9 +975,17 @@ export function applyPresetV2ToRecipe(
   };
 
   if (preset.kind === "portrait") {
-    // Always clear the entire portrait domain first so legacy presets never bleed into the new portrait slot,
-    // while keeping the entire scene domain 100% untouched.
-    let nextRecipe = resetScopesToNeutral(recipe, PORTRAIT_SCOPES);
+    // Always clear the entire portrait domain first so legacy presets never bleed into the new portrait slot.
+    // When entering V2 portrait mode from a legacy full-package classic preset (no V2 scene slot active yet),
+    // also strip stale classic scene/background grading and implicit `vivid` look so choosing a portrait
+    // preset leaves the background 100% untouched.
+    const enteringFromLegacyClassic = !stack.portrait && !stack.scene;
+    let nextRecipe = enteringFromLegacyClassic
+      ? resetScopesToNeutral(recipe, [...PORTRAIT_SCOPES, ...SCENE_SCOPES])
+      : resetScopesToNeutral(recipe, PORTRAIT_SCOPES);
+    if (VIVID_LEGACY_PRESETS.has(nextRecipe.preset) && !stack.scene) {
+      nextRecipe = { ...nextRecipe, preset: "natural_portrait" };
+    }
     const nextSlot = buildSlot(preset, "portrait");
     nextRecipe = materializeSlotIntoRecipe(nextRecipe, nextSlot);
     return {

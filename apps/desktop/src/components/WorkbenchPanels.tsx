@@ -17,6 +17,7 @@ import {
   FolderOpen,
   Keyboard,
   LayoutGrid,
+  Loader2,
   PackageCheck,
   Redo2,
   RefreshCw,
@@ -30,6 +31,8 @@ import {
   X,
 } from "lucide-react";
 import { checkAppUpdate, installFoundationModels } from "../services/client";
+import { countAppliedAccelerationSlots } from "../services/aiModelStatus";
+import type { AIDownloadSummary } from "../services/aiModelStatus";
 import {
   GLASS_MATERIAL_OPTIONS,
   getGlassMaterialOption,
@@ -99,6 +102,7 @@ interface WorkbenchHeaderProps {
   reducedTransparency: boolean;
   onChangeGlassMaterial: (mode: GlassMaterialMode) => void;
   acceleration?: AccelerationStatus | null;
+  aiDownloadSummary?: AIDownloadSummary | null;
   onOpenModelCenter?: () => void;
   mobileP2pActive?: boolean;
   onOpenMobileP2p?: () => void;
@@ -139,6 +143,7 @@ export function WorkbenchHeader({
   reducedTransparency,
   onChangeGlassMaterial,
   acceleration = null,
+  aiDownloadSummary = null,
   onOpenModelCenter,
   mobileP2pActive = false,
   onOpenMobileP2p,
@@ -580,23 +585,52 @@ export function WorkbenchHeader({
               </button>
             )}
 
-            <button
-              type="button"
-              className="btn btn-glass btn-xs ai-engine-header-btn"
-              onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
-              title={
-                acceleration
-                  ? `AI 引擎档位：${acceleration.hardware.active_profile.tier_code} (${acceleration.hardware.gpu.name})`
-                  : "打开本地重型 AI 引擎与模型中心"
-              }
-            >
-              <Cpu size={13} aria-hidden="true" />
-              <span>
-                {acceleration
-                  ? `AI ${acceleration.hardware.active_profile.tier_code}`
-                  : "AI 模型中心"}
-              </span>
-            </button>
+            {(() => {
+              const tierCode = acceleration?.hardware.active_profile.tier_code;
+              const isDownloading = Boolean(aiDownloadSummary && aiDownloadSummary.activeCount > 0);
+              const hasFailed = Boolean(!isDownloading && aiDownloadSummary && aiDownloadSummary.failedCount > 0);
+              const dlPct = isDownloading && aiDownloadSummary
+                ? Math.round(aiDownloadSummary.overallProgress * 100)
+                : 0;
+              const { applied, totalTarget } = countAppliedAccelerationSlots(acceleration);
+              const titleText = isDownloading && aiDownloadSummary
+                ? `正在后台下载 ${aiDownloadSummary.activeCount} 个 AI 模型（总进度 ${dlPct}%），点击查看详情`
+                : hasFailed && aiDownloadSummary
+                  ? `有 ${aiDownloadSummary.failedCount} 个 AI 模型下载失败，点击切换国内镜像重试`
+                  : acceleration
+                    ? `AI 引擎档位：${tierCode} (${acceleration.hardware.gpu.name}) · ${applied}/${totalTarget} 项模型已生效`
+                    : "打开本地重型 AI 引擎与模型中心";
+              return (
+                <button
+                  type="button"
+                  className={`btn btn-glass btn-xs ai-engine-header-btn ${
+                    isDownloading ? "is-downloading" : hasFailed ? "is-warn" : ""
+                  }`}
+                  onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
+                  title={titleText}
+                >
+                  {isDownloading ? (
+                    <Loader2 size={13} className="ai-spin" aria-hidden="true" />
+                  ) : (
+                    <Cpu size={13} aria-hidden="true" />
+                  )}
+                  <span className="tnum">
+                    {isDownloading
+                      ? `AI 下载中 ${dlPct}%`
+                      : hasFailed
+                        ? `AI ${tierCode ?? ""} · 下载异常`.trim()
+                        : acceleration
+                          ? `AI ${tierCode}`
+                          : "AI 模型中心"}
+                  </span>
+                  {!isDownloading && !hasFailed && applied > 0 && (
+                    <span className="ai-header-applied-pill tnum" aria-label={`已生效 ${applied} 项`}>
+                      {applied}/{totalTarget}
+                    </span>
+                  )}
+                </button>
+              );
+            })()}
 
             <button
               type="button"

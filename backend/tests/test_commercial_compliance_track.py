@@ -852,3 +852,45 @@ def test_api_system_compliance_endpoint_reports_clean_commercial_audit(
         assert body["audit"]["violations"] == []
         assert body["audit"]["catalog_model_count"] == body["audit"]["commercial_safe_count"]
         assert body["notice_file"].endswith("NOTICE.md")
+
+
+def test_extended_onnx_overlay_unlocks_face_parsing_and_face_restore_when_commercial_only_disabled(
+    tmp_path: Path,
+) -> None:
+    mgr = ModelManager(
+        models_dir=tmp_path / "models",
+        cache_dir=tmp_path / "cache",
+        profiler=_make_profiler(12288, gpu_name="RTX 4070 12GB"),
+    )
+    # 1) Commercial mode starts with strictly permissive catalog
+    assert mgr.config.commercial_only is True
+    assert mgr.catalog.get("segformer-b5-face-parsing-fp16") is None
+    assert mgr.catalog.get("codeformer-fp16") is None
+    assert mgr.active_slot_states()["face_parsing"]["target_model_id"] is None
+    assert mgr.active_slot_states()["face_restore"]["target_model_id"] is None
+
+    # 2) Pre-place user's existing extended weights on disk
+    fp_path = mgr.models_dir / "segformer-b5-face-parsing-fp16" / "segformer_b5_face_parsing_fp16.onnx"
+    cf_path = mgr.models_dir / "codeformer-fp16" / "codeformer_fp16.onnx"
+    fp_path.parent.mkdir(parents=True, exist_ok=True)
+    cf_path.parent.mkdir(parents=True, exist_ok=True)
+    fp_path.write_bytes(b"fake-segformer-weights")
+    cf_path.write_bytes(b"fake-codeformer-weights")
+
+    # 3) Disabling commercial_only immediately loads extended ONNX overlay and activates installed models
+    mgr.set_runtime_config(commercial_only=False)
+    assert mgr.catalog.get("segformer-b5-face-parsing-fp16") is not None
+    assert mgr.catalog.get("codeformer-fp16") is not None
+    states = mgr.active_slot_states()
+    assert states["face_parsing"]["target_model_id"] == "segformer-b5-face-parsing-fp16"
+    assert states["face_parsing"]["active_model_id"] == "segformer-b5-face-parsing-fp16"
+    assert states["face_parsing"]["installed"] is True
+    assert states["face_restore"]["target_model_id"] == "codeformer-fp16"
+    assert states["face_restore"]["active_model_id"] == "codeformer-fp16"
+    assert states["face_restore"]["installed"] is True
+
+    # 4) Switching back to commercial_only=True immediately restores strict commercial catalog
+    mgr.set_runtime_config(commercial_only=True)
+    assert mgr.catalog.get("segformer-b5-face-parsing-fp16") is None
+    assert mgr.compliance_audit()["catalog_commercial_compliant"] is True
+    assert mgr.compliance_audit()["violations"] == []

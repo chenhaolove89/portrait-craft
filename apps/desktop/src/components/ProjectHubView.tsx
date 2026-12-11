@@ -147,6 +147,7 @@ const GALLERY_TABS: ReadonlyArray<{ id: "all" | ProjectStatus; label: string }> 
 export interface ProjectHubViewProps {
   projects: ProjectSummary[];
   loading: boolean;
+  engineStarting?: boolean;
   openingProjectId: string | null;
   importingDrop?: boolean;
   error: string | null;
@@ -209,6 +210,7 @@ function hasDefaultPresets(defaults?: ProjectDefaultPresets): boolean {
 export function ProjectHubView({
   projects,
   loading,
+  engineStarting = false,
   openingProjectId,
   importingDrop = false,
   error,
@@ -735,10 +737,10 @@ export function ProjectHubView({
                 </div>
               </div>
 
-              {loading && projects.length === 0 ? (
+              {(loading || engineStarting) && projects.length === 0 ? (
                 <div className="project-hub-empty">
                   <Loader2 size={22} className="spin accent-icon" />
-                  <p>正在加载本地项目库…</p>
+                  <p>{engineStarting ? "正在静默启动本地修图引擎…" : "正在加载本地项目库…"}</p>
                 </div>
               ) : filteredProjects.length === 0 ? (
                 <div className="project-hub-empty">

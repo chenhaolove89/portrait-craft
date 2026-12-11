@@ -39,6 +39,7 @@ describe("waitForNativeBackendReady", () => {
     const checkStatus = vi.fn().mockResolvedValue({
       auto_started: false,
       managed_running: false,
+      starting: false,
       reachable: false,
     });
 
@@ -50,6 +51,27 @@ describe("waitForNativeBackendReady", () => {
 
     expect(ready).toBe(false);
     expect(checkStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps waiting while restarting an existing backend and ignores stale reachability", async () => {
+    const checkStatus = vi
+      .fn()
+      .mockResolvedValueOnce({ auto_started: true, managed_running: false, starting: true, reachable: true })
+      .mockResolvedValueOnce({ auto_started: true, managed_running: false, starting: true, reachable: false })
+      .mockResolvedValueOnce({ auto_started: true, managed_running: true, starting: false, reachable: false })
+      .mockResolvedValueOnce({ auto_started: true, managed_running: true, starting: false, reachable: true });
+    const checkHealth = vi.fn().mockResolvedValueOnce(true);
+
+    const ready = await waitForNativeBackendReady({
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+      checkStatus,
+      checkHealth,
+    });
+
+    expect(ready).toBe(true);
+    expect(checkStatus).toHaveBeenCalledTimes(4);
+    expect(checkHealth).toHaveBeenCalledTimes(1);
   });
 });
 
