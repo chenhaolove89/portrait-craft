@@ -33,6 +33,7 @@ const ASPECT_RATIOS: Framing["aspect_ratio"][] = [
 ];
 
 export interface BrushFramingPanelProps {
+  section?: "all" | "local" | "crop";
   recipe: WorkbenchRecipe;
   presetDefaults: WorkbenchRecipe;
   previewReady: boolean;
@@ -72,6 +73,7 @@ export interface BrushFramingPanelProps {
 }
 
 export function BrushFramingPanel({
+  section = "all",
   recipe,
   presetDefaults,
   previewReady,
@@ -108,176 +110,186 @@ export function BrushFramingPanel({
 }: BrushFramingPanelProps) {
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
+  const showLocal = section === "all" || section === "local";
+  const showCrop = section === "all" || section === "crop";
 
   return (
     <div className="slider-stack">
-      <LocalBrushControls
-        settings={settings}
-        state={localEditorState}
-        onState={onLocalEditorState}
-        onChange={onLocalSettings}
-        previewReady={previewReady}
-      />
-      {onLiquifyState && (
+      {showLocal && (
         <>
-          <div className="edit-subdivider">手工液化推拉与冻结保护</div>
-          <ManualLiquifyControls
+          <LocalBrushControls
             settings={settings}
-            state={liquifyState}
+            state={localEditorState}
+            onState={onLocalEditorState}
+            onChange={onLocalSettings}
             previewReady={previewReady}
-            onState={onLiquifyState}
-            onUndoLiquify={onUndoLiquify ?? (() => undefined)}
-            onUndoFreeze={onUndoFreeze ?? (() => undefined)}
-            onClearLiquify={onClearLiquify ?? (() => undefined)}
-            onClearFreeze={onClearFreeze ?? (() => undefined)}
+          />
+          {onLiquifyState && (
+            <>
+              <div className="edit-subdivider">手工液化推拉与冻结保护</div>
+              <ManualLiquifyControls
+                settings={settings}
+                state={liquifyState}
+                previewReady={previewReady}
+                onState={onLiquifyState}
+                onUndoLiquify={onUndoLiquify ?? (() => undefined)}
+                onUndoFreeze={onUndoFreeze ?? (() => undefined)}
+                onClearLiquify={onClearLiquify ?? (() => undefined)}
+                onClearFreeze={onClearFreeze ?? (() => undefined)}
+              />
+            </>
+          )}
+          {onFreqSepState && (
+            <>
+              <div className="edit-subdivider">高低频分离双层画笔 (Frequency Separation)</div>
+              <FrequencySeparationControls
+                settings={settings}
+                state={freqSepState}
+                previewReady={previewReady}
+                onState={onFreqSepState}
+                onUpdateConfig={onUpdateFreqSepConfig ?? (() => undefined)}
+                onUndoLow={onUndoFreqSepLow ?? (() => undefined)}
+                onUndoHigh={onUndoFreqSepHigh ?? (() => undefined)}
+                onClearAll={onClearFreqSep ?? (() => undefined)}
+              />
+            </>
+          )}
+          {onDodgeBurnState && (
+            <>
+              <div className="edit-subdivider">中性灰加深 / 减淡画笔 (Dodge & Burn)</div>
+              <ManualDodgeBurnControls
+                settings={settings}
+                state={dodgeBurnState}
+                previewReady={previewReady}
+                onState={onDodgeBurnState}
+                onUndo={onUndoDodgeBurn ?? (() => undefined)}
+                onClear={onClearDodgeBurn ?? (() => undefined)}
+              />
+            </>
+          )}
+          <div className="edit-subdivider">保护画笔 / 手动修复 / 克隆 / 蒙版修正</div>
+          <ManualRepairControls
+            {...manualRepair}
+            settings={settings}
+            previewReady={previewReady}
+            faceCount={faceCount}
+            aiInpaintAvailable={Boolean(acceleration?.slots?.inpaint?.installed)}
+            aiInpaintModelName={acceleration?.slots?.inpaint?.active_model_name ?? null}
+            onOpenModelCenter={onOpenModelCenter}
           />
         </>
       )}
-      {onFreqSepState && (
+      {showCrop && (
         <>
-          <div className="edit-subdivider">高低频分离双层画笔 (Frequency Separation)</div>
-          <FrequencySeparationControls
-            settings={settings}
-            state={freqSepState}
+          <div className="edit-subdivider framing-header-row">
+            <span>构图裁切、拉直与透视校正</span>
+            {onToggleCropMode && (
+              <button
+                type="button"
+                className={`btn btn-xs ${cropMode ? "btn-accent" : "btn-glass"}`}
+                aria-pressed={cropMode}
+                disabled={!previewReady}
+                onClick={onToggleCropMode}
+              >
+                <Crop size={13} aria-hidden="true" /> {cropMode ? "完成裁切" : "画布裁切"}
+              </button>
+            )}
+          </div>
+          <div className="edit-fields">
+            <label className="field">
+              <span>裁剪比例</span>
+              <select
+                aria-label="裁剪比例"
+                value={settings.framing.aspect_ratio}
+                onChange={(event) => updateFraming({ aspect_ratio: event.target.value as Framing["aspect_ratio"] }, "调整裁剪比例")}
+              >
+                {ASPECT_RATIOS.map((ratio) => (
+                  <option key={ratio} value={ratio}>
+                    {ratio === "original" ? "原始比例" : ratio === "free" ? "自由比例" : ratio}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>旋转</span>
+              <select
+                aria-label="旋转"
+                value={settings.framing.rotation}
+                onChange={(event) => updateFraming({ rotation: Number(event.target.value) as Framing["rotation"] }, "旋转画面")}
+              >
+                {[0, 90, 180, 270].map((angle) => <option key={angle} value={angle}>{angle}°</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="edit-checks framing-flips-row">
+            <label className="atelier-switch-row">
+              <span>水平镜像</span>
+              <input
+                type="checkbox"
+                checked={settings.framing.flip_horizontal}
+                onChange={(event) => updateFraming({ flip_horizontal: event.target.checked }, "水平镜像翻转")}
+              />
+            </label>
+            <label className="atelier-switch-row">
+              <span>垂直镜像</span>
+              <input
+                type="checkbox"
+                checked={settings.framing.flip_vertical === true}
+                onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, "垂直镜像翻转")}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={() => onChange({
+                ...recipe,
+                adjustments: { ...settings, framing: normalizeFraming(defaultSettings.framing) },
+              }, "重置构图裁切")}
+            >
+              重置构图
+            </button>
+          </div>
+          <OpticalSlider
+            label="精细拉直 (°)"
+            min={-45}
+            max={45}
+            step={0.1}
+            scale={1}
+            defaultValue={defaultSettings.framing.straighten_angle ?? 0}
+            value={settings.framing.straighten_angle ?? 0}
+            onChange={(value) => updateFraming({ straighten_angle: Math.round(value * 10) / 10 }, "精细拉直")}
+          />
+          <OpticalSlider
+            label="水平梯形透视"
+            min={-100}
+            max={100}
+            step={1}
+            scale={1}
+            defaultValue={defaultSettings.framing.perspective_horizontal ?? 0}
+            value={settings.framing.perspective_horizontal ?? 0}
+            onChange={(value) => updateFraming({ perspective_horizontal: Math.round(value) }, "水平透视校正")}
+          />
+          <OpticalSlider
+            label="垂直梯形透视"
+            min={-100}
+            max={100}
+            step={1}
+            scale={1}
+            defaultValue={defaultSettings.framing.perspective_vertical ?? 0}
+            value={settings.framing.perspective_vertical ?? 0}
+            onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, "垂直透视校正")}
+          />
+          <div className="edit-subdivider">专业证件照 / 形象照智能构图与 300DPI 冲印排版</div>
+          <IdPhotoPanel
+            recipe={recipe}
+            inputPath={inputPath}
+            outputDir={outputDir}
             previewReady={previewReady}
-            onState={onFreqSepState}
-            onUpdateConfig={onUpdateFreqSepConfig ?? (() => undefined)}
-            onUndoLow={onUndoFreqSepLow ?? (() => undefined)}
-            onUndoHigh={onUndoFreqSepHigh ?? (() => undefined)}
-            onClearAll={onClearFreqSep ?? (() => undefined)}
+            onChange={onChange}
+            onNotice={onNotice}
           />
         </>
       )}
-      {onDodgeBurnState && (
-        <>
-          <div className="edit-subdivider">中性灰加深 / 减淡画笔 (Dodge & Burn)</div>
-          <ManualDodgeBurnControls
-            settings={settings}
-            state={dodgeBurnState}
-            previewReady={previewReady}
-            onState={onDodgeBurnState}
-            onUndo={onUndoDodgeBurn ?? (() => undefined)}
-            onClear={onClearDodgeBurn ?? (() => undefined)}
-          />
-        </>
-      )}
-      <div className="edit-subdivider">保护画笔 / 手动修复 / 克隆 / 蒙版修正</div>
-      <ManualRepairControls
-        {...manualRepair}
-        settings={settings}
-        previewReady={previewReady}
-        faceCount={faceCount}
-        aiInpaintAvailable={Boolean(acceleration?.slots?.inpaint?.installed)}
-        aiInpaintModelName={acceleration?.slots?.inpaint?.active_model_name ?? null}
-        onOpenModelCenter={onOpenModelCenter}
-      />
-      <div className="edit-subdivider framing-header-row">
-        <span>构图裁切、拉直与透视校正</span>
-        {onToggleCropMode && (
-          <button
-            type="button"
-            className={`btn btn-xs ${cropMode ? "btn-accent" : "btn-glass"}`}
-            aria-pressed={cropMode}
-            disabled={!previewReady}
-            onClick={onToggleCropMode}
-          >
-            <Crop size={12} aria-hidden="true" /> {cropMode ? "完成裁切" : "画布裁切"}
-          </button>
-        )}
-      </div>
-      <div className="edit-fields">
-        <label className="field">
-          <span>裁剪比例</span>
-          <select
-            aria-label="裁剪比例"
-            value={settings.framing.aspect_ratio}
-            onChange={(event) => updateFraming({ aspect_ratio: event.target.value as Framing["aspect_ratio"] }, "调整裁剪比例")}
-          >
-            {ASPECT_RATIOS.map((ratio) => (
-              <option key={ratio} value={ratio}>
-                {ratio === "original" ? "原始比例" : ratio === "free" ? "自由比例" : ratio}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="field">
-          <span>旋转</span>
-          <select
-            aria-label="旋转"
-            value={settings.framing.rotation}
-            onChange={(event) => updateFraming({ rotation: Number(event.target.value) as Framing["rotation"] }, "旋转画面")}
-          >
-            {[0, 90, 180, 270].map((angle) => <option key={angle} value={angle}>{angle}°</option>)}
-          </select>
-        </label>
-      </div>
-      <div className="edit-checks framing-flips-row">
-        <label>
-          <input
-            type="checkbox"
-            checked={settings.framing.flip_horizontal}
-            onChange={(event) => updateFraming({ flip_horizontal: event.target.checked }, "水平镜像翻转")}
-          />
-          水平镜像
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={settings.framing.flip_vertical === true}
-            onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, "垂直镜像翻转")}
-          />
-          垂直镜像
-        </label>
-        <button
-          type="button"
-          className="link-btn"
-          onClick={() => onChange({
-            ...recipe,
-            adjustments: { ...settings, framing: normalizeFraming(defaultSettings.framing) },
-          }, "重置构图裁切")}
-        >
-          重置构图
-        </button>
-      </div>
-      <OpticalSlider
-        label="精细拉直 (°)"
-        min={-45}
-        max={45}
-        step={0.1}
-        scale={1}
-        defaultValue={defaultSettings.framing.straighten_angle ?? 0}
-        value={settings.framing.straighten_angle ?? 0}
-        onChange={(value) => updateFraming({ straighten_angle: Math.round(value * 10) / 10 }, "精细拉直")}
-      />
-      <OpticalSlider
-        label="水平梯形透视"
-        min={-100}
-        max={100}
-        step={1}
-        scale={1}
-        defaultValue={defaultSettings.framing.perspective_horizontal ?? 0}
-        value={settings.framing.perspective_horizontal ?? 0}
-        onChange={(value) => updateFraming({ perspective_horizontal: Math.round(value) }, "水平透视校正")}
-      />
-      <OpticalSlider
-        label="垂直梯形透视"
-        min={-100}
-        max={100}
-        step={1}
-        scale={1}
-        defaultValue={defaultSettings.framing.perspective_vertical ?? 0}
-        value={settings.framing.perspective_vertical ?? 0}
-        onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, "垂直透视校正")}
-      />
-      <div className="edit-subdivider">专业证件照 / 形象照智能构图与 300DPI 冲印排版</div>
-      <IdPhotoPanel
-        recipe={recipe}
-        inputPath={inputPath}
-        outputDir={outputDir}
-        previewReady={previewReady}
-        onChange={onChange}
-        onNotice={onNotice}
-      />
     </div>
   );
 }

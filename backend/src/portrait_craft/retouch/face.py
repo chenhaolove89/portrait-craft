@@ -336,14 +336,48 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
                 tile = image[top : top + tile_height, left : left + tile_width]
                 offset = np.array([left, top], dtype=np.float32)
                 for points in self._detect_landmarks(tile):
-                    groups.append(points + offset)
-                    boxes.append(cv2.boundingRect((points + offset)[list(FACE_OVAL)]))
+                    x, y, w, h = cv2.boundingRect(points[list(FACE_OVAL)])
+                    clipped = (
+                        (left > 0 and x < -0.06 * w)
+                        or (top > 0 and y < -0.06 * h)
+                        or (t_x1 < width and x + w > tile_width + 0.06 * w)
+                        or (t_y1 < height and y + h > tile_height + 0.06 * h)
+                    )
+                    recovered = points + offset
+                    box = (x + left, y + top, w, h)
+                    if clipped and any(
+                        self._is_face_fragment(recovered, box, full_points, full_box)
+                        for full_points, full_box in zip(initial or (), initial_boxes, strict=True)
+                    ):
+                        continue
+                    groups.append(recovered)
+                    boxes.append(box)
                     scores.append(1.0)
 
         if not groups:
             return []
         kept_indices = cv2.dnn.NMSBoxes(boxes, scores, 0.0, 0.4)
         return [groups[int(index)] for index in kept_indices[: self.max_faces]]
+
+    @staticmethod
+    def _is_face_fragment(
+        points: Landmarks,
+        box: tuple[int, int, int, int],
+        full_points: Landmarks,
+        full_box: tuple[int, int, int, int],
+    ) -> bool:
+        """Recognize a clipped tile prediction nested in a detected face."""
+        x, y, w, h = box
+        fx, fy, fw, fh = full_box
+        overlap_w = max(0, min(x + w, fx + fw) - max(x, fx))
+        overlap_h = max(0, min(y + h, fy + fh) - max(y, fy))
+        if overlap_w * overlap_h < 0.85 * w * h:
+            return False
+        # A partial mesh can hallucinate the hidden half. Compare like-for-like
+        # eye corners, nose tip and mouth corners where a visible feature agrees.
+        anchors = [33, 263, 1, 61, 291]
+        distances = np.linalg.norm(points[anchors] - full_points[anchors], axis=1)
+        return bool(np.min(distances) < 0.1 * min(w, h))
 
     @staticmethod
     def _box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:

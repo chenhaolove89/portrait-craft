@@ -27,8 +27,11 @@ import type {
   DownloadMirrorMode,
   HardwareTier,
   ModelPreference,
+  PersonalBeautyGRPOStatus,
   TierMode,
+  WorkbenchRecipe,
 } from "../types/api";
+import { PersonalBeautyGRPOCard } from "./PersonalBeautyGRPOCard";
 
 export interface AIModelCenterLoaders {
   fetchModels?: typeof fetchAIModels;
@@ -46,6 +49,8 @@ export interface AIModelCenterDialogProps {
   acceleration?: AccelerationStatus | null;
   onAccelerationChange?: (next: AccelerationStatus) => void;
   onNotice?: (message: string) => void;
+  photoPath?: string;
+  recipe?: WorkbenchRecipe;
   loaders?: AIModelCenterLoaders;
 }
 
@@ -180,10 +185,13 @@ export function AIModelCenterDialog({
   acceleration: externalAcceleration = null,
   onAccelerationChange,
   onNotice,
+  photoPath = "",
+  recipe,
   loaders,
 }: AIModelCenterDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [models, setModels] = useState<AIModelSpec[]>([]);
+  const [personalBeautyGRPO, setPersonalBeautyGRPO] = useState<PersonalBeautyGRPOStatus>();
   const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(externalAcceleration);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -216,6 +224,7 @@ export function AIModelCenterDialog({
       try {
         const data = await api.fetchModels();
         setModels(data.models);
+        setPersonalBeautyGRPO(data.personal_beautygrpo);
         setAcceleration(data.acceleration);
         onAccelerationChange?.(data.acceleration);
         setError(null);
@@ -644,6 +653,15 @@ export function AIModelCenterDialog({
             </button>
           </div>
         </section>
+
+        {personalBeautyGRPO && (
+          <PersonalBeautyGRPOCard
+            status={personalBeautyGRPO}
+            photoPath={photoPath}
+            recipe={recipe}
+            onConfigured={setPersonalBeautyGRPO}
+          />
+        )}
 
         <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">
           <div className="ai-section-head">

@@ -66,6 +66,8 @@ import type {
   HardwareTier,
   ModelsListResponse,
   ModelPreference,
+  PersonalBeautyGRPOComparison,
+  PersonalBeautyGRPOStatus,
   PrecomputeResponse,
   TierMode,
   UnloadVramResponse,
@@ -871,6 +873,30 @@ export function unloadVramModels(modelId?: string): Promise<UnloadVramResponse> 
 
 export function fetchAIModels(): Promise<ModelsListResponse> {
   return requestJson<ModelsListResponse>("/api/models");
+}
+
+export function configurePersonalBeautyGRPO(bundlePath: string): Promise<PersonalBeautyGRPOStatus> {
+  return requestJson("/api/models/personal/beautygrpo", {
+    method: "PUT",
+    body: JSON.stringify({ bundle_path: bundlePath }),
+  });
+}
+
+export function comparePersonalBeautyGRPO(
+  inputPath: string,
+  { preset, strength_overrides, adjustments, face_edits }: WorkbenchRecipe,
+): Promise<PersonalBeautyGRPOComparison> {
+  return requestJson("/api/models/personal/beautygrpo/compare", {
+    method: "POST",
+    body: JSON.stringify({
+      input_path: inputPath,
+      adult_confirmed: true,
+      preset,
+      strength_overrides,
+      adjustments,
+      face_edits,
+    }),
+  });
 }
 
 export function installFoundationModels(force = false): Promise<{

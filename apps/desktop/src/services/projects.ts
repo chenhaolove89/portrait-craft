@@ -97,6 +97,21 @@ export function getProjectCoverUrl(project: Pick<ProjectSummary, "project_id" | 
   return `${getApiBaseUrl()}/projects/${encodeURIComponent(project.project_id)}/cover?v=${v}`;
 }
 
+export function getProjectCoverUrls(
+  project: Pick<ProjectSummary, "project_id" | "has_cover_thumb" | "cover_urls" | "updated_at">,
+): string[] {
+  const v = encodeURIComponent(project.updated_at || "");
+  const base = getApiBaseUrl();
+  if (Array.isArray(project.cover_urls) && project.cover_urls.length > 0) {
+    return project.cover_urls.slice(0, 3).map((raw) => {
+      const full = /^https?:\/\//i.test(raw) ? raw : `${base}${raw}`;
+      return `${full}${full.includes("?") ? "&" : "?"}v=${v}`;
+    });
+  }
+  const single = getProjectCoverUrl(project);
+  return single ? [single] : [];
+}
+
 export function fetchProjectWorkspace(projectId: string): Promise<ProjectWorkspaceState> {
   return request(`/projects/${encodeURIComponent(projectId)}/workspace`);
 }

@@ -54,6 +54,7 @@ class FaceDemographics:
     has_facial_hair: bool = False
     confidence: float = 0.0
     facial_hair_mask: NDArray[np.float32] | None = None
+    estimated_years: float | None = None
 
 
 class FaceAttributeClassifier(Protocol):
@@ -97,6 +98,7 @@ class VisionSuiteFaceAttributeClassifier:
             gender_hint=pred.gender_hint,
             has_facial_hair=False,
             confidence=pred.confidence,
+            estimated_years=pred.age_years,
         )
 
 

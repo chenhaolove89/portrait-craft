@@ -28,6 +28,7 @@ from portrait_craft.core.models import (
     has_active_body_geometry,
 )
 from portrait_craft.core.precision import WorkingImage
+from portrait_craft.retouch.beautygrpo import BeautyGuide
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.brush import exclude_protect_mask
 from portrait_craft.retouch.clothing import ClothingSegmenter, MediaPipeClothingSegmenter
@@ -179,6 +180,7 @@ class LocalComputeProvider(ComputeProvider):
         face_analyzer: FaceAnalyzer | None = None,
         body_analyzer: BodyAnalyzer | None = None,
         clothing_segmenter: ClothingSegmenter | None = None,
+        beautygrpo_guide: BeautyGuide | None = None,
     ) -> None:
         self.model_hooks = model_hooks or LocalModelHooks.from_env()
         self.model_manager = model_manager or ModelManager(
@@ -194,6 +196,7 @@ class LocalComputeProvider(ComputeProvider):
             body_analyzer=body_analyzer,
             inpainter=self.inpainter,
             vision_suite=self.vision_suite,
+            beautygrpo_guide=beautygrpo_guide,
         )
         self.subject_masker = MediaPipeSubjectMasker(
             onnx_manifest=self.model_hooks.manifest_path("matting"),
@@ -525,6 +528,7 @@ class LocalComputeProvider(ComputeProvider):
         clothing_matte: NDArray[np.float32] | None = None,
         session_tone_targets: Sequence[SessionToneTarget] | None = None,
         capture_geometry_outputs: dict[str, Any] | None = None,
+        research_adult_faces: frozenset[int] = frozenset(),
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         view = source_view or image.to_image()
         source = np.asarray(view, dtype=np.uint8)
@@ -573,6 +577,7 @@ class LocalComputeProvider(ComputeProvider):
             subject_matte=resolved_subject_matte,
             clothing_matte=resolved_clothing_matte,
             session_tone_targets=session_tone_targets,
+            research_adult_faces=research_adult_faces,
         )
         if active_roi is not None:
             rx0, ry0, rx1, ry1 = active_roi

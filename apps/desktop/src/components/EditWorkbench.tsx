@@ -1,11 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import {
-  Copy,
-  RotateCcw,
-  Sparkles,
-  Upload,
-} from "lucide-react";
+import { Copy, RotateCcw, Sparkles, Upload } from "lucide-react";
 import { resolveLocalBrushToolActive } from "../services/local";
 import type { LocalBrushSyncState } from "../services/local";
 import { localizePresetName } from "../services/recipes";
@@ -24,6 +19,12 @@ import { DarkroomHistogram } from "./workbench/DarkroomHistogram";
 import { DarkroomTonePanel } from "./workbench/DarkroomTonePanel";
 import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
+import {
+  computeCategoryDirtyMap,
+  INSPECTOR_CATEGORIES,
+  InspectorCategoryRail,
+} from "./workbench/InspectorCategoryRail";
+import type { InspectorCategoryKey } from "./workbench/InspectorCategoryRail";
 import { PortraitRetouchSections } from "./workbench/PortraitRetouchSections";
 import { VirtualCopiesStrip } from "./workbench/VirtualCopiesStrip";
 import type {
@@ -43,19 +44,10 @@ import type {
 } from "../types/api";
 
 export { ExportSettings };
+export type { InspectorCategoryKey };
 
-type GradeTab = "tone" | "regions" | "lutMatch" | "brushFrame";
+type ColorSubTab = "tone" | "regions" | "lutMatch";
 type PresetTierFilter = "all" | "flagship" | "studio" | "outdoor" | "film" | "natural" | "child";
-type AtelierStageKey = "preset" | "skin" | "detail" | "makeup" | "reshape" | "grade";
-
-const ATELIER_STAGES: ReadonlyArray<{ key: AtelierStageKey; label: string }> = [
-  { key: "preset", label: "预设" },
-  { key: "skin", label: "肤质" },
-  { key: "detail", label: "细节" },
-  { key: "makeup", label: "妆容" },
-  { key: "reshape", label: "美型" },
-  { key: "grade", label: "调色" },
-];
 
 function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): string {
   if (!preset) return localizePresetName(fallbackName, fallbackName);
@@ -278,42 +270,41 @@ export function EditWorkbench({
   outputDir,
   onNotice,
 }: EditWorkbenchProps) {
+  const [activeCategory, setActiveCategory] = useState<InspectorCategoryKey>("portrait");
   const [tierFilter, setTierFilter] = useState<PresetTierFilter>("all");
-  const [activeStage, setActiveStage] = useState<AtelierStageKey>("preset");
-  const [gradeTab, setGradeTab] = useState<GradeTab>("tone");
+  const [colorSubTab, setColorSubTab] = useState<ColorSubTab>("tone");
   const [scope, setScope] = useState<DarkroomColorScope>("color");
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
-  const gradeDetailsRef = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
-    if (scope !== "color" && (gradeTab === "tone" || gradeTab === "regions")) {
+    if (activeCategory === "color" && scope !== "color" && colorSubTab !== "lutMatch") {
       onRequestSemanticMask?.();
     }
-  }, [gradeTab, onRequestSemanticMask, scope]);
+  }, [activeCategory, colorSubTab, onRequestSemanticMask, scope]);
 
-  const focusStageSection = (stage: AtelierStageKey) => {
-    setActiveStage(stage);
-    const root = scrollRef.current;
-    if (!root) return;
-    const target = root.querySelector<HTMLDetailsElement>(`details[data-stage-section="${stage}"]`);
-    if (target) {
-      target.open = true;
-      target.scrollIntoView({ block: "start", behavior: "smooth" });
+  const selectCategory = (next: InspectorCategoryKey) => {
+    setActiveCategory(next);
+    if (next !== "local" && manualRepair.state.tool) {
+      manualRepair.onState({ tool: null });
+    }
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
     }
   };
 
   useEffect(() => {
     if (brushFocusRequest <= 0) return;
-    setGradeTab("brushFrame");
-    if (gradeDetailsRef.current) {
-      gradeDetailsRef.current.open = true;
-      gradeDetailsRef.current.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }
+    setActiveCategory("local");
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [brushFocusRequest]);
 
+  useEffect(() => {
+    if (cropMode) setActiveCategory("crop");
+  }, [cropMode]);
+
   const prevLocalSyncRef = useRef<LocalBrushSyncState>({
-    inBrushTab: gradeTab === "brushFrame",
+    inBrushTab: activeCategory === "local",
     layerId: localEditorState.layerId,
     repairTool: manualRepair.state.tool,
   });
@@ -321,7 +312,7 @@ export function EditWorkbench({
   useEffect(() => {
     const prev = prevLocalSyncRef.current;
     const next = {
-      inBrushTab: gradeTab === "brushFrame",
+      inBrushTab: activeCategory === "local",
       layerId: localEditorState.layerId,
       repairTool:
         manualRepair.state.tool
@@ -335,7 +326,17 @@ export function EditWorkbench({
     if (desired !== undefined && desired !== localEditorState.toolActive) {
       onLocalEditorState({ toolActive: desired });
     }
-  }, [cropMode, dodgeBurnState.active, freqSepState.active, gradeTab, liquifyState.active, localEditorState.layerId, localEditorState.toolActive, manualRepair.state.tool, onLocalEditorState]);
+  }, [
+    activeCategory,
+    cropMode,
+    dodgeBurnState.active,
+    freqSepState.active,
+    liquifyState.active,
+    localEditorState.layerId,
+    localEditorState.toolActive,
+    manualRepair.state.tool,
+    onLocalEditorState,
+  ]);
 
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
@@ -350,6 +351,12 @@ export function EditWorkbench({
   );
   const activePresetMeta = presets.find((preset) => preset.name === recipe.preset);
   const activePresetTitle = getPresetTitle(activePresetMeta, recipe.preset);
+  const activeCategoryMeta = INSPECTOR_CATEGORIES.find((c) => c.key === activeCategory) ?? INSPECTOR_CATEGORIES[1];
+
+  const categoryDirtyMap = useMemo(
+    () => computeCategoryDirtyMap(recipe, presetDefaults, { activeSlotSummary, showClothingMask }),
+    [activeSlotSummary, presetDefaults, recipe, showClothingMask],
+  );
 
   const updateColor = (partial: Partial<ColorAdjustments>, label = "Color") =>
     onChange({ ...recipe, adjustments: { ...settings, [scope]: { ...color, ...partial } } }, label);
@@ -358,425 +365,394 @@ export function EditWorkbench({
   const updateBand = (key: keyof typeof band, value: number) =>
     updateColor({ hsl: { ...color.hsl, [hue]: { ...band, [key]: value } } }, `HSL ${hue} ${key}`);
 
+  const sharedBrushFramingProps = {
+    recipe,
+    presetDefaults,
+    previewReady,
+    faceCount: faceRegions.length,
+    localEditorState,
+    onLocalEditorState,
+    onLocalSettings,
+    manualRepair,
+    cropMode,
+    onToggleCropMode,
+    liquifyState,
+    onLiquifyState,
+    onUndoLiquify,
+    onUndoFreeze,
+    onClearLiquify,
+    onClearFreeze,
+    dodgeBurnState,
+    onDodgeBurnState,
+    onUndoDodgeBurn,
+    onClearDodgeBurn,
+    freqSepState,
+    onFreqSepState,
+    onUpdateFreqSepConfig,
+    onUndoFreqSepLow,
+    onUndoFreqSepHigh,
+    onClearFreqSep,
+    acceleration,
+    onOpenModelCenter,
+    onChange,
+    updateFraming,
+    inputPath,
+    outputDir,
+    onNotice,
+  };
+
+  const renderPresetGrid = () => (
+    <>
+      <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
+        {([
+          ["all", "全部"],
+          ["flagship", "商业婚纱"],
+          ["studio", "影棚韩系"],
+          ["outdoor", "外景清新"],
+          ["film", "胶片氛围"],
+          ["natural", "真实自然"],
+          ["child", "护童"],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={tierFilter === key}
+            onClick={() => setTierFilter(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="preset-grid" role="group" aria-label="内置人像预设">
+        {filteredPresets.map((preset) => {
+          const tier = classifyPresetTier(preset);
+          const thumbUrl = presetThumbnails?.[preset.name];
+          const isCurrent = recipe.preset === preset.name;
+          const title = getPresetTitle(preset);
+          return (
+            <button
+              type="button"
+              key={preset.name}
+              className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
+              aria-pressed={isCurrent}
+              title={`${title} · ${preset.description}`}
+              onClick={() => onSelectPreset(preset.name)}
+            >
+              <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
+                {thumbUrl ? (
+                  <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
+                ) : (
+                  <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
+                )}
+                <span className="preset-active-dot" aria-hidden="true" />
+                <span className="preset-caption">
+                  <strong className="preset-name">{title}</strong>
+                  <span className="preset-tier-sub">{tier.label}</span>
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+
   return (
-    <section className="edit-workbench accordion-workbench" aria-label="人像精修控制台">
-      <div className="adjustments-head">
-        <div className="section-header-row">
-          <div className="inspector-heading-group">
-            <h2 className="inspector-title">人像精修台</h2>
-            <span className="preset-badge-pill">{activePresetTitle}</span>
-          </div>
-          <div className="edit-history-actions">
-            {onRunAutoPilot && (
+    <section className="edit-workbench accordion-workbench has-icon-rail" aria-label="人像精修控制台">
+      <div className="atelier-main-column">
+        <div className="adjustments-head">
+          <div className="section-header-row">
+            <div className="inspector-heading-group">
+              <h2 className="inspector-title">{activeCategoryMeta.title}</h2>
               <button
                 type="button"
-                className="btn btn-glass btn-xs"
-                disabled={autoPilotBusy}
-                title="智能分析曝光、白平衡与场景光比，一键匹配初修参数"
-                onClick={onRunAutoPilot}
+                className="preset-badge-pill"
+                title="点击切换风格预设"
+                onClick={() => selectCategory("presets")}
               >
-                <Sparkles size={12} aria-hidden="true" />
-                {autoPilotBusy ? "初修分析中…" : "AI 智能初修"}
+                {activeSlotSummary || activePresetTitle}
               </button>
-            )}
-            <button
-              type="button"
-              className="icon-tool-btn"
-              onClick={onReset}
-              title="重置当前预设全部参数"
-              aria-label="重置全部参数"
-            >
-              <RotateCcw size={14} aria-hidden="true" />
-            </button>
+            </div>
+            <div className="edit-history-actions">
+              {onRunAutoPilot && (
+                <button
+                  type="button"
+                  className="btn btn-glass btn-xs atelier-autopilot-btn"
+                  disabled={autoPilotBusy}
+                  title="智能分析曝光、白平衡与场景光比，一键匹配初修参数"
+                  onClick={onRunAutoPilot}
+                >
+                  <Sparkles size={13} aria-hidden="true" />
+                  {autoPilotBusy ? "分析中…" : "AI 初修"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-tool-btn"
+                onClick={onReset}
+                title="重置当前预设全部参数"
+                aria-label="重置全部参数"
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+              </button>
+            </div>
           </div>
-        </div>
-        {historyEntries.length > 1 && (
-          <select
-            className="edit-history-select"
-            aria-label="调节历史"
-            value={historyIndex}
-            onChange={(event) => onHistorySelect(Number(event.target.value))}
-          >
-            {historyEntries.map((entry, index) => (
-              <option key={entry.id} value={index}>{index + 1}. {entry.label}</option>
-            ))}
-          </select>
-        )}
-        {virtualCopies && virtualCopies.length > 0 && onCreateVirtualCopy && onSelectVirtualCopy && (
-          <VirtualCopiesStrip
-            virtualCopies={virtualCopies}
-            activeVirtualCopyId={activeVirtualCopyId}
-            onCreateVirtualCopy={onCreateVirtualCopy}
-            onSelectVirtualCopy={onSelectVirtualCopy}
-            onRenameVirtualCopy={onRenameVirtualCopy}
-            onDeleteVirtualCopy={onDeleteVirtualCopy}
-          />
-        )}
-        <nav className="atelier-stage-rail" aria-label="精修工序快速定位">
-          {ATELIER_STAGES.map((stage) => (
-            <button
-              key={stage.key}
-              type="button"
-              className={`atelier-stage-pill ${activeStage === stage.key ? "is-active" : ""}`}
-              aria-current={activeStage === stage.key ? "step" : undefined}
-              onClick={() => focusStageSection(stage.key)}
-            >
-              {stage.label}
-            </button>
-          ))}
-        </nav>
-      </div>
 
-      <div className="adjustments-content" ref={scrollRef}>
-        {/* 风格预设 */}
-        <details className="edit-details panel-section workbench-preset" data-stage-section="preset" open>
-          <summary>
-            <span className="summary-title-text">风格预设</span>
-            <small>{activeSlotSummary || activePresetTitle}</small>
-          </summary>
-          {presetStackControls ? (
-            <>
-              {presetStackControls}
-              <details className="preset-classic-drawer">
-                <summary>经典全包预设 ({presets.length})</summary>
-                <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
-                  {([
-                    ["all", "全部"],
-                    ["flagship", "商业婚纱"],
-                    ["studio", "影棚韩系"],
-                    ["outdoor", "外景清新"],
-                    ["film", "胶片氛围"],
-                    ["natural", "真实自然"],
-                    ["child", "护童"],
-                  ] as const).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-pressed={tierFilter === key}
-                      onClick={() => setTierFilter(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="preset-grid" role="group" aria-label="内置人像预设">
-                  {filteredPresets.map((preset) => {
-                    const tier = classifyPresetTier(preset);
-                    const thumbUrl = presetThumbnails?.[preset.name];
-                    const isCurrent = recipe.preset === preset.name;
-                    const title = getPresetTitle(preset);
-                    return (
-                      <button
-                        type="button"
-                        key={preset.name}
-                        className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
-                        aria-pressed={isCurrent}
-                        title={`${title} · ${preset.description}`}
-                        onClick={() => onSelectPreset(preset.name)}
-                      >
-                        <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
-                          {thumbUrl ? (
-                            <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
-                          ) : (
-                            <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
-                          )}
-                          <span className="preset-active-dot" aria-hidden="true" />
-                          <span className="preset-caption">
-                            <strong className="preset-name">{title}</strong>
-                            <span className="preset-tier-sub">{tier.label}</span>
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </details>
-            </>
-          ) : (
-            <>
-              <div className="preset-tier-tabs" role="group" aria-label="预设分档筛选">
+          {historyEntries.length > 1 && (
+            <select
+              className="edit-history-select"
+              aria-label="调节历史"
+              value={historyIndex}
+              onChange={(event) => onHistorySelect(Number(event.target.value))}
+            >
+              {historyEntries.map((entry, index) => (
+                <option key={entry.id} value={index}>{index + 1}. {entry.label}</option>
+              ))}
+            </select>
+          )}
+
+          {virtualCopies && virtualCopies.length > 0 && onCreateVirtualCopy && onSelectVirtualCopy && (
+            <VirtualCopiesStrip
+              virtualCopies={virtualCopies}
+              activeVirtualCopyId={activeVirtualCopyId}
+              onCreateVirtualCopy={onCreateVirtualCopy}
+              onSelectVirtualCopy={onSelectVirtualCopy}
+              onRenameVirtualCopy={onRenameVirtualCopy}
+              onDeleteVirtualCopy={onDeleteVirtualCopy}
+            />
+          )}
+        </div>
+
+        <div className="adjustments-content" ref={scrollRef}>
+          {/* 1. 风格预设 */}
+          <div className="inspector-category-pane workbench-preset" hidden={activeCategory !== "presets"}>
+            {presetStackControls ? (
+              <>
+                {presetStackControls}
+                <details className="preset-classic-drawer" open>
+                  <summary>经典全包预设 ({presets.length})</summary>
+                  {renderPresetGrid()}
+                </details>
+              </>
+            ) : (
+              <>
+                {renderPresetGrid()}
+                {presetLibraryControls}
+              </>
+            )}
+          </div>
+
+          {/* 2 / 3 / 5. 人像美化、精致妆容、服饰美化 */}
+          <PortraitRetouchSections
+            activeCategory={
+              activeCategory === "portrait" ||
+              activeCategory === "makeup" ||
+              activeCategory === "clothing"
+                ? activeCategory
+                : "none"
+            }
+            recipe={recipe}
+            presetDefaults={presetDefaults}
+            onSelectPreset={onSelectPreset}
+            onChange={onChange}
+            previewImage={previewImage}
+            previewReady={previewReady}
+            faceRegions={faceRegions}
+            faceDiagnostics={faceDiagnostics}
+            bodyFaceIndices={bodyFaceIndices}
+            bodyToneAvailable={bodyToneAvailable}
+            selectedFace={selectedFace}
+            geometryAvailable={geometryAvailable}
+            onSelectFace={onSelectFace}
+            clothingCoverage={clothingCoverage}
+            clothingMaskAvailable={clothingMaskAvailable}
+            showClothingMask={showClothingMask}
+            onShowClothingMask={onShowClothingMask}
+            onJumpClothingColor={() => {
+              setScope("clothing");
+              setColorSubTab("tone");
+              selectCategory("color");
+            }}
+          />
+
+          {/* 4. 色彩调色 */}
+          <div className="inspector-category-pane" hidden={activeCategory !== "color"}>
+            <div className="slider-stack">
+              <DarkroomHistogram histogram={histogram} histogramRgb={histogramRgb} exif={exif} />
+
+              <div className="atelier-subtabs" role="tablist" aria-label="调色子分类">
                 {([
-                  ["all", "全部"],
-                  ["flagship", "商业婚纱"],
-                  ["studio", "影棚韩系"],
-                  ["outdoor", "外景清新"],
-                  ["film", "胶片氛围"],
-                  ["natural", "真实自然"],
-                  ["child", "护童"],
+                  ["tone", "色彩光影"],
+                  ["regions", "HSL 调色"],
+                  ["lutMatch", "LUT 与追色"],
                 ] as const).map(([key, label]) => (
                   <button
                     key={key}
                     type="button"
-                    aria-pressed={tierFilter === key}
-                    onClick={() => setTierFilter(key)}
+                    role="tab"
+                    aria-selected={colorSubTab === key}
+                    className={`atelier-subtab-btn ${colorSubTab === key ? "is-active" : ""}`}
+                    onClick={() => setColorSubTab(key)}
                   >
                     {label}
                   </button>
                 ))}
               </div>
-              <div className="preset-grid" role="group" aria-label="内置人像预设">
-                {filteredPresets.map((preset) => {
-                  const tier = classifyPresetTier(preset);
-                  const thumbUrl = presetThumbnails?.[preset.name];
-                  const isCurrent = recipe.preset === preset.name;
-                  const title = getPresetTitle(preset);
-                  return (
-                    <button
-                      type="button"
-                      key={preset.name}
-                      className={`preset-tile ${thumbUrl ? "has-thumb" : ""} ${isCurrent ? "active" : ""}`}
-                      aria-pressed={isCurrent}
-                      title={`${title} · ${preset.description}`}
-                      onClick={() => onSelectPreset(preset.name)}
-                    >
-                      <span className={`preset-thumb-frame ${!thumbUrl && presetThumbnailsLoading ? "is-loading" : ""}`}>
-                        {thumbUrl ? (
-                          <img src={thumbUrl} alt={`${title} 实时预览`} className="preset-thumb-img" />
-                        ) : (
-                          <span className={`preset-swatch swatch-${preset.name}`} aria-hidden="true" />
-                        )}
-                        <span className="preset-active-dot" aria-hidden="true" />
-                        <span className="preset-caption">
-                          <strong className="preset-name">{title}</strong>
-                          <span className="preset-tier-sub">{tier.label}</span>
-                        </span>
-                      </span>
+
+              {(colorSubTab === "tone" || colorSubTab === "regions") && (
+                <div className="edit-tabs edit-scopes" role="group" aria-label="调节区域">
+                  {(["color", "subject", "background", "clothing"] as const).map((name) => (
+                    <button type="button" key={name} aria-pressed={scope === name} onClick={() => setScope(name)}>
+                      {{ color: "全图", subject: "主体", background: "背景", clothing: "衣物" }[name]}
                     </button>
-                  );
-                })}
-              </div>
-              {presetLibraryControls}
-            </>
-          )}
-        </details>
-
-        {/* Stage 1 人像精修、美妆与五官体态塑形面板 */}
-        <PortraitRetouchSections
-          recipe={recipe}
-          presetDefaults={presetDefaults}
-          onSelectPreset={onSelectPreset}
-          onChange={onChange}
-          previewImage={previewImage}
-          previewReady={previewReady}
-          faceRegions={faceRegions}
-          faceDiagnostics={faceDiagnostics}
-          bodyFaceIndices={bodyFaceIndices}
-          bodyToneAvailable={bodyToneAvailable}
-          selectedFace={selectedFace}
-          geometryAvailable={geometryAvailable}
-          onSelectFace={onSelectFace}
-        />
-
-        {/* 色彩调节与局部精修 */}
-        <details ref={gradeDetailsRef} className="edit-details panel-section" data-stage-section="grade">
-          <summary>
-            <span className="summary-title-text">色彩调节与局部精修</span>
-            <small>HSL · AI 追色 · 局部</small>
-          </summary>
-          <div className="slider-stack">
-            <DarkroomHistogram
-              histogram={histogram}
-              histogramRgb={histogramRgb}
-              exif={exif}
-            />
-
-            <div className="edit-tabs" role="group" aria-label="调色与工具分组">
-              {([
-                ["tone", "色彩光影"],
-                ["regions", "HSL 调色"],
-                ["lutMatch", "LUT 与追色"],
-                ["brushFrame", "局部与裁切"],
-              ] as const).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={gradeTab === key}
-                  onClick={() => {
-                    setGradeTab(key);
-                    if (key !== "brushFrame" && manualRepair.state.tool) {
-                      manualRepair.onState({ tool: null });
-                    }
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            {(gradeTab === "tone" || gradeTab === "regions") && (
-              <div className="edit-tabs edit-scopes" role="group" aria-label="调节区域">
-                {(["color", "subject", "background", "clothing"] as const).map((name) => (
-                  <button type="button" key={name} aria-pressed={scope === name} onClick={() => setScope(name)}>
-                    {{ color: "全图", subject: "主体", background: "背景", clothing: "衣物" }[name]}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {scope === "clothing" && (gradeTab === "tone" || gradeTab === "regions") && (
-              <div className="semantic-clothing-controls">
-                <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
-                  {clothingCoverage === null
-                    ? "刷新预览以检测衣物区域。"
-                    : clothingCoverage < 0.001
-                      ? "未检测到可靠的衣物区域。"
-                      : `衣物覆盖画面的 ${(clothingCoverage * 100).toFixed(1)}%。`}
-                </div>
-                <label className="geometry-toggle">
-                  <input
-                    type="checkbox"
-                    aria-label="显示衣物蒙版"
-                    disabled={!clothingMaskAvailable}
-                    checked={showClothingMask}
-                    onChange={(event) => onShowClothingMask(event.target.checked)}
-                  />
-                  显示衣物蒙版叠加
-                </label>
-              </div>
-            )}
-
-            {gradeTab === "tone" && (
-              <DarkroomTonePanel
-                recipe={recipe}
-                presetDefaults={presetDefaults}
-                scope={scope}
-                histogram={histogram}
-                previewReady={previewReady}
-                wbEyedropperActive={wbEyedropperActive}
-                onToggleWbEyedropper={onToggleWbEyedropper}
-                autoPilotBusy={autoPilotBusy}
-                onRunAutoPilot={onRunAutoPilot}
-                autoLensProfile={autoLensProfile}
-                inputPath={inputPath}
-                onNotice={onNotice}
-                acceleration={acceleration}
-                relightGizmoVisible={relightGizmoVisible}
-                onToggleRelightGizmo={onToggleRelightGizmo}
-                onOpenModelCenter={onOpenModelCenter}
-                onChange={onChange}
-                updateColor={updateColor}
-                updateFraming={updateFraming}
-              />
-            )}
-
-            {gradeTab === "regions" && (
-              <div className="slider-stack">
-                <div className="hue-swatches" role="group" aria-label="HSL 色相通道">
-                  {HUES.map(({ key, label, color: swatch }) => (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-label={key}
-                      title={label}
-                      aria-pressed={key === hue}
-                      style={{ backgroundColor: swatch }}
-                      onClick={() => setHue(key)}
-                    />
                   ))}
                 </div>
-                <OpticalSlider
-                  label="色相 (°)"
-                  min={-45}
-                  max={45}
-                  step={1}
-                  scale={1}
-                  defaultValue={defaultBand.hue}
-                  value={band.hue}
-                  onChange={(value) => updateBand("hue", value)}
-                />
-                <OpticalSlider
-                  label="饱和度"
-                  min={-1}
-                  max={1}
-                  defaultValue={defaultBand.saturation}
-                  value={band.saturation}
-                  onChange={(value) => updateBand("saturation", value)}
-                />
-                <OpticalSlider
-                  label="明度"
-                  min={-1}
-                  max={1}
-                  defaultValue={defaultBand.lightness}
-                  value={band.lightness}
-                  onChange={(value) => updateBand("lightness", value)}
-                />
-                <OpticalSlider
-                  label="饱和度上限"
-                  min={0}
-                  max={1}
-                  defaultValue={defaultBand.saturation_limit}
-                  value={band.saturation_limit}
-                  onChange={(value) => updateBand("saturation_limit", value)}
+              )}
+
+              {scope === "clothing" && (colorSubTab === "tone" || colorSubTab === "regions") && (
+                <div className="semantic-clothing-controls">
+                  <div className={`person-hint ${clothingCoverage !== null && clothingCoverage < 0.001 ? "text-warn" : ""}`} role="status">
+                    {clothingCoverage === null
+                      ? "刷新预览以检测衣物区域。"
+                      : clothingCoverage < 0.001
+                        ? "未检测到可靠的衣物区域。"
+                        : `衣物覆盖画面的 ${(clothingCoverage * 100).toFixed(1)}%。`}
+                  </div>
+                  <label className="geometry-toggle atelier-switch-row">
+                    <span>显示衣物蒙版叠加</span>
+                    <input
+                      type="checkbox"
+                      aria-label="显示衣物蒙版"
+                      disabled={!clothingMaskAvailable}
+                      checked={showClothingMask}
+                      onChange={(event) => onShowClothingMask(event.target.checked)}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div hidden={colorSubTab !== "tone"}>
+                <DarkroomTonePanel
+                  recipe={recipe}
+                  presetDefaults={presetDefaults}
+                  scope={scope}
+                  histogram={histogram}
+                  previewReady={previewReady}
+                  wbEyedropperActive={wbEyedropperActive}
+                  onToggleWbEyedropper={onToggleWbEyedropper}
+                  autoPilotBusy={autoPilotBusy}
+                  onRunAutoPilot={onRunAutoPilot}
+                  autoLensProfile={autoLensProfile}
+                  inputPath={inputPath}
+                  onNotice={onNotice}
+                  acceleration={acceleration}
+                  relightGizmoVisible={relightGizmoVisible}
+                  onToggleRelightGizmo={onToggleRelightGizmo}
+                  onOpenModelCenter={onOpenModelCenter}
+                  onChange={onChange}
+                  updateColor={updateColor}
+                  updateFraming={updateFraming}
                 />
               </div>
-            )}
 
-            {gradeTab === "lutMatch" && (
-              <div className="slider-stack">
-                <LutLibrary
-                  settings={settings.lut}
-                  onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
-                />
-                <div className="edit-subdivider">AI 追色</div>
-                {colorMatchControls}
+              <div hidden={colorSubTab !== "regions"}>
+                <div className="slider-stack">
+                  <div className="hue-swatches" role="group" aria-label="HSL 色相通道">
+                    {HUES.map(({ key, label, color: swatch }) => (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-label={key}
+                        title={label}
+                        aria-pressed={key === hue}
+                        style={{ backgroundColor: swatch }}
+                        onClick={() => setHue(key)}
+                      />
+                    ))}
+                  </div>
+                  <OpticalSlider
+                    label="色相 (°)"
+                    min={-45}
+                    max={45}
+                    step={1}
+                    scale={1}
+                    defaultValue={defaultBand.hue}
+                    value={band.hue}
+                    onChange={(value) => updateBand("hue", value)}
+                  />
+                  <OpticalSlider
+                    label="饱和度"
+                    min={-1}
+                    max={1}
+                    defaultValue={defaultBand.saturation}
+                    value={band.saturation}
+                    onChange={(value) => updateBand("saturation", value)}
+                  />
+                  <OpticalSlider
+                    label="明度"
+                    min={-1}
+                    max={1}
+                    defaultValue={defaultBand.lightness}
+                    value={band.lightness}
+                    onChange={(value) => updateBand("lightness", value)}
+                  />
+                  <OpticalSlider
+                    label="饱和度上限"
+                    min={0}
+                    max={1}
+                    defaultValue={defaultBand.saturation_limit}
+                    value={band.saturation_limit}
+                    onChange={(value) => updateBand("saturation_limit", value)}
+                  />
+                </div>
               </div>
-            )}
 
-            {gradeTab === "brushFrame" && (
-              <BrushFramingPanel
-                recipe={recipe}
-                presetDefaults={presetDefaults}
-                previewReady={previewReady}
-                faceCount={faceRegions.length}
-                localEditorState={localEditorState}
-                onLocalEditorState={onLocalEditorState}
-                onLocalSettings={onLocalSettings}
-                manualRepair={manualRepair}
-                cropMode={cropMode}
-                onToggleCropMode={onToggleCropMode}
-                liquifyState={liquifyState}
-                onLiquifyState={onLiquifyState}
-                onUndoLiquify={onUndoLiquify}
-                onUndoFreeze={onUndoFreeze}
-                onClearLiquify={onClearLiquify}
-                onClearFreeze={onClearFreeze}
-                dodgeBurnState={dodgeBurnState}
-                onDodgeBurnState={onDodgeBurnState}
-                onUndoDodgeBurn={onUndoDodgeBurn}
-                onClearDodgeBurn={onClearDodgeBurn}
-                freqSepState={freqSepState}
-                onFreqSepState={onFreqSepState}
-                onUpdateFreqSepConfig={onUpdateFreqSepConfig}
-                onUndoFreqSepLow={onUndoFreqSepLow}
-                onUndoFreqSepHigh={onUndoFreqSepHigh}
-                onClearFreqSep={onClearFreqSep}
-                acceleration={acceleration}
-                onOpenModelCenter={onOpenModelCenter}
-                onChange={onChange}
-                updateFraming={updateFraming}
-                inputPath={inputPath}
-                outputDir={outputDir}
-                onNotice={onNotice}
-              />
-            )}
+              <div hidden={colorSubTab !== "lutMatch"}>
+                <div className="slider-stack">
+                  <LutLibrary
+                    settings={settings.lut}
+                    onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
+                  />
+                  <div className="edit-subdivider">AI 追色</div>
+                  {colorMatchControls}
+                </div>
+              </div>
+            </div>
           </div>
-        </details>
+
+          {/* 6. 局部精修 */}
+          <div className="inspector-category-pane" hidden={activeCategory !== "local"}>
+            <BrushFramingPanel section="local" {...sharedBrushFramingProps} />
+          </div>
+
+          {/* 7. 构图裁切与专业证件照 */}
+          <div className="inspector-category-pane" hidden={activeCategory !== "crop"}>
+            <BrushFramingPanel section="crop" {...sharedBrushFramingProps} />
+          </div>
+        </div>
+
+        <footer className="workbench-dock-footer">
+          <button
+            type="button"
+            className="btn btn-glass"
+            disabled={syncAvailableCount < 1}
+            title={syncAvailableCount > 0 ? `同步当前参数到其余 ${syncAvailableCount} 张照片` : "在底部胶片带多选或导入多张照片后可用"}
+            onClick={onOpenSync}
+          >
+            <Copy size={14} aria-hidden="true" /> 同步参数{syncAvailableCount > 0 ? ` (${syncAvailableCount})` : ""}
+          </button>
+          <button type="button" className="btn btn-primary" onClick={onGoDelivery}>
+            <Upload size={14} aria-hidden="true" /> 导出成片
+          </button>
+        </footer>
       </div>
 
-      <footer className="workbench-dock-footer">
-        <button
-          type="button"
-          className="btn btn-glass"
-          disabled={syncAvailableCount < 1}
-          title={syncAvailableCount > 0 ? `同步当前参数到其余 ${syncAvailableCount} 张照片` : "在底部胶片带多选或导入多张照片后可用"}
-          onClick={onOpenSync}
-        >
-          <Copy size={14} aria-hidden="true" /> 同步参数{syncAvailableCount > 0 ? ` (${syncAvailableCount})` : ""}
-        </button>
-        <button type="button" className="btn btn-primary" onClick={onGoDelivery}>
-          <Upload size={14} aria-hidden="true" /> 导出成片
-        </button>
-      </footer>
+      <InspectorCategoryRail
+        activeCategory={activeCategory}
+        dirtyMap={categoryDirtyMap}
+        onSelectCategory={selectCategory}
+        onOpenModelCenter={onOpenModelCenter}
+      />
     </section>
   );
 }

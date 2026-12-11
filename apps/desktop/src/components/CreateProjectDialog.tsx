@@ -4,12 +4,19 @@ import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, FolderPlus, Loader2, Sparkles, X } from "lucide-react";
 import { formatDefaultProjectName } from "../services/projects";
 import type { PresetV2 } from "../types/api";
-import type { ProjectCreateRequest } from "../types/project";
+import type { ProjectCreateRequest, ProjectDefaultPresets } from "../types/project";
+
+export interface CreateProjectSeed {
+  titleSuffix?: string;
+  inputDir?: string;
+  defaultPresets?: ProjectDefaultPresets;
+}
 
 export interface CreateProjectDialogProps {
   open: boolean;
   existingNames: string[];
   presetsV2: PresetV2[];
+  seed?: CreateProjectSeed | null;
   onClose: () => void;
   onCreate: (payload: ProjectCreateRequest) => Promise<void>;
 }
@@ -18,10 +25,12 @@ export function CreateProjectDialog({
   open,
   existingNames,
   presetsV2,
+  seed,
   onClose,
   onCreate,
 }: CreateProjectDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const initialized = useRef(false);
   const [projectName, setProjectName] = useState("");
   const [clientName, setClientName] = useState("");
   const [notes, setNotes] = useState("");
@@ -47,17 +56,28 @@ export function CreateProjectDialog({
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
-    setProjectName(formatDefaultProjectName(new Date(), existingNames));
+    if (!open) {
+      initialized.current = false;
+      return;
+    }
+    if (initialized.current) return;
+    initialized.current = true;
+    const baseName = formatDefaultProjectName(new Date(), existingNames);
+    if (seed?.titleSuffix) {
+      const today = baseName.slice(0, 10);
+      setProjectName(`${today} ${seed.titleSuffix}`);
+    } else {
+      setProjectName(baseName);
+    }
     setClientName("");
     setNotes("");
-    setInputDir("");
+    setInputDir(seed?.inputDir ?? "");
     setOutputDir("");
     setRecursive(false);
-    setPortraitPresetId("");
-    setScenePresetId("");
+    setPortraitPresetId(seed?.defaultPresets?.portrait_preset_id ?? "");
+    setScenePresetId(seed?.defaultPresets?.scene_preset_id ?? "");
     setErrorText(null);
-  }, [open, existingNames]);
+  }, [open, existingNames, seed]);
 
   const pickDirectory = async (setter: (val: string) => void, title: string) => {
     if (!isTauri()) return;
@@ -77,6 +97,7 @@ export function CreateProjectDialog({
     if (!cleanName || busy) return;
     setBusy(true);
     setErrorText(null);
+    const defaults = seed?.defaultPresets;
     try {
       await onCreate({
         project_name: cleanName,
@@ -87,9 +108,9 @@ export function CreateProjectDialog({
         recursive,
         default_presets: {
           portrait_preset_id: portraitPresetId || null,
-          portrait_strength: 1.0,
+          portrait_strength: portraitPresetId === defaults?.portrait_preset_id ? (defaults?.portrait_strength ?? 1) : 1,
           scene_preset_id: scenePresetId || null,
-          scene_strength: 1.0,
+          scene_strength: scenePresetId === defaults?.scene_preset_id ? (defaults?.scene_strength ?? 1) : 1,
         },
       });
       onClose();

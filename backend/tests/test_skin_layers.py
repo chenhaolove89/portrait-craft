@@ -43,6 +43,19 @@ def test_neutral_gray_reduces_midtone_patch_without_smoothing_texture() -> None:
     assert abs(fine_after / fine_before - 1.0) < 0.07
 
 
+def test_neutral_gray_preserves_smooth_side_light_at_the_face_boundary() -> None:
+    yy, xx = np.mgrid[:260, :260].astype(np.float32) / 259.0
+    light = 0.26 + 0.36 * xx + 0.16 * yy
+    rgb = light[..., None] + np.array([0.10, 0.02, -0.032], dtype=np.float32)
+    mask = np.zeros(light.shape, dtype=np.uint8)
+    cv2.ellipse(mask, (126, 134), (92, 107), 12, 0, 360, 255, -1)
+    mask = cv2.GaussianBlur(mask, (0, 0), 3.0)
+
+    output = apply_neutral_gray(rgb, mask, strength=1.0)
+
+    np.testing.assert_allclose(output, rgb, atol=1e-4)
+
+
 def test_exposed_skin_matte_keeps_clothing_hair_and_low_confidence_unselected() -> None:
     labels = np.zeros((32, 40), dtype=np.uint8)
     labels[:, 8:16] = 2

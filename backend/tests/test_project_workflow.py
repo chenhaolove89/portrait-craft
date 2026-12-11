@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from portrait_craft.api.app import create_app
+from portrait_craft.compute.local_provider import LocalComputeProvider
+from portrait_craft.retouch.pose import StaticBodyAnalyzer
 from portrait_craft.runtime import create_container
 
 
@@ -30,6 +32,7 @@ def _setup(tmp_path: Path) -> tuple[TestClient, Path, Path, dict[str, str]]:
         write_roots=[exports],
         asset_dir=tmp_path / "luts",
         project_dir=tmp_path / "project-store",
+        local_compute=LocalComputeProvider(body_analyzer=StaticBodyAnalyzer()),
     )
     app = create_app(container, review_admin_token=token, require_admin_token=True)
     return TestClient(app), workspace, exports, {"X-Review-Admin-Token": token}
@@ -302,3 +305,89 @@ def test_mobile_sync_creates_idempotent_project_ingests_edits_and_blocks_escape(
         assert photo_v2["preset_stack"]["scene"]["presetId"] == "builtin:scene:wedding_xiuhe_crimson"
         assert photo_v2["recipe"]["strength_overrides"]["lipstick_shade"] == "crimson"
         assert photo_v2["recipe"]["adjustments"]["color"]["hsl"]["red"]["hue"] == -6
+
+
+def test_project_collage_covers_up_to_three_slots(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    shoot = workspace / "collage_shoot"
+    shoot.mkdir()
+    p1 = shoot / "01.jpg"
+    p2 = shoot / "02.jpg"
+    p3 = shoot / "03.jpg"
+    p4 = shoot / "04.jpg"
+    p1.write_bytes(_make_jpeg_bytes((220, 170, 150)))
+    p2.write_bytes(_make_jpeg_bytes((140, 175, 220)))
+    p3.write_bytes(_make_jpeg_bytes((170, 210, 155)))
+    p4.write_bytes(_make_jpeg_bytes((200, 150, 190)))
+
+    with client:
+        # 1 photo -> 1 cover slot
+        created = client.post(
+            "/projects",
+            headers=headers,
+            json={"project_name": "三图拼贴封面测试"},
+        )
+        assert created.status_code == 201
+        pid = created.json()["project_id"]
+        assert created.json()["cover_urls"] == []
+
+        imp1 = client.post(
+            f"/projects/{pid}/import",
+            headers=headers,
+            json={"paths": [str(p1)]},
+        )
+        assert imp1.status_code == 200
+        assert len(imp1.json()["project"]["cover_urls"]) == 1
+        assert client.get(f"/projects/{pid}/cover?slot=0", headers=headers).status_code == 200
+        assert client.get(f"/projects/{pid}/cover?slot=1", headers=headers).status_code == 404
+
+        # Add remaining photos -> expands automatically to 3-slot collage
+        imp2 = client.post(
+            f"/projects/{pid}/import",
+            headers=headers,
+            json={"paths": [str(p2), str(p3), str(p4)]},
+        )
+        assert imp2.status_code == 200
+        proj = imp2.json()["project"]
+        assert proj["has_cover_thumb"] is True
+        assert proj["cover_url"] == f"/projects/{pid}/cover"
+        assert proj["cover_urls"] == [
+            f"/projects/{pid}/cover?slot=0",
+            f"/projects/{pid}/cover?slot=1",
+            f"/projects/{pid}/cover?slot=2",
+        ]
+        for slot in (0, 1, 2):
+            resp = client.get(f"/projects/{pid}/cover?slot={slot}", headers=headers)
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "image/jpeg"
+            assert len(resp.content) > 150
+        assert client.get(f"/projects/{pid}/cover?slot=3", headers=headers).status_code == 422
+
+
+def test_project_retains_cached_cover_when_replacement_cannot_render(tmp_path: Path) -> None:
+    client, workspace, _exports, headers = _setup(tmp_path)
+    shoot = workspace / "shoot"
+    shoot.mkdir()
+    original = shoot / "portrait.jpg"
+    original.write_bytes(_make_jpeg_bytes((220, 170, 150)))
+    broken = workspace / "broken.jpg"
+    broken.write_bytes(b"Invalid image data")
+
+    with client:
+        created = client.post(
+            "/projects", headers=headers, json={"project_name": "封面缓存", "input_dir": str(shoot)},
+        )
+        assert created.status_code == 201
+        url = created.json()["cover_url"]
+        before = client.get(url, headers=headers)
+        assert before.status_code == 200
+        original.rename(workspace / "moved.jpg")
+        response = client.patch(
+            f"/projects/{created.json()['project_id']}",
+            headers=headers,
+            json={"cover_image_path": str(broken)},
+        )
+        assert response.status_code == 200
+        after = client.get(url, headers=headers)
+        assert after.status_code == 200
+        assert after.content == before.content

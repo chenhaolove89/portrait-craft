@@ -27,6 +27,7 @@ from portrait_craft.compute.base import (
     ComputeRegistry,
     HybridComputeProvider,
 )
+from portrait_craft.compute.beautygrpo_preview import BeautyGRPOComparison, compare_beautygrpo
 from portrait_craft.compute.local_provider import (
     LocalComputeProvider,
     _clothing_dewrinkle_requested,
@@ -121,6 +122,7 @@ from portrait_craft.retouch.adjustments import (
     solve_white_balance_for_patch,
 )
 from portrait_craft.retouch.autopilot import AutoPilotResult, compute_autopilot
+from portrait_craft.retouch.beautygrpo import BeautyGuide
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import ColorMatchTransform, PreparedColorMatch
 from portrait_craft.retouch.engine import MaskPreview
@@ -225,6 +227,22 @@ class RetouchPipeline:
         with TemporaryDirectory(prefix="portrait-craft-raw-") as directory:
             working_path, _ = await self._stage_raw_decode(source_path, Path(directory))
             return await asyncio.to_thread(read_working_srgb, working_path)
+
+    async def render_personal_beautygrpo(
+        self, input_path: str, preset: PresetConfig, guide: BeautyGuide,
+    ) -> BeautyGRPOComparison:
+        source = self.path_guard.validate_readable_path(input_path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"不支持的照片格式 {source.suffix}")
+        working = await self._load_source_working_srgb(source)
+        research = LocalComputeProvider(
+            self.local_compute.model_hooks,
+            model_manager=self.local_compute.model_manager,
+            beautygrpo_guide=guide,
+        )
+        return await asyncio.to_thread(
+            compare_beautygrpo, research, working, preset, frozenset({0}), single_face_only=True,
+        )
 
     def clear_preview_cache(self) -> None:
         with self._preview_cache_lock:
