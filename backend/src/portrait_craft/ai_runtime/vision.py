@@ -16,7 +16,7 @@ from portrait_craft.ai_runtime.heavy_perception import (
     DetectedFaceBox,
     HumanParsingMaps,
     SceneParsingMaps,
-    detect_faces_scrfd,
+    detect_faces,
     predict_face_demographics,
     predict_human_parsing,
     predict_scene_parsing,
@@ -456,12 +456,14 @@ class HeavyAIVisionSuite:
 
         sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
-        cached = self.manager.map_cache.get(sha, "matte", primary_id, f"{image.shape[0]}x{image.shape[1]}")
+        h, w = image.shape[:2]
+        # Older previews could cache edited pixels under the original image hash.
+        variant = f"source-v2_{h}x{w}"
+        cached = self.manager.map_cache.get(sha, "matte", primary_id, variant)
         if cached is not None and "matte" in cached:
             return cached["matte"].astype(np.float32), primary_id
 
         snap = self.manager.snapshot
-        h, w = image.shape[:2]
 
         def _run_matte(loaded: LoadedSession, tile_size: int) -> FloatMap:
             spec = self.manager.catalog.get(loaded.model_id)
@@ -505,7 +507,7 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         matte = res.value
-        self.manager.map_cache.put(sha, "matte", res.model_id, {"matte": matte}, f"{h}x{w}")
+        self.manager.map_cache.put(sha, "matte", res.model_id, {"matte": matte}, variant)
         return matte, res.model_id
 
     def predict_depth(
@@ -521,7 +523,8 @@ class HeavyAIVisionSuite:
         sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
         h, w = image.shape[:2]
-        cached = self.manager.map_cache.get(sha, "depth", primary_id, f"{h}x{w}")
+        variant = f"source-v2_{h}x{w}"
+        cached = self.manager.map_cache.get(sha, "depth", primary_id, variant)
         if cached is not None and "depth" in cached:
             return cached["depth"].astype(np.float32), primary_id
 
@@ -553,7 +556,7 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         depth_map = res.value
-        self.manager.map_cache.put(sha, "depth", res.model_id, {"depth": depth_map}, f"{h}x{w}")
+        self.manager.map_cache.put(sha, "depth", res.model_id, {"depth": depth_map}, variant)
         return depth_map, res.model_id
 
     @staticmethod
@@ -716,7 +719,8 @@ class HeavyAIVisionSuite:
         sha = source_sha256 or compute_array_sha256(image)
         primary_id = candidates[0][0].id
         h, w = image.shape[:2]
-        cached = self.manager.map_cache.get(sha, "relight", primary_id, f"{h}x{w}")
+        variant = f"source-v2_{h}x{w}"
+        cached = self.manager.map_cache.get(sha, "relight", primary_id, variant)
         if cached is not None and "normals" in cached:
             return cached["normals"].astype(np.float32), primary_id
 
@@ -812,7 +816,7 @@ class HeavyAIVisionSuite:
             return None
         normals = res.value
         self.manager.map_cache.put(
-            sha, "relight", res.model_id, {"normals": normals.astype(np.float16)}, f"{h}x{w}",
+            sha, "relight", res.model_id, {"normals": normals.astype(np.float16)}, variant,
         )
         return normals, res.model_id
 
@@ -847,13 +851,15 @@ class HeavyAIVisionSuite:
                 + [c for c in others if c[0].id != override_id]
             )
 
-        sha = source_sha256 or compute_array_sha256(image_float_rgb)
+        # A parent-image hash can identify several equal-sized crops or edits.
+        # Always include the model's actual float pixels and keep cold and warm outputs lossless.
+        input_sha = compute_array_sha256(image_float_rgb)
+        sha = source_sha256 or input_sha
         primary_id = candidates[0][0].id
-        h, w = image_float_rgb.shape[:2]
-        cached = self.manager.map_cache.get(sha, "restore", primary_id, f"{mode}_{h}x{w}")
-        if cached is not None and "restored_u8" in cached:
-            restored = cached["restored_u8"].astype(np.float32) / 255.0
-            return restored, primary_id, self.manager.snapshot.active_profile.tile_size
+        variant = f"float32_v2_{mode}_{input_sha}"
+        cached = self.manager.map_cache.get(sha, "restore", primary_id, variant)
+        if cached is not None and "restored_rgb" in cached:
+            return cached["restored_rgb"], primary_id, self.manager.snapshot.active_profile.tile_size
 
         snap = self.manager.snapshot
 
@@ -864,11 +870,18 @@ class HeavyAIVisionSuite:
             dtype = _input_numpy_dtype(input_meta)
             align = int(spec.preprocess.get("align_multiple", 16))
             avail_mb = self.manager.pool.available_vram_mb + loaded.est_vram_mb
+            # The fused SCUNet graph can exhaust an 8 GiB DirectML adapter on a 512px tile.
+            # Keep its input at native scale and cover larger photos with overlapping tiles.
+            small_dml_tiles = (
+                loaded.model_id == "scunet-psnr-denoise"
+                and loaded.provider == "DmlExecutionProvider"
+                and snap.gpu.vram_total_mb <= 8192
+            )
             tile_sz, overlap = select_adaptive_tile_size(
                 avail_mb,
                 requested_tile,
                 min_tile=max(256, align * 4),
-                max_tile=1024,
+                max_tile=256 if small_dml_tiles else 1024,
             )
             shape = getattr(input_meta, "shape", None)
             fixed_hw = (
@@ -921,9 +934,8 @@ class HeavyAIVisionSuite:
         if res is None:
             return None
         restored_f32 = res.value
-        restored_u8 = np.rint(np.clip(restored_f32, 0.0, 1.0) * 255.0).astype(np.uint8)
         self.manager.map_cache.put(
-            sha, "restore", res.model_id, {"restored_u8": restored_u8}, f"{mode}_{h}x{w}",
+            sha, "restore", res.model_id, {"restored_rgb": restored_f32.copy()}, variant,
         )
         return restored_f32, res.model_id, res.tile_size
 
@@ -1032,10 +1044,10 @@ class HeavyAIVisionSuite:
         image: RGBImage,
         *,
         source_sha256: str | None = None,
-        score_thresh: float = 0.38,
+        score_thresh: float | None = None,
         nms_thresh: float = 0.40,
     ) -> list[DetectedFaceBox] | None:
-        return detect_faces_scrfd(
+        return detect_faces(
             self.manager,
             self._providers(),
             image,

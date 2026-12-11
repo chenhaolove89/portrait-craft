@@ -33,7 +33,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft import __version__
 from portrait_craft.ai_runtime.hardware import CapabilitySlot, HardwareTier, TierMode
-from portrait_craft.ai_runtime.manager import DownloadMirrorMode, ModelSecurityError
+from portrait_craft.ai_runtime.manager import (
+    DownloadMirrorMode,
+    ModelPreference,
+    ModelSecurityError,
+)
 from portrait_craft.api.collaboration import register_collaboration_routes
 from portrait_craft.api.personal_models import register_personal_model_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
@@ -226,6 +230,7 @@ class AccelerationConfigRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tier_override: TierMode | None = None
+    model_preference: ModelPreference | None = None
     slot_overrides: dict[CapabilitySlot, str | None] | None = None
     clear_slot_overrides: bool = False
     download_mirror: DownloadMirrorMode | None = None
@@ -256,6 +261,11 @@ class PrecomputeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     input_path: str = Field(min_length=1, max_length=4096)
+
+
+class PreviewSemanticMaskRequest(EditRecipe):
+    input_path: str = Field(min_length=1, max_length=4096)
+    semantic_mask_key: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 class AutoPilotRequest(BaseModel):
@@ -763,6 +773,7 @@ def create_app(
         try:
             deps.local_compute.model_manager.set_runtime_config(
                 tier_override=payload.tier_override,
+                model_preference=payload.model_preference,
                 slot_overrides=payload.slot_overrides,
                 clear_slot_overrides=payload.clear_slot_overrides,
                 download_mirror=payload.download_mirror,
@@ -835,6 +846,7 @@ def create_app(
             progress = deps.local_compute.model_manager.start_download_task(
                 payload.model_id,
                 force=payload.force,
+                on_installed=deps.pipeline.clear_preview_cache,
             )
             return progress.model_dump(mode="json")
         except ModelSecurityError as exc:
@@ -849,6 +861,7 @@ def create_app(
             tasks = deps.local_compute.model_manager.install_recommended_pack(
                 payload.tier if payload else None,
                 commercial_only=payload.commercial_only if payload else None,
+                on_installed=deps.pipeline.clear_preview_cache,
             )
             return {"tasks": [item.model_dump(mode="json") for item in tasks]}
         except ModelSecurityError as exc:
@@ -1503,8 +1516,28 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @api.post("/edit/semantic-mask")
+    async def edit_preview_semantic_mask(request: PreviewSemanticMaskRequest) -> dict[str, str | None]:
+        try:
+            preset = resolve_preset(
+                request.preset, request.strength_overrides,
+                adjustments=request.adjustments, face_edits=request.face_edits,
+            )
+            mask = await deps.pipeline.render_preview_semantic_mask(
+                request.input_path, preset, request.semantic_mask_key,
+            )
+            return {"semantic_mask": mask}
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @api.post("/edit/preview")
-    async def edit_preview(request: EditPreviewRequest) -> dict[str, Any]:
+    async def edit_preview(
+        request: EditPreviewRequest, include_semantic_mask: bool = True,
+    ) -> dict[str, Any]:
         try:
             preset = resolve_preset(
                 request.preset,
@@ -1533,6 +1566,7 @@ def create_app(
                 crop_rect=request.crop_rect,
                 full_resolution_roi=request.full_resolution_roi,
                 freq_sep_view=request.freq_sep_view,
+                include_semantic_mask=include_semantic_mask,
             )
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -1551,6 +1585,7 @@ def create_app(
             "exif": exif_summary.model_dump(mode="json"),
             "auto_lens_profile": lens_profile.model_dump(mode="json"),
             "semantic_mask": preview.semantic_mask,
+            "semantic_mask_key": preview.semantic_mask_key,
             "faces": preview.faces,
             "face_regions": [region.model_dump(mode="json") for region in preview.face_regions],
             "face_diagnostics": [item.model_dump(mode="json") for item in preview.face_diagnostics],

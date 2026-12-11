@@ -35,10 +35,10 @@ import {
   inspectPaths,
   inspectSessionIdentitiesForSync,
   listJobs,
-  precomputeEditMaps,
   previewEdits,
 } from "./services/client";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
+import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingState } from "./services/culling";
@@ -112,6 +112,7 @@ import type {
 } from "./types/api";
 
 interface RenderedPreview {
+  modelKey: string;
   path: string;
   key: string;
   manualKey: string;
@@ -246,7 +247,6 @@ export function App({
   const inspectionVersion = useRef(0);
   const activeInspection = useRef<number | null>(null);
   const copiedRecipeRef = useRef<WorkbenchRecipe | null>(null);
-  const precomputedPathsRef = useRef<Set<string>>(new Set());
   const persistenceErrorShown = useRef(false);
   const persistenceTrimShown = useRef(false);
   const previewSource = previewPath;
@@ -885,17 +885,29 @@ export function App({
     const hasRenderableMask = isCompositeOrSemantic || activeLocalLayer.strokes.length > 0;
     return hasRenderableMask ? activeLocalLayer.id : undefined;
   }, [activeLocalLayer, localEditorState.showMask, localEditorState.toolActive]);
-  const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, maskTarget, localMaskTargetId]),
-    [localMaskTargetId, maskTarget, previewSource, renderKey]);
+  const modelKey = useMemo(() => JSON.stringify([
+    acceleration?.runtime_config.model_preference ?? "quality",
+    acceleration?.runtime_config.commercial_only ?? true,
+    acceleration?.hardware.effective_tier,
+    Object.values(acceleration?.slots ?? {}).map((slot) => slot.active_model_id),
+  ]), [acceleration]);
+  const requestKey = useMemo(() => JSON.stringify([previewSource, renderKey, modelKey, maskTarget, localMaskTargetId]),
+    [localMaskTargetId, maskTarget, modelKey, previewSource, renderKey]);
   const rendered = renderedPreview.current;
   const activePreview = rendered?.path === previewSource ? editPreview : null;
-  const activeFitPreview = rendered?.path === previewSource ? fitPreview : null;
+  const { preview: activeFitPreview, requestSemanticMask } = usePreviewSemanticMask(
+    rendered?.path === previewSource ? fitPreview : null,
+    renderedRecipeState?.path === previewSource ? renderedRecipeState : null,
+    mode === "edit" && !cropMode && !previewBusy &&
+      rendered?.modelKey === modelKey && agentPreview?.baseRecipe !== recipe,
+  );
   const maskPending = isPreviewMaskPending(maskTarget, activePreview, activeFitPreview);
   const localMaskPending = Boolean(
     localMaskTargetId &&
     (activeFitPreview?.local_mask_layer_id !== localMaskTargetId || !activeFitPreview?.local_mask),
   );
-  const previewCurrent = !!activePreview && rendered?.key === renderKey && !maskPending && !localMaskPending;
+  const previewCurrent = !!activePreview && rendered?.key === renderKey && rendered.modelKey === modelKey
+    && !maskPending && !localMaskPending;
   const brushPending = !!activePreview && (rendered?.manualKey !== manualKey || maskPending || localMaskPending);
   const stagedPreview = agentPreview?.baseRecipe === recipe ? agentPreview : null;
   const previewReady = previewCurrent && !previewBusy && !stagedPreview;
@@ -918,11 +930,12 @@ export function App({
         localMaskLayerId: localMaskTargetId,
         untrimmedFraming: cropMode,
         freqSepView: activeFreqSepView,
+        includeSemanticMask: false,
         signal: controller.signal,
       });
       if (requestId === previewVersion.current) {
         renderedPreview.current = {
-          path: previewSource, key: renderKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
+          path: previewSource, key: renderKey, modelKey, manualKey, framing: effectivePreviewRecipe.adjustments.framing,
         };
         setRenderedRecipeState({ path: previewSource, recipe: effectivePreviewRecipe });
         setFitPreview(preview);
@@ -943,7 +956,7 @@ export function App({
       if (previewAbortRef.current === controller) previewAbortRef.current = null;
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, previewSource, renderKey, requestKey]);
+  }, [activeFreqSepView, cropMode, effectivePreviewRecipe, localMaskTargetId, manualKey, maskTarget, modelKey, previewSource, renderKey, requestKey]);
 
   const handleRequestRoi = useCallback((cropRect: PreviewCropRect) => {
     if (cropMode || mode !== "edit" || !previewSource || !health || healthError || stagedPreview) return;
@@ -1003,22 +1016,6 @@ export function App({
     hasStagedPreview: Boolean(stagedPreview),
   });
 
-  useEffect(() => {
-    if (mode !== "edit" || !health || healthError || !previewSource || !previewCurrent || previewBusy) return;
-    if (precomputedPathsRef.current.has(previewSource)) return;
-    const targetPath = previewSource;
-    const timer = window.setTimeout(() => {
-      if (precomputedPathsRef.current.size >= 64) {
-        precomputedPathsRef.current.clear();
-      }
-      precomputedPathsRef.current.add(targetPath);
-      void precomputeEditMaps(targetPath).catch(() => {
-        precomputedPathsRef.current.delete(targetPath);
-      });
-    }, 300);
-    return () => window.clearTimeout(timer);
-  }, [health, healthError, mode, previewBusy, previewCurrent, previewSource]);
-
   const presetThumbs = usePresetV2Thumbnails({
     mode, previewSource, health, healthError, previewCurrent, previewBusy,
     presetsV2: presetV2.presetsV2, activeTab: presetV2.activeTab,
@@ -1040,7 +1037,7 @@ export function App({
         throw new Error("This AI preview was superseded by a newer workspace change.");
       }
       renderedPreview.current = {
-        path: proposal.sourcePath, key: recipeRenderKey(proposal.recipe),
+        path: proposal.sourcePath, key: recipeRenderKey(proposal.recipe), modelKey,
         manualKey: manualRenderKey(proposal.recipe), framing: proposal.recipe.adjustments.framing,
       };
       setEditPreview(preview);
@@ -1057,7 +1054,7 @@ export function App({
     } finally {
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [previewSource, recipe]);
+  }, [modelKey, previewSource, recipe]);
 
   const handleRunAutoPilot = useCallback(async () => {
     if (!previewSource || autoPilotBusy) return;
@@ -1454,6 +1451,7 @@ export function App({
               onHoldingBefore={setHoldingBefore}
               panKeyActive={panKeyActive}
               onRequestRoi={handleRequestRoi}
+              onRequestSemanticMask={requestSemanticMask}
               onDropFiles={(paths, rawFiles) => {
                 if (paths.length) {
                   void handleInspectPaths(paths);
@@ -1640,6 +1638,7 @@ export function App({
           <div className="inspector-page edit-inspector" hidden={mode !== "edit"}>
             <EditWorkbench
               recipe={recipe}
+              onRequestSemanticMask={requestSemanticMask}
               presetDefaults={activePresetDefaults}
               presets={presets}
               presetThumbnails={presetThumbs.classicThumbs}

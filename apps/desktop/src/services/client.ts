@@ -65,6 +65,7 @@ import type {
   DownloadProgress,
   HardwareTier,
   ModelsListResponse,
+  ModelPreference,
   PersonalBeautyGRPOComparison,
   PersonalBeautyGRPOStatus,
   PrecomputeResponse,
@@ -342,6 +343,7 @@ export interface PreviewEditsOptions {
   fullResolutionRoi?: boolean;
   untrimmedFraming?: boolean;
   freqSepView?: FreqSepSoloView;
+  includeSemanticMask?: boolean;
   signal?: AbortSignal;
 }
 
@@ -352,7 +354,10 @@ export function previewEdits(
 ): Promise<EditPreview> {
   const opts: PreviewEditsOptions =
     typeof options === "string" ? { portraitMask: options } : (options ?? {});
-  return requestJson<EditPreview>("/edit/preview", {
+  const endpoint = opts.includeSemanticMask === false
+    ? "/edit/preview?include_semantic_mask=false"
+    : "/edit/preview";
+  return requestJson<EditPreview>(endpoint, {
     method: "POST",
     signal: opts.signal,
     body: JSON.stringify({
@@ -365,6 +370,19 @@ export function previewEdits(
       untrimmed_framing: opts.untrimmedFraming ?? false,
       freq_sep_view: opts.freqSepView ?? "composite",
     }),
+  });
+}
+
+export function fetchPreviewSemanticMask(
+  inputPath: string,
+  recipe: WorkbenchRecipe,
+  maskKey: string,
+  signal?: AbortSignal,
+): Promise<{ semantic_mask: string | null }> {
+  return requestJson("/edit/semantic-mask", {
+    method: "POST",
+    signal,
+    body: JSON.stringify({ ...recipe, input_path: inputPath, semantic_mask_key: maskKey }),
   });
 }
 
@@ -834,6 +852,7 @@ export function checkAppUpdate(force = false): Promise<UpdateCheckResult> {
 
 export function updateAccelerationConfig(payload: {
   tier_override?: TierMode;
+  model_preference?: ModelPreference;
   slot_overrides?: Partial<Record<CapabilitySlot, string | null>>;
   clear_slot_overrides?: boolean;
   download_mirror?: DownloadMirrorMode;

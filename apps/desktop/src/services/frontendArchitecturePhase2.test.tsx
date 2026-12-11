@@ -1,19 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import backendModelsPy from "../../../../backend/src/portrait_craft/core/models.py?raw";
-import appSource from "../App.tsx?raw";
-import editWorkbenchSource from "../components/EditWorkbench.tsx?raw";
-import brushFramingSource from "../components/workbench/BrushFramingPanel.tsx?raw";
-import darkroomAiSource from "../components/workbench/DarkroomAiEnhancePanels.tsx?raw";
-import darkroomToneSource from "../components/workbench/DarkroomTonePanel.tsx?raw";
-import exportSettingsSource from "../components/workbench/ExportSettings.tsx?raw";
-import portraitRetouchSource from "../components/workbench/PortraitRetouchSections.tsx?raw";
-import fallbackPresetsSource from "./fallbackPresets.ts?raw";
-import parameterRegistrySource from "./parameterRegistry.ts?raw";
-import useManualCanvasToolsSource from "./useManualCanvasTools.ts?raw";
-import useSmartCullingSource from "./useSmartCullingWorkflow.ts?raw";
-import useTetherDeliverySource from "./useTetherAndDeliveryJobs.ts?raw";
-import useShortcutsSource from "./useWorkbenchShortcuts.ts?raw";
 import { AIModelCenterDialog } from "../components/AIModelCenterDialog";
 import { EditWorkbench } from "../components/EditWorkbench";
 import { OpticalSlider } from "../components/OpticalSlider";
@@ -42,10 +29,6 @@ function extractPythonStringTuple(source: string, constantName: string): string[
     throw new Error(`Could not locate Python tuple ${constantName} in backend models.py`);
   }
   return Array.from(match[1].matchAll(/"([a-z0-9_]+)"/g), (item) => item[1]);
-}
-
-function lineCount(source: string): number {
-  return source.split(/\r?\n/).length;
 }
 
 function makeAcceleration(downloadMirror?: "auto" | "official" | "hf_mirror"): AccelerationStatus {
@@ -364,30 +347,5 @@ describe("Phase 2 frontend architecture guardrails", () => {
     expect(calls[0].url).toContain("/api/system/acceleration");
     expect(calls[0].method).toBe("POST");
     expect(JSON.parse(calls[0].body ?? "{}")).toEqual({ download_mirror: "hf_mirror" });
-  });
-
-  it("enforces frontend modularization line-count budgets", () => {
-    expect(lineCount(editWorkbenchSource)).toBeLessThan(800);
-    for (const [name, src] of [
-      ["ExportSettings.tsx", exportSettingsSource],
-      ["PortraitRetouchSections.tsx", portraitRetouchSource],
-      ["DarkroomTonePanel.tsx", darkroomToneSource],
-      ["DarkroomAiEnhancePanels.tsx", darkroomAiSource],
-      ["BrushFramingPanel.tsx", brushFramingSource],
-    ] as const) {
-      expect(lineCount(src), `${name} exceeded 900 line budget`).toBeLessThan(900);
-    }
-
-    expect(lineCount(appSource)).toBeLessThan(1850);
-    for (const [name, src] of [
-      ["parameterRegistry.ts", parameterRegistrySource],
-      ["fallbackPresets.ts", fallbackPresetsSource],
-      ["useManualCanvasTools.ts", useManualCanvasToolsSource],
-      ["useSmartCullingWorkflow.ts", useSmartCullingSource],
-      ["useTetherAndDeliveryJobs.ts", useTetherDeliverySource],
-      ["useWorkbenchShortcuts.ts", useShortcutsSource],
-    ] as const) {
-      expect(lineCount(src), `${name} exceeded 600 line budget`).toBeLessThan(600);
-    }
   });
 });

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DarkroomHistogram } from "../components/workbench/DarkroomHistogram";
 import { DarkroomTonePanel } from "../components/workbench/DarkroomTonePanel";
 import type { LensProfileMatch, PhotoExifSummary, RgbHistogram256 } from "../types/api";
-import { fetchAutoLensProfile } from "./client";
+import { fetchAutoLensProfile, fetchPreviewSemanticMask, previewEdits } from "./client";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { formatKelvinLabel, kelvinToRelativeTemp, relativeTempToKelvin } from "./kelvinScale";
 import { defaultColorGrading, fromPreset } from "./recipes";
@@ -21,6 +21,25 @@ function makeBaseRecipe() {
 }
 
 describe("Route E — 256-bin RGB/skin histogram, EXIF lens calibration & full-scope WebGL2 60fps", () => {
+  it("requests fit pixels separately from the semantic mask and keeps legacy requests inline", async () => {
+    const fetcher = vi.fn(async (_url: string, _init: RequestInit) =>
+      new Response(JSON.stringify({ semantic_mask: null }), { status: 200 }),
+    );
+    globalThis.fetch = fetcher as typeof fetch;
+    const recipe = makeBaseRecipe();
+    const source = "D:/photos/portrait.jpg";
+    await previewEdits(source, recipe, { includeSemanticMask: false });
+    await fetchPreviewSemanticMask(source, recipe, "a".repeat(64));
+    await previewEdits(source, recipe);
+    expect(new URL(fetcher.mock.calls[0][0]).searchParams.get("include_semantic_mask")).toBe("false");
+    expect(new URL(fetcher.mock.calls[1][0]).pathname).toBe("/edit/semantic-mask");
+    expect(JSON.parse(String(fetcher.mock.calls[1][1].body))).toMatchObject({
+      input_path: source,
+      semantic_mask_key: "a".repeat(64),
+    });
+    expect(new URL(fetcher.mock.calls[2][0]).search).toBe("");
+  });
+
   it("converts between normalized temperature and physical Kelvin scale accurately", () => {
     expect(relativeTempToKelvin(0)).toBe(5500);
     expect(formatKelvinLabel(0)).toBe("5500K");

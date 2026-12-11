@@ -37,6 +37,7 @@ from portrait_craft.retouch.dodge_burn import (
     merge_manual_offset_into_psd_gray,
 )
 from portrait_craft.retouch.engine import (
+    CachedFaceCrop,
     LocalRetouchEngine,
     MaskPreview,
     _boxes_overlap,
@@ -519,7 +520,7 @@ class LocalComputeProvider(ComputeProvider):
         roi_bounds: tuple[int, int, int, int] | None = None,
         source_view: Image.Image | None = None,
         background_luma_override: float | None = None,
-        face_crop_cache: dict[tuple[object, ...], RGBImage] | None = None,
+        face_crop_cache: dict[tuple[object, ...], CachedFaceCrop] | None = None,
         bodies: list[BodyPose] | None = None,
         body_skin_override: np.ndarray | None = None,
         body_result_override: BodyRetouchResult | None = None,

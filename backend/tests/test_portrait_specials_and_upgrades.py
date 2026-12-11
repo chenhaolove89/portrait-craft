@@ -362,6 +362,48 @@ async def test_preview_cache_reuses_decoded_analysis_and_invalidates_on_change(t
     assert calls == 2
 
 
+async def test_depth_and_subject_inference_use_unedited_pixels_in_preview_and_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.ai_runtime.cache import compute_array_sha256
+    from portrait_craft.core.edit_settings import EditSettings
+
+    image = np.full((120, 160, 3), (140, 120, 110), dtype=np.uint8)
+    source = tmp_path / "portrait.png"
+    Image.fromarray(image).save(source)
+    source_hash = compute_array_sha256(image)
+    calls: list[str] = []
+
+    class _Subject:
+        def matte(self, pixels: np.ndarray, *, source_sha256: str | None = None) -> np.ndarray:
+            np.testing.assert_array_equal(pixels, image)
+            assert source_sha256 is None or source_sha256 == source_hash
+            calls.append("matte")
+            return np.full(pixels.shape[:2], 0.5, dtype=np.float32)
+
+    def depth_map(pixels: np.ndarray, *, source_sha256: str | None = None) -> np.ndarray:
+        np.testing.assert_array_equal(pixels, image)
+        assert source_sha256 is None or source_sha256 == source_hash
+        calls.append("depth")
+        return np.full(pixels.shape[:2], 0.5, dtype=np.float32)
+
+    local = LocalComputeProvider(body_analyzer=StaticBodyAnalyzer())
+    local.subject_masker = _Subject()  # type: ignore[assignment]
+    monkeypatch.setattr(local, "depth_map", depth_map)
+    monkeypatch.setattr(
+        local, "color_grade_precision",
+        lambda view, _preset: WorkingImage(np.clip(view.rgb + 0.2, 0.0, 1.0)),
+    )
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path], local_compute=local)
+    preset = get_preset("natural_family").model_copy(
+        update={"adjustments": EditSettings(background_blur=0.4, background_blur_mode="depth_3d")},
+    )
+    preview = await container.pipeline.render_preview_details(str(source), preset, include_semantic_mask=False)
+    _before, exported = await container.pipeline.render_full_precision_pair(source, preset)
+    assert calls == ["matte", "depth", "matte", "depth"]
+    np.testing.assert_array_equal(np.asarray(preview.after), np.asarray(exported.to_image()))
+
+
 async def test_preview_cache_invalidates_semantic_mattes_when_geometry_changes(
     tmp_path: Path,
 ) -> None:

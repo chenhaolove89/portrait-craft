@@ -1,4 +1,4 @@
-"""v5.3 Heavy perception inference: Sapiens 28-class human parsing, SCRFD, ViT age-gender, ADE20K scene."""
+"""ONNX inference for human parsing, face detection, face attributes, and scene parsing."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from numpy.typing import NDArray
 
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.manager import ModelManager
+from portrait_craft.ai_runtime.manifest import ModelSpec
 from portrait_craft.ai_runtime.pool import LoadedSession
 from portrait_craft.retouch.face import RGBImage
 
@@ -334,7 +335,7 @@ def predict_human_parsing(
 
 
 # ---------------------------------------------------------------------------
-# 2. SCRFD Multi-Scale Pyramid Face + 5-Keypoint Detector
+# 2. Face and 5-keypoint detection
 # ---------------------------------------------------------------------------
 
 
@@ -426,16 +427,71 @@ def _decode_scrfd_single_view(
     return boxes, scores_out, kps_out
 
 
-def detect_faces_scrfd(
+def _decode_yunet(
+    loaded: LoadedSession,
+    image: RGBImage,
+    *,
+    max_side: int,
+    score_thresh: float,
+) -> tuple[list[tuple[float, float, float, float]], list[float], list[NDArray[np.float32] | None]]:
+    h, w = image.shape[:2]
+    scale = min(1.0, max_side / max(h, w))
+    resized_h, resized_w = max(1, round(h * scale)), max(1, round(w * scale))
+    padded_h, padded_w = (resized_h + 31) // 32 * 32, (resized_w + 31) // 32 * 32
+    canvas = image
+    if (resized_h, resized_w) != (h, w):
+        canvas = cv2.resize(canvas, (resized_w, resized_h), interpolation=cv2.INTER_AREA)
+    if (resized_h, resized_w) != (padded_h, padded_w):
+        canvas = cv2.copyMakeBorder(
+            canvas, 0, padded_h - resized_h, 0, padded_w - resized_w, cv2.BORDER_CONSTANT,
+        )
+    tensor = cv2.dnn.blobFromImage(canvas, swapRB=True)
+    strides = (8, 16, 32)
+    names = [f"{head}_{stride}" for head in ("cls", "obj", "bbox", "kps") for stride in strides]
+    input_name = loaded.session.get_inputs()[0].name
+    outputs = dict(zip(names, loaded.session.run(names, {input_name: tensor}), strict=True))
+
+    boxes: list[tuple[float, float, float, float]] = []
+    scores_out: list[float] = []
+    keypoints: list[NDArray[np.float32] | None] = []
+    inverse_scale = np.array([w / resized_w, h / resized_h], dtype=np.float32)
+    image_extent = np.array([w, h], dtype=np.float32)
+    # OpenCV FaceDetectorYN uses a stride-relative center, log-size, and five landmark offsets.
+    for stride in strides:
+        cls = outputs[f"cls_{stride}"].reshape(-1).clip(0, 1)
+        obj = outputs[f"obj_{stride}"].reshape(-1).clip(0, 1)
+        scores = np.sqrt(cls * obj)
+        selected = np.flatnonzero(scores >= score_thresh)
+        rows, cols = np.divmod(selected, padded_w // stride)
+        grid = np.column_stack((cols, rows)).astype(np.float32)
+        offsets = outputs[f"bbox_{stride}"].reshape(-1, 4)[selected]
+        center = (grid + offsets[:, :2]) * stride
+        half_size = np.exp(offsets[:, 2:].clip(-16, 16)) * (stride / 2)
+        top_left = ((center - half_size) * inverse_scale).clip(0, image_extent)
+        bottom_right = ((center + half_size) * inverse_scale).clip(0, image_extent)
+        landmarks = outputs[f"kps_{stride}"].reshape(-1, 5, 2)[selected]
+        landmarks = ((grid[:, None, :] + landmarks) * stride * inverse_scale).clip(0, image_extent)
+
+        valid = np.flatnonzero(np.all(bottom_right - top_left >= 6, axis=1))
+        for idx in valid:
+            x0, y0 = top_left[idx]
+            x1, y1 = bottom_right[idx]
+            boxes.append((float(x0), float(y0), float(x1), float(y1)))
+            scores_out.append(float(scores[selected[idx]]))
+            keypoints.append(landmarks[idx] if np.all(np.isfinite(landmarks[idx])) else None)
+    return boxes, scores_out, keypoints
+
+
+def detect_faces(
     manager: ModelManager,
     providers: tuple[str, ...],
     image: RGBImage,
     *,
     source_sha256: str | None = None,
-    score_thresh: float = 0.38,
+    score_thresh: float | None = None,
     nms_thresh: float = 0.40,
 ) -> list[DetectedFaceBox] | None:
-    """Detect faces + 5 keypoints with SCRFD multi-scale pyramid and optional large-image tiling."""
+    """Detect face candidates for MediaPipe landmark recovery."""
     candidates = manager.resolve_slot_candidates("face_detector")
     if not candidates or image.size == 0:
         return None
@@ -443,7 +499,8 @@ def detect_faces_scrfd(
     h, w = image.shape[:2]
     sha = source_sha256 or compute_array_sha256(image)
     primary_id = candidates[0][0].id
-    variant = f"{h}x{w}_s{int(round(score_thresh * 100))}"
+    preference = manager.config.model_preference
+    variant = f"recover_{h}x{w}_{preference}_s{score_thresh}_n{nms_thresh}"
     cached = manager.map_cache.get(sha, "face_detector", primary_id, variant)
     if cached is not None and "boxes" in cached and "scores" in cached:
         c_boxes = cached["boxes"]
@@ -463,11 +520,37 @@ def detect_faces_scrfd(
             )
         return results
 
-    snap = manager.snapshot
+    yunet = next((spec for spec, _ in candidates if spec.preprocess.get("pipeline_style") == "yunet"), None)
+    initial_size = manager.snapshot.active_profile.tile_size
+    efficiency_size = initial_size
+    if yunet is not None:
+        efficiency_size = int(yunet.preprocess.get("efficiency_input_size", yunet.input_size))
+        initial_size = efficiency_size if preference == "efficiency" else yunet.input_size
 
-    def _run_scrfd(loaded: LoadedSession, _tile: int) -> list[DetectedFaceBox]:
+    def _run_detector(loaded: LoadedSession, size: int) -> list[DetectedFaceBox]:
         spec = manager.catalog.get(loaded.model_id)
         assert spec is not None
+        threshold = (
+            score_thresh if score_thresh is not None else float(spec.preprocess.get("score_threshold", 0.38))
+        )
+        if spec.preprocess.get("pipeline_style") == "yunet":
+            boxes, scores, keypoints = _decode_yunet(loaded, image, max_side=size, score_thresh=threshold)
+            detections = _suppress_overlaps(loaded.model_id, boxes, scores, keypoints, threshold)
+            if efficiency_size < min(size, max(h, w)):
+                boxes, scores, keypoints = _decode_yunet(
+                    loaded, image, max_side=efficiency_size, score_thresh=threshold,
+                )
+                # Keep the second crop available when landmark recovery fails at the first scale.
+                detections.extend(_suppress_overlaps(loaded.model_id, boxes, scores, keypoints, threshold))
+            return detections
+        boxes, scores, keypoints = _run_scrfd(loaded, spec, threshold)
+        return _suppress_overlaps(loaded.model_id, boxes, scores, keypoints, threshold)
+
+    def _run_scrfd(
+        loaded: LoadedSession,
+        spec: ModelSpec,
+        threshold: float,
+    ) -> tuple[list[tuple[float, float, float, float]], list[float], list[NDArray[np.float32] | None]]:
         input_meta = loaded.session.get_inputs()[0]
         th, tw, is_static = _resolve_input_hw(
             input_meta,
@@ -482,7 +565,7 @@ def detect_faces_scrfd(
             image,
             target_hw=(th, tw),
             strides=strides,
-            score_thresh=score_thresh,
+            score_thresh=threshold,
         )
 
         # For fixed 640px flagship detectors (e.g. SCRFD-34G) on large group shots, run 2x2 tiles.
@@ -502,29 +585,38 @@ def detect_faces_scrfd(
                         sub,
                         target_hw=(th, tw),
                         strides=strides,
-                        score_thresh=score_thresh,
+                        score_thresh=threshold,
                         offset_xy=(left, top),
                     )
                     all_boxes.extend(tb)
                     all_scores.extend(ts)
                     all_kps.extend(tk)
 
-        if not all_boxes:
+        return all_boxes, all_scores, all_kps
+
+    def _suppress_overlaps(
+        model_id: str,
+        boxes: list[tuple[float, float, float, float]],
+        scores: list[float],
+        keypoints: list[NDArray[np.float32] | None],
+        threshold: float,
+    ) -> list[DetectedFaceBox]:
+        if not boxes:
             return []
 
         xywh = [
             [int(round(b[0])), int(round(b[1])), max(1, int(round(b[2] - b[0]))), max(1, int(round(b[3] - b[1])))]
-            for b in all_boxes
+            for b in boxes
         ]
-        kept = cv2.dnn.NMSBoxes(xywh, all_scores, score_thresh, nms_thresh)
+        kept = cv2.dnn.NMSBoxes(xywh, scores, threshold, nms_thresh)
         if len(kept) == 0:
             return []
 
         kept_indices = [int(i) for i in np.asarray(kept).reshape(-1)]
-        kept_indices.sort(key=lambda idx: all_scores[idx], reverse=True)
+        kept_indices.sort(key=lambda idx: scores[idx], reverse=True)
         out: list[DetectedFaceBox] = []
         for idx in kept_indices:
-            bx1, by1, bx2, by2 = all_boxes[idx]
+            bx1, by1, bx2, by2 = boxes[idx]
             x0 = max(0, min(w - 1, int(round(bx1))))
             y0 = max(0, min(h - 1, int(round(by1))))
             x1 = max(x0 + 1, min(w, int(round(bx2))))
@@ -532,22 +624,24 @@ def detect_faces_scrfd(
             out.append(
                 DetectedFaceBox(
                     bounds=(x0, y0, x1, y1),
-                    score=float(all_scores[idx]),
-                    keypoints_5=all_kps[idx],
-                    model_id=loaded.model_id,
+                    score=float(scores[idx]),
+                    keypoints_5=keypoints[idx],
+                    model_id=model_id,
                 )
             )
         return out
 
     res = manager.pool.run_with_oom_guard(
         candidates,
-        _run_scrfd,
+        _run_detector,
         providers=providers,
-        initial_tile_size=snap.active_profile.tile_size,
+        initial_tile_size=initial_size,
     )
     if res is None:
         return None
     detected = res.value
+    if res.tile_size < initial_size:
+        return detected
     boxes_arr = (
         np.array([item.bounds for item in detected], dtype=np.int32)
         if detected

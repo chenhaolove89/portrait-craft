@@ -38,7 +38,7 @@ from portrait_craft.ai_runtime.vision import (
 from portrait_craft.api.app import create_app
 from portrait_craft.core.edit_settings import EditSettings, RepairStroke
 from portrait_craft.retouch.adjustments import _blur_background_depth_3d, apply_adjustments
-from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
+from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.skin_sculpt import build_accessory_guards
 from portrait_craft.retouch.subject import MediaPipeSubjectMasker
@@ -397,6 +397,8 @@ def test_model_pool_lru_180s_idle_and_oom_downgrade_chain(tmp_path: Path) -> Non
     assert stats.oom_events >= 1
     assert "OOM on" in (stats.last_fallback_reason or "")
     assert is_oom_error(RuntimeError("DML device removed 0x887A0005"))
+    assert is_oom_error(RuntimeError("DmlGraphFusionHelper: 8007000E"))
+    assert is_oom_error(UnicodeDecodeError("utf-8", b"8007000E \xff", 9, 10, "invalid byte"))
 
     # If every candidate exhausts OOM, return None cleanly (caller falls back to v3)
     res_none = oom_pool.run_with_oom_guard(
@@ -623,6 +625,54 @@ def _build_manager_with_fake_onnx(tmp_path: Path, install_ids: list[str]) -> tup
     return mgr, pool
 
 
+def test_auto_inpaint_keeps_small_separate_repairs_at_native_resolution() -> None:
+    image = np.full((300, 240, 3), (145, 110, 97), dtype=np.uint8)
+    small = np.zeros(image.shape[:2], dtype=np.uint8)
+    small[80:89, 50:59] = 255
+    small[180:195, 160:175] = 255
+    result_ai = np.full_like(image, 120)
+    modes: list[str] = []
+
+    def inpaint_roi(_image, _mask, *, engine_mode):
+        modes.append(engine_mode)
+        return result_ai, "lama-inpaint-large"
+
+    inpainter = OptionalOnnxLamaInpainter(vision_suite=SimpleNamespace(inpaint_roi=inpaint_roi))
+    expected = texture_preserving_inpaint(image, small, 3)
+    np.testing.assert_array_equal(inpainter.inpaint(image, small, 3), expected)
+    np.testing.assert_array_equal(inpainter.inpaint(image, small, 3, engine_mode="cv"), expected)
+    assert modes == []
+    assert inpainter.inpaint(image, small, 3, engine_mode="ai") is result_ai
+
+    large = small.copy()
+    large[80:110, 50:82] = 255
+    assert inpainter.inpaint(image, large, 3) is result_ai
+    assert modes == ["ai", "auto"]
+
+
+def test_lama_reuses_confirmed_cpu_fallback_after_session_eviction(tmp_path: Path) -> None:
+    spec = load_builtin_manifest().get("lama-inpaint-large")
+    assert spec is not None
+    model_path = tmp_path / "lama.onnx"
+    model_path.write_bytes(b"fake")
+    attempts: list[str] = []
+    providers = ("DmlExecutionProvider", "CPUExecutionProvider")
+    pool = ModelPool(vram_budget_mb=5500, session_factory=_FakeOnnxSession)
+
+    def run(loaded, _tile):
+        attempts.append(loaded.provider)
+        if loaded.provider == "DmlExecutionProvider":
+            raise UnicodeDecodeError("utf-8", b"\xb2", 0, 1, "invalid start byte")
+        return "output"
+
+    first = pool.run_with_oom_guard([(spec, model_path)], run, providers=providers)
+    assert first is not None and first.provider == "CPUExecutionProvider"
+    pool.unload_all()
+    second = pool.run_with_oom_guard([(spec, model_path)], run, providers=providers)
+    assert second is not None and second.value == first.value
+    assert attempts == ["DmlExecutionProvider", "CPUExecutionProvider", "CPUExecutionProvider"]
+
+
 def test_four_heavy_ai_slots_inference_and_fallback(tmp_path: Path) -> None:
     mgr, pool = _build_manager_with_fake_onnx(
         tmp_path,
@@ -769,6 +819,7 @@ def test_api_acceleration_and_model_center_endpoints(tmp_path: Path, monkeypatch
         assert r_acc.status_code == 200
         data = r_acc.json()
         assert data["hardware"]["effective_tier"] in {"lite", "standard", "pro", "ultra"}
+        assert data["runtime_config"]["model_preference"] == "quality"
         assert {
             "matte",
             "face_parsing",
@@ -780,9 +831,13 @@ def test_api_acceleration_and_model_center_endpoints(tmp_path: Path, monkeypatch
         }.issubset(set(data["slots"]))
 
         # Switch tier override to lite and verify persistence across POST
-        r_set = client.post("/api/system/acceleration", json={"tier_override": "lite"})
+        r_set = client.post(
+            "/api/system/acceleration", json={"tier_override": "lite", "model_preference": "efficiency"},
+        )
         assert r_set.status_code == 200
         assert r_set.json()["hardware"]["effective_tier"] == "lite"
+        assert r_set.json()["runtime_config"]["model_preference"] == "efficiency"
+        assert r_set.json()["slots"]["face_detector"]["target_model_id"] == "yunet-face-detector"
 
         r_models = client.get("/api/models")
         assert r_models.status_code == 200

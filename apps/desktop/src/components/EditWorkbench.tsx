@@ -150,6 +150,7 @@ export interface EditWorkbenchProps {
   clothingMaskAvailable: boolean;
   showClothingMask: boolean;
   onShowClothingMask: (visible: boolean) => void;
+  onRequestSemanticMask?: () => void;
   syncAvailableCount: number;
   onOpenSync: () => void;
   onGoDelivery: () => void;
@@ -228,6 +229,7 @@ export function EditWorkbench({
   clothingMaskAvailable,
   showClothingMask,
   onShowClothingMask,
+  onRequestSemanticMask,
   syncAvailableCount,
   onOpenSync,
   onGoDelivery,
@@ -274,6 +276,12 @@ export function EditWorkbench({
   const [scope, setScope] = useState<DarkroomColorScope>("color");
   const [hue, setHue] = useState<Hue>("blue");
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (activeCategory === "color" && scope !== "color" && colorSubTab !== "lutMatch") {
+      onRequestSemanticMask?.();
+    }
+  }, [activeCategory, colorSubTab, onRequestSemanticMask, scope]);
 
   const selectCategory = (next: InspectorCategoryKey) => {
     setActiveCategory(next);

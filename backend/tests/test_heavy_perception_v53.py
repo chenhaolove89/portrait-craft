@@ -61,6 +61,9 @@ class _HeavyPerceptionFakeSession:
         if "sapiens_seg" in name:
             self.kind = "sapiens_seg"
             self._inputs = [_FakeIO("pixel_values", [1, 3, 256, 192], "tensor(float16)")]
+        elif "yunet" in name:
+            self.kind = "yunet"
+            self._inputs = [_FakeIO("input", [1, 3, "height", "width"])]
         elif "scrfd_10g" in name:
             self.kind = "scrfd_dynamic"
             self._inputs = [_FakeIO("input.1", [1, 3, "?", "?"], "tensor(float)")]
@@ -85,9 +88,31 @@ class _HeavyPerceptionFakeSession:
     def get_providers(self) -> list[str]:
         return self.providers
 
-    def run(self, _output_names: None, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+    def run(self, output_names: list[str] | None, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
         tensor = next(iter(feeds.values()))
         _, _, h, w = tensor.shape
+
+        if self.kind == "yunet":
+            assert output_names is not None
+            assert h % 32 == w % 32 == 0
+            assert tuple(tensor[0, :, 0, 0]) == (20, 90, 150)
+            outputs = []
+            for name in output_names:
+                field, raw_stride = name.split("_")
+                stride = int(raw_stride)
+                cols = w // stride
+                channels = {"cls": 1, "obj": 1, "bbox": 4, "kps": 10}[field]
+                head = np.zeros((1, (h // stride) * cols, channels), dtype=np.float32)
+                if stride == 8:
+                    anchor = 10 * cols + 14
+                    head[0, anchor] = {
+                        "cls": 0.9,
+                        "obj": 0.9,
+                        "bbox": [0.5, 0.5, np.log(4), np.log(6)],
+                        "kps": [0.5, 0.5] * 5,
+                    }[field]
+                outputs.append(head)
+            return outputs
 
         if self.kind == "sapiens_seg":
             # 28-class logits at 1/4 spatial grid (matches Sapiens output contract)
@@ -243,6 +268,7 @@ def test_eleven_slots_manifest_and_tier_profiles_contract() -> None:
         "sapiens-seg-03b-int8",
         "sapiens-seg-03b-fp16",
         "sapiens-seg-06b-fp16",
+        "yunet-face-detector",
         "scrfd-2-5g-kps",
         "scrfd-10g-kps",
         "scrfd-34g-kps",
@@ -269,11 +295,11 @@ def test_eleven_slots_manifest_and_tier_profiles_contract() -> None:
                 rec_spec = catalog.get(rec_id)
                 assert rec_spec is not None and rec_spec.slot == slot
     assert profiles["pro"].recommended_models["human_parsing"] == "sapiens-seg-03b-fp16"
-    assert profiles["pro"].recommended_models["face_detector"] == "scrfd-10g-kps"
+    assert profiles["pro"].recommended_models["face_detector"] == "yunet-face-detector"
     assert profiles["pro"].recommended_models["demographics"] == "vit-age-gender-base"
     assert profiles["pro"].recommended_models["scene_parsing"] == "segformer-b5-ade20k-fp16"
     assert profiles["ultra"].recommended_models["human_parsing"] == "sapiens-seg-06b-fp16"
-    assert profiles["ultra"].recommended_models["face_detector"] == "scrfd-34g-kps"
+    assert profiles["ultra"].recommended_models["face_detector"] == "yunet-face-detector"
 
 
 def test_sapiens_28_human_parsing_clothing_body_and_hands_integration(tmp_path: Path) -> None:
@@ -389,6 +415,29 @@ def test_scrfd_static_batched_dynamic_decode_and_missed_face_recovery(tmp_path: 
     assert recovered[0].shape == (478, 2)
     # Small SCRFD crop was upsampled to >=384px before calling FaceMesh
     assert len(calls) == 1 and min(calls[0]) >= 384
+
+
+def test_yunet_rescales_detections_and_separates_profile_caches(tmp_path: Path) -> None:
+    mgr, pool = _build_manager(tmp_path, ["yunet-face-detector"])
+    suite = HeavyAIVisionSuite(mgr)
+    image = np.full((601, 1280, 3), (150, 90, 20), dtype=np.uint8)
+
+    quality = suite.detect_faces(image)
+    assert quality is not None and len(quality) == 2
+    assert all(face.model_id == "yunet-face-detector" for face in quality)
+    assert quality[0].bounds == (100, 60, 132, 108)
+    assert quality[1].bounds == (167, 100, 220, 180)
+    np.testing.assert_array_equal(quality[0].keypoints_5, [[116, 84]] * 5)
+
+    mgr.set_runtime_config(model_preference="efficiency")
+    efficiency = suite.detect_faces(image)
+    assert efficiency and efficiency[0].bounds == (167, 100, 220, 180)
+    uses = pool.status().loaded_models[0]["use_count"]
+    assert uses == 2
+    mgr.set_runtime_config(model_preference="quality")
+    cached = suite.detect_faces(image)
+    assert cached and cached[0].bounds == quality[0].bounds
+    assert pool.status().loaded_models[0]["use_count"] == uses
 
 
 def test_vit_age_gender_polarity_and_stubble_fusion(tmp_path: Path) -> None:

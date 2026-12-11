@@ -104,6 +104,17 @@ from portrait_craft.retouch.tonal_math import rgb_to_lab
 
 
 @dataclass(slots=True)
+class CachedFaceCrop:
+    image: RGBImage
+    working_mask: Mask
+    parsing: tuple[tuple[int, int, int, int], FaceParsingMaps] | None
+    blemishes: int
+    flyaways: int
+    teeth: int
+    catchlights: int
+
+
+@dataclass(slots=True)
 class EngineResult:
     image: Image.Image
     layers: list[LayerPlan]
@@ -419,7 +430,7 @@ class LocalRetouchEngine:
         apply_geometry: bool = True,
         roi_bounds: tuple[int, int, int, int] | None = None,
         background_luma_override: float | None = None,
-        face_crop_cache: dict[tuple[object, ...], RGBImage] | None = None,
+        face_crop_cache: dict[tuple[object, ...], CachedFaceCrop] | None = None,
         body_result_override: BodyRetouchResult | None = None,
         subject_matte: NDArray[np.float32] | None = None,
         clothing_matte: NDArray[np.float32] | None = None,
@@ -685,8 +696,15 @@ class LocalRetouchEngine:
                     body_skin_sig,
                 )
                 cached_crop = face_crop_cache.get(cache_key)
-                if cached_crop is not None and cached_crop.shape == (cy1 - cy0, cx1 - cx0, 3):
-                    output[cy0:cy1, cx0:cx1] = cached_crop
+                if cached_crop is not None and cached_crop.image.shape == (cy1 - cy0, cx1 - cx0, 3):
+                    output[cy0:cy1, cx0:cx1] = cached_crop.image
+                    working_mask_by_face[face_index] = cached_crop.working_mask
+                    if cached_crop.parsing is not None:
+                        parsed_by_face[face_index] = cached_crop.parsing
+                    candidate_count += cached_crop.blemishes
+                    flyaway_candidates += cached_crop.flyaways
+                    teeth_faces += cached_crop.teeth
+                    catchlight_eyes += cached_crop.catchlights
                     continue
 
             crop = output[cy0:cy1, cx0:cx1].copy()
@@ -959,7 +977,11 @@ class LocalRetouchEngine:
             catchlight_eyes += catchlights.candidates
             crop = catchlights.image
             if cache_key is not None and face_crop_cache is not None:
-                face_crop_cache[cache_key] = crop.copy()
+                face_crop_cache[cache_key] = CachedFaceCrop(
+                    image=crop.copy(), working_mask=guards.working_skin_mask,
+                    parsing=parsed_by_face.get(face_index), blemishes=blemishes.candidate_count,
+                    flyaways=flyaways.candidates, teeth=teeth.candidates, catchlights=catchlights.candidates,
+                )
             output[cy0:cy1, cx0:cx1] = crop
 
         # Extended neck/submental & hair crown region pass (reuses wide FaceParsing maps, zero extra AI cost).

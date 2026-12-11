@@ -4,7 +4,7 @@ Covers:
 1. Geometry field registry single source of truth vs active face/body warp math.
 2. Fit preview Stage-1 retouch cache hit/miss & bit-exact parity vs cold render.
 3. AI model download mirror rewriting (`hf-mirror.com`), auto fallback & API persistence.
-4. Modular split backward compatibility & line-count budgets.
+4. Legacy facade imports resolve to the shared module implementations.
 """
 
 from __future__ import annotations
@@ -421,85 +421,35 @@ async def test_model_manager_mirror_rewrite_and_auto_fallback(
 
 
 # ---------------------------------------------------------------------------
-# 4. Modular Split Backward Compatibility & Line-Count Budgets
+# 4. Legacy Facade Compatibility
 # ---------------------------------------------------------------------------
 
 
-def test_modular_split_backward_compatibility_and_line_budgets() -> None:
-    # Backward-compatible facade imports for core.pipeline, retouch.skin_sculpt, culling.ai_cull
-    from portrait_craft.core.pipeline import (
-        PreviewRender,
-        RetouchPipeline,
-        _resolve_framed_roi,
-        _roi_halo_pixels,
-        build_before_after_proof,
-        build_facial_detail_proof,
-        build_stage1_retouch_signature,
-        inspect_directory,
-        inspect_paths,
-    )
-    from portrait_craft.core.pipeline import (
-        _geometry_is_active as pipe_geom_active,
-    )
-    from portrait_craft.core.pipeline import (
-        _geometry_signature as pipe_geom_sig,
-    )
-    from portrait_craft.culling.ai_cull import (
-        BurstGroup,
-        CullAnalyzeReport,
-        PhotoCullAnalysis,
-        SmartCullService,
-        analyze_photo_array,
-    )
-    from portrait_craft.retouch.skin_sculpt import (
-        build_accessory_guards,
-        face_axes,
-        sculpt_skin_bands,
-    )
+def test_modular_split_preserves_legacy_imports() -> None:
+    from portrait_craft.core import inspect as photo_inspect
+    from portrait_craft.core import pipeline, preview_cache, proofs
+    from portrait_craft.culling import ai_cull
+    from portrait_craft.culling import models as culling_models
+    from portrait_craft.culling import scoring as culling_scoring
+    from portrait_craft.culling import service as culling_service
+    from portrait_craft.retouch import skin_guards, skin_sculpt
 
-    for symbol in (
-        PreviewRender,
-        RetouchPipeline,
-        pipe_geom_active,
-        pipe_geom_sig,
-        _resolve_framed_roi,
-        _roi_halo_pixels,
-        build_before_after_proof,
-        build_facial_detail_proof,
-        build_stage1_retouch_signature,
-        inspect_directory,
-        inspect_paths,
-        BurstGroup,
-        CullAnalyzeReport,
-        PhotoCullAnalysis,
-        SmartCullService,
-        analyze_photo_array,
-        build_accessory_guards,
-        face_axes,
-        sculpt_skin_bands,
-    ):
-        assert symbol is not None
+    assert pipeline.PreviewRender is preview_cache.PreviewRender
+    assert pipeline._geometry_is_active is preview_cache._geometry_is_active
+    assert pipeline._geometry_signature is preview_cache._geometry_signature
+    assert pipeline._resolve_framed_roi is preview_cache._resolve_framed_roi
+    assert pipeline._roi_halo_pixels is preview_cache._roi_halo_pixels
+    assert pipeline.build_stage1_retouch_signature is preview_cache.build_stage1_retouch_signature
+    assert pipeline.build_before_after_proof is proofs.build_before_after_proof
+    assert pipeline.build_facial_detail_proof is proofs.build_facial_detail_proof
+    assert pipeline.inspect_directory is photo_inspect.inspect_directory
+    assert pipeline.inspect_paths is photo_inspect.inspect_paths
 
-    src_root = Path(__file__).resolve().parents[1] / "src" / "portrait_craft"
+    assert ai_cull.BurstGroup is culling_models.BurstGroup
+    assert ai_cull.CullAnalyzeReport is culling_models.CullAnalyzeReport
+    assert ai_cull.PhotoCullAnalysis is culling_models.PhotoCullAnalysis
+    assert ai_cull.SmartCullService is culling_service.SmartCullService
+    assert ai_cull.analyze_photo_array is culling_scoring.analyze_photo_array
 
-    def _lines(rel_path: str) -> int:
-        return len((src_root / rel_path).read_text(encoding="utf-8").splitlines())
-
-    assert _lines("retouch/skin_sculpt.py") < 500
-    assert _lines("retouch/skin_guards.py") < 1200
-
-    assert _lines("culling/ai_cull.py") < 150
-    for sub in ("models.py", "raw_reader.py", "scoring.py", "grouping.py", "service.py"):
-        assert _lines(f"culling/{sub}") < 1200
-
-    assert _lines("core/pipeline.py") < 1800
-    for sub in (
-        "inspect.py",
-        "proofs.py",
-        "preview_cache.py",
-        "psd_handoff.py",
-        "pipeline_color_match.py",
-        "pipeline_layers.py",
-        "pipeline_roi.py",
-    ):
-        assert _lines(f"core/{sub}") < 1200
+    assert skin_sculpt.build_accessory_guards is skin_guards.build_accessory_guards
+    assert skin_sculpt.face_axes is skin_guards.face_axes

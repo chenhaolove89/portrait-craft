@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import math
 from base64 import b64encode
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from hashlib import sha256
 from io import BytesIO
 from typing import Any
 
@@ -31,7 +33,7 @@ from portrait_craft.core.models import (
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.body import BodyRetouchResult
 from portrait_craft.retouch.clothing import SemanticMatte
-from portrait_craft.retouch.engine import face_crop_bounds
+from portrait_craft.retouch.engine import CachedFaceCrop, face_crop_bounds
 from portrait_craft.retouch.face import AnalyzedFace, RGBImage
 from portrait_craft.retouch.freq_sep import estimate_freq_sep_roi_halo
 from portrait_craft.retouch.geometry import face_geometry_strength
@@ -71,6 +73,7 @@ class PreviewRender:
     portrait_mask: Image.Image | None = None
     local_mask: Image.Image | None = None
     semantic_mask: str | None = None
+    semantic_mask_key: str | None = None
 
 
 @dataclass(slots=True)
@@ -100,8 +103,7 @@ class _PreviewCacheEntry:
     stage1_layers: list[LayerPlan] | None = None
     stage1_geom_outputs: dict[str, Any] | None = None
     stage1_pre_restored: bool = False
-    semantic_pack_rgb: Image.Image | None = None
-    semantic_pack_geometry_key: tuple[Any, ...] | None = None
+    semantic_pack: tuple[tuple[Any, ...], Image.Image] | None = None
 
 
 @dataclass(slots=True)
@@ -116,7 +118,7 @@ class _FullResCacheEntry:
     bodies: list[BodyPose]
     background_luma: float
     base_face_metrics: list[SkinToneMetrics]
-    face_crop_cache: OrderedDict[tuple[object, ...], RGBImage] = field(default_factory=OrderedDict)
+    face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)
     retouch_roi_geom_cache: OrderedDict[tuple[object, ...], dict[str, Any]] = field(default_factory=OrderedDict)
@@ -133,6 +135,13 @@ class _FullResCacheEntry:
     source_sha256: str | None = None
     body_skin_small: NDArray[np.float32] | None = None
     atmospheric_light: tuple[float, float, float] | None = None
+    restored: tuple[tuple[str, float, float], _FullResCacheEntry] | None = None
+    restore_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def base_buffer_bytes(self) -> int:
+        total = self.before.rgb.nbytes + self.source_u8.nbytes + self.view.width * self.view.height * 4
+        return total + (self.restored[1].base_buffer_bytes if self.restored else 0)
 
 
 def _compute_face_metrics(array: RGBImage, faces: list[AnalyzedFace]) -> list[SkinToneMetrics]:
@@ -436,6 +445,16 @@ def build_session_identities_response(
     return {"photos": photos_payload, "clusters": clusters_payload}
 
 
+def preview_semantic_mask_key(entry: _PreviewCacheEntry, preset: PresetConfig, epoch: int) -> str:
+    identity = (
+        epoch,
+        entry.source_sha256,
+        _geometry_signature(preset),
+        preset.adjustments.framing.model_dump_json(),
+    )
+    return sha256(repr(identity).encode("utf-8")).hexdigest()
+
+
 def build_packed_semantic_mask_b64(
     entry: _PreviewCacheEntry,
     framing: Framing,
@@ -447,7 +466,10 @@ def build_packed_semantic_mask_b64(
 ) -> str | None:
     """Build a compact ~10KB packed RGB PNG mask (R=Subject, G=Clothing, B=Skin) aligned with framing."""
     try:
-        if entry.semantic_pack_rgb is None or entry.semantic_pack_geometry_key != geometry_key:
+        cached = entry.semantic_pack
+        if cached is not None and cached[0] == geometry_key:
+            packed_image = cached[1]
+        else:
             vw, vh = entry.view.size
             scale = min(1.0, float(max_edge) / float(max(1, vw, vh)))
             sw = max(8, int(round(vw * scale)))
@@ -498,11 +520,11 @@ def build_packed_semantic_mask_b64(
                 ],
                 axis=-1,
             )
-            entry.semantic_pack_rgb = Image.fromarray(packed, mode="RGB")
-            entry.semantic_pack_geometry_key = geometry_key
+            packed_image = Image.fromarray(packed, mode="RGB")
+            entry.semantic_pack = (geometry_key, packed_image)
 
-        small_frame = Frame.create(entry.semantic_pack_rgb.size, framing)
-        aligned = small_frame.apply(entry.semantic_pack_rgb)
+        small_frame = Frame.create(packed_image.size, framing)
+        aligned = small_frame.apply(packed_image)
         buf = BytesIO()
         aligned.save(buf, format="PNG", optimize=True)
         return f"data:image/png;base64,{b64encode(buf.getvalue()).decode('ascii')}"

@@ -15,6 +15,7 @@ from portrait_craft.core.models import (
 )
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.clothing import SemanticMatte, refine_semantic_matte
+from portrait_craft.retouch.engine import CachedFaceCrop
 from portrait_craft.retouch.face import AnalyzedFace, FaceAnalyzer
 from portrait_craft.retouch.pose import BodyPose, StaticBodyAnalyzer
 from portrait_craft.retouch.skin_layers import apply_neutral_gray
@@ -287,7 +288,7 @@ def test_body_skin_tone_roi_offscreen_face_matches_full_retouch() -> None:
     )
 
     body_only_roi = (60, 300, 260, 500)
-    face_crop_cache: dict[tuple[object, ...], np.ndarray] = {}
+    face_crop_cache: dict[tuple[object, ...], CachedFaceCrop] = {}
     roi_rendered, roi_layers = provider.retouch_precision(
         WorkingImage(rgb),
         preset,

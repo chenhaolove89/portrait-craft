@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -9,12 +10,18 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from numpy.typing import NDArray
 
+from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.compute.local_provider import (
     _clothing_dewrinkle_requested,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
 )
-from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
+from portrait_craft.core.edit_settings import (
+    ColorAdjustments,
+    FreqSepSoloView,
+    PortraitMask,
+    RestoreSettings,
+)
 from portrait_craft.core.framing import Frame
 from portrait_craft.core.models import (
     BODY_GEOMETRY_FIELDS,
@@ -28,6 +35,7 @@ from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.preview_cache import (
     PreviewRender,
     _build_face_diagnostics,
+    _FullResCacheEntry,
     _geometry_is_active,
     _geometry_signature,
     _invoke_subject_matte,
@@ -62,6 +70,7 @@ from portrait_craft.retouch.freq_sep import (
     resolve_split_radius_px,
     split_frequency_layers,
 )
+from portrait_craft.retouch.lighting import estimate_background_luma
 from portrait_craft.retouch.local_masks import (
     local_layers_need_dehaze,
     local_layers_need_semantic_context,
@@ -69,9 +78,43 @@ from portrait_craft.retouch.local_masks import (
 )
 from portrait_craft.retouch.manual_repair import apply_repairs
 from portrait_craft.retouch.pose import associate_bodies_to_faces
+from portrait_craft.retouch.restore import apply_ai_restore, restore_is_active
 
 if TYPE_CHECKING:
     from portrait_craft.core.pipeline import RetouchPipeline
+
+
+async def _get_restored_fullres_entry(
+    pipeline: RetouchPipeline, source: _FullResCacheEntry, settings: RestoreSettings,
+) -> _FullResCacheEntry:
+    key = (settings.mode, settings.strength, settings.detail_preserve)
+
+    def build() -> _FullResCacheEntry:
+        rgb, _ = apply_ai_restore(source.before.rgb, settings, vision_suite=pipeline.local_compute.vision_suite)
+        working = WorkingImage(rgb)
+        view = working.to_image()
+        array = np.asarray(view, dtype=np.uint8)
+        # Detection stays on the original as in export. Pixel-dependent caches start empty.
+        return _FullResCacheEntry(
+            before=working,
+            view=view,
+            source_u8=array,
+            face_summary=source.face_summary,
+            analyzed_faces=source.analyzed_faces,
+            bodies=source.bodies,
+            background_luma=estimate_background_luma(array) if source.analyzed_faces else 0.0,
+            base_face_metrics=source.base_face_metrics,
+            source_sha256=compute_array_sha256(array),
+        )
+
+    async with source.restore_lock:
+        if source.restored and source.restored[0] == key:
+            return source.restored[1]
+        restored = await asyncio.to_thread(build)
+        with pipeline._preview_cache_lock:
+            source.restored = (key, restored)
+            pipeline._trim_fullres_cache()
+        return restored
 
 
 async def render_fullres_roi_preview(
@@ -86,7 +129,12 @@ async def render_fullres_roi_preview(
 ) -> PreviewRender:
     """Render a padded native-resolution ROI matching full-image export semantics."""
     del portrait_mask  # Full-res ROI currently focuses on pixel-accurate loupe inspection.
-    entry = await pipeline._get_or_build_fullres_entry(source)
+    original = await pipeline._get_or_build_fullres_entry(source)
+    pre_restored = restore_is_active(preset.adjustments.restore)
+    entry = (
+        await _get_restored_fullres_entry(pipeline, original, preset.adjustments.restore)
+        if pre_restored else original
+    )
     native_size = entry.before.size
     frame = Frame.create(native_size, preset.adjustments.framing)
     framed_size = frame.framed_size
@@ -107,11 +155,13 @@ async def render_fullres_roi_preview(
     )
     geometry_key = _geometry_signature(preset)
     geometry_active = _geometry_is_active(preset)
+    map_entry = entry if geometry_active else original
+    map_source_sha = None if geometry_active else original.source_sha256
     reshaped_full_cache: list[RGBImage] = []
 
-    def _segmentation_source_full() -> RGBImage:
+    def _segmentation_source_full(*, use_unwarped_original: bool = False) -> RGBImage:
         if not geometry_active:
-            return entry.source_u8
+            return original.source_u8 if use_unwarped_original else entry.source_u8
         if not reshaped_full_cache:
             warped_image, _, _, _ = pipeline.local_compute.engine.apply_geometry_pass(
                 entry.view,
@@ -124,9 +174,9 @@ async def render_fullres_roi_preview(
         return reshaped_full_cache[0]
 
     def cached_pre_subject_matte_full() -> NDArray[np.float32]:
-        if entry.pre_subject_matte is None or entry.pre_subject_matte.shape != (h, w):
-            entry.pre_subject_matte = pipeline.local_compute.subject_masker.matte(entry.source_u8)
-        return entry.pre_subject_matte
+        if map_entry.pre_subject_matte is None or map_entry.pre_subject_matte.shape != (h, w):
+            map_entry.pre_subject_matte = pipeline.local_compute.subject_masker.matte(map_entry.source_u8)
+        return map_entry.pre_subject_matte
 
     def cached_pre_clothing_matte_full() -> SemanticMatte:
         if (
@@ -138,53 +188,50 @@ async def render_fullres_roi_preview(
 
     def cached_subject_matte_full() -> NDArray[np.float32]:
         if (
-            entry.subject_matte is None
-            or entry.subject_matte.shape != (h, w)
-            or entry.subject_geometry_key != geometry_key
+            map_entry.subject_matte is None
+            or map_entry.subject_matte.shape != (h, w)
+            or map_entry.subject_geometry_key != geometry_key
         ):
             if (
                 not geometry_active
-                and entry.pre_subject_matte is not None
-                and entry.pre_subject_matte.shape == (h, w)
+                and map_entry.pre_subject_matte is not None
+                and map_entry.pre_subject_matte.shape == (h, w)
             ):
-                entry.subject_matte = entry.pre_subject_matte
+                map_entry.subject_matte = map_entry.pre_subject_matte
             else:
-                sha = entry.source_sha256 if not geometry_active else None
-                entry.subject_matte = _invoke_subject_matte(
+                map_entry.subject_matte = _invoke_subject_matte(
                     pipeline.local_compute.subject_masker,
-                    _segmentation_source_full(),
-                    source_sha256=sha,
+                    _segmentation_source_full(use_unwarped_original=True),
+                    source_sha256=map_source_sha,
                 )
-            entry.subject_geometry_key = geometry_key
-        return entry.subject_matte
+            map_entry.subject_geometry_key = geometry_key
+        return map_entry.subject_matte
 
     def cached_depth_map_full() -> NDArray[np.float32] | None:
         if (
-            entry.depth_map is None
-            or entry.depth_map.shape != (h, w)
-            or entry.depth_geometry_key != geometry_key
+            map_entry.depth_map is None
+            or map_entry.depth_map.shape != (h, w)
+            or map_entry.depth_geometry_key != geometry_key
         ):
-            sha = entry.source_sha256 if not geometry_active else None
-            entry.depth_map = pipeline.local_compute.depth_map(
-                _segmentation_source_full(),
-                source_sha256=sha,
+            map_entry.depth_map = pipeline.local_compute.depth_map(
+                _segmentation_source_full(use_unwarped_original=True),
+                source_sha256=map_source_sha,
             )
-            entry.depth_geometry_key = geometry_key
-        return entry.depth_map
+            map_entry.depth_geometry_key = geometry_key
+        return map_entry.depth_map
 
     def cached_surface_normals_full() -> NDArray[np.float32] | None:
         if (
-            entry.surface_normals is None
-            or entry.surface_normals.shape[:2] != (h, w)
-            or entry.surface_normals_geometry_key != geometry_key
+            map_entry.surface_normals is None
+            or map_entry.surface_normals.shape[:2] != (h, w)
+            or map_entry.surface_normals_geometry_key != geometry_key
         ):
-            sha = entry.source_sha256 if not geometry_active else None
-            entry.surface_normals = pipeline.local_compute.surface_normals(
-                _segmentation_source_full(),
-                source_sha256=sha,
+            map_entry.surface_normals = pipeline.local_compute.surface_normals(
+                _segmentation_source_full(use_unwarped_original=True),
+                source_sha256=map_source_sha,
             )
-            entry.surface_normals_geometry_key = geometry_key
-        return entry.surface_normals
+            map_entry.surface_normals_geometry_key = geometry_key
+        return map_entry.surface_normals
 
     def cached_clothing_matte_full(*, include_body_skin: bool = False) -> SemanticMatte:
         if (
@@ -333,9 +380,9 @@ async def render_fullres_roi_preview(
     if (
         abs(preset.adjustments.dehaze) > 1e-4
         or local_layers_need_dehaze(preset.adjustments.local_adjustments)
-    ) and entry.atmospheric_light is None:
-        entry.atmospheric_light = estimate_atmospheric_light(entry.before.rgb)
-    airlight = entry.atmospheric_light
+    ) and original.atmospheric_light is None:
+        original.atmospheric_light = estimate_atmospheric_light(original.before.rgb)
+    airlight = original.atmospheric_light
     source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None
     if (
         color_match is not None
@@ -481,6 +528,7 @@ async def render_fullres_roi_preview(
                 origin=(bx0, by0),
                 atmospheric_light=airlight,
                 apply_post_crop_vignette=False,
+                skip_restore=pre_restored,
                 parsed_by_face=roi_parsed,
                 semantic_matte_fn=cached_semantic_matte_full if local_needs_sem else None,
                 subject_matte_full=cached_subject_matte_full() if (local_needs_sem and local_needs_subj) else None,
@@ -641,7 +689,7 @@ async def render_fullres_roi_preview(
     inner_after = WorkingImage(
         np.ascontiguousarray(adjusted.rgb[sy0 - cy0 : sy1 - cy0, sx0 - cx0 : sx1 - cx0]),
     )
-    inner_before = WorkingImage(np.ascontiguousarray(entry.before.rgb[sy0:sy1, sx0:sx1]))
+    inner_before = WorkingImage(np.ascontiguousarray(original.before.rgb[sy0:sy1, sx0:sx1]))
     framed_after = inner_after.framed_roi(frame, (fx0, fy0, fx1, fy1), (sx0, sy0, sx1, sy1))
     if freq_sep_view == "composite" and abs(preset.adjustments.vignette_amount) > 1e-4:
         framed_after = WorkingImage(

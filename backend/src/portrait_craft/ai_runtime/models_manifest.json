@@ -86,8 +86,8 @@
       "est_vram_mb": 450,
       "size_mb": 50.7,
       "size_bytes": 53205364,
-      "license": "MIT",
-      "commercial_ok": true,
+      "license": "CelebAMask-HQ (Non-Commercial)",
+      "commercial_ok": false,
       "sha256": "0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f",
       "url": "https://huggingface.co/PayamFard123/dermaintel-face-parsing/resolve/main/resnet18.onnx",
       "filename": "bisenet_face_parsing_r18.onnx",
@@ -100,7 +100,7 @@
         "std": [0.229, 0.224, 0.225],
         "label_scheme": "celeba_bisenet"
       },
-      "description": "轻量高速 19 类五官语义解析（ResNet-18 BiSeNet），极速分离皮肤/眉眼/眼镜/唇/耳饰/颈部/头发。"
+      "description": "基于 CelebAMask-HQ 的 19 类五官语义解析权重，分离皮肤、眉眼、眼镜、唇、耳饰、颈部和头发。仅科研模式。"
     },
     {
       "id": "segformer-b5-face-parsing-q8",
@@ -322,7 +322,31 @@
         "pipeline_style": "moge_normal",
         "range": "unit_0_1"
       },
-      "description": "高精度 3D 表面法线与几何估计（MIT），驱动低频光照比值场重打光，100% 保留原生毛孔与五官。"
+      "description": "轻量表面法线模型，用于低频重打光。"
+    },
+    {
+      "id": "moge-2-vitb-normal",
+      "name": "MoGe-2 ViT-B 3D 表面法线",
+      "slot": "relight",
+      "tier": "pro",
+      "recommended_tiers": ["pro", "ultra"],
+      "min_vram_gb": 6.0,
+      "est_vram_mb": 2200,
+      "size_mb": 400.0,
+      "size_bytes": 419411850,
+      "license": "MIT",
+      "commercial_ok": true,
+      "sha256": "bbf14e07a30f11e69d36ab861590123f5598ababcbc8946a063eb4a966f35a21",
+      "url": "https://huggingface.co/Ruicheng/moge-2-vitb-normal-onnx/resolve/2d247a122ada42ce700fe59273cd62e076da1f32/model.onnx",
+      "filename": "moge_2_vitb_normal.onnx",
+      "runtime": "onnx",
+      "input_size": 518,
+      "precision": "fp32",
+      "preprocess": {
+        "pipeline_style": "moge_normal",
+        "range": "unit_0_1"
+      },
+      "description": "质量档重打光模型，通过更精细的表面法线估计计算光照。"
     },
     {
       "id": "sapiens-normal-03b-fp16",
@@ -552,6 +576,31 @@
       "description": "旗舰级 0.6B 参数 Sapiens 28 类全景人体解析（1.28 GB），发丝、手指缝、镂空纱裙与鞋袜边缘达到影楼商修级精度。"
     },
     {
+      "id": "yunet-face-detector",
+      "name": "YuNet 人脸补检",
+      "slot": "face_detector",
+      "tier": "lite",
+      "recommended_tiers": ["lite", "standard", "pro", "ultra"],
+      "min_vram_gb": 0.0,
+      "est_vram_mb": 160,
+      "size_mb": 0.22,
+      "size_bytes": 229738,
+      "license": "MIT",
+      "commercial_ok": true,
+      "sha256": "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0",
+      "url": "https://media.githubusercontent.com/media/opencv/opencv_zoo/26cc381e4d2594bb9f47a26eb8fd96c94a13660d/models/face_detection_yunet/face_detection_yunet_2026may.onnx",
+      "filename": "face_detection_yunet_2026may.onnx",
+      "runtime": "onnx",
+      "input_size": 1280,
+      "precision": "fp32",
+      "preprocess": {
+        "pipeline_style": "yunet",
+        "efficiency_input_size": 768,
+        "score_threshold": 0.75
+      },
+      "description": "OpenCV Zoo 官方 YuNet 检测权重。寻找远处小脸和合照漏检，再交给 MediaPipe 生成修图所需的面部关键点。"
+    },
+    {
       "id": "scrfd-2-5g-kps",
       "name": "SCRFD-2.5G 多尺度人脸与关键点检测",
       "slot": "face_detector",
@@ -561,8 +610,8 @@
       "est_vram_mb": 180,
       "size_mb": 3.1,
       "size_bytes": 3291737,
-      "license": "Apache-2.0",
-      "commercial_ok": true,
+      "license": "InsightFace Weights (Non-Commercial)",
+      "commercial_ok": false,
       "sha256": "3f1ac54e769cb5fd76eda11ac3c088eed78d1f51a935a839d04d49b0e770219e",
       "url": "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/2.5g_bnkps.onnx",
       "filename": "scrfd_2_5g_bnkps.onnx",
@@ -574,7 +623,7 @@
         "strides": [8, 16, 32],
         "num_anchors": 2
       },
-      "description": "超轻量商用友好（Apache-2.0）多尺度人脸与 5 关键点检测器，低算力设备也可大幅提升全身小脸召回。"
+      "description": "轻量多尺度人脸与 5 关键点检测器，使用 InsightFace 原始预训练权重。仅科研模式。"
     },
     {
       "id": "scrfd-10g-kps",
@@ -586,8 +635,8 @@
       "est_vram_mb": 380,
       "size_mb": 16.1,
       "size_bytes": 16923827,
-      "license": "Apache-2.0",
-      "commercial_ok": true,
+      "license": "InsightFace Weights (Non-Commercial)",
+      "commercial_ok": false,
       "sha256": "5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91",
       "url": "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/10g_bnkps.onnx",
       "filename": "scrfd_10g_bnkps.onnx",
@@ -599,7 +648,7 @@
         "strides": [8, 16, 32],
         "num_anchors": 2
       },
-      "description": "商用级动态高分（960×960）SCRFD-10G 多尺度人脸检测器（Apache-2.0），精准捕获全身远景小脸与大角度侧脸。"
+      "description": "960×960 多尺度人脸检测器，使用 InsightFace 原始预训练权重。仅科研模式。"
     },
     {
       "id": "scrfd-34g-kps",
@@ -611,8 +660,8 @@
       "est_vram_mb": 680,
       "size_mb": 37.6,
       "size_bytes": 39424525,
-      "license": "Apache-2.0",
-      "commercial_ok": true,
+      "license": "InsightFace Weights (Non-Commercial)",
+      "commercial_ok": false,
       "sha256": "aa19f0e7f4d120d4cf990086639ab74a0136adceaebd232e0dc4745e0cfd4257",
       "url": "https://huggingface.co/RuteNL/SCRFD-face-detection-ONNX/resolve/main/34g_gnkps.onnx",
       "filename": "scrfd_34g_gnkps.onnx",
@@ -625,7 +674,7 @@
         "num_anchors": 2,
         "multi_tile_large_image": true
       },
-      "description": "重型 SCRFD-34G 旗舰检测器（Apache-2.0），大图自动叠加四象限高分补检，大合照、逆光侧脸零漏检。"
+      "description": "大图可叠加四象限补检，使用 InsightFace 原始预训练权重。仅科研模式。"
     },
     {
       "id": "vit-age-gender-base",
@@ -637,8 +686,8 @@
       "est_vram_mb": 750,
       "size_mb": 329.0,
       "size_bytes": 344969849,
-      "license": "Apache-2.0",
-      "commercial_ok": true,
+      "license": "UTKFace (Non-Commercial)",
+      "commercial_ok": false,
       "sha256": "0c35c868ea8ffba6d5fe727c1a6b82d9da600e690342d58ca268270560e28304",
       "url": "https://huggingface.co/onnx-community/age-gender-prediction-ONNX/resolve/main/onnx/model.onnx",
       "filename": "vit_age_gender_base.onnx",
@@ -650,7 +699,7 @@
         "mean": [0.485, 0.456, 0.406],
         "std": [0.229, 0.224, 0.225]
       },
-      "description": "商用友好（Apache-2.0）双头 Vision Transformer 年龄回归与性别分类模型，融合胡茬检测精准驱动儿童/男女/长辈差异化精修。"
+      "description": "使用 UTKFace 训练的年龄回归和性别分类模型。仅科研模式。"
     },
     {
       "id": "segformer-b5-ade20k-q8",

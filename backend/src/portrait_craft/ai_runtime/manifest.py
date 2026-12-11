@@ -20,6 +20,7 @@ ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
         "cdn-lfs.huggingface.co",
         "cdn-lfs-us-1.huggingface.co",
         "hf-mirror.com",
+        "media.githubusercontent.com",
     }
 )
 

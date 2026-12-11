@@ -322,6 +322,55 @@ def test_adaptive_tiled_inference_is_seamless_and_handles_odd_dimensions() -> No
     assert float(np.max(np.abs(out - src))) < 1e-5
 
 
+def test_scunet_directml_binds_actual_tiles_and_reuses_same_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from portrait_craft.ai_runtime import pool
+
+    sizes: list[tuple[int, ...]] = []
+    axes = ["batch", "channels", "height", "width"]
+
+    class Session:
+        def __init__(self, dimensions: dict[str, int]) -> None:
+            self.shape = [dimensions.get(axis, axis) for axis in axes]
+
+        def get_inputs(self):
+            return [_FakeIO("input", self.shape)]
+
+        def get_providers(self):
+            return ["DmlExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, _outputs, feeds):
+            assert tuple(self.shape) == feeds["input"].shape
+            return [feeds["input"]]
+
+    def open_session(_path, _providers, dimensions=None):
+        if dimensions:
+            sizes.append(tuple(dimensions[axis] for axis in axes))
+        return Session(dimensions or {})
+
+    monkeypatch.setattr(pool, "_open_onnx_session", open_session)
+    session = pool.default_onnx_session_factory(tmp_path / "scunet_psnr.onnx", ["DmlExecutionProvider"])
+    for w in (128, 128, 64):
+        tile = np.zeros((1, 3, 64, w), np.float32)
+        assert session.run(None, {"input": tile})[0] is tile
+    assert sizes == [(1, 3, 64, 128), (1, 3, 64, 64)]
+
+
+def test_scunet_8gb_directml_uses_overlapping_native_scale_tiles(tmp_path: Path) -> None:
+    manager, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
+    model_path = manager.installed_path("scunet-psnr-denoise")
+    assert model_path is not None
+    session = _FakeV42Session(model_path, ["DmlExecutionProvider", "CPUExecutionProvider"])
+    manager.pool = ModelPool(vram_budget_mb=5632, session_factory=lambda _path, _providers: session)
+    pixels = np.random.default_rng(42).random((319, 547, 3), dtype=np.float32)
+    restored = HeavyAIVisionSuite(manager).restore_image_tiled(pixels)
+    assert restored is not None
+    assert len(session.tile_shapes) > 1 and set(session.tile_shapes) == {(256, 256)}
+    full = cv2.GaussianBlur(pixels, (0, 0), 1.0, borderType=cv2.BORDER_REFLECT101)
+    np.testing.assert_allclose(restored[0], full, atol=1 / 255, rtol=0)
+
+
 def test_tiled_restore_oom_circuit_breaker_shrinks_tile_and_recovers(tmp_path: Path) -> None:
     mgr, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
     created_sessions: list[_FakeV42Session] = []
@@ -570,6 +619,67 @@ def test_api_models_and_acceleration_expose_all_seven_v42_slots(tmp_path: Path, 
 # ---------------------------------------------------------------------------
 # 6. Regression Tests: LayerPlan v4.2 Kinds & Corrupted Disk Cache Self-Heal
 # ---------------------------------------------------------------------------
+
+
+def test_restore_cache_distinguishes_float_tiles_from_same_source(tmp_path: Path) -> None:
+    manager, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
+    manager.pool = ModelPool(vram_budget_mb=5632, session_factory=_FakeV42Session)
+    suite = HeavyAIVisionSuite(manager)
+    for level in (0.4001, 0.4003, 0.4001):
+        tile = np.full((64, 64, 3), level, np.float32)
+        result = suite.restore_image_tiled(tile, source_sha256="a" * 64)
+        assert result is not None
+        np.testing.assert_allclose(result[0], tile, atol=1e-6, rtol=0)
+        result[0][:] = 0  # Mutating the caller's result must not alter the warm cache.
+    assert manager.map_cache.stats()["hits"] == 1
+
+
+async def test_restored_roi_matches_export_when_panning_and_changing_strength(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from PIL import Image
+
+    from portrait_craft.compute.local_provider import LocalComputeProvider
+    from portrait_craft.core.edit_settings import ColorAdjustments
+    from portrait_craft.core.models import PreviewCropRect
+    from portrait_craft.core.presets import get_preset
+
+    manager, _ = _install_fake_models(tmp_path, ["scunet-psnr-denoise"])
+    manager.pool = ModelPool(vram_budget_mb=5632, max_loaded_models=2, session_factory=_FakeV42Session)
+    provider = LocalComputeProvider(model_manager=manager)
+    pipeline = create_container(read_roots=[tmp_path], write_roots=[tmp_path], local_compute=provider).pipeline
+    # Both viewports intersect the same face and have distinct brightness and texture.
+    pixels, face, _ = _make_synthetic_portrait(256, 512)
+    pixels[:, :256] //= 2
+    monkeypatch.setattr(provider.engine, "analyze", lambda _image: [face])
+    image = Image.fromarray(pixels)
+    path = tmp_path / "pan.png"
+    image.save(path)
+    preset = get_preset("natural_family").model_copy(deep=True)
+    preset.adjustments.subject = ColorAdjustments(exposure=0.25)
+
+    def subject_matte(source: np.ndarray, *, source_sha256: str | None = None) -> np.ndarray:
+        np.testing.assert_array_equal(source, pixels)
+        return source[..., 0].astype(np.float32) / 255.0
+
+    monkeypatch.setattr(provider.subject_masker, "matte", subject_matte)
+    for strength in (100, 25, 0):
+        preset.adjustments.restore = RestoreSettings(mode="denoise", strength=strength, detail_preserve=0)
+        previews = []
+        for x in (0.20, 0.70, 0.20):
+            preview = await pipeline.render_preview_details(
+                str(path), preset, full_resolution_roi=True,
+                crop_rect=PreviewCropRect(x=x, y=0.3, width=0.12, height=0.30),
+            )
+            previews.append(preview)
+        _, exported = await pipeline.render_full_precision_pair(path, preset)
+        export_view = exported.to_image()
+        for preview in previews:
+            assert preview.roi_box is not None
+            x0, y0, w, h = preview.roi_box
+            box = (x0, y0, x0 + w, y0 + h)
+            np.testing.assert_array_equal(preview.before, image.crop(box))
+            np.testing.assert_array_equal(preview.after, export_view.crop(box))
 
 
 def test_pipeline_and_preview_accept_relight_restore_and_face_restore_layers(

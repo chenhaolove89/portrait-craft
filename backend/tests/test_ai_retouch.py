@@ -86,6 +86,21 @@ def test_skin_mask_excludes_features_hairline_and_background() -> None:
     assert mask[120, 10] == 0
 
 
+@pytest.mark.parametrize("offset", [(201.5, 113.5), (-85.5, -42.5), (537.5, 314.5)])
+def test_local_skin_mask_matches_full_canvas_at_subpixel_positions(offset: tuple[float, float]) -> None:
+    shape = (480, 640, 3)
+    points = _synthetic_landmarks() + np.asarray(offset, dtype=np.float32)
+    # These two unused interior points lie outside the valid face hull. They expand
+    # the raster workspace to the full canvas without changing any feature polygon.
+    full_canvas = points.copy()
+    full_canvas[[1, 4]] = [(639, 0), (0, 479)]
+    builder = LandmarkSkinMaskBuilder()
+    expected = builder.build(shape, full_canvas)
+    actual = builder.build(shape, points)
+    assert actual.bounds == expected.bounds
+    np.testing.assert_array_equal(actual.skin_mask, expected.skin_mask)
+
+
 @pytest.mark.parametrize("color", [(202, 151, 123), (108, 72, 53)])
 def test_beautygrpo_transfers_local_contrast_without_copying_generated_pixels(color) -> None:
     mask = _skin_mask()
