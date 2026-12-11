@@ -8,6 +8,7 @@ import {
   ImagePlus,
   Layers,
   Maximize2,
+  RefreshCw,
   Save,
   ShieldAlert,
   ShieldCheck,
@@ -48,6 +49,8 @@ export interface GenerativeStudioPanelProps {
   inputPath?: string;
   outputDir?: string;
   externalMaskDataUrl?: string | null;
+  isActive?: boolean;
+  syncVersion?: number;
   onOpenModelCenter?: () => void;
   onNotice?: (message: string) => void;
   initialCloud?: PersonalCloudStatus | null;
@@ -136,6 +139,8 @@ export function GenerativeStudioPanel({
   inputPath = "",
   outputDir = "",
   externalMaskDataUrl = null,
+  isActive = true,
+  syncVersion = 0,
   onOpenModelCenter,
   onNotice,
   initialCloud = null,
@@ -171,6 +176,7 @@ export function GenerativeStudioPanel({
   const [refPaths, setRefPaths] = useState<string[]>(initialRefPaths);
   const [refDraft, setRefDraft] = useState<string>("");
   const [busy, setBusy] = useState<"run" | "save" | "psd" | null>(null);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PersonalGenerativeRunResult | null>(initialResult);
@@ -189,6 +195,12 @@ export function GenerativeStudioPanel({
   const activeMaskDataUrl = uploadedMaskUrl ?? externalMaskDataUrl ?? null;
 
   useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
     if (prevInputPathRef.current !== inputPath) {
       prevInputPathRef.current = inputPath;
       setResult(null);
@@ -199,15 +211,25 @@ export function GenerativeStudioPanel({
     }
   }, [inputPath]);
 
-  const refreshEngines = useCallback(async () => {
-    const [cloudRes, sdRes] = await Promise.allSettled([loadCloud(false), loadSdCpp()]);
-    if (cloudRes.status === "fulfilled") setCloud(cloudRes.value);
-    if (sdRes.status === "fulfilled") setSdCpp(sdRes.value);
-  }, [loadCloud, loadSdCpp]);
+  const refreshEngines = useCallback(
+    async (probeCloud = false) => {
+      setRefreshing(true);
+      try {
+        const [cloudRes, sdRes] = await Promise.allSettled([loadCloud(probeCloud), loadSdCpp()]);
+        if (cloudRes.status === "fulfilled") setCloud(cloudRes.value);
+        if (sdRes.status === "fulfilled") setSdCpp(sdRes.value);
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [loadCloud, loadSdCpp],
+  );
 
   useEffect(() => {
-    void refreshEngines();
-  }, [refreshEngines]);
+    if (isActive) {
+      void refreshEngines(false);
+    }
+  }, [isActive, refreshEngines, syncVersion]);
 
   useEffect(() => {
     if (busy !== "run") {
@@ -437,11 +459,21 @@ export function GenerativeStudioPanel({
           <span>
             <Sparkles size={13} aria-hidden="true" /> 个人极致生成式引擎
           </span>
-          {onOpenModelCenter && (
-            <button type="button" className="btn btn-glass btn-xs" onClick={onOpenModelCenter}>
-              配置云端 / 权重
+          <div className="ai-model-actions">
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              disabled={busy !== null || refreshing}
+              onClick={() => void refreshEngines(true)}
+            >
+              <RefreshCw size={11} aria-hidden="true" /> {refreshing ? "刷新中…" : "刷新状态"}
             </button>
-          )}
+            {onOpenModelCenter && (
+              <button type="button" className="btn btn-glass btn-xs" onClick={onOpenModelCenter}>
+                配置云端 / 权重
+              </button>
+            )}
+          </div>
         </div>
         <div className="ai-model-title-row">
           {cloudReady && cloud?.capabilities ? (
@@ -476,7 +508,10 @@ export function GenerativeStudioPanel({
             className="ai-slot-select"
             value={backend}
             disabled={busy !== null}
-            onChange={(e) => setBackend(e.currentTarget.value as "auto" | "cloud" | "sdcpp")}
+            onChange={(e) => {
+              setBackend(e.currentTarget.value as "auto" | "cloud" | "sdcpp");
+              setSelectedModelId("");
+            }}
           >
             <option value="auto">自动优选（云端优先）</option>
             <option value="cloud">强制云端 GPU</option>

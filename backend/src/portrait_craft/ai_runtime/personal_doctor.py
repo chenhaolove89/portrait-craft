@@ -126,6 +126,7 @@ def run_personal_doctor(
     cloud_tier_code: str | None = None,
     cloud_gpu_name: str | None = None,
     cloud_error: str | None = None,
+    commercial_only: bool = False,
 ) -> PersonalDoctorReport:
     """Inspect local GPU/Turing guard, sd-cli runtime manifest, GGUF weights, ArcFace, and Cloud link."""
     hw = (profiler or HardwareProfiler()).profile()
@@ -269,6 +270,11 @@ def run_personal_doctor(
     elif cloud_status == "unreachable":
         recommendations.append(
             f"已配置云端地址但当前不可达（{cloud_error or '连接超时'}）：所有重型槽位将自动降级至本机显卡，请检查 Colab 会话与 Cloudflare Tunnel。"
+        )
+    elif cloud_status == "ready" and commercial_only:
+        recommendations.append(
+            "当前全局处于「仅商用安全权重 (commercial_only=true)」模式：常规修图管线自动卸载仅调用云端 MIT/Apache-2.0 模型；"
+            "如为个人自用想同时启用云端 BiRefNet-V2 4K / Sapiens2-5B / Depth Pro 2 / ObjectClear / OSDFace，请在「AI 模型中心」将授权策略切为「ALL · 扩展协议」。"
         )
 
     return PersonalDoctorReport(

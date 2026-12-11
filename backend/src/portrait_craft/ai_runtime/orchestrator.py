@@ -15,13 +15,10 @@ from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.ai_runtime.hardware import CapabilitySlot
 from portrait_craft.core.edit_settings import ColorAdjustments
 from portrait_craft.core.models import ColorMatchSettings, PresetConfig
-from portrait_craft.retouch.body import body_processing_requested
-from portrait_craft.retouch.face import RGBImage
-from portrait_craft.retouch.local_masks import local_layers_need_semantic_context
-from portrait_craft.retouch.relight import relight_is_active
 
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+    from portrait_craft.retouch.face import RGBImage
 
 _LOG = logging.getLogger(__name__)
 _DEFAULT_COLOR = ColorAdjustments()
@@ -57,6 +54,10 @@ def determine_batch_perception_slots(
     color_match: ColorMatchSettings | None = None,
 ) -> tuple[CapabilitySlot, ...]:
     """Identify which full-frame heavy AI perception slots are needed by a batch preset."""
+    from portrait_craft.retouch.body import body_processing_requested
+    from portrait_craft.retouch.local_masks import local_layers_need_semantic_context
+    from portrait_craft.retouch.relight import relight_is_active
+
     adj = preset.adjustments
     strengths = preset.strengths
     local_strengths = [

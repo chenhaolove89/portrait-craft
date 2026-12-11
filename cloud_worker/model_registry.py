@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import logging
 import subprocess
@@ -41,6 +42,8 @@ class CloudSlotSpec:
     license_tier: LicenseTier
     commercial_ok: bool
     output_kind: OutputKind
+    default_steps: int = 20
+    default_guidance: float = 3.5
 
 
 @dataclass(slots=True)
@@ -252,6 +255,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="commercial_safe",
         commercial_ok=True,
         output_kind="rgb",
+        default_steps=1,
+        default_guidance=1.0,
     ),
     CloudSlotSpec(
         slot="face_restore",
@@ -265,6 +270,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="personal_non_commercial",
         commercial_ok=False,
         output_kind="rgb",
+        default_steps=1,
+        default_guidance=1.0,
     ),
     # ---- Inpaint / Object + Shadow Removal ----
     CloudSlotSpec(
@@ -279,6 +286,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="personal_non_commercial",
         commercial_ok=False,
         output_kind="rgb",
+        default_steps=20,
+        default_guidance=2.5,
     ),
     # ---- Generative Retouch / Edit / Relight ----
     CloudSlotSpec(
@@ -293,6 +302,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="personal_non_commercial",
         commercial_ok=False,
         output_kind="rgb",
+        default_steps=28,
+        default_guidance=3.5,
     ),
     CloudSlotSpec(
         slot="generative_retouch",
@@ -306,6 +317,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="conditional_community",
         commercial_ok=False,
         output_kind="rgb",
+        default_steps=24,
+        default_guidance=3.5,
     ),
     CloudSlotSpec(
         slot="generative_edit",
@@ -319,6 +332,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="conditional_community",
         commercial_ok=False,
         output_kind="rgb",
+        default_steps=20,
+        default_guidance=3.5,
     ),
     CloudSlotSpec(
         slot="generative_edit",
@@ -332,6 +347,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="commercial_safe",
         commercial_ok=True,
         output_kind="rgb",
+        default_steps=20,
+        default_guidance=4.0,
     ),
     CloudSlotSpec(
         slot="generative_relight",
@@ -345,6 +362,8 @@ CLOUD_SLOT_SPECS: tuple[CloudSlotSpec, ...] = (
         license_tier="personal_non_commercial",
         commercial_ok=False,
         output_kind="rgb",
+        default_steps=1,
+        default_guidance=1.0,
     ),
 )
 
@@ -425,6 +444,29 @@ class CloudSlotManager:
     def loaded_model_ids(self) -> set[str]:
         return set(self._loaded_models.keys())
 
+    @staticmethod
+    def _teardown_loaded_entry(entry: Any) -> None:
+        """Detach Diffusers/Accelerate offload hooks and move modules off GPU to avoid VRAM leaks."""
+        raw_objs = list(entry) if isinstance(entry, tuple) else [entry]
+        objs: list[Any] = []
+        for obj in raw_objs:
+            objs.append(obj)
+            inner = getattr(obj, "model", None)
+            if inner is not None and inner is not obj:
+                objs.append(inner)
+        for obj in objs:
+            if obj is None or isinstance(obj, (bool, int, float, str)):
+                continue
+            for hook_method in ("maybe_free_model_hooks", "remove_all_hooks"):
+                fn = getattr(obj, hook_method, None)
+                if callable(fn):
+                    with contextlib.suppress(Exception):
+                        fn()
+            to_fn = getattr(obj, "to", None)
+            if callable(to_fn):
+                with contextlib.suppress(Exception):
+                    to_fn("cpu")
+
     def _release_cuda_cache(self) -> None:
         gc.collect()
         try:
@@ -432,16 +474,26 @@ class CloudSlotManager:
 
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                if hasattr(torch.cuda, "ipc_collect"):
+                    torch.cuda.ipc_collect()
         except Exception:
             pass
 
     def unload(self, model_id: str | None = None) -> dict[str, Any]:
         """Explicitly evict one or all loaded models from VRAM and refresh free VRAM stats."""
         if model_id:
-            removed = [model_id] if self._loaded_models.pop(model_id, None) is not None else []
+            entry = self._loaded_models.pop(model_id, None)
+            if entry is not None:
+                self._teardown_loaded_entry(entry)
+                removed = [model_id]
+            else:
+                removed = []
         else:
             removed = list(self._loaded_models.keys())
+            entries = list(self._loaded_models.values())
             self._loaded_models.clear()
+            for entry in entries:
+                self._teardown_loaded_entry(entry)
         self._release_cuda_cache()
         self.refresh_vram()
         return {
@@ -457,7 +509,9 @@ class CloudSlotManager:
             return
         to_drop = [mid for mid in self._loaded_models if mid != keep_model_id]
         for mid in to_drop:
-            self._loaded_models.pop(mid, None)
+            entry = self._loaded_models.pop(mid, None)
+            if entry is not None:
+                self._teardown_loaded_entry(entry)
         if to_drop:
             self._release_cuda_cache()
 
@@ -775,8 +829,8 @@ class CloudSlotManager:
                 "Natural studio portrait retouching preserving exact facial identity and skin pores.",
             )
         )
-        steps = int(params.get("steps", 20))
-        guidance = float(params.get("guidance", 3.5))
+        steps = max(1, min(60, int(params.get("steps", spec.default_steps))))
+        guidance = max(0.0, min(20.0, float(params.get("guidance", spec.default_guidance))))
         seed = int(params.get("seed", 42))
         gen_device = "cpu" if use_cpu_gen else ("cuda" if torch.cuda.is_available() else "cpu")
         generator = torch.Generator(device=gen_device).manual_seed(seed)
@@ -883,21 +937,33 @@ class CloudSlotManager:
 
         pipe, use_cpu_gen = self._loaded_models[spec.model_id]
         prompt = str(params.get("prompt", "clean natural background seamless continuation"))
-        steps = int(params.get("steps", 20))
-        guidance = float(params.get("guidance", 2.5))
+        steps = max(1, min(60, int(params.get("steps", spec.default_steps))))
+        guidance = max(0.0, min(20.0, float(params.get("guidance", spec.default_guidance))))
         seed = int(params.get("seed", 42))
         gen_device = "cpu" if use_cpu_gen else ("cuda" if torch.cuda.is_available() else "cpu")
         generator = torch.Generator(device=gen_device).manual_seed(seed)
         orig_w, orig_h = image.size
         target_w, target_h = self._aspect_dims_32(orig_w, orig_h, spec.max_input_size)
-        result = pipe(
+        work_img = image.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS)
+        work_mask = mask.convert("L").resize((target_w, target_h), Image.Resampling.NEAREST)
+        kwargs = self._build_diffusers_call_kwargs(
+            pipe,
+            work_img,
+            [],
+            mask=work_mask,
             prompt=prompt,
-            image=image.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS),
-            mask_image=mask.convert("L").resize((target_w, target_h), Image.Resampling.NEAREST),
-            num_inference_steps=steps,
-            guidance_scale=guidance,
+            steps=steps,
+            guidance=guidance,
             generator=generator,
-        ).images[0]
+            width=target_w,
+            height=target_h,
+        )
+        try:
+            out_obj = pipe(**kwargs)
+        except RuntimeError as exc:
+            self._release_cuda_cache()
+            raise exc
+        result = out_obj.images[0] if hasattr(out_obj, "images") else out_obj[0]
         if result.size != (orig_w, orig_h):
             result = result.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
         return SlotInferenceOutput(

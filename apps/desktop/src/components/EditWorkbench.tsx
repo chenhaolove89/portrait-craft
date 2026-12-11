@@ -190,6 +190,7 @@ export interface EditWorkbenchProps {
   onDeleteVirtualCopy?: (copyId: string) => void;
   inputPath?: string;
   outputDir?: string;
+  personalEngineVersion?: number;
   onNotice?: (message: string) => void;
 }
 
@@ -269,6 +270,7 @@ export function EditWorkbench({
   onDeleteVirtualCopy,
   inputPath,
   outputDir,
+  personalEngineVersion = 0,
   onNotice,
 }: EditWorkbenchProps) {
   const [activeCategory, setActiveCategory] = useState<InspectorCategoryKey>("portrait");
@@ -736,6 +738,8 @@ export function EditWorkbench({
             <GenerativeStudioPanel
               inputPath={inputPath}
               outputDir={outputDir}
+              isActive={activeCategory === "generative"}
+              syncVersion={personalEngineVersion}
               onOpenModelCenter={onOpenModelCenter}
               onNotice={onNotice}
             />

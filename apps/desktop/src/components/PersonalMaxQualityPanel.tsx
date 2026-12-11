@@ -280,6 +280,7 @@ export function PersonalMaxQualityPanel({
     try {
       const next = await saveSdCpp(runtimeDirDraft.trim(), weightsDirDraft.trim() || undefined);
       setSdCpp(next);
+      onCloudChanged?.();
       onNotice?.(
         next.state === "ready"
           ? "已接入统一 sd-cli (GGUF) 个人生成式运行库。"
@@ -302,6 +303,9 @@ export function PersonalMaxQualityPanel({
   const photoName = photoPath ? photoPath.split(/[\\/]/).pop() || photoPath : "";
   const caps = cloud?.capabilities ?? null;
   const plan = sdcpp?.hardware_plan ?? null;
+  const hasFilteredPersonalCloudSlots = Boolean(
+    commercialOnly && cloud?.status === "ready" && caps?.slots.some((s) => !s.commercial_ok),
+  );
 
   return (
     <section
@@ -386,6 +390,14 @@ export function PersonalMaxQualityPanel({
             <code>cloud_worker/colab_launcher.ipynb</code>，粘贴隧道地址即可自动升级重型槽位。
           </p>
 
+          {hasFilteredPersonalCloudSlots && (
+            <p className="ai-personal-message" role="note">
+              当前处于「仅商用安全权重」模式：常规修图自动卸载仅调用云端 MIT / Apache-2.0
+              槽位；如需在常规修图中同时启用云端 BiRefNet-V2 4K / Sapiens2-5B / Depth Pro 2 /
+              ObjectClear / OSDFace，请将上方「模型商业授权筛选」切换为「ALL · 扩展协议」。
+            </p>
+          )}
+
           <form
             className="ai-personal-form-row"
             onSubmit={(event) => {
@@ -440,6 +452,9 @@ export function PersonalMaxQualityPanel({
                     <span className="ai-model-tag">{slotInfo.precision.toUpperCase()}</span>
                     {slotInfo.loaded_in_vram && (
                       <span className="ai-model-tag resident">显存常驻</span>
+                    )}
+                    {commercialOnly && !slotInfo.commercial_ok && (
+                      <span className="ai-model-tag conditional-community">常规管线受商用策略过滤</span>
                     )}
                   </div>
                   <div className="ai-model-title-row">

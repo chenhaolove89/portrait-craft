@@ -1183,3 +1183,257 @@ def test_cloud_worker_diffusers_kwargs_and_colab_launcher_hardening() -> None:
     assert "_drain_tunnel_logs" in all_src
     assert "127.0.0.1:8765/v1/health" in all_src
     assert "127.0.0.1:8000" not in all_src
+
+
+def test_localized_mask_inward_feather_has_no_half_step_seam_and_handles_full_mask() -> None:
+    from portrait_craft.retouch.relight_fusion import apply_localized_mask_composite
+
+    src = np.full((128, 128, 3), 40, dtype=np.uint8)
+    edited = np.full((128, 128, 3), 240, dtype=np.uint8)
+    mask = np.zeros((128, 128), dtype=np.uint8)
+    mask[32:96, 32:96] = 255
+
+    out = apply_localized_mask_composite(src, edited, mask, feather_px=4.0)
+
+    # Every outside pixel stays 100% byte-exact
+    assert np.array_equal(out[mask == 0], src[mask == 0])
+    # 1px inside the binary mask transitions smoothly from 40 (no 0.5->0.0 ~140 cliff!)
+    edge_px = int(out[32, 64, 0])
+    assert 40 <= edge_px <= 55, f"Expected smooth inward edge near 40, got {edge_px}"
+    # Deep center receives full edit
+    assert int(out[64, 64, 0]) == 240
+
+    # All-white full mask must apply cleanly (never collapse to 0 distance)
+    full_mask = np.full((128, 128), 255, dtype=np.uint8)
+    full_out = apply_localized_mask_composite(src, edited, full_mask, feather_px=4.0)
+    assert np.array_equal(full_out, edited)
+
+
+def test_relight_guided_filter_prevents_silhouette_halo_bleed() -> None:
+    from portrait_craft.retouch.relight_fusion import fuse_illumination_ratio_field
+
+    # High-contrast silhouette: left dark hair (22) vs right bright neutral backdrop (225)
+    src = np.zeros((128, 128, 3), dtype=np.uint8)
+    src[:, :64] = [22, 22, 22]
+    src[:, 64:] = [225, 225, 225]
+
+    # Guide lifts & warms ONLY the dark hair half while keeping backdrop untouched
+    guide = src.copy()
+    guide[:, :64] = [58, 48, 36]
+
+    relit = fuse_illumination_ratio_field(src, guide, strength=1.0, chroma_strength=0.6)
+
+    # Backdrop 2px past the silhouette edge stays free of dark/colored halo bleed
+    edge_bg = relit[64, 66]
+    assert np.all(np.abs(edge_bg.astype(np.int32) - 225) <= 6), f"Unexpected halo on backdrop: {edge_bg}"
+    # Dark hair interior receives the warm key-light lift
+    assert int(relit[64, 32, 0]) > 30
+
+
+def test_multiband_skin_fallback_isolates_skin_global_shift_from_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import portrait_craft.retouch.beautygrpo as beautygrpo_mod
+    from portrait_craft.retouch.face import AnalyzedFace
+
+    h, w = 220, 220
+    src = np.full((h, w, 3), [40, 40, 40], dtype=np.uint8)
+    skin_mask = np.zeros((h, w), dtype=np.uint8)
+    skin_mask[60:160, 60:160] = 255
+    src[60:160, 60:160] = [192, 150, 132]
+
+    # Guide leaves skin untouched but radically turns surrounding background blazing magenta
+    guide = np.full((h, w, 3), [255, 20, 255], dtype=np.uint8)
+    guide[60:160, 60:160] = [192, 150, 132]
+
+    face = AnalyzedFace(
+        bounds=(60, 60, 160, 160),
+        landmarks=np.full((468, 2), [110.0, 110.0], dtype=np.float32),
+        skin_mask=skin_mask,
+    )
+    monkeypatch.setattr(beautygrpo_mod, "fuse_generative_portrait_guide", lambda *a, **k: None)
+
+    fused = fuse_multiband_skin_generative(src, guide, faces=[face], strength=0.9)
+    assert np.array_equal(fused[skin_mask == 0], src[skin_mask == 0])
+    # Cheek skin must NOT be tinted green/shifted by the magenta background change
+    cheek_px = fused[110, 110].astype(np.int32)
+    assert np.max(np.abs(cheek_px - np.array([192, 150, 132]))) <= 2, f"Skin contaminated: {cheek_px}"
+
+
+def test_arcface_embedder_supports_fp16_and_nhwc_inputs_and_runs_on_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from portrait_craft.retouch.face import AnalyzedFace
+    from portrait_craft.retouch.identity import OptionalOnnxArcFaceEmbedder
+
+    fake_onnx = tmp_path / "glintr100.onnx"
+    fake_onnx.write_bytes(b"fake-onnx")
+    recorded_feeds: list[np.ndarray] = []
+    recorded_ort_providers: list[list[str]] = []
+
+    class FakeInput:
+        name = "input_1"
+        type = "tensor(float16)"
+        shape = [1, 112, 112, 3]
+
+    class FakeSessionOptions:
+        log_severity_level: int = 2
+        enable_mem_pattern: bool = True
+
+    class FakeSession:
+        def __init__(self, _path: str, *, sess_options: Any = None, providers: list[str] | None = None) -> None:
+            assert sess_options is not None and sess_options.log_severity_level == 3
+            recorded_ort_providers.append(list(providers or []))
+
+        def get_inputs(self) -> list[FakeInput]:
+            return [FakeInput()]
+
+        def run(self, _outs: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            arr = feed["input_1"]
+            recorded_feeds.append(arr)
+            return [np.array([[3.0, 4.0]], dtype=np.float16)]
+
+    fake_ort = types.SimpleNamespace(
+        SessionOptions=FakeSessionOptions,
+        InferenceSession=FakeSession,
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    embedder = OptionalOnnxArcFaceEmbedder(fake_onnx, providers=["CPUExecutionProvider"])
+    face = AnalyzedFace(
+        bounds=(20, 20, 140, 140),
+        landmarks=np.full((468, 2), [80.0, 80.0], dtype=np.float32),
+        skin_mask=np.zeros((160, 160), dtype=np.uint8),
+    )
+    vec = embedder.embed(np.full((160, 160, 3), 128, dtype=np.uint8), face)
+    assert vec is not None
+    assert vec.dtype == np.float32
+    assert np.allclose(vec, np.array([0.6, 0.8], dtype=np.float32), atol=1e-4)
+    assert len(recorded_feeds) == 1
+    assert recorded_feeds[0].dtype == np.float16
+    assert recorded_feeds[0].shape == (1, 112, 112, 3)
+    assert recorded_ort_providers == [["CPUExecutionProvider"]]
+
+    embedder.close()
+    assert embedder._session is None
+
+    # Verify /api/models/personal/generative/run pins ArcFace to CPUExecutionProvider (0 MB CUDA VRAM)
+    recorded_ort_providers.clear()
+
+    def _edit_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        return SlotInferenceOutput(image=image.copy(), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="tok-cpu-arc",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _edit_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-cpu-arc.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+    app.state.container.local_compute.model_manager.models_dir.mkdir(parents=True, exist_ok=True)
+    (app.state.container.local_compute.model_manager.models_dir / "glintr100.onnx").write_bytes(b"fake")
+    app.state.container.local_compute.engine.face_analyzer.analyze = lambda _arr: [face]
+
+    photo = tmp_path / "portrait_arc.png"
+    Image.new("RGB", (160, 160), (130, 120, 115)).save(photo)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45019)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-cpu-arc.trycloudflare.com", "token": "tok-cpu-arc"},
+        ).status_code == 200
+        resp = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo),
+                "backend": "cloud",
+                "slot": "generative_edit",
+                "enforce_identity_gate": True,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["identity_gate"]["status"] == "pass"
+        assert recorded_ort_providers == [["CPUExecutionProvider"]]
+
+
+def test_cloud_worker_lbm_default_1_step_and_teardown_hooks() -> None:
+    from cloud_worker.model_registry import CLOUD_SLOT_SPECS, CloudSlotManager
+
+    specs = {s.model_id: s for s in CLOUD_SLOT_SPECS}
+    assert specs["lbm-relighting-cloud"].default_steps == 1
+    assert specs["lbm-relighting-cloud"].default_guidance == 1.0
+    assert specs["seedvr2-7b-fp16-cloud"].default_steps == 1
+    assert specs["osdface-cvpr25-cloud"].default_steps == 1
+
+    calls: list[str] = []
+
+    class FakeDiffusersPipe:
+        def maybe_free_model_hooks(self) -> None:
+            calls.append("maybe_free_model_hooks")
+
+        def remove_all_hooks(self) -> None:
+            calls.append("remove_all_hooks")
+
+        def to(self, device: str) -> None:
+            calls.append(f"pipe.to:{device}")
+
+    class FakeInnerModel:
+        def to(self, device: str) -> None:
+            calls.append(f"inner.to:{device}")
+
+    class FakeHfPipeline:
+        model = FakeInnerModel()
+
+    mgr = CloudSlotManager(gpu_info=_g4_gpu())
+    mgr._loaded_models["flux2"] = (FakeDiffusersPipe(), True)
+    mgr._loaded_models["depth"] = FakeHfPipeline()
+
+    res = mgr.unload()
+    assert set(res["unloaded"]) == {"flux2", "depth"}
+    assert "maybe_free_model_hooks" in calls
+    assert "remove_all_hooks" in calls
+    assert "pipe.to:cpu" in calls
+    assert "inner.to:cpu" in calls
+
+
+def test_personal_doctor_warns_when_cloud_ready_under_commercial_only(tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.personal_doctor import run_personal_doctor
+
+    report_filtered = run_personal_doctor(
+        models_dir=tmp_path / "models",
+        runtime_dir=tmp_path / "sdcpp",
+        weights_dir=tmp_path / "weights",
+        cloud_configured=True,
+        cloud_base_url="https://colab.trycloudflare.com",
+        cloud_status="ready",
+        cloud_tier_code="T6",
+        cloud_gpu_name="NVIDIA RTX PRO 6000 Blackwell",
+        commercial_only=True,
+    )
+    assert any("ALL · 扩展协议" in r for r in report_filtered.recommendations)
+
+    report_all = run_personal_doctor(
+        models_dir=tmp_path / "models",
+        runtime_dir=tmp_path / "sdcpp",
+        weights_dir=tmp_path / "weights",
+        cloud_configured=True,
+        cloud_base_url="https://colab.trycloudflare.com",
+        cloud_status="ready",
+        cloud_tier_code="T6",
+        cloud_gpu_name="NVIDIA RTX PRO 6000 Blackwell",
+        commercial_only=False,
+    )
+    assert not any("ALL · 扩展协议" in r for r in report_all.recommendations)

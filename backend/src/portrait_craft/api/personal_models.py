@@ -856,6 +856,7 @@ def register_personal_model_routes(
             raise HTTPException(422, str(exc)) from exc
         if deps.local_compute.vision_suite.cloud_bridge is not None:
             deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
+        deps.pipeline.clear_preview_cache()
         if cloud_config_path.is_file():
             cloud_config_path.unlink(missing_ok=True)
 
@@ -1021,10 +1022,12 @@ def register_personal_model_routes(
             return None
         key = str(model_path)
         if key not in arcface_cache:
-            providers = list(deps.local_compute.model_manager.snapshot.available_providers) or [
-                "CPUExecutionProvider"
-            ]
-            arcface_cache[key] = OptionalOnnxArcFaceEmbedder(model_path, providers=providers)
+            # Keep tiny 112x112 ArcFace on CPU (~12 ms/face, 0 MB CUDA VRAM) so it never
+            # pins a standalone CUDA ORT arena outside ModelPool.exclusive_vram_lease on 8 GB GPUs.
+            arcface_cache[key] = OptionalOnnxArcFaceEmbedder(
+                model_path,
+                providers=["CPUExecutionProvider"],
+            )
         return arcface_cache[key]
 
     def _apply_identity_gate_sync(
@@ -1639,6 +1642,7 @@ def register_personal_model_routes(
             cloud_tier_code=cloud_tier_code,
             cloud_gpu_name=cloud_gpu_name,
             cloud_error=cloud_error,
+            commercial_only=deps.local_compute.model_manager.config.commercial_only,
         )
 
     return status

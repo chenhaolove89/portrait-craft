@@ -45,6 +45,48 @@ def _linear_to_srgb(linear: FloatImage) -> FloatImage:
     ).astype(np.float32)
 
 
+def _edge_preserving_field(
+    guide_y: FloatImage,
+    target: FloatImage,
+    sigma: float,
+) -> FloatImage:
+    """Extract smooth low-frequency scalar field guided by `guide_y` without edge halo bleed."""
+    h, w = target.shape[:2]
+    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+        max_dim = max(h, w)
+        scale = min(1.0, 512.0 / float(max_dim)) if max_dim > 512 else 1.0
+        if scale < 1.0:
+            sw = max(16, int(round(w * scale)))
+            sh = max(16, int(round(h * scale)))
+            g_small = cv2.resize(guide_y, (sw, sh), interpolation=cv2.INTER_AREA)
+            t_small = cv2.resize(target, (sw, sh), interpolation=cv2.INTER_AREA)
+            r = max(4, int(round(sigma * scale * 1.4)))
+            filtered_small = cv2.ximgproc.guidedFilter(g_small, t_small, r, 0.025)
+            filtered = cv2.resize(filtered_small, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            r = max(4, int(round(sigma * 1.4)))
+            filtered = cv2.ximgproc.guidedFilter(guide_y, target, r, 0.025)
+        return filtered.astype(np.float32)
+    return cv2.GaussianBlur(target, (0, 0), sigma, borderType=cv2.BORDER_REFLECT_101).astype(np.float32)
+
+
+def _edge_preserving_illumination(
+    guide_y: FloatImage,
+    target_y: FloatImage,
+    sigma: float,
+) -> FloatImage:
+    """Extract non-negative low-frequency illumination without halo bleed across high-contrast edges."""
+    return np.maximum(_edge_preserving_field(guide_y, target_y, sigma), 0.0).astype(np.float32)
+
+
+def _masked_gaussian_lab(lab: FloatImage, support: FloatImage, sigma: float) -> FloatImage:
+    """Normalized Gaussian blur over `support` so background/hair pixels never bleed into skin."""
+    weighted = lab * support[..., None]
+    denom = cv2.GaussianBlur(support, (0, 0), sigma, borderType=cv2.BORDER_REFLECT_101)
+    blurred = cv2.GaussianBlur(weighted, (0, 0), sigma, borderType=cv2.BORDER_REFLECT_101)
+    return (blurred / np.maximum(denom[..., None], 1e-4)).astype(np.float32)
+
+
 def fuse_illumination_ratio_field(
     source: RGBImage,
     relit_guide: RGBImage,
@@ -56,11 +98,11 @@ def fuse_illumination_ratio_field(
     ratio_bounds: tuple[float, float] = (0.55, 1.65),
     chroma_strength: float = 0.55,
 ) -> RGBImage:
-    """Transfer studio lighting from `relit_guide` via a smooth low-frequency ratio field.
+    """Transfer studio lighting from `relit_guide` via a smooth edge-aware low-frequency ratio field.
 
-    Because the ratio `R_low = GaussianLow(guide) / GaussianLow(source)` is strictly
-    low-frequency and applied multiplicatively in linear light, native high-frequency
-    camera skin pores, hair strands, and fabric micro-grain are preserved verbatim.
+    Uses `source` luminance as the structural guide for edge-preserving illumination extraction so
+    dark hair against bright backdrops never develops glowing halos, while native high-frequency
+    camera skin pores and fabric micro-grain remain 100% locked in linear light.
     """
     eff_strength = float(np.clip(strength, 0.0, 1.0))
     if eff_strength <= 0.0:
@@ -78,13 +120,13 @@ def fuse_illumination_ratio_field(
     src_lin = _srgb_to_linear(source.astype(np.float32) / 255.0)
     guide_lin = _srgb_to_linear(guide_resized.astype(np.float32) / 255.0)
 
-    # Rec.709 linear luminance for illumination ratio extraction
+    # Rec.709 linear luminance for edge-preserving illumination ratio extraction
     weights = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
     src_y = np.sum(src_lin * weights[None, None, :], axis=2)
     guide_y = np.sum(guide_lin * weights[None, None, :], axis=2)
 
-    src_low_y = cv2.GaussianBlur(src_y, (0, 0), sigma, borderType=cv2.BORDER_REFLECT_101)
-    guide_low_y = cv2.GaussianBlur(guide_y, (0, 0), sigma, borderType=cv2.BORDER_REFLECT_101)
+    src_low_y = _edge_preserving_illumination(src_y, src_y, sigma)
+    guide_low_y = _edge_preserving_illumination(src_y, guide_y, sigma)
 
     eps = 0.035
     min_r, max_r = float(ratio_bounds[0]), float(ratio_bounds[1])
@@ -123,18 +165,17 @@ def fuse_illumination_ratio_field(
     if eff_chroma <= 1e-3:
         return relit_srgb
 
-    # Transfer smooth low-frequency light color cast (a/b channels in CIE-LAB)
+    # Transfer smooth edge-aware low-frequency light color cast (a/b channels in CIE-LAB)
     src_lab = rgb_to_lab(source)
     guide_lab = rgb_to_lab(guide_resized)
     relit_lab = rgb_to_lab(relit_srgb)
 
-    src_ab_low = cv2.GaussianBlur(
-        src_lab[..., 1:3], (0, 0), sigma * 1.25, borderType=cv2.BORDER_REFLECT_101
-    )
-    guide_ab_low = cv2.GaussianBlur(
-        guide_lab[..., 1:3], (0, 0), sigma * 1.25, borderType=cv2.BORDER_REFLECT_101
-    )
-    ab_delta = np.clip(guide_ab_low - src_ab_low, -14.0, 14.0)
+    chroma_sigma = sigma * 1.25
+    ab_delta = np.empty((h, w, 2), dtype=np.float32)
+    for ch_idx in range(2):
+        src_ch = _edge_preserving_field(src_y, src_lab[..., ch_idx + 1], chroma_sigma)
+        guide_ch = _edge_preserving_field(src_y, guide_lab[..., ch_idx + 1], chroma_sigma)
+        ab_delta[..., ch_idx] = np.clip(guide_ch - src_ch, -14.0, 14.0)
     relit_lab[..., 1:3] = np.clip(
         relit_lab[..., 1:3] + ab_delta * (alpha[..., None] * eff_chroma),
         -128.0,
@@ -275,6 +316,7 @@ def _three_band_lab_fuse(
     *,
     strength: float,
     preserve_texture: float,
+    support_mask: FloatImage | None = None,
 ) -> RGBImage:
     """Core 3-band CIE-LAB frequency fusion anchoring ultra-high-frequency camera pores to `source`."""
     h, w = source.shape[:2]
@@ -284,18 +326,28 @@ def _three_band_lab_fuse(
     sigma_pore = max(0.9, min(4.0, min_dim * 0.0055))
     sigma_low = max(4.5, min(28.0, min_dim * 0.045))
 
-    src_mid_low = cv2.GaussianBlur(src_lab, (0, 0), sigma_pore, borderType=cv2.BORDER_REFLECT_101)
-    gen_mid_low = cv2.GaussianBlur(gen_lab, (0, 0), sigma_pore, borderType=cv2.BORDER_REFLECT_101)
-    src_low = cv2.GaussianBlur(src_lab, (0, 0), sigma_low, borderType=cv2.BORDER_REFLECT_101)
-    gen_low = cv2.GaussianBlur(gen_lab, (0, 0), sigma_low, borderType=cv2.BORDER_REFLECT_101)
+    if support_mask is not None and float(support_mask.sum()) >= 32.0:
+        sup = np.clip(support_mask.astype(np.float32), 0.0, 1.0)
+        src_mid_low = _masked_gaussian_lab(src_lab, sup, sigma_pore)
+        gen_mid_low = _masked_gaussian_lab(gen_lab, sup, sigma_pore)
+        src_low = _masked_gaussian_lab(src_lab, sup, sigma_low)
+        gen_low = _masked_gaussian_lab(gen_lab, sup, sigma_low)
+        raw_low_diff = gen_low - src_low
+        w_sum = max(float(sup.sum()), 1e-4)
+        global_shift = (np.sum(raw_low_diff * sup[..., None], axis=(0, 1)) / w_sum)[None, None, :]
+    else:
+        src_mid_low = cv2.GaussianBlur(src_lab, (0, 0), sigma_pore, borderType=cv2.BORDER_REFLECT_101)
+        gen_mid_low = cv2.GaussianBlur(gen_lab, (0, 0), sigma_pore, borderType=cv2.BORDER_REFLECT_101)
+        src_low = cv2.GaussianBlur(src_lab, (0, 0), sigma_low, borderType=cv2.BORDER_REFLECT_101)
+        gen_low = cv2.GaussianBlur(gen_lab, (0, 0), sigma_low, borderType=cv2.BORDER_REFLECT_101)
+        raw_low_diff = gen_low - src_low
+        global_shift = np.mean(raw_low_diff, axis=(0, 1), keepdims=True)
 
     src_mid = src_mid_low - src_low
     gen_mid = gen_mid_low - gen_low
     src_high = src_lab - src_mid_low
     gen_high = gen_lab - gen_mid_low
 
-    raw_low_diff = gen_low - src_low
-    global_shift = np.mean(raw_low_diff, axis=(0, 1), keepdims=True)
     local_low_delta = raw_low_diff - global_shift
     local_low_delta[..., 0] = np.clip(local_low_delta[..., 0], -9.5, 11.5)
     local_low_delta[..., 1] = np.clip(local_low_delta[..., 1], -7.5, 7.5)
@@ -331,9 +383,9 @@ def fuse_multiband_skin_generative(
     inside the semantic skin support shielded by `build_accessory_guards` (eyes, brows,
     lips, teeth, hair, glasses, jewelry, and background stay strictly byte-exact).
     If phase-correlation rejects a heavily stylized guide for a detected face, falls back
-    strictly inside `(working_skin_mask > 0) & (anatomy_protect_mask < 0.55)` so eyes,
-    lips, hair, and background are never altered. Only when `faces` is empty (e.g. back/
-    shoulder shot or synthetic patch) does full-frame 3-band CIE-LAB fusion run.
+    strictly inside `(working_skin_mask > 0) & (anatomy_protect_mask < 0.55)` using skin-
+    masked frequency separation and inward feathering so background color shifts never
+    contaminate skin tone and eyes/lips/hair/background stay 100% byte-exact.
     """
     from portrait_craft.retouch.beautygrpo import fuse_generative_portrait_guide
     from portrait_craft.retouch.skin_guards import build_accessory_guards
@@ -385,20 +437,29 @@ def fuse_multiband_skin_generative(
                 continue
 
             # Guarded face-skin 3-band fallback: keeps eyes, lips, brows, hair, glasses,
-            # and background 100% byte-exact even when phase correlation declines the guide.
+            # and background 100% byte-exact while preventing background bleed into skin tone.
             allow = (guards.working_skin_mask > 0) & (guards.anatomy_protect_mask < 0.55)
             if not np.any(allow):
                 continue
+            skin_w = (guards.working_skin_mask.astype(np.float32) / 255.0) * np.clip(
+                1.0 - guards.anatomy_protect_mask.astype(np.float32), 0.0, 1.0
+            )
+            if np.all(allow):
+                alpha_skin = np.clip(skin_w, 0.0, 1.0).astype(np.float32)
+            else:
+                dist = cv2.distanceTransform(allow.astype(np.uint8), cv2.DIST_L2, 5)
+                feather_r = max(1.5, min(6.0, face.face_height * 0.015, max(1.0, float(dist.max()) * 0.5)))
+                ramp = np.clip((dist - 0.5) / feather_r, 0.0, 1.0).astype(np.float32)
+                smooth_ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+                alpha_skin = np.where(allow, np.clip(skin_w * smooth_ramp, 0.0, 1.0), 0.0).astype(np.float32)
+
             fallback_crop = _three_band_lab_fuse(
                 src_crop,
                 gen_crop,
                 strength=eff_strength,
                 preserve_texture=preserve_texture,
+                support_mask=alpha_skin,
             )
-            skin_w = (guards.working_skin_mask.astype(np.float32) / 255.0) * np.clip(
-                1.0 - guards.anatomy_protect_mask.astype(np.float32), 0.0, 1.0
-            )
-            alpha_skin = np.where(allow, np.clip(skin_w, 0.0, 1.0), 0.0).astype(np.float32)
             blended_crop = out_crop.copy()
             mixed = (
                 out_crop[allow].astype(np.float32) * (1.0 - alpha_skin[allow, None])
@@ -424,10 +485,11 @@ def apply_localized_mask_composite(
     *,
     feather_px: float | None = None,
 ) -> RGBImage:
-    """Composite `edited` onto `source` strictly inside `mask_u8 > 0` with inward feathering.
+    """Composite `edited` onto `source` strictly inside `mask_u8 > 0` with true inward feathering.
 
-    Every pixel where `mask_u8 == 0` remains 100% byte-exact from `source`, preventing
-    generative models from drifting outside the user's painted local repair mask.
+    Uses Euclidean distance-transform inward ramp (`0` at mask edge -> `1` inside) so binary
+    masks transition seamlessly with zero 0.5->0.0 boundary step seam, while every pixel where
+    `mask_u8 == 0` stays 100% byte-exact from `source`.
     """
     h, w = source.shape[:2]
     edited_resized = (
@@ -446,13 +508,21 @@ def apply_localized_mask_composite(
     if not np.any(active):
         return source.copy()
 
-    sigma = (
-        float(feather_px)
-        if feather_px is not None
-        else max(1.2, min(8.0, min(h, w) * 0.008))
-    )
-    soft = cv2.GaussianBlur(m_u8.astype(np.float32) / 255.0, (0, 0), sigma)
-    alpha = np.where(active, np.clip(soft, 0.0, 1.0), 0.0).astype(np.float32)
+    mask_strength = m_u8.astype(np.float32) / 255.0
+    if np.all(active):
+        alpha = np.clip(mask_strength, 0.0, 1.0).astype(np.float32)
+    else:
+        sigma = (
+            float(feather_px)
+            if feather_px is not None
+            else max(1.5, min(10.0, min(h, w) * 0.01))
+        )
+        dist = cv2.distanceTransform(active.astype(np.uint8), cv2.DIST_L2, 5)
+        dist_max = float(dist.max())
+        feather_radius = max(1.0, min(max(2.0, sigma * 2.2), max(1.0, dist_max * 0.65)))
+        ramp = np.clip((dist - 0.5) / feather_radius, 0.0, 1.0).astype(np.float32)
+        smooth_ramp = ramp * ramp * (3.0 - 2.0 * ramp)
+        alpha = np.where(active, np.clip(smooth_ramp * mask_strength, 0.0, 1.0), 0.0).astype(np.float32)
 
     out = source.copy()
     blended = (

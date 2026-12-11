@@ -54,6 +54,7 @@ export interface AIModelCenterDialogProps {
   onNotice?: (message: string) => void;
   photoPath?: string;
   recipe?: WorkbenchRecipe;
+  onPersonalEngineChanged?: () => void;
   loaders?: AIModelCenterLoaders;
 }
 
@@ -261,6 +262,7 @@ export function AIModelCenterDialog({
   onNotice,
   photoPath = "",
   recipe,
+  onPersonalEngineChanged,
   loaders,
 }: AIModelCenterDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -791,7 +793,10 @@ export function AIModelCenterDialog({
               commercialOnly={commercialOnly}
               onNotice={onNotice}
               syncVersion={cloudSyncVersion}
-              onCloudChanged={() => setCloudSyncVersion((v) => v + 1)}
+              onCloudChanged={() => {
+                setCloudSyncVersion((v) => v + 1);
+                onPersonalEngineChanged?.();
+              }}
             />
           </>
         )}
@@ -799,7 +804,10 @@ export function AIModelCenterDialog({
         <CloudGpuCard
           onNotice={onNotice}
           syncVersion={cloudSyncVersion}
-          onCloudChanged={() => setCloudSyncVersion((v) => v + 1)}
+          onCloudChanged={() => {
+            setCloudSyncVersion((v) => v + 1);
+            onPersonalEngineChanged?.();
+          }}
           defaultCollapsed={Boolean(personalBeautyGRPO)}
           sharedWithPersonal={Boolean(personalBeautyGRPO)}
         />

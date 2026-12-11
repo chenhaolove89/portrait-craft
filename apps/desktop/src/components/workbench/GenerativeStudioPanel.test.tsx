@@ -131,6 +131,7 @@ describe("GenerativeStudioPanel", () => {
 
     expect(html).toContain("云端 T6 · 96GB 就绪");
     expect(html).toContain("本机 sd-cli (1 配方就绪)");
+    expect(html).toContain("刷新状态");
     expect(html).toContain("dress.jpg");
     expect(html).toContain("studio-bg.jpg");
     expect(html).toContain("3-Band CIE-LAB 锁毛孔皮肤融合");

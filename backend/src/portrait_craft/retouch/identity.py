@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import threading
 from collections.abc import Sequence
@@ -95,12 +96,26 @@ class OptionalOnnxArcFaceEmbedder:
         self._providers = list(providers) if providers is not None else ["CPUExecutionProvider"]
         self._session: Any | None = None
         self._input_name: str | None = None
+        self._input_dtype: np.dtype[Any] = np.dtype(np.float32)
+        self._input_nhwc: bool = False
         self._load_attempted = False
         self._lock = threading.Lock()
 
     @property
     def name(self) -> str:
         return f"onnx-arcface({self.model_path.name})" if self.model_path else "onnx-arcface(disabled)"
+
+    def close(self) -> None:
+        """Release the underlying ONNX Runtime session cleanly."""
+        with self._lock:
+            sess = self._session
+            self._session = None
+            self._input_name = None
+            self._load_attempted = False
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
 
     def _ensure_session_locked(self) -> bool:
         if self._session is not None:
@@ -112,6 +127,7 @@ class OptionalOnnxArcFaceEmbedder:
             import onnxruntime as ort
 
             opts = ort.SessionOptions()
+            opts.log_severity_level = 3
             if "DmlExecutionProvider" in self._providers:
                 opts.enable_mem_pattern = False
                 exec_mode = getattr(ort, "ExecutionMode", None)
@@ -122,7 +138,17 @@ class OptionalOnnxArcFaceEmbedder:
                 sess_options=opts,
                 providers=self._providers,
             )
-            self._input_name = sess.get_inputs()[0].name
+            inp = sess.get_inputs()[0]
+            self._input_name = inp.name
+            type_str = str(getattr(inp, "type", "tensor(float)")).lower()
+            self._input_dtype = np.dtype(np.float16) if "float16" in type_str else np.dtype(np.float32)
+            shape = getattr(inp, "shape", None)
+            self._input_nhwc = bool(
+                isinstance(shape, (list, tuple))
+                and len(shape) == 4
+                and shape[3] == 3
+                and shape[1] != 3
+            )
             self._session = sess
             return True
         except Exception:
@@ -138,12 +164,15 @@ class OptionalOnnxArcFaceEmbedder:
         if aligned is None:
             return None
         blob = (aligned.astype(np.float32) - 127.5) / 128.0
-        nchw = np.transpose(blob, (2, 0, 1))[None, ...].astype(np.float32)
         with self._lock:
             if not self._ensure_session_locked() or self._session is None or self._input_name is None:
                 return None
+            tensor = (
+                blob[None, ...] if self._input_nhwc else np.transpose(blob, (2, 0, 1))[None, ...]
+            )
+            feed = np.ascontiguousarray(tensor.astype(self._input_dtype))
             try:
-                outputs = self._session.run(None, {self._input_name: nchw})
+                outputs = self._session.run(None, {self._input_name: feed})
             except Exception:
                 return None
         vec = np.asarray(outputs[0], dtype=np.float32).reshape(-1)

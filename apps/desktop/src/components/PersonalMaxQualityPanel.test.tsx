@@ -218,6 +218,22 @@ describe("PersonalMaxQualityPanel", () => {
     expect(html).toContain("已启用 RTX 2080 / Turing 兼容过滤");
   });
 
+  it("shows actionable license-policy guidance when cloud is ready under commercialOnly mode", () => {
+    const html = renderToStaticMarkup(
+      <PersonalMaxQualityPanel
+        photoPath="/photos/portrait.jpg"
+        commercialOnly={true}
+        initialCatalog={buildSampleCatalog()}
+        initialSdCpp={buildSampleSdCpp()}
+        initialCloud={buildSampleCloud()}
+      />,
+    );
+
+    expect(html).toContain("当前处于「仅商用安全权重」模式");
+    expect(html).toContain("ALL · 扩展协议");
+    expect(html).toContain("常规管线受商用策略过滤");
+  });
+
   it("wires personal catalog, sd-cli, cloud config, cloud unload, and cloud slot preview client helpers", async () => {
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
