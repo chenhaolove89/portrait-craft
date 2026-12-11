@@ -62,6 +62,7 @@
         "lora_tag": "<lora:beautygrpo:1>",
         "supports_ref_images": 1,
         "supports_rgba_output": false,
+        "aspect_mode": "square",
         "extra_args": ["--lora-apply-mode", "forward"],
         "expected_log_marker": "(760 / 760) LoRA tensors have been applied",
         "forbidden_log_markers": ["incompatible LoRA tensors", "unused lora tensor"]

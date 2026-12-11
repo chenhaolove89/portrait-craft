@@ -364,10 +364,35 @@ class CloudSlotManager:
         commercial_only: bool = False,
         custom_runners: dict[str, SlotRunnerFn] | None = None,
     ) -> None:
+        self._gpu_from_probe = gpu_info is None
         self.gpu = gpu_info or probe_cloud_gpu()
         self.commercial_only = commercial_only
         self._loaded_models: dict[str, Any] = {}
         self._custom_runners: dict[str, SlotRunnerFn] = dict(custom_runners or {})
+
+    def refresh_vram(self) -> CloudGpuInfo:
+        """Refresh live CUDA free/total VRAM when running on a probed GPU."""
+        if not self._gpu_from_probe:
+            return self.gpu
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                total_mb = int(total_b // (1024 * 1024))
+                free_mb = int(free_b // (1024 * 1024))
+                tier, code, resident = classify_cloud_tier(total_mb)
+                self.gpu = CloudGpuInfo(
+                    name=self.gpu.name,
+                    vram_total_mb=total_mb,
+                    vram_free_mb=free_mb,
+                    cloud_tier=tier,
+                    tier_code=code,
+                    resident_mode=resident,
+                )
+        except Exception:
+            pass
+        return self.gpu
 
     def available_specs(self, *, slot: str | None = None) -> list[CloudSlotSpec]:
         vram = self.gpu.vram_total_mb
@@ -400,6 +425,33 @@ class CloudSlotManager:
     def loaded_model_ids(self) -> set[str]:
         return set(self._loaded_models.keys())
 
+    def _release_cuda_cache(self) -> None:
+        gc.collect()
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def unload(self, model_id: str | None = None) -> dict[str, Any]:
+        """Explicitly evict one or all loaded models from VRAM and refresh free VRAM stats."""
+        if model_id:
+            removed = [model_id] if self._loaded_models.pop(model_id, None) is not None else []
+        else:
+            removed = list(self._loaded_models.keys())
+            self._loaded_models.clear()
+        self._release_cuda_cache()
+        self.refresh_vram()
+        return {
+            "ok": True,
+            "unloaded": removed,
+            "remaining": sorted(self._loaded_models.keys()),
+            "vram_free_mb": self.gpu.vram_free_mb,
+            "vram_total_mb": self.gpu.vram_total_mb,
+        }
+
     def _evict_if_not_resident(self, keep_model_id: str) -> None:
         if self.gpu.resident_mode:
             return
@@ -407,14 +459,7 @@ class CloudSlotManager:
         for mid in to_drop:
             self._loaded_models.pop(mid, None)
         if to_drop:
-            gc.collect()
-            try:
-                import torch  # type: ignore[import-not-found]
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            self._release_cuda_cache()
 
     def _load_birefnet_pipeline(self, spec: CloudSlotSpec) -> Any:
         import torch  # type: ignore[import-not-found]
@@ -465,12 +510,173 @@ class CloudSlotManager:
             metadata={"resolved_input_size": target_size, "hf_repo": spec.hf_repo},
         )
 
+    def _run_human_parsing(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        import torch.nn.functional as F  # type: ignore[import-not-found]
+        from transformers import (  # type: ignore[import-not-found]
+            AutoImageProcessor,
+            AutoModelForSemanticSegmentation,
+        )
+
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            processor = AutoImageProcessor.from_pretrained(spec.hf_repo, trust_remote_code=True)
+            model = AutoModelForSemanticSegmentation.from_pretrained(
+                spec.hf_repo,
+                trust_remote_code=True,
+                torch_dtype=dtype,
+            )
+            model.to(device).eval()
+            self._loaded_models[spec.model_id] = (processor, model, device, dtype)
+
+        processor, model, device, dtype = self._loaded_models[spec.model_id]
+        orig_w, orig_h = image.size
+        inputs = processor(images=image.convert("RGB"), return_tensors="pt")
+        inputs = {
+            k: v.to(device=device, dtype=dtype if v.is_floating_point() else v.dtype)
+            for k, v in inputs.items()
+        }
+        with torch.inference_mode():
+            outputs = model(**inputs)
+            logits = outputs.logits if hasattr(outputs, "logits") else outputs[0]
+            upsampled = F.interpolate(
+                logits.float(),
+                size=(orig_h, orig_w),
+                mode="bilinear",
+                align_corners=False,
+            )
+            labels = upsampled.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
+        num_classes = int(logits.shape[1]) if logits.ndim >= 2 else 28
+        schema = "schp_18" if num_classes <= 18 else "sapiens_28"
+        label_img = Image.fromarray(labels, mode="L")
+        return SlotInferenceOutput(
+            image=label_img,
+            output_kind="mask16",
+            metadata={
+                "schema": schema,
+                "num_classes": num_classes,
+                "hf_repo": spec.hf_repo,
+                "requested_size": params.get("input_size", spec.max_input_size),
+            },
+        )
+
+    def _run_relight_normals(
+        self,
+        spec: CloudSlotSpec,
+        image: Image.Image,
+        params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        import torch  # type: ignore[import-not-found]
+        import torch.nn.functional as F  # type: ignore[import-not-found]
+        from transformers import AutoImageProcessor, AutoModel  # type: ignore[import-not-found]
+
+        if spec.model_id not in self._loaded_models:
+            self._evict_if_not_resident(spec.model_id)
+            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            processor = AutoImageProcessor.from_pretrained(spec.hf_repo, trust_remote_code=True)
+            model = AutoModel.from_pretrained(
+                spec.hf_repo,
+                trust_remote_code=True,
+                torch_dtype=dtype,
+            )
+            model.to(device).eval()
+            self._loaded_models[spec.model_id] = (processor, model, device, dtype)
+
+        processor, model, device, dtype = self._loaded_models[spec.model_id]
+        orig_w, orig_h = image.size
+        inputs = processor(images=image.convert("RGB"), return_tensors="pt")
+        inputs = {
+            k: v.to(device=device, dtype=dtype if v.is_floating_point() else v.dtype)
+            for k, v in inputs.items()
+        }
+        with torch.inference_mode():
+            outputs = model(**inputs)
+            if isinstance(outputs, dict) and "normal" in outputs:
+                raw_normals = outputs["normal"]
+            elif hasattr(outputs, "normal"):
+                raw_normals = outputs.normal
+            elif hasattr(outputs, "logits"):
+                raw_normals = outputs.logits
+            else:
+                raw_normals = outputs[0]
+            if raw_normals.ndim == 3:
+                raw_normals = raw_normals.unsqueeze(0)
+            upsampled = F.interpolate(
+                raw_normals[:, :3].float(),
+                size=(orig_h, orig_w),
+                mode="bilinear",
+                align_corners=False,
+            )[0]
+            arr = upsampled.permute(1, 2, 0).cpu().numpy()
+        norm = np.sqrt(np.sum(arr * arr, axis=2, keepdims=True))
+        unit = arr / np.maximum(norm, 1e-5)
+        rgb = np.clip(np.rint((unit * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
+        return SlotInferenceOutput(
+            image=Image.fromarray(rgb, mode="RGB"),
+            output_kind="normal_rgb",
+            metadata={
+                "hf_repo": spec.hf_repo,
+                "requested_size": params.get("input_size", spec.max_input_size),
+            },
+        )
+
+    @staticmethod
+    def _build_diffusers_call_kwargs(
+        pipe: Any,
+        image: Image.Image,
+        refs: list[Image.Image],
+        *,
+        mask: Image.Image | None,
+        prompt: str,
+        steps: int,
+        guidance: float,
+        generator: Any,
+    ) -> dict[str, Any]:
+        """Inspect `pipe.__call__` signature to route multi-ref images cleanly across Diffusers pipelines."""
+        import inspect
+
+        rgb_img = image.convert("RGB")
+        ref_rgbs = [r.convert("RGB") for r in refs]
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "image": rgb_img,
+            "num_inference_steps": steps,
+            "guidance_scale": guidance,
+            "generator": generator,
+        }
+        try:
+            sig_params = inspect.signature(pipe.__call__).parameters
+        except (TypeError, ValueError):
+            sig_params = {}
+
+        if ref_rgbs:
+            if "reference_images" in sig_params:
+                kwargs["reference_images"] = ref_rgbs
+            elif "ref_images" in sig_params:
+                kwargs["ref_images"] = ref_rgbs
+            else:
+                # QwenImageEditPlusPipeline / Flux2Pipeline accept `image=[src, *refs]`
+                kwargs["image"] = [rgb_img, *ref_rgbs]
+        if mask is not None and "mask_image" in sig_params:
+            kwargs["mask_image"] = mask.convert("L")
+        return kwargs
+
     def _run_diffusers_edit(
         self,
         spec: CloudSlotSpec,
         image: Image.Image,
         refs: list[Image.Image],
         params: dict[str, Any],
+        *,
+        mask: Image.Image | None = None,
     ) -> SlotInferenceOutput:
         import torch  # type: ignore[import-not-found]
         from diffusers import AutoPipelineForImage2Image  # type: ignore[import-not-found]
@@ -500,15 +706,16 @@ class CloudSlotManager:
         seed = int(params.get("seed", 42))
         generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
 
-        kwargs: dict[str, Any] = {
-            "prompt": prompt,
-            "image": image.convert("RGB"),
-            "num_inference_steps": steps,
-            "guidance_scale": guidance,
-            "generator": generator,
-        }
-        if refs:
-            kwargs["reference_images"] = [r.convert("RGB") for r in refs]
+        kwargs = self._build_diffusers_call_kwargs(
+            pipe,
+            image,
+            refs,
+            mask=mask,
+            prompt=prompt,
+            steps=steps,
+            guidance=guidance,
+            generator=generator,
+        )
         result = pipe(**kwargs).images[0]
         return SlotInferenceOutput(
             image=result.convert("RGB"),
@@ -616,12 +823,16 @@ class CloudSlotManager:
 
         if spec.slot == "matte":
             return self._run_birefnet(spec, image, req_params)
+        if spec.slot == "human_parsing":
+            return self._run_human_parsing(spec, image, req_params)
         if spec.slot == "depth":
             return self._run_depth(spec, image, req_params)
+        if spec.slot == "relight":
+            return self._run_relight_normals(spec, image, req_params)
         if spec.slot == "inpaint":
             return self._run_inpaint(spec, image, mask, req_params)
         if spec.slot in ("generative_retouch", "generative_edit", "generative_relight"):
-            return self._run_diffusers_edit(spec, image, extra_refs, req_params)
+            return self._run_diffusers_edit(spec, image, extra_refs, req_params, mask=mask)
 
         raise NotImplementedError(
             f"模型 {spec.model_id} ({spec.hf_repo}) 需要先在云端镜像中安装对应的专用推理插件包，"

@@ -1495,6 +1495,14 @@ export interface PersonalCloudStatus {
   error: string | null;
 }
 
+export interface PersonalCloudUnloadResult {
+  ok: boolean;
+  unloaded: string[];
+  vram_free_mb: number;
+  vram_total_mb: number;
+  message: string | null;
+}
+
 export interface PersonalCloudPreviewResult {
   applied: boolean;
   slot: string;
@@ -1525,6 +1533,7 @@ export type PersonalGenerativeSlot =
 export type PersonalGenerativeFusionMode =
   | "auto"
   | "none"
+  | "multiband_skin"
   | "illumination_ratio"
   | "identity_gated_restore"
   | "rgba_layer";
@@ -1536,6 +1545,7 @@ export interface PersonalGenerativeRunRequest {
   model_id?: string | null;
   prompt?: string;
   ref_paths?: string[];
+  mask_data_url?: string | null;
   fusion_mode?: PersonalGenerativeFusionMode;
   strength?: number;
   steps?: number | null;
@@ -1555,11 +1565,17 @@ export interface PersonalGenerativeRunResult {
   has_alpha: boolean;
   ref_count: number;
   elapsed_ms: number;
+  cancelled?: boolean;
   identity_gate: IdentityGatePayload | null;
   saved_layer_path: string | null;
   baseline: string | null;
   evaluated: string | null;
   message: string | null;
+}
+
+export interface PersonalGenerativeCancelResult {
+  cancelled: boolean;
+  message: string;
 }
 
 export interface PersonalSaveLayerRequest {
@@ -1576,6 +1592,26 @@ export interface PersonalSaveLayerResult {
   height: number;
   has_alpha: boolean;
   size_bytes: number;
+}
+
+export interface PersonalExportPsdRequest {
+  source_path: string;
+  image_data_url: string;
+  output_dir?: string | null;
+  layer_name?: string;
+  blend_mode?: string;
+  opacity?: number;
+  suffix?: string;
+}
+
+export interface PersonalExportPsdResult {
+  exported: boolean;
+  format: "psd" | "png_fallback";
+  path: string;
+  layer_png_path: string | null;
+  placed_layers: number;
+  size_bytes: number;
+  message: string | null;
 }
 
 export interface PersonalWeightCheck {

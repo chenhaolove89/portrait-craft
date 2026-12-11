@@ -14,6 +14,10 @@ import type {
 export interface CloudGpuCardProps {
   onNotice?: (message: string) => void;
   initialStatus?: CloudComputeStatus | null;
+  syncVersion?: number;
+  onCloudChanged?: () => void;
+  defaultCollapsed?: boolean;
+  sharedWithPersonal?: boolean;
 }
 
 const PROVIDER_OPTIONS: ReadonlyArray<{
@@ -42,9 +46,18 @@ const PROVIDER_OPTIONS: ReadonlyArray<{
   },
 ];
 
-export function CloudGpuCard({ onNotice, initialStatus = null }: CloudGpuCardProps) {
+export function CloudGpuCard({
+  onNotice,
+  initialStatus = null,
+  syncVersion = 0,
+  onCloudChanged,
+  defaultCollapsed = false,
+  sharedWithPersonal = false,
+}: CloudGpuCardProps) {
   const [status, setStatus] = useState<CloudComputeStatus | null>(initialStatus);
-  const [expanded, setExpanded] = useState(Boolean(initialStatus?.enabled));
+  const [expanded, setExpanded] = useState(
+    defaultCollapsed ? false : Boolean(initialStatus?.enabled),
+  );
   const [providerKind, setProviderKind] = useState<CloudProviderKind>(
     initialStatus?.provider_kind ?? "gcp_cloud_run",
   );
@@ -64,7 +77,7 @@ export function CloudGpuCard({ onNotice, initialStatus = null }: CloudGpuCardPro
         setStatus(next);
         setProviderKind(next.provider_kind);
         setBaseUrl(next.base_url);
-        if (next.enabled) setExpanded(true);
+        if (next.enabled && !defaultCollapsed) setExpanded(true);
       })
       .catch(() => {
         // Optional feature; ignore errors when running against remote/non-local host
@@ -75,7 +88,7 @@ export function CloudGpuCard({ onNotice, initialStatus = null }: CloudGpuCardPro
     return () => {
       active = false;
     };
-  }, [initialStatus]);
+  }, [initialStatus, syncVersion, defaultCollapsed]);
 
   const activeProvider =
     PROVIDER_OPTIONS.find((item) => item.value === providerKind) ?? PROVIDER_OPTIONS[0];
@@ -93,6 +106,7 @@ export function CloudGpuCard({ onNotice, initialStatus = null }: CloudGpuCardPro
       });
       setStatus(next);
       setTokenDraft("");
+      onCloudChanged?.();
       onNotice?.(
         next.enabled
           ? "已启用可选自带云 GPU 算力（混合模式自动加速，异常时无缝回退本机 GPU）"
@@ -136,7 +150,9 @@ export function CloudGpuCard({ onNotice, initialStatus = null }: CloudGpuCardPro
       <div className="ai-section-head">
         <span id="ai-cloud-gpu-title" className="ai-section-title">
           {status?.enabled ? <Cloud size={13} aria-hidden="true" /> : <CloudOff size={13} aria-hidden="true" />}{" "}
-          可选：自带云算力（Google Cloud GPU / 私有节点）
+          {sharedWithPersonal
+            ? "高级云节点选项（Google Cloud Run / GCE SSH 隧道 · 与上方共享配置）"
+            : "可选：自带云算力（Google Cloud GPU / 私有节点）"}
         </span>
         <button
           type="button"
@@ -151,8 +167,10 @@ export function CloudGpuCard({ onNotice, initialStatus = null }: CloudGpuCardPro
       {!expanded && (
         <p className="ai-personal-message">
           {status?.enabled
-            ? `当前已接入私有云节点 (${status.base_url})，批量修图可选 Hybrid / Cloud 加速；随时可关闭切回纯本地。`
-            : "本机 GPU（如 RTX 2080 8GB）在严格串行模式下即可独立完成全部 AI 精修，无需任何云端服务器。如需接入自己的 Google Cloud L4 / GCE GPU，可展开配置。"}
+            ? `当前已接入云节点 (${status.base_url})${sharedWithPersonal ? "，与上方个人 Colab 卡片实时同步" : ""}；异常时无缝回退本机 GPU，随时可关闭切回纯本地。`
+            : sharedWithPersonal
+              ? "与上方 Google AI Ultra Colab 节点共用同一份云端配置（cloud_compute_config.json）；如改用 Cloud Run L4 或 SSH 隧道可展开切换。"
+              : "本机 GPU（如 RTX 2080 8GB）在严格串行模式下即可独立完成全部 AI 精修，无需任何云端服务器。如需接入自己的 Google Cloud L4 / GCE GPU，可展开配置。"}
         </p>
       )}
 

@@ -848,7 +848,7 @@ def create_app(
         _require_local_cloud_admin(request)
         response.headers["Cache-Control"] = "no-store"
         try:
-            return deps.cloud_compute.configure(
+            updated = deps.cloud_compute.configure(
                 enabled=payload.enabled,
                 provider_kind=payload.provider_kind,
                 base_url=payload.base_url,
@@ -857,6 +857,9 @@ def create_app(
                 timeout_seconds=payload.timeout_seconds,
                 fallback_to_local=payload.fallback_to_local,
             )
+            if deps.local_compute.vision_suite.cloud_bridge is not None:
+                deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
+            return updated
         except CloudEndpointValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

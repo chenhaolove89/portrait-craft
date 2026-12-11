@@ -19,6 +19,8 @@ from portrait_craft.ai_runtime.heavy_perception import (
     DetectedFaceBox,
     HumanParsingMaps,
     SceneParsingMaps,
+    _dequantize_u8,
+    _quantize_u8,
     detect_faces,
     predict_face_demographics,
     predict_human_parsing,
@@ -1205,6 +1207,57 @@ class HeavyAIVisionSuite:
         *,
         source_sha256: str | None = None,
     ) -> HumanParsingMaps | None:
+        if self.cloud_bridge is not None:
+            comm_only = self.manager.config.commercial_only
+            cloud_spec = self.cloud_bridge.resolve_slot_model(
+                "human_parsing", commercial_only=comm_only
+            )
+            if cloud_spec is not None:
+                h, w = image.shape[:2]
+                sha = source_sha256 or compute_array_sha256(image)
+                variant = f"human_{h}x{w}"
+                cloud_id = f"cloud:{cloud_spec.model_id}"
+                cached_cloud = self.manager.map_cache.get(sha, "human_parsing", cloud_id, variant)
+                if cached_cloud is not None and {
+                    "clothing",
+                    "body_skin",
+                    "hands_skin",
+                    "face_neck_skin",
+                    "hair",
+                    "footwear",
+                    "person",
+                }.issubset(cached_cloud):
+                    return HumanParsingMaps(
+                        clothing=_dequantize_u8(cached_cloud["clothing"]),
+                        body_skin=_dequantize_u8(cached_cloud["body_skin"]),
+                        hands_skin=_dequantize_u8(cached_cloud["hands_skin"]),
+                        face_neck_skin=_dequantize_u8(cached_cloud["face_neck_skin"]),
+                        hair=_dequantize_u8(cached_cloud["hair"]),
+                        footwear=_dequantize_u8(cached_cloud["footwear"]),
+                        person=_dequantize_u8(cached_cloud["person"]),
+                        model_id=cloud_id,
+                    )
+                cloud_maps = self.cloud_bridge.predict_human_parsing(
+                    image, commercial_only=comm_only
+                )
+                if cloud_maps is not None:
+                    self.manager.map_cache.put(
+                        sha,
+                        "human_parsing",
+                        cloud_maps.model_id,
+                        {
+                            "clothing": _quantize_u8(cloud_maps.clothing),
+                            "body_skin": _quantize_u8(cloud_maps.body_skin),
+                            "hands_skin": _quantize_u8(cloud_maps.hands_skin),
+                            "face_neck_skin": _quantize_u8(cloud_maps.face_neck_skin),
+                            "hair": _quantize_u8(cloud_maps.hair),
+                            "footwear": _quantize_u8(cloud_maps.footwear),
+                            "person": _quantize_u8(cloud_maps.person),
+                        },
+                        variant,
+                    )
+                    return cloud_maps
+
         return predict_human_parsing(
             self.manager,
             self._providers(),

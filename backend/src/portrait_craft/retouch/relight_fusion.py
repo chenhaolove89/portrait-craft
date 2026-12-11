@@ -252,3 +252,159 @@ def apply_identity_gated_blend(
 
     out = source.astype(np.float32) * (1.0 - alpha[..., None]) + gen.astype(np.float32) * alpha[..., None]
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
+
+
+def fuse_multiband_skin_generative(
+    source: RGBImage,
+    generated: RGBImage,
+    *,
+    faces: tuple[AnalyzedFace, ...] | list[AnalyzedFace] = (),
+    strength: float = 0.85,
+    preserve_texture: float = 0.90,
+) -> RGBImage:
+    """Apply 3-Band CIE-LAB pore-preserving skin fusion for generative retouching.
+
+    When analyzed faces are available, applies `fuse_generative_portrait_guide` per face
+    inside the semantic skin support shielded by `build_accessory_guards` (eyes, brows,
+    lips, teeth, hair, glasses, jewelry, and background stay strictly byte-exact).
+    When no face crop qualifies (e.g. back/shoulder shot or synthetic patch), falls back
+    to full-frame 3-band CIE-LAB frequency fusion so native camera micro-pores still stay
+    anchored to `source`.
+    """
+    from portrait_craft.retouch.beautygrpo import fuse_generative_portrait_guide
+    from portrait_craft.retouch.skin_guards import build_accessory_guards
+
+    eff_strength = float(np.clip(strength, 0.0, 1.0))
+    if eff_strength <= 0.0:
+        return source.copy()
+
+    h, w = source.shape[:2]
+    gen_resized = (
+        cv2.resize(generated, (w, h), interpolation=cv2.INTER_CUBIC)
+        if generated.shape[:2] != (h, w)
+        else generated
+    )
+
+    if faces:
+        out = source.copy()
+        applied_any = False
+        for face in faces:
+            x0, y0, x1, y1 = face.bounds
+            pad = max(16, int(round(face.face_height * 0.35)))
+            cx0 = max(0, x0 - pad)
+            cy0 = max(0, y0 - pad)
+            cx1 = min(w, x1 + pad)
+            cy1 = min(h, y1 + pad)
+            if cx1 - cx0 < 72 or cy1 - cy0 < 72:
+                continue
+            src_crop = source[cy0:cy1, cx0:cx1]
+            out_crop = out[cy0:cy1, cx0:cx1]
+            gen_crop = gen_resized[cy0:cy1, cx0:cx1]
+            skin_crop = face.skin_mask[cy0:cy1, cx0:cx1]
+            local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+            guards = build_accessory_guards(out_crop, local_landmarks, skin_crop)
+
+            def _return_crop(_src: RGBImage, *, _crop: RGBImage = gen_crop) -> RGBImage:
+                return _crop
+
+            fused_crop = fuse_generative_portrait_guide(
+                src_crop,
+                out_crop,
+                guards.working_skin_mask,
+                guards.anatomy_protect_mask,
+                face_height=face.face_height,
+                strength=eff_strength,
+                generate=_return_crop,
+                preserve_texture=preserve_texture,
+            )
+            if fused_crop is not None:
+                out[cy0:cy1, cx0:cx1] = fused_crop
+                applied_any = True
+        if applied_any:
+            return out
+
+    # Full-frame 3-band CIE-LAB fallback: transfers mean-centered low + mid tone cleanup
+    # while anchoring ultra-high-frequency camera pores to `source`.
+    src_lab = rgb_to_lab(source)
+    gen_lab = rgb_to_lab(gen_resized)
+    min_dim = max(32, min(h, w))
+    sigma_pore = max(0.9, min(4.0, min_dim * 0.0055))
+    sigma_low = max(4.5, min(28.0, min_dim * 0.045))
+
+    src_mid_low = cv2.GaussianBlur(src_lab, (0, 0), sigma_pore, borderType=cv2.BORDER_REFLECT_101)
+    gen_mid_low = cv2.GaussianBlur(gen_lab, (0, 0), sigma_pore, borderType=cv2.BORDER_REFLECT_101)
+    src_low = cv2.GaussianBlur(src_lab, (0, 0), sigma_low, borderType=cv2.BORDER_REFLECT_101)
+    gen_low = cv2.GaussianBlur(gen_lab, (0, 0), sigma_low, borderType=cv2.BORDER_REFLECT_101)
+
+    src_mid = src_mid_low - src_low
+    gen_mid = gen_mid_low - gen_low
+    src_high = src_lab - src_mid_low
+    gen_high = gen_lab - gen_mid_low
+
+    raw_low_diff = gen_low - src_low
+    global_shift = np.mean(raw_low_diff, axis=(0, 1), keepdims=True)
+    local_low_delta = raw_low_diff - global_shift
+    local_low_delta[..., 0] = np.clip(local_low_delta[..., 0], -9.5, 11.5)
+    local_low_delta[..., 1] = np.clip(local_low_delta[..., 1], -7.5, 7.5)
+    local_low_delta[..., 2] = np.clip(local_low_delta[..., 2], -7.5, 7.5)
+
+    mid_delta = gen_mid - src_mid
+    mid_delta[..., 0] = np.clip(mid_delta[..., 0], -12.0, 14.0)
+    mid_delta[..., 1] = np.clip(mid_delta[..., 1], -14.0, 10.0)
+    mid_delta[..., 2] = np.clip(mid_delta[..., 2], -10.0, 10.0)
+
+    tex_keep = float(np.clip(preserve_texture, 0.72, 1.0))
+    high_transfer = (1.0 - tex_keep) * 0.35
+    high_delta = np.clip((gen_high - src_high) * high_transfer, -3.0, 3.0)
+
+    low_weight = min(0.78, eff_strength * 0.75)
+    mid_weight = min(0.92, eff_strength * 0.95)
+    adjusted = src_lab + low_weight * local_low_delta + mid_weight * mid_delta + eff_strength * high_delta
+    adjusted[..., 0] = np.clip(adjusted[..., 0], 0.0, 100.0)
+    return lab_to_rgb(adjusted)
+
+
+def apply_localized_mask_composite(
+    source: RGBImage,
+    edited: RGBImage,
+    mask_u8: np.ndarray,
+    *,
+    feather_px: float | None = None,
+) -> RGBImage:
+    """Composite `edited` onto `source` strictly inside `mask_u8 > 0` with inward feathering.
+
+    Every pixel where `mask_u8 == 0` remains 100% byte-exact from `source`, preventing
+    generative models from drifting outside the user's painted local repair mask.
+    """
+    h, w = source.shape[:2]
+    edited_resized = (
+        cv2.resize(edited, (w, h), interpolation=cv2.INTER_CUBIC)
+        if edited.shape[:2] != (h, w)
+        else edited
+    )
+    m = np.asarray(mask_u8)
+    if m.ndim == 3:
+        m = m[..., 0]
+    m_u8 = m.astype(np.uint8)
+    if m_u8.shape[:2] != (h, w):
+        m_u8 = cv2.resize(m_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    active = m_u8 > 0
+    if not np.any(active):
+        return source.copy()
+
+    sigma = (
+        float(feather_px)
+        if feather_px is not None
+        else max(1.2, min(8.0, min(h, w) * 0.008))
+    )
+    soft = cv2.GaussianBlur(m_u8.astype(np.float32) / 255.0, (0, 0), sigma)
+    alpha = np.where(active, np.clip(soft, 0.0, 1.0), 0.0).astype(np.float32)
+
+    out = source.copy()
+    blended = (
+        source[active].astype(np.float32) * (1.0 - alpha[active, None])
+        + edited_resized[active].astype(np.float32) * alpha[active, None]
+    )
+    out[active] = np.clip(np.rint(blended), 0, 255).astype(np.uint8)
+    return out

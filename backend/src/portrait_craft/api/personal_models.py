@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from base64 import b64decode, b64encode
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from portrait_craft.adapters.photocraft import AdapterExecutionError, PsdLayerArtifact
 from portrait_craft.ai_runtime.hardware import HardwareTier, is_turing_or_older
 from portrait_craft.ai_runtime.personal_catalog import (
     LicenseTier,
@@ -53,8 +55,10 @@ from portrait_craft.retouch.face import RGBImage
 from portrait_craft.retouch.identity import OptionalOnnxArcFaceEmbedder
 from portrait_craft.retouch.relight_fusion import (
     apply_identity_gated_blend,
+    apply_localized_mask_composite,
     evaluate_generative_identity_gate,
     fuse_illumination_ratio_field,
+    fuse_multiband_skin_generative,
 )
 from portrait_craft.runtime import AppContainer
 
@@ -122,6 +126,19 @@ class PersonalCloudStatus(BaseModel):
     error: str | None = None
 
 
+class PersonalCloudUnloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model_id: str | None = Field(default=None, max_length=96)
+
+
+class PersonalCloudUnloadResult(BaseModel):
+    ok: bool
+    unloaded: list[str] = Field(default_factory=list)
+    vram_free_mb: int = 0
+    vram_total_mb: int = 0
+    message: str | None = None
+
+
 class PersonalCloudPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     input_path: str = Field(min_length=1, max_length=4096)
@@ -166,9 +183,11 @@ class PersonalGenerativeRunRequest(BaseModel):
     model_id: str | None = Field(default=None, max_length=96)
     prompt: str = Field(default="", max_length=1500)
     ref_paths: list[str] = Field(default_factory=list, max_length=16)
+    mask_data_url: str | None = Field(default=None, max_length=24_000_000)
     fusion_mode: Literal[
         "auto",
         "none",
+        "multiband_skin",
         "illumination_ratio",
         "identity_gated_restore",
         "rgba_layer",
@@ -191,11 +210,17 @@ class PersonalGenerativeRunResult(BaseModel):
     has_alpha: bool = False
     ref_count: int = 0
     elapsed_ms: float = 0.0
+    cancelled: bool = False
     identity_gate: IdentityGatePayload | None = None
     saved_layer_path: str | None = None
     baseline: str | None = None
     evaluated: str | None = None
     message: str | None = None
+
+
+class PersonalGenerativeCancelResult(BaseModel):
+    cancelled: bool
+    message: str
 
 
 class PersonalSaveLayerRequest(BaseModel):
@@ -213,6 +238,27 @@ class PersonalSaveLayerResult(BaseModel):
     height: int
     has_alpha: bool
     size_bytes: int
+
+
+class PersonalExportPsdRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_path: str = Field(min_length=1, max_length=4096)
+    image_data_url: str = Field(min_length=32, max_length=48_000_000)
+    output_dir: str | None = Field(default=None, max_length=4096)
+    layer_name: str = Field(default="AI Generative Layer", min_length=1, max_length=120)
+    blend_mode: str = Field(default="Normal", min_length=1, max_length=32)
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    suffix: str = Field(default="ai-generative", min_length=1, max_length=64)
+
+
+class PersonalExportPsdResult(BaseModel):
+    exported: bool
+    format: Literal["psd", "png_fallback"]
+    path: str
+    layer_png_path: str | None = None
+    placed_layers: int = 1
+    size_bytes: int = 0
+    message: str | None = None
 
 
 def _encode_comparison_image(working: WorkingImage) -> str:
@@ -240,6 +286,36 @@ def _decode_data_url_png(data_url: str) -> Image.Image:
     raw = b64decode(data_url[comma + 1 :], validate=True)
     with Image.open(BytesIO(raw)) as img:
         return img.convert("RGBA") if "A" in img.getbands() else img.convert("RGB")
+
+
+def _decode_data_url_mask(data_url: str) -> Image.Image:
+    """Decode a grayscale PNG/WebP data URL into an `L`-mode mask (white=edit, black=keep)."""
+    if not data_url.startswith("data:image/"):
+        raise ValueError("局部掩码必须是 data:image/png;base64,... 格式。")
+    comma = data_url.find(",")
+    if comma < 0:
+        raise ValueError("无效的 Base64 掩码数据。")
+    raw = b64decode(data_url[comma + 1 :], validate=True)
+    with Image.open(BytesIO(raw)) as img:
+        return img.convert("L")
+
+
+def _allocate_unique_path(
+    target_dir: Path,
+    base_stem: str,
+    ext: str,
+    validate_write: Callable[[Path], Path],
+) -> Path:
+    """Allocate a non-overwriting file path validated by `path_guard`."""
+    first = validate_write(target_dir / f"{base_stem}{ext}")
+    if not first.exists():
+        return first
+    for idx in range(2, 10_000):
+        candidate = validate_write(target_dir / f"{base_stem}-{idx}{ext}")
+        if not candidate.exists():
+            return candidate
+    stamp = int(time.time() * 1000)
+    return validate_write(target_dir / f"{base_stem}-{stamp}{ext}")
 
 
 def _atomic_write_png(path: Path, img: Image.Image) -> int:
@@ -276,17 +352,21 @@ def register_personal_model_routes(
     prefix = "/api/models/personal/beautygrpo"
     catalog = load_personal_catalog()
 
-    # Restore saved personal cloud endpoint on startup if present (when env is not explicitly set).
-    if not deps.cloud_compute.is_configured and cloud_config_path.is_file():
-        try:
-            saved_cloud = json.loads(cloud_config_path.read_text(encoding="utf-8"))
-            if isinstance(saved_cloud, dict) and saved_cloud.get("base_url"):
-                deps.cloud_compute.configure(
-                    str(saved_cloud["base_url"]),
-                    str(saved_cloud.get("token", "")) or None,
-                )
-        except (OSError, ValueError):
-            pass
+    # One-time migration: fold legacy cloud-personal.json into the unified cloud_compute_config.json
+    # persisted by CloudComputeProvider, then remove the legacy file so there is only one config source.
+    if cloud_config_path.is_file():
+        if not deps.cloud_compute.is_configured:
+            try:
+                saved_cloud = json.loads(cloud_config_path.read_text(encoding="utf-8"))
+                if isinstance(saved_cloud, dict) and saved_cloud.get("base_url"):
+                    deps.cloud_compute.configure(
+                        str(saved_cloud["base_url"]),
+                        str(saved_cloud.get("token", "")) or None,
+                        provider_kind="custom",
+                    )
+            except (OSError, ValueError):
+                pass
+        cloud_config_path.unlink(missing_ok=True)
 
     def require_local_desktop(request: Request) -> None:
         if not is_local(request):
@@ -719,16 +799,22 @@ def register_personal_model_routes(
         payload: PersonalCloudConfigRequest,
     ) -> PersonalCloudStatus:
         cloud = deps.cloud_compute
+        cleaned_url = payload.base_url.strip()
         try:
-            cloud.configure(payload.base_url, payload.token)
+            cloud.configure(
+                cleaned_url,
+                payload.token,
+                enabled=bool(cleaned_url),
+                clear_token=not bool(cleaned_url),
+            )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         if deps.local_compute.vision_suite.cloud_bridge is not None:
             deps.local_compute.vision_suite.cloud_bridge.reset_cooldown()
+        if cloud_config_path.is_file():
+            cloud_config_path.unlink(missing_ok=True)
 
         if not cloud.is_configured:
-            if cloud_config_path.is_file():
-                cloud_config_path.unlink(missing_ok=True)
             return PersonalCloudStatus(
                 configured=False,
                 base_url="",
@@ -736,13 +822,12 @@ def register_personal_model_routes(
                 status="unconfigured",
             )
 
-        _atomic_write_json(
-            cloud_config_path,
-            {"base_url": cloud.base_url, "token": cloud._token},
-            private=True,
-        )
         try:
             caps = await cloud.fetch_slot_capabilities(force=True)
+            if caps.vram_total_mb > 0:
+                deps.local_compute.model_manager.refresh_hardware(
+                    cloud_vram_total_mb=caps.vram_total_mb
+                )
             return PersonalCloudStatus(
                 configured=True,
                 base_url=cloud.base_url,
@@ -758,6 +843,39 @@ def register_personal_model_routes(
                 status="unreachable",
                 error=str(exc),
             )
+
+    @api.post(
+        "/api/models/personal/cloud/unload",
+        response_model=PersonalCloudUnloadResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def unload_personal_cloud_models(
+        payload: PersonalCloudUnloadRequest | None = None,
+    ) -> PersonalCloudUnloadResult:
+        """Evict loaded models from remote Cloud GPU VRAM via `POST /v1/unload`."""
+        cloud = deps.cloud_compute
+        if not cloud.is_configured:
+            raise HTTPException(409, "尚未配置云端 GPU Worker，无需释放显存。")
+        target_model = payload.model_id if payload is not None else None
+        try:
+            raw = await cloud.unload_models(model_id=target_model)
+        except CloudProviderError as exc:
+            raise HTTPException(502, f"云端显存释放失败：{exc}") from exc
+        unloaded_raw = raw.get("unloaded", [])
+        unloaded = [str(item) for item in unloaded_raw] if isinstance(unloaded_raw, list) else []
+        vram_free_mb = int(raw.get("vram_free_mb", 0) or 0)
+        vram_total_mb = int(raw.get("vram_total_mb", 0) or 0)
+        return PersonalCloudUnloadResult(
+            ok=bool(raw.get("ok", True)),
+            unloaded=unloaded,
+            vram_free_mb=vram_free_mb,
+            vram_total_mb=vram_total_mb,
+            message=(
+                f"已释放 {len(unloaded)} 个云端驻留模型，当前剩余显存 {vram_free_mb / 1024:.1f} GB。"
+                if vram_free_mb > 0
+                else f"已执行云端显存释放（卸载 {len(unloaded)} 个模型）。"
+            ),
+        )
 
     @api.post(
         "/api/models/personal/cloud/slots/{slot}/preview",
@@ -925,6 +1043,42 @@ def register_personal_model_routes(
                 return spec
         return slot_specs[0] if slot_specs else None
 
+    active_cancel_state: dict[str, Any] = {
+        "event": None,
+        "task": None,
+    }
+
+    @api.post(
+        "/api/models/personal/generative/cancel",
+        response_model=PersonalGenerativeCancelResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def cancel_personal_generative() -> PersonalGenerativeCancelResult:
+        """Cancel an in-flight local sd-cli subprocess or cloud generative request."""
+        ev = active_cancel_state.get("event")
+        task = active_cancel_state.get("task")
+        triggered = False
+        if isinstance(ev, threading.Event):
+            ev.set()
+            triggered = True
+        if isinstance(task, asyncio.Task) and not task.done():
+            task.cancel()
+            triggered = True
+        return PersonalGenerativeCancelResult(
+            cancelled=triggered,
+            message="已发送中止信号，正在终止当前生成式推理。" if triggered else "当前没有正在执行的生成式推理任务。",
+        )
+
+    def _apply_multiband_skin_sync(src_arr: RGBImage, gen_arr: RGBImage, *, strength: float) -> RGBImage:
+        faces = deps.local_compute.engine.face_analyzer.analyze(src_arr)
+        return fuse_multiband_skin_generative(
+            src_arr,
+            gen_arr,
+            faces=faces,
+            strength=strength,
+            preserve_texture=0.90,
+        )
+
     @api.post(
         "/api/models/personal/generative/run",
         response_model=PersonalGenerativeRunResult,
@@ -934,7 +1088,7 @@ def register_personal_model_routes(
         payload: PersonalGenerativeRunRequest,
         response: Response,
     ) -> PersonalGenerativeRunResult:
-        """Unified workbench generative endpoint supporting Cloud GPU & local sd-cli, multi-refs, RGBA & ArcFace gate."""
+        """Unified workbench generative endpoint supporting Cloud GPU & local sd-cli, multi-refs, masks, multiband skin, RGBA & ArcFace gate."""
         response.headers["Cache-Control"] = "no-store"
         started = time.perf_counter()
 
@@ -946,6 +1100,11 @@ def register_personal_model_routes(
             ]
             src_img = await asyncio.to_thread(read_srgb, photo_path)
             ref_imgs = [await asyncio.to_thread(read_srgb, rp) for rp in validated_refs]
+            mask_img = (
+                await asyncio.to_thread(_decode_data_url_mask, payload.mask_data_url)
+                if payload.mask_data_url
+                else None
+            )
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
         except (ValueError, OSError) as exc:
@@ -1005,16 +1164,35 @@ def register_personal_model_routes(
                 params["steps"] = payload.steps
             if payload.size is not None:
                 params["input_size"] = payload.size
-            try:
-                slot_res = await cloud.invoke_slot(
+            cloud_task = asyncio.create_task(
+                cloud.invoke_slot(
                     payload.slot,
                     src_img,
                     model_id=payload.model_id,
+                    mask=mask_img,
                     extra_refs=ref_imgs,
                     params=params,
                 )
+            )
+            active_cancel_state["task"] = cloud_task
+            try:
+                slot_res = await cloud_task
+            except asyncio.CancelledError:
+                return PersonalGenerativeRunResult(
+                    applied=False,
+                    backend_used="cloud",
+                    slot=payload.slot,
+                    model_id=resolved_model_id,
+                    ref_count=len(ref_imgs),
+                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    cancelled=True,
+                    message="已中止当前云端生成式推理。",
+                )
             except CloudProviderError as exc:
                 raise HTTPException(502, f"云端生成式推理失败：{exc}") from exc
+            finally:
+                if active_cancel_state.get("task") is cloud_task:
+                    active_cancel_state["task"] = None
             resolved_model_id = slot_res.model_id
             if slot_res.image is None:
                 return PersonalGenerativeRunResult(
@@ -1047,6 +1225,8 @@ def register_personal_model_routes(
             snap = deps.local_compute.model_manager.snapshot
             src_arr_local = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
             ref_arrays = [np.asarray(r.convert("RGB"), dtype=np.uint8) for r in ref_imgs]
+            cancel_ev = threading.Event()
+            active_cancel_state["event"] = cancel_ev
 
             def _exec_sdcpp() -> Any:
                 runner = SdCppRunner(
@@ -1066,11 +1246,18 @@ def register_personal_model_routes(
                         size=payload.size,
                         steps=payload.steps,
                         seed=payload.seed,
+                        cancel_event=cancel_ev,
                     )
 
-            async with action_lock:
-                sd_res = await asyncio.to_thread(_exec_sdcpp)
+            try:
+                async with action_lock:
+                    sd_res = await asyncio.to_thread(_exec_sdcpp)
+            finally:
+                if active_cancel_state.get("event") is cancel_ev:
+                    active_cancel_state["event"] = None
+
             if sd_res is None:
+                was_cancelled = cancel_ev.is_set()
                 return PersonalGenerativeRunResult(
                     applied=False,
                     backend_used="sdcpp",
@@ -1078,7 +1265,12 @@ def register_personal_model_routes(
                     model_id=resolved_model_id,
                     ref_count=len(ref_imgs),
                     elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                    message=f"本地 sd-cli 配方 {resolved_model_id} 推理失败，请检查显存与权重文件。",
+                    cancelled=was_cancelled,
+                    message=(
+                        "已中止当前本地 sd-cli 生成式推理。"
+                        if was_cancelled
+                        else f"本地 sd-cli 配方 {resolved_model_id} 推理失败，请检查显存与权重文件。"
+                    ),
                 )
             raw_rgb = sd_res.image
             raw_alpha = sd_res.alpha
@@ -1094,6 +1286,8 @@ def register_personal_model_routes(
                 eff_fusion = "rgba_layer"
             elif payload.slot == "generative_relight":
                 eff_fusion = "illumination_ratio"
+            elif payload.slot == "generative_retouch":
+                eff_fusion = "multiband_skin"
             elif payload.slot in ("restore", "face_restore"):
                 eff_fusion = "identity_gated_restore"
             else:
@@ -1107,6 +1301,13 @@ def register_personal_model_routes(
                 raw_rgb,
                 strength=payload.strength,
             )
+        elif eff_fusion == "multiband_skin":
+            fused_rgb = await asyncio.to_thread(
+                _apply_multiband_skin_sync,
+                src_arr,
+                raw_rgb,
+                strength=payload.strength,
+            )
 
         identity_gate: IdentityGatePayload | None = None
         if payload.enforce_identity_gate and eff_fusion != "rgba_layer":
@@ -1114,6 +1315,16 @@ def register_personal_model_routes(
                 _apply_identity_gate_sync,
                 src_arr,
                 fused_rgb,
+            )
+
+        # If a local mask was supplied, lock every black (0) pixel byte-exact to `src_arr`.
+        if mask_img is not None and eff_fusion != "rgba_layer":
+            mask_u8 = np.asarray(mask_img, dtype=np.uint8)
+            fused_rgb = await asyncio.to_thread(
+                apply_localized_mask_composite,
+                src_arr,
+                fused_rgb,
+                mask_u8,
             )
 
         if has_alpha and raw_alpha is not None:
@@ -1136,8 +1347,11 @@ def register_personal_model_routes(
                     else photo_path.parent
                 )
                 safe_tag = _SAFE_SUFFIX_RE.sub("-", resolved_model_id or payload.slot).strip("-") or "layer"
-                layer_candidate = deps.path_guard.validate_write_path(
-                    target_dir / f"{photo_path.stem}-{safe_tag}-layer.png"
+                layer_candidate = _allocate_unique_path(
+                    target_dir,
+                    f"{photo_path.stem}-{safe_tag}-s{payload.seed}-layer",
+                    ".png",
+                    deps.path_guard.validate_write_path,
                 )
                 await asyncio.to_thread(_atomic_write_png, layer_candidate, eval_img)
                 saved_layer_path = str(layer_candidate)
@@ -1176,7 +1390,7 @@ def register_personal_model_routes(
     async def save_personal_generative_layer(
         payload: PersonalSaveLayerRequest,
     ) -> PersonalSaveLayerResult:
-        """Atomically persist a generated RGBA/RGB PNG layer next to the source photo or into output_dir."""
+        """Atomically persist a generated RGBA/RGB PNG layer with unique non-overwriting filename."""
         try:
             source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
             target_dir = (
@@ -1187,8 +1401,11 @@ def register_personal_model_routes(
                 else source.parent
             )
             safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-layer"
-            out_path = deps.path_guard.validate_write_path(
-                target_dir / f"{source.stem}-{safe_suffix}.png"
+            out_path = _allocate_unique_path(
+                target_dir,
+                f"{source.stem}-{safe_suffix}",
+                ".png",
+                deps.path_guard.validate_write_path,
             )
             img = await asyncio.to_thread(_decode_data_url_png, payload.image_data_url)
             size_bytes = await asyncio.to_thread(_atomic_write_png, out_path, img)
@@ -1204,6 +1421,103 @@ def register_personal_model_routes(
             height=img.height,
             has_alpha="A" in img.getbands(),
             size_bytes=size_bytes,
+        )
+
+    @api.post(
+        "/api/models/personal/generative/export-psd",
+        response_model=PersonalExportPsdResult,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def export_personal_generative_psd(
+        payload: PersonalExportPsdRequest,
+    ) -> PersonalExportPsdResult:
+        """Assemble a non-destructive layered PSD (base photo + AI layer), falling back gracefully to PNG."""
+        try:
+            source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
+            target_dir = (
+                deps.path_guard.validate_read_path(
+                    payload.output_dir, must_exist=True, expect_dir=True
+                )
+                if payload.output_dir
+                else source.parent
+            )
+            safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-generative"
+            layer_img = await asyncio.to_thread(_decode_data_url_png, payload.image_data_url)
+            base_img = await asyncio.to_thread(read_srgb, source)
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+        if layer_img.size != base_img.size:
+            layer_img = await asyncio.to_thread(
+                lambda: layer_img.resize(base_img.size, Image.Resampling.LANCZOS)
+            )
+
+        cli_path = deps.photocraft.discover_cli()
+        if cli_path is not None:
+            try:
+                psd_path = _allocate_unique_path(
+                    target_dir,
+                    f"{source.stem}-{safe_suffix}",
+                    ".psd",
+                    deps.path_guard.validate_write_path,
+                )
+                with TemporaryDirectory(prefix="pc-psd-", dir=target_dir) as tmp_str:
+                    tmp_dir = Path(tmp_str)
+                    base_tmp = tmp_dir / "base.png"
+                    layer_tmp = tmp_dir / "layer.png"
+                    await asyncio.to_thread(_atomic_write_png, base_tmp, base_img)
+                    await asyncio.to_thread(_atomic_write_png, layer_tmp, layer_img)
+                    await deps.photocraft.assemble_layered_psd(
+                        base_image_path=base_tmp,
+                        retouched_image_path=layer_tmp,
+                        output_psd_path=psd_path,
+                        layer_plans=[],
+                        extra_layers=[
+                            PsdLayerArtifact(
+                                path=layer_tmp,
+                                name=payload.layer_name.strip() or "AI Generative Layer",
+                                blend_mode=payload.blend_mode,
+                                opacity=payload.opacity,
+                                visible=True,
+                            )
+                        ],
+                    )
+                if psd_path.is_file():
+                    return PersonalExportPsdResult(
+                        exported=True,
+                        format="psd",
+                        path=str(psd_path),
+                        placed_layers=2,
+                        size_bytes=psd_path.stat().st_size,
+                        message="已导出无损分层 PSD（原图底图 + AI 生成图层）。",
+                    )
+            except (AdapterExecutionError, OSError, PathSecurityError):
+                # Fall through gracefully to lossless PNG layer writeback
+                pass
+
+        try:
+            fallback_png = _allocate_unique_path(
+                target_dir,
+                f"{source.stem}-{safe_suffix}-layer",
+                ".png",
+                deps.path_guard.validate_write_path,
+            )
+            size_bytes = await asyncio.to_thread(_atomic_write_png, fallback_png, layer_img)
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(422, f"导出图层失败：{exc}") from exc
+
+        return PersonalExportPsdResult(
+            exported=True,
+            format="png_fallback",
+            path=str(fallback_png),
+            layer_png_path=str(fallback_png),
+            placed_layers=1,
+            size_bytes=size_bytes,
+            message="本机未检测到 photocraft-cli，已自动回退保存无损 PNG 图层，可直接拖入 Photoshop / PhotoCraft 叠层。",
         )
 
     @api.get(

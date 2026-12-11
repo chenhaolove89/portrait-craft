@@ -150,6 +150,7 @@ class SdCppRecipeSpec(BaseModel):
     lora_tag: str | None = None
     supports_ref_images: int = Field(default=1, ge=0, le=16)
     supports_rgba_output: bool = False
+    aspect_mode: Literal["preserve", "square"] = "preserve"
     extra_args: list[str] = Field(default_factory=list)
     expected_log_marker: str | None = None
     forbidden_log_markers: list[str] = Field(default_factory=list)

@@ -8,6 +8,7 @@ import {
   fetchPersonalCloudStatus,
   fetchPersonalSdCppStatus,
   previewPersonalCloudSlot,
+  unloadPersonalCloudModels,
 } from "../services/client";
 import type {
   PersonalCatalogResponse,
@@ -204,6 +205,10 @@ describe("PersonalMaxQualityPanel", () => {
 
     expect(html).toContain("Google AI Ultra / 云端 GPU 直连");
     expect(html).toContain("T6 · NVIDIA RTX PRO 6000 Blackwell · 96GB · 热驻留");
+    expect(html).toContain("剩余显存 88.0 GB");
+    expect(html).toContain("释放云端显存");
+    expect(html).toContain("一键本机 RTX 2080 体检");
+    expect(html).toContain("深度校验 SHA-256");
     expect(html).toContain("云端预览");
     expect(html).toContain("Turing 安全护栏 · auto · disk offload");
     expect(html).toContain("原生 RGBA");
@@ -213,7 +218,7 @@ describe("PersonalMaxQualityPanel", () => {
     expect(html).toContain("已启用 RTX 2080 / Turing 兼容过滤");
   });
 
-  it("wires personal catalog, sd-cli, cloud config, and cloud slot preview client helpers", async () => {
+  it("wires personal catalog, sd-cli, cloud config, cloud unload, and cloud slot preview client helpers", async () => {
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/api/models/personal/catalog")) {
@@ -221,6 +226,18 @@ describe("PersonalMaxQualityPanel", () => {
       }
       if (url.endsWith("/api/models/personal/sdcpp")) {
         return new Response(JSON.stringify(buildSampleSdCpp()), { status: 200 });
+      }
+      if (url.endsWith("/api/models/personal/cloud/unload")) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            unloaded: ["birefnet-v2-4k-cloud"],
+            vram_free_mb: 96256,
+            vram_total_mb: 98304,
+            message: "已释放 1 个云端驻留模型",
+          }),
+          { status: 200 },
+        );
       }
       if (url.includes("/api/models/personal/cloud/slots/generative_relight/preview")) {
         const body = JSON.parse(String(init?.body ?? "{}"));
@@ -263,6 +280,10 @@ describe("PersonalMaxQualityPanel", () => {
 
     const cloudCfg = await configurePersonalCloud("https://colab-g4.trycloudflare.com", "secret");
     expect(cloudCfg.status).toBe("ready");
+
+    const unloadRes = await unloadPersonalCloudModels();
+    expect(unloadRes.ok).toBe(true);
+    expect(unloadRes.unloaded).toEqual(["birefnet-v2-4k-cloud"]);
 
     const preview = await previewPersonalCloudSlot("generative_relight", "/photos/a.jpg", {
       modelId: "lbm-relighting-fp16-cloud",

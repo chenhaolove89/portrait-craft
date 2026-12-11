@@ -548,6 +548,15 @@ class CloudComputeProvider(ComputeProvider):
         self._cached_capabilities = caps
         return caps
 
+    async def unload_models(self, model_id: str | None = None) -> dict[str, Any]:
+        """Request the remote cloud worker to evict cached models from VRAM via `POST /v1/unload`."""
+        body: dict[str, Any] = {}
+        if model_id:
+            body["model_id"] = model_id
+        result = await self._request("POST", "/v1/unload", body)
+        self._cached_capabilities = None
+        return result
+
     async def invoke_slot(
         self,
         slot: str,

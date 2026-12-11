@@ -272,6 +272,7 @@ export function AIModelCenterDialog({
   const [error, setError] = useState<string | null>(null);
   const [slotFilter, setSlotFilter] = useState<"all" | CapabilitySlot>("all");
   const [verifiedMap, setVerifiedMap] = useState<Record<string, boolean>>({});
+  const [cloudSyncVersion, setCloudSyncVersion] = useState(0);
 
   const api = useMemo(
     () => ({
@@ -789,11 +790,19 @@ export function AIModelCenterDialog({
               photoPath={photoPath}
               commercialOnly={commercialOnly}
               onNotice={onNotice}
+              syncVersion={cloudSyncVersion}
+              onCloudChanged={() => setCloudSyncVersion((v) => v + 1)}
             />
           </>
         )}
 
-        <CloudGpuCard onNotice={onNotice} />
+        <CloudGpuCard
+          onNotice={onNotice}
+          syncVersion={cloudSyncVersion}
+          onCloudChanged={() => setCloudSyncVersion((v) => v + 1)}
+          defaultCollapsed={Boolean(personalBeautyGRPO)}
+          sharedWithPersonal={Boolean(personalBeautyGRPO)}
+        />
 
         <section className="ai-tier-section ai-mirror-section" aria-label="模型下载源策略">
           <div className="ai-section-head">
