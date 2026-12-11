@@ -1441,6 +1441,135 @@ export interface PersonalCloudPreviewResult {
   evaluated: string | null;
 }
 
+export interface IdentityGatePayload {
+  status: "pass" | "attenuated" | "blocked" | "skipped";
+  similarity: number | null;
+  blend_weight: number;
+  pass_threshold: number;
+  reject_threshold: number;
+  message: string;
+}
+
+export type PersonalGenerativeSlot =
+  | "generative_edit"
+  | "generative_relight"
+  | "generative_retouch"
+  | "restore"
+  | "face_restore";
+
+export type PersonalGenerativeFusionMode =
+  | "auto"
+  | "none"
+  | "illumination_ratio"
+  | "identity_gated_restore"
+  | "rgba_layer";
+
+export interface PersonalGenerativeRunRequest {
+  input_path: string;
+  backend?: "auto" | "cloud" | "sdcpp";
+  slot?: PersonalGenerativeSlot;
+  model_id?: string | null;
+  prompt?: string;
+  ref_paths?: string[];
+  fusion_mode?: PersonalGenerativeFusionMode;
+  strength?: number;
+  steps?: number | null;
+  size?: number | null;
+  seed?: number;
+  enforce_identity_gate?: boolean;
+  save_rgba_layer?: boolean;
+  output_dir?: string | null;
+}
+
+export interface PersonalGenerativeRunResult {
+  applied: boolean;
+  backend_used: "cloud" | "sdcpp" | "none";
+  slot: string;
+  model_id: string;
+  fusion_mode: string;
+  has_alpha: boolean;
+  ref_count: number;
+  elapsed_ms: number;
+  identity_gate: IdentityGatePayload | null;
+  saved_layer_path: string | null;
+  baseline: string | null;
+  evaluated: string | null;
+  message: string | null;
+}
+
+export interface PersonalSaveLayerRequest {
+  source_path: string;
+  image_data_url: string;
+  output_dir?: string | null;
+  suffix?: string;
+}
+
+export interface PersonalSaveLayerResult {
+  saved: boolean;
+  path: string;
+  width: number;
+  height: number;
+  has_alpha: boolean;
+  size_bytes: number;
+}
+
+export interface PersonalWeightCheck {
+  role: string;
+  relative_path: string;
+  optional: boolean;
+  exists: boolean;
+  size_mb: number | null;
+  sha256_checked: boolean;
+  sha256_ok: boolean | null;
+  error: string | null;
+}
+
+export interface PersonalRecipeCheck {
+  recipe_id: string;
+  model_id: string;
+  name: string;
+  slot: string;
+  license: string;
+  license_tier: LicenseTier;
+  ready: boolean;
+  missing_count: number;
+  supports_rgba_output: boolean;
+  supports_ref_images: number;
+  weights: PersonalWeightCheck[];
+}
+
+export interface ArcFaceCheck {
+  ready: boolean;
+  model_path: string | null;
+  searched_paths: string[];
+}
+
+export interface PersonalDoctorReport {
+  gpu_name: string;
+  vram_total_mb: number;
+  compute_capability: string | null;
+  local_tier: HardwareTier;
+  local_tier_code: string;
+  turing_guard_active: boolean;
+  hardware_plan: SdCppHardwarePlan;
+  sdcpp_runtime_dir: string | null;
+  sdcpp_weights_dir: string | null;
+  sdcpp_cli_path: string | null;
+  sdcpp_runtime_ready: boolean;
+  runtime_manifest_present: boolean;
+  runtime_manifest_ok: boolean | null;
+  runtime_error: string | null;
+  arcface: ArcFaceCheck;
+  cloud_configured: boolean;
+  cloud_base_url: string;
+  cloud_status: "unconfigured" | "ready" | "unreachable";
+  cloud_tier_code: string | null;
+  cloud_gpu_name: string | null;
+  cloud_error: string | null;
+  recipes: PersonalRecipeCheck[];
+  recommendations: string[];
+}
+
 export interface PersonalCatalogModel {
   id: string;
   name: string;

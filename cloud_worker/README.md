@@ -34,3 +34,26 @@ docker run --gpus all -p 8765:8765 \
   -e CLOUD_WORKER_COMMERCIAL_ONLY="0" \
   portrait-craft-cloud-worker
 ```
+
+## 3. 一键自检与本机权重校验工具
+
+### 云端 Worker 自检（Colab 或远端隧道）
+```bash
+# 在 Colab / GPU 容器内校验显卡档位、依赖包、Bearer 鉴权与多图上传环回
+python -m cloud_worker.self_check --local
+
+# 在本机电脑测试已启动的 Colab Cloudflare Tunnel 连通性与指定槽位延迟
+python -m cloud_worker.self_check \
+  --url https://xxxx.trycloudflare.com \
+  --token "<生成的Token>" \
+  --smoke-slot matte
+```
+
+### 本机 RTX 2080 / `sd-cli` GGUF 权重与 ArcFace 门禁体检
+```bash
+cd backend
+uv run python -m portrait_craft.ai_runtime.personal_doctor \
+  --runtime-dir /path/to/sdcpp \
+  --weights-dir /path/to/gguf-weights \
+  --verify-sha256
+```

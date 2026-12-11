@@ -72,6 +72,11 @@ import type {
   PersonalCatalogResponse,
   PersonalCloudPreviewResult,
   PersonalCloudStatus,
+  PersonalDoctorReport,
+  PersonalGenerativeRunRequest,
+  PersonalGenerativeRunResult,
+  PersonalSaveLayerRequest,
+  PersonalSaveLayerResult,
   SdCppEngineStatus,
   PrecomputeResponse,
   TierMode,
@@ -998,6 +1003,35 @@ export function previewPersonalCloudSlot(
       }),
     },
   );
+}
+
+export function runPersonalGenerativeEdit(
+  payload: PersonalGenerativeRunRequest,
+): Promise<PersonalGenerativeRunResult> {
+  return requestJson<PersonalGenerativeRunResult>("/api/models/personal/generative/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function savePersonalGenerativeLayer(
+  payload: PersonalSaveLayerRequest,
+): Promise<PersonalSaveLayerResult> {
+  return requestJson<PersonalSaveLayerResult>("/api/models/personal/generative/save-layer", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchPersonalDoctor(options?: {
+  verifySha256?: boolean;
+  probeCloud?: boolean;
+}): Promise<PersonalDoctorReport> {
+  const qs = new URLSearchParams();
+  if (options?.verifySha256) qs.set("verify_sha256", "true");
+  if (options?.probeCloud) qs.set("probe_cloud", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<PersonalDoctorReport>(`/api/models/personal/doctor${suffix}`);
 }
 
 export function installFoundationModels(force = false): Promise<{
