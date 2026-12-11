@@ -888,7 +888,7 @@ export function App({
   const modelKey = useMemo(() => JSON.stringify([
     acceleration?.runtime_config.model_preference ?? "quality",
     acceleration?.runtime_config.execution_mode ?? "serial",
-    acceleration?.runtime_config.commercial_only ?? false,
+    acceleration?.runtime_config.commercial_only ?? true,
     acceleration?.hardware.effective_tier,
     Object.values(acceleration?.slots ?? {}).map((slot) => slot.active_model_id),
   ]), [acceleration]);

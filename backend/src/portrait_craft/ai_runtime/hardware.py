@@ -1,4 +1,4 @@
-"""Cross-platform GPU/RAM/ORT hardware profiling and T0-T3 tier auto-routing."""
+"""Cross-platform GPU/RAM/ORT hardware profiling and T0-T6 local/cloud tier auto-routing."""
 
 from __future__ import annotations
 
@@ -12,8 +12,28 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-HardwareTier = Literal["lite", "standard", "pro", "ultra"]
-TierMode = Literal["auto", "lite", "standard", "pro", "ultra"]
+HardwareTier = Literal[
+    "lite",            # T0: 无独显 / < 4 GB (< 3584 MB)
+    "standard",        # T1: 4 – 6 GB (3584 – 7167 MB)
+    "pro",             # T2: 8 GB (7168 – 10751 MB)
+    "pro_max",         # T3: 12 GB (10752 – 14847 MB)
+    "ultra",           # T4: 16 GB & 24 GB (>= 14848 MB; ultra_memory_class distinguishes 16gb vs 24gb_plus)
+    "cloud_studio",    # T5: 云端 40 – 48 GB (36 – 75 GB remote GPU)
+    "cloud_flagship",  # T6: 云端 80 – 141 GB+ (>= 76 GB remote GPU)
+]
+TierMode = Literal[
+    "auto",
+    "lite",
+    "standard",
+    "pro",
+    "pro_max",
+    "ultra",
+    "cloud_studio",
+    "cloud_flagship",
+]
+TierCode = Literal["T0", "T1", "T2", "T3", "T4", "T5", "T6"]
+UltraMemoryClass = Literal["16gb", "24gb_plus"]
+
 CapabilitySlot = Literal[
     "matte",
     "face_parsing",
@@ -26,6 +46,15 @@ CapabilitySlot = Literal[
     "relight",
     "restore",
     "face_restore",
+    "face_embed",
+    "body_pose",
+    "interactive_seg",
+    "generative_retouch",
+    "generative_edit",
+    "generative_relight",
+    "neural_color_match",
+    "culling_iq",
+    "vlm_agent",
 ]
 ALL_CAPABILITY_SLOTS: tuple[CapabilitySlot, ...] = (
     "matte",
@@ -39,15 +68,52 @@ ALL_CAPABILITY_SLOTS: tuple[CapabilitySlot, ...] = (
     "relight",
     "restore",
     "face_restore",
+    "face_embed",
+    "body_pose",
+    "interactive_seg",
+    "generative_retouch",
+    "generative_edit",
+    "generative_relight",
+    "neural_color_match",
+    "culling_iq",
+    "vlm_agent",
 )
 
-TIER_ORDER: tuple[HardwareTier, ...] = ("lite", "standard", "pro", "ultra")
-TIER_CODE_MAP: dict[HardwareTier, Literal["T0", "T1", "T2", "T3"]] = {
+TIER_ORDER: tuple[HardwareTier, ...] = (
+    "lite",
+    "standard",
+    "pro",
+    "pro_max",
+    "ultra",
+    "cloud_studio",
+    "cloud_flagship",
+)
+LOCAL_TIER_ORDER: tuple[HardwareTier, ...] = (
+    "lite",
+    "standard",
+    "pro",
+    "pro_max",
+    "ultra",
+)
+TIER_CODE_MAP: dict[HardwareTier, TierCode] = {
     "lite": "T0",
     "standard": "T1",
     "pro": "T2",
-    "ultra": "T3",
+    "pro_max": "T3",
+    "ultra": "T4",
+    "cloud_studio": "T5",
+    "cloud_flagship": "T6",
 }
+
+# Shared local & cloud VRAM classification thresholds (MB), tolerant of driver-reported overhead.
+LOCAL_STANDARD_MIN_MB = 3584
+LOCAL_PRO_MIN_MB = 7168
+LOCAL_PRO_MAX_MIN_MB = 10752
+LOCAL_ULTRA_MIN_MB = 14848
+ULTRA_24GB_PLUS_MIN_MB = 21504
+CLOUD_ULTRA_24G_MIN_MB = 20480
+CLOUD_STUDIO_MIN_MB = 36864
+CLOUD_FLAGSHIP_MIN_MB = 77824
 
 
 class GPUDeviceInfo(BaseModel):
@@ -65,16 +131,17 @@ class GPUDeviceInfo(BaseModel):
 
 
 class TierProfile(BaseModel):
-    """Execution parameters, VRAM budget, and default slot model IDs for a tier."""
+    """Execution parameters, VRAM budget, and default commercial-safe slot model IDs for a tier."""
 
     tier: HardwareTier
-    tier_code: Literal["T0", "T1", "T2", "T3"]
+    tier_code: TierCode
     label: str
     summary: str
     vram_budget_mb: int = Field(ge=0)
     max_loaded_models: int = Field(ge=1)
     keep_resident: bool = False
     tile_size: int = Field(ge=256, le=2048)
+    ultra_memory_class: UltraMemoryClass | None = None
     recommended_models: dict[CapabilitySlot, str | None]
 
 
@@ -94,6 +161,7 @@ class HardwareSnapshot(BaseModel):
     recommended_tier: HardwareTier
     effective_tier: HardwareTier
     tier_override: TierMode = "auto"
+    ultra_memory_class: UltraMemoryClass | None = None
     active_profile: TierProfile
     profiles: dict[HardwareTier, TierProfile]
 
@@ -392,8 +460,41 @@ def select_execution_provider(
     return available_providers[0]
 
 
+def is_cloud_tier(tier: HardwareTier) -> bool:
+    """Return True when `tier` represents a remote cloud studio/flagship GPU class."""
+    return tier in ("cloud_studio", "cloud_flagship")
+
+
+def resolve_ultra_memory_class(vram_total_mb: int) -> UltraMemoryClass | None:
+    """Distinguish 16 GB vs 24 GB+ class GPUs within the T4 (`ultra`) tier."""
+    if vram_total_mb >= ULTRA_24GB_PLUS_MIN_MB:
+        return "24gb_plus"
+    if vram_total_mb >= LOCAL_ULTRA_MIN_MB:
+        return "16gb"
+    return None
+
+
+def recommend_cloud_tier(vram_total_mb: int) -> tuple[HardwareTier, UltraMemoryClass | None]:
+    """Map remote cloud GPU VRAM reported by `GET /v1/capabilities` to shared T0-T6 tiers."""
+    if vram_total_mb >= CLOUD_FLAGSHIP_MIN_MB:
+        return "cloud_flagship", None
+    if vram_total_mb >= CLOUD_STUDIO_MIN_MB:
+        return "cloud_studio", None
+    if vram_total_mb >= CLOUD_ULTRA_24G_MIN_MB:
+        return "ultra", "24gb_plus"
+    if vram_total_mb >= LOCAL_ULTRA_MIN_MB:
+        return "ultra", "16gb"
+    if vram_total_mb >= LOCAL_PRO_MAX_MIN_MB:
+        return "pro_max", None
+    if vram_total_mb >= LOCAL_PRO_MIN_MB:
+        return "pro", None
+    if vram_total_mb >= LOCAL_STANDARD_MIN_MB:
+        return "standard", None
+    return "lite", None
+
+
 def recommend_tier(gpu: GPUDeviceInfo, ram_total_mb: int) -> HardwareTier:
-    """Classify hardware into T0 (lite) .. T3 (ultra) without hardcoding any single GPU."""
+    """Classify local hardware into T0 (lite) .. T4 (ultra) using shared dual-track thresholds."""
     if ram_total_mb > 0 and ram_total_mb < 12288 and gpu.vram_total_mb < 4096:
         return "lite"
 
@@ -401,140 +502,234 @@ def recommend_tier(gpu: GPUDeviceInfo, ram_total_mb: int) -> HardwareTier:
     if gpu.vendor == "apple":
         if ram_total_mb >= 32768 and gpu.backend == "coreml":
             return "ultra"
+        if ram_total_mb >= 24576 and gpu.backend == "coreml":
+            return "pro_max"
         if ram_total_mb >= 16384:
             return "pro"
         if ram_total_mb >= 12288:
             return "standard"
         return "lite"
 
-    if not gpu.discrete and vram < 3584:
+    if not gpu.discrete and vram < LOCAL_STANDARD_MIN_MB:
         return "lite"
-    if vram >= 15360:
+    if vram >= LOCAL_ULTRA_MIN_MB:
         return "ultra"
-    if vram >= 7680:
+    if vram >= LOCAL_PRO_MAX_MIN_MB:
+        return "pro_max"
+    if vram >= LOCAL_PRO_MIN_MB:
         return "pro"
-    if vram >= 3584:
+    if vram >= LOCAL_STANDARD_MIN_MB:
         return "standard"
     return "lite"
 
 
+def _empty_slot_map(**overrides: str | None) -> dict[CapabilitySlot, str | None]:
+    base: dict[CapabilitySlot, str | None] = {slot: None for slot in ALL_CAPABILITY_SLOTS}
+    for slot, model_id in overrides.items():
+        base[slot] = model_id  # type: ignore[index]
+    return base
+
+
 def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
-    """Build hardware-adapted T0-T3 profiles including dynamic VRAM budgets."""
+    """Build hardware-adapted T0-T6 commercial-safe profiles with dynamic VRAM budgets."""
     vram = gpu.vram_total_mb
-    # Pro tier (8-12GB): cap at <= 5632 MB (5.5 GB) for 8 GB GPUs like RTX 2080,
-    # or <= 8704 MB (8.5 GB) for 10-12 GB cards.
-    if vram >= 10240:
-        pro_budget = 8704
+
+    # T2 (8 GB, e.g. RTX 2080): ONNX pool budget <= 6144 MB (5.5-6.0 GB); sd-cli uses exclusive lease.
+    if vram >= LOCAL_PRO_MIN_MB:
+        pro_budget = min(6144, max(4096, int(vram * 0.75)))
     elif vram > 0:
         pro_budget = min(5632, max(4096, int(vram * 0.70)))
     else:
-        pro_budget = 5632
+        pro_budget = 6144
 
-    if vram >= 20480:
-        ultra_budget = min(20480, int(vram * 0.82))
-    elif vram >= 15360:
-        ultra_budget = min(14336, int(vram * 0.85))
+    # T3 (12 GB, e.g. RTX 3060 12G / 4070): <= 9728 MB.
+    pro_max_budget = min(9728, max(8192, int(vram * 0.80))) if vram >= LOCAL_PRO_MAX_MIN_MB else 9728
+
+    # T4 (16 GB vs 24 GB+): distinguish ultra_memory_class cleanly.
+    ultra_class: UltraMemoryClass = "24gb_plus" if vram >= ULTRA_24GB_PLUS_MIN_MB else "16gb"
+    if ultra_class == "24gb_plus":
+        ultra_budget = min(21504, max(18432, int(vram * 0.88)))
+        ultra_max_models = 6
     else:
-        ultra_budget = 14336
+        ultra_budget = min(14336, max(12288, int(vram * 0.85))) if vram >= LOCAL_ULTRA_MIN_MB else 14336
+        ultra_max_models = 4
+
+    # T5 (Cloud Studio 40-48 GB) & T6 (Cloud Flagship 80-141 GB+).
+    cloud_studio_budget = (
+        min(44000, max(36000, int(vram * 0.88))) if vram >= CLOUD_STUDIO_MIN_MB else 36000
+    )
+    cloud_flagship_budget = (
+        min(135000, max(76000, int(vram * 0.90))) if vram >= CLOUD_FLAGSHIP_MIN_MB else 76000
+    )
 
     return {
         "lite": TierProfile(
             tier="lite",
             tier_code="T0",
             label="T0 · 轻量兼容档 (Lite)",
-            summary="无独显、核显或显存低于 4 GB，按需运行轻量模型。",
+            summary="无独显、核显或显存低于 4 GB，按需运行纯商用轻量模型。",
             vram_budget_mb=512,
             max_loaded_models=1,
             keep_resident=False,
             tile_size=512,
-            recommended_models={
-                "matte": None,
-                "face_parsing": None,
-                "human_parsing": None,
-                "face_detector": "yunet-face-detector",
-                "demographics": None,
-                "scene_parsing": None,
-                "depth": "depth-anything-v2-small-int8",
-                "inpaint": "migan-inpaint-512",
-                "relight": None,
-                "restore": None,
-                "face_restore": None,
-            },
+            recommended_models=_empty_slot_map(
+                face_detector="yunet-face-detector",
+                depth="depth-anything-v2-small-int8",
+                inpaint="migan-inpaint-512",
+            ),
         ),
         "standard": TierProfile(
             tier="standard",
             tier_code="T1",
             label="T1 · 均衡标准档 (Standard)",
-            summary="4～6 GB 显存，按需调度单个推理会话。",
+            summary="4～6 GB 显存，严串行调度单个商用 ONNX 推理会话。",
             vram_budget_mb=3276,
             max_loaded_models=1,
             keep_resident=False,
             tile_size=512,
-            recommended_models={
-                "matte": "birefnet-lite-fp16",
-                "face_parsing": "bisenet-face-parsing",
-                "human_parsing": "sapiens-seg-03b-int8",
-                "face_detector": "yunet-face-detector",
-                "demographics": "vit-age-gender-base",
-                "scene_parsing": "segformer-b5-ade20k-q8",
-                "depth": "depth-anything-v2-small-fp16",
-                "inpaint": "migan-inpaint-512",
-                "relight": "moge-2-vits-normal",
-                "restore": "scunet-psnr-denoise",
-                "face_restore": "codeformer-fp16",
-            },
+            recommended_models=_empty_slot_map(
+                matte="birefnet-lite-fp16",
+                human_parsing="schp-atr-18-int8",
+                face_detector="yunet-face-detector",
+                demographics="fairface-age-vit-int8",
+                scene_parsing="upernet-convnext-tiny-ade20k",
+                depth="depth-anything-v3-small-int8",
+                inpaint="migan-inpaint-512",
+                relight="metric3d-v2-vits-normal-fp16",
+                restore="scunet-psnr-denoise",
+                interactive_seg="sam2-1-hiera-tiny",
+                culling_iq="siglip2-base-vision-fp16",
+            ),
         ),
         "pro": TierProfile(
             tier="pro",
             tier_code="T2",
-            label="T2 · 专业高画质档 (Pro)",
-            summary="8～12 GB 显存，按显存预算调度多组模型。",
+            label="T2 · 专业高画质档 (Pro · 8GB)",
+            summary="8 GB 独显（如 RTX 2080/3070/4060），严串行 + 独占租约运行商用高画质栈。",
             vram_budget_mb=pro_budget,
-            max_loaded_models=4 if vram >= 10240 else 3,
+            max_loaded_models=3,
             keep_resident=False,
             tile_size=768,
-            recommended_models={
-                "matte": "birefnet-portrait-fp16",
-                "face_parsing": "segformer-b5-face-parsing-fp16",
-                "human_parsing": "sapiens-seg-03b-fp16",
-                "face_detector": "yunet-face-detector",
-                "demographics": "vit-age-gender-base",
-                "scene_parsing": "segformer-b5-ade20k-fp16",
-                "depth": "depth-anything-v2-base-fp16",
-                "inpaint": "lama-inpaint-large",
-                "relight": "moge-2-vitb-normal",
-                "restore": "scunet-psnr-denoise",
-                "face_restore": "codeformer-fp16",
-            },
+            recommended_models=_empty_slot_map(
+                matte="birefnet-portrait-fp16",
+                human_parsing="schp-atr-18-int8",
+                face_detector="yunet-face-detector",
+                demographics="fairface-age-vit-fp16",
+                scene_parsing="upernet-convnext-tiny-ade20k",
+                depth="depth-anything-v3-mono-large-q4f16",
+                inpaint="lama-inpaint-large",
+                relight="metric3d-v2-vits-normal-fp16",
+                restore="scunet-psnr-denoise",
+                interactive_seg="sam2-1-hiera-tiny",
+                culling_iq="siglip2-base-vision-fp16",
+                vlm_agent="gemma-4-e4b-q4km",
+            ),
+        ),
+        "pro_max": TierProfile(
+            tier="pro_max",
+            tier_code="T3",
+            label="T3 · 进阶大显存档 (Pro Max · 12GB)",
+            summary="12 GB 独显（如 RTX 3060 12G / 4070），支持全精度 DA3/Metric3D/NAFNet 与轻模型驻留。",
+            vram_budget_mb=pro_max_budget,
+            max_loaded_models=4,
+            keep_resident=False,
+            tile_size=768,
+            recommended_models=_empty_slot_map(
+                matte="birefnet-portrait-fp16",
+                human_parsing="schp-atr-18-int8",
+                face_detector="yunet-face-detector",
+                demographics="fairface-age-vit-fp16",
+                scene_parsing="upernet-convnext-tiny-ade20k",
+                depth="depth-anything-v3-mono-large-fp16",
+                inpaint="lama-inpaint-large",
+                relight="metric3d-v2-vitl-normal-fp16",
+                restore="nafnet-sidd-width64",
+                interactive_seg="sam2-1-hiera-tiny",
+                culling_iq="siglip2-large-vision-fp16",
+                vlm_agent="qwen3-vl-8b-q4km",
+            ),
         ),
         "ultra": TierProfile(
             tier="ultra",
-            tier_code="T3",
-            label="T3 · 旗舰满血档 (Ultra)",
-            summary="16 GB 以上显存，支持更多推理会话常驻。",
+            tier_code="T4",
+            label="T4 · 旗舰满血档 (Ultra · 16/24GB)",
+            summary="16～24 GB 独显或云端 L4 24G，多模型常驻并解锁 2K 抠图与商用生成编辑。",
             vram_budget_mb=ultra_budget,
-            max_loaded_models=6,
+            max_loaded_models=ultra_max_models,
             keep_resident=True,
             tile_size=1024,
-            recommended_models={
-                "matte": "birefnet-hr-matting",
-                "face_parsing": "segformer-b5-face-parsing-fp16",
-                "human_parsing": "sapiens-seg-06b-fp16",
-                "face_detector": "yunet-face-detector",
-                "demographics": "vit-age-gender-base",
-                "scene_parsing": "segformer-b5-ade20k-fp16",
-                "depth": "depth-anything-v2-large-fp16",
-                "inpaint": "lama-inpaint-large",
-                "relight": "sapiens-normal-03b-fp16",
-                "restore": "nafnet-sidd-width64",
-                "face_restore": "codeformer-fp32",
-            },
+            ultra_memory_class=ultra_class,
+            recommended_models=_empty_slot_map(
+                matte="birefnet-hr-matting",
+                human_parsing="schp-atr-18-int8",
+                face_detector="yunet-face-detector",
+                demographics="fairface-age-vit-fp16",
+                scene_parsing="upernet-convnext-tiny-ade20k",
+                depth="depth-anything-v3-mono-large-fp16",
+                inpaint="lama-inpaint-large",
+                relight="metric3d-v2-vitl-normal-fp16",
+                restore="nafnet-sidd-width64",
+                interactive_seg="sam2-1-hiera-tiny",
+                generative_edit="qwen-image-edit-2511-q4km",
+                culling_iq="siglip2-so400m-vision-fp16",
+                vlm_agent="gemma-4-26b-a4b-q4km",
+            ),
+        ),
+        "cloud_studio": TierProfile(
+            tier="cloud_studio",
+            tier_code="T5",
+            label="T5 · 云端影棚档 (Cloud Studio · 40–48GB)",
+            summary="云端 A100 40G / L40S / A6000，全精度商用感知常驻 + SeedVR2-7B / Qwen-Edit-2511 BF16。",
+            vram_budget_mb=cloud_studio_budget,
+            max_loaded_models=8,
+            keep_resident=True,
+            tile_size=1536,
+            recommended_models=_empty_slot_map(
+                matte="birefnet-hr-matting",
+                human_parsing="schp-atr-18-int8",
+                face_detector="yunet-face-detector",
+                demographics="fairface-age-vit-fp16",
+                scene_parsing="upernet-convnext-tiny-ade20k",
+                depth="depth-anything-v3-mono-large-fp16",
+                inpaint="lama-inpaint-large",
+                relight="metric3d-v2-vitl-normal-fp16",
+                restore="seedvr2-7b-q8",
+                interactive_seg="sam2-1-hiera-tiny",
+                generative_edit="qwen-image-edit-2511-bf16",
+                culling_iq="siglip2-so400m-vision-fp16",
+                vlm_agent="gemma-4-31b-q8",
+            ),
+        ),
+        "cloud_flagship": TierProfile(
+            tier="cloud_flagship",
+            tier_code="T6",
+            label="T6 · 云端旗舰档 (Cloud Flagship · 80–141GB+)",
+            summary="云端 G4 RTX PRO 6000 96G / A100 80G / H100 80G，零换出多模型热驻留高并发商用流水线。",
+            vram_budget_mb=cloud_flagship_budget,
+            max_loaded_models=12,
+            keep_resident=True,
+            tile_size=2048,
+            recommended_models=_empty_slot_map(
+                matte="birefnet-hr-matting",
+                human_parsing="schp-atr-18-int8",
+                face_detector="yunet-face-detector",
+                demographics="fairface-age-vit-fp16",
+                scene_parsing="upernet-convnext-tiny-ade20k",
+                depth="depth-anything-v3-mono-large-fp16",
+                inpaint="lama-inpaint-large",
+                relight="metric3d-v2-vitl-normal-fp16",
+                restore="seedvr2-7b-q8",
+                interactive_seg="sam2-1-hiera-tiny",
+                generative_edit="qwen-image-edit-2511-bf16",
+                culling_iq="siglip2-so400m-vision-fp16",
+                vlm_agent="gemma-4-31b-q8",
+            ),
         ),
     }
 
 
 class HardwareProfiler:
-    """Detects hardware capabilities and resolves active T0-T3 profiles."""
+    """Detects hardware capabilities and resolves active T0-T6 profiles."""
 
     def __init__(
         self,
@@ -547,14 +742,32 @@ class HardwareProfiler:
         self._ort_probe = ort_probe or _default_ort_probe
         self._gpu_probe = gpu_probe or _default_gpu_probe
 
-    def profile(self, *, tier_override: TierMode = "auto") -> HardwareSnapshot:
+    def profile(
+        self,
+        *,
+        tier_override: TierMode = "auto",
+        cloud_vram_total_mb: int | None = None,
+    ) -> HardwareSnapshot:
         ram_total_mb, ram_available_mb = self._ram_probe()
         ort_available, ort_version, providers = self._ort_probe()
         gpu = self._gpu_probe(ram_total_mb, providers)
         selected_provider = select_execution_provider(gpu, providers)
-        recommended = recommend_tier(gpu, ram_total_mb)
+        if cloud_vram_total_mb is not None and cloud_vram_total_mb > 0:
+            recommended, cloud_ultra_class = recommend_cloud_tier(cloud_vram_total_mb)
+        else:
+            recommended = recommend_tier(gpu, ram_total_mb)
+            cloud_ultra_class = None
         effective: HardwareTier = recommended if tier_override == "auto" else tier_override
         profiles = build_tier_profiles(gpu)
+        ultra_class = (
+            cloud_ultra_class
+            if cloud_ultra_class is not None
+            else (
+                profiles["ultra"].ultra_memory_class
+                if effective == "ultra"
+                else resolve_ultra_memory_class(gpu.vram_total_mb)
+            )
+        )
         return HardwareSnapshot(
             os_name=platform.system(),
             arch=platform.machine(),
@@ -569,6 +782,7 @@ class HardwareProfiler:
             recommended_tier=recommended,
             effective_tier=effective,
             tier_override=tier_override,
+            ultra_memory_class=ultra_class,
             active_profile=profiles[effective],
             profiles=profiles,
         )

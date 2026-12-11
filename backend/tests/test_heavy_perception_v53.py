@@ -25,6 +25,7 @@ from portrait_craft.ai_runtime.manager import ModelManager
 from portrait_craft.ai_runtime.manifest import (
     ALLOWED_DOWNLOAD_HOSTS,
     ModelCatalog,
+    ModelSpec,
     load_builtin_manifest,
 )
 from portrait_craft.ai_runtime.pool import ModelPool
@@ -195,8 +196,97 @@ class _HeavyPerceptionFakeSession:
         raise AssertionError(f"Unhandled mock kind: {self.kind}")
 
 
+def _legacy_personal_overlay_catalog() -> ModelCatalog:
+    """Synthetic Personal-Track overlay specs to keep legacy ONNX decoders regression-tested."""
+    return ModelCatalog(
+        version=2,
+        models=[
+            ModelSpec(
+                id="sapiens-seg-03b-fp16",
+                name="Sapiens-Seg 0.3B (Overlay Test)",
+                slot="human_parsing",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=4.0,
+                est_vram_mb=1400,
+                size_mb=600.0,
+                size_bytes=1024,
+                license="Non-Commercial Research-Only",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256="a" * 64,
+                url="https://huggingface.co/example/sapiens/resolve/main/sapiens_seg_03b_fp16.onnx",
+                filename="sapiens_seg_03b_fp16.onnx",
+                input_size=1024,
+                precision="fp16",
+                preprocess={"pipeline_style": "sapiens_seg_28", "input_hw": [1024, 768]},
+            ),
+            ModelSpec(
+                id="scrfd-10g-kps",
+                name="SCRFD-10G (Overlay Test)",
+                slot="face_detector",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=2.0,
+                est_vram_mb=400,
+                size_mb=16.0,
+                size_bytes=1024,
+                license="Non-Commercial Research-Only",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256="b" * 64,
+                url="https://huggingface.co/example/scrfd/resolve/main/scrfd_10g_kps.onnx",
+                filename="scrfd_10g_kps.onnx",
+                input_size=640,
+                precision="fp32",
+                preprocess={"pipeline_style": "scrfd_kps", "strides": [8, 16, 32]},
+            ),
+            ModelSpec(
+                id="scrfd-2-5g-kps",
+                name="SCRFD-2.5G (Overlay Test)",
+                slot="face_detector",
+                tier="standard",
+                recommended_tiers=["standard", "pro"],
+                min_vram_gb=1.0,
+                est_vram_mb=200,
+                size_mb=3.0,
+                size_bytes=1024,
+                license="Non-Commercial Research-Only",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256="c" * 64,
+                url="https://huggingface.co/example/scrfd/resolve/main/scrfd_2_5g_kps.onnx",
+                filename="scrfd_2_5g_kps.onnx",
+                input_size=640,
+                precision="fp32",
+                preprocess={"pipeline_style": "scrfd_kps", "strides": [8, 16, 32]},
+            ),
+            ModelSpec(
+                id="vit-age-gender-base",
+                name="ViT Age Gender Base (Overlay Test)",
+                slot="demographics",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=2.0,
+                est_vram_mb=500,
+                size_mb=330.0,
+                size_bytes=1024,
+                license="CC-BY-NC-4.0",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256="d" * 64,
+                url="https://huggingface.co/example/vit-age/resolve/main/vit_age_gender.onnx",
+                filename="vit_age_gender.onnx",
+                input_size=224,
+                precision="fp32",
+                preprocess={"pipeline_style": "vit_age_gender"},
+            ),
+        ],
+    )
+
+
 def _build_manager(tmp_path: Path, model_ids: list[str]) -> tuple[ModelManager, ModelPool]:
-    base_catalog = load_builtin_manifest()
+    base_catalog = load_builtin_manifest().merged(_legacy_personal_overlay_catalog())
     blobs: dict[str, bytes] = {}
     patched_specs = []
     for spec in base_catalog.models:
@@ -256,32 +346,41 @@ def _build_manager(tmp_path: Path, model_ids: list[str]) -> tuple[ModelManager, 
 
 
 def test_eleven_slots_manifest_and_tier_profiles_contract() -> None:
-    assert len(ALL_CAPABILITY_SLOTS) == 11
-    for new_slot in ("human_parsing", "face_detector", "demographics", "scene_parsing"):
+    assert len(ALL_CAPABILITY_SLOTS) == 20
+    for new_slot in (
+        "human_parsing",
+        "face_detector",
+        "demographics",
+        "scene_parsing",
+        "interactive_seg",
+        "culling_iq",
+        "generative_edit",
+        "vlm_agent",
+    ):
         assert new_slot in ALL_CAPABILITY_SLOTS
 
-    catalog = load_builtin_manifest()
-    present_slots = {spec.slot for spec in catalog.models}
-    assert set(ALL_CAPABILITY_SLOTS).issubset(present_slots)
-
-    expected_new_ids = {
-        "sapiens-seg-03b-int8",
-        "sapiens-seg-03b-fp16",
-        "sapiens-seg-06b-fp16",
+    catalog = load_builtin_manifest(require_commercial=True)
+    expected_commercial_ids = {
+        "schp-atr-18-int8",
         "yunet-face-detector",
-        "scrfd-2-5g-kps",
-        "scrfd-10g-kps",
-        "scrfd-34g-kps",
-        "vit-age-gender-base",
-        "segformer-b5-ade20k-q8",
-        "segformer-b5-ade20k-fp16",
+        "fairface-age-vit-int8",
+        "fairface-age-vit-fp16",
+        "upernet-convnext-tiny-ade20k",
+        "depth-anything-v3-small-int8",
+        "depth-anything-v3-mono-large-q4f16",
+        "depth-anything-v3-mono-large-fp16",
+        "metric3d-v2-vits-normal-fp16",
+        "metric3d-v2-vitl-normal-fp16",
+        "sam2-1-hiera-tiny",
+        "siglip2-base-vision-fp16",
     }
     catalog_ids = {spec.id for spec in catalog.models}
-    assert expected_new_ids.issubset(catalog_ids)
+    assert expected_commercial_ids.issubset(catalog_ids)
 
-    for mid in expected_new_ids:
+    for mid in expected_commercial_ids:
         spec = catalog.get(mid)
         assert spec is not None
+        assert spec.is_commercial_safe
         assert len(spec.sha256) == 64
         assert spec.url.startswith("https://")
         assert any(host in spec.url for host in ALLOWED_DOWNLOAD_HOSTS)
@@ -293,12 +392,12 @@ def test_eleven_slots_manifest_and_tier_profiles_contract() -> None:
         for slot, rec_id in profile.recommended_models.items():
             if rec_id is not None:
                 rec_spec = catalog.get(rec_id)
-                assert rec_spec is not None and rec_spec.slot == slot
-    assert profiles["pro"].recommended_models["human_parsing"] == "sapiens-seg-03b-fp16"
+                assert rec_spec is not None and rec_spec.slot == slot and rec_spec.is_commercial_safe
+    assert profiles["pro"].recommended_models["human_parsing"] == "schp-atr-18-int8"
     assert profiles["pro"].recommended_models["face_detector"] == "yunet-face-detector"
-    assert profiles["pro"].recommended_models["demographics"] == "vit-age-gender-base"
-    assert profiles["pro"].recommended_models["scene_parsing"] == "segformer-b5-ade20k-fp16"
-    assert profiles["ultra"].recommended_models["human_parsing"] == "sapiens-seg-06b-fp16"
+    assert profiles["pro"].recommended_models["demographics"] == "fairface-age-vit-fp16"
+    assert profiles["pro"].recommended_models["scene_parsing"] == "upernet-convnext-tiny-ade20k"
+    assert profiles["ultra"].recommended_models["human_parsing"] == "schp-atr-18-int8"
     assert profiles["ultra"].recommended_models["face_detector"] == "yunet-face-detector"
 
 
@@ -480,7 +579,7 @@ def test_vit_age_gender_polarity_and_stubble_fusion(tmp_path: Path) -> None:
 
 
 def test_ade20k_scene_parsing_sky_excludes_white_signboard_and_protects_bg_grade(tmp_path: Path) -> None:
-    mgr, _ = _build_manager(tmp_path, ["segformer-b5-ade20k-fp16"])
+    mgr, _ = _build_manager(tmp_path, ["upernet-convnext-tiny-ade20k"])
     suite = HeavyAIVisionSuite(mgr)
 
     # Top-left: bright white street signboard; top-right: light blue sky
@@ -491,7 +590,7 @@ def test_ade20k_scene_parsing_sky_excludes_white_signboard_and_protects_bg_grade
 
     scene = suite.predict_scene_parsing(img)
     assert isinstance(scene, SceneParsingMaps)
-    assert scene.model_id == "segformer-b5-ade20k-fp16"
+    assert scene.model_id == "upernet-convnext-tiny-ade20k"
     assert float(scene.sky[30, 125]) > 0.75
     assert float(scene.signboard[30, 35]) > 0.75
     assert float(scene.sky[30, 35]) < 0.05  # signboard strictly excluded from sky mask!

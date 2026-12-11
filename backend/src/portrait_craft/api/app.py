@@ -870,13 +870,49 @@ def create_app(
         _require_local_cloud_admin(request)
         response.headers["Cache-Control"] = "no-store"
         try:
-            return await deps.cloud_compute.test_connection(
+            result = await deps.cloud_compute.test_connection(
                 base_url=payload.base_url if payload else None,
                 token=payload.token if payload else None,
                 timeout_seconds=payload.timeout_seconds if payload else 15.0,
             )
+            if result.get("ok") and deps.cloud_compute.is_configured:
+                remote = result.get("remote") or {}
+                vram_mb = remote.get("vram_total_mb")
+                if isinstance(vram_mb, int) and vram_mb > 0:
+                    deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=vram_mb)
+            return result
         except CloudEndpointValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @api.get("/system/cloud-compute/capabilities")
+    @api.get("/api/system/cloud-compute/capabilities")
+    async def get_cloud_compute_capabilities(
+        request: Request,
+        response: Response,
+    ) -> dict[str, Any]:
+        _require_local_cloud_admin(request)
+        response.headers["Cache-Control"] = "no-store"
+        result = await deps.cloud_compute.fetch_capabilities()
+        if result.get("ok"):
+            gpu_info = (result.get("capabilities") or {}).get("gpu") or {}
+            vram_mb = gpu_info.get("vram_total_mb")
+            if isinstance(vram_mb, int) and vram_mb > 0:
+                deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=vram_mb)
+        return result
+
+    @api.get("/system/compliance")
+    @api.get("/api/system/compliance")
+    async def get_system_compliance() -> dict[str, Any]:
+        mgr = deps.local_compute.model_manager
+        audit = mgr.compliance_audit()
+        foundation = get_foundation_models_status(models_dir=mgr.models_dir)
+        return {
+            "manifest_version": mgr.catalog.version,
+            "commercial_only": mgr.config.commercial_only,
+            "audit": audit,
+            "foundation_models": foundation,
+            "notice_file": "backend/src/portrait_craft/models/NOTICE.md",
+        }
 
     @api.get("/system/update-check", response_model=UpdateCheckResult)
     @api.get("/api/system/update-check", response_model=UpdateCheckResult)

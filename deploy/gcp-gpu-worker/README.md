@@ -50,7 +50,11 @@ PROJECT_ID="你的GCP项目ID" REGION="us-central1" ./deploy/gcp-gpu-worker/depl
 
 ---
 
-## 安全与隐私说明
+## 安全、商用合规与隐私说明
+- **默认严格商用合规（`PORTRAIT_CRAFT_COMMERCIAL_ONLY=1`）**：镜像与一键部署脚本默认仅允许加载与执行 🟢 宽松商用协议（MIT / Apache-2.0 / BSD-2-Clause）模型，任何非商/限制协议权重请求会被 Worker 以 `HTTP 403` 拦截。
+- **双轨共享云端槽位协议（v2.0）**：
+  - `GET /v1/capabilities`：回报远端 GPU 型号、显存、自动映射云档位（`ultra (24gb_plus)` / `cloud_studio (T5)` / `cloud_flagship (T6)`）、商用合规审计与已安装模型列表。
+  - `POST /v1/slots/{slot}`：支持按槽位远端卸载（`matte`、`depth`、`relight`、`human_parsing`、`scene_parsing`、`face_detector`、`demographics`、`inpaint`、`restore`、`interactive_seg`、`culling_iq` 等），全内存处理不落盘保存照片。
 - 仅支持 `https://` 远程地址或 `http://127.0.0.1` / `http://localhost`（用于 SSH 隧道），自动拦截云元数据内网地址（如 `169.254.169.254`、`metadata.google.internal`）防止 SSRF。
 - Bearer Token 仅保存在本机 `models_dir/cloud_compute_config.json`（POSIX `0600` 权限），不会在 API 返回中回显明文。
 - 你的照片只会发送给你自己部署的私有节点，Portrait Craft 官方不运营任何中转服务器。
