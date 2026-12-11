@@ -1,22 +1,26 @@
-"""Cloud compute provider using httpx.AsyncClient with env-configured credentials and Slot Offload."""
+"""Optional Cloud GPU compute provider (BYO Google Cloud Run / Colab / custom HTTPS + Slot Offload)."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
+import ipaddress
 import json
 import os
+import tempfile
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
 from PIL import Image
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft.ai_runtime.hardware import (
     TIER_CODE_MAP,
@@ -33,13 +37,83 @@ from portrait_craft.core.models import (
     SessionToneTarget,
 )
 
+CloudProviderKind = Literal["gcp_cloud_run", "gcp_gce_tunnel", "gcp_vertex", "custom"]
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "100.100.100.200",
+    }
+)
+_LOCAL_TUNNEL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
 
 class CloudProviderError(RuntimeError):
     """Raised when a remote cloud compute request fails."""
 
 
 class CloudProviderNotConfiguredError(CloudProviderError):
-    """Raised when cloud compute is invoked without PORTRAIT_CRAFT_CLOUD_URL configured."""
+    """Raised when cloud compute is invoked without an active cloud GPU endpoint."""
+
+
+class CloudEndpointValidationError(ValueError):
+    """Raised when a cloud compute endpoint URL violates HTTPS or SSRF safety rules."""
+
+
+def validate_cloud_endpoint_url(raw_url: str) -> str:
+    """Validate a BYO cloud GPU URL (HTTPS remote or localhost SSH tunnel; blocks metadata/SSRF)."""
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if len(cleaned) > 1024:
+        raise CloudEndpointValidationError("Cloud endpoint URL exceeds 1024 characters.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"https", "http"}:
+        raise CloudEndpointValidationError("Cloud endpoint must use https:// (or http://localhost for SSH tunnels).")
+    if not parsed.hostname:
+        raise CloudEndpointValidationError("Cloud endpoint URL must include a hostname.")
+    if parsed.username or parsed.password:
+        raise CloudEndpointValidationError("Cloud endpoint URL must not embed credentials; use Bearer token.")
+    if parsed.query or parsed.fragment:
+        raise CloudEndpointValidationError("Cloud endpoint base URL must not contain query or fragment strings.")
+
+    host = parsed.hostname.lower().rstrip(".")
+    if host in _BLOCKED_METADATA_HOSTS:
+        raise CloudEndpointValidationError(f"Blocked cloud metadata host: {host}")
+
+    is_local_tunnel = host in _LOCAL_TUNNEL_HOSTS
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            raise CloudEndpointValidationError(f"Blocked non-routable IP address: {host}")
+        if ip_obj.is_loopback:
+            is_local_tunnel = True
+
+    if parsed.scheme == "http" and not is_local_tunnel:
+        raise CloudEndpointValidationError(
+            "Remote cloud GPU endpoints must use https://. Plain http:// is only allowed for localhost SSH tunnels."
+        )
+    return cleaned
+
+
+class CloudComputeSettings(BaseModel):
+    """Persisted optional BYO cloud GPU configuration (disabled by default for local-first privacy)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool = False
+    provider_kind: CloudProviderKind = "gcp_cloud_run"
+    base_url: str = ""
+    token: str = ""
+    timeout_seconds: float = Field(default=90.0, ge=5.0, le=600.0)
+    fallback_to_local: bool = True
 
 
 class CloudSlotModelInfo(BaseModel):
@@ -103,21 +177,8 @@ def _decode_image_b64(payload: str) -> Image.Image:
         return img.convert("RGB")
 
 
-def _validate_cloud_url(url: str) -> str:
-    cleaned = url.strip().rstrip("/")
-    if not cleaned:
-        return ""
-    parsed = urlparse(cleaned)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme == "https" and host:
-        return cleaned
-    if parsed.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}:
-        return cleaned
-    raise ValueError("云端 Worker 地址必须使用 HTTPS（本地调试仅允许 http://127.0.0.1 或 localhost）。")
-
-
 class CloudComputeProvider(ComputeProvider):
-    """Remote inference client communicating over HTTPS JSON and binary Slot Offload contracts."""
+    """Optional remote GPU inference client over HTTPS JSON and binary Slot Offload contracts."""
 
     name = "cloud"
     mode = ComputeMode.CLOUD
@@ -131,48 +192,148 @@ class CloudComputeProvider(ComputeProvider):
         max_retries: int = 2,
         retry_backoff_seconds: float = 0.25,
         client: httpx.AsyncClient | None = None,
+        config_path: Path | None = None,
     ) -> None:
+        self._config_path = config_path
+        self.provider_kind: CloudProviderKind = "gcp_cloud_run"
+        self.fallback_to_local = True
         raw_url = (
             base_url if base_url is not None else os.environ.get("PORTRAIT_CRAFT_CLOUD_URL", "")
         )
-        self.base_url = raw_url.rstrip("/")
+        self.base_url = raw_url.strip().rstrip("/")
         self._token = (
             token if token is not None else os.environ.get("PORTRAIT_CRAFT_CLOUD_TOKEN", "")
         )
+        self.enabled = bool(self.base_url)
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
         self._injected_client = client
         self._cached_capabilities: CloudCapabilities | None = None
+        if base_url is None and token is None and self._config_path is not None:
+            self._load_persisted_config()
+
+    def _load_persisted_config(self) -> None:
+        if self._config_path is None or not self._config_path.is_file():
+            return
+        try:
+            raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+            cfg = CloudComputeSettings.model_validate(raw)
+            validated_url = validate_cloud_endpoint_url(cfg.base_url) if cfg.base_url else ""
+            self.enabled = bool(cfg.enabled and validated_url)
+            self.provider_kind = cfg.provider_kind
+            self.base_url = validated_url
+            if cfg.token:
+                self._token = cfg.token
+            self.timeout_seconds = float(cfg.timeout_seconds)
+            self.fallback_to_local = bool(cfg.fallback_to_local)
+        except (OSError, ValueError):
+            return
+
+    def _save_persisted_config(self) -> None:
+        if self._config_path is None:
+            return
+        self._config_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = CloudComputeSettings(
+            enabled=self.enabled,
+            provider_kind=self.provider_kind,
+            base_url=self.base_url,
+            token=self._token,
+            timeout_seconds=self.timeout_seconds,
+            fallback_to_local=self.fallback_to_local,
+        ).model_dump_json(indent=2)
+        fd, tmp_name = tempfile.mkstemp(prefix="cloud-cfg-", dir=str(self._config_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, self._config_path)
+        finally:
+            if os.path.exists(tmp_name):
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+
+    def configure(
+        self,
+        base_url: str | None = None,
+        token: str | None = None,
+        *,
+        enabled: bool | None = None,
+        provider_kind: CloudProviderKind | None = None,
+        clear_token: bool = False,
+        timeout_seconds: float | None = None,
+        fallback_to_local: bool | None = None,
+    ) -> dict[str, Any]:
+        """Update BYO / Personal cloud GPU settings live and persist securely (without echoing secrets)."""
+        next_url = self.base_url
+        if base_url is not None:
+            next_url = validate_cloud_endpoint_url(base_url)
+        if enabled is None:
+            next_enabled = bool(next_url) if base_url is not None else self.enabled
+        else:
+            next_enabled = bool(enabled)
+        if next_enabled and not next_url:
+            raise CloudEndpointValidationError("请先填写云端 GPU 服务地址，再开启可选云算力。")
+
+        self.base_url = next_url
+        self.enabled = next_enabled
+        if provider_kind is not None:
+            self.provider_kind = provider_kind
+        if clear_token:
+            self._token = ""
+        elif token is not None:
+            if token.strip():
+                self._token = token.strip()
+            elif not next_url:
+                self._token = ""
+        if timeout_seconds is not None:
+            self.timeout_seconds = float(max(5.0, min(600.0, timeout_seconds)))
+        if fallback_to_local is not None:
+            self.fallback_to_local = bool(fallback_to_local)
+        self._cached_capabilities = None
+        self._save_persisted_config()
+        return self.public_status()
+
+    def public_status(self) -> dict[str, Any]:
+        """Return safe UI-ready cloud compute status without leaking the Bearer token."""
+        return {
+            "enabled": self.enabled,
+            "configured": self.is_configured,
+            "provider_kind": self.provider_kind,
+            "base_url": self.base_url,
+            "has_token": bool(self._token),
+            "timeout_seconds": self.timeout_seconds,
+            "fallback_to_local": self.fallback_to_local,
+        }
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.base_url)
+        return bool(self.enabled and self.base_url)
 
     @property
     def cached_capabilities(self) -> CloudCapabilities | None:
         return self._cached_capabilities
 
-    def configure(self, base_url: str, token: str | None = None) -> None:
-        """Update remote cloud worker URL and optional Bearer token at runtime."""
-        self.base_url = _validate_cloud_url(base_url)
-        if token is not None:
-            self._token = token.strip()
-        self._cached_capabilities = None
-
-    def _headers(self, *, json_content: bool = True) -> dict[str, str]:
+    def _headers(
+        self,
+        token_override: str | None = None,
+        *,
+        json_content: bool = True,
+    ) -> dict[str, str]:
         headers: dict[str, str] = {"Accept": "application/json, image/png"}
         if json_content:
             headers["Content-Type"] = "application/json"
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        tok = self._token if token_override is None else token_override
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
         return headers
 
     def _require_configured(self) -> None:
         if not self.is_configured:
             raise CloudProviderNotConfiguredError(
-                "Cloud compute is not configured. Set PORTRAIT_CRAFT_CLOUD_URL "
-                "(and optionally PORTRAIT_CRAFT_CLOUD_TOKEN)."
+                "Optional cloud GPU compute is disabled or not configured. "
+                "Local GPU execution remains active, or configure a BYO cloud GPU endpoint."
             )
 
     async def _request(
@@ -221,12 +382,61 @@ class CloudComputeProvider(ComputeProvider):
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             return await _send_with(client)
 
+    async def test_connection(
+        self,
+        *,
+        base_url: str | None = None,
+        token: str | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        """Probe `/v1/health` on the saved or draft cloud GPU endpoint without altering local mode."""
+        target_url = validate_cloud_endpoint_url(base_url) if base_url is not None else self.base_url
+        if not target_url:
+            raise CloudEndpointValidationError("请先输入云端 GPU 服务地址（如 Google Cloud Run HTTPS URL）。")
+        tok = token.strip() if token is not None and token.strip() else self._token
+        started = time.perf_counter()
+        try:
+            if self._injected_client is not None:
+                resp = await self._injected_client.get(
+                    f"{target_url}/v1/health",
+                    headers=self._headers(tok),
+                )
+            else:
+                async with httpx.AsyncClient(timeout=max(3.0, min(60.0, timeout_seconds))) as client:
+                    resp = await client.get(
+                        f"{target_url}/v1/health",
+                        headers=self._headers(tok),
+                    )
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise CloudProviderError("Cloud healthcheck returned non-object JSON")
+            return {
+                "ok": True,
+                "status": str(payload.get("status", "ready")),
+                "latency_ms": latency_ms,
+                "remote": payload,
+                "error": None,
+            }
+        except (httpx.HTTPError, ValueError, CloudProviderError) as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            return {
+                "ok": False,
+                "status": "unreachable",
+                "latency_ms": latency_ms,
+                "remote": None,
+                "error": str(exc),
+            }
+
     async def healthcheck(self) -> dict[str, Any]:
         if not self.is_configured:
             return {
                 "provider": self.name,
                 "mode": self.mode.value,
                 "configured": False,
+                "enabled": self.enabled,
+                "provider_kind": self.provider_kind,
                 "status": "unconfigured",
             }
         try:
@@ -235,6 +445,8 @@ class CloudComputeProvider(ComputeProvider):
                 "provider": self.name,
                 "mode": self.mode.value,
                 "configured": True,
+                "enabled": self.enabled,
+                "provider_kind": self.provider_kind,
                 "status": payload.get("status", "ready"),
                 "remote": payload,
             }
@@ -243,6 +455,8 @@ class CloudComputeProvider(ComputeProvider):
                 "provider": self.name,
                 "mode": self.mode.value,
                 "configured": True,
+                "enabled": self.enabled,
+                "provider_kind": self.provider_kind,
                 "status": "unreachable",
                 "error": str(exc),
             }

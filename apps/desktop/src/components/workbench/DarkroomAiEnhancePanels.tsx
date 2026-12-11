@@ -3,6 +3,7 @@ import { Sun, Sparkles } from "lucide-react";
 import {
   presetVirtualLights,
   RELIGHT_GEL_SWATCHES,
+  RELIGHT_MODIFIERS,
   RELIGHT_PRESETS,
   RESTORE_MODES,
 } from "../../services/parameterRegistry";
@@ -104,7 +105,7 @@ export function DarkroomAiEnhancePanels({
         <summary>3D 立体补光（保留原生肤质）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
-            <span>3D 双光源虚拟布光</span>
+            <span>物理棚拍 / 闪光灯 3D 虚拟布光</span>
             <button
               type="button"
               className={`ai-mini-badge ${relightSlot?.installed ? "ready" : "fallback"}`}
@@ -130,12 +131,18 @@ export function DarkroomAiEnhancePanels({
                     if (item.id === "none") {
                       onToggleRelightGizmo?.(false);
                       updateRelight(
-                        { preset: "none", strength: 0, key_light: null, rim_light: null },
+                        {
+                          preset: "none",
+                          strength: 0,
+                          ambient_dim: 0,
+                          key_light: null,
+                          rim_light: null,
+                        },
                         "关闭 AI 3D 重打光",
                       );
                     } else if (item.id === "custom") {
                       const initLights = presetVirtualLights(
-                        relight.preset === "none" ? "studio_left" : relight.preset,
+                        relight.preset === "none" ? "softbox_key" : relight.preset,
                       );
                       onToggleRelightGizmo?.(true);
                       updateRelight(
@@ -151,11 +158,12 @@ export function DarkroomAiEnhancePanels({
                       updateRelight(
                         {
                           preset: item.id,
-                          strength: relight.strength > 0 ? relight.strength : 55,
+                          strength: relight.strength > 0 ? relight.strength : 62,
+                          ambient_dim: item.id === "direct_flash" ? (relight.ambient_dim ?? 35) : relight.ambient_dim,
                           key_light: null,
                           rim_light: null,
                         },
-                        `AI 低频重打光：${item.label}`,
+                        `物理棚拍重打光：${item.label}`,
                       );
                     }
                   }}
@@ -253,6 +261,40 @@ export function DarkroomAiEnhancePanels({
                 )
               }
             />
+            <OpticalSlider
+              label="环境压暗（闪光压背景）"
+              min={0}
+              max={100}
+              step={1}
+              scale={1}
+              defaultValue={0}
+              disabled={relight.preset === "none"}
+              value={relight.ambient_dim ?? 0}
+              hint="模拟机顶闪光灯高速快门压暗远景环境光，突出主体立体感"
+              onChange={(value) =>
+                updateRelight(
+                  { ambient_dim: Math.round(value) },
+                  "物理重打光环境压暗",
+                )
+              }
+            />
+            <OpticalSlider
+              label="深度微阴影反差"
+              min={0}
+              max={100}
+              step={1}
+              scale={1}
+              defaultValue={35}
+              disabled={relight.preset === "none"}
+              value={relight.shadow_contrast ?? 35}
+              hint="基于 3D 深度射线步进计算面颊与背景方向性微阴影，硬光更锐利、柔光箱更柔和"
+              onChange={(value) =>
+                updateRelight(
+                  { shadow_contrast: Math.round(value) },
+                  "物理重打光深度阴影反差",
+                )
+              }
+            />
           </div>
 
           {relight.preset !== "none" && (
@@ -294,6 +336,31 @@ export function DarkroomAiEnhancePanels({
                 </span>
               </div>
 
+              <div className="ai-relight-pills" role="group" aria-label="灯具塑光罩形状">
+                {RELIGHT_MODIFIERS.map((mod) => {
+                  const activeMod = (currentLight.modifier ?? currentLightDefault.modifier ?? "softbox") === mod.id;
+                  return (
+                    <button
+                      key={mod.id}
+                      type="button"
+                      className={`btn btn-xs ${activeMod ? "btn-accent" : "btn-glass"}`}
+                      aria-pressed={activeMod}
+                      disabled={!currentLight.enabled}
+                      title={mod.hint}
+                      onClick={() =>
+                        updateLight(
+                          activeLightTab,
+                          { modifier: mod.id },
+                          `切换灯具塑光罩：${mod.label}`,
+                        )
+                      }
+                    >
+                      {mod.label}
+                    </button>
+                  );
+                })}
+              </div>
+
               <div className="slider-stack">
                 <OpticalSlider
                   label={activeLightTab === "key" ? "主光强度" : "轮廓/辅光强度"}
@@ -309,6 +376,42 @@ export function DarkroomAiEnhancePanels({
                       activeLightTab,
                       { intensity: Math.round(value) },
                       `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}强度`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="光线柔硬度"
+                  min={0}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.softness ?? 55}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.softness ?? currentLightDefault.softness ?? 55}
+                  hint="低值偏机顶氙气硬光（反差强），高值偏大型八角柔光箱（明暗柔和包裹）"
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { softness: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}柔硬度`,
+                    )
+                  }
+                />
+                <OpticalSlider
+                  label="肌肤高光光泽"
+                  min={0}
+                  max={100}
+                  step={1}
+                  scale={1}
+                  defaultValue={currentLightDefault.specular ?? 28}
+                  disabled={!currentLight.enabled}
+                  value={currentLight.specular ?? currentLightDefault.specular ?? 28}
+                  hint="低频物理微表面高光，提升鼻梁与颧骨立体水光质感（不破坏原生毛孔）"
+                  onChange={(value) =>
+                    updateLight(
+                      activeLightTab,
+                      { specular: Math.round(value) },
+                      `调整 3D ${activeLightTab === "key" ? "主光" : "轮廓光"}高光光泽`,
                     )
                   }
                 />

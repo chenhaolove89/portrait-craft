@@ -215,6 +215,14 @@ export interface DetailAdjustments {
   grain: number;
 }
 
+export type LightModifier =
+  | "softbox"
+  | "octabox"
+  | "direct_flash"
+  | "strip_rim"
+  | "ring_light"
+  | "point";
+
 export type RelightPreset =
   | "none"
   | "studio_left"
@@ -222,16 +230,24 @@ export type RelightPreset =
   | "top_rim"
   | "warm_sunset"
   | "soft_fill"
+  | "direct_flash"
+  | "softbox_key"
+  | "octabox_beauty"
+  | "rim_contour"
+  | "ring_fill"
   | "custom";
 
 export interface VirtualLightSource {
   enabled: boolean;
+  modifier?: LightModifier;
   x: number;
   y: number;
   z: number;
   intensity: number;
   cone_angle: number;
   falloff: number;
+  softness?: number;
+  specular?: number;
   warmth: number;
   tint: number;
   color_hex?: string | null;
@@ -243,6 +259,8 @@ export interface RelightSettings {
   warmth: number;
   shadow_lift: number;
   preserve_background: number;
+  ambient_dim?: number;
+  shadow_contrast?: number;
   key_light?: VirtualLightSource | null;
   rim_light?: VirtualLightSource | null;
 }
@@ -1626,6 +1644,26 @@ export interface PrecomputeResponse {
   input_path: string;
   precomputed: Record<string, unknown>;
   pool: PoolStats;
+}
+
+export type CloudProviderKind = "gcp_cloud_run" | "gcp_gce_tunnel" | "gcp_vertex" | "custom";
+
+export interface CloudComputeStatus {
+  enabled: boolean;
+  configured: boolean;
+  provider_kind: CloudProviderKind;
+  base_url: string;
+  has_token: boolean;
+  timeout_seconds: number;
+  fallback_to_local: boolean;
+}
+
+export interface CloudComputeTestResult {
+  ok: boolean;
+  status: string;
+  latency_ms: number;
+  remote: Record<string, unknown> | null;
+  error: string | null;
 }
 
 export type IdPhotoCategory = "id_card" | "visa_passport" | "portrait_profile";

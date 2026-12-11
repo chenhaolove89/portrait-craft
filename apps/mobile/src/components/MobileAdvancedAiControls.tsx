@@ -37,6 +37,11 @@ interface MobileAdvancedAiControlsProps {
 
 const RELIGHT_PRESETS: ReadonlyArray<{ id: RelightPresetId; label: string }> = [
   { id: "none", label: "关闭" },
+  { id: "direct_flash", label: "机顶直闪" },
+  { id: "softbox_key", label: "柔光箱" },
+  { id: "octabox_beauty", label: "八角主光" },
+  { id: "rim_contour", label: "条形轮廓" },
+  { id: "ring_fill", label: "环形眼神光" },
   { id: "soft_fill", label: "柔光" },
   { id: "studio_left", label: "左主光" },
   { id: "studio_right", label: "右轮廓" },

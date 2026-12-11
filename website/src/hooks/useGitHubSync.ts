@@ -3,8 +3,8 @@ import { useEffect, useState } from "react";
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
-export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.2.2/Portrait.Craft_0.2.2_x64_en-US.msi`;
-export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.2.2/Portrait.Craft_0.2.2_x64-setup.exe`;
+export const LATEST_MSI_FALLBACK_URL = `${RELEASES_URL}/download/v0.3.0/Portrait.Craft_0.3.0_x64_en-US.msi`;
+export const LATEST_EXE_FALLBACK_URL = `${RELEASES_URL}/download/v0.3.0/Portrait.Craft_0.3.0_x64-setup.exe`;
 export const LATEST_APK_FALLBACK_URL = `${RELEASES_URL}/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
 
 export interface GitHubSyncState {
@@ -41,8 +41,8 @@ interface GhRelease {
 
 export function useGitHubSync(): GitHubSyncState {
   const [state, setState] = useState<GitHubSyncState>({
-    latestTag: "v0.2.2",
-    apkTag: "v0.2.2",
+    latestTag: "v0.3.0",
+    apkTag: "v0.3.0",
     msiUrl: LATEST_MSI_FALLBACK_URL,
     msiSize: "",
     exeUrl: LATEST_EXE_FALLBACK_URL,
@@ -71,7 +71,7 @@ export function useGitHubSync(): GitHubSyncState {
           0
         );
         const latest = releases.find((r) => !r.draft) || releases[0];
-        const tag = latest.tag_name || "v0.2.2";
+        const tag = latest.tag_name || "v0.3.0";
         const assets = latest.assets || [];
 
         const msiAsset = assets.find((a) => /\.msi$/i.test(a.name));
