@@ -9,7 +9,9 @@ import re
 import sys
 import threading
 import time
+import uuid
 from base64 import b64decode, b64encode
+from collections import OrderedDict
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -46,6 +48,7 @@ from portrait_craft.compute.cloud_provider import (
     CloudProviderError,
 )
 from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.inspect import SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.models import EditRecipe
 from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.presets import resolve_preset
@@ -211,6 +214,7 @@ class PersonalGenerativeRunResult(BaseModel):
     ref_count: int = 0
     elapsed_ms: float = 0.0
     cancelled: bool = False
+    result_id: str | None = None
     identity_gate: IdentityGatePayload | None = None
     saved_layer_path: str | None = None
     baseline: str | None = None
@@ -226,7 +230,8 @@ class PersonalGenerativeCancelResult(BaseModel):
 class PersonalSaveLayerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_path: str = Field(min_length=1, max_length=4096)
-    image_data_url: str = Field(min_length=32, max_length=48_000_000)
+    image_data_url: str | None = Field(default=None, min_length=32, max_length=48_000_000)
+    result_id: str | None = Field(default=None, min_length=8, max_length=64)
     output_dir: str | None = Field(default=None, max_length=4096)
     suffix: str = Field(default="ai-layer", min_length=1, max_length=64)
 
@@ -243,7 +248,8 @@ class PersonalSaveLayerResult(BaseModel):
 class PersonalExportPsdRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_path: str = Field(min_length=1, max_length=4096)
-    image_data_url: str = Field(min_length=32, max_length=48_000_000)
+    image_data_url: str | None = Field(default=None, min_length=32, max_length=48_000_000)
+    result_id: str | None = Field(default=None, min_length=8, max_length=64)
     output_dir: str | None = Field(default=None, max_length=4096)
     layer_name: str = Field(default="AI Generative Layer", min_length=1, max_length=120)
     blend_mode: str = Field(default="Normal", min_length=1, max_length=32)
@@ -349,8 +355,47 @@ def register_personal_model_routes(
     sdcpp_config_path = models_dir / "sdcpp-personal.json"
     cloud_config_path = models_dir / "cloud-personal.json"
     action_lock = asyncio.Lock()
+    cloud_run_lock = asyncio.Lock()
     prefix = "/api/models/personal/beautygrpo"
     catalog = load_personal_catalog()
+
+    _MAX_FULLRES_CACHE = 2
+    fullres_result_cache: OrderedDict[str, tuple[Path, Image.Image]] = OrderedDict()
+
+    def _cache_fullres_result(source_path: Path, img: Image.Image) -> str:
+        result_id = uuid.uuid4().hex
+        fullres_result_cache[result_id] = (source_path.resolve(), img)
+        fullres_result_cache.move_to_end(result_id)
+        while len(fullres_result_cache) > _MAX_FULLRES_CACHE:
+            fullres_result_cache.popitem(last=False)
+        return result_id
+
+    async def _resolve_layer_image(
+        source_path: Path,
+        *,
+        result_id: str | None,
+        image_data_url: str | None,
+    ) -> Image.Image:
+        if result_id:
+            cached = fullres_result_cache.get(result_id)
+            if cached is not None:
+                cached_src, cached_img = cached
+                if cached_src == source_path.resolve():
+                    fullres_result_cache.move_to_end(result_id)
+                    return cached_img
+        if image_data_url:
+            return await asyncio.to_thread(_decode_data_url_png, image_data_url)
+        raise ValueError("图层缓存已过期且未提供图像数据，请重新生成后再保存或导出。")
+
+    async def _load_srgb_image(path: Path) -> Image.Image:
+        """Load either a camera RAW file (via pipeline RAW decoder) or standard sRGB raster image."""
+        if path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
+            try:
+                working = await deps.pipeline._load_source_working_srgb(path)
+                return await asyncio.to_thread(working.to_image)
+            except AdapterExecutionError as exc:
+                raise ValueError(f"解码 RAW 照片失败：{exc}") from exc
+        return await asyncio.to_thread(read_srgb, path)
 
     # One-time migration: fold legacy cloud-personal.json into the unified cloud_compute_config.json
     # persisted by CloudComputeProvider, then remove the legacy file so there is only one config source.
@@ -697,7 +742,7 @@ def register_personal_model_routes(
             try:
                 if spec.fusion_mode in ("identity_gated_restore", "illumination_ratio"):
                     photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
-                    src_img = await asyncio.to_thread(read_srgb, photo_path)
+                    src_img = await _load_srgb_image(photo_path)
                     src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
                     gen_arr = await asyncio.to_thread(generate_guide, src_arr)
                     if gen_arr is None:
@@ -895,7 +940,7 @@ def register_personal_model_routes(
 
         try:
             photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
-            src_img = await asyncio.to_thread(read_srgb, photo_path)
+            src_img = await _load_srgb_image(photo_path)
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
         except (ValueError, OSError) as exc:
@@ -1008,11 +1053,24 @@ def register_personal_model_routes(
                     message="未在原图中检测到人脸，已跳过 ArcFace 身份门禁校验。",
                 ),
             )
-        primary_face = max(
+        # Verify up to 4 largest faces and apply the worst-case (lowest similarity) decision
+        # so couple/group portraits protect every subject against identity drift.
+        ranked_faces = sorted(
             faces,
             key=lambda f: max(1, (f.bounds[2] - f.bounds[0]) * (f.bounds[3] - f.bounds[1])),
+            reverse=True,
+        )[:4]
+        decisions = [
+            evaluate_generative_identity_gate(src_arr, gen_arr, face, embedder)
+            for face in ranked_faces
+        ]
+        scored = [d for d in decisions if d.similarity is not None]
+        decision = min(scored, key=lambda d: float(d.similarity)) if scored else decisions[0]
+        message = (
+            f"{decision.message}（已校验 {len(scored)} 张人脸，取最低相似度）"
+            if len(scored) > 1
+            else decision.message
         )
-        decision = evaluate_generative_identity_gate(src_arr, gen_arr, primary_face, embedder)
         blended = apply_identity_gated_blend(src_arr, gen_arr, decision)
         return (
             blended,
@@ -1022,7 +1080,7 @@ def register_personal_model_routes(
                 blend_weight=decision.blend_weight,
                 pass_threshold=decision.pass_threshold,
                 reject_threshold=decision.reject_threshold,
-                message=decision.message,
+                message=message,
             ),
         )
 
@@ -1045,7 +1103,7 @@ def register_personal_model_routes(
 
     active_cancel_state: dict[str, Any] = {
         "event": None,
-        "task": None,
+        "tasks": set(),
     }
 
     @api.post(
@@ -1056,14 +1114,15 @@ def register_personal_model_routes(
     async def cancel_personal_generative() -> PersonalGenerativeCancelResult:
         """Cancel an in-flight local sd-cli subprocess or cloud generative request."""
         ev = active_cancel_state.get("event")
-        task = active_cancel_state.get("task")
+        tasks: set[asyncio.Task[Any]] = active_cancel_state["tasks"]
         triggered = False
         if isinstance(ev, threading.Event):
             ev.set()
             triggered = True
-        if isinstance(task, asyncio.Task) and not task.done():
-            task.cancel()
-            triggered = True
+        for task in list(tasks):
+            if not task.done():
+                task.cancel()
+                triggered = True
         return PersonalGenerativeCancelResult(
             cancelled=triggered,
             message="已发送中止信号，正在终止当前生成式推理。" if triggered else "当前没有正在执行的生成式推理任务。",
@@ -1098,8 +1157,8 @@ def register_personal_model_routes(
                 deps.path_guard.validate_read_path(ref_p, must_exist=True)
                 for ref_p in payload.ref_paths
             ]
-            src_img = await asyncio.to_thread(read_srgb, photo_path)
-            ref_imgs = [await asyncio.to_thread(read_srgb, rp) for rp in validated_refs]
+            src_img = await _load_srgb_image(photo_path)
+            ref_imgs = [await _load_srgb_image(rp) for rp in validated_refs]
             mask_img = (
                 await asyncio.to_thread(_decode_data_url_mask, payload.mask_data_url)
                 if payload.mask_data_url
@@ -1156,6 +1215,8 @@ def register_personal_model_routes(
         raw_alpha: np.ndarray | None = None
 
         if use_cloud:
+            if cloud_run_lock.locked():
+                raise HTTPException(409, "云端生成式引擎正在处理另一张照片，请等待完成或先点击中止。")
             backend_used = "cloud"
             params: dict[str, Any] = {"seed": payload.seed}
             if payload.prompt:
@@ -1164,35 +1225,35 @@ def register_personal_model_routes(
                 params["steps"] = payload.steps
             if payload.size is not None:
                 params["input_size"] = payload.size
-            cloud_task = asyncio.create_task(
-                cloud.invoke_slot(
-                    payload.slot,
-                    src_img,
-                    model_id=payload.model_id,
-                    mask=mask_img,
-                    extra_refs=ref_imgs,
-                    params=params,
+            async with cloud_run_lock:
+                cloud_task = asyncio.create_task(
+                    cloud.invoke_slot(
+                        payload.slot,
+                        src_img,
+                        model_id=payload.model_id,
+                        mask=mask_img,
+                        extra_refs=ref_imgs,
+                        params=params,
+                    )
                 )
-            )
-            active_cancel_state["task"] = cloud_task
-            try:
-                slot_res = await cloud_task
-            except asyncio.CancelledError:
-                return PersonalGenerativeRunResult(
-                    applied=False,
-                    backend_used="cloud",
-                    slot=payload.slot,
-                    model_id=resolved_model_id,
-                    ref_count=len(ref_imgs),
-                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                    cancelled=True,
-                    message="已中止当前云端生成式推理。",
-                )
-            except CloudProviderError as exc:
-                raise HTTPException(502, f"云端生成式推理失败：{exc}") from exc
-            finally:
-                if active_cancel_state.get("task") is cloud_task:
-                    active_cancel_state["task"] = None
+                active_cancel_state["tasks"].add(cloud_task)
+                try:
+                    slot_res = await cloud_task
+                except asyncio.CancelledError:
+                    return PersonalGenerativeRunResult(
+                        applied=False,
+                        backend_used="cloud",
+                        slot=payload.slot,
+                        model_id=resolved_model_id,
+                        ref_count=len(ref_imgs),
+                        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                        cancelled=True,
+                        message="已中止当前云端生成式推理。",
+                    )
+                except CloudProviderError as exc:
+                    raise HTTPException(502, f"云端生成式推理失败：{exc}") from exc
+                finally:
+                    active_cancel_state["tasks"].discard(cloud_task)
             resolved_model_id = slot_res.model_id
             if slot_res.image is None:
                 return PersonalGenerativeRunResult(
@@ -1252,6 +1313,8 @@ def register_personal_model_routes(
             try:
                 async with action_lock:
                     sd_res = await asyncio.to_thread(_exec_sdcpp)
+            except (ValueError, OSError) as exc:
+                raise HTTPException(422, f"本地 sd-cli 配方校验或启动失败：{exc}") from exc
             finally:
                 if active_cancel_state.get("event") is cancel_ev:
                     active_cancel_state["event"] = None
@@ -1336,6 +1399,10 @@ def register_personal_model_routes(
         else:
             eval_img = Image.fromarray(fused_rgb, mode="RGB")
 
+        # Keep native full-resolution output in a bounded LRU cache so save-layer & export-psd
+        # write exact 4K/8K camera resolution instead of upscaling the 1920px UI preview.
+        result_id = _cache_fullres_result(photo_path, eval_img)
+
         saved_layer_path: str | None = None
         if payload.save_rgba_layer:
             try:
@@ -1376,6 +1443,7 @@ def register_personal_model_routes(
             has_alpha=has_alpha,
             ref_count=len(ref_imgs),
             elapsed_ms=elapsed_ms,
+            result_id=result_id,
             identity_gate=identity_gate,
             saved_layer_path=saved_layer_path,
             baseline=baseline_b64,
@@ -1390,7 +1458,7 @@ def register_personal_model_routes(
     async def save_personal_generative_layer(
         payload: PersonalSaveLayerRequest,
     ) -> PersonalSaveLayerResult:
-        """Atomically persist a generated RGBA/RGB PNG layer with unique non-overwriting filename."""
+        """Atomically persist a generated full-res RGBA/RGB PNG layer with unique non-overwriting filename."""
         try:
             source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
             target_dir = (
@@ -1407,7 +1475,11 @@ def register_personal_model_routes(
                 ".png",
                 deps.path_guard.validate_write_path,
             )
-            img = await asyncio.to_thread(_decode_data_url_png, payload.image_data_url)
+            img = await _resolve_layer_image(
+                source,
+                result_id=payload.result_id,
+                image_data_url=payload.image_data_url,
+            )
             size_bytes = await asyncio.to_thread(_atomic_write_png, out_path, img)
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
@@ -1431,7 +1503,7 @@ def register_personal_model_routes(
     async def export_personal_generative_psd(
         payload: PersonalExportPsdRequest,
     ) -> PersonalExportPsdResult:
-        """Assemble a non-destructive layered PSD (base photo + AI layer), falling back gracefully to PNG."""
+        """Assemble a non-destructive layered PSD (full-res base photo + AI layer), falling back gracefully to PNG."""
         try:
             source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
             target_dir = (
@@ -1442,8 +1514,12 @@ def register_personal_model_routes(
                 else source.parent
             )
             safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-generative"
-            layer_img = await asyncio.to_thread(_decode_data_url_png, payload.image_data_url)
-            base_img = await asyncio.to_thread(read_srgb, source)
+            layer_img = await _resolve_layer_image(
+                source,
+                result_id=payload.result_id,
+                image_data_url=payload.image_data_url,
+            )
+            base_img = await _load_srgb_image(source)
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
         except (ValueError, OSError) as exc:

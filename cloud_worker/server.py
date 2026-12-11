@@ -282,9 +282,12 @@ def create_worker_app(
                     refs=in_refs,
                     params=params,
                 )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except NotImplementedError as exc:
             raise HTTPException(status_code=501, detail=str(exc)) from exc
         except Exception as exc:
+            manager._release_cuda_cache()
             raise HTTPException(status_code=500, detail=f"Cloud slot '{slot}' inference failed: {exc}") from exc
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 

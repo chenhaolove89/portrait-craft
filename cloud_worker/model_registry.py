@@ -461,11 +461,37 @@ class CloudSlotManager:
         if to_drop:
             self._release_cuda_cache()
 
+    @staticmethod
+    def _resolve_torch_dtype(precision: str) -> Any:
+        import torch  # type: ignore[import-not-found]
+
+        if precision == "bf16":
+            if torch.cuda.is_available() and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+                return torch.bfloat16
+            # Turing T4 (sm_75) and CPU fallback do not support native CUDA BF16 reliably.
+            return torch.float16 if torch.cuda.is_available() else torch.float32
+        if precision == "fp16":
+            return torch.float16 if torch.cuda.is_available() else torch.float32
+        return torch.float32
+
+    @staticmethod
+    def _aspect_dims_32(orig_w: int, orig_h: int, max_size: int) -> tuple[int, int]:
+        import math
+
+        if orig_w <= 0 or orig_h <= 0:
+            side = max(256, (max_size // 32) * 32)
+            return side, side
+        ratio = max(0.25, min(4.0, float(orig_w) / float(orig_h)))
+        root = math.sqrt(ratio)
+        w = max(256, min(max_size, int(round(max_size * root / 32.0)) * 32))
+        h = max(256, min(max_size, int(round(max_size / root / 32.0)) * 32))
+        return w, h
+
     def _load_birefnet_pipeline(self, spec: CloudSlotSpec) -> Any:
         import torch  # type: ignore[import-not-found]
         from transformers import AutoModelForImageSegmentation  # type: ignore[import-not-found]
 
-        dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+        dtype = self._resolve_torch_dtype(spec.precision)
         model = AutoModelForImageSegmentation.from_pretrained(
             spec.hf_repo,
             trust_remote_code=True,
@@ -488,18 +514,35 @@ class CloudSlotManager:
             self._evict_if_not_resident(spec.model_id)
             self._loaded_models[spec.model_id] = self._load_birefnet_pipeline(spec)
         model, device, dtype = self._loaded_models[spec.model_id]
-        req_size = min(int(params.get("input_size", spec.max_input_size)), spec.max_input_size)
+        # Cap BiRefNet resolution safely on <=26 GB GPUs (e.g. Colab L4 24GB) to avoid DINOv3-L OOM.
+        vram_cap = 2048 if (0 < self.gpu.vram_total_mb < 32768) else spec.max_input_size
+        req_size = min(int(params.get("input_size", spec.max_input_size)), spec.max_input_size, vram_cap)
         # Round to multiple of 32 for ViT / DINOv3 patch alignment
         target_size = max(512, (req_size // 32) * 32)
         orig_w, orig_h = image.size
-        tf = transforms.Compose([
-            transforms.Resize((target_size, target_size)),
-            transforms.ToTensor(),
-            transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
-        ])
-        tensor = tf(image.convert("RGB")).unsqueeze(0).to(device=device, dtype=dtype)
-        with torch.inference_mode():
-            preds = model(tensor)[-1].sigmoid().float().cpu()[0, 0].numpy()
+
+        def _infer_at(edge: int) -> np.ndarray:
+            tf = transforms.Compose([
+                transforms.Resize((edge, edge)),
+                transforms.ToTensor(),
+                transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+            ])
+            tensor = tf(image.convert("RGB")).unsqueeze(0).to(device=device, dtype=dtype)
+            with torch.inference_mode():
+                return model(tensor)[-1].sigmoid().float().cpu()[0, 0].numpy()
+
+        try:
+            preds = _infer_at(target_size)
+        except RuntimeError as exc:
+            if "out of memory" in str(exc).lower() and target_size > 1024:
+                _LOG.warning("BiRefNet OOM at %dpx; clearing cache and retrying at %dpx", target_size, target_size // 2)
+                self._release_cuda_cache()
+                target_size = max(512, ((target_size // 2) // 32) * 32)
+                preds = _infer_at(target_size)
+            else:
+                self._release_cuda_cache()
+                raise
+
         alpha16 = np.clip(np.round(preds * 65535.0), 0, 65535).astype(np.uint16)
         mask_img = Image.fromarray(alpha16).resize(
             (orig_w, orig_h), Image.Resampling.BICUBIC
@@ -525,7 +568,7 @@ class CloudSlotManager:
 
         if spec.model_id not in self._loaded_models:
             self._evict_if_not_resident(spec.model_id)
-            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            dtype = self._resolve_torch_dtype(spec.precision)
             device = "cuda" if torch.cuda.is_available() else "cpu"
             processor = AutoImageProcessor.from_pretrained(spec.hf_repo, trust_remote_code=True)
             model = AutoModelForSemanticSegmentation.from_pretrained(
@@ -579,7 +622,7 @@ class CloudSlotManager:
 
         if spec.model_id not in self._loaded_models:
             self._evict_if_not_resident(spec.model_id)
-            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            dtype = self._resolve_torch_dtype(spec.precision)
             device = "cuda" if torch.cuda.is_available() else "cpu"
             processor = AutoImageProcessor.from_pretrained(spec.hf_repo, trust_remote_code=True)
             model = AutoModel.from_pretrained(
@@ -639,30 +682,47 @@ class CloudSlotManager:
         steps: int,
         guidance: float,
         generator: Any,
+        width: int | None = None,
+        height: int | None = None,
     ) -> dict[str, Any]:
-        """Inspect `pipe.__call__` signature to route multi-ref images cleanly across Diffusers pipelines."""
+        """Inspect `pipe.__call__` signature to route multi-ref, mask, and aspect dims cleanly."""
         import inspect
 
         rgb_img = image.convert("RGB")
         ref_rgbs = [r.convert("RGB") for r in refs]
-        kwargs: dict[str, Any] = {
-            "prompt": prompt,
-            "image": rgb_img,
-            "num_inference_steps": steps,
-            "guidance_scale": guidance,
-            "generator": generator,
-        }
         try:
-            sig_params = inspect.signature(pipe.__call__).parameters
+            sig = inspect.signature(pipe.__call__)
+            sig_params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
         except (TypeError, ValueError):
             sig_params = {}
+            accepts_var_kw = True
+
+        def _accepts(name: str) -> bool:
+            return name in sig_params or accepts_var_kw
+
+        kwargs: dict[str, Any] = {}
+        if _accepts("prompt"):
+            kwargs["prompt"] = prompt
+        if _accepts("image"):
+            kwargs["image"] = rgb_img
+        if _accepts("num_inference_steps"):
+            kwargs["num_inference_steps"] = steps
+        if _accepts("guidance_scale"):
+            kwargs["guidance_scale"] = guidance
+        if generator is not None and _accepts("generator"):
+            kwargs["generator"] = generator
+        if width is not None and "width" in sig_params:
+            kwargs["width"] = width
+        if height is not None and "height" in sig_params:
+            kwargs["height"] = height
 
         if ref_rgbs:
             if "reference_images" in sig_params:
                 kwargs["reference_images"] = ref_rgbs
             elif "ref_images" in sig_params:
                 kwargs["ref_images"] = ref_rgbs
-            else:
+            elif _accepts("image"):
                 # QwenImageEditPlusPipeline / Flux2Pipeline accept `image=[src, *refs]`
                 kwargs["image"] = [rgb_img, *ref_rgbs]
         if mask is not None and "mask_image" in sig_params:
@@ -679,22 +739,36 @@ class CloudSlotManager:
         mask: Image.Image | None = None,
     ) -> SlotInferenceOutput:
         import torch  # type: ignore[import-not-found]
-        from diffusers import AutoPipelineForImage2Image  # type: ignore[import-not-found]
+        from diffusers import (  # type: ignore[import-not-found]
+            AutoPipelineForImage2Image,
+            DiffusionPipeline,
+        )
 
         if spec.model_id not in self._loaded_models:
             self._evict_if_not_resident(spec.model_id)
-            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
-            pipe = AutoPipelineForImage2Image.from_pretrained(
-                spec.hf_repo,
-                torch_dtype=dtype,
-            )
-            if self.gpu.resident_mode:
-                pipe.to("cuda")
+            dtype = self._resolve_torch_dtype(spec.precision)
+            try:
+                pipe = DiffusionPipeline.from_pretrained(
+                    spec.hf_repo,
+                    torch_dtype=dtype,
+                    trust_remote_code=True,
+                )
+            except Exception:
+                pipe = AutoPipelineForImage2Image.from_pretrained(
+                    spec.hf_repo,
+                    torch_dtype=dtype,
+                    trust_remote_code=True,
+                )
+            if self.gpu.resident_mode or not hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.to("cuda" if torch.cuda.is_available() else "cpu")
+                use_cpu_gen = not torch.cuda.is_available()
             else:
                 pipe.enable_model_cpu_offload()
-            self._loaded_models[spec.model_id] = pipe
+                # Diffusers model_cpu_offload expects CPU generator to avoid device mismatch errors.
+                use_cpu_gen = True
+            self._loaded_models[spec.model_id] = (pipe, use_cpu_gen)
 
-        pipe = self._loaded_models[spec.model_id]
+        pipe, use_cpu_gen = self._loaded_models[spec.model_id]
         prompt = str(
             params.get(
                 "prompt",
@@ -704,23 +778,47 @@ class CloudSlotManager:
         steps = int(params.get("steps", 20))
         guidance = float(params.get("guidance", 3.5))
         seed = int(params.get("seed", 42))
-        generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
+        gen_device = "cpu" if use_cpu_gen else ("cuda" if torch.cuda.is_available() else "cpu")
+        generator = torch.Generator(device=gen_device).manual_seed(seed)
+
+        orig_w, orig_h = image.size
+        req_max = min(int(params.get("input_size", spec.max_input_size)), spec.max_input_size)
+        target_w, target_h = self._aspect_dims_32(orig_w, orig_h, req_max)
+        work_img = image.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS)
+        work_mask = mask.convert("L").resize((target_w, target_h), Image.Resampling.NEAREST) if mask is not None else None
 
         kwargs = self._build_diffusers_call_kwargs(
             pipe,
-            image,
+            work_img,
             refs,
-            mask=mask,
+            mask=work_mask,
             prompt=prompt,
             steps=steps,
             guidance=guidance,
             generator=generator,
+            width=target_w,
+            height=target_h,
         )
-        result = pipe(**kwargs).images[0]
+        try:
+            out_obj = pipe(**kwargs)
+        except RuntimeError as exc:
+            self._release_cuda_cache()
+            raise exc
+        result = out_obj.images[0] if hasattr(out_obj, "images") else out_obj[0]
+        if result.size != (orig_w, orig_h):
+            result = result.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+        has_alpha = "A" in result.getbands()
         return SlotInferenceOutput(
-            image=result.convert("RGB"),
-            output_kind="rgb",
-            metadata={"hf_repo": spec.hf_repo, "steps": steps, "seed": seed, "ref_count": len(refs)},
+            image=result.convert("RGBA") if has_alpha else result.convert("RGB"),
+            output_kind="rgba" if has_alpha else "rgb",
+            metadata={
+                "hf_repo": spec.hf_repo,
+                "steps": steps,
+                "seed": seed,
+                "ref_count": len(refs),
+                "resolved_width": target_w,
+                "resolved_height": target_h,
+            },
         )
 
     def _run_depth(
@@ -735,7 +833,7 @@ class CloudSlotManager:
         if spec.model_id not in self._loaded_models:
             self._evict_if_not_resident(spec.model_id)
             device = 0 if torch.cuda.is_available() else -1
-            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            dtype = self._resolve_torch_dtype(spec.precision)
             self._loaded_models[spec.model_id] = hf_pipeline(
                 task="depth-estimation",
                 model=spec.hf_repo,
@@ -773,28 +871,35 @@ class CloudSlotManager:
             raise ValueError("inpaint 槽位必须提供 mask 掩码图片。")
         if spec.model_id not in self._loaded_models:
             self._evict_if_not_resident(spec.model_id)
-            dtype = torch.bfloat16 if spec.precision == "bf16" else torch.float16
+            dtype = self._resolve_torch_dtype(spec.precision)
             pipe = AutoPipelineForInpainting.from_pretrained(spec.hf_repo, torch_dtype=dtype)
-            if self.gpu.resident_mode:
-                pipe.to("cuda")
+            if self.gpu.resident_mode or not hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.to("cuda" if torch.cuda.is_available() else "cpu")
+                use_cpu_gen = not torch.cuda.is_available()
             else:
                 pipe.enable_model_cpu_offload()
-            self._loaded_models[spec.model_id] = pipe
+                use_cpu_gen = True
+            self._loaded_models[spec.model_id] = (pipe, use_cpu_gen)
 
-        pipe = self._loaded_models[spec.model_id]
+        pipe, use_cpu_gen = self._loaded_models[spec.model_id]
         prompt = str(params.get("prompt", "clean natural background seamless continuation"))
         steps = int(params.get("steps", 20))
         guidance = float(params.get("guidance", 2.5))
         seed = int(params.get("seed", 42))
-        generator = torch.Generator(device="cuda" if torch.cuda.is_available() else "cpu").manual_seed(seed)
+        gen_device = "cpu" if use_cpu_gen else ("cuda" if torch.cuda.is_available() else "cpu")
+        generator = torch.Generator(device=gen_device).manual_seed(seed)
+        orig_w, orig_h = image.size
+        target_w, target_h = self._aspect_dims_32(orig_w, orig_h, spec.max_input_size)
         result = pipe(
             prompt=prompt,
-            image=image.convert("RGB"),
-            mask_image=mask.convert("L"),
+            image=image.convert("RGB").resize((target_w, target_h), Image.Resampling.LANCZOS),
+            mask_image=mask.convert("L").resize((target_w, target_h), Image.Resampling.NEAREST),
             num_inference_steps=steps,
             guidance_scale=guidance,
             generator=generator,
         ).images[0]
+        if result.size != (orig_w, orig_h):
+            result = result.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
         return SlotInferenceOutput(
             image=result.convert("RGB"),
             output_kind="rgb",

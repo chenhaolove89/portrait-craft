@@ -73,14 +73,21 @@ class CloudSlotBridge:
         self.enabled = enabled
         self.failure_cooldown_seconds = failure_cooldown_seconds
         self._last_failure_at: float = 0.0
+        self._slot_failures: dict[str, float] = {}
 
-    def _in_cooldown(self) -> bool:
-        if self._last_failure_at <= 0.0:
-            return False
-        return (time.monotonic() - self._last_failure_at) < self.failure_cooldown_seconds
+    def _in_cooldown(self, slot: str | None = None) -> bool:
+        now = time.monotonic()
+        if self._last_failure_at > 0.0 and (now - self._last_failure_at) < self.failure_cooldown_seconds:
+            return True
+        if slot is not None:
+            slot_failed_at = self._slot_failures.get(slot, 0.0)
+            if slot_failed_at > 0.0 and (now - slot_failed_at) < self.failure_cooldown_seconds:
+                return True
+        return False
 
     def reset_cooldown(self) -> None:
         self._last_failure_at = 0.0
+        self._slot_failures.clear()
 
     def _get_capabilities(self) -> CloudCapabilities | None:
         if not self.enabled or not self.cloud.is_configured or self._in_cooldown():
@@ -102,6 +109,8 @@ class CloudSlotBridge:
         commercial_only: bool = False,
     ) -> CloudSlotModelInfo | None:
         """Return the highest-quality cloud model advertised for `slot`, honoring license policy."""
+        if self._in_cooldown(slot):
+            return None
         caps = self._get_capabilities()
         if caps is None:
             return None
@@ -126,7 +135,7 @@ class CloudSlotBridge:
         mask: Image.Image | None = None,
     ) -> CloudSlotResult | None:
         try:
-            return _run_async_sync(
+            result = _run_async_sync(
                 self.cloud.invoke_slot(
                     slot,
                     image,
@@ -135,9 +144,11 @@ class CloudSlotBridge:
                     mask=mask,
                 )
             )
+            self._slot_failures.pop(slot, None)
+            return result
         except CloudProviderError as exc:
             _LOG.warning("Cloud slot '%s' failed; falling back to local GPU: %s", slot, exc)
-            self._last_failure_at = time.monotonic()
+            self._slot_failures[slot] = time.monotonic()
             return None
 
     def predict_matte(

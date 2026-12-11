@@ -345,6 +345,41 @@ def inspect_recipe_readiness(
     )
 
 
+def _build_subprocess_env(
+    cli_path: Path,
+    *,
+    is_windows: bool | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str] | None:
+    """Build subprocess environment for `sd-cli` safely across pinned and user-supplied Windows runtimes."""
+    use_windows = (os.name == "nt") if is_windows is None else is_windows
+    if not use_windows:
+        return None
+    env = dict(os.environ if base_env is None else base_env)
+    windows_dir = Path(env.get("SYSTEMROOT", r"C:\Windows"))
+    system32 = str(windows_dir / "System32")
+    manifest_present = (cli_path.parent / "runtime_manifest.json").is_file()
+    if manifest_present:
+        # Pinned self-contained bundle with verified DLLs in cli.parent
+        env["PATH"] = f"{cli_path.parent};{system32}"
+        return env
+
+    # User-supplied sd-cli.exe may dynamically link system CUDA Toolkit DLLs (cudart64/cublas64).
+    path_parts: list[str] = [str(cli_path.parent)]
+    cuda_path = env.get("CUDA_PATH", "").strip()
+    if cuda_path:
+        cuda_bin = f"{cuda_path.rstrip('\\/')}\\bin"
+        if cuda_bin not in path_parts:
+            path_parts.append(cuda_bin)
+    existing_path = env.get("PATH", "").strip()
+    if existing_path:
+        path_parts.append(existing_path)
+    elif system32 not in path_parts:
+        path_parts.append(system32)
+    env["PATH"] = ";".join(path_parts)
+    return env
+
+
 class SdCppRunner:
     """Unified recipe-driven `sd-cli` (GGUF) executor with supply-chain & VRAM safety."""
 
@@ -371,10 +406,7 @@ class SdCppRunner:
         if verify_hashes:
             verify_runtime_directory(self.runtime_root, self.cli)
 
-        self._env: dict[str, str] | None = None
-        if os.name == "nt":
-            windows_dir = Path(os.environ.get("SYSTEMROOT", r"C:\Windows"))
-            self._env = {**os.environ, "PATH": str(windows_dir / "System32")}
+        self._env: dict[str, str] | None = _build_subprocess_env(self.cli)
 
     def _resolve_weight(self, weight: SdCppWeightFile) -> Path | None:
         candidate = (self.weights_root / weight.relative_path).resolve()

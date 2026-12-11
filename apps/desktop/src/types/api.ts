@@ -1566,6 +1566,7 @@ export interface PersonalGenerativeRunResult {
   ref_count: number;
   elapsed_ms: number;
   cancelled?: boolean;
+  result_id?: string | null;
   identity_gate: IdentityGatePayload | null;
   saved_layer_path: string | null;
   baseline: string | null;
@@ -1580,7 +1581,8 @@ export interface PersonalGenerativeCancelResult {
 
 export interface PersonalSaveLayerRequest {
   source_path: string;
-  image_data_url: string;
+  image_data_url?: string | null;
+  result_id?: string | null;
   output_dir?: string | null;
   suffix?: string;
 }
@@ -1596,7 +1598,8 @@ export interface PersonalSaveLayerResult {
 
 export interface PersonalExportPsdRequest {
   source_path: string;
-  image_data_url: string;
+  image_data_url?: string | null;
+  result_id?: string | null;
   output_dir?: string | null;
   layer_name?: string;
   blend_mode?: string;

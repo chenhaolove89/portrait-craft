@@ -680,3 +680,506 @@ def test_generative_run_multiband_mask_unique_naming_and_psd_export(tmp_path: Pa
         assert ok_body["format"] == "psd"
         assert ok_body["placed_layers"] == 2
         assert Path(ok_body["path"]).read_bytes() == b"8BPS-MOCK-PSD"
+
+
+# ---------------------------------------------------------------------------
+# Stability & Quality Audit Regressions (All 9 P0/P1 Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mismatch(
+    tmp_path: Path,
+) -> None:
+    def _relight_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        # Return a modest 1024px guide; local illumination ratio fusion must keep full 2400x1600!
+        return SlotInferenceOutput(
+            image=Image.new("RGB", (1024, 682), (220, 200, 185)),
+            output_kind="rgb",
+        )
+
+    worker = create_worker_app(
+        auth_token="tok-fullres",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_relight": _relight_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-fullres.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    photo_a = tmp_path / "photo_a.png"
+    photo_b = tmp_path / "photo_b.png"
+    Image.new("RGB", (2400, 1600), (140, 120, 110)).save(photo_a)
+    Image.new("RGB", (320, 240), (90, 95, 100)).save(photo_b)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45010)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-fullres.trycloudflare.com", "token": "tok-fullres"},
+        ).status_code == 200
+
+        run_resp = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo_a),
+                "backend": "cloud",
+                "slot": "generative_relight",
+                "enforce_identity_gate": False,
+            },
+        )
+        assert run_resp.status_code == 200
+        body = run_resp.json()
+        result_id = body["result_id"]
+        assert isinstance(result_id, str) and len(result_id) >= 16
+
+        # UI preview `evaluated` is downscaled to 1920px longest edge for fast display
+        b64_part = body["evaluated"].split(",", 1)[1]
+        with Image.open(io.BytesIO(base64.b64decode(b64_part))) as prev_img:
+            assert prev_img.size == (1920, 1280)
+
+        # save-layer using result_id persists exact native 2400x1600 resolution (not 1920x1280!)
+        save_resp = client.post(
+            "/api/models/personal/generative/save-layer",
+            json={
+                "source_path": str(photo_a),
+                "result_id": result_id,
+                "image_data_url": body["evaluated"],
+                "output_dir": str(out_dir),
+                "suffix": "fullres",
+            },
+        )
+        assert save_resp.status_code == 200
+        saved = save_resp.json()
+        assert saved["width"] == 2400 and saved["height"] == 1600
+        with Image.open(saved["path"]) as disk_img:
+            assert disk_img.size == (2400, 1600)
+
+        # export-psd (PNG fallback when photocraft-cli absent) also writes exact 2400x1600
+        app.state.container.photocraft.discover_cli = lambda: None
+        psd_resp = client.post(
+            "/api/models/personal/generative/export-psd",
+            json={
+                "source_path": str(photo_a),
+                "result_id": result_id,
+                "output_dir": str(out_dir),
+                "suffix": "fullres-psd",
+            },
+        )
+        assert psd_resp.status_code == 200
+        with Image.open(psd_resp.json()["path"]) as psd_layer:
+            assert psd_layer.size == (2400, 1600)
+
+        # Cross-photo safety: passing photo_a's result_id with photo_b & no data_url must fail 422
+        mismatch = client.post(
+            "/api/models/personal/generative/save-layer",
+            json={
+                "source_path": str(photo_b),
+                "result_id": result_id,
+                "output_dir": str(out_dir),
+            },
+        )
+        assert mismatch.status_code == 422
+
+
+def test_raw_camera_files_supported_in_generative_run_and_export_psd(tmp_path: Path) -> None:
+    from portrait_craft.core.precision import WorkingImage
+
+    def _edit_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        return SlotInferenceOutput(image=Image.new("RGB", image.size, (180, 170, 160)), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="tok-raw",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _edit_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-raw.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+
+    raw_photo = tmp_path / "IMG_0001.CR3"
+    raw_photo.write_bytes(b"FAKE-CR3-RAW")
+    decoded_calls: list[Path] = []
+
+    async def _fake_load_raw(source_path: Path, *, half_size: bool = False) -> WorkingImage:
+        decoded_calls.append(source_path)
+        return WorkingImage.from_image(Image.new("RGB", (96, 64), (110, 105, 100)))
+
+    app.state.container.pipeline._load_source_working_srgb = _fake_load_raw
+    app.state.container.photocraft.discover_cli = lambda: None
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45011)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-raw.trycloudflare.com", "token": "tok-raw"},
+        ).status_code == 200
+
+        run_resp = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(raw_photo),
+                "backend": "cloud",
+                "slot": "generative_edit",
+                "enforce_identity_gate": False,
+            },
+        )
+        assert run_resp.status_code == 200
+        body = run_resp.json()
+        assert body["applied"] is True
+
+        psd_resp = client.post(
+            "/api/models/personal/generative/export-psd",
+            json={
+                "source_path": str(raw_photo),
+                "result_id": body["result_id"],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert psd_resp.status_code == 200
+        assert len(decoded_calls) == 2
+
+
+def test_arcface_identity_gate_resizes_generated_and_checks_multiple_faces(tmp_path: Path) -> None:
+    from portrait_craft.retouch.face import AnalyzedFace
+    from portrait_craft.retouch.relight_fusion import evaluate_generative_identity_gate
+
+    landmarks_a = np.full((468, 2), [80.0, 80.0], dtype=np.float32)
+    landmarks_b = np.full((468, 2), [180.0, 80.0], dtype=np.float32)
+    mask_empty = np.zeros((256, 256), dtype=np.uint8)
+    face_a = AnalyzedFace(
+        bounds=(40, 40, 120, 120),
+        landmarks=landmarks_a,
+        skin_mask=mask_empty,
+    )
+    face_b = AnalyzedFace(
+        bounds=(140, 40, 220, 120),
+        landmarks=landmarks_b,
+        skin_mask=mask_empty,
+    )
+
+    seen_shapes: list[tuple[int, int]] = []
+
+    class ShapeCheckingEmbedder:
+        def embed(self, image: np.ndarray, face: AnalyzedFace) -> np.ndarray:
+            seen_shapes.append(image.shape[:2])
+            assert image.shape[:2] == (256, 256), f"Expected aligned (256, 256), got {image.shape[:2]}"
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+    src = np.full((256, 256, 3), 128, dtype=np.uint8)
+    small_gen = np.full((64, 64, 3), 132, dtype=np.uint8)
+    decision = evaluate_generative_identity_gate(src, small_gen, face_a, ShapeCheckingEmbedder())  # type: ignore[arg-type]
+    assert decision.status == "pass"
+    assert seen_shapes == [(256, 256), (256, 256)]
+
+    # Multi-face worst-case check: face_a passes (1.0) while face_b drifts (0.0) -> blocked!
+    def _edit_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        return SlotInferenceOutput(image=Image.new("RGB", (64, 64), (200, 190, 180)), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="tok-mf",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _edit_runner},
+    )
+    async_client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-mf.trycloudflare.com",
+    )
+    app = _build_test_app(tmp_path, cloud_client=async_client)
+
+    class TwoFaceEmbedder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def embed(self, image: np.ndarray, face: AnalyzedFace) -> np.ndarray:
+            self.calls += 1
+            is_gen = float(image.mean()) > 150.0
+            if face is face_a:
+                return np.array([1.0, 0.0], dtype=np.float32)
+            # Second face drifted orthogonally in generated output
+            return np.array([0.0, 1.0] if is_gen else [1.0, 0.0], dtype=np.float32)
+
+    app.state.personal_arcface_embedder = TwoFaceEmbedder()
+    app.state.container.local_compute.engine.face_analyzer.analyze = lambda _arr: [face_a, face_b]
+
+    photo = tmp_path / "couple.png"
+    Image.fromarray(src, mode="RGB").save(photo)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45012)) as client:
+        assert client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://colab-mf.trycloudflare.com", "token": "tok-mf"},
+        ).status_code == 200
+        resp = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo),
+                "backend": "cloud",
+                "slot": "generative_edit",
+                "enforce_identity_gate": True,
+            },
+        )
+        assert resp.status_code == 200
+        gate = resp.json()["identity_gate"]
+        assert gate["status"] == "blocked"
+        assert gate["blend_weight"] == 0.0
+        assert "2 张人脸" in gate["message"]
+
+
+def test_cloud_provider_upload_downscale_no_readtimeout_retry_and_error_detail() -> None:
+    from portrait_craft.compute.cloud_provider import CloudComputeProvider, CloudProviderError
+
+    uploaded_sizes: list[tuple[int, int]] = []
+    uploaded_mask_sizes: list[tuple[int, int] | None] = []
+
+    def _echo_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        uploaded_sizes.append(image.size)
+        uploaded_mask_sizes.append(mask.size if mask is not None else None)
+        return SlotInferenceOutput(image=Image.new("RGB", (64, 48), (120, 120, 120)), output_kind="rgb")
+
+    worker = create_worker_app(
+        auth_token="tok-up",
+        gpu_info=_g4_gpu(),
+        custom_runners={"generative_edit": _echo_runner},
+    )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=worker),
+            base_url="https://colab-up.trycloudflare.com",
+        ) as client:
+            provider = CloudComputeProvider(
+                base_url="https://colab-up.trycloudflare.com",
+                token="tok-up",
+                client=client,
+                max_retries=2,
+            )
+            big_img = Image.new("RGB", (3600, 2400), (100, 110, 120))
+            big_mask = Image.new("L", (3600, 2400), 255)
+            await provider.invoke_slot("generative_edit", big_img, mask=big_mask)
+            assert uploaded_sizes == [(2048, 1365)]
+            assert uploaded_mask_sizes == [(2048, 1365)]
+
+            # 501 detail message from worker must propagate verbatim into CloudProviderError
+            with pytest.raises(CloudProviderError) as exc_info:
+                await provider.invoke_slot("restore", Image.new("RGB", (64, 64), (100, 100, 100)))
+            assert "501" in str(exc_info.value)
+            assert "专用推理插件包" in str(exc_info.value)
+
+        # ReadTimeout must NEVER retry (prevents 3x GPU inference queue amplification)
+        attempts = 0
+
+        def _timeout_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ReadTimeout("simulated slow GPU inference", request=request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_timeout_handler),
+            base_url="https://colab-timeout.trycloudflare.com",
+        ) as timeout_client:
+            timeout_provider = CloudComputeProvider(
+                base_url="https://colab-timeout.trycloudflare.com",
+                token="tok-up",
+                client=timeout_client,
+                max_retries=2,
+                retry_backoff_seconds=0.01,
+            )
+            with pytest.raises(CloudProviderError, match="timed out"):
+                await timeout_provider.invoke_slot(
+                    "generative_edit", Image.new("RGB", (64, 64), (100, 100, 100))
+                )
+            assert attempts == 1
+
+    asyncio.run(_run())
+
+
+def test_cloud_slot_bridge_isolates_cooldown_per_slot() -> None:
+    from portrait_craft.ai_runtime.cloud_slot_bridge import CloudSlotBridge
+    from portrait_craft.compute.cloud_provider import CloudComputeProvider
+
+    def _matte_runner(
+        _spec: CloudSlotSpec,
+        image: Image.Image,
+        _mask: Image.Image | None,
+        _refs: list[Image.Image],
+        _params: dict[str, Any],
+    ) -> SlotInferenceOutput:
+        return SlotInferenceOutput(
+            image=Image.fromarray(np.full((image.height, image.width), 65535, dtype=np.uint16)),
+            output_kind="mask16",
+        )
+
+    worker = create_worker_app(
+        auth_token="tok-cd",
+        gpu_info=_g4_gpu(),
+        custom_runners={"matte": _matte_runner},
+    )
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=worker),
+        base_url="https://colab-cd.trycloudflare.com",
+    )
+    provider = CloudComputeProvider(
+        base_url="https://colab-cd.trycloudflare.com",
+        token="tok-cd",
+        client=client,
+        max_retries=0,
+    )
+    bridge = CloudSlotBridge(provider, failure_cooldown_seconds=60.0)
+
+    # Trigger 501 failure on `restore` (no custom plugin installed)
+    img_f32 = np.full((32, 32, 3), 0.5, dtype=np.float32)
+    assert bridge.restore_image(img_f32) is None
+    assert bridge.resolve_slot_model("restore") is None
+
+    # Healthy `matte` slot must NOT be poisoned by `restore`'s cooldown
+    matte_res = bridge.predict_matte(np.full((32, 32, 3), 128, dtype=np.uint8))
+    assert matte_res is not None
+    matte_arr, model_tag = matte_res
+    assert matte_arr.shape == (32, 32)
+    assert model_tag.startswith("cloud:birefnet")
+
+
+def test_sdcpp_windows_env_preserves_cuda_path_when_unpinned(tmp_path: Path) -> None:
+    from portrait_craft.ai_runtime.sdcpp_runner import _build_subprocess_env
+
+    cli = tmp_path / "sd-cli.exe"
+    cli.write_bytes(b"exe")
+    base_env = {
+        "SYSTEMROOT": r"C:\Windows",
+        "CUDA_PATH": r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4",
+        "PATH": r"C:\Windows\System32;C:\UserTools",
+    }
+
+    # Unpinned user sd-cli.exe preserves CUDA_PATH\bin and existing PATH to avoid 0xC0000135
+    unpinned = _build_subprocess_env(cli, is_windows=True, base_env=base_env)
+    assert unpinned is not None
+    assert str(cli.parent) in unpinned["PATH"]
+    assert r"CUDA\v12.4\bin" in unpinned["PATH"]
+    assert r"C:\UserTools" in unpinned["PATH"]
+
+    # Pinned bundle with runtime_manifest.json locks PATH strictly to cli.parent + System32
+    (tmp_path / "runtime_manifest.json").write_text('{"files": {}}', encoding="utf-8")
+    pinned = _build_subprocess_env(cli, is_windows=True, base_env=base_env)
+    assert pinned is not None
+    assert r"C:\UserTools" not in pinned["PATH"]
+    assert str(cli.parent) in pinned["PATH"]
+    assert "System32" in pinned["PATH"]
+
+
+def test_relight_filmic_highlight_rolloff_and_guarded_multiband_face_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import portrait_craft.retouch.beautygrpo as beautygrpo_mod
+    from portrait_craft.retouch.face import AnalyzedFace
+    from portrait_craft.retouch.relight_fusion import fuse_illumination_ratio_field
+
+    # 1) Filmic soft-knee roll-off preserves specular highlight separation on skin instead of
+    #    hard-clipping both 215 and 240 specular spots to flat 255 under 1.65x key-light boost!
+    base = np.full((64, 64, 3), 155, dtype=np.uint8)
+    base[30:34, 18:22] = 215  # mid-high specular pore
+    base[30:34, 42:46] = 240  # brighter specular peak
+    base[58:, 58:] = 255      # already pure white highlight
+    bright_guide = np.full_like(base, 255)
+    relit = fuse_illumination_ratio_field(base, bright_guide, strength=1.0, chroma_strength=0.0)
+    assert int(relit[32, 44, 0]) > int(relit[32, 20, 0])
+    assert int(relit[32, 44, 0]) < 255
+    # Already pure white stays 255 without unintended dimming
+    assert int(relit[60, 60, 0]) == 255
+
+    # 2) When phase correlation returns None on a detected face, guarded fallback still smooths
+    #    cheek skin inside working_skin_mask while keeping eyes & outside background byte-exact!
+    rng = np.random.default_rng(19)
+    h, w = 220, 220
+    src = np.full((h, w, 3), [70, 90, 120], dtype=np.uint8)  # blue-gray background
+    skin_mask = np.zeros((h, w), dtype=np.uint8)
+    skin_mask[50:170, 50:170] = 255
+    # Fill face region with skin tone + mid-frequency blemish spots
+    cheek_base = np.full((120, 120, 3), [190, 148, 130], dtype=np.float32)
+    cheek_noise = rng.normal(0.0, 5.0, size=(120, 120, 1)).astype(np.float32)
+    src[50:170, 50:170] = np.clip(cheek_base + cheek_noise, 0, 255).astype(np.uint8)
+    # Dark blemish patch on cheek
+    src[110:124, 110:124] = [145, 98, 90]
+
+    # Build a synthetic 468-landmark face + clean smooth guide
+    landmarks = np.full((468, 2), [110.0, 110.0], dtype=np.float32)
+    face = AnalyzedFace(
+        bounds=(50, 50, 170, 170),
+        landmarks=landmarks,
+        skin_mask=skin_mask,
+    )
+    clean_guide = src.copy()
+    clean_guide[50:170, 50:170] = [194, 152, 134]
+    clean_guide[:30, :30] = [250, 10, 10]  # drastic background change that MUST be blocked
+
+    monkeypatch.setattr(beautygrpo_mod, "fuse_generative_portrait_guide", lambda *a, **k: None)
+    fused = fuse_multiband_skin_generative(src, clean_guide, faces=[face], strength=0.9)
+
+    # Background pixels outside skin_mask stay 100% byte-exact
+    assert np.array_equal(fused[:30, :30], src[:30, :30])
+    assert np.array_equal(fused[skin_mask == 0], src[skin_mask == 0])
+    # Cheek blemish inside working_skin_mask was visibly lightened toward clean_guide
+    assert float(fused[116, 116].mean()) > float(src[116, 116].mean()) + 4.0
+
+
+def test_cloud_worker_diffusers_kwargs_and_colab_launcher_hardening() -> None:
+    from cloud_worker.model_registry import CloudSlotManager
+
+    # 1) 1-step distilled pipe without guidance_scale must NOT receive guidance_scale
+    class DistilledPipe:
+        def __call__(self, prompt: str, image: Any, num_inference_steps: int = 1, width: int = 512, height: int = 512):
+            return None
+
+    kwargs = CloudSlotManager._build_diffusers_call_kwargs(
+        DistilledPipe(),
+        Image.new("RGB", (64, 96)),
+        [],
+        mask=None,
+        prompt="studio light",
+        steps=1,
+        guidance=3.5,
+        generator=None,
+        width=832,
+        height=1248,
+    )
+    assert "guidance_scale" not in kwargs
+    assert kwargs["width"] == 832 and kwargs["height"] == 1248
+
+    # 2) Aspect dims are 32px-aligned and preserve portrait orientation
+    pw, ph = CloudSlotManager._aspect_dims_32(4000, 6000, 1536)
+    assert pw < ph and pw % 32 == 0 and ph % 32 == 0
+
+    # 3) colab_launcher.ipynb is valid JSON, drains cloudflared stdout pipe, and uses port 8765
+    nb_path = Path(__file__).resolve().parents[2] / "cloud_worker" / "colab_launcher.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    all_src = "\n".join("".join(cell.get("source", [])) for cell in nb.get("cells", []))
+    assert "_drain_tunnel_logs" in all_src
+    assert "127.0.0.1:8765/v1/health" in all_src
+    assert "127.0.0.1:8000" not in all_src

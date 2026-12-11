@@ -8,7 +8,7 @@ import {
   Stethoscope,
   Trash2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   configurePersonalCloud,
   configurePersonalSdCpp,
@@ -159,6 +159,14 @@ export function PersonalMaxQualityPanel({
     },
     [commercialOnly, loadCatalog, loadCloud, loadSdCpp],
   );
+
+  const prevPhotoPathRef = useRef<string>(photoPath);
+  useEffect(() => {
+    if (prevPhotoPathRef.current !== photoPath) {
+      prevPhotoPathRef.current = photoPath;
+      setCloudPreview(null);
+    }
+  }, [photoPath]);
 
   useEffect(() => {
     void refreshAll(false);

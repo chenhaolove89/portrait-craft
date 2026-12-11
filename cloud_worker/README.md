@@ -21,7 +21,7 @@
    - 无损满血推荐：**`G4 (RTX PRO 6000 Blackwell 96GB)`**（~9 CCU/h，单卡即可热驻留全套重型模型）或 `A100 (40GB / 80GB)`
 3. 依次运行 3 个单元格，把打印出来的 `PORTRAIT_CRAFT_CLOUD_URL` 与 `PORTRAIT_CRAFT_CLOUD_TOKEN` 填入本地桌面端：
    ```bash
-   curl -X PUT http://127.0.0.1:8000/api/models/personal/cloud \
+   curl -X PUT http://127.0.0.1:8765/api/models/personal/cloud \
      -H "Content-Type: application/json" \
      -d '{"base_url":"https://xxxx.trycloudflare.com","token":"<生成的Token>"}'
    ```

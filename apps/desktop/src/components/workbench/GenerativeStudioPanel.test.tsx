@@ -140,6 +140,7 @@ describe("GenerativeStudioPanel", () => {
     expect(html).toContain("高清审片灯箱");
     expect(html).toContain("原生 RGBA 透明通道");
     expect(html).toContain("ai-rgba-checkerboard");
+    expect(html).toContain("clip-path:inset(0 0 0 50%)");
     expect(html).toContain("ArcFace 身份门控通过");
     expect(html).toContain("0.914");
     expect(html).toContain("写入透明 RGBA 图层文件");
@@ -200,6 +201,7 @@ describe("GenerativeStudioPanel", () => {
             has_alpha: false,
             ref_count: 2,
             elapsed_ms: 900,
+            result_id: "fullres-cache-token-001",
             identity_gate: {
               status: "pass",
               similarity: 0.93,
@@ -220,12 +222,14 @@ describe("GenerativeStudioPanel", () => {
         return new Response(JSON.stringify({ cancelled: true, message: "已中止" }), { status: 200 });
       }
       if (url.endsWith("/api/models/personal/generative/save-layer")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.result_id).toBe("fullres-cache-token-001");
         return new Response(
           JSON.stringify({
             saved: true,
             path: "/exports/portrait-qwen21-rgba.png",
-            width: 1024,
-            height: 1024,
+            width: 6000,
+            height: 4000,
             has_alpha: true,
             size_bytes: 123456,
           }),
@@ -233,6 +237,8 @@ describe("GenerativeStudioPanel", () => {
         );
       }
       if (url.endsWith("/api/models/personal/generative/export-psd")) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.result_id).toBe("fullres-cache-token-001");
         return new Response(
           JSON.stringify({
             exported: true,
@@ -290,21 +296,25 @@ describe("GenerativeStudioPanel", () => {
     expect(runRes.applied).toBe(true);
     expect(runRes.ref_count).toBe(2);
     expect(runRes.fusion_mode).toBe("multiband_skin");
+    expect(runRes.result_id).toBe("fullres-cache-token-001");
 
     const cancelRes = await cancelPersonalGenerativeEdit();
     expect(cancelRes.cancelled).toBe(true);
 
     const saveRes = await savePersonalGenerativeLayer({
       source_path: "/photos/portrait.jpg",
+      result_id: runRes.result_id,
       image_data_url: "data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
       output_dir: "/exports",
       suffix: "qwen21-rgba",
     });
     expect(saveRes.saved).toBe(true);
+    expect(saveRes.width).toBe(6000);
     expect(saveRes.has_alpha).toBe(true);
 
     const psdRes = await exportPersonalGenerativePsd({
       source_path: "/photos/portrait.jpg",
+      result_id: runRes.result_id,
       image_data_url: "data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
       output_dir: "/exports",
       layer_name: "AI Layer",

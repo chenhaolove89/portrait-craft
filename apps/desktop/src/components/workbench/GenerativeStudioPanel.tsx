@@ -184,8 +184,20 @@ export function GenerativeStudioPanel({
 
   const abortRef = useRef<AbortController | null>(null);
   const lightboxRef = useRef<HTMLDialogElement | null>(null);
+  const prevInputPathRef = useRef<string>(inputPath);
 
   const activeMaskDataUrl = uploadedMaskUrl ?? externalMaskDataUrl ?? null;
+
+  useEffect(() => {
+    if (prevInputPathRef.current !== inputPath) {
+      prevInputPathRef.current = inputPath;
+      setResult(null);
+      setSavedPath(null);
+      setPsdResult(null);
+      setError(null);
+      setLightboxOpen(false);
+    }
+  }, [inputPath]);
 
   const refreshEngines = useCallback(async () => {
     const [cloudRes, sdRes] = await Promise.allSettled([loadCloud(false), loadSdCpp()]);
@@ -273,7 +285,12 @@ export function GenerativeStudioPanel({
       const picked = await open({
         title: "选择参考图片（最多 16 张）",
         multiple: true,
-        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff"] }],
+        filters: [
+          {
+            name: "Images",
+            extensions: ["png", "jpg", "jpeg", "webp", "tif", "tiff", "heic", "dng", "cr3", "nef", "arw"],
+          },
+        ],
       });
       if (!picked) return;
       const list = Array.isArray(picked) ? picked : [picked];
@@ -289,6 +306,11 @@ export function GenerativeStudioPanel({
 
   const handleMaskFileChange = (file: File | null) => {
     if (!file) return;
+    if (file.size > 16 * 1024 * 1024) {
+      setError("掩码文件超过 16 MB 限制，请使用压缩后的灰度 PNG 掩码。");
+      return;
+    }
+    setError(null);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
@@ -369,6 +391,7 @@ export function GenerativeStudioPanel({
       const saved = await persistLayer({
         source_path: inputPath,
         image_data_url: result.evaluated,
+        result_id: result.result_id ?? undefined,
         output_dir: outputDir || undefined,
         suffix,
       });
@@ -392,6 +415,7 @@ export function GenerativeStudioPanel({
       const res = await runExportPsd({
         source_path: inputPath,
         image_data_url: result.evaluated,
+        result_id: result.result_id ?? undefined,
         output_dir: outputDir || undefined,
         layer_name: `AI ${result.model_id || result.slot} (seed ${seed})`,
         suffix,
@@ -511,6 +535,7 @@ export function GenerativeStudioPanel({
               disabled={busy !== null}
               onClick={() => {
                 setSlot(item.slot);
+                setSelectedModelId("");
                 setPrompt(item.prompt);
               }}
             >
@@ -669,7 +694,11 @@ export function GenerativeStudioPanel({
                 aria-label="上传局部重绘灰度掩码"
                 accept="image/png,image/jpeg,image/webp"
                 disabled={busy !== null}
-                onChange={(e) => handleMaskFileChange(e.currentTarget.files?.[0] ?? null)}
+                onChange={(e) => {
+                  const file = e.currentTarget.files?.[0] ?? null;
+                  handleMaskFileChange(file);
+                  e.currentTarget.value = "";
+                }}
               />
             </label>
             {uploadedMaskUrl && (
@@ -802,6 +831,7 @@ export function GenerativeStudioPanel({
                   className="ai-gen-curtain-base"
                   src={result.baseline}
                   alt="生成前原图"
+                  style={result.has_alpha ? { clipPath: `inset(0 0 0 ${splitPct}%)` } : undefined}
                 />
                 <img
                   className="ai-gen-curtain-after"
@@ -921,7 +951,12 @@ export function GenerativeStudioPanel({
                 className={`ai-gen-curtain-stage ${result.has_alpha ? "ai-rgba-checkerboard" : ""}`}
                 style={{ width: `${lightboxZoom * 100}%` }}
               >
-                <img className="ai-gen-curtain-base" src={result.baseline} alt="灯箱原图" />
+                <img
+                  className="ai-gen-curtain-base"
+                  src={result.baseline}
+                  alt="灯箱原图"
+                  style={result.has_alpha ? { clipPath: `inset(0 0 0 ${splitPct}%)` } : undefined}
+                />
                 <img
                   className="ai-gen-curtain-after"
                   src={result.evaluated}

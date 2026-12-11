@@ -107,7 +107,16 @@ def fuse_illumination_ratio_field(
         alpha *= 1.0 - 0.65 * np.clip(p, 0.0, 1.0)
 
     blended_ratio = 1.0 + (clamped_ratio - 1.0) * alpha
-    relit_lin = np.clip(src_lin * blended_ratio[..., None], 0.0, 1.0)
+    raw_relit_lin = np.maximum(src_lin * blended_ratio[..., None], 0.0).astype(np.float32)
+    # Filmic C1 soft-knee highlight roll-off above 0.85 linear luminance when brightening:
+    # prevents chalky hard-clipped specular highlights on forehead/nose while keeping
+    # untouched or darkened highlights exact.
+    knee_floor = np.maximum(np.minimum(src_lin, 1.0), 0.85).astype(np.float32)
+    headroom = np.maximum(1.0 - knee_floor, 1e-5).astype(np.float32)
+    excess = np.maximum(raw_relit_lin - knee_floor, 0.0).astype(np.float32)
+    rolled_lin = knee_floor + headroom * (excess / (excess + headroom))
+    relit_lin = np.where(raw_relit_lin > knee_floor, rolled_lin, raw_relit_lin)
+    relit_lin = np.clip(relit_lin, 0.0, 1.0).astype(np.float32)
     relit_srgb = np.clip(np.round(_linear_to_srgb(relit_lin) * 255.0), 0, 255).astype(np.uint8)
 
     eff_chroma = float(np.clip(chroma_strength, 0.0, 1.0))
@@ -172,8 +181,14 @@ def evaluate_generative_identity_gate(
             message="未配置 ArcFace 身份嵌入器，跳过身份门禁校验。",
         )
 
+    h, w = source.shape[:2]
+    gen_aligned = (
+        cv2.resize(generated, (w, h), interpolation=cv2.INTER_CUBIC)
+        if generated.shape[:2] != (h, w)
+        else generated
+    )
     src_vec = embedder.embed(source, face)
-    gen_vec = embedder.embed(generated, face)
+    gen_vec = embedder.embed(gen_aligned, face)
     if src_vec is None or gen_vec is None:
         return IdentityGateDecision(
             status="skipped",
@@ -254,77 +269,15 @@ def apply_identity_gated_blend(
     return np.clip(np.round(out), 0, 255).astype(np.uint8)
 
 
-def fuse_multiband_skin_generative(
+def _three_band_lab_fuse(
     source: RGBImage,
-    generated: RGBImage,
+    gen_resized: RGBImage,
     *,
-    faces: tuple[AnalyzedFace, ...] | list[AnalyzedFace] = (),
-    strength: float = 0.85,
-    preserve_texture: float = 0.90,
+    strength: float,
+    preserve_texture: float,
 ) -> RGBImage:
-    """Apply 3-Band CIE-LAB pore-preserving skin fusion for generative retouching.
-
-    When analyzed faces are available, applies `fuse_generative_portrait_guide` per face
-    inside the semantic skin support shielded by `build_accessory_guards` (eyes, brows,
-    lips, teeth, hair, glasses, jewelry, and background stay strictly byte-exact).
-    When no face crop qualifies (e.g. back/shoulder shot or synthetic patch), falls back
-    to full-frame 3-band CIE-LAB frequency fusion so native camera micro-pores still stay
-    anchored to `source`.
-    """
-    from portrait_craft.retouch.beautygrpo import fuse_generative_portrait_guide
-    from portrait_craft.retouch.skin_guards import build_accessory_guards
-
-    eff_strength = float(np.clip(strength, 0.0, 1.0))
-    if eff_strength <= 0.0:
-        return source.copy()
-
+    """Core 3-band CIE-LAB frequency fusion anchoring ultra-high-frequency camera pores to `source`."""
     h, w = source.shape[:2]
-    gen_resized = (
-        cv2.resize(generated, (w, h), interpolation=cv2.INTER_CUBIC)
-        if generated.shape[:2] != (h, w)
-        else generated
-    )
-
-    if faces:
-        out = source.copy()
-        applied_any = False
-        for face in faces:
-            x0, y0, x1, y1 = face.bounds
-            pad = max(16, int(round(face.face_height * 0.35)))
-            cx0 = max(0, x0 - pad)
-            cy0 = max(0, y0 - pad)
-            cx1 = min(w, x1 + pad)
-            cy1 = min(h, y1 + pad)
-            if cx1 - cx0 < 72 or cy1 - cy0 < 72:
-                continue
-            src_crop = source[cy0:cy1, cx0:cx1]
-            out_crop = out[cy0:cy1, cx0:cx1]
-            gen_crop = gen_resized[cy0:cy1, cx0:cx1]
-            skin_crop = face.skin_mask[cy0:cy1, cx0:cx1]
-            local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
-            guards = build_accessory_guards(out_crop, local_landmarks, skin_crop)
-
-            def _return_crop(_src: RGBImage, *, _crop: RGBImage = gen_crop) -> RGBImage:
-                return _crop
-
-            fused_crop = fuse_generative_portrait_guide(
-                src_crop,
-                out_crop,
-                guards.working_skin_mask,
-                guards.anatomy_protect_mask,
-                face_height=face.face_height,
-                strength=eff_strength,
-                generate=_return_crop,
-                preserve_texture=preserve_texture,
-            )
-            if fused_crop is not None:
-                out[cy0:cy1, cx0:cx1] = fused_crop
-                applied_any = True
-        if applied_any:
-            return out
-
-    # Full-frame 3-band CIE-LAB fallback: transfers mean-centered low + mid tone cleanup
-    # while anchoring ultra-high-frequency camera pores to `source`.
     src_lab = rgb_to_lab(source)
     gen_lab = rgb_to_lab(gen_resized)
     min_dim = max(32, min(h, w))
@@ -357,11 +310,111 @@ def fuse_multiband_skin_generative(
     high_transfer = (1.0 - tex_keep) * 0.35
     high_delta = np.clip((gen_high - src_high) * high_transfer, -3.0, 3.0)
 
-    low_weight = min(0.78, eff_strength * 0.75)
-    mid_weight = min(0.92, eff_strength * 0.95)
-    adjusted = src_lab + low_weight * local_low_delta + mid_weight * mid_delta + eff_strength * high_delta
+    low_weight = min(0.78, strength * 0.75)
+    mid_weight = min(0.92, strength * 0.95)
+    adjusted = src_lab + low_weight * local_low_delta + mid_weight * mid_delta + strength * high_delta
     adjusted[..., 0] = np.clip(adjusted[..., 0], 0.0, 100.0)
     return lab_to_rgb(adjusted)
+
+
+def fuse_multiband_skin_generative(
+    source: RGBImage,
+    generated: RGBImage,
+    *,
+    faces: tuple[AnalyzedFace, ...] | list[AnalyzedFace] = (),
+    strength: float = 0.85,
+    preserve_texture: float = 0.90,
+) -> RGBImage:
+    """Apply 3-Band CIE-LAB pore-preserving skin fusion for generative retouching.
+
+    When analyzed faces are available, applies `fuse_generative_portrait_guide` per face
+    inside the semantic skin support shielded by `build_accessory_guards` (eyes, brows,
+    lips, teeth, hair, glasses, jewelry, and background stay strictly byte-exact).
+    If phase-correlation rejects a heavily stylized guide for a detected face, falls back
+    strictly inside `(working_skin_mask > 0) & (anatomy_protect_mask < 0.55)` so eyes,
+    lips, hair, and background are never altered. Only when `faces` is empty (e.g. back/
+    shoulder shot or synthetic patch) does full-frame 3-band CIE-LAB fusion run.
+    """
+    from portrait_craft.retouch.beautygrpo import fuse_generative_portrait_guide
+    from portrait_craft.retouch.skin_guards import build_accessory_guards
+
+    eff_strength = float(np.clip(strength, 0.0, 1.0))
+    if eff_strength <= 0.0:
+        return source.copy()
+
+    h, w = source.shape[:2]
+    gen_resized = (
+        cv2.resize(generated, (w, h), interpolation=cv2.INTER_CUBIC)
+        if generated.shape[:2] != (h, w)
+        else generated
+    )
+
+    if faces:
+        out = source.copy()
+        for face in faces:
+            x0, y0, x1, y1 = face.bounds
+            pad = max(16, int(round(face.face_height * 0.35)))
+            cx0 = max(0, x0 - pad)
+            cy0 = max(0, y0 - pad)
+            cx1 = min(w, x1 + pad)
+            cy1 = min(h, y1 + pad)
+            if cx1 - cx0 < 72 or cy1 - cy0 < 72:
+                continue
+            src_crop = source[cy0:cy1, cx0:cx1]
+            out_crop = out[cy0:cy1, cx0:cx1]
+            gen_crop = gen_resized[cy0:cy1, cx0:cx1]
+            skin_crop = face.skin_mask[cy0:cy1, cx0:cx1]
+            local_landmarks = face.landmarks - np.array([cx0, cy0], dtype=np.float32)
+            guards = build_accessory_guards(out_crop, local_landmarks, skin_crop)
+
+            def _return_crop(_src: RGBImage, *, _crop: RGBImage = gen_crop) -> RGBImage:
+                return _crop
+
+            fused_crop = fuse_generative_portrait_guide(
+                src_crop,
+                out_crop,
+                guards.working_skin_mask,
+                guards.anatomy_protect_mask,
+                face_height=face.face_height,
+                strength=eff_strength,
+                generate=_return_crop,
+                preserve_texture=preserve_texture,
+            )
+            if fused_crop is not None:
+                out[cy0:cy1, cx0:cx1] = fused_crop
+                continue
+
+            # Guarded face-skin 3-band fallback: keeps eyes, lips, brows, hair, glasses,
+            # and background 100% byte-exact even when phase correlation declines the guide.
+            allow = (guards.working_skin_mask > 0) & (guards.anatomy_protect_mask < 0.55)
+            if not np.any(allow):
+                continue
+            fallback_crop = _three_band_lab_fuse(
+                src_crop,
+                gen_crop,
+                strength=eff_strength,
+                preserve_texture=preserve_texture,
+            )
+            skin_w = (guards.working_skin_mask.astype(np.float32) / 255.0) * np.clip(
+                1.0 - guards.anatomy_protect_mask.astype(np.float32), 0.0, 1.0
+            )
+            alpha_skin = np.where(allow, np.clip(skin_w, 0.0, 1.0), 0.0).astype(np.float32)
+            blended_crop = out_crop.copy()
+            mixed = (
+                out_crop[allow].astype(np.float32) * (1.0 - alpha_skin[allow, None])
+                + fallback_crop[allow].astype(np.float32) * alpha_skin[allow, None]
+            )
+            blended_crop[allow] = np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
+            out[cy0:cy1, cx0:cx1] = blended_crop
+        return out
+
+    # Non-face shot (e.g. back/shoulder/patch): full-frame 3-band CIE-LAB fusion.
+    return _three_band_lab_fuse(
+        source,
+        gen_resized,
+        strength=eff_strength,
+        preserve_texture=preserve_texture,
+    )
 
 
 def apply_localized_mask_composite(
