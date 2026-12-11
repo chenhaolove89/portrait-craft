@@ -508,8 +508,21 @@ const VALID_RELIGHT_PRESETS: readonly RelightPreset[] = [
   "top_rim",
   "warm_sunset",
   "soft_fill",
+  "direct_flash",
+  "softbox_key",
+  "octabox_beauty",
+  "rim_contour",
+  "ring_fill",
   "custom",
 ];
+const VALID_LIGHT_MODIFIERS = [
+  "softbox",
+  "octabox",
+  "direct_flash",
+  "strip_rim",
+  "ring_light",
+  "point",
+] as const;
 const VALID_RESTORE_MODES: readonly RestoreMode[] = ["off", "denoise", "deblur"];
 
 export function defaultRelightSettings(): RelightSettings {
@@ -578,14 +591,21 @@ function normalizeVirtualLight(value: unknown, fallback: VirtualLightSource): Vi
     typeof rec.color_hex === "string" && /^#[0-9A-Fa-f]{6}$/.test(rec.color_hex)
       ? rec.color_hex.toUpperCase()
       : null;
+  const modifier =
+    typeof rec.modifier === "string" && (VALID_LIGHT_MODIFIERS as readonly string[]).includes(rec.modifier)
+      ? (rec.modifier as NonNullable<VirtualLightSource["modifier"]>)
+      : fallback.modifier ?? "softbox";
   return {
     enabled: typeof rec.enabled === "boolean" ? rec.enabled : fallback.enabled,
+    modifier,
     x: Math.round(clamp(rec.x, fallback.x, -0.25, 1.25) * 1000) / 1000,
     y: Math.round(clamp(rec.y, fallback.y, -0.25, 1.25) * 1000) / 1000,
     z: Math.round(clamp(rec.z, fallback.z, 0.05, 1.5) * 1000) / 1000,
     intensity: clamp(rec.intensity, fallback.intensity, 0, 100),
     cone_angle: clamp(rec.cone_angle, fallback.cone_angle, 15, 120),
     falloff: clamp(rec.falloff, fallback.falloff, 0, 100),
+    softness: clamp(rec.softness, fallback.softness ?? 55, 0, 100),
+    specular: clamp(rec.specular, fallback.specular ?? 28, 0, 100),
     warmth: clamp(rec.warmth, fallback.warmth, -100, 100),
     tint: clamp(rec.tint, fallback.tint, -100, 100),
     color_hex,
@@ -608,6 +628,12 @@ function normalizeRelight(value: unknown): RelightSettings {
     shadow_lift: clampPct(rec.shadow_lift, base.shadow_lift, 0, 100),
     preserve_background: clampPct(rec.preserve_background, base.preserve_background, 0, 100),
   };
+  if (typeof rec.ambient_dim === "number" && Number.isFinite(rec.ambient_dim)) {
+    normalized.ambient_dim = clampPct(rec.ambient_dim, 0, 0, 100);
+  }
+  if (typeof rec.shadow_contrast === "number" && Number.isFinite(rec.shadow_contrast)) {
+    normalized.shadow_contrast = clampPct(rec.shadow_contrast, 35, 0, 100);
+  }
   const defaults = presetVirtualLights(preset);
   if (preset === "custom" || rec.key_light != null || rec.rim_light != null) {
     normalized.key_light = normalizeVirtualLight(rec.key_light, defaults.key);
