@@ -68,7 +68,7 @@ def _rtx2080_profiler() -> HardwareProfiler:
 def test_model_pool_strict_serial_evicts_heavy_keeps_lightweight_warm(tmp_path: Path) -> None:
     catalog = load_builtin_manifest()
     matte_spec = catalog.get("birefnet-portrait-fp16")
-    depth_spec = catalog.get("depth-anything-v2-base-fp16")
+    depth_spec = catalog.get("depth-anything-v3-mono-large-q4f16")
     yunet_spec = catalog.get("yunet-face-detector")
     assert matte_spec is not None and depth_spec is not None and yunet_spec is not None
 
@@ -115,7 +115,7 @@ def test_model_manager_rtx2080_8gb_serial_budget_and_execution_modes(tmp_path: P
         cache_dir=tmp_path / "cache",
         profiler=_rtx2080_profiler(),
     )
-    assert mgr.config.commercial_only is False
+    assert mgr.config.commercial_only is True
     assert mgr.config.execution_mode == "serial"
     assert mgr.pool.serial_mode is True
     assert mgr.pool.vram_budget_mb >= 6400
@@ -148,7 +148,7 @@ def test_stage_first_batch_orchestrator_runs_model_first_image_second(
         profiler=_rtx2080_profiler(),
     )
     # Mark matte and depth weights installed on disk
-    for mid in ("birefnet-portrait-fp16", "depth-anything-v2-base-fp16"):
+    for mid in ("birefnet-portrait-fp16", "depth-anything-v3-small-int8"):
         spec = mgr.catalog.get(mid)
         assert spec is not None
         path = mgr.resolve_model_path(spec)
@@ -178,11 +178,11 @@ def test_stage_first_batch_orchestrator_runs_model_first_image_second(
         mgr.map_cache.put(
             source_sha256 or "missing",
             "depth",
-            "depth-anything-v2-base-fp16",
+            "depth-anything-v3-small-int8",
             {"depth": depth},
             variant=f"source-v2_{rgb.shape[0]}x{rgb.shape[1]}",
         )
-        return depth, "depth-anything-v2-base-fp16"
+        return depth, "depth-anything-v3-small-int8"
 
     unloaded_slots: list[str] = []
     orig_unload_slot = mgr.pool.unload_slot
@@ -351,15 +351,15 @@ def test_api_system_acceleration_updates_execution_mode_and_default_quality_poli
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 41000)) as client:
         initial: dict[str, Any] = client.get("/api/system/acceleration").json()
         assert initial["runtime_config"]["execution_mode"] == "serial"
-        assert initial["runtime_config"]["commercial_only"] is False
+        assert initial["runtime_config"]["commercial_only"] is True
         assert initial["pool"]["serial_mode"] is True
 
         updated = client.post(
             "/api/system/acceleration",
-            json={"execution_mode": "auto", "commercial_only": True},
+            json={"execution_mode": "auto", "commercial_only": False},
         )
         assert updated.status_code == 200
         body = updated.json()
         assert body["runtime_config"]["execution_mode"] == "auto"
-        assert body["runtime_config"]["commercial_only"] is True
+        assert body["runtime_config"]["commercial_only"] is False
         assert body["pool"]["serial_mode"] is False

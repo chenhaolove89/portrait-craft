@@ -57,7 +57,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --timeout=300 \
   --no-cpu-throttling \
   --allow-unauthenticated \
-  --set-env-vars="PORTRAIT_CRAFT_WORKER_TOKEN=${WORKER_TOKEN}"
+  --set-env-vars="PORTRAIT_CRAFT_WORKER_TOKEN=${WORKER_TOKEN},PORTRAIT_CRAFT_COMMERCIAL_ONLY=${PORTRAIT_CRAFT_COMMERCIAL_ONLY:-1}"
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
   --project="${PROJECT_ID}" \

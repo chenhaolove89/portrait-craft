@@ -268,6 +268,7 @@ class ModelPool:
         self._dml_lock = threading.RLock()
         self._exclusive_lock = threading.RLock()
         self._sessions: OrderedDict[str, LoadedSession] = OrderedDict()
+        self._aux_sessions: dict[str, tuple[Path, Any]] = {}
         self._oom_events = 0
         self._evictions = 0
         self._last_fallback_reason: str | None = None
@@ -408,8 +409,42 @@ class ModelPool:
                 gc.collect()
         return evicted_ids
 
+    def _close_aux_locked(self, *, model_id: str | None = None) -> None:
+        prefix = f"{model_id}:" if model_id is not None else None
+        for key in list(self._aux_sessions):
+            if prefix is not None and not key.startswith(prefix):
+                continue
+            _, sess = self._aux_sessions.pop(key)
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+
+    def acquire_auxiliary(
+        self,
+        key: str,
+        model_path: Path,
+        *,
+        providers: Sequence[str] = ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"),
+    ) -> Any:
+        """Load or reuse a lightweight companion ONNX session (e.g. SAM 2.1 decoder or gender head)."""
+        with self._lock:
+            cached = self._aux_sessions.get(key)
+            if cached is not None and cached[0] == model_path:
+                return cached[1]
+            if cached is not None:
+                _, old_sess = self._aux_sessions.pop(key)
+                close_fn = getattr(old_sess, "close", None)
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        close_fn()
+            sess = self._session_factory(model_path, list(providers))
+            self._aux_sessions[key] = (model_path, sess)
+            return sess
+
     def unload(self, model_id: str) -> bool:
         with self._lock:
+            self._close_aux_locked(model_id=model_id)
             item = self._sessions.pop(model_id, None)
             if item is None:
                 return False
@@ -428,6 +463,7 @@ class ModelPool:
             unloaded = 0
             closed_any = False
             for mid in matching:
+                self._close_aux_locked(model_id=mid)
                 item = self._sessions.pop(mid)
                 self._evictions += 1
                 unloaded += 1
@@ -442,6 +478,7 @@ class ModelPool:
 
     def unload_all(self) -> int:
         with self._lock:
+            self._close_aux_locked(model_id=None)
             count = len(self._sessions)
             closed_any = False
             for item in self._sessions.values():

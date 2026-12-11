@@ -29,29 +29,49 @@ afterEach(() => {
 });
 
 function buildAcceleration(): AccelerationStatus {
+  const recModels: AccelerationStatus["hardware"]["active_profile"]["recommended_models"] = {
+    matte: "birefnet-portrait-fp16",
+    face_parsing: null,
+    human_parsing: "schp-atr-18-int8",
+    face_detector: "yunet-face-detector",
+    demographics: "fairface-age-vit-fp16",
+    scene_parsing: "upernet-convnext-tiny-ade20k",
+    depth: "depth-anything-v3-small-int8",
+    inpaint: "lama-inpaint-large",
+    relight: "metric3d-v2-vits-normal-fp16",
+    restore: "scunet-psnr-denoise",
+    face_restore: null,
+    face_embed: null,
+    body_pose: null,
+    interactive_seg: "sam2-1-hiera-tiny",
+    generative_retouch: null,
+    generative_edit: null,
+    generative_relight: null,
+    neural_color_match: null,
+    culling_iq: "siglip2-base-vision-fp16",
+    vlm_agent: "gemma-4-e4b-q4km",
+  };
   const proProfile = {
     tier: "pro" as const,
     tier_code: "T2" as const,
-    label: "专业高画质档",
-    summary: "8~12GB 独显 · BiRefNet-portrait + 19类FaceParsing + Depth V2 + LaMa",
-    vram_budget_mb: 5632,
+    label: "专业 8GB 档",
+    summary: "8GB 独显 · BiRefNet-portrait + DA3-Small + Metric3D v2 + LaMa + SAM 2.1",
+    vram_budget_mb: 6144,
     max_loaded_models: 3,
     keep_resident: false,
     tile_size: 768,
-    recommended_models: {
-      matte: "birefnet-portrait-fp16",
-      face_parsing: "segformer-b5-face-parsing-fp16",
-      human_parsing: "sapiens-seg-03b-fp16",
-      face_detector: "scrfd-10g-kps",
-      demographics: "vit-age-gender-base",
-      scene_parsing: "segformer-b5-ade20k-fp16",
-      depth: "depth-anything-v2-base-fp16",
-      inpaint: "lama-inpaint-large",
-      relight: "moge-2-vits-normal",
-      restore: "scunet-psnr-denoise",
-      face_restore: "codeformer-fp16",
-    },
+    recommended_models: recModels,
   };
+  const emptySlot = (slot: keyof typeof recModels, fallback: string) => ({
+    slot,
+    target_model_id: recModels[slot],
+    override_model_id: null,
+    active_model_id: null,
+    active_model_name: null,
+    installed: false,
+    loaded_in_vram: false,
+    fallback_engine: fallback,
+  });
   return {
     hardware: {
       os_name: "Windows",
@@ -77,18 +97,38 @@ function buildAcceleration(): AccelerationStatus {
       recommended_tier: "pro",
       effective_tier: "pro",
       tier_override: "auto",
+      ultra_memory_class: null,
       active_profile: proProfile,
       profiles: {
         lite: { ...proProfile, tier: "lite", tier_code: "T0", label: "轻量兼容档", vram_budget_mb: 512 },
         standard: { ...proProfile, tier: "standard", tier_code: "T1", label: "均衡标准档", vram_budget_mb: 3276 },
         pro: proProfile,
+        pro_max: { ...proProfile, tier: "pro_max", tier_code: "T3", label: "专业进阶 12GB 档", vram_budget_mb: 9728 },
         ultra: {
           ...proProfile,
           tier: "ultra",
-          tier_code: "T3",
-          label: "旗舰满血档",
-          vram_budget_mb: 16384,
+          tier_code: "T4",
+          label: "旗舰 16-24GB 档",
+          vram_budget_mb: 14336,
           keep_resident: true,
+        },
+        cloud_studio: {
+          ...proProfile,
+          tier: "cloud_studio",
+          tier_code: "T5",
+          label: "云端工作室 40-48GB",
+          vram_budget_mb: 40000,
+          keep_resident: true,
+          is_cloud: true,
+        },
+        cloud_flagship: {
+          ...proProfile,
+          tier: "cloud_flagship",
+          tier_code: "T6",
+          label: "云端旗舰 80-96GB+",
+          vram_budget_mb: 88000,
+          keep_resident: true,
+          is_cloud: true,
         },
       },
     },
@@ -96,6 +136,7 @@ function buildAcceleration(): AccelerationStatus {
       tier_override: "auto",
       slot_overrides: {},
       idle_unload_seconds: 180,
+      commercial_only: true,
     },
     models_dir: "C:\\Users\\Demo\\AppData\\Local\\PortraitCraft\\models",
     slots: {
@@ -109,82 +150,28 @@ function buildAcceleration(): AccelerationStatus {
         loaded_in_vram: true,
         fallback_engine: "v3-mediapipe-opencv",
       },
-      face_parsing: {
-        slot: "face_parsing",
-        target_model_id: "segformer-b5-face-parsing-fp16",
-        override_model_id: null,
-        active_model_id: null,
-        active_model_name: null,
-        installed: false,
-        loaded_in_vram: false,
-        fallback_engine: "v3-mediapipe-opencv",
-      },
-      human_parsing: {
-        slot: "human_parsing",
-        target_model_id: "sapiens-seg-03b-fp16",
-        override_model_id: null,
-        active_model_id: null,
-        active_model_name: null,
-        installed: false,
-        loaded_in_vram: false,
-        fallback_engine: "v3-mediapipe-multiclass",
-      },
-      face_detector: {
-        slot: "face_detector",
-        target_model_id: "scrfd-10g-kps",
-        override_model_id: null,
-        active_model_id: null,
-        active_model_name: null,
-        installed: false,
-        loaded_in_vram: false,
-        fallback_engine: "v3-mediapipe-facemesh",
-      },
-      demographics: {
-        slot: "demographics",
-        target_model_id: "vit-age-gender-base",
-        override_model_id: null,
-        active_model_id: null,
-        active_model_name: null,
-        installed: false,
-        loaded_in_vram: false,
-        fallback_engine: "v3-geometric-demographics",
-      },
-      scene_parsing: {
-        slot: "scene_parsing",
-        target_model_id: "segformer-b5-ade20k-fp16",
-        override_model_id: null,
-        active_model_id: null,
-        active_model_name: null,
-        installed: false,
-        loaded_in_vram: false,
-        fallback_engine: "v4-depth-color-sky",
-      },
+      face_parsing: emptySlot("face_parsing", "v3-mediapipe-opencv"),
+      human_parsing: emptySlot("human_parsing", "v3-mediapipe-multiclass"),
+      face_detector: emptySlot("face_detector", "v3-mediapipe-facemesh"),
+      demographics: emptySlot("demographics", "v3-geometric-demographics"),
+      scene_parsing: emptySlot("scene_parsing", "v4-depth-color-sky"),
       depth: {
         slot: "depth",
-        target_model_id: "depth-anything-v2-base-fp16",
+        target_model_id: "depth-anything-v3-small-int8",
         override_model_id: null,
-        active_model_id: "depth-anything-v2-base-fp16",
-        active_model_name: "Depth Anything V2 Base FP16",
+        active_model_id: "depth-anything-v3-small-int8",
+        active_model_name: "Depth Anything 3 Small INT8",
         installed: true,
         loaded_in_vram: false,
         fallback_engine: "v3-mediapipe-opencv",
       },
-      inpaint: {
-        slot: "inpaint",
-        target_model_id: "lama-inpaint-large",
-        override_model_id: null,
-        active_model_id: null,
-        active_model_name: null,
-        installed: false,
-        loaded_in_vram: false,
-        fallback_engine: "v3-mediapipe-opencv",
-      },
+      inpaint: emptySlot("inpaint", "v3-mediapipe-opencv"),
       relight: {
         slot: "relight",
-        target_model_id: "moge-2-vits-normal",
+        target_model_id: "metric3d-v2-vits-normal-fp16",
         override_model_id: null,
-        active_model_id: "moge-2-vits-normal",
-        active_model_name: "MoGe-2 ViT-S 3D 表面法线",
+        active_model_id: "metric3d-v2-vits-normal-fp16",
+        active_model_name: "Metric3D v2 ViT-Small 3D 法线 (FP16)",
         installed: true,
         loaded_in_vram: false,
         fallback_engine: "v4-depth-physics-relight",
@@ -199,19 +186,19 @@ function buildAcceleration(): AccelerationStatus {
         loaded_in_vram: false,
         fallback_engine: "v3-guided-denoise",
       },
-      face_restore: {
-        slot: "face_restore",
-        target_model_id: "codeformer-fp16",
-        override_model_id: null,
-        active_model_id: "codeformer-fp16",
-        active_model_name: "CodeFormer 人脸挽救 (FP16)",
-        installed: true,
-        loaded_in_vram: false,
-        fallback_engine: "v3-unsharp-preserve",
-      },
+      face_restore: emptySlot("face_restore", "v3-unsharp-preserve"),
+      face_embed: emptySlot("face_embed", "v3-geometric-identity"),
+      body_pose: emptySlot("body_pose", "v3-mediapipe-pose-full"),
+      interactive_seg: emptySlot("interactive_seg", "v3-edge-guided-brush"),
+      generative_retouch: emptySlot("generative_retouch", "v3-multiband-skin-sculpt"),
+      generative_edit: emptySlot("generative_edit", "v3-local-adjustments"),
+      generative_relight: emptySlot("generative_relight", "v4-depth-physics-relight"),
+      neural_color_match: emptySlot("neural_color_match", "v3-3d-lut-color-match"),
+      culling_iq: emptySlot("culling_iq", "v3-sharpness-blink-heuristic"),
+      vlm_agent: emptySlot("vlm_agent", "v3-rule-based-diagnostics"),
     },
     pool: {
-      vram_budget_mb: 5632,
+      vram_budget_mb: 6144,
       used_vram_mb: 1800,
       max_loaded_models: 3,
       keep_resident: false,
@@ -243,7 +230,7 @@ function buildAcceleration(): AccelerationStatus {
 }
 
 describe("Heavy AI v4.1 UI, recipes and API client", () => {
-  it("renders Dark Liquid Glass AIModelCenterDialog with GPU hardware profile, T0-T3 tier selector and slots", () => {
+  it("renders Dark Liquid Glass AIModelCenterDialog with GPU hardware profile, T0-T6 tier selector and slots", () => {
     const accel = buildAcceleration();
     const html = renderToStaticMarkup(
       <AIModelCenterDialog open onClose={() => undefined} acceleration={accel} />,
@@ -254,22 +241,26 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toMatch(/aria-pressed="true"[^>]*>质量优先<\/button>/);
     expect(html).toMatch(/aria-pressed="false"[^>]*>效率优先<\/button>/);
     expect(html).toContain("NVIDIA GeForce RTX 2080");
-    expect(html).toContain("1800 MB / 5632 MB 预算上限");
+    expect(html).toContain("1800 MB / 6144 MB 预算上限");
     expect(html).toContain("BiRefNet Portrait FP16");
     expect(html).toContain("显存调度模式");
     expect(html).toContain("严格串行");
-    expect(html).toContain("全部模型（默认）");
+    expect(html).toContain("仅商用安全权重（默认）");
     expect(html).toContain("可选：自带云算力");
     expect(html).toContain("默认关闭（纯本地）");
     expect(html).toContain("T0");
     expect(html).toContain("T1");
     expect(html).toContain("T2");
     expect(html).toContain("T3");
+    expect(html).toContain("T4");
+    expect(html).toContain("T5");
+    expect(html).toContain("T6");
     expect(html).toContain("回退 v3");
     expect(html).toContain("AI 核心能力模型");
-    expect(html).toContain("3D 立体补光模型");
-    expect(html).toContain("AI 智能降噪与去模糊");
-    expect(html).toContain("CodeFormer 人脸清晰化");
+    expect(html).toContain("Metric3D v2 3D 表面法线重打光");
+    expect(html).toContain("SCUNet / NAFNet / SeedVR2 降噪超分");
+    expect(html).toContain("SAM 2.1 交互式选区抠图");
+    expect(html).toContain("SigLIP 2 智能选片与语义聚类");
   });
 
   it("renders AI tier chip inside WorkbenchHeader without breaking Dark Glass header constraints", () => {
@@ -445,6 +436,13 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     });
 
     const accel = buildAcceleration();
+    accel.slots.face_restore = {
+      ...accel.slots.face_restore,
+      target_model_id: "codeformer-fp16",
+      active_model_id: "codeformer-fp16",
+      active_model_name: "CodeFormer 人脸挽救 (FP16)",
+      installed: true,
+    };
     const html = renderToStaticMarkup(
       <EditWorkbench
         recipe={clamped}

@@ -65,8 +65,11 @@ const TIER_OPTIONS: ReadonlyArray<{
   { value: "auto", code: "AUTO", label: "自动推荐", hint: "按硬件自动匹配" },
   { value: "lite", code: "T0", label: "轻量兼容", hint: "<4GB 核显/CPU" },
   { value: "standard", code: "T1", label: "均衡标准", hint: "4~6GB 显存" },
-  { value: "pro", code: "T2", label: "专业高画质", hint: "8~12GB 独显" },
-  { value: "ultra", code: "T3", label: "旗舰满血", hint: "16GB+ 或 8GB 串行" },
+  { value: "pro", code: "T2", label: "专业 8GB", hint: "8GB 独显 (RTX 2080/4060)" },
+  { value: "pro_max", code: "T3", label: "专业进阶 12GB", hint: "12GB 独显 (RTX 3060/4070)" },
+  { value: "ultra", code: "T4", label: "旗舰 16-24GB", hint: "16~24GB 本地或云端 L4" },
+  { value: "cloud_studio", code: "T5", label: "云端工作室", hint: "40~48GB 云卡 (A100/L40S)" },
+  { value: "cloud_flagship", code: "T6", label: "云端旗舰", hint: "80~96GB+ (G4/A100/H100)" },
 ];
 
 const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
@@ -75,9 +78,9 @@ const EXECUTION_MODE_OPTIONS: ReadonlyArray<{
   label: string;
   hint: string;
 }> = [
-  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡稳跑 T3 旗舰" },
+  { value: "serial", code: "SERIAL", label: "严格串行", hint: "默认 · 每次仅 1 个重模型，8GB 显卡零 OOM" },
   { value: "auto", code: "AUTO", label: "智能均衡", hint: "按档位显存预算 LRU 缓存多个模型" },
-  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "16GB+ 大显存零切换开销" },
+  { value: "resident", code: "RESIDENT", label: "多模型常驻", hint: "16GB+ 大显存 / 云端大卡零切换开销" },
 ];
 
 const MODEL_PREFERENCES: ReadonlyArray<{ value: ModelPreference; label: string }> = [
@@ -98,7 +101,6 @@ const MIRROR_OPTIONS: ReadonlyArray<{
 
 const SLOT_ORDER: readonly CapabilitySlot[] = [
   "matte",
-  "face_parsing",
   "human_parsing",
   "face_detector",
   "demographics",
@@ -107,72 +109,130 @@ const SLOT_ORDER: readonly CapabilitySlot[] = [
   "inpaint",
   "relight",
   "restore",
+  "interactive_seg",
+  "culling_iq",
+  "generative_edit",
+  "vlm_agent",
+  "face_parsing",
   "face_restore",
+  "face_embed",
+  "body_pose",
+  "generative_retouch",
+  "generative_relight",
+  "neural_color_match",
 ];
 
 const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
   matte: {
     title: "BiRefNet 发丝抠图",
-    subtitle: "高精度前景 Alpha Matte 与背景隔离",
+    subtitle: "MIT 商用安全 · 高精度前景 Alpha Matte 与发丝分离",
     fallback: "MediaPipe v3",
   },
   face_parsing: {
-    title: "19 类精密五官解析",
-    subtitle: "皮肤/眼镜框/唇妆/耳饰/颈部分离保护",
+    title: "精密五官解析",
+    subtitle: "皮肤/眼镜框/唇妆/耳饰/颈部分离保护（默认走内置商用 FaceMesh）",
     fallback: "FaceMesh v3",
   },
   human_parsing: {
-    title: "Sapiens 28 类全身皮肤与服饰解析",
-    subtitle: "高清分离裸露四肢躯干、双手皮肤与复杂礼服细吊带",
+    title: "SCHP ATR-18 全身人体解析",
+    subtitle: "MIT 商用安全 · 18 类衣服/裙裤/鞋靴/四肢裸露皮肤与头发分离",
     fallback: "MediaPipe 6 类分割",
   },
   face_detector: {
-    title: "人脸补检",
-    subtitle: "补检远景小脸与合照人脸",
+    title: "YuNet 多尺度人脸补检",
+    subtitle: "MIT 商用安全 · 补检远景小脸与多人合照人脸",
     fallback: "FaceMesh 全图检测",
   },
   demographics: {
-    title: "ViT 人脸年龄与性别识别",
-    subtitle: "儿童、长辈与男女分龄分性别智能精修适配",
+    title: "FairFace ViT 年龄与性别保护",
+    subtitle: "Apache-2.0 商用安全 · 儿童、长辈与男女分龄精修保护",
     fallback: "解剖比例属性估计",
   },
   scene_parsing: {
-    title: "ADE20K 150 类全景场景分割",
-    subtitle: "精准识别真实天空并隔离白色招牌、建筑墙面与植被",
+    title: "UperNet-ConvNeXt ADE20K 场景分割",
+    subtitle: "MIT 商用安全 · 150 类精准识别真实天空并隔离招牌与建筑",
     fallback: "景深色彩天空估计",
   },
   depth: {
-    title: "Depth V2 3D 景深",
-    subtitle: "近实远虚连续弥散圆光学散景",
+    title: "Depth Anything 3 / V2 3D 景深",
+    subtitle: "Apache-2.0 商用安全 · 近实远虚连续弥散圆光学散景与天空抑制",
     fallback: "2D 前景保护虚化",
   },
   inpaint: {
     title: "LaMa / MI-GAN 结构消除",
-    subtitle: "大尺度上下文补全与质感修复",
+    subtitle: "Apache-2.0 / MIT 商用安全 · 大尺度上下文补全与杂物消除",
     fallback: "OpenCV 纹理补全",
   },
   relight: {
-    title: "3D 立体补光模型",
-    subtitle: "3D 面部与人体法线光影重建，完整保留毛孔质感",
-    fallback: "Depth V2 物理法线重打光",
+    title: "Metric3D v2 3D 表面法线重打光",
+    subtitle: "BSD-2-Clause 商用安全 · 3D 面部与人体法线重建，100% 保留毛孔质感",
+    fallback: "Depth 物理法线重打光",
   },
   restore: {
-    title: "AI 智能降噪与去模糊",
-    subtitle: "大图自动分块无缝降噪，低显存设备流畅运行",
+    title: "SCUNet / NAFNet / SeedVR2 降噪超分",
+    subtitle: "Apache-2.0 / MIT 商用安全 · 分块无损降噪去模糊与云端一步扩散重生",
     fallback: "高频保真引导降噪",
   },
   face_restore: {
-    title: "CodeFormer 人脸清晰化",
-    subtitle: "修复轻度失焦与压缩模糊人脸（非商用开源许可）",
+    title: "糊片人脸重建",
+    subtitle: "商业版默认采用安全高频轮廓清晰化（无非商权重）",
     fallback: "温和轮廓清晰度恢复",
+  },
+  face_embed: {
+    title: "人脸身份一致性门禁",
+    subtitle: "保护五官身份不漂移（商用默认几何特征校验）",
+    fallback: "几何五官一致性校验",
+  },
+  body_pose: {
+    title: "全身骨骼姿态",
+    subtitle: "Apache-2.0 内置 MediaPipe Pose 33 点全身骨骼美型",
+    fallback: "MediaPipe Pose Full",
+  },
+  interactive_seg: {
+    title: "SAM 2.1 交互式选区抠图",
+    subtitle: "Apache-2.0 商用安全 · 点选/框选即时精准分割局部区域",
+    fallback: "边缘引导笔刷选区",
+  },
+  generative_retouch: {
+    title: "生成式人像精修",
+    subtitle: "商用默认使用三频带非破坏性皮肤微结构精修引擎",
+    fallback: "三频带物理精修引擎",
+  },
+  generative_edit: {
+    title: "Qwen-Image-Edit-2511 指令修图",
+    subtitle: "Apache-2.0 商用安全 · 20B 多图身份一致编辑（本地 16G+ / 云端全 BF16）",
+    fallback: "局部非破坏编辑",
+  },
+  generative_relight: {
+    title: "生成式影棚光场重打光",
+    subtitle: "商用默认使用 Metric3D v2 3D 表面法线物理布光",
+    fallback: "Metric3D v2 3D 物理布光",
+  },
+  neural_color_match: {
+    title: "神经 3D-LUT 影调迁移",
+    subtitle: "纯数学色彩直方图与 3D-LUT 影调匹配",
+    fallback: "内置 3D-LUT 影调匹配",
+  },
+  culling_iq: {
+    title: "SigLIP 2 智能选片与语义聚类",
+    subtitle: "Apache-2.0 商用安全 · 连拍去重、同场景聚类与构图语义检索",
+    fallback: "清晰度/闭眼启发式选片",
+  },
+  vlm_agent: {
+    title: "Gemma 4 / Qwen3-VL 多模态修图大脑",
+    subtitle: "Apache-2.0 商用安全 · 看图诊片、自然语言指令规划修图参数",
+    fallback: "内置规则诊断引擎",
   },
 };
 
 const TIER_BADGE_LABELS: Record<HardwareTier, string> = {
   lite: "T0 轻量",
   standard: "T1 标准",
-  pro: "T2 专业",
-  ultra: "T3 旗舰",
+  pro: "T2 专业 8G",
+  pro_max: "T3 进阶 12G",
+  ultra: "T4 旗舰 16-24G",
+  cloud_studio: "T5 云端 40-48G",
+  cloud_flagship: "T6 云端 80-96G+",
 };
 
 const BACKEND_LABELS: Record<string, string> = {
@@ -318,7 +378,7 @@ export function AIModelCenterDialog({
 
   const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
   const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
-  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? false;
+  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
 
   const handleModelPreferenceChange = async (preference: ModelPreference) => {
     if (modelPreference === preference) return;
@@ -363,8 +423,8 @@ export function AIModelCenterDialog({
       await refresh(true);
       onNotice?.(
         nextCommercialOnly
-          ? "已开启仅商用安全权重筛选（仅推荐与调度 MIT / Apache-2.0）"
-          : "已切换为全部最高画质模式（已清晰标注各模型协议）",
+          ? "已开启严格商用合规模式（仅允许 MIT / Apache-2.0 / BSD-2-Clause 绿灯权重）"
+          : "已开放扩展协议权重（请遵循各模型协议条款，商业交付建议保持商用合规开启）",
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "切换模型授权策略失败");
@@ -687,21 +747,10 @@ export function AIModelCenterDialog({
           <div className="ai-section-head">
             <span className="ai-section-title">模型协议与画质策略</span>
             <span className="ai-section-caption">
-              默认开放全部 11 槽位最高画质模型（列表清晰标注开源/非商用协议）；如需纯商用交付可一键过滤
+              默认仅启用 🟢 商用安全权重（MIT / Apache-2.0 / BSD-2-Clause，零非商/限制协议风险）
             </span>
           </div>
           <div className="ai-tier-pills" role="group" aria-label="模型商业授权筛选">
-            <button
-              type="button"
-              className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
-              aria-pressed={!commercialOnly}
-              disabled={busyAction !== null}
-              onClick={() => void handleLicensePolicyChange(false)}
-            >
-              <span className="ai-tier-pill-code">ALL · 最高画质</span>
-              <span className="ai-tier-pill-name">全部模型（默认）</span>
-              <span className="ai-tier-pill-hint">个人/家庭自用推荐 · 解锁全部 11 槽位并清晰标注协议</span>
-            </button>
             <button
               type="button"
               className={`ai-tier-pill ${commercialOnly ? "selected" : ""}`}
@@ -709,9 +758,20 @@ export function AIModelCenterDialog({
               disabled={busyAction !== null}
               onClick={() => void handleLicensePolicyChange(true)}
             >
-              <span className="ai-tier-pill-code">COMMERCIAL</span>
-              <span className="ai-tier-pill-name">仅商用安全权重</span>
-              <span className="ai-tier-pill-hint">仅推荐与调度 MIT / Apache-2.0 可商用权重</span>
+              <span className="ai-tier-pill-code">🟢 COMMERCIAL</span>
+              <span className="ai-tier-pill-name">仅商用安全权重（默认）</span>
+              <span className="ai-tier-pill-hint">仅推荐、下载与调度 MIT / Apache-2.0 / BSD-2-Clause 绿灯权重</span>
+            </button>
+            <button
+              type="button"
+              className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
+              aria-pressed={!commercialOnly}
+              disabled={busyAction !== null}
+              onClick={() => void handleLicensePolicyChange(false)}
+            >
+              <span className="ai-tier-pill-code">ALL · 扩展协议</span>
+              <span className="ai-tier-pill-name">允许扩展/个人叠加权重</span>
+              <span className="ai-tier-pill-hint">个人/非商测试用 · 允许加载社区或个人叠加清单并标注协议色标</span>
             </button>
           </div>
         </section>
@@ -825,16 +885,18 @@ export function AIModelCenterDialog({
                 [
                   ["all", "全部模型"],
                   ["matte", "发丝抠图"],
-                  ["face_parsing", "五官解析"],
-                  ["human_parsing", "全身 28 类"],
+                  ["human_parsing", "人体解析"],
                   ["face_detector", "多尺度人脸"],
                   ["demographics", "年龄性别"],
                   ["scene_parsing", "全景场景"],
                   ["depth", "3D 景深"],
                   ["inpaint", "结构消除"],
-                  ["relight", "低频重打光"],
-                  ["restore", "去噪去模糊"],
-                  ["face_restore", "糊片挽救"],
+                  ["relight", "3D 法线打光"],
+                  ["restore", "降噪超分"],
+                  ["interactive_seg", "交互选区"],
+                  ["culling_iq", "智能选片"],
+                  ["generative_edit", "指令编辑"],
+                  ["vlm_agent", "修图大脑"],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -863,6 +925,7 @@ export function AIModelCenterDialog({
                 dl !== null && ["queued", "downloading", "verifying"].includes(dl.status);
               const pct = dl ? Math.round(dl.progress * 100) : 0;
               const verifiedFlag = verifiedMap[model.id];
+              const licenseTier = model.license_tier ?? (model.commercial_ok ? "commercial_safe" : "personal_non_commercial");
               return (
                 <article key={model.id} className="ai-model-row">
                   <div className="ai-model-info">
@@ -882,9 +945,17 @@ export function AIModelCenterDialog({
                       {model.loaded_in_vram && (
                         <span className="ai-model-tag resident">VRAM 驻留</span>
                       )}
-                      {!model.commercial_ok && (
+                      {licenseTier === "commercial_safe" ? (
+                        <span className="ai-model-tag recommended" title={`宽松商用开源协议：${model.license}`}>
+                          🟢 商用合规
+                        </span>
+                      ) : licenseTier === "conditional_community" ? (
+                        <span className="ai-model-tag noncommercial" title="条件社区协议，商业使用需逐项法务核验">
+                          🟡 条件社区
+                        </span>
+                      ) : (
                         <span className="ai-model-tag noncommercial" title="上游原始模型为非商用开源协议，仅供个人学习与研究">
-                          非商用协议
+                          🔴 非商用协议
                         </span>
                       )}
                     </div>

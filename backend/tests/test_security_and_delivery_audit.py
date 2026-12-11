@@ -278,6 +278,7 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
     """P2-7: Recommended models and auto-routing default to commercial_ok weights, with manual unlock."""
     from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler
     from portrait_craft.ai_runtime.manager import ModelManager, ModelSecurityError
+    from portrait_craft.ai_runtime.manifest import ModelCatalog, ModelSpec
 
     profiler = HardwareProfiler(
         ram_probe=lambda: (32768, 24000),
@@ -292,60 +293,96 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
             backend="cuda",
         ),
     )
+    # Attach a synthetic non-commercial overlay (simulating Personal Track overlay) to verify
+    # strict commercial_only=True guardrails + explicit unlock behavior.
+    nc_overlay = ModelCatalog(
+        version=2,
+        models=[
+            ModelSpec(
+                id="personal-da2-base-nc",
+                name="Personal Depth Base (CC-BY-NC-4.0)",
+                slot="depth",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=4.0,
+                est_vram_mb=1024,
+                size_mb=180.0,
+                size_bytes=188_743_680,
+                license="CC-BY-NC-4.0",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256="b" * 64,
+                url="https://huggingface.co/example/da2-base/resolve/main/model.onnx",
+                filename="personal_da2_base.onnx",
+                input_size=518,
+            ),
+            ModelSpec(
+                id="personal-scrfd-10g-nc",
+                name="Personal SCRFD-10G (Non-Commercial)",
+                slot="face_detector",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=2.0,
+                est_vram_mb=512,
+                size_mb=16.0,
+                size_bytes=16_777_216,
+                license="Non-Commercial Research-Only",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256="c" * 64,
+                url="https://huggingface.co/example/scrfd/resolve/main/det_10g.onnx",
+                filename="personal_scrfd_10g.onnx",
+                input_size=640,
+            ),
+        ],
+    )
     mgr = ModelManager(
         models_dir=tmp_path / "models",
         cache_dir=tmp_path / "cache",
         profiler=profiler,
+        extra_catalog=nc_overlay,
     )
-    # Personal/family portrait workstation defaults to maximum visual quality (all 11 slots unlocked)
-    # and strict serial VRAM orchestration, while still offering opt-in commercial-only filtering.
-    assert mgr.config.commercial_only is False
-    assert mgr.config.execution_mode == "serial"
-
-    rec_default = mgr.recommended_models_for_tier("ultra")
-    assert rec_default["depth"] == "depth-anything-v2-large-fp16"
-    assert rec_default["face_parsing"] == "segformer-b5-face-parsing-fp16"
-    assert rec_default["human_parsing"] == "sapiens-seg-06b-fp16"
-    assert rec_default["demographics"] == "vit-age-gender-base"
-    assert rec_default["face_restore"] == "codeformer-fp32"
-
-    # Opting into commercial_only=True must strictly filter recommendations and block NC overrides
-    mgr.set_runtime_config(commercial_only=True)
+    # Commercial compliance track defaults strictly to commercial_only=True and serial orchestration.
     assert mgr.config.commercial_only is True
+    assert mgr.config.execution_mode == "serial"
+    assert mgr.snapshot.effective_tier == "ultra"
+    assert mgr.snapshot.ultra_memory_class == "24gb_plus"
 
     rec_safe = mgr.recommended_models_for_tier("ultra")
     for mid in rec_safe.values():
         if mid is not None:
             spec = mgr.catalog.get(mid)
-            assert spec is not None and spec.commercial_ok is True
-    assert rec_safe["depth"] == "depth-anything-v2-small-fp16"
+            assert spec is not None and spec.is_commercial_safe is True
+    assert rec_safe["depth"] == "depth-anything-v3-mono-large-fp16"
     assert rec_safe["face_parsing"] is None
     assert rec_safe["face_detector"] == "yunet-face-detector"
-    assert rec_safe["demographics"] is None
-    assert rec_safe["relight"] == "moge-2-vitb-normal"
+    assert rec_safe["human_parsing"] == "schp-atr-18-int8"
+    assert rec_safe["demographics"] == "fairface-age-vit-fp16"
+    assert rec_safe["scene_parsing"] == "upernet-convnext-tiny-ade20k"
+    assert rec_safe["relight"] == "metric3d-v2-vitl-normal-fp16"
     assert rec_safe["face_restore"] is None
+    assert rec_safe["interactive_seg"] == "sam2-1-hiera-tiny"
+    assert rec_safe["culling_iq"] == "siglip2-so400m-vision-fp16"
 
     mgr.set_runtime_config(model_preference="efficiency")
     assert mgr.snapshot.effective_tier == "ultra"
-    assert mgr.recommended_models_for_tier()["relight"] == "moge-2-vits-normal"
+    assert mgr.recommended_models_for_tier()["relight"] == "metric3d-v2-vits-normal-fp16"
     assert mgr.recommended_models_for_tier()["matte"] == "birefnet-lite-fp16"
-    restarted = ModelManager(models_dir=mgr.models_dir, cache_dir=tmp_path / "cache", profiler=profiler)
+    restarted = ModelManager(
+        models_dir=mgr.models_dir,
+        cache_dir=tmp_path / "cache",
+        profiler=profiler,
+        extra_catalog=nc_overlay,
+    )
     assert restarted.config.model_preference == "efficiency"
     assert restarted.config.commercial_only is True
     mgr.set_runtime_config(model_preference="quality")
 
     # Blocking non-commercial slot override while commercial_only=True
     with pytest.raises(ModelSecurityError, match="non-commercial"):
-        mgr.set_runtime_config(slot_overrides={"depth": "depth-anything-v2-base-fp16"})
+        mgr.set_runtime_config(slot_overrides={"depth": "personal-da2-base-nc"})
 
-    for model_id in (
-        "depth-anything-v2-base-fp16",
-        "bisenet-face-parsing",
-        "scrfd-2-5g-kps",
-        "scrfd-10g-kps",
-        "scrfd-34g-kps",
-        "vit-age-gender-base",
-    ):
+    for model_id in ("personal-da2-base-nc", "personal-scrfd-10g-nc"):
         spec = mgr.catalog.get(model_id)
         assert spec is not None and not spec.commercial_ok
         path = mgr.resolve_model_path(spec)
@@ -353,14 +390,11 @@ def test_model_manager_defaults_to_commercial_safe_recommendations_and_allows_un
         path.write_bytes(b"fake-nc-weight")
         assert mgr.resolve_slot_candidates(spec.slot) == []
 
-    # Manual unlock (commercial_only=False) exposes all models and permits non-commercial override
-    mgr.set_runtime_config(commercial_only=False, slot_overrides={"depth": "depth-anything-v2-base-fp16"})
+    # Manual unlock (commercial_only=False) exposes overlay models and permits override
+    mgr.set_runtime_config(commercial_only=False, slot_overrides={"depth": "personal-da2-base-nc"})
     assert mgr.config.commercial_only is False
-    rec_all = mgr.recommended_models_for_tier("ultra")
-    assert rec_all["depth"] == "depth-anything-v2-large-fp16"
-    assert rec_all["face_restore"] == "codeformer-fp32"
     candidates = mgr.resolve_slot_candidates("depth")
-    assert candidates and candidates[0][0].id == "depth-anything-v2-base-fp16"
+    assert candidates and candidates[0][0].id == "personal-da2-base-nc"
 
     # Older commercial configs could explicitly select SCRFD before its license was corrected.
     legacy = mgr.config.model_copy(update={

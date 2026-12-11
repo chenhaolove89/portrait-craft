@@ -42,7 +42,24 @@ _SAPIENS_BODY_SKIN_IDS: tuple[int, ...] = (
 _SAPIENS_FACE_NECK_ID = 2
 _SAPIENS_HAIR_ID = 3
 
-# ADE20K 150-class official id2label indices (SegFormer-B5)
+# Commercial MIT SCHP ATR-18 class id2label indices
+# 0:Background 1:Hat 2:Hair 3:Sunglasses 4:Upper-clothes 5:Skirt 6:Pants 7:Dress
+# 8:Belt 9:Left-shoe 10:Right-shoe 11:Face 12:Left-leg 13:Right-leg
+# 14:Left-arm 15:Right-arm 16:Bag 17:Scarf
+_SCHP_ATR_APPAREL_IDS: tuple[int, ...] = (1, 4, 5, 6, 7, 8, 16, 17)
+_SCHP_ATR_FOOTWEAR_IDS: tuple[int, ...] = (9, 10)
+_SCHP_ATR_BODY_SKIN_IDS: tuple[int, ...] = (12, 13, 14, 15)
+_SCHP_ATR_FACE_ID = 11
+_SCHP_ATR_HAIR_ID = 2
+
+# Commercial Apache-2.0 FairFace 9-bucket age classification midpoints
+# id2label: 0:"0-2", 1:"3-9", 2:"10-19", 3:"20-29", 4:"30-39", 5:"40-49", 6:"50-59", 7:"60-69", 8:"more than 70"
+_FAIRFACE_AGE_MIDPOINTS = np.array(
+    [1.5, 6.0, 14.5, 24.5, 34.5, 44.5, 54.5, 64.5, 76.0],
+    dtype=np.float32,
+)
+
+# ADE20K 150-class official id2label indices (UperNet-ConvNeXt / SegFormer-B5)
 _ADE_SKY_ID = 2
 _ADE_SIGNBOARD_IDS: tuple[int, ...] = (43, 100, 130, 141)  # signboard, poster, screen, crt screen
 _ADE_BUILDING_IDS: tuple[int, ...] = (0, 1, 8, 48)  # wall, building, windowpane, skyscraper
@@ -53,7 +70,7 @@ _ADE_PERSON_ID = 12
 
 @dataclass(slots=True)
 class HumanParsingMaps:
-    """High-resolution 28-class Sapiens human parsing masks aligned to the source image."""
+    """High-resolution human parsing masks (SCHP ATR-18 / Sapiens-Seg 28) aligned to source image."""
 
     clothing: FloatMap
     body_skin: FloatMap
@@ -245,12 +262,13 @@ def predict_human_parsing(
 
     snap = manager.snapshot
 
-    def _run_sapiens(loaded: LoadedSession, _tile: int) -> HumanParsingMaps:
+    def _run_human_parser(loaded: LoadedSession, _tile: int) -> HumanParsingMaps:
         spec = manager.catalog.get(loaded.model_id)
         assert spec is not None
+        style = str(spec.preprocess.get("pipeline_style", "sapiens_seg_28"))
         input_meta = loaded.session.get_inputs()[0]
         dtype = _input_numpy_dtype(input_meta)
-        default_hw_raw = spec.preprocess.get("input_hw", (1024, 768))
+        default_hw_raw = spec.preprocess.get("input_hw", (512, 512) if style == "schp_atr_18" else (1024, 768))
         fallback_hw = (int(default_hw_raw[0]), int(default_hw_raw[1]))
         th, tw, _ = _resolve_input_hw(input_meta, fallback_hw, multiple_of=16)
         mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
@@ -261,19 +279,33 @@ def predict_human_parsing(
         logits = np.asarray(outputs[0], dtype=np.float32).squeeze()
         if logits.ndim == 4:
             logits = logits[0]
-        if logits.ndim != 3 or logits.shape[0] < 23:
-            raise ValueError(f"Expected 28-class Sapiens logits, got shape {logits.shape}")
 
-        # Aggregate on low-res model output grid before resizing to prevent OOM on 24MP+ images.
-        probs = _softmax_logits(logits)
-        clothing_s = _sum_channels(probs, _SAPIENS_APPAREL_IDS)
-        footwear_s = _sum_channels(probs, _SAPIENS_FOOTWEAR_IDS)
-        hands_s = _sum_channels(probs, _SAPIENS_HANDS_IDS)
-        body_raw_s = _sum_channels(probs, _SAPIENS_BODY_SKIN_IDS)
-        body_s = np.clip(body_raw_s * np.clip(1.0 - (clothing_s + footwear_s), 0.0, 1.0), 0.0, 1.0)
-        face_neck_s = np.clip(probs[_SAPIENS_FACE_NECK_ID], 0.0, 1.0).astype(np.float32)
-        hair_s = np.clip(probs[_SAPIENS_HAIR_ID], 0.0, 1.0).astype(np.float32)
-        person_s = np.clip(1.0 - probs[0], 0.0, 1.0).astype(np.float32)
+        is_schp_atr = style == "schp_atr_18" or (logits.ndim == 3 and logits.shape[0] == 18)
+        if is_schp_atr:
+            if logits.ndim != 3 or logits.shape[0] < 18:
+                raise ValueError(f"Expected 18-class SCHP ATR logits, got shape {logits.shape}")
+            probs = _softmax_logits(logits)
+            clothing_s = _sum_channels(probs, _SCHP_ATR_APPAREL_IDS)
+            footwear_s = _sum_channels(probs, _SCHP_ATR_FOOTWEAR_IDS)
+            hands_s = np.zeros(probs.shape[1:], dtype=np.float32)
+            body_raw_s = _sum_channels(probs, _SCHP_ATR_BODY_SKIN_IDS)
+            body_s = np.clip(body_raw_s * np.clip(1.0 - (clothing_s + footwear_s), 0.0, 1.0), 0.0, 1.0)
+            face_neck_s = np.clip(probs[_SCHP_ATR_FACE_ID], 0.0, 1.0).astype(np.float32)
+            hair_s = np.clip(probs[_SCHP_ATR_HAIR_ID], 0.0, 1.0).astype(np.float32)
+            person_s = np.clip(1.0 - probs[0], 0.0, 1.0).astype(np.float32)
+        else:
+            if logits.ndim != 3 or logits.shape[0] < 23:
+                raise ValueError(f"Expected 28-class Sapiens logits, got shape {logits.shape}")
+            # Aggregate on low-res model output grid before resizing to prevent OOM on 24MP+ images.
+            probs = _softmax_logits(logits)
+            clothing_s = _sum_channels(probs, _SAPIENS_APPAREL_IDS)
+            footwear_s = _sum_channels(probs, _SAPIENS_FOOTWEAR_IDS)
+            hands_s = _sum_channels(probs, _SAPIENS_HANDS_IDS)
+            body_raw_s = _sum_channels(probs, _SAPIENS_BODY_SKIN_IDS)
+            body_s = np.clip(body_raw_s * np.clip(1.0 - (clothing_s + footwear_s), 0.0, 1.0), 0.0, 1.0)
+            face_neck_s = np.clip(probs[_SAPIENS_FACE_NECK_ID], 0.0, 1.0).astype(np.float32)
+            hair_s = np.clip(probs[_SAPIENS_HAIR_ID], 0.0, 1.0).astype(np.float32)
+            person_s = np.clip(1.0 - probs[0], 0.0, 1.0).astype(np.float32)
 
         orig_hw = (h, w)
         target_hw = (th, tw)
@@ -309,7 +341,7 @@ def predict_human_parsing(
 
     res = manager.pool.run_with_oom_guard(
         candidates,
-        _run_sapiens,
+        _run_human_parser,
         providers=providers,
         initial_tile_size=snap.active_profile.tile_size,
     )
@@ -678,6 +710,13 @@ def detect_faces(
 # ---------------------------------------------------------------------------
 
 
+def _softmax_1d(logits: NDArray[np.float32]) -> NDArray[np.float32]:
+    arr = np.asarray(logits, dtype=np.float32).reshape(-1)
+    shifted = arr - float(np.max(arr))
+    exp = np.exp(np.clip(shifted, -30.0, 30.0))
+    return (exp / max(float(np.sum(exp)), 1e-6)).astype(np.float32)
+
+
 def _decode_demographics_logits(
     raw_logits: NDArray[np.float32],
     *,
@@ -707,7 +746,63 @@ def _decode_demographics_logits(
     else:
         gender_hint = "neutral"
 
-    confidence = float(max(female_prob, 1.0 - female_prob))
+    confidence = float(np.clip(flat[2], 0.0, 1.0)) if flat.size >= 3 else float(max(female_prob, 1.0 - female_prob))
+    return DemographicsPrediction(
+        age_years=age_years,
+        age_group=age_group,
+        gender_hint=gender_hint,
+        female_prob=female_prob,
+        confidence=confidence,
+        model_id=model_id,
+    )
+
+
+def _decode_fairface_demographics(
+    age_logits: NDArray[np.float32],
+    *,
+    gender_logits: NDArray[np.float32] | None,
+    model_id: str,
+) -> DemographicsPrediction:
+    """Decode FairFace 9-bucket age logits + optional 2-class gender logits (0=Female, 1=Male)."""
+    age_flat = np.asarray(age_logits, dtype=np.float32).reshape(-1)
+    if age_flat.size < 9:
+        raise ValueError(f"Expected 9-bucket FairFace age logits, got shape {age_logits.shape}")
+    age_probs = _softmax_1d(age_flat[:9])
+    age_years = float(np.clip(np.dot(age_probs, _FAIRFACE_AGE_MIDPOINTS), 0.5, 95.0))
+    child_prob = float(age_probs[0] + age_probs[1])
+    senior_prob = float(age_probs[7] + age_probs[8])
+
+    if age_years < 13.5 or child_prob >= 0.50:
+        age_group: AgeGroupLiteral = "child"
+    elif age_years >= 58.0 or senior_prob >= 0.55:
+        age_group = "senior"
+    else:
+        age_group = "adult"
+
+    age_conf = float(np.max(age_probs))
+    if gender_logits is not None:
+        g_flat = np.asarray(gender_logits, dtype=np.float32).reshape(-1)
+        if g_flat.size >= 2:
+            # Verified against onnx-community/fairface_gender_image_detection-ONNX config.json:
+            # id2label = {"0": "Female", "1": "Male"}
+            g_probs = _softmax_1d(g_flat[:2])
+            female_prob = float(g_probs[0])
+            gender_conf = float(max(g_probs[0], g_probs[1]))
+            confidence = float(0.5 * age_conf + 0.5 * gender_conf)
+        else:
+            female_prob = 0.5
+            confidence = age_conf
+    else:
+        female_prob = 0.5
+        confidence = age_conf
+
+    if female_prob >= 0.55:
+        gender_hint: GenderHintLiteral = "female"
+    elif female_prob <= 0.45:
+        gender_hint = "male"
+    else:
+        gender_hint = "neutral"
+
     return DemographicsPrediction(
         age_years=age_years,
         age_group=age_group,
@@ -741,6 +836,7 @@ def predict_face_demographics(
     def _run_vit(loaded: LoadedSession, _tile: int) -> DemographicsPrediction:
         spec = manager.catalog.get(loaded.model_id)
         assert spec is not None
+        style = str(spec.preprocess.get("pipeline_style", "vit_age_gender"))
         input_meta = loaded.session.get_inputs()[0]
         dtype = _input_numpy_dtype(input_meta)
         th, tw, _ = _resolve_input_hw(input_meta, (spec.input_size, spec.input_size), multiple_of=16)
@@ -750,7 +846,32 @@ def predict_face_demographics(
         resized = cv2.resize(face_crop_rgb, (tw, th), interpolation=interp)
         tensor = _imagenet_nchw_from_canvas(resized, dtype, mean=mean, std=std)
         outputs = loaded.session.run(None, {input_meta.name: tensor})
-        return _decode_demographics_logits(np.asarray(outputs[0], dtype=np.float32), model_id=loaded.model_id)
+        raw_out = np.asarray(outputs[0], dtype=np.float32)
+
+        if style == "fairface_age_9" or raw_out.reshape(-1).size == 9:
+            gender_out: NDArray[np.float32] | None = None
+            gender_path = manager.resolve_auxiliary_by_role(spec, "gender_classifier")
+            if gender_path is not None:
+                try:
+                    gender_sess = manager.pool.acquire_auxiliary(
+                        f"{spec.id}:gender_classifier",
+                        gender_path,
+                        providers=(loaded.provider, "CPUExecutionProvider"),
+                    )
+                    g_meta = gender_sess.get_inputs()[0]
+                    g_dtype = _input_numpy_dtype(g_meta)
+                    g_tensor = tensor if g_dtype == dtype else np.ascontiguousarray(tensor.astype(g_dtype))
+                    g_outputs = gender_sess.run(None, {g_meta.name: g_tensor})
+                    gender_out = np.asarray(g_outputs[0], dtype=np.float32)
+                except Exception:
+                    gender_out = None
+            return _decode_fairface_demographics(
+                raw_out,
+                gender_logits=gender_out,
+                model_id=loaded.model_id,
+            )
+
+        return _decode_demographics_logits(raw_out, model_id=loaded.model_id)
 
     res = manager.pool.run_with_oom_guard(
         candidates,
@@ -765,7 +886,7 @@ def predict_face_demographics(
         sha,
         "demographics",
         res.model_id,
-        {"pred": np.array([pred.age_years, pred.female_prob], dtype=np.float32)},
+        {"pred": np.array([pred.age_years, pred.female_prob, pred.confidence], dtype=np.float32)},
         "v1",
     )
     return pred
