@@ -103,6 +103,7 @@ export interface ProjectSummary {
   default_presets?: ProjectDefaultPresets;
   has_cover_thumb?: boolean;
   cover_url?: string | null;
+  cover_urls?: string[];
   stats?: ProjectStats;
   created_at: string;
   updated_at: string;

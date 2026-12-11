@@ -588,10 +588,14 @@ def create_app(
             return await deps.projects.delete_project(project_id)
 
     @api.get("/projects/{project_id}/cover")
-    async def get_project_cover(project_id: str, request: Request) -> FileResponse:
+    async def get_project_cover(
+        project_id: str,
+        request: Request,
+        slot: int = Query(default=0, ge=0, le=2),
+    ) -> FileResponse:
         authorize_review_admin(request)
         with project_errors():
-            cover_path = deps.projects.get_cover_path(project_id)
+            cover_path = deps.projects.get_cover_path(project_id, slot=slot)
         if cover_path is None:
             raise HTTPException(status_code=404, detail="Project cover thumbnail not available.")
         return FileResponse(

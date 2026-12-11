@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import App from "../App";
-import { fetchPresetsV2 } from "../services/client";
+import { fetchPresetsV2, inspectPaths } from "../services/client";
 import { FALLBACK_PRESETS_V2 } from "../services/fallbackPresetsV2";
 import {
   fetchMobileP2pStatus,
@@ -11,6 +12,8 @@ import {
   createProject,
   deleteProject,
   fetchProjectWorkspace,
+  formatDefaultProjectName,
+  importProjectSources,
   listProjects,
   loadProjectHubPreferences,
   relinkProjectDirectory,
@@ -31,7 +34,8 @@ import type {
   ProjectWorkspaceState,
   ProjectWorkspaceUpdateRequest,
 } from "../types/project";
-import { CreateProjectDialog } from "./CreateProjectDialog";
+import { AIModelCenterDialog } from "./AIModelCenterDialog";
+import { CreateProjectDialog, type CreateProjectSeed } from "./CreateProjectDialog";
 import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
@@ -47,6 +51,7 @@ interface ActiveSession {
   initialAppWorkspace: PersistedWorkspace;
   initialCulling: CullingState;
   offlinePaths: string[];
+  initialAssistantOpen?: boolean;
 }
 
 export function DesktopProjectShell({
@@ -58,14 +63,20 @@ export function DesktopProjectShell({
   const [loading, setLoading] = useState(true);
   const [hubError, setHubError] = useState<string | null>(null);
   const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
+  const [importingDrop, setImportingDrop] = useState(false);
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
-  const [quickDraftMode, setQuickDraftMode] = useState(false);
+  const [quickDraftMode, setQuickDraftMode] = useState<{ open: boolean; assistant?: boolean }>({
+    open: false,
+  });
 
   const [presetsV2, setPresetsV2] = useState<PresetV2[]>(FALLBACK_PRESETS_V2);
   const [createOpen, setCreateOpen] = useState(false);
+  const [createSeed, setCreateSeed] = useState<CreateProjectSeed | null>(null);
   const [settingsProject, setSettingsProject] = useState<ProjectSummary | null>(null);
   const [mobileP2pOpen, setMobileP2pOpen] = useState(false);
   const [mobileP2pActive, setMobileP2pActive] = useState(false);
+  const [aiToolboxOpen, setAiToolboxOpen] = useState(false);
+  const dropInProgress = useRef(false);
 
   const saveTimerRef = useRef<number | null>(null);
   const pendingSaveRef = useRef<{ projectId: string; payload: ProjectWorkspaceUpdateRequest } | null>(null);
@@ -133,7 +144,10 @@ export function DesktopProjectShell({
   }, []);
 
   const openProjectByRecord = useCallback(
-    async (project: ProjectSummary) => {
+    async (
+      project: ProjectSummary,
+      options?: { initialAssistantOpen?: boolean },
+    ) => {
       setOpeningProjectId(project.project_id);
       setHubError(null);
       try {
@@ -149,13 +163,14 @@ export function DesktopProjectShell({
           updatedProj,
           ...prev.filter((item) => item.project_id !== updatedProj.project_id),
         ]);
-        setQuickDraftMode(false);
+        setQuickDraftMode({ open: false });
         setActiveSession({
           project: updatedProj,
           workspaceState: ws,
           initialAppWorkspace: hydrated.workspace,
           initialCulling: hydrated.culling,
           offlinePaths: hydrated.offlinePaths,
+          initialAssistantOpen: options?.initialAssistantOpen,
         });
       } catch (err) {
         setHubError(err instanceof Error ? err.message : String(err));
@@ -243,12 +258,80 @@ export function DesktopProjectShell({
 
   // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
   useEffect(() => {
-    if (activeSession || quickDraftMode) return;
+    if (activeSession || quickDraftMode.open) return;
     const timer = window.setInterval(() => {
       void refreshProjects(true);
     }, 6000);
     return () => window.clearInterval(timer);
-  }, [activeSession, quickDraftMode, refreshProjects]);
+  }, [activeSession, quickDraftMode.open, refreshProjects]);
+
+  const existingNames = useMemo(() => projects.map((p) => p.project_name), [projects]);
+
+  const handleQuickDropImport = useCallback(
+    async (droppedPaths: string[]) => {
+      const cleaned = droppedPaths.map((p) => p.trim()).filter(Boolean);
+      if (cleaned.length === 0 || dropInProgress.current) return;
+      dropInProgress.current = true;
+      setImportingDrop(true);
+      setHubError(null);
+      try {
+        const inspection = await inspectPaths(cleaned);
+        const paths = inspection.images.map((image) => image.path);
+        if (paths.length === 0) throw new Error("未找到支持的原片。");
+        const normalizeFolder = (path: string) => path.replace(/\\/g, "/").replace(/\/+$/, "");
+        const folder = cleaned.length === 1 && normalizeFolder(cleaned[0]) === normalizeFolder(inspection.folder)
+          ? inspection.folder
+          : "";
+        const defaultName = formatDefaultProjectName(new Date(), existingNames);
+        const folderName = inspection.folder.split(/[/\\]/).filter(Boolean).pop();
+        const projectName = folderName
+          ? (folder ? folderName : `${defaultName.slice(0, 10)} ${folderName}`)
+          : defaultName;
+        const project = await createProject({ project_name: projectName, input_dir: folder });
+        setProjects((prev) => [project, ...prev]);
+        let opened = project;
+        if (!folder) {
+          for (let offset = 0; offset < paths.length; offset += 2000) {
+            const imported = await importProjectSources(project.project_id, { paths: paths.slice(offset, offset + 2000) });
+            opened = imported.project;
+          }
+        }
+        await openProjectByRecord(opened);
+      } catch (err) {
+        setHubError(err instanceof Error ? err.message : String(err));
+      } finally {
+        dropInProgress.current = false;
+        setImportingDrop(false);
+      }
+    },
+    [existingNames, openProjectByRecord],
+  );
+
+  // Native Tauri window drag-drop while on the Project Hub screen
+  useEffect(() => {
+    if (!isTauri() || activeSession || quickDraftMode.open || createOpen || Boolean(settingsProject)) {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/webview")
+      .then(async ({ getCurrentWebview }) => {
+        if (!active) return;
+        const stop = await getCurrentWebview().onDragDropEvent((event) => {
+          if (!active) return;
+          if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+            void handleQuickDropImport(event.payload.paths);
+          }
+        });
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [activeSession, quickDraftMode.open, createOpen, settingsProject, handleQuickDropImport]);
 
   const handleScheduleWorkspaceSave = useCallback(
     (projectId: string, payload: ProjectWorkspaceUpdateRequest) => {
@@ -278,9 +361,26 @@ export function DesktopProjectShell({
   const handleBackToHub = useCallback(async () => {
     await flushPendingWorkspaceSave();
     setActiveSession(null);
-    setQuickDraftMode(false);
+    setQuickDraftMode({ open: false });
     void refreshProjects(true);
   }, [flushPendingWorkspaceSave, refreshProjects]);
+
+  const handleOpenCreate = useCallback((seed?: CreateProjectSeed | null) => {
+    setCreateSeed(seed ?? null);
+    setCreateOpen(true);
+  }, []);
+
+  const handleOpenAiAssistant = useCallback(() => {
+    const target =
+      (prefs.lastProjectId ? projects.find((p) => p.project_id === prefs.lastProjectId) : null) ??
+      projects.find((p) => p.status !== "archived") ??
+      null;
+    if (target) {
+      void openProjectByRecord(target, { initialAssistantOpen: true });
+    } else {
+      setQuickDraftMode({ open: true, assistant: true });
+    }
+  }, [prefs.lastProjectId, projects, openProjectByRecord]);
 
   const handleCreateProject = useCallback(
     async (payload: ProjectCreateRequest) => {
@@ -332,13 +432,12 @@ export function DesktopProjectShell({
     [prefs.lastProjectId],
   );
 
-  const existingNames = useMemo(() => projects.map((p) => p.project_name), [projects]);
-
-  if (quickDraftMode) {
+  if (quickDraftMode.open) {
     return (
       <App
         initialWorkspace={legacyWorkspace}
         workspaceError={legacyWorkspaceError}
+        initialAssistantOpen={quickDraftMode.assistant}
         onBackToProjectHub={() => void handleBackToHub()}
       />
     );
@@ -355,6 +454,7 @@ export function DesktopProjectShell({
           initialProjectCulling={activeSession.initialCulling}
           projectOfflinePaths={activeSession.offlinePaths}
           existingProjectPhotos={activeSession.workspaceState.photos}
+          initialAssistantOpen={activeSession.initialAssistantOpen}
           onPersistProjectWorkspace={(payload) =>
             handleScheduleWorkspaceSave(activeSession.project.project_id, payload)
           }
@@ -383,6 +483,7 @@ export function DesktopProjectShell({
         projects={projects}
         loading={loading}
         openingProjectId={openingProjectId}
+        importingDrop={importingDrop}
         error={hubError}
         lastProjectId={prefs.lastProjectId}
         autoOpenLastProject={prefs.autoOpenLastProject}
@@ -391,20 +492,27 @@ export function DesktopProjectShell({
           setPrefs(saveProjectHubPreferences({ autoOpenLastProject: enabled }))
         }
         onRefresh={() => void refreshProjects(false)}
-        onOpenCreate={() => setCreateOpen(true)}
+        onOpenCreate={handleOpenCreate}
         onOpenProject={(p) => void openProjectByRecord(p)}
         onOpenSettings={(p) => setSettingsProject(p)}
         onChangeStatus={handleChangeStatus}
         onDeleteProject={handleDeleteProject}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
-        onOpenQuickDraft={() => setQuickDraftMode(true)}
+        onOpenAiToolbox={() => setAiToolboxOpen(true)}
+        onOpenAiAssistant={handleOpenAiAssistant}
+        onQuickDropImport={handleQuickDropImport}
+        onOpenQuickDraft={() => setQuickDraftMode({ open: true })}
       />
 
       <CreateProjectDialog
         open={createOpen}
         existingNames={existingNames}
         presetsV2={presetsV2}
-        onClose={() => setCreateOpen(false)}
+        seed={createSeed}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreateSeed(null);
+        }}
         onCreate={handleCreateProject}
       />
 
@@ -421,6 +529,11 @@ export function DesktopProjectShell({
         open={mobileP2pOpen}
         onClose={() => setMobileP2pOpen(false)}
         onAnyOnlineChange={setMobileP2pActive}
+      />
+
+      <AIModelCenterDialog
+        open={aiToolboxOpen}
+        onClose={() => setAiToolboxOpen(false)}
       />
     </>
   );

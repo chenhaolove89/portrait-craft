@@ -52,6 +52,89 @@ from portrait_craft.core.project_models import (
 from portrait_craft.core.security import PathGuard, PathSecurityError
 
 _ID = re.compile(r"[a-f0-9]{16}")
+MAX_COLLAGE_COVERS = 3
+
+
+def _cover_filename(slot: int) -> str:
+    return "cover.jpg" if slot == 0 else f"cover_{slot}.jpg"
+
+
+def _pick_collage_candidates(
+    sources: list[str | Path],
+    *,
+    preferred_first: str = "",
+    limit: int = MAX_COLLAGE_COVERS,
+) -> list[Path]:
+    """Select up to `limit` distinct existing image paths with wide spread across the shoot."""
+    deduped: list[Path] = []
+    seen: set[str] = set()
+    preferred_path: Path | None = None
+    if preferred_first.strip():
+        cand = Path(preferred_first.strip())
+        if cand.is_file():
+            preferred_path = cand
+            seen.add(_norm_key(str(cand)))
+
+    for raw in sources:
+        text = str(raw).strip()
+        if not text:
+            continue
+        key = _norm_key(text)
+        if key in seen:
+            continue
+        cand = Path(text)
+        if not cand.is_file():
+            continue
+        seen.add(key)
+        deduped.append(cand)
+
+    picked: list[Path] = []
+    if preferred_path is not None:
+        picked.append(preferred_path)
+
+    remaining = max(0, limit - len(picked))
+    if remaining <= 0 or not deduped:
+        return picked[:limit]
+
+    if len(deduped) <= remaining:
+        picked.extend(deduped)
+        return picked[:limit]
+
+    # Sample evenly across the shoot so the 3-photo collage shows variety instead of burst duplicates.
+    if len(deduped) >= remaining * 2:
+        step_indices = [int(i * (len(deduped) - 1) / max(1, remaining - 1)) for i in range(remaining)]
+        used_idx: set[int] = set()
+        for idx in step_indices:
+            if idx not in used_idx:
+                used_idx.add(idx)
+                picked.append(deduped[idx])
+        for idx, item in enumerate(deduped):
+            if len(picked) >= limit:
+                break
+            if idx not in used_idx:
+                used_idx.add(idx)
+                picked.append(item)
+    else:
+        picked.extend(deduped[:remaining])
+    return picked[:limit]
+
+
+def _generate_collage_thumbnails(project_dir: Path, candidates: list[Path]) -> list[str]:
+    """Render up to 3 compact JPEG thumbnails (cover.jpg, cover_1.jpg, cover_2.jpg)."""
+    generated: list[str] = []
+    for src in candidates:
+        if len(generated) >= MAX_COLLAGE_COVERS:
+            break
+        slot = len(generated)
+        max_edge = 640 if slot == 0 else 440
+        target = project_dir / _cover_filename(slot)
+        if _generate_cover_thumbnail(src, target, max_edge=max_edge):
+            generated.append(str(src))
+    if generated:
+        for stale_slot in range(len(generated), MAX_COLLAGE_COVERS):
+            stale = project_dir / _cover_filename(stale_slot)
+            stale.unlink(missing_ok=True)
+    return generated
 
 
 def _write_json(path: Path, value: dict[str, Any]) -> None:
@@ -311,7 +394,13 @@ class ProjectStore:
             stats = record.stats
             if record.schema_version == 1 and stats.total_images == 0 and versions:
                 stats = ProjectStats(total_images=versions[-1].image_count)
-            has_cover = record.has_cover_thumb and (path.parent / "cover.jpg").is_file()
+            cover_count = 0
+            for slot in range(MAX_COLLAGE_COVERS):
+                if (path.parent / _cover_filename(slot)).is_file():
+                    cover_count += 1
+                else:
+                    break
+            has_cover = cover_count > 0
             self._projects[record.project_id] = record.model_copy(
                 update={
                     "versions": versions,
@@ -319,11 +408,17 @@ class ProjectStore:
                     "status": status,
                     "stats": stats,
                     "has_cover_thumb": has_cover,
+                    "cover_thumb_count": cover_count,
                 },
             )
 
     @staticmethod
     def _summary(record: ProjectRecord) -> ProjectSummary:
+        cover_count = record.cover_thumb_count or (1 if record.has_cover_thumb else 0)
+        cover_urls = [
+            f"/projects/{record.project_id}/cover?slot={slot}"
+            for slot in range(cover_count)
+        ]
         return ProjectSummary(
             project_id=record.project_id,
             project_name=record.project_name,
@@ -336,12 +431,13 @@ class ProjectStore:
             source_dirs=list(record.source_dirs),
             output_dir=record.output_dir,
             default_presets=record.default_presets,
-            has_cover_thumb=record.has_cover_thumb,
+            has_cover_thumb=cover_count > 0,
             cover_url=(
                 f"/projects/{record.project_id}/cover"
-                if record.has_cover_thumb
+                if cover_count > 0
                 else None
             ),
+            cover_urls=cover_urls,
             stats=record.stats,
             created_at=record.created_at,
             updated_at=record.updated_at,
@@ -355,8 +451,38 @@ class ProjectStore:
     def _workspace_path(self, project_id: str) -> Path:
         return self._project_dir(project_id) / "workspace.json"
 
-    def _cover_path(self, project_id: str) -> Path:
-        return self._project_dir(project_id) / "cover.jpg"
+    def _cover_path(self, project_id: str, slot: int = 0) -> Path:
+        return self._project_dir(project_id) / _cover_filename(slot)
+
+    async def _ensure_collage_covers(
+        self,
+        record: ProjectRecord,
+        candidate_paths: list[str | Path],
+        *,
+        force: bool = False,
+        preferred_first: str = "",
+    ) -> None:
+        if not force and record.cover_thumb_count >= MAX_COLLAGE_COVERS:
+            return
+        chosen = _pick_collage_candidates(
+            candidate_paths,
+            preferred_first=preferred_first or record.cover_image_path,
+            limit=MAX_COLLAGE_COVERS,
+        )
+        if not chosen:
+            return
+        if not force and len(chosen) <= record.cover_thumb_count:
+            return
+        generated = await asyncio.to_thread(
+            _generate_collage_thumbnails,
+            self._project_dir(record.project_id),
+            chosen,
+        )
+        if generated:
+            record.cover_image_paths = generated
+            record.cover_image_path = generated[0]
+            record.cover_thumb_count = len(generated)
+            record.has_cover_thumb = True
 
     def _record(self, project_id: str) -> ProjectRecord:
         if not _ID.fullmatch(project_id) or project_id not in self._projects:
@@ -394,9 +520,11 @@ class ProjectStore:
     def get(self, project_id: str) -> ProjectSummary:
         return self._summary(self._record(project_id))
 
-    def get_cover_path(self, project_id: str) -> Path | None:
+    def get_cover_path(self, project_id: str, slot: int = 0) -> Path | None:
         record = self._record(project_id)
-        cover = self._cover_path(record.project_id)
+        if slot < 0 or slot >= MAX_COLLAGE_COVERS:
+            return None
+        cover = self._cover_path(record.project_id, slot)
         return cover if cover.is_file() else None
 
     def _scan_dir_images(self, folder: Path, *, recursive: bool = False) -> list[Path]:
@@ -518,14 +646,6 @@ class ProjectStore:
                 )
 
             status: ProjectStatus = request.status or ("culling" if photos else "draft")
-            cover_source = str(initial_files[0]) if initial_files else ""
-            has_cover = False
-            if cover_source:
-                has_cover = await asyncio.to_thread(
-                    _generate_cover_thumbnail,
-                    Path(cover_source),
-                    self._cover_path(project_id),
-                )
 
             ws = ProjectWorkspaceState(
                 project_id=project_id,
@@ -549,13 +669,13 @@ class ProjectStore:
                 source_dirs=source_dirs,
                 output_dir=validated_output_dir,
                 default_presets=request.default_presets,
-                cover_image_path=cover_source,
-                has_cover_thumb=has_cover,
                 stats=_compute_stats(photos),
                 created_at=now,
                 updated_at=now,
                 last_opened_at=now,
             )
+            if initial_files:
+                await self._ensure_collage_covers(record, list(initial_files), force=True)
             self._save_workspace_unlocked(ws)
             self._persist_record(record)
             return self._summary(record)
@@ -590,11 +710,17 @@ class ProjectStore:
                 cpath = request.cover_image_path.strip()
                 if cpath:
                     src = self.path_guard.validate_readable_path(cpath, must_exist=True, expect_dir=False)
-                    ok = await asyncio.to_thread(
-                        _generate_cover_thumbnail, src, self._cover_path(project_id),
+                    ws = self._load_workspace_unlocked(record)
+                    pool: list[str | Path] = [
+                        *record.cover_image_paths,
+                        *(p.source_path for p in ws.photos.values()),
+                    ]
+                    await self._ensure_collage_covers(
+                        record,
+                        pool,
+                        force=True,
+                        preferred_first=str(src),
                     )
-                    record.cover_image_path = str(src)
-                    record.has_cover_thumb = ok
             if request.mark_opened:
                 record.last_opened_at = now
             record.updated_at = now
@@ -653,18 +779,11 @@ class ProjectStore:
             record.stats = _compute_stats(ws.photos)
             if record.status == "draft" and record.stats.total_images > 0:
                 record.status = "culling"
-            if not record.has_cover_thumb and ws.photos:
-                first_existing = next(
-                    (Path(p.source_path) for p in ws.photos.values() if Path(p.source_path).is_file()),
-                    None,
+            if ws.photos and record.cover_thumb_count < MAX_COLLAGE_COVERS:
+                await self._ensure_collage_covers(
+                    record,
+                    [p.source_path for p in ws.photos.values()],
                 )
-                if first_existing is not None:
-                    ok = await asyncio.to_thread(
-                        _generate_cover_thumbnail, first_existing, self._cover_path(project_id),
-                    )
-                    if ok:
-                        record.cover_image_path = str(first_existing)
-                        record.has_cover_thumb = True
             record.updated_at = now
             record.last_opened_at = now
             self._persist_record(record)
@@ -754,13 +873,11 @@ class ProjectStore:
             record.stats = _compute_stats(ws.photos)
             if record.status == "draft" and record.stats.total_images > 0:
                 record.status = "culling"
-            if not record.has_cover_thumb and added_paths:
-                ok = await asyncio.to_thread(
-                    _generate_cover_thumbnail, Path(added_paths[0]), self._cover_path(project_id),
+            if ws.photos and record.cover_thumb_count < MAX_COLLAGE_COVERS:
+                await self._ensure_collage_covers(
+                    record,
+                    [p.source_path for p in ws.photos.values()],
                 )
-                if ok:
-                    record.cover_image_path = added_paths[0]
-                    record.has_cover_thumb = True
             record.updated_at = now
             self._persist_record(record)
             return ProjectImportResult(
@@ -1023,13 +1140,11 @@ class ProjectStore:
             record.stats = _compute_stats(ws.photos)
             if record.status == "draft" and record.stats.total_images > 0:
                 record.status = "retouching"
-            if not record.has_cover_thumb:
-                ok = await asyncio.to_thread(
-                    _generate_cover_thumbnail, staged, self._cover_path(project_id),
+            if ws.photos and record.cover_thumb_count < MAX_COLLAGE_COVERS:
+                await self._ensure_collage_covers(
+                    record,
+                    [p.source_path for p in ws.photos.values()],
                 )
-                if ok:
-                    record.cover_image_path = staged_str
-                    record.has_cover_thumb = True
             record.updated_at = now
             self._persist_record(record)
             return MobileProjectIngestResult(

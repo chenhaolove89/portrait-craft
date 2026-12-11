@@ -26,6 +26,11 @@ const SAMPLE_PROJECTS: ProjectSummary[] = [
     default_presets: { portrait_preset_id: "builtin_portrait_editorial", portrait_strength: 1 },
     has_cover_thumb: true,
     cover_url: "/projects/0123456789abcdef/cover",
+    cover_urls: [
+      "/projects/0123456789abcdef/cover?slot=0",
+      "/projects/0123456789abcdef/cover?slot=1",
+      "/projects/0123456789abcdef/cover?slot=2",
+    ],
     stats: { total_images: 18, kept_images: 9, rejected_images: 2, edited_images: 6 },
     created_at: "2026-12-10T01:00:00Z",
     updated_at: "2026-12-10T01:20:00Z",
@@ -37,6 +42,8 @@ const SAMPLE_PROJECTS: ProjectSummary[] = [
     status: "delivered",
     origin: "desktop",
     input_dir: "D:/Photos/Studio09",
+    has_cover_thumb: true,
+    cover_url: "/projects/fedcba9876543210/cover",
     stats: { total_images: 42, kept_images: 20, rejected_images: 5, edited_images: 20 },
     created_at: "2026-12-09T09:00:00Z",
     updated_at: "2026-12-09T18:00:00Z",
@@ -45,7 +52,7 @@ const SAMPLE_PROJECTS: ProjectSummary[] = [
 ];
 
 describe("Desktop Project Hub & isolated project workspace workflow", () => {
-  it("renders Project Hub cards with cover, mobile-sync badge, stats, and continue button", () => {
+  it("renders Atelier Obsidian Project Hub with hero cards, quick features, 3-photo collage cover, and clean gallery cards", () => {
     const html = renderToStaticMarkup(
       <ProjectHubView
         projects={SAMPLE_PROJECTS}
@@ -63,17 +70,26 @@ describe("Desktop Project Hub & isolated project workspace workflow", () => {
         onChangeStatus={vi.fn(async () => {})}
         onDeleteProject={vi.fn(async () => {})}
         onOpenMobileP2p={vi.fn()}
+        onOpenAiToolbox={vi.fn()}
+        onOpenAiAssistant={vi.fn()}
       />,
     );
 
-    expect(html).toContain("PROJECT HUB");
+    expect(html).toContain("照片导入");
+    expect(html).toContain("联机拍摄");
+    expect(html).toContain("AI 工具箱");
+    expect(html).toContain("AI 修图助手");
+    expect(html).toContain("快捷功能");
+    expect(html).toContain("影棚高定");
+    expect(html).toContain("专业证件照");
     expect(html).toContain("继续：2026-12-10 公园日系外拍");
     expect(html).toContain("手机同步");
-    expect(html).toContain("18 张");
-    expect(html).toContain("保留 9");
-    expect(html).toContain("已修 6");
+    expect(html).toContain("已修 6 张，共 18 张");
+    expect(html).toContain("已修 20 张，共 42 张");
+    expect(html).toContain("is-collage-3");
+    expect(html).toContain("is-collage-1");
+    expect(html).toContain("slot=2");
     expect(html).toContain("2026-12-09 棚拍商业大片");
-    expect(html).toContain("1 快照");
   });
 
   it("renders CreateProjectDialog with optional source folder, V2 default presets, and export dir", () => {
