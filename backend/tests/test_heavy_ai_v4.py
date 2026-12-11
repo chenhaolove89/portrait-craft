@@ -225,7 +225,7 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
     assert t1_prof.active_profile.tier_code == "T1"
     assert t1_prof.active_profile.vram_budget_mb <= 3276
 
-    # T2 (8 GB): RTX 2080 8GB target budget <= 5.5 GB (5632 MB)
+    # T2 (8 GB): RTX 2080 8GB target budget <= 6144 MB
     t2_2080 = HardwareProfiler(
         ram_probe=lambda: (32768, 22000),
         ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
@@ -242,10 +242,10 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
     ).profile()
     assert t2_2080.recommended_tier == "pro"
     assert t2_2080.active_profile.tier_code == "T2"
-    assert t2_2080.active_profile.vram_budget_mb <= 5632
+    assert t2_2080.active_profile.vram_budget_mb <= 6144
     assert t2_2080.active_profile.keep_resident is False
 
-    # T3 (12 GB): Pro Max tier with up to 8.5 GB LRU budget
+    # T3 (12 GB): pro_max tier with budget up to 9728 MB
     t3_12g = HardwareProfiler(
         ram_probe=lambda: (32768, 22000),
         ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
@@ -261,9 +261,9 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
     ).profile()
     assert t3_12g.recommended_tier == "pro_max"
     assert t3_12g.active_profile.tier_code == "T3"
-    assert t3_12g.active_profile.vram_budget_mb == 8704
+    assert t3_12g.active_profile.vram_budget_mb == 9728
 
-    # T4 (24 GB): Ultra resident mode with 24gb_plus sub-class
+    # T4 (24 GB): Ultra resident mode with ultra_memory_class=24gb_plus
     t4_prof = HardwareProfiler(
         ram_probe=lambda: (65536, 48000),
         ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
@@ -279,6 +279,7 @@ def test_hardware_profiler_routes_all_tiers_accurately() -> None:
     ).profile()
     assert t4_prof.recommended_tier == "ultra"
     assert t4_prof.active_profile.tier_code == "T4"
+    assert t4_prof.ultra_memory_class == "24gb_plus"
     assert t4_prof.active_profile.ultra_memory_class == "24gb_plus"
     assert t4_prof.active_profile.keep_resident is True
 
@@ -333,7 +334,7 @@ def test_model_pool_lru_180s_idle_and_oom_downgrade_chain(tmp_path: Path) -> Non
     )
 
     m_matte = catalog.get("birefnet-portrait-fp16")
-    m_depth = catalog.get("depth-anything-v2-base-fp16")
+    m_depth = catalog.get("depth-anything-v3-mono-large-q4f16")
     m_inpaint = catalog.get("lama-inpaint-large")
     assert m_matte and m_depth and m_inpaint
 
@@ -588,8 +589,47 @@ async def test_manifest_download_security_ssrf_block_and_sha256_verification(tmp
 # ---------------------------------------------------------------------------
 
 
-def _build_manager_with_fake_onnx(tmp_path: Path, install_ids: list[str]) -> tuple[ModelManager, ModelPool]:
+def _legacy_face_parsing_overlay() -> ModelCatalog:
+    payload, digest = _fake_model_bytes("segformer-b5-face-parsing-fp16")
+    return ModelCatalog(
+        version=2,
+        models=[
+            ModelSpec(
+                id="segformer-b5-face-parsing-fp16",
+                name="SegFormer-B5 FaceParsing (Overlay Test)",
+                slot="face_parsing",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=2.0,
+                est_vram_mb=900,
+                size_mb=0.1,
+                size_bytes=len(payload),
+                license="Non-Commercial Research-Only",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256=digest,
+                url="https://huggingface.co/example/segformer/resolve/main/segformer_b5_face.onnx",
+                filename="segformer_b5_face.onnx",
+                input_size=512,
+                precision="fp16",
+                preprocess={"label_scheme": "celeba_segformer"},
+            )
+        ],
+    )
+
+
+def _build_manager_with_fake_onnx(
+    tmp_path: Path,
+    install_ids: list[str],
+    *,
+    extra_catalog: ModelCatalog | None = None,
+) -> tuple[ModelManager, ModelPool]:
     catalog, blobs = _test_catalog_with_fake_hashes()
+    if extra_catalog is not None:
+        catalog = catalog.merged(extra_catalog)
+        for spec in extra_catalog.models:
+            data, _ = _fake_model_bytes(spec.id)
+            blobs[spec.id] = data
     pool = ModelPool(
         vram_budget_mb=5632,
         max_loaded_models=4,
@@ -682,9 +722,10 @@ def test_four_heavy_ai_slots_inference_and_fallback(tmp_path: Path) -> None:
         [
             "birefnet-portrait-fp16",
             "segformer-b5-face-parsing-fp16",
-            "depth-anything-v2-base-fp16",
+            "depth-anything-v2-small-fp16",
             "lama-inpaint-large",
         ],
+        extra_catalog=_legacy_face_parsing_overlay(),
     )
     suite = HeavyAIVisionSuite(mgr)
     img = np.full((128, 128, 3), 90, dtype=np.uint8)
@@ -733,7 +774,7 @@ def test_four_heavy_ai_slots_inference_and_fallback(tmp_path: Path) -> None:
     depth_res = suite.predict_depth(img)
     assert depth_res is not None
     depth_map, depth_id = depth_res
-    assert depth_id == "depth-anything-v2-base-fp16"
+    assert depth_id == "depth-anything-v2-small-fp16"
     # High-frequency checkerboard background + crisp subject to measure blur attenuation
     yy, xx = np.indices((128, 128))
     pattern = (((xx // 2) + (yy // 2)) % 2) * 180 + 30

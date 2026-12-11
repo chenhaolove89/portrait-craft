@@ -1198,6 +1198,21 @@ export type HardwareTier =
 export type TierMode = "auto" | HardwareTier;
 export type TierCode = "T0" | "T1" | "T2" | "T3" | "T4" | "T5" | "T6";
 export type UltraMemoryClass = "16gb" | "24gb_plus";
+export type LicenseTier =
+  | "commercial_safe"
+  | "conditional_community"
+  | "personal_non_commercial";
+export type ModelRuntime = "onnx" | "sdcpp_gguf" | "cloud_slot" | "torch_local";
+export type ModelPrecision =
+  | "fp16"
+  | "fp32"
+  | "bf16"
+  | "int8"
+  | "fp8"
+  | "q8_0"
+  | "q6_k"
+  | "q4_k_m"
+  | "q4f16";
 export type CapabilitySlot =
   | "matte"
   | "face_parsing"
@@ -1209,7 +1224,16 @@ export type CapabilitySlot =
   | "inpaint"
   | "relight"
   | "restore"
-  | "face_restore";
+  | "face_restore"
+  | "face_embed"
+  | "body_pose"
+  | "interactive_seg"
+  | "generative_retouch"
+  | "generative_edit"
+  | "generative_relight"
+  | "neural_color_match"
+  | "culling_iq"
+  | "vlm_agent";
 
 export interface GPUDeviceInfo {
   name: string;
@@ -1251,6 +1275,7 @@ export interface HardwareSnapshot {
   recommended_tier: HardwareTier;
   effective_tier: HardwareTier;
   tier_override: TierMode;
+  ultra_memory_class?: UltraMemoryClass | null;
   active_profile: TierProfile;
   profiles: Record<HardwareTier, TierProfile>;
 }
@@ -1298,6 +1323,14 @@ export interface DownloadProgress {
   verified_sha256: string | null;
 }
 
+export interface AuxiliaryWeightFile {
+  filename: string;
+  url: string;
+  sha256: string;
+  size_bytes: number;
+  role: string;
+}
+
 export interface AIModelSpec {
   id: string;
   name: string;
@@ -1309,13 +1342,18 @@ export interface AIModelSpec {
   size_mb: number;
   size_bytes: number;
   license: string;
+  license_tier?: LicenseTier;
+  license_url?: string;
+  upstream_repo?: string;
+  attribution_notice?: string;
   commercial_ok: boolean;
   sha256: string;
   url: string;
   filename: string;
-  runtime: "onnx";
+  auxiliary_files?: AuxiliaryWeightFile[];
+  runtime: ModelRuntime;
   input_size: number;
-  precision: "fp16" | "fp32" | "int8";
+  precision: ModelPrecision;
   description: string;
   installed: boolean;
   disk_bytes: number;
@@ -1340,12 +1378,23 @@ export interface RuntimeAccelerationConfig {
   commercial_only?: boolean;
 }
 
+export interface ComplianceAudit {
+  commercial_only: boolean;
+  catalog_commercial_compliant: boolean;
+  active_policy_compliant: boolean;
+  catalog_model_count: number;
+  commercial_safe_count: number;
+  counts_by_license_tier: Record<LicenseTier, number>;
+  violations: string[];
+}
+
 export interface AccelerationStatus {
   hardware: HardwareSnapshot;
   runtime_config: RuntimeAccelerationConfig;
   models_dir: string;
   slots: Record<CapabilitySlot, SlotStatus>;
   pool: PoolStats;
+  compliance?: ComplianceAudit;
   map_cache: {
     entries: number;
     max_entries: number;
@@ -1372,8 +1421,6 @@ export interface PersonalBeautyGRPOComparison {
   baseline: string | null;
   evaluated: string | null;
 }
-
-export type LicenseTier = "commercial_safe" | "conditional_community" | "personal_non_commercial";
 
 export interface SdCppHardwarePlan {
   backend: "cuda0" | "vulkan" | "metal" | "cpu";

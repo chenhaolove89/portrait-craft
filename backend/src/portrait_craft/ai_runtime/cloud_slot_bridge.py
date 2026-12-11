@@ -75,7 +75,7 @@ class CloudSlotBridge:
         if caps is not None:
             return caps
         try:
-            return _run_async_sync(self.cloud.fetch_capabilities(force=True))
+            return _run_async_sync(self.cloud.fetch_slot_capabilities(force=True))
         except CloudProviderError as exc:
             _LOG.warning("Cloud capabilities probe failed; falling back to local GPU: %s", exc)
             self._last_failure_at = time.monotonic()

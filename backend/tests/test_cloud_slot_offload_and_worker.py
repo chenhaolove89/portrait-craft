@@ -84,7 +84,7 @@ async def test_cloud_slot_roundtrip_with_colab_g4_96gb_worker() -> None:
         )
 
         # 1. Capabilities discovery auto-classifies Colab G4 96GB as T6 cloud_flagship + resident
-        caps = await provider.fetch_capabilities(force=True)
+        caps = await provider.fetch_slot_capabilities(force=True)
         assert caps.cloud_tier == "cloud_flagship"
         assert caps.tier_code == "T6"
         assert caps.resident_mode is True
@@ -127,7 +127,7 @@ async def test_cloud_slot_roundtrip_with_colab_g4_96gb_worker() -> None:
             client=client,
         )
         with pytest.raises(CloudProviderError, match="401"):
-            await bad_provider.fetch_capabilities(force=True)
+            await bad_provider.fetch_slot_capabilities(force=True)
 
 
 def test_cloud_worker_vram_tiering_and_commercial_only_filter() -> None:
@@ -349,6 +349,12 @@ def test_cloud_slot_bridge_wires_heavy_ai_vision_suite_with_cache_and_fallback(
     manager = ModelManager(models_dir=tmp_path / "models")
     suite = HeavyAIVisionSuite(manager, cloud_bridge=bridge)
 
+    # Default commercial_only=True strictly selects commercial_safe MIT cloud model
+    default_matte = bridge.resolve_slot_model("matte", commercial_only=manager.config.commercial_only)
+    assert default_matte is not None and default_matte.model_id == "birefnet-hr-matting-cloud"
+
+    # Unlock Personal Max-Quality mode (commercial_only=False) to exercise flagship cloud models
+    manager.set_runtime_config(commercial_only=False)
     img = np.full((64, 64, 3), 120, dtype=np.uint8)
     matte_res = suite.predict_matte(img, source_sha256="photo-1")
     assert matte_res is not None

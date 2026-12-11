@@ -693,7 +693,7 @@ def register_personal_model_routes(
                 capabilities=cloud.cached_capabilities,
             )
         try:
-            caps = await cloud.fetch_capabilities(force=True)
+            caps = await cloud.fetch_slot_capabilities(force=True)
             return PersonalCloudStatus(
                 configured=True,
                 base_url=cloud.base_url,
@@ -742,7 +742,7 @@ def register_personal_model_routes(
             private=True,
         )
         try:
-            caps = await cloud.fetch_capabilities(force=True)
+            caps = await cloud.fetch_slot_capabilities(force=True)
             return PersonalCloudStatus(
                 configured=True,
                 base_url=cloud.base_url,
@@ -978,7 +978,7 @@ def register_personal_model_routes(
                 caps = cloud.cached_capabilities
                 if caps is None:
                     try:
-                        caps = await cloud.fetch_capabilities(force=True)
+                        caps = await cloud.fetch_slot_capabilities(force=True)
                     except CloudProviderError:
                         caps = None
                 if caps is not None:
@@ -1227,7 +1227,7 @@ def register_personal_model_routes(
             caps = cloud.cached_capabilities
             if probe_cloud or caps is None:
                 try:
-                    caps = await cloud.fetch_capabilities(force=True)
+                    caps = await cloud.fetch_slot_capabilities(force=True)
                 except CloudProviderError as exc:
                     cloud_status = "unreachable"
                     cloud_error = str(exc)

@@ -23,7 +23,9 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft.ai_runtime.hardware import (
+    ALL_CAPABILITY_SLOTS,
     TIER_CODE_MAP,
+    CapabilitySlot,
     HardwareTier,
     recommend_cloud_tier,
 )
@@ -527,13 +529,15 @@ class CloudComputeProvider(ComputeProvider):
         )
         return _decode_image_b64(data["image_b64"])
 
-    async def fetch_capabilities(self, *, force: bool = False) -> CloudCapabilities:
+    async def fetch_slot_capabilities(self, *, force: bool = False) -> CloudCapabilities:
         """Query `GET /v1/capabilities` to discover remote GPU VRAM, tier (T4-T6), and ready slots."""
         if not force and self._cached_capabilities is not None:
             return self._cached_capabilities
         raw = await self._request("GET", "/v1/capabilities")
         vram_mb = int(raw.get("vram_total_mb", 0))
-        inferred_tier = recommend_cloud_tier(vram_mb) if vram_mb > 0 else raw.get("cloud_tier", "ultra")
+        inferred_tier = (
+            recommend_cloud_tier(vram_mb)[0] if vram_mb > 0 else raw.get("cloud_tier", "ultra")
+        )
         tier = raw.get("cloud_tier") or inferred_tier
         tier_code = raw.get("tier_code") or TIER_CODE_MAP.get(tier, "T4")
         caps = CloudCapabilities.model_validate({
@@ -654,3 +658,142 @@ class CloudComputeProvider(ComputeProvider):
 
         async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
             return await _send_with(client)
+
+    async def fetch_capabilities(
+        self,
+        *,
+        base_url: str | None = None,
+        token: str | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        """Query shared `/v1/capabilities` contract (falls back to `/v1/health` on v1 workers)."""
+        target_url = validate_cloud_endpoint_url(base_url) if base_url is not None else self.base_url
+        if not target_url:
+            return {
+                "ok": False,
+                "configured": False,
+                "capabilities": None,
+                "error": "Cloud GPU endpoint is not configured.",
+            }
+        tok = token.strip() if token is not None and token.strip() else self._token
+        started = time.perf_counter()
+
+        async def _probe(client: httpx.AsyncClient) -> httpx.Response:
+            resp = await client.get(f"{target_url}/v1/capabilities", headers=self._headers(tok))
+            if resp.status_code == 404:
+                resp = await client.get(f"{target_url}/v1/health", headers=self._headers(tok))
+            return resp
+
+        try:
+            if self._injected_client is not None:
+                resp = await _probe(self._injected_client)
+            else:
+                async with httpx.AsyncClient(timeout=max(3.0, min(60.0, timeout_seconds))) as client:
+                    resp = await _probe(client)
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            resp.raise_for_status()
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                raise CloudProviderError("Cloud capabilities returned non-object JSON")
+            gpu_raw = payload.get("gpu")
+            if isinstance(gpu_raw, dict):
+                vram_total_mb = int(gpu_raw.get("vram_total_mb", 0))
+            else:
+                vram_total_mb = int(payload.get("vram_total_mb", 0))
+                payload["gpu"] = {
+                    "name": str(gpu_raw or "Cloud GPU"),
+                    "backend": str(payload.get("backend", "cuda")),
+                    "vram_total_mb": vram_total_mb,
+                }
+            if vram_total_mb > 0:
+                inferred_tier, inferred_ultra = recommend_cloud_tier(vram_total_mb)
+            else:
+                inferred_tier = payload.get("effective_tier") or "lite"
+                inferred_ultra = None
+            payload.setdefault("remote_tier", inferred_tier)
+            payload.setdefault("ultra_memory_class", inferred_ultra)
+            payload.setdefault("commercial_only", True)
+            return {
+                "ok": True,
+                "configured": True,
+                "latency_ms": latency_ms,
+                "capabilities": payload,
+                "error": None,
+            }
+        except (httpx.HTTPError, ValueError, CloudProviderError) as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            return {
+                "ok": False,
+                "configured": True,
+                "latency_ms": latency_ms,
+                "capabilities": None,
+                "error": str(exc),
+            }
+
+    async def run_slot(
+        self,
+        slot: CapabilitySlot,
+        image: Image.Image | np.ndarray,
+        *,
+        params: dict[str, Any] | None = None,
+        mask: Image.Image | np.ndarray | None = None,
+        model_id: str | None = None,
+        require_commercial: bool = True,
+    ) -> dict[str, Any]:
+        """Execute one capability slot via shared `POST /v1/slots/{slot}` contract."""
+        if slot not in ALL_CAPABILITY_SLOTS:
+            raise CloudProviderError(f"Unsupported capability slot: {slot!r}")
+        pil_img = image if isinstance(image, Image.Image) else Image.fromarray(np.asarray(image, dtype=np.uint8), mode="RGB")
+        body: dict[str, Any] = {
+            "image_b64": _encode_image_b64(pil_img),
+            "params": dict(params or {}),
+        }
+        if model_id:
+            body["model_id"] = model_id
+        if mask is not None:
+            pil_mask = (
+                mask.convert("L")
+                if isinstance(mask, Image.Image)
+                else Image.fromarray(np.asarray(mask, dtype=np.uint8), mode="L")
+            )
+            buf = io.BytesIO()
+            pil_mask.save(buf, format="PNG")
+            body["mask_b64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        data = await self._request("POST", f"/v1/slots/{slot}", body)
+        if require_commercial and (
+            not bool(data.get("commercial_ok", False))
+            or data.get("license_tier") != "commercial_safe"
+        ):
+            raise CloudProviderError(
+                f"Commercial compliance guardrail rejected remote output from model "
+                f"{data.get('model_id')!r} (license={data.get('license')!r}, "
+                f"license_tier={data.get('license_tier')!r})."
+            )
+        return data
+
+
+def decode_slot_mask_b64(payload: str) -> np.ndarray:
+    """Decode a base64 grayscale PNG mask into float32 [0, 1]."""
+    raw = base64.b64decode(payload)
+    with Image.open(io.BytesIO(raw)) as img:
+        return np.asarray(img.convert("L"), dtype=np.float32) / 255.0
+
+
+def decode_slot_depth_u16_b64(payload: str) -> np.ndarray:
+    """Decode a 16-bit base64 depth PNG into float32 [0, 1]."""
+    raw = base64.b64decode(payload)
+    with Image.open(io.BytesIO(raw)) as img:
+        arr = np.asarray(img, dtype=np.float32)
+        if arr.max() > 255.0:
+            return np.clip(arr / 65535.0, 0.0, 1.0).astype(np.float32)
+        return np.clip(arr / 255.0, 0.0, 1.0).astype(np.float32)
+
+
+def decode_slot_normals_b64(payload: str) -> np.ndarray:
+    """Decode a unit-normal RGB PNG into float32 [-1, 1] unit vectors."""
+    raw = base64.b64decode(payload)
+    with Image.open(io.BytesIO(raw)) as img:
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0 * 2.0 - 1.0
+        norm = np.sqrt(np.sum(arr * arr, axis=2, keepdims=True))
+        return np.ascontiguousarray(arr / np.maximum(norm, 1e-5), dtype=np.float32)

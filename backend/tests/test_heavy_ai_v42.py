@@ -68,7 +68,15 @@ class _FakeV42Session:
         self.tile_shapes: list[tuple[int, int]] = []
         name = str(model_path).lower()
 
-        if "moge" in name or "sapiens" in name or "normal" in name:
+        if "metric3d" in name:
+            self.kind = "metric3d"
+            self._inputs = [_FakeIO("pixel_values", [1, 3, "h", "w"], "tensor(float)")]
+            self._outputs = [
+                _FakeIO("predicted_depth", [1, "h", "w"], "tensor(float)"),
+                _FakeIO("predicted_normal", [1, 3, "h", "w"], "tensor(float)"),
+                _FakeIO("normal_confidence", [1, "h", "w"], "tensor(float)"),
+            ]
+        elif "moge" in name or "sapiens" in name or "normal" in name:
             self.kind = "relight"
             self._inputs = [
                 _FakeIO("image", ["batch", 3, "h", "w"], "tensor(float)"),
@@ -101,6 +109,19 @@ class _FakeV42Session:
 
     def run(self, _output_names: None, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
         self.last_feeds = feeds
+        if self.kind == "metric3d":
+            img = feeds[self._inputs[0].name]
+            _, _, h, w = img.shape
+            xs = np.linspace(-0.7, 0.7, w, dtype=np.float32)[None, :]
+            ys = np.linspace(-0.5, 0.5, h, dtype=np.float32)[:, None]
+            nx = np.broadcast_to(xs, (h, w))
+            ny = np.broadcast_to(ys, (h, w))
+            nz = np.sqrt(np.maximum(0.2, 1.0 - 0.5 * (nx * nx + ny * ny)))
+            normal = np.stack([nx, ny, nz], axis=0)[None, ...].astype(np.float32)
+            depth = np.ones((1, h, w), dtype=np.float32)
+            conf = np.ones((1, h, w), dtype=np.float32)
+            return [depth, normal, conf]
+
         if self.kind == "relight":
             img = feeds[self._inputs[0].name]
             _, _, h, w = img.shape
@@ -184,8 +205,44 @@ def _make_synthetic_portrait(h: int = 256, w: int = 256) -> tuple[np.ndarray, An
     return img_u8, face, matte
 
 
-def _install_fake_models(tmp_path: Path, model_ids: list[str]) -> tuple[ModelManager, ModelCatalog]:
+def _legacy_codeformer_overlay() -> ModelCatalog:
+    payload = b"FAKE-V42-codeformer-fp16"
+    return ModelCatalog(
+        version=2,
+        models=[
+            ModelSpec(
+                id="codeformer-fp16",
+                name="CodeFormer (Personal Overlay Test)",
+                slot="face_restore",
+                tier="pro",
+                recommended_tiers=["pro", "ultra"],
+                min_vram_gb=4.0,
+                est_vram_mb=1500,
+                size_mb=0.1,
+                size_bytes=len(payload),
+                license="NTU S-Lab License 1.0 (Non-Commercial)",
+                license_tier="personal_non_commercial",
+                commercial_ok=False,
+                sha256=hashlib.sha256(payload).hexdigest(),
+                url="https://huggingface.co/example/codeformer/resolve/main/codeformer_fp16.onnx",
+                filename="codeformer_fp16.onnx",
+                input_size=512,
+                precision="fp16",
+                preprocess={"pipeline_style": "codeformer_512", "range": "neg1_1"},
+            )
+        ],
+    )
+
+
+def _install_fake_models(
+    tmp_path: Path,
+    model_ids: list[str],
+    *,
+    extra_catalog: ModelCatalog | None = None,
+) -> tuple[ModelManager, ModelCatalog]:
     base = load_builtin_manifest()
+    if extra_catalog is not None:
+        base = base.merged(extra_catalog)
     specs: list[ModelSpec] = []
     for spec in base.models:
         payload = f"FAKE-V42-{spec.id}".encode()
@@ -235,20 +292,30 @@ def _install_fake_models(tmp_path: Path, model_ids: list[str]) -> tuple[ModelMan
 
 
 # ---------------------------------------------------------------------------
-# 1. Manifest, Security & 7-Slot Routing Tests
+# 1. Manifest, Security & Commercial Slot Routing Tests
 # ---------------------------------------------------------------------------
 
 
 def test_v42_manifest_registers_all_seven_slots_with_valid_licenses_and_hashes() -> None:
-    catalog = load_builtin_manifest()
+    catalog = load_builtin_manifest(require_commercial=True)
     slots_present = {m.slot for m in catalog.models}
-    assert set(ALL_CAPABILITY_SLOTS).issubset(slots_present)
-
-    cf = catalog.get("codeformer-fp16")
-    assert cf is not None
-    assert cf.slot == "face_restore"
-    assert cf.commercial_ok is False
-    assert "S-Lab" in cf.license
+    # Commercial manifest ships pure MIT/Apache-2.0/BSD-2-Clause weights across active commercial slots
+    assert {
+        "matte",
+        "depth",
+        "inpaint",
+        "relight",
+        "restore",
+        "face_detector",
+        "human_parsing",
+        "demographics",
+        "scene_parsing",
+        "interactive_seg",
+        "culling_iq",
+        "generative_edit",
+        "vlm_agent",
+    }.issubset(slots_present)
+    assert all(m.is_commercial_safe for m in catalog.models)
 
     scunet = catalog.get("scunet-psnr-denoise")
     assert scunet is not None and scunet.slot == "restore" and scunet.commercial_ok is True
@@ -256,8 +323,9 @@ def test_v42_manifest_registers_all_seven_slots_with_valid_licenses_and_hashes()
     nafnet = catalog.get("nafnet-sidd-width64")
     assert nafnet is not None and nafnet.slot == "restore" and nafnet.commercial_ok is True
 
-    moge = catalog.get("moge-2-vits-normal")
-    assert moge is not None and moge.slot == "relight" and moge.commercial_ok is True
+    metric3d = catalog.get("metric3d-v2-vits-normal-fp16")
+    assert metric3d is not None and metric3d.slot == "relight" and metric3d.commercial_ok is True
+    assert metric3d.license == "BSD-2-Clause"
 
     # Reject unregistered model ID & SSRF host attempts
     with pytest.raises(ValueError, match="allowlist"):
@@ -460,8 +528,8 @@ def test_low_frequency_relight_preserves_high_frequency_pores_and_respects_direc
     orig_rb = float(img_u8[matte > 0.7, 0].mean() - img_u8[matte > 0.7, 2].mean())
     assert sunset_rb > orig_rb + 6.0
 
-    # Neural normal prediction via mock MoGe-2 ONNX caches cleanly
-    mgr, _ = _install_fake_models(tmp_path, ["moge-2-vits-normal"])
+    # Neural normal prediction via mock Metric3D v2 ONNX (BSD-2-Clause commercial) caches cleanly
+    mgr, _ = _install_fake_models(tmp_path, ["metric3d-v2-vits-normal-fp16"])
     mgr.pool = ModelPool(
         vram_budget_mb=5632,
         max_loaded_models=2,
@@ -471,7 +539,7 @@ def test_low_frequency_relight_preserves_high_frequency_pores_and_respects_direc
     pred = suite.predict_surface_normals(img_u8)
     assert pred is not None
     normals, mid = pred
-    assert mid == "moge-2-vits-normal"
+    assert mid == "metric3d-v2-vits-normal-fp16"
     assert normals.shape == (256, 256, 3)
     assert float(np.median(normals[:, :, 2])) > 0.0
 
@@ -482,13 +550,17 @@ def test_low_frequency_relight_preserves_high_frequency_pores_and_respects_direc
 
 
 # ---------------------------------------------------------------------------
-# 4. CodeFormer High-Fidelity Face Rescue, ROI Parity & Graceful T0 Fallback
+# 4. CodeFormer High-Fidelity Face Rescue (Personal Overlay), ROI Parity & T0 Fallback
 # ---------------------------------------------------------------------------
 
 
 def test_codeformer_face_restore_respects_fidelity_w_and_roi_parity(tmp_path: Path) -> None:
     img_u8, face, matte = _make_synthetic_portrait(320, 320)
-    mgr, _ = _install_fake_models(tmp_path, ["codeformer-fp16"])
+    mgr, _ = _install_fake_models(
+        tmp_path,
+        ["codeformer-fp16"],
+        extra_catalog=_legacy_codeformer_overlay(),
+    )
     sessions: list[_FakeV42Session] = []
 
     def _cf_factory(p: Path, prov: list[str] | tuple[str, ...]) -> _FakeV42Session:
@@ -626,11 +698,13 @@ def test_api_models_and_acceleration_expose_all_seven_v42_slots(tmp_path: Path, 
             assert slot in slots, f"Missing slot {slot} in /api/models acceleration status"
         model_ids = {m["id"] for m in payload["models"]}
         assert {
-            "moge-2-vits-normal",
+            "metric3d-v2-vits-normal-fp16",
             "scunet-psnr-denoise",
             "nafnet-sidd-width64",
-            "codeformer-fp16",
+            "sam2-1-hiera-tiny",
+            "siglip2-base-vision-fp16",
         }.issubset(model_ids)
+        assert all(m["commercial_ok"] for m in payload["models"])
 
         # Security check: downloading an unregistered model id returns 422
         bad = client.post("/api/models/download", json={"model_id": "nonexistent_evil_model"})

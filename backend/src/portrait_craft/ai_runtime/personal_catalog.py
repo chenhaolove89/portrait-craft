@@ -82,18 +82,7 @@ ExtendedCapabilitySlot = Literal[
     "vlm_agent",
 ]
 
-EXTENDED_CAPABILITY_SLOTS: tuple[ExtendedCapabilitySlot, ...] = (
-    *ALL_CAPABILITY_SLOTS,
-    "face_embed",
-    "body_pose",
-    "interactive_seg",
-    "generative_retouch",
-    "generative_edit",
-    "generative_relight",
-    "neural_color_match",
-    "culling_iq",
-    "vlm_agent",
-)
+EXTENDED_CAPABILITY_SLOTS: tuple[ExtendedCapabilitySlot, ...] = ALL_CAPABILITY_SLOTS
 
 
 class SdCppWeightFile(BaseModel):

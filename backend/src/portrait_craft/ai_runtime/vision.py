@@ -130,6 +130,24 @@ class FaceParsingMaps:
     eyebrows: FloatMap | None = None
 
 
+@dataclass(slots=True)
+class InteractiveMaskResult:
+    """Interactive segmentation result from point/box prompts (SAM 2.1 Apache-2.0)."""
+
+    mask: FloatMap
+    binary_mask: Mask
+    iou_score: float
+    model_id: str
+
+
+@dataclass(slots=True)
+class CullingEmbeddingResult:
+    """L2-normalized visual semantic embedding for smart culling / clustering (SigLIP 2 Apache-2.0)."""
+
+    embedding: NDArray[np.float32]
+    model_id: str
+
+
 def _input_numpy_dtype(input_meta: Any) -> np.dtype[Any]:
     type_str = str(getattr(input_meta, "type", "tensor(float)")).lower()
     if "float16" in type_str:
@@ -404,10 +422,11 @@ def _build_face_parsing_maps(
 
 
 def _normalize_depth(raw_depth: NDArray[np.float32], target_hw: tuple[int, int]) -> FloatMap:
-    """Normalize Depth Anything V2 relative inverse depth to [0, 1] (1=near, 0=far)."""
+    """Normalize relative inverse depth / disparity to [0, 1] (1=near, 0=far)."""
     arr = np.asarray(raw_depth, dtype=np.float32).squeeze()
     if arr.ndim == 3:
         arr = arr[0]
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
     p_low = float(np.percentile(arr, 1.0))
     p_high = float(np.percentile(arr, 99.0))
     span = max(1e-5, p_high - p_low)
@@ -415,6 +434,15 @@ def _normalize_depth(raw_depth: NDArray[np.float32], target_hw: tuple[int, int])
     th, tw = target_hw
     resized = cv2.resize(norm, (tw, th), interpolation=cv2.INTER_CUBIC)
     return np.ascontiguousarray(np.clip(resized, 0.0, 1.0), dtype=np.float32)
+
+
+def _snap_supported_size(target: int, supported_sizes: Sequence[int]) -> int:
+    """Pick the largest valid discrete input size <= target (or smallest supported size)."""
+    ordered = sorted(int(s) for s in supported_sizes if int(s) >= 64)
+    if not ordered:
+        return max(252, (target // 14) * 14)
+    fitting = [s for s in ordered if s <= target]
+    return fitting[-1] if fitting else ordered[0]
 
 
 def _edge_refine_matte(image: RGBImage, matte: FloatMap) -> FloatMap:
@@ -571,19 +599,52 @@ class HeavyAIVisionSuite:
         def _run_depth(loaded: LoadedSession, tile_size: int) -> FloatMap:
             spec = self.manager.catalog.get(loaded.model_id)
             assert spec is not None
+            style = str(spec.preprocess.get("pipeline_style", "da2_disparity"))
             input_meta = loaded.session.get_inputs()[0]
             dtype = _input_numpy_dtype(input_meta)
             shape = getattr(input_meta, "shape", None)
-            if isinstance(shape, (list, tuple)) and len(shape) >= 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
-                th, tw = shape[2], shape[3]
+            if (
+                isinstance(shape, (list, tuple))
+                and len(shape) >= 4
+                and isinstance(shape[2], int)
+                and isinstance(shape[3], int)
+                and shape[2] >= 64
+                and shape[3] >= 64
+            ):
+                th, tw = int(shape[2]), int(shape[3])
+            elif style == "da3_mono_disparity":
+                supported = spec.preprocess.get("supported_sizes", (252, 364, 518, 728, 1036))
+                base = min(spec.input_size, max(252, tile_size))
+                snapped = _snap_supported_size(base, supported)
+                th = tw = snapped
+            elif "input_hw" in spec.preprocess:
+                raw_hw = spec.preprocess["input_hw"]
+                th, tw = int(raw_hw[0]), int(raw_hw[1])
             else:
                 base = min(spec.input_size, max(392, tile_size))
                 th = tw = max(280, (base // 14) * 14)
+
+            work_image = image
+            rotated_portrait = False
+            if bool(spec.preprocess.get("rotate_portrait", False)) and h > w and tw > th:
+                work_image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+                rotated_portrait = True
+
             mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
             std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
-            tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
+            tensor = _prepare_imagenet_nchw(work_image, (th, tw), dtype, mean=mean, std=std)
             outputs = loaded.session.run(None, {input_meta.name: tensor})
-            return _normalize_depth(outputs[0], (h, w))
+            raw = np.asarray(outputs[0], dtype=np.float32).squeeze()
+            if raw.ndim == 3:
+                raw = raw[0]
+            raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+            if rotated_portrait:
+                raw = cv2.rotate(raw, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            if style == "da3_relative_depth" or bool(spec.preprocess.get("invert_depth", False)):
+                pos = np.maximum(raw, 0.0)
+                eps = max(1e-4, float(np.percentile(pos, 1.0)) * 0.05 + 1e-3)
+                raw = (1.0 / (pos + eps)).astype(np.float32)
+            return _normalize_depth(raw, (h, w))
 
         res = self.manager.pool.run_with_oom_guard(
             candidates,
@@ -806,13 +867,21 @@ class HeavyAIVisionSuite:
                 th, tw = shape[2], shape[3]
             else:
                 base = min(spec.input_size, max(392, tile_size))
-                mult = 14 if style == "moge_normal" else 32
-                th = tw = max(256, (base // mult) * mult)
+                default_mult = 14 if style in ("moge_normal", "metric3d_normal") else 32
+                mult = int(spec.preprocess.get("align_multiple", default_mult))
+                th = tw = max(252 if mult == 14 else 256, (base // mult) * mult)
 
             if spec.preprocess.get("normalize") == "imagenet":
                 mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
                 std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
                 tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
+            elif spec.preprocess.get("range") == "raw_0_255" or style == "metric3d_normal":
+                # Metric3D v2 ONNX exports bake ImageNet mean/std normalization inside the graph
+                # and expect raw 0..255 float RGB NCHW inputs.
+                interp = cv2.INTER_AREA if (h > th or w > tw) else cv2.INTER_CUBIC
+                resized = cv2.resize(image, (tw, th), interpolation=interp)
+                arr = resized.astype(np.float32).transpose(2, 0, 1)[None, ...]
+                tensor = np.ascontiguousarray(arr.astype(dtype))
             else:
                 interp = cv2.INTER_AREA if (h > th or w > tw) else cv2.INTER_CUBIC
                 resized = cv2.resize(image, (tw, th), interpolation=interp)
@@ -833,9 +902,14 @@ class HeavyAIVisionSuite:
             chosen: NDArray[np.float32] | None = None
             for idx, out in enumerate(outputs):
                 name = str(getattr(out_metas[idx], "name", "")).lower() if idx < len(out_metas) else ""
-                if "normal" in name:
-                    chosen = np.asarray(out, dtype=np.float32)
-                    break
+                if "normal" in name and "conf" not in name:
+                    cand = np.asarray(out, dtype=np.float32)
+                    if cand.ndim >= 3 and (
+                        (cand.ndim == 4 and (cand.shape[1] == 3 or cand.shape[-1] == 3))
+                        or (cand.ndim == 3 and (cand.shape[0] == 3 or cand.shape[-1] == 3))
+                    ):
+                        chosen = cand
+                        break
             if chosen is None:
                 for out in outputs:
                     arr = np.asarray(out, dtype=np.float32)
@@ -854,7 +928,12 @@ class HeavyAIVisionSuite:
                 arr = arr.transpose(1, 2, 0)
             arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
             # Some normal models output [0, 1] encoded normals; remap if strictly non-negative
-            if float(arr.min()) >= -0.02 and float(arr.max()) <= 1.05 and float(arr[:, :, 0].mean()) > 0.25:
+            if (
+                style != "metric3d_normal"
+                and float(arr.min()) >= -0.02
+                and float(arr.max()) <= 1.05
+                and float(arr[:, :, 0].mean()) > 0.25
+            ):
                 arr = arr * 2.0 - 1.0
 
             # Normalize to unit length with +Z facing camera
@@ -1175,6 +1254,264 @@ class HeavyAIVisionSuite:
             image,
             source_sha256=source_sha256,
         )
+
+    def predict_interactive_mask(
+        self,
+        image: RGBImage,
+        *,
+        points: Sequence[tuple[float, float]] = (),
+        labels: Sequence[int] = (),
+        box: tuple[float, float, float, float] | None = None,
+        source_sha256: str | None = None,
+    ) -> InteractiveMaskResult | None:
+        """Predict an interactive segmentation mask from point and/or box prompts (SAM 2.1)."""
+        if image.size == 0 or (not points and box is None):
+            return None
+        raw_candidates = self.manager.resolve_slot_candidates("interactive_seg")
+        if not raw_candidates:
+            return None
+
+        # Only keep candidates whose companion mask_decoder ONNX is also installed on disk.
+        candidates = [
+            (spec, path)
+            for spec, path in raw_candidates
+            if self.manager.resolve_auxiliary_by_role(spec, "mask_decoder") is not None
+        ]
+        if not candidates:
+            return None
+
+        h, w = image.shape[:2]
+        sha = source_sha256 or compute_array_sha256(image)
+        snap = self.manager.snapshot
+
+        def _build_prompts(th: int, tw: int) -> tuple[NDArray[np.float32], NDArray[np.int64]]:
+            sx = float(tw) / max(1.0, float(w))
+            sy = float(th) / max(1.0, float(h))
+            coords_list: list[list[float]] = []
+            labels_list: list[int] = []
+            for idx, (px, py) in enumerate(points):
+                coords_list.append([float(px) * sx, float(py) * sy])
+                lbl = int(labels[idx]) if idx < len(labels) else 1
+                labels_list.append(lbl)
+            if box is not None:
+                x0, y0, x1, y1 = box
+                coords_list.append([float(x0) * sx, float(y0) * sy])
+                labels_list.append(2)
+                coords_list.append([float(x1) * sx, float(y1) * sy])
+                labels_list.append(3)
+            coords = np.asarray(coords_list, dtype=np.float32).reshape(1, len(coords_list), 2)
+            lbls = np.asarray(labels_list, dtype=np.int64).reshape(1, len(labels_list))
+            return coords, lbls
+
+        def _run_sam2(loaded: LoadedSession, _tile: int) -> InteractiveMaskResult:
+            spec = self.manager.catalog.get(loaded.model_id)
+            assert spec is not None
+            decoder_path = self.manager.resolve_auxiliary_by_role(spec, "mask_decoder")
+            if decoder_path is None:
+                raise FileNotFoundError(f"Missing mask_decoder auxiliary ONNX for {spec.id}")
+
+            enc_meta = loaded.session.get_inputs()[0]
+            enc_dtype = _input_numpy_dtype(enc_meta)
+            th, tw = _resolve_hw(enc_meta, spec.input_size, multiple_of=64)
+            embed_variant = f"embed_{th}x{tw}"
+            cached_embed = self.manager.map_cache.get(sha, "interactive_seg", spec.id, embed_variant)
+            if cached_embed is not None and {"image_embed", "high_res_0", "high_res_1"}.issubset(cached_embed):
+                image_embed = cached_embed["image_embed"].astype(np.float32)
+                high_res_0 = cached_embed["high_res_0"].astype(np.float32)
+                high_res_1 = cached_embed["high_res_1"].astype(np.float32)
+            else:
+                mean = spec.preprocess.get("mean", (0.485, 0.456, 0.406))
+                std = spec.preprocess.get("std", (0.229, 0.224, 0.225))
+                enc_tensor = _prepare_imagenet_nchw(image, (th, tw), enc_dtype, mean=mean, std=std)
+                enc_outputs = loaded.session.run(None, {enc_meta.name: enc_tensor})
+                enc_out_metas = loaded.session.get_outputs() if hasattr(loaded.session, "get_outputs") else []
+                named: dict[str, NDArray[np.float32]] = {}
+                for idx, out in enumerate(enc_outputs):
+                    oname = str(getattr(enc_out_metas[idx], "name", f"out_{idx}")).lower() if idx < len(enc_out_metas) else f"out_{idx}"
+                    named[oname] = np.asarray(out, dtype=np.float32)
+                image_embed = next(
+                    (v for k, v in named.items() if "embed" in k),
+                    np.asarray(enc_outputs[0], dtype=np.float32),
+                )
+                high_res_0 = next(
+                    (v for k, v in named.items() if "0" in k and ("high" in k or "feat" in k)),
+                    np.asarray(enc_outputs[1], dtype=np.float32) if len(enc_outputs) > 1 else image_embed,
+                )
+                high_res_1 = next(
+                    (v for k, v in named.items() if "1" in k and ("high" in k or "feat" in k)),
+                    np.asarray(enc_outputs[2], dtype=np.float32) if len(enc_outputs) > 2 else image_embed,
+                )
+                self.manager.map_cache.put(
+                    sha,
+                    "interactive_seg",
+                    spec.id,
+                    {
+                        "image_embed": image_embed.astype(np.float16),
+                        "high_res_0": high_res_0.astype(np.float16),
+                        "high_res_1": high_res_1.astype(np.float16),
+                    },
+                    embed_variant,
+                )
+
+            decoder_sess = self.manager.pool.acquire_auxiliary(
+                f"{spec.id}:mask_decoder",
+                decoder_path,
+                providers=(loaded.provider, "CPUExecutionProvider"),
+            )
+            coords_f32, labels_i64 = _build_prompts(th, tw)
+            dec_feeds: dict[str, Any] = {}
+            for dec_in in decoder_sess.get_inputs():
+                dname = str(dec_in.name).lower()
+                ddtype = _input_numpy_dtype(dec_in)
+                if "embed" in dname:
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(image_embed.astype(ddtype))
+                elif "0" in dname and ("high" in dname or "feat" in dname):
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_0.astype(ddtype))
+                elif "1" in dname and ("high" in dname or "feat" in dname):
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(high_res_1.astype(ddtype))
+                elif "coord" in dname:
+                    dec_feeds[dec_in.name] = np.ascontiguousarray(coords_f32.astype(ddtype))
+                elif "label" in dname:
+                    t_str = str(getattr(dec_in, "type", "tensor(int64)")).lower()
+                    if "int64" in t_str:
+                        dec_feeds[dec_in.name] = np.ascontiguousarray(labels_i64.astype(np.int64))
+                    elif "int32" in t_str:
+                        dec_feeds[dec_in.name] = np.ascontiguousarray(labels_i64.astype(np.int32))
+                    else:
+                        dec_feeds[dec_in.name] = np.ascontiguousarray(labels_i64.astype(np.float32))
+                elif "has_mask" in dname:
+                    dec_feeds[dec_in.name] = np.zeros((1,), dtype=ddtype)
+                elif "mask" in dname:
+                    dec_feeds[dec_in.name] = np.zeros((1, 1, 256, 256), dtype=ddtype)
+                elif "orig" in dname or "im_size" in dname:
+                    t_str = str(getattr(dec_in, "type", "tensor(int64)")).lower()
+                    dec_feeds[dec_in.name] = np.array([h, w], dtype=np.int64 if "int64" in t_str else np.float32)
+
+            dec_outputs = decoder_sess.run(None, dec_feeds)
+            dec_out_metas = decoder_sess.get_outputs() if hasattr(decoder_sess, "get_outputs") else []
+            masks_arr: NDArray[np.float32] | None = None
+            iou_arr: NDArray[np.float32] | None = None
+            for idx, out in enumerate(dec_outputs):
+                oname = str(getattr(dec_out_metas[idx], "name", "")).lower() if idx < len(dec_out_metas) else ""
+                arr = np.asarray(out, dtype=np.float32)
+                if "mask" in oname or (masks_arr is None and arr.ndim >= 3 and arr.shape[-1] >= 32):
+                    masks_arr = arr
+                elif "iou" in oname or "score" in oname or (iou_arr is None and arr.ndim <= 2):
+                    iou_arr = arr
+            if masks_arr is None:
+                masks_arr = np.asarray(dec_outputs[0], dtype=np.float32)
+
+            masks_3d = masks_arr.squeeze(0) if masks_arr.ndim == 4 else masks_arr
+            if masks_3d.ndim == 2:
+                masks_3d = masks_3d[None, ...]
+            num_masks = masks_3d.shape[0]
+            if iou_arr is not None and iou_arr.size >= num_masks:
+                iou_flat = iou_arr.reshape(-1)[:num_masks]
+                best_idx = int(np.argmax(iou_flat))
+                best_iou = float(np.clip(iou_flat[best_idx], 0.0, 1.0))
+            else:
+                best_idx = 0
+                best_iou = 0.85
+
+            raw_logits = np.nan_to_num(masks_3d[best_idx], nan=-10.0, posinf=10.0, neginf=-10.0)
+            probs = (1.0 / (1.0 + np.exp(-np.clip(raw_logits, -20.0, 20.0)))).astype(np.float32)
+            resized = cv2.resize(probs, (w, h), interpolation=cv2.INTER_LINEAR)
+            if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+                guide = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+                r = max(2, min(10, round(min(h, w) / 240)))
+                resized = np.clip(cv2.ximgproc.guidedFilter(guide, resized, r, 1e-3), 0.0, 1.0).astype(np.float32)
+            soft = np.ascontiguousarray(np.clip(resized, 0.0, 1.0), dtype=np.float32)
+            binary = np.ascontiguousarray((soft >= 0.5).astype(np.uint8) * 255, dtype=np.uint8)
+            return InteractiveMaskResult(
+                mask=soft,
+                binary_mask=binary,
+                iou_score=best_iou,
+                model_id=spec.id,
+            )
+
+        res = self.manager.pool.run_with_oom_guard(
+            candidates,
+            _run_sam2,
+            providers=self._providers(),
+            initial_tile_size=snap.active_profile.tile_size,
+        )
+        if res is None:
+            return None
+        return res.value
+
+    def predict_culling_embedding(
+        self,
+        image: RGBImage,
+        *,
+        source_sha256: str | None = None,
+    ) -> CullingEmbeddingResult | None:
+        """Compute an L2-normalized SigLIP 2 visual embedding for semantic culling & clustering."""
+        if image.size == 0:
+            return None
+        candidates = self.manager.resolve_slot_candidates("culling_iq")
+        if not candidates:
+            return None
+
+        sha = source_sha256 or compute_array_sha256(image)
+        primary_id = candidates[0][0].id
+        cached = self.manager.map_cache.get(sha, "culling_iq", primary_id, "v1")
+        if cached is not None and "embedding" in cached:
+            return CullingEmbeddingResult(
+                embedding=np.ascontiguousarray(cached["embedding"], dtype=np.float32).reshape(-1),
+                model_id=primary_id,
+            )
+
+        snap = self.manager.snapshot
+
+        def _run_siglip2(loaded: LoadedSession, _tile: int) -> NDArray[np.float32]:
+            spec = self.manager.catalog.get(loaded.model_id)
+            assert spec is not None
+            input_meta = loaded.session.get_inputs()[0]
+            dtype = _input_numpy_dtype(input_meta)
+            th, tw = _resolve_hw(input_meta, spec.input_size, multiple_of=16)
+            mean = spec.preprocess.get("mean", (0.5, 0.5, 0.5))
+            std = spec.preprocess.get("std", (0.5, 0.5, 0.5))
+            tensor = _prepare_imagenet_nchw(image, (th, tw), dtype, mean=mean, std=std)
+            outputs = loaded.session.run(None, {input_meta.name: tensor})
+            out_metas = loaded.session.get_outputs() if hasattr(loaded.session, "get_outputs") else []
+            chosen: NDArray[np.float32] | None = None
+            for idx, out in enumerate(outputs):
+                oname = str(getattr(out_metas[idx], "name", "")).lower() if idx < len(out_metas) else ""
+                if "pooler" in oname or "embed" in oname:
+                    chosen = np.asarray(out, dtype=np.float32)
+                    break
+            if chosen is None:
+                for out in outputs:
+                    arr = np.asarray(out, dtype=np.float32)
+                    if arr.ndim == 2:
+                        chosen = arr
+                        break
+            if chosen is None:
+                chosen = np.asarray(outputs[0], dtype=np.float32)
+
+            if chosen.ndim == 3:
+                vec = np.mean(chosen[0], axis=0).astype(np.float32)
+            elif chosen.ndim == 2:
+                vec = chosen[0].astype(np.float32)
+            else:
+                vec = chosen.reshape(-1).astype(np.float32)
+            vec = np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
+            norm = float(np.linalg.norm(vec))
+            if norm > 1e-6:
+                vec = vec / norm
+            return np.ascontiguousarray(vec, dtype=np.float32)
+
+        res = self.manager.pool.run_with_oom_guard(
+            candidates,
+            _run_siglip2,
+            providers=self._providers(),
+            initial_tile_size=snap.active_profile.tile_size,
+        )
+        if res is None:
+            return None
+        emb = res.value
+        self.manager.map_cache.put(sha, "culling_iq", res.model_id, {"embedding": emb}, "v1")
+        return CullingEmbeddingResult(embedding=emb, model_id=res.model_id)
 
     def precompute_image_assets(
         self,

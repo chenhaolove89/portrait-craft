@@ -135,11 +135,11 @@ def test_t0_to_t6_local_and_cloud_tier_routing() -> None:
     assert recommend_tier(apple_24g, 24576) == "pro_max"
 
     # Cloud GPU classification (Google AI Ultra Colab L4 / A100-40G / A100-80G / G4 96G / H100)
-    assert recommend_cloud_tier(24576) == "ultra"           # Colab L4 24GB
-    assert recommend_cloud_tier(40960) == "cloud_studio"    # Colab A100 40GB
-    assert recommend_cloud_tier(49152) == "cloud_studio"    # L40S / A6000 48GB
-    assert recommend_cloud_tier(81920) == "cloud_flagship"  # A100 / H100 80GB
-    assert recommend_cloud_tier(98304) == "cloud_flagship"  # Colab G4 RTX PRO 6000 96GB
+    assert recommend_cloud_tier(24576) == ("ultra", "24gb_plus")       # Colab L4 24GB
+    assert recommend_cloud_tier(40960) == ("cloud_studio", None)       # Colab A100 40GB
+    assert recommend_cloud_tier(49152) == ("cloud_studio", None)       # L40S / A6000 48GB
+    assert recommend_cloud_tier(81920) == ("cloud_flagship", None)     # A100 / H100 80GB
+    assert recommend_cloud_tier(98304) == ("cloud_flagship", None)     # Colab G4 RTX PRO 6000 96GB
 
 
 # ---------------------------------------------------------------------------

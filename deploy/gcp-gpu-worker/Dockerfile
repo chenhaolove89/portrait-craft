@@ -6,6 +6,7 @@ FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
+    PORTRAIT_CRAFT_COMMERCIAL_ONLY=1 \
     PORTRAIT_CRAFT_MODELS_DIR=/var/cache/portrait-craft/models
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
