@@ -40,8 +40,10 @@ from portrait_craft.ai_runtime.manager import (
     ModelSecurityError,
 )
 from portrait_craft.api.collaboration import register_collaboration_routes
+from portrait_craft.api.face_swap_routes import register_face_swap_routes
 from portrait_craft.api.personal_models import register_personal_model_routes
 from portrait_craft.api.remote_mobile import register_remote_mobile_routes
+from portrait_craft.api.telemetry_routes import register_telemetry_routes
 from portrait_craft.compute.cloud_provider import (
     CloudEndpointValidationError,
     CloudProviderKind,
@@ -492,6 +494,13 @@ def create_app(
     default_web_dist = Path(__file__).resolve().parents[4] / "apps" / "desktop" / "dist"
     frontend = Path(web_dist or os.getenv("PORTRAIT_CRAFT_WEB_DIST", default_web_dist)).resolve()
 
+    _READONLY_LOOPBACK_MEDIA_PATHS: frozenset[str] = frozenset({
+        "/files/preview",
+        "/api/culling/eye-crop",
+        "/culling/eye-crop",
+        "/api/presets/v2/migration/hald-clut",
+    })
+
     def _has_valid_admin_token(request: Request | WebSocket) -> bool:
         supplied = request.headers.get("X-Review-Admin-Token", "").strip()
         if not supplied:
@@ -499,6 +508,15 @@ def create_app(
             if auth_header.lower().startswith("bearer "):
                 supplied = auth_header[7:].strip()
         if not supplied and isinstance(request, WebSocket):
+            supplied = request.query_params.get("admin_token", "").strip()
+        if (
+            not supplied
+            and isinstance(request, Request)
+            and request.method == "GET"
+            and request.url.path in _READONLY_LOOPBACK_MEDIA_PATHS
+            and request.client is not None
+            and is_loopback_host(request.client.host)
+        ):
             supplied = request.query_params.get("admin_token", "").strip()
         return bool(admin_token and supplied and secrets.compare_digest(supplied, admin_token))
 
@@ -614,7 +632,13 @@ def create_app(
         capability_frame = request.method == "GET" and (
             path.startswith("/api/preview/frame/") or path.startswith("/preview/frame/")
         )
-        if path.startswith("/collaboration/") or path.startswith("/public/shares/") or capability_frame or (
+        loopback_health = (
+            request.method == "GET"
+            and path in {"/health", "/api/health"}
+            and request.client is not None
+            and is_loopback_host(request.client.host)
+        )
+        if path.startswith("/collaboration/") or path.startswith("/public/shares/") or capability_frame or loopback_health or (
             request.method == "GET" and (path.startswith("/share/") or public_asset)
         ):
             return await call_next(request)
@@ -2669,6 +2693,13 @@ def create_app(
         deps,
         authorize_admin=authorize_review_admin,
         admin_token=admin_token,
+    )
+    if deps.telemetry is not None:
+        register_telemetry_routes(api, deps.telemetry)
+    register_face_swap_routes(
+        api,
+        deps,
+        staging_dir=deps.projects.root.parent / "eye_swaps",
     )
 
     # Register this after the existing /assets/luts API so it cannot shadow it.

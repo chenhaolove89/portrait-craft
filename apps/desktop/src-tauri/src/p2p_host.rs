@@ -17,9 +17,25 @@ use std::fs;
 use std::net::{SocketAddr, TcpStream as StdTcpStream};
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
+
+static ACTIVE_BACKEND_PORT: AtomicU16 = AtomicU16::new(8765);
+static LOCAL_SESSION_TOKEN: OnceLock<StdMutex<Option<String>>> = OnceLock::new();
+
+pub fn set_managed_backend_binding(port: u16, session_token: Option<String>) {
+    ACTIVE_BACKEND_PORT.store(port, Ordering::SeqCst);
+    let slot = LOCAL_SESSION_TOKEN.get_or_init(|| StdMutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = session_token;
+    }
+}
+
+pub fn get_managed_session_token() -> Option<String> {
+    let slot = LOCAL_SESSION_TOKEN.get_or_init(|| StdMutex::new(None));
+    slot.lock().ok().and_then(|g| g.clone())
+}
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -285,7 +301,7 @@ pub fn resolve_local_backend_addr() -> SocketAddr {
             }
         }
     }
-    SocketAddr::from(([127, 0, 0, 1], 8765))
+    SocketAddr::from(([127, 0, 0, 1], ACTIVE_BACKEND_PORT.load(Ordering::SeqCst)))
 }
 
 pub fn load_or_create_config(path: &Path) -> Result<PersistedDesktopP2pConfig, String> {
@@ -725,6 +741,9 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
             // Strip any client-spoofed scope header before injecting our trusted marker.
             continue;
         }
+        if name_lower == "x-review-admin-token" && get_managed_session_token().is_some() {
+            continue;
+        }
         header_lines.push(line);
     }
 
@@ -748,6 +767,11 @@ fn sanitize_and_authorize_p2p_http_head(head_bytes: &[u8]) -> Result<Vec<u8>, &'
     }
     if !is_ws_upgrade {
         out.extend_from_slice(b"Connection: close\r\n");
+    }
+    if let Some(tok) = get_managed_session_token() {
+        out.extend_from_slice(b"X-Review-Admin-Token: ");
+        out.extend_from_slice(tok.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"X-Portrait-Craft-Client: mobile-p2p\r\n\r\n");
     Ok(out)

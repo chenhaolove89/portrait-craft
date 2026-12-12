@@ -31,7 +31,7 @@
   place-items: center;
   width: 100%;
   min-width: 0;
-  height: clamp(200px, 100vh - 228px, 960px);
+  height: clamp(200px, 100vh - 258px, 960px);
   background: #0e0f11;
   overflow: hidden;
   border-radius: 6px;
@@ -55,3 +55,24 @@
   padding: 10px 14px;
   border-radius: 8px;
 }
+
+.ai-quick-panel { display: grid; gap: 4px; margin-bottom: 12px; }
+.ai-quick-panel .ai-quick-row + .ai-quick-row { border-top: 1px solid #ffffff12; padding-top: 4px; }
+.ai-quick-panel [role="alert"] { color: #ffbd99; font-size: 12px; }
+.ai-quick-row [role="status"] { font-size: 11px; color: #d8bc93; margin-left: auto; }
+.cleanup-people { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cleanup-people path {
+  fill: #60d7fa38;
+  stroke: #90e5ff;
+  stroke-width: 1.5;
+  cursor: pointer;
+}
+.cleanup-people path:is(:hover, :focus-visible) { fill: #ff9d537a; stroke: #ffdbad; stroke-width: 2; }
+.cleanup-tools, .cleanup-tools label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cleanup-tools label { margin-left: 6px; font-size: 12px; color: #dedbd8; }
+.cleanup-tools input[type="range"] { width: clamp(85px, 10vw, 150px); accent-color: #e4c59c; }
+.cleanup-tools output { width: 38px; font-variant-numeric: tabular-nums; }
+.cleanup-hint { font-size: 12px; color: #c8c9ca; }
+.cleanup-hint:empty { display: none; }
+.cleanup-dialog footer { padding-top: 10px; border-top: 1px solid #ffffff14; }
+.cleanup-dialog .cleanup-over { color: #ffb88d; }

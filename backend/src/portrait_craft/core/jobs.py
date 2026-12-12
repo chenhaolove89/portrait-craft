@@ -114,9 +114,11 @@ class JobManager:
         *,
         state_db_path: Path | None = None,
         max_concurrency: int | None = None,
+        telemetry: object | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.path_guard = path_guard
+        self.telemetry = telemetry
         self._workers = asyncio.Semaphore(_resolve_batch_concurrency(max_concurrency))
         self._heavy_frame_workers = asyncio.Semaphore(_resolve_heavy_high_mp_concurrency())
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
@@ -1064,6 +1066,7 @@ class JobManager:
                     result.planned_output_stem = resolved_stem
                     job.results[index] = result
                     job.succeeded_images += 1
+                    self._schedule_telemetry_capture(item.source_path, result, effective_preset)
                 except Exception as exc:
                     message = str(exc)
                     job.results[index] = ImageTaskResult(
@@ -1165,6 +1168,44 @@ class JobManager:
                 logger.info("Serial stage-first batch prewarm completed for job %s: %s", job_id, summary)
         except Exception as exc:
             logger.warning("Serial stage-first batch prewarm skipped for job %s: %s", job_id, exc)
+
+    def _schedule_telemetry_capture(
+        self,
+        source_path: Path,
+        result: ImageTaskResult,
+        preset: PresetConfig,
+    ) -> None:
+        """Asynchronously record opt-in sanitized telemetry/flywheel sample without slowing exports."""
+        tel = self.telemetry
+        if tel is None:
+            return
+        cfg = getattr(tel, "config", None)
+        if cfg is None or getattr(cfg, "mode", "off") == "off":
+            return
+
+        async def _capture() -> None:
+            with contextlib.suppress(Exception):
+                out_p = Path(result.output_export_path) if result.output_export_path else None
+                face_regs = (
+                    list(result.face_summary.subject_regions)
+                    if result.face_summary is not None
+                    else None
+                )
+                await asyncio.to_thread(
+                    tel.enqueue_export_sample,  # type: ignore[attr-defined]
+                    source_path=source_path,
+                    output_export_path=out_p,
+                    preset=preset,
+                    face_regions=face_regs,
+                    duration_ms=result.duration_ms,
+                )
+                if getattr(cfg, "auto_upload", False) and getattr(cfg, "endpoint_url", ""):
+                    await tel.flush_queue(max_bundles=3)  # type: ignore[attr-defined]
+
+        task = asyncio.create_task(_capture())
+        self._bg_telemetry_tasks = getattr(self, "_bg_telemetry_tasks", set())
+        self._bg_telemetry_tasks.add(task)
+        task.add_done_callback(self._bg_telemetry_tasks.discard)
 
     async def _execute_job(
         self,
@@ -1281,6 +1322,7 @@ class JobManager:
                     result.planned_output_stem = resolved_stem
                     job.results[idx] = result
                     job.succeeded_images += 1
+                    self._schedule_telemetry_capture(img_path, result, effective_preset)
                 except Exception as exc:
                     # Per-image fault isolation: keep processing remaining images.
                     job.results[idx] = ImageTaskResult(

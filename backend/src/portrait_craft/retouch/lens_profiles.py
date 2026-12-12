@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal
 
@@ -83,6 +84,43 @@ _PORTRAIT_LENS_CATALOG: tuple[_LensProfileEntry, ...] = (
     # Tamron
     _LensProfileEntry("Tamron 28-75mm F2.8 Di III", ("28-75", "2.8"), 7.0, 22.0, 18.0, 8.0, 2.8),
     _LensProfileEntry("Tamron 35-150mm F2-2.8 Di III", ("35-150", "2-2.8"), 3.0, 22.0, 18.0, 8.0, 2.0),
+    _LensProfileEntry("Tamron 70-180mm F2.8 Di III", ("70-180", "2.8"), -4.0, 18.0, 14.0, 6.0, 2.8),
+    # Expanded Sony G / GM II
+    _LensProfileEntry("Sony FE 16-35mm F2.8 GM II", ("16-35", "2.8", "gm"), 14.0, 24.0, 16.0, 8.0, 2.8),
+    _LensProfileEntry("Sony FE 20-70mm F4 G", ("20-70", "f4"), 11.0, 22.0, 16.0, 8.0, 4.0),
+    _LensProfileEntry("Sony FE 24-50mm F2.8 G", ("24-50", "2.8"), 8.0, 22.0, 16.0, 8.0, 2.8),
+    _LensProfileEntry("Sony FE 70-200mm F2.8 GM OSS II", ("70-200", "2.8", "gm oss ii"), -4.0, 14.0, 10.0, 5.0, 2.8),
+    _LensProfileEntry("Sony FE 100mm F2.8 STF GM", ("100mm", "2.8", "stf"), -2.0, 14.0, 10.0, 5.0, 2.8),
+    # Expanded Canon RF L / VCM & EF L
+    _LensProfileEntry("Canon RF 35mm F1.4L VCM", ("rf", "35mm", "1.4"), 8.0, 26.0, 16.0, 8.0, 1.4),
+    _LensProfileEntry("Canon RF 50mm F1.4L VCM", ("rf", "50mm", "1.4"), 2.0, 25.0, 16.0, 8.0, 1.4),
+    _LensProfileEntry("Canon RF 135mm F1.8L IS USM", ("rf", "135mm", "1.8"), -3.0, 20.0, 12.0, 6.0, 1.8),
+    _LensProfileEntry("Canon RF 24-105mm F2.8L IS USM Z", ("24-105", "2.8"), 6.0, 22.0, 16.0, 7.0, 2.8),
+    _LensProfileEntry("Canon EF 35mm F1.4L II", ("ef", "35mm", "1.4"), 5.0, 26.0, 18.0, 8.0, 1.4),
+    _LensProfileEntry("Canon EF 50mm F1.2L USM", ("ef", "50mm", "1.2"), 2.0, 30.0, 28.0, 14.0, 1.2),
+    _LensProfileEntry("Canon EF 135mm F2L USM", ("ef", "135mm", "f2"), -2.0, 20.0, 20.0, 10.0, 2.0),
+    # Expanded Nikon Z Plena & S-Line
+    _LensProfileEntry("NIKKOR Z 35mm F1.2 S", ("z", "35mm", "1.2"), 4.0, 26.0, 14.0, 6.0, 1.2),
+    _LensProfileEntry("NIKKOR Z 135mm F1.8 S Plena", ("135mm", "1.8", "plena"), -2.0, 12.0, 8.0, 4.0, 1.8),
+    _LensProfileEntry("NIKKOR Z 135mm F1.8 S", ("z", "135mm", "1.8"), -2.0, 14.0, 10.0, 5.0, 1.8),
+    _LensProfileEntry("NIKKOR Z 70-200mm F2.8 VR S", ("z", "70-200", "2.8"), -4.0, 16.0, 10.0, 5.0, 2.8),
+    # Expanded Fujifilm GF Medium Format & XF
+    _LensProfileEntry("Fujifilm GF 55mm F1.7 R WR", ("gf", "55mm", "1.7"), 2.0, 22.0, 14.0, 6.0, 1.7),
+    _LensProfileEntry("Fujifilm GF 80mm F1.7 R WR", ("gf", "80mm", "1.7"), -3.0, 24.0, 16.0, 8.0, 1.7),
+    _LensProfileEntry("Fujifilm GF 110mm F2 R LM WR", ("gf", "110mm", "f2"), -3.0, 18.0, 12.0, 6.0, 2.0),
+    _LensProfileEntry("Fujifilm XF 50mm F1.0 R WR", ("xf", "50mm", "1.0"), -2.0, 28.0, 26.0, 12.0, 1.0),
+    _LensProfileEntry("Fujifilm XF 16-55mm F2.8", ("xf", "16-55", "2.8"), 5.0, 20.0, 16.0, 8.0, 2.8),
+    # Hasselblad XCD / Leica / Sigma / Viltrox Pro
+    _LensProfileEntry("Hasselblad XCD 55V F2.5", ("xcd", "55"), 2.0, 20.0, 12.0, 6.0, 2.5),
+    _LensProfileEntry("Hasselblad XCD 90V F2.5", ("xcd", "90"), -3.0, 20.0, 12.0, 6.0, 2.5),
+    _LensProfileEntry("Hasselblad XCD 38V F2.5", ("xcd", "38"), 5.0, 22.0, 14.0, 6.0, 2.5),
+    _LensProfileEntry("Leica Summilux 28mm F1.7 ASPH", ("summilux", "28"), 6.0, 24.0, 16.0, 8.0, 1.7),
+    _LensProfileEntry("Leica APO-Summicron-SL 50mm F2", ("summicron", "50"), 1.0, 18.0, 10.0, 5.0, 2.0),
+    _LensProfileEntry("Sigma 50mm F1.2 DG DN Art", ("50mm", "1.2", "art"), 2.0, 26.0, 18.0, 8.0, 1.2),
+    _LensProfileEntry("Sigma 28-45mm F1.8 DG DN Art", ("28-45", "1.8"), 5.0, 24.0, 16.0, 8.0, 1.8),
+    _LensProfileEntry("Viltrox AF 75mm F1.2 Pro", ("viltrox", "75mm", "1.2"), -4.0, 24.0, 20.0, 10.0, 1.2),
+    _LensProfileEntry("Viltrox AF 27mm F1.2 Pro", ("viltrox", "27mm", "1.2"), 5.0, 24.0, 18.0, 8.0, 1.2),
+    _LensProfileEntry("Viltrox AF 135mm F1.8 LAB", ("viltrox", "135mm", "1.8"), -3.0, 18.0, 14.0, 6.0, 1.8),
 )
 
 
@@ -116,12 +154,19 @@ def _zoom_adjusted_distortion(entry: _LensProfileEntry, focal_mm: float | None) 
     return min(entry.distortion, -5.0)
 
 
+def _token_matches_lens(tok: str, lens_norm: str) -> bool:
+    # Prevent "35mm" from matching "135mm" or "50mm" from matching "150mm"
+    if tok and tok[0].isdigit():
+        return bool(re.search(rf"(?<!\d){re.escape(tok)}", lens_norm))
+    return tok in lens_norm
+
+
 def resolve_auto_lens_profile(exif: PhotoExifSummary) -> LensProfileMatch:
     """Resolve an exact portrait lens profile or physical focal/aperture optical fallback from EXIF."""
     lens_norm = (exif.lens_model or "").lower().replace("f/", "f")
     if lens_norm:
         for entry in _PORTRAIT_LENS_CATALOG:
-            if all(tok in lens_norm for tok in entry.tokens):
+            if all(_token_matches_lens(tok, lens_norm) for tok in entry.tokens):
                 scale = _aperture_falloff_scale(exif.aperture_f, entry.base_aperture)
                 dist = _zoom_adjusted_distortion(entry, exif.focal_length_mm)
                 return LensProfileMatch(

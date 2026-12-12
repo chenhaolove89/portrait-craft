@@ -163,6 +163,7 @@ export interface ProjectHubViewProps {
   onDeleteProject: (project: ProjectSummary) => Promise<void>;
   onOpenMobileP2p: () => void;
   onOpenAiToolbox?: () => void;
+  onOpenAppSettings?: () => void;
   onOpenAiAssistant?: () => void;
   onQuickDropImport?: (paths: string[]) => Promise<void>;
   onOpenQuickDraft?: () => void;
@@ -226,6 +227,7 @@ export function ProjectHubView({
   onDeleteProject,
   onOpenMobileP2p,
   onOpenAiToolbox,
+  onOpenAppSettings,
   onOpenAiAssistant,
   onQuickDropImport,
   onOpenQuickDraft,
@@ -468,6 +470,17 @@ export function ProjectHubView({
         </nav>
 
         <div className="hub-sidebar-footer">
+          {onOpenAppSettings && (
+            <button
+              type="button"
+              className="hub-nav-item"
+              onClick={onOpenAppSettings}
+              style={{ marginBottom: "8px", width: "100%" }}
+            >
+              <Settings2 size={15} aria-hidden="true" />
+              <span>系统设置与遥测</span>
+            </button>
+          )}
           <label className="hub-pref-toggle">
             <input
               type="checkbox"

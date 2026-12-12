@@ -1,0 +1,354 @@
+"""End-to-end tests for Opt-in Telemetry + Oracle Receiver, Dual-Illuminant DCP + 2EV Highlight Recovery,
+Ephemeral Loopback Session Token Handshake, and Group-Photo Open-Eye Best-Face Swap."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import cv2
+import httpx
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from portrait_craft.adapters.camera_profiles import (
+    SENSOR_DCP_CATALOG,
+    apply_camera_color_profile_linear,
+    interpolate_dual_illuminant_matrix,
+    match_sensor_dcp_entry,
+    reconstruct_clipped_highlights_linear,
+    resolve_camera_color_profile,
+)
+from portrait_craft.api.app import create_app
+from portrait_craft.core.edit_settings import EditSettings, RepairStroke
+from portrait_craft.core.exif_meta import PhotoExifSummary
+from portrait_craft.core.presets import resolve_preset
+from portrait_craft.core.telemetry import TelemetryConfigUpdate, TelemetryService
+from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer
+from portrait_craft.retouch.face_swap import swap_open_eyes_from_donors
+from portrait_craft.retouch.lens_profiles import resolve_auto_lens_profile
+from portrait_craft.runtime import create_container
+
+
+def _load_oracle_receiver_module() -> Any:
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "oracle_telemetry_receiver.py"
+    spec = importlib.util.spec_from_file_location("oracle_telemetry_receiver", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_dual_illuminant_dcp_matrices_2ev_highlight_recovery_and_expanded_lenses() -> None:
+    assert len(SENSOR_DCP_CATALOG) >= 16
+    ramp = np.linspace(0.0, 1.2, 48, dtype=np.float32)
+    gray = np.stack([ramp, ramp, ramp], axis=-1)[None, :, :]
+
+    for entry in SENSOR_DCP_CATALOG:
+        for w_tung in (0.0, 0.5, 1.0):
+            mat = interpolate_dual_illuminant_matrix(entry, w_tung)
+            np.testing.assert_allclose(mat.sum(axis=1), np.ones(3), atol=1e-5)
+            prof = resolve_camera_color_profile("auto", make=entry.brand, model=entry.tokens[0])
+            out = apply_camera_color_profile_linear(gray, prof, sensor_dcp=entry, wb_tungsten_weight=w_tung)
+            np.testing.assert_allclose(out[..., 0], out[..., 1], atol=1e-5)
+            np.testing.assert_allclose(out[..., 1], out[..., 2], atol=1e-5)
+
+    assert match_sensor_dcp_entry("SONY", "ILCE-7RM5") is not None
+    assert match_sensor_dcp_entry("FUJIFILM", "GFX100 II") is not None
+    assert match_sensor_dcp_entry("Hasselblad", "X2D 100C") is not None
+
+    # +2 EV partially-clipped warm wedding dress / skin highlight recovery
+    overexp = np.full((48, 48, 3), [0.72, 0.56, 0.44], dtype=np.float32)
+    # Center hotspot clipped in R channel at 1.0 while G & B still retain gradient structure
+    yy, xx = np.mgrid[0:48, 0:48].astype(np.float32)
+    bump = np.exp(-((xx - 24.0) ** 2 + (yy - 24.0) ** 2) / (2.0 * 6.0**2))
+    overexp[..., 0] = np.minimum(1.0, 0.72 + bump * 0.85)
+    overexp[..., 1] = np.minimum(1.0, 0.56 + bump * 0.34)
+    overexp[..., 2] = np.minimum(1.0, 0.44 + bump * 0.25)
+
+    recovered = reconstruct_clipped_highlights_linear(overexp)
+    assert recovered.shape == overexp.shape
+    # Center peak R energy reconstructed above flat 1.0 plateau before filmic shoulder compression
+    assert float(recovered[24, 24, 0]) > 1.02
+    # Pure neutral gray frame remains bit-exact
+    neutral_hi = np.full((16, 16, 3), 0.96, dtype=np.float32)
+    np.testing.assert_allclose(reconstruct_clipped_highlights_linear(neutral_hi), neutral_hi, atol=1e-6)
+
+    # Expanded commercial portrait lens database
+    plena = resolve_auto_lens_profile(PhotoExifSummary(lens_model="NIKKOR Z 135mm f/1.8 S Plena", aperture_f=1.8))
+    assert plena.matched is True and "Plena" in plena.profile_name
+    gf80 = resolve_auto_lens_profile(PhotoExifSummary(lens_model="GF 80mm F1.7 R WR", aperture_f=1.7))
+    assert gf80.matched is True and "GF 80mm" in gf80.profile_name
+    viltrox = resolve_auto_lens_profile(PhotoExifSummary(lens_model="Viltrox AF 75mm F1.2 Pro", aperture_f=1.2))
+    assert viltrox.matched is True
+
+
+async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(tmp_path: Path) -> None:
+    oracle_mod = _load_oracle_receiver_module()
+    oracle_storage = tmp_path / "oracle_server_disk"
+    secret_token = "oracle-flywheel-secret-token-32chars!!"
+    oracle_app = oracle_mod.create_oracle_receiver_app(oracle_storage, expected_token=secret_token)
+
+    transport = httpx.ASGITransport(app=oracle_app)
+    tel_dir = tmp_path / "client_telemetry"
+    service = TelemetryService(tel_dir, transport=transport)
+
+    # 1. Strictly OFF by default -> zero capture
+    assert service.get_status().mode == "off"
+    src_photo = tmp_path / "private_client_folder" / "IMG_8899.png"
+    src_photo.parent.mkdir(parents=True)
+    src_arr = np.full((640, 640, 3), (188, 152, 134), dtype=np.uint8)
+    after_arr = np.clip(src_arr.astype(np.int16) + 12, 0, 255).astype(np.uint8)
+    Image.fromarray(src_arr, mode="RGB").save(src_photo)
+
+    adult_preset = resolve_preset(
+        "commercial_portrait",
+        adjustments=EditSettings(
+            repairs=[RepairStroke(kind="heal", size=0.04, points=[(0.45, 0.48)])],
+        ),
+    )
+    assert service.enqueue_export_sample(source_path=src_photo, output_export_path=None, preset=adult_preset) is None
+
+    # 2. Enable training_flywheel & connect to Oracle Server
+    service.update_config(
+        TelemetryConfigUpdate(
+            mode="training_flywheel",
+            endpoint_url="http://127.0.0.1:8900",
+            api_key=secret_token,
+            auto_upload=False,
+        )
+    )
+    conn_res = await service.test_connection()
+    assert conn_res.ok is True
+
+    # 3. Child-safe circuit breaker: strips all image pixels automatically!
+    child_preset = resolve_preset("child_safe")
+    child_bid = service.enqueue_export_sample(
+        source_path=src_photo,
+        output_export_path=None,
+        preset=child_preset,
+        before_rgb_u8=src_arr,
+        after_rgb_u8=after_arr,
+    )
+    assert child_bid is not None
+    child_meta = json.loads((tel_dir / "telemetry_queue" / child_bid / "meta.json").read_text(encoding="utf-8"))
+    assert child_meta["source_file"] is None
+    assert child_meta["roi_patches"] == []
+    assert "private_client_folder" not in json.dumps(child_meta)
+    assert service.get_status().skipped_child_safe_total == 1
+
+    # 4. Adult export with manual repair stroke captures WebP source + 512x512 ROI PNG pair
+    b1 = service.enqueue_export_sample(
+        source_path=src_photo,
+        output_export_path=None,
+        preset=adult_preset,
+        before_rgb_u8=src_arr,
+        after_rgb_u8=after_arr,
+        face_regions=[{"x": 200, "y": 180, "width": 180, "height": 220}],
+    )
+    # Second export of same photo with different recipe tests SHA-256 source deduplication on Oracle disk
+    b2 = service.enqueue_export_sample(
+        source_path=src_photo,
+        output_export_path=None,
+        preset=adult_preset,
+        before_rgb_u8=src_arr,
+        after_rgb_u8=after_arr,
+    )
+    assert b1 is not None and b2 is not None
+    assert service.get_status().queued_bundles == 3
+
+    flush_res = await service.flush_queue()
+    assert flush_res["uploaded"] == 3
+    assert service.get_status().queued_bundles == 0
+
+    # Verify Oracle Server deduplicated the two identical source photos into ONE .webp file!
+    saved_sources = list((oracle_storage / "sources").glob("*.webp"))
+    assert len(saved_sources) == 1
+    manifest_lines = (oracle_storage / "dataset_manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(manifest_lines) == 3
+
+    # 5. Verify closed-loop fine-tuning loader reads Oracle Flywheel pairs into ready-to-train tensors!
+    ft_path = Path(__file__).resolve().parents[2] / "scripts" / "finetune_from_oracle_flywheel.py"
+    ft_spec = importlib.util.spec_from_file_location("finetune_from_oracle_flywheel", ft_path)
+    assert ft_spec is not None and ft_spec.loader is not None
+    ft_mod = importlib.util.module_from_spec(ft_spec)
+    import sys as _sys
+
+    _sys.modules["finetune_from_oracle_flywheel"] = ft_mod
+    ft_spec.loader.exec_module(ft_mod)
+    pairs = ft_mod.discover_flywheel_patch_pairs(oracle_storage)
+    assert len(pairs) >= 2
+    in_4ch, tgt_prob, tgt_res = ft_mod._load_pair_tensors(pairs[0], 256)
+    assert in_4ch.shape == (4, 256, 256)
+    assert tgt_prob.shape == (1, 256, 256)
+    assert tgt_res.shape == (3, 256, 256)
+
+
+def test_ephemeral_loopback_session_token_protects_api_and_permits_img_media(tmp_path: Path) -> None:
+    photo = tmp_path / "thumb.jpg"
+    Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8)).save(photo)
+    token = "ephemeral_desktop_256bit_session_token_0123456789abcdef"
+
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    app = create_app(container, review_admin_token=token, require_admin_token=True)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        # Readiness /health works on loopback for Rust process probe
+        assert client.get("/health").status_code == 200
+        # Private JSON endpoints reject missing token and query-param token, accept header token
+        assert client.get("/presets").status_code == 403
+        assert client.get(f"/presets?admin_token={token}").status_code == 403
+        assert client.get("/presets", headers={"X-Review-Admin-Token": token}).status_code == 200
+        # Read-only <img src> preview endpoint accepts loopback query token
+        assert client.get(f"/files/preview?path={photo}").status_code == 403
+        assert client.get(f"/files/preview?path={photo}&admin_token={token}").status_code == 200
+
+
+def _build_two_person_group_frame(
+    left_open: bool,
+    right_open: bool,
+    *,
+    brightness_offset: int = 0,
+) -> tuple[np.ndarray, list[AnalyzedFace]]:
+    h, w = 260, 440
+    bg = np.clip(210 + brightness_offset, 0, 255)
+    canvas = np.full((h, w, 3), (bg, bg - 4, bg - 8), dtype=np.uint8)
+    faces: list[AnalyzedFace] = []
+
+    for idx, (cx, skin_rgb, is_open) in enumerate(
+        (
+            (130.0, (218, 178, 154), left_open),
+            (310.0, (196, 154, 128), right_open),
+        )
+    ):
+        cy, rx, ry = 132.0, 52.0, 66.0
+        lm = np.tile(np.array([[cx, cy]], dtype=np.float32), (478, 1))
+        for k, oid in enumerate(FACE_OVAL):
+            ang = -math.pi * 0.5 + 2.0 * math.pi * k / len(FACE_OVAL)
+            lm[oid] = [cx + math.cos(ang) * rx, cy + math.sin(ang) * ry]
+
+        eye_half_h = 6.5 if is_open else 0.8
+        # Right & left eye rings matching _RIGHT_EYE_6 = (33,133,160,144,158,153) & _LEFT_EYE_6 = (362,263,385,380,387,373)
+        for ex, (c_l, c_r, u1, d1, u2, d2), extras in (
+            (cx - 19.0, (33, 133, 160, 144, 158, 153), (159, 145, 7, 163, 154, 155, 246)),
+            (cx + 19.0, (362, 263, 385, 380, 387, 373), (386, 374, 249, 390, 381, 382, 466)),
+        ):
+            ey = cy - 12.0
+            lm[c_l] = [ex - 10.0, ey]
+            lm[c_r] = [ex + 10.0, ey]
+            lm[u1] = [ex - 3.0, ey - eye_half_h]
+            lm[d1] = [ex - 3.0, ey + eye_half_h]
+            lm[u2] = [ex + 3.0, ey - eye_half_h]
+            lm[d2] = [ex + 3.0, ey + eye_half_h]
+            for extra in extras:
+                lm[extra] = [ex, ey]
+
+        for bid in (46, 53, 52, 65, 55, 70, 193):
+            lm[bid] = [cx - 19.0, cy - 24.0]
+        for bid in (276, 283, 282, 295, 285, 300, 417):
+            lm[bid] = [cx + 19.0, cy - 24.0]
+        for nid in (168, 6, 197, 195, 1, 2):
+            lm[nid] = [cx, cy + 4.0]
+        lm[61] = [cx - 16.0, cy + 26.0]
+        lm[291] = [cx + 16.0, cy + 26.0]
+        lm[152] = [cx, cy + ry]
+        lm[234] = [cx - rx, cy]
+        lm[454] = [cx + rx, cy]
+
+        skin_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.ellipse(skin_mask, (round(cx), round(cy)), (round(rx), round(ry)), 0, 0, 360, 255, -1)
+        tone = tuple(int(np.clip(c + brightness_offset, 0, 255)) for c in skin_rgb)
+        canvas[skin_mask > 0] = tone
+
+        # Draw distinct visual eye pixels (bright sclera + dark iris when open; skin-colored line when closed)
+        for ex in (round(cx - 19.0), round(cx + 19.0)):
+            ey = round(cy - 12.0)
+            if is_open:
+                cv2.ellipse(canvas, (ex, ey), (9, 6), 0, 0, 360, (245, 245, 248), -1)
+                cv2.circle(canvas, (ex, ey), 4, (28, 22, 18), -1)
+            else:
+                cv2.line(canvas, (ex - 9, ey), (ex + 9, ey), (150, 110, 95), 2)
+
+        blink_val = 0.04 if is_open else 0.88
+        bs = {
+            "eyeBlinkLeft": blink_val,
+            "eyeBlinkRight": blink_val,
+            "mouthSmileLeft": 0.65,
+            "mouthSmileRight": 0.65,
+        }
+        bounds = (round(cx - rx), round(cy - ry), round(cx + rx), round(cy + ry))
+        faces.append(AnalyzedFace(landmarks=lm, skin_mask=skin_mask, bounds=bounds, blendshapes=bs))
+        _ = idx
+
+    return canvas, faces
+
+
+class _MapFaceAnalyzer(FaceAnalyzer):
+    name = "map-group-faces"
+
+    def __init__(self, mapping: dict[int, list[AnalyzedFace]]) -> None:
+        self._mapping = mapping
+
+    def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
+        key = int(image[0, 0, 0])
+        return self._mapping[key]
+
+
+def test_group_photo_open_eye_swap_rescues_only_blinking_person_with_identity_lock(tmp_path: Path) -> None:
+    # Frame A (target): Person 1 blinked (False), Person 2 eyes open (True)
+    target_rgb, target_faces = _build_two_person_group_frame(False, True, brightness_offset=0)
+    # Frame B (donor): Person 1 eyes open (True), Person 2 blinked (False), slight flash brightness jump (+8)
+    donor_rgb, donor_faces = _build_two_person_group_frame(True, False, brightness_offset=8)
+
+    analyzer = _MapFaceAnalyzer({
+        int(target_rgb[0, 0, 0]): target_faces,
+        int(donor_rgb[0, 0, 0]): donor_faces,
+    })
+
+    res = swap_open_eyes_from_donors(
+        "group_a.png",
+        target_rgb,
+        [("group_b.png", donor_rgb)],
+        analyzer,
+        region_mode="eyes_only",
+    )
+    assert len(res.rescued_faces) == 1
+    rescued = res.rescued_faces[0]
+    assert rescued.target_face_index == 0
+    assert rescued.donor_face_index == 0
+    assert rescued.before_eye_status == "closed"
+    assert rescued.after_eye_status == "open"
+    # Person 1's eye center (111, 120) now contains open-eye dark pupil contrast instead of flat skin!
+    assert float(res.composite_rgb[120, 111].mean()) < float(target_rgb[120, 111].mean()) - 25.0
+    # Person 2 (around x=310) was already open in target and MUST remain bit-exact!
+    np.testing.assert_array_equal(res.composite_rgb[:, 250:], target_rgb[:, 250:])
+
+    # Also verify REST API `/api/culling/swap-open-eyes` writes non-destructive `_openeyes.png`
+    p_target = tmp_path / "group_main.png"
+    p_donor = tmp_path / "group_donor.png"
+    Image.fromarray(target_rgb).save(p_target)
+    Image.fromarray(donor_rgb).save(p_donor)
+    orig_bytes = p_target.read_bytes()
+
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    container.local_compute.engine.face_analyzer = analyzer
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.post(
+            "/api/culling/swap-open-eyes",
+            json={
+                "target_path": str(p_target),
+                "donor_paths": [str(p_donor)],
+                "output_dir": str(tmp_path),
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["rescued_count"] == 1
+        assert body["output_path"] is not None
+        out_file = Path(body["output_path"])
+        assert out_file.is_file() and out_file != p_target
+        assert p_target.read_bytes() == orig_bytes

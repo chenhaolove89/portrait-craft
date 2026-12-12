@@ -43,6 +43,7 @@ import type {
   ProjectWorkspaceUpdateRequest,
 } from "../types/project";
 import { AIModelCenterDialog } from "./AIModelCenterDialog";
+import { AppSettingsDialog } from "./AppSettingsDialog";
 import { CreateProjectDialog, type CreateProjectSeed } from "./CreateProjectDialog";
 import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
@@ -86,6 +87,7 @@ export function DesktopProjectShell({
   const [mobileP2pOpen, setMobileP2pOpen] = useState(false);
   const [mobileP2pActive, setMobileP2pActive] = useState(false);
   const [aiToolboxOpen, setAiToolboxOpen] = useState(false);
+  const [hubSettingsOpen, setHubSettingsOpen] = useState(false);
   const dropInProgress = useRef(false);
 
   const saveTimerRef = useRef<number | null>(null);
@@ -597,6 +599,7 @@ export function DesktopProjectShell({
         onDeleteProject={handleDeleteProject}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
         onOpenAiToolbox={() => setAiToolboxOpen(true)}
+        onOpenAppSettings={() => setHubSettingsOpen(true)}
         onOpenAiAssistant={handleOpenAiAssistant}
         onQuickDropImport={handleQuickDropImport}
         onOpenQuickDraft={() => setQuickDraftMode({ open: true })}
@@ -633,6 +636,14 @@ export function DesktopProjectShell({
         open={aiToolboxOpen}
         engineStarting={engineStarting}
         onClose={() => setAiToolboxOpen(false)}
+      />
+
+      <AppSettingsDialog
+        open={hubSettingsOpen}
+        onClose={() => setHubSettingsOpen(false)}
+        onOpenModelCenter={() => setAiToolboxOpen(true)}
+        mobileP2pActive={mobileP2pActive}
+        onOpenMobileP2p={() => setMobileP2pOpen(true)}
       />
     </>
   );

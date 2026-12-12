@@ -31,7 +31,11 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { checkAppUpdate, installFoundationModels } from "../services/client";
+import {
+  checkAppUpdate,
+  installFoundationModels,
+  swapBurstOpenEyes,
+} from "../services/client";
 import { countAppliedAccelerationSlots } from "../services/aiModelStatus";
 import type { AIDownloadSummary } from "../services/aiModelStatus";
 import {
@@ -107,6 +111,7 @@ interface WorkbenchHeaderProps {
   onOpenModelCenter?: () => void;
   mobileP2pActive?: boolean;
   onOpenMobileP2p?: () => void;
+  onOpenAppSettings?: (tab?: "general" | "ai_engine" | "telemetry" | "security") => void;
   activeProjectName?: string;
   onBackToProjectHub?: () => void;
   onOpenProjectSettings?: () => void;
@@ -149,6 +154,7 @@ export function WorkbenchHeader({
   onOpenModelCenter,
   mobileP2pActive = false,
   onOpenMobileP2p,
+  onOpenAppSettings,
   activeProjectName,
   onBackToProjectHub,
   onOpenProjectSettings,
@@ -607,6 +613,38 @@ export function WorkbenchHeader({
 
               <div className="settings-menu-divider" />
 
+              {onOpenAppSettings && (
+                <>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenAppSettings("general");
+                    }}
+                  >
+                    <Settings size={14} aria-hidden="true" />
+                    <span className="settings-menu-row-text">系统设置中心</span>
+                    <span className="settings-menu-row-meta">全局偏好</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenAppSettings("telemetry");
+                    }}
+                  >
+                    <Cloud size={14} aria-hidden="true" />
+                    <span className="settings-menu-row-text">数据遥测与训练飞轮</span>
+                    <span className="settings-menu-row-meta">Oracle</span>
+                  </button>
+                  <div className="settings-menu-divider" />
+                </>
+              )}
+
               {onOpenMobileP2p && (
                 <button
                   type="button"
@@ -989,6 +1027,8 @@ interface GalleryInspectorProps {
   onDismissAi?: () => void;
   onRestoreAi?: () => void;
   onSplitFromGroup?: () => void;
+  outputDir?: string;
+  onEyeSwapCreated?: (newPath: string) => void;
   onInspect: (path: string, recursive: boolean) => void;
   onNotice: (message: string) => void;
   children: ReactNode;
@@ -1009,14 +1049,44 @@ export function GalleryInspector({
   onDismissAi,
   onRestoreAi,
   onSplitFromGroup,
+  outputDir,
+  onEyeSwapCreated,
   onInspect,
   onNotice,
   children,
 }: GalleryInspectorProps) {
   const [path, setPath] = useState(inputDir);
   const [subfolders, setSubfolders] = useState(recursive);
+  const [swapBusy, setSwapBusy] = useState(false);
+  const [swapRegion, setSwapRegion] = useState<"eyes_only" | "full_face">("eyes_only");
   useEffect(() => setPath(inputDir), [inputDir]);
   useEffect(() => setSubfolders(recursive), [recursive]);
+
+  const donorPaths = burstGroup && photo
+    ? burstGroup.photo_paths.filter((p) => p !== photo.path)
+    : [];
+
+  async function handleRunBurstEyeSwap() {
+    if (!photo || donorPaths.length === 0 || swapBusy) return;
+    setSwapBusy(true);
+    try {
+      const res = await swapBurstOpenEyes({
+        target_path: photo.path,
+        donor_paths: donorPaths,
+        output_dir: outputDir?.trim() || null,
+        region_mode: swapRegion,
+        allow_already_open: !analysis?.has_closed_eye && !analysis?.has_awkward_mouth,
+      });
+      onNotice(res.message);
+      if (res.output_path) {
+        onEyeSwapCreated?.(res.output_path);
+      }
+    } catch (err) {
+      onNotice(err instanceof Error ? err.message : "睁眼换脸合成失败，请重试。");
+    } finally {
+      setSwapBusy(false);
+    }
+  }
 
   return (
     <div className="inspector-stack">
@@ -1036,6 +1106,43 @@ export function GalleryInspector({
             onRestoreAi={onRestoreAi}
             onSplitFromGroup={onSplitFromGroup}
           />
+          {donorPaths.length > 0 && (
+            <div
+              className="health-model-box"
+              style={{ marginTop: "10px", padding: "10px 12px" }}
+              aria-label="合影连拍睁眼换脸"
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                <strong style={{ fontSize: "12.5px" }}>
+                  <Sparkles size={12} style={{ verticalAlign: "-1px", marginRight: "4px" }} />
+                  合影 / 连拍一键睁眼换脸
+                </strong>
+                <select
+                  aria-label="睁眼换脸融合范围"
+                  value={swapRegion}
+                  onChange={(e) => setSwapRegion(e.target.value as "eyes_only" | "full_face")}
+                  style={{ fontSize: "11.5px", padding: "2px 6px" }}
+                >
+                  <option value="eyes_only">仅眼眶与眉弓</option>
+                  <option value="full_face">全脸表情（含嘴角）</option>
+                </select>
+              </div>
+              <p className="empty-muted" style={{ fontSize: "11.5px", margin: "5px 0 8px" }}>
+                {analysis?.has_closed_eye
+                  ? `检测到人物闭眼 · 自动从同组其余 ${donorPaths.length} 张连拍匹配同一人最锐睁眼帧无损泊松融合。`
+                  : `可从同组其余 ${donorPaths.length} 张连拍检索同一人最佳睁眼表情生成无损新副本。`}
+              </p>
+              <button
+                type="button"
+                className="btn btn-accent btn-xs"
+                disabled={swapBusy}
+                onClick={() => void handleRunBurstEyeSwap()}
+              >
+                {swapBusy ? <Loader2 size={12} className="ai-spin" /> : <Sparkles size={12} />}
+                <span>{swapBusy ? "正在对齐身份与泊松融合…" : "一键生成睁眼合成副本"}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
       {photo && (

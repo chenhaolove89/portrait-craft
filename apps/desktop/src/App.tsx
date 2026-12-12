@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { ArrowRight, Copy, Undo2, Upload, X } from "lucide-react";
 import { AIModelCenterDialog } from "./components/AIModelCenterDialog";
+import { AppSettingsDialog } from "./components/AppSettingsDialog";
+import type { AppSettingsTab } from "./components/AppSettingsDialog";
 import { MobileP2pDialog } from "./components/MobileP2pDialog";
 import { CenterViewport } from "./components/CenterViewport";
 import { CollaborationPanel } from "./components/CollaborationPanel";
@@ -168,6 +170,8 @@ export function App({
   const [outputDir, setOutputDir] = useState(initialWorkspace?.output_dir ?? "");
   const [mode, setMode] = useState<WorkbenchMode>("library");
   const [assistantOpen, setAssistantOpen] = useState(Boolean(initialAssistantOpen));
+  const [appSettingsOpen, setAppSettingsOpen] = useState(false);
+  const [appSettingsTab, setAppSettingsTab] = useState<AppSettingsTab>("general");
   const [livePreview, setLivePreview] = useState(true);
   const [inspecting, setInspecting] = useState(false);
   const [recursive, setRecursive] = useState(false);
@@ -1446,6 +1450,10 @@ export function App({
         onOpenModelCenter={() => setAiModelCenterOpen(true)}
         mobileP2pActive={mobileP2pActive}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
+        onOpenAppSettings={(tab = "general") => {
+          setAppSettingsTab(tab);
+          setAppSettingsOpen(true);
+        }}
         activeProjectName={activeProject?.project_name}
         onBackToProjectHub={onBackToProjectHub}
         onOpenProjectSettings={onOpenProjectSettings}
@@ -1728,6 +1736,15 @@ export function App({
               onDismissAi={previewSource ? () => handleDismissAi(previewSource) : undefined}
               onRestoreAi={previewSource ? () => handleRestoreAi(previewSource) : undefined}
               onSplitFromGroup={previewSource ? () => handleSplitFromBurst(previewSource) : undefined}
+              outputDir={outputDir}
+              onEyeSwapCreated={(newPath) => {
+                if (importScope === "folder" && inputDir) {
+                  void handleInspect(inputDir, recursive).then(() => focusPhoto(newPath));
+                } else {
+                  const nextPaths = Array.from(new Set([...(images ?? []).map((im) => im.path), newPath]));
+                  void handleInspectPaths(nextPaths).then(() => focusPhoto(newPath));
+                }
+              }}
               onInspect={(path, subfolders) => void handleInspect(path, subfolders)}
               onNotice={setEditorFeedback}
             >
@@ -1965,6 +1982,26 @@ export function App({
         open={mobileP2pOpen}
         onClose={() => setMobileP2pOpen(false)}
         onAnyOnlineChange={setMobileP2pActive}
+        onNotice={setEditorFeedback}
+      />
+      <AppSettingsDialog
+        open={appSettingsOpen}
+        initialTab={appSettingsTab}
+        onClose={() => setAppSettingsOpen(false)}
+        glassMaterial={glassMaterial}
+        effectiveGlassMaterial={effectiveGlassMaterial}
+        reducedTransparency={reducedTransparency}
+        onChangeGlassMaterial={handleChangeGlassMaterial}
+        health={health}
+        healthError={healthError}
+        onRefreshHealth={() => void refreshHealth()}
+        acceleration={acceleration}
+        onOpenModelCenter={() => setAiModelCenterOpen(true)}
+        mobileP2pActive={mobileP2pActive}
+        onOpenMobileP2p={() => setMobileP2pOpen(true)}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        activeProjectName={activeProject?.project_name}
+        onOpenProjectSettings={onOpenProjectSettings}
         onNotice={setEditorFeedback}
       />
       <DeepLinkInstallDialog preview={presetV2.deepLink.preview} installing={presetV2.deepLink.installing} error={presetV2.deepLink.error} onConfirm={() => void presetV2.deepLink.confirmInstall()} onCancel={presetV2.deepLink.dismiss} />

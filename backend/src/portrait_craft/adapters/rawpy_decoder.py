@@ -12,10 +12,14 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.adapters.camera_profiles import (
+    SENSOR_DCP_CATALOG,
     CameraColorProfile,
     CameraProfileMode,
+    SensorDcpEntry,
     apply_camera_color_profile_linear,
     list_camera_color_profiles,
+    match_sensor_dcp_entry,
+    reconstruct_clipped_highlights_linear,
     resolve_camera_color_profile,
 )
 from portrait_craft.adapters.photocraft import AdapterExecutionError
@@ -70,12 +74,25 @@ def linear_prophoto_to_working_srgb(
     *,
     shoulder_threshold: float = HIGHLIGHT_SHOULDER_THRESHOLD,
     camera_profile: CameraColorProfile | None = None,
+    sensor_dcp: SensorDcpEntry | None = None,
+    wb_tungsten_weight: float = 0.0,
+    reconstruct_highlights: bool = True,
 ) -> WorkingImage:
     """Convert linear ProPhoto RGB float data to display-referred sRGB WorkingImage."""
-    rolled = soft_highlight_rolloff(lin_prophoto, threshold=shoulder_threshold)
+    work_lin = (
+        reconstruct_clipped_highlights_linear(lin_prophoto)
+        if reconstruct_highlights
+        else np.maximum(np.asarray(lin_prophoto, dtype=np.float32), 0.0)
+    )
+    rolled = soft_highlight_rolloff(work_lin, threshold=shoulder_threshold)
     linear_srgb = np.tensordot(rolled, _PROPHOTO_TO_SRGB_MAT.T, axes=1)
     if camera_profile is not None:
-        linear_srgb = apply_camera_color_profile_linear(linear_srgb, camera_profile)
+        linear_srgb = apply_camera_color_profile_linear(
+            linear_srgb,
+            camera_profile,
+            sensor_dcp=sensor_dcp,
+            wb_tungsten_weight=wb_tungsten_weight,
+        )
     else:
         linear_srgb = np.clip(linear_srgb, 0.0, 1.0).astype(np.float32)
     srgb = np.clip(_linear_to_srgb(linear_srgb), 0.0, 1.0).astype(np.float32)
@@ -113,6 +130,7 @@ class RawpyAdapter:
             "libraw_version": libraw_str,
             "highlight_reconstruction": True,
             "camera_profiles": list_camera_color_profiles(),
+            "dcp_sensor_count": len(SENSOR_DCP_CATALOG),
             "error": None,
         }
 
@@ -141,9 +159,16 @@ class RawpyAdapter:
         color_space = getattr(getattr(rawpy_mod, "ColorSpace", None), "ProPhoto", 4)
         hl_mode = _resolve_highlight_mode(rawpy_mod, highlight_mode)
 
+        wb_tungsten_w = 0.0
         try:
             # Always pass a Python binary file handle so non-ASCII Windows paths work safely.
             with raw_path.open("rb") as fh, rawpy_mod.imread(fh) as raw:
+                cam_wb = getattr(raw, "camera_whitebalance", None)
+                if cam_wb is not None and len(cam_wb) >= 3 and float(cam_wb[0]) > 1e-3 and float(cam_wb[2]) > 1e-3:
+                    # Low R/B multiplier ratio (< 1.15) indicates warm tungsten/indoor illuminant (StdA ~2856K);
+                    # high R/B ratio (> 1.85) indicates daylight/shade (D65 ~6500K).
+                    rb_ratio = float(cam_wb[0]) / float(cam_wb[2])
+                    wb_tungsten_w = float(np.clip((1.75 - rb_ratio) / 0.65, 0.0, 1.0))
                 post = raw.postprocess(
                     use_camera_wb=use_camera_wb,
                     use_auto_wb=not use_camera_wb,
@@ -169,6 +194,7 @@ class RawpyAdapter:
             lin_prophoto = arr.astype(np.float32)
 
         active_profile: CameraColorProfile | None = None
+        matched_dcp: SensorDcpEntry | None = None
         if camera_profile != "linear_neutral":
             exif_make: str | None = None
             exif_model: str | None = None
@@ -184,8 +210,16 @@ class RawpyAdapter:
                 model=exif_model,
                 raw_path=raw_path,
             )
+            if camera_profile in ("auto", "dcp_body", "camera_portrait"):
+                matched_dcp = match_sensor_dcp_entry(make=exif_make, model=exif_model)
 
-        return linear_prophoto_to_working_srgb(lin_prophoto, camera_profile=active_profile)
+        return linear_prophoto_to_working_srgb(
+            lin_prophoto,
+            camera_profile=active_profile,
+            sensor_dcp=matched_dcp,
+            wb_tungsten_weight=wb_tungsten_w,
+            reconstruct_highlights=(highlight_mode != "clip"),
+        )
 
     async def develop_to_tiff(
         self,

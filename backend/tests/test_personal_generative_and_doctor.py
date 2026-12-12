@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from pathlib import Path
@@ -98,6 +99,120 @@ def test_personal_gate_finds_model_center_arcface_path(tmp_path: Path) -> None:
     installed_path.parent.mkdir(exist_ok=True)
     installed_path.touch()
     assert find_arcface_onnx_path(manager.models_dir) == installed_path
+
+
+def test_ai_finish_is_independent_and_reversible_without_baking_into_the_recipe() -> None:
+    from portrait_craft.core.edit_settings import AutoColorMix, EditSettings
+    from portrait_craft.core.presets import mix_ai_adjustments, resolve_preset
+
+    raw = EditSettings(color={"exposure": .3, "contrast": .95}, ai_skin=50,
+                       ai_color=AutoColorMix(strength=50, exposure=.8, contrast=.3, tint=-.4))
+    base = resolve_preset("natural_portrait", {"skin_smoothing": .2}, adjustments=raw)
+    rendered = mix_ai_adjustments(base)
+    assert rendered.strengths.skin_smoothing == pytest.approx(.4)
+    assert rendered.adjustments.color.exposure == pytest.approx(.7)
+    assert rendered.adjustments.color.contrast == 1
+    assert rendered.adjustments.color.tint == pytest.approx(-.2)
+    assert rendered.adjustments.ai_skin is None and rendered.adjustments.ai_color is None
+    assert mix_ai_adjustments(rendered) == rendered
+    assert base.adjustments == raw and base.adjustments.color.exposure == .3
+    assert base.strengths.skin_smoothing == .2
+    off = base.model_copy(deep=True)
+    off.adjustments.ai_color.strength = 0
+    off.adjustments.ai_skin = 0
+    assert mix_ai_adjustments(off) is off
+    child = resolve_preset("child_safe", adjustments=EditSettings(ai_skin=100))
+    assert mix_ai_adjustments(child).strengths.skin_smoothing <= .35
+    for options in ({"ai_skin": 101}, {"ai_color": {"strength": -5}}, {"ai_color": {"strength": 50, "tint": 2}}):
+        with pytest.raises(ValueError):
+            EditSettings(**options)
+
+
+def test_outline_expansion_and_brush_edits_preserve_holes_and_limit_the_union() -> None:
+    from portrait_craft.core.cleanup import remove_local, selection_mask, selection_outline
+    from portrait_craft.core.edit_settings import BrushStroke
+
+    matte = np.zeros((500, 600), np.uint8)
+    matte[100:200, 120:180] = 255
+    matte[135:165, 135:165] = 0
+    matte[300:320, 330:350] = 255
+    ring = selection_outline(matte, (125, 115))
+    assert len(ring) == 2
+    base = selection_mask((600, 500), [], ring)
+    assert base[115, 125] and not base[150, 150] and not base[310, 340]
+    corrections = [
+        BrushStroke(mode="paint", size=.02, points=[(.33, .25)]),
+        BrushStroke(mode="erase", size=.02, points=[(.25, .23)]),
+    ]
+    larger = selection_mask((600, 500), corrections, ring, .01)
+    assert larger[98, 125] and larger[125, 198] and not larger[115, 150]
+    assert not larger[150, 150] and not base[98, 125]
+    manual = selection_mask((600, 500), corrections, [], .01)
+    assert manual.sum() > selection_mask((600, 500), corrections).sum()
+    assert not manual[115, 150]
+    full = [[(0., 0.), (1., 0.), (1., 1.), (0., 1.)]]
+    with pytest.raises(ValueError, match="10%"):
+        remove_local(np.zeros((500, 600, 3), np.uint8), np.zeros_like(matte), [], "object",
+                     lambda _: [], lambda *_: pytest.fail("oversized selection reached model"), outline=full)
+
+
+def test_choose_one_person_and_click_masks_never_generate_until_preview(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from portrait_craft.retouch.pose import BodyPose, StaticBodyAnalyzer
+
+    photo = tmp_path / "group.png"
+    Image.new("RGB", (600, 500), (110, 110, 110)).save(photo)
+    app = _build_test_app(tmp_path)
+    local = app.state.container.local_compute
+    poses = []
+    for x in (60, 340):
+        mask = np.zeros((500, 600), np.float32)
+        mask[80:245, x:x + 65] = 1
+        pts = np.full((33, 3), [x + 30, 155, 1], np.float32)
+        poses.append(BodyPose(pts, mask, (x, 80, x + 65, 245)))
+    monkeypatch.setattr(local.engine, "body_analyzer", StaticBodyAnalyzer(poses))
+    monkeypatch.setattr(local.engine.face_analyzer, "analyze", lambda _image: [])
+    calls = []
+
+    def fill(crop, mask, **kwargs):
+        calls.append(mask.shape)
+        assert kwargs["local_only"]
+        return np.full_like(crop, 200), "lama"
+
+    def pick(image, *, points, labels):
+        assert points == [(90, 100)] and labels == [1]
+        return SimpleNamespace(binary_mask=np.maximum(*(p.segmentation for p in poses)), model_id="sam-test")
+
+    monkeypatch.setattr(local.vision_suite, "inpaint_roi", fill)
+    monkeypatch.setattr(local.vision_suite, "predict_interactive_mask", pick)
+    url = "/api/models/personal/generative/"
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45120)) as client:
+        source = {"input_path": str(photo)}
+        sha = client.post(url + "base", json=source).json()["source_sha256"]
+        request = {**source, "source_sha256": sha}
+        group = client.post(url + "select", json=request)
+        assert group.status_code == 200, group.text
+        outlines = group.json()["outlines"]
+        assert len(outlines) == 2
+        single = client.post(url + "select", json={**request, "point": [.15, .2]}).json()
+        assert single["outlines"] == [outlines[0]]
+        assert not calls
+        assert client.post(url + "select", json={**request, "point": [1.2, 0]}).status_code == 422
+        assert client.post(url + "select", json={**request, "source_sha256": "0" * 64}).status_code == 422
+        payload = {**request, "target": "bystander", "outline": outlines[0], "strokes": [], "expand": .01}
+        for invalid in ({"outline": [[(0, 0)]]}, {"expand": .04}, {"outline": [outlines[0][0] * 420]}):
+            assert client.post(url + "run", json={**payload, **invalid}).status_code == 422
+        assert not calls
+        run = client.post(url + "run", json=payload)
+        assert run.status_code == 200, run.text
+        assert len(calls) == 1
+        material = client.post(url + "download-png", json={
+            "source_path": str(photo), "result_id": run.json()["result_id"],
+        })
+        output = np.asarray(Image.open(io.BytesIO(material.content)))
+        assert output[100, 90, 0] == 200 and output[100, 370, 0] == 110
+        assert np.all(output[:, 200:] == 110)
 
 
 def test_cleanup_rejects_full_frame_instructions_and_reference_photos(tmp_path: Path) -> None:
@@ -288,7 +403,10 @@ def test_cleanup_and_grade_remain_per_photo_after_restart_and_batch_delivery(tmp
             "images": [{
                 "source_path": str(path), "flag": "keep", "edited": True,
                 "recipe": {
-                    "adjustments": {"cleanup_id": key, "color": {"exposure": .25}},
+                    "adjustments": {
+                        "cleanup_id": key, "color": {"exposure": .25},
+                        "ai_skin": 35, "ai_color": {"strength": 60, "exposure": .2},
+                    },
                     "export_format": "png", "create_psd": False, "create_proof": False,
                 },
             } for path, key in [(first, layer_id), (second, None)]],
@@ -303,6 +421,9 @@ def test_cleanup_and_grade_remain_per_photo_after_restart_and_batch_delivery(tmp
         assert restored["can_restore"]
         items = restored["snapshot"]["images"]
         assert [item["recipe"]["adjustments"]["cleanup_id"] for item in items] == [layer_id, None]
+        adjustment = items[0]["recipe"]["adjustments"]
+        assert adjustment["ai_skin"] == 35 and adjustment["ai_color"]["strength"] == 60
+        assert adjustment["color"]["exposure"] == .25
         submit = client.post("/deliveries", json={
             "output_dir": str(output), "compute_mode": "local", "items": [
                 {"input_path": item["source_path"], "recipe": item["recipe"]} for item in items

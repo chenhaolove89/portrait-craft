@@ -27,6 +27,7 @@ from portrait_craft.core.preset_library import PresetV2Library
 from portrait_craft.core.projects import ProjectImportRequest, ProjectStore
 from portrait_craft.core.review_shares import ReviewShareStore
 from portrait_craft.core.security import PathGuard
+from portrait_craft.core.telemetry import TelemetryService
 from portrait_craft.core.tether import TetherManager
 from portrait_craft.culling.ai_cull import SmartCullService
 
@@ -54,6 +55,7 @@ class AppContainer:
     culling: SmartCullService
     tools: PortraitTools
     agent_runner: AgentRunner
+    telemetry: TelemetryService | None = None
     collaboration: CollaborationStore | None = None
     raw_decoder: RawpyAdapter = field(default_factory=RawpyAdapter)
 
@@ -109,12 +111,14 @@ def create_container(
         resolved_preset_dir.parent / "community",
         preset_library=preset_library,
     )
+    resolved_projects_root = Path(project_dir) if project_dir else default_base / "projects"
+    telemetry = TelemetryService(default_base / "telemetry")
     pipeline = RetouchPipeline(
         compute_registry=registry,
         photocraft=pc_adapter,
         darktable=dt_adapter,
         raw_decoder=raw_adapter,
-        cleanup_dir=(Path(project_dir) if project_dir else Path.cwd() / ".portrait-craft" / "projects") / "_cleanup",
+        cleanup_dir=resolved_projects_root / "_cleanup",
         path_guard=guard,
         lut_library=lut_library,
     )
@@ -122,6 +126,7 @@ def create_container(
         pipeline=pipeline,
         path_guard=guard,
         state_db_path=Path(jobs_db) if jobs_db is not None else None,
+        telemetry=telemetry,
     )
     tether_manager = TetherManager(path_guard=guard, pipeline=pipeline)
     review_shares = ReviewShareStore(
@@ -130,7 +135,7 @@ def create_container(
         pipeline=pipeline,
     )
     projects = ProjectStore(
-        Path(project_dir) if project_dir else default_base / "projects",
+        resolved_projects_root,
         path_guard=guard,
         pipeline=pipeline,
         lut_library=lut_library,
@@ -193,6 +198,7 @@ def create_container(
         culling=culling,
         tools=tools,
         agent_runner=agent_runner,
+        telemetry=telemetry,
         collaboration=CollaborationStore(
             Path(collaboration_db), lut_library=lut_library,
             original_store=original_store, max_original_bytes=max_original_bytes,

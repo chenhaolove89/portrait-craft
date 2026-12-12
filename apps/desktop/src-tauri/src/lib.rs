@@ -5,10 +5,10 @@ use p2p_host::{DesktopP2pHostManager, DesktopP2pHostStatus, DesktopP2pStartOptio
 use tsnet_host::{DesktopTsnetHostManager, DesktopTsnetHostStatus, DesktopTsnetStartOptions};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, RunEvent};
@@ -95,12 +95,38 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+fn generate_ephemeral_session_token() -> String {
+    use rand::Rng;
+    let mut rng = rand::rng();
+    let bytes: [u8; 32] = rng.random();
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn negotiate_available_loopback_port(preferred: u16) -> u16 {
+    if !is_port_reachable(preferred) {
+        return preferred;
+    }
+    if let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) {
+        if let Ok(addr) = listener.local_addr() {
+            return addr.port();
+        }
+    }
+    preferred
+}
+
 struct ManagedBackend {
     child: Mutex<Option<Child>>,
     auto_started: Mutex<bool>,
     starting: AtomicBool,
     exiting: AtomicBool,
     launch_mode: Mutex<&'static str>,
+    port: AtomicU16,
+    session_token: Mutex<Option<String>>,
 }
 
 impl ManagedBackend {
@@ -111,7 +137,25 @@ impl ManagedBackend {
             starting: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             launch_mode: Mutex::new("none"),
+            port: AtomicU16::new(LOCAL_BACKEND_PORT),
+            session_token: Mutex::new(None),
         }
+    }
+
+    fn active_port(&self) -> u16 {
+        self.port.load(Ordering::SeqCst)
+    }
+
+    fn set_binding(&self, port: u16, token: Option<String>) {
+        self.port.store(port, Ordering::SeqCst);
+        if let Ok(mut guard) = self.session_token.lock() {
+            *guard = token.clone();
+        }
+        p2p_host::set_managed_backend_binding(port, token);
+    }
+
+    fn get_session_token(&self) -> Option<String> {
+        self.session_token.lock().ok().and_then(|g| g.clone())
     }
 
     fn set_launch_mode(&self, mode: &'static str) {
@@ -251,9 +295,13 @@ fn discover_sidecar_binary(app: &tauri::AppHandle) -> Option<PathBuf> {
 
 const LOCAL_BACKEND_PORT: u16 = 8765;
 
-fn is_local_backend_reachable() -> bool {
-    let addr: SocketAddr = "127.0.0.1:8765".parse().expect("valid loopback addr");
+fn is_port_reachable(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(160)).is_ok()
+}
+
+fn is_local_backend_reachable() -> bool {
+    is_port_reachable(LOCAL_BACKEND_PORT)
 }
 
 fn looks_like_portrait_craft_health(response: &str) -> bool {
@@ -481,11 +529,16 @@ fn spawn_backend_process(
     sidecar_bin: Option<&Path>,
     backend_dir: Option<&Path>,
     data_dir: Option<&Path>,
+    port: u16,
+    session_token: &str,
 ) -> Option<(Child, &'static str)> {
+    let port_str = port.to_string();
     if let Some(sidecar) = sidecar_bin {
         let mut command = Command::new(sidecar);
         command
-            .args(["--host", "127.0.0.1", "--port", "8765"])
+            .args(["--host", "127.0.0.1", "--port", &port_str])
+            .env("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN", session_token)
+            .env("PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -516,8 +569,10 @@ fn spawn_backend_process(
                 "--host",
                 "127.0.0.1",
                 "--port",
-                "8765",
+                &port_str,
             ])
+            .env("PORTRAIT_CRAFT_REVIEW_ADMIN_TOKEN", session_token)
+            .env("PORTRAIT_CRAFT_REQUIRE_ADMIN_TOKEN", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -567,8 +622,9 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     std::thread::spawn(move || {
         let managed = app_handle.state::<ManagedBackend>();
 
-        // Always stop any stale local Portrait Craft backend first, then launch a fresh instance
-        // silently so upgrades and restarts never attach to an outdated engine.
+        // Always stop any stale local Portrait Craft backend first, then negotiate an available
+        // loopback port (falling back seamlessly to an OS-assigned port if 8765 is held by another app)
+        // and generate a fresh 256-bit ephemeral session token handshake.
         stop_existing_local_backend_processes();
 
         if managed.is_exiting() {
@@ -576,10 +632,16 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
             return;
         }
 
+        let chosen_port = negotiate_available_loopback_port(LOCAL_BACKEND_PORT);
+        let ephemeral_token = generate_ephemeral_session_token();
+        managed.set_binding(chosen_port, Some(ephemeral_token.clone()));
+
         match spawn_backend_process(
             sidecar_bin.as_deref(),
             backend_dir.as_deref(),
             data_dir.as_deref(),
+            chosen_port,
+            &ephemeral_token,
         ) {
             Some((mut child, mode)) => {
                 if managed.is_exiting() {
@@ -597,6 +659,7 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
                 managed.set_launch_mode(mode);
             }
             None => {
+                managed.set_binding(LOCAL_BACKEND_PORT, None);
                 managed.set_auto_started(false);
                 managed.set_launch_mode(if is_local_backend_reachable() {
                     "external"
@@ -610,8 +673,14 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
 }
 
 #[tauri::command]
-fn get_backend_url() -> Option<String> {
-    std::env::var("PORTRAIT_CRAFT_API_URL").ok()
+fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
+    if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_API_URL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    Some(format!("http://127.0.0.1:{}", state.active_port()))
 }
 
 #[tauri::command]
@@ -619,21 +688,25 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
     let starting = state.is_starting();
     let auto_started = state.auto_started.lock().map(|v| *v).unwrap_or(false);
     let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
+    let port = state.active_port();
+    let token = state.get_session_token();
     let running_child = state
         .child
         .lock()
         .ok()
         .and_then(|mut g| g.as_mut().map(|c| c.try_wait().ok().flatten().is_none()))
         .unwrap_or(false);
-    // While restarting (tearing down an old engine and spawning the fresh one), report
-    // reachable=false so the frontend never probes or attaches to the dying process.
-    let reachable = !starting && is_local_backend_reachable();
+    let reachable = !starting && is_port_reachable(port);
     serde_json::json!({
         "auto_started": auto_started,
         "managed_running": running_child,
         "starting": starting,
         "reachable": reachable,
         "launch_mode": launch_mode,
+        "port": port,
+        "url": format!("http://127.0.0.1:{port}"),
+        "session_token": token,
+        "token_protected": token.is_some(),
     })
 }
 

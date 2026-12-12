@@ -94,11 +94,17 @@ import type {
   TierMode,
   UnloadVramResponse,
   UpdateCheckResult,
+  TelemetryConfigUpdate,
+  TelemetryConnectionTestResponse,
+  TelemetryStatusResponse,
+  BurstEyeSwapRequest,
+  BurstEyeSwapResponse,
 } from "../types/api";
 import type { SourceFingerprint } from "../types/collaboration";
 
 const DEFAULT_API_BASE = "http://127.0.0.1:8765";
 let nativeApiBase: string | undefined;
+let nativeSessionToken: string | undefined;
 
 export interface NativeBackendStatus {
   auto_started: boolean;
@@ -106,11 +112,55 @@ export interface NativeBackendStatus {
   starting?: boolean;
   reachable: boolean;
   launch_mode?: string;
+  port?: number;
+  url?: string;
+  session_token?: string | null;
+  token_protected?: boolean;
+}
+
+export function getNativeSessionInfo(): { baseUrl: string; port: number; tokenProtected: boolean } {
+  const baseUrl = getApiBaseUrl();
+  let port = 8765;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.port) port = Number(parsed.port) || 8765;
+  } catch {
+    // fallback
+  }
+  return {
+    baseUrl,
+    port,
+    tokenProtected: Boolean(nativeSessionToken),
+  };
+}
+
+function getSessionAuthHeaders(): Record<string, string> {
+  return nativeSessionToken ? { "X-Review-Admin-Token": nativeSessionToken } : {};
+}
+
+function appendSessionTokenQuery(url: string): string {
+  if (!nativeSessionToken) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}admin_token=${encodeURIComponent(nativeSessionToken)}`;
+}
+
+function syncNativeBindingFromStatus(status: NativeBackendStatus | null): void {
+  if (!status) return;
+  if (status.url && /^https?:\/\//i.test(status.url)) {
+    nativeApiBase = status.url.trim();
+  }
+  if (status.session_token && status.session_token.length >= 32) {
+    nativeSessionToken = status.session_token;
+  } else if (status.session_token === null && status.launch_mode === "external") {
+    nativeSessionToken = undefined;
+  }
 }
 
 export async function getNativeBackendStatus(): Promise<NativeBackendStatus | null> {
   if (!isTauri()) return null;
-  return invoke<NativeBackendStatus>("get_backend_status").catch(() => null);
+  const status = await invoke<NativeBackendStatus>("get_backend_status").catch(() => null);
+  syncNativeBindingFromStatus(status);
+  return status;
 }
 
 export async function waitForNativeBackendReady(options?: {
@@ -135,6 +185,7 @@ export async function waitForNativeBackendReady(options?: {
   while (true) {
     const status = await checkStatus();
     if (!status) return false;
+    syncNativeBindingFromStatus(status);
     if (!status.starting && status.reachable && await checkHealth()) return true;
     if (!status.starting && !status.auto_started && !status.managed_running && !status.reachable) return false;
     if (Date.now() >= deadline) return false;
@@ -181,6 +232,7 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...getSessionAuthHeaders(),
       ...(init?.headers || {}),
     },
   });
@@ -583,7 +635,9 @@ export function openInPhotoCraft(
 
 export function getPreviewUrl(filePath: string, maxEdge?: number): string {
   const size = maxEdge === undefined ? "" : `&max_edge=${maxEdge}`;
-  return `${getApiBaseUrl()}/files/preview?path=${encodeURIComponent(filePath)}${size}`;
+  return appendSessionTokenQuery(
+    `${getApiBaseUrl()}/files/preview?path=${encodeURIComponent(filePath)}${size}`,
+  );
 }
 
 export function getEyeCropUrl(
@@ -592,9 +646,9 @@ export function getEyeCropUrl(
   maxEdge = 360,
 ): string {
   const [x, y, w, h] = box;
-  return (
+  return appendSessionTokenQuery(
     `${getApiBaseUrl()}/api/culling/eye-crop?path=${encodeURIComponent(filePath)}`
-    + `&x=${x}&y=${y}&w=${w}&h=${h}&max_edge=${maxEdge}`
+    + `&x=${x}&y=${y}&w=${w}&h=${h}&max_edge=${maxEdge}`,
   );
 }
 
@@ -728,7 +782,9 @@ export function connectJobWebSocket(
   onUpdate: (job: BatchJobStatus) => void,
   onClose?: () => void
 ): JobSocketHandle {
-  const wsUrl = `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`;
+  const wsUrl = appendSessionTokenQuery(
+    `${toWsBaseUrl(getApiBaseUrl())}/ws/jobs/${encodeURIComponent(jobId)}`,
+  );
   let closedByCaller = false;
   let reachedTerminal = false;
   let reconnectAttempts = 0;
@@ -879,7 +935,11 @@ export function connectTetherWebSocket(
   onUpdate: (update: TetherUpdate) => void,
   onClose?: () => void,
 ): WebSocket {
-  const ws = new WebSocket(`${toWsBaseUrl(getApiBaseUrl())}/ws/tether/${encodeURIComponent(sessionId)}`);
+  const ws = new WebSocket(
+    appendSessionTokenQuery(
+      `${toWsBaseUrl(getApiBaseUrl())}/ws/tether/${encodeURIComponent(sessionId)}`,
+    ),
+  );
   ws.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data as string) as TetherUpdate;
@@ -898,7 +958,7 @@ export function connectAgentWebSocket(handlers: {
   onClose?: () => void;
   onError?: () => void;
 }): WebSocket {
-  const wsUrl = `${toWsBaseUrl(getApiBaseUrl())}/ws/agent`;
+  const wsUrl = appendSessionTokenQuery(`${toWsBaseUrl(getApiBaseUrl())}/ws/agent`);
   const ws = new WebSocket(wsUrl);
   ws.onopen = () => handlers.onOpen?.();
   ws.onmessage = (msg) => {
@@ -1401,7 +1461,7 @@ export async function exportPresetPackV2(
 ): Promise<Blob> {
   const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/export-pack`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...getSessionAuthHeaders() },
     body: JSON.stringify({ preset_ids: presetIds, pack_name: packName }),
   });
   if (!response.ok) {
@@ -1414,7 +1474,7 @@ export async function exportPresetPackV2(
 export async function importPresetPackV2(zipData: ArrayBuffer | Blob): Promise<PresetPackImportResponse> {
   const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import-pack`, {
     method: "POST",
-    headers: { "Content-Type": "application/zip" },
+    headers: { "Content-Type": "application/zip", ...getSessionAuthHeaders() },
     body: zipData,
   });
   if (!response.ok) {
@@ -1433,6 +1493,7 @@ export async function importCommercialPresetsV2(files: File[]): Promise<PresetBa
   }
   const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/import`, {
     method: "POST",
+    headers: getSessionAuthHeaders(),
     body: form,
   });
   if (!response.ok) {
@@ -1549,7 +1610,9 @@ async function throwFormApiError(response: Response, fallbackPrefix: string): Pr
 }
 
 export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string {
-  return `${getApiBaseUrl()}/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`;
+  return appendSessionTokenQuery(
+    `${getApiBaseUrl()}/api/presets/v2/migration/hald-clut?level=${level}&markers=${markers ? "true" : "false"}`,
+  );
 }
 
 export async function downloadHaldClutBlob(level: 6 | 8 = 6, markers = true): Promise<Blob> {
@@ -1578,6 +1641,7 @@ export async function extractHaldClutPreset(params: {
 
   const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/hald-clut/extract`, {
     method: "POST",
+    headers: getSessionAuthHeaders(),
     body: form,
   });
   if (!response.ok) {
@@ -1621,6 +1685,7 @@ export async function inferPresetsFromImagePair(params: {
 
   const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/pair-infer`, {
     method: "POST",
+    headers: getSessionAuthHeaders(),
     body: form,
   });
   if (!response.ok) {
@@ -1649,6 +1714,7 @@ export async function parseCommercialPanel(params: {
 
   const response = await fetch(`${getApiBaseUrl()}/api/presets/v2/migration/panel-parse`, {
     method: "POST",
+    headers: getSessionAuthHeaders(),
     body: form,
   });
   if (!response.ok) {
@@ -1659,4 +1725,49 @@ export async function parseCommercialPanel(params: {
 
 export function fetchCommercialParamMap(): Promise<CommercialParamMap> {
   return requestJson<CommercialParamMap>("/api/presets/v2/migration/param-map");
+}
+
+export function fetchTelemetrySettings(): Promise<TelemetryStatusResponse> {
+  return requestJson<TelemetryStatusResponse>("/api/settings/telemetry");
+}
+
+export function updateTelemetrySettings(patch: TelemetryConfigUpdate): Promise<TelemetryStatusResponse> {
+  return requestJson<TelemetryStatusResponse>("/api/settings/telemetry", {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function testTelemetryServer(payload: {
+  endpoint_url?: string;
+  api_key?: string;
+}): Promise<TelemetryConnectionTestResponse> {
+  return requestJson<TelemetryConnectionTestResponse>("/api/settings/telemetry/test", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function flushTelemetryQueue(): Promise<{
+  uploaded: number;
+  failed: number;
+  error: string | null;
+  status: TelemetryStatusResponse;
+}> {
+  return requestJson("/api/settings/telemetry/flush", {
+    method: "POST",
+  });
+}
+
+export function clearTelemetryQueue(): Promise<TelemetryStatusResponse> {
+  return requestJson<TelemetryStatusResponse>("/api/settings/telemetry/queue", {
+    method: "DELETE",
+  });
+}
+
+export function swapBurstOpenEyes(payload: BurstEyeSwapRequest): Promise<BurstEyeSwapResponse> {
+  return requestJson<BurstEyeSwapResponse>("/api/culling/swap-open-eyes", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

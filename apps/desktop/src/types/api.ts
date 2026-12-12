@@ -2257,3 +2257,75 @@ export interface CommercialParamMap {
   description: string;
   rules: CommercialParamRule[];
 }
+
+export type TelemetryMode = "off" | "anonymous_recipe" | "training_flywheel";
+
+export interface TelemetryStatusResponse {
+  mode: TelemetryMode;
+  endpoint_url: string;
+  has_api_key: boolean;
+  api_key_preview: string;
+  auto_upload: boolean;
+  max_source_edge: number;
+  include_downsampled_source: boolean;
+  include_roi_patches: boolean;
+  strip_sensitive_exif: boolean;
+  exclude_children: boolean;
+  queued_bundles: number;
+  queued_bytes: number;
+  uploaded_total: number;
+  skipped_child_safe_total: number;
+  last_upload_at: string | null;
+  last_error: string | null;
+}
+
+export interface TelemetryConfigUpdate {
+  mode?: TelemetryMode;
+  endpoint_url?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  auto_upload?: boolean;
+  max_source_edge?: number;
+  include_downsampled_source?: boolean;
+  include_roi_patches?: boolean;
+}
+
+export interface TelemetryConnectionTestResponse {
+  ok: boolean;
+  endpoint_url: string;
+  latency_ms: number;
+  server_version?: string | null;
+  stored_bundles?: number | null;
+  message: string;
+}
+
+export type SwapRegionMode = "eyes_only" | "full_face";
+
+export interface BurstEyeSwapRequest {
+  target_path: string;
+  donor_paths: string[];
+  output_dir?: string | null;
+  target_face_indices?: number[] | null;
+  region_mode?: SwapRegionMode;
+  allow_already_open?: boolean;
+}
+
+export interface RescuedFaceItem {
+  target_face_index: number;
+  donor_path: string;
+  donor_filename: string;
+  donor_face_index: number;
+  identity_similarity: number;
+  before_eye_status: string;
+  after_eye_status: string;
+  donor_sharpness: number;
+  region_mode: SwapRegionMode;
+}
+
+export interface BurstEyeSwapResponse {
+  rescued_count: number;
+  output_path: string | null;
+  rescued_faces: RescuedFaceItem[];
+  skipped_reasons: string[];
+  message: string;
+}

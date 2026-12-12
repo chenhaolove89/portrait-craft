@@ -38,6 +38,15 @@ export function isPhotoEdited(histories: Record<string, ImageEditHistory>, path:
   return isHistoryEdited(histories[path]);
 }
 
+function adjustmentSignature({ ai_skin, ai_color, restore, cleanup_id, ...rest }: WorkbenchRecipe["adjustments"]) {
+  const activeRestore = restore && (restore.mode === "off" || restore.strength === 0)
+    ? { ...restore, mode: "off", strength: 0 } : restore;
+  return JSON.stringify({
+    ...rest, restore: activeRestore, cleanup_id: cleanup_id ?? undefined,
+    ai_skin: ai_skin || undefined, ai_color: ai_color?.strength ? ai_color : undefined,
+  });
+}
+
 export function isHistoryEdited(history?: ImageEditHistory): boolean {
   if (!history?.entries[history.index]) return false;
   if (history.initial_edited || history.entries[history.index].recipe.adjustments.cleanup_id) return true;
@@ -50,7 +59,7 @@ export function isHistoryEdited(history?: ImageEditHistory): boolean {
     initial.preset === current.preset &&
     JSON.stringify(initial.color_match ?? null) === JSON.stringify(current.color_match ?? null) &&
     JSON.stringify(initial.strength_overrides) === JSON.stringify(current.strength_overrides) &&
-    JSON.stringify(initial.adjustments) === JSON.stringify(current.adjustments) &&
+    adjustmentSignature(initial.adjustments) === adjustmentSignature(current.adjustments) &&
     JSON.stringify(initial.face_edits) === JSON.stringify(current.face_edits)
   ) {
     return false;

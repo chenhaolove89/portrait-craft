@@ -1,0 +1,239 @@
+"""Closed-loop PyTorch fine-tuning & ONNX export from Oracle Flywheel real retouch data.
+
+Consumes the dataset directory collected by `scripts/oracle_telemetry_receiver.py`
+(`dataset_manifest.jsonl` + `bundles/<id>/patch_*_before.png` & `patch_*_after.png` + `meta.json`)
+and fine-tunes `pc_skin_unet_v2.onnx` on real human-approved 512x512 retouch patches
+(prioritizing samples with manual `repairs` / `dodge_burn` strokes where the photographer
+corrected blemishes or local lighting by hand!).
+
+Usage:
+    uv run --with torch --with onnx --with onnxscript --with pillow --with numpy \
+        python scripts/finetune_from_oracle_flywheel.py \
+        --flywheel-dir /data/portrait-craft-flywheel \
+        --output-dir backend/src/portrait_craft/models \
+        --epochs 12
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+
+@dataclass(slots=True)
+class FlywheelPatchPair:
+    bundle_id: str
+    kind: str
+    has_manual_strokes: bool
+    before_path: Path
+    after_path: Path
+
+
+def discover_flywheel_patch_pairs(flywheel_dir: Path) -> list[FlywheelPatchPair]:
+    """Scan `dataset_manifest.jsonl` and `bundles/` for valid paired 512x512 lossless PNG patches."""
+    flywheel_dir = Path(flywheel_dir).resolve()
+    bundles_root = flywheel_dir / "bundles"
+    if not bundles_root.is_dir():
+        return []
+
+    pairs: list[FlywheelPatchPair] = []
+    seen_dirs: set[Path] = set()
+
+    manifest_path = flywheel_dir / "dataset_manifest.jsonl"
+    ordered_dirs: list[Path] = []
+    if manifest_path.is_file():
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+                rel = str(row.get("bundle_rel_dir") or "")
+                cand = (flywheel_dir / rel).resolve()
+                if cand.is_dir() and cand not in seen_dirs:
+                    seen_dirs.add(cand)
+                    ordered_dirs.append(cand)
+            except Exception:
+                continue
+
+    for extra in sorted(bundles_root.iterdir()):
+        if extra.is_dir() and extra.resolve() not in seen_dirs:
+            ordered_dirs.append(extra.resolve())
+
+    for b_dir in ordered_dirs:
+        meta_file = b_dir / "meta.json"
+        if not meta_file.is_file():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        recipe = meta.get("recipe") if isinstance(meta.get("recipe"), dict) else {}
+        if recipe.get("child_safe"):
+            continue
+        has_manual = bool(meta.get("has_manual_strokes"))
+        bundle_id = str(meta.get("bundle_id") or b_dir.name)
+        for p_info in meta.get("roi_patches") or []:
+            if not isinstance(p_info, dict):
+                continue
+            bf = b_dir / str(p_info.get("before_file") or "")
+            af = b_dir / str(p_info.get("after_file") or "")
+            if bf.is_file() and af.is_file():
+                pairs.append(
+                    FlywheelPatchPair(
+                        bundle_id=bundle_id,
+                        kind=str(p_info.get("kind") or "face_primary"),
+                        has_manual_strokes=has_manual,
+                        before_path=bf,
+                        after_path=af,
+                    )
+                )
+    return pairs
+
+
+def _load_pair_tensors(pair: FlywheelPatchPair, crop_size: int = 256) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load `(input_4ch [4, H, W], target_prob [1, H, W], target_residual [3, H, W])` numpy float32 arrays."""
+    b_img = Image.open(pair.before_path).convert("RGB")
+    a_img = Image.open(pair.after_path).convert("RGB")
+    if b_img.size != (crop_size, crop_size):
+        b_img = b_img.resize((crop_size, crop_size), Image.Resampling.LANCZOS)
+    if a_img.size != (crop_size, crop_size):
+        a_img = a_img.resize((crop_size, crop_size), Image.Resampling.LANCZOS)
+
+    b_01 = np.asarray(b_img, dtype=np.float32) / 255.0
+    a_01 = np.asarray(a_img, dtype=np.float32) / 255.0
+    residual = np.clip(a_01 - b_01, -0.22, 0.22)
+
+    # Derive supervision blemish probability from localized pixel edits (diff magnitude > 2.5/255)
+    diff_mag = np.linalg.norm(residual, axis=-1)
+    blemish_target = np.clip((diff_mag - 0.012) / 0.045, 0.0, 1.0).astype(np.float32)
+
+    # Soft elliptical interior mask avoiding patch edges
+    yy, xx = np.mgrid[0:crop_size, 0:crop_size].astype(np.float32)
+    r2 = ((xx - crop_size * 0.5) / (crop_size * 0.46)) ** 2 + ((yy - crop_size * 0.5) / (crop_size * 0.46)) ** 2
+    mask = np.clip(1.15 - r2, 0.0, 1.0).astype(np.float32)
+
+    in_4ch = np.concatenate([(b_01 - 0.5).transpose(2, 0, 1), mask[None, ...]], axis=0).astype(np.float32)
+    return in_4ch, (blemish_target * mask)[None, ...], (residual.transpose(2, 0, 1) * mask[None, ...]).astype(np.float32)
+
+
+def run_finetune(
+    flywheel_dir: Path,
+    output_dir: Path,
+    *,
+    epochs: int = 12,
+    batch_size: int = 8,
+    lr: float = 3e-4,
+) -> dict[str, Any]:
+    import sys
+
+    import torch
+    import torch.nn.functional as F
+
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from train_and_export_builtin_onnx import SkinDualHeadUNetV2, export_onnx_verified
+
+    pairs = discover_flywheel_patch_pairs(flywheel_dir)
+    if len(pairs) < 2:
+        raise ValueError(
+            f"Need at least 2 paired ROI samples in {flywheel_dir} to fine-tune (found {len(pairs)})."
+        )
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = SkinDualHeadUNetV2(width=20).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+
+    xs_list, probs_list, res_list, weights_list = [], [], [], []
+    for p in pairs:
+        x4, tp, tr = _load_pair_tensors(p, 256)
+        xs_list.append(x4)
+        probs_list.append(tp)
+        res_list.append(tr)
+        # Weight manual repair / manual dodge-burn samples 2x higher!
+        weights_list.append(2.0 if (p.has_manual_strokes or p.kind.startswith("manual_")) else 1.0)
+
+    x_all = torch.from_numpy(np.stack(xs_list)).to(device)
+    p_all = torch.from_numpy(np.stack(probs_list)).to(device)
+    r_all = torch.from_numpy(np.stack(res_list)).to(device)
+    w_all = torch.tensor(weights_list, dtype=torch.float32, device=device)
+
+    n_total = x_all.shape[0]
+    n_val = max(1, n_total // 5) if n_total >= 5 else 1
+    n_train = max(1, n_total - n_val) if n_total >= 3 else n_total
+
+    x_tr, p_tr, r_tr, w_tr = x_all[:n_train], p_all[:n_train], r_all[:n_train], w_all[:n_train]
+    x_va, r_va = x_all[-n_val:], r_all[-n_val:]
+
+    with torch.no_grad():
+        _, init_res = model(x_va)
+        init_val_mae = float(F.l1_loss(init_res, r_va).item())
+
+    rng = np.random.default_rng(42)
+    for _ep in range(max(1, epochs)):
+        model.train()
+        perm = rng.permutation(n_train)
+        for start in range(0, n_train, batch_size):
+            idx = perm[start : start + batch_size]
+            bx, bp, br, bw = x_tr[idx], p_tr[idx], r_tr[idx], w_tr[idx]
+            pred_p, pred_r = model(bx)
+            per_sample = (
+                F.l1_loss(pred_r, br, reduction="none").mean(dim=(1, 2, 3)) * 14.0
+                + F.binary_cross_entropy(pred_p.clamp(1e-5, 1.0 - 1e-5), bp, reduction="none").mean(dim=(1, 2, 3))
+            )
+            loss = (per_sample * bw).mean()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        _, final_res = model(x_va)
+        final_val_mae = float(F.l1_loss(final_res, r_va).item())
+
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    out_onnx = output_dir / "pc_skin_unet_v2.onnx"
+    dummy = torch.zeros((1, 4, 256, 256), dtype=torch.float32)
+    export_onnx_verified(
+        model.cpu(),
+        (dummy,),
+        out_onnx,
+        input_names=["input_rgb_mask"],
+        output_names=["blemish_prob", "skin_residual"],
+        dynamic_axes={
+            "input_rgb_mask": {0: "batch", 2: "height", 3: "width"},
+            "blemish_prob": {0: "batch", 2: "height", 3: "width"},
+            "skin_residual": {0: "batch", 2: "height", 3: "width"},
+        },
+    )
+    digest = hashlib.sha256(out_onnx.read_bytes()).hexdigest()
+    return {
+        "samples_used": len(pairs),
+        "init_val_mae": round(init_val_mae, 6),
+        "final_val_mae": round(final_val_mae, 6),
+        "exported_onnx": str(out_onnx),
+        "sha256": digest,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Fine-tune Portrait Craft micro-models from Oracle Flywheel data")
+    parser.add_argument("--flywheel-dir", required=True)
+    parser.add_argument("--output-dir", default="backend/src/portrait_craft/models")
+    parser.add_argument("--epochs", type=int, default=12)
+    args = parser.parse_args()
+    report = run_finetune(Path(args.flywheel_dir), Path(args.output_dir), epochs=args.epochs)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

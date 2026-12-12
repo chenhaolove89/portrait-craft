@@ -131,7 +131,7 @@ def body_outlines(bodies: list[BodyPose]) -> list[Outline]:
 def selection_mask(
     size: tuple[int, int], strokes: list[BrushStroke], outline: Outline | None = None, expand: float = 0,
 ) -> Mask:
-    """Expand only the initial selection. Manual erasures always win over that expansion."""
+    """Apply margin before manual corrections so erasures are respected."""
     w, h = size
     alpha = np.zeros((h, w), dtype=np.float32)
     if outline:
@@ -140,7 +140,15 @@ def selection_mask(
         radius = round(expand * min(w, h))
         if radius > 0:
             cv2.polylines(alpha, paths, True, 1.0, thickness=2 * radius)
-    paint_mask(alpha, [s.model_copy(update={"feather": 0, "flow": 1}) for s in strokes], size)
+    # For a freehand-only selection, expand the painted radius, never the eraser.
+    hard_brushes = [
+        s.model_copy(update={
+            "feather": 0, "flow": 1,
+            "size": s.size + (2 * expand if not outline and s.mode == "paint" else 0),
+        })
+        for s in strokes
+    ]
+    paint_mask(alpha, hard_brushes, size)
     return (alpha >= 0.5).astype(np.uint8) * 255
 
 

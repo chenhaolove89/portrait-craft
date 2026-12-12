@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { Brush, Eraser, Eye, Undo2, X } from "lucide-react";
-import { applyCleanup, loadCleanupBase, remapCleanupFaces, runPersonalGenerativeEdit } from "../../services/client";
-import type { BrushStroke, CleanupBase, FaceEdit, PersonalGenerativeRunResult, SourcePoint } from "../../types/api";
+import { Brush, Eraser, Eye, Lasso, MousePointer2, Undo2, Users, X } from "lucide-react";
+import { applyCleanup, loadCleanupBase, remapCleanupFaces, runPersonalGenerativeEdit, selectCleanupRegion } from "../../services/client";
+import type { BrushStroke, CleanupBase, CleanupOutline, FaceEdit, PersonalGenerativeRunResult, SourcePoint } from "../../types/api";
 import "./cleanup.css";
 
 type Props = {
@@ -40,7 +40,7 @@ export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdit
     <section className="inspector-card cleanup-panel">
       <h2 className="inspector-title">AI 局部消除</h2>
       <button className="btn btn-accent" type="button" disabled={!inputPath || disabled || removing} onClick={() => setOpen(true)}>
-        <Eraser size={15} /> {cleanupId ? "继续消除" : "涂抹路人或杂物"}
+        <Eraser size={15} /> {cleanupId ? "继续消除" : "选择路人或杂物"}
       </button>
       {cleanupId && <button type="button" className="btn btn-glass" disabled={disabled || removing} onClick={() => void clearLayer()}>
         移除消除图层
@@ -61,14 +61,42 @@ export function cleanupPoint(x: number, y: number, rect: Pick<DOMRect, "left" | 
   return [unit((x - rect.left) / rect.width), unit((y - rect.top) / rect.height)];
 }
 
-function drawStroke(canvas: HTMLCanvasElement, stroke: BrushStroke) {
+type Tool = BrushStroke["mode"] | "people" | "point" | "lasso";
+
+export function outlinePath(outline: CleanupOutline) {
+  return outline.map((ring) => "M" + ring.map(([x, y]) => x + "," + y).join("L") + "Z").join("");
+}
+
+function drawOutline(canvas: HTMLCanvasElement, outline: CleanupOutline, expand: number) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx || !outline.length) return;
+  const { width, height } = canvas;
+  ctx.globalCompositeOperation = "source-over";
+  ctx.strokeStyle = ctx.fillStyle = "#ff694d";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  for (const ring of outline) {
+    ring.forEach(([x, y], i) => {
+      if (i) ctx.lineTo(x * width, y * height);
+      else ctx.moveTo(x * width, y * height);
+    });
+    ctx.closePath();
+  }
+  ctx.fill("evenodd");
+  if (expand > 0) {
+    ctx.lineWidth = 2 * expand * Math.min(width, height);
+    ctx.stroke();
+  }
+}
+
+function drawStroke(canvas: HTMLCanvasElement, stroke: BrushStroke, expand = 0) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const { width, height } = canvas;
   ctx.globalCompositeOperation = stroke.mode === "erase" ? "destination-out" : "source-over";
   ctx.strokeStyle = "#ff694d";
   ctx.lineCap = ctx.lineJoin = "round";
-  ctx.lineWidth = stroke.size * Math.min(width, height);
+  ctx.lineWidth = (stroke.size + (stroke.mode === "paint" ? 2 * expand : 0)) * Math.min(width, height);
   ctx.beginPath();
   const [x, y] = stroke.points[0];
   ctx.moveTo(x * width, y * height);
@@ -85,7 +113,13 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
   const [result, setResult] = useState<PersonalGenerativeRunResult>();
   const [strokes, setStrokes] = useState<BrushStroke[]>([]);
   const [size, setSize] = useState(6);
-  const [mode, setMode] = useState<BrushStroke["mode"]>("paint");
+  const [mode, setMode] = useState<Tool>("paint");
+  const [outline, setOutline] = useState<CleanupOutline>([]);
+  const [people, setPeople] = useState<CleanupOutline[]>([]);
+  const [expand, setExpand] = useState(0);
+  const selected = !!(outline.length || strokes.length);
+  const brushMargin = outline.length ? 0 : expand;
+  const [area, setArea] = useState(0);
   const [target, setTarget] = useState<"object" | "bystander">("object");
   const [busy, setBusy] = useState("正在读取原片…");
   const [error, setError] = useState("");
@@ -110,20 +144,84 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
     const canvas = overlay.current;
     if (!canvas) return;
     canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-    for (const stroke of strokes) drawStroke(canvas, stroke);
+    drawOutline(canvas, outline, expand);
+    for (const stroke of strokes) drawStroke(canvas, stroke, brushMargin);
   }
-  useEffect(redraw, [strokes, result]);
+  useEffect(() => {
+    redraw();
+    const canvas = overlay.current;
+    if (!canvas || !selected || result) return;
+    // Estimate only the coloured overlay. Native mask validation remains authoritative.
+    const sample = document.createElement("canvas");
+    const scale = Math.min(1, 384 / Math.max(canvas.width, canvas.height));
+    sample.width = Math.max(1, Math.round(canvas.width * scale));
+    sample.height = Math.max(1, Math.round(canvas.height * scale));
+    const ctx = sample.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(canvas, 0, 0, sample.width, sample.height);
+    const { data } = ctx.getImageData(0, 0, sample.width, sample.height);
+    let sum = 0;
+    for (let i = 3; i < data.length; i += 4) sum += data[i];
+    setArea(sum / (255 * sample.width * sample.height));
+  }, [outline, expand, strokes, result]);
+
+  function choose(paths: CleanupOutline, person: boolean) {
+    setError("");
+    setOutline(paths);
+    setMode("paint");
+    setExpand(person ? .01 : .004);
+    if (person) setTarget("bystander");
+  }
+
+  function undo() {
+    setError("");
+    if ((!outline.length && strokes.length <= 1) || !strokes.length) {
+      setMode("paint");
+      setExpand(0);
+    }
+    if (strokes.length) setStrokes((items) => items.slice(0, -1));
+    else { setOutline([]); setExpand(0); }
+  }
+
+  async function detect(at?: SourcePoint) {
+    if (busy || !base || selected || drawing.current) return;
+    setError("");
+    if (!at && people.length) { setMode("people"); return; }
+    const controller = new AbortController();
+    request.current = controller;
+    setBusy(at ? "正在识别点选区域…" : "正在识别人物…");
+    try {
+      const { outlines } = await selectCleanupRegion(
+        { input_path: inputPath, cleanup_id: cleanupId }, base.source_sha256, at, controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      if (!outlines.length) {
+        setError(at ? "未识别出目标，请换个位置点击或手动圈选。" : "没有识别到人物，请尝试点选或圈选。");
+      } else if (at) {
+        choose(outlines[0], false);
+      } else {
+        setPeople(outlines);
+        setMode("people");
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!controller.signal.aborted) setBusy("");
+    }
+  }
 
   function point(e: PointerEvent<HTMLCanvasElement>) {
     return cleanupPoint(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
   }
   function start(e: PointerEvent<HTMLCanvasElement>) {
     if (busy || result || !e.isPrimary || e.button !== 0 || drawing.current) return;
+    if (mode === "people") return;
+    if (mode === "point") { void detect(point(e)); return; }
     if (strokes.length >= 64) { setError("最多 64 笔，请先撤销或完成本次消除。"); return; }
     setError("");
     e.currentTarget.setPointerCapture(e.pointerId);
-    drawing.current = { mode, size: size / 100, flow: 1, feather: 0, points: [point(e)] };
-    drawStroke(e.currentTarget, drawing.current);
+    drawing.current = { mode: mode === "lasso" ? "paint" : mode, size: size / 100, flow: 1, feather: 0, points: [point(e)] };
+    if (mode !== "lasso") drawStroke(e.currentTarget, drawing.current, brushMargin);
   }
   function move(e: PointerEvent<HTMLCanvasElement>) {
     const stroke = drawing.current;
@@ -131,14 +229,28 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
     const next = point(e);
     const prev = stroke.points.at(-1)!;
     stroke.points.push(next);
-    drawStroke(e.currentTarget, { ...stroke, points: [prev, next] });
+    if (mode === "lasso") {
+      redraw();
+      drawOutline(e.currentTarget, [stroke.points], 0);
+      const ctx = e.currentTarget.getContext("2d");
+      if (ctx) { ctx.lineWidth = 2; ctx.stroke(); }
+    } else {
+      drawStroke(e.currentTarget, { ...stroke, points: [prev, next] }, brushMargin);
+    }
   }
   function finish(e: PointerEvent<HTMLCanvasElement>) {
     const stroke = drawing.current;
     if (!stroke || !e.isPrimary) return;
     move(e);
     drawing.current = null;
-    setStrokes((items) => [...items, stroke]);
+    if (mode === "lasso") {
+      if (stroke.points.length < 3) { setError("请按住并圈出目标。"); redraw(); return; }
+      setOutline([stroke.points]);
+      setExpand(0);
+      setMode("paint");
+    } else {
+      setStrokes((items) => [...items, stroke]);
+    }
   }
 
   async function run() {
@@ -156,6 +268,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       } else {
         const candidate = await runPersonalGenerativeEdit({
           ...source, source_sha256: base.source_sha256, strokes, target,
+          outline, expand,
         }, { signal: controller.signal });
         if (!controller.signal.aborted) setResult(candidate);
       }
@@ -171,7 +284,10 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       onKeyDown={(e) => e.stopPropagation()} onCancel={onClose}>
       <header>
         <strong>AI 局部消除</strong>
-        <span>{result ? result.model_id + " · " + (result.fraction * 100).toFixed(2) + "%" : "原片坐标 · 单次 ≤ 10% · 累计 ≤ 15%"}</span>
+        {result ? <span>{result.model_id} · {(result.fraction * 100).toFixed(2)}%</span> : <>
+          {selected && <output className={area > .1 ? "cleanup-over" : ""}>已选约 {(area * 100).toFixed(2)}%</output>}
+          <span>原片坐标 · 单次 ≤ 10% · 累计 ≤ 15%</span>
+        </>}
         <button type="button" className="btn btn-glass" aria-label="取消并关闭" onClick={onClose}><X size={16} /></button>
       </header>
       <div className="cleanup-stage">
@@ -189,23 +305,69 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
             onPointerDown={start} onPointerMove={move} onPointerUp={finish}
             onPointerCancel={() => { drawing.current = null; redraw(); }}
             onLostPointerCapture={() => { if (drawing.current) { drawing.current = null; redraw(); } }} />
+          {!result && mode === "people" && (
+            <svg className="cleanup-people" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="已识别的人物">
+              {people.map((paths, i) => (
+                <path key={i} role="button" tabIndex={0} aria-label={"选择人物 " + (i + 1)}
+                  d={outlinePath(paths)} fillRule="evenodd" vectorEffect="non-scaling-stroke"
+                  onClick={() => choose(paths, true)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); choose(paths, true); }
+                  }} />
+              ))}
+            </svg>
+          )}
         </div>}
         {busy && <span className="cleanup-busy" role="status">{busy}</span>}
       </div>
       {error && <div role="alert">{error}</div>}
       {!error && base && !base.model_id && <div role="alert">请先在模型中心安装 LaMa 或 MI-GAN。</div>}
-      {!result && target === "bystander" && <div>请完整涂抹远处路人的头部和身体，避开保留人物。</div>}
+      {!result && !busy && !error && base?.model_id && (
+        <div className="cleanup-hint" role="status">
+          {mode === "people" ? "已识别 " + people.length + " 人，点击需要消除的远处路人。"
+            : mode === "point" ? "点击目标内部，识别后可补涂或擦除。"
+            : mode === "lasso" ? "按住并圈出目标，松开后自动闭合。"
+            : target === "bystander" ? "完整选中远处路人的头部和身体，避开保留人物。"
+            : ""}
+        </div>
+      )}
+      {!result && <div className="cleanup-tools" role="group" aria-label="选区工具">
+        {!selected && <>
+          <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "people"}
+            onClick={() => void detect()}><Users size={15} />识别人物</button>
+          <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "point"}
+            onClick={() => { setError(""); setMode("point"); }}><MousePointer2 size={14} />AI 点选</button>
+          <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "lasso"}
+            onClick={() => { setError(""); setMode("lasso"); }}><Lasso size={14} />圈选</button>
+        </>}
+        <button type="button" className="btn btn-glass" disabled={!!busy} aria-pressed={mode === "paint"}
+          onClick={() => { setError(""); setMode("paint"); }}><Brush size={14} />{selected ? "补涂" : "涂抹"}</button>
+        <button type="button" className="btn btn-glass" disabled={!!busy || !selected} aria-pressed={mode === "erase"}
+          onClick={() => { setError(""); setMode("erase"); }}><Eraser size={14} />擦除</button>
+        {(mode === "paint" || mode === "erase") && <label>笔刷
+          <input aria-label="笔刷大小" type="range" min={.2} step={.2} max={20} value={size}
+            disabled={!!busy} onChange={(e) => setSize(+e.target.value)} />
+          <output>{size}%</output>
+        </label>}
+        {selected && <label>选区外扩
+          <input aria-label="选区外扩" type="range" min={0} max={30} value={Math.round(expand * 1000)}
+            aria-valuetext={(expand * 100).toFixed(1) + "%"} disabled={!!busy}
+            onChange={(e) => { setError(""); setExpand(+e.target.value / 1000); }} />
+          <output>{(expand * 100).toFixed(1)}%</output>
+        </label>}
+      </div>}
       <footer>
         {!result ? <>
           <select aria-label="消除目标" disabled={!!busy} value={target}
-            onChange={(e) => setTarget(e.target.value === "object" ? "object" : "bystander")}>
+            onChange={(e) => { setError(""); setTarget(e.target.value === "object" ? "object" : "bystander"); }}>
             <option value="object">去杂物</option><option value="bystander">去远处路人</option>
           </select>
-          <button type="button" className="btn btn-glass" aria-pressed={mode === "paint"} onClick={() => setMode("paint")}><Brush size={14} />涂抹</button>
-          <button type="button" className="btn btn-glass" aria-pressed={mode === "erase"} onClick={() => setMode("erase")}><Eraser size={14} />擦除</button>
-          <input aria-label="笔刷大小" type="range" min={1} max={20} value={size} onChange={(e) => setSize(+e.target.value)} />
-          <button type="button" className="btn btn-glass" disabled={!!busy || !strokes.length}
-            onClick={() => { setError(""); setStrokes((s) => s.slice(0, -1)); }}><Undo2 size={14} />撤销</button>
+          <button type="button" className="btn btn-glass" disabled={!!busy || !selected}
+            onClick={undo}><Undo2 size={14} />撤销</button>
+          {selected && <button type="button" className="btn btn-glass" disabled={!!busy}
+            onClick={() => {
+              setStrokes([]); setOutline([]); setExpand(0); setError(""); setMode("paint");
+            }}>清空选区</button>}
         </> : <>
           <button type="button" className="btn btn-glass" disabled={!!busy} onClick={() => { setResult(undefined); setCompare(false); setError(""); }}>调整选区</button>
           <button type="button" className="btn btn-glass" aria-pressed={compare} onClick={() => setCompare(!compare)}>
@@ -213,7 +375,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
           </button>
         </>}
         <button type="button" className="btn btn-accent" onClick={() => void run()}
-          disabled={!!busy || !base?.model_id || !strokes.length || compare}>{result ? "应用到精修" : "预览消除"}</button>
+          disabled={!!busy || !base?.model_id || !selected || compare}>{result ? "应用到精修" : "预览消除"}</button>
       </footer>
     </dialog>
   );
