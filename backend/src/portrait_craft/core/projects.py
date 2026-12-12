@@ -308,34 +308,41 @@ def _build_mobile_preset_stack_hint(
 
 
 def _generate_cover_thumbnail(source_path: Path, cover_path: Path, *, max_edge: int = 640) -> bool:
-    """Render a compact sRGB JPEG cover thumbnail; silently returns False for undecodable files."""
+    """Render an EXIF-oriented, sRGB-managed JPEG cover thumbnail; returns False for undecodable files."""
     if not source_path.is_file():
         return False
     cover_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = cover_path.with_name(f".cover.{uuid4().hex}.tmp.jpg")
     try:
+        from portrait_craft.core.color import (
+            SRGB_ICC,
+            _convert_opened_to_srgb,
+            ensure_heif_registered,
+        )
+
+        ensure_heif_registered()
         try:
             with Image.open(source_path) as img:
-                rgb = img.convert("RGB")
+                rgb = _convert_opened_to_srgb(img)
                 rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                rgb.save(tmp, format="JPEG", quality=82, optimize=True)
+                rgb.save(tmp, format="JPEG", quality=85, optimize=True, icc_profile=SRGB_ICC)
         except Exception:
-            # Fallback for RAW files using rawpy embedded thumbnail if available.
+            # Fallback for camera RAW files using binary handle (safe on non-ASCII Windows paths).
             import io
 
             import rawpy
 
-            with rawpy.imread(str(source_path)) as raw:
+            with source_path.open("rb") as fh, rawpy.imread(fh) as raw:
                 thumb = raw.extract_thumb()
                 if thumb.format == rawpy.ThumbFormat.JPEG:
                     with Image.open(io.BytesIO(thumb.data)) as img:
-                        rgb = img.convert("RGB")
+                        rgb = _convert_opened_to_srgb(img)
                         rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                        rgb.save(tmp, format="JPEG", quality=82, optimize=True)
+                        rgb.save(tmp, format="JPEG", quality=85, optimize=True, icc_profile=SRGB_ICC)
                 else:
                     rgb = Image.fromarray(thumb.data).convert("RGB")
                     rgb.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
-                    rgb.save(tmp, format="JPEG", quality=82, optimize=True)
+                    rgb.save(tmp, format="JPEG", quality=85, optimize=True, icc_profile=SRGB_ICC)
         tmp.replace(cover_path)
         return True
     except Exception:

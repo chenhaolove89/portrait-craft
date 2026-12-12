@@ -764,11 +764,15 @@ def register_remote_mobile_routes(
                     "preserve_exif": payload.preserve_exif,
                     "tiff_compression": payload.tiff_compression,
                     "export_quality": payload.export_quality,
+                    "webp_lossless": payload.webp_lossless,
                     "export_max_edge": payload.export_max_edge,
                     "create_psd": payload.create_psd,
                     "create_proof": payload.create_proof,
                     "watermark": payload.watermark,
                     "filename_template": payload.filename_template,
+                    "art_frame": payload.art_frame,
+                    "export_before_after": payload.export_before_after,
+                    "before_after_layout": payload.before_after_layout,
                 },
             )
             deps.pipeline.validate_export_preset(preset)

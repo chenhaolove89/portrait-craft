@@ -36,6 +36,52 @@ The unmodified `pose_landmarker_full.task` bundle is supplied by Google's MediaP
 
 This model provides body landmarks and person confidence masks, not identity, age, or body-measurement certification. Occlusion, unusual poses, distant people, and poor lighting can degrade its predictions. Portrait Craft uses visibility thresholds and declines unsupported local operations rather than synthesizing missing anatomy.
 
+## MediaPipe Face Landmarker v2 model
+
+The unmodified `face_landmarker.task` bundle is supplied by Google's MediaPipe project.
+
+- Model: MediaPipe Face Landmarker (with 52 Blendshapes & 3D Facial Transformation Matrix), float16
+- File size: 3,758,596 bytes
+- Upstream download: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task
+- SHA-256 of the bundled file: `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`
+- Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker
+- License stated by the model card: Apache License 2.0
+- Upstream license: https://www.apache.org/licenses/LICENSE-2.0
+
+## MediaPipe Hand Landmarker model
+
+The unmodified `hand_landmarker.task` bundle is supplied by Google's MediaPipe project.
+
+- Model: MediaPipe Hand Landmarker (21 3D hand keypoints + handedness), float16
+- File size: 7,819,105 bytes
+- Upstream download: https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+- SHA-256 of the bundled file: `fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1`
+- Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/hand_landmarker
+- License stated by the model card: Apache License 2.0
+- Upstream license: https://www.apache.org/licenses/LICENSE-2.0
+
+## MediaPipe Hair Segmenter model
+
+The unmodified `hair_segmenter.tflite` model is supplied by Google's MediaPipe project.
+
+- Model: MediaPipe Hair Segmenter, 512 × 512 / 256 × 256 float32
+- File size: 781,618 bytes
+- Upstream download: https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite
+- SHA-256 of the bundled file: `2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84`
+- Documentation: https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter
+- License stated by the model card: Apache License 2.0
+- Upstream license: https://www.apache.org/licenses/LICENSE-2.0
+
+## Portrait Craft Self-Owned Micro-Models (Apache-2.0)
+
+The lightweight ONNX micro-models below are trained from scratch by Portrait Craft exclusively on procedural synthetic degradations (`scripts/train_and_export_builtin_onnx.py`, zero third-party image datasets) and released under the Apache License 2.0:
+
+- `pc_skin_unet_v2.onnx` (749,393 bytes, SHA-256 `5f2c52348d96e9a79b9aee251985101184653ed5e7cdabc21ec98b55faa5f8b8`) — Dual-head blemish probability & skin retouch residual UNet
+- `pc_neural_color_lut_v1.onnx` (1,467,566 bytes, SHA-256 `fbdc79ed371632728c6704fc0a45d50c2144491d46fd68940bb3e5f4b82390f6`) — 17×17×17 Neural 3D Color LUT predictor
+- `pc_eyeglass_deglare_v1.onnx` (750,032 bytes, SHA-256 `3d2550861b13785e6a11a9a1c910b217f01e9dac348047af6489536fecb00465`) — Eyeglass specular glare detector & residual suppressor
+- `pc_portrait_iqa_v1.onnx` (156,741 bytes, SHA-256 `f95c7083f51866ea3580659bd1ee4094d1fb092282297a78eced1d3ac13a831f`) — Multi-head portrait aesthetics, sharpness, exposure & scene-lighting classifier
+- `pc_face_restore_unet_v1.onnx` (749,941 bytes, SHA-256 `98a5585cbc0bf53838e096813a71e3d206befe3b73b74145d1a3c98e8165a406`) — Fidelity-conditioned 512px aligned face clarity residual UNet
+
 ---
 
 # Optional Downloadable Commercial-Safe AI Models (`models_manifest.json` v2)

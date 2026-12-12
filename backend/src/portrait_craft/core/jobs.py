@@ -53,6 +53,7 @@ from portrait_craft.core.security import PathGuard
 from portrait_craft.core.watermark import deduplicate_stem, render_export_stem
 from portrait_craft.retouch.color_match import PreparedColorMatch
 from portrait_craft.retouch.identity import (
+    VisionSuiteFaceEmbedder,
     build_session_tone_targets,
     cluster_session_identities,
     extract_photo_identities,
@@ -652,12 +653,13 @@ class JobManager:
         cached = self._session_tone_cache.get(cache_key)
         if cached is not None:
             return cached
+        embedder = VisionSuiteFaceEmbedder(self.pipeline.local_compute.vision_suite)
         photo_faces = []
         for path in image_paths:
             try:
                 entry = await self.pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
-                photo_faces.append(extract_photo_identities(str(path), arr, entry.analyzed_faces))
+                photo_faces.append(extract_photo_identities(str(path), arr, entry.analyzed_faces, embedder=embedder))
             except Exception:
                 continue
         if len(photo_faces) < 2:

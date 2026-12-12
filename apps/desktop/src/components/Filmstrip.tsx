@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Sparkles, Star, X } from "lucide-react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Plus, Sparkles, Star, UserMinus, X } from "lucide-react";
 import { getCulling } from "../services/culling";
 import type { CullingState } from "../services/culling";
 import type { SelectionModifiers } from "../services/photoSelection";
@@ -9,6 +9,7 @@ import { PhotoThumbnail } from "./PhotoLibrary";
 
 interface FilmstripProps {
   images: FolderInspection["images"];
+  totalLibraryCount?: number;
   currentPath: string;
   selectedPaths: ReadonlySet<string>;
   culling: CullingState;
@@ -18,10 +19,24 @@ interface FilmstripProps {
   onSelect: (path: string, modifiers: SelectionModifiers) => void;
   onNavigate: (path: string) => void;
   onSelectAll: () => void;
+  onRemoveFromPool?: (path: string) => void;
+  onBackToLibrary?: () => void;
+}
+
+export function computeFilmstripWheelDelta(
+  event: Pick<WheelEvent, "deltaX" | "deltaY" | "deltaMode">,
+  clientWidth: number,
+): number {
+  const raw = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+  if (raw === 0) return 0;
+  if (event.deltaMode === 1) return raw * 32;
+  if (event.deltaMode === 2) return raw * Math.max(120, clientWidth * 0.85);
+  return raw;
 }
 
 export function Filmstrip({
   images,
+  totalLibraryCount,
   currentPath,
   selectedPaths,
   culling,
@@ -31,7 +46,11 @@ export function Filmstrip({
   onSelect,
   onNavigate,
   onSelectAll,
+  onRemoveFromPool,
+  onBackToLibrary,
 }: FilmstripProps) {
+  const dockRef = useRef<HTMLElement>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
   const selectedRef = useRef<HTMLButtonElement>(null);
   const index = images.findIndex((photo) => photo.path === currentPath);
   const previous = images[index <= 0 ? images.length - 1 : index - 1];
@@ -43,10 +62,32 @@ export function Filmstrip({
     }
   }, [collapsed, index, currentPath]);
 
+  // Translate vertical mouse wheel scrolling on the filmstrip into smooth horizontal scrolling
+  // and prevent wheel events from leaking to the canvas zoom layer underneath.
+  useEffect(() => {
+    const dock = dockRef.current;
+    if (!dock || collapsed) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
+      const strip = stripRef.current;
+      if (!strip) return;
+      const delta = computeFilmstripWheelDelta(event, strip.clientWidth);
+      if (delta === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (strip.scrollWidth > strip.clientWidth) {
+        strip.scrollLeft += delta;
+      }
+    };
+    dock.addEventListener("wheel", handleWheel, { passive: false });
+    return () => dock.removeEventListener("wheel", handleWheel);
+  }, [collapsed, images.length]);
+
   if (images.length < 1) return null;
 
   return (
     <section
+      ref={dockRef}
       className={`workbench-filmstrip pc-glass-l1 ${collapsed ? "is-collapsed" : ""}`}
       aria-label="底部胶片缩略带"
     >
@@ -63,7 +104,11 @@ export function Filmstrip({
             <ChevronLeft size={15} aria-hidden="true" />
           </button>
           <span className="filmstrip-counter tnum" aria-live="polite">
+            <span className="filmstrip-pool-tag">精修池</span>
             {index < 0 ? `${images.length} 张` : `${index + 1} / ${images.length}`}
+            {typeof totalLibraryCount === "number" && totalLibraryCount > images.length && (
+              <span className="filmstrip-total-hint">（图库 {totalLibraryCount}）</span>
+            )}
           </span>
           <button
             type="button"
@@ -81,7 +126,29 @@ export function Filmstrip({
           {selectedPaths.size > 1 && (
             <span className="filmstrip-sel-badge tnum">已选 {selectedPaths.size} 张</span>
           )}
-          <button type="button" className="btn btn-glass btn-xs" onClick={onSelectAll} title="全选胶片带照片 (Ctrl+A)">
+          {onRemoveFromPool && currentPath && (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={() => onRemoveFromPool(currentPath)}
+              title="将当前照片移出精修池（不删除原片，仍保留在图库中）"
+            >
+              <UserMinus size={12} aria-hidden="true" />
+              <span>移出精修</span>
+            </button>
+          )}
+          {onBackToLibrary && (
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              onClick={onBackToLibrary}
+              title="返回图库继续精选更多照片加入精修池"
+            >
+              <Plus size={12} aria-hidden="true" />
+              <span>图库补选</span>
+            </button>
+          )}
+          <button type="button" className="btn btn-glass btn-xs" onClick={onSelectAll} title="全选精修池照片 (Ctrl+A)">
             全选 ({images.length})
           </button>
           <button
@@ -98,7 +165,7 @@ export function Filmstrip({
       </div>
 
       {!collapsed && (
-        <div className="strip-photos">
+        <div ref={stripRef} className="strip-photos">
           {images.map((photo) => {
             const current = photo.path === currentPath;
             const selected = selectedPaths.has(photo.path);

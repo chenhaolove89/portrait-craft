@@ -60,7 +60,10 @@ export function ColorMatchPanel({
     setExportFeedback(null);
     try {
       const res = await exportColorMatchLut({
-        color_match: { ...match, method: "lut_3d" },
+        color_match: {
+          ...match,
+          method: match.method === "neural_lut" ? "neural_lut" : "lut_3d",
+        },
         input_path: inputPath?.trim() || null,
         save_to_library: saveToLibrary,
       });
@@ -196,6 +199,7 @@ export function ColorMatchPanel({
         <>
           <div className="edit-tabs" role="group" aria-label="追色模式">
             {([
+              ["neural_lut", "神经 3D LUT"],
               ["lut_3d", "3D 智能追色"],
               ["reinhard", "经典色彩匹配"],
             ] as const satisfies ReadonlyArray<[ColorMatchMethod, string]>).map(([mode, label]) => (

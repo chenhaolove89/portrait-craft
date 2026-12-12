@@ -20,6 +20,7 @@ from numpy.typing import NDArray
 
 from portrait_craft.core.edit_settings import (
     ColorAdjustments,
+    InteractiveMaskPrompt,
     LinearGradientMask,
     LocalAdjustment,
     LocalMaskModifier,
@@ -46,7 +47,7 @@ _RAW_G9 = np.exp(-0.5 * (np.asarray(GAUSS9_OFFSETS, dtype=np.float64) / 2.0) ** 
 GAUSS9_WEIGHTS: tuple[float, ...] = tuple(float(v) for v in (_RAW_G9 / np.sum(_RAW_G9)))
 
 _NON_BRUSH_MASK_TYPES: frozenset[str] = frozenset(
-    ("linear_gradient", "radial_gradient", "subject", "background", *SEMANTIC_LOCAL_MASK_TYPES)
+    ("linear_gradient", "radial_gradient", "interactive_ai", "subject", "background", *SEMANTIC_LOCAL_MASK_TYPES)
 )
 _SUBJECT_DEPENDENT_MASK_TYPES: frozenset[str] = frozenset(
     ("subject", "background", "sky", "body_skin", "hair", "clothing")
@@ -148,6 +149,10 @@ def layer_has_active_mask(layer: LocalAdjustment) -> bool:
     """Return True if this local adjustment layer contributes visible non-neutral masking."""
     if not layer.visible or layer.opacity <= 0 or layer.adjustments == _NEUTRAL_LOCAL:
         return False
+    if layer.mask_type == "interactive_ai":
+        prompt = layer.interactive_prompt
+        has_prompt = prompt is not None and (bool(prompt.points) or prompt.box is not None)
+        return has_prompt or bool(layer.strokes) or bool(layer.modifiers) or layer.invert
     if layer.mask_type in _NON_BRUSH_MASK_TYPES:
         return True
     return bool(layer.strokes) or bool(layer.modifiers) or layer.invert
@@ -179,8 +184,8 @@ def local_layers_need_semantic_context(
     *,
     preview_layer_id: str | None = None,
 ) -> bool:
-    """Return True if any active (or previewed) layer references one of the 8 fine-grained AI semantic masks."""
-    semantic_set = frozenset(SEMANTIC_LOCAL_MASK_TYPES)
+    """Return True if any active (or previewed) layer references AI semantic or interactive SAM 2.1 masks."""
+    semantic_set = frozenset((*SEMANTIC_LOCAL_MASK_TYPES, "interactive_ai"))
     for layer in layers:
         active_or_preview = layer_has_active_mask(layer) or (
             preview_layer_id is not None and layer.id == preview_layer_id
@@ -256,6 +261,7 @@ def _rasterize_base_kind(
     *,
     linear_gradient: LinearGradientMask | None,
     radial_gradient: RadialGradientMask | None,
+    interactive_prompt: InteractiveMaskPrompt | None = None,
     subject_matte: NDArray[np.float32] | None,
     semantic_ctx: SemanticMaskContext | None,
     feather: float = 0.0,
@@ -265,6 +271,39 @@ def _rasterize_base_kind(
         mask = _linear_gradient_mask(linear_gradient or LinearGradientMask(), size, target_size, origin)
     elif kind == "radial_gradient":
         mask = _radial_gradient_mask(radial_gradient or RadialGradientMask(), size, target_size, origin)
+    elif kind == "interactive_ai":
+        if (
+            semantic_ctx is not None
+            and interactive_prompt is not None
+            and (interactive_prompt.points or interactive_prompt.box is not None)
+        ):
+            full_m, _mid, _iou = semantic_ctx.predict_interactive_full(
+                interactive_prompt.points,
+                interactive_prompt.labels,
+                interactive_prompt.box,
+            )
+            full_work = full_m.copy()
+            if feather > 1e-4:
+                sigma = resolve_local_feather_sigma(feather, size)
+                if sigma > 0.25:
+                    full_work = cv2.GaussianBlur(full_work, (0, 0), sigma, borderType=cv2.BORDER_REFLECT101)
+            ox, oy = origin
+            if (
+                ox >= 0
+                and oy >= 0
+                and oy + target_h <= full_work.shape[0]
+                and ox + target_w <= full_work.shape[1]
+            ):
+                return np.ascontiguousarray(
+                    np.clip(full_work[oy : oy + target_h, ox : ox + target_w], 0.0, 1.0),
+                    dtype=np.float32,
+                )
+            return np.clip(
+                cv2.resize(full_work, (target_w, target_h), interpolation=cv2.INTER_LINEAR),
+                0.0,
+                1.0,
+            ).astype(np.float32)
+        return np.zeros((target_h, target_w), dtype=np.float32)
     elif kind == "subject":
         if subject_matte is not None and subject_matte.shape == (target_h, target_w):
             mask = np.clip(subject_matte, 0.0, 1.0).astype(np.float32).copy()
@@ -377,6 +416,7 @@ def _apply_boolean_modifier(
         origin,
         linear_gradient=mod.linear_gradient,
         radial_gradient=mod.radial_gradient,
+        interactive_prompt=mod.interactive_prompt,
         subject_matte=subject_matte,
         semantic_ctx=semantic_ctx,
         feather=mod.feather,
@@ -414,6 +454,7 @@ def rasterize_local_mask(
         origin,
         linear_gradient=layer.linear_gradient,
         radial_gradient=layer.radial_gradient,
+        interactive_prompt=layer.interactive_prompt,
         subject_matte=subject_matte,
         semantic_ctx=semantic_ctx,
         feather=layer.feather,

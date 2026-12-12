@@ -8,6 +8,7 @@ import { CollaborationPanel } from "./components/CollaborationPanel";
 import { ColorMatchPanel } from "./components/ColorMatchPanel";
 import { DeliveryJobs } from "./components/DeliveryJobs";
 import { DeliveryPanel } from "./components/DeliveryPanel";
+import { EditQueueGate } from "./components/EditQueueGate";
 import { EditWorkbench } from "./components/EditWorkbench";
 import { Filmstrip } from "./components/Filmstrip";
 import { PhotoLibrary } from "./components/PhotoLibrary";
@@ -43,6 +44,7 @@ import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
+import { batchFlagPhotos, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingState } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
@@ -291,6 +293,10 @@ export function App({
     handleResetManualGroups,
     handleUndoAiApply,
     handleSendKeptToEdit,
+    handlePromoteAndEdit,
+    handleSendAllToEdit,
+    handleSendAiKeptToEdit,
+    handleRemoveFromEditPool,
   } = useSmartCullingWorkflow({
     images,
     inspectionFolder: inspection?.folder,
@@ -307,13 +313,19 @@ export function App({
     clearSelection,
     setEditorFeedback,
   });
-  const filmstrip = useMemo(
+  const libraryVisibleImages = useMemo(
     () => filterLibrary(images ?? [], culling, cullFilter, aiByPath),
     [images, culling, cullFilter, aiByPath],
   );
+  const editPoolImages = useMemo(
+    () => selectEditPoolImages(images ?? [], culling),
+    [images, culling],
+  );
+  const filmstrip = mode === "edit" ? editPoolImages : libraryVisibleImages;
   const visiblePaths = useMemo(() => filmstrip.map((image) => image.path), [filmstrip]);
+  const editPoolEmptyGate = mode === "edit" && (images?.length ?? 0) > 0 && editPoolImages.length === 0;
   useEffect(() => {
-    if (mode !== "library" || !visiblePaths.length) return;
+    if ((mode !== "library" && mode !== "edit") || !visiblePaths.length) return;
     if (!visiblePaths.includes(previewSource)) {
       setPreviewPath(visiblePaths[0]);
     }
@@ -681,9 +693,7 @@ export function App({
   };
 
   const editPhoto = (path: string) => {
-    setSelection(null);
-    focusPhoto(path);
-    setMode("edit");
+    handlePromoteAndEdit([path], focusPhoto);
   };
 
   const handleInspect = useCallback(async (folder: string, includeSubfolders: boolean) => {
@@ -754,6 +764,7 @@ export function App({
       ));
       discardPreview();
       if (!options?.restoring && res.images.length <= 2) {
+        setCulling((current) => batchFlagPhotos(current, res.images.map((img) => img.path), "keep"));
         setMode("edit");
       }
     } catch (err) {
@@ -1046,13 +1057,13 @@ export function App({
 
   useEffect(() => {
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
-    if (mode !== "edit" || !health || healthError || !previewSource || stagedPreview ||
+    if (mode !== "edit" || editPoolEmptyGate || !health || healthError || !previewSource || stagedPreview ||
       previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
       if (requestedPreview.current !== requestKey) void handlePreview();
     }, cropMode ? 110 : brushPending ? 70 : 160);
     return () => window.clearTimeout(timer);
-  }, [brushPending, cropMode, handlePreview, health, healthError, livePreview, mode,
+  }, [brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
 
   prefetchSchedulerRef.current = useNeighborPrefetch({
@@ -1209,6 +1220,29 @@ export function App({
     ...fromPreset(presets.find((preset) => preset.name === recipe.preset) ?? FALLBACK_PRESETS[0]),
     face_edits: [],
   }), [presets, recipe.preset]);
+  const deliveryFallbackRecipe = useMemo(
+    () => (deliveryRule === "selected"
+      ? {
+          ...defaultPhotoRecipe,
+          export_format: recipe.export_format,
+          export_bit_depth: recipe.export_bit_depth,
+          export_color_space: recipe.export_color_space,
+          preserve_exif: recipe.preserve_exif,
+          tiff_compression: recipe.tiff_compression,
+          export_quality: recipe.export_quality,
+          webp_lossless: recipe.webp_lossless,
+          export_max_edge: recipe.export_max_edge,
+          create_psd: recipe.create_psd,
+          create_proof: recipe.create_proof,
+          watermark: recipe.watermark,
+          filename_template: recipe.filename_template,
+          art_frame: recipe.art_frame,
+          export_before_after: recipe.export_before_after,
+          before_after_layout: recipe.before_after_layout,
+        }
+      : recipe),
+    [defaultPhotoRecipe, deliveryRule, recipe],
+  );
   const activePresetDefaults = useMemo(
     () => computeSlotBaselineRecipe(defaultPhotoRecipe, presetStack),
     [defaultPhotoRecipe, presetStack],
@@ -1354,10 +1388,29 @@ export function App({
         ? "适应全局"
         : undefined;
 
+  const workflowCounts = useMemo(
+    () => resolveWorkflowCounts(images ?? [], culling, histories),
+    [images, culling, histories],
+  );
+  const aiRecommendedCount = useMemo(
+    () => Object.values(aiByPath).filter((item) => item.recommended_flag === "keep" && !dismissedAiPaths.has(item.path)).length,
+    [aiByPath, dismissedAiPaths],
+  );
+
   const visibleNotice = previewError ?? editorFeedback;
   const groupActions = (selectedPaths.size > 1 || syncTargets.length > 0 || canUndoSync) && (
     <div className="photo-group-actions" aria-label="所选照片操作">
       <span className="tnum" aria-live="polite">已选 <strong>{selectedPaths.size}</strong> 张</span>
+      {mode === "library" && selectedPaths.size > 0 && (
+        <button
+          type="button"
+          className="btn btn-glass-accent btn-xs"
+          onClick={() => handlePromoteAndEdit(selectedPaths, focusPhoto)}
+          title="将选中的照片标记为留片并直接进入精修池"
+        >
+          <ArrowRight size={13} aria-hidden="true" /> 送入精修 ({selectedPaths.size})
+        </button>
+      )}
       <button type="button" className="btn btn-glass btn-xs" disabled={!selectedPhoto || !syncTargets.length}
         onClick={() => setSyncScope({ sourcePath: previewSource, targets: syncTargets })}>
         <Copy size={13} aria-hidden="true" /> 同步参数
@@ -1417,9 +1470,23 @@ export function App({
         activeProjectName={activeProject?.project_name}
         onBackToProjectHub={onBackToProjectHub}
         onOpenProjectSettings={onOpenProjectSettings}
+        modeCounts={{
+          library: workflowCounts.total,
+          edit: workflowCounts.kept,
+          delivery: workflowCounts.editedInPool > 0 ? workflowCounts.editedInPool : workflowCounts.kept,
+        }}
         action={mode === "library" ? (
-          <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
-            onClick={() => setMode("edit")}>精修当前 <ArrowRight size={14} aria-hidden="true" /></button>
+          workflowCounts.kept > 0 ? (
+            <button type="button" className="btn btn-primary btn-xs"
+              onClick={() => handleSendKeptToEdit(focusPhoto)}>
+              进入精修 ({workflowCounts.kept}) <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          ) : (
+            <button type="button" className="btn btn-primary btn-xs" disabled={!selectedPhoto}
+              onClick={() => selectedPhoto && handlePromoteAndEdit([selectedPhoto.path], focusPhoto)}>
+              留片并精修 <ArrowRight size={14} aria-hidden="true" />
+            </button>
+          )
         ) : mode === "delivery" ? (
           <button type="button" className="btn btn-glass btn-xs" disabled={!previewSource || !canExport || isSubmitting}
             onClick={() => void handleDelivery([{
@@ -1483,6 +1550,17 @@ export function App({
             />
           </div>
           <div className="workbench-editor" hidden={mode !== "edit"}>
+            {editPoolEmptyGate ? (
+              <EditQueueGate
+                totalCount={workflowCounts.total}
+                nonRejectedCount={workflowCounts.nonRejected}
+                rejectedCount={workflowCounts.rejected}
+                aiRecommendedCount={aiRecommendedCount}
+                onGoLibrary={() => setMode("library")}
+                onSendAllToEdit={() => handleSendAllToEdit(focusPhoto)}
+                onSendAiKeptToEdit={aiRecommendedCount > 0 ? () => handleSendAiKeptToEdit(focusPhoto) : undefined}
+              />
+            ) : (
             <CenterViewport
               sourcePath={previewSource}
               editPreview={activePreview}
@@ -1591,10 +1669,12 @@ export function App({
               }}
               onNotice={setEditorFeedback}
             />
-            {mode === "edit" && <>
+            )}
+            {mode === "edit" && !editPoolEmptyGate && <>
               {groupActions}
               <Filmstrip
-                images={filmstrip}
+                images={editPoolImages}
+                totalLibraryCount={images?.length ?? 0}
                 currentPath={previewSource}
                 selectedPaths={selectedPaths}
                 culling={culling}
@@ -1607,6 +1687,8 @@ export function App({
                   paths: visiblePaths,
                   anchor: previewSource || visiblePaths[0],
                 })}
+                onRemoveFromPool={(path) => handleRemoveFromEditPool(path, focusPhoto)}
+                onBackToLibrary={() => setMode("library")}
               />
             </>}
           </div>
@@ -1616,8 +1698,10 @@ export function App({
               {previewSource && <span title={previewSource}>当前照片 · {previewSource.split(/[\\/]/).pop()}</span>}
             </header>
             <DeliveryPanel images={images ?? []} culling={culling} histories={histories}
-              fallbackRecipe={deliveryRule === "selected" ? defaultPhotoRecipe : recipe}
+              fallbackRecipe={deliveryFallbackRecipe}
               selectedPaths={selectedPaths} rule={deliveryRule} onRule={setDeliveryRule}
+              isTrialActive={isTrialActive}
+              onDiscardTrial={clearTrialPreview}
               sessionToneConsistency={sessionToneConsistency}
               onSessionToneConsistency={setSessionToneConsistency}
               sessionExposureWbSync={sessionExposureWbSync}
@@ -1626,7 +1710,10 @@ export function App({
               onExport={(items) => void handleDelivery(items)} onVerify={() => void handleVerifyDelivery()}
               onApplyReview={(items) => setCulling((current) => items.reduce((updated, item) => updateCulling(
                 updated, item.source_path, { rating: item.rating, flag: item.flag, comment: item.comment },
-              ), current))} onNotice={setEditorFeedback} />
+              ), current))} onNotice={setEditorFeedback}
+              onEditPhoto={editPhoto}
+              onGoLibrary={() => setMode("library")}
+              onGoEdit={() => setMode("edit")} />
             <DeliveryJobs jobs={jobs} activeJob={activeJob} onSelectJob={setActiveJobId}
               onOpenInPhotoCraft={(path) => void handleOpenInPhotoCraft(path)} onEdit={editPhoto}
               onCancelJob={(id) => void handleCancelJob(id)}
@@ -1687,7 +1774,7 @@ export function App({
               <CollaborationPanel workspace={collaboration} />
             </GalleryInspector>
           </div>
-          <div className="inspector-page edit-inspector" hidden={mode !== "edit"}>
+          <div className={`inspector-page edit-inspector ${editPoolEmptyGate ? "is-pool-empty" : ""}`} hidden={mode !== "edit"}>
             <EditWorkbench
               recipe={recipe}
               onRequestSemanticMask={requestSemanticMask}

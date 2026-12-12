@@ -118,6 +118,9 @@ class PhotoCullAnalysis(BaseModel):
     focus_score: float
     expression_score: float
     exposure_composition_score: float
+    aesthetic_score: float = 0.0
+    embedding_model: str | None = None
+    blendshapes_active: bool = False
     face_count: int
     closed_eye_faces: list[int] = Field(default_factory=list)
     blurry_eye_faces: list[int] = Field(default_factory=list)
@@ -203,6 +206,8 @@ class _VisualSignature:
     captured_ts: float | None
     mtime_ns: int
     filename: str
+    embedding: NDArray[np.float32] | None = None
+    embedding_model: str | None = None
 
 
 def _natural_sort_key(name: str) -> tuple[Any, ...]:

@@ -150,7 +150,7 @@ def _hue_to_lab_direction(hue_deg: float) -> tuple[float, float]:
     """Map an HSV/wheel hue angle [0..360] to a unit-length (a*, b*) chromatic direction in CIE Lab."""
     hsv_pixel = np.array([[[float(hue_deg % 360.0), 1.0, 0.82]]], dtype=np.float32)
     rgb_pixel = cv2.cvtColor(hsv_pixel, cv2.COLOR_HSV2RGB)
-    lab_pixel = cv2.cvtColor(rgb_pixel, cv2.COLOR_RGB2LAB)
+    lab_pixel = rgb_to_lab_float(rgb_pixel)
     a = float(lab_pixel[0, 0, 1])
     b = float(lab_pixel[0, 0, 2])
     norm = math.hypot(a, b)
@@ -261,17 +261,24 @@ def apply_defringe(
     arr = image if floating else (image.astype(np.float32) / 255.0)
 
     luma = (0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]).astype(np.float32)
-    k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    # Scale chromatic-aberration detection & cleanup kernels smoothly with resolution
+    # so 4K/6K exports clean wide purple/green fringes just as cleanly as the 1440px preview.
+    h, w = luma.shape[:2]
+    defringe_scale = max(1.0, min(h, w) / 1200.0)
+    k_contrast_sz = min(19, max(7, int(round(7.0 * (defringe_scale ** 0.72))) | 1))
+    k_grad_sz = min(15, max(5, int(round(5.0 * (defringe_scale ** 0.72))) | 1))
+    clean_sigma = min(7.2, 2.4 * (defringe_scale ** 0.72))
+    k_contrast = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_contrast_sz, k_contrast_sz))
+    k_grad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_grad_sz, k_grad_sz))
 
-    local_max = cv2.dilate(luma, k7)
-    local_min = cv2.erode(luma, k7)
+    local_max = cv2.dilate(luma, k_contrast)
+    local_min = cv2.erode(luma, k_contrast)
     local_contrast = local_max - local_min
 
     gx = cv2.Sobel(luma, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(luma, cv2.CV_32F, 0, 1, ksize=3)
     grad = np.hypot(gx, gy).astype(np.float32)
-    grad_near = cv2.dilate(grad, k5)
+    grad_near = cv2.dilate(grad, k_grad)
 
     # Require high local dynamic range, bright highlight side, and immediate edge gradient.
     edge_gate = (
@@ -312,12 +319,12 @@ def apply_defringe(
 
     # Normalized healthy-neighbor chroma replacement combined with neutral desaturation.
     healthy_w = np.clip(1.0 - fringe_mask, 0.03, 1.0).astype(np.float32)
-    den = cv2.GaussianBlur(healthy_w, (0, 0), sigmaX=2.4, sigmaY=2.4, borderType=cv2.BORDER_REFLECT101)
+    den = cv2.GaussianBlur(healthy_w, (0, 0), sigmaX=clean_sigma, sigmaY=clean_sigma, borderType=cv2.BORDER_REFLECT101)
     a_clean = cv2.GaussianBlur(
-        a_ch * healthy_w, (0, 0), sigmaX=2.4, sigmaY=2.4, borderType=cv2.BORDER_REFLECT101,
+        a_ch * healthy_w, (0, 0), sigmaX=clean_sigma, sigmaY=clean_sigma, borderType=cv2.BORDER_REFLECT101,
     ) / np.maximum(den, 1e-4)
     b_clean = cv2.GaussianBlur(
-        b_ch * healthy_w, (0, 0), sigmaX=2.4, sigmaY=2.4, borderType=cv2.BORDER_REFLECT101,
+        b_ch * healthy_w, (0, 0), sigmaX=clean_sigma, sigmaY=clean_sigma, borderType=cv2.BORDER_REFLECT101,
     ) / np.maximum(den, 1e-4)
 
     target_a = a_clean * 0.18

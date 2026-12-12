@@ -60,11 +60,15 @@ def _fallback_denoise_deblur(
     l_chan = lab[:, :, 0]
     a_chan = lab[:, :, 1]
     b_chan = lab[:, :, 2]
+    h, w = l_chan.shape[:2]
+    scale = max(1.0, min(h, w) / 1200.0)
 
     if mode == "deblur":
-        # Mild multi-scale deblur with ringing clamp
-        blur_fine = cv2.GaussianBlur(l_chan, (0, 0), 1.15, borderType=cv2.BORDER_REFLECT101)
-        blur_mid = cv2.GaussianBlur(l_chan, (0, 0), 2.4, borderType=cv2.BORDER_REFLECT101)
+        # Mild multi-scale deblur with resolution-adaptive kernels & ringing clamp
+        sigma_fine = min(3.4, 1.15 * (scale ** 0.72))
+        sigma_mid = min(7.2, 2.4 * (scale ** 0.72))
+        blur_fine = cv2.GaussianBlur(l_chan, (0, 0), sigma_fine, borderType=cv2.BORDER_REFLECT101)
+        blur_mid = cv2.GaussianBlur(l_chan, (0, 0), sigma_mid, borderType=cv2.BORDER_REFLECT101)
         detail_fine = np.clip(l_chan - blur_fine, -10.0, 10.0)
         detail_mid = np.clip(blur_fine - blur_mid, -8.0, 8.0)
         # Suppress amplifying tiny sensor noise below threshold
@@ -73,16 +77,20 @@ def _fallback_denoise_deblur(
         lab[:, :, 0] = l_out
         return lab_to_rgb_float(lab)
 
-    # High-ISO color + luminance guided/bilateral denoise
-    a_den = cv2.bilateralFilter(a_chan.astype(np.float32), 7, 14.0 + 16.0 * strength, 6.0)
-    b_den = cv2.bilateralFilter(b_chan.astype(np.float32), 7, 14.0 + 16.0 * strength, 6.0)
+    # High-ISO color + luminance guided/bilateral denoise (scale-adaptive across preview vs 4K/6K export)
+    bi_d = min(13, max(7, int(round(7.0 * (scale ** 0.5))) | 1))
+    bi_sigma_chroma = min(16.0, 6.0 * (scale ** 0.65))
+    bi_sigma_luma = min(8.5, 3.0 * (scale ** 0.65))
+    a_den = cv2.bilateralFilter(a_chan.astype(np.float32), bi_d, 14.0 + 16.0 * strength, bi_sigma_chroma)
+    b_den = cv2.bilateralFilter(b_chan.astype(np.float32), bi_d, 14.0 + 16.0 * strength, bi_sigma_chroma)
     if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
         l_norm = np.clip(l_chan / 100.0, 0.0, 1.0).astype(np.float32)
         eps = float((0.002 + 0.010 * strength) ** 2)
-        l_guided = cv2.ximgproc.guidedFilter(l_norm, l_norm, radius=3, eps=eps)
+        guided_r = min(9, max(3, int(round(3.0 * (scale ** 0.65)))))
+        l_guided = cv2.ximgproc.guidedFilter(l_norm, l_norm, radius=guided_r, eps=eps)
         l_den = np.clip(l_guided * 100.0, 0.0, 100.0)
     else:
-        l_den = cv2.bilateralFilter(l_chan.astype(np.float32), 7, 4.5 + 7.5 * strength, 3.0)
+        l_den = cv2.bilateralFilter(l_chan.astype(np.float32), bi_d, 4.5 + 7.5 * strength, bi_sigma_luma)
 
     lab[:, :, 0] = l_den
     lab[:, :, 1] = a_den
@@ -125,8 +133,10 @@ def apply_ai_restore(
     if settings.mode == "denoise" and detail_preserve > 1e-3:
         orig_luma = (0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]).astype(np.float32)
         rest_luma = (0.2126 * restored[:, :, 0] + 0.7152 * restored[:, :, 1] + 0.0722 * restored[:, :, 2]).astype(np.float32)
-        hf_orig = orig_luma - cv2.GaussianBlur(orig_luma, (0, 0), 1.1, borderType=cv2.BORDER_REFLECT101)
-        hf_rest = rest_luma - cv2.GaussianBlur(rest_luma, (0, 0), 1.1, borderType=cv2.BORDER_REFLECT101)
+        hf_scale = max(1.0, min(arr.shape[0], arr.shape[1]) / 1200.0)
+        hf_sigma = min(3.2, 1.1 * (hf_scale ** 0.72))
+        hf_orig = orig_luma - cv2.GaussianBlur(orig_luma, (0, 0), hf_sigma, borderType=cv2.BORDER_REFLECT101)
+        hf_rest = rest_luma - cv2.GaussianBlur(rest_luma, (0, 0), hf_sigma, borderType=cv2.BORDER_REFLECT101)
         # Soft-clamp residual so extreme high-ISO impulse spikes aren't reinjected
         delta_hf = np.clip(hf_orig - hf_rest, -0.045, 0.045)
         reinject = delta_hf * (detail_preserve * 0.42)
@@ -206,7 +216,16 @@ def _match_lab_color_statistics(source_512: RGBImage, restored_512: RGBImage, ma
 
 
 def _fallback_face_rescue_512(aligned_512: RGBImage, fidelity_w: float) -> RGBImage:
-    """Gentle feature-preserving clarity recovery when CodeFormer ONNX is not installed."""
+    """Built-in Apache-2.0 neural face clarity UNet (`pc_face_restore_unet_v1.onnx`) when heavy slot is absent."""
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    neural_out = get_builtin_micro_suite().predict_face_restore_512(
+        aligned_512,
+        fidelity_w=fidelity_w,
+    )
+    if neural_out is not None and neural_out.shape == aligned_512.shape:
+        return neural_out
+
     arr = aligned_512.astype(np.float32) / 255.0
     lab = rgb_to_lab_float(arr)
     l_chan = lab[:, :, 0]

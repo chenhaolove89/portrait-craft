@@ -202,6 +202,26 @@ class RangeMaskSettings(BaseModel):
         return self
 
 
+class InteractiveMaskPrompt(BaseModel):
+    """Normalized [0, 1] source-space point & box prompts for SAM 2.1 interactive local masking."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    points: list[tuple[Unit, Unit]] = Field(default_factory=list, max_length=64)
+    labels: list[Literal[0, 1]] = Field(default_factory=list, max_length=64)
+    box: list[Unit] | None = Field(default=None, min_length=4, max_length=4)
+
+    @model_validator(mode="after")
+    def validate_prompts(self) -> InteractiveMaskPrompt:
+        if len(self.points) != len(self.labels):
+            raise ValueError("interactive_prompt points and labels must have the same length.")
+        if self.box is not None:
+            x0, y0, x1, y1 = self.box
+            if x1 - x0 < 0.005 or y1 - y0 < 0.005:
+                raise ValueError("interactive_prompt box must have width and height >= 0.005.")
+        return self
+
+
 SemanticLocalMaskType = Literal[
     "face_skin",
     "body_skin",
@@ -216,6 +236,7 @@ LocalMaskType = Literal[
     "brush",
     "linear_gradient",
     "radial_gradient",
+    "interactive_ai",
     "subject",
     "background",
     "face_skin",
@@ -231,7 +252,7 @@ LocalMaskBoolOp = Literal["add", "subtract", "intersect"]
 
 
 class LocalMaskModifier(BaseModel):
-    """Composable boolean modifier (gradient or semantic mask) combined with the base mask."""
+    """Composable boolean modifier (gradient, interactive AI, or semantic mask) combined with the base mask."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -239,6 +260,7 @@ class LocalMaskModifier(BaseModel):
     kind: Literal[
         "linear_gradient",
         "radial_gradient",
+        "interactive_ai",
         "subject",
         "background",
         "face_skin",
@@ -254,6 +276,7 @@ class LocalMaskModifier(BaseModel):
     feather: Unit = 0.0
     linear_gradient: LinearGradientMask | None = None
     radial_gradient: RadialGradientMask | None = None
+    interactive_prompt: InteractiveMaskPrompt | None = None
 
 
 class LocalAdjustment(BaseModel):
@@ -270,6 +293,7 @@ class LocalAdjustment(BaseModel):
     strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
     linear_gradient: LinearGradientMask | None = None
     radial_gradient: RadialGradientMask | None = None
+    interactive_prompt: InteractiveMaskPrompt | None = None
     modifiers: list[LocalMaskModifier] = Field(default_factory=list, max_length=8)
     range_mask: RangeMaskSettings = Field(default_factory=RangeMaskSettings)
 

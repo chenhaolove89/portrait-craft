@@ -73,3 +73,34 @@ def objective(pred, target, mask):
     gy = weighted(delta.diff(dim=2).abs(), torch.minimum(mask[:, :, 1:], mask[:, :, :-1]))
     grad = (gx + gy) / 2
     return {"loss": l1 + 0.20 * (1 - ssim) + 0.25 * grad, "l1": l1, "ssim": ssim, "gradient": grad}
+
+
+class SkinDualHeadUNetV2(nn.Module):
+    """Dual-head blemish probability + residual UNet matching bundled `pc_skin_unet_v2.onnx`."""
+
+    def __init__(self, width=20):
+        super().__init__()
+        self.enc1 = block(4, width)
+        self.enc2 = block(width, width * 2)
+        self.enc3 = block(width * 2, width * 4)
+        self.bridge = block(width * 4, width * 4)
+        self.dec3 = block(width * 8, width * 2)
+        self.dec2 = block(width * 4, width)
+        self.dec1 = block(width * 2, width)
+        self.blemish_head = nn.Conv2d(width, 1, 1)
+        self.residual_head = nn.Conv2d(width, 3, 1)
+        nn.init.zeros_(self.residual_head.weight)
+        nn.init.zeros_(self.residual_head.bias)
+
+    def forward(self, input_4ch):
+        mask = input_4ch[:, 3:4]
+        e1 = self.enc1(input_4ch)
+        e2 = self.enc2(F.avg_pool2d(e1, 2))
+        e3 = self.enc3(F.avg_pool2d(e2, 2))
+        b = self.bridge(F.avg_pool2d(e3, 2))
+        d3 = self.dec3(torch.cat([F.interpolate(b, size=e3.shape[-2:], mode="bilinear", align_corners=False), e3], dim=1))
+        d2 = self.dec2(torch.cat([F.interpolate(d3, size=e2.shape[-2:], mode="bilinear", align_corners=False), e2], dim=1))
+        d1 = self.dec1(torch.cat([F.interpolate(d2, size=e1.shape[-2:], mode="bilinear", align_corners=False), e1], dim=1))
+        prob = torch.sigmoid(self.blemish_head(d1)) * mask
+        res = torch.tanh(self.residual_head(d1)) * 0.22 * mask
+        return prob, res

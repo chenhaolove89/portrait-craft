@@ -347,13 +347,16 @@ async def run_benchmark(
     before_photo_dims: dict[str, tuple[int, int]] = {}
     clustered_before: SessionIdentityResult | None = None
     if len(image_paths) >= 2:
+        from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder
+
+        embedder = VisionSuiteFaceEmbedder(pipeline.local_compute.vision_suite)
         for path in image_paths:
             try:
                 entry = await pipeline._get_or_build_preview_entry(path)
                 arr = np.asarray(entry.view, dtype=np.uint8)
                 before_photo_dims[str(path)] = (arr.shape[1], arr.shape[0])
                 before_photo_identities.append(
-                    extract_photo_identities(str(path), arr, entry.analyzed_faces)
+                    extract_photo_identities(str(path), arr, entry.analyzed_faces, embedder=embedder)
                 )
             except Exception:
                 continue

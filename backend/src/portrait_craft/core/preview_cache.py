@@ -392,6 +392,7 @@ def build_session_identities_response(
     resolved_entries: list[tuple[str, str, _PreviewCacheEntry]],
     *,
     similarity_threshold: float,
+    embedder: Any = None,
 ) -> dict[str, Any]:
     """Extract & cluster session identities from preview cache entries into API JSON shape."""
     photo_inputs = []
@@ -399,7 +400,7 @@ def build_session_identities_response(
     for _raw, key, entry in resolved_entries:
         arr = np.asarray(entry.view, dtype=np.uint8)
         vw, vh = entry.view.size
-        photo_inputs.append(extract_photo_identities(key, arr, entry.analyzed_faces))
+        photo_inputs.append(extract_photo_identities(key, arr, entry.analyzed_faces, embedder=embedder))
         photo_regions[key] = [
             PreviewFaceRegion(
                 face_index=face_index,

@@ -8,6 +8,8 @@ import re
 from collections.abc import AsyncIterator
 from typing import Any
 
+from urllib.parse import urlparse
+
 import httpx
 
 from portrait_craft.agent.tools import PortraitTools
@@ -41,12 +43,17 @@ class AgentRunner:
         model: str | None = None,
         max_steps: int = 5,
         client: httpx.AsyncClient | None = None,
+        model_manager: Any = None,
     ) -> None:
         self.tools = tools
+        self.model_manager = model_manager
         self.base_url = (
             base_url
             if base_url is not None
-            else os.environ.get("PORTRAIT_CRAFT_AGENT_BASE_URL", "")
+            else (
+                os.environ.get("PORTRAIT_CRAFT_AGENT_BASE_URL", "").strip()
+                or os.environ.get("PORTRAIT_CRAFT_LOCAL_VLM_URL", "").strip()
+            )
         ).rstrip("/")
         self.api_key = (
             api_key
@@ -56,14 +63,31 @@ class AgentRunner:
         self.model = (
             model
             if model is not None
-            else os.environ.get("PORTRAIT_CRAFT_AGENT_MODEL", "gpt-4o-mini")
-        )
+            else os.environ.get("PORTRAIT_CRAFT_AGENT_MODEL", "")
+        ) or self._resolve_default_model()
         self.max_steps = max_steps
         self._injected_client = client
 
+    def _resolve_default_model(self) -> str:
+        if self.model_manager is not None:
+            try:
+                cands = self.model_manager.resolve_slot_candidates("vlm_agent", runtime="gguf")
+                if cands:
+                    return str(cands[0][0].id)
+            except Exception:
+                pass
+        return "gpt-4o-mini"
+
+    @property
+    def is_loopback_vlm(self) -> bool:
+        if not self.base_url:
+            return False
+        host = (urlparse(self.base_url).hostname or "").lower()
+        return host in {"127.0.0.1", "localhost", "::1"}
+
     @property
     def has_remote_llm(self) -> bool:
-        return bool(self.base_url and self.api_key)
+        return bool(self.base_url and (self.api_key or self.is_loopback_vlm))
 
     async def run(
         self,
@@ -329,10 +353,11 @@ class AgentRunner:
         messages.append({"role": "user", "content": prompt})
 
         url = f"{self.base_url}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        elif self.is_loopback_vlm:
+            headers["Authorization"] = "Bearer local-vlm"
         tools = self.tools.openai_tool_schemas()
 
         async def _loop(client: httpx.AsyncClient) -> AsyncIterator[AgentEvent]:
@@ -403,6 +428,12 @@ class AgentRunner:
                     async for ev in _loop(client):
                         yield ev
         except Exception as exc:
+            if self.is_loopback_vlm and not self.api_key:
+                async for ev in self._run_offline_fallback(
+                    prompt, session_id=session_id, edit_context=edit_context,
+                ):
+                    yield ev
+                return
             yield AgentEvent(
                 event_type="error",
                 content=f"Agent request failed: {exc}",

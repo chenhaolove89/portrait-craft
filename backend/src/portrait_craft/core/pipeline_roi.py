@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from portrait_craft.ai_runtime.cache import compute_array_sha256
 from portrait_craft.compute.local_provider import (
     _clothing_dewrinkle_requested,
+    _clothing_lint_requested,
     _outer_flyaway_requested,
     _underarm_cleanup_requested,
 )
@@ -56,6 +57,8 @@ from portrait_craft.retouch.body import (
 from portrait_craft.retouch.clothing import SemanticMatte
 from portrait_craft.retouch.color_match import (
     Lut3DSourceStats,
+    NeuralLut3DColorMatchTransform,
+    NeuralLutSourceStats,
     PreparedColorMatch,
     ReinhardColorMatchTransform,
     ReinhardSourceStats,
@@ -327,6 +330,11 @@ async def render_fullres_roi_preview(
                 and pipeline.local_compute.clothing_segmenter.available
                 else None
             )
+            human_maps = (
+                pipeline.local_compute.vision_suite.predict_human_parsing(entry.source_u8)
+                if pipeline.local_compute.vision_suite is not None
+                else None
+            )
             body_result_override = apply_body_retouch(
                 entry.source_u8,
                 entry.bodies,
@@ -335,7 +343,10 @@ async def render_fullres_roi_preview(
                 preset.strengths,
                 overrides,
                 geometry_allowed=False,
+                skin_allowed=True,
                 clothing_matte=cloth_for_body,
+                body_skin_mask=human_maps.body_skin if human_maps is not None else None,
+                hands_skin_mask=human_maps.hands_skin if human_maps is not None else None,
             )
             entry.body_cache[body_sig] = body_result_override
             while len(entry.body_cache) > 2:
@@ -383,13 +394,13 @@ async def render_fullres_roi_preview(
     ) and original.atmospheric_light is None:
         original.atmospheric_light = estimate_atmospheric_light(original.before.rgb)
     airlight = original.atmospheric_light
-    source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None
+    source_stats: ReinhardSourceStats | Lut3DSourceStats | NeuralLutSourceStats | None = None
     if (
         color_match is not None
         and color_match.settings.strength > 0
         and isinstance(
             color_match.transform,
-            (ReinhardColorMatchTransform, SemanticLut3DColorMatchTransform),
+            (ReinhardColorMatchTransform, SemanticLut3DColorMatchTransform, NeuralLut3DColorMatchTransform),
         )
     ):
         stat = source.stat()
@@ -449,7 +460,11 @@ async def render_fullres_roi_preview(
             )
             full_clothing_for_roi = (
                 cached_pre_clothing_matte_full().clothing
-                if (_clothing_dewrinkle_requested(preset) or _underarm_cleanup_requested(preset))
+                if (
+                    _clothing_dewrinkle_requested(preset)
+                    or _clothing_lint_requested(preset)
+                    or _underarm_cleanup_requested(preset)
+                )
                 and pipeline.local_compute.clothing_segmenter.available
                 else None
             )
@@ -510,6 +525,11 @@ async def render_fullres_roi_preview(
 
         local_needs_sem = local_layers_need_semantic_context(preset.adjustments.local_adjustments)
         local_needs_subj = local_layers_need_subject_matte(preset.adjustments.local_adjustments)
+        bokeh_needs_full_focal = (
+            preset.adjustments.background_blur > 0
+            and preset.adjustments.background_blur_mode == "depth_3d"
+            and preset.adjustments.depth_auto_focus
+        )
         box_adjusted = WorkingImage(
             apply_adjustments_float(
                 graded_box.rgb,
@@ -547,8 +567,16 @@ async def render_fullres_roi_preview(
                 skip_restore=pre_restored,
                 parsed_by_face=roi_parsed,
                 semantic_matte_fn=cached_semantic_matte_full if local_needs_sem else None,
-                subject_matte_full=cached_subject_matte_full() if (local_needs_sem and local_needs_subj) else None,
-                depth_map_full_fn=(lambda _img: cached_depth_map_full()) if local_needs_sem else None,
+                subject_matte_full=(
+                    cached_subject_matte_full()
+                    if ((local_needs_sem and local_needs_subj) or bokeh_needs_full_focal)
+                    else None
+                ),
+                depth_map_full_fn=(
+                    (lambda _img: cached_depth_map_full())
+                    if (local_needs_sem or bokeh_needs_full_focal)
+                    else None
+                ),
             )
         )
         if color_match is not None and color_match.settings.strength > 0:

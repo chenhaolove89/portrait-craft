@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import cv2
+import mediapipe as mp
 import numpy as np
 from mediapipe.python.solution_base import SolutionBase
 from mediapipe.python.solutions import face_mesh
@@ -20,9 +23,11 @@ from mediapipe.python.solutions.face_mesh_connections import (
     FACEMESH_RIGHT_EYE,
     FACEMESH_RIGHT_EYEBROW,
 )
+from mediapipe.tasks import python as mp_tasks
+from mediapipe.tasks.python import vision
 from numpy.typing import NDArray
 
-from portrait_craft.retouch.mediapipe_runtime import load_solution
+from portrait_craft.retouch.mediapipe_runtime import load_solution, task_resources
 
 if TYPE_CHECKING:
     from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
@@ -78,15 +83,43 @@ _OUTER_LIP_RING: tuple[int, ...] = (
 
 @dataclass(slots=True)
 class AnalyzedFace:
-    """Pixel landmarks and a feathered full-frame skin mask for one face."""
+    """Pixel landmarks, feathered full-frame skin mask, and optional neural 3D/blendshape metadata."""
 
     landmarks: Landmarks
     skin_mask: Mask
     bounds: tuple[int, int, int, int]
+    blendshapes: dict[str, float] | None = None
+    pose_matrix: NDArray[np.float32] | None = None
+    landmarks_z: NDArray[np.float32] | None = None
 
     @property
     def face_height(self) -> int:
         return self.bounds[3] - self.bounds[1]
+
+
+def extract_head_euler_degrees(pose_matrix: NDArray[np.float32] | None) -> tuple[float, float, float] | None:
+    """Extract 3D (yaw_deg, pitch_deg, roll_deg) from MediaPipe's 4x4 facial transformation matrix.
+
+    Conventions match Portrait Craft culling & geometry:
+      - `yaw_deg`: positive when nose turns toward viewer-right, negative toward viewer-left
+      - `pitch_deg`: positive when chin tilts downward, negative when chin tilts upward
+      - `roll_deg`: in-plane head tilt in degrees
+    """
+    if pose_matrix is None or pose_matrix.shape != (4, 4) or not np.all(np.isfinite(pose_matrix)):
+        return None
+    rot = np.asarray(pose_matrix[:3, :3], dtype=np.float64)
+    col_norms = np.linalg.norm(rot, axis=0, keepdims=True)
+    if np.any(col_norms < 1e-6):
+        return None
+    r_unit = rot / col_norms
+    # MediaPipe canonical face frame: +X viewer-right, +Y up, +Z toward camera
+    yaw_rad = math.atan2(float(r_unit[0, 2]), max(1e-6, abs(float(r_unit[2, 2]))) * (1.0 if r_unit[2, 2] >= 0 else -1.0))
+    pitch_rad = math.asin(max(-1.0, min(1.0, -float(r_unit[1, 2]))))
+    roll_rad = math.atan2(float(r_unit[1, 0]), float(r_unit[1, 1]))
+    yaw_deg = max(-75.0, min(75.0, math.degrees(yaw_rad)))
+    pitch_deg = max(-60.0, min(60.0, math.degrees(pitch_rad)))
+    roll_deg = max(-90.0, min(90.0, math.degrees(roll_rad)))
+    return round(yaw_deg, 1), round(pitch_deg, 1), round(roll_deg, 1)
 
 
 class FaceAnalyzer(ABC):
@@ -237,16 +270,53 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
         refine_landmarks: bool = True,
         mask_builder: LandmarkSkinMaskBuilder | None = None,
         vision_suite: HeavyAIVisionSuite | None = None,
+        landmarker_model_path: Path | None = None,
+        enable_blendshapes: bool = True,
     ) -> None:
         self.max_faces = max_faces
         self.detection_max_side = detection_max_side
         self.min_detection_confidence = min_detection_confidence
         self.refine_landmarks = refine_landmarks
+        self.enable_blendshapes = enable_blendshapes
         self.name = f"mediapipe-facemesh-{478 if refine_landmarks else 468}"
         self.mask_builder = mask_builder or LandmarkSkinMaskBuilder()
         self._vision_suite = vision_suite
+        self._explicit_landmarker_path = landmarker_model_path
         self._mesh: SolutionBase | None = None
+        self._landmarker: vision.FaceLandmarker | None = None
+        self._landmarker_unavailable = False
         self._lock = threading.Lock()
+
+    @property
+    def landmarker_model_path(self) -> Path:
+        from portrait_craft.retouch.foundation_models import resolve_foundation_model_path
+
+        return resolve_foundation_model_path("face_landmarker.task", self._explicit_landmarker_path)
+
+    def _get_face_landmarker(self) -> vision.FaceLandmarker | None:
+        if not self.enable_blendshapes or self._landmarker_unavailable:
+            return None
+        if self._landmarker is not None:
+            return self._landmarker
+        path = self.landmarker_model_path
+        if not path.is_file():
+            return None
+        try:
+            opts = vision.FaceLandmarkerOptions(
+                base_options=mp_tasks.BaseOptions(model_asset_buffer=path.read_bytes()),
+                running_mode=vision.RunningMode.IMAGE,
+                num_faces=max(1, min(self.max_faces, 16)),
+                min_face_detection_confidence=max(0.25, self.min_detection_confidence * 0.8),
+                min_face_presence_confidence=0.35,
+                output_face_blendshapes=True,
+                output_facial_transformation_matrixes=True,
+            )
+            with task_resources():
+                self._landmarker = vision.FaceLandmarker.create_from_options(opts)
+        except Exception:
+            self._landmarker_unavailable = True
+            self._landmarker = None
+        return self._landmarker
 
     def _calculator_params(self) -> dict[str, float]:
         return {
@@ -484,6 +554,128 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
 
         return groups
 
+    def _enrich_faces_with_landmarker(
+        self,
+        image: RGBImage,
+        faces: list[AnalyzedFace],
+    ) -> None:
+        """Populate 52 neural blendshapes, 4x4 3D pose matrix, and 3D Z coords via FaceLandmarker v2."""
+        if not faces or "_detect_landmarks" in self.__dict__:
+            return
+        landmarker = self._get_face_landmarker()
+        if landmarker is None:
+            return
+
+        height, width = image.shape[:2]
+        scale = min(1.0, self.detection_max_side / max(height, width))
+        det_img = (
+            cv2.resize(
+                image,
+                (max(1, round(width * scale)), max(1, round(height * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+            if scale < 1.0
+            else image
+        )
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(det_img, dtype=np.uint8))
+        try:
+            res = landmarker.detect(mp_img)
+        except Exception:
+            return
+
+        pixel_scale = np.array([width - 1, height - 1], dtype=np.float32)
+        cand_boxes: list[tuple[float, float, float, float]] = []
+        cand_extras: list[tuple[dict[str, float] | None, NDArray[np.float32] | None, NDArray[np.float32]]] = []
+        raw_lms = res.face_landmarks or []
+        raw_bs = res.face_blendshapes or []
+        raw_mats = res.facial_transformation_matrixes or []
+
+        for idx, lm_list in enumerate(raw_lms):
+            if len(lm_list) < max(FACE_OVAL) + 1:
+                continue
+            pts_xy = np.array([(p.x, p.y) for p in lm_list], dtype=np.float32) * pixel_scale
+            pts_z = np.array([p.z for p in lm_list], dtype=np.float32)
+            bx, by, bw, bh = cv2.boundingRect(np.rint(pts_xy[list(FACE_OVAL)]).astype(np.int32))
+            cand_boxes.append((float(bx), float(by), float(bx + bw), float(by + bh)))
+            bs_dict: dict[str, float] | None = None
+            if idx < len(raw_bs) and raw_bs[idx]:
+                bs_dict = {
+                    str(cat.category_name): float(cat.score)
+                    for cat in raw_bs[idx]
+                    if getattr(cat, "category_name", None)
+                }
+            pose_mat: NDArray[np.float32] | None = None
+            if idx < len(raw_mats) and raw_mats[idx] is not None:
+                mat_arr = np.asarray(raw_mats[idx], dtype=np.float32)
+                if mat_arr.shape == (4, 4) and np.all(np.isfinite(mat_arr)):
+                    pose_mat = mat_arr.copy()
+            cand_extras.append((bs_dict, pose_mat, pts_z))
+
+        used_cands: set[int] = set()
+        unmatched_faces: list[AnalyzedFace] = []
+        for face in faces:
+            fx0, fy0, fx1, fy1 = face.bounds
+            fbox = (float(fx0), float(fy0), float(fx1), float(fy1))
+            best_i = -1
+            best_iou = 0.25
+            for ci, cbox in enumerate(cand_boxes):
+                if ci in used_cands:
+                    continue
+                iou = self._box_iou(fbox, cbox)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_i = ci
+            if best_i >= 0:
+                used_cands.add(best_i)
+                face.blendshapes, face.pose_matrix, face.landmarks_z = cand_extras[best_i]
+            else:
+                unmatched_faces.append(face)
+
+        # Per-crop recovery for distant/small faces in group shots missed by full-frame pass
+        for face in unmatched_faces[:8]:
+            fx0, fy0, fx1, fy1 = face.bounds
+            fw, fh = max(1, fx1 - fx0), max(1, fy1 - fy0)
+            cx, cy = 0.5 * (fx0 + fx1), 0.5 * (fy0 + fy1)
+            half = 0.95 * max(fw, fh)
+            rx0 = max(0, int(round(cx - half)))
+            ry0 = max(0, int(round(cy - half)))
+            rx1 = min(width, int(round(cx + half)))
+            ry1 = min(height, int(round(cy + half)))
+            if rx1 - rx0 < 16 or ry1 - ry0 < 16:
+                continue
+            crop = image[ry0:ry1, rx0:rx1]
+            c_side = max(crop.shape[:2])
+            if c_side > 384:
+                s_c = 384.0 / float(c_side)
+                crop = cv2.resize(
+                    crop,
+                    (max(1, round(crop.shape[1] * s_c)), max(1, round(crop.shape[0] * s_c))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            elif min(crop.shape[:2]) < 192:
+                s_c = 192.0 / float(min(crop.shape[:2]))
+                crop = cv2.resize(
+                    crop,
+                    (max(1, round(crop.shape[1] * s_c)), max(1, round(crop.shape[0] * s_c))),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+            with contextlib.suppress(Exception):
+                c_res = landmarker.detect(
+                    mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(crop, dtype=np.uint8))
+                )
+                if c_res.face_landmarks:
+                    face.landmarks_z = np.array([p.z for p in c_res.face_landmarks[0]], dtype=np.float32)
+                    if c_res.face_blendshapes and c_res.face_blendshapes[0]:
+                        face.blendshapes = {
+                            str(cat.category_name): float(cat.score)
+                            for cat in c_res.face_blendshapes[0]
+                            if getattr(cat, "category_name", None)
+                        }
+                    if c_res.facial_transformation_matrixes and c_res.facial_transformation_matrixes[0] is not None:
+                        m_arr = np.asarray(c_res.facial_transformation_matrixes[0], dtype=np.float32)
+                        if m_arr.shape == (4, 4) and np.all(np.isfinite(m_arr)):
+                            face.pose_matrix = m_arr.copy()
+
     def analyze(self, image: RGBImage) -> list[AnalyzedFace]:
         if image.ndim != 3 or image.shape[2] != 3:
             raise ValueError("Face analysis requires an RGB image")
@@ -492,7 +684,9 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             if max(image.shape[:2]) > self.detection_max_side:
                 groups = self._detect_from_tiles(image, initial=groups)
             groups = self._recover_missed_faces_with_detector(image, groups)
-        return [self.mask_builder.build(image.shape, points) for points in groups]
+            faces = [self.mask_builder.build(image.shape, points) for points in groups]
+            self._enrich_faces_with_landmarker(image, faces)
+        return faces
 
     def from_landmarks(
         self,
@@ -517,3 +711,6 @@ class MediaPipeFaceAnalyzer(FaceAnalyzer):
             if self._mesh is not None:
                 self._mesh.close()
                 self._mesh = None
+            if self._landmarker is not None:
+                self._landmarker.close()
+                self._landmarker = None

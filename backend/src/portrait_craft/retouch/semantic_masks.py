@@ -237,6 +237,111 @@ def _estimate_sky_mask_full(
     return refined_s
 
 
+def _fallback_edge_guided_interactive_mask(
+    source_u8: RGBImage,
+    points_px: list[tuple[float, float]],
+    labels: list[int],
+    box_px: tuple[float, float, float, float] | None,
+) -> tuple[FloatMask, float]:
+    """Fast edge-aware CIE-Lab + GrabCut/geodesic fallback when SAM 2.1 ONNX is not yet installed."""
+    h, w = source_u8.shape[:2]
+    max_side = max(h, w)
+    scale = min(1.0, 512.0 / max(1, max_side))
+    sw, sh = max(16, round(w * scale)), max(16, round(h * scale))
+    small = cv2.resize(source_u8, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 0.99 else source_u8
+    lab = rgb_to_lab(small)
+    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+
+    pos_pts = [(px * scale, py * scale) for (px, py), lb in zip(points_px, labels, strict=False) if lb == 1]
+    neg_pts = [(px * scale, py * scale) for (px, py), lb in zip(points_px, labels, strict=False) if lb == 0]
+
+    # Try OpenCV GrabCut when a valid non-degenerate box or positive seed exists
+    if box_px is not None:
+        bx0 = max(0, min(sw - 2, int(round(box_px[0] * scale))))
+        by0 = max(0, min(sh - 2, int(round(box_px[1] * scale))))
+        bx1 = max(bx0 + 2, min(sw, int(round(box_px[2] * scale))))
+        by1 = max(by0 + 2, min(sh, int(round(box_px[3] * scale))))
+    elif pos_pts:
+        xs_p = [p[0] for p in pos_pts]
+        ys_p = [p[1] for p in pos_pts]
+        pad = max(18, round(min(sw, sh) * 0.22))
+        bx0 = max(0, int(round(min(xs_p) - pad)))
+        by0 = max(0, int(round(min(ys_p) - pad)))
+        bx1 = min(sw, int(round(max(xs_p) + pad)))
+        by1 = min(sh, int(round(max(ys_p) + pad)))
+    else:
+        return np.zeros((h, w), dtype=np.float32), 0.0
+
+    # Color + spatial affinity from positive seeds minus negative seeds
+    fg_scores = np.zeros((sh, sw), dtype=np.float32)
+    if pos_pts:
+        for sx, sy in pos_pts:
+            ix = max(0, min(sw - 1, int(round(sx))))
+            iy = max(0, min(sh - 1, int(round(sy))))
+            r0, r1 = max(0, iy - 2), min(sh, iy + 3)
+            c0, c1 = max(0, ix - 2), min(sw, ix + 3)
+            seed_lab = np.median(lab[r0:r1, c0:c1].reshape(-1, 3), axis=0)
+            de = np.sqrt(
+                0.35 * (lab[:, :, 0] - seed_lab[0]) ** 2
+                + (lab[:, :, 1] - seed_lab[1]) ** 2
+                + (lab[:, :, 2] - seed_lab[2]) ** 2
+            )
+            sp = np.hypot((xx - sx) / max(1.0, sw), (yy - sy) / max(1.0, sh))
+            aff = (1.0 - smoothstep(de, 8.0, 28.0)) * (1.0 - smoothstep(sp, 0.16, 0.55))
+            fg_scores = np.maximum(fg_scores, aff)
+    else:
+        # Box-only: compare interior center 50% vs outer border ring
+        cx0 = bx0 + max(1, (bx1 - bx0) // 4)
+        cx1 = max(cx0 + 1, bx1 - (bx1 - bx0) // 4)
+        cy0 = by0 + max(1, (by1 - by0) // 4)
+        cy1 = max(cy0 + 1, by1 - (by1 - by0) // 4)
+        seed_lab = np.median(lab[cy0:cy1, cx0:cx1].reshape(-1, 3), axis=0)
+        de = np.sqrt(
+            0.35 * (lab[:, :, 0] - seed_lab[0]) ** 2
+            + (lab[:, :, 1] - seed_lab[1]) ** 2
+            + (lab[:, :, 2] - seed_lab[2]) ** 2
+        )
+        fg_scores = 1.0 - smoothstep(de, 10.0, 32.0)
+
+    if box_px is not None:
+        in_box = (xx >= bx0) & (xx < bx1) & (yy >= by0) & (yy < by1)
+        fg_scores *= in_box.astype(np.float32)
+
+    for nx, ny in neg_pts:
+        ix = max(0, min(sw - 1, int(round(nx))))
+        iy = max(0, min(sh - 1, int(round(ny))))
+        neg_lab = lab[iy, ix]
+        de_n = np.sqrt(
+            0.35 * (lab[:, :, 0] - neg_lab[0]) ** 2
+            + (lab[:, :, 1] - neg_lab[1]) ** 2
+            + (lab[:, :, 2] - neg_lab[2]) ** 2
+        )
+        sp_n = np.hypot((xx - nx) / max(1.0, sw), (yy - ny) / max(1.0, sh))
+        repel = (1.0 - smoothstep(de_n, 5.0, 18.0)) * (1.0 - smoothstep(sp_n, 0.08, 0.30))
+        fg_scores *= 1.0 - np.clip(repel * 1.15, 0.0, 1.0)
+
+    # Keep connected components touching positive points (when points are given)
+    cand_bin = (fg_scores >= 0.36).astype(np.uint8)
+    if pos_pts and np.any(cand_bin):
+        n_cc, cc_lbls = cv2.connectedComponents(cand_bin, connectivity=8)
+        if n_cc > 1:
+            kept = np.zeros_like(cand_bin)
+            for sx, sy in pos_pts:
+                lb = int(cc_lbls[max(0, min(sh - 1, int(round(sy)))), max(0, min(sw - 1, int(round(sx))))])
+                if lb > 0:
+                    kept[cc_lbls == lb] = 1
+            if np.any(kept):
+                keep_soft = cv2.GaussianBlur(kept.astype(np.float32), (0, 0), 2.0)
+                fg_scores *= np.clip(keep_soft * 1.4, 0.0, 1.0)
+
+    refined = _guided_refine(small, fg_scores, radius_scale=1 / 160)
+    if scale < 0.99:
+        full_m = cv2.resize(refined, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    else:
+        full_m = refined
+    return np.ascontiguousarray(np.clip(full_m, 0.0, 1.0), dtype=np.float32), 0.72
+
+
 @dataclass
 class SemanticMaskContext:
     """Lazy, ROI-consistent provider for all 8 fine-grained AI semantic local masks."""
@@ -311,6 +416,12 @@ class SemanticMaskContext:
                 crop,
                 crop_sha256=crop_sha,
             )
+            if parsed is None:
+                local_lm = face.landmarks - np.array([[bx0, by0]], dtype=np.float32)
+                skin_sub = face.skin_mask[by0:by1, bx0:bx1]
+                parsed = self.vision_suite.synthesize_foundation_face_parsing(
+                    crop, local_lm, skin_sub,
+                )
             if parsed is not None:
                 self._parsed_cache[idx] = (bounds, parsed)
         return self._parsed_cache
@@ -555,6 +666,62 @@ class SemanticMaskContext:
             mask = np.zeros((self.full_size[1], self.full_size[0]), dtype=np.float32)
         self._full_cache[kind] = mask
         return mask
+
+    def predict_interactive_full(
+        self,
+        points_norm: Sequence[tuple[float, float]],
+        labels: Sequence[int],
+        box_norm: Sequence[float] | None,
+    ) -> tuple[FloatMask, str, float]:
+        """Predict full-frame [0, 1] interactive mask via SAM 2.1 (`interactive_seg`) or edge-guided fallback."""
+        fw, fh = self.full_size
+        if self.full_source_u8 is None or (not points_norm and box_norm is None):
+            return np.zeros((fh, fw), dtype=np.float32), "empty", 0.0
+
+        cache_key = (
+            "interactive:"
+            + repr(tuple((round(px, 4), round(py, 4)) for px, py in points_norm))
+            + ":"
+            + repr(tuple(int(lb) for lb in labels))
+            + ":"
+            + (repr(tuple(round(v, 4) for v in box_norm)) if box_norm is not None else "none")
+        )
+        cached = self._full_cache.get(cache_key)
+        if cached is not None:
+            return cached, "cached", 0.90
+
+        sx = float(max(1, fw - 1))
+        sy = float(max(1, fh - 1))
+        pts_px = [(float(px) * sx, float(py) * sy) for px, py in points_norm]
+        lbl_list = [int(lb) for lb in labels]
+        box_px = (
+            (
+                float(box_norm[0]) * sx,
+                float(box_norm[1]) * sy,
+                float(box_norm[2]) * sx,
+                float(box_norm[3]) * sy,
+            )
+            if box_norm is not None and len(box_norm) == 4
+            else None
+        )
+
+        if self.vision_suite is not None:
+            sam_res = self.vision_suite.predict_interactive_mask(
+                self.full_source_u8,
+                points=pts_px,
+                labels=lbl_list,
+                box=box_px,
+                source_sha256=self.source_sha256,
+            )
+            if sam_res is not None and sam_res.mask.shape == (fh, fw):
+                self._full_cache[cache_key] = sam_res.mask
+                return sam_res.mask, sam_res.model_id, sam_res.iou_score
+
+        fb_mask, fb_iou = _fallback_edge_guided_interactive_mask(
+            self.full_source_u8, pts_px, lbl_list, box_px,
+        )
+        self._full_cache[cache_key] = fb_mask
+        return fb_mask, "v3-edge-guided-interactive", fb_iou
 
     def get_crop(self, kind: str) -> FloatMask:
         if kind == "subject" and self.subject_matte_crop is not None:

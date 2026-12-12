@@ -473,6 +473,22 @@ class HeavyAIVisionSuite:
     ) -> None:
         self.manager = manager
         self.cloud_bridge = cloud_bridge
+        self._hand_analyzer: Any = None
+        self._hair_segmenter: Any = None
+
+    def _get_hand_analyzer(self) -> Any:
+        if self._hand_analyzer is None:
+            from portrait_craft.retouch.foundation_vision import MediaPipeHandAnalyzer
+
+            self._hand_analyzer = MediaPipeHandAnalyzer()
+        return self._hand_analyzer
+
+    def _get_hair_segmenter(self) -> Any:
+        if self._hair_segmenter is None:
+            from portrait_craft.retouch.foundation_vision import MediaPipeHairSegmenter
+
+            self._hair_segmenter = MediaPipeHairSegmenter()
+        return self._hair_segmenter
 
     def _providers(self) -> tuple[str, ...]:
         snap = self.manager.snapshot
@@ -961,6 +977,115 @@ class HeavyAIVisionSuite:
         )
         return normals, res.model_id
 
+    def _try_restore_with_sdcpp_gguf(
+        self,
+        image_float_rgb: NDArray[np.float32],
+        sha: str,
+        variant: str,
+    ) -> tuple[NDArray[np.float32], str, int] | None:
+        """Invoke local SeedVR2 GGUF via SdCppRunner when an `sdcpp_gguf` restore model is active & ready."""
+        gguf_candidates = self.manager.resolve_slot_candidates("restore", runtime="sdcpp_gguf")
+        override_id = self.manager.config.slot_overrides.get("restore")
+        onnx_candidates = self.manager.resolve_slot_candidates("restore", runtime="onnx")
+        # Trigger GGUF path when explicitly overridden to a GGUF model, or when GGUF is the only installed restore model
+        if not gguf_candidates:
+            return None
+        if onnx_candidates and (override_id is None or all(c[0].id != override_id for c in gguf_candidates)):
+            return None
+
+        spec, gguf_path = gguf_candidates[0]
+        cached = self.manager.map_cache.get(sha, "restore", spec.id, variant)
+        if cached is not None and "restored_rgb" in cached:
+            return cached["restored_rgb"], spec.id, spec.input_size
+
+        try:
+            import json as _json
+
+            from portrait_craft.ai_runtime.personal_catalog import (
+                PersonalModelSpec,
+                SdCppRecipeSpec,
+                SdCppWeightFile,
+            )
+            from portrait_craft.ai_runtime.sdcpp_runner import SdCppRunner, resolve_sdcpp_binary
+
+            sdcpp_cfg_path = self.manager.models_dir / "sdcpp_engine_config.json"
+            runtime_root = self.manager.models_dir / "sdcpp"
+            weights_root = self.manager.models_dir
+            if sdcpp_cfg_path.is_file():
+                raw_cfg = _json.loads(sdcpp_cfg_path.read_text(encoding="utf-8"))
+                if raw_cfg.get("runtime_dir"):
+                    runtime_root = Path(str(raw_cfg["runtime_dir"]))
+                if raw_cfg.get("weights_dir"):
+                    weights_root = Path(str(raw_cfg["weights_dir"]))
+            if resolve_sdcpp_binary(runtime_root) is None:
+                return None
+
+            vae_candidates = [
+                weights_root / "seedvr2" / "ema_vae_fp16.safetensors",
+                gguf_path.parent / "ema_vae_fp16.safetensors",
+            ]
+            vae_path = next((p for p in vae_candidates if p.is_file()), None)
+            if vae_path is None:
+                return None
+
+            runner = SdCppRunner(
+                runtime_root,
+                weights_root=gguf_path.parent,
+                gpu=self.manager.snapshot.gpu,
+                tier=self.manager.snapshot.effective_tier,
+                verify_hashes=False,
+            )
+            rel_vae = (
+                str(vae_path.relative_to(gguf_path.parent)).replace("\\", "/")
+                if vae_path.is_relative_to(gguf_path.parent)
+                else None
+            )
+            if rel_vae is None:
+                return None
+
+            p_spec = PersonalModelSpec(
+                id=spec.id,
+                name=spec.name,
+                slot="restore",
+                min_tier=spec.tier,
+                min_vram_gb=spec.min_vram_gb,
+                est_vram_mb=spec.est_vram_mb,
+                runtime="sdcpp_gguf",
+                precision=spec.precision if spec.precision != "q4f16" else "q4_k_m",
+                input_size=spec.input_size,
+                license=spec.license,
+                license_tier="commercial_safe",
+                commercial_ok=True,
+                sdcpp_recipe=SdCppRecipeSpec(
+                    recipe_id=spec.id,
+                    architecture="seedvr2",
+                    input_mode="vid_upscale",
+                    weights=[
+                        SdCppWeightFile(role="diffusion_model", relative_path=gguf_path.name),
+                        SdCppWeightFile(role="vae", relative_path=rel_vae),
+                    ],
+                    default_size=min(2048, spec.input_size),
+                    steps=int(spec.preprocess.get("steps", 1)),
+                    guidance=None,
+                ),
+            )
+            src_u8 = np.rint(np.clip(image_float_rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
+            with self.manager.pool.exclusive_vram_lease(f"sdcpp:{spec.id}"):
+                run_res = runner.run(p_spec, src_u8, size=min(2048, max(src_u8.shape[:2])))
+            if run_res is None:
+                return None
+            h, w = image_float_rgb.shape[:2]
+            out_rgb = (
+                run_res.image
+                if run_res.image.shape[:2] == (h, w)
+                else cv2.resize(run_res.image, (w, h), interpolation=cv2.INTER_CUBIC)
+            )
+            restored_f32 = np.ascontiguousarray(out_rgb.astype(np.float32) / 255.0, dtype=np.float32)
+            self.manager.map_cache.put(sha, "restore", spec.id, {"restored_rgb": restored_f32.copy()}, variant)
+            return restored_f32, spec.id, run_res.size_used
+        except Exception:
+            return None
+
     def restore_image_tiled(
         self,
         image_float_rgb: NDArray[np.float32],
@@ -989,6 +1114,10 @@ class HeavyAIVisionSuite:
                         sha, "restore", cloud_out[1], {"restored_rgb": cloud_out[0].copy()}, variant
                     )
                     return cloud_out[0], cloud_out[1], cloud_spec.max_input_size
+
+        gguf_out = self._try_restore_with_sdcpp_gguf(image_float_rgb, sha, variant)
+        if gguf_out is not None:
+            return gguf_out
 
         all_candidates = self.manager.resolve_slot_candidates("restore")
         if not all_candidates:
@@ -1127,6 +1256,27 @@ class HeavyAIVisionSuite:
 
         candidates = self.manager.resolve_slot_candidates("face_restore")
         if not candidates:
+            # Commercial-safe slot fallback: if `nafnet-gopro-deblur` (MIT) is installed in `restore`,
+            # use it directly on the 512x512 aligned face crop to eliminate motion/focus blur!
+            deblur_cands = [
+                c
+                for c in self.manager.resolve_slot_candidates("restore")
+                if c[0].preprocess.get("task") == "deblur"
+            ]
+            if deblur_cands:
+                deb_spec = deblur_cands[0][0]
+                cached_deb = self.manager.map_cache.get(sha, "face_restore", deb_spec.id, variant)
+                if cached_deb is not None and "face_u8" in cached_deb:
+                    return cached_deb["face_u8"].astype(np.uint8), deb_spec.id
+                arr_f = aligned_face_rgb.astype(np.float32) / 255.0
+                deb_res = self.restore_image_tiled(arr_f, mode="deblur", source_sha256=sha)
+                if deb_res is not None:
+                    restored_f, used_id, _ = deb_res
+                    blend_w = float(np.clip(1.35 - 0.55 * w_clamped, 0.55, 1.0))
+                    mixed = np.clip(arr_f * (1.0 - blend_w) + restored_f * blend_w, 0.0, 1.0)
+                    face_u8 = np.rint(mixed * 255.0).astype(np.uint8)
+                    self.manager.map_cache.put(sha, "face_restore", used_id, {"face_u8": face_u8}, variant)
+                    return face_u8, used_id
             return None
 
         primary_id = candidates[0][0].id
@@ -1139,9 +1289,38 @@ class HeavyAIVisionSuite:
         def _run_codeformer(loaded: LoadedSession, _tile: int) -> RGBImage:
             spec = self.manager.catalog.get(loaded.model_id)
             assert spec is not None
+            style = str(spec.preprocess.get("pipeline_style", "codeformer_512"))
             inputs = loaded.session.get_inputs()
             img_meta = inputs[0]
             dtype = _input_numpy_dtype(img_meta)
+
+            if style == "realesrgan_x4":
+                # Run lightweight Real-ESRGAN x4 on 128->512 or 256->1024->512 face crop, modulated by fidelity_w
+                base_sz = min(256, max(128, spec.input_size))
+                small = cv2.resize(aligned_face_rgb, (base_sz, base_sz), interpolation=cv2.INTER_AREA)
+                tensor_sr = np.ascontiguousarray(
+                    (small.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...].astype(dtype)
+                )
+                sr_raw = np.asarray(loaded.session.run(None, {img_meta.name: tensor_sr})[0], dtype=np.float32)
+                if sr_raw.ndim == 4:
+                    sr_raw = sr_raw[0]
+                sr_rgb = sr_raw.transpose(1, 2, 0) if sr_raw.shape[0] == 3 else sr_raw
+                if float(sr_rgb.max()) <= 2.0:
+                    sr_rgb = sr_rgb * 255.0
+                sr_u8 = np.rint(np.clip(sr_rgb, 0.0, 255.0)).astype(np.uint8)
+                sr_aligned = (
+                    sr_u8
+                    if sr_u8.shape[:2] == aligned_face_rgb.shape[:2]
+                    else cv2.resize(
+                        sr_u8,
+                        (aligned_face_rgb.shape[1], aligned_face_rgb.shape[0]),
+                        interpolation=cv2.INTER_AREA,
+                    )
+                )
+                keep = float(np.clip((w_clamped - 0.65) / 0.30 * 0.40, 0.0, 0.40))
+                blended = sr_aligned.astype(np.float32) * (1.0 - keep) + aligned_face_rgb.astype(np.float32) * keep
+                return np.rint(np.clip(blended, 0.0, 255.0)).astype(np.uint8)
+
             th, tw = _resolve_hw(img_meta, spec.input_size, multiple_of=64)
             resized = (
                 aligned_face_rgb
@@ -1258,12 +1437,32 @@ class HeavyAIVisionSuite:
                     )
                     return cloud_maps
 
-        return predict_human_parsing(
+        hp_maps = predict_human_parsing(
             self.manager,
             self._providers(),
             image,
             source_sha256=source_sha256,
         )
+        if hp_maps is not None and float(hp_maps.hands_skin.max()) < 0.05:
+            # Enrich SCHP ATR-18 (which lacks a dedicated hands class) with Apache-2.0 21-pt HandLandmarker!
+            hand_masks = self._get_hand_analyzer().build_semantic_masks(image)
+            if hand_masks is not None and hand_masks.hands_skin.shape == image.shape[:2]:
+                clean_hands = np.clip(
+                    hand_masks.hands_skin * (1.0 - np.clip(hp_maps.clothing * 0.85, 0.0, 0.85)),
+                    0.0,
+                    1.0,
+                ).astype(np.float32)
+                hp_maps = HumanParsingMaps(
+                    clothing=hp_maps.clothing,
+                    body_skin=np.maximum(hp_maps.body_skin, clean_hands).astype(np.float32),
+                    hands_skin=clean_hands,
+                    face_neck_skin=hp_maps.face_neck_skin,
+                    hair=hp_maps.hair,
+                    footwear=hp_maps.footwear,
+                    person=np.maximum(hp_maps.person, clean_hands).astype(np.float32),
+                    model_id=hp_maps.model_id,
+                )
+        return hp_maps
 
     def detect_faces(
         self,
@@ -1565,6 +1764,255 @@ class HeavyAIVisionSuite:
         emb = res.value
         self.manager.map_cache.put(sha, "culling_iq", res.model_id, {"embedding": emb}, "v1")
         return CullingEmbeddingResult(embedding=emb, model_id=res.model_id)
+
+    def embed_face(
+        self,
+        image: RGBImage,
+        face: AnalyzedFace,
+        *,
+        crop_sha256: str | None = None,
+    ) -> tuple[NDArray[np.float32], str] | None:
+        """Compute L2-normalized neural face identity embedding via `face_embed` ONNX or commercial `SigLIP 2`."""
+        from portrait_craft.retouch.identity import align_face_112
+
+        aligned_112 = align_face_112(image, face)
+        if aligned_112 is None or aligned_112.size == 0:
+            return None
+
+        sha = crop_sha256 or compute_array_sha256(aligned_112)
+        candidates = self.manager.resolve_slot_candidates("face_embed")
+        if candidates:
+            primary_id = candidates[0][0].id
+            cached = self.manager.map_cache.get(sha, "face_embed", primary_id, "v1")
+            if cached is not None and "embedding" in cached:
+                return np.ascontiguousarray(cached["embedding"], dtype=np.float32).reshape(-1), primary_id
+
+            snap = self.manager.snapshot
+
+            def _run_face_embed(loaded: LoadedSession, _tile: int) -> NDArray[np.float32]:
+                spec = self.manager.catalog.get(loaded.model_id)
+                assert spec is not None
+                style = str(spec.preprocess.get("pipeline_style", "arcface_112"))
+                in_meta = loaded.session.get_inputs()[0]
+                dtype = _input_numpy_dtype(in_meta)
+                shape = getattr(in_meta, "shape", None)
+                is_nhwc = bool(
+                    isinstance(shape, (list, tuple))
+                    and len(shape) == 4
+                    and shape[3] == 3
+                    and shape[1] != 3
+                )
+                if style == "sface_bgr_255":
+                    # OpenCV SFace expects raw 0..255 BGR 112x112 float32
+                    bgr = aligned_112[:, :, ::-1].astype(np.float32)
+                    arr = bgr[None, ...] if is_nhwc else bgr.transpose(2, 0, 1)[None, ...]
+                else:
+                    norm_rgb = (aligned_112.astype(np.float32) - 127.5) / 128.0
+                    arr = norm_rgb[None, ...] if is_nhwc else norm_rgb.transpose(2, 0, 1)[None, ...]
+                tensor = np.ascontiguousarray(arr.astype(dtype))
+                out_raw = np.asarray(loaded.session.run(None, {in_meta.name: tensor})[0], dtype=np.float32)
+                vec = np.nan_to_num(out_raw.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+                nrm = float(np.linalg.norm(vec))
+                if nrm > 1e-6:
+                    vec = vec / nrm
+                return np.ascontiguousarray(vec, dtype=np.float32)
+
+            res = self.manager.pool.run_with_oom_guard(
+                candidates,
+                _run_face_embed,
+                providers=self._providers(),
+                initial_tile_size=snap.active_profile.tile_size,
+            )
+            if res is not None and float(np.linalg.norm(res.value)) > 0.5:
+                self.manager.map_cache.put(sha, "face_embed", res.model_id, {"embedding": res.value}, "v1")
+                return res.value, res.model_id
+
+        # Commercial-safe fallback: use SigLIP 2 (`culling_iq`) on the 5-point aligned face crop!
+        siglip_res = self.predict_culling_embedding(aligned_112, source_sha256=f"face112:{sha}")
+        if siglip_res is not None and float(np.linalg.norm(siglip_res.embedding)) > 0.5:
+            return siglip_res.embedding, f"siglip2-face:{siglip_res.model_id}"
+        return None
+
+    def synthesize_foundation_face_parsing(
+        self,
+        crop_rgb: RGBImage,
+        local_landmarks: NDArray[np.float32],
+        skin_mask: NDArray[np.uint8],
+    ) -> FaceParsingMaps | None:
+        """Synthesize Apache-2.0 FaceParsingMaps using neural `MediaPipeHairSegmenter` + 478 mesh topology.
+
+        Used in default commercial-only mode when CelebAMask-HQ `face_parsing` weights are disabled,
+        eliminating blind color-threshold hair/lip/brow guessing.
+        """
+        if crop_rgb.size == 0 or len(local_landmarks) < 468:
+            return None
+        hair_prob = self._get_hair_segmenter().predict_hair_matte(crop_rgb)
+        if hair_prob is None:
+            return None
+
+        h, w = crop_rgb.shape[:2]
+        z_map = np.zeros((h, w), dtype=np.float32)
+        pts_i32 = np.rint(local_landmarks).astype(np.int32)
+
+        def _poly(indices: Sequence[int], *, hull: bool = False) -> FloatMap:
+            canvas = np.zeros((h, w), dtype=np.uint8)
+            valid = [i for i in indices if 0 <= i < len(pts_i32)]
+            if len(valid) >= 3:
+                arr = pts_i32[valid]
+                if hull:
+                    arr = cv2.convexHull(arr).reshape(-1, 2)
+                cv2.fillPoly(canvas, [arr], 255, lineType=cv2.LINE_AA)
+            return (canvas.astype(np.float32) / 255.0).astype(np.float32)
+
+        outer_lip = (61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146)
+        inner_lip = (78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95)
+        r_brow = (46, 53, 52, 65, 55, 107, 66, 105, 63, 70)
+        l_brow = (276, 283, 282, 295, 285, 336, 296, 334, 293, 300)
+        r_eye = (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246)
+        l_eye = (362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398)
+
+        lips_only = np.clip(_poly(outer_lip) - _poly(inner_lip), 0.0, 1.0)
+        mouth_all = _poly(outer_lip)
+        brows = np.clip(_poly(r_brow) + _poly(l_brow), 0.0, 1.0)
+        eyes = np.clip(_poly(r_eye) + _poly(l_eye), 0.0, 1.0)
+
+        sig = max(0.7, min(h, w) * 0.003)
+        lips_soft = cv2.GaussianBlur(lips_only, (0, 0), sig)
+        brows_soft = cv2.GaussianBlur(brows, (0, 0), sig * 1.2)
+        eyes_soft = cv2.GaussianBlur(eyes, (0, 0), sig)
+        lips_and_brows = np.clip(np.maximum(cv2.GaussianBlur(mouth_all, (0, 0), sig), brows_soft), 0.0, 1.0)
+        skin_f = np.clip(
+            (skin_mask.astype(np.float32) / 255.0) * (1.0 - hair_prob * 0.92) * (1.0 - lips_and_brows * 0.90),
+            0.0,
+            1.0,
+        ).astype(np.float32)
+
+        classes = np.zeros((h, w), dtype=np.uint8)
+        classes[skin_f > 0.40] = 1
+        classes[eyes_soft > 0.45] = 4
+        classes[brows_soft > 0.45] = 6
+        classes[lips_soft > 0.45] = 11
+        classes[hair_prob > 0.48] = 13
+
+        return FaceParsingMaps(
+            classes_19=classes,
+            skin=skin_f,
+            eyeglass_region=z_map,
+            eyeglass_frame=z_map,
+            hair=hair_prob,
+            makeup_protect=np.clip(np.maximum(lips_and_brows, eyes_soft * 0.72), 0.0, 1.0).astype(np.float32),
+            lips_and_brows=lips_and_brows.astype(np.float32),
+            earrings=z_map,
+            neck=z_map,
+            neck_jewelry=z_map,
+            clothing=z_map,
+            hat=z_map,
+            model_id="mediapipe-hair+facemesh-478",
+            eyes=eyes_soft.astype(np.float32),
+            ears=z_map,
+            lips=lips_soft.astype(np.float32),
+            eyebrows=brows_soft.astype(np.float32),
+        )
+
+    def refine_body_pose_rtmpose(
+        self,
+        image: RGBImage,
+        bounds: tuple[int, int, int, int],
+        base_points_33: NDArray[np.float32],
+    ) -> NDArray[np.float32]:
+        """Refine MediaPipe 33-point BodyPose joints using SimCC 133-pt `body_pose` ONNX (`rtmpose-m-wholebody`) when installed."""
+        candidates = self.manager.resolve_slot_candidates("body_pose")
+        if not candidates or base_points_33.shape != (33, 3):
+            return base_points_33
+
+        h, w = image.shape[:2]
+        x0, y0, x1, y1 = bounds
+        bw, bh = max(16, x1 - x0), max(16, y1 - y0)
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        # Aspect-matched 3:4 (288x384) bounding box with 25% context padding
+        in_w, in_h = 288, 384
+        box_h = max(bh * 1.25, bw * 1.25 * (in_h / in_w))
+        box_w = box_h * (in_w / in_h)
+        src_tri = np.array(
+            [
+                [cx - 0.5 * box_w, cy - 0.5 * box_h],
+                [cx + 0.5 * box_w, cy - 0.5 * box_h],
+                [cx - 0.5 * box_w, cy + 0.5 * box_h],
+            ],
+            dtype=np.float32,
+        )
+        dst_tri = np.array([[0.0, 0.0], [float(in_w), 0.0], [0.0, float(in_h)]], dtype=np.float32)
+        affine = cv2.getAffineTransform(src_tri, dst_tri)
+        inv_affine = cv2.getAffineTransform(dst_tri, src_tri)
+        crop = cv2.warpAffine(image, affine, (in_w, in_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
+        def _run_rtmpose(loaded: LoadedSession, _tile: int) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+            in_meta = loaded.session.get_inputs()[0]
+            dtype = _input_numpy_dtype(in_meta)
+            tensor = _prepare_imagenet_nchw(
+                crop,
+                (in_h, in_w),
+                dtype,
+                mean=(0.485, 0.456, 0.406),
+                std=(0.229, 0.224, 0.225),
+            )
+            outs = loaded.session.run(None, {in_meta.name: tensor})
+            simcc_x = np.asarray(outs[0], dtype=np.float32)
+            simcc_y = np.asarray(outs[1], dtype=np.float32)
+            if simcc_x.ndim == 3:
+                simcc_x = simcc_x[0]
+            if simcc_y.ndim == 3:
+                simcc_y = simcc_y[0]
+            # SimCC split ratio is 2.0 (576 = 288*2, 768 = 384*2)
+            split_x = max(1.0, float(simcc_x.shape[-1]) / float(in_w))
+            split_y = max(1.0, float(simcc_y.shape[-1]) / float(in_h))
+            px = np.argmax(simcc_x, axis=-1).astype(np.float32) / split_x
+            py = np.argmax(simcc_y, axis=-1).astype(np.float32) / split_y
+            conf = np.minimum(np.max(simcc_x, axis=-1), np.max(simcc_y, axis=-1))
+            pts_crop = np.stack([px, py, np.ones_like(px)], axis=-1)
+            pts_img = (pts_crop @ inv_affine.T).astype(np.float32)
+            return pts_img, conf.astype(np.float32)
+
+        res = self.manager.pool.run_with_oom_guard(
+            candidates,
+            _run_rtmpose,
+            providers=self._providers(),
+            initial_tile_size=self.manager.snapshot.active_profile.tile_size,
+        )
+        if res is None:
+            return base_points_33
+
+        pts_133, conf_133 = res.value
+        refined = base_points_33.copy()
+        # COCO-WholeBody index -> MediaPipe 33-point index mapping
+        coco_to_mp33 = {
+            0: 0,
+            5: 11,
+            6: 12,
+            7: 13,
+            8: 14,
+            9: 15,
+            10: 16,
+            11: 23,
+            12: 24,
+            13: 25,
+            14: 26,
+            15: 27,
+            16: 28,
+            17: 31,
+            19: 29,
+            20: 32,
+            22: 30,
+        }
+        for c_idx, mp_idx in coco_to_mp33.items():
+            if c_idx < len(pts_133) and float(conf_133[c_idx]) >= 0.35:
+                rx, ry = float(pts_133[c_idx, 0]), float(pts_133[c_idx, 1])
+                if 0.0 <= rx < float(w) and 0.0 <= ry < float(h):
+                    # Smooth 75% RTMPose / 25% BlazePose blend when confidence is high
+                    refined[mp_idx, 0] = 0.75 * rx + 0.25 * refined[mp_idx, 0]
+                    refined[mp_idx, 1] = 0.75 * ry + 0.25 * refined[mp_idx, 1]
+                    refined[mp_idx, 2] = max(float(refined[mp_idx, 2]), min(1.0, float(conf_133[c_idx])))
+        return refined
 
     def precompute_image_assets(
         self,

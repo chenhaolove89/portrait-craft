@@ -6,7 +6,7 @@ All operators are strictly driven by AI semantic/landmark masks and normalized 0
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -132,6 +132,7 @@ def remove_eyeglass_glare(
     face_parsing: FaceParsingMaps | None = None,
     eyeglass_shadow_mask: FloatMap | None = None,
     sticker_mask: Mask | None = None,
+    inpainter: Any = None,
 ) -> RGBImage:
     """Suppress anti-reflective coating tints (green/blue/violet) and specular haze inside eyeglass lenses.
 
@@ -209,7 +210,18 @@ def remove_eyeglass_glare(
     )
     safe_lens = lens_mask * (1.0 - frame_guard) * (1.0 - catch_guard) * (1.0 - np.clip(sticker_guard * 1.3, 0.0, 1.0))
 
-    glare_strength = np.clip(np.maximum(coating_raw, white_glare_raw) * safe_lens, 0.0, 1.0)
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_deglare = get_builtin_micro_suite().predict_eyeglass_deglare(image, safe_lens)
+    nn_prob: FloatMap | None = None
+    nn_res: NDArray[np.float32] | None = None
+    if nn_deglare is not None:
+        nn_prob, nn_res = nn_deglare
+
+    base_glare = np.maximum(coating_raw, white_glare_raw)
+    if nn_prob is not None:
+        base_glare = np.maximum(base_glare, nn_prob * 0.92)
+    glare_strength = np.clip(base_glare * safe_lens, 0.0, 1.0)
     glare_soft = cv2.GaussianBlur(glare_strength, (0, 0), max(0.9, face_width * 0.008)) * safe_lens
     if float(glare_soft.max()) < 0.04:
         return image.copy()
@@ -257,6 +269,25 @@ def remove_eyeglass_glare(
     new_b = b_ch + (target_b - b_ch) * chroma_alpha
 
     converted = lab_to_rgb(np.stack((new_l, new_a, new_b), axis=-1))
+    if nn_res is not None and nn_prob is not None:
+        nn_clean_rgb = np.clip(image.astype(np.float32) + nn_res * 255.0, 0.0, 255.0)
+        nn_w = np.clip(nn_prob * safe_lens * s * 0.48 * (1.0 - 0.35 * eye_soft), 0.0, 0.55)[:, :, None]
+        converted = np.rint(
+            np.clip(converted.astype(np.float32) * (1.0 - nn_w) + nn_clean_rgb * nn_w, 0.0, 255.0)
+        ).astype(np.uint8)
+
+    # For completely blown-out opaque specular cores (L* > 92, non-eye), recover structure via neural inpainter
+    if inpainter is not None:
+        blown_core = (light > 92.0) & (safe_lens > 0.50) & (eye_soft < 0.22) & (white_glare_raw > 0.65)
+        if 4 <= int(np.count_nonzero(blown_core)) <= max(32, int((face_width * 0.14) ** 2)):
+            inpaint_m = cv2.dilate(blown_core.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            ref_m = ((non_glare_skin > 0.25) & (inpaint_m == 0)).astype(np.uint8) * 255
+            inp_rgb = inpainter.inpaint(converted, inpaint_m, max(2.0, min(6.0, face_width * 0.012)), reference_mask=ref_m)
+            inp_w = (cv2.GaussianBlur(inpaint_m.astype(np.float32) / 255.0, (0, 0), 1.0) * safe_lens * s * 0.72)[:, :, None]
+            converted = np.rint(
+                np.clip(converted.astype(np.float32) * (1.0 - inp_w) + inp_rgb.astype(np.float32) * inp_w, 0.0, 255.0)
+            ).astype(np.uint8)
+
     out = image.copy()
     changed = np.maximum(alpha, chroma_alpha) > 0.003
     out[changed] = converted[changed]

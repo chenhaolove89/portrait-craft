@@ -158,6 +158,7 @@ def create_container(
         path_guard=guard,
         darktable=dt_adapter,
         face_analyzer=culling_analyzer,
+        vision_suite=local_provider.vision_suite,
     )
     tools = PortraitTools(
         job_manager=job_manager,
@@ -166,7 +167,10 @@ def create_container(
         lut_library=lut_library,
         culling=culling,
     )
-    agent_runner = AgentRunner(tools=tools)
+    agent_runner = AgentRunner(
+        tools=tools,
+        model_manager=local_provider.model_manager,
+    )
 
     return AppContainer(
         path_guard=guard,

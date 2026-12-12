@@ -822,6 +822,7 @@ class RetouchPipeline:
         ) and entry.atmospheric_light is None:
             entry.atmospheric_light = estimate_atmospheric_light(before.rgb)
 
+        preview_geom_outputs: dict[str, Any] = {}
         edited, _ = await self._render_precision(
             self.local_compute,
             before,
@@ -841,6 +842,7 @@ class RetouchPipeline:
             atmospheric_light=entry.atmospheric_light,
             apply_post_crop_vignette=False,
             stage1_cache_entry=entry,
+            capture_geom_outputs=preview_geom_outputs,
         )
         stat = source.stat()
         preset_sig = preset.model_dump_json()
@@ -855,13 +857,18 @@ class RetouchPipeline:
         if prepared_color_match is not None and prepared_color_match.settings.strength > 0:
             skin_mask = None
             subject_mask = None
-            if prepared_color_match.settings.protect_skin and entry.analyzed_faces:
+            cm_faces = preview_geom_outputs.get("warped_faces") or entry.analyzed_faces
+            if prepared_color_match.settings.protect_skin and cm_faces:
                 skin_mask = (
-                    np.maximum.reduce([face.skin_mask for face in entry.analyzed_faces]).astype(np.float32)
+                    np.maximum.reduce([face.skin_mask for face in cm_faces]).astype(np.float32)
                     / 255.0
                 )
             if prepared_color_match.settings.region_match:
-                subject_mask = cached_subject_matte(view_arr)
+                subject_mask = preview_geom_outputs.get("subject_matte")
+                if subject_mask is None:
+                    subject_mask = cached_subject_matte(
+                        np.asarray(edited_pre_cm_view, dtype=np.uint8) if geometry_active else view_arr
+                    )
             edited = apply_color_match_to_working(
                 edited,
                 prepared_color_match,
@@ -1028,6 +1035,7 @@ class RetouchPipeline:
         atmospheric_light: tuple[float, float, float] | None = None,
         apply_post_crop_vignette: bool = True,
         stage1_cache_entry: _PreviewCacheEntry | None = None,
+        capture_geom_outputs: dict[str, Any] | None = None,
     ) -> tuple[WorkingImage, list[LayerPlan]]:
         clothing_matte = clothing_matte_fn or self._clothing_matte(preset, clothing_results)
         raw_subject_matte = subject_matte_fn or self.local_compute.subject_masker.matte
@@ -1151,7 +1159,8 @@ class RetouchPipeline:
                     graded = WorkingImage(apply_vivid_grade_float(retouched.rgb, matte))
                 else:
                     needs_portrait_grade = (
-                        preset.strengths.shadow_lift > 0
+                        preset.look == "vivid"
+                        or preset.strengths.shadow_lift > 0
                         or preset.strengths.highlight_recovery > 0
                         or preset.strengths.warmth_shift != 0
                     )
@@ -1198,6 +1207,11 @@ class RetouchPipeline:
                         semantic_matte_fn=resolved_semantic_matte_fn,
                     )
                 )
+                if capture_geom_outputs is not None:
+                    if resolved_faces is not None:
+                        capture_geom_outputs["warped_faces"] = resolved_faces
+                    if cached_matte_holder:
+                        capture_geom_outputs["subject_matte"] = cached_matte_holder[0]
                 return adjusted_local, layers_local, (adjusted_local.rgb is not graded.rgb) or pre_restored
 
             adjusted, layers, adjustments_changed = await asyncio.to_thread(_run_local_precision)
@@ -1257,7 +1271,26 @@ class RetouchPipeline:
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
         entry = await self._get_or_build_preview_entry(source)
-        return await asyncio.to_thread(compute_autopilot, entry.before.rgb, entry.analyzed_faces)
+        view_arr = np.asarray(entry.view, dtype=np.uint8)
+
+        def _run_autopilot() -> AutoPilotResult:
+            matte = entry.subject_matte
+            if matte is None:
+                matte = _invoke_subject_matte(
+                    self.local_compute.subject_masker,
+                    view_arr,
+                    source_sha256=entry.source_sha256,
+                )
+                entry.subject_matte = matte
+            return compute_autopilot(
+                entry.before.rgb,
+                entry.analyzed_faces,
+                vision_suite=self.local_compute.vision_suite,
+                subject_matte=matte,
+                source_sha256=entry.source_sha256,
+            )
+
+        return await asyncio.to_thread(_run_autopilot)
 
     async def sample_white_balance(
         self,
@@ -1465,6 +1498,7 @@ class RetouchPipeline:
             )
             else None
         )
+        pair_geom_outputs: dict[str, Any] = {}
         graded_image, _layers = await self._render_precision(
             provider,
             base_image,
@@ -1475,19 +1509,26 @@ class RetouchPipeline:
             analyzed_bodies=analyzed_bodies,
             atmospheric_light=export_airlight,
             apply_post_crop_vignette=False,
+            capture_geom_outputs=pair_geom_outputs,
         )
         if color_match is not None and color_match.settings.strength > 0:
-            base_view = base_image.to_image()
-            skin_mask = (
-                provider.skin_mask(base_view, face_summary)
-                if color_match.settings.protect_skin
-                else None
-            )
-            subject_mask = (
-                provider.subject_masker.matte(np.asarray(base_view, dtype=np.uint8))
-                if color_match.settings.region_match
-                else None
-            )
+            geom_warped = _geometry_is_active(preset) or bool(preset.adjustments.liquify_strokes)
+            mask_view = graded_image.to_image() if geom_warped else base_image.to_image()
+            skin_mask = None
+            cm_faces = pair_geom_outputs.get("warped_faces") or analyzed_faces
+            if color_match.settings.protect_skin:
+                if cm_faces:
+                    skin_mask = (
+                        np.maximum.reduce([face.skin_mask for face in cm_faces]).astype(np.float32)
+                        / 255.0
+                    )
+                else:
+                    skin_mask = provider.skin_mask(mask_view, face_summary)
+            subject_mask = None
+            if color_match.settings.region_match:
+                subject_mask = pair_geom_outputs.get("subject_matte")
+                if subject_mask is None:
+                    subject_mask = provider.subject_masker.matte(np.asarray(mask_view, dtype=np.uint8))
             graded_image = apply_color_match_to_working(
                 graded_image,
                 color_match,
@@ -1608,6 +1649,7 @@ class RetouchPipeline:
             )
             else None
         )
+        export_geom_outputs: dict[str, Any] = {}
         graded_image, layers = await self._render_precision(
             provider,
             base_image,
@@ -1621,22 +1663,33 @@ class RetouchPipeline:
             session_tone_targets=aligned_session_targets,
             atmospheric_light=export_airlight,
             apply_post_crop_vignette=False,
+            capture_geom_outputs=export_geom_outputs,
         )
         for layer in layers:
             if layer.kind == "body_skin_tone" and not layer.visible:
                 warnings.append(f"Body skin tone match skipped: {layer.notes}")
         if color_match is not None and color_match.settings.strength > 0:
+            geom_warped = _geometry_is_active(preset) or bool(preset.adjustments.liquify_strokes)
             skin_mask = None
             subject_mask = None
-            base_view = base_image.to_image()
+            mask_view = graded_image.to_image() if geom_warped else base_image.to_image()
+            cm_faces = export_geom_outputs.get("warped_faces") or analyzed_faces
             if color_match.settings.protect_skin:
-                skin_mask = self.local_compute.skin_mask(base_view, face_summary)
+                if cm_faces:
+                    skin_mask = (
+                        np.maximum.reduce([face.skin_mask for face in cm_faces]).astype(np.float32)
+                        / 255.0
+                    )
+                else:
+                    skin_mask = self.local_compute.skin_mask(mask_view, face_summary)
                 if face_summary.faces_detected == 0:
                     warnings.append("No face detected; reference color match applied without skin protection")
             if color_match.settings.region_match:
-                subject_mask = self.local_compute.subject_masker.matte(
-                    np.asarray(base_view, dtype=np.uint8)
-                )
+                subject_mask = export_geom_outputs.get("subject_matte")
+                if subject_mask is None:
+                    subject_mask = self.local_compute.subject_masker.matte(
+                        np.asarray(mask_view, dtype=np.uint8)
+                    )
             graded_image = apply_color_match_to_working(
                 graded_image,
                 color_match,
@@ -1758,7 +1811,7 @@ class RetouchPipeline:
             framed_before = base_image.framed(frame).to_image()
             framed_export_view = framed_export.to_image()
             proof_img = build_before_after_proof(framed_before, framed_export_view)
-            proof_img.save(proof_path, format="JPEG", quality=92, icc_profile=SRGB_ICC)
+            proof_img.save(proof_path, format="JPEG", quality=92, subsampling=0, icc_profile=SRGB_ICC)
 
             proof_summary = face_summary.model_copy(
                 update={"subject_regions": frame.regions(face_summary.subject_regions)},
@@ -1770,7 +1823,7 @@ class RetouchPipeline:
                     (),
                     resolved_source_keys=guard_source_keys,
                 )
-                detail_proof.save(detail_proof_path, format="JPEG", quality=95, icc_profile=SRGB_ICC)
+                detail_proof.save(detail_proof_path, format="JPEG", quality=95, subsampling=0, icc_profile=SRGB_ICC)
             else:
                 warnings.append("No detected face inside the export framing; skipped 100% facial comparison")
 

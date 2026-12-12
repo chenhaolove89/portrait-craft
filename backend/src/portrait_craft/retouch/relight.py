@@ -26,33 +26,6 @@ FloatMap = NDArray[np.float32]
 NormalMap = NDArray[np.float32]
 
 
-# Precomputed 512-point (2 KB, L1-cache resident) transfer LUTs replace 54M-element pow/tanh calls.
-_RELIGHT_LUT_N = 512
-_GAMMA_TO_LIN_LUT: NDArray[np.float32] = np.power(
-    np.linspace(0.0, 1.0, _RELIGHT_LUT_N, dtype=np.float32), np.float32(2.2)
-).astype(np.float32)
-_LIN_SOFT_KNEE_MAX = np.float32(2.5)
-_lin_grid = np.linspace(0.0, float(_LIN_SOFT_KNEE_MAX), _RELIGHT_LUT_N, dtype=np.float32)
-_lin_comp = np.where(
-    _lin_grid > 0.86,
-    0.86 + 0.14 * np.tanh(np.maximum(0.0, _lin_grid - 0.86) / 0.22),
-    _lin_grid,
-).astype(np.float32)
-_LIN_TO_GAMMA_SOFT_LUT: NDArray[np.float32] = np.power(
-    np.clip(_lin_comp, 0.0, 1.0), np.float32(1.0 / 2.2)
-).astype(np.float32)
-
-
-def _lut_interp(values: NDArray[np.float32], lut: NDArray[np.float32], max_val: float) -> NDArray[np.float32]:
-    scale = np.float32((_RELIGHT_LUT_N - 1) / max_val)
-    pos = np.clip(values * scale, np.float32(0.0), np.float32(_RELIGHT_LUT_N - 1))
-    fl = np.minimum(np.floor(pos), np.float32(_RELIGHT_LUT_N - 2))
-    frac = pos - fl
-    idx = fl.astype(np.int32)
-    base = lut[idx]
-    return base + (lut[idx + 1] - base) * frac
-
-
 def _low_freq_blur(arr: NDArray[np.float32], sigma: float) -> NDArray[np.float32]:
     """Scale-invariant fast low-frequency Gaussian blur preserving exact full-vs-ROI parity.
 
@@ -1174,8 +1147,22 @@ def apply_low_frequency_relight(
             else:
                 da_t = db_t = None
 
-        linear_lit = _lut_interp(arr_t, _GAMMA_TO_LIN_LUT, 1.0) * gain_t[:, :, None]
-        relit_t = _lut_interp(linear_lit, _LIN_TO_GAMMA_SOFT_LUT, float(_LIN_SOFT_KNEE_MAX))
+        arr_t = np.ascontiguousarray(arr_t, dtype=np.float32)
+        linear_in = cv2.pow(arr_t, 2.2)
+        gain_3 = gain_t[:, :, None]
+        linear_lit = linear_in * gain_3
+        # Apply C1 soft highlight shoulder only where illumination actually lifts pixels above 0.86,
+        # keeping untouched (gain == 1.0) white backdrops and dark shadows bit-accurate in 16-bit.
+        boost_mask = (linear_lit > np.float32(0.86)) & (gain_3 > np.float32(1.001))
+        if np.any(boost_mask):
+            knee = np.float32(0.86) + np.float32(0.14) * np.tanh(
+                np.maximum(np.float32(0.0), linear_lit - np.float32(0.86)) * np.float32(1.0 / 0.22)
+            )
+            boost_w = smoothstep(gain_3, 1.0, 1.08)
+            rolled = linear_lit + (knee - linear_lit) * boost_w
+            linear_lit = np.where(boost_mask, rolled, linear_lit)
+        np.clip(linear_lit, np.float32(0.0), np.float32(1.0), out=linear_lit)
+        relit_t = cv2.pow(np.ascontiguousarray(linear_lit, dtype=np.float32), 1.0 / 2.2)
 
         if da_t is not None and db_t is not None:
             lab_t = rgb_to_lab_float(relit_t)

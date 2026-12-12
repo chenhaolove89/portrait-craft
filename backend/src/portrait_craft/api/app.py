@@ -78,6 +78,8 @@ from portrait_craft.core.models import (
     EditPreviewRequest,
     EditRecipe,
     ExportRecipe,
+    InteractiveMaskRequest,
+    InteractiveMaskResponse,
     PreviewPrefetchRequest,
     PreviewPrefetchResponse,
     SampleWhiteBalanceRequest,
@@ -374,7 +376,7 @@ class SocialCardExportRequest(ExportRecipe):
 
 def _encoded_preview(image: Image.Image) -> str:
     buffer = BytesIO()
-    image.save(buffer, format="JPEG", quality=89, icc_profile=SRGB_ICC)
+    image.save(buffer, format="JPEG", quality=92, subsampling=0, icc_profile=SRGB_ICC)
     return "data:image/jpeg;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
@@ -1723,6 +1725,36 @@ def create_app(
             "local_mask_layer_id": request.local_mask_layer_id,
         }
 
+    @api.post("/preview/interactive-mask", response_model=InteractiveMaskResponse)
+    @api.post("/api/preview/interactive-mask", response_model=InteractiveMaskResponse)
+    async def preview_interactive_mask(payload: InteractiveMaskRequest) -> InteractiveMaskResponse:
+        from portrait_craft.core.pipeline_layers import predict_interactive_mask_overlay
+
+        try:
+            overlay, iou_score, model_id, source_size, coverage = await predict_interactive_mask_overlay(
+                deps.pipeline,
+                payload.input_path,
+                points=payload.points,
+                labels=payload.labels,
+                box=payload.box,
+                framing=payload.framing,
+                invert=payload.invert,
+                feather=payload.feather,
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return InteractiveMaskResponse(
+            mask_png=_encoded_mask(overlay) or "",
+            iou_score=iou_score,
+            model_id=model_id,
+            source_size=source_size,
+            coverage_ratio=coverage,
+        )
+
     @api.post("/preview/prefetch", response_model=PreviewPrefetchResponse)
     @api.post("/api/preview/prefetch", response_model=PreviewPrefetchResponse)
     async def preview_prefetch(payload: PreviewPrefetchRequest) -> PreviewPrefetchResponse:
@@ -2275,7 +2307,14 @@ def create_app(
             ):
                 image = await deps.pipeline.source_preview(resolved, max_edge or 1800)
                 buffer = BytesIO()
-                image.save(buffer, format="JPEG", quality=88, icc_profile=SRGB_ICC)
+                high_res_view = max_edge is None or max_edge >= 1000
+                image.save(
+                    buffer,
+                    format="JPEG",
+                    quality=92 if high_res_view else 88,
+                    subsampling=0 if high_res_view else 2,
+                    icc_profile=SRGB_ICC,
+                )
                 return Response(buffer.getvalue(), media_type="image/jpeg")
             media_type, _ = mimetypes.guess_type(str(resolved))
             return FileResponse(path=Path(resolved), media_type=media_type or "application/octet-stream")

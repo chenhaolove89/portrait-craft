@@ -662,7 +662,7 @@ def _encode_preview_jpeg(image: Image.Image, max_edge: int = 900) -> str:
         preview = preview.copy()
         preview.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     buffer = BytesIO()
-    preview.save(buffer, format="JPEG", quality=88, icc_profile=SRGB_ICC)
+    preview.save(buffer, format="JPEG", quality=92, subsampling=0, icc_profile=SRGB_ICC)
     return "data:image/jpeg;base64," + b64encode(buffer.getvalue()).decode("ascii")
 
 
@@ -742,6 +742,7 @@ async def export_id_photo_bundle(
         update={
             "export_format": "png",
             "export_bit_depth": 16,
+            "export_color_space": "srgb",
             "create_psd": False,
             "create_proof": False,
             "export_max_edge": None,

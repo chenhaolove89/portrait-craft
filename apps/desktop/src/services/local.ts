@@ -1,5 +1,6 @@
 import type {
   BrushStroke,
+  InteractiveMaskPrompt,
   LinearGradientMask,
   LocalAdjustment,
   LocalMaskBoolOp,
@@ -100,6 +101,7 @@ const VALID_SEMANTIC_MASK_SET = new Set<string>(SEMANTIC_LOCAL_MASK_SPECS.map((s
 const VALID_NON_BRUSH_MASK_SET = new Set<string>([
   "linear_gradient",
   "radial_gradient",
+  "interactive_ai",
   "subject",
   "background",
   ...SEMANTIC_LOCAL_MASK_SPECS.map((s) => s.id),
@@ -185,6 +187,39 @@ function normalizeRadialGradient(value: unknown): RadialGradientMask {
   };
 }
 
+function normalizeInteractivePrompt(value: unknown): InteractiveMaskPrompt {
+  if (!isRecord(value)) {
+    return { points: [], labels: [], box: null };
+  }
+  const rawPts = Array.isArray(value.points) ? value.points : [];
+  const rawLbls = Array.isArray(value.labels) ? value.labels : [];
+  const count = Math.min(rawPts.length, rawLbls.length, 64);
+  const points: SourcePoint[] = [];
+  const labels: Array<0 | 1> = [];
+  for (let i = 0; i < count; i++) {
+    const pt = rawPts[i];
+    if (isPoint(pt)) {
+      points.push([pt[0], pt[1]]);
+      labels.push(rawLbls[i] === 0 ? 0 : 1);
+    }
+  }
+  let box: [number, number, number, number] | null = null;
+  if (Array.isArray(value.box) && value.box.length === 4) {
+    const x0 = bounded(value.box[0], 0, 0, 1);
+    const y0 = bounded(value.box[1], 0, 0, 1);
+    const x1 = bounded(value.box[2], 1, 0, 1);
+    const y1 = bounded(value.box[3], 1, 0, 1);
+    const minX = Math.min(x0, x1);
+    const maxX = Math.max(x0, x1);
+    const minY = Math.min(y0, y1);
+    const maxY = Math.max(y0, y1);
+    if (maxX - minX >= 0.005 && maxY - minY >= 0.005) {
+      box = [minX, minY, maxX, maxY];
+    }
+  }
+  return { points, labels, box };
+}
+
 function normalizeModifier(value: unknown): LocalMaskModifier | null {
   if (!isRecord(value)) return null;
   const kind = typeof value.kind === "string" && VALID_NON_BRUSH_MASK_SET.has(value.kind)
@@ -200,6 +235,7 @@ function normalizeModifier(value: unknown): LocalMaskModifier | null {
     feather: bounded(value.feather, 0, 0, 1),
     linear_gradient: kind === "linear_gradient" ? normalizeLinearGradient(value.linear_gradient) : null,
     radial_gradient: kind === "radial_gradient" ? normalizeRadialGradient(value.radial_gradient) : null,
+    interactive_prompt: kind === "interactive_ai" ? normalizeInteractivePrompt(value.interactive_prompt) : null,
   };
 }
 
@@ -292,6 +328,9 @@ export function normalizeLocalLayers(value: unknown): LocalAdjustment[] {
       radial_gradient: maskType === "radial_gradient" || candidate.radial_gradient
         ? normalizeRadialGradient(candidate.radial_gradient)
         : null,
+      interactive_prompt: maskType === "interactive_ai" || candidate.interactive_prompt
+        ? normalizeInteractivePrompt(candidate.interactive_prompt)
+        : null,
       modifiers,
       range_mask: normalizeRangeMask(candidate.range_mask),
     }];
@@ -356,6 +395,24 @@ export function createLocalLayer(
         angle: DEFAULT_RADIAL_GRADIENT.angle,
         feather: DEFAULT_RADIAL_GRADIENT.feather,
       },
+      modifiers: [],
+      range_mask: defaultRangeMask(),
+    };
+  }
+  if (maskType === "interactive_ai") {
+    return {
+      id,
+      name: `AI 点选蒙版 ${index + 1}`,
+      visible: true,
+      opacity: 1,
+      mask_type: "interactive_ai",
+      feather: 0.04,
+      invert: false,
+      adjustments: { ...LOCAL_TONE_DEFAULTS, exposure: 0.3 },
+      strokes: [],
+      linear_gradient: null,
+      radial_gradient: null,
+      interactive_prompt: { points: [], labels: [], box: null },
       modifiers: [],
       range_mask: defaultRangeMask(),
     };

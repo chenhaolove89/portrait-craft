@@ -13,7 +13,6 @@ from PIL import Image
 from portrait_craft.core.luts import CubeLUT, apply_lut_float, serialize_cube
 from portrait_craft.core.models import ColorMatchSettings
 from portrait_craft.retouch.tonal_math import (
-    lab_to_rgb,
     lab_to_rgb_float,
     rgb_to_lab,
     rgb_to_lab_float,
@@ -31,6 +30,20 @@ def _statistics_sample(image: Image.Image) -> Image.Image:
     sample = image.convert("RGB")
     sample.thumbnail((_MAX_STATISTICS_EDGE, _MAX_STATISTICS_EDGE), Image.Resampling.BILINEAR)
     return sample
+
+
+def _statistics_sample_float(rgb: NDArray[np.float32]) -> NDArray[np.float32]:
+    h, w = rgb.shape[:2]
+    longest = max(h, w)
+    clipped = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+    if longest <= _MAX_STATISTICS_EDGE:
+        return clipped
+    import cv2
+
+    scale = _MAX_STATISTICS_EDGE / float(longest)
+    sw = max(1, round(w * scale))
+    sh = max(1, round(h * scale))
+    return np.clip(cv2.resize(clipped, (sw, sh), interpolation=cv2.INTER_AREA), 0.0, 1.0).astype(np.float32)
 
 
 def _channel_quantiles(lab: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -108,12 +121,18 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
 
     def estimate_source_stats(
         self,
-        target: Image.Image,
+        target: Image.Image | NDArray[np.float32],
         *,
         subject_mask: NDArray[np.float32] | None = None,
     ) -> ReinhardSourceStats:
-        sample_rgb = np.asarray(_statistics_sample(target), dtype=np.uint8)
-        sample_lab = rgb_to_lab(sample_rgb)
+        if isinstance(target, np.ndarray):
+            sample_rgb_f = _statistics_sample_float(target)
+            sample_h, sample_w = sample_rgb_f.shape[:2]
+            sample_lab = rgb_to_lab_float(sample_rgb_f)
+        else:
+            sample_rgb = np.asarray(_statistics_sample(target), dtype=np.uint8)
+            sample_h, sample_w = sample_rgb.shape[:2]
+            sample_lab = rgb_to_lab(sample_rgb)
         source_mean = sample_lab.mean(axis=(0, 1))
         source_std = sample_lab.std(axis=(0, 1))
         source_quantiles = _channel_quantiles(sample_lab) if self._histogram_match else None
@@ -133,7 +152,7 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
             import cv2
 
             small_subj = cv2.resize(
-                subject_mask, (sample_rgb.shape[1], sample_rgb.shape[0]),
+                subject_mask, (sample_w, sample_h),
                 interpolation=cv2.INTER_AREA,
             )
             fg = small_subj >= 0.55
@@ -159,26 +178,26 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
             bg_scale=bg_scale,
         )
 
-    def apply(
+    def apply_float(
         self,
-        target: Image.Image,
+        rgb: NDArray[np.float32],
         *,
         strength: float,
         skin_mask: NDArray[np.float32] | None = None,
         subject_mask: NDArray[np.float32] | None = None,
         source_stats: ReinhardSourceStats | None = None,
-    ) -> Image.Image:
+    ) -> NDArray[np.float32]:
         if not 0.0 <= strength <= 1.0:
             raise ValueError("Color match strength must be between 0 and 1.")
-        source = np.asarray(target.convert("RGB"), dtype=np.uint8)
+        source = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
         if strength == 0.0:
-            return Image.fromarray(source.copy())
+            return source.copy()
         if skin_mask is not None and skin_mask.shape != source.shape[:2]:
             raise ValueError("Skin mask dimensions must match the target image.")
         if subject_mask is not None and subject_mask.shape != source.shape[:2]:
             raise ValueError("Subject mask dimensions must match the target image.")
 
-        stats = source_stats or self.estimate_source_stats(target, subject_mask=subject_mask)
+        stats = source_stats or self.estimate_source_stats(source, subject_mask=subject_mask)
         source_mean = stats.source_mean
         source_quantiles = stats.source_quantiles
         scale = stats.scale
@@ -188,11 +207,11 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
         fg_scale = stats.fg_scale
         bg_scale = stats.bg_scale
 
-        output = np.empty_like(source)
+        output = np.empty_like(source, dtype=np.float32)
         for top in range(0, source.shape[0], 256):
             bottom = min(top + 256, source.shape[0])
             tile = source[top:bottom]
-            lab = rgb_to_lab(tile)
+            lab = rgb_to_lab_float(tile)
             if source_quantiles is not None:
                 matched = np.empty_like(lab)
                 for channel in range(3):
@@ -223,11 +242,36 @@ class ReinhardColorMatchTransform(ColorMatchTransform):
                 protection = np.clip(skin_mask[top:bottom], 0.0, 1.0)
                 alpha *= 1.0 - protection
             blended = lab + (matched - lab) * alpha[:, :, None]
-            transformed = lab_to_rgb(blended)
+            transformed = np.clip(lab_to_rgb_float(blended), 0.0, 1.0).astype(np.float32)
             unchanged = alpha == 0.0
-            transformed[unchanged] = tile[unchanged]
+            if np.any(unchanged):
+                transformed[unchanged] = tile[unchanged]
             output[top:bottom] = transformed
-        return Image.fromarray(output)
+        return output
+
+    def apply(
+        self,
+        target: Image.Image,
+        *,
+        strength: float,
+        skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
+        source_stats: ReinhardSourceStats | None = None,
+    ) -> Image.Image:
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError("Color match strength must be between 0 and 1.")
+        source = np.asarray(target.convert("RGB"), dtype=np.uint8)
+        if strength == 0.0:
+            return Image.fromarray(source.copy())
+        stats = source_stats or self.estimate_source_stats(target, subject_mask=subject_mask)
+        out_float = self.apply_float(
+            source.astype(np.float32) / 255.0,
+            strength=strength,
+            skin_mask=skin_mask,
+            subject_mask=subject_mask,
+            source_stats=stats,
+        )
+        return Image.fromarray(np.rint(np.clip(out_float, 0.0, 1.0) * 255.0).astype(np.uint8))
 
 
 class ReinhardColorMatcher(ColorMatcher):
@@ -406,12 +450,18 @@ class SemanticLut3DColorMatchTransform(ColorMatchTransform):
 
     def estimate_source_stats(
         self,
-        target: Image.Image,
+        target: Image.Image | NDArray[np.float32],
         *,
         subject_mask: NDArray[np.float32] | None = None,
     ) -> Lut3DSourceStats:
-        sample_rgb = np.asarray(_statistics_sample(target), dtype=np.uint8)
-        sample_lab = rgb_to_lab(sample_rgb)
+        if isinstance(target, np.ndarray):
+            sample_rgb_f = _statistics_sample_float(target)
+            sample_h, sample_w = sample_rgb_f.shape[:2]
+            sample_lab = rgb_to_lab_float(sample_rgb_f)
+        else:
+            sample_rgb = np.asarray(_statistics_sample(target), dtype=np.uint8)
+            sample_h, sample_w = sample_rgb.shape[:2]
+            sample_lab = rgb_to_lab(sample_rgb)
         global_sig = _extract_signature(sample_lab)
         use_regions = (
             subject_mask is not None
@@ -424,7 +474,7 @@ class SemanticLut3DColorMatchTransform(ColorMatchTransform):
 
             small_subj = cv2.resize(
                 subject_mask,
-                (sample_rgb.shape[1], sample_rgb.shape[0]),
+                (sample_w, sample_h),
                 interpolation=cv2.INTER_AREA,
             )
             fg = small_subj >= 0.55
@@ -583,6 +633,43 @@ class SemanticLut3DColorMatchTransform(ColorMatchTransform):
             title=title or "Portrait Craft 3D Match",
         )
 
+    def apply_float(
+        self,
+        rgb: NDArray[np.float32],
+        *,
+        strength: float,
+        skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
+        source_stats: Lut3DSourceStats | None = None,
+        protect_skin: bool = True,
+    ) -> NDArray[np.float32]:
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError("Color match strength must be between 0 and 1.")
+        src_float = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+        if strength == 0.0:
+            return src_float.copy()
+        if skin_mask is not None and skin_mask.shape != src_float.shape[:2]:
+            raise ValueError("Skin mask dimensions must match the target image.")
+        if subject_mask is not None and subject_mask.shape != src_float.shape[:2]:
+            raise ValueError("Subject mask dimensions must match the target image.")
+
+        stats = source_stats or self.estimate_source_stats(src_float, subject_mask=subject_mask)
+        if stats.use_regions and subject_mask is not None:
+            fg_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="fg")
+            bg_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="bg")
+            fg_mapped = apply_lut_float(src_float, fg_lut, strength=1.0)
+            bg_mapped = apply_lut_float(src_float, bg_lut, strength=1.0)
+            subj_w = np.clip(subject_mask, 0.0, 1.0)[:, :, None]
+            mapped = fg_mapped * subj_w + bg_mapped * (1.0 - subj_w)
+        else:
+            global_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="global")
+            mapped = apply_lut_float(src_float, global_lut, strength=1.0)
+
+        alpha = np.full(src_float.shape[:2], strength, dtype=np.float32)
+        if skin_mask is not None:
+            alpha *= 1.0 - 0.65 * np.clip(skin_mask, 0.0, 1.0)
+        return np.clip(src_float + (mapped - src_float) * alpha[:, :, None], 0.0, 1.0).astype(np.float32)
+
     def apply(
         self,
         target: Image.Image,
@@ -598,29 +685,15 @@ class SemanticLut3DColorMatchTransform(ColorMatchTransform):
         source_u8 = np.asarray(target.convert("RGB"), dtype=np.uint8)
         if strength == 0.0:
             return Image.fromarray(source_u8.copy())
-        if skin_mask is not None and skin_mask.shape != source_u8.shape[:2]:
-            raise ValueError("Skin mask dimensions must match the target image.")
-        if subject_mask is not None and subject_mask.shape != source_u8.shape[:2]:
-            raise ValueError("Subject mask dimensions must match the target image.")
-
         stats = source_stats or self.estimate_source_stats(target, subject_mask=subject_mask)
-        src_float = source_u8.astype(np.float32) / 255.0
-
-        if stats.use_regions and subject_mask is not None:
-            fg_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="fg")
-            bg_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="bg")
-            fg_mapped = apply_lut_float(src_float, fg_lut, strength=1.0)
-            bg_mapped = apply_lut_float(src_float, bg_lut, strength=1.0)
-            subj_w = np.clip(subject_mask, 0.0, 1.0)[:, :, None]
-            mapped = fg_mapped * subj_w + bg_mapped * (1.0 - subj_w)
-        else:
-            global_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="global")
-            mapped = apply_lut_float(src_float, global_lut, strength=1.0)
-
-        alpha = np.full(source_u8.shape[:2], strength, dtype=np.float32)
-        if skin_mask is not None:
-            alpha *= 1.0 - 0.65 * np.clip(skin_mask, 0.0, 1.0)
-        blended = np.clip(src_float + (mapped - src_float) * alpha[:, :, None], 0.0, 1.0)
+        blended = self.apply_float(
+            source_u8.astype(np.float32) / 255.0,
+            strength=strength,
+            skin_mask=skin_mask,
+            subject_mask=subject_mask,
+            source_stats=stats,
+            protect_skin=protect_skin,
+        )
         out_u8 = np.rint(blended * 255.0).astype(np.uint8)
         return Image.fromarray(out_u8)
 
@@ -649,11 +722,298 @@ class SemanticLut3DColorMatcher(ColorMatcher):
 
 
 @dataclass(slots=True)
+class NeuralLutSourceStats:
+    """Whole-frame normalized RGB sample so 1:1 ROI neural 3D LUT matches full exports bit-for-bit."""
+
+    source_sample_01: NDArray[np.float32]
+    use_regions: bool = False
+    fg_sample_01: NDArray[np.float32] | None = None
+    bg_sample_01: NDArray[np.float32] | None = None
+
+
+def _apply_in_lattice_skin_guard(table_17: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Anchor human skin ellipsoid inside a (N, N, N, 3) RGB LUT lattice."""
+    n = table_17.shape[0]
+    axis = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    bb, gg, rr = np.meshgrid(axis, axis, axis, indexing="ij")
+    id_grid = np.stack([rr, gg, bb], axis=-1).reshape(n * n, n, 3)
+    id_lab = rgb_to_lab_float(id_grid)
+    out_lab = rgb_to_lab_float(table_17.reshape(n * n, n, 3))
+
+    l_orig, a_orig, b_orig = id_lab[:, :, 0], id_lab[:, :, 1], id_lab[:, :, 2]
+    chroma_orig = np.hypot(a_orig, b_orig).astype(np.float32)
+    hue_deg = np.degrees(np.mod(np.arctan2(b_orig, a_orig), 2.0 * np.pi))
+    d_ell = (
+        ((l_orig - 62.0) / 34.0) ** 2
+        + ((a_orig - 13.5) / 14.0) ** 2
+        + ((b_orig - 17.5) / 16.0) ** 2
+    )
+    hue_skin = smoothstep(hue_deg, 12.0, 26.0) * (1.0 - smoothstep(hue_deg, 72.0, 88.0))
+    chr_skin = smoothstep(chroma_orig, 4.0, 10.0) * (1.0 - smoothstep(chroma_orig, 38.0, 52.0))
+    skin_guard = np.exp(-0.7 * d_ell).astype(np.float32) * hue_skin * chr_skin
+
+    guarded_lab = np.stack(
+        [
+            l_orig + (out_lab[:, :, 0] - l_orig) * (1.0 - 0.42 * skin_guard),
+            a_orig + (out_lab[:, :, 1] - a_orig) * (1.0 - 0.72 * skin_guard),
+            b_orig + (out_lab[:, :, 2] - b_orig) * (1.0 - 0.72 * skin_guard),
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    return np.clip(lab_to_rgb_float(guarded_lab), 0.0, 1.0).reshape(n, n, n, 3).astype(np.float32)
+
+
+class NeuralLut3DColorMatchTransform(ColorMatchTransform):
+    """Neural 17x17x17 3D Color LUT predictor (`pc_neural_color_lut_v1.onnx`) with semantic LUT fallback."""
+
+    def __init__(
+        self,
+        reference: Image.Image,
+        *,
+        histogram_match: bool = False,
+        reference_subject: NDArray[np.float32] | None = None,
+    ) -> None:
+        ref_u8 = np.asarray(_statistics_sample(reference), dtype=np.uint8)
+        self._ref_sample_01 = (ref_u8.astype(np.float32) / 255.0).astype(np.float32)
+        self._histogram_match = histogram_match
+        self._ref_fg_01: NDArray[np.float32] | None = None
+        self._ref_bg_01: NDArray[np.float32] | None = None
+        if reference_subject is not None:
+            import cv2
+
+            resized = cv2.resize(
+                reference_subject,
+                (ref_u8.shape[1], ref_u8.shape[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+            fg = resized >= 0.55
+            bg = resized <= 0.35
+            if int(np.count_nonzero(fg)) >= 64 and int(np.count_nonzero(bg)) >= 64:
+                self._ref_fg_01 = self._ref_sample_01[fg].reshape(-1, 1, 3)
+                self._ref_bg_01 = self._ref_sample_01[bg].reshape(-1, 1, 3)
+        self._fallback = SemanticLut3DColorMatchTransform(
+            reference,
+            histogram_match=histogram_match,
+            reference_subject=reference_subject,
+        )
+
+    def estimate_source_stats(
+        self,
+        target: Image.Image | NDArray[np.float32],
+        *,
+        subject_mask: NDArray[np.float32] | None = None,
+    ) -> NeuralLutSourceStats:
+        if isinstance(target, np.ndarray):
+            src_01 = _statistics_sample_float(target)
+        else:
+            src_u8 = np.asarray(_statistics_sample(target), dtype=np.uint8)
+            src_01 = (src_u8.astype(np.float32) / 255.0).astype(np.float32)
+        sample_h, sample_w = src_01.shape[:2]
+        use_regions = (
+            subject_mask is not None
+            and self._ref_fg_01 is not None
+            and self._ref_bg_01 is not None
+        )
+        fg_01 = bg_01 = None
+        if use_regions and subject_mask is not None:
+            import cv2
+
+            small_subj = cv2.resize(
+                subject_mask,
+                (sample_w, sample_h),
+                interpolation=cv2.INTER_AREA,
+            )
+            fg = small_subj >= 0.55
+            bg = small_subj <= 0.35
+            if int(np.count_nonzero(fg)) >= 64 and int(np.count_nonzero(bg)) >= 64:
+                fg_01 = src_01[fg].reshape(-1, 1, 3)
+                bg_01 = src_01[bg].reshape(-1, 1, 3)
+            else:
+                use_regions = False
+        return NeuralLutSourceStats(
+            source_sample_01=src_01,
+            use_regions=use_regions,
+            fg_sample_01=fg_01,
+            bg_sample_01=bg_01,
+        )
+
+    def build_cube_lut(
+        self,
+        source_stats: NeuralLutSourceStats | None = None,
+        *,
+        protect_skin: bool = True,
+        strength: float = 1.0,
+        region: Literal["global", "fg", "bg"] = "global",
+        title: str | None = None,
+    ) -> CubeLUT:
+        from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+        axis = np.linspace(0.0, 1.0, 17, dtype=np.float32)
+        bb, gg, rr = np.meshgrid(axis, axis, axis, indexing="ij")
+        identity_17 = np.stack([rr, gg, bb], axis=-1).astype(np.float32)
+
+        if region == "fg" and self._ref_fg_01 is not None and source_stats is not None and source_stats.fg_sample_01 is not None:
+            ref_in, src_in = self._ref_fg_01, source_stats.fg_sample_01
+        elif region == "bg" and self._ref_bg_01 is not None and source_stats is not None and source_stats.bg_sample_01 is not None:
+            ref_in, src_in = self._ref_bg_01, source_stats.bg_sample_01
+        else:
+            ref_in = self._ref_sample_01
+            src_in = source_stats.source_sample_01 if source_stats is not None else identity_17.reshape(-1, 17, 3)
+
+        table = get_builtin_micro_suite().predict_neural_color_lut(src_in, ref_in)
+        if table is None:
+            return self._fallback.build_cube_lut(
+                None,
+                protect_skin=protect_skin,
+                strength=strength,
+                region=region,
+                size=17,
+                title=title or "Portrait Craft Neural 3D LUT",
+            )
+        if protect_skin:
+            table = _apply_in_lattice_skin_guard(table)
+        blend = float(np.clip(strength, 0.0, 1.0))
+        if blend < 1.0:
+            table = np.clip(identity_17 + (table - identity_17) * blend, 0.0, 1.0).astype(np.float32)
+        table = np.ascontiguousarray(table, dtype=np.float32)
+        table.setflags(write=False)
+        return CubeLUT(
+            size=17,
+            table=table,
+            domain_min=(0.0, 0.0, 0.0),
+            domain_max=(1.0, 1.0, 1.0),
+            title=title or "Portrait Craft Neural 3D LUT",
+        )
+
+    def apply_float(
+        self,
+        rgb: NDArray[np.float32],
+        *,
+        strength: float,
+        skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
+        source_stats: NeuralLutSourceStats | None = None,
+        protect_skin: bool = True,
+    ) -> NDArray[np.float32]:
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError("Color match strength must be between 0 and 1.")
+        src_float = np.clip(np.asarray(rgb, dtype=np.float32), 0.0, 1.0)
+        if strength == 0.0:
+            return src_float.copy()
+        if skin_mask is not None and skin_mask.shape != src_float.shape[:2]:
+            raise ValueError("Skin mask dimensions must match the target image.")
+        if subject_mask is not None and subject_mask.shape != src_float.shape[:2]:
+            raise ValueError("Subject mask dimensions must match the target image.")
+
+        stats = source_stats or self.estimate_source_stats(src_float, subject_mask=subject_mask)
+        if stats.use_regions and subject_mask is not None:
+            fg_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="fg")
+            bg_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="bg")
+            fg_mapped = apply_lut_float(src_float, fg_lut, strength=1.0)
+            bg_mapped = apply_lut_float(src_float, bg_lut, strength=1.0)
+            subj_w = np.clip(subject_mask, 0.0, 1.0)[:, :, None]
+            mapped = fg_mapped * subj_w + bg_mapped * (1.0 - subj_w)
+        else:
+            global_lut = self.build_cube_lut(stats, protect_skin=protect_skin, strength=1.0, region="global")
+            mapped = apply_lut_float(src_float, global_lut, strength=1.0)
+
+        alpha = np.full(src_float.shape[:2], strength, dtype=np.float32)
+        if skin_mask is not None:
+            alpha *= 1.0 - 0.65 * np.clip(skin_mask, 0.0, 1.0)
+        return np.clip(src_float + (mapped - src_float) * alpha[:, :, None], 0.0, 1.0).astype(np.float32)
+
+    def apply(
+        self,
+        target: Image.Image,
+        *,
+        strength: float,
+        skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
+        source_stats: NeuralLutSourceStats | None = None,
+        protect_skin: bool = True,
+    ) -> Image.Image:
+        if not 0.0 <= strength <= 1.0:
+            raise ValueError("Color match strength must be between 0 and 1.")
+        source_u8 = np.asarray(target.convert("RGB"), dtype=np.uint8)
+        if strength == 0.0:
+            return Image.fromarray(source_u8.copy())
+        stats = source_stats or self.estimate_source_stats(target, subject_mask=subject_mask)
+        blended = self.apply_float(
+            source_u8.astype(np.float32) / 255.0,
+            strength=strength,
+            skin_mask=skin_mask,
+            subject_mask=subject_mask,
+            source_stats=stats,
+            protect_skin=protect_skin,
+        )
+        return Image.fromarray(np.rint(blended * 255.0).astype(np.uint8))
+
+
+class NeuralLut3DColorMatcher(ColorMatcher):
+    """Learned Neural 3D Color LUT matcher backed by `pc_neural_color_lut_v1.onnx`."""
+
+    def __init__(
+        self,
+        *,
+        histogram_match: bool = False,
+        reference_subject: NDArray[np.float32] | None = None,
+    ) -> None:
+        self.histogram_match = histogram_match
+        self.reference_subject = reference_subject
+
+    def prepare(self, reference: Image.Image) -> NeuralLut3DColorMatchTransform:
+        return NeuralLut3DColorMatchTransform(
+            reference,
+            histogram_match=self.histogram_match,
+            reference_subject=self.reference_subject,
+        )
+
+
+@dataclass(slots=True)
 class PreparedColorMatch:
     """A validated request and its reusable reference-specific transform."""
 
     settings: ColorMatchSettings
     transform: ColorMatchTransform
+
+    def apply_float(
+        self,
+        rgb: NDArray[np.float32],
+        *,
+        skin_mask: NDArray[np.float32] | None = None,
+        subject_mask: NDArray[np.float32] | None = None,
+        source_stats: ReinhardSourceStats | Lut3DSourceStats | NeuralLutSourceStats | None = None,
+    ) -> NDArray[np.float32] | None:
+        """Apply directly in native float32 sRGB when supported, preserving 16-bit precision."""
+        skin = skin_mask if self.settings.protect_skin else None
+        subj = subject_mask if self.settings.region_match else None
+        if isinstance(self.transform, SemanticLut3DColorMatchTransform):
+            return self.transform.apply_float(
+                rgb,
+                strength=self.settings.strength,
+                skin_mask=skin,
+                subject_mask=subj,
+                source_stats=source_stats if isinstance(source_stats, Lut3DSourceStats) else None,
+                protect_skin=self.settings.protect_skin,
+            )
+        if isinstance(self.transform, NeuralLut3DColorMatchTransform):
+            return self.transform.apply_float(
+                rgb,
+                strength=self.settings.strength,
+                skin_mask=skin,
+                subject_mask=subj,
+                source_stats=source_stats if isinstance(source_stats, NeuralLutSourceStats) else None,
+                protect_skin=self.settings.protect_skin,
+            )
+        if isinstance(self.transform, ReinhardColorMatchTransform):
+            return self.transform.apply_float(
+                rgb,
+                strength=self.settings.strength,
+                skin_mask=skin,
+                subject_mask=subj,
+                source_stats=source_stats if isinstance(source_stats, ReinhardSourceStats) else None,
+            )
+        return None
 
     def apply(
         self,
@@ -661,7 +1021,7 @@ class PreparedColorMatch:
         *,
         skin_mask: NDArray[np.float32] | None = None,
         subject_mask: NDArray[np.float32] | None = None,
-        source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None,
+        source_stats: ReinhardSourceStats | Lut3DSourceStats | NeuralLutSourceStats | None = None,
     ) -> Image.Image:
         kwargs: dict[str, object] = {
             "strength": self.settings.strength,
@@ -671,6 +1031,10 @@ class PreparedColorMatch:
         if isinstance(self.transform, SemanticLut3DColorMatchTransform):
             kwargs["protect_skin"] = self.settings.protect_skin
             if isinstance(source_stats, Lut3DSourceStats):
+                kwargs["source_stats"] = source_stats
+        elif isinstance(self.transform, NeuralLut3DColorMatchTransform):
+            kwargs["protect_skin"] = self.settings.protect_skin
+            if isinstance(source_stats, NeuralLutSourceStats):
                 kwargs["source_stats"] = source_stats
         elif isinstance(self.transform, ReinhardColorMatchTransform) and isinstance(
             source_stats, ReinhardSourceStats
@@ -687,6 +1051,20 @@ def export_color_match_cube(
     lut_size: int = _LUT_3D_DEFAULT_SIZE,
 ) -> str:
     """Export a prepared color-match look as a standard .cube string."""
+    if isinstance(prepared.transform, NeuralLut3DColorMatchTransform):
+        n_stats = (
+            prepared.transform.estimate_source_stats(source_image)
+            if source_image is not None
+            else None
+        )
+        lut = prepared.transform.build_cube_lut(
+            n_stats,
+            protect_skin=prepared.settings.protect_skin,
+            strength=max(0.05, prepared.settings.strength),
+            title=title,
+        )
+        return serialize_cube(lut)
+
     if isinstance(prepared.transform, SemanticLut3DColorMatchTransform):
         source_stats = (
             prepared.transform.estimate_source_stats(source_image)
@@ -730,6 +1108,11 @@ def prepare_color_match(
         )
     elif settings.method == "lut_3d":
         selected = matcher or SemanticLut3DColorMatcher(
+            histogram_match=settings.histogram_match,
+            reference_subject=reference_subject if settings.region_match else None,
+        )
+    elif settings.method == "neural_lut":
+        selected = matcher or NeuralLut3DColorMatcher(
             histogram_match=settings.histogram_match,
             reference_subject=reference_subject if settings.region_match else None,
         )

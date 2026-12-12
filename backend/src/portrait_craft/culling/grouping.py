@@ -32,6 +32,8 @@ def _build_visual_signature(
     *,
     captured_at: datetime | None,
     path: str,
+    semantic_embedding: NDArray[np.float32] | None = None,
+    embedding_model: str | None = None,
 ) -> _VisualSignature:
     gray_small = cv2.cvtColor(
         cv2.resize(rgb, (32, 32), interpolation=cv2.INTER_AREA),
@@ -76,6 +78,8 @@ def _build_visual_signature(
         captured_ts=captured_at.timestamp() if captured_at else None,
         mtime_ns=mtime_ns,
         filename=Path(path).name,
+        embedding=semantic_embedding,
+        embedding_model=embedding_model,
     )
 
 
@@ -98,11 +102,47 @@ def _face_layout_close(
     return max(dists) < 0.22
 
 
+def _semantic_similarity(
+    emb_a: NDArray[np.float32] | None,
+    emb_b: NDArray[np.float32] | None,
+) -> float | None:
+    if emb_a is None or emb_b is None:
+        return None
+    if emb_a.ndim != 1 or emb_b.ndim != 1 or emb_a.size == 0 or emb_a.shape != emb_b.shape:
+        return None
+    na = float(np.linalg.norm(emb_a))
+    nb = float(np.linalg.norm(emb_b))
+    if na <= 1e-6 or nb <= 1e-6:
+        return None
+    return float(np.clip(np.dot(emb_a, emb_b) / (na * nb), -1.0, 1.0))
+
+
 def _same_burst_pair(sig_a: _VisualSignature, sig_b: _VisualSignature) -> bool:
     d_dist = _hamming(sig_a.dhash, sig_b.dhash)
     p_dist = _hamming(sig_a.phash, sig_b.phash)
     h_sim = _hist_similarity(sig_a.hist, sig_b.hist)
     face_match = _face_layout_close(sig_a.face_centers, sig_b.face_centers)
+    sem_sim = _semantic_similarity(sig_a.embedding, sig_b.embedding)
+
+    # Primary path when SigLIP 2 (`culling_iq`) neural embeddings are available:
+    # handles zoom shifts, slight camera pans, and flash-recycle brightness jumps accurately.
+    if sem_sim is not None:
+        if sig_a.captured_ts is not None and sig_b.captured_ts is not None:
+            dt = abs(sig_b.captured_ts - sig_a.captured_ts)
+            if dt <= 4.5 and (sem_sim >= 0.76 or face_match):
+                return True
+            if dt <= 16.0 and (sem_sim >= 0.84 or (sem_sim >= 0.78 and face_match)):
+                return True
+            if sem_sim < 0.68:
+                return False
+        else:
+            same_face_count = len(sig_a.face_centers) == len(sig_b.face_centers)
+            if sem_sim >= 0.86 and (same_face_count or len(sig_a.face_centers) == 0):
+                return True
+            if sem_sim >= 0.80 and (face_match or (same_face_count and h_sim >= 0.62)):
+                return True
+            if sem_sim < 0.66:
+                return False
 
     if sig_a.captured_ts is not None and sig_b.captured_ts is not None:
         dt = abs(sig_b.captured_ts - sig_a.captured_ts)

@@ -160,7 +160,16 @@ class PortraitTools:
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
         base = ExportRecipe.model_validate(recipe or {})
-        proposal, changes = propose_recipe_changes(base, instruction)
+        autopilot_res = None
+        if any(
+            kw in instruction.casefold()
+            for kw in ("auto", "自动调色", "智能调色", "ai 诊断", "ai诊断", "智能优化", "一键优化")
+        ):
+            try:
+                autopilot_res = await self.job_manager.pipeline.analyze_autopilot(str(source))
+            except Exception:
+                autopilot_res = None
+        proposal, changes = propose_recipe_changes(base, instruction, autopilot=autopilot_res)
         if proposal.adjustments and proposal.adjustments.lut and proposal.adjustments.lut.strength > 0:
             if self.lut_library is None:
                 raise ValueError("No LUT asset library is configured.")

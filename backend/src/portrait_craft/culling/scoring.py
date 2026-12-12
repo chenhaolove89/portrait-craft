@@ -6,10 +6,15 @@ import math
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+    from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite
 
 from portrait_craft.culling.grouping import _build_visual_signature
 from portrait_craft.culling.models import (
@@ -31,7 +36,15 @@ from portrait_craft.culling.models import (
     _clamp100,
     _VisualSignature,
 )
-from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer, Landmarks, RGBImage
+from portrait_craft.retouch.face import (
+    FACE_OVAL,
+    AnalyzedFace,
+    FaceAnalyzer,
+    Landmarks,
+    RGBImage,
+    extract_head_euler_degrees,
+)
+from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
 
 
 def _estimate_head_pose(landmarks: Landmarks) -> tuple[float, float]:
@@ -389,10 +402,13 @@ def analyze_photo_array(
     captured_at: datetime | None = None,
     is_raw: bool = False,
     cached: bool = False,
+    vision_suite: HeavyAIVisionSuite | None = None,
+    micro_suite: BuiltinMicroModelSuite | None = None,
 ) -> tuple[PhotoCullAnalysis, _VisualSignature]:
-    """Analyze one decoded image using bounded detection views and local eye ROIs."""
+    """Analyze one decoded image using neural blendshapes, 3D pose, SigLIP 2 & micro-IQA."""
     t0 = time.perf_counter()
     h, w = rgb.shape[:2]
+    resolved_micro = micro_suite if micro_suite is not None else get_builtin_micro_suite()
 
     # Always run 478-landmark detection on bounded downsampled views (<=1600px, retry <=2400px)
     # Never resize per-face skin masks back to full native (w, h) or allocate full-frame float32 gray.
@@ -433,9 +449,14 @@ def analyze_photo_array(
     closed_faces: list[int] = []
     blurry_faces: list[int] = []
     awkward_faces: list[int] = []
+    any_blendshapes = False
 
     for idx, (lm, face_bounds, det_face) in enumerate(prepared_faces):
-        yaw_deg, pitch_deg = _estimate_head_pose(lm)
+        euler_3d = extract_head_euler_degrees(det_face.pose_matrix)
+        if euler_3d is not None:
+            yaw_deg, pitch_deg, _roll_deg = euler_3d
+        else:
+            yaw_deg, pitch_deg = _estimate_head_pose(lm)
         cos_yaw = max(0.55, math.cos(math.radians(min(55.0, abs(yaw_deg)))))
 
         ear_right_raw = _eye_ear_6pt(lm, _RIGHT_EYE_6)
@@ -468,22 +489,67 @@ def analyze_photo_array(
         else:
             focus_status = "blurry"
 
-        # Precompute smile before finalizing squint vs closed
-        smile_score, mouth_open_ratio, awkward_mouth, _ = _compute_expression_and_gaze(
+        # Precompute geometric expression baseline, then upgrade with 52-dim neural blendshapes if available
+        geom_smile, mouth_open_ratio, geom_awkward, _ = _compute_expression_and_gaze(
             lm, yaw_deg, "open"
         )
+        bs = det_face.blendshapes
+        if bs:
+            any_blendshapes = True
+            blink_l = float(bs.get("eyeBlinkLeft", 0.0))
+            blink_r = float(bs.get("eyeBlinkRight", 0.0))
+            squint_l = float(bs.get("eyeSquintLeft", 0.0))
+            squint_r = float(bs.get("eyeSquintRight", 0.0))
+            smile_nn = 0.5 * (float(bs.get("mouthSmileLeft", 0.0)) + float(bs.get("mouthSmileRight", 0.0)))
+            jaw_open_nn = float(bs.get("jawOpen", 0.0))
+            funnel_nn = float(bs.get("mouthFunnel", 0.0))
+            frown_nn = 0.5 * (float(bs.get("mouthFrownLeft", 0.0)) + float(bs.get("mouthFrownRight", 0.0)))
 
-        # Single-eye wink/blink on frontal faces also flags closed
-        min_eye = min(ear_right, ear_left)
-        single_eye_blink = abs(yaw_deg) < 25.0 and min_eye < 0.135
-        if ear_effective < 0.165 or (ear_effective < 0.190 and pupil_contrast < 0.18) or single_eye_blink:
-            eye_status: EyeStatus = "closed"
-        elif ear_effective < 0.225 and (smile_score >= 52.0 or pupil_contrast >= 0.25):
-            eye_status = "squint"
+            smile_score = _clamp100(0.74 * (38.0 + smile_nn * 68.0 - frown_nn * 28.0) + 0.26 * geom_smile)
+            awkward_mouth = bool(
+                ((jaw_open_nn >= 0.34 or funnel_nn >= 0.36) and smile_nn < 0.38)
+                or (geom_awkward and jaw_open_nn >= 0.22)
+            )
+            blink_eff = min(blink_l, blink_r) * 0.25 + max(blink_l, blink_r) * 0.75 if abs(yaw_deg) < 25.0 else min(blink_l, blink_r)
+            squint_eff = 0.5 * (squint_l + squint_r)
+            single_wink_nn = abs(yaw_deg) < 25.0 and max(blink_l, blink_r) >= 0.62
+            geom_closed = ear_effective < 0.155 or (ear_effective < 0.180 and pupil_contrast < 0.16)
+            if blink_eff >= 0.54 or single_wink_nn or (blink_eff >= 0.42 and geom_closed):
+                eye_status: EyeStatus = "closed"
+            elif (squint_eff >= 0.38 or blink_eff >= 0.30 or ear_effective < 0.220) and (
+                smile_score >= 52.0 or pupil_contrast >= 0.24
+            ):
+                eye_status = "squint"
+            else:
+                eye_status = "open"
+
+            _, _, _, geom_gaze = _compute_expression_and_gaze(lm, yaw_deg, eye_status)
+            if eye_status == "closed":
+                gaze_score = 20.0
+            else:
+                look_dev_h = 0.5 * (
+                    abs(float(bs.get("eyeLookOutLeft", 0.0)) - float(bs.get("eyeLookInLeft", 0.0)))
+                    + abs(float(bs.get("eyeLookOutRight", 0.0)) - float(bs.get("eyeLookInRight", 0.0)))
+                )
+                look_dev_v = 0.5 * (
+                    max(float(bs.get("eyeLookUpLeft", 0.0)), float(bs.get("eyeLookDownLeft", 0.0)))
+                    + max(float(bs.get("eyeLookUpRight", 0.0)), float(bs.get("eyeLookDownRight", 0.0)))
+                )
+                nn_gaze = _clamp100(100.0 - (look_dev_h * 55.0 + look_dev_v * 45.0) - max(0.0, abs(yaw_deg) - 14.0) * 0.8)
+                gaze_score = _clamp100(0.65 * nn_gaze + 0.35 * geom_gaze)
         else:
-            eye_status = "open"
+            smile_score = geom_smile
+            awkward_mouth = geom_awkward
+            min_eye = min(ear_right, ear_left)
+            single_eye_blink = abs(yaw_deg) < 25.0 and min_eye < 0.135
+            if ear_effective < 0.165 or (ear_effective < 0.190 and pupil_contrast < 0.18) or single_eye_blink:
+                eye_status = "closed"
+            elif ear_effective < 0.225 and (smile_score >= 52.0 or pupil_contrast >= 0.25):
+                eye_status = "squint"
+            else:
+                eye_status = "open"
+            _, _, _, gaze_score = _compute_expression_and_gaze(lm, yaw_deg, eye_status)
 
-        _, _, _, gaze_score = _compute_expression_and_gaze(lm, yaw_deg, eye_status)
         over_ratio, under_ratio, edge_clipped = _compute_face_exposure_and_clipping_from_det(
             det_img, det_face
         )
@@ -618,11 +684,26 @@ def analyze_photo_array(
         expression_score = 68.0
         exposure_comp_score = _clamp100(92.0 - abs(luma - 128.0) * 0.35)
 
+    # Neural IQA / Aesthetics (`pc_portrait_iqa_v1.onnx`) & SigLIP 2 (`culling_iq`) visual embedding
+    iqa_pred = resolved_micro.predict_portrait_iqa(det_img) if resolved_micro is not None else None
+    cull_emb = vision_suite.predict_culling_embedding(det_img) if vision_suite is not None else None
+    semantic_vec = cull_emb.embedding if cull_emb is not None else None
+    emb_model_id = cull_emb.model_id if cull_emb is not None else None
+
+    if iqa_pred is not None:
+        aesthetic_score = iqa_pred.aesthetic_score
+        if not face_metrics:
+            focus_score = _clamp100(0.55 * focus_score + 0.45 * iqa_pred.sharpness_iq)
+        exposure_comp_score = _clamp100(0.68 * exposure_comp_score + 0.32 * iqa_pred.exposure_quality)
+    else:
+        aesthetic_score = round(0.5 * focus_score + 0.5 * exposure_comp_score, 1)
+
     overall = (
-        0.38 * eye_open_score
-        + 0.32 * focus_score
-        + 0.18 * expression_score
-        + 0.12 * exposure_comp_score
+        0.36 * eye_open_score
+        + 0.30 * focus_score
+        + 0.17 * expression_score
+        + 0.10 * exposure_comp_score
+        + 0.07 * aesthetic_score
     )
     if closed_faces:
         overall = min(overall, 48.0)
@@ -654,6 +735,8 @@ def analyze_photo_array(
         tags.append("眼部锐利" if face_metrics else "主体清晰")
     if face_metrics and max(fm.smile_score for fm in primary_faces) >= 62.0 and not has_awkward:
         tags.append("自然微笑")
+    if iqa_pred is not None and aesthetic_score >= 76.0 and not has_closed and not has_blurry:
+        tags.append("高审美光影")
     if face_metrics and any(fm.overexposed_ratio > 0.12 for fm in primary_faces):
         tags.append("面部过曝")
     if face_metrics and any(fm.edge_clipped for fm in primary_faces):
@@ -666,6 +749,8 @@ def analyze_photo_array(
         face_metrics,
         captured_at=captured_at,
         path=path,
+        semantic_embedding=semantic_vec,
+        embedding_model=emb_model_id,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
@@ -681,6 +766,9 @@ def analyze_photo_array(
         focus_score=focus_score,
         expression_score=expression_score,
         exposure_composition_score=exposure_comp_score,
+        aesthetic_score=aesthetic_score,
+        embedding_model=emb_model_id,
+        blendshapes_active=any_blendshapes,
         face_count=len(face_metrics),
         closed_eye_faces=closed_faces,
         blurry_eye_faces=blurry_faces,

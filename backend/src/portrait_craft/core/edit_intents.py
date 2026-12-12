@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from typing import Any
+
 from portrait_craft.core.edit_settings import EditSettings
 from portrait_craft.core.models import ExportRecipe, RetouchStrengths
 from portrait_craft.core.presets import get_preset, resolve_preset
@@ -23,8 +25,13 @@ def _bounded(value: float, low: float, high: float) -> float:
     return round(max(low, min(high, value)), 4)
 
 
-def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[ExportRecipe, list[str]]:
-    """Translate a small, explicit vocabulary; never infer identity or reshape anatomy."""
+def propose_recipe_changes(
+    recipe: ExportRecipe,
+    instruction: str,
+    *,
+    autopilot: Any = None,
+) -> tuple[ExportRecipe, list[str]]:
+    """Translate a bounded edit vocabulary & optional AI Auto-Pilot visual diagnosis; never reshape anatomy."""
     prompt = instruction.strip()
     if not prompt or len(prompt) > 500:
         raise ValueError("Describe the edit in 1–500 characters.")
@@ -86,7 +93,10 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
     if _has(lower, r"blemish|祛痘|去瑕疵"):
         strengths["blemish_removal"] = _bounded(max(strengths["blemish_removal"], 0.6), 0, 1)
         changes.append("Automatic small-blemish cleanup (no generative fill)")
-    if _has(lower, r"shine|oil|oily|glare|祛油光|去油光|控油"):
+    if _has(lower, r"eyeglass(?:es)?\s*glare|glasses\s*reflection|眼镜反光|去反光|镜片反光"):
+        strengths["eyeglass_glare_removal"] = _bounded(max(strengths["eyeglass_glare_removal"], 0.65), 0, 1)
+        changes.append("Neural eyeglass glare suppression")
+    elif _has(lower, r"shine|oil|oily|glare|祛油光|去油光|控油"):
         strengths["shine_removal"] = _bounded(max(strengths["shine_removal"], 0.48), 0, 1)
         changes.append("Specular facial shine attenuation")
     if _has(lower, r"eye\s*bags?|dark\s*circles?|tear\s*trough|去眼袋|淡化眼袋|黑眼圈|泪沟"):
@@ -125,6 +135,48 @@ def propose_recipe_changes(recipe: ExportRecipe, instruction: str) -> tuple[Expo
     if _has(lower, r"(?:remove|clear)\s+(?:the\s+)?lut|取消\s*lut|去掉\s*lut"):
         settings.lut = None
         changes.append("Creative LUT removed")
+
+    if _has(lower, r"\bdenoise\b|noise\s+reduction|ai\s*降噪|去噪|降噪"):
+        settings.restore = settings.restore.model_copy(
+            update={"mode": "denoise", "strength": max(settings.restore.strength, 55.0)}
+        )
+        changes.append("AI high-ISO denoise (55%)")
+    elif _has(lower, r"\bdeblur\b|去模糊|运动模糊"):
+        settings.restore = settings.restore.model_copy(
+            update={"mode": "deblur", "strength": max(settings.restore.strength, 55.0)}
+        )
+        changes.append("AI motion/focus deblur (55%)")
+
+    if _has(lower, r"face\s+restore|sharpen\s+face|人脸清晰|修复糊脸|五官清晰"):
+        settings.restore = settings.restore.model_copy(
+            update={
+                "face_restore_enabled": True,
+                "face_restore_strength": max(settings.restore.face_restore_strength, 55.0),
+            }
+        )
+        changes.append("AI aligned face clarity restoration")
+
+    if _has(lower, r"\brelight\b|fill\s+light|柔光补光|人像补光|面部补光"):
+        settings.relight = settings.relight.model_copy(
+            update={"preset": "soft_fill", "strength": max(settings.relight.strength, 45.0)}
+        )
+        changes.append("3D surface-normal soft fill relighting")
+
+    if autopilot is not None and _has(
+        lower,
+        r"auto\s*(?:pilot|tone|fix|optimize|enhance)|自动调色|智能调色|ai\s*诊断|智能优化|一键优化",
+    ):
+        color["exposure"] = _bounded(float(autopilot.exposure), -4, 4)
+        color["contrast"] = _bounded(float(autopilot.contrast), -1, 1)
+        color["highlights"] = _bounded(float(autopilot.highlights), -1, 1)
+        color["shadows"] = _bounded(float(autopilot.shadows), -1, 1)
+        color["whites"] = _bounded(float(autopilot.whites), -1, 1)
+        color["blacks"] = _bounded(float(autopilot.blacks), -1, 1)
+        color["temperature"] = _bounded(float(autopilot.temperature), -1, 1)
+        color["tint"] = _bounded(float(autopilot.tint), -1, 1)
+        changes.append(
+            f"AI Auto-Pilot ({autopilot.scene_kind}): EV {color['exposure']:+g}, WB {color['temperature']:+g}"
+        )
 
     if not changes:
         raise ValueError(

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
@@ -328,8 +329,8 @@ def apply_art_frame(
     return WorkingImage(np.ascontiguousarray(out_rgb))
 
 
-def _draw_pill_badge(
-    canvas: Image.Image,
+def _draw_pill_badge_rgba(
+    overlay: Image.Image,
     text: str,
     *,
     x: int,
@@ -339,8 +340,8 @@ def _draw_pill_badge(
     bg_rgba: tuple[int, int, int, int],
     fg_rgb: tuple[int, int, int],
 ) -> Image.Image:
-    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
+    layer = Image.new("RGBA", overlay.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
     tw, th = _text_size(draw, text, font)
     pad_x = max(12, int(round(th * 0.85)))
     pad_y = max(6, int(round(th * 0.42)))
@@ -358,7 +359,7 @@ def _draw_pill_badge(
         width=1,
     )
     draw.text((left + pad_x, y + pad_y - 1), text, fill=(*fg_rgb, 255), font=font)
-    return Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+    return Image.alpha_composite(overlay, layer)
 
 
 def build_before_after_promo(
@@ -369,10 +370,13 @@ def build_before_after_promo(
     exif_summary: PhotoExifSummary | None = None,
     signature: str = "",
 ) -> WorkingImage:
-    """Build a social-ready Before/After comparison promo image (split or side-by-side)."""
+    """Build a social-ready Before/After comparison promo image while preserving float32/16-bit precision."""
     if before.size != after.size:
-        before_img = before.to_image().resize(after.size, Image.Resampling.LANCZOS)
-        before_rgb = np.asarray(before_img, dtype=np.float32) / 255.0
+        before_rgb = np.clip(
+            cv2.resize(before.rgb, after.size, interpolation=cv2.INTER_AREA),
+            0.0,
+            1.0,
+        ).astype(np.float32)
     else:
         before_rgb = before.rgb
     after_rgb = after.rgb
@@ -383,19 +387,24 @@ def build_before_after_promo(
     footer_font_bold = _load_font(max(14, int(round(short_side * 0.025))), bold=True)
     footer_font_reg = _load_font(max(12, int(round(short_side * 0.020))), bold=False)
 
+    bg_color = np.array([18.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0], dtype=np.float32)
+
     if layout == "side_by_side":
         gap = max(10, int(round(short_side * 0.018)))
         pad = max(18, int(round(short_side * 0.032)))
         footer_h = max(56, int(round(short_side * 0.095)))
         canvas_w = pad * 2 + w * 2 + gap
         canvas_h = pad + h + footer_h
-        canvas = Image.new("RGB", (canvas_w, canvas_h), (18, 20, 24))
-        canvas.paste(Image.fromarray(np.rint(before_rgb * 255.0).astype(np.uint8)), (pad, pad))
-        canvas.paste(Image.fromarray(np.rint(after_rgb * 255.0).astype(np.uint8)), (pad + w + gap, pad))
 
+        out_rgb = np.empty((canvas_h, canvas_w, 3), dtype=np.float32)
+        out_rgb[:, :] = bg_color
+        out_rgb[pad : pad + h, pad : pad + w] = before_rgb
+        out_rgb[pad : pad + h, pad + w + gap : pad + w + gap + w] = after_rgb
+
+        overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
         margin = max(12, int(round(short_side * 0.024)))
-        canvas = _draw_pill_badge(
-            canvas,
+        overlay = _draw_pill_badge_rgba(
+            overlay,
             "修前 BEFORE",
             x=pad + margin,
             y=pad + margin,
@@ -404,8 +413,8 @@ def build_before_after_promo(
             bg_rgba=(16, 18, 24, 178),
             fg_rgb=(235, 238, 244),
         )
-        canvas = _draw_pill_badge(
-            canvas,
+        overlay = _draw_pill_badge_rgba(
+            overlay,
             "精修 AFTER",
             x=pad + w + gap + w - margin,
             y=pad + margin,
@@ -419,36 +428,37 @@ def build_before_after_promo(
         canvas_w = w
         canvas_h = h + footer_h
         split_x = w // 2
-        merged = np.empty_like(after_rgb)
-        merged[:, :split_x] = before_rgb[:, :split_x]
-        merged[:, split_x:] = after_rgb[:, split_x:]
 
-        canvas = Image.new("RGB", (canvas_w, canvas_h), (18, 20, 24))
-        canvas.paste(Image.fromarray(np.rint(merged * 255.0).astype(np.uint8)), (0, 0))
-        draw = ImageDraw.Draw(canvas)
+        out_rgb = np.empty((canvas_h, canvas_w, 3), dtype=np.float32)
+        out_rgb[:, :] = bg_color
+        out_rgb[:h, :split_x] = before_rgb[:, :split_x]
+        out_rgb[:h, split_x:w] = after_rgb[:, split_x:w]
+
+        overlay = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
         line_w = max(2, int(round(short_side * 0.003)))
-        draw.line([(split_x, 0), (split_x, h)], fill=(255, 255, 255), width=line_w)
+        draw.line([(split_x, 0), (split_x, h)], fill=(255, 255, 255, 255), width=line_w)
         knob_r = max(11, int(round(short_side * 0.022)))
         cy = h // 2
         draw.ellipse(
             (split_x - knob_r, cy - knob_r, split_x + knob_r, cy + knob_r),
-            fill=(20, 24, 30),
-            outline=(255, 255, 255),
+            fill=(20, 24, 30, 255),
+            outline=(255, 255, 255, 255),
             width=max(2, line_w),
         )
         arrow_span = max(4, knob_r // 2)
         draw.polygon(
             [(split_x - arrow_span - 2, cy), (split_x - 3, cy - arrow_span // 2), (split_x - 3, cy + arrow_span // 2)],
-            fill=(255, 255, 255),
+            fill=(255, 255, 255, 255),
         )
         draw.polygon(
             [(split_x + arrow_span + 2, cy), (split_x + 3, cy - arrow_span // 2), (split_x + 3, cy + arrow_span // 2)],
-            fill=(255, 255, 255),
+            fill=(255, 255, 255, 255),
         )
 
         margin = max(14, int(round(short_side * 0.026)))
-        canvas = _draw_pill_badge(
-            canvas,
+        overlay = _draw_pill_badge_rgba(
+            overlay,
             "修前 BEFORE",
             x=margin,
             y=margin,
@@ -457,8 +467,8 @@ def build_before_after_promo(
             bg_rgba=(16, 18, 24, 178),
             fg_rgb=(235, 238, 244),
         )
-        canvas = _draw_pill_badge(
-            canvas,
+        overlay = _draw_pill_badge_rgba(
+            overlay,
             "精修 AFTER",
             x=w - margin,
             y=margin,
@@ -468,7 +478,7 @@ def build_before_after_promo(
             fg_rgb=(250, 252, 252),
         )
 
-    draw = ImageDraw.Draw(canvas)
+    draw = ImageDraw.Draw(overlay)
     footer_top = canvas_h - footer_h
     footer_mid_y = footer_top + footer_h // 2
     text_margin = max(18, int(round(canvas_w * 0.032)))
@@ -480,7 +490,10 @@ def build_before_after_promo(
     _, lh = _text_size(draw, left_label, footer_font_bold)
     rw, rh = _text_size(draw, right_label, footer_font_reg)
 
-    draw.text((text_margin, footer_mid_y - lh // 2), left_label, fill=(242, 245, 249), font=footer_font_bold)
-    draw.text((canvas_w - text_margin - rw, footer_mid_y - rh // 2), right_label, fill=(158, 166, 178), font=footer_font_reg)
+    draw.text((text_margin, footer_mid_y - lh // 2), left_label, fill=(242, 245, 249, 255), font=footer_font_bold)
+    draw.text((canvas_w - text_margin - rw, footer_mid_y - rh // 2), right_label, fill=(158, 166, 178, 255), font=footer_font_reg)
 
-    return WorkingImage(np.ascontiguousarray(np.asarray(canvas, dtype=np.float32) / 255.0))
+    ov_arr = np.asarray(overlay, dtype=np.float32) / 255.0
+    ov_alpha = ov_arr[:, :, 3:4]
+    composited = out_rgb * (1.0 - ov_alpha) + ov_arr[:, :, :3] * ov_alpha
+    return WorkingImage(np.ascontiguousarray(np.clip(composited, 0.0, 1.0), dtype=np.float32))

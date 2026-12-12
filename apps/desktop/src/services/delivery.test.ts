@@ -178,4 +178,27 @@ describe("selection delivery", () => {
     });
     expect(singleChunkCtx.sessionSourcePaths).toBeUndefined();
   });
+
+  it("propagates current export panel format, bit depth, color space, and quality to per-photo saved recipes", () => {
+    const savedOwn = makeRecipe(0.3);
+    savedOwn.export_format = "jpg";
+    savedOwn.export_bit_depth = 8;
+    savedOwn.export_quality = 80;
+    const panelSettings = makeRecipe(0.0);
+    panelSettings.export_format = "tiff";
+    panelSettings.export_bit_depth = 16;
+    panelSettings.export_color_space = "display_p3";
+    panelSettings.export_max_edge = null;
+    panelSettings.preserve_exif = true;
+
+    const culling = updateCulling({}, images[0].path, { flag: "keep" });
+    const history = appendHistory(createHistory(makeRecipe()), savedOwn, "精修");
+    const plan = buildDeliveryPlan(images, culling, { [images[0].path]: history }, panelSettings, "keep");
+    expect(plan.items).toHaveLength(1);
+    expect(plan.items[0].recipe.adjustments.color.exposure).toBe(0.3);
+    expect(plan.items[0].recipe.export_format).toBe("tiff");
+    expect(plan.items[0].recipe.export_bit_depth).toBe(16);
+    expect(plan.items[0].recipe.export_color_space).toBe("display_p3");
+    expect(plan.items[0].recipe.export_max_edge).toBeNull();
+  });
 });

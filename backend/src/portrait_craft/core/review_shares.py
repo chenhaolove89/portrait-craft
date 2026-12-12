@@ -175,7 +175,7 @@ class ReviewShareStore:
                     raise ValueError(f"The source changed while preparing {source.name}; try again.")
                 target = images_dir / f"{image_id}.jpg"
                 preview.after.convert("RGB").save(
-                    target, format="JPEG", quality=90, optimize=True, icc_profile=SRGB_ICC,
+                    target, format="JPEG", quality=90, subsampling=0, optimize=True, icc_profile=SRGB_ICC,
                 )
                 images.append(ReviewImage(
                     image_id=image_id,

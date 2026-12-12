@@ -9,6 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from portrait_craft.retouch.face import Mask, RGBImage
+from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
 from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter, texture_preserving_inpaint
 from portrait_craft.retouch.skin_sculpt import effective_face_width, sculpt_skin_bands
 from portrait_craft.retouch.tonal_math import smoothstep
@@ -172,6 +173,17 @@ def remove_blemishes(
         & (color_distance > threshold * 0.8)
         & ((dark_delta > threshold) | ((red_delta > threshold * 0.7) & (dark_delta > 1.5)))
     )
+    neural_skin = get_builtin_micro_suite().predict_skin_unet(image, skin_mask)
+    if neural_skin is not None:
+        blemish_prob, _ = neural_skin
+        nn_thresh = 0.62 if child_safe else 0.48
+        nn_cands = (
+            core
+            & (blemish_prob >= nn_thresh)
+            & (color_distance > threshold * 0.52)
+            & ((dark_delta > 1.2) | (red_delta > threshold * 0.42))
+        )
+        candidates = candidates | nn_cands
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         candidates.astype(np.uint8),
@@ -266,6 +278,11 @@ def remove_blemishes(
             cleaned = texture_preserving_inpaint(
                 work, inpaint_mask, inpaint_radius, reference_mask=skin_mask,
             )
+        if neural_skin is not None:
+            _, skin_res = neural_skin
+            nn_rgb = np.clip(work.astype(np.float32) + skin_res * 255.0, 0.0, 255.0)
+            cleaned_f = 0.78 * cleaned.astype(np.float32) + 0.22 * nn_rgb
+            cleaned = np.rint(np.clip(cleaned_f, 0.0, 255.0)).astype(np.uint8)
 
         acne_dil = cv2.dilate(acne_mask, inpaint_kernel)
         mole_dil = cv2.dilate(mole_remove_mask, inpaint_kernel)
@@ -389,7 +406,7 @@ def smooth_skin(
     # Keep skin smoothing focused purely on mid/high-frequency texture balance; do not inject
     # broad eyeglass shadow brightening here (which created patchy white halos inside lenses).
     del eyeglass_shadow_mask
-    return sculpt_skin_bands(
+    sculpted = sculpt_skin_bands(
         image,
         skin_mask,
         face_width=resolved_w,
@@ -401,3 +418,22 @@ def smooth_skin(
         dimple_protect_map=dimple_protect_map,
         makeup_protect_map=makeup_protect_map,
     )
+    if eff_smooth > 0.08:
+        neural_skin = get_builtin_micro_suite().predict_skin_unet(sculpted, skin_mask)
+        if neural_skin is not None:
+            _bprob, skin_res = neural_skin
+            # Extract strictly mid/low-frequency neural smoothing residual so native pores remain 100% locked!
+            pore_sigma = max(1.0, min(4.0, float(resolved_w) * 0.0055))
+            mid_res = cv2.GaussianBlur(skin_res, (0, 0), pore_sigma)
+            mid_res = np.clip(mid_res, -10.0 / 255.0, 10.0 / 255.0)
+            w_skin = smoothstep(skin_mask.astype(np.float32) / 255.0, 0.25, 0.85)
+            if anatomy_protect_map is not None and anatomy_protect_map.shape == w_skin.shape:
+                w_skin *= 1.0 - np.clip(anatomy_protect_map, 0.0, 1.0)
+            if dimple_protect_map is not None and dimple_protect_map.shape == w_skin.shape:
+                w_skin *= 1.0 - np.clip(dimple_protect_map, 0.0, 1.0)
+            if makeup_protect_map is not None and makeup_protect_map.shape == w_skin.shape:
+                w_skin *= 1.0 - np.clip(makeup_protect_map, 0.0, 1.0)
+            nn_gain = float(0.28 * eff_smooth * (1.12 - 0.32 * float(np.clip(preserve_texture, 0.72, 1.0))))
+            fused = sculpted.astype(np.float32) + (mid_res * 255.0) * (w_skin * nn_gain)[:, :, None]
+            sculpted = np.rint(np.clip(fused, 0.0, 255.0)).astype(np.uint8)
+    return sculpted

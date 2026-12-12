@@ -216,6 +216,57 @@ def render_local_mask_preview_overlay(
     return _local_preview_mask(raw_local_mask, frame)
 
 
+async def predict_interactive_mask_overlay(
+    pipeline: RetouchPipeline,
+    input_path: str,
+    *,
+    points: Sequence[tuple[float, float]],
+    labels: Sequence[int],
+    box: Sequence[float] | None,
+    framing: Any = None,
+    invert: bool = False,
+    feather: float = 0.0,
+) -> tuple[Image.Image, float, str, tuple[int, int], float]:
+    """Run SAM 2.1 (`interactive_seg`) or edge-guided interactive mask prediction for instant UI preview."""
+    import cv2
+
+    from portrait_craft.core.edit_settings import Framing
+    from portrait_craft.retouch.local_masks import resolve_local_feather_sigma
+
+    resolved = pipeline.path_guard.validate_readable_path(
+        input_path,
+        must_exist=True,
+        expect_dir=False,
+    )
+    if resolved.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+        raise ValueError(f"Unsupported image format: {resolved.suffix}")
+
+    entry = await pipeline._get_or_build_preview_entry(resolved)
+    view_arr = np.asarray(entry.view, dtype=np.uint8)
+    canvas_size = entry.view.size
+    ctx = SemanticMaskContext(
+        full_size=canvas_size,
+        origin=(0, 0),
+        full_source_u8=view_arr,
+        faces=entry.analyzed_faces,
+        vision_suite=pipeline.local_compute.vision_suite,
+        source_sha256=entry.source_sha256,
+    )
+    mask, model_id, iou_score = ctx.predict_interactive_full(points, labels, box)
+    work = mask.copy()
+    if feather > 1e-4:
+        sigma = resolve_local_feather_sigma(feather, canvas_size)
+        if sigma > 0.25:
+            work = cv2.GaussianBlur(work, (0, 0), sigma, borderType=cv2.BORDER_REFLECT101)
+    if invert:
+        work = 1.0 - work
+    work = np.clip(work, 0.0, 1.0).astype(np.float32)
+    coverage = round(float((work >= 0.35).mean()), 4) if work.size > 0 else 0.0
+    frame = Frame.create(canvas_size, framing if isinstance(framing, Framing) else Framing())
+    overlay = _local_preview_mask(work, frame)
+    return overlay, round(float(np.clip(iou_score, 0.0, 1.0)), 4), model_id, entry.native_size, coverage
+
+
 async def inspect_session_identities_for_paths(
     pipeline: RetouchPipeline,
     paths: list[str],
@@ -234,7 +285,11 @@ async def inspect_session_identities_for_paths(
             raise ValueError(f"Unsupported image format: {resolved.suffix}")
         entry = await pipeline._get_or_build_preview_entry(resolved)
         resolved_entries.append((raw, str(resolved), entry))
+    from portrait_craft.retouch.identity import VisionSuiteFaceEmbedder
+
+    embedder = VisionSuiteFaceEmbedder(pipeline.local_compute.vision_suite)
     return build_session_identities_response(
         resolved_entries,
         similarity_threshold=similarity_threshold,
+        embedder=embedder,
     )

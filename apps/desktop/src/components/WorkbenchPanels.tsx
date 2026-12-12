@@ -21,6 +21,7 @@ import {
   PackageCheck,
   Redo2,
   RefreshCw,
+  Settings,
   Settings2,
   SlidersHorizontal,
   Smartphone,
@@ -109,6 +110,7 @@ interface WorkbenchHeaderProps {
   activeProjectName?: string;
   onBackToProjectHub?: () => void;
   onOpenProjectSettings?: () => void;
+  modeCounts?: { library: number; edit: number; delivery: number };
   action?: ReactNode;
 }
 
@@ -150,12 +152,13 @@ export function WorkbenchHeader({
   activeProjectName,
   onBackToProjectHub,
   onOpenProjectSettings,
+  modeCounts,
   action,
 }: WorkbenchHeaderProps) {
   const [healthDialogOpen, setHealthDialogOpen] = useState(false);
   const [quickOpenKind, setQuickOpenKind] = useState<"files" | "folder" | null>(null);
   const [quickInput, setQuickInput] = useState("");
-  const [materialMenuOpen, setMaterialMenuOpen] = useState(false);
+  const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [foundationInstalling, setFoundationInstalling] = useState(false);
@@ -169,7 +172,7 @@ export function WorkbenchHeader({
   const startupUpdateCheckedRef = useRef(false);
   const healthDialogRef = useRef<HTMLDialogElement>(null);
   const quickDialogRef = useRef<HTMLDialogElement>(null);
-  const materialMenuRef = useRef<HTMLDivElement>(null);
+  const settingsMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const node = healthDialogRef.current;
@@ -186,14 +189,14 @@ export function WorkbenchHeader({
   }, [quickOpenKind]);
 
   useEffect(() => {
-    if (!materialMenuOpen) return;
+    if (!settingsMenuOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
-      if (materialMenuRef.current && !materialMenuRef.current.contains(event.target as Node)) {
-        setMaterialMenuOpen(false);
+      if (settingsMenuRef.current && !settingsMenuRef.current.contains(event.target as Node)) {
+        setSettingsMenuOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMaterialMenuOpen(false);
+      if (event.key === "Escape") setSettingsMenuOpen(false);
     };
     window.addEventListener("mousedown", handlePointerDown);
     window.addEventListener("keydown", handleKeyDown);
@@ -201,7 +204,7 @@ export function WorkbenchHeader({
       window.removeEventListener("mousedown", handlePointerDown);
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [materialMenuOpen]);
+  }, [settingsMenuOpen]);
 
   async function handlePickFiles() {
     if (isTauri()) {
@@ -345,22 +348,64 @@ export function WorkbenchHeader({
   ].filter(Boolean) as string[];
 
   const activeMaterialOption = getGlassMaterialOption(effectiveGlassMaterial);
+  const tierCode = acceleration?.hardware.active_profile.tier_code;
+  const isAiDownloading = Boolean(aiDownloadSummary && aiDownloadSummary.activeCount > 0);
+  const hasAiFailed = Boolean(!isAiDownloading && aiDownloadSummary && aiDownloadSummary.failedCount > 0);
+  const aiDownloadPct = isAiDownloading && aiDownloadSummary
+    ? Math.round(aiDownloadSummary.overallProgress * 100)
+    : 0;
+  const { applied: aiAppliedCount, totalTarget: aiTotalTarget } = countAppliedAccelerationSlots(acceleration);
+  const aiEngineTitleText = isAiDownloading && aiDownloadSummary
+    ? `正在后台下载 ${aiDownloadSummary.activeCount} 个 AI 模型（总进度 ${aiDownloadPct}%），点击查看详情`
+    : hasAiFailed && aiDownloadSummary
+      ? `有 ${aiDownloadSummary.failedCount} 个 AI 模型下载失败，点击切换国内镜像重试`
+      : acceleration
+        ? `AI 引擎档位：${tierCode} (${acceleration.hardware.gpu.name}) · ${aiAppliedCount}/${aiTotalTarget} 项模型已生效`
+        : "打开本地重型 AI 引擎与模型中心";
+  const settingsBadgeTone =
+    showHeaderUpdateBadge || hasAiFailed || offline
+      ? "warn"
+      : mobileP2pActive
+        ? "online"
+        : null;
 
   return (
     <>
-      <header className="workbench-header pc-glass-l2">
+      <header className="workbench-header pc-glass-l2 is-minimal">
+        {/* Left: Back to Hub + Minimal Brand/Project + Icon-only Import */}
         <div className="workbench-header-left">
           {onBackToProjectHub && (
             <button
               type="button"
-              className="workbench-project-pill"
+              className="btn btn-glass btn-icon header-back-btn"
               onClick={onBackToProjectHub}
               title="保存并返回项目中心"
+              aria-label="返回项目中心"
             >
-              <ArrowLeft size={13} aria-hidden="true" />
-              <span>项目</span>
+              <ArrowLeft size={15} aria-hidden="true" />
             </button>
           )}
+
+          <button
+            type="button"
+            className="workbench-brand-btn is-compact"
+            onClick={() => setHealthDialogOpen(true)}
+            title={
+              offline
+                ? "PortraitCraft · 引擎未连接（点击查看诊断）"
+                : "PortraitCraft · 引擎在线（点击查看诊断与更新）"
+            }
+            aria-label="PortraitCraft 引擎状态"
+          >
+            <span className="workbench-mark">
+              <img src="/assets/logo-mark.svg" alt="" width={22} height={22} className="workbench-mark-img" />
+            </span>
+            <span
+              className={`header-dot ${offline ? "offline" : missingLocalModels.length ? "warn" : "online"}`}
+              aria-hidden="true"
+            />
+          </button>
+
           {activeProjectName && onOpenProjectSettings && (
             <button
               type="button"
@@ -369,114 +414,91 @@ export function WorkbenchHeader({
               title={`当前项目：${activeProjectName}（点击编辑项目设置与目录）`}
             >
               <span className="workbench-project-pill-name">{activeProjectName}</span>
-              <Settings2 size={12} aria-hidden="true" />
             </button>
           )}
-          <button
-            type="button"
-            className="workbench-brand-btn"
-            onClick={() => setHealthDialogOpen(true)}
-            title={offline ? "引擎未连接 · 点击查看诊断" : "查看引擎与模型健康状态"}
-          >
-            <span className="workbench-mark">
-              <img src="/assets/logo-mark.svg" alt="" width={24} height={24} className="workbench-mark-img" />
-            </span>
-            <span className="brand-name" translate="no">Portrait<strong>Craft</strong></span>
-            <span className="brand-tier" translate="no">STUDIO</span>
-            <span
-              className={`header-dot ${offline ? "offline" : missingLocalModels.length ? "warn" : "online"}`}
-              aria-hidden="true"
-            />
-          </button>
 
-          <nav className="workbench-nav" aria-label="工作模式">
-            {MODES.map(([key, label, Icon]) => (
-              <button
-                type="button"
-                key={key}
-                aria-current={mode === key ? "page" : undefined}
-                onClick={() => onMode(key)}
-              >
-                <Icon size={13} aria-hidden="true" />
-                <span>{label}</span>
-              </button>
-            ))}
-          </nav>
-
-          <div className="header-quick-open" role="group" aria-label="快速导入">
+          <div className="header-quick-open is-icon-only" role="group" aria-label="快速导入">
             <button
               type="button"
-              className="btn btn-glass btn-xs"
+              className="btn btn-glass btn-icon"
               onClick={() => void handlePickFiles()}
               title="打开单张或多张人像文件"
+              aria-label="打开文件"
             >
-              <FileImage size={13} aria-hidden="true" /><span>打开文件</span>
+              <FileImage size={15} aria-hidden="true" />
             </button>
             <button
               type="button"
-              className="btn btn-glass btn-xs"
+              className="btn btn-glass btn-icon"
               onClick={() => void handlePickFolder()}
               title="打开整个拍摄文件夹"
+              aria-label="打开文件夹"
             >
-              <FolderOpen size={13} aria-hidden="true" /><span>打开文件夹</span>
+              <FolderOpen size={15} aria-hidden="true" />
             </button>
           </div>
         </div>
 
+        {/* Center: Clean Symmetrical 3-Stage Mode Switcher */}
         <div className="workbench-header-center">
-          {currentFileLabel ? (
-            <div className="header-file-meta" title={currentFileLabel}>
-              <span className="header-file-name">{currentFileLabel}</span>
-              {resolutionLabel && <span className="header-meta-sep" aria-hidden="true" />}
-              {resolutionLabel && <span className="header-meta-item tnum">{resolutionLabel}</span>}
-              {colorSpaceLabel && <span className="header-meta-sep" aria-hidden="true" />}
-              {colorSpaceLabel && <span className="header-meta-item">{colorSpaceLabel}</span>}
-              {facesCount > 0 && <span className="header-meta-sep header-meta-extra" aria-hidden="true" />}
-              {facesCount > 0 && <span className="header-meta-item header-meta-extra tnum">{facesCount} 人</span>}
-              {roiStatusLabel && mode === "edit" && (
-                <>
-                  <span className="header-meta-sep header-meta-extra" aria-hidden="true" />
-                  <span className={`header-roi-badge tone-${roiStatusTone}`}>
-                    <span className="roi-dot" aria-hidden="true" />
-                    {roiStatusLabel}
-                  </span>
-                </>
-              )}
-            </div>
-          ) : (
-            <span className="header-file-empty">拖入照片或文件夹即可开始精修</span>
-          )}
+          <nav className="workbench-nav" aria-label="工作模式">
+            {MODES.map(([key, label, Icon]) => {
+              const count = modeCounts?.[key];
+              const showCount = modeCounts && modeCounts.library > 0 && count !== undefined;
+              return (
+                <button
+                  type="button"
+                  key={key}
+                  aria-current={mode === key ? "page" : undefined}
+                  onClick={() => onMode(key)}
+                >
+                  <Icon size={14} aria-hidden="true" />
+                  <span>{label}</span>
+                  {showCount && (
+                    <span className={`nav-stage-count tnum ${key === "edit" && count === 0 ? "is-zero" : ""}`}>
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
         </div>
 
+        {/* Right: Minimal Icon-First Tools + Unified Settings Gear Popover + Primary Action */}
         <div className="workbench-header-actions">
-          {showHeaderUpdateBadge && updateResult?.latest_version && (
+          {isAiDownloading && (
             <button
               type="button"
-              className="status-chip status-chip-update"
-              onClick={() => setHealthDialogOpen(true)}
-              title={`发现 Portrait Craft v${updateResult.latest_version}，点击查看更新详情与下载`}
+              className="btn btn-glass btn-xs ai-engine-header-btn is-downloading"
+              onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
+              title={aiEngineTitleText}
             >
-              <ArrowUpCircle size={13} aria-hidden="true" />
-              <span>新版本 v{updateResult.latest_version}</span>
+              <Loader2 size={13} className="ai-spin" aria-hidden="true" />
+              <span className="tnum">AI 下载中 {aiDownloadPct}%</span>
             </button>
           )}
 
           {offline ? (
             <button
               type="button"
-              className="status-chip status-chip-warn"
+              className="btn btn-glass btn-icon header-warn-icon-btn"
               onClick={() => setHealthDialogOpen(true)}
+              title="本地引擎离线 · 点击查看诊断"
+              aria-label="本地引擎离线"
             >
-              后端离线
+              <AlertTriangle size={14} aria-hidden="true" />
             </button>
           ) : pendingJobs > 0 && mode !== "delivery" ? (
             <button
               type="button"
               className="btn btn-glass btn-xs job-shortcut"
               onClick={() => onMode("delivery")}
-              title="查看导出队列"
+              title={`${pendingJobs} 个导出任务进行中 · 点击查看`}
+              aria-label={`${pendingJobs} 个导出任务进行中`}
             >
-              <Workflow size={13} aria-hidden="true" /><span>{pendingJobs} 进行中</span>
+              <Workflow size={13} aria-hidden="true" />
+              <span className="tnum">{pendingJobs}</span>
             </button>
           ) : null}
 
@@ -490,7 +512,7 @@ export function WorkbenchHeader({
                 title="撤销 (Ctrl+Z)"
                 aria-label="撤销"
               >
-                <Undo2 size={14} aria-hidden="true" />
+                <Undo2 size={15} aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -500,7 +522,7 @@ export function WorkbenchHeader({
                 title="重做 (Ctrl+Y)"
                 aria-label="重做"
               >
-                <Redo2 size={14} aria-hidden="true" />
+                <Redo2 size={15} aria-hidden="true" />
               </button>
             </div>
           )}
@@ -508,36 +530,59 @@ export function WorkbenchHeader({
           {mode === "edit" && onOpenSync && (
             <button
               type="button"
-              className="btn btn-glass btn-xs"
+              className={`btn btn-glass btn-icon header-sync-icon-btn ${syncCount > 0 ? "has-targets" : ""}`}
               disabled={syncCount < 1}
               onClick={onOpenSync}
-              title={syncCount > 0 ? `同步当前参数到选中的 ${syncCount} 张照片` : "在胶片带 Ctrl/Shift 多选照片后可同步参数"}
+              title={syncCount > 0 ? `同步当前参数到选中的 ${syncCount} 张照片` : "在胶片带多选照片后可同步参数"}
+              aria-label={`同步参数${syncCount > 0 ? ` (${syncCount})` : ""}`}
             >
-              <Copy size={13} aria-hidden="true" /><span>同步{syncCount > 0 ? ` (${syncCount})` : ""}</span>
+              <Copy size={14} aria-hidden="true" />
+              {syncCount > 0 && <span className="header-icon-badge tnum">{syncCount}</span>}
             </button>
           )}
 
-          <div className="header-utility-cluster" role="group" aria-label="系统与互联状态">
-            <div className="glass-material-picker" ref={materialMenuRef}>
-              <button
-                type="button"
-                className={`btn btn-glass btn-xs material-trigger ${materialMenuOpen ? "is-open" : ""}`}
-                aria-haspopup="menu"
-                aria-expanded={materialMenuOpen}
-                aria-label={`界面材质：${activeMaterialOption.shortLabel}`}
-                title={`切换界面材质 · 当前：${activeMaterialOption.label}`}
-                onClick={() => setMaterialMenuOpen((open) => !open)}
-              >
-                <Droplets size={13} aria-hidden="true" />
-                <span className="material-trigger-label">{activeMaterialOption.shortLabel}</span>
-              </button>
+          <button
+            type="button"
+            className={`btn btn-glass btn-icon assistant-toggle ${assistantOpen ? "is-active" : ""}`}
+            aria-pressed={assistantOpen}
+            aria-controls="workbench-assistant"
+            aria-label="AI 修图助手"
+            title="AI 修图助手"
+            onClick={onToggleAssistant}
+          >
+            <Sparkles size={15} aria-hidden="true" />
+          </button>
 
-              {materialMenuOpen && (
-                <div className="glass-material-menu pc-glass-l2" role="menu" aria-label="界面材质偏好">
-                  <div className="glass-material-menu-head">
-                    <span>工作台材质质感</span>
-                    {reducedTransparency && <small>已跟随系统降透明</small>}
-                  </div>
+          {/* Consolidated Settings Gear Popover */}
+          <div className="header-settings-anchor" ref={settingsMenuRef}>
+            <button
+              type="button"
+              className={`btn btn-glass btn-icon header-settings-btn ${settingsMenuOpen ? "is-open" : ""}`}
+              aria-haspopup="menu"
+              aria-expanded={settingsMenuOpen}
+              aria-label="工作台设置与系统工具"
+              title="设置（材质、手机互联、AI 模型中心、快捷键与引擎状态）"
+              onClick={() => setSettingsMenuOpen((open) => !open)}
+            >
+              <Settings size={15} aria-hidden="true" />
+              {settingsBadgeTone && (
+                <span className={`header-settings-dot tone-${settingsBadgeTone}`} aria-hidden="true" />
+              )}
+            </button>
+
+            <div
+              className="header-settings-popover pc-glass-l2"
+              role="menu"
+              aria-label="工作台设置"
+              hidden={!settingsMenuOpen}
+            >
+              <div className="settings-menu-section">
+                <div className="settings-menu-label">
+                  <Droplets size={12} aria-hidden="true" />
+                  <span>界面材质 · {activeMaterialOption.shortLabel}</span>
+                  {reducedTransparency && <small>降透明</small>}
+                </div>
+                <div className="settings-material-pills" role="group" aria-label="界面材质偏好">
                   {GLASS_MATERIAL_OPTIONS.map((option) => {
                     const selected = glassMaterial === option.mode;
                     const effectiveSelected = effectiveGlassMaterial === option.mode;
@@ -548,110 +593,152 @@ export function WorkbenchHeader({
                         role="menuitemradio"
                         aria-checked={selected}
                         data-glass-choice={option.mode}
-                        className={`glass-material-option ${effectiveSelected ? "is-active" : ""}`}
-                        onClick={() => {
-                          onChangeGlassMaterial(option.mode);
-                          setMaterialMenuOpen(false);
-                        }}
+                        className={`settings-material-pill ${effectiveSelected ? "is-active" : ""}`}
+                        title={option.description}
+                        onClick={() => onChangeGlassMaterial(option.mode)}
                       >
-                        <span className="glass-material-check" aria-hidden="true">
-                          {selected && <Check size={12} />}
-                        </span>
-                        <span className="glass-material-copy">
-                          <strong>{option.label}</strong>
-                          <small>{option.description}</small>
-                        </span>
+                        {selected && <Check size={11} aria-hidden="true" />}
+                        <span>{option.shortLabel}</span>
                       </button>
                     );
                   })}
                 </div>
-              )}
-            </div>
+              </div>
 
-            {onOpenMobileP2p && (
-              <button
-                type="button"
-                className={`btn btn-glass btn-xs mobile-p2p-header-btn ${mobileP2pActive ? "is-online" : ""}`}
-                onClick={onOpenMobileP2p}
-                title={
-                  mobileP2pActive
-                    ? "手机异地 P2P 打洞互联在线监听中 · 点击查看配对二维码"
-                    : "开启手机异地 P2P 打洞互联，户外 5G 直连本机显卡精修"
-                }
-              >
-                <Smartphone size={13} aria-hidden="true" />
-                <span>手机互联</span>
-                {mobileP2pActive && <span className="mobile-p2p-live-dot" aria-hidden="true" />}
-              </button>
-            )}
+              <div className="settings-menu-divider" />
 
-            {(() => {
-              const tierCode = acceleration?.hardware.active_profile.tier_code;
-              const isDownloading = Boolean(aiDownloadSummary && aiDownloadSummary.activeCount > 0);
-              const hasFailed = Boolean(!isDownloading && aiDownloadSummary && aiDownloadSummary.failedCount > 0);
-              const dlPct = isDownloading && aiDownloadSummary
-                ? Math.round(aiDownloadSummary.overallProgress * 100)
-                : 0;
-              const { applied, totalTarget } = countAppliedAccelerationSlots(acceleration);
-              const titleText = isDownloading && aiDownloadSummary
-                ? `正在后台下载 ${aiDownloadSummary.activeCount} 个 AI 模型（总进度 ${dlPct}%），点击查看详情`
-                : hasFailed && aiDownloadSummary
-                  ? `有 ${aiDownloadSummary.failedCount} 个 AI 模型下载失败，点击切换国内镜像重试`
-                  : acceleration
-                    ? `AI 引擎档位：${tierCode} (${acceleration.hardware.gpu.name}) · ${applied}/${totalTarget} 项模型已生效`
-                    : "打开本地重型 AI 引擎与模型中心";
-              return (
+              {onOpenMobileP2p && (
                 <button
                   type="button"
-                  className={`btn btn-glass btn-xs ai-engine-header-btn ${
-                    isDownloading ? "is-downloading" : hasFailed ? "is-warn" : ""
-                  }`}
-                  onClick={() => (onOpenModelCenter ? onOpenModelCenter() : setHealthDialogOpen(true))}
-                  title={titleText}
+                  role="menuitem"
+                  className="settings-menu-row"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenMobileP2p();
+                  }}
                 >
-                  {isDownloading ? (
-                    <Loader2 size={13} className="ai-spin" aria-hidden="true" />
-                  ) : (
-                    <Cpu size={13} aria-hidden="true" />
-                  )}
-                  <span className="tnum">
-                    {isDownloading
-                      ? `AI 下载中 ${dlPct}%`
-                      : hasFailed
-                        ? `AI ${tierCode ?? ""} · 下载异常`.trim()
-                        : acceleration
-                          ? `AI ${tierCode}`
-                          : "AI 模型中心"}
+                  <Smartphone size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">手机互联</span>
+                  <span className="settings-menu-row-meta">
+                    {mobileP2pActive ? (
+                      <>
+                        <span className="mobile-p2p-live-dot" aria-hidden="true" />
+                        <span>在线</span>
+                      </>
+                    ) : (
+                      <span>配对</span>
+                    )}
                   </span>
-                  {!isDownloading && !hasFailed && applied > 0 && (
-                    <span className="ai-header-applied-pill tnum" aria-label={`已生效 ${applied} 项`}>
-                      {applied}/{totalTarget}
-                    </span>
-                  )}
                 </button>
-              );
-            })()}
+              )}
 
-            <button
-              type="button"
-              className="btn btn-glass btn-icon"
-              onClick={onOpenShortcuts}
-              title="快捷键速查 (?)"
-              aria-label="快捷键速查"
-            >
-              <Keyboard size={14} aria-hidden="true" />
-            </button>
+              <button
+                type="button"
+                role="menuitem"
+                className={`settings-menu-row ${hasAiFailed ? "is-warn" : ""}`}
+                title={aiEngineTitleText}
+                onClick={() => {
+                  setSettingsMenuOpen(false);
+                  if (onOpenModelCenter) onOpenModelCenter();
+                  else setHealthDialogOpen(true);
+                }}
+              >
+                {isAiDownloading ? (
+                  <Loader2 size={14} className="ai-spin" aria-hidden="true" />
+                ) : (
+                  <Cpu size={14} aria-hidden="true" />
+                )}
+                <span className="settings-menu-row-text">AI 模型中心</span>
+                <span className="settings-menu-row-meta tnum">
+                  {isAiDownloading
+                    ? `AI 下载中 ${aiDownloadPct}%`
+                    : hasAiFailed
+                      ? "下载异常"
+                      : acceleration
+                        ? `AI ${tierCode}${aiAppliedCount > 0 ? ` · ${aiAppliedCount}/${aiTotalTarget}` : ""}`
+                        : "管理模型"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="settings-menu-row"
+                onClick={() => {
+                  setSettingsMenuOpen(false);
+                  onOpenShortcuts();
+                }}
+              >
+                <Keyboard size={14} aria-hidden="true" />
+                <span className="settings-menu-row-text">快捷键速查</span>
+                <span className="settings-menu-row-meta">?</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                className="settings-menu-row"
+                onClick={() => {
+                  setSettingsMenuOpen(false);
+                  setHealthDialogOpen(true);
+                }}
+              >
+                <Activity size={14} aria-hidden="true" />
+                <span className="settings-menu-row-text">引擎状态与更新</span>
+                <span className="settings-menu-row-meta">
+                  {showHeaderUpdateBadge && updateResult?.latest_version ? (
+                    <span className="settings-update-tag">
+                      <ArrowUpCircle size={11} aria-hidden="true" /> v{updateResult.latest_version}
+                    </span>
+                  ) : offline ? (
+                    <span className="settings-offline-tag">离线</span>
+                  ) : (
+                    "正常"
+                  )}
+                </span>
+              </button>
+
+              {activeProjectName && onOpenProjectSettings && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="settings-menu-row"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenProjectSettings();
+                  }}
+                >
+                  <Settings2 size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">当前项目设置</span>
+                  <span className="settings-menu-row-meta">{activeProjectName}</span>
+                </button>
+              )}
+
+              {currentFileLabel && (
+                <>
+                  <div className="settings-menu-divider" />
+                  <div className="settings-file-footer" title={currentFileLabel}>
+                    <strong className="settings-file-name">
+                      {mode === "edit" && roiStatusLabel && (
+                        <span className={`header-roi-dot tone-${roiStatusTone}`} aria-hidden="true" />
+                      )}
+                      {currentFileLabel}
+                    </strong>
+                    <span className="settings-file-specs tnum">
+                      {[
+                        resolutionLabel,
+                        colorSpaceLabel,
+                        facesCount > 0 ? `${facesCount} 人` : null,
+                        mode === "edit" ? roiStatusLabel : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-
-          <button
-            type="button"
-            className="btn btn-glass btn-xs assistant-toggle"
-            aria-pressed={assistantOpen}
-            aria-controls="workbench-assistant"
-            onClick={onToggleAssistant}
-          >
-            <Sparkles size={13} aria-hidden="true" /><span>AI 助手</span>
-          </button>
 
           {action}
         </div>

@@ -53,6 +53,36 @@ FOUNDATION_MODELS: tuple[FoundationModelSpec, ...] = (
         license="Apache-2.0",
         enables="衣物高频去褶、衣物分区 HSL 调色与全身暴露肤色统一",
     ),
+    FoundationModelSpec(
+        id="mediapipe-face-landmarker",
+        filename="face_landmarker.task",
+        name="MediaPipe Face Landmarker v2 (478 点 + 52 维神经表情 + 3D 头姿矩阵)",
+        url="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
+        sha256="64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff",
+        size_bytes=3_758_596,
+        license="Apache-2.0",
+        enables="52 维神经网络闭眼/微笑/抓拍表情选片、3D 姿态感知瘦脸与商用五官精密拓扑",
+    ),
+    FoundationModelSpec(
+        id="mediapipe-hand-landmarker",
+        filename="hand_landmarker.task",
+        name="MediaPipe Hand Landmarker (双手 21×2 精细 3D 关节骨骼)",
+        url="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+        sha256="fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1",
+        size_bytes=7_819_105,
+        license="Apache-2.0",
+        enables="双手 21 点精细手指美肤、关节纹理保留与婚戒/美甲精准保护",
+    ),
+    FoundationModelSpec(
+        id="mediapipe-hair-segmenter",
+        filename="hair_segmenter.tflite",
+        name="MediaPipe Hair Segmenter (专用神经发丝分割)",
+        url="https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite",
+        sha256="2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84",
+        size_bytes=781_618,
+        license="Apache-2.0",
+        enables="商用模式下高精发际线、发缝、白发与外轮廓碎发神经语义分割",
+    ),
 )
 
 _SPEC_BY_FILENAME: dict[str, FoundationModelSpec] = {

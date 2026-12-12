@@ -5,16 +5,24 @@ from __future__ import annotations
 import contextlib
 import math
 from collections.abc import Sequence
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 from pydantic import BaseModel, Field
 
-from portrait_craft.retouch.demographics import FaceDemographics, estimate_face_demographics
+from portrait_craft.retouch.demographics import (
+    FaceDemographics,
+    VisionSuiteFaceAttributeClassifier,
+    estimate_face_demographics,
+)
 from portrait_craft.retouch.face import AnalyzedFace
+from portrait_craft.retouch.foundation_vision import BuiltinMicroModelSuite, get_builtin_micro_suite
 from portrait_craft.retouch.tonal_math import rgb_to_lab_float
+
+if TYPE_CHECKING:
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
 
 SceneKind = Literal[
     "backlit",
@@ -44,6 +52,8 @@ class AutoPilotResult(BaseModel):
     faces_detected: int = Field(default=0, ge=0)
     face_luma_median: float | None = Field(default=None, ge=0.0, le=1.0)
     background_luma_median: float | None = Field(default=None, ge=0.0, le=1.0)
+    aesthetic_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    ai_models_used: list[str] = Field(default_factory=list)
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -188,12 +198,18 @@ def _recommend_preset(
 def compute_autopilot(
     rgb_float: NDArray[np.float32],
     faces: Sequence[AnalyzedFace],
+    *,
+    vision_suite: HeavyAIVisionSuite | None = None,
+    subject_matte: NDArray[np.float32] | None = None,
+    micro_suite: BuiltinMicroModelSuite | None = None,
+    source_sha256: str | None = None,
 ) -> AutoPilotResult:
-    """Analyze tone, backlight/clipping, illuminant + skin WB, and recommend a preset."""
+    """Analyze tone, backlight/clipping, illuminant + skin WB, and recommend a preset using AI vision & micro-IQA."""
     arr = np.clip(np.asarray(rgb_float, dtype=np.float32), 0.0, 1.0)
     if arr.ndim != 3 or arr.shape[2] != 3:
         raise ValueError("compute_autopilot expects an H x W x 3 float32 RGB image.")
 
+    ai_models_used: list[str] = []
     src_h, src_w = arr.shape[:2]
     max_side = max(src_h, src_w)
     if max_side > 384:
@@ -204,6 +220,12 @@ def compute_autopilot(
     else:
         dst_h, dst_w = src_h, src_w
         rgb_small = arr
+
+    u8_small = np.rint(np.clip(rgb_small, 0.0, 1.0) * 255.0).astype(np.uint8)
+    resolved_micro = micro_suite if micro_suite is not None else get_builtin_micro_suite()
+    iqa_pred = resolved_micro.predict_portrait_iqa(u8_small) if resolved_micro is not None else None
+    if iqa_pred is not None:
+        ai_models_used.append(iqa_pred.model_id)
 
     lab_small = rgb_to_lab_float(rgb_small)
     l_ch = lab_small[:, :, 0]
@@ -219,13 +241,47 @@ def compute_autopilot(
     face_mask = _build_face_skin_mask_small(faces, src_h, src_w, dst_h, dst_w) if faces else np.zeros((dst_h, dst_w), dtype=np.bool_)
     has_face_pixels = int(np.count_nonzero(face_mask)) >= 32
 
-    if has_face_pixels:
+    resolved_matte = subject_matte
+    if resolved_matte is None and vision_suite is not None:
+        matte_pred = vision_suite.predict_matte(u8_small, source_sha256=source_sha256)
+        if matte_pred is not None:
+            resolved_matte = matte_pred[0]
+            ai_models_used.append(matte_pred[1])
+
+    if resolved_matte is not None and resolved_matte.size > 0:
+        matte_small = (
+            resolved_matte
+            if resolved_matte.shape == (dst_h, dst_w)
+            else cv2.resize(resolved_matte.astype(np.float32), (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+        )
+        # True semantic background excludes clothing (e.g. bright white wedding dress) from background luma!
+        cand_bg = (matte_small < 0.25) & (~face_mask)
+        if int(np.count_nonzero(cand_bg)) >= 64:
+            bg_mask = cand_bg
+        elif has_face_pixels:
+            k = max(3, int(round(min(dst_h, dst_w) * 0.04)) | 1)
+            bg_mask = ~(cv2.dilate(face_mask.astype(np.uint8) * 255, np.ones((k, k), dtype=np.uint8)) > 0)
+        else:
+            bg_mask = np.ones((dst_h, dst_w), dtype=np.bool_)
+    elif has_face_pixels:
         k = max(3, int(round(min(dst_h, dst_w) * 0.04)) | 1)
         dilated_face = cv2.dilate(face_mask.astype(np.uint8) * 255, np.ones((k, k), dtype=np.uint8)) > 0
         bg_mask = ~dilated_face
     else:
         bg_mask = np.ones((dst_h, dst_w), dtype=np.bool_)
     has_bg_pixels = int(np.count_nonzero(bg_mask)) >= 64
+
+    scene_sky_ratio = 0.0
+    if vision_suite is not None:
+        scene_maps = vision_suite.predict_scene_parsing(u8_small, source_sha256=source_sha256)
+        if scene_maps is not None:
+            ai_models_used.append(scene_maps.model_id)
+            sky_small = (
+                scene_maps.sky
+                if scene_maps.sky.shape == (dst_h, dst_w)
+                else cv2.resize(scene_maps.sky, (dst_w, dst_h), interpolation=cv2.INTER_AREA)
+            )
+            scene_sky_ratio = float((sky_small > 0.45).mean())
 
     face_l_med = float(np.median(l_ch[face_mask])) if has_face_pixels else None
     bg_l_med = float(np.median(l_ch[bg_mask])) if has_bg_pixels else p50
@@ -236,7 +292,9 @@ def compute_autopilot(
         if has_bg_pixels
         else float(np.std(np.hypot(a_ch, b_ch)))
     )
-    is_studio_backdrop = has_bg_pixels and bg_l_std < 11.5 and bg_chroma_std < 8.5
+    geom_studio = has_bg_pixels and bg_l_std < 11.5 and bg_chroma_std < 8.5
+    nn_studio = iqa_pred is not None and iqa_pred.studio_backdrop_prob >= 0.72 and bg_l_std < 15.0
+    is_studio_backdrop = bool((geom_studio or nn_studio) and scene_sky_ratio < 0.08)
 
     # --- 1. Exposure & Tone Solver ---
     exposure = 0.0
@@ -246,11 +304,15 @@ def compute_autopilot(
     whites = 0.0
     blacks = 0.0
 
+    nn_backlit_boost = 3.0 if (iqa_pred is not None and iqa_pred.backlight_prob >= 0.65) else 0.0
     is_backlit = (
         face_l_med is not None
-        and face_l_med < 54.0
-        and ((bg_l_p75 - face_l_med) >= 18.0 or (bg_l_med - face_l_med) >= 13.0)
-        and (bg_l_p75 >= 68.0 or clip_hi >= 0.04)
+        and face_l_med < (54.0 + nn_backlit_boost)
+        and (
+            (bg_l_p75 - face_l_med) >= (18.0 - nn_backlit_boost)
+            or (bg_l_med - face_l_med) >= (13.0 - nn_backlit_boost * 0.8)
+        )
+        and (bg_l_p75 >= 68.0 or clip_hi >= 0.04 or scene_sky_ratio >= 0.15)
     )
     is_overexposed = (
         (face_l_med is not None and face_l_med > 77.5)
@@ -360,11 +422,15 @@ def compute_autopilot(
 
     # --- 3. Demographics & Preset Recommendation ---
     demographics: list[FaceDemographics] = []
+    attr_cls = VisionSuiteFaceAttributeClassifier(vision_suite) if vision_suite is not None else None
     if faces:
         u8_img = np.rint(arr * 255.0).astype(np.uint8)
         for face in faces:
             with contextlib.suppress(Exception):
-                demographics.append(estimate_face_demographics(u8_img, face))
+                demo = estimate_face_demographics(u8_img, face, classifier=attr_cls)
+                demographics.append(demo)
+                if demo.source not in ("geometric-prior", "manual-override") and demo.source not in ai_models_used:
+                    ai_models_used.append(demo.source)
 
     recommended_preset = _recommend_preset(
         scene_kind=scene_kind,
@@ -413,4 +479,6 @@ def compute_autopilot(
         faces_detected=len(faces),
         face_luma_median=round(face_l_med / 100.0, 4) if face_l_med is not None else None,
         background_luma_median=round(bg_l_med / 100.0, 4) if has_bg_pixels else None,
+        aesthetic_score=iqa_pred.aesthetic_score if iqa_pred is not None else None,
+        ai_models_used=ai_models_used,
     )

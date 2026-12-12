@@ -29,6 +29,8 @@ import type {
   IdPhotoExportFormat,
   IdPhotoExportResult,
   IdPhotoSpecsCatalog,
+  InteractiveMaskRequest,
+  InteractiveMaskResponse,
   LensProfileMatch,
   LutAsset,
   LutDecomposeResponse,
@@ -407,6 +409,17 @@ export function fetchPreviewSemanticMask(
     method: "POST",
     signal,
     body: JSON.stringify({ ...recipe, input_path: inputPath, semantic_mask_key: maskKey }),
+  });
+}
+
+export function predictInteractiveMask(
+  payload: InteractiveMaskRequest,
+  signal?: AbortSignal,
+): Promise<InteractiveMaskResponse> {
+  return requestJson<InteractiveMaskResponse>("/api/preview/interactive-mask", {
+    method: "POST",
+    signal,
+    body: JSON.stringify(payload),
   });
 }
 

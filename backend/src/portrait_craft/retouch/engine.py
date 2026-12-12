@@ -348,7 +348,7 @@ class LocalRetouchEngine:
         beautygrpo_guide: BeautyGuide | None = None,
     ) -> None:
         self.face_analyzer = face_analyzer or MediaPipeFaceAnalyzer(vision_suite=vision_suite)
-        self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer()
+        self.body_analyzer = body_analyzer or MediaPipeBodyAnalyzer(vision_suite=vision_suite)
         self.inpainter = inpainter
         self.vision_suite = vision_suite
         self.beautygrpo_guide = beautygrpo_guide
@@ -488,6 +488,21 @@ class LocalRetouchEngine:
                 else None
             )
             human_maps_queried = True
+            hand_beautify_req = preset.strengths.hand_beautify > 0 or any(
+                s.hand_beautify > 0 for s in local_strengths
+            )
+            hand_sem = (
+                self.vision_suite._get_hand_analyzer().build_semantic_masks(source)
+                if (hand_beautify_req and self.vision_suite is not None)
+                else None
+            )
+            eff_hands_mask = human_maps.hands_skin if human_maps is not None else None
+            if hand_sem is not None and hand_sem.hands_skin.shape == source.shape[:2]:
+                eff_hands_mask = (
+                    np.maximum(eff_hands_mask, hand_sem.hands_skin).astype(np.float32)
+                    if eff_hands_mask is not None
+                    else hand_sem.hands_skin
+                )
             # Defer body geometry until after clothing dewrinkle and outer-hair cleanup so
             # unwarped segmentation/pose masks never misalign on reshaped body pixels.
             body_result = apply_body_retouch(
@@ -501,7 +516,8 @@ class LocalRetouchEngine:
                 skin_allowed=True,
                 clothing_matte=clothing_matte,
                 body_skin_mask=human_maps.body_skin if human_maps is not None else None,
-                hands_skin_mask=human_maps.hands_skin if human_maps is not None else None,
+                hands_skin_mask=eff_hands_mask,
+                hand_ring_nail_guard=hand_sem.nail_and_ring_guard if hand_sem is not None else None,
             )
             output = body_result.image
         if clothing_dewrinkle_requested and clothing_matte is not None:
@@ -729,6 +745,15 @@ class LocalRetouchEngine:
                         crop_parsing = _slice_face_parsing(
                             parsed_wide, (px0, py0, px1, py1), (cx0, cy0, cx1, cy1),
                         )
+            elif self.vision_suite is not None and (
+                strengths.lipstick > 0
+                or strengths.eyeshadow > 0
+                or strengths.eyebrow_fill > 0
+                or strengths.eye_redness_removal > 0
+            ):
+                crop_parsing = self.vision_suite.synthesize_foundation_face_parsing(
+                    crop, local_landmarks, mask,
+                )
             if vivid:
                 mask = vivid_skin_mask(crop, mask, local_landmarks)
             guards = build_accessory_guards(
@@ -802,6 +827,7 @@ class LocalRetouchEngine:
                     face_parsing=crop_parsing,
                     eyeglass_shadow_mask=guards.eyeglass_shadow_mask,
                     sticker_mask=guards.sticker_mask,
+                    inpainter=self.inpainter,
                 )
             skin_source = crop
             blemishes = remove_blemishes(
@@ -968,7 +994,12 @@ class LocalRetouchEngine:
                 )
             crop = apply_facial_features(crop, local_landmarks, strengths)
             if strengths.eye_redness_removal > 0:
-                crop = remove_eye_redness(crop, local_landmarks, strengths.eye_redness_removal)
+                crop = remove_eye_redness(
+                    crop,
+                    local_landmarks,
+                    strengths.eye_redness_removal,
+                    face_parsing=crop_parsing,
+                )
             eff_teeth_neat = (
                 min(0.35, strengths.teeth_neatness) if preset.child_safe else strengths.teeth_neatness
             )
@@ -1112,6 +1143,10 @@ class LocalRetouchEngine:
                             clothing=human_maps.clothing[ny0:ny1, nx0:nx1],
                             hat=z_map,
                             model_id=human_maps.model_id,
+                        )
+                    if hair_parsing is None:
+                        hair_parsing = self.vision_suite.synthesize_foundation_face_parsing(
+                            n_crop, n_lm, n_mask,
                         )
                 n_crop = refine_hair(
                     n_crop,
@@ -1258,6 +1293,7 @@ class LocalRetouchEngine:
                 strength=details.outer_flyaway_removal.strength,
                 child_safe=preset.child_safe,
                 roi_bounds=roi_bounds,
+                inpainter=self.inpainter,
             )
             output = outer_res.image
             outer_flyaway_candidates = outer_res.candidates
@@ -1734,6 +1770,7 @@ class LocalRetouchEngine:
                         strengths,
                         offset=(ai_bounds[0], ai_bounds[1]),
                         rigid_protect_mask=rigid_protect,
+                        pose_matrix=face.pose_matrix,
                     )
 
         manual_strokes = preset.adjustments.liquify_strokes
@@ -1782,7 +1819,13 @@ class LocalRetouchEngine:
                 displacement_out.append(DisplacementPatch(bounds=ai_bounds, dx=ai_dx, dy=ai_dy, affected=ai_affected))
             if matte_for_image is not None and _bounds_in_image(local_bounds):
                 warped = render_background_locked_warp(
-                    image, ai_dx, ai_dy, ai_affected, matte_for_image, bounds=local_bounds,
+                    image,
+                    ai_dx,
+                    ai_dy,
+                    ai_affected,
+                    matte_for_image,
+                    bounds=local_bounds,
+                    inpainter=self.inpainter,
                 )
             else:
                 warped = apply_displacement_single_remap(
@@ -1855,7 +1898,13 @@ class LocalRetouchEngine:
         local_bounds = (ux0 - ox, uy0 - oy, ux1 - ox, uy1 - oy)
         if matte_for_image is not None and _bounds_in_image(local_bounds):
             warped_ai = render_background_locked_warp(
-                image, full_ai_dx, full_ai_dy, full_ai_aff, matte_for_image, bounds=local_bounds,
+                image,
+                full_ai_dx,
+                full_ai_dy,
+                full_ai_aff,
+                matte_for_image,
+                bounds=local_bounds,
+                inpainter=self.inpainter,
             )
             warped = apply_displacement_single_remap(
                 warped_ai, full_man_dx, full_man_dy, full_man_aff, bounds=local_bounds,

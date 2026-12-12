@@ -8,7 +8,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from portrait_craft.core.edit_settings import EditSettings, FreqSepSoloView, PortraitMask
+from portrait_craft.core.edit_settings import (
+    EditSettings,
+    Framing,
+    FreqSepSoloView,
+    InteractiveMaskPrompt,
+    PortraitMask,
+)
 
 LipstickShade = Literal["bean_paste", "peach", "crimson", "brick_red"]
 LipstickFinish = Literal["satin", "matte", "gloss"]
@@ -429,7 +435,26 @@ class ColorMatchSettings(BaseModel):
     histogram_match: bool = False
     protect_skin: bool = True
     region_match: bool = False
-    method: Literal["reinhard", "lut_3d"] = "reinhard"
+    method: Literal["reinhard", "lut_3d", "neural_lut"] = "reinhard"
+
+
+class InteractiveMaskRequest(InteractiveMaskPrompt):
+    """SAM 2.1 interactive local mask prediction request in normalized [0, 1] source coordinates."""
+
+    input_path: str
+    framing: Framing | None = None
+    invert: bool = False
+    feather: float = Field(default=0.0, ge=0.0, le=1.0)
+
+
+class InteractiveMaskResponse(BaseModel):
+    """SAM 2.1 interactive local mask overlay & confidence summary."""
+
+    mask_png: str
+    iou_score: float = Field(ge=0.0, le=1.0)
+    model_id: str
+    source_size: tuple[int, int]
+    coverage_ratio: float = Field(ge=0.0, le=1.0)
 
 
 class EditPreviewRequest(EditRecipe):

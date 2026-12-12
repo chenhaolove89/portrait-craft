@@ -758,9 +758,17 @@ class ModelManager:
             "generative_retouch": "v3-trueskin-freq-sep",
             "generative_edit": "disabled-commercial-local",
             "generative_relight": "v4-physical-3d-relight",
-            "neural_color_match": "v3-3dlut-color-matcher",
+            "neural_color_match": "pc-neural-color-lut-v1",
             "culling_iq": "v3-ear-sharpness-cull",
             "vlm_agent": "v3-offline-rule-agent",
+        }
+        builtin_micro_map: dict[CapabilitySlot, str] = {
+            "face_parsing": "mediapipe-hair+facemesh-478",
+            "face_restore": "pc_face_restore_unet_v1",
+            "neural_color_match": "pc_neural_color_lut_v1",
+            "culling_iq": "pc_portrait_iqa_v1+face_landmarker_v2",
+            "body_pose": "hand_landmarker_21pt+pose_33pt",
+            "generative_retouch": "pc_skin_unet_v2",
         }
         states: dict[CapabilitySlot, dict[str, Any]] = {}
         for slot in ALL_CAPABILITY_SLOTS:
@@ -777,6 +785,7 @@ class ModelManager:
                 "installed": active_spec is not None,
                 "loaded_in_vram": bool(active_spec and active_spec.id in loaded_ids),
                 "fallback_engine": fallback_labels[slot],
+                "builtin_micro_model": builtin_micro_map.get(slot),
             }
         return states
 

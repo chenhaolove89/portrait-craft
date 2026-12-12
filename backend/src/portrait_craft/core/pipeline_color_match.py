@@ -19,6 +19,7 @@ from portrait_craft.core.precision import WorkingImage
 from portrait_craft.core.security import PathSecurityError, is_network_or_device_path
 from portrait_craft.retouch.color_match import (
     Lut3DSourceStats,
+    NeuralLutSourceStats,
     PreparedColorMatch,
     ReinhardSourceStats,
     export_color_match_cube,
@@ -108,7 +109,8 @@ async def export_color_match_lut_asset(
     save_to_library: bool = True,
 ) -> tuple[str, LutAsset | None]:
     """Generate a .cube 3D LUT from reference color match and optionally store in LutLibrary."""
-    forced = settings.model_copy(update={"method": "lut_3d", "strength": max(0.05, settings.strength)})
+    export_method = "neural_lut" if settings.method == "neural_lut" else "lut_3d"
+    forced = settings.model_copy(update={"method": export_method, "strength": max(0.05, settings.strength)})
     prepared = await pipeline.resolve_color_match(
         forced,
         include_write_roots=True,
@@ -146,9 +148,17 @@ def apply_color_match_to_working(
     base_view: Image.Image | None = None,
     skin_mask: NDArray[np.float32] | None = None,
     subject_mask: NDArray[np.float32] | None = None,
-    source_stats: ReinhardSourceStats | Lut3DSourceStats | None = None,
+    source_stats: ReinhardSourceStats | Lut3DSourceStats | NeuralLutSourceStats | None = None,
 ) -> WorkingImage:
-    """Apply a prepared color-match transform while preserving high-bit-depth precision."""
+    """Apply a prepared color-match transform in native float32 precision when supported."""
+    matched_float = color_match.apply_float(
+        working.rgb,
+        skin_mask=skin_mask,
+        subject_mask=subject_mask,
+        source_stats=source_stats,
+    )
+    if matched_float is not None:
+        return WorkingImage(matched_float)
     view = base_view if base_view is not None else working.to_image()
     if source_stats is not None:
         matched_view = color_match.apply(

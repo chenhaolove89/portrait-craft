@@ -34,6 +34,8 @@ def remove_eye_redness(
     image: RGBImage,
     landmarks: Landmarks,
     strength: float,
+    *,
+    face_parsing: object | None = None,
 ) -> RGBImage:
     """Neutralize scleral bloodshot redness while preserving irises, lashes & natural pink inner canthus."""
     if strength <= 0.0 or len(landmarks) < 380:
@@ -71,6 +73,9 @@ def remove_eye_redness(
         eye_mask_u8 = np.zeros((h, w), dtype=np.uint8)
         cv2.fillConvexPoly(eye_mask_u8, cv2.convexHull(np.rint(pts).astype(np.int32)), 255)
         eye_soft = cv2.GaussianBlur(eye_mask_u8, (0, 0), max(0.5, ew * 0.025)).astype(np.float32) / 255.0
+        parsed_eyes = getattr(face_parsing, "eyes", None) if face_parsing is not None else None
+        if isinstance(parsed_eyes, np.ndarray) and parsed_eyes.shape == (h, w) and float(parsed_eyes.max()) > 0.25:
+            eye_soft = np.clip(eye_soft * (0.30 + 0.70 * np.clip(parsed_eyes, 0.0, 1.0)), 0.0, 1.0).astype(np.float32)
 
         # Guard iris disk
         iris_indices = sorted({pt for edge in iris_conns for pt in edge})
@@ -305,10 +310,10 @@ def refine_oral_details(
         if int(cv2.countNonZero(tooth_u8)) >= 16:
             tooth_med_l = float(np.median(light[tooth_u8 > 0]))
             # Horizontal closing bridges narrow vertical gaps between adjacent teeth without touching corners
-            gap_k = int(np.clip(round(mouth_w * 0.075), 5, 19))
+            gap_k = int(np.clip(round(mouth_w * 0.075), 5, 41))
             if gap_k % 2 == 0:
                 gap_k += 1
-            h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (gap_k, 3))
+            h_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (gap_k, max(3, min(7, int(round(mouth_w * 0.012)) | 1))))
             closed = cv2.morphologyEx(tooth_u8, cv2.MORPH_CLOSE, h_kernel)
             raw_gaps = (
                 (closed > 0)
@@ -329,15 +334,17 @@ def refine_oral_details(
                     valid_gaps[labels_c == cid] = 255
 
             changed_oral = np.zeros((h, w), dtype=np.bool_)
+            sig_y = max(1.2, min(4.0, mouth_w * 0.008))
+            feather_t = max(0.7, min(2.4, mouth_w * 0.005))
             if np.any(valid_gaps):
                 # Normalized horizontal convolution from neighbor tooth enamel pixels
                 t_w = (tooth_u8 > 0).astype(np.float32)
                 sig_x = max(2.0, gap_k * 0.48)
-                den = cv2.GaussianBlur(t_w, (0, 0), sigmaX=sig_x, sigmaY=1.2)
-                fill_l = cv2.GaussianBlur(light * t_w, (0, 0), sigmaX=sig_x, sigmaY=1.2) / np.maximum(den, 1e-4)
-                fill_a = cv2.GaussianBlur(a_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=1.2) / np.maximum(den, 1e-4)
-                fill_b = cv2.GaussianBlur(b_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=1.2) / np.maximum(den, 1e-4)
-                gap_soft = cv2.GaussianBlur(valid_gaps, (0, 0), 0.75).astype(np.float32) / 255.0
+                den = cv2.GaussianBlur(t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y)
+                fill_l = cv2.GaussianBlur(light * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                fill_a = cv2.GaussianBlur(a_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                fill_b = cv2.GaussianBlur(b_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                gap_soft = cv2.GaussianBlur(valid_gaps, (0, 0), feather_t).astype(np.float32) / 255.0
                 # Cap blend at 0.78 so natural inter-dental definition stays realistic
                 alpha_gap = gap_soft * (0.78 * s_neat) * (den > 0.08)
                 light = light + (fill_l - light) * alpha_gap
@@ -346,8 +353,13 @@ def refine_oral_details(
                 changed_oral |= alpha_gap > 0.01
 
             # Gentle horizontal smoothing along teeth surface to even uneven micro-shadows/edges
-            t_soft = cv2.GaussianBlur(tooth_u8, (0, 0), 0.7).astype(np.float32) / 255.0
-            smooth_l = cv2.GaussianBlur(light, (0, 0), sigmaX=max(1.2, mouth_w * 0.025), sigmaY=0.8)
+            t_soft = cv2.GaussianBlur(tooth_u8, (0, 0), feather_t).astype(np.float32) / 255.0
+            smooth_l = cv2.GaussianBlur(
+                light,
+                (0, 0),
+                sigmaX=max(1.2, mouth_w * 0.025),
+                sigmaY=max(0.8, min(2.6, mouth_w * 0.0055)),
+            )
             edge_alpha = t_soft * (0.28 * s_neat)
             light = light + (smooth_l - light) * edge_alpha
             changed_oral |= edge_alpha > 0.01

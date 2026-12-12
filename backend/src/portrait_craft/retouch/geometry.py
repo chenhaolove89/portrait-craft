@@ -14,7 +14,13 @@ from mediapipe.python.solutions.face_mesh_connections import (
 from numpy.typing import NDArray
 
 from portrait_craft.core.models import RetouchStrengths
-from portrait_craft.retouch.face import EYE_REGIONS, FACE_OVAL, Landmarks, RGBImage
+from portrait_craft.retouch.face import (
+    EYE_REGIONS,
+    FACE_OVAL,
+    Landmarks,
+    RGBImage,
+    extract_head_euler_degrees,
+)
 from portrait_craft.retouch.face_symmetry import (
     apply_eye_and_brow_symmetry_warp,
     apply_head_tilt_warp,
@@ -172,6 +178,7 @@ def _compute_yaw_side_profile(
     down_axis: NDArray[np.float32],
     face_w_axis: float,
     face_h_axis: float,
+    pose_matrix: NDArray[np.float32] | None = None,
 ) -> tuple[float, float, float, float]:
     """Compute asymmetric 3D-yaw side safety weights (left_safety, right_safety, left_ratio, right_ratio).
 
@@ -231,6 +238,17 @@ def _compute_yaw_side_profile(
             left_safety *= float(1.0 - smoothstep(np.array([-nose_yaw], dtype=np.float32), 0.035, 0.075)[0])
         elif nose_yaw > 0.0:
             right_safety *= float(1.0 - smoothstep(np.array([nose_yaw], dtype=np.float32), 0.035, 0.075)[0])
+
+    euler_3d = extract_head_euler_degrees(pose_matrix)
+    if euler_3d is not None:
+        yaw_deg, _pitch_deg, _roll_deg = euler_3d
+        abs_yaw = abs(yaw_deg)
+        if abs_yaw > 12.0:
+            far_atten = float(1.0 - smoothstep(np.array([abs_yaw], dtype=np.float32), 14.0, 34.0)[0])
+            if w_left <= w_right:
+                left_safety *= far_atten
+            else:
+                right_safety *= far_atten
 
     return (
         float(np.clip(left_safety, 0.0, 1.0)),
@@ -453,6 +471,7 @@ def accumulate_face_reshape_displacement(
     *,
     offset: tuple[int, int] = (0, 0),
     rigid_protect_mask: NDArray[np.float32] | None = None,
+    pose_matrix: NDArray[np.float32] | None = None,
 ) -> None:
     """Accumulate bounded local face geometry relative inverse displacements (dx, dy) in-place."""
     if not strengths.allow_face_reshape or face_geometry_strength(strengths) <= 0:
@@ -545,6 +564,7 @@ def accumulate_face_reshape_displacement(
         down_axis,
         face_w_axis,
         face_h_axis,
+        pose_matrix=pose_matrix,
     )
 
     needs_contour_shield = (

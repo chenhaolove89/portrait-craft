@@ -18,6 +18,7 @@ import {
   toCullingDecisionSnapshots,
   updateCulling,
 } from "./culling";
+import { batchFlagPhotos } from "./workflowPipeline";
 import type { CullFilter, CullingPatch, LibraryViewMode, ManualCullOverrides } from "./culling";
 import type { ImportScope } from "./delivery";
 import type {
@@ -294,16 +295,70 @@ export function useSmartCullingWorkflow({
   const handleSendKeptToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
     const keptImages = (images ?? []).filter((img) => getCulling(culling, img.path).flag === "keep");
     if (!keptImages.length) {
-      setEditorFeedback("请先标记至少 1 张留片（按 P 键或一键采纳 AI 建议）。");
+      setEditorFeedback("请先在图库标记至少 1 张留片（按 P 键、点对勾或一键采纳 AI 建议）。");
       return;
     }
-    setCullFilter("keep");
     clearSelection();
     const target = keptImages.find((img) => img.path === previewSource) ?? keptImages[0];
     onFocusPhoto(target.path);
     setMode("edit");
-    setEditorFeedback(`已将 ${keptImages.length} 张留片送入精修台胶片带。`);
+    setEditorFeedback(`精修池已就绪：共 ${keptImages.length} 张精选照片（图库原筛选保持不变）。`);
   }, [clearSelection, culling, images, previewSource, setEditorFeedback, setMode]);
+
+  const handlePromoteAndEdit = useCallback((paths: Iterable<string>, onFocusPhoto: (path: string) => void) => {
+    const list = Array.from(new Set(Array.from(paths).filter(Boolean)));
+    if (!list.length) return;
+    setCulling((current) => batchFlagPhotos(current, list, "keep"));
+    clearSelection();
+    onFocusPhoto(list[0]);
+    setMode("edit");
+    if (list.length > 1) {
+      setEditorFeedback(`已将所选 ${list.length} 张照片加入精修池并进入精修台。`);
+    }
+  }, [clearSelection, setEditorFeedback, setMode]);
+
+  const handleSendAllToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
+    const candidates = (images ?? []).filter((img) => getCulling(culling, img.path).flag !== "reject");
+    if (!candidates.length) {
+      setEditorFeedback("当前图库没有可送入精修的照片（全部已被淘汰或尚未导入）。");
+      return;
+    }
+    const paths = candidates.map((img) => img.path);
+    setCulling((current) => batchFlagPhotos(current, paths, "keep"));
+    clearSelection();
+    const target = candidates.find((img) => img.path === previewSource) ?? candidates[0];
+    onFocusPhoto(target.path);
+    setMode("edit");
+    setEditorFeedback(`已跳过选片，将 ${candidates.length} 张非淘汰原片全部送入精修池。`);
+  }, [clearSelection, culling, images, previewSource, setEditorFeedback, setMode]);
+
+  const handleSendAiKeptToEdit = useCallback((onFocusPhoto: (path: string) => void) => {
+    const aiKept = (images ?? []).filter((img) => {
+      const a = aiByPath[img.path];
+      return a && a.recommended_flag === "keep" && !dismissedAiPaths.has(img.path);
+    });
+    if (!aiKept.length) return;
+    setCulling((current) => batchFlagPhotos(current, aiKept.map((i) => i.path), "keep"));
+    clearSelection();
+    onFocusPhoto(aiKept[0].path);
+    setMode("edit");
+    setEditorFeedback(`已采纳 AI 推荐的 ${aiKept.length} 张留片并进入精修台。`);
+  }, [aiByPath, clearSelection, dismissedAiPaths, images, setEditorFeedback, setMode]);
+
+  const handleRemoveFromEditPool = useCallback((path: string, onFocusPhoto: (path: string) => void) => {
+    if (!path) return;
+    const remaining = (images ?? []).filter(
+      (img) => img.path !== path && getCulling(culling, img.path).flag === "keep",
+    );
+    setCulling((current) => updateCulling(current, path, { flag: "none" }));
+    if (remaining.length > 0) {
+      const idx = (images ?? []).findIndex((img) => img.path === path);
+      const next = remaining.find((img) => (images ?? []).findIndex((x) => x.path === img.path) > idx) ?? remaining[0];
+      onFocusPhoto(next.path);
+    }
+    const name = path.split(/[\\/]/).pop() ?? path;
+    setEditorFeedback(`已将 ${name} 移出精修池（原片仍保留在图库中，未删除）。`);
+  }, [culling, images, setEditorFeedback]);
 
   useEffect(() => {
     if (!persistToGlobalStorage) return;
@@ -348,5 +403,9 @@ export function useSmartCullingWorkflow({
     handleResetManualGroups,
     handleUndoAiApply,
     handleSendKeptToEdit,
+    handlePromoteAndEdit,
+    handleSendAllToEdit,
+    handleSendAiKeptToEdit,
+    handleRemoveFromEditPool,
   };
 }

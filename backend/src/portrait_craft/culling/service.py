@@ -59,10 +59,12 @@ class SmartCullService:
         path_guard: PathGuard,
         darktable: DarktableAdapter | None = None,
         face_analyzer: FaceAnalyzer | None = None,
+        vision_suite: Any = None,
     ) -> None:
         self.path_guard = path_guard
         self.darktable = darktable
         self._injected_analyzer = face_analyzer
+        self.vision_suite = vision_suite
         self._analyzer_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._crop_decode_locks: dict[int, asyncio.Lock] = {}
@@ -99,6 +101,7 @@ class SmartCullService:
             detection_max_side=1600,
             min_detection_confidence=0.45,
             refine_landmarks=True,
+            vision_suite=self.vision_suite,
         )
         return self._injected_analyzer
 
@@ -207,6 +210,7 @@ class SmartCullService:
                     captured_at=captured_at,
                     is_raw=resolved.suffix.lower() in _SUPPORTED_RAW,
                     cached=False,
+                    vision_suite=self.vision_suite,
                 )
 
         analysis, sig = await asyncio.to_thread(_run_analysis)

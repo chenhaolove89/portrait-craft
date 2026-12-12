@@ -395,6 +395,7 @@ def apply_hand_beautify(
     face: AnalyzedFace | None = None,
     clothing_matte: NDArray[np.float32] | None = None,
     hands_skin_mask: NDArray[np.float32] | None = None,
+    hand_ring_nail_guard: NDArray[np.float32] | None = None,
 ) -> tuple[RGBImage, bool]:
     """Soften hand/knuckle creases & redness and align hand skin tone smoothly with the portrait face.
 
@@ -447,6 +448,11 @@ def apply_hand_beautify(
         if len(np.unique(pts_i32, axis=0)) >= 3:
             cv2.fillConvexPoly(hand_raw, cv2.convexHull(pts_i32), 255)
         cv2.circle(hand_raw, tuple(np.rint(wrist).astype(np.int32).tolist()), cap_r, 255, -1)
+
+    if hands_skin_mask is not None and hands_skin_mask.shape[:2] == (height, width):
+        person_hands = (hands_skin_mask * np.clip(pose.segmentation.astype(np.float32), 0.0, 1.0)) >= 0.32
+        if int(np.count_nonzero(person_hands)) >= 24:
+            hand_raw = cv2.max(hand_raw, person_hands.astype(np.uint8) * 255)
 
     if not np.any(hand_raw):
         return image.copy(), False
@@ -513,6 +519,9 @@ def apply_hand_beautify(
         )
     else:
         jewel_guard = np.zeros_like(light)
+    if hand_ring_nail_guard is not None and hand_ring_nail_guard.shape[:2] == (height, width):
+        nn_guard = np.clip(hand_ring_nail_guard[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
+        jewel_guard = np.maximum(jewel_guard, nn_guard * np.float32(0.85))
 
     feather = max(1.2, min(6.0, shoulder_width * 0.022))
     hand_soft = cv2.GaussianBlur(hand_raw[y0:y1, x0:x1].astype(np.float32) / 255.0, (0, 0), feather)

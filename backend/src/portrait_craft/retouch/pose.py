@@ -77,11 +77,13 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
         max_poses: int = 12,
         detection_max_side: int = 1280,
         min_detection_confidence: float = 0.55,
+        vision_suite: object | None = None,
     ) -> None:
         self._explicit_model_path = model_path
         self.max_poses = max_poses
         self.detection_max_side = detection_max_side
         self.min_detection_confidence = min_detection_confidence
+        self._vision_suite = vision_suite
         self._landmarker: vision.PoseLandmarker | None = None
         self._lock = threading.Lock()
 
@@ -154,16 +156,21 @@ class MediaPipeBodyAnalyzer(BodyAnalyzer):
                     (width, height),
                     interpolation=cv2.INTER_LINEAR,
                 )
+            bounds_box = (
+                max(0, int(np.floor(left))),
+                max(0, int(np.floor(top))),
+                min(width, int(np.ceil(right)) + 1),
+                min(height, int(np.ceil(bottom)) + 1),
+            )
+            if self._vision_suite is not None:
+                refine_fn = getattr(self._vision_suite, "refine_body_pose_rtmpose", None)
+                if callable(refine_fn):
+                    points = refine_fn(image, bounds_box, points)
             poses.append(
                 BodyPose(
                     landmarks=points,
                     segmentation=segmentation,
-                    bounds=(
-                        max(0, int(np.floor(left))),
-                        max(0, int(np.floor(top))),
-                        min(width, int(np.ceil(right)) + 1),
-                        min(height, int(np.ceil(bottom)) + 1),
-                    ),
+                    bounds=bounds_box,
                 )
             )
         return sorted(poses, key=lambda pose: pose.center_x)

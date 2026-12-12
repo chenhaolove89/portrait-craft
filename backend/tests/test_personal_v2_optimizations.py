@@ -1869,24 +1869,35 @@ def test_sdcpp_runner_ascii_temp_fallback_and_diagnostic_error_summary(tmp_path:
         _summarize_sdcpp_failure,
     )
 
-    ascii_cli_dir = tmp_path / "sdcpp_bin"
-    ascii_cli_dir.mkdir()
-    # Non-ASCII Chinese Windows %TEMP% falls back to ASCII cli_dir so stb_image fopen succeeds
-    picked = _select_ascii_safe_temp_parent(
-        ascii_cli_dir,
-        is_windows=True,
-        system_temp_dir=r"C:\Users\陈浩\AppData\Local\Temp",
+    import shutil
+
+    ascii_base = (
+        tmp_path
+        if str(tmp_path).isascii()
+        else (Path(__file__).resolve().parent / ".tmp_ascii_sdcpp_test")
     )
-    assert picked == ascii_cli_dir
-    # Pure ASCII %TEMP% returns None (uses system default)
-    assert (
-        _select_ascii_safe_temp_parent(
+    ascii_cli_dir = ascii_base / "sdcpp_bin"
+    ascii_cli_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        # Non-ASCII Chinese Windows %TEMP% falls back to ASCII cli_dir so stb_image fopen succeeds
+        picked = _select_ascii_safe_temp_parent(
             ascii_cli_dir,
             is_windows=True,
-            system_temp_dir=r"C:\Users\alice\AppData\Local\Temp",
+            system_temp_dir=r"C:\Users\陈浩\AppData\Local\Temp",
         )
-        is None
-    )
+        assert picked == ascii_cli_dir
+        # Pure ASCII %TEMP% returns None (uses system default)
+        assert (
+            _select_ascii_safe_temp_parent(
+                ascii_cli_dir,
+                is_windows=True,
+                system_temp_dir=r"C:\Users\alice\AppData\Local\Temp",
+            )
+            is None
+        )
+    finally:
+        if ascii_base != tmp_path and ascii_base.exists():
+            shutil.rmtree(ascii_base, ignore_errors=True)
 
     # Diagnostic summary surfaces Windows 0xC0000135 missing CUDA DLL and CUDA OOM clearly
     dll_msg = _summarize_sdcpp_failure(3221225781, b"")

@@ -646,6 +646,7 @@ def render_background_locked_warp(
     person_matte: NDArray[np.float32],
     *,
     bounds: tuple[int, int, int, int] | None = None,
+    inpainter: object | None = None,
 ) -> NDArray[np.uint8] | NDArray[np.float32]:
     """Composite a body geometry warp with background pixels 100% locked against bending.
 
@@ -729,7 +730,14 @@ def render_background_locked_warp(
         # Keep pure-background pixels outside the subject completely locked
         if np.any(inpaint_mask) and np.any(inpaint_mask == 0):
             sub_u8 = np.rint(np.clip(sub_roi, 0.0, 1.0) * 255.0).astype(np.uint8)
-            inpainted_u8 = cv2.inpaint(sub_u8, inpaint_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
+            inpainted_u8: NDArray[np.uint8] | None = None
+            if inpainter is not None and bool(getattr(inpainter, "available", False)):
+                inpaint_fn = getattr(inpainter, "inpaint", None)
+                if callable(inpaint_fn):
+                    pure_bg_ref = (inpaint_mask == 0).astype(np.uint8) * 255
+                    inpainted_u8 = inpaint_fn(sub_u8, inpaint_mask, 5.0, reference_mask=pure_bg_ref)
+            if inpainted_u8 is None:
+                inpainted_u8 = cv2.inpaint(sub_u8, inpaint_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
             inpainted_f = inpainted_u8.astype(np.float32) * np.float32(1.0 / 255.0)
             # Only apply background fill inside the original subject envelope; exterior stays bit-exact!
             fill_w = smoothstep(sub_fg, 0.02, 0.14)
@@ -795,6 +803,7 @@ def apply_body_retouch(
     clothing_matte: NDArray[np.float32] | None = None,
     body_skin_mask: NDArray[np.float32] | None = None,
     hands_skin_mask: NDArray[np.float32] | None = None,
+    hand_ring_nail_guard: NDArray[np.float32] | None = None,
 ) -> BodyRetouchResult:
     """Resolve body parameters per matched face, falling back to global settings."""
     output = image.copy()
@@ -845,6 +854,7 @@ def apply_body_retouch(
                     face,
                     clothing_matte=clothing_matte,
                     hands_skin_mask=hands_skin_mask,
+                    hand_ring_nail_guard=hand_ring_nail_guard,
                 )
             skin_poses += int(skin_changed or underarm_changed or acc_changed or hand_changed)
 

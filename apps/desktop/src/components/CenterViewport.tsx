@@ -70,6 +70,7 @@ import type { FrequencySeparationEditorState } from "./FrequencySeparationCanvas
 import { LiquifyCanvas } from "./LiquifyCanvas";
 import type { LiquifyEditorState } from "./LiquifyCanvas";
 import { LocalGradientOverlay } from "./LocalGradientOverlay";
+import { LocalInteractiveOverlay } from "./LocalInteractiveOverlay";
 import { LocalMaskCanvas } from "./LocalMaskCanvas";
 import type { LocalEditorState } from "./LocalBrushControls";
 import { RelightGizmoOverlay } from "./RelightGizmoOverlay";
@@ -1153,6 +1154,17 @@ export function CenterViewport({
                         onHighStroke={onFreqSepHighStroke}
                         onPickCloneSource={onFreqSepPickCloneSource}
                         onPickLowSample={onFreqSepPickLowSample}
+                      />
+                    ) : !repairActive && localActive && localLayer && !localBrushRefine && localMaskType === "interactive_ai" && onLocalUpdateLayer ? (
+                      <LocalInteractiveOverlay
+                        sourcePath={sourcePath}
+                        preview={basePreview}
+                        framing={renderedFraming}
+                        layer={localLayer}
+                        pointLabelMode={localEditorState.interactivePointLabel ?? 1}
+                        showMask={localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id)}
+                        suspended={effectivePanActive || isPanning}
+                        onUpdateLayer={onLocalUpdateLayer}
                       />
                     ) : !repairActive && localActive && localLayer && !localBrushRefine && (localMaskType === "linear_gradient" || localMaskType === "radial_gradient") && onLocalUpdateLayer ? (
                       <LocalGradientOverlay

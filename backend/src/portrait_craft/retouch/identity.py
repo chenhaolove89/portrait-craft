@@ -180,6 +180,31 @@ class OptionalOnnxArcFaceEmbedder:
         return norm if float(np.linalg.norm(norm)) > 0.5 else None
 
 
+class VisionSuiteFaceEmbedder:
+    """ModelPool-managed deep face identity embedder backed by HeavyAIVisionSuite (`face_embed` / `culling_iq`)."""
+
+    def __init__(self, vision_suite: Any) -> None:
+        self._vision_suite = vision_suite
+        self._last_model = "vision-suite-face-embed"
+
+    @property
+    def name(self) -> str:
+        return self._last_model
+
+    def embed(self, image: RGBImage, face: AnalyzedFace) -> NDArray[np.float32] | None:
+        if self._vision_suite is None:
+            return None
+        embed_fn = getattr(self._vision_suite, "embed_face", None)
+        if not callable(embed_fn):
+            return None
+        res = embed_fn(image, face)
+        if res is None:
+            return None
+        vec, model_id = res
+        self._last_model = str(model_id)
+        return vec
+
+
 @dataclass(slots=True)
 class FaceIdentityFeature:
     """Compact normalized face geometry + exposure-invariant appearance descriptor."""

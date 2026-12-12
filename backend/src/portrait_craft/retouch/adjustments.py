@@ -284,6 +284,7 @@ def _apply_dehaze(
     *,
     atmospheric_light: tuple[float, float, float] | None = None,
     reference_size: tuple[int, int] | None = None,
+    depth_map: NDArray[np.float32] | None = None,
 ) -> RGBImage:
     amount = float(np.clip(dehaze_percent / 100.0, -1.0, 1.0))
     if abs(amount) < 1e-4:
@@ -306,6 +307,12 @@ def _apply_dehaze(
         dark_eroded = cv2.erode(dark, kernel)
         omega = 0.68 * amount
         raw_t = np.clip(1.0 - omega * dark_eroded, 0.05, 1.0).astype(np.float32)
+        if depth_map is not None and depth_map.shape == (h, w) and np.all(np.isfinite(depth_map)):
+            # Physical depth-coupled atmospheric scattering t(x) = exp(-beta * d(x)):
+            # `depth_map` in [0, 1] has 1.0 = near subject, 0.0 = distant horizon/sky.
+            far_dist = np.clip(1.0 - depth_map.astype(np.float32), 0.0, 1.0)
+            t_depth = np.exp(-0.52 * amount * far_dist).astype(np.float32)
+            raw_t = np.clip(0.72 * raw_t + 0.28 * (raw_t * t_depth + 0.14 * amount * (1.0 - far_dist)), 0.05, 1.0).astype(np.float32)
         radius = max(8, min(32, k_size * 2))
         if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
             t_smooth = cv2.ximgproc.guidedFilter(
@@ -471,8 +478,13 @@ def _adjust_detail(
     lab = rgb_to_lab_float(image) if floating else rgb_to_lab(image)
     light = lab[:, :, 0].copy()
     ref_w, ref_h = reference_size if reference_size is not None else (image.shape[1], image.shape[0])
+    # Scale spatial detail kernels smoothly across preview (1440px) vs full-res (4K–6K+) exports
+    # so sharpening crispness and noise reduction match what the retoucher sees in preview.
+    detail_scale = max(1.0, min(ref_h, ref_w) / 1200.0)
     if settings.noise_reduction:
-        softened = cv2.bilateralFilter(light, 7, 5.5, 2.0)
+        nr_d = min(13, max(7, int(round(7.0 * (detail_scale ** 0.5))) | 1))
+        nr_sigma_space = min(6.0, 2.0 * (detail_scale ** 0.65))
+        softened = cv2.bilateralFilter(light, nr_d, 5.5, nr_sigma_space)
         light += settings.noise_reduction * (softened - light)
     if settings.clarity:
         radius = max(2.0, min(ref_h, ref_w) * 0.004)
@@ -483,7 +495,8 @@ def _adjust_detail(
             clarity_delta = clarity_delta * (1.0 - 0.60 * np.clip(skin_protect_mask, 0.0, 1.0))
         light += clarity_delta
     if settings.sharpening:
-        soft = cv2.GaussianBlur(light, (0, 0), 0.95)
+        sharpen_sigma = min(3.2, 0.95 * (detail_scale ** 0.72))
+        soft = cv2.GaussianBlur(light, (0, 0), sharpen_sigma)
         fine = np.clip(light - soft, -7, 7)
         edge_gate = smoothstep(np.abs(fine), 0.35, 2.0)
         if skin_protect_mask is not None:
@@ -494,12 +507,25 @@ def _adjust_detail(
             edge_gate = edge_gate * np.maximum(skin_damp, macro_edge * 0.65)
         light += settings.sharpening * fine * edge_gate
     if settings.grain:
-        if reference_size is not None and (ref_w, ref_h) != (image.shape[1], image.shape[0]):
+        # Anchor grain texture to a canonical 1440px reference grid so full-res (4K-6K) exports
+        # preserve the exact physical grain size and visual density seen in preview & 1:1 ROI.
+        max_ref = max(ref_w, ref_h)
+        if max_ref > 1440:
+            g_scale = 1440.0 / float(max_ref)
+            gw = max(1, round(ref_w * g_scale))
+            gh = max(1, round(ref_h * g_scale))
+            base_grain = np.random.default_rng(42).standard_normal((gh, gw), dtype=np.float32)
+            full_grain = cv2.resize(base_grain, (ref_w, ref_h), interpolation=cv2.INTER_LINEAR)
+            std = float(full_grain.std())
+            if std > 1e-4:
+                full_grain = full_grain * (1.0 / std)
+        else:
             full_grain = np.random.default_rng(42).standard_normal((ref_h, ref_w), dtype=np.float32)
+        if reference_size is not None and (ref_w, ref_h) != (image.shape[1], image.shape[0]):
             ox, oy = origin
             grain = full_grain[oy : oy + image.shape[0], ox : ox + image.shape[1]]
         else:
-            grain = np.random.default_rng(42).standard_normal(light.shape, dtype=np.float32)
+            grain = full_grain
         light += grain * (settings.grain * 2.4)
     lab[:, :, 0] = np.clip(light, 0, 100)
     return lab_to_rgb_float(lab) if floating else lab_to_rgb(lab)
@@ -563,6 +589,22 @@ def _blur_background(
     return output
 
 
+def _disc_aperture_kernel(sigma: float) -> NDArray[np.float32]:
+    """Build a normalized soft-edged circular optical aperture disc kernel bounded to radius <= 1.65*sigma."""
+    radius = max(1.0, float(sigma) * 1.45)
+    half = max(1, min(15, int(np.ceil(radius + 0.75))))
+    yy, xx = np.mgrid[-half : half + 1, -half : half + 1].astype(np.float32)
+    dist = np.hypot(xx, yy)
+    # Anti-aliased circular aperture disc with slight spherical aberration edge softness
+    disc = np.clip(radius + 0.55 - dist, 0.0, 1.0).astype(np.float32)
+    total = float(disc.sum())
+    if total <= 1e-6:
+        out = np.zeros((3, 3), dtype=np.float32)
+        out[1, 1] = 1.0
+        return out
+    return (disc / total).astype(np.float32)
+
+
 def _blur_background_depth_3d(
     rgb: RGBImage,
     matte: NDArray[np.float32],
@@ -573,6 +615,7 @@ def _blur_background_depth_3d(
     auto_focus: bool = True,
     aperture: float = 0.65,
     reference_size: tuple[int, int] | None = None,
+    focal_depth_override: float | None = None,
 ) -> RGBImage:
     """Progressive 3D optical bokeh with focal plane control and foreground anti-bleed."""
     if matte.shape != rgb.shape[:2] or depth_map.shape != rgb.shape[:2]:
@@ -591,7 +634,9 @@ def _blur_background_depth_3d(
         max(2.0, max_sigma),
     )
 
-    if auto_focus and np.any(matte >= 0.65):
+    if focal_depth_override is not None:
+        focal = float(np.clip(focal_depth_override, 0.0, 1.0))
+    elif auto_focus and np.any(matte >= 0.65):
         focal = float(np.median(depth_map[matte >= 0.65]))
     else:
         focal = float(np.clip(focal_plane, 0.0, 1.0))
@@ -602,7 +647,8 @@ def _blur_background_depth_3d(
     ) * 0.45
     aperture_gain = 0.55 + 1.15 * float(np.clip(aperture, 0.0, 1.0))
     raw_coc = np.clip(np.maximum(rear_diff, front_diff) * aperture_gain, 0.0, 1.0).astype(np.float32)
-    raw_coc = cv2.GaussianBlur(raw_coc, (0, 0), 1.6)
+    coc_sigma = max(1.2, min(4.8, min(ref_w, ref_h) * 0.0016))
+    raw_coc = cv2.GaussianBlur(raw_coc, (0, 0), coc_sigma)
 
     matte_clipped = np.clip(matte, 0.0, 1.0).astype(np.float32)
     bg_support = np.clip(1.0 - matte_clipped, 0.0, 1.0)
@@ -627,8 +673,15 @@ def _blur_background_depth_3d(
                 continue
 
             padded_rgb = rgb[pad_top:pad_bottom, pad_left:pad_right].astype(np.float32)
+            rgb_scale = np.float32(1.0) if floating else np.float32(255.0)
+            norm_rgb = np.clip(padded_rgb / rgb_scale, 0.0, 1.0)
+            # Operate in physical linear light (gamma 2.2) with circular disc aperture kernels for true bokeh highlights
+            lin_rgb = np.power(norm_rgb, np.float32(2.2))
+            lin_luma = 0.2126 * lin_rgb[:, :, 0] + 0.7152 * lin_rgb[:, :, 1] + 0.0722 * lin_rgb[:, :, 2]
+            spec_boost = (1.0 + (0.28 * float(np.clip(amount, 0.0, 1.0))) * smoothstep(lin_luma, 0.62, 0.96))[:, :, None]
             padded_w = np.clip(1.0 - matte_clipped[pad_top:pad_bottom, pad_left:pad_right], 0.02, 1.0)
-            weighted_src = padded_rgb * padded_w[:, :, None]
+            eff_w = (padded_w[:, :, None] * spec_boost).astype(np.float32)
+            weighted_src = lin_rgb * eff_w
 
             levels: list[NDArray[np.float32]] = [
                 padded_rgb[y0 : y0 + th, x0 : x0 + tw],
@@ -638,33 +691,36 @@ def _blur_background_depth_3d(
                 if sig > 9.0 and min(ph, pw) >= 96:
                     scale = max(0.22, min(1.0, 7.5 / sig))
                     sw, sh = max(16, round(pw * scale)), max(16, round(ph * scale))
-                    small_num = cv2.GaussianBlur(
+                    kern = _disc_aperture_kernel(sig * scale)
+                    small_num = cv2.filter2D(
                         cv2.resize(weighted_src, (sw, sh), interpolation=cv2.INTER_AREA),
-                        (0, 0),
-                        sigmaX=sig * scale,
-                        sigmaY=sig * scale,
+                        cv2.CV_32F,
+                        kern,
                         borderType=cv2.BORDER_REFLECT101,
                     )
-                    small_den = cv2.GaussianBlur(
-                        cv2.resize(padded_w, (sw, sh), interpolation=cv2.INTER_AREA),
-                        (0, 0),
-                        sigmaX=sig * scale,
-                        sigmaY=sig * scale,
+                    small_den = cv2.filter2D(
+                        cv2.resize(eff_w, (sw, sh), interpolation=cv2.INTER_AREA),
+                        cv2.CV_32F,
+                        kern,
                         borderType=cv2.BORDER_REFLECT101,
                     )
-                    small_norm = small_num / np.maximum(small_den[:, :, None], 1e-4)
-                    norm = cv2.resize(small_norm, (pw, ph), interpolation=cv2.INTER_LINEAR)
+                    if small_den.ndim == 2:
+                        small_den = small_den[:, :, None]
+                    small_lin = np.clip(small_num / np.maximum(small_den, 1e-4), 0.0, 1.0)
+                    lin_up = cv2.resize(small_lin, (pw, ph), interpolation=cv2.INTER_LINEAR)
                 else:
-                    num = cv2.GaussianBlur(
-                        weighted_src, (0, 0), sigmaX=sig, sigmaY=sig,
-                        borderType=cv2.BORDER_REFLECT101,
+                    kern = _disc_aperture_kernel(sig)
+                    num = cv2.filter2D(
+                        weighted_src, cv2.CV_32F, kern, borderType=cv2.BORDER_REFLECT101,
                     )
-                    den = cv2.GaussianBlur(
-                        padded_w, (0, 0), sigmaX=sig, sigmaY=sig,
-                        borderType=cv2.BORDER_REFLECT101,
+                    den = cv2.filter2D(
+                        eff_w, cv2.CV_32F, kern, borderType=cv2.BORDER_REFLECT101,
                     )
-                    norm = num / np.maximum(den[:, :, None], 1e-4)
-                levels.append(norm[y0 : y0 + th, x0 : x0 + tw])
+                    if den.ndim == 2:
+                        den = den[:, :, None]
+                    lin_up = np.clip(num / np.maximum(den, 1e-4), 0.0, 1.0)
+                norm = np.power(np.clip(lin_up[y0 : y0 + th, x0 : x0 + tw], 0.0, 1.0), np.float32(1.0 / 2.2)) * rgb_scale
+                levels.append(norm)
 
             tile_lvl = level_map[top:bottom, left:right]
             idx_low = np.minimum(3, np.floor(tile_lvl).astype(np.int32))
@@ -805,12 +861,20 @@ def _apply_adjustment_array(
             if analysis_view is None:
                 analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
+        backdrop_inpainter = None
+        if vision_suite is not None and settings.backdrop.edge_extend > 1e-4:
+            from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
+
+            cand_inp = OptionalOnnxLamaInpainter(vision_suite=vision_suite)
+            if cand_inp.available:
+                backdrop_inpainter = cand_inp
         graded = apply_backdrop_refinement(
             graded,
             matte,
             settings.backdrop,
             reference_size=reference_size,
             origin=origin,
+            inpainter=backdrop_inpainter,
         )
     if settings.background_blur > 0:
         if matte is None:
@@ -822,6 +886,21 @@ def _apply_adjustment_array(
                 analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
             resolved_depth = depth_map(analysis_view)
         if resolved_depth is not None and resolved_depth.shape == graded.shape[:2]:
+            focal_override: float | None = None
+            if (
+                settings.depth_auto_focus
+                and reference_size is not None
+                and reference_size != (graded.shape[1], graded.shape[0])
+                and subject_matte_full is not None
+                and depth_map_full_fn is not None
+            ):
+                full_depth = depth_map_full_fn(full_source_u8 if full_source_u8 is not None else analysis_view)
+                if (
+                    full_depth is not None
+                    and full_depth.shape == subject_matte_full.shape
+                    and np.any(subject_matte_full >= 0.65)
+                ):
+                    focal_override = float(np.median(full_depth[subject_matte_full >= 0.65]))
             graded = _blur_background_depth_3d(
                 graded,
                 matte,
@@ -831,6 +910,7 @@ def _apply_adjustment_array(
                 auto_focus=settings.depth_auto_focus,
                 aperture=settings.depth_aperture,
                 reference_size=reference_size,
+                focal_depth_override=focal_override,
             )
         else:
             graded = _blur_background(
@@ -840,11 +920,16 @@ def _apply_adjustment_array(
                 reference_size=reference_size,
             )
     if abs(settings.dehaze) > 1e-4:
+        if resolved_depth is None and depth_map is not None:
+            if analysis_view is None:
+                analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
+            resolved_depth = depth_map(analysis_view)
         graded = _apply_dehaze(
             graded,
             settings.dehaze,
             atmospheric_light=atmospheric_light,
             reference_size=reference_size,
+            depth_map=resolved_depth if (resolved_depth is not None and resolved_depth.shape == graded.shape[:2]) else None,
         )
 
     if relight_is_active(settings.relight):

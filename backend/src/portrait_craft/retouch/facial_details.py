@@ -393,6 +393,7 @@ def remove_outer_flyaways(
     strength: float,
     child_safe: bool = False,
     roi_bounds: tuple[int, int, int, int] | None = None,
+    inpainter: object | None = None,
 ) -> FacialDetailResult:
     """Clean isolated thin stray hairs along outer head silhouette over background."""
     if not enabled or strength <= 0 or not faces or subject_matte is None:
@@ -539,7 +540,18 @@ def remove_outer_flyaways(
             0,
         ).astype(np.uint8)
 
-        repaired = _background_normalized_fill(crop, inpaint_mask, pure_bg, face_width)
+        repaired: RGBImage | None = None
+        if inpainter is not None and bool(getattr(inpainter, "available", False)) and np.any(pure_bg):
+            inpaint_fn = getattr(inpainter, "inpaint", None)
+            if callable(inpaint_fn):
+                repaired = inpaint_fn(
+                    crop,
+                    inpaint_mask,
+                    max(2.0, min(8.0, float(face_width * 0.012))),
+                    reference_mask=pure_bg,
+                )
+        if repaired is None:
+            repaired = _background_normalized_fill(crop, inpaint_mask, pure_bg, face_width)
         soft_mask = cv2.GaussianBlur(inpaint_mask, (0, 0), max(0.55, dilate_r * 0.55))
         soft_mask[core_subject > 0] = 0
         alpha = (soft_mask.astype(np.float32) / 255.0 * eff_strength)[:, :, None]

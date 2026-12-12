@@ -238,20 +238,74 @@ def _srgb_to_adobe_rgb(rgb: FloatRGB) -> FloatRGB:
 
 
 def extract_source_exif(path: Path) -> bytes | None:
-    """Extract source EXIF metadata bytes with Orientation normalized to 1 (pixels already upright)."""
+    """Extract source EXIF metadata bytes with Orientation normalized to 1 (pixels already upright).
+
+    Supports raster formats (JPEG/PNG/TIFF/HEIC) as well as camera RAW files (.arw/.cr3/.nef/.dng/.raf)
+    via embedded RAW thumbnail EXIF or TIFF-header metadata synthesis so RAW exports keep full EXIF.
+    """
     ensure_heif_registered()
     try:
         with Image.open(path) as opened:
             exif = opened.getexif()
-            if not exif:
-                return None
-            # Output pixels are already physically oriented upright; reset Orientation to 1 to prevent double-rotation.
-            exif[ExifTags.Base.Orientation] = 1
-            exif[ExifTags.Base.Software] = "Portrait Craft"
-            raw = exif.tobytes()
-            return raw if raw else None
+            if exif:
+                # Output pixels are already physically oriented upright; reset Orientation to 1 to prevent double-rotation.
+                exif[ExifTags.Base.Orientation] = 1
+                exif[ExifTags.Base.Software] = "Portrait Craft"
+                raw = exif.tobytes()
+                if raw:
+                    return raw
     except Exception:
-        return None
+        pass
+
+    # Fallback 1: Camera RAW files often embed a full-EXIF JPEG thumbnail readable by rawpy.
+    if path.suffix.lower() in {".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2", ".pef", ".srw"}:
+        try:
+            import rawpy
+
+            with path.open("rb") as fh, rawpy.imread(fh) as raw_img:
+                thumb = raw_img.extract_thumb()
+                if thumb.format == rawpy.ThumbFormat.JPEG and thumb.data:
+                    with Image.open(BytesIO(thumb.data)) as thumb_im:
+                        exif = thumb_im.getexif()
+                        if exif:
+                            exif[ExifTags.Base.Orientation] = 1
+                            exif[ExifTags.Base.Software] = "Portrait Craft"
+                            raw = exif.tobytes()
+                            if raw:
+                                return raw
+        except Exception:
+            pass
+
+        # Fallback 2: Synthesize clean standard EXIF bytes from TIFF/RAW summary tags (Make/Model/Date/Lens/Exposure).
+        try:
+            from portrait_craft.core.exif_meta import extract_photo_exif_summary
+
+            summary = extract_photo_exif_summary(path)
+            if any((
+                summary.camera_make,
+                summary.camera_model,
+                summary.lens_model,
+                summary.captured_at,
+                summary.focal_length_mm,
+                summary.aperture_f,
+                summary.iso,
+            )):
+                exif = Image.Exif()
+                exif[ExifTags.Base.Orientation] = 1
+                exif[ExifTags.Base.Software] = "Portrait Craft"
+                if summary.camera_make:
+                    exif[271] = summary.camera_make
+                if summary.camera_model:
+                    exif[272] = summary.camera_model
+                if summary.captured_at:
+                    exif[306] = summary.captured_at
+                raw = exif.tobytes()
+                if raw:
+                    return raw
+        except Exception:
+            pass
+
+    return None
 
 
 def _profile_name(icc: bytes) -> str:
@@ -351,6 +405,42 @@ def read_working_srgb(path: Path) -> WorkingImage:
         return WorkingImage.from_image(read_srgb(path))
 
     precision_16 = opened_format in {"TIFF", "PNG"}
+    is_heif_input = opened_format in {"HEIF", "HEIC"} or path.suffix.lower() in {".heic", ".heif"}
+
+    if is_heif_input:
+        try:
+            from pillow_heif import open_heif
+
+            heif_file = open_heif(path, convert_hdr_to_8bit=False)
+            heif_depth = int(heif_file.info.get("bit_depth", 8) or 8)
+            if heif_depth > 8:
+                heif_arr = np.asarray(heif_file)
+                if heif_arr.ndim == 3 and heif_arr.shape[2] >= 3 and heif_arr.dtype == np.uint16:
+                    mode_str = str(getattr(heif_file, "mode", ""))
+                    if ";10" in mode_str:
+                        denom = 1023.0
+                    elif ";12" in mode_str:
+                        denom = 4095.0
+                    else:
+                        denom = 65535.0
+                    rgb = np.clip(heif_arr[:, :, :3].astype(np.float32) / denom, 0.0, 1.0)
+                    heif_icc = heif_file.info.get("icc_profile") or icc
+                    if heif_icc:
+                        try:
+                            profile_name = _profile_name(heif_icc)
+                        except (ImageCms.PyCMSError, OSError):
+                            profile_name = ""
+                        if profile_name and "srgb" not in profile_name and "iec 61966" not in profile_name:
+                            if "adobe rgb" in profile_name:
+                                rgb = _adobe_rgb_to_srgb(rgb)
+                            elif "display p3" in profile_name or "dci-p3" in profile_name or "p3" in profile_name:
+                                rgb = _display_p3_to_srgb(rgb)
+                            elif "prophoto" in profile_name or "romm" in profile_name:
+                                rgb = _prophoto_rgb_to_srgb(rgb)
+                    return WorkingImage(np.ascontiguousarray(rgb))
+        except Exception:
+            pass
+
     # Pillow's RGB CMS transforms are 8-bit; retain them for already 8-bit input,
     # but do not silently quantize 16-bit input during profile conversion.
     if not precision_16:
@@ -472,7 +562,16 @@ def save_working_image(
         if bit_depth != 8:
             raise ValueError("JPEG supports only 8-bit export; select 16-bit PNG or TIFF instead.")
         out_img = Image.fromarray(np.rint(np.clip(export_rgb, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
-        save_kwargs: dict[str, Any] = {"format": "JPEG", "quality": quality, "icc_profile": icc_bytes}
+        # Preserve full 4:4:4 chroma resolution for commercial portrait quality >= 90
+        # so lip edges, makeup, hair strands, and skin transitions never suffer 4:2:0 chroma smear.
+        subsampling = 0 if quality >= 90 else (1 if quality >= 80 else 2)
+        save_kwargs: dict[str, Any] = {
+            "format": "JPEG",
+            "quality": quality,
+            "subsampling": subsampling,
+            "optimize": True,
+            "icc_profile": icc_bytes,
+        }
         if exif_bytes:
             save_kwargs["exif"] = exif_bytes
         out_img.save(path, **save_kwargs)
@@ -485,7 +584,7 @@ def save_working_image(
             "format": "WEBP",
             "quality": int(quality),
             "lossless": bool(lossless),
-            "method": 4,
+            "method": 6 if (lossless or quality >= 95) else 4,
             "icc_profile": icc_bytes,
         }
         if exif_bytes:

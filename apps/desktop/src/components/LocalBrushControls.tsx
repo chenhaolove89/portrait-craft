@@ -48,6 +48,7 @@ export interface LocalEditorState {
   brushRefine?: boolean;
   colorRangePicker?: boolean;
   pressureSensitivity?: number;
+  interactivePointLabel?: 0 | 1;
 }
 
 interface LocalBrushControlsProps {
@@ -122,6 +123,7 @@ const MASK_TYPE_LABEL: Record<LocalMaskType, string> = {
   brush: "画笔",
   linear_gradient: "线性渐变",
   radial_gradient: "径向渐变",
+  interactive_ai: "AI 点选",
   subject: "主体",
   background: "背景",
   face_skin: "面部皮肤",
@@ -186,7 +188,8 @@ export function LocalBrushControls({
   const invert = layer?.invert === true;
   const isPureBrush = maskType === "brush";
   const isGradient = maskType === "linear_gradient" || maskType === "radial_gradient";
-  const isSemantic = isSemanticLocalMaskType(maskType) || maskType === "subject" || maskType === "background";
+  const isInteractiveAi = maskType === "interactive_ai";
+  const isSemantic = isSemanticLocalMaskType(maskType) || maskType === "subject" || maskType === "background" || isInteractiveAi;
   const brushRefineActive = Boolean(state.brushRefine && !isPureBrush);
   const showBrushControls = isPureBrush || brushRefineActive;
   const rangeMask: RangeMaskSettings = layer?.range_mask ?? defaultRangeMask();
@@ -301,6 +304,10 @@ export function LocalBrushControls({
             aria-label="新增背景局部蒙版" disabled={layers.length >= 8} onClick={() => addLayer("background")}>
             <ImageIcon size={11} aria-hidden="true" /> 背景
           </button>
+          <button type="button" className="btn btn-glass btn-xs" title="SAM 2.1 AI 点选/框选任意物体（花束/头纱/配饰/阴影）"
+            aria-label="新增AI点选局部蒙版" disabled={layers.length >= 8} onClick={() => addLayer("interactive_ai")}>
+            <Sparkles size={11} aria-hidden="true" /> AI点选
+          </button>
         </div>
 
         <div className="local-semantic-box">
@@ -337,7 +344,9 @@ export function LocalBrushControls({
                   ? "在画布拖动起/终点调整渐变；可随时开启「笔刷修边」擦除头顶误压区。"
                   : maskType === "radial_gradient"
                     ? "拖拽椭圆轴点/旋转柄精调聚光域；支持叠加笔刷加减修边。"
-                    : maskType === "subject"
+                    : maskType === "interactive_ai"
+                      ? "SAM 2.1 交互分割：在画布左键点击目标（+）、右键/Alt点击排除（−），或拖拽框选任意花束/头纱/配饰。"
+                      : maskType === "subject"
                       ? "已绑定发丝主体蒙版；可叠加画笔加选或扣除局部细节。"
                       : maskType === "background"
                         ? "已绑定背景蒙版；可叠加画笔加减或明度/颜色范围限定。"
@@ -360,7 +369,45 @@ export function LocalBrushControls({
           </button>
         </div>
       ) : layer ? (
-        <div className="local-refine-bar" role="group" aria-label="复合蒙版笔刷加减修边">
+        <>
+          {isInteractiveAi && (
+            <div className="local-refine-bar" role="group" aria-label="SAM 2.1 点选与框选控制">
+              <button
+                type="button"
+                className={`btn btn-xs ${(state.interactivePointLabel ?? 1) === 1 && !brushRefineActive ? "btn-accent" : "btn-glass"}`}
+                aria-pressed={(state.interactivePointLabel ?? 1) === 1 && !brushRefineActive}
+                disabled={!previewReady}
+                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, interactivePointLabel: 1 })}
+              >
+                ＋ 正向点选
+              </button>
+              <button
+                type="button"
+                className={`btn btn-xs ${state.interactivePointLabel === 0 && !brushRefineActive ? "btn-accent" : "btn-glass"}`}
+                aria-pressed={state.interactivePointLabel === 0 && !brushRefineActive}
+                disabled={!previewReady}
+                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, interactivePointLabel: 0 })}
+              >
+                − 排除点选
+              </button>
+              {((layer.interactive_prompt?.points.length ?? 0) > 0 || Boolean(layer.interactive_prompt?.box)) && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  title="清空当前 SAM 2.1 锚点与框选"
+                  onClick={() =>
+                    update("清空 AI 点选锚点", (current) => ({
+                      ...current,
+                      interactive_prompt: { points: [], labels: [], box: null },
+                    }))
+                  }
+                >
+                  重置锚点 ({layer.interactive_prompt?.points.length ?? 0})
+                </button>
+              )}
+            </div>
+          )}
+          <div className="local-refine-bar" role="group" aria-label="复合蒙版笔刷加减修边">
           <button
             type="button"
             className={`btn btn-xs ${brushRefineActive && state.brush.mode === "paint" ? "btn-accent" : "btn-glass"}`}
@@ -404,6 +451,7 @@ export function LocalBrushControls({
             </button>
           )}
         </div>
+        </>
       ) : null}
 
       <fieldset className="local-fieldset" disabled={!layer}>

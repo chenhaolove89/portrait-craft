@@ -365,10 +365,32 @@ export type SemanticLocalMaskType =
   | "clothing"
   | "sky";
 
+export interface InteractiveMaskPrompt {
+  points: SourcePoint[];
+  labels: Array<0 | 1>;
+  box?: [number, number, number, number] | null;
+}
+
+export interface InteractiveMaskRequest extends InteractiveMaskPrompt {
+  input_path: string;
+  framing?: Framing | null;
+  invert?: boolean;
+  feather?: number;
+}
+
+export interface InteractiveMaskResponse {
+  mask_png: string;
+  iou_score: number;
+  model_id: string;
+  source_size: [number, number];
+  coverage_ratio: number;
+}
+
 export type LocalMaskType =
   | "brush"
   | "linear_gradient"
   | "radial_gradient"
+  | "interactive_ai"
   | "subject"
   | "background"
   | SemanticLocalMaskType;
@@ -382,6 +404,7 @@ export interface LocalMaskModifier {
   feather?: number;
   linear_gradient?: LinearGradientMask | null;
   radial_gradient?: RadialGradientMask | null;
+  interactive_prompt?: InteractiveMaskPrompt | null;
 }
 
 export type RangeMaskMode = "none" | "luminance" | "color";
@@ -419,6 +442,7 @@ export interface LocalAdjustment {
   strokes: BrushStroke[];
   linear_gradient?: LinearGradientMask | null;
   radial_gradient?: RadialGradientMask | null;
+  interactive_prompt?: InteractiveMaskPrompt | null;
   modifiers?: LocalMaskModifier[];
   range_mask?: RangeMaskSettings;
 }
@@ -686,7 +710,7 @@ export interface SessionIdentitiesResponse {
   clusters: SessionIdentityCluster[];
 }
 
-export type ColorMatchMethod = "reinhard" | "lut_3d";
+export type ColorMatchMethod = "reinhard" | "lut_3d" | "neural_lut";
 
 export interface ColorMatchSettings {
   reference_path: string;

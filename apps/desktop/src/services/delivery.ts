@@ -9,9 +9,10 @@ import { getCulling } from "./culling";
 import type { CullingState } from "./culling";
 import type { ImageEditHistory } from "./workspace";
 import { withoutManualEdits } from "./manualRepair";
+import { isPhotoEdited } from "./workflowPipeline";
 
 export const MAX_DELIVERY_ITEMS = 500;
-export type DeliveryRule = "selected" | "keep" | "fourPlus" | "five" | "all";
+export type DeliveryRule = "selected" | "keep" | "edited" | "fourPlus" | "five" | "all";
 export type ImportScope = "folder" | "paths";
 
 export interface DeliveryPlan {
@@ -45,12 +46,16 @@ export function selectDeliveryImages<T extends { path: string }>(
   culling: CullingState,
   rule: DeliveryRule,
   selectedPaths?: ReadonlySet<string>,
+  histories?: Record<string, ImageEditHistory>,
 ): T[] {
   return images.filter(({ path }) => {
     if (rule === "selected") return selectedPaths?.has(path) === true;
     const entry = getCulling(culling, path);
     if (entry.flag === "reject") return false;
     if (rule === "keep") return entry.flag === "keep";
+    if (rule === "edited") {
+      return Boolean(histories && isPhotoEdited(histories, path));
+    }
     if (rule === "fourPlus") return entry.rating >= 4;
     if (rule === "five") return entry.rating === 5;
     return true;
@@ -65,7 +70,7 @@ export function buildDeliveryPlan(
   rule: DeliveryRule,
   selectedPaths?: ReadonlySet<string>,
 ): DeliveryPlan {
-  const selected = selectDeliveryImages(images, culling, rule, selectedPaths);
+  const selected = selectDeliveryImages(images, culling, rule, selectedPaths, histories);
   let savedRecipes = 0;
   const items = selected.map((image) => {
     const entry = getCulling(culling, image.path);
@@ -77,6 +82,15 @@ export function buildDeliveryPlan(
       // Never leak a mask from another composition into an unedited photo.
       recipe.adjustments = withoutManualEdits({ ...recipe.adjustments, local_adjustments: [] });
     }
+    recipe.export_format = fallback.export_format;
+    recipe.export_bit_depth = fallback.export_bit_depth;
+    recipe.export_color_space = fallback.export_color_space;
+    recipe.preserve_exif = fallback.preserve_exif;
+    recipe.tiff_compression = fallback.tiff_compression;
+    recipe.export_quality = fallback.export_quality;
+    recipe.export_max_edge = fallback.export_max_edge;
+    recipe.create_psd = fallback.create_psd;
+    recipe.create_proof = fallback.create_proof;
     if (fallback.watermark) {
       recipe.watermark = structuredClone(fallback.watermark);
     }

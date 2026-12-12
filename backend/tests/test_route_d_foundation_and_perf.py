@@ -181,7 +181,13 @@ def test_foundation_models_api_status_endpoint(tmp_path: Path) -> None:
         assert "all_installed" in payload
         assert "models" in payload
         filenames = {m["filename"] for m in payload["models"]}
-        assert filenames == {"pose_landmarker_full.task", "selfie_multiclass_256x256.tflite"}
+        assert filenames == {
+            "pose_landmarker_full.task",
+            "selfie_multiclass_256x256.tflite",
+            "face_landmarker.task",
+            "hand_landmarker.task",
+            "hair_segmenter.tflite",
+        }
         direct = get_foundation_models_status()
         assert direct["total_size_bytes"] == payload["total_size_bytes"]
 

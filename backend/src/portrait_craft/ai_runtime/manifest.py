@@ -131,7 +131,7 @@ class ModelSpec(BaseModel):
     filename: str = Field(min_length=3, max_length=180)
     auxiliary_files: list[AuxiliaryWeightFile] = Field(default_factory=list)
     runtime: ModelRuntime = "onnx"
-    input_size: int = Field(ge=128, le=8192)
+    input_size: int = Field(ge=112, le=8192)
     precision: ModelPrecision = "fp16"
     preprocess: dict[str, Any] = Field(default_factory=dict)
     description: str = ""
