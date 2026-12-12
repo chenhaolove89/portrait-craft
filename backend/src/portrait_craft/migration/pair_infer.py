@@ -203,13 +203,99 @@ def _infer_face_geometry(
     return geom, raw_metrics
 
 
+def _fit_coupled_darkroom_sliders(
+    before_f: NDArray[np.float32],
+    after_f: NDArray[np.float32],
+    bg_weight: NDArray[np.float32],
+    candidates: list[ColorAdjustments],
+) -> tuple[ColorAdjustments, float]:
+    """Refine coupled white-box darkroom parameters directly against `_adjust_color` on a 48x48 grid (<5ms)."""
+    from portrait_craft.retouch.adjustments import _adjust_color
+
+    b48 = cv2.resize(before_f, (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)
+    a48 = cv2.resize(after_f, (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)
+    w48 = cv2.resize(bg_weight, (48, 48), interpolation=cv2.INTER_AREA).astype(np.float32)[..., None]
+    w_denom = max(1e-4, float(np.sum(w48) * 3.0))
+
+    def _loss(adj: ColorAdjustments) -> float:
+        pred = _adjust_color(b48, adj)
+        reg = (
+            0.0015 * (adj.whites * adj.whites + adj.blacks * adj.blacks)
+            + 0.0008 * (adj.vibrance * adj.vibrance + adj.highlights * adj.highlights + adj.shadows * adj.shadows)
+        )
+        return float(np.sum(np.abs(pred - a48) * w48) / w_denom) + reg
+
+    best_adj = ColorAdjustments()
+    best_err = _loss(best_adj)
+    for cand in candidates:
+        err = _loss(cand)
+        if err < best_err:
+            best_err = err
+            best_adj = cand
+
+    if best_err < 0.0025:
+        return best_adj, best_err
+
+    specs: tuple[tuple[str, float, float, float], ...] = (
+        ("exposure", 0.08, -2.2, 2.2),
+        ("temperature", 0.05, -0.90, 0.90),
+        ("tint", 0.05, -0.85, 0.85),
+        ("contrast", 0.06, -0.85, 0.85),
+        ("highlights", 0.08, -0.90, 0.90),
+        ("shadows", 0.08, -0.90, 0.90),
+        ("whites", 0.07, -0.75, 0.75),
+        ("blacks", 0.07, -0.75, 0.75),
+        ("saturation", 0.06, -0.85, 0.85),
+        ("vibrance", 0.06, -0.85, 0.85),
+    )
+    cur_dict = best_adj.model_dump()
+    for sweep in range(2):
+        scale_h = 1.0 if sweep == 0 else 0.45
+        for field_name, step_base, lo, hi in specs:
+            h_step = step_base * scale_h
+            val = float(cur_dict[field_name])
+            vp = clamp(val + h_step, lo, hi)
+            vm = clamp(val - h_step, lo, hi)
+            if vp - vm < 1e-4:
+                continue
+            lp = _loss(ColorAdjustments.model_validate({**cur_dict, field_name: vp}))
+            lm = _loss(ColorAdjustments.model_validate({**cur_dict, field_name: vm}))
+            denom = max(1e-5, lp - 2.0 * best_err + lm)
+            grad = (lp - lm) / (vp - vm)
+            step = (
+                -grad * ((0.5 * (vp - vm)) ** 2) / denom
+                if (lp + lm > 2.0 * best_err + 1e-6)
+                else (-float(np.sign(grad)) * h_step)
+            )
+            cand_v = clamp(val + float(np.clip(step, -h_step * 2.2, h_step * 2.2)), lo, hi)
+            cand_adj = ColorAdjustments.model_validate({**cur_dict, field_name: cand_v})
+            cand_err = _loss(cand_adj)
+            if cand_err + 1e-6 < best_err:
+                best_err = cand_err
+                best_adj = cand_adj
+                cur_dict[field_name] = cand_v
+            elif lp + 1e-6 < best_err:
+                best_err = lp
+                cur_dict[field_name] = vp
+                best_adj = ColorAdjustments.model_validate(cur_dict)
+            elif lm + 1e-6 < best_err:
+                best_err = lm
+                cur_dict[field_name] = vm
+                best_adj = ColorAdjustments.model_validate(cur_dict)
+
+    return best_adj, best_err
+
+
 def _infer_scene_color_from_pair(
     before_f: NDArray[np.float32],
     after_f: NDArray[np.float32],
     skin_mask: NDArray[np.float32],
+    *,
+    nn_params: dict[str, float] | None = None,
 ) -> tuple[dict[str, Any], list[PresetScope], dict[str, float]]:
-    """Infer global white-box scene color sliders from before/after pair (down-weighting skin retouch)."""
-    # Weight non-skin pixels higher so skin-only whitening doesn't distort global WB/exposure
+    """Infer global white-box scene color sliders via Siamese ONNX prior + differentiable darkroom fitting."""
+    from portrait_craft.retouch.adjustments import _adjust_color
+
     bg_weight = np.clip(1.0 - 0.75 * skin_mask, 0.25, 1.0).astype(np.float32)
     w_sum = float(np.sum(bg_weight))
 
@@ -222,43 +308,90 @@ def _infer_scene_color_from_pair(
     da = float(np.sum((a1 - a0) * bg_weight) / w_sum)
     db = float(np.sum((b1 - b0) * bg_weight) / w_sum)
 
-    # Exposure & contrast from weighted L* quantiles
     q_levels = [5, 25, 50, 75, 95]
     p0 = np.percentile(l0, q_levels)
     p1 = np.percentile(l1, q_levels)
 
-    # Exposure approximation: ~18 L* units per +1.0 EV in midtones
-    exposure = round4(clamp(dl / 18.0, -2.0, 2.0))
+    stat_exp = clamp(dl / 18.0, -2.0, 2.0)
     span0 = max(6.0, float(p0[3] - p0[1]))
     span1 = max(6.0, float(p1[3] - p1[1]))
-    contrast = round4(clamp(math.log2(span1 / span0) * 0.75, -0.75, 0.75))
+    stat_con = clamp(math.log2(span1 / span0) * 0.75, -0.75, 0.75)
+    stat_sh = clamp((float(p1[1] - p0[1]) - dl) / 28.0, -0.75, 0.75)
+    stat_hi = clamp((float(p1[3] - p0[3]) - dl) / 28.0, -0.75, 0.75)
+    stat_tmp = clamp(db / 20.0, -0.8, 0.8)
+    stat_tnt = clamp((da - 2.5 * stat_tmp) / 10.0, -0.8, 0.8)
 
-    # Shadow / highlight recovery beyond global exposure shift
-    shadow_shift = (float(p1[1] - p0[1]) - dl) / 28.0
-    high_shift = (float(p1[3] - p0[3]) - dl) / 28.0
-    shadows = round4(clamp(shadow_shift, -0.75, 0.75))
-    highlights = round4(clamp(high_shift, -0.75, 0.75))
-
-    # Invert adjustments.py Lab WB equations: db ≈ 20*temp, da ≈ 10*tint + 2.5*temp
-    temperature = round4(clamp(db / 20.0, -0.8, 0.8))
-    tint = round4(clamp((da - 2.5 * temperature) / 10.0, -0.8, 0.8))
-
-    # Saturation & 8-band HSL from HLS space
-    hls0 = cv2.cvtColor(before_f, cv2.COLOR_RGB2HLS)
-    hls1 = cv2.cvtColor(after_f, cv2.COLOR_RGB2HLS)
-    h0, _, s0 = hls0[:, :, 0], hls0[:, :, 1], hls0[:, :, 2]
-    h1, l_h1, s1 = hls1[:, :, 0], hls1[:, :, 1], hls1[:, :, 2]
-    l_h0 = hls0[:, :, 1]
-
-    sat_mask = (s0 > 0.08) & (bg_weight > 0.4)
+    hls_b = cv2.cvtColor(before_f, cv2.COLOR_RGB2HLS)
+    hls_a = cv2.cvtColor(after_f, cv2.COLOR_RGB2HLS)
+    sat_mask = (hls_b[:, :, 2] > 0.08) & (bg_weight > 0.4)
     if int(np.count_nonzero(sat_mask)) > 100:
-        mean_s0 = float(np.mean(s0[sat_mask]))
-        mean_s1 = float(np.mean(s1[sat_mask]))
-        saturation = round4(clamp((mean_s1 - mean_s0) / max(0.12, mean_s0) * 0.7, -0.85, 0.85))
+        ms0 = float(np.mean(hls_b[:, :, 2][sat_mask]))
+        ms1 = float(np.mean(hls_a[:, :, 2][sat_mask]))
+        stat_sat = clamp((ms1 - ms0) / max(0.12, ms0) * 0.7, -0.85, 0.85)
     else:
-        saturation = 0.0
+        stat_sat = 0.0
 
-    # 8-band HSL differential
+    stat_cand = ColorAdjustments(
+        exposure=stat_exp,
+        contrast=stat_con,
+        highlights=stat_hi,
+        shadows=stat_sh,
+        temperature=stat_tmp,
+        tint=stat_tnt,
+        saturation=stat_sat,
+    )
+    cands = [stat_cand]
+    if nn_params is not None:
+        nn_cand = ColorAdjustments(
+            exposure=clamp(nn_params["exposure"], -2.2, 2.2),
+            contrast=clamp(nn_params["contrast"], -0.90, 0.90),
+            highlights=clamp(nn_params["highlights"], -0.90, 0.90),
+            shadows=clamp(nn_params["shadows"], -0.90, 0.90),
+            whites=clamp(nn_params["whites"], -0.80, 0.80),
+            blacks=clamp(nn_params["blacks"], -0.80, 0.80),
+            temperature=clamp(nn_params["temperature"], -0.90, 0.90),
+            tint=clamp(nn_params["tint"], -0.85, 0.85),
+            vibrance=clamp(nn_params["vibrance"], -0.85, 0.85),
+            saturation=clamp(nn_params["saturation"], -0.85, 0.85),
+        )
+        blend_cand = ColorAdjustments(
+            exposure=0.65 * nn_cand.exposure + 0.35 * stat_cand.exposure,
+            contrast=0.65 * nn_cand.contrast + 0.35 * stat_cand.contrast,
+            highlights=0.65 * nn_cand.highlights + 0.35 * stat_cand.highlights,
+            shadows=0.65 * nn_cand.shadows + 0.35 * stat_cand.shadows,
+            whites=nn_cand.whites * 0.65,
+            blacks=nn_cand.blacks * 0.65,
+            temperature=0.65 * nn_cand.temperature + 0.35 * stat_cand.temperature,
+            tint=0.65 * nn_cand.tint + 0.35 * stat_cand.tint,
+            vibrance=nn_cand.vibrance * 0.65,
+            saturation=0.65 * nn_cand.saturation + 0.35 * stat_cand.saturation,
+        )
+        cands.extend([nn_cand, blend_cand])
+
+    fitted, fit_mae = _fit_coupled_darkroom_sliders(before_f, after_f, bg_weight, cands)
+    exposure = round4(fitted.exposure)
+    contrast = round4(fitted.contrast)
+    highlights = round4(fitted.highlights)
+    shadows = round4(fitted.shadows)
+    whites = round4(fitted.whites)
+    blacks = round4(fitted.blacks)
+    temperature = round4(fitted.temperature)
+    tint = round4(fitted.tint)
+    vibrance = round4(fitted.vibrance)
+    saturation = round4(fitted.saturation)
+
+    # Measure 8-band HSL residual AFTER factoring out fitted global exposure/WB/tone/saturation
+    global_pred = _adjust_color(
+        cv2.resize(before_f, (192, 192), interpolation=cv2.INTER_AREA),
+        fitted,
+    )
+    after_192 = cv2.resize(after_f, (192, 192), interpolation=cv2.INTER_AREA)
+    bg_192 = cv2.resize(bg_weight, (192, 192), interpolation=cv2.INTER_AREA)
+    hls0 = cv2.cvtColor(global_pred, cv2.COLOR_RGB2HLS)
+    hls1 = cv2.cvtColor(after_192, cv2.COLOR_RGB2HLS)
+    h0, l_h0, s0 = hls0[:, :, 0], hls0[:, :, 1], hls0[:, :, 2]
+    h1, l_h1, s1 = hls1[:, :, 0], hls1[:, :, 1], hls1[:, :, 2]
+
     hue_centers = {
         "red": (0.0, 26.0),
         "orange": (30.0, 26.0),
@@ -272,15 +405,15 @@ def _infer_scene_color_from_pair(
     hsl_dict: dict[str, dict[str, float]] = {}
     for hue_name, (center, width) in hue_centers.items():
         dist = np.abs((h0 - center + 180.0) % 360.0 - 180.0)
-        band_mask = (dist < width * 0.7) & (s0 > 0.16)
-        if int(np.count_nonzero(band_mask)) < 80:
+        band_mask = (dist < width * 0.7) & (s0 > 0.16) & (bg_192 > 0.45)
+        if int(np.count_nonzero(band_mask)) < 40:
             continue
         dh = float(np.mean(((h1[band_mask] - h0[band_mask] + 180.0) % 360.0) - 180.0))
-        ds = float(np.mean(s1[band_mask] - s0[band_mask])) - saturation * float(np.mean(s0[band_mask])) * 0.5
-        dl_h = float(np.mean(l_h1[band_mask] - l_h0[band_mask])) - dl / 100.0
-        h_val = round4(clamp(dh * 0.7, -35.0, 35.0))
-        s_val = round4(clamp((ds / 0.65) * 0.7, -0.7, 0.7))
-        l_val = round4(clamp((dl_h / 0.32) * 0.7, -0.6, 0.6))
+        ds = float(np.mean(s1[band_mask] - s0[band_mask]))
+        dl_h = float(np.mean(l_h1[band_mask] - l_h0[band_mask]))
+        h_val = round4(clamp(dh * 0.75, -35.0, 35.0))
+        s_val = round4(clamp((ds / 0.55) * 0.75, -0.7, 0.7))
+        l_val = round4(clamp((dl_h / 0.30) * 0.75, -0.6, 0.6))
         if abs(h_val) > 2.0 or abs(s_val) > 0.05 or abs(l_val) > 0.05:
             hsl_dict[hue_name] = HueBand(
                 hue=h_val if abs(h_val) > 2.0 else 0.0,
@@ -289,13 +422,16 @@ def _infer_scene_color_from_pair(
             ).model_dump(mode="json")
 
     color_adj = ColorAdjustments(
-        exposure=exposure if abs(exposure) > 0.03 else 0.0,
-        contrast=contrast if abs(contrast) > 0.03 else 0.0,
-        highlights=highlights if abs(highlights) > 0.04 else 0.0,
-        shadows=shadows if abs(shadows) > 0.04 else 0.0,
-        temperature=temperature if abs(temperature) > 0.03 else 0.0,
-        tint=tint if abs(tint) > 0.03 else 0.0,
-        saturation=saturation if abs(saturation) > 0.03 else 0.0,
+        exposure=exposure if abs(exposure) > 0.025 else 0.0,
+        contrast=contrast if abs(contrast) > 0.025 else 0.0,
+        highlights=highlights if abs(highlights) > 0.035 else 0.0,
+        shadows=shadows if abs(shadows) > 0.035 else 0.0,
+        whites=whites if abs(whites) > 0.035 else 0.0,
+        blacks=blacks if abs(blacks) > 0.035 else 0.0,
+        temperature=temperature if abs(temperature) > 0.025 else 0.0,
+        tint=tint if abs(tint) > 0.025 else 0.0,
+        vibrance=vibrance if abs(vibrance) > 0.035 else 0.0,
+        saturation=saturation if abs(saturation) > 0.025 else 0.0,
     )
     color_dict = color_adj.model_dump(mode="json")
     if hsl_dict:
@@ -313,6 +449,8 @@ def _infer_scene_color_from_pair(
         "inferred_contrast": color_adj.contrast,
         "inferred_temperature": color_adj.temperature,
         "inferred_saturation": color_adj.saturation,
+        "fit_rgb_mae": round4(fit_mae),
+        "neural_prior_used": nn_params is not None,
         "hsl_bands_detected": len(hsl_dict),
     }
     return {"color": color_dict}, scopes, scene_metrics
@@ -362,6 +500,10 @@ def infer_presets_from_image_pair(
         if mode in {"both", "portrait"}:
             warnings.append("未检测到完整 478 点正脸关键点，已自动切用肤色区域掩码估算肤质与美白（五官美型已跳过）。")
 
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_params = get_builtin_micro_suite().predict_pair_parameters(before_f, after_f, skin_mask)
+
     metrics: dict[str, Any] = {}
     portrait_req: PresetV2CreateRequest | None = None
     scene_req: PresetV2CreateRequest | None = None
@@ -369,7 +511,7 @@ def infer_presets_from_image_pair(
     # --- 1) Scene/Color channel ---
     if mode in {"both", "scene"}:
         scene_adj, scene_scopes, scene_metrics = _infer_scene_color_from_pair(
-            before_f, after_f, skin_mask
+            before_f, after_f, skin_mask, nn_params=nn_params
         )
         metrics["scene"] = scene_metrics
         scene_req = PresetV2CreateRequest(
@@ -443,6 +585,15 @@ def infer_presets_from_image_pair(
         skin_tone_unify = round4(clamp(var_converge * 1.6, 0.0, 0.9))
         blemish_removal = round4(clamp(mid_attenuation * 1.25, 0.0, 0.85))
         warmth_shift = round4(clamp(((skin_b1 - skin_b0) - bg_db * 0.7) / 12.0, -0.5, 0.5))
+
+        if nn_params is not None and float(np.max(np.abs(after_f - before_f))) > 0.004:
+            # Fuse Siamese neural prior with full-resolution pore/ITA physical deltas
+            skin_smoothing = round4(clamp(0.62 * skin_smoothing + 0.38 * clamp(nn_params["skin_smoothing"], 0.0, 0.85), 0.0, 0.85))
+            neutral_gray = round4(clamp(0.62 * neutral_gray + 0.38 * clamp(nn_params["neutral_gray"], 0.0, 0.85), 0.0, 0.85))
+            skin_whitening = round4(clamp(0.65 * skin_whitening + 0.35 * clamp(nn_params["skin_whitening"], 0.0, 0.90), 0.0, 0.90))
+            skin_tone_unify = round4(clamp(0.62 * skin_tone_unify + 0.38 * clamp(nn_params["skin_tone_unify"], 0.0, 0.90), 0.0, 0.90))
+            blemish_removal = round4(clamp(0.62 * blemish_removal + 0.38 * clamp(nn_params["blemish_removal"], 0.0, 0.85), 0.0, 0.85))
+            warmth_shift = round4(clamp(0.65 * warmth_shift + 0.35 * clamp(nn_params["warmth_shift"], -0.50, 0.50), -0.50, 0.50))
 
         strengths: dict[str, float | bool | str] = {
             "skin_smoothing": skin_smoothing,

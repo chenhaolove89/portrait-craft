@@ -2087,6 +2087,18 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @api.post("/edit/auto-upright")
+    @api.post("/api/edit/auto-upright")
+    async def edit_auto_upright(payload: AutoPilotRequest) -> Any:
+        try:
+            return await deps.pipeline.analyze_auto_upright(payload.input_path, payload.cleanup_id)
+        except PathSecurityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @api.post("/edit/sample-white-balance")
     @api.post("/api/edit/sample-white-balance")
     async def sample_white_balance(request: SampleWhiteBalanceRequest) -> dict[str, Any]:

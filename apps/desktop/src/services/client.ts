@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   AgentEvent,
   AutoPilotResponse,
+  AutoUprightResponse,
   BatchJobStatus,
   ColorMatchSettings,
   CommunityCatalogResponse,
@@ -577,6 +578,18 @@ export function analyzeAutoPilot(
   cleanupId?: string | null,
 ): Promise<AutoPilotResponse> {
   return requestJson<AutoPilotResponse>("/api/edit/autopilot", {
+    method: "POST",
+    signal,
+    body: JSON.stringify({ input_path: inputPath, cleanup_id: cleanupId ?? undefined }),
+  });
+}
+
+export function analyzeAutoUpright(
+  inputPath: string,
+  signal?: AbortSignal,
+  cleanupId?: string | null,
+): Promise<AutoUprightResponse> {
+  return requestJson<AutoUprightResponse>("/api/edit/auto-upright", {
     method: "POST",
     signal,
     body: JSON.stringify({ input_path: inputPath, cleanup_id: cleanupId ?? undefined }),

@@ -1,4 +1,6 @@
-import { Crop } from "lucide-react";
+import { useState } from "react";
+import { Crop, Sparkles } from "lucide-react";
+import { analyzeAutoUpright } from "../../services/client";
 import { normalizeFraming } from "../../services/framing";
 import type { DodgeBurnEditorState } from "../DodgeBurnCanvas";
 import type { FrequencySeparationEditorState } from "../FrequencySeparationCanvas";
@@ -105,6 +107,7 @@ export function BrushFramingPanel({
   outputDir,
   onNotice,
 }: BrushFramingPanelProps) {
+  const [uprightBusy, setUprightBusy] = useState(false);
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
   const showLocal = section === "all" || section === "local";
@@ -233,6 +236,35 @@ export function BrushFramingPanel({
                 onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, "垂直镜像翻转")}
               />
             </label>
+            <button
+              type="button"
+              className="btn btn-glass btn-xs"
+              disabled={!inputPath || !previewReady || uprightBusy}
+              onClick={async () => {
+                if (!inputPath || uprightBusy) return;
+                setUprightBusy(true);
+                try {
+                  const res = await analyzeAutoUpright(inputPath);
+                  updateFraming(
+                    {
+                      straighten_angle: Math.round(res.straighten_angle * 10) / 10,
+                      perspective_vertical: Math.round(res.perspective_vertical),
+                    },
+                    "AI 自动水平与透视扶正",
+                  );
+                  onNotice?.(
+                    `AI 自动扶正：水平 ${res.straighten_angle >= 0 ? "+" : ""}${res.straighten_angle.toFixed(1)}°，垂直透视 ${res.perspective_vertical >= 0 ? "+" : ""}${Math.round(res.perspective_vertical)}`,
+                  );
+                } catch (err) {
+                  onNotice?.(`AI 自动扶正失败：${err instanceof Error ? err.message : String(err)}`);
+                } finally {
+                  setUprightBusy(false);
+                }
+              }}
+            >
+              <Sparkles size={12} />
+              {uprightBusy ? "分析中…" : "AI 自动扶正"}
+            </button>
             <button
               type="button"
               className="btn btn-glass btn-xs"

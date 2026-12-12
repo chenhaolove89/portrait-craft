@@ -64,6 +64,7 @@ def _reduce_skin_redness(
     strength: float,
     child_safe: bool,
     makeup_protect_map: NDArray[np.float32] | None,
+    nn_acne_prob: NDArray[np.float32] | None = None,
 ) -> tuple[Mask, int]:
     """Reduce compact, red-dominant discoloration without replacing its texture."""
     weights = smoothstep(skin_mask.astype(np.float32) / 255.0, 0.36, 0.82)
@@ -93,6 +94,16 @@ def _reduce_skin_redness(
         & (red > 1.15 * np.maximum(yellow, 0.0) + 1.5)
         & (candidates == 0)
     )
+    if nn_acne_prob is not None and nn_acne_prob.shape == image.shape[:2]:
+        nn_red_core = (
+            (weights > 0.3)
+            & (context_weight > 0.32)
+            & (nn_acne_prob >= (0.52 if child_safe else 0.38))
+            & (red >= threshold * 0.65)
+            & (red > 0.95 * np.maximum(yellow, 0.0) + 0.8)
+            & (candidates == 0)
+        )
+        core = core | nn_red_core
     count, labels, stats, _ = cv2.connectedComponentsWithStats(core.astype(np.uint8), connectivity=8)
     selected = np.zeros_like(candidates)
     min_area = max(3, round((face_height * 0.0025) ** 2))
@@ -173,7 +184,9 @@ def remove_blemishes(
         & (color_distance > threshold * 0.8)
         & ((dark_delta > threshold) | ((red_delta > threshold * 0.7) & (dark_delta > 1.5)))
     )
-    neural_skin = get_builtin_micro_suite().predict_skin_unet(image, skin_mask)
+    micro = get_builtin_micro_suite()
+    neural_skin = micro.predict_skin_unet(image, skin_mask)
+    lesion_seg = micro.predict_skin_lesion_seg(image, skin_mask)
     if neural_skin is not None:
         blemish_prob, _ = neural_skin
         nn_thresh = 0.62 if child_safe else 0.48
@@ -184,6 +197,16 @@ def remove_blemishes(
             & ((dark_delta > 1.2) | (red_delta > threshold * 0.42))
         )
         candidates = candidates | nn_cands
+    if lesion_seg is not None:
+        seg_thresh = 0.56 if child_safe else 0.42
+        seg_acne_or_mole = (
+            core
+            & ((lesion_seg.acne_redness >= seg_thresh) | (lesion_seg.mole_nevus >= 0.48))
+            & (lesion_seg.decal_sequin < 0.42)
+            & (color_distance > threshold * 0.48)
+            & ((dark_delta > 1.0) | (red_delta > threshold * 0.38))
+        )
+        candidates = (candidates | seg_acne_or_mole) & (~(lesion_seg.decal_sequin >= 0.52))
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         candidates.astype(np.uint8),
@@ -217,6 +240,11 @@ def remove_blemishes(
         contrast = local_light - darkest
         mean_red = float(np.mean(red_delta[by : by + bh, bx : bx + bw][sub_comp]))
 
+        nn_mole_p = (
+            float(np.mean(lesion_seg.mole_nevus[by : by + bh, bx : bx + bw][sub_comp]))
+            if lesion_seg is not None
+            else 0.0
+        )
         is_true_mole = (
             darkest < mole_floor
             or contrast > contrast_limit
@@ -226,6 +254,7 @@ def remove_blemishes(
                 and mean_red < 4.5
                 and _component_circularity(sub_comp, area) >= 0.45
             )
+            or (nn_mole_p >= 0.55 and contrast > max(26.0, contrast_limit * 0.48) and mean_red < 4.2)
         )
         if is_true_mole:
             protected_mole_mask[by : by + bh, bx : bx + bw][sub_comp] = 255
@@ -311,6 +340,7 @@ def remove_blemishes(
             work, skin_mask, candidate_mask, protected_mole_mask,
             face_height=face_height, strength=s_acne, child_safe=child_safe,
             makeup_protect_map=makeup_protect_map,
+            nn_acne_prob=lesion_seg.acne_redness if lesion_seg is not None else None,
         )
         total_count += redness_count
 
@@ -333,6 +363,17 @@ def remove_blemishes(
             & (f_dark <= contrast_limit * 0.92)
             & ((f_yellow >= 1.5) | ((f_dark >= 6.0) & (f_red < 11.0)))
         )
+        if lesion_seg is not None:
+            nn_freckle = (
+                core
+                & (excl == 0)
+                & (lesion_seg.freckle_pigment >= 0.42)
+                & (lesion_seg.decal_sequin < 0.40)
+                & (lesion_seg.mole_nevus < 0.45)
+                & (f_dark >= 2.5)
+                & (f_dark <= contrast_limit * 0.92)
+            )
+            freckle_raw = freckle_raw | nn_freckle
         f_cnt, f_lbl, f_stats, _ = cv2.connectedComponentsWithStats(freckle_raw.astype(np.uint8), connectivity=8)
         max_freckle_area = max(8, int(max_area * 0.90))
         freckle_mask = np.zeros(image.shape[:2], dtype=np.uint8)

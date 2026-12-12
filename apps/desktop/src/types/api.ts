@@ -1810,6 +1810,14 @@ export interface IdPhotoAutoFrameResult {
   notes: string;
 }
 
+export interface AutoUprightResponse {
+  straighten_angle: number;
+  perspective_vertical: number;
+  perspective_horizontal: number;
+  confidence: number;
+  ai_models_used: string[];
+}
+
 export interface PrintSheetLayout {
   sheet_id: string;
   sheet_name: string;

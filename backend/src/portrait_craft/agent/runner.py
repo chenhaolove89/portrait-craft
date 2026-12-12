@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -12,6 +13,7 @@ from urllib.parse import urlparse
 import httpx
 
 from portrait_craft.agent.tools import PortraitTools
+from portrait_craft.ai_runtime.llamacpp_runner import LlamaCppServerManager
 from portrait_craft.core.models import AgentEditContext, AgentEvent
 
 SYSTEM_PROMPT = (
@@ -66,6 +68,7 @@ class AgentRunner:
         ) or self._resolve_default_model()
         self.max_steps = max_steps
         self._injected_client = client
+        self._managed_llama = LlamaCppServerManager(model_manager) if model_manager is not None else None
 
     def _resolve_default_model(self) -> str:
         if self.model_manager is not None:
@@ -105,6 +108,14 @@ class AgentRunner:
                 session_id=session_id,
             )
             return
+
+        if not self.has_remote_llm and self._managed_llama is not None:
+            started = await asyncio.to_thread(self._managed_llama.ensure_started)
+            if started is not None:
+                managed_url, managed_model = started
+                self.base_url = managed_url
+                if not os.environ.get("PORTRAIT_CRAFT_AGENT_MODEL", ""):
+                    self.model = managed_model
 
         if self.has_remote_llm:
             async for event in self._run_openai_compatible(

@@ -201,6 +201,10 @@ def remove_flyaways(
         else 185.0
     )
     parsed_hair = getattr(face_parsing, "hair", None) if face_parsing is not None else None
+    if not (isinstance(parsed_hair, np.ndarray) and parsed_hair.shape == (height, width)):
+        from portrait_craft.retouch.foundation_vision import get_foundation_hair_segmenter
+
+        parsed_hair = get_foundation_hair_segmenter().predict_hair_matte(image)
     has_nn_hair = isinstance(parsed_hair, np.ndarray) and parsed_hair.shape == (height, width)
     nn_strand_boost = (parsed_hair >= 0.16) if has_nn_hair else np.zeros((height, width), dtype=np.bool_)
 
@@ -517,12 +521,26 @@ def remove_outer_flyaways(
         min_contrast = 11.0 if child_safe else 8.0
         min_dark = 6.5 if child_safe else 4.5
         # Guard against bright glossy accessories or bright specular background edges.
-        candidates = np.where(
+        # Fuse neural BiRefNet / SubjectMasker sub-pixel alpha filaments (`0.04 <= matte_crop <= 0.58`)
+        # so fine wispy stray hairs are captured even against low-contrast textured backdrops.
+        alpha_filament = (
             band
             & not_dense_clump
-            & (line_resp >= min_line)
-            & (contrast_jump >= min_contrast)
-            & (dark_jump >= min_dark),
+            & (matte_crop >= 0.045)
+            & (matte_crop <= (0.52 if child_safe else 0.60))
+            & (line_resp >= max(4, min_line - 4))
+            & (contrast_jump >= max(5.0, min_contrast * 0.65))
+            & (dark_jump >= max(2.8, min_dark * 0.65))
+        )
+        candidates = np.where(
+            (
+                band
+                & not_dense_clump
+                & (line_resp >= min_line)
+                & (contrast_jump >= min_contrast)
+                & (dark_jump >= min_dark)
+            )
+            | alpha_filament,
             255,
             0,
         ).astype(np.uint8)

@@ -91,6 +91,16 @@ Built and exported reproducibly by `scripts/train_tier2_nafnet_real_portraits.py
 - `pc_nafnet_dewrinkle_v1.onnx` (567,733 bytes, SHA-256 `28dd47e29671eda4fc7cbc04b9d390b75e576757d477c7eebb26ad84bdda666b`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License) trained on real 16-bit MIT-Adobe FiveK DSLR RAW garment crops (`(RGB, Cloth_Mask, Print_Guard) -> wrinkle_residual`).
 - `siglip2_iqa_head.npz` — Linear Ridge aesthetic/culling projection calibrated on real Google `SigLIP 2` (`Apache-2.0`) portrait embeddings.
 
+## Tier-3 Bundled Real-RAW-Portrait & Bilingual Intent Neural Micro-Models (Apache-2.0 / MIT)
+
+Built and exported reproducibly by `scripts/train_tier3_neural_operators.py`:
+
+- `pc_skin_lesion_seg_v1.onnx` (567,518 bytes, SHA-256 `de2b1e3a89a736afdb29b6605e4bfbd9ca6fe29a3f1d862efc2fbfaa7b792611`) — Megvii `NAFNet` (`MIT`) 5-class semantic skin lesion & decal segmenter (`acne_redness`, `freckle_pigment`, `mole_nevus`, `decal_sequin`, `oil_shine`) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`, `MIT`).
+- `pc_pair_param_regressor_v1.onnx` (1,400,033 bytes, SHA-256 `0baf10dc528948d9a72614094cdee42fb636596ad32a81ff628c4ae1e308c959`) — Siamese `NAFNet` (`MIT`) Before/After white-box darkroom & portrait parameter regressor trained on real 16-bit MIT-Adobe FiveK DSLR RAW renders.
+- `pc_neural_dehaze_v1.onnx` (575,745 bytes, SHA-256 `3ca02c3dd918ddcec766f172a3188e093eaaf2923183fe807612e9989e00c89b`) — Megvii `NAFNet` (`MIT`) depth-coupled white-garment-safe atmospheric transmission & airlight predictor trained on real 16-bit MIT-Adobe FiveK DSLR scenes.
+- `pc_horizon_upright_v1.onnx` (1,486,796 bytes, SHA-256 `3344e643232e3fe186520649c6b1d0a4da0cfa9f0786cb95ca1a1f88084461e6`) — `NAFNet` (`MIT`) camera gravity horizon roll & vertical perspective keystone estimator trained on real MIT-Adobe FiveK DSLR scenes.
+- `pc_intent_router_v1.onnx` (875,733 bytes, SHA-256 `c6e6bae20062c444c4bfffe7571c42470e2a2eb48f8ea1a91a5bb6f04040444b`) — Portrait Craft self-owned bilingual CN/EN FNV-1a character-ngram semantic edit intent neural router (`Apache-2.0`).
+
 ---
 
 # Optional Downloadable Commercial-Safe AI Models (`models_manifest.json` v2)

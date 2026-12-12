@@ -1316,6 +1316,29 @@ class RetouchPipeline:
 
         return await asyncio.to_thread(_run_autopilot)
 
+    async def analyze_auto_upright(self, path: str, cleanup_id: str | None = None) -> Any:
+        """Estimate neural camera horizon roll (`straighten_angle`) and vertical keystone (`perspective_vertical`)."""
+        from portrait_craft.core.framing import AutoUprightResult, estimate_auto_upright
+
+        source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
+        if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
+            raise ValueError(f"Unsupported image format: {source.suffix}")
+        entry = await self._get_or_build_preview_entry(source, cleanup_id)
+        view_arr = np.asarray(entry.view, dtype=np.uint8)
+
+        def _run_upright() -> AutoUprightResult:
+            matte = entry.subject_matte
+            if matte is None:
+                matte = _invoke_subject_matte(
+                    self.local_compute.subject_masker,
+                    view_arr,
+                    source_sha256=entry.source_sha256,
+                )
+                entry.subject_matte = matte
+            return estimate_auto_upright(entry.before.rgb, subject_matte=matte)
+
+        return await asyncio.to_thread(_run_upright)
+
     async def sample_white_balance(
         self,
         path: str,

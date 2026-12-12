@@ -63,5 +63,47 @@
       "samples": 60,
       "wrinkle_mae": 0.00216
     }
+  },
+  "pc_skin_lesion_seg_v1": {
+    "filename": "pc_skin_lesion_seg_v1.onnx",
+    "size_bytes": 567518,
+    "sha256": "de2b1e3a89a736afdb29b6605e4bfbd9ca6fe29a3f1d862efc2fbfaa7b792611",
+    "reused_existing": true,
+    "license": "MIT",
+    "source": "Megvii NAFNet 5-class semantic skin lesion & decal segmenter trained on MIT-Adobe FiveK RAW portraits"
+  },
+  "pc_pair_param_regressor_v1": {
+    "filename": "pc_pair_param_regressor_v1.onnx",
+    "size_bytes": 1400033,
+    "sha256": "0baf10dc528948d9a72614094cdee42fb636596ad32a81ff628c4ae1e308c959",
+    "reused_existing": true,
+    "license": "MIT",
+    "source": "Siamese NAFNet Before/After white-box darkroom & portrait parameter regressor trained on FiveK RAW renders"
+  },
+  "pc_neural_dehaze_v1": {
+    "filename": "pc_neural_dehaze_v1.onnx",
+    "size_bytes": 575745,
+    "sha256": "3ca02c3dd918ddcec766f172a3188e093eaaf2923183fe807612e9989e00c89b",
+    "reused_existing": true,
+    "license": "MIT",
+    "source": "Megvii NAFNet depth-coupled white-garment-safe atmospheric transmission & airlight predictor on FiveK RAW"
+  },
+  "pc_horizon_upright_v1": {
+    "filename": "pc_horizon_upright_v1.onnx",
+    "size_bytes": 1486796,
+    "sha256": "3344e643232e3fe186520649c6b1d0a4da0cfa9f0786cb95ca1a1f88084461e6",
+    "samples": 476,
+    "roll_mae_deg": 0.595,
+    "license": "MIT",
+    "source": "NAFNet camera gravity roll & vertical perspective keystone estimator trained on FiveK DSLR scenes"
+  },
+  "pc_intent_router_v1": {
+    "filename": "pc_intent_router_v1.onnx",
+    "size_bytes": 875733,
+    "sha256": "c6e6bae20062c444c4bfffe7571c42470e2a2eb48f8ea1a91a5bb6f04040444b",
+    "samples": 10781,
+    "label_acc": 1.0,
+    "license": "Apache-2.0",
+    "source": "Bilingual CN/EN FNV-1a character-ngram semantic edit intent neural router (24 recipe intents)"
   }
 }

@@ -442,6 +442,19 @@ def apply_underarm_cleanup(
     lab_out[:, :, 2] = yellow + (ref_b - yellow) * chroma_blend
 
     converted = lab_to_rgb(lab_out)
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(crop, weight)
+    if nn_sculpt is not None:
+        _, nn_fold_res = nn_sculpt
+        nn_lift = np.maximum(0.0, nn_fold_res) * 255.0
+        converted = np.rint(
+            np.clip(
+                converted.astype(np.float32) + nn_lift * np.clip(shadow_gate * eff_strength, 0.0, 0.65)[..., None] * 0.45,
+                0.0,
+                255.0,
+            )
+        ).astype(np.uint8)
     output = image.copy()
     active = weight > 0.01
     output[y0:y1, x0:x1][active] = converted[active]

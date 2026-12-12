@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,72 @@ _HAND_BONE_CHAINS: tuple[tuple[int, ...], ...] = (
 )
 _PALM_LOOP: tuple[int, ...] = (0, 1, 5, 9, 13, 17)
 _FINGERTIP_NAIL_INDICES: tuple[int, ...] = (4, 8, 12, 16, 20)
+_DISTAL_PHALANX_PAIRS: tuple[tuple[int, int], ...] = ((3, 4), (7, 8), (11, 12), (15, 16), (19, 20))
+
+INTENT_ROUTER_LABELS: tuple[str, ...] = (
+    "exposure_up",
+    "exposure_down",
+    "wb_warmer",
+    "wb_cooler",
+    "skin_smooth",
+    "neutral_gray",
+    "skin_whiten",
+    "skin_unify",
+    "blemish_clean",
+    "eyeglass_deglare",
+    "shine_control",
+    "eye_bag_fatigue",
+    "fine_wrinkle",
+    "nasolabial_fold",
+    "teeth_whiten",
+    "outer_flyaway",
+    "clothing_dewrinkle",
+    "bg_blur",
+    "denoise",
+    "deblur_face_restore",
+    "relight_fill",
+    "dehaze_clarity",
+    "hand_neck_refine",
+    "autopilot_all",
+)
+
+
+def encode_fnv1a_char_ngrams(text: str, dim: int = 1024) -> NDArray[np.float32]:
+    """Bit-exact OS-independent FNV-1a 32-bit signed char 1/2/3/4-gram hashing into L2-unit vector."""
+    norm = " ".join(text.strip().casefold().split())
+    vec = np.zeros(dim, dtype=np.float32)
+    if not norm:
+        return vec
+    padded = f"^{norm}$"
+    grams: list[str] = [ch for ch in norm if "\u4e00" <= ch <= "\u9fff"]
+    for n_len in (2, 3, 4):
+        if len(padded) >= n_len:
+            for i in range(len(padded) - n_len + 1):
+                grams.append(padded[i : i + n_len])
+
+    for g in grams:
+        h = 2166136261
+        for b in g.encode("utf-8"):
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+        idx = h % dim
+        sign = 1.0 if ((h >> 17) & 1) == 0 else -1.0
+        vec[idx] += sign
+
+    norm_val = float(np.linalg.norm(vec))
+    if norm_val > 1e-6:
+        vec /= norm_val
+    return vec
+
+
+@dataclass(slots=True)
+class SkinLesionSegMaps:
+    """5-class semantic skin lesion & decal probability maps `[0, 1]` from `pc_skin_lesion_seg_v1.onnx`."""
+
+    acne_redness: FloatMap
+    freckle_pigment: FloatMap
+    mole_nevus: FloatMap
+    decal_sequin: FloatMap
+    oil_shine: FloatMap
 
 
 @dataclass(slots=True)
@@ -201,27 +268,39 @@ class MediaPipeHandAnalyzer:
                     cv2.line(skin_u8, c0, c1, 255, rad * 2, lineType=cv2.LINE_AA)
                     cv2.circle(skin_u8, c1, rad, 255, -1, lineType=cv2.LINE_AA)
 
-            # Protect fingernails (tips 4, 8, 12, 16, 20) & wedding-ring zone (midpoint of 13->14 & 9->10)
-            nail_r = max(2, int(round(palm_span * 0.085)))
-            for tip_idx in _FINGERTIP_NAIL_INDICES:
-                tp = pts_xy[tip_idx]
-                cv2.circle(
+            # Protect fingernails along oriented distal phalanges (DIP -> TIP, including extended gel manicure tips)
+            # plus wedding/engagement rings on ring (13->14) & middle (9->10) fingers and wrist watch/bracelet (0).
+            nail_rx = max(2, int(round(palm_span * 0.115)))
+            nail_ry = max(2, int(round(palm_span * 0.082)))
+            for dip_idx, tip_idx in _DISTAL_PHALANX_PAIRS:
+                dip_p = pts_xy[dip_idx]
+                tip_p = pts_xy[tip_idx]
+                vec = tip_p - dip_p
+                v_len = float(np.linalg.norm(vec))
+                ang_deg = float(np.degrees(np.arctan2(vec[1], vec[0]))) if v_len > 1.0 else 0.0
+                # Shift nail oval slightly past fingertip landmark to cover extended manicure tips of any color
+                nail_center = tip_p + (vec / max(v_len, 1.0)) * (palm_span * 0.028)
+                cv2.ellipse(
                     guard_u8,
-                    (int(round(float(tp[0]))), int(round(float(tp[1])))),
-                    nail_r,
-                    220,
+                    (int(round(float(nail_center[0]))), int(round(float(nail_center[1])))),
+                    (nail_rx, nail_ry),
+                    ang_deg,
+                    0,
+                    360,
+                    245,
                     -1,
                     lineType=cv2.LINE_AA,
                 )
-            ring_pt = 0.52 * pts_xy[13] + 0.48 * pts_xy[14]
-            cv2.circle(
-                guard_u8,
-                (int(round(float(ring_pt[0]))), int(round(float(ring_pt[1])))),
-                max(2, int(round(palm_span * 0.11))),
-                200,
-                -1,
-                lineType=cv2.LINE_AA,
-            )
+            for mcp_i, pip_i, val_u8 in ((13, 14, 225), (9, 10, 175)):
+                ring_pt = 0.52 * pts_xy[mcp_i] + 0.48 * pts_xy[pip_i]
+                cv2.circle(
+                    guard_u8,
+                    (int(round(float(ring_pt[0]))), int(round(float(ring_pt[1])))),
+                    max(2, int(round(palm_span * 0.115))),
+                    val_u8,
+                    -1,
+                    lineType=cv2.LINE_AA,
+                )
 
         skin_soft = cv2.GaussianBlur(skin_u8.astype(np.float32) / 255.0, (0, 0), max(1.2, min(h, w) * 0.0025))
         guard_soft = cv2.GaussianBlur(guard_u8.astype(np.float32) / 255.0, (0, 0), max(1.0, min(h, w) * 0.002))
@@ -853,6 +932,228 @@ class BuiltinMicroModelSuite:
             res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
         return np.clip(res, -0.20, 0.20).astype(np.float32)
 
+    def predict_skin_lesion_seg(
+        self,
+        crop_rgb: RGBImage,
+        skin_mask_u8: NDArray[np.uint8],
+        *,
+        max_infer_edge: int = 384,
+    ) -> SkinLesionSegMaps | None:
+        """Run MIT Megvii NAFNet `pc_skin_lesion_seg_v1.onnx` -> 5-class semantic skin lesion & decal maps."""
+        if crop_rgb.size == 0 or crop_rgb.ndim != 3:
+            return None
+        sess = self._get_session("pc_skin_lesion_seg_v1.onnx")
+        if sess is None:
+            return None
+
+        h, w = crop_rgb.shape[:2]
+        rgb_01 = crop_rgb.astype(np.float32) / 255.0
+        msk_01 = np.clip(skin_mask_u8.astype(np.float32) / 255.0, 0.0, 1.0)
+        scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
+        if scale < 1.0:
+            iw, ih = max(16, round(w * scale)), max(16, round(h * scale))
+            rgb_s = cv2.resize(rgb_01, (iw, ih), interpolation=cv2.INTER_AREA)
+            msk_s = cv2.resize(msk_01, (iw, ih), interpolation=cv2.INTER_AREA)
+        else:
+            rgb_s = rgb_01
+            msk_s = msk_01
+
+        in_4 = np.concatenate([rgb_s - 0.5, msk_s[..., None]], axis=2).transpose(2, 0, 1)[None, ...]
+        padded, ih_o, iw_o = _pad_multiple(np.ascontiguousarray(in_4, dtype=np.float32), 8)
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_skin_lesion_seg_v1.onnx", sess, {in_name: padded})
+        except Exception:
+            return None
+        probs = np.clip(np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o], 0.0, 1.0)
+        channels: list[FloatMap] = []
+        for c_i in range(5):
+            ch = probs[c_i]
+            if (ih_o, iw_o) != (h, w):
+                ch = cv2.resize(ch, (w, h), interpolation=cv2.INTER_LINEAR)
+            channels.append((ch * msk_01).astype(np.float32))
+        return SkinLesionSegMaps(
+            acne_redness=channels[0],
+            freckle_pigment=channels[1],
+            mole_nevus=channels[2],
+            decal_sequin=channels[3],
+            oil_shine=channels[4],
+        )
+
+    def predict_pair_parameters(
+        self,
+        before_01: NDArray[np.float32],
+        after_01: NDArray[np.float32],
+        skin_mask_01: FloatMap,
+    ) -> dict[str, float] | None:
+        """Run Siamese `pc_pair_param_regressor_v1.onnx` -> 16 coupled white-box darkroom & portrait parameters."""
+        if before_01.ndim != 3 or after_01.ndim != 3 or before_01.size == 0 or after_01.size == 0:
+            return None
+        sess = self._get_session("pc_pair_param_regressor_v1.onnx")
+        if sess is None:
+            return None
+
+        b64 = cv2.resize(np.clip(before_01, 0.0, 1.0).astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
+        a64 = cv2.resize(np.clip(after_01, 0.0, 1.0).astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
+        s64 = cv2.resize(np.clip(skin_mask_01, 0.0, 1.0).astype(np.float32), (64, 64), interpolation=cv2.INTER_AREA)
+        d64 = a64 - b64
+        in_10 = np.concatenate(
+            [b64.transpose(2, 0, 1), a64.transpose(2, 0, 1), d64.transpose(2, 0, 1), s64[None, ...]],
+            axis=0,
+        )[None, ...]
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session(
+                "pc_pair_param_regressor_v1.onnx",
+                sess,
+                {in_name: np.ascontiguousarray(in_10, dtype=np.float32)},
+            )
+        except Exception:
+            return None
+        v = np.asarray(outs[0], dtype=np.float32).reshape(16)
+        keys = (
+            "exposure",
+            "contrast",
+            "highlights",
+            "shadows",
+            "whites",
+            "blacks",
+            "temperature",
+            "tint",
+            "vibrance",
+            "saturation",
+            "skin_smoothing",
+            "neutral_gray",
+            "skin_whitening",
+            "skin_tone_unify",
+            "blemish_removal",
+            "warmth_shift",
+        )
+        return {k: float(v[i]) for i, k in enumerate(keys)}
+
+    def predict_neural_dehaze(
+        self,
+        rgb_01: NDArray[np.float32],
+        depth_01: FloatMap | None = None,
+        *,
+        max_infer_edge: int = 256,
+    ) -> tuple[FloatMap, NDArray[np.float32]] | None:
+        """Run `pc_neural_dehaze_v1.onnx` -> `(transmission_map [H,W] in [0.12,1.0], airlight_rgb [3])`."""
+        if rgb_01.ndim != 3 or rgb_01.size == 0:
+            return None
+        sess = self._get_session("pc_neural_dehaze_v1.onnx")
+        if sess is None:
+            return None
+
+        h, w = rgb_01.shape[:2]
+        scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
+        iw, ih = (max(16, round(w * scale)), max(16, round(h * scale))) if scale < 1.0 else (w, h)
+        rgb_s = (
+            cv2.resize(np.clip(rgb_01, 0.0, 1.0).astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
+            if (ih, iw) != (h, w)
+            else np.clip(rgb_01, 0.0, 1.0).astype(np.float32)
+        )
+        if depth_01 is not None and depth_01.shape[:2] == (h, w) and np.all(np.isfinite(depth_01)):
+            dep_s = (
+                cv2.resize(np.clip(depth_01, 0.0, 1.0).astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
+                if (ih, iw) != (h, w)
+                else np.clip(depth_01, 0.0, 1.0).astype(np.float32)
+            )
+        else:
+            dep_s = np.full((ih, iw), 0.5, dtype=np.float32)
+
+        in_4 = np.concatenate([rgb_s, dep_s[..., None]], axis=2).transpose(2, 0, 1)[None, ...]
+        padded, ih_o, iw_o = _pad_multiple(np.ascontiguousarray(in_4, dtype=np.float32), 8)
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_neural_dehaze_v1.onnx", sess, {in_name: padded})
+        except Exception:
+            return None
+        t_small = np.clip(np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_o, :iw_o], 0.12, 1.0)
+        air = np.clip(np.asarray(outs[1], dtype=np.float32).reshape(3), 0.55, 0.99)
+        t_full = (
+            cv2.resize(t_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+            if (ih_o, iw_o) != (h, w)
+            else t_small.astype(np.float32)
+        )
+        return t_full, air.astype(np.float32)
+
+    def predict_auto_upright(
+        self,
+        image: RGBImage | NDArray[np.float32],
+    ) -> tuple[float, float, float] | None:
+        """Run `pc_horizon_upright_v1.onnx` -> `(straighten_angle_deg, perspective_vertical, confidence)`."""
+        if image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+            return None
+        sess = self._get_session("pc_horizon_upright_v1.onnx")
+        if sess is None:
+            return None
+
+        arr_01 = (
+            np.clip(image, 0.0, 1.0).astype(np.float32)
+            if image.dtype == np.float32
+            else (image.astype(np.float32) / 255.0)
+        )
+        sub = cv2.resize(arr_01, (128, 128), interpolation=cv2.INTER_AREA)
+        gray = cv2.cvtColor(sub, cv2.COLOR_RGB2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+        mag = np.hypot(gx, gy)
+        gate = np.clip(mag / 0.025, 0.0, 1.0)
+        denom = np.maximum(mag, 0.015)
+        nx = (gx / denom) * gate
+        ny = (gy / denom) * gate
+        in_5 = np.stack([gray - 0.5, nx, ny, nx * nx - ny * ny, 2.0 * nx * ny], axis=0)[None, ...]
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session(
+                "pc_horizon_upright_v1.onnx",
+                sess,
+                {in_name: np.ascontiguousarray(in_5, dtype=np.float32)},
+            )
+        except Exception:
+            return None
+        v = np.asarray(outs[0], dtype=np.float32).reshape(3)
+        return (
+            float(np.clip(v[0], -15.0, 15.0)),
+            float(np.clip(v[1], -35.0, 35.0)),
+            float(np.clip(v[2], 0.0, 1.0)),
+        )
+
+    def predict_edit_intents(
+        self,
+        instruction: str,
+    ) -> dict[str, float] | None:
+        """Run Apache-2.0 bilingual CN/EN `pc_intent_router_v1.onnx` -> `{intent_name: prob}`."""
+        if not instruction or not instruction.strip():
+            return None
+        sess = self._get_session("pc_intent_router_v1.onnx")
+        if sess is None:
+            return None
+        # Evaluate full instruction + individual clauses in one batched forward pass so long compound
+        # multi-edit instructions never dilute shorter trailing clauses via global L2 normalization.
+        clauses = [
+            seg.strip()
+            for seg in re.split(r"[，,；;。!\n]+|\band\b|\bplus\b|\balso\b|顺便|同时|另外", instruction, flags=re.IGNORECASE)
+            if len(seg.strip()) >= 3
+        ]
+        segments = [instruction.strip(), *(c for c in clauses if c != instruction.strip())]
+        batch_vecs = np.stack([encode_fnv1a_char_ngrams(seg, dim=1024) for seg in segments[:8]], axis=0)
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session(
+                "pc_intent_router_v1.onnx",
+                sess,
+                {in_name: np.ascontiguousarray(batch_vecs, dtype=np.float32)},
+            )
+        except Exception:
+            return None
+        raw_probs = np.clip(np.asarray(outs[0], dtype=np.float32), 0.0, 1.0)
+        probs = raw_probs if raw_probs.ndim == 1 else np.max(raw_probs, axis=0)
+        if probs.shape[0] != len(INTENT_ROUTER_LABELS):
+            return None
+        return {name: float(probs[i]) for i, name in enumerate(INTENT_ROUTER_LABELS)}
+
     def unload_all(self) -> int:
         with self._meta_lock:
             names = list(self._sessions.keys())
@@ -893,3 +1194,26 @@ def unload_global_builtin_micro_suite() -> int:
         if _GLOBAL_MICRO_SUITE is None:
             return 0
         return _GLOBAL_MICRO_SUITE.unload_all()
+
+
+_GLOBAL_HAND_ANALYZER: MediaPipeHandAnalyzer | None = None
+_GLOBAL_HAIR_SEGMENTER: MediaPipeHairSegmenter | None = None
+_GLOBAL_FOUNDATION_LOCK = threading.Lock()
+
+
+def get_foundation_hand_analyzer() -> MediaPipeHandAnalyzer:
+    """Return shared lazy 21-point Apache-2.0 `MediaPipeHandAnalyzer` singleton."""
+    global _GLOBAL_HAND_ANALYZER
+    with _GLOBAL_FOUNDATION_LOCK:
+        if _GLOBAL_HAND_ANALYZER is None:
+            _GLOBAL_HAND_ANALYZER = MediaPipeHandAnalyzer()
+        return _GLOBAL_HAND_ANALYZER
+
+
+def get_foundation_hair_segmenter() -> MediaPipeHairSegmenter:
+    """Return shared lazy Apache-2.0 `MediaPipeHairSegmenter` singleton."""
+    global _GLOBAL_HAIR_SEGMENTER
+    with _GLOBAL_FOUNDATION_LOCK:
+        if _GLOBAL_HAIR_SEGMENTER is None:
+            _GLOBAL_HAIR_SEGMENTER = MediaPipeHairSegmenter()
+        return _GLOBAL_HAIR_SEGMENTER

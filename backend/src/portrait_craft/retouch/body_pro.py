@@ -382,6 +382,15 @@ def apply_accessory_breast_cleanup(
     lab_out[:, :, 2] = b_ch + (ref_b - b_ch) * (0.38 * gate)
 
     converted = lab_to_rgb(lab_out)
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(crop, weight)
+    if nn_sculpt is not None:
+        _, nn_fold_res = nn_sculpt
+        nn_lift = np.maximum(0.0, nn_fold_res) * 255.0
+        converted = np.rint(
+            np.clip(converted.astype(np.float32) + nn_lift * np.clip(gate, 0.0, 0.65)[..., None] * 0.45, 0.0, 255.0)
+        ).astype(np.uint8)
     output = image.copy()
     active = weight > 0.01
     output[y0:y1, x0:x1][active] = converted[active]
@@ -448,6 +457,16 @@ def apply_hand_beautify(
         if len(np.unique(pts_i32, axis=0)) >= 3:
             cv2.fillConvexPoly(hand_raw, cv2.convexHull(pts_i32), 255)
         cv2.circle(hand_raw, tuple(np.rint(wrist).astype(np.int32).tolist()), cap_r, 255, -1)
+
+    if hands_skin_mask is None or hand_ring_nail_guard is None:
+        from portrait_craft.retouch.foundation_vision import get_foundation_hand_analyzer
+
+        auto_hand = get_foundation_hand_analyzer().build_semantic_masks(image)
+        if auto_hand is not None:
+            if hands_skin_mask is None:
+                hands_skin_mask = auto_hand.hands_skin
+            if hand_ring_nail_guard is None:
+                hand_ring_nail_guard = auto_hand.nail_and_ring_guard
 
     if hands_skin_mask is not None and hands_skin_mask.shape[:2] == (height, width):
         person_hands = (hands_skin_mask * np.clip(pose.segmentation.astype(np.float32), 0.0, 1.0)) >= 0.32
@@ -521,7 +540,8 @@ def apply_hand_beautify(
         jewel_guard = np.zeros_like(light)
     if hand_ring_nail_guard is not None and hand_ring_nail_guard.shape[:2] == (height, width):
         nn_guard = np.clip(hand_ring_nail_guard[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
-        jewel_guard = np.maximum(jewel_guard, nn_guard * np.float32(0.85))
+        # Full 1.0 neural protection covers dark red, black, and French gel manicured nails (even when L* < 82)
+        jewel_guard = np.maximum(jewel_guard, nn_guard)
 
     feather = max(1.2, min(6.0, shoulder_width * 0.022))
     hand_soft = cv2.GaussianBlur(hand_raw[y0:y1, x0:x1].astype(np.float32) / 255.0, (0, 0), feather)
@@ -580,6 +600,16 @@ def apply_hand_beautify(
     lab_out[:, :, 2] = b_ch + (b_refined - b_ch) * w_eff
 
     converted = lab_to_rgb(lab_out)
+    # Fuse Megvii NAFNet (`pc_nafnet_face_sculpt_v1.onnx`) pore-preserving knuckle crease & vein shadow lift
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(crop, w_eff)
+    if nn_sculpt is not None:
+        _, nn_fold_res = nn_sculpt
+        nn_lift = np.maximum(0.0, nn_fold_res) * 255.0
+        converted = np.rint(
+            np.clip(converted.astype(np.float32) + nn_lift * (w_eff * s * 0.48)[..., None], 0.0, 255.0)
+        ).astype(np.uint8)
     output = image.copy()
     active = w_eff > 0.01
     output[y0:y1, x0:x1][active] = converted[active]

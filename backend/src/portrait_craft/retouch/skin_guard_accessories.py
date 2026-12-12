@@ -109,6 +109,19 @@ def _detect_sticker_mask(
         & (light >= bg_lab[:, :, 0] - 8.0)
     )
     candidates = bright_cand | vivid_cand
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    lesion_seg = get_builtin_micro_suite().predict_skin_lesion_seg(image, skin_mask)
+    if lesion_seg is not None:
+        nn_decal = (
+            (skin_mask > 20)
+            & (lesion_seg.decal_sequin >= 0.48)
+            & ((l_excess > 4.5) | (chroma_diff > 18.0))
+            & (grad_mag > 4.2)
+        )
+        # Disambiguate diffuse nose/forehead oil hotspots from physical decals via neural oil_shine head
+        diffuse_oil = (lesion_seg.oil_shine >= 0.62) & (lesion_seg.decal_sequin < 0.35) & (grad_mag < 8.5)
+        candidates = (candidates | nn_decal) & (~diffuse_oil)
     if not np.any(candidates):
         return np.zeros((height, width), dtype=np.uint8)
 

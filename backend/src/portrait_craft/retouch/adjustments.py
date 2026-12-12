@@ -274,7 +274,14 @@ def estimate_atmospheric_light(image: RGBImage) -> tuple[float, float, float]:
     raw = np.median(brightest, axis=0)
     clamped = np.clip(raw, 0.70, 0.98)
     mean_val = float(np.mean(clamped))
-    balanced = 0.65 * clamped + 0.35 * mean_val
+    balanced = (0.65 * clamped + 0.35 * mean_val).astype(np.float32)
+
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_dh = get_builtin_micro_suite().predict_neural_dehaze(small.astype(np.float32))
+    if nn_dh is not None:
+        _, nn_air = nn_dh
+        balanced = np.clip(0.52 * nn_air + 0.48 * balanced, 0.65, 0.99).astype(np.float32)
     return float(balanced[0]), float(balanced[1]), float(balanced[2])
 
 
@@ -307,12 +314,31 @@ def _apply_dehaze(
         dark_eroded = cv2.erode(dark, kernel)
         omega = 0.68 * amount
         raw_t = np.clip(1.0 - omega * dark_eroded, 0.05, 1.0).astype(np.float32)
-        if depth_map is not None and depth_map.shape == (h, w) and np.all(np.isfinite(depth_map)):
+        has_valid_depth = depth_map is not None and depth_map.shape == (h, w) and np.all(np.isfinite(depth_map))
+        if has_valid_depth and depth_map is not None:
             # Physical depth-coupled atmospheric scattering t(x) = exp(-beta * d(x)):
             # `depth_map` in [0, 1] has 1.0 = near subject, 0.0 = distant horizon/sky.
             far_dist = np.clip(1.0 - depth_map.astype(np.float32), 0.0, 1.0)
             t_depth = np.exp(-0.52 * amount * far_dist).astype(np.float32)
             raw_t = np.clip(0.72 * raw_t + 0.28 * (raw_t * t_depth + 0.14 * amount * (1.0 - far_dist)), 0.05, 1.0).astype(np.float32)
+
+        # Fuse MIT NAFNet `pc_neural_dehaze_v1.onnx` transmission prior so near-camera white bridal gowns,
+        # white shirts, and bright foreground props never turn muddy gray under 2009 Dark Channel Prior.
+        from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+        nn_dh = get_builtin_micro_suite().predict_neural_dehaze(
+            arr.astype(np.float32),
+            depth_map.astype(np.float32) if (has_valid_depth and depth_map is not None) else None,
+        )
+        if nn_dh is not None:
+            t_nn, _ = nn_dh
+            t_nn_scaled = np.clip(1.0 - amount * (1.0 - t_nn), 0.08, 1.0).astype(np.float32)
+            if has_valid_depth and depth_map is not None:
+                near_white_w = smoothstep(depth_map.astype(np.float32), 0.58, 0.85) * smoothstep(dark_eroded, 0.62, 0.86)
+                nn_mix = np.clip(0.42 + 0.46 * near_white_w, 0.42, 0.88).astype(np.float32)
+                raw_t = np.clip(raw_t * (1.0 - nn_mix) + np.maximum(raw_t, t_nn_scaled) * nn_mix, 0.05, 1.0).astype(np.float32)
+            else:
+                raw_t = np.clip(0.58 * raw_t + 0.42 * t_nn_scaled, 0.05, 1.0).astype(np.float32)
         radius = max(8, min(32, k_size * 2))
         if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
             t_smooth = cv2.ximgproc.guidedFilter(
@@ -482,10 +508,24 @@ def _adjust_detail(
     # so sharpening crispness and noise reduction match what the retoucher sees in preview.
     detail_scale = max(1.0, min(ref_h, ref_w) / 1200.0)
     if settings.noise_reduction:
+        nr_amt = float(np.clip(settings.noise_reduction, 0.0, 1.0))
         nr_d = min(13, max(7, int(round(7.0 * (detail_scale ** 0.5))) | 1))
         nr_sigma_space = min(6.0, 2.0 * (detail_scale ** 0.65))
-        softened = cv2.bilateralFilter(light, nr_d, 5.5, nr_sigma_space)
-        light += settings.noise_reduction * (softened - light)
+        if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+            # Edge-guided structure-preserving luminance + high-ISO color speckle denoising (zero plastic halo)
+            l_01 = np.clip(light / 100.0, 0.0, 1.0).astype(np.float32)
+            g_rad = min(9, max(2, int(round(2.6 * (detail_scale ** 0.60)))))
+            g_eps = float((0.0022 + 0.0085 * nr_amt) ** 2)
+            softened = np.clip(cv2.ximgproc.guidedFilter(l_01, l_01, g_rad, g_eps) * 100.0, 0.0, 100.0)
+            c_rad = min(13, max(4, g_rad * 2))
+            a_den = cv2.ximgproc.guidedFilter(l_01, lab[:, :, 1].astype(np.float32), c_rad, 0.0015)
+            b_den = cv2.ximgproc.guidedFilter(l_01, lab[:, :, 2].astype(np.float32), c_rad, 0.0015)
+            chroma_mix = min(0.85, nr_amt * 0.85)
+            lab[:, :, 1] = lab[:, :, 1] + chroma_mix * (a_den - lab[:, :, 1])
+            lab[:, :, 2] = lab[:, :, 2] + chroma_mix * (b_den - lab[:, :, 2])
+        else:
+            softened = cv2.bilateralFilter(light, nr_d, 5.5, nr_sigma_space)
+        light += nr_amt * (softened - light)
     if settings.clarity:
         radius = max(2.0, min(ref_h, ref_w) * 0.004)
         local = cv2.GaussianBlur(light, (0, 0), radius)

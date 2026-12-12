@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft.core.edit_settings import Framing
 
@@ -681,3 +682,149 @@ class Frame:
             if x1 > x0 and y1 > y0:
                 framed.append({"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0})
         return framed
+
+
+class AutoUprightResult(BaseModel):
+    """Neural horizon roll & vertical perspective keystone estimation (`pc_horizon_upright_v1`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    straighten_angle: float = Field(ge=-15.0, le=15.0)
+    perspective_vertical: float = Field(ge=-45.0, le=45.0)
+    perspective_horizontal: float = Field(default=0.0, ge=-45.0, le=45.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    ai_models_used: list[str] = Field(default_factory=list)
+
+
+def estimate_auto_upright(
+    image: NDArray[np.uint8] | NDArray[np.float32],
+    *,
+    subject_matte: NDArray[np.float32] | None = None,
+) -> AutoUprightResult:
+    """Estimate camera horizon roll (`straighten_angle`) and vertical keystone (`perspective_vertical`).
+
+    Combines `pc_horizon_upright_v1.onnx` neural gravity/keystone prediction with background-masked
+    dominant Manhattan line consensus so tilted human poses never skew architectural/horizon leveling.
+    """
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    if image.ndim != 3 or image.shape[2] != 3 or image.size == 0:
+        return AutoUprightResult(straighten_angle=0.0, perspective_vertical=0.0, confidence=0.0)
+
+    ai_models: list[str] = []
+    nn_pred = get_builtin_micro_suite().predict_auto_upright(image)
+    nn_roll, nn_pv, nn_conf = (0.0, 0.0, 0.0)
+    if nn_pred is not None:
+        nn_roll, nn_pv, nn_conf = nn_pred
+        ai_models.append("pc_horizon_upright_v1")
+
+    # Background-masked sub-degree Manhattan edge orientation refinement (excludes foreground subject)
+    h, w = image.shape[:2]
+    scale = min(1.0, 512.0 / float(max(h, w)))
+    sw, sh = max(32, round(w * scale)), max(32, round(h * scale))
+    u8_small = (
+        cv2.resize(
+            np.rint(np.clip(image, 0.0, 1.0) * 255.0).astype(np.uint8) if image.dtype == np.float32 else image,
+            (sw, sh),
+            interpolation=cv2.INTER_AREA,
+        )
+    )
+    bg_mask = np.ones((sh, sw), dtype=np.uint8) * 255
+    if subject_matte is not None and subject_matte.shape[:2] == (h, w):
+        m_s = cv2.resize(subject_matte.astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+        bg_mask = np.where(m_s < 0.35, 255, 0).astype(np.uint8)
+
+    gray = cv2.cvtColor(u8_small, cv2.COLOR_RGB2GRAY)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0.8), 45, 135)
+    edges = cv2.bitwise_and(edges, bg_mask)
+    lines = cv2.HoughLinesP(
+        edges,
+        rho=1.0,
+        theta=np.pi / 360.0,
+        threshold=32,
+        minLineLength=max(24, round(min(sw, sh) * 0.10)),
+        maxLineGap=10,
+    )
+
+    line_roll: float | None = None
+    line_weight_sum = 0.0
+    line_iqr = 99.0
+    if lines is not None and len(lines) > 0:
+        roll_votes: list[tuple[float, float]] = []
+        for seg in lines[:, 0, :]:
+            dx = float(seg[2] - seg[0])
+            dy = float(seg[3] - seg[1])
+            length = math.hypot(dx, dy)
+            if length < 16.0:
+                continue
+            ang_deg = math.degrees(math.atan2(dy, dx))
+            if ang_deg > 90.0:
+                ang_deg -= 180.0
+            elif ang_deg <= -90.0:
+                ang_deg += 180.0
+            if abs(ang_deg) <= 14.5:
+                roll_votes.append((-ang_deg, length))
+            elif abs(abs(ang_deg) - 90.0) <= 14.5:
+                dev = (90.0 - ang_deg) if ang_deg > 0 else (-90.0 - ang_deg)
+                roll_votes.append((dev, length * 0.85))
+        if len(roll_votes) >= 2:
+            roll_votes.sort(key=lambda item: item[0])
+            total_w = sum(w_i for _, w_i in roll_votes)
+            acc = 0.0
+            q25 = roll_votes[0][0]
+            q75 = roll_votes[-1][0]
+            got_25 = False
+            got_50 = False
+            for r_i, w_i in roll_votes:
+                acc += w_i
+                if not got_25 and acc >= 0.25 * total_w:
+                    q25 = r_i
+                    got_25 = True
+                if not got_50 and acc >= 0.50 * total_w:
+                    line_roll = r_i
+                    line_weight_sum = total_w
+                    got_50 = True
+                if acc >= 0.75 * total_w:
+                    q75 = r_i
+                    break
+            line_iqr = abs(q75 - q25)
+
+    if nn_pred is not None and line_roll is not None:
+        if abs(nn_roll - line_roll) <= 3.5:
+            final_roll = 0.35 * nn_roll + 0.65 * line_roll
+            conf = min(0.98, max(nn_conf, 0.80))
+        elif line_iqr <= 1.2 and line_weight_sum >= float(min(sw, sh) * 1.2):
+            # Strong unanimous Manhattan architectural/horizon lines -> high geometric precision
+            final_roll = 0.12 * nn_roll + 0.88 * line_roll
+            conf = min(0.96, max(nn_conf, 0.84))
+        else:
+            line_trust = min(0.65, line_weight_sum / max(180.0, float(min(sw, sh) * 2.2)))
+            final_roll = (1.0 - line_trust) * nn_roll + line_trust * line_roll
+            conf = max(0.35, nn_conf * 0.85)
+        final_pv = nn_pv
+    elif nn_pred is not None:
+        final_roll = nn_roll
+        final_pv = nn_pv
+        conf = nn_conf
+    elif line_roll is not None:
+        final_roll = line_roll
+        final_pv = 0.0
+        conf = min(0.85, line_weight_sum / max(150.0, float(min(sw, sh) * 2.0)))
+    else:
+        final_roll = 0.0
+        final_pv = 0.0
+        conf = 0.0
+
+    # Deadzone tiny sub-0.12 deg noise on already level photos
+    if abs(final_roll) < 0.12:
+        final_roll = 0.0
+    if abs(final_pv) < 1.2:
+        final_pv = 0.0
+
+    return AutoUprightResult(
+        straighten_angle=round(float(np.clip(final_roll, -15.0, 15.0)), 2),
+        perspective_vertical=round(float(np.clip(final_pv, -35.0, 35.0)), 1),
+        perspective_horizontal=0.0,
+        confidence=round(float(np.clip(conf, 0.0, 1.0)), 3),
+        ai_models_used=ai_models,
+    )
