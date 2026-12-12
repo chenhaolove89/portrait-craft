@@ -264,7 +264,8 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("回退 v3");
     expect(html).toContain("AI 核心能力模型");
     expect(html).toContain("Metric3D v2 3D 表面法线重打光");
-    expect(html).toContain("SCUNet / NAFNet / SeedVR2 降噪超分");
+    expect(html).toContain("SCUNet / NAFNet 降噪去模糊");
+    expect(html).not.toMatch(/SeedVR2|CodeFormer|换装|指令精修/);
     expect(html).toContain("SAM 2.1 交互式选区抠图");
     expect(html).toContain("SigLIP 2 智能选片与语义聚类");
   });
@@ -340,14 +341,12 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
         settings={base.adjustments}
         previewReady
         faceCount={1}
-        aiInpaintAvailable
-        aiInpaintModelName="LaMa Large Inpaint"
+        onOpenCleanup={() => undefined}
       />,
     );
 
-    expect(repairHtml).toContain("AI 结构消除 (LaMa)");
-    expect(repairHtml).toContain("LaMa Large Inpaint");
-    expect(repairHtml).toContain("智能自适应");
+    expect(repairHtml).toContain("AI 局部消除");
+    expect(repairHtml).not.toContain("修复引擎模式");
   });
 
   it("calls v4 acceleration and model center API endpoints with expected paths and methods", async () => {
@@ -517,7 +516,8 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("AI 高保真去噪");
     expect(html).toContain("模糊人脸清晰化");
     expect(html).toContain("原貌保真度");
-    expect(html).toContain("CodeFormer 就绪");
+    expect(html).toContain("原图细节增强");
+    expect(html).not.toContain("CodeFormer");
   });
 
   it("calls optional BYO cloud GPU endpoints cleanly", async () => {

@@ -750,10 +750,11 @@ class HeavyAIVisionSuite:
         mask: Mask,
         *,
         engine_mode: Literal["auto", "ai", "cv"] = "auto",
+        local_only: bool = False,
     ) -> tuple[RGBImage, str] | None:
         if engine_mode == "cv" or not np.any(mask > 0):
             return None
-        if self.cloud_bridge is not None:
+        if not local_only and self.cloud_bridge is not None:
             cloud_out = self.cloud_bridge.inpaint_roi(
                 patch_rgb, mask, commercial_only=self.manager.config.commercial_only
             )
@@ -810,6 +811,9 @@ class HeavyAIVisionSuite:
                 pred_rgb = np.rint(np.clip(pred.transpose(1, 2, 0), 0.0, 255.0)).astype(np.uint8)
 
             restored = cv2.resize(pred_rgb, (w, h), interpolation=cv2.INTER_CUBIC) if pred_rgb.shape[:2] != (h, w) else pred_rgb
+            if local_only:
+                # The editor owns the single inward feather and hard selection boundary.
+                return np.where(binary[..., None] > 0, restored, patch_rgb)
             soft_mask = cv2.GaussianBlur(binary.astype(np.float32) / 255.0, (0, 0), 1.4)
             soft_mask = np.where(binary > 0, np.maximum(soft_mask, 0.85), soft_mask * 0.5)
             alpha = np.clip(soft_mask, 0.0, 1.0)[..., None]
@@ -819,10 +823,14 @@ class HeavyAIVisionSuite:
             out[active] = np.rint(np.clip(blended[active], 0.0, 255.0)).astype(np.uint8)
             return out
 
+        providers = self._providers()
+        if local_only and any(spec.id == "lama-inpaint-large" for spec, _ in candidates):
+            # The Fourier MatMul in this LaMa graph can abort the process on DirectML.
+            providers = tuple(p for p in providers if p != "DmlExecutionProvider") or ("CPUExecutionProvider",)
         res = self.manager.pool.run_with_oom_guard(
             candidates,
             _run_inpaint,
-            providers=self._providers(),
+            providers=providers,
             initial_tile_size=snap.active_profile.tile_size,
         )
         if res is None:
@@ -1093,13 +1101,14 @@ class HeavyAIVisionSuite:
         *,
         mode: Literal["denoise", "deblur"] = "denoise",
         source_sha256: str | None = None,
+        local_onnx_only: bool = False,
     ) -> tuple[NDArray[np.float32], str, int] | None:
         """Run Cloud GPU (SeedVR2-7B FP16) or adaptive cosine-feathered tiled ONNX restoration."""
         input_sha = compute_array_sha256(image_float_rgb)
         sha = source_sha256 or input_sha
         variant = f"float32_v2_{mode}_{input_sha}"
 
-        if self.cloud_bridge is not None:
+        if not local_onnx_only and self.cloud_bridge is not None:
             comm_only = self.manager.config.commercial_only
             cloud_spec = self.cloud_bridge.resolve_slot_model("restore", commercial_only=comm_only)
             if cloud_spec is not None:
@@ -1116,11 +1125,12 @@ class HeavyAIVisionSuite:
                     )
                     return cloud_out[0], cloud_out[1], cloud_spec.max_input_size
 
-        gguf_out = self._try_restore_with_sdcpp_gguf(image_float_rgb, sha, variant)
-        if gguf_out is not None:
-            return gguf_out
+        if not local_onnx_only:
+            gguf_out = self._try_restore_with_sdcpp_gguf(image_float_rgb, sha, variant)
+            if gguf_out is not None:
+                return gguf_out
 
-        all_candidates = self.manager.resolve_slot_candidates("restore")
+        all_candidates = self.manager.resolve_slot_candidates("restore", runtime="onnx")
         if not all_candidates:
             return None
 

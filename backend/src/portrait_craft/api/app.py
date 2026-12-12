@@ -297,6 +297,7 @@ class PreviewSemanticMaskRequest(EditRecipe):
 
 
 class AutoPilotRequest(BaseModel):
+    cleanup_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     model_config = ConfigDict(extra="forbid")
 
     input_path: str = Field(min_length=1, max_length=4096)
@@ -374,18 +375,83 @@ class SocialCardExportRequest(ExportRecipe):
     preview_max_edge: int = Field(default=1200, ge=320, le=2400)
 
 
-def _encoded_preview(image: Image.Image) -> str:
+def _jpeg_preview_bytes(image: Image.Image) -> bytes:
     buffer = BytesIO()
     image.save(buffer, format="JPEG", quality=92, subsampling=0, icc_profile=SRGB_ICC)
-    return "data:image/jpeg;base64," + b64encode(buffer.getvalue()).decode("ascii")
+    return buffer.getvalue()
+
+
+def _png_mask_bytes(image: Image.Image) -> bytes:
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _encoded_preview(image: Image.Image) -> str:
+    return "data:image/jpeg;base64," + b64encode(_jpeg_preview_bytes(image)).decode("ascii")
 
 
 def _encoded_mask(image: Image.Image | None) -> str | None:
     if image is None:
         return None
-    buffer = BytesIO()
-    image.save(buffer, format="PNG")
-    return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
+    return "data:image/png;base64," + b64encode(_png_mask_bytes(image)).decode("ascii")
+
+
+class _PreviewFrameStore:
+    """Bounded thread-safe binary preview frame ring buffer eliminating multi-MB Base64 JSON bloat."""
+
+    def __init__(self, max_entries: int = 96) -> None:
+        import threading
+        from collections import OrderedDict
+
+        self._max_entries = max(8, max_entries)
+        self._items: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def put_bytes(self, data: bytes, media_type: str) -> str:
+        token = secrets.token_urlsafe(24)
+        with self._lock:
+            self._items[token] = (data, media_type)
+            self._items.move_to_end(token)
+            while len(self._items) > self._max_entries:
+                self._items.popitem(last=False)
+        return f"/api/preview/frame/{token}"
+
+    def put_data_url(self, data_url: str | None) -> str | None:
+        if not data_url or not data_url.startswith("data:"):
+            return data_url
+        try:
+            from base64 import b64decode
+
+            head, payload = data_url.split(",", 1)
+            media_type = head[5:].split(";")[0] or "image/png"
+            return self.put_bytes(b64decode(payload), media_type)
+        except Exception:
+            return data_url
+
+    def get(self, token: str) -> tuple[bytes, str] | None:
+        with self._lock:
+            hit = self._items.get(token)
+            if hit is not None:
+                self._items.move_to_end(token)
+            return hit
+
+
+def _pack_cube_lut_17_rgba_b64(lut: Any) -> str:
+    """Sample any CubeLUT onto a canonical 17x17x17 RGBA8 lattice (19,652B) for WebGL2 `sampler3D`."""
+    import numpy as np
+
+    from portrait_craft.core.luts import apply_lut_float
+
+    n = 17
+    axis = np.linspace(0.0, 1.0, n, dtype=np.float32)
+    bb, gg, rr = np.meshgrid(axis, axis, axis, indexing="ij")
+    rgb_grid = np.stack([rr, gg, bb], axis=-1).reshape(n * n, n, 3)
+    mapped = np.clip(apply_lut_float(rgb_grid, lut, strength=1.0), 0.0, 1.0)
+    rgba = np.empty((n * n, n, 4), dtype=np.uint8)
+    rgba[..., :3] = np.rint(mapped * 255.0).astype(np.uint8)
+    rgba[..., 3] = 255
+    return b64encode(np.ascontiguousarray(rgba).tobytes()).decode("ascii")
 
 
 _TRUSTED_WS_EXACT_ORIGINS: frozenset[str] = frozenset({
@@ -545,7 +611,10 @@ def create_app(
         public_asset = request.method == "GET" and path.startswith("/assets/") and Path(
             path,
         ).suffix.lower() in {".js", ".css", ".map", ".woff", ".woff2", ".svg", ".png", ".webp", ".jpg", ".jpeg"}
-        if path.startswith("/collaboration/") or path.startswith("/public/shares/") or (
+        capability_frame = request.method == "GET" and (
+            path.startswith("/api/preview/frame/") or path.startswith("/preview/frame/")
+        )
+        if path.startswith("/collaboration/") or path.startswith("/public/shares/") or capability_frame or (
             request.method == "GET" and (path.startswith("/share/") or public_asset)
         ):
             return await call_next(request)
@@ -557,6 +626,8 @@ def create_app(
 
     api.state.container = deps
     api.state.web_dist = frontend
+    preview_frames = _PreviewFrameStore(max_entries=96)
+    api.state.preview_frames = preview_frames
     personal_beautygrpo_status = register_personal_model_routes(
         api, deps, is_local=is_local_personal_request,
     )
@@ -1656,9 +1727,28 @@ def create_app(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @api.get("/preview/frame/{frame_id}")
+    @api.get("/api/preview/frame/{frame_id}")
+    async def get_preview_frame(frame_id: str) -> Response:
+        hit = preview_frames.get(frame_id)
+        if hit is None:
+            raise HTTPException(status_code=404, detail="Preview frame expired or not found.")
+        blob, media_type = hit
+        return Response(
+            content=blob,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "private, max-age=300, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
     @api.post("/edit/preview")
+    @api.post("/api/edit/preview")
     async def edit_preview(
-        request: EditPreviewRequest, include_semantic_mask: bool = True,
+        request: EditPreviewRequest,
+        include_semantic_mask: bool = True,
+        delivery: Literal["inline", "url"] = "inline",
     ) -> dict[str, Any]:
         try:
             preset = resolve_preset(
@@ -1699,14 +1789,82 @@ def create_app(
         luminance = preview.after.convert("L").histogram()
         exif_summary = extract_photo_exif_summary(Path(request.input_path))
         lens_profile = resolve_auto_lens_profile(exif_summary)
+
+        active_lut_3d_b64: str | None = None
+        active_lut_asset_id: str | None = None
+        if preset.adjustments.lut is not None:
+            with contextlib.suppress(Exception):
+                lut_obj = deps.lut_library.load_lut(preset.adjustments.lut.asset_id)
+                active_lut_3d_b64 = _pack_cube_lut_17_rgba_b64(lut_obj)
+                active_lut_asset_id = preset.adjustments.lut.asset_id
+
+        active_cm_lut_b64: str | None = None
+        active_cm_key: str | None = None
+        if request.color_match is not None and request.color_match.reference_path.strip():
+            with contextlib.suppress(Exception):
+                import numpy as _np
+
+                cm_full = request.color_match.model_copy(update={"strength": 1.0})
+                prep_cm = await deps.pipeline.resolve_color_match(
+                    cm_full, include_write_roots=True, allow_zero_strength=True,
+                )
+                if prep_cm is not None:
+                    n_cm = 17
+                    ax = _np.linspace(0.0, 1.0, n_cm, dtype=_np.float32)
+                    bb, gg, rr = _np.meshgrid(ax, ax, ax, indexing="ij")
+                    grid_01 = _np.stack([rr, gg, bb], axis=-1).reshape(n_cm * n_cm, n_cm, 3)
+                    src_stats = (
+                        prep_cm.transform.estimate_source_stats(preview.before)
+                        if hasattr(prep_cm.transform, "estimate_source_stats")
+                        else None
+                    )
+                    mapped_f = prep_cm.apply_float(grid_01, source_stats=src_stats)
+                    if mapped_f is None:
+                        grid_img = Image.fromarray(_np.rint(grid_01 * 255.0).astype(_np.uint8), mode="RGB")
+                        mapped_img = prep_cm.apply(grid_img, source_stats=src_stats)
+                        mapped_f = _np.asarray(mapped_img, dtype=_np.float32) / 255.0
+                    rgba_cm = _np.empty((n_cm * n_cm, n_cm, 4), dtype=_np.uint8)
+                    rgba_cm[..., :3] = _np.rint(_np.clip(mapped_f, 0.0, 1.0) * 255.0).astype(_np.uint8)
+                    rgba_cm[..., 3] = 255
+                    active_cm_lut_b64 = b64encode(_np.ascontiguousarray(rgba_cm).tobytes()).decode("ascii")
+                    cm_req = request.color_match
+                    active_cm_key = (
+                        f"{cm_req.reference_path}|{cm_req.method}|"
+                        f"{int(cm_req.histogram_match)}|{int(cm_req.protect_skin)}|{int(cm_req.region_match)}"
+                    )
+
+        use_url = delivery == "url"
+        before_val = (
+            preview_frames.put_bytes(_jpeg_preview_bytes(preview.before), "image/jpeg")
+            if use_url
+            else _encoded_preview(preview.before)
+        )
+        after_val = (
+            preview_frames.put_bytes(_jpeg_preview_bytes(preview.after), "image/jpeg")
+            if use_url
+            else _encoded_preview(preview.after)
+        )
+        sem_val = (
+            preview_frames.put_data_url(preview.semantic_mask)
+            if use_url
+            else preview.semantic_mask
+        )
+
+        def _deliver_mask(m: Image.Image | None) -> str | None:
+            if m is None:
+                return None
+            if use_url:
+                return preview_frames.put_bytes(_png_mask_bytes(m), "image/png")
+            return _encoded_mask(m)
+
         return {
-            "before": _encoded_preview(preview.before),
-            "after": _encoded_preview(preview.after),
+            "before": before_val,
+            "after": after_val,
             "histogram": [sum(luminance[index : index + 4]) for index in range(0, 256, 4)],
             "histogram_rgb": compute_rgb_histogram_256(preview.after, preview.face_regions),
             "exif": exif_summary.model_dump(mode="json"),
             "auto_lens_profile": lens_profile.model_dump(mode="json"),
-            "semantic_mask": preview.semantic_mask,
+            "semantic_mask": sem_val,
             "semantic_mask_key": preview.semantic_mask_key,
             "faces": preview.faces,
             "face_regions": [region.model_dump(mode="json") for region in preview.face_regions],
@@ -1718,11 +1876,15 @@ def create_app(
             "roi_box": list(preview.roi_box) if preview.roi_box is not None else None,
             "full_resolution_roi": preview.full_resolution_roi,
             "clothing_coverage": preview.clothing_coverage,
-            "clothing_mask": _encoded_mask(preview.clothing_mask),
-            "portrait_mask": _encoded_mask(preview.portrait_mask),
+            "clothing_mask": _deliver_mask(preview.clothing_mask),
+            "portrait_mask": _deliver_mask(preview.portrait_mask),
             "portrait_mask_target": request.portrait_mask,
-            "local_mask": _encoded_mask(preview.local_mask),
+            "local_mask": _deliver_mask(preview.local_mask),
             "local_mask_layer_id": request.local_mask_layer_id,
+            "active_lut_3d_b64": active_lut_3d_b64,
+            "active_lut_asset_id": active_lut_asset_id,
+            "active_color_match_lut_b64": active_cm_lut_b64,
+            "active_color_match_key": active_cm_key,
         }
 
     @api.post("/preview/interactive-mask", response_model=InteractiveMaskResponse)
@@ -1808,7 +1970,7 @@ def create_app(
     @api.post("/api/edit/autopilot", response_model=AutoPilotResult)
     async def edit_autopilot(payload: AutoPilotRequest) -> AutoPilotResult:
         try:
-            return await deps.pipeline.analyze_autopilot(payload.input_path)
+            return await deps.pipeline.analyze_autopilot(payload.input_path, payload.cleanup_id)
         except PathSecurityError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -2521,4 +2683,18 @@ def create_app(
     return api
 
 
-app = create_app()
+_DEFAULT_APP: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily instantiate the default FastAPI app only when `portrait_craft.api.app:app` is accessed.
+
+    Avoids redundant double-container & double-GPU probing during CLI, sidecar, and test imports
+    that immediately call `create_app(container=...)` with custom paths.
+    """
+    global _DEFAULT_APP
+    if name == "app":
+        if _DEFAULT_APP is None:
+            _DEFAULT_APP = create_app()
+        return _DEFAULT_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

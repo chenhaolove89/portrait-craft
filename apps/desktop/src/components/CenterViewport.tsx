@@ -611,6 +611,10 @@ export function CenterViewport({
       ? basePreview.local_mask_layer_id
       : null;
   const canRequestSemanticMask = Boolean(fitPreview?.semantic_mask_key && onRequestSemanticMask);
+  const creativeLutB64 = basePreview?.active_lut_3d_b64 ?? fitPreview?.active_lut_3d_b64 ?? null;
+  const creativeLutAssetId = basePreview?.active_lut_asset_id ?? fitPreview?.active_lut_asset_id ?? null;
+  const cmLutB64 = basePreview?.active_color_match_lut_b64 ?? fitPreview?.active_color_match_lut_b64 ?? null;
+  const cmLutKey = basePreview?.active_color_match_key ?? fitPreview?.active_color_match_key ?? null;
   const desiredGpuDelta = useMemo(
     () =>
       computeDarkroomGpuDelta(recipe, renderedRecipe, {
@@ -619,12 +623,20 @@ export function CenterViewport({
         hasLocalMask: Boolean(activeLocalMaskSrc),
         hasBeforeImage: Boolean(baseBeforeSrc),
         localMaskLayerId: activeLocalMaskLayerId,
+        hasCreativeLut3D: Boolean(creativeLutB64),
+        creativeLutAssetId,
+        hasColorMatchLut3D: Boolean(cmLutB64),
+        colorMatchKey: cmLutKey,
       }),
     [
       activeLocalMaskLayerId,
       activeLocalMaskSrc,
       baseBeforeSrc,
       canRequestSemanticMask,
+      cmLutB64,
+      cmLutKey,
+      creativeLutAssetId,
+      creativeLutB64,
       cropActive,
       freqSepState?.soloView,
       recipe,
@@ -800,6 +812,8 @@ export function CenterViewport({
             beforeSrc={baseBeforeSrc}
             semanticMaskSrc={semanticMaskSrc}
             localMaskSrc={activeLocalMaskSrc}
+            creativeLut3dB64={creativeLutB64}
+            colorMatchLut3dB64={cmLutB64}
             delta={gpuDelta}
             refSize={framedSize}
             className="viewer-photo viewer-webgl-layer"
@@ -821,6 +835,8 @@ export function CenterViewport({
                 beforeSrc={editPreview?.before ?? null}
                 semanticMaskSrc={semanticMaskSrc}
                 localMaskSrc={activeLocalMaskSrc}
+                creativeLut3dB64={creativeLutB64}
+                colorMatchLut3dB64={cmLutB64}
                 delta={gpuDelta}
                 uvRect={roiUvRect}
                 refSize={framedSize}

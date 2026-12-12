@@ -7,7 +7,11 @@ import { fetchAutoLensProfile, fetchPreviewSemanticMask, previewEdits } from "./
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { formatKelvinLabel, kelvinToRelativeTemp, relativeTempToKelvin } from "./kelvinScale";
 import { defaultColorGrading, fromPreset } from "./recipes";
-import { computeDarkroomGpuDelta } from "./webglDarkroom";
+import {
+  buildColorMatchGpuKey,
+  computeDarkroomGpuDelta,
+  decodeLut3dRgba17B64,
+} from "./webglDarkroom";
 
 const originalFetch = globalThis.fetch;
 
@@ -114,12 +118,87 @@ describe("Route E — 256-bin RGB/skin histogram, EXIF lens calibration & full-s
     expect(subjDelta!.lutRgba256x4[128 * 4]).toBe(128);
     expect(subjDelta!.lutRgba256x4[256 * 4 + 128 * 4]).toBeGreaterThan(138);
 
-    // 4) Non-GPU spatial adjustments (detail.clarity / dehaze) must safely return null
+    // 4) Global spatial & color-science operators (dehaze / detail / calibration / defringe / neural_lut) now run live on WebGL2 GPU
     const dehazeEdited = {
       ...rendered,
-      adjustments: { ...rendered.adjustments, dehaze: 25 },
+      adjustments: {
+        ...rendered.adjustments,
+        dehaze: 25,
+        detail: { ...rendered.adjustments.detail, clarity: 0.35, sharpening: 0.4 },
+        camera_calibration: {
+          shadow_tint: 12,
+          red_hue: 18,
+          red_saturation: 15,
+          green_hue: 0,
+          green_saturation: 0,
+          blue_hue: -12,
+          blue_saturation: 10,
+        },
+        defringe: {
+          purple_amount: 45,
+          purple_hue_low: 265,
+          purple_hue_high: 330,
+          green_amount: 20,
+          green_hue_low: 85,
+          green_hue_high: 155,
+        },
+      },
     };
-    expect(computeDarkroomGpuDelta(dehazeEdited, rendered, { hasSemanticMask: true })).toBeNull();
+    const gpuProDelta = computeDarkroomGpuDelta(dehazeEdited, rendered, { hasSemanticMask: true });
+    expect(gpuProDelta).not.toBeNull();
+    expect(gpuProDelta!.dGlobalDehaze).toBeCloseTo(0.25);
+    expect(gpuProDelta!.hasCalibrationDelta).toBe(true);
+    expect(gpuProDelta!.hasDefringeDelta).toBe(true);
+    expect(gpuProDelta!.globalDetailDelta[0]).toBeCloseTo(0.35);
+
+    // 5) Hardware WebGL2 `sampler3D` live AI Neural 3D LUT (`neural_lut`) & Creative LUT scrubbing
+    const cmBase = {
+      ...rendered,
+      color_match: {
+        reference_path: "D:\\refs\\film.jpg",
+        method: "neural_lut" as const,
+        strength: 0.75,
+        histogram_match: false,
+        protect_skin: true,
+        region_match: false,
+      },
+    };
+    const cmScrubbed = {
+      ...cmBase,
+      color_match: { ...cmBase.color_match, strength: 0.35 },
+    };
+    const cmKey = buildColorMatchGpuKey(cmBase.color_match);
+    const cmDelta = computeDarkroomGpuDelta(cmScrubbed, cmBase, {
+      hasColorMatchLut3D: true,
+      colorMatchKey: cmKey,
+    });
+    expect(cmDelta).not.toBeNull();
+    expect(cmDelta!.colorMatchLutParams).toEqual([0.75, 0.35, 1]);
+
+    const fakeRgba17 = new Uint8Array(17 * 17 * 17 * 4).fill(128);
+    let binary = "";
+    for (let i = 0; i < fakeRgba17.length; i += 1) {
+      binary += String.fromCharCode(fakeRgba17[i]);
+    }
+    const decoded17 = decodeLut3dRgba17B64(btoa(binary));
+    expect(decoded17).not.toBeNull();
+    expect(decoded17!.length).toBe(17 * 17 * 17 * 4);
+
+    // 6) Backend-only neural relight/restore changes must still safely return null
+    const relightEdited: typeof rendered = {
+      ...rendered,
+      adjustments: {
+        ...rendered.adjustments,
+        relight: {
+          preset: "soft_fill",
+          strength: 55,
+          warmth: 0,
+          shadow_lift: 20,
+          preserve_background: 60,
+        },
+      },
+    };
+    expect(computeDarkroomGpuDelta(relightEdited, rendered, { hasSemanticMask: true })).toBeNull();
   });
 
   it("renders 256-bin RGB histogram SVG, portrait skin-tone anchor, and EXIF shooting bar", () => {

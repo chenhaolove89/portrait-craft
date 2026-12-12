@@ -763,7 +763,7 @@ def _apply_adjustment_array(
     depth_map_full_fn: Callable[[RGBImage], NDArray[np.float32] | None] | None = None,
 ) -> np.ndarray:
     working = rgb
-    # 1. Pre-grade AI tiled restoration (denoise/deblur) & on-demand CodeFormer face rescue
+    # 1. Pre-grade AI tiled restoration (denoise/deblur) & source-only face detail enhancement
     if not skip_restore and restore_is_active(settings.restore):
         working, _ = apply_ai_restore(
             working,
@@ -775,7 +775,8 @@ def _apply_adjustment_array(
             working,
             settings.restore,
             faces,
-            vision_suite=vision_suite,
+            # Use source-detail enhancement only. Never synthesize a replacement face.
+            vision_suite=None,
             origin=origin,
             full_source_u8=full_source_u8,
             parsed_by_face=parsed_by_face,
@@ -861,20 +862,12 @@ def _apply_adjustment_array(
             if analysis_view is None:
                 analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
-        backdrop_inpainter = None
-        if vision_suite is not None and settings.backdrop.edge_extend > 1e-4:
-            from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
-
-            cand_inp = OptionalOnnxLamaInpainter(vision_suite=vision_suite)
-            if cand_inp.available:
-                backdrop_inpainter = cand_inp
         graded = apply_backdrop_refinement(
             graded,
             matte,
             settings.backdrop,
             reference_size=reference_size,
             origin=origin,
-            inpainter=backdrop_inpainter,
         )
     if settings.background_blur > 0:
         if matte is None:

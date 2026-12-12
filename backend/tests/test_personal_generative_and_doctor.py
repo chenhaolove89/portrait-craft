@@ -1,16 +1,11 @@
-"""Tests for Phase 4 unified generative workbench API (multi-ref, RGBA layer writeback, ArcFace gate),
-local RTX 2080 personal_doctor, and cloud_worker self-check CLI."""
+"""Personal local cleanup, source-bound delivery, diagnostics and cloud worker self-check."""
 
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
-from base64 import b64encode
-from io import BytesIO
 from pathlib import Path
 
-import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
@@ -22,11 +17,9 @@ if str(_REPO_ROOT) not in sys.path:
 
 from cloud_worker.model_registry import (  # noqa: E402
     CloudGpuInfo,
-    SlotInferenceOutput,
     classify_cloud_tier,
 )
 from cloud_worker.self_check import run_local_self_check  # noqa: E402
-from cloud_worker.server import create_worker_app  # noqa: E402
 
 from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler  # noqa: E402
 from portrait_craft.ai_runtime.manager import ModelManager  # noqa: E402
@@ -69,38 +62,10 @@ def _make_cloud_gpu(name: str, vram_mb: int) -> CloudGpuInfo:
     )
 
 
-class _StubFaceAnalyzer:
-    name = "stub-face-analyzer"
-
-    def analyze(self, image: np.ndarray) -> list[AnalyzedFace]:
-        h, w = image.shape[:2]
-        return [
-            AnalyzedFace(
-                landmarks=np.zeros((468, 2), dtype=np.float32),
-                skin_mask=np.full((h, w), 255, dtype=np.uint8),
-                bounds=(4, 4, w - 4, h - 4),
-            )
-        ]
-
-
-class _StubArcFaceEmbedder:
-    def __init__(self, target_sim: float) -> None:
-        self.target_sim = target_sim
-        self._calls = 0
-
-    def embed(self, _img: np.ndarray, _face: AnalyzedFace) -> np.ndarray:
-        self._calls += 1
-        if self._calls % 2 == 1:
-            return np.array([1.0, 0.0], dtype=np.float32)
-        s = float(self.target_sim)
-        return np.array([s, np.sqrt(max(0.0, 1.0 - s * s))], dtype=np.float32)
-
-
 def _build_test_app(
     tmp_path: Path,
     *,
     cloud: CloudComputeProvider | None = None,
-    face_analyzer: object | None = None,
 ):
     profiler = HardwareProfiler(
         ram_probe=lambda: (32768, 22000),
@@ -109,7 +74,6 @@ def _build_test_app(
     )
     local = LocalComputeProvider(
         model_manager=ModelManager(models_dir=tmp_path / "models", profiler=profiler),
-        face_analyzer=face_analyzer,  # type: ignore[arg-type]
     )
     return create_app(
         create_container(
@@ -136,227 +100,271 @@ def test_personal_gate_finds_model_center_arcface_path(tmp_path: Path) -> None:
     assert find_arcface_onnx_path(manager.models_dir) == installed_path
 
 
-def test_generative_run_cloud_multi_ref_and_arcface_identity_gate(tmp_path: Path) -> None:
-    """POST /api/models/personal/generative/run forwards multi-refs to Cloud GPU & enforces ArcFace gate."""
-    captured_refs: list[int] = []
-
-    def fake_edit(_spec, image, _mask, refs, _params):
-        captured_refs.append(len(refs))
-        arr = np.full((image.height, image.width, 3), 210, dtype=np.uint8)
-        return SlotInferenceOutput(image=Image.fromarray(arr, mode="RGB"), output_kind="rgb")
-
-    worker = create_worker_app(
-        auth_token="phase4-token",
-        gpu_info=_make_cloud_gpu("NVIDIA RTX PRO 6000 Blackwell", 98304),
-        custom_runners={"generative_edit": fake_edit},
-    )
-    mock_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-phase4.trycloudflare.com",
-    )
-    cloud = CloudComputeProvider(base_url="", token="", client=mock_client)
-    app = _build_test_app(tmp_path, cloud=cloud, face_analyzer=_StubFaceAnalyzer())
-
-    src_path = tmp_path / "portrait.png"
-    Image.new("RGB", (64, 64), (100, 100, 100)).save(src_path)
-    ref_paths = []
-    for i in range(3):
-        rp = tmp_path / f"ref_{i}.png"
-        Image.new("RGB", (32, 32), (80 + i * 30, 90, 100)).save(rp)
-        ref_paths.append(str(rp))
-
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 44001)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-phase4.trycloudflare.com", "token": "phase4-token"},
-        ).status_code == 200
-
-        # Case 1: ArcFace pass (similarity 0.92 >= 0.85)
-        app.state.personal_arcface_embedder = _StubArcFaceEmbedder(0.92)
-        res_pass = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(src_path),
-                "backend": "auto",
-                "slot": "generative_edit",
-                "model_id": "minimax-h3-image-33b-cloud",
-                "prompt": "studio fashion outfit swap",
-                "ref_paths": ref_paths,
-                "enforce_identity_gate": True,
-            },
-        )
-        assert res_pass.status_code == 200
-        body_pass = res_pass.json()
-        assert body_pass["applied"] is True
-        assert body_pass["backend_used"] == "cloud"
-        assert body_pass["model_id"] == "minimax-h3-image-33b-cloud"
-        assert body_pass["ref_count"] == 3
-        assert captured_refs == [3]
-        assert body_pass["identity_gate"]["status"] == "pass"
-        assert body_pass["identity_gate"]["blend_weight"] == 1.0
-
-        # Case 2: ArcFace blocked (similarity 0.58 < 0.72 -> face drift intercepted!)
-        app.state.personal_arcface_embedder = _StubArcFaceEmbedder(0.58)
-        res_block = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(src_path),
-                "backend": "cloud",
-                "slot": "generative_edit",
-                "ref_paths": ref_paths[:1],
-                "enforce_identity_gate": True,
-                "save_rgba_layer": True,
-            },
-        )
-        assert res_block.status_code == 200
-        body_block = res_block.json()
-        assert body_block["identity_gate"]["status"] == "blocked"
-        assert body_block["identity_gate"]["blend_weight"] == 0.0
-        assert not body_block["applied"]
-        assert body_block["result_id"] is None and body_block["saved_layer_path"] is None
-        assert not list(tmp_path.glob("*-layer.png"))
-
-        incompatible = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(src_path), "backend": "cloud", "fusion_mode": "rgba_layer",
-                "strength": 0, "enforce_identity_gate": True, "save_rgba_layer": True,
-            },
-        )
-        assert incompatible.status_code == 422
-        assert "透明通道" in incompatible.json()["detail"]
-        assert not list(tmp_path.glob("*-layer.png"))
-
-
-def test_generative_run_local_qwen21_rgba_layer_writeback_and_save_layer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Local sd-cli Qwen-Image-2.1 preserves native RGBA alpha and atomically writes PNG layer to disk."""
+def test_cleanup_rejects_full_frame_instructions_and_reference_photos(tmp_path: Path) -> None:
     app = _build_test_app(tmp_path)
-
-    rt = tmp_path / "sdcpp_rt"
-    rt.mkdir()
-    (rt / "sd-cli").write_bytes(b"fake-sd-cli")
-    qwen21 = load_personal_catalog().get("qwen-image-2.1-7b-q4")
-    assert qwen21 is not None and qwen21.sdcpp_recipe is not None
-    wt = tmp_path / "sdcpp_wt"
-    for w in qwen21.sdcpp_recipe.weights:
-        wp = wt / w.relative_path
-        wp.parent.mkdir(parents=True, exist_ok=True)
-        wp.write_bytes(b"fake-gguf")
-
-    out_dir = tmp_path / "layers"
-    out_dir.mkdir()
-    photo = tmp_path / "subject.png"
-    Image.new("RGB", (64, 48), (150, 130, 120)).save(photo)
-
-    class FakePopen:
-        def __init__(self, cmd, stdout=None, **_kwargs):
-            out_path = Path(cmd[cmd.index("-o") + 1])
-            w = int(cmd[cmd.index("--width") + 1])
-            h = int(cmd[cmd.index("--height") + 1])
-            rgba = Image.new("RGBA", (w, h), (190, 160, 140, 165))
-            rgba.save(out_path, format="PNG")
-            if stdout is not None:
-                stdout.write(b"ok")
-            self.returncode = 0
-
-        def poll(self):
-            return self.returncode
-
-        def terminate(self):
-            self.returncode = -15
-
-        def kill(self):
-            self.returncode = -9
-
-        def wait(self, timeout=None):
-            return self.returncode
-
-    monkeypatch.setattr(subprocess, "Popen", FakePopen)
-
+    endpoint = "/api/models/personal/generative/run"
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 44002)) as client:
-        assert client.put(
-            "/api/models/personal/sdcpp",
-            json={"runtime_dir": str(rt), "weights_dir": str(wt)},
-        ).status_code == 200
+        photo = tmp_path / "portrait.png"
+        Image.new("RGB", (240, 160), (80, 90, 110)).save(photo)
+        base = client.post("/api/models/personal/generative/base", json={"input_path": str(photo)}).json()
+        request = {
+            "input_path": str(photo), "source_sha256": base["source_sha256"],
+            "target": "object", "strokes": [{"size": .08, "points": [[.5, .5]]}],
+        }
+        for override in (
+            {"prompt": "replace face"}, {"ref_paths": [str(photo)]}, {"slot": "face_restore"},
+            {"enforce_identity_gate": False}, {"strokes": []}, {"target": "redraw"},
+            {"strokes": [{"size": .5, "points": [[.2, .5], [.8, .5]]}]},
+            {"strokes": [{"size": .02, "points": [[.05, .05], [.95, .95]]}]},
+            {"strokes": [{"mode": "erase", "points": [[.3, .3]]}]},
+            {"source_sha256": "a" * 64},
+        ):
+            assert client.post(endpoint, json={**request, **override}).status_code == 422
+        assert not list(tmp_path.rglob("*-layer.png"))
 
-        res = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "sdcpp",
-                "slot": "generative_edit",
-                "model_id": "qwen-image-2.1-7b-q4",
-                "prompt": "extract portrait with clean RGBA alpha",
-                "size": 512,
-                "save_rgba_layer": True,
-                "output_dir": str(out_dir),
-            },
+
+def test_local_removal_keeps_every_unmasked_pixel_and_protects_faces(tmp_path: Path) -> None:
+    from portrait_craft.core.cleanup import remove_local
+    from portrait_craft.core.edit_settings import BrushStroke
+
+    src = np.full((500, 600, 3), 110, np.uint8)
+    previous = np.zeros((500, 600), np.uint8)
+    calls = []
+
+    def fill(crop, mask):
+        calls.append(crop.shape)
+        assert crop.shape[0] < 500 and crop.shape[1] < 600
+        assert np.any(mask == 0)
+        return np.full_like(crop, 200), "lama"
+
+    def face(bounds):
+        return AnalyzedFace(landmarks=np.zeros((468, 2), np.float32), skin_mask=previous, bounds=bounds)
+
+    main = face((250, 80, 380, 220))
+    distant = face((80, 100, 100, 120))
+
+    def detect(image):
+        if image.shape != src.shape:
+            return []
+        return [main, distant] if image[110, 90, 0] == 110 else [main]
+
+    def brush(x, first, last, size=.09):
+        return BrushStroke(size=size, points=[(x / 600, first / 500), (x / 600, last / 500)])
+
+    for target in ("object", "bystander"):
+        with pytest.raises(ValueError, match="人脸"):
+            remove_local(src, previous, [brush(300, 140, 160)], target, detect, fill)
+    with pytest.raises(ValueError, match="头部和身体"):
+        remove_local(src, previous, [brush(90, 105, 115)], "bystander", detect, fill)
+    full = [brush(90, 100, 230)]
+    with pytest.raises(ValueError, match="人脸"):
+        remove_local(src, previous, full, "object", detect, fill)
+    assert not calls
+    result = remove_local(src, previous, full, "bystander", detect, fill)
+    assert result.pixels[110, 90, 0] == 200
+    assert np.array_equal(src[result.mask == 0], result.pixels[result.mask == 0])
+    assert np.all(result.pixels[80:220, 250:380] == 110)
+    with pytest.raises(ValueError, match="残留人脸"):
+        remove_local(src, previous, full, "bystander", lambda img: detect(src) if img.shape == src.shape else [], fill)
+    previous[:74] = 255
+    with pytest.raises(ValueError, match="累计"):
+        remove_local(src, previous, full, "bystander", detect, fill)
+
+
+def test_cleanup_matches_edits_by_location_and_refuses_ambiguous_or_missing_people() -> None:
+    from portrait_craft.core.cleanup import match_face_indices
+
+    def face(left):
+        return AnalyzedFace(
+            landmarks=np.zeros((468, 2), np.float32), skin_mask=np.zeros((120, 300), np.uint8),
+            bounds=(left, 20, left + 50, 90),
         )
-        assert res.status_code == 200
-        body = res.json()
-        assert body["applied"] is True
-        assert body["backend_used"] == "sdcpp"
-        assert body["has_alpha"] is True
-        assert body["fusion_mode"] == "rgba_layer"
-        assert body["saved_layer_path"] is not None
 
-        saved_file = Path(body["saved_layer_path"])
-        assert saved_file.is_file()
-        with Image.open(saved_file) as img_saved:
-            assert img_saved.mode == "RGBA"
-            assert img_saved.size == (64, 48)
-            assert int(np.asarray(img_saved)[0, 0, 3]) == 165
+    before = [face(30), face(130), face(220)]
+    after = [face(132), face(218)]
+    assert match_face_indices(before, after, [2, 1]) == [1, 0]
+    assert match_face_indices(after, before, [0]) == [1]
+    for index in (0, -1, 3):
+        with pytest.raises(ValueError, match="逐人精修"):
+            match_face_indices(before, after, [index])
+    with pytest.raises(ValueError, match="逐人精修"):
+        match_face_indices(before, [face(130), face(131)], [1])
+    with pytest.raises(ValueError, match="逐人精修"):
+        match_face_indices([face(130), face(131)], after, [0])
 
-        # Direct POST /generative/save-layer writeback also preserves RGBA alpha
-        save_res = client.post(
-            "/api/models/personal/generative/save-layer",
-            json={
-                "source_path": str(photo),
-                "image_data_url": body["evaluated"],
-                "output_dir": str(out_dir),
-                "suffix": "qwen21-rgba",
-            },
-        )
-        assert save_res.status_code == 200
-        save_body = save_res.json()
-        assert save_body["saved"] is True
-        assert save_body["has_alpha"] is True
-        assert Path(save_body["path"]).is_file()
 
-        zero = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo), "backend": "sdcpp", "slot": "generative_edit",
-                "model_id": "qwen-image-2.1-7b-q4", "size": 512, "strength": 0,
-                "save_rgba_layer": True, "output_dir": str(out_dir),
-            },
-        )
-        assert zero.status_code == 200
-        with Image.open(zero.json()["saved_layer_path"]) as transparent:
-            assert transparent.getchannel("A").getextrema() == (0, 0)
+def test_editing_restore_ignores_cloud_and_diffusion_even_with_an_override(tmp_path: Path, monkeypatch) -> None:
+    from portrait_craft.core.edit_settings import RestoreSettings
+    from portrait_craft.retouch.restore import apply_ai_restore
 
-        mask = Image.new("L", (64, 48), 0)
-        mask.paste(128, (20, 0, 40, 48))
-        mask.paste(255, (40, 0, 64, 48))
-        buf = BytesIO()
-        mask.save(buf, format="PNG")
-        masked = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo), "backend": "sdcpp", "slot": "generative_edit",
-                "model_id": "qwen-image-2.1-7b-q4", "size": 512, "strength": 1,
-                "fusion_mode": "none", "save_rgba_layer": True, "output_dir": str(out_dir),
-                "mask_data_url": "data:image/png;base64," + b64encode(buf.getvalue()).decode("ascii"),
-            },
-        )
-        assert masked.status_code == 200
-        with Image.open(masked.json()["saved_layer_path"]) as layer, Image.open(photo) as original:
-            visible = Image.alpha_composite(original.convert("RGBA"), layer)
-            assert visible.getpixel((10, 10)) == (150, 130, 120, 255)
-            assert visible.getpixel((30, 10))[0] == 163
-            assert visible.getpixel((50, 10))[0] == 176
+    suite = _build_test_app(tmp_path).state.container.local_compute.vision_suite
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("Generative restoration must not run in normal edits")
+
+    class Cloud:
+        resolve_slot_model = unexpected
+
+    monkeypatch.setattr(suite, "cloud_bridge", Cloud())
+    monkeypatch.setattr(suite, "_try_restore_with_sdcpp_gguf", unexpected)
+    monkeypatch.setitem(suite.manager.config.slot_overrides, "restore", "seedvr2-3b-q4km")
+    pixels = np.full((96, 128, 3), 110, np.uint8)
+    for mode in ("denoise", "deblur"):
+        _, backend = apply_ai_restore(pixels, RestoreSettings(mode=mode, strength=60), vision_suite=suite)
+        assert backend.startswith("v3-")
+
+
+def test_apply_cleanup_is_source_bound_and_survives_cache_and_project_reload(tmp_path: Path) -> None:
+    from portrait_craft.core.cleanup import CleanupStore
+    from portrait_craft.core.precision import WorkingImage
+
+    app = _build_test_app(tmp_path)
+    local = app.state.container.local_compute
+    local.engine.face_analyzer.analyze = lambda _image: []
+    local.vision_suite.inpaint_roi = lambda *_args, **_kw: (np.full_like(_args[0], 200), "lama")
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (300, 200), (90, 120, 130)).save(photo)
+    url = "/api/models/personal/generative/"
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 44002)) as client:
+        source = {"input_path": str(photo)}
+        base = client.post(url + "base", json=source).json()
+        payload = {
+            **source, "source_sha256": base["source_sha256"], "target": "object",
+            "strokes": [{"size": 0.1, "points": [[.3, .6]]}],
+        }
+        response = client.post(url + "run", json=payload)
+        assert response.status_code == 200
+        first = response.json()
+        app_store = app.state.container.pipeline.cleanup_store
+        assert not app_store.root.exists()
+        candidate = {**source, "result_id": first["result_id"]}
+        assert client.post(url + "apply", json={**candidate, "cleanup_id": "0" * 64}).status_code == 422
+        key = client.post(url + "apply", json=candidate).json()["cleanup_id"]
+        payload.update(cleanup_id=key, strokes=[{"size": 0.1, "points": [[.7, .6]]}])
+        second = client.post(url + "run", json=payload).json()
+        next_key = client.post(url + "apply", json={
+            **source, "result_id": second["result_id"], "cleanup_id": key,
+        }).json()["cleanup_id"]
+        assert key != next_key
+        assert client.post(url + "run", json=payload).status_code == 200
+        assert client.post(url + "apply", json=candidate).status_code == 422
+
+    store = CleanupStore(app_store.root)
+    raw = WorkingImage(np.full((200, 300, 3), 0.37521, np.float32))
+    for layer, expected in ((key, False), (next_key, True)):
+        restored, mask = store.apply(raw, layer, base["source_sha256"])
+        assert mask[120, 90] and bool(mask[120, 210]) == expected
+        assert np.array_equal(restored.rgb[mask == 0], raw.rgb[mask == 0])
+    with pytest.raises(ValueError, match="原片不匹配"):
+        store.apply(raw, next_key, "f" * 64)
+    (store.root / f"{next_key}.png").write_bytes(b"broken")
+    with pytest.raises(ValueError, match="损坏"):
+        store.apply(raw, next_key, base["source_sha256"])
+
+
+def test_cleanup_and_grade_remain_per_photo_after_restart_and_batch_delivery(tmp_path: Path) -> None:
+    originals = tmp_path / "originals"
+    originals.mkdir()
+    output = tmp_path / "exports"
+    first, second = originals / "a.png", originals / "b.png"
+    Image.new("RGB", (240, 160), (75, 90, 115)).save(first)
+    second.write_bytes(first.read_bytes())
+    app = _build_test_app(tmp_path)
+    local = app.state.container.local_compute
+    local.engine.face_analyzer.analyze = lambda _image: []
+    local.vision_suite.inpaint_roi = lambda crop, *_args, **_kw: (np.full_like(crop, 185), "lama")
+    prefix = "/api/models/personal/generative/"
+    conn = {"base_url": "http://127.0.0.1", "client": ("127.0.0.1", 45034)}
+    with TestClient(app, **conn) as client:
+        source = {"input_path": str(first)}
+        base = client.post(prefix + "base", json=source).json()
+        preview = client.post(prefix + "run", json={
+            **source, "source_sha256": base["source_sha256"], "target": "object",
+            "strokes": [{"size": .12, "points": [[.25, .25]]}],
+        }).json()
+        layer_id = client.post(prefix + "apply", json={**source, "result_id": preview["result_id"]}).json()["cleanup_id"]
+        saved = client.post("/projects/snapshots", json={
+            "input_dir": str(originals), "output_dir": str(output), "selected_path": str(first),
+            "images": [{
+                "source_path": str(path), "flag": "keep", "edited": True,
+                "recipe": {
+                    "adjustments": {"cleanup_id": key, "color": {"exposure": .25}},
+                    "export_format": "png", "create_psd": False, "create_proof": False,
+                },
+            } for path, key in [(first, layer_id), (second, None)]],
+        })
+        assert saved.status_code == 201, saved.text
+        record = saved.json()
+        restore = f"/projects/{record['project']['project_id']}/versions/{record['snapshot']['version_id']}/restore"
+
+    restarted = _build_test_app(tmp_path)
+    with TestClient(restarted, **conn) as client:
+        restored = client.post(restore).json()
+        assert restored["can_restore"]
+        items = restored["snapshot"]["images"]
+        assert [item["recipe"]["adjustments"]["cleanup_id"] for item in items] == [layer_id, None]
+        submit = client.post("/deliveries", json={
+            "output_dir": str(output), "compute_mode": "local", "items": [
+                {"input_path": item["source_path"], "recipe": item["recipe"]} for item in items
+            ],
+        })
+        assert submit.status_code == 202, submit.text
+        job_id = submit.json()["job_id"]
+        with client.websocket_connect(f"/ws/jobs/{job_id}") as socket:
+            while (job := socket.receive_json())["status"] not in {"completed", "partial_failed", "failed", "cancelled"}:
+                pass
+        assert job["status"] == "completed" and job["succeeded_images"] == 2, job
+        assert client.get(f"/deliveries/{job_id}/verify").json()["valid"]
+        manifest = Path(job["delivery_manifest_path"])
+        results = []
+        for item in json.loads(manifest.read_text(encoding="utf-8"))["items"]:
+            with Image.open(manifest.parent / item["outputs"][0]["relative_path"]) as img:
+                results.append(np.array(img.convert("RGB")))
+        assert results[0].shape == results[1].shape == (160, 240, 3)
+        assert int(results[0][40, 60, 0]) > int(results[1][40, 60, 0]) + 60
+        assert np.array_equal(results[0][:, 120:], results[1][:, 120:])
+        assert first.read_bytes() == second.read_bytes()
+        layer = restarted.state.container.pipeline.cleanup_store.root / f"{layer_id}.png"
+        layer.write_bytes(b"broken")
+        rejected = client.post(restore).json()
+        assert not rejected["can_restore"] and "消除图层" in rejected["issues"][0]
+
+
+async def test_cloud_delivery_detects_faces_on_cleaned_pixels_instead_of_source_path(tmp_path: Path, monkeypatch) -> None:
+    from portrait_craft.core.cleanup import Removal
+    from portrait_craft.core.delivery import file_fingerprint
+    from portrait_craft.core.models import ComputeMode
+    from portrait_craft.core.presets import resolve_preset
+
+    deps = _build_test_app(tmp_path).state.container
+    photo = tmp_path / "photo.png"
+    pixels = np.full((160, 240, 3), 120, np.uint8)
+    Image.fromarray(pixels).save(photo)
+    mask = np.zeros(pixels.shape[:2], np.uint8)
+    mask[40:50, 60:70] = 255
+    pixels[mask > 0] = 190
+    _, digest = await file_fingerprint(photo)
+    key = deps.pipeline.cleanup_store.persist(digest, Removal(pixels, mask, "lama", .0026))
+    seen = []
+
+    def analyze(image):
+        seen.append(int(image[45, 65, 0]))
+        return []
+
+    async def retouch(image, preset, faces):
+        assert faces.faces_detected == 0 and image.getpixel((65, 45))[0] == 190
+        return image, []
+
+    async def grade(image, preset):
+        return image
+
+    monkeypatch.setattr(deps.local_compute.engine, "analyze", analyze)
+    monkeypatch.setattr(deps.cloud_compute, "retouch_portrait", retouch)
+    monkeypatch.setattr(deps.cloud_compute, "color_grade", grade)
+    preset = resolve_preset("natural_portrait", {}, create_psd=False, create_proof=False)
+    preset.adjustments.cleanup_id = key
+    result = await deps.pipeline.process_image(photo, tmp_path / "out", preset, ComputeMode.CLOUD)
+    assert result.status == "succeeded" and seen == [190]
 
 
 def test_personal_doctor_reports_rtx2080_turing_guard_weights_and_arcface(tmp_path: Path) -> None:

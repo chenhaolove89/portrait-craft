@@ -120,6 +120,8 @@ def apply_ai_restore(
         ai_res = vision_suite.restore_image_tiled(
             arr,
             mode=settings.mode,
+            # Preserve source detail with SCUNet / NAFNet. Never run full-frame diffusion.
+            local_onnx_only=True,
             source_sha256=source_sha256,
         )
         if ai_res is not None:

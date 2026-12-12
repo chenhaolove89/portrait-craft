@@ -238,7 +238,8 @@ export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
   if (recipe.color_match && recipe.color_match.strength > EPSILON) return false;
   const adj = recipe.adjustments;
   if ((adj.local_adjustments?.length ?? 0) > 0) return false;
-  if ((adj.repairs?.length ?? 0) > 0) return false;
+  if (adj.ai_skin || adj.ai_color?.strength) return false;
+  if (adj.cleanup_id || (adj.repairs?.length ?? 0) > 0) return false;
   if ((adj.dodge_burn_strokes?.length ?? 0) > 0) return false;
   if ((adj.liquify_strokes?.length ?? 0) > 0) return false;
   if (

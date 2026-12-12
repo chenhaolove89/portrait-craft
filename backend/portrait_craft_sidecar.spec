@@ -27,6 +27,7 @@ hiddenimports = [
     "portrait_craft.core.id_photo",
     "portrait_craft.adapters.camera_profiles",
     "portrait_craft.adapters.rawpy_decoder",
+    "portrait_craft.ai_runtime.cuda_loader",
     "onnxruntime",
     "onnxruntime.capi.onnxruntime_pybind11_state",
 ]
@@ -40,6 +41,23 @@ for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "onnxrunt
     except Exception:
         datas.extend(collect_data_files(pkg))
         binaries.extend(collect_dynamic_libs(pkg))
+
+# Bundle NVIDIA CUDA 12 / cuDNN 9 runtime DLLs when building a native CUDA sidecar
+for nv_pkg in (
+    "nvidia.cuda_runtime",
+    "nvidia.cublas",
+    "nvidia.cudnn",
+    "nvidia.cufft",
+    "nvidia.curand",
+    "nvidia.cuda_nvrtc",
+):
+    try:
+        nv_datas, nv_bins, nv_hidden = collect_all(nv_pkg)
+        datas.extend(nv_datas)
+        binaries.extend(nv_bins)
+        hiddenimports.extend(nv_hidden)
+    except Exception:
+        pass
 
 a = Analysis(
     [str(ENTRY_SCRIPT)],

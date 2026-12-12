@@ -51,7 +51,6 @@ import type {
   WorkbenchRecipe,
 } from "../types/api";
 import { CloudGpuCard } from "./CloudGpuCard";
-import { PersonalBeautyGRPOCard } from "./PersonalBeautyGRPOCard";
 import { PersonalMaxQualityPanel } from "./PersonalMaxQualityPanel";
 
 export interface AIModelCenterLoaders {
@@ -148,16 +147,16 @@ const SLOT_ORDER: readonly CapabilitySlot[] = [
   "restore",
   "interactive_seg",
   "culling_iq",
-  "generative_edit",
   "vlm_agent",
   "face_parsing",
-  "face_restore",
   "face_embed",
   "body_pose",
-  "generative_retouch",
-  "generative_relight",
   "neural_color_match",
 ];
+
+function availableInEditor(model: AIModelSpec) {
+  return SLOT_ORDER.includes(model.slot) && (!["restore", "inpaint"].includes(model.slot) || model.runtime === "onnx");
+}
 
 const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
   matte: {
@@ -197,8 +196,8 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
   },
   inpaint: {
     title: "LaMa / MI-GAN 结构消除",
-    subtitle: "大尺度上下文补全与杂物消除",
-    fallback: "OpenCV 纹理补全",
+    subtitle: "局部消除路人和杂物",
+    fallback: "需安装消除模型",
   },
   relight: {
     title: "Metric3D v2 3D 表面法线重打光",
@@ -206,8 +205,8 @@ const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallb
     fallback: "Depth 物理法线重打光",
   },
   restore: {
-    title: "SCUNet / NAFNet / SeedVR2 降噪超分",
-    subtitle: "分块无损降噪去模糊与画质恢复",
+    title: "SCUNet / NAFNet 降噪去模糊",
+    subtitle: "分块处理，保留原片纹理",
     fallback: "高频保真引导降噪",
   },
   face_restore: {
@@ -373,13 +372,12 @@ export function AIModelCenterDialog({
   onModelsSync,
   onNotice,
   photoPath = "",
-  recipe,
   onPersonalEngineChanged,
   initialModels = [],
   loaders,
 }: AIModelCenterDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [models, setModels] = useState<AIModelSpec[]>(initialModels);
+  const [models, setModels] = useState<AIModelSpec[]>(() => initialModels.filter(availableInEditor));
   const [personalBeautyGRPO, setPersonalBeautyGRPO] = useState<PersonalBeautyGRPOStatus>();
   const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(externalAcceleration);
   const [loading, setLoading] = useState(false);
@@ -430,7 +428,8 @@ export function AIModelCenterDialog({
   }, [externalAcceleration, acceleration]);
 
   const applyModelsUpdate = useCallback(
-    (nextModels: AIModelSpec[]) => {
+    (allModels: AIModelSpec[]) => {
+      const nextModels = allModels.filter(availableInEditor);
       const prevActive = prevActiveIdsRef.current;
       const prevFailed = prevFailedIdsRef.current;
       const nextActive = new Set<string>();
@@ -460,7 +459,7 @@ export function AIModelCenterDialog({
       prevFailedIdsRef.current = nextFailed;
 
       setModels(nextModels);
-      onModelsSync?.(nextModels);
+      onModelsSync?.(allModels);
 
       if (newlyCompleted.length > 0) {
         setRecentlyCompleted((prev) => {
@@ -910,7 +909,6 @@ export function AIModelCenterDialog({
   const overallDownloadPct = Math.round(downloadSummary.overallProgress * 100);
   const overallSpeedLabel = formatSpeed(downloadSummary.totalSpeedBytesPerSec);
   const overallEtaLabel = formatEta(downloadSummary.etaSeconds);
-  const beautyReady = personalBeautyGRPO?.state === "ready";
   const showDownloadTray =
     downloadSummary.activeCount > 0 ||
     downloadSummary.failedCount > 0 ||
@@ -1323,8 +1321,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("generative")}
           >
             <Cloud size={13} aria-hidden="true" />
-            <span>生成式与云端</span>
-            {beautyReady && <span className="ai-tab-pill is-ready">已就绪</span>}
+            <span>模型与云端</span>
           </button>
         </nav>
 
@@ -1670,11 +1667,9 @@ export function AIModelCenterDialog({
                         ["depth", "3D 景深"],
                         ["inpaint", "结构消除"],
                         ["relight", "3D 法线打光"],
-                        ["restore", "降噪超分"],
-                        ["face_restore", "人脸重建"],
+                        ["restore", "降噪去模糊"],
                         ["interactive_seg", "交互选区"],
                         ["culling_iq", "智能选片"],
-                        ["generative_edit", "指令编辑"],
                         ["vlm_agent", "修图大脑"],
                       ] as const
                     ).map(([key, label]) => (
@@ -1979,7 +1974,7 @@ export function AIModelCenterDialog({
                 >
                   <span className="ai-tier-pill-code">ALL · 扩展模式</span>
                   <span className="ai-tier-pill-name">完整扩展 / 个人叠加权重</span>
-                  <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、CodeFormer 糊脸重建、Sapiens 等扩展模型</span>
+                  <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、Sapiens 等扩展模型</span>
                 </button>
               </div>
             </section>
@@ -2021,17 +2016,11 @@ export function AIModelCenterDialog({
             hidden={activeTab !== "generative"}
           >
             <p className="ai-section-caption">
-              常规人像修图、抠图与景深仅使用「核心能力与模型」中的本机轻量化模型；以下为可选的生成式精修与云端大模型加速配置。
+              局部消除使用本机 LaMa 或 MI-GAN。
             </p>
 
             {personalBeautyGRPO && (
               <>
-                <PersonalBeautyGRPOCard
-                  status={personalBeautyGRPO}
-                  photoPath={photoPath}
-                  recipe={recipe}
-                  onConfigured={setPersonalBeautyGRPO}
-                />
                 <PersonalMaxQualityPanel
                   photoPath={photoPath}
                   commercialOnly={commercialOnly}

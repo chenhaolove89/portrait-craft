@@ -2,7 +2,9 @@
 param(
     [switch]$SidecarOnly,
     [switch]$SkipSelfTest,
-    [string]$TargetTriple = ""
+    [string]$TargetTriple = "",
+    [ValidateSet("auto", "cuda", "directml")]
+    [string]$GpuBackend = "auto"
 )
 
 $ErrorActionPreference = "Stop"
@@ -46,6 +48,21 @@ $FoundationAssets = @(
         Name   = "selfie_multiclass_256x256.tflite"
         Url    = "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite"
         Sha256 = "c6748b1253a99067ef71f7e26ca71096cd449baefa8f101900ea23016507e0e0"
+    },
+    @{
+        Name   = "face_landmarker.task"
+        Url    = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
+        Sha256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+    },
+    @{
+        Name   = "hand_landmarker.task"
+        Url    = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+        Sha256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1"
+    },
+    @{
+        Name   = "hair_segmenter.tflite"
+        Url    = "https://storage.googleapis.com/mediapipe-models/image_segmenter/hair_segmenter/float32/latest/hair_segmenter.tflite"
+        Sha256 = "2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84"
     }
 )
 
@@ -79,6 +96,20 @@ New-Item -ItemType Directory -Force -Path $TauriBinariesDir | Out-Null
 
 Push-Location $BackendDir
 try {
+    $ResolvedGpu = $GpuBackend
+    if ($ResolvedGpu -eq "auto") {
+        if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+            $ResolvedGpu = "cuda"
+        } else {
+            $ResolvedGpu = "cuda"
+        }
+    }
+    Write-Host "==> Configuring sidecar GPU runtime backend: $ResolvedGpu" -ForegroundColor Cyan
+    if ($ResolvedGpu -eq "directml") {
+        & uv pip install --reinstall onnxruntime-directml
+    } else {
+        & uv sync --extra cuda
+    }
     $env:PORTRAIT_CRAFT_SIDECAR_NAME = $BinaryBaseName
     & uv run --with pyinstaller pyinstaller `
         --noconfirm `

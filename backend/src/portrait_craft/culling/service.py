@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import queue
 import threading
 import time
 from collections import OrderedDict
@@ -65,7 +66,11 @@ class SmartCullService:
         self.darktable = darktable
         self._injected_analyzer = face_analyzer
         self.vision_suite = vision_suite
+        cpu_cores = os.cpu_count() or 4
+        self._cull_workers = 1 if face_analyzer is not None else max(2, min(4, cpu_cores // 2))
         self._analyzer_lock = threading.Lock()
+        self._analyzer_pool: queue.LifoQueue[FaceAnalyzer] = queue.LifoQueue()
+        self._created_analyzers: list[FaceAnalyzer] = []
         self._cache_lock = threading.Lock()
         self._crop_decode_locks: dict[int, asyncio.Lock] = {}
         self._jobs_lock = threading.Lock()
@@ -91,19 +96,33 @@ class SmartCullService:
                         self._crop_decode_locks.pop(oldest_key, None)
             return lock
 
-    def _get_face_analyzer(self) -> FaceAnalyzer:
+    @contextlib.contextmanager
+    def _lease_face_analyzer(self):
+        """Lease a thread- dedicated FaceAnalyzer from the bounded multi-core pool."""
         if self._injected_analyzer is not None:
-            return self._injected_analyzer
-        from portrait_craft.retouch.face import MediaPipeFaceAnalyzer
+            with self._analyzer_lock:
+                yield self._injected_analyzer
+            return
 
-        self._injected_analyzer = MediaPipeFaceAnalyzer(
-            max_faces=8,
-            detection_max_side=1600,
-            min_detection_confidence=0.45,
-            refine_landmarks=True,
-            vision_suite=self.vision_suite,
-        )
-        return self._injected_analyzer
+        analyzer: FaceAnalyzer | None = None
+        with contextlib.suppress(queue.Empty):
+            analyzer = self._analyzer_pool.get_nowait()
+        if analyzer is None:
+            from portrait_craft.retouch.face import MediaPipeFaceAnalyzer
+
+            analyzer = MediaPipeFaceAnalyzer(
+                max_faces=8,
+                detection_max_side=1600,
+                min_detection_confidence=0.45,
+                refine_landmarks=True,
+                vision_suite=self.vision_suite,
+            )
+            with self._analyzer_lock:
+                self._created_analyzers.append(analyzer)
+        try:
+            yield analyzer
+        finally:
+            self._analyzer_pool.put(analyzer)
 
     def _collect_targets(
         self,
@@ -201,8 +220,7 @@ class SmartCullService:
         rgb, captured_at = await _decode_source_for_culling(resolved, darktable=self.darktable)
 
         def _run_analysis() -> tuple[PhotoCullAnalysis, _VisualSignature]:
-            with self._analyzer_lock:
-                analyzer = self._get_face_analyzer()
+            with self._lease_face_analyzer() as analyzer:
                 return analyze_photo_array(
                     display_path,
                     rgb,
@@ -239,13 +257,34 @@ class SmartCullService:
             max_images=max_images,
         )
 
+        total = len(files)
+        sem = asyncio.Semaphore(self._cull_workers)
+        ordered_results: list[tuple[PhotoCullAnalysis, _VisualSignature] | None] = [None] * total
+        completed_count = 0
+        progress_lock = threading.Lock()
+
+        if progress_cb is not None and total > 0:
+            progress_cb(0, total, Path(files[0][0]).name)
+
+        async def _worker(idx: int, disp_p: str, res_p: Path) -> None:
+            nonlocal completed_count
+            async with sem:
+                res_item = await self._analyze_single_path(disp_p, res_p)
+                ordered_results[idx] = res_item
+                if progress_cb is not None:
+                    with progress_lock:
+                        completed_count += 1
+                        done_now = completed_count
+                    progress_cb(done_now, total, Path(disp_p).name)
+
+        await asyncio.gather(
+            *(_worker(i, dp, rp) for i, (dp, rp) in enumerate(files))
+        )
         analyses: list[PhotoCullAnalysis] = []
         signatures: dict[str, _VisualSignature] = {}
-        total = len(files)
-        for index, (display_path, resolved_path) in enumerate(files):
-            if progress_cb is not None:
-                progress_cb(index, total, Path(display_path).name)
-            analysis, sig = await self._analyze_single_path(display_path, resolved_path)
+        for item in ordered_results:
+            assert item is not None
+            analysis, sig = item
             analyses.append(analysis)
             signatures[analysis.path] = sig
 

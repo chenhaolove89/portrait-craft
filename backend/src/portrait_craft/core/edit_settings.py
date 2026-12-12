@@ -531,6 +531,21 @@ class RestoreSettings(BaseModel):
     face_restore_strength: PercentUnit = 65.0
 
 
+class AutoColorMix(BaseModel):
+    """Frozen scene recommendation, independent of the manual tone controls."""
+
+    model_config = ConfigDict(extra="forbid")
+    strength: PercentUnit
+    exposure: float = Field(0, ge=-4, le=4, allow_inf_nan=False)
+    contrast: Signed = 0
+    highlights: Signed = 0
+    shadows: Signed = 0
+    whites: Signed = 0
+    blacks: Signed = 0
+    temperature: Signed = 0
+    tint: Signed = 0
+
+
 class EditSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -558,6 +573,9 @@ class EditSettings(BaseModel):
     facial_details: FacialDetailSettings = Field(default_factory=FacialDetailSettings)
     framing: Framing = Field(default_factory=Framing)
     local_adjustments: list[LocalAdjustment] = Field(default_factory=list, max_length=8)
+    ai_skin: PercentUnit | None = None
+    ai_color: AutoColorMix | None = None
+    cleanup_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     repairs: list[RepairStroke] = Field(default_factory=list, max_length=64)
     mask_corrections: MaskCorrections = Field(default_factory=MaskCorrections)
     dodge_burn_strokes: list[DodgeBurnStroke] = Field(default_factory=list, max_length=128)

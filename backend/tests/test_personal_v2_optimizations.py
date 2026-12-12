@@ -7,7 +7,7 @@ Covers:
     slot protocol, dynamic Diffusers multi-ref signature routing, and CloudSlotBridge
     human_parsing (Sapiens2 28-class) wired into HeavyAIVisionSuite with AssetMapCache.
   - P1-1: Native 32px-aligned equal-area aspect buckets for sd-cli (2:3, 3:4, 16:9, square)
-    and Popen cancel_event termination + /api/models/personal/generative/cancel.
+    and Popen cancel_event termination.
   - P1-2: 3-Band CIE-LAB multiband_skin pore lock, byte-exact localized mask compositing,
     and unique non-overwriting filenames across generative/run and save-layer.
   - P2-2: Layered PSD export via photocraft-cli and graceful PNG fallback when CLI is absent.
@@ -532,99 +532,52 @@ def test_multiband_skin_preserves_high_freq_pores_and_mask_locks_black_pixels() 
     assert float(composited[64, 64].mean()) > float(src[64, 64].mean()) + 20.0
 
 
-def test_generative_run_multiband_mask_unique_naming_and_psd_export(tmp_path: Path) -> None:
-    received_mask_sizes: list[tuple[int, int] | None] = []
+def _local_cleanup_app(tmp_path: Path, **kwargs: Any) -> Any:
+    app = _build_test_app(tmp_path, **kwargs)
+    local = app.state.container.local_compute
+    local.engine.face_analyzer.analyze = lambda _rgb: []
 
-    def _retouch_runner(
-        _spec: CloudSlotSpec,
-        image: Image.Image,
-        mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        received_mask_sizes.append(mask.size if mask is not None else None)
-        # Return strongly brightened output so mask isolation is easy to verify
-        return SlotInferenceOutput(
-            image=Image.new("RGB", image.size, (235, 220, 210)),
-            output_kind="rgb",
-        )
+    def fill(crop, mask, *, engine_mode, local_only):
+        assert engine_mode == "ai" and local_only
+        assert np.any(mask) and np.any(mask == 0)
+        return np.full_like(crop, 150), "lama-inpaint-large"
 
-    worker = create_worker_app(
-        auth_token="tok-v2",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_retouch": _retouch_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-v2.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
+    local.vision_suite.inpaint_roi = fill
+    return app
 
-    out_dir = tmp_path / "exports"
+
+def _cleanup_request(photo: Path) -> dict[str, Any]:
+    import hashlib
+
+    return {
+        "input_path": str(photo), "source_sha256": hashlib.sha256(photo.read_bytes()).hexdigest(),
+        "target": "object",
+        "strokes": [{"size": 0.10, "points": [[0.5, 0.5]], "flow": 1, "feather": 0}],
+    }
+
+
+def test_cleanup_mask_unique_naming_and_psd_export(tmp_path: Path) -> None:
+    app = _local_cleanup_app(tmp_path)
+    photo = tmp_path / "photo.png"
+    out_dir = tmp_path / "out"
     out_dir.mkdir()
-    photo = tmp_path / "portrait.png"
-    src_arr = np.full((64, 64, 3), [120, 100, 90], dtype=np.uint8)
-    Image.fromarray(src_arr, mode="RGB").save(photo)
-
-    mask_arr = np.zeros((64, 64), dtype=np.uint8)
-    mask_arr[16:48, 16:48] = 255
-    mask_url = _make_data_url(Image.fromarray(mask_arr, mode="L"))
-
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45003)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-v2.trycloudflare.com", "token": "tok-v2"},
-        ).status_code == 200
-
-        # 1) generative_retouch defaults to multiband_skin + forwards mask + keeps unmasked corner byte-exact
-        run1 = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "cloud",
-                "slot": "generative_retouch",
-                "mask_data_url": mask_url,
-                "seed": 77,
-                "enforce_identity_gate": False,
-                "save_rgba_layer": True,
-                "output_dir": str(out_dir),
-            },
-        )
-        assert run1.status_code == 200
-        b1 = run1.json()
-        assert b1["applied"] is True
-        assert b1["fusion_mode"] == "multiband_skin"
-        assert received_mask_sizes == [(64, 64)]
-        path1 = Path(b1["saved_layer_path"])
-        assert path1.is_file()
-        assert "-s77-layer.png" in path1.name
-
-        # Corner pixel (0, 0) is outside mask -> byte-exact original [120, 100, 90]
-        with Image.open(path1) as saved1:
-            assert tuple(int(v) for v in np.asarray(saved1)[0, 0, :3]) == (120, 100, 90)
-
-        # 2) Second run with same seed allocates unique non-overwriting file (-2)
-        run2 = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "cloud",
-                "slot": "generative_retouch",
-                "seed": 77,
-                "enforce_identity_gate": False,
-                "save_rgba_layer": True,
-                "output_dir": str(out_dir),
-            },
-        )
-        assert run2.status_code == 200
-        path2 = Path(run2.json()["saved_layer_path"])
-        assert path2.is_file() and path2 != path1
-        assert path2.name.endswith("-s77-layer-2.png")
-
-        # 3) Cancel endpoint responds cleanly when idle
-        cancel_idle = client.post("/api/models/personal/generative/cancel")
-        assert cancel_idle.status_code == 200
-        assert cancel_idle.json()["cancelled"] is False
+    Image.new("RGB", (256, 192), (112, 125, 130)).save(photo)
+    endpoint = "/api/models/personal/generative/"
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45009)) as client:
+        run = client.post(endpoint + "run", json=_cleanup_request(photo))
+        assert run.status_code == 200, run.text
+        b1 = run.json()
+        png = np.asarray(Image.open(io.BytesIO(base64.b64decode(b1["evaluated"].split(",", 1)[1]))))
+        assert tuple(png[0, 0]) == (112, 125, 130)
+        assert tuple(png[96, 128]) == (150, 150, 150)
+        paths = set()
+        for _ in range(2):
+            saved = client.post(endpoint + "save-layer", json={
+                "source_path": str(photo), "result_id": b1["result_id"], "output_dir": str(out_dir),
+            })
+            assert saved.status_code == 200
+            paths.add(saved.json()["path"])
+        assert len(paths) == 2
 
         # 4) PSD export without photocraft-cli falls back gracefully to lossless PNG
         app.state.container.photocraft.discover_cli = lambda: None
@@ -632,7 +585,7 @@ def test_generative_run_multiband_mask_unique_naming_and_psd_export(tmp_path: Pa
             "/api/models/personal/generative/export-psd",
             json={
                 "source_path": str(photo),
-                "image_data_url": b1["evaluated"],
+                "result_id": b1["result_id"],
                 "output_dir": str(out_dir),
                 "suffix": "retouch-s77",
             },
@@ -668,9 +621,9 @@ def test_generative_run_multiband_mask_unique_naming_and_psd_export(tmp_path: Pa
             "/api/models/personal/generative/export-psd",
             json={
                 "source_path": str(photo),
-                "image_data_url": b1["evaluated"],
+                "result_id": b1["result_id"],
                 "output_dir": str(out_dir),
-                "layer_name": "FLUX.2 Retouch",
+                "layer_name": "Local cleanup",
                 "suffix": "retouch-s77",
             },
         )
@@ -687,33 +640,8 @@ def test_generative_run_multiband_mask_unique_naming_and_psd_export(tmp_path: Pa
 # ---------------------------------------------------------------------------
 
 
-def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mismatch(
-    tmp_path: Path,
-) -> None:
-    def _relight_runner(
-        _spec: CloudSlotSpec,
-        image: Image.Image,
-        _mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        # Return a modest 1024px guide; local illumination ratio fusion must keep full 2400x1600!
-        return SlotInferenceOutput(
-            image=Image.new("RGB", (1024, 682), (220, 200, 185)),
-            output_kind="rgb",
-        )
-
-    worker = create_worker_app(
-        auth_token="tok-fullres",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_relight": _relight_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-fullres.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
-
+def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mismatch(tmp_path: Path) -> None:
+    app = _local_cleanup_app(tmp_path)
     out_dir = tmp_path / "out"
     out_dir.mkdir()
     photo_a = tmp_path / "photo_a.png"
@@ -722,20 +650,7 @@ def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mi
     Image.new("RGB", (320, 240), (90, 95, 100)).save(photo_b)
 
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45010)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-fullres.trycloudflare.com", "token": "tok-fullres"},
-        ).status_code == 200
-
-        run_resp = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo_a),
-                "backend": "cloud",
-                "slot": "generative_relight",
-                "enforce_identity_gate": False,
-            },
-        )
+        run_resp = client.post("/api/models/personal/generative/run", json=_cleanup_request(photo_a))
         assert run_resp.status_code == 200
         body = run_resp.json()
         result_id = body["result_id"]
@@ -752,7 +667,6 @@ def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mi
             json={
                 "source_path": str(photo_a),
                 "result_id": result_id,
-                "image_data_url": body["evaluated"],
                 "output_dir": str(out_dir),
                 "suffix": "fullres",
             },
@@ -803,21 +717,18 @@ def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mi
         for action in ("save-layer", "export-psd"):
             legacy = {"source_path": str(photo_a), "image_data_url": body["evaluated"], "output_dir": str(out_dir)}
             assert client.post(endpoint + action, json=legacy).status_code == 422
-            wrong = {**legacy, "source_path": str(photo_b), "result_id": result_id}
+            wrong = {**native, "source_path": str(photo_b), "output_dir": str(out_dir)}
             assert client.post(endpoint + action, json=wrong).status_code == 422
 
         # Replacing a file at the same path must not merge the old layer with a new base.
         Image.new("RGB", (2400, 1600), (10, 50, 110)).save(photo_a)
         assert client.post(endpoint + "download-png", json=native).status_code == 422
         for _ in range(2):
-            new_result = client.post(endpoint + "run", json={
-                "input_path": str(photo_b), "backend": "cloud", "slot": "generative_relight",
-                "enforce_identity_gate": False,
-            })
-            assert new_result.json()["applied"]
+            new_result = client.post(endpoint + "run", json=_cleanup_request(photo_b))
+            assert new_result.json()["result_id"]
         for action in ("save-layer", "export-psd"):
             expired = client.post(endpoint + action, json={
-                **native, "image_data_url": body["evaluated"], "output_dir": str(out_dir),
+                **native, "output_dir": str(out_dir),
             })
             assert expired.status_code == 422
             assert "过期" in expired.json()["detail"]
@@ -827,26 +738,7 @@ def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mi
 def test_raw_camera_files_supported_in_generative_run_and_export_psd(tmp_path: Path) -> None:
     from portrait_craft.core.precision import WorkingImage
 
-    def _edit_runner(
-        _spec: CloudSlotSpec,
-        image: Image.Image,
-        _mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        return SlotInferenceOutput(image=Image.new("RGB", image.size, (180, 170, 160)), output_kind="rgb")
-
-    worker = create_worker_app(
-        auth_token="tok-raw",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_edit": _edit_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-raw.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
-
+    app = _local_cleanup_app(tmp_path)
     raw_photo = tmp_path / "IMG_0001.CR3"
     raw_photo.write_bytes(b"FAKE-CR3-RAW")
     decoded_calls: list[Path] = []
@@ -859,23 +751,10 @@ def test_raw_camera_files_supported_in_generative_run_and_export_psd(tmp_path: P
     app.state.container.photocraft.discover_cli = lambda: None
 
     with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45011)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-raw.trycloudflare.com", "token": "tok-raw"},
-        ).status_code == 200
-
-        run_resp = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(raw_photo),
-                "backend": "cloud",
-                "slot": "generative_edit",
-                "enforce_identity_gate": False,
-            },
-        )
+        run_resp = client.post("/api/models/personal/generative/run", json=_cleanup_request(raw_photo))
         assert run_resp.status_code == 200
         body = run_resp.json()
-        assert body["applied"] is True
+        assert body["result_id"]
 
         psd_resp = client.post(
             "/api/models/personal/generative/export-psd",
@@ -921,64 +800,13 @@ def test_arcface_identity_gate_resizes_generated_and_checks_multiple_faces(tmp_p
     assert decision.status == "pass"
     assert seen_shapes == [(256, 256), (256, 256)]
 
-    # Multi-face worst-case check: face_a passes (1.0) while face_b drifts (0.0) -> blocked!
-    def _edit_runner(
-        _spec: CloudSlotSpec,
-        image: Image.Image,
-        _mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        return SlotInferenceOutput(image=Image.new("RGB", (64, 64), (200, 190, 180)), output_kind="rgb")
+    # All detected faces are protected before the local model can receive a patch.
+    from portrait_craft.core.cleanup import _check_faces
 
-    worker = create_worker_app(
-        auth_token="tok-mf",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_edit": _edit_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-mf.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
-
-    class TwoFaceEmbedder:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def embed(self, image: np.ndarray, face: AnalyzedFace) -> np.ndarray:
-            self.calls += 1
-            is_gen = float(image.mean()) > 150.0
-            if face is face_a:
-                return np.array([1.0, 0.0], dtype=np.float32)
-            # Second face drifted orthogonally in generated output
-            return np.array([0.0, 1.0] if is_gen else [1.0, 0.0], dtype=np.float32)
-
-    app.state.personal_arcface_embedder = TwoFaceEmbedder()
-    app.state.container.local_compute.engine.face_analyzer.analyze = lambda _arr: [face_a, face_b]
-
-    photo = tmp_path / "couple.png"
-    Image.fromarray(src, mode="RGB").save(photo)
-
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45012)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-mf.trycloudflare.com", "token": "tok-mf"},
-        ).status_code == 200
-        resp = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "cloud",
-                "slot": "generative_edit",
-                "enforce_identity_gate": True,
-            },
-        )
-        assert resp.status_code == 200
-        gate = resp.json()["identity_gate"]
-        assert gate["status"] == "blocked"
-        assert gate["blend_weight"] == 0.0
-        assert "2 张人脸" in gate["message"]
+    mask = np.zeros((256, 256), np.uint8)
+    mask[50:70, 160:180] = 255
+    with pytest.raises(ValueError, match="人脸"):
+        _check_faces(mask, [face_a.bounds, face_b.bounds], "object")
 
 
 def test_cloud_provider_upload_downscale_no_readtimeout_retry_and_error_detail() -> None:
@@ -1355,52 +1183,14 @@ def test_arcface_embedder_supports_fp16_and_nhwc_inputs_and_runs_on_cpu(
     embedder.close()
     assert embedder._session is None
 
-    # Verify /api/models/personal/generative/run pins ArcFace to CPUExecutionProvider (0 MB CUDA VRAM)
+    # Cleanup never needs an identity embedder or a generated face.
     recorded_ort_providers.clear()
-
-    def _edit_runner(
-        _spec: CloudSlotSpec,
-        image: Image.Image,
-        _mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        return SlotInferenceOutput(image=image.copy(), output_kind="rgb")
-
-    worker = create_worker_app(
-        auth_token="tok-cpu-arc",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_edit": _edit_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-cpu-arc.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
-    app.state.container.local_compute.model_manager.models_dir.mkdir(parents=True, exist_ok=True)
-    (app.state.container.local_compute.model_manager.models_dir / "glintr100.onnx").write_bytes(b"fake")
-    app.state.container.local_compute.engine.face_analyzer.analyze = lambda _arr: [face]
-
-    photo = tmp_path / "portrait_arc.png"
-    Image.new("RGB", (160, 160), (130, 120, 115)).save(photo)
-
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45019)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-cpu-arc.trycloudflare.com", "token": "tok-cpu-arc"},
-        ).status_code == 200
-        resp = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "cloud",
-                "slot": "generative_edit",
-                "enforce_identity_gate": True,
-            },
-        )
-        assert resp.status_code == 200
-        assert resp.json()["identity_gate"]["status"] == "pass"
-        assert recorded_ort_providers == [["CPUExecutionProvider"]]
+    app = _local_cleanup_app(tmp_path)
+    photo = tmp_path / "photo.png"
+    Image.new("RGB", (128, 128), (100, 100, 100)).save(photo)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45014)) as client:
+        assert client.post("/api/models/personal/generative/run", json=_cleanup_request(photo)).status_code == 200
+    assert recorded_ort_providers == []
 
 
 def test_cloud_worker_lbm_default_1_step_and_teardown_hooks() -> None:
@@ -1575,11 +1365,10 @@ def test_cloud_worker_fp8_dtype_birefnet_unpack_exif_and_gated_hint(
         assert "HF_TOKEN" in resp_gated.json()["detail"]
 
 
-def test_local_mask_runs_before_arcface_and_decodes_rgba_transparent_brush_mask(tmp_path: Path) -> None:
+def test_cleanup_rejects_external_masks_and_decodes_legacy_rgba_transparent_brush_mask(tmp_path: Path) -> None:
     import base64
 
     from portrait_craft.api.personal_models import _decode_data_url_mask
-    from portrait_craft.retouch.face import AnalyzedFace
 
     # 1) Transparent RGBA PNG with white brush on lower half -> upper half 0, lower half 255
     rgba_white_brush = np.zeros((160, 160, 4), dtype=np.uint8)
@@ -1601,139 +1390,28 @@ def test_local_mask_runs_before_arcface_and_decodes_rgba_transparent_brush_mask(
     assert int(dec_black[20, 80]) == 0
     assert int(dec_black[120, 80]) == 255
 
-    # 3) Dress-only mask locks the face BEFORE ArcFace runs -> zero false-positive face-drift block!
-    def _edit_runner(
-        _spec: CloudSlotSpec,
-        image: Image.Image,
-        _mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        # Drastically modifies BOTH face and dress regions
-        return SlotInferenceOutput(image=Image.new("RGB", image.size, (240, 60, 60)), output_kind="rgb")
-
-    worker = create_worker_app(
-        auth_token="tok-mask-arc",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_edit": _edit_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-mask-arc.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
-
-    face = AnalyzedFace(
-        bounds=(40, 10, 120, 70),
-        landmarks=np.full((468, 2), [80.0, 40.0], dtype=np.float32),
-        skin_mask=np.zeros((160, 160), dtype=np.uint8),
-    )
-
-    class FacePixelEmbedder:
-        def embed(self, image: np.ndarray, f: AnalyzedFace) -> np.ndarray:
-            x0, y0, x1, y1 = f.bounds
-            crop = image[y0:y1, x0:x1]
-            # Returns [1, 0] if face matches original blue-gray (~110), [0, 1] if altered red (>180)
-            return np.array([0.0, 1.0] if float(crop[..., 0].mean()) > 160.0 else [1.0, 0.0], dtype=np.float32)
-
-    app.state.personal_arcface_embedder = FacePixelEmbedder()
-    app.state.container.local_compute.engine.face_analyzer.analyze = lambda _arr: [face]
-
-    photo = tmp_path / "dress_edit.png"
-    Image.new("RGB", (160, 160), (100, 110, 120)).save(photo)
-
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45020)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-mask-arc.trycloudflare.com", "token": "tok-mask-arc"},
-        ).status_code == 200
-        resp = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "cloud",
-                "slot": "generative_edit",
-                "fusion_mode": "none",
-                "strength": 1.0,
-                "mask_data_url": mask_url_white,
-                "enforce_identity_gate": True,
-            },
-        )
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["applied"] is True
-        assert body["identity_gate"]["status"] == "pass"
-        assert body["identity_gate"]["similarity"] >= 0.99
-
-        # Save layer and verify face stayed exact (100, 110, 120) while dress center updated to red (240, 60, 60)
-        save_resp = client.post(
-            "/api/models/personal/generative/save-layer",
-            json={
-                "source_path": str(photo),
-                "result_id": body["result_id"],
-                "output_dir": str(tmp_path),
-            },
-        )
-        assert save_resp.status_code == 200
-        saved_arr = np.asarray(Image.open(save_resp.json()["path"]).convert("RGB"))
-        assert tuple(int(c) for c in saved_arr[40, 80]) == (100, 110, 120)
-        assert tuple(int(c) for c in saved_arr[125, 80]) == (240, 60, 60)
+    app = _local_cleanup_app(tmp_path)
+    photo = tmp_path / "subject.png"
+    Image.new("RGB", (160, 160), (101, 111, 116)).save(photo)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45013)) as client:
+        payload = _cleanup_request(photo)
+        payload["mask_data_url"] = mask_url_white
+        assert client.post("/api/models/personal/generative/run", json=payload).status_code == 422
 
 
-def test_generative_run_honors_strength_fullres_alignment_and_autosave_failure_preservation(
-    tmp_path: Path,
-) -> None:
-    def _small_runner(
-        _spec: CloudSlotSpec,
-        _image: Image.Image,
-        _mask: Image.Image | None,
-        _refs: list[Image.Image],
-        _params: dict[str, Any],
-    ) -> SlotInferenceOutput:
-        # Deliberately return half-resolution (100x60) for a 200x120 source
-        return SlotInferenceOutput(image=Image.new("RGB", (100, 60), (200, 200, 200)), output_kind="rgb")
-
-    worker = create_worker_app(
-        auth_token="tok-str",
-        gpu_info=_g4_gpu(),
-        custom_runners={"generative_edit": _small_runner},
-    )
-    async_client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=worker),
-        base_url="https://colab-str.trycloudflare.com",
-    )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
-
+def test_cleanup_save_failure_preserves_native_result_for_retry(tmp_path: Path) -> None:
+    app = _local_cleanup_app(tmp_path)
     photo = tmp_path / "src_200.png"
     Image.new("RGB", (200, 120), (100, 100, 100)).save(photo)
-
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45021)) as client:
-        assert client.put(
-            "/api/models/personal/cloud",
-            json={"base_url": "https://colab-str.trycloudflare.com", "token": "tok-str"},
-        ).status_code == 200
-        resp = client.post(
-            "/api/models/personal/generative/run",
-            json={
-                "input_path": str(photo),
-                "backend": "cloud",
-                "slot": "generative_edit",
-                "fusion_mode": "none",
-                "strength": 0.5,
-                "enforce_identity_gate": False,
-                "save_rgba_layer": True,
-                "output_dir": str(tmp_path / "does-not-exist"),
-            },
-        )
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 45015)) as client:
+        resp = client.post("/api/models/personal/generative/run", json=_cleanup_request(photo))
         assert resp.status_code == 200
         body = resp.json()
-        # Completed render is preserved even though auto-save dir failed!
-        assert body["applied"] is True
-        assert body["result_id"] is not None
-        assert body["saved_layer_path"] is None
-        assert body["message"] and "自动写入图层失败" in body["message"]
-
-        # Saving via cached result_id writes native 200x120 blended 50% -> RGB (150, 150, 150)
+        failed = client.post("/api/models/personal/generative/save-layer", json={
+            "source_path": str(photo), "result_id": body["result_id"],
+            "output_dir": str(tmp_path / "does-not-exist"),
+        })
+        assert failed.status_code in (403, 422)
         save_resp = client.post(
             "/api/models/personal/generative/save-layer",
             json={
@@ -1744,9 +1422,10 @@ def test_generative_run_honors_strength_fullres_alignment_and_autosave_failure_p
         )
         assert save_resp.status_code == 200
         saved = save_resp.json()
-        assert saved["width"] == 200 and saved["height"] == 120
-        arr = np.asarray(Image.open(saved["path"]).convert("RGB"))
-        assert abs(int(arr[60, 100, 0]) - 150) <= 1
+        assert (saved["width"], saved["height"]) == (200, 120)
+        with Image.open(saved["path"]) as image:
+            assert image.getpixel((80, 40)) == (100, 100, 100)
+            assert image.getpixel((100, 60)) == (150, 150, 150)
 
 
 def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
@@ -1777,7 +1456,7 @@ def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
         transport=httpx.ASGITransport(app=worker),
         base_url="https://colab-hp.trycloudflare.com",
     )
-    app = _build_test_app(tmp_path, cloud_client=async_client)
+    app = _local_cleanup_app(tmp_path, cloud_client=async_client)
 
     photo = tmp_path / "parse_src.png"
     Image.new("RGB", (80, 80), (90, 90, 90)).save(photo)
@@ -1800,6 +1479,15 @@ def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
         assert int(eval_arr[25, 25].max()) > 100
         assert not np.array_equal(eval_arr[25, 25], eval_arr[55, 25])
 
+        # Even a native-sized arbitrary upload cannot substitute for a checked result.
+        endpoint = "/api/models/personal/generative/"
+        candidate = client.post(endpoint + "run", json=_cleanup_request(photo)).json()
+        for action in ("save-layer", "export-psd"):
+            for extra in ({}, {"result_id": candidate["result_id"]}):
+                assert client.post(endpoint + action, json={
+                    "source_path": str(photo), "image_data_url": prev_body["evaluated"], **extra,
+                }).status_code == 422
+
         # Honest PSD fallback error when photocraft-cli IS present but fails
         app.state.container.photocraft.discover_cli = lambda: tmp_path / "fake-photocraft-cli"
 
@@ -1811,7 +1499,7 @@ def test_cloud_preview_colorizes_human_parsing_and_surfaces_psd_error_honestly(
             "/api/models/personal/generative/export-psd",
             json={
                 "source_path": str(photo),
-                "image_data_url": prev_body["evaluated"],
+                "result_id": candidate["result_id"],
                 "output_dir": str(tmp_path),
             },
         )

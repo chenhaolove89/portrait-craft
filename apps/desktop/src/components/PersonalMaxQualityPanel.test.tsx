@@ -193,12 +193,11 @@ function buildSampleCloud(): PersonalCloudStatus {
 }
 
 describe("PersonalMaxQualityPanel", () => {
-  it("renders T6 Colab G4 cloud status, RTX 2080 Turing guard, and 3-tier license badges", () => {
+  it("renders T6 Colab G4 cloud status, RTX 2080 Turing guard, and only applicable analysis models", () => {
     const html = renderToStaticMarkup(
       <PersonalMaxQualityPanel
         photoPath="/photos/portrait.jpg"
         initialCatalog={buildSampleCatalog()}
-        initialSdCpp={buildSampleSdCpp()}
         initialCloud={buildSampleCloud()}
       />,
     );
@@ -210,11 +209,8 @@ describe("PersonalMaxQualityPanel", () => {
     expect(html).toContain("一键本机 RTX 2080 体检");
     expect(html).toContain("深度校验 SHA-256");
     expect(html).toContain("云端预览");
-    expect(html).toContain("Turing 安全护栏 · auto · disk offload");
-    expect(html).toContain("原生 RGBA");
-    expect(html).toContain("纯商用 · Apache-2.0");
+    expect(html).not.toMatch(/sd-cli|GGUF|SeedVR2|生成式|LBM Relighting/);
     expect(html).toContain("条件社区 · DINOv3 License");
-    expect(html).toContain("个人非商 · CC-BY-NC-4.0");
     expect(html).toContain("已启用 RTX 2080 / Turing 兼容过滤");
   });
 
@@ -236,7 +232,6 @@ describe("PersonalMaxQualityPanel", () => {
         photoPath="/photos/portrait.jpg"
         commercialOnly={true}
         initialCatalog={buildSampleCatalog()}
-        initialSdCpp={buildSampleSdCpp()}
         initialCloud={cloudWithInpaint}
       />,
     );
@@ -244,7 +239,7 @@ describe("PersonalMaxQualityPanel", () => {
     expect(html).toContain("当前处于「仅商用安全权重」模式");
     expect(html).toContain("ALL · 扩展协议");
     expect(html).toContain("常规管线受商用策略过滤");
-    expect(html).toContain("需涂抹掩码 · 消除笔刷自动调用");
+    expect(html).not.toContain("ObjectClear");
   });
 
   it("wires personal catalog, sd-cli, cloud config, cloud unload, and cloud slot preview client helpers", async () => {

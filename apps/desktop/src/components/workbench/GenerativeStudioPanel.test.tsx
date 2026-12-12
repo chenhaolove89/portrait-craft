@@ -1,8 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { GenerativeStudioPanel } from "./GenerativeStudioPanel";
+import { GenerativeStudioPanel, cleanupPoint } from "./GenerativeStudioPanel";
 import {
-  cancelPersonalGenerativeEdit,
+  applyCleanup,
+  loadCleanupBase,
+  remapCleanupFaces,
   downloadPersonalGenerativePng,
   exportPersonalGenerativePsd,
   fetchPersonalDoctor,
@@ -10,8 +12,6 @@ import {
   savePersonalGenerativeLayer,
 } from "../../services/client";
 import type {
-  PersonalCloudStatus,
-  PersonalGenerativeRunResult,
   SdCppEngineStatus,
 } from "../../types/api";
 
@@ -20,40 +20,6 @@ const originalFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = originalFetch;
 });
-
-function buildCloudStatus(): PersonalCloudStatus {
-  return {
-    configured: true,
-    base_url: "https://colab-g4.trycloudflare.com",
-    has_token: true,
-    status: "ready",
-    error: null,
-    capabilities: {
-      status: "ok",
-      gpu_name: "NVIDIA RTX PRO 6000 Blackwell",
-      vram_total_mb: 98304,
-      vram_free_mb: 90000,
-      cloud_tier: "cloud_flagship",
-      tier_code: "T6",
-      commercial_only: false,
-      resident_mode: true,
-      worker_version: "1.1.0",
-      slots: [
-        {
-          slot: "generative_edit",
-          model_id: "minimax-h3-image-33b-cloud",
-          name: "MiniMax H3-Image (33.1B)",
-          precision: "fp8",
-          license: "MiniMax Community",
-          license_tier: "conditional_community",
-          commercial_ok: false,
-          loaded_in_vram: true,
-          max_input_size: 4096,
-        },
-      ],
-    },
-  };
-}
 
 function buildSdCppStatus(): SdCppEngineStatus {
   return {
@@ -95,99 +61,40 @@ function buildSdCppStatus(): SdCppEngineStatus {
 }
 
 describe("GenerativeStudioPanel", () => {
-  it("renders Cloud T6 + local sd-cli status, multiband_skin, local mask, split curtain, lightbox, ArcFace gate, RGBA and PSD export", () => {
-    const rgbaResult: PersonalGenerativeRunResult = {
-      result_id: "fullres-cache-token-001",
-      applied: true,
-      backend_used: "sdcpp",
-      slot: "generative_edit",
-      model_id: "qwen-image-2.1-7b-q4",
-      fusion_mode: "rgba_layer",
-      has_alpha: true,
-      ref_count: 2,
-      elapsed_ms: 8120,
-      identity_gate: {
-        status: "pass",
-        similarity: 0.914,
-        blend_weight: 1.0,
-        pass_threshold: 0.85,
-        reject_threshold: 0.72,
-        message: "身份一致性校验通过",
-      },
-      saved_layer_path: "/exports/portrait-qwen-image-2.1-7b-q4-s42-layer.png",
-      baseline: "data:image/png;base64,AAA",
-      evaluated: "data:image/png;base64,BBB",
-      message: null,
-    };
-
+  it("offers local removal only and requires ending a preset trial", () => {
     const html = renderToStaticMarkup(
-      <GenerativeStudioPanel
-        inputPath="/photos/portrait.jpg"
-        outputDir="/exports"
-        initialCloud={buildCloudStatus()}
-        initialSdCpp={buildSdCppStatus()}
-        initialRefPaths={["/refs/dress.jpg", "/refs/studio-bg.jpg"]}
-        initialResult={rgbaResult}
-      />,
+      <GenerativeStudioPanel inputPath="a.jpg" onApply={vi.fn()} disabled />,
     );
-
-    expect(html).toContain("云端 T6 · 96GB 就绪");
-    expect(html).toContain("本机 sd-cli (1 配方就绪)");
-    expect(html).toContain("刷新状态");
-    expect(html).toContain("dress.jpg");
-    expect(html).toContain("studio-bg.jpg");
-    expect(html).toContain("3-Band CIE-LAB 锁毛孔皮肤融合");
-    expect(html).toContain("上传灰度掩码 PNG");
-    expect(html).toContain("卷帘对比");
-    expect(html).toContain("100% / 200% 审片灯箱");
-    expect(html).toContain("高清审片灯箱");
-    expect(html).toContain("原生 RGBA 透明通道");
-    expect(html).toContain("ai-rgba-checkerboard");
-    expect(html).toContain("clip-path:inset(0 0 0 50%)");
-    expect(html).toContain("ArcFace 身份门控通过");
-    expect(html).toContain("0.914");
-    expect(html).toContain("写入透明 RGBA 图层文件");
-    expect(html).toContain("导出多层 PSD");
-    expect(html).toContain("下载原尺寸 PNG");
-    expect(html).not.toContain('href="data:image/png');
-    expect(html).toContain("已落盘图层：/exports/portrait-qwen-image-2.1-7b-q4-s42-layer.png");
+    expect(html).toContain("AI 局部消除");
+    expect(html).toContain("结束预设试看");
+    expect(html).toContain("disabled");
+    expect(html).not.toMatch(/提示词|参考图|重打光|换脸|生成式美颜|换装/);
+    const applied = renderToStaticMarkup(
+      <GenerativeStudioPanel inputPath="a.jpg" cleanupId={"e".repeat(64)} onApply={vi.fn()} />,
+    );
+    expect(applied).toContain("继续消除");
+    expect(applied).toContain("移除消除图层");
   });
 
-  it("renders ArcFace face-drift interception alert cleanly when blocked", () => {
-    const blockedResult: PersonalGenerativeRunResult = {
-      applied: false,
-      backend_used: "cloud",
-      slot: "generative_edit",
-      model_id: "minimax-h3-image-33b-cloud",
-      fusion_mode: "none",
-      has_alpha: false,
-      ref_count: 1,
-      elapsed_ms: 1500,
-      identity_gate: {
-        status: "blocked",
-        similarity: 0.61,
-        blend_weight: 0.0,
-        pass_threshold: 0.85,
-        reject_threshold: 0.72,
-        message: "检测到换脸漂移",
-      },
-      saved_layer_path: null,
-      baseline: "data:image/png;base64,AAA",
-      evaluated: "data:image/png;base64,BBB",
-      message: null,
-    };
+  it("keeps per-person adjustments attached when the left bystander disappears", async () => {
+    const source = { input_path: "a.jpg", cleanup_id: null };
+    const key = "b".repeat(64);
+    const edits = [{ face_index: 1, overrides: { dodge_burn: 0.5 } }];
+    const signal = new AbortController().signal;
+    const mock = vi.fn().mockResolvedValueOnce(Response.json([0])).mockResolvedValueOnce(Response.json([]));
+    globalThis.fetch = mock;
+    expect(await remapCleanupFaces(source, key, [], signal)).toEqual([]);
+    expect(mock).not.toHaveBeenCalled();
+    expect(await remapCleanupFaces(source, key, edits, signal)).toEqual([{ ...edits[0], face_index: 0 }]);
+    expect(JSON.parse(mock.mock.calls[0][1].body)).toEqual({ ...source, next_cleanup_id: key, face_indices: [1] });
+    await expect(remapCleanupFaces(source, key, edits, signal)).rejects.toThrow("逐人精修归属");
+    expect(edits[0].face_index).toBe(1);
+  });
 
-    const html = renderToStaticMarkup(
-      <GenerativeStudioPanel
-        inputPath="/photos/portrait.jpg"
-        initialResult={blockedResult}
-      />,
-    );
-
-    expect(html).toContain("已拦截换脸漂移");
-    expect(html).toContain("0.610");
-    expect(html).not.toContain("导出多层 PSD");
-    expect(html).not.toContain("下载原尺寸 PNG");
+  it("converts pointer coordinates on a scaled photo and clips to the image", () => {
+    const rect = { left: 180, top: 47, width: 760, height: 380 };
+    expect(cleanupPoint(560, 142, rect)).toEqual([0.5, 0.25]);
+    expect(cleanupPoint(-1, 500, rect)).toEqual([0, 1]);
   });
 
   it("downloads only the source-bound native result and reports expired results", async () => {
@@ -202,43 +109,26 @@ describe("GenerativeStudioPanel", () => {
     await expect(downloadPersonalGenerativePng("a.jpg", "expired-id")).rejects.toThrow("原尺寸结果已过期");
   });
 
-  it("calls generative run, cancel, save-layer, export-psd, and doctor client endpoints", async () => {
+  it("calls masked preview, explicit apply, save-layer, export-psd, and doctor client endpoints", async () => {
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/api/models/personal/generative/run")) {
-        const body = JSON.parse(String(init?.body ?? "{}"));
-        expect(body.ref_paths).toEqual(["/refs/1.png", "/refs/2.png"]);
-        expect(body.fusion_mode).toBe("multiband_skin");
-        expect(body.enforce_identity_gate).toBe(true);
-        return new Response(
-          JSON.stringify({
-            applied: true,
-            backend_used: "cloud",
-            slot: "generative_retouch",
-            model_id: "flux2-dev-32b-bf16-cloud",
-            fusion_mode: "multiband_skin",
-            has_alpha: false,
-            ref_count: 2,
-            elapsed_ms: 900,
-            result_id: "fullres-cache-token-001",
-            identity_gate: {
-              status: "pass",
-              similarity: 0.93,
-              blend_weight: 1.0,
-              pass_threshold: 0.85,
-              reject_threshold: 0.72,
-              message: "ok",
-            },
-            saved_layer_path: null,
-            baseline: "data:image/png;base64,A",
-            evaluated: "data:image/png;base64,B",
-            message: null,
-          }),
-          { status: 200 },
-        );
+      if (url.endsWith("/generative/base")) {
+        return Response.json({ baseline: "base", source_sha256: "a".repeat(64), model_id: "lama" });
       }
-      if (url.endsWith("/api/models/personal/generative/cancel")) {
-        return new Response(JSON.stringify({ cancelled: true, message: "已中止" }), { status: 200 });
+      if (url.endsWith("/generative/run")) {
+        const body = JSON.parse(String(init?.body));
+        expect(body.target).toBe("object");
+        expect(body.strokes).toHaveLength(1);
+        expect(body.source_sha256).toBe("a".repeat(64));
+        expect(body.prompt).toBeUndefined();
+        expect(body.ref_paths).toBeUndefined();
+        return Response.json({ result_id: "fullres-cache-token-001", model_id: "lama", evaluated: "preview" });
+      }
+      if (url.endsWith("/generative/apply")) {
+        expect(JSON.parse(String(init?.body))).toEqual({
+          input_path: "/photos/portrait.jpg", result_id: "fullres-cache-token-001", cleanup_id: null,
+        });
+        return Response.json({ cleanup_id: "b".repeat(64) });
       }
       if (url.endsWith("/api/models/personal/generative/save-layer")) {
         const body = JSON.parse(String(init?.body ?? "{}"));
@@ -305,25 +195,19 @@ describe("GenerativeStudioPanel", () => {
     });
     globalThis.fetch = mockFetch as unknown as typeof fetch;
 
+    const source = { input_path: "/photos/portrait.jpg", cleanup_id: null };
+    const base = await loadCleanupBase(source);
     const runRes = await runPersonalGenerativeEdit({
-      input_path: "/photos/portrait.jpg",
-      slot: "generative_retouch",
-      fusion_mode: "multiband_skin",
-      ref_paths: ["/refs/1.png", "/refs/2.png"],
-      enforce_identity_gate: true,
+      ...source, target: "object", source_sha256: base.source_sha256,
+      strokes: [{ mode: "paint", size: 0.07, flow: 1, feather: 0, points: [[0.3, 0.7]] }],
     });
-    expect(runRes.applied).toBe(true);
-    expect(runRes.ref_count).toBe(2);
-    expect(runRes.fusion_mode).toBe("multiband_skin");
-    expect(runRes.result_id).toBe("fullres-cache-token-001");
-
-    const cancelRes = await cancelPersonalGenerativeEdit();
-    expect(cancelRes.cancelled).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    const layer = await applyCleanup(source, runRes.result_id);
+    expect(layer.cleanup_id).toBe("b".repeat(64));
 
     const saveRes = await savePersonalGenerativeLayer({
       source_path: "/photos/portrait.jpg",
       result_id: runRes.result_id,
-      image_data_url: "data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
       output_dir: "/exports",
       suffix: "qwen21-rgba",
     });
@@ -334,7 +218,6 @@ describe("GenerativeStudioPanel", () => {
     const psdRes = await exportPersonalGenerativePsd({
       source_path: "/photos/portrait.jpg",
       result_id: runRes.result_id,
-      image_data_url: "data:image/png;base64,BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
       output_dir: "/exports",
       layer_name: "AI Layer",
     });
@@ -344,7 +227,7 @@ describe("GenerativeStudioPanel", () => {
     const doc = await fetchPersonalDoctor({ verifySha256: true, probeCloud: true });
     expect(doc.turing_guard_active).toBe(true);
     expect(doc.arcface.ready).toBe(true);
-    expect(mockFetch.mock.calls[4]?.[0]).toContain("verify_sha256=true");
-    expect(mockFetch.mock.calls[4]?.[0]).toContain("probe_cloud=true");
+    expect(mockFetch.mock.calls[5]?.[0]).toContain("verify_sha256=true");
+    expect(mockFetch.mock.calls[5]?.[0]).toContain("probe_cloud=true");
   });
 });

@@ -84,10 +84,14 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
         ort_providers = []
 
     data_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("PORTRAIT_CRAFT_DATA_DIR", str(data_dir))
     container = create_container(
         asset_dir=data_dir / "luts",
         preset_dir=data_dir / "presets",
+        review_dir=data_dir / "reviews",
+        project_dir=data_dir / "projects",
         jobs_db=data_dir / "jobs.sqlite3",
+        collaboration_db=data_dir / "collaboration.sqlite3",
     )
     api = create_app(container=container)
     return {
@@ -118,6 +122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     data_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("PORTRAIT_CRAFT_DATA_DIR", str(data_dir))
     requested_admin_token = True if not is_loopback_host(args.host) else None
     admin_required = resolve_admin_token_requirement(
         requested_admin_token,
@@ -126,7 +131,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     container = create_container(
         asset_dir=data_dir / "luts",
         preset_dir=data_dir / "presets",
+        review_dir=data_dir / "reviews",
+        project_dir=data_dir / "projects",
         jobs_db=data_dir / "jobs.sqlite3",
+        collaboration_db=data_dir / "collaboration.sqlite3",
     )
     fastapi_app = create_app(container=container, require_admin_token=admin_required)
     config = uvicorn.Config(

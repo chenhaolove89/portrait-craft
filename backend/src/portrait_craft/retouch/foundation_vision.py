@@ -428,12 +428,17 @@ def _pad_multiple(arr: NDArray[np.float32], mult: int = 8) -> tuple[NDArray[np.f
 class BuiltinMicroModelSuite:
     """Thread-safe lazy ONNX Runtime executor for Portrait Craft's 5 built-in micro-models."""
 
+    # Only DirectML has a 5D tensor reshape driver bug on `(B, 17, 17, 17, 3)`; CUDA & CoreML run on GPU!
+    _DML_EXCLUDED_MODELS: frozenset[str] = frozenset({"pc_neural_color_lut_v1.onnx"})
+
     def __init__(self, *, models_dir: Path | None = None, prefer_cpu: bool = False) -> None:
         self._models_dir = models_dir
         self._prefer_cpu = prefer_cpu
         self._sessions: dict[str, Any] = {}
+        self._session_uses_dml: dict[str, bool] = {}
+        self._model_locks: dict[str, threading.Lock] = {}
         self._failed: set[str] = set()
-        self._lock = threading.Lock()
+        self._meta_lock = threading.Lock()
 
     def resolve_path(self, filename: str) -> Path:
         return resolve_foundation_model_path(filename, models_dir=self._models_dir)
@@ -441,12 +446,24 @@ class BuiltinMicroModelSuite:
     def has_model(self, filename: str) -> bool:
         return filename not in self._failed and self.resolve_path(filename).is_file()
 
-    _CPU_PINNED_MODELS: frozenset[str] = frozenset({"pc_neural_color_lut_v1.onnx"})
+    def _lock_for(self, filename: str) -> threading.Lock:
+        with self._meta_lock:
+            lk = self._model_locks.get(filename)
+            if lk is None:
+                lk = threading.Lock()
+                self._model_locks[filename] = lk
+            return lk
 
     def _get_session(self, filename: str) -> Any | None:
         if filename in self._failed:
             return None
-        with self._lock:
+        cached = self._sessions.get(filename)
+        if cached is not None:
+            return cached
+        model_lock = self._lock_for(filename)
+        with model_lock:
+            if filename in self._failed:
+                return None
             cached = self._sessions.get(filename)
             if cached is not None:
                 return cached
@@ -454,30 +471,79 @@ class BuiltinMicroModelSuite:
             if not path.is_file():
                 return None
             try:
+                from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
+
+                preload_nvidia_cuda_runtime()
                 import onnxruntime as ort
 
                 avail = list(ort.get_available_providers())
-                if self._prefer_cpu or filename in self._CPU_PINNED_MODELS:
-                    provs = ["CPUExecutionProvider"]
+                if self._prefer_cpu:
+                    provs: list[Any] = ["CPUExecutionProvider"]
+                    uses_dml = False
                 else:
-                    provs = [
+                    candidates = [
                         p
-                        for p in ("CUDAExecutionProvider", "CoreMLExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
-                        if p in avail
+                        for p in (
+                            "CUDAExecutionProvider",
+                            "CoreMLExecutionProvider",
+                            "DmlExecutionProvider",
+                            "CPUExecutionProvider",
+                        )
+                        if p in avail and not (p == "DmlExecutionProvider" and filename in self._DML_EXCLUDED_MODELS)
                     ] or ["CPUExecutionProvider"]
+                    uses_dml = "DmlExecutionProvider" in candidates and candidates[0] == "DmlExecutionProvider"
+                    provs = []
+                    for p in candidates:
+                        if p == "CUDAExecutionProvider":
+                            provs.append(
+                                (
+                                    "CUDAExecutionProvider",
+                                    {
+                                        "arena_extend_strategy": "kSameAsRequested",
+                                        "cudnn_conv_algo_search": "HEURISTIC",
+                                    },
+                                )
+                            )
+                        else:
+                            provs.append(p)
                 opts = ort.SessionOptions()
                 opts.log_severity_level = 3
-                if "DmlExecutionProvider" in provs:
-                    opts.enable_mem_pattern = False
+                cpu_only = provs == ["CPUExecutionProvider"]
+                opts.enable_mem_pattern = not (cpu_only or uses_dml)
+                opts.enable_cpu_mem_arena = not cpu_only
+                if uses_dml:
                     exec_mode = getattr(ort, "ExecutionMode", None)
                     if exec_mode is not None and hasattr(exec_mode, "ORT_SEQUENTIAL"):
                         opts.execution_mode = exec_mode.ORT_SEQUENTIAL
-                sess = ort.InferenceSession(str(path), sess_options=opts, providers=provs)
+                try:
+                    sess = ort.InferenceSession(str(path), sess_options=opts, providers=provs)
+                except Exception:
+                    sess = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+                    uses_dml = False
+                actual_provs = list(sess.get_providers())
+                self._session_uses_dml[filename] = bool(actual_provs and actual_provs[0] == "DmlExecutionProvider")
                 self._sessions[filename] = sess
                 return sess
             except Exception:
                 self._failed.add(filename)
                 return None
+
+    def _run_session(self, filename: str, sess: Any, feeds: dict[str, Any]) -> list[Any]:
+        # CUDAExecutionProvider & CPUExecutionProvider C++ sessions are thread-safe for concurrent Run().
+        # DirectML ORT_SEQUENTIAL requires per-session serialization.
+        if self._session_uses_dml.get(filename, False):
+            with self._lock_for(filename):
+                return list(sess.run(None, feeds))
+        return list(sess.run(None, feeds))
+
+    def active_providers(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for fname, sess in list(self._sessions.items()):
+            with contextlib.suppress(Exception):
+                provs = list(sess.get_providers())
+                if provs:
+                    out[fname] = str(provs[0])
+        return out
 
     def predict_skin_unet(
         self,
@@ -509,9 +575,8 @@ class BuiltinMicroModelSuite:
         padded, ih_orig, iw_orig = _pad_multiple(np.ascontiguousarray(nchw, dtype=np.float32), 8)
 
         try:
-            with self._lock:
-                in_name = sess.get_inputs()[0].name
-                outs = sess.run(None, {in_name: padded})
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_skin_unet_v2.onnx", sess, {in_name: padded})
         except Exception:
             return None
 
@@ -534,9 +599,12 @@ class BuiltinMicroModelSuite:
         src_f = extract_color_lut_descriptor(source_rgb_01)
         ref_f = extract_color_lut_descriptor(ref_rgb_01)
         try:
-            with self._lock:
-                inputs = sess.get_inputs()
-                outs = sess.run(None, {inputs[0].name: src_f, inputs[1].name: ref_f})
+            inputs = sess.get_inputs()
+            outs = self._run_session(
+                "pc_neural_color_lut_v1.onnx",
+                sess,
+                {inputs[0].name: src_f, inputs[1].name: ref_f},
+            )
         except Exception:
             return None
         lut = np.asarray(outs[0], dtype=np.float32).reshape(17, 17, 17, 3)
@@ -572,9 +640,8 @@ class BuiltinMicroModelSuite:
         padded, ih_orig, iw_orig = _pad_multiple(np.ascontiguousarray(nchw, dtype=np.float32), 8)
 
         try:
-            with self._lock:
-                in_name = sess.get_inputs()[0].name
-                outs = sess.run(None, {in_name: padded})
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_eyeglass_deglare_v1.onnx", sess, {in_name: padded})
         except Exception:
             return None
 
@@ -603,9 +670,9 @@ class BuiltinMicroModelSuite:
         )
         tensor = np.ascontiguousarray(arr.transpose(2, 0, 1)[None, ...], dtype=np.float32)
         try:
-            with self._lock:
-                in_name = sess.get_inputs()[0].name
-                scores = np.asarray(sess.run(None, {in_name: tensor})[0], dtype=np.float32).reshape(-1)
+            in_name = sess.get_inputs()[0].name
+            outs_iqa = self._run_session("pc_portrait_iqa_v1.onnx", sess, {in_name: tensor})
+            scores = np.asarray(outs_iqa[0], dtype=np.float32).reshape(-1)
         except Exception:
             return None
         if scores.size < 7:
@@ -638,22 +705,33 @@ class BuiltinMicroModelSuite:
         nchw = np.concatenate([rgb_f, fid_f], axis=2).transpose(2, 0, 1)[None, ...]
         padded, ih_orig, iw_orig = _pad_multiple(np.ascontiguousarray(nchw, dtype=np.float32), 8)
         try:
-            with self._lock:
-                in_name = sess.get_inputs()[0].name
-                out_raw = np.asarray(sess.run(None, {in_name: padded})[0], dtype=np.float32)
+            in_name = sess.get_inputs()[0].name
+            outs_f = self._run_session("pc_face_restore_unet_v1.onnx", sess, {in_name: padded})
+            out_raw = np.asarray(outs_f[0], dtype=np.float32)
         except Exception:
             return None
         pred = out_raw[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
         return np.rint(np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8)
 
+    def unload_all(self) -> int:
+        with self._meta_lock:
+            names = list(self._sessions.keys())
+        count = 0
+        for fname in names:
+            with self._lock_for(fname):
+                sess = self._sessions.pop(fname, None)
+                self._session_uses_dml.pop(fname, None)
+                if sess is not None:
+                    count += 1
+                    close_fn = getattr(sess, "close", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            close_fn()
+                    del sess
+        return count
+
     def close(self) -> None:
-        with self._lock:
-            for sess in self._sessions.values():
-                close_fn = getattr(sess, "close", None)
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        close_fn()
-            self._sessions.clear()
+        self.unload_all()
 
 
 _GLOBAL_MICRO_SUITE: BuiltinMicroModelSuite | None = None
@@ -667,3 +745,11 @@ def get_builtin_micro_suite() -> BuiltinMicroModelSuite:
         if _GLOBAL_MICRO_SUITE is None:
             _GLOBAL_MICRO_SUITE = BuiltinMicroModelSuite()
         return _GLOBAL_MICRO_SUITE
+
+
+def unload_global_builtin_micro_suite() -> int:
+    """Release all GPU/CPU sessions held by the global BuiltinMicroModelSuite singleton."""
+    with _GLOBAL_MICRO_LOCK:
+        if _GLOBAL_MICRO_SUITE is None:
+            return 0
+        return _GLOBAL_MICRO_SUITE.unload_all()

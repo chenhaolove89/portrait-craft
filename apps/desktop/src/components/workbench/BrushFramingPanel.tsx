@@ -13,7 +13,6 @@ import { ManualRepairControls } from "../ManualRepairControls";
 import type { ManualRepairActions } from "../ManualRepairControls";
 import { OpticalSlider } from "../OpticalSlider";
 import type {
-  AccelerationStatus,
   EditSettings,
   Framing,
   FrequencySeparationSettings,
@@ -63,8 +62,7 @@ export interface BrushFramingPanelProps {
   onUndoFreqSepLow?: () => void;
   onUndoFreqSepHigh?: () => void;
   onClearFreqSep?: () => void;
-  acceleration: AccelerationStatus | null;
-  onOpenModelCenter?: () => void;
+  onOpenCleanup?: () => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   updateFraming: (partial: Partial<Framing>, label?: string) => void;
   inputPath?: string;
@@ -100,8 +98,7 @@ export function BrushFramingPanel({
   onUndoFreqSepLow,
   onUndoFreqSepHigh,
   onClearFreqSep,
-  acceleration,
-  onOpenModelCenter,
+  onOpenCleanup,
   onChange,
   updateFraming,
   inputPath,
@@ -173,9 +170,7 @@ export function BrushFramingPanel({
             settings={settings}
             previewReady={previewReady}
             faceCount={faceCount}
-            aiInpaintAvailable={Boolean(acceleration?.slots?.inpaint?.installed)}
-            aiInpaintModelName={acceleration?.slots?.inpaint?.active_model_name ?? null}
-            onOpenModelCenter={onOpenModelCenter}
+            onOpenCleanup={onOpenCleanup}
           />
         </>
       )}

@@ -98,19 +98,21 @@ def apply_post_grade_manual_edits(
     edited: WorkingImage,
     preset: PresetConfig,
     *,
-    inpainter: Any,
     full_size: tuple[int, int],
     freq_sep_view: FreqSepSoloView = "composite",
     record_layers: bool = False,
 ) -> tuple[WorkingImage, FrequencySeparationResult | None, list[LayerPlan]]:
     """Apply source-space manual healing/clone and frequency separation after grading."""
     extra_layers: list[LayerPlan] = []
+    if record_layers and preset.adjustments.cleanup_id:
+        extra_layers.append(LayerPlan(
+            name="AI Local Cleanup", kind="retouch_detail", notes="Source-bound masked removal before grading",
+        ))
     if preset.adjustments.repairs:
         edited = WorkingImage(
             apply_repairs(
                 edited.rgb,
                 preset.adjustments.repairs,
-                inpainter=inpainter,
             )
         )
         if record_layers:

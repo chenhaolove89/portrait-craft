@@ -78,23 +78,18 @@ def test_personal_model_registration_and_photo_confirmation(
         for confirmation in ({}, {"adult_confirmed": False}, {"adult_confirmed": "true"}):
             assert client.post(_API + "/compare", json=payload | confirmation).status_code == 422
         confirmed = payload | {"adult_confirmed": True}
-        assert not client.post(_API + "/compare", json=confirmed | {"preset": "child_safe"}).json()["applied"]
+        assert client.post(_API + "/compare", json=confirmed | {"preset": "child_safe"}).status_code == 422
         for protected_role in ("child", "senior"):
             protected = confirmed | {"face_edits": [
                 {"face_index": 0, "overrides": {"subject_role_override": protected_role}},
             ]}
-            assert not client.post(_API + "/compare", json=protected).json()["applied"]
+            assert client.post(_API + "/compare", json=protected).status_code == 422
         assert compared == []
 
         response = client.post(_API + "/compare", json=confirmed)
-        assert response.status_code == 200
-        assert response.headers["Cache-Control"] == "no-store"
-        result = response.json()
-        assert result["applied"]
-        assert result["baseline"].startswith("data:image/png;base64,")
-        assert result["evaluated"].startswith("data:image/png;base64,")
-        assert result["baseline"] != result["evaluated"]
-        assert compared == [(payload["input_path"], "natural_portrait")]
+        assert response.status_code == 422
+        assert "局部消除" in response.json()["detail"]
+        assert compared == []
 
 
 @pytest.mark.parametrize(("client_ip", "host", "headers"), [

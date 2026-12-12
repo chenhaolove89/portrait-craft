@@ -1,6 +1,9 @@
 import type {
+  CameraCalibrationSettings,
   ColorAdjustments,
   ColorGradingSettings,
+  ColorMatchSettings,
+  DefringeSettings,
   Hue,
   LocalAdjustment,
   LocalToneAdjustments,
@@ -148,6 +151,22 @@ export interface DarkroomGpuDelta {
   needsLocalMask: boolean;
   retouchDelta: RetouchGpuDelta | null;
   needsBeforeImage: boolean;
+  /** Live Camera Calibration delta: column-major 3x3 M_new * M_old^-1 + dShadowTint (-1..1). */
+  hasCalibrationDelta: boolean;
+  calibMatrix3x3: Float32Array;
+  dShadowTint: number;
+  /** Live Optical Defringe delta: [dPurple, dGreen, 0, 0] + [pLow, pHigh, gLow, gHigh]. */
+  hasDefringeDelta: boolean;
+  defringeAmounts: [number, number];
+  defringeHueBounds: [number, number, number, number];
+  /** Live Global Dehaze (-1..1), Global Detail [dClarity, dSharpness, dNoiseRed, dGrain], and Background Blur delta. */
+  dGlobalDehaze: number;
+  globalDetailDelta: [number, number, number, number];
+  hasGlobalSpatialDelta: boolean;
+  dBackgroundBlur: number;
+  /** Hardware WebGL2 `sampler3D` live Creative 3D LUT & AI Neural/Semantic 3D LUT Color Match deltas. */
+  creativeLutStrengths: [number, number] | null;
+  colorMatchLutParams: [number, number, number] | null; // [oldStrength, newStrength, protectSkin(0|1)]
 }
 
 export interface WebglDarkroomRenderer {
@@ -156,6 +175,8 @@ export interface WebglDarkroomRenderer {
   uploadBeforeImage(source: TexImageSource | null): void;
   uploadSemanticMask(source: TexImageSource | null): void;
   uploadLocalMask(source: TexImageSource | null): void;
+  uploadCreativeLut3D?(rgba17: Uint8Array | null): void;
+  uploadColorMatchLut3D?(rgba17: Uint8Array | null): void;
   render(
     delta: DarkroomGpuDelta,
     uvRect?: [number, number, number, number],
@@ -713,27 +734,118 @@ function resolveRetouchGpuDelta(
   };
 }
 
+const IDENTITY_MAT3 = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+
+export function decodeLut3dRgba17B64(b64: string | null | undefined): Uint8Array | null {
+  if (!b64) return null;
+  try {
+    const raw = atob(b64);
+    if (raw.length !== 17 * 17 * 17 * 4) return null;
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) {
+      out[i] = raw.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+export function buildColorMatchGpuKey(cm: ColorMatchSettings | null | undefined): string | null {
+  if (!cm || !cm.reference_path.trim()) return null;
+  return `${cm.reference_path}|${cm.method}|${cm.histogram_match ? 1 : 0}|${cm.protect_skin ? 1 : 0}|${cm.region_match ? 1 : 0}`;
+}
+
+/**
+ * Exact 3x3 row-normalized linear sRGB Camera Calibration matrix matching Python `pro_color.py`.
+ * Returned in column-major order for WebGL2 `gl.uniformMatrix3fv(loc, false, mat)`.
+ */
+function buildCameraCalibrationColMajor(cal: CameraCalibrationSettings | null | undefined): Float32Array {
+  if (!cal) return new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+  const rh = ((cal.red_hue ?? 0) / 100) * 0.42;
+  const gh = ((cal.green_hue ?? 0) / 100) * 0.42;
+  const bh = ((cal.blue_hue ?? 0) / 100) * 0.42;
+
+  let colR = [1 - Math.abs(rh), Math.max(0, rh), Math.max(0, -rh)];
+  let colG = [Math.max(0, -gh), 1 - Math.abs(gh), Math.max(0, gh)];
+  let colB = [Math.max(0, bh), Math.max(0, -bh), 1 - Math.abs(bh)];
+
+  const scaleCol = (c: number[], satPct: number): number[] => {
+    const s = (satPct / 100) * 0.55;
+    const m = (c[0] + c[1] + c[2]) / 3;
+    return [c[0] + s * (c[0] - m), c[1] + s * (c[1] - m), c[2] + s * (c[2] - m)];
+  };
+  colR = scaleCol(colR, cal.red_saturation ?? 0);
+  colG = scaleCol(colG, cal.green_saturation ?? 0);
+  colB = scaleCol(colB, cal.blue_saturation ?? 0);
+
+  // Normalize each row so neutral grays remain invariant
+  for (let r = 0; r < 3; r += 1) {
+    const sum = colR[r] + colG[r] + colB[r];
+    const safe = Math.abs(sum) < 1e-6 ? 1 : sum;
+    colR[r] /= safe;
+    colG[r] /= safe;
+    colB[r] /= safe;
+  }
+  return new Float32Array([
+    colR[0], colR[1], colR[2],
+    colG[0], colG[1], colG[2],
+    colB[0], colB[1], colB[2],
+  ]);
+}
+
+function invertColMajor3x3(m: Float32Array): Float32Array | null {
+  const m00 = m[0], m10 = m[1], m20 = m[2];
+  const m01 = m[3], m11 = m[4], m21 = m[5];
+  const m02 = m[6], m12 = m[7], m22 = m[8];
+  const c00 = m11 * m22 - m12 * m21;
+  const c01 = -(m10 * m22 - m12 * m20);
+  const c02 = m10 * m21 - m11 * m20;
+  const det = m00 * c00 + m01 * c01 + m02 * c02;
+  if (Math.abs(det) < 1e-6) return null;
+  const invDet = 1 / det;
+  return new Float32Array([
+    c00 * invDet,
+    c01 * invDet,
+    c02 * invDet,
+    -(m01 * m22 - m02 * m21) * invDet,
+    (m00 * m22 - m02 * m20) * invDet,
+    -(m00 * m21 - m01 * m20) * invDet,
+    (m01 * m12 - m02 * m11) * invDet,
+    -(m00 * m12 - m02 * m10) * invDet,
+    (m00 * m11 - m01 * m10) * invDet,
+  ]);
+}
+
+function multiplyColMajor3x3(a: Float32Array, b: Float32Array): Float32Array {
+  // Returns A * B in column-major order
+  const out = new Float32Array(9);
+  for (let col = 0; col < 3; col += 1) {
+    const b0 = b[col * 3], b1 = b[col * 3 + 1], b2 = b[col * 3 + 2];
+    for (let row = 0; row < 3; row += 1) {
+      out[col * 3 + row] = a[row] * b0 + a[3 + row] * b1 + a[6 + row] * b2;
+    }
+  }
+  return out;
+}
+
 function nonGpuFieldsMatch(current: WorkbenchRecipe, rendered: WorkbenchRecipe): boolean {
   if (current.preset !== rendered.preset) return false;
   if (JSON.stringify(current.face_edits) !== JSON.stringify(rendered.face_edits)) return false;
-  if (JSON.stringify(current.color_match ?? null) !== JSON.stringify(rendered.color_match ?? null)) return false;
 
   const ca = current.adjustments;
   const ra = rendered.adjustments;
+  if ((ca.ai_skin ?? 0) !== (ra.ai_skin ?? 0)) return false;
+  if (JSON.stringify(ca.ai_color ?? null) !== JSON.stringify(ra.ai_color ?? null)) return false;
+  if ((ca.cleanup_id ?? null) !== (ra.cleanup_id ?? null)) return false;
   if (JSON.stringify(ca.framing) !== JSON.stringify(ra.framing)) return false;
-  if (JSON.stringify(ca.camera_calibration ?? null) !== JSON.stringify(ra.camera_calibration ?? null)) return false;
-  if (JSON.stringify(ca.defringe ?? null) !== JSON.stringify(ra.defringe ?? null)) return false;
   if (JSON.stringify(ca.backdrop ?? null) !== JSON.stringify(ra.backdrop ?? null)) return false;
-  if (Math.abs((ca.background_blur ?? 0) - (ra.background_blur ?? 0)) > FLOAT_EPS) return false;
   if ((ca.background_blur_mode ?? "depth_3d") !== (ra.background_blur_mode ?? "depth_3d")) return false;
   if (Math.abs((ca.depth_focal_plane ?? 0.78) - (ra.depth_focal_plane ?? 0.78)) > FLOAT_EPS) return false;
   if ((ca.depth_auto_focus ?? true) !== (ra.depth_auto_focus ?? true)) return false;
   if (Math.abs((ca.depth_aperture ?? 0.65) - (ra.depth_aperture ?? 0.65)) > FLOAT_EPS) return false;
-  if (JSON.stringify(ca.lut ?? null) !== JSON.stringify(ra.lut ?? null)) return false;
-  if (JSON.stringify(ca.detail) !== JSON.stringify(ra.detail)) return false;
   if (JSON.stringify(ca.relight ?? null) !== JSON.stringify(ra.relight ?? null)) return false;
   if (JSON.stringify(ca.restore ?? null) !== JSON.stringify(ra.restore ?? null)) return false;
-  if (Math.abs((ca.dehaze ?? 0) - (ra.dehaze ?? 0)) > FLOAT_EPS) return false;
   if (JSON.stringify(ca.facial_details) !== JSON.stringify(ra.facial_details)) return false;
   if (JSON.stringify(ca.repairs) !== JSON.stringify(ra.repairs)) return false;
   if (JSON.stringify(ca.mask_corrections) !== JSON.stringify(ra.mask_corrections)) return false;
@@ -760,10 +872,117 @@ export function computeDarkroomGpuDelta(
     hasLocalMask?: boolean;
     hasBeforeImage?: boolean;
     localMaskLayerId?: string | null;
+    hasCreativeLut3D?: boolean;
+    creativeLutAssetId?: string | null;
+    hasColorMatchLut3D?: boolean;
+    colorMatchKey?: string | null;
   },
 ): DarkroomGpuDelta | null {
   if (!rendered || options?.disabled) return null;
   if (!nonGpuFieldsMatch(current, rendered)) return null;
+
+  const ca = current.adjustments;
+  const ra = rendered.adjustments;
+
+  // 1) Creative 3D LUT (`sampler3D`) strength delta check
+  let creativeLutStrengths: [number, number] | null = null;
+  if (JSON.stringify(ca.lut ?? null) !== JSON.stringify(ra.lut ?? null)) {
+    const curAsset = ca.lut?.asset_id ?? null;
+    const oldAsset = ra.lut?.asset_id ?? null;
+    const activeAsset = curAsset ?? oldAsset;
+    const sameOrToggle = curAsset === oldAsset || curAsset === null || oldAsset === null;
+    if (
+      !sameOrToggle ||
+      !activeAsset ||
+      !options?.hasCreativeLut3D ||
+      options.creativeLutAssetId !== activeAsset
+    ) {
+      return null;
+    }
+    creativeLutStrengths = [ra.lut?.strength ?? 0, ca.lut?.strength ?? 0];
+  }
+
+  // 2) AI Color Match (`neural_lut` / `lut_3d` / `reinhard`) `sampler3D` strength delta check
+  let colorMatchLutParams: [number, number, number] | null = null;
+  if (JSON.stringify(current.color_match ?? null) !== JSON.stringify(rendered.color_match ?? null)) {
+    const curKey = buildColorMatchGpuKey(current.color_match);
+    const oldKey = buildColorMatchGpuKey(rendered.color_match);
+    if (
+      !curKey ||
+      curKey !== oldKey ||
+      !options?.hasColorMatchLut3D ||
+      options.colorMatchKey !== curKey
+    ) {
+      return null;
+    }
+    colorMatchLutParams = [
+      rendered.color_match?.strength ?? 0,
+      current.color_match?.strength ?? 0,
+      current.color_match?.protect_skin ? 1 : 0,
+    ];
+  }
+
+  // 3) Camera Calibration delta
+  const curCal = ca.camera_calibration;
+  const oldCal = ra.camera_calibration;
+  const dShadowTint = ((curCal?.shadow_tint ?? 0) - (oldCal?.shadow_tint ?? 0)) / 100;
+  let calibMatrix3x3 = buildCameraCalibrationColMajor(null);
+  let hasCalibrationDelta = Math.abs(dShadowTint) > FLOAT_EPS;
+  if (JSON.stringify(curCal ?? null) !== JSON.stringify(oldCal ?? null)) {
+    const mOld = buildCameraCalibrationColMajor(oldCal);
+    const mNew = buildCameraCalibrationColMajor(curCal);
+    const invOld = invertColMajor3x3(mOld);
+    if (!invOld) return null;
+    calibMatrix3x3 = multiplyColMajor3x3(mNew, invOld);
+    for (let i = 0; i < 9; i += 1) {
+      if (Math.abs(calibMatrix3x3[i] - IDENTITY_MAT3[i]) > FLOAT_EPS) {
+        hasCalibrationDelta = true;
+      }
+    }
+  }
+
+  // 4) Optical Defringe delta
+  const curDef: Partial<DefringeSettings> = ca.defringe ?? {};
+  const oldDef: Partial<DefringeSettings> = ra.defringe ?? {};
+  const dPurple = ((curDef.purple_amount ?? 0) - (oldDef.purple_amount ?? 0)) / 100;
+  const dGreen = ((curDef.green_amount ?? 0) - (oldDef.green_amount ?? 0)) / 100;
+  const hueRangeChanged =
+    Math.abs((curDef.purple_hue_low ?? 265) - (oldDef.purple_hue_low ?? 265)) > 0.5 ||
+    Math.abs((curDef.purple_hue_high ?? 330) - (oldDef.purple_hue_high ?? 330)) > 0.5 ||
+    Math.abs((curDef.green_hue_low ?? 85) - (oldDef.green_hue_low ?? 85)) > 0.5 ||
+    Math.abs((curDef.green_hue_high ?? 155) - (oldDef.green_hue_high ?? 155)) > 0.5;
+  if (hueRangeChanged && ((oldDef.purple_amount ?? 0) > 0.5 || (oldDef.green_amount ?? 0) > 0.5)) {
+    return null;
+  }
+  const hasDefringeDelta = Math.abs(dPurple) > FLOAT_EPS || Math.abs(dGreen) > FLOAT_EPS;
+  const defringeAmounts: [number, number] = [dPurple, dGreen];
+  const defringeHueBounds: [number, number, number, number] = [
+    curDef.purple_hue_low ?? 265,
+    curDef.purple_hue_high ?? 330,
+    curDef.green_hue_low ?? 85,
+    curDef.green_hue_high ?? 155,
+  ];
+
+  // 5) Global Dehaze, Detail & Background Blur deltas
+  const dGlobalDehaze = ((ca.dehaze ?? 0) - (ra.dehaze ?? 0)) / 100;
+  const dClarity = (ca.detail?.clarity ?? 0) - (ra.detail?.clarity ?? 0);
+  const dSharpening = (ca.detail?.sharpening ?? 0) - (ra.detail?.sharpening ?? 0);
+  const dNoiseReduction = (ca.detail?.noise_reduction ?? 0) - (ra.detail?.noise_reduction ?? 0);
+  const dGrain = (ca.detail?.grain ?? 0) - (ra.detail?.grain ?? 0);
+  const dBackgroundBlur = (ca.background_blur ?? 0) - (ra.background_blur ?? 0);
+  if (Math.abs(dBackgroundBlur) > FLOAT_EPS && !options?.hasSemanticMask) {
+    return null;
+  }
+  if (dBackgroundBlur < -FLOAT_EPS && !options?.hasBeforeImage) {
+    return null;
+  }
+  const hasGlobalSpatialDelta =
+    Math.abs(dGlobalDehaze) > FLOAT_EPS ||
+    Math.abs(dClarity) > FLOAT_EPS ||
+    Math.abs(dSharpening) > FLOAT_EPS ||
+    Math.abs(dNoiseReduction) > FLOAT_EPS ||
+    Math.abs(dGrain) > FLOAT_EPS ||
+    Math.abs(dBackgroundBlur) > FLOAT_EPS;
 
   const retouchCheck = resolveRetouchGpuDelta(
     current.strength_overrides,
@@ -775,7 +994,9 @@ export function computeDarkroomGpuDelta(
   );
   if (!retouchCheck.ok) return null;
   const retouchDelta = retouchCheck.delta;
-  const needsBeforeImage = retouchCheck.needsBeforeImage;
+  const needsBeforeImage = retouchCheck.needsBeforeImage || dBackgroundBlur < -FLOAT_EPS;
+  // Original comparison pixels still contain the removed subject.
+  if (needsBeforeImage && current.adjustments.cleanup_id) return null;
 
   const localCheck = resolveSingleLocalLayerGpuDelta(
     current.adjustments.local_adjustments,
@@ -797,7 +1018,11 @@ export function computeDarkroomGpuDelta(
   const hasSubjectDelta = scopeHasAnyDelta(subjectScope);
   const hasBackgroundDelta = scopeHasAnyDelta(backgroundScope);
   const hasClothingDelta = scopeHasAnyDelta(clothingScope);
-  const needsSemanticMask = hasSubjectDelta || hasBackgroundDelta || hasClothingDelta;
+  const needsSemanticMask =
+    hasSubjectDelta ||
+    hasBackgroundDelta ||
+    hasClothingDelta ||
+    Math.abs(dBackgroundBlur) > FLOAT_EPS;
 
   if (needsSemanticMask && !options?.hasSemanticMask) {
     return null;
@@ -828,7 +1053,12 @@ export function computeDarkroomGpuDelta(
     !hasVignetteDelta &&
     !needsSemanticMask &&
     !needsLocalMask &&
-    !retouchDelta
+    !retouchDelta &&
+    !hasCalibrationDelta &&
+    !hasDefringeDelta &&
+    !hasGlobalSpatialDelta &&
+    !creativeLutStrengths &&
+    !colorMatchLutParams
   ) {
     return null;
   }
@@ -940,6 +1170,18 @@ export function computeDarkroomGpuDelta(
     needsLocalMask,
     retouchDelta,
     needsBeforeImage,
+    hasCalibrationDelta,
+    calibMatrix3x3,
+    dShadowTint,
+    hasDefringeDelta,
+    defringeAmounts,
+    defringeHueBounds,
+    dGlobalDehaze,
+    globalDetailDelta: [dClarity, dSharpening, dNoiseReduction, dGrain],
+    hasGlobalSpatialDelta,
+    dBackgroundBlur,
+    creativeLutStrengths,
+    colorMatchLutParams,
   };
 }
 
@@ -960,8 +1202,18 @@ uniform sampler2D u_lutTex;
 uniform sampler2D u_maskTex;
 uniform sampler2D u_localMaskTex;
 uniform sampler2D u_beforeTex;
+uniform highp sampler3D u_creativeLut3dTex;
+uniform highp sampler3D u_cmLut3dTex;
 uniform vec4 u_uvRect;
 uniform vec2 u_refSize;
+uniform mat3 u_calibMat;
+uniform vec3 u_calibDefringe;     // x=dShadowTint, y=hasCalib, z=hasDefringe
+uniform vec2 u_defringeAmts;      // x=dPurple, y=dGreen
+uniform vec4 u_defringeHues;      // x=pLow, y=pHigh, z=gLow, w=gHigh
+uniform vec4 u_globalDetail;      // x=dClarity, y=dSharpness, z=dNoiseRed, w=dGrain
+uniform vec3 u_globalSpatial;     // x=dDehaze, y=dBgBlur, z=hasBeforeForBg
+uniform vec2 u_creativeLutParams; // x=oldStrength, y=newStrength
+uniform vec4 u_cmLutParams;       // x=oldStrength, y=newStrength, z=protectSkin, w=activeFlag
 uniform vec4 u_retouchParams;      // x=blendFactor, y=smoothLift, z=whitenLift, w=activeFlag
 uniform vec4 u_retouchToneParams;  // x=warmthLift, y=shadowLift, z=highlightRec, w=flags (bit0=hasBefore, bit1=hasSem)
 uniform vec3 u_localSigmas;       // x=claritySigma, y=sharpnessSigma, z=dehazeSigma (ref px)
@@ -1454,6 +1706,212 @@ vec3 applyLiveRetouchDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
   return labToSrgb(curLab);
 }
 
+vec3 applyCameraCalibrationGpu(vec3 rgb) {
+  vec3 lin = vec3(
+    srgbToLinearChannel(rgb.r),
+    srgbToLinearChannel(rgb.g),
+    srgbToLinearChannel(rgb.b)
+  );
+  if (abs(u_calibDefringe.x) > 1e-4) {
+    float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    float wShadow = pow(1.0 - smoothstep(0.0, 0.42, luma), 1.5) * smoothstep(0.0, 0.025, luma);
+    float shift = u_calibDefringe.x * 0.065 * wShadow;
+    lin = clamp(lin + vec3(shift * 0.55, -shift * 0.85, shift * 0.55), 0.0, 1.0);
+  }
+  lin = clamp(u_calibMat * lin, 0.0, 1.0);
+  return vec3(
+    linearToSrgbChannel(lin.r),
+    linearToSrgbChannel(lin.g),
+    linearToSrgbChannel(lin.b)
+  );
+}
+
+float hueBandMembership(float hueDeg, float lowDeg, float highDeg) {
+  float center = 0.5 * (lowDeg + highDeg);
+  float halfSpan = max(1.0, 0.5 * (highDeg - lowDeg));
+  float dist = abs(mod(hueDeg - center + 180.0, 360.0) - 180.0);
+  return 1.0 - smoothstep(halfSpan, halfSpan + 14.0, dist);
+}
+
+vec3 applyDefringeGpu(vec3 rgb, vec2 uv) {
+  float minDim = min(u_refSize.x, u_refSize.y);
+  vec2 pxUv = stepUvForSigma(clamp(minDim * 0.0022, 1.4, 5.5));
+  float cLuma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  float lMin = cLuma;
+  float lMax = cLuma;
+  for (int j = -1; j <= 1; j++) {
+    for (int i = -1; i <= 1; i++) {
+      if (i == 0 && j == 0) continue;
+      vec3 s = texture(u_baseTex, clamp(uv + vec2(float(i), float(j)) * pxUv, 0.0, 1.0)).rgb;
+      float sl = dot(s, vec3(0.2126, 0.7152, 0.0722));
+      lMin = min(lMin, sl);
+      lMax = max(lMax, sl);
+    }
+  }
+  float lContrast = lMax - lMin;
+  float edgeGate = smoothstep(0.16, 0.44, lContrast) * smoothstep(0.40, 0.76, lMax);
+  if (edgeGate <= 1e-4) return rgb;
+
+  float cmax = max(rgb.r, max(rgb.g, rgb.b));
+  float cmin = min(rgb.r, min(rgb.g, rgb.b));
+  float delta = cmax - cmin;
+  float sat = (cmax > 1e-5) ? (delta / cmax) : 0.0;
+  float satGate = smoothstep(0.08, 0.26, sat);
+  if (satGate <= 1e-4) return rgb;
+
+  float hueDeg = 0.0;
+  if (delta > 1e-5) {
+    if (cmax == rgb.r) hueDeg = 60.0 * mod((rgb.g - rgb.b) / delta, 6.0);
+    else if (cmax == rgb.g) hueDeg = 60.0 * (((rgb.b - rgb.r) / delta) + 2.0);
+    else hueDeg = 60.0 * (((rgb.r - rgb.g) / delta) + 4.0);
+    if (hueDeg < 0.0) hueDeg += 360.0;
+  }
+  float pW = hueBandMembership(hueDeg, u_defringeHues.x, u_defringeHues.y) * u_defringeAmts.x;
+  float gW = hueBandMembership(hueDeg, u_defringeHues.z, u_defringeHues.w) * u_defringeAmts.y;
+  float fAmt = clamp(max(pW, gW), -0.95, 0.95) * edgeGate * satGate;
+  if (abs(fAmt) <= 1e-4) return rgb;
+
+  vec3 lab = srgbToLab(rgb);
+  lab.yz *= clamp(1.0 - fAmt * 0.92, 0.0, 1.85);
+  return labToSrgb(lab);
+}
+
+vec3 sampleLut17(highp sampler3D tex3d, vec3 c) {
+  vec3 uvw = clamp(c, 0.0, 1.0) * (16.0 / 17.0) + (0.5 / 17.0);
+  return texture(tex3d, uvw).rgb;
+}
+
+vec3 apply3dLutStrengthDelta(vec3 y, highp sampler3D tex3d, float oldS, float newS, float weight) {
+  float s0 = clamp(oldS * weight, 0.0, 1.0);
+  float s1 = clamp(newS * weight, 0.0, 1.0);
+  if (abs(s1 - s0) <= 1e-4) return y;
+  vec3 x = y;
+  if (s0 > 1e-4) {
+    x = clamp(y - s0 * (sampleLut17(tex3d, x) - x), 0.0, 1.0);
+    x = clamp(y - s0 * (sampleLut17(tex3d, x) - x), 0.0, 1.0);
+  }
+  return clamp(mix(x, sampleLut17(tex3d, x), s1), 0.0, 1.0);
+}
+
+vec3 applyGlobalDehazeGpu(vec3 rgb, vec2 uv, float amt) {
+  vec3 air = vec3(0.90);
+  if (amt > 0.0) {
+    vec3 norm = rgb / air;
+    float dCur = min(norm.r, min(norm.g, norm.b));
+    float dSmooth = sampleBlurDark9(uv, u_localSigmas.z, air);
+    float dMix = 0.55 * dSmooth + 0.45 * dCur;
+    float tSafe = max(0.28, 1.0 - 0.68 * amt * dMix);
+    vec3 rec = clamp((rgb - air) / tSafe + air, 0.0, 1.0);
+    float srcC = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
+    float recC = max(rec.r, max(rec.g, rec.b)) - min(rec.r, min(rec.g, rec.b));
+    float recL = dot(rec, vec3(0.2126, 0.7152, 0.0722));
+    float cScale = min(1.0, (srcC * 1.38 + 0.04) / max(recC, 1e-4));
+    rec = vec3(recL) + (rec - vec3(recL)) * cScale;
+    return mix(rgb, rec, 0.85 * amt);
+  }
+  float haze = (-amt) * 0.52 * 0.65;
+  return mix(rgb, vec3(0.88), haze);
+}
+
+vec3 applyGlobalDetailGpu(vec3 rgb, vec2 uv, vec2 fullUv, bool hasSem) {
+  vec3 lab = srgbToLab(rgb);
+  float light = lab.x;
+  float skinW = estimateSkinProbability(rgb, lab, fullUv, hasSem);
+
+  // 1) Bilateral luminance noise reduction delta
+  if (abs(u_globalDetail.z) > 1e-4) {
+    float minDim = min(u_refSize.x, u_refSize.y);
+    vec2 stepNr = stepUvForSigma(clamp(minDim * 0.0022, 1.2, 4.5));
+    float accL = 0.0;
+    float accW = 0.0;
+    for (int j = 0; j < 5; j++) {
+      float wy = G5_WEIGHTS[j];
+      float oy = G5_OFFSETS[j] * stepNr.y;
+      for (int i = 0; i < 5; i++) {
+        float ox = G5_OFFSETS[i] * stepNr.x;
+        float sL = srgbToLab(texture(u_baseTex, clamp(uv + vec2(ox, oy), 0.0, 1.0)).rgb).x;
+        float dL = (sL - light) / 6.0;
+        float w = (G5_WEIGHTS[i] * wy) * exp(-0.5 * dL * dL);
+        accL += sL * w;
+        accW += w;
+      }
+    }
+    if (accW > 1e-5) {
+      light = clamp(light + u_globalDetail.z * ((accL / accW) - light), 0.0, 100.0);
+    }
+  }
+
+  // 2) Global clarity delta (protects smooth portrait skin for positive clarity)
+  if (abs(u_globalDetail.x) > 1e-4) {
+    float localL = sampleBlurLuma9(uv, u_localSigmas.x);
+    float skinDamp = (u_globalDetail.x > 0.0) ? (1.0 - 0.60 * skinW) : 1.0;
+    light = clamp(light + u_globalDetail.x * 0.55 * clamp(light - localL, -15.0, 15.0) * skinDamp, 0.0, 100.0);
+  }
+
+  // 3) Global edge-gated sharpening delta
+  if (abs(u_globalDetail.y) > 1e-4) {
+    float softL = sampleBlurLuma9(uv, u_localSigmas.y);
+    float fine = clamp(light - softL, -7.0, 7.0);
+    float edgeGate = smoothstep(0.35, 2.0, abs(fine));
+    float macroEdge = smoothstep(3.2, 6.2, abs(fine));
+    edgeGate *= max(1.0 - 0.78 * skinW, macroEdge * 0.65);
+    light = clamp(light + u_globalDetail.y * fine * edgeGate, 0.0, 100.0);
+  }
+
+  // 4) Canonical 1440px-grid film grain delta
+  if (abs(u_globalDetail.w) > 1e-4) {
+    float maxRef = max(u_refSize.x, u_refSize.y);
+    float gScale = (maxRef > 1440.0) ? (1440.0 / maxRef) : 1.0;
+    vec2 gCoord = floor(fullUv * u_refSize * gScale);
+    float h1 = fract(sin(dot(gCoord, vec2(12.9898, 78.233))) * 43758.5453);
+    float h2 = fract(sin(dot(gCoord + vec2(37.7, 17.3), vec2(39.346, 11.135))) * 24634.6345);
+    float gaussApprox = (h1 + h2 - 1.0) * 1.45;
+    light = clamp(light + gaussApprox * (u_globalDetail.w * 2.4), 0.0, 100.0);
+  }
+
+  lab.x = light;
+  return labToSrgb(lab);
+}
+
+vec3 applyBackgroundBlurGpu(vec3 rgb, vec2 uv, vec2 fullUv, float dBlur) {
+  float subjAlpha = clamp(texture(u_maskTex, fullUv).r, 0.0, 1.0);
+  float bgW = 1.0 - subjAlpha;
+  if (bgW <= 1e-3) return rgb;
+  if (dBlur < 0.0) {
+    if (u_globalSpatial.z > 0.5) {
+      vec3 bef = texture(u_beforeTex, uv).rgb;
+      return mix(rgb, bef, clamp(-dBlur, 0.0, 1.0) * bgW);
+    }
+    return rgb;
+  }
+  float minDim = min(u_refSize.x, u_refSize.y);
+  float sig = clamp(minDim * 0.016 * dBlur, 1.0, 48.0);
+  vec2 stepUv = stepUvForSigma(sig);
+  vec3 accLin = vec3(0.0);
+  float accW = 0.0;
+  for (int j = 0; j < 5; j++) {
+    float oy = G5_OFFSETS[j] * stepUv.y;
+    for (int i = 0; i < 5; i++) {
+      float ox = G5_OFFSETS[i] * stepUv.x;
+      float r2 = (G5_OFFSETS[i] * G5_OFFSETS[i] + G5_OFFSETS[j] * G5_OFFSETS[j]) / 16.0;
+      float discW = clamp(1.25 - sqrt(r2), 0.0, 1.0);
+      if (discW <= 0.0) continue;
+      vec2 sUv = clamp(uv + vec2(ox, oy), 0.0, 1.0);
+      vec2 sFullUv = u_uvRect.xy + sUv * u_uvRect.zw;
+      float sBg = clamp(1.0 - texture(u_maskTex, sFullUv).r, 0.03, 1.0);
+      vec3 sRgb = texture(u_baseTex, sUv).rgb;
+      vec3 sLin = pow(clamp(sRgb, 0.0, 1.0), vec3(2.2));
+      float spec = 1.0 + 0.28 * dBlur * smoothstep(0.62, 0.96, dot(sLin, vec3(0.2126, 0.7152, 0.0722)));
+      float w = discW * sBg * spec;
+      accLin += sLin * w;
+      accW += w;
+    }
+  }
+  if (accW <= 1e-5) return rgb;
+  vec3 blurred = pow(clamp(accLin / accW, 0.0, 1.0), vec3(1.0 / 2.2));
+  return mix(rgb, blurred, bgW);
+}
+
 void main() {
   vec3 rgb = texture(u_baseTex, v_uv).rgb;
   vec2 fullUv = u_uvRect.xy + v_uv * u_uvRect.zw;
@@ -1464,6 +1922,13 @@ void main() {
 
   if (u_flags.w > 0.5) {
     rgb = invertVignette(rgb, fullUv, u_oldVig);
+  }
+
+  if (u_calibDefringe.z > 0.5) {
+    rgb = applyDefringeGpu(rgb, v_uv);
+  }
+  if (u_calibDefringe.y > 0.5) {
+    rgb = applyCameraCalibrationGpu(rgb);
   }
 
   // 1) Global Tone, WB & 3-way Color Grading in CIE Lab
@@ -1531,8 +1996,33 @@ void main() {
     }
   }
 
+  if (abs(u_creativeLutParams.y - u_creativeLutParams.x) > 1e-4) {
+    rgb = apply3dLutStrengthDelta(rgb, u_creativeLut3dTex, u_creativeLutParams.x, u_creativeLutParams.y, 1.0);
+  }
+
+  if (abs(u_globalSpatial.y) > 1e-4) {
+    rgb = applyBackgroundBlurGpu(rgb, v_uv, fullUv, u_globalSpatial.y);
+  }
+
+  if (abs(u_globalSpatial.x) > 1e-4) {
+    rgb = applyGlobalDehazeGpu(rgb, v_uv, u_globalSpatial.x);
+  }
+
+  if (abs(u_globalDetail.x) + abs(u_globalDetail.y) + abs(u_globalDetail.z) + abs(u_globalDetail.w) > 1e-4) {
+    rgb = applyGlobalDetailGpu(rgb, v_uv, fullUv, u_flags2.z > 0.5);
+  }
+
   if (u_localSatOpacity.y > 0.5) {
     rgb = applyLocalLayerDelta(rgb, v_uv, fullUv);
+  }
+
+  if (u_cmLutParams.w > 0.5) {
+    float cmWeight = 1.0;
+    if (u_cmLutParams.z > 0.5) {
+      vec3 cmLab = srgbToLab(rgb);
+      cmWeight = 1.0 - 0.65 * estimateSkinProbability(rgb, cmLab, fullUv, u_flags2.z > 0.5);
+    }
+    rgb = apply3dLutStrengthDelta(rgb, u_cmLut3dTex, u_cmLutParams.x, u_cmLutParams.y, cmWeight);
   }
 
   if (u_flags.w > 0.5) {
@@ -1602,7 +2092,9 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   const maskTex = gl.createTexture();
   const localMaskTex = gl.createTexture();
   const beforeTex = gl.createTexture();
-  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex || !beforeTex) {
+  const creativeLut3dTex = gl.createTexture();
+  const cmLut3dTex = gl.createTexture();
+  if (!vao || !vbo || !baseTex || !lutTex || !maskTex || !localMaskTex || !beforeTex || !creativeLut3dTex || !cmLut3dTex) {
     gl.deleteProgram(program);
     return null;
   }
@@ -1644,6 +2136,30 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
   gl.bindTexture(gl.TEXTURE_2D, beforeTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
 
+  const init3dTex = (unit: number, tex3d: WebGLTexture) => {
+    gl!.activeTexture(unit);
+    gl!.bindTexture(gl!.TEXTURE_3D, tex3d);
+    gl!.texParameteri(gl!.TEXTURE_3D, gl!.TEXTURE_MIN_FILTER, gl!.LINEAR);
+    gl!.texParameteri(gl!.TEXTURE_3D, gl!.TEXTURE_MAG_FILTER, gl!.LINEAR);
+    gl!.texParameteri(gl!.TEXTURE_3D, gl!.TEXTURE_WRAP_S, gl!.CLAMP_TO_EDGE);
+    gl!.texParameteri(gl!.TEXTURE_3D, gl!.TEXTURE_WRAP_T, gl!.CLAMP_TO_EDGE);
+    gl!.texParameteri(gl!.TEXTURE_3D, gl!.TEXTURE_WRAP_R, gl!.CLAMP_TO_EDGE);
+    gl!.texImage3D(
+      gl!.TEXTURE_3D,
+      0,
+      gl!.RGBA,
+      1,
+      1,
+      1,
+      0,
+      gl!.RGBA,
+      gl!.UNSIGNED_BYTE,
+      new Uint8Array([128, 128, 128, 255]),
+    );
+  };
+  init3dTex(gl.TEXTURE5, creativeLut3dTex);
+  init3dTex(gl.TEXTURE6, cmLut3dTex);
+
   const loc = (name: string) => gl!.getUniformLocation(program, name);
   const uniforms = {
     baseTex: loc("u_baseTex"),
@@ -1651,8 +2167,18 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
     maskTex: loc("u_maskTex"),
     localMaskTex: loc("u_localMaskTex"),
     beforeTex: loc("u_beforeTex"),
+    creativeLut3dTex: loc("u_creativeLut3dTex"),
+    cmLut3dTex: loc("u_cmLut3dTex"),
     uvRect: loc("u_uvRect"),
     refSize: loc("u_refSize"),
+    calibMat: loc("u_calibMat"),
+    calibDefringe: loc("u_calibDefringe"),
+    defringeAmts: loc("u_defringeAmts"),
+    defringeHues: loc("u_defringeHues"),
+    globalDetail: loc("u_globalDetail"),
+    globalSpatial: loc("u_globalSpatial"),
+    creativeLutParams: loc("u_creativeLutParams"),
+    cmLutParams: loc("u_cmLutParams"),
     retouchParams: loc("u_retouchParams"),
     retouchToneParams: loc("u_retouchToneParams"),
     localSigmas: loc("u_localSigmas"),
@@ -1737,6 +2263,28 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
       }
     },
+    uploadCreativeLut3D(rgba17: Uint8Array | null) {
+      if (disposed || !gl || gl.isContextLost()) return;
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_3D, creativeLut3dTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (rgba17 && rgba17.length === 17 * 17 * 17 * 4) {
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 17, 17, 17, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba17);
+      } else {
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+      }
+    },
+    uploadColorMatchLut3D(rgba17: Uint8Array | null) {
+      if (disposed || !gl || gl.isContextLost()) return;
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_3D, cmLut3dTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (rgba17 && rgba17.length === 17 * 17 * 17 * 4) {
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 17, 17, 17, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba17);
+      } else {
+        gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([128, 128, 128, 255]));
+      }
+    },
     render(
       delta: DarkroomGpuDelta,
       uvRect: [number, number, number, number] = [0, 0, 1, 1],
@@ -1777,6 +2325,59 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.activeTexture(gl.TEXTURE4);
       gl.bindTexture(gl.TEXTURE_2D, beforeTex);
       gl.uniform1i(uniforms.beforeTex, 4);
+
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_3D, creativeLut3dTex);
+      gl.uniform1i(uniforms.creativeLut3dTex, 5);
+
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_3D, cmLut3dTex);
+      gl.uniform1i(uniforms.cmLut3dTex, 6);
+
+      gl.uniformMatrix3fv(uniforms.calibMat, false, delta.calibMatrix3x3);
+      gl.uniform3f(
+        uniforms.calibDefringe,
+        delta.dShadowTint,
+        delta.hasCalibrationDelta ? 1 : 0,
+        delta.hasDefringeDelta ? 1 : 0,
+      );
+      gl.uniform2f(uniforms.defringeAmts, delta.defringeAmounts[0], delta.defringeAmounts[1]);
+      gl.uniform4f(
+        uniforms.defringeHues,
+        delta.defringeHueBounds[0],
+        delta.defringeHueBounds[1],
+        delta.defringeHueBounds[2],
+        delta.defringeHueBounds[3],
+      );
+      gl.uniform4f(
+        uniforms.globalDetail,
+        delta.globalDetailDelta[0],
+        delta.globalDetailDelta[1],
+        delta.globalDetailDelta[2],
+        delta.globalDetailDelta[3],
+      );
+      gl.uniform3f(
+        uniforms.globalSpatial,
+        delta.dGlobalDehaze,
+        delta.dBackgroundBlur,
+        delta.needsBeforeImage ? 1 : 0,
+      );
+      if (delta.creativeLutStrengths) {
+        gl.uniform2f(uniforms.creativeLutParams, delta.creativeLutStrengths[0], delta.creativeLutStrengths[1]);
+      } else {
+        gl.uniform2f(uniforms.creativeLutParams, 0, 0);
+      }
+      if (delta.colorMatchLutParams) {
+        gl.uniform4f(
+          uniforms.cmLutParams,
+          delta.colorMatchLutParams[0],
+          delta.colorMatchLutParams[1],
+          delta.colorMatchLutParams[2],
+          1,
+        );
+      } else {
+        gl.uniform4f(uniforms.cmLutParams, 0, 0, 0, 0);
+      }
 
       if (delta.retouchDelta) {
         const rd = delta.retouchDelta;
@@ -1874,6 +2475,8 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       gl.deleteTexture(maskTex);
       gl.deleteTexture(localMaskTex);
       gl.deleteTexture(beforeTex);
+      gl.deleteTexture(creativeLut3dTex);
+      gl.deleteTexture(cmLut3dTex);
       gl.deleteBuffer(vbo);
       gl.deleteVertexArray(vao);
       gl.deleteProgram(program);

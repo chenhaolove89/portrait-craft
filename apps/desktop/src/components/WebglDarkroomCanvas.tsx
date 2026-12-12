@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { createWebglDarkroomRenderer } from "../services/webglDarkroom";
+import { createWebglDarkroomRenderer, decodeLut3dRgba17B64 } from "../services/webglDarkroom";
 import type { DarkroomGpuDelta, WebglDarkroomRenderer } from "../services/webglDarkroom";
 
 export interface WebglDarkroomCanvasProps {
@@ -8,6 +8,8 @@ export interface WebglDarkroomCanvasProps {
   beforeSrc?: string | null;
   semanticMaskSrc?: string | null;
   localMaskSrc?: string | null;
+  creativeLut3dB64?: string | null;
+  colorMatchLut3dB64?: string | null;
   delta: DarkroomGpuDelta | null;
   uvRect?: [number, number, number, number];
   refSize?: [number, number];
@@ -21,6 +23,8 @@ export function WebglDarkroomCanvas({
   beforeSrc = null,
   semanticMaskSrc = null,
   localMaskSrc = null,
+  creativeLut3dB64 = null,
+  colorMatchLut3dB64 = null,
   delta,
   uvRect,
   refSize,
@@ -176,6 +180,16 @@ export function WebglDarkroomCanvas({
       cancelled = true;
     };
   }, [localMaskSrc, supported]);
+
+  useEffect(() => {
+    if (!supported || !rendererRef.current?.uploadCreativeLut3D) return;
+    rendererRef.current.uploadCreativeLut3D(decodeLut3dRgba17B64(creativeLut3dB64));
+  }, [creativeLut3dB64, supported]);
+
+  useEffect(() => {
+    if (!supported || !rendererRef.current?.uploadColorMatchLut3D) return;
+    rendererRef.current.uploadColorMatchLut3D(decodeLut3dRgba17B64(colorMatchLut3dB64));
+  }, [colorMatchLut3dB64, supported]);
 
   const beforeSatisfied = !delta?.needsBeforeImage || Boolean(beforeSrc && readyBeforeSrc === beforeSrc);
   const maskSatisfied = !delta?.needsSemanticMask || Boolean(semanticMaskSrc && readyMaskSrc === semanticMaskSrc);

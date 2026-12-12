@@ -11,7 +11,7 @@ import {
 } from "./projectSnapshots";
 import { appendHistory, createHistory, jumpHistory } from "./useEditHistory";
 import { buildDeliveryPlan } from "./delivery";
-import { isPhotoEdited, recipeForNewPhoto } from "./workflowPipeline";
+import { isPhotoEdited, recipeForNewPhoto, withPhotoCleanup } from "./workflowPipeline";
 import { createLocalLayer } from "./local";
 import { makeRecipe } from "./testFixtures";
 
@@ -46,6 +46,7 @@ describe("project version snapshots", () => {
     edited.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.3, 0.5]] }];
     edited.adjustments.mask_corrections.skin = layer.strokes;
     edited.adjustments.framing.rotation = 90;
+    edited.adjustments.cleanup_id = "a".repeat(64);
     edited.face_edits = [{ face_index: 0, overrides: { dodge_burn: 0.5 } }];
     const histories = { [a]: appendHistory(createHistory(makeRecipe()), edited, "brush") };
     const saved = collectProjectImages({
@@ -61,6 +62,8 @@ describe("project version snapshots", () => {
       expect(own.adjustments.repairs).toHaveLength(1);
       expect(own.face_edits).toEqual(edited.face_edits);
       expect(own.adjustments.framing.rotation).toBe(90);
+      expect(own.adjustments.cleanup_id).toBe(edited.adjustments.cleanup_id);
+      expect(other.adjustments.cleanup_id).toBeUndefined();
       expect(other.adjustments.local_adjustments).toEqual([]);
       expect(other.adjustments.repairs).toEqual([]);
       expect(other.adjustments.mask_corrections.skin).toEqual([]);
@@ -68,6 +71,24 @@ describe("project version snapshots", () => {
       expect(other.adjustments.framing.rotation).toBe(0);
       expect(buildDeliveryPlan(photos, {}, state, edited, "edited").items.map(item => item.input_path)).toEqual([a]);
     }
+  });
+
+  it("undoes a cleanup separately from tuning, and never copies it from another look", () => {
+    const path = image().source_path;
+    const base = makeRecipe();
+    const cleaned = makeRecipe();
+    cleaned.adjustments.cleanup_id = "e".repeat(64);
+    const first = appendHistory(createHistory(base), cleaned, "AI 局部消除");
+    expect(isPhotoEdited({ [path]: first }, path)).toBe(true);
+    expect(isPhotoEdited({ [path]: jumpHistory(first, 0) }, path)).toBe(false);
+    const look = makeRecipe(0.42);
+    look.adjustments.cleanup_id = "f".repeat(64);
+    const grade = withPhotoCleanup(look, cleaned);
+    expect(grade.adjustments.color.exposure).toBe(0.42);
+    expect(grade.adjustments.cleanup_id).toBe(cleaned.adjustments.cleanup_id);
+    const edited = appendHistory(first, grade, "曝光");
+    const restored = jumpHistory(jumpHistory(edited, 0), 2);
+    expect(restored.entries[restored.index].recipe.adjustments.cleanup_id).toBe(cleaned.adjustments.cleanup_id);
   });
 
   it("keeps neural LUT and edited status through undo, version restore and export-only edits", () => {

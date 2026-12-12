@@ -1237,6 +1237,8 @@ class ProjectStore:
             sources.add(key)
             recipe = self._validate_recipe(item)
             size, digest = await file_fingerprint(source)
+            if recipe.adjustments and recipe.adjustments.cleanup_id:
+                await asyncio.to_thread(self.pipeline.cleanup_store.verify, recipe.adjustments.cleanup_id, digest)
             images.append(ProjectImage(
                 source_path=str(source),
                 recipe=recipe,
@@ -1333,13 +1335,15 @@ class ProjectStore:
                     detail = "The original's SHA-256 differs from this snapshot."
                 else:
                     self._validate_recipe(image)
+                    if image.recipe.adjustments and image.recipe.adjustments.cleanup_id:
+                        await asyncio.to_thread(self.pipeline.cleanup_store.verify, image.recipe.adjustments.cleanup_id, digest)
             except ProjectLutMissingError as exc:
                 status = "missing_lut"
                 detail = str(exc)
             except FileNotFoundError as exc:
                 status = "missing"
                 detail = str(exc)
-            except (PathSecurityError, IsADirectoryError, OSError) as exc:
+            except (PathSecurityError, IsADirectoryError, OSError, ValueError) as exc:
                 status = "unavailable"
                 detail = str(exc)
             if status != "unchanged":

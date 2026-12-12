@@ -83,7 +83,6 @@ export function DarkroomAiEnhancePanels({
   };
   const defaultRestore = defaultRestoreSettings();
   const restoreSlot = acceleration?.slots?.restore;
-  const faceRestoreSlot = acceleration?.slots?.face_restore;
   const updateRestore = (patch: Partial<RestoreSettings>, label: string) =>
     onChange(
       {
@@ -620,14 +619,7 @@ export function DarkroomAiEnhancePanels({
 
           <div className="ai-v42-head">
             <span>模糊人脸清晰化</span>
-            <button
-              type="button"
-              className={`ai-mini-badge ${faceRestoreSlot?.installed ? "ready" : "fallback"}`}
-              onClick={onOpenModelCenter}
-              title="点击打开 AI 模型中心管理 CodeFormer ONNX"
-            >
-              {faceRestoreSlot?.installed ? "CodeFormer 就绪" : "清晰度温和回退"}
-            </button>
+            <span className="ai-mini-badge ready">原图细节增强</span>
           </div>
           <label className="ai-depth-check">
             <input
@@ -637,12 +629,12 @@ export function DarkroomAiEnhancePanels({
                 updateRestore(
                   { face_restore_enabled: event.target.checked },
                   event.target.checked
-                    ? "开启 CodeFormer 糊片人脸挽救"
-                    : "关闭 CodeFormer 糊片人脸挽救",
+                    ? "开启 人脸清晰化"
+                    : "关闭 人脸清晰化",
                 )
               }
             />
-            <span>启用糊片人脸按需挽救（默认关闭）</span>
+            <span>增强面部细节</span>
           </label>
           <p className="ai-v42-hint">
             仅推荐模糊、轻度跑焦或微信低清压缩图开启；清晰原片建议关闭以保持 100% 原生像素。
@@ -661,7 +653,7 @@ export function DarkroomAiEnhancePanels({
               onChange={(value) =>
                 updateRestore(
                   { face_restore_fidelity: Math.round(value * 100) / 100 },
-                  "调整 CodeFormer 高保真权重 w",
+                  "调整原貌保真度",
                 )
               }
             />

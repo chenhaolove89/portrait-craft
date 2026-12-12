@@ -50,7 +50,7 @@ export const INSPECTOR_CATEGORIES: readonly InspectorCategoryDef[] = [
   { key: "clothing", shortLabel: "服饰", title: "服饰美化", description: "衣物祛褶、去毛屑与语义蒙版" },
   { key: "local", shortLabel: "局部", title: "局部精修", description: "画笔蒙版、液化、高低频、中性灰与修瑕" },
   { key: "crop", shortLabel: "构图", title: "构图与证件照", description: "裁切拉直、透视校正与 300DPI 证件照排版" },
-  { key: "generative", shortLabel: "AI 生成", title: "AI 生成式工坊", description: "多图参考指令精修、重打光、RGBA 图层与防换脸身份门控" },
+  { key: "generative", shortLabel: "AI 工具", title: "AI 工具", description: "降噪、肤质优化、调色与局部消除" },
 ];
 
 function renderCategoryIcon(key: InspectorCategoryKey) {
@@ -116,7 +116,8 @@ export function computeCategoryDirtyMap(
       settings.framing.aspect_ratio !== defaultSettings.framing.aspect_ratio ||
       settings.framing.rotation !== defaultSettings.framing.rotation ||
       Math.abs((settings.framing.straighten_angle ?? 0) - (defaultSettings.framing.straighten_angle ?? 0)) > 0.05,
-    generative: Boolean(opts.generativeActive),
+    generative: Boolean(settings.cleanup_id || opts.generativeActive || settings.ai_color?.strength
+      || settings.ai_skin || (settings.restore?.mode === "denoise" && settings.restore.strength)),
   };
 }
 

@@ -132,7 +132,7 @@ async def render_fullres_roi_preview(
 ) -> PreviewRender:
     """Render a padded native-resolution ROI matching full-image export semantics."""
     del portrait_mask  # Full-res ROI currently focuses on pixel-accurate loupe inspection.
-    original = await pipeline._get_or_build_fullres_entry(source)
+    original = await pipeline._get_or_build_fullres_entry(source, preset.adjustments.cleanup_id)
     pre_restored = restore_is_active(preset.adjustments.restore)
     entry = (
         await _get_restored_fullres_entry(pipeline, original, preset.adjustments.restore)
@@ -408,7 +408,7 @@ async def render_fullres_roi_preview(
         with pipeline._preview_cache_lock:
             whole_view = pipeline._fit_graded_cache.get(pre_cm_key)
         if whole_view is None:
-            fit_entry = await pipeline._get_or_build_preview_entry(source)
+            fit_entry = await pipeline._get_or_build_preview_entry(source, preset.adjustments.cleanup_id)
             fit_edited, _ = await pipeline._render_precision(
                 pipeline.local_compute,
                 WorkingImage(fit_entry.before.rgb.copy()),
@@ -620,7 +620,6 @@ async def render_fullres_roi_preview(
             patch_rgb = apply_repairs(
                 patch_rgb,
                 prior_repairs,
-                inpainter=pipeline.local_compute.inpainter,
                 full_size=native_size,
                 origin=(ex0, ey0),
                 sample_provider=lambda sub_box, sub_idx: _sample_clone_region(sub_box, sub_idx),
@@ -637,7 +636,6 @@ async def render_fullres_roi_preview(
         apply_repairs(
             adjusted_rgb,
             preset.adjustments.repairs,
-            inpainter=pipeline.local_compute.inpainter,
             full_size=native_size,
             origin=(cx0, cy0),
             sample_provider=_sample_clone_region,
@@ -658,7 +656,6 @@ async def render_fullres_roi_preview(
                 box_rgb = apply_repairs(
                     box_rgb,
                     preset.adjustments.repairs,
-                    inpainter=pipeline.local_compute.inpainter,
                     full_size=native_size,
                     origin=(rx0, ry0),
                     sample_provider=_sample_clone_region,
@@ -733,7 +730,11 @@ async def render_fullres_roi_preview(
     inner_after = WorkingImage(
         np.ascontiguousarray(adjusted.rgb[sy0 - cy0 : sy1 - cy0, sx0 - cx0 : sx1 - cx0]),
     )
-    inner_before = WorkingImage(np.ascontiguousarray(original.before.rgb[sy0:sy1, sx0:sx1]))
+    inner_before = (
+        WorkingImage.from_image(original.original_view.crop((sx0, sy0, sx1, sy1)))
+        if original.original_view is not None
+        else WorkingImage(np.ascontiguousarray(original.before.rgb[sy0:sy1, sx0:sx1]))
+    )
     framed_after = inner_after.framed_roi(frame, (fx0, fy0, fx1, fy1), (sx0, sy0, sx1, sy1))
     if freq_sep_view == "composite" and abs(preset.adjustments.vignette_amount) > 1e-4:
         framed_after = WorkingImage(

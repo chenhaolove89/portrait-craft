@@ -81,7 +81,27 @@ def _resolve_batch_concurrency(explicit: int | None) -> int:
     if raw.isdigit():
         return max(1, min(8, int(raw)))
     cpu_count = os.cpu_count() or 4
-    return max(1, min(4, max(2, cpu_count // 2)))
+    cpu_target = max(1, min(4, max(2, cpu_count // 2)))
+    try:
+        from portrait_craft.ai_runtime.hardware import _default_ram_probe
+
+        _total_mb, avail_mb = _default_ram_probe()
+        # Reserve ~3.2 GB available RAM budget per concurrent full-resolution worker
+        ram_cap = max(1, avail_mb // 3200)
+        return max(1, min(cpu_target, ram_cap))
+    except Exception:
+        return cpu_target
+
+
+def _resolve_heavy_high_mp_concurrency() -> int:
+    """Cap simultaneous >=28MB RAW / 16-bit full-res exports to prevent 50MP-100MP RAM swap thrashing."""
+    try:
+        from portrait_craft.ai_runtime.hardware import _default_ram_probe
+
+        _total_mb, avail_mb = _default_ram_probe()
+        return max(1, min(3, avail_mb // 4200))
+    except Exception:
+        return 1
 
 
 class JobManager:
@@ -98,6 +118,7 @@ class JobManager:
         self.pipeline = pipeline
         self.path_guard = path_guard
         self._workers = asyncio.Semaphore(_resolve_batch_concurrency(max_concurrency))
+        self._heavy_frame_workers = asyncio.Semaphore(_resolve_heavy_high_mp_concurrency())
         self._state_db_path = Path(state_db_path) if state_db_path is not None else None
         self._jobs: dict[str, BatchJobStatus] = {}
         self._requests: dict[str, tuple[str, dict[str, object]]] = {}
@@ -1005,16 +1026,33 @@ class JobManager:
                         item.preset,
                         session_balance_deltas.get(str(item.source_path)),
                     )
-                    result = await self.pipeline.process_image(
-                        source_path=item.source_path,
-                        output_dir=output_dir,
-                        preset=effective_preset,
-                        compute_mode=compute_mode,
-                        color_match=color_match,
-                        session_tone_targets=session_targets.get(str(item.source_path)),
-                        output_stem_override=resolved_stem,
-                        protected_source_keys=source_keys,
-                    )
+                    is_heavy_frame = size >= 28 * 1024 * 1024 or effective_preset.export_bit_depth == 16
+                    if is_heavy_frame:
+                        async with self._heavy_frame_workers:
+                            result = await self.pipeline.process_image(
+                                source_path=item.source_path,
+                                output_dir=output_dir,
+                                preset=effective_preset,
+                                compute_mode=compute_mode,
+                                color_match=color_match,
+                                session_tone_targets=session_targets.get(str(item.source_path)),
+                                output_stem_override=resolved_stem,
+                                protected_source_keys=source_keys,
+                            )
+                        import gc
+
+                        gc.collect()
+                    else:
+                        result = await self.pipeline.process_image(
+                            source_path=item.source_path,
+                            output_dir=output_dir,
+                            preset=effective_preset,
+                            compute_mode=compute_mode,
+                            color_match=color_match,
+                            session_tone_targets=session_targets.get(str(item.source_path)),
+                            output_stem_override=resolved_stem,
+                            protected_source_keys=source_keys,
+                        )
                     if await file_fingerprint(item.source_path) != (size, original_digest):
                         raise ValueError("Source changed during delivery; its outputs are not certified.")
                     if not result.output_export_path:
@@ -1209,16 +1247,37 @@ class JobManager:
                         preset,
                         session_balance_deltas.get(str(img_path)),
                     )
-                    result = await self.pipeline.process_image(
-                        source_path=img_path,
-                        output_dir=item_output_dir,
-                        preset=effective_preset,
-                        compute_mode=compute_mode,
-                        color_match=color_match,
-                        session_tone_targets=session_targets.get(str(img_path)),
-                        output_stem_override=resolved_stem,
-                        protected_source_keys=source_keys,
-                    )
+                    try:
+                        src_bytes = img_path.stat().st_size
+                    except OSError:
+                        src_bytes = 0
+                    is_heavy_batch_frame = src_bytes >= 28 * 1024 * 1024 or effective_preset.export_bit_depth == 16
+                    if is_heavy_batch_frame:
+                        async with self._heavy_frame_workers:
+                            result = await self.pipeline.process_image(
+                                source_path=img_path,
+                                output_dir=item_output_dir,
+                                preset=effective_preset,
+                                compute_mode=compute_mode,
+                                color_match=color_match,
+                                session_tone_targets=session_targets.get(str(img_path)),
+                                output_stem_override=resolved_stem,
+                                protected_source_keys=source_keys,
+                            )
+                        import gc
+
+                        gc.collect()
+                    else:
+                        result = await self.pipeline.process_image(
+                            source_path=img_path,
+                            output_dir=item_output_dir,
+                            preset=effective_preset,
+                            compute_mode=compute_mode,
+                            color_match=color_match,
+                            session_tone_targets=session_targets.get(str(img_path)),
+                            output_stem_override=resolved_stem,
+                            protected_source_keys=source_keys,
+                        )
                     result.planned_output_stem = resolved_stem
                     job.results[idx] = result
                     job.succeeded_images += 1

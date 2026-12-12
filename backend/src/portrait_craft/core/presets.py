@@ -32,6 +32,39 @@ CHILD_SAFE_MAX_WRINKLE_SCULPT = 0.45
 CHILD_SAFE_MAX_WHITENING = 0.25
 
 
+def mix_ai_adjustments(preset: PresetConfig) -> PresetConfig:
+    """Resolve additive AI controls once at render time. Never bake offsets into stored versions."""
+    settings = preset.adjustments
+    skin = (settings.ai_skin or 0) / 100
+    grade = settings.ai_color
+    if not skin and not (grade and grade.strength):
+        return preset
+
+    strengths = preset.strengths
+    if skin:
+        # Leave room for pores and retain explicitly customised face overrides.
+        cap = CHILD_SAFE_MAX_SKIN_SMOOTHING if preset.child_safe else 0.60
+        targets = {"skin_smoothing": cap, "skin_tone_unify": 0.50, "blemish_removal": 0.80}
+        boosts = {}
+        for field, target in targets.items():
+            value = getattr(strengths, field)
+            boosts[field] = value + max(0.0, target - value) * skin
+        strengths = strengths.model_copy(update=boosts)
+
+    color = settings.color
+    if grade and grade.strength:
+        offsets = {}
+        for field, amount in grade.model_dump(exclude={"strength"}).items():
+            limit = 4.0 if field == "exposure" else 1.0
+            value = getattr(color, field) + amount * grade.strength / 100
+            offsets[field] = max(-limit, min(limit, value))
+        color = color.model_copy(update=offsets)
+    return preset.model_copy(update={
+        "strengths": strengths,
+        "adjustments": settings.model_copy(update={"ai_skin": None, "ai_color": None, "color": color}),
+    })
+
+
 def parse_export_recipe(serialized: str) -> ExportRecipe:
     """Read a legacy recipe or one preset from a desktop preset-library bundle."""
     document = json.loads(serialized)

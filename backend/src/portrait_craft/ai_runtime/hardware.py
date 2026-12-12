@@ -396,6 +396,9 @@ def _probe_apple_silicon_chip() -> str | None:
 
 def _default_ort_probe() -> tuple[bool, str | None, list[str]]:
     try:
+        from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
+
+        preload_nvidia_cuda_runtime()
         import onnxruntime as ort  # type: ignore[import-not-found]
 
         return True, getattr(ort, "__version__", None), list(ort.get_available_providers())

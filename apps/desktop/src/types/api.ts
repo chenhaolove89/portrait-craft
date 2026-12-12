@@ -525,7 +525,13 @@ export interface LutAsset {
   created_at: string;
 }
 
+export type AutoColorMix = Pick<ColorAdjustments,
+  "exposure" | "contrast" | "highlights" | "shadows" | "whites" | "blacks" | "temperature" | "tint"
+> & { strength: number };
+
 export interface EditSettings {
+  ai_skin?: number | null;
+  ai_color?: AutoColorMix | null;
   color: ColorAdjustments;
   color_grading?: ColorGradingSettings;
   camera_calibration?: CameraCalibrationSettings;
@@ -550,6 +556,7 @@ export interface EditSettings {
   facial_details: FacialDetailSettings;
   framing: Framing;
   local_adjustments: LocalAdjustment[];
+  cleanup_id?: string | null;
   repairs: RepairStroke[];
   mask_corrections: Record<PortraitMask, BrushStroke[]>;
   dodge_burn_strokes?: DodgeBurnStroke[];
@@ -836,6 +843,10 @@ export interface EditPreview {
   portrait_mask_target?: PortraitMask | null;
   local_mask?: string | null;
   local_mask_layer_id?: string | null;
+  active_lut_3d_b64?: string | null;
+  active_lut_asset_id?: string | null;
+  active_color_match_lut_b64?: string | null;
+  active_color_match_key?: string | null;
 }
 
 export interface PresetConfig {
@@ -1542,75 +1553,42 @@ export interface PersonalCloudPreviewResult {
   evaluated: string | null;
 }
 
-export interface IdentityGatePayload {
-  status: "pass" | "attenuated" | "blocked" | "skipped";
-  similarity: number | null;
-  blend_weight: number;
-  pass_threshold: number;
-  reject_threshold: number;
-  message: string;
+export interface CleanupSource {
+  input_path: string;
+  cleanup_id?: string | null;
 }
 
-export type PersonalGenerativeSlot =
-  | "generative_edit"
-  | "generative_relight"
-  | "generative_retouch"
-  | "restore"
-  | "face_restore";
+export interface CleanupBase {
+  source_sha256: string;
+  baseline: string;
+  model_id: string | null;
+}
 
-export type PersonalGenerativeFusionMode =
-  | "auto"
-  | "none"
-  | "multiband_skin"
-  | "illumination_ratio"
-  | "identity_gated_restore"
-  | "rgba_layer";
+export type CleanupOutline = SourcePoint[][];
 
-export interface PersonalGenerativeRunRequest {
-  input_path: string;
-  backend?: "auto" | "cloud" | "sdcpp";
-  slot?: PersonalGenerativeSlot;
-  model_id?: string | null;
-  prompt?: string;
-  ref_paths?: string[];
-  mask_data_url?: string | null;
-  fusion_mode?: PersonalGenerativeFusionMode;
-  strength?: number;
-  steps?: number | null;
-  size?: number | null;
-  seed?: number;
-  enforce_identity_gate?: boolean;
-  save_rgba_layer?: boolean;
-  output_dir?: string | null;
+export interface CleanupSelection {
+  model_id: string;
+  outlines: CleanupOutline[];
+}
+
+export interface PersonalGenerativeRunRequest extends CleanupSource {
+  outline?: CleanupOutline;
+  expand?: number;
+  source_sha256: string;
+  strokes: BrushStroke[];
+  target: "object" | "bystander";
 }
 
 export interface PersonalGenerativeRunResult {
-  applied: boolean;
-  backend_used: "cloud" | "sdcpp" | "none";
-  slot: string;
+  result_id: string;
+  evaluated: string;
   model_id: string;
-  fusion_mode: string;
-  has_alpha: boolean;
-  ref_count: number;
-  elapsed_ms: number;
-  cancelled?: boolean;
-  result_id?: string | null;
-  identity_gate: IdentityGatePayload | null;
-  saved_layer_path: string | null;
-  baseline: string | null;
-  evaluated: string | null;
-  message: string | null;
-}
-
-export interface PersonalGenerativeCancelResult {
-  cancelled: boolean;
-  message: string;
+  fraction: number;
 }
 
 export interface PersonalSaveLayerRequest {
   source_path: string;
-  image_data_url?: string | null;
-  result_id?: string | null;
+  result_id: string;
   output_dir?: string | null;
   suffix?: string;
 }
@@ -1626,8 +1604,7 @@ export interface PersonalSaveLayerResult {
 
 export interface PersonalExportPsdRequest {
   source_path: string;
-  image_data_url?: string | null;
-  result_id?: string | null;
+  result_id: string;
   output_dir?: string | null;
   layer_name?: string;
   blend_mode?: string;

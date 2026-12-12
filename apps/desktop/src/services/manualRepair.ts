@@ -17,6 +17,7 @@ export function maskForTool(tool: RepairTool | null): PortraitMask | undefined {
 
 export function hasManualEdits(settings: EditSettings): boolean {
   return !!(
+    settings.cleanup_id ||
     settings.repairs?.length ||
     settings.mask_corrections?.skin?.length ||
     settings.mask_corrections?.hairline?.length ||
@@ -32,6 +33,7 @@ export function hasManualEdits(settings: EditSettings): boolean {
 export function withoutManualEdits(settings: EditSettings): EditSettings {
   return {
     ...settings,
+    cleanup_id: undefined,
     repairs: [],
     mask_corrections: { skin: [], hairline: [], protect: [] },
     dodge_burn_strokes: [],

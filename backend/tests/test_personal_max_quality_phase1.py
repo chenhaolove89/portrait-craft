@@ -29,9 +29,7 @@ from portrait_craft.ai_runtime.sdcpp_runner import (
     inspect_recipe_readiness,
 )
 from portrait_craft.api.app import create_app
-from portrait_craft.compute.beautygrpo_preview import BeautyGRPOComparison
 from portrait_craft.compute.local_provider import LocalComputeProvider
-from portrait_craft.core.precision import WorkingImage
 from portrait_craft.retouch.face import AnalyzedFace
 from portrait_craft.retouch.relight_fusion import (
     apply_identity_gated_blend,
@@ -427,13 +425,7 @@ def test_personal_catalog_and_sdcpp_api_endpoints(tmp_path: Path, monkeypatch: p
         klein_status = next(r for r in sd_after["recipes"] if r["recipe_id"] == "flux3-klein-5.6b-q4")
         assert klein_status["ready"] is True
 
-        # Compare endpoint works cleanly with adult_confirmed=True
-        async def fake_render(_input_path, _preset, _guide):
-            before = WorkingImage.from_image(Image.new("RGB", (32, 32), (170, 120, 110)))
-            after = WorkingImage.from_image(Image.new("RGB", (32, 32), (175, 124, 115)))
-            return BeautyGRPOComparison(before, after, 1, True)
-
-        monkeypatch.setattr(app.state.container.pipeline, "render_personal_beautygrpo", fake_render)
+        # Installed recipes must not enable unrestricted generation on a personal photo.
         cmp_res = client.post(
             "/api/models/personal/sdcpp/flux3-klein-5.6b-q4/compare",
             json={
@@ -442,8 +434,8 @@ def test_personal_catalog_and_sdcpp_api_endpoints(tmp_path: Path, monkeypatch: p
                 "adult_confirmed": True,
             },
         )
-        assert cmp_res.status_code == 200
-        assert cmp_res.json()["applied"] is True
+        assert cmp_res.status_code == 422
+        assert "局部消除" in cmp_res.json()["detail"]
 
     # Remote IP must be blocked (403)
     with TestClient(app, base_url="http://127.0.0.1", client=("198.51.100.7", 42000)) as remote:
@@ -512,7 +504,7 @@ def test_sdcpp_seedvr2_vid_upscale_command_and_32px_alignment(tmp_path: Path) ->
     assert cmd_qwen[cmd_qwen.index("--height") + 1] == "512"
 
 
-def test_sdcpp_compare_dispatches_full_frame_identity_gated_restore(
+def test_sdcpp_compare_rejects_full_frame_identity_gated_restore(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profiler = HardwareProfiler(
@@ -575,8 +567,5 @@ def test_sdcpp_compare_dispatches_full_frame_identity_gated_restore(
                 "adult_confirmed": True,
             },
         )
-        assert res.status_code == 200
-        body = res.json()
-        assert body["applied"] is True
-        assert body["baseline"].startswith("data:image/png;base64,")
-        assert body["evaluated"].startswith("data:image/png;base64,")
+        assert res.status_code == 422
+        assert "整图重绘" in res.json()["detail"]

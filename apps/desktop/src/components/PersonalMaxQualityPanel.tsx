@@ -1,6 +1,5 @@
 import {
   Cloud,
-  Cpu,
   Download,
   RefreshCw,
   ShieldCheck,
@@ -11,11 +10,9 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   configurePersonalCloud,
-  configurePersonalSdCpp,
   fetchPersonalCatalog,
   fetchPersonalCloudStatus,
   fetchPersonalDoctor,
-  fetchPersonalSdCppStatus,
   previewPersonalCloudSlot,
   unloadPersonalCloudModels,
 } from "../services/client";
@@ -25,13 +22,10 @@ import type {
   PersonalCloudPreviewResult,
   PersonalCloudStatus,
   PersonalDoctorReport,
-  SdCppEngineStatus,
 } from "../types/api";
 
 export interface PersonalMaxQualityLoaders {
   fetchCatalog?: typeof fetchPersonalCatalog;
-  fetchSdCpp?: typeof fetchPersonalSdCppStatus;
-  configureSdCpp?: typeof configurePersonalSdCpp;
   fetchCloud?: typeof fetchPersonalCloudStatus;
   configureCloud?: typeof configurePersonalCloud;
   unloadCloud?: typeof unloadPersonalCloudModels;
@@ -46,7 +40,6 @@ export interface PersonalMaxQualityPanelProps {
   syncVersion?: number;
   onCloudChanged?: () => void;
   initialCatalog?: PersonalCatalogResponse | null;
-  initialSdCpp?: SdCppEngineStatus | null;
   initialCloud?: PersonalCloudStatus | null;
   loaders?: PersonalMaxQualityLoaders;
 }
@@ -58,14 +51,11 @@ const LICENSE_BADGE_META: Record<LicenseTier, { className: string; prefix: strin
 };
 
 const FUSION_MODE_LABELS: Record<string, string> = {
-  multiband_skin: "多频段皮肤融合（锁毛孔/五官）",
   illumination_ratio: "光照比值场融合（零重绘毛孔）",
-  identity_gated_restore: "ArcFace ID 门控修复",
   alpha_matte: "16-bit 抠图 Alpha",
   depth_map: "高精度深度图",
   normal_map: "3D 法线场",
   semantic_mask: "语义分割遮罩",
-  inpaint_feather: "羽化消除修复",
   none: "原生输出",
 };
 
@@ -80,17 +70,17 @@ const SLOT_LABELS: Record<string, string> = {
   inpaint: "智能消除",
   relight: "3D 法线重打光",
   restore: "画质超分/去噪",
-  face_restore: "人脸挽救",
   face_embed: "身份向量锁",
   body_pose: "人体姿态",
   interactive_seg: "交互式分割",
-  generative_retouch: "生成式精修",
-  generative_edit: "指令精修/换装",
-  generative_relight: "生成式重打光",
   neural_color_match: "神经追色",
   culling_iq: "美学选片",
   vlm_agent: "多模态视觉修图师",
 };
+
+function isAnalysisSlot(slot: string) {
+  return Object.hasOwn(SLOT_LABELS, slot) && slot !== "inpaint" && slot !== "restore";
+}
 
 function renderLicenseBadge(tier: LicenseTier, license: string) {
   const meta = LICENSE_BADGE_META[tier];
@@ -108,13 +98,10 @@ export function PersonalMaxQualityPanel({
   syncVersion = 0,
   onCloudChanged,
   initialCatalog = null,
-  initialSdCpp = null,
   initialCloud = null,
   loaders,
 }: PersonalMaxQualityPanelProps) {
   const loadCatalog = loaders?.fetchCatalog ?? fetchPersonalCatalog;
-  const loadSdCpp = loaders?.fetchSdCpp ?? fetchPersonalSdCppStatus;
-  const saveSdCpp = loaders?.configureSdCpp ?? configurePersonalSdCpp;
   const loadCloud = loaders?.fetchCloud ?? fetchPersonalCloudStatus;
   const saveCloud = loaders?.configureCloud ?? configurePersonalCloud;
   const unloadCloud = loaders?.unloadCloud ?? unloadPersonalCloudModels;
@@ -122,13 +109,10 @@ export function PersonalMaxQualityPanel({
   const loadDoctor = loaders?.fetchDoctor ?? fetchPersonalDoctor;
 
   const [catalog, setCatalog] = useState<PersonalCatalogResponse | null>(initialCatalog);
-  const [sdcpp, setSdCpp] = useState<SdCppEngineStatus | null>(initialSdCpp);
   const [cloud, setCloud] = useState<PersonalCloudStatus | null>(initialCloud);
 
   const [cloudUrlDraft, setCloudUrlDraft] = useState<string>(initialCloud?.base_url ?? "");
   const [cloudTokenDraft, setCloudTokenDraft] = useState<string>("");
-  const [runtimeDirDraft, setRuntimeDirDraft] = useState<string>(initialSdCpp?.runtime_dir ?? "");
-  const [weightsDirDraft, setWeightsDirDraft] = useState<string>(initialSdCpp?.weights_dir ?? "");
   const [licenseFilter, setLicenseFilter] = useState<"all" | LicenseTier>("all");
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -139,25 +123,19 @@ export function PersonalMaxQualityPanel({
 
   const refreshAll = useCallback(
     async (probeCloud = false) => {
-      const [catRes, sdRes, cloudRes] = await Promise.allSettled([
+      const [catRes, cloudRes] = await Promise.allSettled([
         loadCatalog({ commercialOnly }),
-        loadSdCpp(),
         loadCloud(probeCloud),
       ]);
       if (catRes.status === "fulfilled") {
         setCatalog(catRes.value);
-      }
-      if (sdRes.status === "fulfilled") {
-        setSdCpp(sdRes.value);
-        setRuntimeDirDraft((prev) => prev || sdRes.value.runtime_dir || "");
-        setWeightsDirDraft((prev) => prev || sdRes.value.weights_dir || "");
       }
       if (cloudRes.status === "fulfilled") {
         setCloud(cloudRes.value);
         setCloudUrlDraft(cloudRes.value.base_url || "");
       }
     },
-    [commercialOnly, loadCatalog, loadCloud, loadSdCpp],
+    [commercialOnly, loadCatalog, loadCloud],
   );
 
   const prevPhotoPathRef = useRef<string>(photoPath);
@@ -277,38 +255,19 @@ export function PersonalMaxQualityPanel({
     }
   };
 
-  const handleSaveSdCpp = async () => {
-    if (!runtimeDirDraft.trim()) return;
-    setError(null);
-    setBusyAction("sdcpp_save");
-    try {
-      const next = await saveSdCpp(runtimeDirDraft.trim(), weightsDirDraft.trim() || undefined);
-      setSdCpp(next);
-      onCloudChanged?.();
-      onNotice?.(
-        next.state === "ready"
-          ? "已接入统一 sd-cli (GGUF) 个人生成式运行库。"
-          : "目录已保存，但尚未检测到 sd-cli 可执行文件。",
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "校验 sd-cli 目录失败");
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
+  const entries = useMemo(() => Object.entries(catalog?.recommended_matrix ?? {}).filter(
+    ([slot, model]) => isAnalysisSlot(slot) || (["inpaint", "restore"].includes(slot) && model.runtime === "onnx"),
+  ), [catalog]);
   const matrixEntries = useMemo(() => {
-    if (!catalog) return [];
-    const entries = Object.entries(catalog.recommended_matrix);
     if (licenseFilter === "all") return entries;
     return entries.filter(([, entry]) => entry.license_tier === licenseFilter);
-  }, [catalog, licenseFilter]);
+  }, [entries, licenseFilter]);
 
   const photoName = photoPath ? photoPath.split(/[\\/]/).pop() || photoPath : "";
   const caps = cloud?.capabilities ?? null;
-  const plan = sdcpp?.hardware_plan ?? null;
+  const cloudSlots = caps?.slots.filter((s) => isAnalysisSlot(s.slot)) ?? [];
   const hasFilteredPersonalCloudSlots = Boolean(
-    commercialOnly && cloud?.status === "ready" && caps?.slots.some((s) => !s.commercial_ok),
+    commercialOnly && cloud?.status === "ready" && cloudSlots.some((s) => !s.commercial_ok),
   );
 
   return (
@@ -318,11 +277,8 @@ export function PersonalMaxQualityPanel({
     >
       <div className="ai-section-head">
         <h3 id="ai-personal-max-quality-title" className="ai-section-title">
-          <Sparkles size={13} aria-hidden="true" /> 个人极致画质引擎 · 云端算力直连 &amp; GGUF 配方
+          <Sparkles size={13} aria-hidden="true" /> 云端分析与本机诊断
         </h3>
-        <span className="ai-section-caption">
-          本机 RTX 2080 8GB 安全串行 + Google AI Ultra 云端 GPU 槽位直连（含 3 级开源协议标注）
-        </span>
       </div>
 
       {error && (
@@ -396,9 +352,7 @@ export function PersonalMaxQualityPanel({
 
           {hasFilteredPersonalCloudSlots && (
             <p className="ai-personal-message" role="note">
-              当前处于「仅商用安全权重」模式：常规修图自动卸载仅调用云端 MIT / Apache-2.0
-              槽位；如需在常规修图中同时启用云端 BiRefNet-V2 4K / Sapiens2-5B / Depth Pro 2 /
-              ObjectClear / OSDFace，请将上方「模型商业授权筛选」切换为「ALL · 扩展协议」。
+              当前处于「仅商用安全权重」模式。可在「模型商业授权筛选」切换为「ALL · 扩展协议」。
             </p>
           )}
 
@@ -434,13 +388,13 @@ export function PersonalMaxQualityPanel({
             </button>
           </form>
 
-          {cloud?.status === "ready" && caps && caps.slots.length > 0 && (
+          {cloud?.status === "ready" && cloudSlots.length > 0 && (
             <div className="ai-personal-chips" aria-label="云端就绪重型槽位">
-              {caps.slots.map((slotInfo) => (
+              {cloudSlots.map((slotInfo) => (
                 <div key={`${slotInfo.slot}-${slotInfo.model_id}`} className="ai-personal-chip">
                   <div className="ai-personal-chip-head">
                     <strong>{SLOT_LABELS[slotInfo.slot] ?? slotInfo.slot}</strong>
-                    {photoPath && slotInfo.slot !== "inpaint" ? (
+                    {photoPath && ["human_parsing", "matte", "depth", "relight"].includes(slotInfo.slot) ? (
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
@@ -449,8 +403,6 @@ export function PersonalMaxQualityPanel({
                       >
                         {busyAction === `cloud_preview:${slotInfo.slot}` ? "推理中…" : "云端预览"}
                       </button>
-                    ) : slotInfo.slot === "inpaint" ? (
-                      <span className="ai-model-tag">需涂抹掩码 · 消除笔刷自动调用</span>
                     ) : null}
                   </div>
                   <div className="ai-model-title-row">
@@ -499,90 +451,6 @@ export function PersonalMaxQualityPanel({
                 <Download size={13} aria-hidden="true" /> 保存云端预览 PNG
               </a>
             </>
-          )}
-        </div>
-
-        {/* 2. Unified sd-cli (GGUF) Local Generative Runner */}
-        <div className="ai-model-row ai-personal-model" data-testid="personal-sdcpp-card">
-          <div className="ai-personal-model-line">
-            <div className="ai-model-title-row">
-              <Cpu size={14} aria-hidden="true" />
-              <strong>统一 sd-cli (GGUF) 生成式配方引擎</strong>
-              {sdcpp?.state === "ready" ? (
-                <span className="ai-verified-ok">运行库就绪</span>
-              ) : (
-                <span className="ai-model-tag">待配置 sd-cli 目录</span>
-              )}
-              {plan && (
-                <span
-                  className={`ai-model-tag ${plan.turing_guard_active ? "conditional-community" : "resident"}`}
-                >
-                  {plan.turing_guard_active
-                    ? `Turing 安全护栏 · ${plan.attention_arg} · ${plan.params_backend} offload`
-                    : `${plan.backend} · ${plan.attention_arg} · ${plan.params_backend}`}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <form
-            className="ai-personal-form-row"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (runtimeDirDraft.trim() && busyAction === null) void handleSaveSdCpp();
-            }}
-          >
-            <input
-              type="text"
-              aria-label="sd-cli 运行库目录"
-              placeholder="sd-cli 运行库目录（包含 sd-cli / sd-cli.exe）"
-              value={runtimeDirDraft}
-              disabled={busyAction !== null}
-              onChange={(e) => setRuntimeDirDraft(e.currentTarget.value)}
-            />
-            <input
-              type="text"
-              aria-label="GGUF 权重根目录"
-              placeholder="GGUF 权重根目录（留空则与运行库目录相同）"
-              value={weightsDirDraft}
-              disabled={busyAction !== null}
-              onChange={(e) => setWeightsDirDraft(e.currentTarget.value)}
-            />
-            <button
-              type="submit"
-              className="btn btn-glass btn-xs"
-              disabled={!runtimeDirDraft.trim() || busyAction !== null}
-            >
-              {busyAction === "sdcpp_save" ? "校验中…" : "校验并接入"}
-            </button>
-          </form>
-
-          {sdcpp && sdcpp.recipes.length > 0 && (
-            <div className="ai-personal-chips" aria-label="本地 sd-cli GGUF 配方清单">
-              {sdcpp.recipes.map((recipe) => (
-                <div key={recipe.recipe_id} className="ai-personal-chip">
-                  <div className="ai-personal-chip-head">
-                    <strong>{recipe.name}</strong>
-                    <span className={recipe.ready ? "ai-verified-ok" : "ai-model-tag"}>
-                      {recipe.ready
-                        ? "已就绪"
-                        : recipe.missing_weights.length > 0
-                          ? `缺 ${recipe.missing_weights.length} 个权重`
-                          : "缺运行库"}
-                    </span>
-                  </div>
-                  <div className="ai-model-title-row">
-                    {renderLicenseBadge(recipe.license_tier, recipe.license)}
-                    {recipe.supports_rgba_output && (
-                      <span className="ai-model-tag recommended">原生 RGBA</span>
-                    )}
-                  </div>
-                  <span className="ai-model-desc">
-                    {FUSION_MODE_LABELS[recipe.fusion_mode] ?? recipe.fusion_mode}
-                  </span>
-                </div>
-              ))}
-            </div>
           )}
         </div>
 
@@ -715,28 +583,28 @@ export function PersonalMaxQualityPanel({
                 className={`btn btn-xs ${licenseFilter === "all" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("all")}
               >
-                全部 ({catalog.models.length})
+                全部 ({entries.length})
               </button>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "commercial_safe" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("commercial_safe")}
               >
-                纯商用 ({catalog.license_summary.commercial_safe ?? 0})
+                纯商用 ({entries.filter(([, m]) => m.license_tier === "commercial_safe").length})
               </button>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "conditional_community" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("conditional_community")}
               >
-                条件社区 ({catalog.license_summary.conditional_community ?? 0})
+                条件社区 ({entries.filter(([, m]) => m.license_tier === "conditional_community").length})
               </button>
               <button
                 type="button"
                 className={`btn btn-xs ${licenseFilter === "personal_non_commercial" ? "btn-accent" : "btn-glass"}`}
                 onClick={() => setLicenseFilter("personal_non_commercial")}
               >
-                个人非商 ({catalog.license_summary.personal_non_commercial ?? 0})
+                个人非商 ({entries.filter(([, m]) => m.license_tier === "personal_non_commercial").length})
               </button>
             </div>
 

@@ -474,3 +474,71 @@ async def test_phase_b_e_f_autopilot_agent_inpaint_3d_yaw_dehaze_and_disc_bokeh(
     # Point highlight spreads into a bright circular disc around (20, 20) while subject stays untouched
     assert float(bokeh_out[20, 23, 0]) > 0.13
     np.testing.assert_allclose(bokeh_out[64:88, 64:88], bokeh_src[64:88, 64:88], atol=1e-6)
+
+
+def test_cuda_preloader_micro_vram_unload_data_dir_isolation_and_binary_preview(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from base64 import b64decode
+
+    from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    discovered = preload_nvidia_cuda_runtime()
+    assert isinstance(discovered, list)
+
+    # Global micro-suite sessions are reclaimed automatically when ModelPool.unload_all() runs
+    suite = get_builtin_micro_suite()
+    sample = np.full((64, 64, 3), 120, dtype=np.uint8)
+    assert suite.predict_portrait_iqa(sample) is not None
+    assert len(suite.active_providers()) >= 1
+
+    data_root = tmp_path / "isolated_user_data"
+    monkeypatch.setenv("PORTRAIT_CRAFT_DATA_DIR", str(data_root))
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    # Verify ProjectStore & ReviewShareStore strictly honor PORTRAIT_CRAFT_DATA_DIR (no CWD pollution!)
+    assert container.projects.root.is_relative_to(data_root)
+    assert container.review_shares.root.is_relative_to(data_root)
+    # Multi-core culling analyzer pool enabled by default
+    assert container.culling._cull_workers >= 2
+
+    # ModelPool.unload_all() must also release global BuiltinMicroModelSuite GPU sessions
+    unloaded = container.local_compute.model_manager.pool.unload_all()
+    assert unloaded >= 1
+    assert suite.active_providers() == {}
+
+    # Binary preview delivery (?delivery=url) + 17x17x17 3D LUT lattice for WebGL2 sampler3D
+    src_img = tmp_path / "src.png"
+    ref_img = tmp_path / "ref.png"
+    Image.fromarray(sample, mode="RGB").save(src_img)
+    Image.fromarray(np.full((64, 64, 3), (40, 95, 160), dtype=np.uint8), mode="RGB").save(ref_img)
+
+    app = create_app(container)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        resp = client.post(
+            "/edit/preview?delivery=url",
+            json={
+                "input_path": str(src_img),
+                "preset": "natural_family",
+                "color_match": {
+                    "reference_path": str(ref_img),
+                    "method": "neural_lut",
+                    "strength": 0.75,
+                    "protect_skin": True,
+                    "histogram_match": False,
+                },
+            },
+        )
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["after"].startswith("/api/preview/frame/")
+        assert payload["before"].startswith("/api/preview/frame/")
+        assert payload["active_color_match_lut_b64"] is not None
+        raw_lut = b64decode(payload["active_color_match_lut_b64"])
+        assert len(raw_lut) == 17 * 17 * 17 * 4
+
+        frame_resp = client.get(payload["after"])
+        assert frame_resp.status_code == 200
+        assert frame_resp.headers["content-type"] == "image/jpeg"
+        assert frame_resp.content[:2] == b"\xff\xd8"

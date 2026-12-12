@@ -141,12 +141,10 @@ class _ScunetDirectMLSession:
 def _open_onnx_session(
     model_path: Path, providers: Sequence[str], dimensions: dict[str, int] | None = None,
 ) -> Any:
-    import onnxruntime as ort  # type: ignore[import-not-found]
+    from portrait_craft.ai_runtime.cuda_loader import preload_nvidia_cuda_runtime
 
-    preload = getattr(ort, "preload_dlls", None)
-    if callable(preload):
-        with contextlib.suppress(Exception):
-            preload()
+    preload_nvidia_cuda_runtime()
+    import onnxruntime as ort  # type: ignore[import-not-found]
     available = ort.get_available_providers()
     selected = [p for p in providers if p in available]
     if "CPUExecutionProvider" in available and "CPUExecutionProvider" not in selected:
@@ -477,10 +475,15 @@ class ModelPool:
             return unloaded
 
     def unload_all(self) -> int:
+        micro_unloaded = 0
+        with contextlib.suppress(Exception):
+            from portrait_craft.retouch.foundation_vision import unload_global_builtin_micro_suite
+
+            micro_unloaded = unload_global_builtin_micro_suite()
         with self._lock:
             self._close_aux_locked(model_id=None)
             count = len(self._sessions)
-            closed_any = False
+            closed_any = micro_unloaded > 0
             for item in self._sessions.values():
                 if item.pin_count > 0:
                     item.pending_close = True
@@ -492,7 +495,7 @@ class ModelPool:
                 self._evictions += count
             if closed_any:
                 gc.collect()
-            return count
+            return count + micro_unloaded
 
     @contextlib.contextmanager
     def exclusive_vram_lease(self, reason: str = "external-heavy-model"):

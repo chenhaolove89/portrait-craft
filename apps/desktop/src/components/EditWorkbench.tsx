@@ -20,6 +20,7 @@ import { DarkroomHistogram } from "./workbench/DarkroomHistogram";
 import { DarkroomTonePanel } from "./workbench/DarkroomTonePanel";
 import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
+import { AiAdjustmentPanel } from "./workbench/AiAdjustmentPanel";
 import { GenerativeStudioPanel } from "./workbench/GenerativeStudioPanel";
 import {
   computeCategoryDirtyMap,
@@ -193,7 +194,7 @@ export interface EditWorkbenchProps {
   onDeleteVirtualCopy?: (copyId: string) => void;
   inputPath?: string;
   outputDir?: string;
-  personalEngineVersion?: number;
+  cleanupDisabled?: boolean;
   onNotice?: (message: string) => void;
 }
 
@@ -273,7 +274,7 @@ export function EditWorkbench({
   onDeleteVirtualCopy,
   inputPath,
   outputDir,
-  personalEngineVersion = 0,
+  cleanupDisabled,
   onNotice,
 }: EditWorkbenchProps) {
   const [activeCategory, setActiveCategory] = useState<InspectorCategoryKey>("presets");
@@ -407,8 +408,7 @@ export function EditWorkbench({
     onUndoFreqSepLow,
     onUndoFreqSepHigh,
     onClearFreqSep,
-    acceleration,
-    onOpenModelCenter,
+    onOpenCleanup: () => selectCategory("generative"),
     onChange,
     updateFraming,
     inputPath,
@@ -749,16 +749,26 @@ export function EditWorkbench({
             <BrushFramingPanel section="crop" {...sharedBrushFramingProps} />
           </div>
 
-          {/* 8. 个人极致 AI 生成式工坊（多图参考 / RGBA 图层 / ArcFace 身份门控） */}
           <div className="inspector-category-pane" hidden={activeCategory !== "generative"}>
-            <GenerativeStudioPanel
+            {activeCategory === "generative" && <AiAdjustmentPanel
+              key={JSON.stringify([inputPath, settings.cleanup_id])}
+              inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
+            />}
+            {activeCategory === "generative" && <GenerativeStudioPanel
+              key={JSON.stringify([inputPath, settings.cleanup_id])}
               inputPath={inputPath}
-              outputDir={outputDir}
-              isActive={activeCategory === "generative"}
-              syncVersion={personalEngineVersion}
+              cleanupId={settings.cleanup_id}
+              disabled={cleanupDisabled}
               onOpenModelCenter={onOpenModelCenter}
-              onNotice={onNotice}
-            />
+              faceEdits={recipe.face_edits}
+              onApply={(id, edits) => {
+                onSelectFace(null);
+                onChange(
+                  { ...recipe, face_edits: edits, adjustments: { ...settings, cleanup_id: id ?? undefined } },
+                  id ? "AI 局部消除" : "移除 AI 消除图层",
+                );
+              }}
+            />}
           </div>
         </div>
 

@@ -62,6 +62,9 @@ describe("Route C — WebGL2 60fps darkroom preview & ID photo print suite", () 
         },
       },
     };
+    const cleaned = { ...brighter, adjustments: { ...brighter.adjustments, cleanup_id: "b".repeat(64) } };
+    expect(computeDarkroomGpuDelta(cleaned, rendered)).toBeNull();
+    expect(computeDarkroomGpuDelta(rendered, cleaned)).toBeNull();
     const deltaUp = computeDarkroomGpuDelta(brighter, rendered);
     expect(deltaUp).not.toBeNull();
     expect(deltaUp!.hasToneDelta).toBe(true);
@@ -141,6 +144,10 @@ describe("Route C — WebGL2 60fps darkroom preview & ID photo print suite", () 
     expect(downDelta!.needsBeforeImage).toBe(true);
     expect(downDelta!.retouchDelta!.blendFactor).toBeLessThan(1.0);
     expect(downDelta!.retouchDelta!.smoothLift).toBe(0);
+    const cleaned = { ...rendered.adjustments, cleanup_id: "a".repeat(64) };
+    expect(computeDarkroomGpuDelta(
+      { ...softer, adjustments: cleaned }, { ...rendered, adjustments: cleaned }, { hasBeforeImage: true },
+    )).toBeNull();
 
     // Geometric face/body reshape or boolean toggle MUST still fall back to authoritative backend
     const jawEdited = {

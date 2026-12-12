@@ -62,7 +62,7 @@ export function useManualCanvasTools({
     brush: { mode: "paint", size: 0.02, feather: 0.4, flow: 1 },
     cloneSource: null,
     showMask: true,
-    healEngine: "auto",
+    healEngine: "cv",
     pressureSensitivity: 0.85,
   });
   const [cropMode, setCropMode] = useState(false);
@@ -439,14 +439,14 @@ export function useManualCanvasTools({
     } else if (tool === "heal" || tool === "clone") {
       if (adjustments.repairs.length >= 64 || (tool === "clone" && !cloneSource)) return;
       const { size, feather, flow, points } = stroke;
-      const repairs = [...adjustments.repairs, {
+      const repairs: typeof adjustments.repairs = [...adjustments.repairs, {
         kind: tool,
         size,
         feather,
         flow,
         points,
         source: tool === "clone" ? cloneSource : null,
-        engine: tool === "heal" ? (repairEditor.healEngine ?? "auto") : undefined,
+        engine: tool === "heal" ? "cv" : undefined,
       }];
       commit({ ...recipe, adjustments: { ...adjustments, repairs } }, tool === "heal" ? "Heal stroke" : "Clone stroke", false);
     }

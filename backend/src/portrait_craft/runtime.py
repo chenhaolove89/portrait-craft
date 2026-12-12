@@ -114,6 +114,7 @@ def create_container(
         photocraft=pc_adapter,
         darktable=dt_adapter,
         raw_decoder=raw_adapter,
+        cleanup_dir=(Path(project_dir) if project_dir else Path.cwd() / ".portrait-craft" / "projects") / "_cleanup",
         path_guard=guard,
         lut_library=lut_library,
     )
@@ -124,12 +125,12 @@ def create_container(
     )
     tether_manager = TetherManager(path_guard=guard, pipeline=pipeline)
     review_shares = ReviewShareStore(
-        Path(review_dir) if review_dir else Path.cwd() / ".portrait-craft" / "reviews",
+        Path(review_dir) if review_dir else default_base / "reviews",
         path_guard=guard,
         pipeline=pipeline,
     )
     projects = ProjectStore(
-        Path(project_dir) if project_dir else Path.cwd() / ".portrait-craft" / "projects",
+        Path(project_dir) if project_dir else default_base / "projects",
         path_guard=guard,
         pipeline=pipeline,
         lut_library=lut_library,

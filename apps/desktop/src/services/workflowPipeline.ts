@@ -5,6 +5,11 @@ import { withoutManualEdits } from "./manualRepair";
 import type { ImageEditHistory } from "./workspace";
 import type { WorkbenchRecipe } from "../types/api";
 
+/** A look can change the grade, but never supplies a different photo's local repair. */
+export function withPhotoCleanup(look: WorkbenchRecipe, photo: WorkbenchRecipe): WorkbenchRecipe {
+  return { ...look, adjustments: { ...look.adjustments, cleanup_id: photo.adjustments.cleanup_id, ai_color: photo.adjustments.ai_color } };
+}
+
 /** Keep shared grading and export settings, never another composition's coordinates or face IDs. */
 export function recipeForNewPhoto(source: WorkbenchRecipe): WorkbenchRecipe {
   return {
@@ -12,6 +17,7 @@ export function recipeForNewPhoto(source: WorkbenchRecipe): WorkbenchRecipe {
     face_edits: [],
     adjustments: withoutManualEdits({
       ...source.adjustments,
+      ai_color: undefined,
       framing: normalizeFraming(null),
       local_adjustments: [],
     }),
@@ -34,7 +40,7 @@ export function isPhotoEdited(histories: Record<string, ImageEditHistory>, path:
 
 export function isHistoryEdited(history?: ImageEditHistory): boolean {
   if (!history?.entries[history.index]) return false;
-  if (history.initial_edited) return true;
+  if (history.initial_edited || history.entries[history.index].recipe.adjustments.cleanup_id) return true;
   if (history.index <= 0) return false;
   const initial = history.entries[0]?.recipe;
   const current = history.entries[history.index]?.recipe;

@@ -1,0 +1,57 @@
+.cleanup-panel { display: grid; gap: 12px; }
+.cleanup-dialog {
+  color: #f5f2ee;
+  background: #1c1e21;
+  border: 1px solid #444548;
+  border-radius: 14px;
+  padding: 16px;
+  margin: auto;
+  max-width: 96vw;
+  max-height: 96vh;
+  width: min(1320px, 94vw);
+  box-shadow: 0 20px 90px #0009;
+  font-size: 13px;
+}
+.cleanup-dialog[open] { display: grid; gap: 12px; }
+.cleanup-dialog::backdrop { background: #070809bf; }
+.cleanup-dialog :is(header, footer) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.cleanup-dialog header span { color: #c4c1be; font-size: 12px; }
+.cleanup-dialog :is(header, footer) > :last-child { margin-left: auto; }
+.cleanup-dialog .btn[aria-pressed="true"] { background: #524435; color: #ffe3ba; }
+.cleanup-dialog [role="alert"] { color: #ffbd99; }
+.cleanup-dialog :is(select, input) { width: auto; max-width: 160px; }
+.cleanup-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  min-width: 0;
+  height: clamp(200px, 100vh - 228px, 960px);
+  background: #0e0f11;
+  overflow: hidden;
+  border-radius: 6px;
+  container-type: size;
+}
+.cleanup-image { position: relative; line-height: 0; }
+.cleanup-image img { display: block; width: auto; height: auto; max-width: 100cqw; max-height: 100cqh; user-select: none; }
+.cleanup-image canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+  opacity: .56;
+  touch-action: none;
+}
+.cleanup-image canvas[hidden] { display: none; }
+.cleanup-busy {
+  position: absolute;
+  background: #121315de;
+  padding: 10px 14px;
+  border-radius: 8px;
+}

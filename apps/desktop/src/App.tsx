@@ -44,7 +44,7 @@ import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
-import { batchFlagPhotos, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
+import { batchFlagPhotos, withPhotoCleanup, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingState } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
@@ -211,7 +211,6 @@ export function App({
   const [filmstripCollapsed, setFilmstripCollapsed] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [aiModelCenterOpen, setAiModelCenterOpen] = useState(false);
-  const [personalEngineVersion, setPersonalEngineVersion] = useState(0);
   const [mobileP2pOpen, setMobileP2pOpen] = useState(false);
   const [mobileP2pActive, setMobileP2pActive] = useState(false);
 
@@ -671,7 +670,7 @@ export function App({
     const selected = presets.find((preset) => preset.name === name);
     if (selected) {
       commit(
-        fromPreset(selected),
+        withPhotoCleanup(fromPreset(selected), committedRecipe),
         `预设：${localizePresetName(selected.name, selected.display_name)}`,
         false,
         createEmptyPresetStack(),
@@ -992,6 +991,7 @@ export function App({
         untrimmedFraming: cropMode,
         freqSepView: activeFreqSepView,
         includeSemanticMask: false,
+        delivery: "url",
         signal: controller.signal,
       });
       if (requestId === previewVersion.current) {
@@ -1033,6 +1033,7 @@ export function App({
       cropRect,
       fullResolutionRoi: true,
       freqSepView: activeFreqSepView,
+      delivery: "url",
       signal: controller.signal,
     })
       .then((roiPreview) => {
@@ -1122,7 +1123,7 @@ export function App({
     if (!previewSource || autoPilotBusy) return;
     setAutoPilotBusy(true);
     try {
-      const res = await analyzeAutoPilot(previewSource);
+      const res = await analyzeAutoPilot(previewSource, undefined, recipe.adjustments.cleanup_id);
       const nextRecipe: WorkbenchRecipe = {
         ...recipe,
         strength_overrides: {
@@ -1131,6 +1132,7 @@ export function App({
         },
         adjustments: {
           ...recipe.adjustments,
+          ai_color: undefined,
           color: {
             ...recipe.adjustments.color,
             exposure: res.exposure,
@@ -1787,7 +1789,7 @@ export function App({
                   onApplyPresetV2={presetV2.applyPresetV2} onSetSlotStrength={presetV2.setSlotStrength}
                   onToggleSlotEnabled={presetV2.toggleSlotEnabled} onResetSlot={presetV2.resetSlot}
                   onClearSlot={presetV2.clearSlot} onPresetsChanged={presetV2.updatePresetsV2}
-                  onApplyLegacyRecipe={(r, l) => commit(r, l || "导入预设", false, createEmptyPresetStack())}
+                  onApplyLegacyRecipe={(r, l) => commit(withPhotoCleanup(r, committedRecipe), l || "导入预设", false, createEmptyPresetStack())}
                   onActiveTabChange={presetV2.setActiveTab} community={presetV2.community}
                 />
               }
@@ -1903,7 +1905,7 @@ export function App({
               onDeleteVirtualCopy={handleDeleteVirtualCopy}
               inputPath={previewSource}
               outputDir={outputDir}
-              personalEngineVersion={personalEngineVersion}
+              cleanupDisabled={isTrialActive}
               onNotice={setEditorFeedback}
             />
           </div>
@@ -1958,7 +1960,6 @@ export function App({
         onNotice={setEditorFeedback}
         photoPath={previewSource}
         recipe={recipe}
-        onPersonalEngineChanged={() => setPersonalEngineVersion((v) => v + 1)}
       />
       <MobileP2pDialog
         open={mobileP2pOpen}

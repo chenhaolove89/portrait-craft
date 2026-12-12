@@ -86,6 +86,7 @@ class _PreviewCacheEntry:
     face_summary: FaceDetectionSummary
     analyzed_faces: list[AnalyzedFace]
     base_face_metrics: list[SkinToneMetrics]
+    original_view: Image.Image | None = None
     subject_matte: NDArray[np.float32] | None = None
     subject_geometry_key: tuple[Any, ...] | None = None
     clothing_matte: SemanticMatte | None = None
@@ -118,6 +119,7 @@ class _FullResCacheEntry:
     bodies: list[BodyPose]
     background_luma: float
     base_face_metrics: list[SkinToneMetrics]
+    original_view: Image.Image | None = None
     face_crop_cache: OrderedDict[tuple[object, ...], CachedFaceCrop] = field(default_factory=OrderedDict)
     body_cache: OrderedDict[tuple[object, ...], BodyRetouchResult] = field(default_factory=OrderedDict)
     retouch_roi_cache: OrderedDict[tuple[object, ...], WorkingImage] = field(default_factory=OrderedDict)

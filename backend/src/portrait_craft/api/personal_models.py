@@ -1,4 +1,4 @@
-"""Local desktop access to Personal Max-Quality models, unified sd-cli recipes, and Cloud GPU offload."""
+"""Local removal layers, model diagnostics, and analysis previews for the personal editor."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 import os
 import re
 import sys
-import threading
 import time
 import uuid
 from base64 import b64decode, b64encode
@@ -20,19 +19,17 @@ from typing import Annotated, Any, Literal
 
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from PIL import Image, ImageChops
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field
 
 from portrait_craft.adapters.photocraft import AdapterExecutionError, PsdLayerArtifact
 from portrait_craft.ai_runtime.hardware import HardwareTier, is_turing_or_older
 from portrait_craft.ai_runtime.personal_catalog import (
     LicenseTier,
-    PersonalModelSpec,
     load_personal_catalog,
 )
 from portrait_craft.ai_runtime.personal_doctor import (
     PersonalDoctorReport,
-    find_arcface_onnx_path,
     run_personal_doctor,
 )
 from portrait_craft.ai_runtime.sdcpp_runner import (
@@ -47,23 +44,23 @@ from portrait_craft.compute.cloud_provider import (
     CloudCapabilities,
     CloudProviderError,
 )
+from portrait_craft.core.cleanup import (
+    Removal,
+    Target,
+    body_outlines,
+    match_face_indices,
+    remove_local,
+    selection_outline,
+    selection_view,
+)
 from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.delivery import file_fingerprint
+from portrait_craft.core.edit_settings import BrushStroke, Unit
 from portrait_craft.core.inspect import SUPPORTED_RAW_EXTENSIONS
-from portrait_craft.core.models import EditRecipe
 from portrait_craft.core.precision import WorkingImage
-from portrait_craft.core.presets import resolve_preset
 from portrait_craft.core.security import PathSecurityError
 from portrait_craft.retouch.beautygrpo_runtime import LocalBeautyGRPO, windows_bundle_present
 from portrait_craft.retouch.face import RGBImage
-from portrait_craft.retouch.identity import OptionalOnnxArcFaceEmbedder
-from portrait_craft.retouch.relight_fusion import (
-    apply_identity_gated_blend,
-    apply_localized_mask_composite,
-    evaluate_generative_identity_gate,
-    fuse_illumination_ratio_field,
-    fuse_multiband_skin_generative,
-)
 from portrait_craft.runtime import AppContainer
 
 _PREVIEW_EDGE = 1920
@@ -78,26 +75,6 @@ class PersonalBeautyGRPOStatus(BaseModel):
 class PersonalBundleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     bundle_path: str = Field(min_length=1, max_length=4096)
-
-
-class PersonalComparisonRequest(EditRecipe):
-    model_config = ConfigDict(extra="forbid")
-    input_path: str = Field(min_length=1, max_length=4096)
-    adult_confirmed: StrictBool
-
-
-class PersonalRecipeComparisonRequest(PersonalComparisonRequest):
-    prompt: str | None = Field(default=None, max_length=1000)
-    size: int | None = Field(default=None, ge=256, le=2048)
-    steps: int | None = Field(default=None, ge=1, le=60)
-    seed: int = Field(default=42, ge=0, le=2_147_483_647)
-
-
-class PersonalComparisonResult(BaseModel):
-    applied: bool
-    message: str | None = None
-    baseline: str | None = None
-    evaluated: str | None = None
 
 
 class SdCppConfigRequest(BaseModel):
@@ -164,68 +141,37 @@ class PersonalCloudPreviewResult(BaseModel):
     evaluated: str | None = None
 
 
-class IdentityGatePayload(BaseModel):
-    status: Literal["pass", "attenuated", "blocked", "skipped"]
-    similarity: float | None = None
-    blend_weight: float = 1.0
-    pass_threshold: float = 0.85
-    reject_threshold: float = 0.72
-    message: str = ""
-
-
-class PersonalGenerativeRunRequest(BaseModel):
+class CleanupSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
     input_path: str = Field(min_length=1, max_length=4096)
-    backend: Literal["auto", "cloud", "sdcpp"] = "auto"
-    slot: Literal[
-        "generative_edit",
-        "generative_relight",
-        "generative_retouch",
-        "restore",
-        "face_restore",
-    ] = "generative_edit"
-    model_id: str | None = Field(default=None, max_length=96)
-    prompt: str = Field(default="", max_length=1500)
-    ref_paths: list[str] = Field(default_factory=list, max_length=16)
-    mask_data_url: str | None = Field(default=None, max_length=24_000_000)
-    fusion_mode: Literal[
-        "auto",
-        "none",
-        "multiband_skin",
-        "illumination_ratio",
-        "identity_gated_restore",
-        "rgba_layer",
-    ] = "auto"
-    strength: float = Field(default=0.85, ge=0.0, le=1.0)
-    steps: int | None = Field(default=None, ge=1, le=60)
-    size: int | None = Field(default=None, ge=256, le=4096)
-    seed: int = Field(default=42, ge=0, le=2_147_483_647)
-    enforce_identity_gate: bool = True
-    save_rgba_layer: bool = False
-    output_dir: str | None = Field(default=None, max_length=4096)
+    cleanup_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
-class PersonalGenerativeRunResult(BaseModel):
-    applied: bool
-    backend_used: Literal["cloud", "sdcpp", "none"] = "none"
-    slot: str
-    model_id: str = ""
-    fusion_mode: str = "none"
-    has_alpha: bool = False
-    ref_count: int = 0
-    elapsed_ms: float = 0.0
-    cancelled: bool = False
-    result_id: str | None = None
-    identity_gate: IdentityGatePayload | None = None
-    saved_layer_path: str | None = None
-    baseline: str | None = None
-    evaluated: str | None = None
-    message: str | None = None
+class CleanupInput(CleanupSource):
+    source_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-class PersonalGenerativeCancelResult(BaseModel):
-    cancelled: bool
-    message: str
+class CleanupSelection(CleanupInput):
+    point: tuple[Unit, Unit] | None = None
+
+
+Ring = Annotated[list[tuple[Unit, Unit]], Field(min_length=3, max_length=1024)]
+
+
+class CleanupRun(CleanupInput):
+    target: Target
+    strokes: list[BrushStroke] = Field(default_factory=list, max_length=64)
+    outline: list[Ring] = Field(default_factory=list, max_length=16)
+    expand: float = Field(default=0, ge=0, le=0.03, allow_inf_nan=False)
+
+
+class CleanupApply(CleanupSource):
+    result_id: str = Field(min_length=8, max_length=64)
+
+
+class CleanupFaceMatch(CleanupSource):
+    next_cleanup_id: str | None = Field(pattern=r"^[0-9a-f]{64}$")
+    face_indices: list[int] = Field(min_length=1, max_length=32)
 
 
 class PersonalDownloadRequest(BaseModel):
@@ -234,11 +180,7 @@ class PersonalDownloadRequest(BaseModel):
     result_id: str = Field(min_length=8, max_length=64)
 
 
-class PersonalSaveLayerRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    source_path: str = Field(min_length=1, max_length=4096)
-    image_data_url: str | None = Field(default=None, min_length=32, max_length=48_000_000)
-    result_id: str | None = Field(default=None, min_length=8, max_length=64)
+class PersonalSaveLayerRequest(PersonalDownloadRequest):
     output_dir: str | None = Field(default=None, max_length=4096)
     suffix: str = Field(default="ai-layer", min_length=1, max_length=64)
 
@@ -252,11 +194,7 @@ class PersonalSaveLayerResult(BaseModel):
     size_bytes: int
 
 
-class PersonalExportPsdRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    source_path: str = Field(min_length=1, max_length=4096)
-    image_data_url: str | None = Field(default=None, min_length=32, max_length=48_000_000)
-    result_id: str | None = Field(default=None, min_length=8, max_length=64)
+class PersonalExportPsdRequest(PersonalDownloadRequest):
     output_dir: str | None = Field(default=None, max_length=4096)
     layer_name: str = Field(default="AI Generative Layer", min_length=1, max_length=120)
     blend_mode: str = Field(default="Normal", min_length=1, max_length=32)
@@ -288,17 +226,6 @@ def _encode_pil_png(img: Image.Image, *, max_edge: int = _PREVIEW_EDGE) -> str:
     buffer = BytesIO()
     target.save(buffer, format="PNG", icc_profile=SRGB_ICC)
     return "data:image/png;base64," + b64encode(buffer.getvalue()).decode("ascii")
-
-
-def _decode_data_url_png(data_url: str) -> Image.Image:
-    if not data_url.startswith("data:image/"):
-        raise ValueError("图层数据必须是 data:image/png;base64,... 格式。")
-    comma = data_url.find(",")
-    if comma < 0:
-        raise ValueError("无效的 Base64 图像数据。")
-    raw = b64decode(data_url[comma + 1 :], validate=True)
-    with Image.open(BytesIO(raw)) as img:
-        return img.convert("RGBA") if "A" in img.getbands() else img.convert("RGB")
 
 
 def _decode_data_url_mask(data_url: str) -> Image.Image:
@@ -410,45 +337,27 @@ def register_personal_model_routes(
     sdcpp_config_path = models_dir / "sdcpp-personal.json"
     cloud_config_path = models_dir / "cloud-personal.json"
     action_lock = asyncio.Lock()
-    cloud_run_lock = asyncio.Lock()
     prefix = "/api/models/personal/beautygrpo"
     catalog = load_personal_catalog()
 
     _MAX_FULLRES_CACHE = 2
-    fullres_result_cache: OrderedDict[str, tuple[Path, tuple[int, str], Image.Image]] = OrderedDict()
+    fullres_result_cache: OrderedDict[str, tuple[Path, tuple[int, str], str | None, Removal]] = OrderedDict()
 
-    def _cache_fullres_result(source_path: Path, fingerprint: tuple[int, str], img: Image.Image) -> str:
-        result_id = uuid.uuid4().hex
-        fullres_result_cache[result_id] = (source_path.resolve(), fingerprint, img)
+    async def _candidate(source: Path, result_id: str) -> tuple[str, str | None, Removal]:
+        cached = fullres_result_cache.get(result_id)
+        if cached is None:
+            raise ValueError("原尺寸结果已过期，请重新消除。")
+        cached_src, fingerprint, parent, removal = cached
+        if cached_src != source.resolve():
+            raise ValueError("消除结果与当前照片不匹配。")
         fullres_result_cache.move_to_end(result_id)
-        while len(fullres_result_cache) > _MAX_FULLRES_CACHE:
-            fullres_result_cache.popitem(last=False)
-        return result_id
+        if await file_fingerprint(source) != fingerprint:
+            raise ValueError("原片已变更，请重新打开照片。")
+        return fingerprint[1], parent, removal
 
-    async def _resolve_layer_image(
-        source_path: Path,
-        *,
-        result_id: str | None,
-        image_data_url: str | None,
-    ) -> Image.Image:
-        if result_id:
-            cached = fullres_result_cache.get(result_id)
-            if cached is None:
-                raise ValueError("原尺寸结果已过期，请重新生成后再导出。")
-            cached_src, fingerprint, cached_img = cached
-            if cached_src != source_path.resolve():
-                raise ValueError("生成结果与当前照片不匹配，请重新选择照片。")
-            fullres_result_cache.move_to_end(result_id)
-            if await file_fingerprint(source_path) != fingerprint:
-                raise ValueError("原片已变更，请重新生成后再导出。")
-            return cached_img
-        if image_data_url:
-            # Legacy standalone layer uploads must already be at native resolution.
-            layer = await asyncio.to_thread(_decode_data_url_png, image_data_url)
-            if layer.size != (await _load_srgb_image(source_path)).size:
-                raise ValueError("图层尺寸与原片不一致，无法用预览图代替原尺寸结果。")
-            return layer
-        raise ValueError("缺少原尺寸结果，请重新生成。")
+    async def _resolve_layer_image(source_path: Path, result_id: str) -> Image.Image:
+        _, _, removal = await _candidate(source_path, result_id)
+        return Image.fromarray(removal.pixels)
 
     async def _load_srgb_image(path: Path) -> Image.Image:
         """Load either a camera RAW file (via pipeline RAW decoder) or standard sRGB raster image."""
@@ -564,79 +473,10 @@ def register_personal_model_routes(
                 raise HTTPException(422, str(exc)) from exc
         return PersonalBeautyGRPOStatus(state="ready", bundle_path=str(bundle))
 
-    @api.post(
-        prefix + "/compare",
-        response_model=PersonalComparisonResult,
-        dependencies=[Depends(require_local)],
-    )
-    async def compare(
-        payload: PersonalComparisonRequest, response: Response
-    ) -> PersonalComparisonResult:
-        response.headers["Cache-Control"] = "no-store"
-        if not payload.adult_confirmed:
-            raise HTTPException(422, "请确认照片为非老年成年人的单人照。")
-        if action_lock.locked():
-            raise HTTPException(409, "BeautyGRPO 正在验证或处理照片。")
-
-        try:
-            preset = resolve_preset(
-                payload.preset,
-                payload.strength_overrides,
-                adjustments=payload.adjustments,
-                face_edits=payload.face_edits,
-            )
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        if preset.child_safe or any(
-            face.overrides.subject_role_override in ("child", "senior")
-            for face in preset.face_edits
-        ):
-            return PersonalComparisonResult(
-                applied=False, message="当前照片启用了儿童或老人保护。"
-            )
-        selected = status()
-        if selected.state != "ready" or selected.bundle_path is None:
-            raise HTTPException(409, "请先接入完整的 BeautyGRPO 本地模型包。")
-
-        bundle = Path(selected.bundle_path)
-        runtime = None
-        guide_failed = False
-
-        def generate_guide(crop: RGBImage) -> RGBImage | None:
-            nonlocal runtime, guide_failed
-            if runtime is None:
-                runtime = LocalBeautyGRPO(bundle)
-            with deps.local_compute.model_manager.pool.exclusive_vram_lease("beautygrpo"):
-                result = runtime(crop)
-            guide_failed = result is None
-            return result
-
-        async with action_lock:
-            try:
-                result = await deps.pipeline.render_personal_beautygrpo(
-                    payload.input_path, preset, generate_guide
-                )
-                if result.applied:
-                    baseline, evaluated = await asyncio.to_thread(
-                        lambda: (
-                            _encode_comparison_image(result.baseline),
-                            _encode_comparison_image(result.evaluated),
-                        ),
-                    )
-                    return PersonalComparisonResult(
-                        applied=True, baseline=baseline, evaluated=evaluated
-                    )
-            except PathSecurityError as exc:
-                raise HTTPException(403, str(exc)) from exc
-            except (ValueError, OSError) as exc:
-                raise HTTPException(422, str(exc)) from exc
-        if result.face_count != 1:
-            message = f"检测到 {result.face_count} 张人脸。请选择非老年成年人的单人照。"
-        elif guide_failed:
-            message = "BeautyGRPO 本地推理失败，请检查 CUDA 运行环境。"
-        else:
-            message = "当前照片未通过年龄保护校验或人脸对齐检测，已跳过。"
-        return PersonalComparisonResult(applied=False, message=message)
+    @api.post(prefix + "/compare", dependencies=[Depends(require_local_desktop)])
+    @api.post("/api/models/personal/sdcpp/{recipe_id}/compare", dependencies=[Depends(require_local_desktop)])
+    async def retired_generation() -> None:
+        raise HTTPException(422, "个人版仅支持局部消除，不支持生成式人脸或整图重绘。")
 
     # ------------------------------------------------------------------
     # Unified Personal Max-Quality Catalog, sd-cli GGUF & Cloud Slot APIs
@@ -731,130 +571,6 @@ def register_personal_model_routes(
             except (ValueError, OSError) as exc:
                 raise HTTPException(422, str(exc)) from exc
         return sdcpp_status()
-
-    @api.post(
-        "/api/models/personal/sdcpp/{recipe_id}/compare",
-        response_model=PersonalComparisonResult,
-        dependencies=[Depends(require_local_desktop)],
-    )
-    async def compare_sdcpp_recipe(
-        recipe_id: str,
-        payload: PersonalRecipeComparisonRequest,
-        response: Response,
-    ) -> PersonalComparisonResult:
-        response.headers["Cache-Control"] = "no-store"
-        spec = catalog.get_by_recipe_id(recipe_id) or catalog.get(recipe_id)
-        if spec is None or spec.sdcpp_recipe is None:
-            raise HTTPException(404, f"未找到 sd-cli 配方：{recipe_id}")
-        if not payload.adult_confirmed:
-            raise HTTPException(422, "请确认照片为非老年成年人的单人照。")
-        if action_lock.locked():
-            raise HTTPException(409, "个人生成式引擎正在验证或处理照片。")
-
-        try:
-            preset = resolve_preset(
-                payload.preset,
-                payload.strength_overrides,
-                adjustments=payload.adjustments,
-                face_edits=payload.face_edits,
-            )
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-        if preset.child_safe or any(
-            face.overrides.subject_role_override in ("child", "senior")
-            for face in preset.face_edits
-        ):
-            return PersonalComparisonResult(
-                applied=False, message="当前照片启用了儿童或老人保护。"
-            )
-
-        runtime_dir, weights_dir = _load_sdcpp_dirs()
-        readiness = inspect_recipe_readiness(runtime_dir, weights_dir, spec)
-        if not readiness.ready or runtime_dir is None or weights_dir is None:
-            missing_hint = (
-                f"（缺少权重：{', '.join(readiness.missing_weights)}）"
-                if readiness.missing_weights
-                else "（未配置 sd-cli 运行库）"
-            )
-            raise HTTPException(409, f"配方 {recipe_id} 尚未就绪{missing_hint}。")
-
-        snap = deps.local_compute.model_manager.snapshot
-        guide_failed = False
-
-        def generate_guide(crop: RGBImage) -> RGBImage | None:
-            nonlocal guide_failed
-            runner = SdCppRunner(
-                runtime_dir,
-                weights_dir,
-                gpu=snap.gpu,
-                tier=snap.effective_tier,
-            )
-            guide_fn = runner.make_guide_callable(
-                spec,
-                pool=deps.local_compute.model_manager.pool,
-                prompt=payload.prompt,
-                size=payload.size,
-                steps=payload.steps,
-                seed=payload.seed,
-            )
-            out = guide_fn(crop)
-            guide_failed = out is None
-            return out
-
-        async with action_lock:
-            try:
-                if spec.fusion_mode in ("identity_gated_restore", "illumination_ratio"):
-                    photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
-                    src_img = await _load_srgb_image(photo_path)
-                    src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
-                    gen_arr = await asyncio.to_thread(generate_guide, src_arr)
-                    if gen_arr is None:
-                        return PersonalComparisonResult(
-                            applied=False,
-                            message=f"sd-cli 配方 {recipe_id} 本地推理失败，请检查显存与权重文件。",
-                        )
-                    if spec.fusion_mode == "illumination_ratio":
-                        fused_arr = await asyncio.to_thread(
-                            fuse_illumination_ratio_field, src_arr, gen_arr
-                        )
-                    else:
-                        fused_arr = gen_arr
-                    baseline, evaluated = await asyncio.to_thread(
-                        lambda: (
-                            _encode_comparison_image(WorkingImage.from_image(src_img)),
-                            _encode_comparison_image(
-                                WorkingImage.from_image(Image.fromarray(fused_arr, mode="RGB"))
-                            ),
-                        )
-                    )
-                    return PersonalComparisonResult(
-                        applied=True, baseline=baseline, evaluated=evaluated
-                    )
-
-                result = await deps.pipeline.render_personal_beautygrpo(
-                    payload.input_path, preset, generate_guide
-                )
-                if result.applied:
-                    baseline, evaluated = await asyncio.to_thread(
-                        lambda: (
-                            _encode_comparison_image(result.baseline),
-                            _encode_comparison_image(result.evaluated),
-                        ),
-                    )
-                    return PersonalComparisonResult(
-                        applied=True, baseline=baseline, evaluated=evaluated
-                    )
-            except PathSecurityError as exc:
-                raise HTTPException(403, str(exc)) from exc
-            except (ValueError, OSError) as exc:
-                raise HTTPException(422, str(exc)) from exc
-        if result.face_count != 1:
-            message = f"检测到 {result.face_count} 张人脸。请选择非老年成年人的单人照。"
-        elif guide_failed:
-            message = f"sd-cli 配方 {recipe_id} 本地推理失败，请检查显存与权重文件。"
-        else:
-            message = "当前照片未通过年龄保护校验或人脸对齐检测，已跳过。"
-        return PersonalComparisonResult(applied=False, message=message)
 
     @api.get(
         "/api/models/personal/cloud",
@@ -996,7 +712,8 @@ def register_personal_model_routes(
         payload: PersonalCloudPreviewRequest,
         response: Response,
     ) -> PersonalCloudPreviewResult:
-        """Invoke a connected Cloud GPU slot directly and apply local lossless fusion for A/B preview."""
+        if slot not in {"matte", "human_parsing", "depth", "relight"} or payload.prompt:
+            raise HTTPException(422, "个人版仅开放分析图预览，局部消除请使用本机 AI 消除工具。")
         response.headers["Cache-Control"] = "no-store"
         cloud = deps.cloud_compute
         if not cloud.is_configured:
@@ -1037,30 +754,7 @@ def register_personal_model_routes(
 
         src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
         fusion_mode = "none"
-        if slot == "generative_relight":
-            fusion_mode = "illumination_ratio"
-            guide_arr = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
-            fused_arr = await asyncio.to_thread(
-                fuse_illumination_ratio_field,
-                src_arr,
-                guide_arr,
-                strength=payload.strength,
-            )
-            eval_img = Image.fromarray(fused_arr, mode="RGB")
-        elif slot == "generative_retouch":
-            fusion_mode = "multiband_skin"
-            guide_arr = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
-            fused_arr = await asyncio.to_thread(
-                lambda: fuse_multiband_skin_generative(
-                    src_arr,
-                    guide_arr,
-                    faces=deps.local_compute.engine.face_analyzer.analyze(src_arr),
-                    strength=payload.strength,
-                    preserve_texture=0.90,
-                )
-            )
-            eval_img = Image.fromarray(fused_arr, mode="RGB")
-        elif slot == "human_parsing":
+        if slot == "human_parsing":
             fusion_mode = "semantic_mask"
             eval_img = await asyncio.to_thread(_colorize_human_parsing_overlay, src_arr, slot_res.image)
         elif slot == "relight":
@@ -1093,505 +787,134 @@ def register_personal_model_routes(
             evaluated=evaluated_b64,
         )
 
-    arcface_cache: dict[str, OptionalOnnxArcFaceEmbedder] = {}
-
-    def _resolve_arcface_embedder() -> Any | None:
-        injected = getattr(api.state, "personal_arcface_embedder", None)
-        if injected is not None:
-            return injected
-        model_path = find_arcface_onnx_path(models_dir)
-        if model_path is None:
-            return None
-        key = str(model_path)
-        if key not in arcface_cache:
-            # Keep tiny 112x112 ArcFace on CPU (~12 ms/face, 0 MB CUDA VRAM) so it never
-            # pins a standalone CUDA ORT arena outside ModelPool.exclusive_vram_lease on 8 GB GPUs.
-            arcface_cache[key] = OptionalOnnxArcFaceEmbedder(
-                model_path,
-                providers=["CPUExecutionProvider"],
+    async def cleanup_source(payload: CleanupSource) -> tuple[Path, tuple[int, str], RGBImage, np.ndarray]:
+        source = deps.path_guard.validate_readable_path(payload.input_path, must_exist=True, expect_dir=False)
+        fingerprint = await file_fingerprint(source)
+        base = await deps.pipeline._load_source_working_srgb(source)
+        if payload.cleanup_id:
+            base, mask = await asyncio.to_thread(
+                deps.pipeline.cleanup_store.apply, base, payload.cleanup_id, fingerprint[1],
             )
-        return arcface_cache[key]
+        else:
+            mask = np.zeros(base.rgb.shape[:2], np.uint8)
+        pixels = await asyncio.to_thread(lambda: np.asarray(base.to_image()))
+        return source, fingerprint, pixels, mask
 
-    def _apply_identity_gate_sync(
-        src_arr: RGBImage,
-        gen_arr: RGBImage,
-    ) -> tuple[RGBImage, IdentityGatePayload]:
-        embedder = _resolve_arcface_embedder()
-        if embedder is None:
-            return (
-                gen_arr,
-                IdentityGatePayload(
-                    status="skipped",
-                    similarity=None,
-                    blend_weight=1.0,
-                    message="未检测到 ArcFace 权重 (glintr100.onnx)，已跳过身份门禁校验。",
-                ),
-            )
-        faces = deps.local_compute.engine.face_analyzer.analyze(src_arr)
-        if not faces:
-            return (
-                gen_arr,
-                IdentityGatePayload(
-                    status="skipped",
-                    similarity=None,
-                    blend_weight=1.0,
-                    message="未在原图中检测到人脸，已跳过 ArcFace 身份门禁校验。",
-                ),
-            )
-        # Verify up to 4 largest faces and apply the worst-case (lowest similarity) decision
-        # so couple/group portraits protect every subject against identity drift.
-        ranked_faces = sorted(
-            faces,
-            key=lambda f: max(1, (f.bounds[2] - f.bounds[0]) * (f.bounds[3] - f.bounds[1])),
-            reverse=True,
-        )[:4]
-        decisions = [
-            evaluate_generative_identity_gate(src_arr, gen_arr, face, embedder)
-            for face in ranked_faces
-        ]
-        scored = [d for d in decisions if d.similarity is not None]
-        decision = min(scored, key=lambda d: float(d.similarity)) if scored else decisions[0]
-        message = (
-            f"{decision.message}（已校验 {len(scored)} 张人脸，取最低相似度）"
-            if len(scored) > 1
-            else decision.message
-        )
-        blended = apply_identity_gated_blend(src_arr, gen_arr, decision)
-        return (
-            blended,
-            IdentityGatePayload(
-                status=decision.status,
-                similarity=decision.similarity,
-                blend_weight=decision.blend_weight,
-                pass_threshold=decision.pass_threshold,
-                reject_threshold=decision.reject_threshold,
-                message=message,
-            ),
-        )
-
-    def _select_sdcpp_spec(
-        slot: str,
-        model_id: str | None,
-        runtime_dir: Path | None,
-        weights_dir: Path | None,
-    ) -> PersonalModelSpec | None:
-        if model_id:
-            spec = catalog.get_by_recipe_id(model_id) or catalog.get(model_id)
-            if spec is not None and spec.sdcpp_recipe is not None:
-                return spec
-            return None
-        slot_specs = [s for s in catalog.sdcpp_recipes() if s.slot == slot]
-        for spec in slot_specs:
-            if inspect_recipe_readiness(runtime_dir, weights_dir, spec).ready:
-                return spec
-        return slot_specs[0] if slot_specs else None
-
-    active_cancel_state: dict[str, Any] = {
-        "event": None,
-        "tasks": set(),
-    }
-
-    @api.post(
-        "/api/models/personal/generative/cancel",
-        response_model=PersonalGenerativeCancelResult,
-        dependencies=[Depends(require_local_desktop)],
-    )
-    async def cancel_personal_generative() -> PersonalGenerativeCancelResult:
-        """Cancel an in-flight local sd-cli subprocess or cloud generative request."""
-        ev = active_cancel_state.get("event")
-        tasks: set[asyncio.Task[Any]] = active_cancel_state["tasks"]
-        triggered = False
-        if isinstance(ev, threading.Event):
-            ev.set()
-            triggered = True
-        for task in list(tasks):
-            if not task.done():
-                task.cancel()
-                triggered = True
-        return PersonalGenerativeCancelResult(
-            cancelled=triggered,
-            message="已发送中止信号，正在终止当前生成式推理。" if triggered else "当前没有正在执行的生成式推理任务。",
-        )
-
-    def _apply_multiband_skin_sync(src_arr: RGBImage, gen_arr: RGBImage, *, strength: float) -> RGBImage:
-        faces = deps.local_compute.engine.face_analyzer.analyze(src_arr)
-        return fuse_multiband_skin_generative(
-            src_arr,
-            gen_arr,
-            faces=faces,
-            strength=strength,
-            preserve_texture=0.90,
-        )
-
-    @api.post(
-        "/api/models/personal/generative/run",
-        response_model=PersonalGenerativeRunResult,
-        dependencies=[Depends(require_local_desktop)],
-    )
-    async def run_personal_generative(
-        payload: PersonalGenerativeRunRequest,
-        response: Response,
-    ) -> PersonalGenerativeRunResult:
-        """Unified workbench generative endpoint supporting Cloud GPU & local sd-cli, multi-refs, masks, multiband skin, RGBA & ArcFace gate."""
+    @api.post("/api/models/personal/generative/base", dependencies=[Depends(require_local_desktop)])
+    async def cleanup_base(payload: CleanupSource, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
-        started = time.perf_counter()
-
         try:
-            photo_path = deps.path_guard.validate_read_path(payload.input_path, must_exist=True)
-            validated_refs = [
-                deps.path_guard.validate_read_path(ref_p, must_exist=True)
-                for ref_p in payload.ref_paths
-            ]
-            source_fingerprint = await file_fingerprint(photo_path)
-            src_img = await _load_srgb_image(photo_path)
-            ref_imgs = [await _load_srgb_image(rp) for rp in validated_refs]
-            mask_img = (
-                await asyncio.to_thread(_decode_data_url_mask, payload.mask_data_url)
-                if payload.mask_data_url
-                else None
-            )
+            _, fingerprint, pixels, _ = await cleanup_source(payload)
+            candidates = deps.local_compute.model_manager.resolve_slot_candidates("inpaint", runtime="onnx")
+            return {
+                "source_sha256": fingerprint[1],
+                "baseline": await asyncio.to_thread(_encode_pil_png, Image.fromarray(pixels)),
+                "model_id": candidates[0][0].id if candidates else None,
+            }
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError, AdapterExecutionError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.post("/api/models/personal/generative/select", dependencies=[Depends(require_local_desktop)])
+    async def select_cleanup_region(payload: CleanupSelection, response: Response) -> dict[str, Any]:
+        """Return editable paths, never generated pixels. A missing point requests per-person masks."""
+        response.headers["Cache-Control"] = "no-store"
+        if action_lock.locked():
+            raise HTTPException(409, "本机正在处理照片，请稍后再试。")
+        try:
+            async with action_lock:
+                source, fingerprint, pixels, _ = await cleanup_source(payload)
+                if fingerprint[1] != payload.source_sha256:
+                    raise ValueError("原片已变更，请重新打开照片。")
+                view = await asyncio.to_thread(selection_view, pixels)
+                if payload.point is None:
+                    if not deps.local_compute.body_pose_available:
+                        raise ValueError("缺少人体识别模型，可改用点选或圈选。")
+                    bodies = await asyncio.to_thread(deps.local_compute.engine.analyze_bodies, view)
+                    outlines = await asyncio.to_thread(body_outlines, bodies)
+                    model = deps.local_compute.engine.body_analyzer.name
+                else:
+                    h, w = view.shape[:2]
+                    x, y = payload.point
+                    point = (round(x * (w - 1)), round(y * (h - 1)))
+                    selected = await asyncio.to_thread(
+                        deps.local_compute.vision_suite.predict_interactive_mask, view, points=[point], labels=[1],
+                    )
+                    if selected is None:
+                        raise ValueError("点选模型不可用，请检查 SAM 2.1 或改用圈选。")
+                    outline = await asyncio.to_thread(selection_outline, selected.binary_mask, point)
+                    outlines = [outline] if outline else []
+                    model = selected.model_id
+                if await file_fingerprint(source) != fingerprint:
+                    raise ValueError("识别期间原片已变更，请重新打开照片。")
+                return {"model_id": model, "outlines": outlines}
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError, RuntimeError, AdapterExecutionError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.post("/api/models/personal/generative/run", dependencies=[Depends(require_local_desktop)])
+    async def run_personal_generative(payload: CleanupRun, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        if action_lock.locked():
+            raise HTTPException(409, "本机正在处理照片，请稍后再试。")
+        try:
+            async with action_lock:
+                source, fingerprint, pixels, mask = await cleanup_source(payload)
+                if fingerprint[1] != payload.source_sha256:
+                    raise ValueError("原片已变更，请重新打开照片。")
+                removal = await asyncio.to_thread(
+                    remove_local, pixels, mask, payload.strokes, payload.target,
+                    deps.local_compute.engine.face_analyzer.analyze,
+                    lambda crop, region: deps.local_compute.vision_suite.inpaint_roi(
+                        crop, region, engine_mode="ai", local_only=True,
+                    ),
+                    outline=payload.outline, expand=payload.expand,
+                )
+                if await file_fingerprint(source) != fingerprint:
+                    raise ValueError("消除期间原片已变更，请重新打开照片。")
+                result_id = uuid.uuid4().hex
+                fullres_result_cache[result_id] = (source.resolve(), fingerprint, payload.cleanup_id, removal)
+                while len(fullres_result_cache) > _MAX_FULLRES_CACHE:
+                    fullres_result_cache.popitem(last=False)
+                return {
+                    "result_id": result_id,
+                    "model_id": removal.model,
+                    "fraction": removal.fraction,
+                    "evaluated": await asyncio.to_thread(_encode_pil_png, Image.fromarray(removal.pixels)),
+                }
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError, RuntimeError, AdapterExecutionError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.post("/api/models/personal/generative/remap-faces", dependencies=[Depends(require_local_desktop)])
+    async def remap_cleanup_faces(payload: CleanupFaceMatch) -> list[int]:
+        try:
+            source = deps.path_guard.validate_readable_path(payload.input_path, must_exist=True, expect_dir=False)
+            # Face indices in the inspector come from the fitted preview, not the crop or native analysis.
+            before = await deps.pipeline._get_or_build_preview_entry(source, payload.cleanup_id)
+            after = await deps.pipeline._get_or_build_preview_entry(source, payload.next_cleanup_id)
+            return match_face_indices(before.analyzed_faces, after.analyzed_faces, payload.face_indices)
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError, RuntimeError, AdapterExecutionError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @api.post("/api/models/personal/generative/apply", dependencies=[Depends(require_local_desktop)])
+    async def apply_cleanup(payload: CleanupApply) -> dict[str, str]:
+        try:
+            source = deps.path_guard.validate_readable_path(payload.input_path, must_exist=True, expect_dir=False)
+            digest, parent, removal = await _candidate(source, payload.result_id)
+            if parent != payload.cleanup_id:
+                raise ValueError("底图已变更，请重新消除。")
+            key = await asyncio.to_thread(deps.pipeline.cleanup_store.persist, digest, removal)
+            return {"cleanup_id": key}
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise HTTPException(422, str(exc)) from exc
-
-        cloud = deps.cloud_compute
-        runtime_dir, weights_dir = _load_sdcpp_dirs()
-        sdcpp_spec = _select_sdcpp_spec(payload.slot, payload.model_id, runtime_dir, weights_dir)
-        sdcpp_ready = (
-            sdcpp_spec is not None
-            and runtime_dir is not None
-            and weights_dir is not None
-            and inspect_recipe_readiness(runtime_dir, weights_dir, sdcpp_spec).ready
-        )
-
-        # Decide execution target cleanly (cloud vs local sd-cli)
-        use_cloud = False
-        if payload.backend == "cloud":
-            if not cloud.is_configured:
-                raise HTTPException(409, "请先配置并连接云端 GPU Worker（如 Google AI Ultra Colab）。")
-            use_cloud = True
-        elif payload.backend == "auto" and cloud.is_configured:
-            # If user explicitly picked a local-only sd-cli recipe, honor local sd-cli
-            local_only_requested = bool(
-                payload.model_id
-                and sdcpp_spec is not None
-                and sdcpp_spec.runtime == "sdcpp_gguf"
-            )
-            if not local_only_requested:
-                caps = cloud.cached_capabilities
-                if caps is None:
-                    try:
-                        caps = await cloud.fetch_slot_capabilities(force=True)
-                    except CloudProviderError:
-                        caps = None
-                if caps is not None:
-                    matching_cloud = [
-                        s
-                        for s in caps.slots
-                        if s.slot == payload.slot
-                        and (payload.model_id is None or s.model_id == payload.model_id)
-                    ]
-                    if matching_cloud:
-                        use_cloud = True
-
-        backend_used: Literal["cloud", "sdcpp", "none"] = "none"
-        resolved_model_id = payload.model_id or ""
-        raw_rgb: RGBImage | None = None
-        raw_alpha: np.ndarray | None = None
-
-        if use_cloud:
-            if cloud_run_lock.locked():
-                raise HTTPException(409, "云端生成式引擎正在处理另一张照片，请等待完成或先点击中止。")
-            backend_used = "cloud"
-            params: dict[str, Any] = {"seed": payload.seed}
-            if payload.prompt:
-                params["prompt"] = payload.prompt
-            if payload.steps is not None:
-                params["steps"] = payload.steps
-            if payload.size is not None:
-                params["input_size"] = payload.size
-            async with cloud_run_lock:
-                cloud_task = asyncio.create_task(
-                    cloud.invoke_slot(
-                        payload.slot,
-                        src_img,
-                        model_id=payload.model_id,
-                        mask=mask_img,
-                        extra_refs=ref_imgs,
-                        params=params,
-                    )
-                )
-                active_cancel_state["tasks"].add(cloud_task)
-                try:
-                    slot_res = await cloud_task
-                except asyncio.CancelledError:
-                    return PersonalGenerativeRunResult(
-                        applied=False,
-                        backend_used="cloud",
-                        slot=payload.slot,
-                        model_id=resolved_model_id,
-                        ref_count=len(ref_imgs),
-                        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                        cancelled=True,
-                        message="已中止当前云端生成式推理。",
-                    )
-                except CloudProviderError as exc:
-                    raise HTTPException(502, f"云端生成式推理失败：{exc}") from exc
-                finally:
-                    active_cancel_state["tasks"].discard(cloud_task)
-            resolved_model_id = slot_res.model_id
-            if slot_res.image is None:
-                return PersonalGenerativeRunResult(
-                    applied=False,
-                    backend_used="cloud",
-                    slot=payload.slot,
-                    model_id=resolved_model_id,
-                    ref_count=len(ref_imgs),
-                    elapsed_ms=slot_res.elapsed_ms,
-                    message="云端未返回图像结果。",
-                )
-            if "A" in slot_res.image.getbands():
-                rgba_img = slot_res.image.convert("RGBA")
-                rgba_arr = np.asarray(rgba_img, dtype=np.uint8)
-                raw_rgb = rgba_arr[..., :3].copy()
-                raw_alpha = rgba_arr[..., 3].copy()
-            else:
-                raw_rgb = np.asarray(slot_res.image.convert("RGB"), dtype=np.uint8)
-        else:
-            if not sdcpp_ready or sdcpp_spec is None or runtime_dir is None or weights_dir is None:
-                raise HTTPException(
-                    409,
-                    "当前槽位未检测到可用的云端 GPU 或已就绪的本地 sd-cli GGUF 配方。"
-                    "请先在「AI 模型中心」连接云端 Colab 或配置 sd-cli 权重目录。",
-                )
-            if action_lock.locked():
-                raise HTTPException(409, "本地个人生成式引擎正在处理另一张照片。")
-            backend_used = "sdcpp"
-            resolved_model_id = sdcpp_spec.id
-            snap = deps.local_compute.model_manager.snapshot
-            src_arr_local = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
-            ref_arrays = [np.asarray(r.convert("RGB"), dtype=np.uint8) for r in ref_imgs]
-            cancel_ev = threading.Event()
-            active_cancel_state["event"] = cancel_ev
-
-            sdcpp_error_holder: list[str] = []
-
-            def _exec_sdcpp() -> Any:
-                runner = SdCppRunner(
-                    runtime_dir,
-                    weights_dir,
-                    gpu=snap.gpu,
-                    tier=snap.effective_tier,
-                )
-                with deps.local_compute.model_manager.pool.exclusive_vram_lease(
-                    f"sdcpp:{sdcpp_spec.id}"
-                ):
-                    out = runner.run(
-                        sdcpp_spec,
-                        src_arr_local,
-                        extra_refs=ref_arrays,
-                        prompt=payload.prompt or None,
-                        size=payload.size,
-                        steps=payload.steps,
-                        seed=payload.seed,
-                        cancel_event=cancel_ev,
-                    )
-                    if out is None and runner.last_error:
-                        sdcpp_error_holder.append(runner.last_error)
-                    return out
-
-            try:
-                async with action_lock:
-                    sd_res = await asyncio.to_thread(_exec_sdcpp)
-            except (ValueError, OSError) as exc:
-                raise HTTPException(422, f"本地 sd-cli 配方校验或启动失败：{exc}") from exc
-            finally:
-                if active_cancel_state.get("event") is cancel_ev:
-                    active_cancel_state["event"] = None
-
-            if sd_res is None:
-                was_cancelled = cancel_ev.is_set()
-                detail_hint = sdcpp_error_holder[0] if sdcpp_error_holder else ""
-                return PersonalGenerativeRunResult(
-                    applied=False,
-                    backend_used="sdcpp",
-                    slot=payload.slot,
-                    model_id=resolved_model_id,
-                    ref_count=len(ref_imgs),
-                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                    cancelled=was_cancelled,
-                    message=(
-                        "已中止当前本地 sd-cli 生成式推理。"
-                        if was_cancelled
-                        else (
-                            f"本地 sd-cli 配方 {resolved_model_id} 推理失败：{detail_hint}"
-                            if detail_hint
-                            else f"本地 sd-cli 配方 {resolved_model_id} 推理失败，请检查显存与权重文件。"
-                        )
-                    ),
-                )
-            raw_rgb = sd_res.image
-            raw_alpha = sd_res.alpha
-
-        assert raw_rgb is not None
-        src_arr = np.asarray(src_img.convert("RGB"), dtype=np.uint8)
-        src_h, src_w = src_arr.shape[:2]
-        has_alpha = raw_alpha is not None
-
-        # Resolve effective lossless fusion mode
-        eff_fusion = payload.fusion_mode
-        if eff_fusion == "auto":
-            if has_alpha:
-                eff_fusion = "rgba_layer"
-            elif payload.slot == "generative_relight":
-                eff_fusion = "illumination_ratio"
-            elif payload.slot == "generative_retouch":
-                eff_fusion = "multiband_skin"
-            elif payload.slot in ("restore", "face_restore"):
-                eff_fusion = "identity_gated_restore"
-            else:
-                eff_fusion = "none"
-
-        def _align_and_blend_rgb(gen_arr: RGBImage, *, blend_strength: float) -> RGBImage:
-            import cv2
-
-            aligned = (
-                cv2.resize(gen_arr, (src_w, src_h), interpolation=cv2.INTER_CUBIC)
-                if gen_arr.shape[:2] != (src_h, src_w)
-                else gen_arr
-            )
-            eff = float(np.clip(blend_strength, 0.0, 1.0))
-            if eff <= 0.0:
-                return src_arr.copy()
-            if eff >= 0.999:
-                return aligned
-            mixed = src_arr.astype(np.float32) * (1.0 - eff) + aligned.astype(np.float32) * eff
-            return np.clip(np.rint(mixed), 0, 255).astype(np.uint8)
-
-        fused_rgb = raw_rgb
-        if eff_fusion == "illumination_ratio":
-            fused_rgb = await asyncio.to_thread(
-                fuse_illumination_ratio_field,
-                src_arr,
-                raw_rgb,
-                strength=payload.strength,
-            )
-        elif eff_fusion == "multiband_skin":
-            fused_rgb = await asyncio.to_thread(
-                _apply_multiband_skin_sync,
-                src_arr,
-                raw_rgb,
-                strength=payload.strength,
-            )
-        elif eff_fusion == "rgba_layer":
-            if not has_alpha:
-                raise HTTPException(422, "模型未返回透明通道，请选择自动融合或支持 RGBA 的模型。")
-            fused_rgb = await asyncio.to_thread(_align_and_blend_rgb, raw_rgb, blend_strength=1.0)
-        else:
-            # Honor full source resolution AND strength slider for `none` / `identity_gated_restore`
-            fused_rgb = await asyncio.to_thread(
-                _align_and_blend_rgb, raw_rgb, blend_strength=payload.strength
-            )
-
-        # Apply localized mask BEFORE ArcFace gate so masking dress/background locks the face
-        # byte-exact from `src_arr` (zero false-positive face-drift blocks), while masked face
-        # edits are still strictly verified & attenuated by ArcFace.
-        # With transparency the mask belongs in alpha only. Applying it twice darkens soft edges.
-        if mask_img is not None and not has_alpha:
-            mask_u8 = np.asarray(mask_img, dtype=np.uint8)
-            fused_rgb = await asyncio.to_thread(
-                apply_localized_mask_composite,
-                src_arr,
-                fused_rgb,
-                mask_u8,
-            )
-
-        alpha_img = None
-        if raw_alpha is not None:
-            alpha_img = Image.fromarray(raw_alpha, mode="L")
-            if alpha_img.size != (src_w, src_h):
-                alpha_img = alpha_img.resize((src_w, src_h), Image.Resampling.LANCZOS)
-            if mask_img is not None:
-                m_resized = mask_img.resize((src_w, src_h), Image.Resampling.BILINEAR)
-                alpha_img = ImageChops.multiply(alpha_img, m_resized)
-            if eff_fusion == "rgba_layer" and "strength" in payload.model_fields_set:
-                alpha_img = alpha_img.point(lambda a: a * payload.strength)
-
-        identity_gate: IdentityGatePayload | None = None
-        if payload.enforce_identity_gate:
-            # Evaluate the visible composite. Hidden RGB under transparent pixels is arbitrary.
-            visible = fused_rgb
-            if alpha_img is not None:
-                visible = np.asarray(Image.composite(Image.fromarray(fused_rgb), src_img, alpha_img))
-            gated, identity_gate = await asyncio.to_thread(_apply_identity_gate_sync, src_arr, visible)
-            if identity_gate.status == "blocked":
-                return PersonalGenerativeRunResult(
-                    applied=False, backend_used=backend_used, slot=payload.slot,
-                    model_id=resolved_model_id, fusion_mode=eff_fusion, has_alpha=has_alpha,
-                    ref_count=len(ref_imgs), elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
-                    identity_gate=identity_gate, message=identity_gate.message,
-                )
-            if alpha_img is None:
-                fused_rgb = gated
-            elif identity_gate.blend_weight < 1.0:
-                alpha_img = alpha_img.point(lambda a: a * identity_gate.blend_weight)
-
-        eval_img = Image.fromarray(fused_rgb, mode="RGB")
-        if alpha_img is not None:
-            eval_img.putalpha(alpha_img)
-
-        # Keep native full-resolution output in a bounded LRU cache so save-layer & export-psd
-        # write exact 4K/8K camera resolution instead of upscaling the 1920px UI preview.
-        result_id = _cache_fullres_result(photo_path, source_fingerprint, eval_img)
-
-        saved_layer_path: str | None = None
-        run_notice: str | None = None
-        if payload.save_rgba_layer:
-            try:
-                target_dir = (
-                    deps.path_guard.validate_read_path(
-                        payload.output_dir, must_exist=True, expect_dir=True
-                    )
-                    if payload.output_dir
-                    else photo_path.parent
-                )
-                safe_tag = _SAFE_SUFFIX_RE.sub("-", resolved_model_id or payload.slot).strip("-") or "layer"
-                layer_candidate = _allocate_unique_path(
-                    target_dir,
-                    f"{photo_path.stem}-{safe_tag}-s{payload.seed}-layer",
-                    ".png",
-                    deps.path_guard.validate_write_path,
-                )
-                await asyncio.to_thread(_atomic_write_png, layer_candidate, eval_img)
-                saved_layer_path = str(layer_candidate)
-            except (PathSecurityError, OSError) as exc:
-                # Never discard a completed heavy render if auto-save dir is read-only/unavailable.
-                run_notice = f"推理已完成并保留在缓存中，但自动写入图层失败（可手动另存或下载）：{exc}"
-
-        baseline_b64, evaluated_b64 = await asyncio.to_thread(
-            lambda: (
-                _encode_comparison_image(WorkingImage.from_image(src_img)),
-                _encode_pil_png(eval_img),
-            )
-        )
-        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        return PersonalGenerativeRunResult(
-            applied=True,
-            backend_used=backend_used,
-            slot=payload.slot,
-            model_id=resolved_model_id,
-            fusion_mode=eff_fusion,
-            has_alpha=has_alpha,
-            ref_count=len(ref_imgs),
-            elapsed_ms=elapsed_ms,
-            result_id=result_id,
-            identity_gate=identity_gate,
-            saved_layer_path=saved_layer_path,
-            baseline=baseline_b64,
-            evaluated=evaluated_b64,
-            message=run_notice,
-        )
 
     @api.post(
         "/api/models/personal/generative/download-png",
@@ -1601,7 +924,7 @@ def register_personal_model_routes(
     async def download_personal_png(payload: PersonalDownloadRequest) -> Response:
         try:
             source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
-            img = await _resolve_layer_image(source, result_id=payload.result_id, image_data_url=None)
+            img = await _resolve_layer_image(source, payload.result_id)
 
             def encode() -> bytes:
                 buffer = BytesIO()
@@ -1643,11 +966,7 @@ def register_personal_model_routes(
                 ".png",
                 deps.path_guard.validate_write_path,
             )
-            img = await _resolve_layer_image(
-                source,
-                result_id=payload.result_id,
-                image_data_url=payload.image_data_url,
-            )
+            img = await _resolve_layer_image(source, payload.result_id)
             size_bytes = await asyncio.to_thread(_atomic_write_png, out_path, img)
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
@@ -1682,11 +1001,7 @@ def register_personal_model_routes(
                 else source.parent
             )
             safe_suffix = _SAFE_SUFFIX_RE.sub("-", payload.suffix).strip("-") or "ai-generative"
-            layer_img = await _resolve_layer_image(
-                source,
-                result_id=payload.result_id,
-                image_data_url=payload.image_data_url,
-            )
+            layer_img = await _resolve_layer_image(source, payload.result_id)
             base_img = await _load_srgb_image(source)
         except PathSecurityError as exc:
             raise HTTPException(403, str(exc)) from exc
@@ -1694,7 +1009,7 @@ def register_personal_model_routes(
             raise HTTPException(422, str(exc)) from exc
 
         if layer_img.size != base_img.size:
-            raise HTTPException(422, "图层与原片尺寸不一致，请重新生成后再导出 PSD。")
+            raise HTTPException(422, "图层与原片尺寸不一致，请重新预览消除后再导出 PSD。")
 
         cli_path = deps.photocraft.discover_cli()
         psd_error: str | None = None
@@ -1734,7 +1049,7 @@ def register_personal_model_routes(
                         path=str(psd_path),
                         placed_layers=2,
                         size_bytes=psd_path.stat().st_size,
-                        message="已导出无损分层 PSD（原图底图 + AI 生成图层）。",
+                        message="已导出无损分层 PSD（原片与 AI 消除图层）。",
                     )
                 psd_error = "photocraft-cli 未生成目标 PSD 文件"
             except (AdapterExecutionError, OSError) as exc:

@@ -81,7 +81,10 @@ import type {
   PersonalDoctorReport,
   PersonalExportPsdRequest,
   PersonalExportPsdResult,
-  PersonalGenerativeCancelResult,
+  CleanupBase,
+  FaceEdit,
+  CleanupSource,
+  CleanupSelection,
   PersonalGenerativeRunRequest,
   PersonalGenerativeRunResult,
   PersonalSaveLayerRequest,
@@ -375,20 +378,38 @@ export interface PreviewEditsOptions {
   untrimmedFraming?: boolean;
   freqSepView?: FreqSepSoloView;
   includeSemanticMask?: boolean;
+  delivery?: "inline" | "url";
   signal?: AbortSignal;
 }
 
-export function previewEdits(
+function resolvePreviewMediaUrl(url: string | null | undefined): string | null | undefined {
+  if (!url) return url;
+  if (url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("http://") || url.startsWith("https://")) {
+    return url;
+  }
+  if (url.startsWith("/")) {
+    return `${getApiBaseUrl()}${url}`;
+  }
+  return url;
+}
+
+export async function previewEdits(
   inputPath: string,
   recipe: WorkbenchRecipe,
   options?: PortraitMask | PreviewEditsOptions,
 ): Promise<EditPreview> {
   const opts: PreviewEditsOptions =
     typeof options === "string" ? { portraitMask: options } : (options ?? {});
-  const endpoint = opts.includeSemanticMask === false
-    ? "/edit/preview?include_semantic_mask=false"
-    : "/edit/preview";
-  return requestJson<EditPreview>(endpoint, {
+  const params = new URLSearchParams();
+  if (opts.includeSemanticMask === false) {
+    params.set("include_semantic_mask", "false");
+  }
+  if (opts.delivery === "url") {
+    params.set("delivery", "url");
+  }
+  const qs = params.toString();
+  const endpoint = qs ? `/edit/preview?${qs}` : "/edit/preview";
+  const res = await requestJson<EditPreview>(endpoint, {
     method: "POST",
     signal: opts.signal,
     body: JSON.stringify({
@@ -402,6 +423,15 @@ export function previewEdits(
       freq_sep_view: opts.freqSepView ?? "composite",
     }),
   });
+  return {
+    ...res,
+    before: resolvePreviewMediaUrl(res.before) ?? res.before,
+    after: resolvePreviewMediaUrl(res.after) ?? res.after,
+    semantic_mask: resolvePreviewMediaUrl(res.semantic_mask) ?? null,
+    clothing_mask: resolvePreviewMediaUrl(res.clothing_mask) ?? null,
+    portrait_mask: resolvePreviewMediaUrl(res.portrait_mask) ?? null,
+    local_mask: resolvePreviewMediaUrl(res.local_mask) ?? null,
+  };
 }
 
 export function fetchPreviewSemanticMask(
@@ -469,11 +499,12 @@ export function sampleWhiteBalance(
 export function analyzeAutoPilot(
   inputPath: string,
   signal?: AbortSignal,
+  cleanupId?: string | null,
 ): Promise<AutoPilotResponse> {
   return requestJson<AutoPilotResponse>("/api/edit/autopilot", {
     method: "POST",
     signal,
-    body: JSON.stringify({ input_path: inputPath }),
+    body: JSON.stringify({ input_path: inputPath, cleanup_id: cleanupId ?? undefined }),
   });
 }
 
@@ -1087,10 +1118,38 @@ export function runPersonalGenerativeEdit(
   });
 }
 
-export function cancelPersonalGenerativeEdit(): Promise<PersonalGenerativeCancelResult> {
-  return requestJson<PersonalGenerativeCancelResult>("/api/models/personal/generative/cancel", {
-    method: "POST",
+export function selectCleanupRegion(
+  source: CleanupSource, sha: string, point?: SourcePoint, signal?: AbortSignal,
+): Promise<CleanupSelection> {
+  return requestJson("/api/models/personal/generative/select", {
+    method: "POST", body: JSON.stringify({ ...source, source_sha256: sha, point }), signal,
   });
+}
+
+export function loadCleanupBase(source: CleanupSource, signal?: AbortSignal): Promise<CleanupBase> {
+  return requestJson("/api/models/personal/generative/base", {
+    method: "POST", body: JSON.stringify(source), signal,
+  });
+}
+
+export function applyCleanup(source: CleanupSource, resultId: string, signal?: AbortSignal): Promise<{ cleanup_id: string }> {
+  return requestJson("/api/models/personal/generative/apply", {
+    method: "POST", body: JSON.stringify({ ...source, result_id: resultId }), signal,
+  });
+}
+
+export async function remapCleanupFaces(
+  source: CleanupSource, nextId: string | null, edits: FaceEdit[], signal: AbortSignal,
+): Promise<FaceEdit[]> {
+  if (!edits.length) return [];
+  const indices = await requestJson<number[]>("/api/models/personal/generative/remap-faces", {
+    method: "POST", signal,
+    body: JSON.stringify({ ...source, next_cleanup_id: nextId, face_indices: edits.map((e) => e.face_index) }),
+  });
+  if (indices.length !== edits.length || indices.some((idx) => !Number.isInteger(idx) || idx < 0)) {
+    throw new Error("无法核对逐人精修归属。");
+  }
+  return edits.map((edit, i) => ({ ...edit, face_index: indices[i] }));
 }
 
 export async function downloadPersonalGenerativePng(sourcePath: string, resultId: string): Promise<Blob> {

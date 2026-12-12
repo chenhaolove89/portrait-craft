@@ -36,7 +36,9 @@ from portrait_craft.compute.local_provider import (
     _underarm_cleanup_requested,
 )
 from portrait_craft.core.art_frame import apply_art_frame, build_before_after_promo
+from portrait_craft.core.cleanup import CleanupStore
 from portrait_craft.core.color import SRGB_ICC
+from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.edit_settings import ColorAdjustments, FreqSepSoloView, PortraitMask
 from portrait_craft.core.exif_meta import extract_photo_exif_summary
 from portrait_craft.core.framing import Frame
@@ -79,7 +81,7 @@ from portrait_craft.core.precision import (
     read_working_srgb,
     save_working_image,
 )
-from portrait_craft.core.presets import get_preset
+from portrait_craft.core.presets import get_preset, mix_ai_adjustments
 from portrait_craft.core.presets import list_presets as core_list_presets
 from portrait_craft.core.preview_cache import (
     _PREVIEW_MAX_EDGE,
@@ -173,7 +175,9 @@ class RetouchPipeline:
         raw_decoder: RawpyAdapter | None = None,
         lut_library: LutLibrary | None = None,
         preview_cache_size: int = 12,
+        cleanup_dir: Path | None = None,
     ) -> None:
+        self.cleanup_store = CleanupStore(cleanup_dir or Path(".portrait-craft/projects/_cleanup"))
         self.compute_registry = compute_registry
         self.photocraft = photocraft
         self.darktable = darktable
@@ -286,9 +290,21 @@ class RetouchPipeline:
         task.add_done_callback(cleanup)
         return task
 
-    async def _get_or_build_preview_entry(self, source: Path) -> _PreviewCacheEntry:
+    async def _with_cleanup(self, source: Path, base: WorkingImage, cleanup_id: str | None) -> WorkingImage:
+        if not cleanup_id:
+            return base
+        _, digest = await file_fingerprint(source)
+        result, _ = await asyncio.to_thread(self.cleanup_store.apply, base, cleanup_id, digest)
+        return result
+
+    @staticmethod
+    def _image_cache_key(source: Path, cleanup_id: str | None) -> tuple[str, int, int]:
         stat = source.stat()
-        key = (str(source), stat.st_mtime_ns, stat.st_size)
+        name = f"{source}\0{cleanup_id}" if cleanup_id else str(source)
+        return name, stat.st_mtime_ns, stat.st_size
+
+    async def _get_or_build_preview_entry(self, source: Path, cleanup_id: str | None = None) -> _PreviewCacheEntry:
+        key = self._image_cache_key(source, cleanup_id)
         with self._preview_cache_lock:
             cached = self._preview_cache.get(key)
             if cached is not None:
@@ -296,7 +312,7 @@ class RetouchPipeline:
                 return cached
             epoch = self._cache_epoch
             task = self._share_preview_build(
-                self._preview_builds, key, lambda: self._load_preview_entry(source, key, epoch),
+                self._preview_builds, key, lambda: self._load_preview_entry(source, key, epoch, cleanup_id),
             )
         return await asyncio.shield(task)
 
@@ -330,10 +346,12 @@ class RetouchPipeline:
         )
 
     async def _load_preview_entry(
-        self, source: Path, key: tuple[str, int, int], epoch: int,
+        self, source: Path, key: tuple[str, int, int], epoch: int, cleanup_id: str | None = None,
     ) -> _PreviewCacheEntry:
         decoded = await self._load_source_working_srgb(source)
-        entry = await asyncio.to_thread(self._build_fit_entry, decoded)
+        entry = await asyncio.to_thread(self._build_fit_entry, await self._with_cleanup(source, decoded, cleanup_id))
+        if cleanup_id:
+            entry.original_view = await asyncio.to_thread(lambda: decoded.resized(_PREVIEW_MAX_EDGE).to_image())
         with self._preview_cache_lock:
             if self._cache_epoch == epoch and self._preview_cache_size > 0:
                 self._preview_cache[key] = entry
@@ -342,9 +360,8 @@ class RetouchPipeline:
                     self._preview_cache.popitem(last=False)
         return entry
 
-    async def _get_or_build_fullres_entry(self, source: Path) -> _FullResCacheEntry:
-        stat = source.stat()
-        key = (str(source), stat.st_mtime_ns, stat.st_size)
+    async def _get_or_build_fullres_entry(self, source: Path, cleanup_id: str | None = None) -> _FullResCacheEntry:
+        key = self._image_cache_key(source, cleanup_id)
         with self._preview_cache_lock:
             cached = self._fullres_cache.get(key)
             if cached is not None:
@@ -352,7 +369,7 @@ class RetouchPipeline:
                 return cached
             epoch = self._cache_epoch
             task = self._share_preview_build(
-                self._fullres_builds, key, lambda: self._load_fullres_entry(source, key, epoch),
+                self._fullres_builds, key, lambda: self._load_fullres_entry(source, key, epoch, cleanup_id),
             )
         return await asyncio.shield(task)
 
@@ -387,10 +404,12 @@ class RetouchPipeline:
         )
 
     async def _load_fullres_entry(
-        self, source: Path, key: tuple[str, int, int], epoch: int,
+        self, source: Path, key: tuple[str, int, int], epoch: int, cleanup_id: str | None = None,
     ) -> _FullResCacheEntry:
         before = await self._load_source_working_srgb(source)
-        entry = await asyncio.to_thread(self._build_fullres_entry, before)
+        entry = await asyncio.to_thread(self._build_fullres_entry, await self._with_cleanup(source, before, cleanup_id))
+        if cleanup_id:
+            entry.original_view = await asyncio.to_thread(before.to_image)
         with self._preview_cache_lock:
             if self._cache_epoch == epoch:
                 self._fullres_cache[key] = entry
@@ -562,8 +581,10 @@ class RetouchPipeline:
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
-        stat = source.stat()
-        key = (str(source), stat.st_mtime_ns, stat.st_size)
+        if preset:
+            preset = mix_ai_adjustments(preset)
+        cleanup_id = preset.adjustments.cleanup_id if preset else None
+        key = self._image_cache_key(source, cleanup_id)
         if self._preview_cache_size > 0:
             with self._preview_cache_lock:
                 cached = self._preview_cache.get(key)
@@ -615,7 +636,10 @@ class RetouchPipeline:
                     "duration_ms": round((time.perf_counter() - started) * 1000.0, 2),
                 }
 
-            entry = await asyncio.to_thread(self._build_fit_entry, decoded)
+            cleaned = await self._with_cleanup(source, decoded, cleanup_id)
+            entry = await asyncio.to_thread(self._build_fit_entry, cleaned)
+            if cleanup_id:
+                entry.original_view = await asyncio.to_thread(lambda: decoded.resized(_PREVIEW_MAX_EDGE).to_image())
             if self._foreground_generation != start_gen or self._cache_epoch != epoch:
                 return {
                     "input_path": str(source),
@@ -675,9 +699,9 @@ class RetouchPipeline:
     ) -> str | None:
         """Return the packed mask for an existing fit preview without rendering the photo again."""
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
-        stat = source.stat()
+        key = self._image_cache_key(source, preset.adjustments.cleanup_id)
         with self._preview_cache_lock:
-            entry = self._preview_cache.get((str(source), stat.st_mtime_ns, stat.st_size))
+            entry = self._preview_cache.get(key)
         if entry is None or preview_semantic_mask_key(entry, preset, self._cache_epoch) != mask_key:
             return None
         return await self._build_preview_semantic_mask(entry, preset, mask_key)
@@ -695,6 +719,7 @@ class RetouchPipeline:
         freq_sep_view: FreqSepSoloView = "composite",
         include_semantic_mask: bool = True,
     ) -> PreviewRender:
+        preset = mix_ai_adjustments(preset)
         self._foreground_generation += 1
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
@@ -711,7 +736,7 @@ class RetouchPipeline:
             )
 
         epoch = self._cache_epoch
-        entry = await self._get_or_build_preview_entry(source)
+        entry = await self._get_or_build_preview_entry(source, preset.adjustments.cleanup_id)
         before = WorkingImage(entry.before.rgb.copy())
         view = entry.view
         faces = entry.face_summary
@@ -880,14 +905,13 @@ class RetouchPipeline:
         edited, _, _ = apply_post_grade_manual_edits(
             edited,
             preset,
-            inpainter=self.local_compute.inpainter,
             full_size=before.size,
             freq_sep_view=freq_sep_view,
             record_layers=False,
         )
         frame = Frame.create(before.size, preset.adjustments.framing)
         native_frame = Frame.create(entry.native_size, preset.adjustments.framing)
-        framed_before = frame.apply(view)
+        framed_before = frame.apply(entry.original_view or view)
         regions = build_framed_face_regions(faces.subject_regions, frame, framed_before.size)
         diagnostics = _build_face_diagnostics(regions, entry.base_face_metrics, preset)
         framed_after = edited.framed(frame)
@@ -1265,12 +1289,12 @@ class RetouchPipeline:
             detail_notes="Floating-point global and masked color/detail adjustments",
         )
 
-    async def analyze_autopilot(self, path: str) -> AutoPilotResult:
+    async def analyze_autopilot(self, path: str, cleanup_id: str | None = None) -> AutoPilotResult:
         """Compute face-aware automatic exposure, white balance, and preset recommendation."""
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
-        entry = await self._get_or_build_preview_entry(source)
+        entry = await self._get_or_build_preview_entry(source, cleanup_id)
         view_arr = np.asarray(entry.view, dtype=np.uint8)
 
         def _run_autopilot() -> AutoPilotResult:
@@ -1304,7 +1328,7 @@ class RetouchPipeline:
         source = self.path_guard.validate_readable_path(path, must_exist=True, expect_dir=False)
         if source.suffix.lower() not in SUPPORTED_IMAGE_EXTENSIONS:
             raise ValueError(f"Unsupported image format: {source.suffix}")
-        entry = await self._get_or_build_preview_entry(source)
+        entry = await self._get_or_build_preview_entry(source, preset.adjustments.cleanup_id)
         if space == "framed":
             frame = Frame.create(entry.before.size, preset.adjustments.framing)
             nx, ny = frame.framed_to_source_norm(point[0], point[1])
@@ -1456,6 +1480,7 @@ class RetouchPipeline:
         color_match_settings: ColorMatchSettings | None = None,
     ) -> tuple[WorkingImage, WorkingImage]:
         """Render full-resolution float32 (16-bit capable) before/after pair for lossless export."""
+        preset = mix_ai_adjustments(preset)
         source_path = self.path_guard.validate_readable_path(
             input_path, must_exist=True, expect_dir=False,
         )
@@ -1470,7 +1495,8 @@ class RetouchPipeline:
         )
 
         provider = self.local_compute
-        base_image = await self._load_source_working_srgb(source_path)
+        original_image = await self._load_source_working_srgb(source_path)
+        base_image = await self._with_cleanup(source_path, original_image, preset.adjustments.cleanup_id)
 
         def _inspect_local() -> tuple[list[AnalyzedFace], list[Any], FaceDetectionSummary]:
             base_u8 = np.asarray(base_image.to_image(), dtype=np.uint8)
@@ -1539,13 +1565,12 @@ class RetouchPipeline:
         graded_image, _freq_sep_result, _manual_layers = apply_post_grade_manual_edits(
             graded_image,
             preset,
-            inpainter=provider.inpainter,
             full_size=base_image.size,
             freq_sep_view="composite",
             record_layers=False,
         )
         frame = Frame.create(base_image.size, preset.adjustments.framing)
-        before_framed = base_image.framed(frame).resized(preset.export_max_edge)
+        before_framed = original_image.framed(frame).resized(preset.export_max_edge)
         after_framed = graded_image.framed(frame)
         if abs(preset.adjustments.vignette_amount) > 1e-4:
             after_framed = WorkingImage(
@@ -1579,6 +1604,7 @@ class RetouchPipeline:
         protected_source_keys: frozenset[str] | None = None,
     ) -> ImageTaskResult:
         """Process one portrait image safely without altering the original file."""
+        preset = mix_ai_adjustments(preset)
         started = time.perf_counter()
         provider = self.compute_registry.get(compute_mode)
         corrections = preset.adjustments.mask_corrections
@@ -1607,21 +1633,25 @@ class RetouchPipeline:
         else:
             working_path, intermediate_tiff = await self._stage_raw_decode(source_path, work_dir)
             base_image = await asyncio.to_thread(read_working_srgb, working_path)
+        original_image = base_image
+        base_image = await self._with_cleanup(source_path, original_image, preset.adjustments.cleanup_id)
         analyzed_faces: list[AnalyzedFace] | None = None
         analyzed_bodies: list[Any] | None = None
-        if isinstance(effective_provider, LocalComputeProvider):
+        # A path-based inspection would count a removed bystander and shift per-face edits.
+        face_provider = self.local_compute if preset.adjustments.cleanup_id else effective_provider
+        if isinstance(face_provider, LocalComputeProvider):
             def _inspect_local() -> tuple[list[AnalyzedFace], list[Any], FaceDetectionSummary]:
                 base_u8 = np.asarray(base_image.to_image(), dtype=np.uint8)
-                f_list = effective_provider.engine.analyze(base_u8)
+                f_list = face_provider.engine.analyze(base_u8)
                 b_list = (
-                    effective_provider.engine.analyze_bodies(base_u8)
-                    if effective_provider.body_pose_available
+                    face_provider.engine.analyze_bodies(base_u8)
+                    if face_provider.body_pose_available
                     else []
                 )
-                summary = effective_provider.engine.summarize(
+                summary = face_provider.engine.summarize(
                     f_list,
                     base_u8.shape,
-                    provider=effective_provider.name,
+                    provider=face_provider.name,
                     bodies=b_list,
                 )
                 return f_list, b_list, summary
@@ -1701,7 +1731,6 @@ class RetouchPipeline:
         graded_image, freq_sep_result, manual_layers = apply_post_grade_manual_edits(
             graded_image,
             preset,
-            inpainter=self.local_compute.inpainter,
             full_size=base_image.size,
             freq_sep_view="composite",
             record_layers=True,
@@ -1772,7 +1801,7 @@ class RetouchPipeline:
 
         before_after_path: Path | None = None
         if preset.export_before_after:
-            before_for_promo = base_image.framed(frame).resized(preset.export_max_edge)
+            before_for_promo = original_image.framed(frame).resized(preset.export_max_edge)
             after_for_promo = framed_export.resized(preset.export_max_edge)
             promo_working = build_before_after_promo(
                 before_for_promo,
@@ -1808,7 +1837,7 @@ class RetouchPipeline:
                 (),
                 resolved_source_keys=guard_source_keys,
             )
-            framed_before = base_image.framed(frame).to_image()
+            framed_before = original_image.framed(frame).to_image()
             framed_export_view = framed_export.to_image()
             proof_img = build_before_after_proof(framed_before, framed_export_view)
             proof_img.save(proof_path, format="JPEG", quality=92, subsampling=0, icc_profile=SRGB_ICC)
@@ -1841,7 +1870,7 @@ class RetouchPipeline:
                 work_dir=work_dir,
                 stem=stem,
                 preset=preset,
-                base_image=base_image,
+                base_image=original_image,
                 framed_export=framed_export,
                 frame=frame,
                 layers=layers,

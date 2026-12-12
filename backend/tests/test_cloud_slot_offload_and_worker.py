@@ -395,8 +395,8 @@ def test_cloud_slot_bridge_wires_heavy_ai_vision_suite_with_cache_and_fallback(
     assert suite.predict_depth(img, source_sha256="photo-2") is None
 
 
-def test_personal_cloud_slot_preview_api_applies_local_relight_fusion(tmp_path: Path) -> None:
-    """POST /api/models/personal/cloud/slots/generative_relight/preview fuses illumination ratio locally."""
+def test_personal_cloud_slot_preview_rejects_whole_image_generation(tmp_path: Path) -> None:
+    """The cloud preview cannot bypass local removal restrictions."""
     def fake_relight(_spec, image, _mask, _refs, _params):
         w, h = image.size
         grad = np.linspace(210, 80, w, dtype=np.uint8)[None, :, None]
@@ -444,11 +444,5 @@ def test_personal_cloud_slot_preview_api_applies_local_relight_fusion(tmp_path: 
                 "prompt": "warm Rembrandt key light",
             },
         )
-        assert res.status_code == 200
-        body = res.json()
-        assert body["applied"] is True
-        assert body["slot"] == "generative_relight"
-        assert body["model_id"] == "lbm-relighting-cloud"
-        assert body["fusion_mode"] == "illumination_ratio"
-        assert body["baseline"].startswith("data:image/png;base64,")
-        assert body["evaluated"].startswith("data:image/png;base64,")
+        assert res.status_code == 422
+        assert "局部消除" in res.json()["detail"]
