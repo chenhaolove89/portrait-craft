@@ -860,7 +860,26 @@ class NeuralLut3DColorMatchTransform(ColorMatchTransform):
             ref_in = self._ref_sample_01
             src_in = source_stats.source_sample_01 if source_stats is not None else identity_17.reshape(-1, 17, 3)
 
-        table = get_builtin_micro_suite().predict_neural_color_lut(src_in, ref_in)
+        micro = get_builtin_micro_suite()
+        table = micro.predict_neural_color_lut(src_in, ref_in)
+        # Fuse official Apache-2.0 MIT-Adobe FiveK Expert-C 33^3 3D LUT manifold difference when available!
+        if ref_in.ndim == 3 and ref_in.shape[0] >= 16 and ref_in.shape[1] >= 16:
+            fk_ref = micro.predict_fivek_adaptive_3dlut(ref_in)
+            fk_src = (
+                micro.predict_fivek_adaptive_3dlut(src_in)
+                if (src_in.ndim == 3 and src_in.shape[0] >= 16 and src_in.shape[1] >= 16)
+                else None
+            )
+            if fk_ref is not None:
+                # Subsample 33^3 -> 17^3 lattice (every 2nd grid point: 0, 2, ..., 32)
+                fk_ref_17 = fk_ref[1][::2, ::2, ::2, :]
+                fk_base_17 = fk_src[1][::2, ::2, ::2, :] if fk_src is not None else identity_17
+                fk_transfer_17 = np.clip(identity_17 + (fk_ref_17 - fk_base_17), 0.0, 1.0).astype(np.float32)
+                table = (
+                    np.clip(0.65 * table + 0.35 * fk_transfer_17, 0.0, 1.0).astype(np.float32)
+                    if table is not None
+                    else fk_transfer_17
+                )
         if table is None:
             return self._fallback.build_cube_lut(
                 None,

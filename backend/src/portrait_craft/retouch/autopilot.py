@@ -227,6 +227,26 @@ def compute_autopilot(
     if iqa_pred is not None:
         ai_models_used.append(iqa_pred.model_id)
 
+    # --- 0. Official Apache-2.0 MIT-Adobe FiveK Expert-C Adaptive 3D LUT Neural Prior ---
+    fivek_pred = resolved_micro.predict_fivek_adaptive_3dlut(rgb_small) if resolved_micro is not None else None
+    fivek_wb_temp: float | None = None
+    fivek_wb_tint: float | None = None
+    fivek_ev_hint: float = 0.0
+    if fivek_pred is not None:
+        _fk_weights, fk_lut33 = fivek_pred
+        ai_models_used.append("pc_fivek_adaptive_3dlut_v1")
+        gray_nodes_in = np.array([[[0.25, 0.25, 0.25], [0.50, 0.50, 0.50], [0.75, 0.75, 0.75]]], dtype=np.float32)
+        gray_nodes_out = np.stack([fk_lut33[8, 8, 8], fk_lut33[16, 16, 16], fk_lut33[24, 24, 24]], axis=0)[None, ...]
+        lab_in = rgb_to_lab_float(gray_nodes_in)[0]
+        lab_out = rgb_to_lab_float(gray_nodes_out)[0]
+        da_fk = float(0.25 * (lab_out[0, 1] - lab_in[0, 1]) + 0.50 * (lab_out[1, 1] - lab_in[1, 1]) + 0.25 * (lab_out[2, 1] - lab_in[2, 1]))
+        db_fk = float(0.25 * (lab_out[0, 2] - lab_in[0, 2]) + 0.50 * (lab_out[1, 2] - lab_in[1, 2]) + 0.25 * (lab_out[2, 2] - lab_in[2, 2]))
+        fivek_wb_temp = _clamp((db_fk / 20.0) * 0.65, -0.55, 0.55)
+        fivek_wb_tint = _clamp(((da_fk - 2.5 * fivek_wb_temp) / 10.0) * 0.65, -0.40, 0.40)
+        mid_lin_in = max(0.04, _lstar_to_linear_y(float(lab_in[1, 0])))
+        mid_lin_out = max(0.04, _lstar_to_linear_y(float(lab_out[1, 0])))
+        fivek_ev_hint = _clamp(math.log2(mid_lin_out / mid_lin_in) * 0.45, -0.35, 0.35)
+
     lab_small = rgb_to_lab_float(rgb_small)
     l_ch = lab_small[:, :, 0]
     a_ch = lab_small[:, :, 1]
@@ -371,7 +391,9 @@ def compute_autopilot(
         if abs(target_l - cur_l) >= 3.5:
             cur_lin = max(0.02, _lstar_to_linear_y(cur_l))
             tgt_lin = max(0.02, _lstar_to_linear_y(target_l))
-            exposure = _clamp(math.log2(tgt_lin / cur_lin) * 0.55, -0.35, 0.38)
+            exposure = _clamp(math.log2(tgt_lin / cur_lin) * 0.55 + fivek_ev_hint * 0.35, -0.38, 0.42)
+        elif abs(fivek_ev_hint) >= 0.06:
+            exposure = _clamp(fivek_ev_hint * 0.55, -0.25, 0.25)
         if spread < 56.0:
             contrast = _clamp((56.0 - spread) * 0.006, 0.05, 0.22)
         if clip_hi > 0.04 or p98 > 95.0:
@@ -383,10 +405,15 @@ def compute_autopilot(
         elif p05 < 10.0 and face_l_med is not None and face_l_med < 58.0:
             shadows = 0.14
 
-    # --- 2. Illuminant + Skin-Ridge Anchored White Balance ---
+    # --- 2. Neural FiveK Expert-C + Skin-Ridge Anchored White Balance ---
     env_temp, env_tint, env_conf = _estimate_shades_of_gray_wb(
         rgb_small, lab_small, exclude_mask=face_mask if has_face_pixels else None
     )
+    if fivek_wb_temp is not None and fivek_wb_tint is not None:
+        # Prefer 5,000-photo MIT-Adobe FiveK neural illuminant estimate over legacy p=6 gray-world
+        env_temp = 0.68 * fivek_wb_temp + 0.32 * env_temp
+        env_tint = 0.68 * fivek_wb_tint + 0.32 * env_tint
+        env_conf = max(env_conf, 0.72)
     if has_face_pixels:
         skin_temp, skin_tint, _face_a, _face_b = _estimate_skin_anchor_wb(lab_small, face_mask)
         # Fuse illuminant and skin anchor; if opposite signs (colored backdrop bias), trust skin anchor.

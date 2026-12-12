@@ -624,6 +624,17 @@ def refine_chin_and_neck(
 
     final_l = np.clip(cur_l + l_high * (np.float32(1.0) - high_atten), 0.0, 100.0)
     converted = lab_to_rgb(np.stack((final_l, cur_a, cur_b), axis=-1))
+    # Fuse Megvii NAFNet (`pc_nafnet_face_sculpt_v1.onnx`) pore-preserving neck/submental crease attenuation
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(sub_img, sub_neck)
+    if nn_sculpt is not None:
+        _, nn_fold_res = nn_sculpt
+        nn_lift = np.maximum(0.0, nn_fold_res) * 255.0
+        eff_corridor = np.clip(np.maximum(sub_chin * s_chin, sub_neck * s_neck * 0.65), 0.0, 0.65)[..., None]
+        converted = np.rint(
+            np.clip(converted.astype(np.float32) + nn_lift * eff_corridor * 0.45, 0.0, 255.0)
+        ).astype(np.uint8)
     out = image.copy()
     sub_out = out[y0:y1, x0:x1]
     sub_out[changed_mask] = converted[changed_mask]

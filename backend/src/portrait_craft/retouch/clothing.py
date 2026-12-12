@@ -327,6 +327,19 @@ def apply_clothing_dewrinkle(
     lab_out[:, :, 0] = np.clip(light + crease_delta * eff_alpha, 0.0, 100.0)
     converted = lab_to_rgb(lab_out)
 
+    # Fuse Megvii NAFNet (`pc_nafnet_dewrinkle_v1.onnx`) neural fabric crease-flattening residual
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_wrinkle = get_builtin_micro_suite().predict_nafnet_clothing_dewrinkle(crop, w_crop, feature_guard)
+    if nn_wrinkle is not None:
+        # Preserve fine weave micro-texture while applying NAFNet's dipole fold attenuation
+        fine_rgb = crop.astype(np.float32) - cv2.GaussianBlur(crop.astype(np.float32), (0, 0), sigma_fine)
+        nn_target = np.clip(crop.astype(np.float32) + nn_wrinkle * 255.0 + fine_rgb * 0.25, 0.0, 255.0)
+        nn_blend = np.clip(eff_alpha * 0.68, 0.0, 0.68)[..., None]
+        converted = np.rint(
+            np.clip(converted.astype(np.float32) * (1.0 - nn_blend) + nn_target * nn_blend, 0.0, 255.0)
+        ).astype(np.uint8)
+
     output = image.copy()
     inner_mask = (w_crop > 0.02) & (feature_guard < 0.30)
     inner_view = output[iy0:iy1, ix0:ix1]

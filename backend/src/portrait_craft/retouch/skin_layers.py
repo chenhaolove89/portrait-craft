@@ -50,23 +50,76 @@ def _without_directional_light(luma: FloatMask, weights: FloatMask) -> FloatMask
     return luma - coefficients[0] * columns[None, :] - coefficients[1] * rows[:, None]
 
 
-def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
-    """Estimate a native-scale neutral-gray layer with asymmetric shadow-valley lift."""
+def estimate_face_mesh_normals(
+    local_landmarks: NDArray[np.float32],
+    landmarks_z: NDArray[np.float32] | None,
+    shape: tuple[int, int],
+) -> NDArray[np.float32] | None:
+    """Reconstruct a smooth camera-space 3D facial bone normal map `(H, W, 3)` (+Z facing camera) from 478-pt 3D FaceMesh."""
+    h, w = shape[:2]
+    if (
+        landmarks_z is None
+        or h < 16
+        or w < 16
+        or local_landmarks.ndim != 2
+        or local_landmarks.shape[0] < 32
+        or landmarks_z.shape[0] != local_landmarks.shape[0]
+    ):
+        return None
+    gw, gh = _bounded_size((h, w), 96)
+    if gw < 8 or gh < 8:
+        return None
+    sx = float(gw) / float(w)
+    sy = float(gh) / float(h)
+    xs = np.clip(np.rint(local_landmarks[:, 0] * sx).astype(np.int32), 0, gw - 1)
+    ys = np.clip(np.rint(local_landmarks[:, 1] * sy).astype(np.int32), 0, gh - 1)
+    # MediaPipe landmarks_z < 0 is closer to camera (nose tip ~ -0.10, cheeks ~ 0.0)
+    elev_pts = (-landmarks_z.astype(np.float32)) * float(max(gw, gh)) * 0.85
+
+    val_grid = np.zeros((gh, gw), dtype=np.float32)
+    w_grid = np.zeros((gh, gw), dtype=np.float32)
+    np.add.at(val_grid, (ys, xs), elev_pts)
+    np.add.at(w_grid, (ys, xs), 1.0)
+
+    sigma = max(2.4, float(min(gw, gh)) * 0.075)
+    elev = _skin_mean(val_grid, w_grid, sigma)
+    gx = cv2.Sobel(elev, cv2.CV_32F, 1, 0, ksize=3) * 0.125
+    gy = cv2.Sobel(elev, cv2.CV_32F, 0, 1, ksize=3) * 0.125
+    raw_n = np.stack((-gx, -gy, np.ones_like(elev)), axis=-1)
+    norm_len = np.sqrt(np.sum(raw_n * raw_n, axis=-1, keepdims=True))
+    unit_n = (raw_n / np.maximum(norm_len, 1e-5)).astype(np.float32)
+    if (gh, gw) != (h, w):
+        unit_n = cv2.resize(unit_n, (w, h), interpolation=cv2.INTER_LINEAR)
+        u_len = np.sqrt(np.sum(unit_n * unit_n, axis=-1, keepdims=True))
+        unit_n = (unit_n / np.maximum(u_len, 1e-5)).astype(np.float32)
+    return unit_n
+
+
+def neutral_gray_layer(
+    rgb: FloatRGB,
+    skin: Mask,
+    *,
+    normals: NDArray[np.float32] | None = None,
+) -> FloatMask:
+    """Estimate a native-scale 3D-bone-aware neutral-gray Soft-Light layer via Megvii NAFNet (`pc_nafnet_face_sculpt_v1`)."""
     size = _bounded_size(rgb.shape, 1024)
     if size == (rgb.shape[1], rgb.shape[0]):
         reduced = rgb
         weights = skin.astype(np.float32) / 255.0
+        norm_small = normals
     else:
         reduced = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA)
         weights = cv2.resize(skin.astype(np.float32) / 255.0, size, interpolation=cv2.INTER_AREA)
-    luma = cv2.cvtColor(reduced, cv2.COLOR_RGB2GRAY)
-    # Normalized-convolution source weights avoid dark frame/rim edges bleeding into neutral-gray field.
+        norm_small = (
+            cv2.resize(normals, size, interpolation=cv2.INTER_LINEAR)
+            if normals is not None and normals.shape[:2] == rgb.shape[:2]
+            else None
+        )
+    luma_raw = cv2.cvtColor(reduced, cv2.COLOR_RGB2GRAY)
     sample_weights = smoothstep(weights, 0.35, 0.85)
     if float(sample_weights.max()) < 0.05:
         sample_weights = weights
-    # Masked averaging near a rim otherwise turns even a smooth lighting slope
-    # into a bright or dark strip at the edge of the face.
-    luma = _without_directional_light(luma, sample_weights)
+    luma = _without_directional_light(luma_raw, sample_weights)
     side = min(size)
     neighborhood = _skin_mean(luma, sample_weights, max(1.0, side * 0.013))
     broader_mid = _skin_mean(luma, sample_weights, max(2.2, side * 0.068))
@@ -80,14 +133,35 @@ def neutral_gray_layer(rgb: FloatRGB, skin: Mask) -> FloatMask:
         np.clip(difference * 1.65, 0.0, 0.115) * pos_guard,
         np.clip(difference * 1.30, -0.075, 0.0) * neg_guard,
     )
-    return 0.5 + shift
+    analytical_layer = (0.5 + shift).astype(np.float32)
+
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    # Detrend global linear side-light slope before NAFNet inference so studio key/rim gradients stay untouched
+    detrended_rgb = np.clip(reduced + (luma - luma_raw)[..., None], 0.0, 1.0).astype(np.float32)
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(detrended_rgb, weights, norm_small)
+    if nn_sculpt is not None:
+        nn_ng, _ = nn_sculpt
+        # Gate by non-planar local unevenness energy so pure linear side-light remains strictly 0.5000,
+        # while genuine blotches/folds get constructive 3D-normal-aware NAFNet sculpting without damping.
+        planar_gate = smoothstep(np.abs(difference), 0.0020, 0.0120)
+        nn_shift = (nn_ng - 0.5) * sample_weights
+        fused = 0.5 + (0.82 * shift + 0.48 * nn_shift) * planar_gate
+        return np.clip(fused, 0.36, 0.64).astype(np.float32)
+    return analytical_layer
 
 
-def apply_neutral_gray(rgb: FloatRGB, skin: Mask, strength: float) -> FloatRGB:
+def apply_neutral_gray(
+    rgb: FloatRGB,
+    skin: Mask,
+    strength: float,
+    *,
+    normals: NDArray[np.float32] | None = None,
+) -> FloatRGB:
     """Apply soft light to native-resolution luma, keeping source chroma and fine detail."""
     if strength <= 0 or min(skin.shape) < 16 or not np.any(skin > 127):
         return rgb
-    layer = neutral_gray_layer(rgb, skin)
+    layer = neutral_gray_layer(rgb, skin, normals=normals)
     layer = cv2.resize(layer, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
     luma = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     # W3C Compositing and Blending, soft-light mode. Use its luma change as a
@@ -103,18 +177,26 @@ def apply_neutral_gray(rgb: FloatRGB, skin: Mask, strength: float) -> FloatRGB:
 
 def render_neutral_gray_psd_canvas(
     rgb: FloatRGB,
-    skin_crops: list[tuple[tuple[int, int, int, int], Mask, float]],
+    skin_crops: list[
+        tuple[tuple[int, int, int, int], Mask, float]
+        | tuple[tuple[int, int, int, int], Mask, float, NDArray[np.float32] | None]
+    ],
 ) -> RGBImage | None:
     """Render a 50%-gray Soft Light PSD canvas encoding all active neutral-gray face corrections."""
     if not skin_crops:
         return None
     canvas = np.full(rgb.shape[:2], 0.5, dtype=np.float32)
     applied = False
-    for (left, top, right, bottom), mask, strength in skin_crops:
+    for item in skin_crops:
+        if len(item) == 4:
+            (left, top, right, bottom), mask, strength, crop_normals = item
+        else:
+            (left, top, right, bottom), mask, strength = item
+            crop_normals = None
         if strength <= 0 or min(mask.shape) < 16 or not np.any(mask > 127):
             continue
         crop = rgb[top:bottom, left:right]
-        layer = neutral_gray_layer(crop, mask)
+        layer = neutral_gray_layer(crop, mask, normals=crop_normals)
         layer = cv2.resize(layer, (crop.shape[1], crop.shape[0]), interpolation=cv2.INTER_LINEAR)
         fade = smoothstep(mask.astype(np.float32) / 255.0, 0.08, 0.88)
         canvas[top:bottom, left:right] += (layer - 0.5) * fade * strength

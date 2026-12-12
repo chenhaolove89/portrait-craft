@@ -812,3 +812,98 @@ def test_tier1_neural_flyaways_backdrop_ppocr_siglip2_iqa_and_commercial_vitpose
     assert refined_pts.shape == (33, 3)
     # Shoulder joint 11 moved from 0 toward center of bounding box (~120) via ViTPose heatmap peak!
     assert float(refined_pts[11, 0]) > 60.0
+
+
+def test_tier2_fivek_3dlut_autopilot_and_nafnet_face_sculpt_and_dewrinkle() -> None:
+    """Verify Tier-2 official MIT-Adobe FiveK Expert-C 3D LUT + Megvii NAFNet Face-Sculpt & Clothing-Dewrinkle ONNX execution."""
+    from portrait_craft.retouch.autopilot import compute_autopilot
+    from portrait_craft.retouch.clothing import apply_clothing_dewrinkle
+    from portrait_craft.retouch.color_match import NeuralLut3DColorMatchTransform
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+    from portrait_craft.retouch.skin_layers import (
+        apply_neutral_gray,
+        estimate_face_mesh_normals,
+        render_neutral_gray_psd_canvas,
+    )
+
+    micro = get_builtin_micro_suite()
+    assert micro.has_model("pc_fivek_adaptive_3dlut_v1.onnx")
+    assert micro.has_model("pc_nafnet_face_sculpt_v1.onnx")
+    assert micro.has_model("pc_nafnet_dewrinkle_v1.onnx")
+
+    # 1. Official MIT-Adobe FiveK Expert-C 33^3 Adaptive 3D LUT + Auto-Pilot + Color Match
+    warm_cast_img = np.full((256, 256, 3), [0.72, 0.56, 0.34], dtype=np.float32)
+    fk_res = micro.predict_fivek_adaptive_3dlut(warm_cast_img)
+    assert fk_res is not None
+    fk_weights, fk_lut33 = fk_res
+    assert fk_weights.shape == (3,)
+    assert fk_lut33.shape == (33, 33, 33, 3)
+    assert float(fk_lut33.min()) >= 0.0 and float(fk_lut33.max()) <= 1.0
+
+    ap = compute_autopilot(warm_cast_img, [])
+    assert "pc_fivek_adaptive_3dlut_v1" in ap.ai_models_used
+
+    ref_pil = Image.fromarray(np.full((128, 128, 3), (205, 175, 148), dtype=np.uint8))
+    cm_lut = NeuralLut3DColorMatchTransform(ref_pil).build_cube_lut()
+    assert cm_lut.size == 17 and cm_lut.table.shape == (17, 17, 17, 3)
+
+    # 2. Megvii NAFNet Face-Sculpt (`pc_nafnet_face_sculpt_v1.onnx`): 3D-bone-aware Neutral-Gray & Fold Residual
+    face_rgb = np.full((192, 192, 3), [0.72, 0.58, 0.50], dtype=np.float32)
+    # Inject a dark fatigue crease valley across cheek center while leaving outer border outside mask
+    face_rgb[92:100, 60:132] -= 0.12
+    skin_u8 = np.zeros((192, 192), dtype=np.uint8)
+    cv2.circle(skin_u8, (96, 96), 72, 255, -1)
+
+    sculpt_out = micro.predict_nafnet_face_sculpt(face_rgb, skin_u8.astype(np.float32) / 255.0)
+    assert sculpt_out is not None
+    ng_map, fold_res = sculpt_out
+    assert ng_map.shape == (192, 192)
+    assert fold_res.shape == (192, 192, 3)
+    # Exterior outside skin mask is strictly 0.5000 neutral gray and 0.0000 fold residual!
+    np.testing.assert_allclose(ng_map[:12, :12], 0.5, atol=1e-5)
+    np.testing.assert_allclose(fold_res[:12, :12], 0.0, atol=1e-6)
+
+    ng_applied = apply_neutral_gray(face_rgb, skin_u8, 0.85)
+    assert ng_applied.shape == face_rgb.shape
+
+    # Reconstruct 3D FaceMesh normal map (+Z facing camera, nose ridge convex) and pass into Neutral-Gray + PSD canvas
+    yy_pts, xx_pts = np.meshgrid(np.linspace(24, 168, 22), np.linspace(24, 168, 22))
+    mesh_xy = np.column_stack((xx_pts.ravel(), yy_pts.ravel())).astype(np.float32)[:478]
+    dist_c = np.hypot(mesh_xy[:, 0] - 96.0, mesh_xy[:, 1] - 96.0) / 96.0
+    mesh_z = (-0.12 * np.exp(-1.8 * dist_c * dist_c)).astype(np.float32)
+    mesh_normals = estimate_face_mesh_normals(mesh_xy, mesh_z, (192, 192))
+    assert mesh_normals is not None and mesh_normals.shape == (192, 192, 3)
+    assert float(mesh_normals[:, :, 2].min()) > 0.2
+    np.testing.assert_allclose(np.linalg.norm(mesh_normals, axis=-1), 1.0, atol=1e-3)
+
+    ng_applied_3d = apply_neutral_gray(face_rgb, skin_u8, 0.85, normals=mesh_normals)
+    assert ng_applied_3d.shape == face_rgb.shape
+    psd_canvas = render_neutral_gray_psd_canvas(
+        face_rgb, [((0, 0, 192, 192), skin_u8, 0.85, mesh_normals)]
+    )
+    assert psd_canvas is not None and psd_canvas.shape == (192, 192, 3)
+
+    # 3. Megvii NAFNet Clothing-Dewrinkle (`pc_nafnet_dewrinkle_v1.onnx`)
+    shirt_f = np.full((192, 192, 3), (185.0, 192.0, 202.0), dtype=np.float32)
+    # Inject a realistic physical smooth light-crest / dark-trough fabric buckle dipole across y ~ 96
+    yy_s, xx_s = np.mgrid[0:192, 0:192].astype(np.float32)
+    u_s = xx_s - 96.0
+    v_s = yy_s - 96.0
+    dipole_fold = (v_s / 6.5) * np.exp(-0.5 * ((u_s / 52.0) ** 2 + (v_s / 6.5) ** 2)) * 26.0
+    shirt_u8 = np.rint(np.clip(shirt_f + dipole_fold[..., None], 0.0, 255.0)).astype(np.uint8)
+    # Also stamp a sharp high-contrast ink print stripe near y=46..50 that must remain protected
+    shirt_u8[46:50, 60:132] = (32, 36, 44)
+    cloth_m = np.zeros((192, 192), dtype=np.float32)
+    cloth_m[24:168, 24:168] = 1.0
+
+    wr_res = micro.predict_nafnet_clothing_dewrinkle(shirt_u8, cloth_m, np.zeros_like(cloth_m))
+    assert wr_res is not None and wr_res.shape == (192, 192, 3)
+    np.testing.assert_allclose(wr_res[:12, :12], 0.0, atol=1e-6)
+
+    dewrinkled = apply_clothing_dewrinkle(shirt_u8, cloth_m, 0.85)
+    # Peak-to-trough smooth fold contrast across v=-6 (y=90) vs v=+6 (y=102) is visibly flattened,
+    # while sharp ink print at y=48 stays crisp!
+    before_contrast = abs(float(shirt_u8[102, 96].mean()) - float(shirt_u8[90, 96].mean()))
+    after_contrast = abs(float(dewrinkled[102, 96].mean()) - float(dewrinkled[90, 96].mean()))
+    assert after_contrast < before_contrast - 5.0
+    np.testing.assert_allclose(dewrinkled[48, 96], shirt_u8[48, 96], atol=1.0)

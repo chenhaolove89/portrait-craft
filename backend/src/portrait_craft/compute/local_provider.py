@@ -60,6 +60,7 @@ from portrait_craft.retouch.pose import (
 )
 from portrait_craft.retouch.skin_layers import (
     apply_neutral_gray,
+    estimate_face_mesh_normals,
     match_body_skin_tones,
     render_neutral_gray_psd_canvas,
 )
@@ -405,7 +406,7 @@ class LocalComputeProvider(ComputeProvider):
 
         tone_source = source
         gray_count = 0
-        gray_crops: list[tuple[tuple[int, int, int, int], np.ndarray, float]] = []
+        gray_crops: list[tuple[tuple[int, int, int, int], np.ndarray, float, np.ndarray | None]] = []
         for face_index, (strength, face) in enumerate(zip(gray_strengths, faces, strict=True)):
             if strength <= 0:
                 continue
@@ -458,9 +459,12 @@ class LocalComputeProvider(ComputeProvider):
                 origin,
             )
             eff_strength = strength * strength_limit
+            crop_normals = estimate_face_mesh_normals(
+                local_landmarks, face.landmarks_z, crop.shape[:2]
+            )
             if capture_gray_canvas is not None and in_roi:
-                gray_crops.append(((left, top, right, bottom), working_mask, eff_strength))
-            adjusted = apply_neutral_gray(crop, working_mask, eff_strength)
+                gray_crops.append(((left, top, right, bottom), working_mask, eff_strength, crop_normals))
+            adjusted = apply_neutral_gray(crop, working_mask, eff_strength, normals=crop_normals)
             if adjusted is not crop:
                 if roi_bounds is not None and face_index in tone_ref_faces:
                     if tone_source is source:

@@ -82,6 +82,15 @@ The lightweight ONNX micro-models below are trained from scratch by Portrait Cra
 - `pc_portrait_iqa_v1.onnx` (156,741 bytes, SHA-256 `f95c7083f51866ea3580659bd1ee4094d1fb092282297a78eced1d3ac13a831f`) — Multi-head portrait aesthetics, sharpness, exposure & scene-lighting classifier
 - `pc_face_restore_unet_v1.onnx` (749,941 bytes, SHA-256 `98a5585cbc0bf53838e096813a71e3d206befe3b73b74145d1a3c98e8165a406`) — Fidelity-conditioned 512px aligned face clarity residual UNet
 
+## Tier-2 Bundled Real-Photographer & Real-RAW-Portrait Neural Micro-Models (Apache-2.0 / MIT)
+
+Built and exported reproducibly by `scripts/train_tier2_nafnet_real_portraits.py`:
+
+- `pc_fivek_adaptive_3dlut_v1.onnx` (2,380,385 bytes, SHA-256 `bbd5c7dc6e909d5936475747108d1eae782d2458737c6a627498b332e464929e`) — Exported from official `HuiZeng/Image-Adaptive-3DLUT` (`pretrained_models/sRGB/classifier.pth` + `LUTs.pth`, pre-trained on 5,000 real MIT-Adobe FiveK Expert-C photographer retouched images). Upstream license: Apache License 2.0 (Copyright Hui Zeng et al., TPAMI 2020).
+- `pc_nafnet_face_sculpt_v1.onnx` (688,337 bytes, SHA-256 `4389a1b6cc09162e4696fbec235a355eeea317ceb48d47e4339fc69d14126d10`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License, Copyright 2022 Megvii Research) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`, MIT License) with 3D surface normals (`(RGB, Normal_XYZ, Skin_Mask) -> (neutral_gray_layer, fold_residual)`).
+- `pc_nafnet_dewrinkle_v1.onnx` (567,733 bytes, SHA-256 `11e3dbe71353abaee72e9fbbd8d64bf5816000fc119910d20d49aa856a3bce28`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License) trained on real 16-bit MIT-Adobe FiveK DSLR RAW garment crops (`(RGB, Cloth_Mask, Print_Guard) -> wrinkle_residual`).
+- `siglip2_iqa_head.npz` — Linear Ridge aesthetic/culling projection calibrated on real Google `SigLIP 2` (`Apache-2.0`) portrait embeddings.
+
 ---
 
 # Optional Downloadable Commercial-Safe AI Models (`models_manifest.json` v2)
@@ -105,6 +114,9 @@ All optional weights registered in `backend/src/portrait_craft/ai_runtime/models
 | `scene_parsing` | UperNet + ConvNeXt-Tiny ADE20K | `openmmlab/upernet-convnext-tiny` | MIT (model) / BSD-3-Clause (ADE20K) | OpenMMLab / Meta ConvNeXt; ADE20K dataset (MIT CSAIL, BSD-3-Clause) |
 | `interactive_seg` | Segment Anything 2.1 (`Hiera-Tiny`) | `facebook/sam2.1-hiera-tiny` | Apache-2.0 | Copyright Meta Platforms, Inc. (SAM 2.1) |
 | `culling_iq` | SigLIP 2 (`Base`, `Large`, `SO400M`) | `google/siglip2-base-patch16-224`, `google/siglip2-large-patch16-384`, `google/siglip2-so400m-patch14-384` | Apache-2.0 | Copyright Google LLC (SigLIP 2) |
+| `body_pose` | ViTPose (`Base` COCO 17-pt) | `usyd-community/vitpose-base-simple` | Apache-2.0 | Yufei Xu et al., University of Sydney (ViTPose) |
+| `face_embed` | DINOv2 (`ViT-S/14` visual identity) | `facebook/dinov2-small` | Apache-2.0 | Copyright Meta Platforms, Inc. (DINOv2) |
+| `ocr` (on-demand) | PaddleOCR `PP-OCRv4` (`det` + `rec`) | `PaddlePaddle/PaddleOCR`, `SWHL/RapidOCR` | Apache-2.0 | Copyright PaddlePaddle Authors (PP-OCRv4) |
 | `generative_edit` | Qwen-Image-Edit-2511 (20B GGUF) | `Qwen/Qwen-Image-Edit-2511` | Apache-2.0 | Alibaba Qwen Team (Qwen-Image-Edit-2511) |
 | `vlm_agent` | Gemma 4 (`E4B`, `26B-A4B`, `31B` GGUF) | `google/gemma-4-E4B-it`, `google/gemma-4-26B-A4B-it`, `google/gemma-4-31B-it` | Apache-2.0 | Copyright Google DeepMind (Gemma 4) |
 | `vlm_agent` | Qwen3-VL (`8B` + `mmproj` GGUF) | `Qwen/Qwen3-VL-8B-Instruct` | Apache-2.0 | Alibaba Qwen Team (Qwen3-VL) |
@@ -121,4 +133,6 @@ The following models were explicitly audited and excluded from `models_manifest.
 - `Real-ESRGAN` (`BSD-3-Clause` code with `DF2K`/`OST` research-only or non-commercial training dependencies)
 - `Depth Anything V2 Base/Large` and `DA3-LARGE-1.1`/`GIANT-1.1` (`CC-BY-NC-4.0`)
 - `Qwen-Image-2.1` (`Qwen Research License Agreement`, non-commercial only)
+- `mahmoudnafifi/Deep_White_Balance` (`CC-BY-NC-SA-4.0`, non-commercial only)
+- `pixend82/portrait-retouching-compositing-samples` (evaluation-only license prohibiting AI training and commercial use)
 

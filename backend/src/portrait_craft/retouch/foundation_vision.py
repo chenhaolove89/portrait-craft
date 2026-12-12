@@ -428,8 +428,10 @@ def _pad_multiple(arr: NDArray[np.float32], mult: int = 8) -> tuple[NDArray[np.f
 class BuiltinMicroModelSuite:
     """Thread-safe lazy ONNX Runtime executor for Portrait Craft's 5 built-in micro-models."""
 
-    # Only DirectML has a 5D tensor reshape driver bug on `(B, 17, 17, 17, 3)`; CUDA & CoreML run on GPU!
-    _DML_EXCLUDED_MODELS: frozenset[str] = frozenset({"pc_neural_color_lut_v1.onnx"})
+    # Only DirectML has a 5D tensor reshape driver bug on `(B, N, N, N, 3)`; CUDA & CoreML run on GPU!
+    _DML_EXCLUDED_MODELS: frozenset[str] = frozenset(
+        {"pc_neural_color_lut_v1.onnx", "pc_fivek_adaptive_3dlut_v1.onnx"}
+    )
 
     def __init__(self, *, models_dir: Path | None = None, prefer_cpu: bool = False) -> None:
         self._models_dir = models_dir
@@ -712,6 +714,144 @@ class BuiltinMicroModelSuite:
             return None
         pred = out_raw[0, :, :ih_orig, :iw_orig].transpose(1, 2, 0)
         return np.rint(np.clip(pred, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    def predict_fivek_adaptive_3dlut(
+        self,
+        image: RGBImage | NDArray[np.float32],
+    ) -> tuple[NDArray[np.float32], NDArray[np.float32]] | None:
+        """Run Apache-2.0 MIT-Adobe FiveK Expert-C `pc_fivek_adaptive_3dlut_v1.onnx` -> `(weights [3], lut_33 [33,33,33,3])`."""
+        if image.size == 0 or image.ndim != 3 or image.shape[2] != 3:
+            return None
+        sess = self._get_session("pc_fivek_adaptive_3dlut_v1.onnx")
+        if sess is None:
+            return None
+        arr_01 = (
+            np.clip(image, 0.0, 1.0).astype(np.float32)
+            if image.dtype == np.float32
+            else (image.astype(np.float32) / 255.0)
+        )
+        resized = cv2.resize(arr_01, (256, 256), interpolation=cv2.INTER_AREA)
+        tensor = np.ascontiguousarray(resized.transpose(2, 0, 1)[None, ...], dtype=np.float32)
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_fivek_adaptive_3dlut_v1.onnx", sess, {in_name: tensor})
+        except Exception:
+            return None
+        weights = np.asarray(outs[0], dtype=np.float32).reshape(3)
+        lut_33 = np.asarray(outs[1], dtype=np.float32).reshape(33, 33, 33, 3)
+        return weights, np.ascontiguousarray(np.clip(lut_33, 0.0, 1.0), dtype=np.float32)
+
+    def predict_nafnet_face_sculpt(
+        self,
+        rgb: RGBImage | NDArray[np.float32],
+        skin_mask_01: FloatMap,
+        normals_xyz: NDArray[np.float32] | None = None,
+        *,
+        max_infer_edge: int = 384,
+    ) -> tuple[FloatMap, NDArray[np.float32]] | None:
+        """Run MIT Megvii NAFNet `pc_nafnet_face_sculpt_v1.onnx` -> `(neutral_gray [H,W], fold_residual [H,W,3])`."""
+        if rgb.size == 0 or rgb.ndim != 3:
+            return None
+        sess = self._get_session("pc_nafnet_face_sculpt_v1.onnx")
+        if sess is None:
+            return None
+
+        h, w = rgb.shape[:2]
+        rgb_01 = (
+            np.clip(rgb, 0.0, 1.0).astype(np.float32)
+            if rgb.dtype == np.float32
+            else (rgb.astype(np.float32) / 255.0)
+        )
+        msk_01 = np.clip(skin_mask_01.astype(np.float32), 0.0, 1.0)
+
+        scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
+        if scale < 1.0:
+            iw, ih = max(16, round(w * scale)), max(16, round(h * scale))
+            rgb_s = cv2.resize(rgb_01, (iw, ih), interpolation=cv2.INTER_AREA)
+            msk_s = cv2.resize(msk_01, (iw, ih), interpolation=cv2.INTER_AREA)
+            norm_s = (
+                cv2.resize(normals_xyz, (iw, ih), interpolation=cv2.INTER_LINEAR)
+                if normals_xyz is not None and normals_xyz.shape[:2] == (h, w)
+                else None
+            )
+        else:
+            ih, iw = h, w
+            rgb_s = rgb_01
+            msk_s = msk_01
+            norm_s = normals_xyz if (normals_xyz is not None and normals_xyz.shape[:2] == (h, w)) else None
+
+        if norm_s is None:
+            # Smooth anatomical convexity proxy normal field when 3D Metric3D normals were not precomputed
+            yy, xx = np.mgrid[0:ih, 0:iw].astype(np.float32)
+            nx = ((xx / max(1.0, float(iw - 1))) * 2.0 - 1.0) * 0.55 * msk_s
+            ny = ((yy / max(1.0, float(ih - 1))) * 2.0 - 1.0) * 0.45 * msk_s
+            nz = np.sqrt(np.maximum(0.05, 1.0 - nx * nx - ny * ny))
+            norm_s = np.stack([nx, ny, nz], axis=-1).astype(np.float32)
+
+        in_7 = np.concatenate(
+            [rgb_s - 0.5, norm_s.astype(np.float32), msk_s[..., None]],
+            axis=2,
+        ).transpose(2, 0, 1)[None, ...]
+        padded, ih_o, iw_o = _pad_multiple(np.ascontiguousarray(in_7, dtype=np.float32), 8)
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_nafnet_face_sculpt_v1.onnx", sess, {in_name: padded})
+        except Exception:
+            return None
+
+        ng = np.asarray(outs[0], dtype=np.float32)[0, 0, :ih_o, :iw_o]
+        fold = np.asarray(outs[1], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
+        if (ih_o, iw_o) != (h, w):
+            ng = cv2.resize(ng, (w, h), interpolation=cv2.INTER_LINEAR)
+            fold = cv2.resize(fold, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(ng, 0.34, 0.66).astype(np.float32), fold.astype(np.float32)
+
+    def predict_nafnet_clothing_dewrinkle(
+        self,
+        crop_rgb: RGBImage,
+        cloth_mask_01: FloatMap,
+        print_guard_01: FloatMap,
+        *,
+        max_infer_edge: int = 512,
+    ) -> NDArray[np.float32] | None:
+        """Run MIT Megvii NAFNet `pc_nafnet_dewrinkle_v1.onnx` -> `wrinkle_residual [H, W, 3]` in `[-0.20, 0.20]`."""
+        if crop_rgb.size == 0 or crop_rgb.ndim != 3:
+            return None
+        sess = self._get_session("pc_nafnet_dewrinkle_v1.onnx")
+        if sess is None:
+            return None
+
+        h, w = crop_rgb.shape[:2]
+        rgb_01 = crop_rgb.astype(np.float32) / 255.0
+        scale = min(1.0, float(max_infer_edge) / float(max(h, w)))
+        if scale < 1.0:
+            iw, ih = max(16, round(w * scale)), max(16, round(h * scale))
+            rgb_s = cv2.resize(rgb_01, (iw, ih), interpolation=cv2.INTER_AREA)
+            cm_s = cv2.resize(cloth_mask_01.astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
+            pg_s = cv2.resize(print_guard_01.astype(np.float32), (iw, ih), interpolation=cv2.INTER_AREA)
+        else:
+            rgb_s = rgb_01
+            cm_s = cloth_mask_01.astype(np.float32)
+            pg_s = print_guard_01.astype(np.float32)
+
+        in_5 = np.concatenate(
+            [
+                rgb_s - 0.5,
+                np.clip(cm_s, 0.0, 1.0)[..., None],
+                np.clip(pg_s, 0.0, 1.0)[..., None],
+            ],
+            axis=2,
+        ).transpose(2, 0, 1)[None, ...]
+        padded, ih_o, iw_o = _pad_multiple(np.ascontiguousarray(in_5, dtype=np.float32), 8)
+        try:
+            in_name = sess.get_inputs()[0].name
+            outs = self._run_session("pc_nafnet_dewrinkle_v1.onnx", sess, {in_name: padded})
+        except Exception:
+            return None
+        res = np.asarray(outs[0], dtype=np.float32)[0, :, :ih_o, :iw_o].transpose(1, 2, 0)
+        if (ih_o, iw_o) != (h, w):
+            res = cv2.resize(res, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(res, -0.20, 0.20).astype(np.float32)
 
     def unload_all(self) -> int:
         with self._meta_lock:

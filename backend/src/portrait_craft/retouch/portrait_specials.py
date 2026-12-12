@@ -556,6 +556,15 @@ def reduce_eye_bags(
         return working
 
     converted = lab_to_rgb(np.stack((out_l, out_a, out_b), axis=-1))
+    # Fuse Megvii NAFNet (`pc_nafnet_face_sculpt_v1.onnx`) pore-preserving crease attenuation residual
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(image, skin_weight)
+    if nn_sculpt is not None:
+        _, nn_fold_res = nn_sculpt
+        nn_lift = np.maximum(0.0, nn_fold_res) * 255.0
+        nn_w = np.clip(total_alpha * (1.0 - 0.92 * aegyo_zone), 0.0, 0.65)[..., None]
+        converted = np.rint(np.clip(converted.astype(np.float32) + nn_lift * nn_w * 0.45, 0.0, 255.0)).astype(np.uint8)
     out = working.copy()
     changed = (total_alpha > 0.002) & (skin_mask > 0)
     out[changed] = converted[changed]
@@ -827,6 +836,15 @@ def soften_nasolabial_folds(
     new_b = yellow + np.clip(surround_b - yellow, -7.0, 7.0) * chroma_alpha
 
     converted = lab_to_rgb(np.stack((new_l, new_a, new_b), axis=-1))
+    # Fuse Megvii NAFNet (`pc_nafnet_face_sculpt_v1.onnx`) pore-preserving nasolabial crease attenuation residual
+    from portrait_craft.retouch.foundation_vision import get_builtin_micro_suite
+
+    nn_sculpt = get_builtin_micro_suite().predict_nafnet_face_sculpt(image, skin_weight)
+    if nn_sculpt is not None:
+        _, nn_fold_res = nn_sculpt
+        nn_lift = np.maximum(0.0, nn_fold_res) * 255.0
+        nn_w = np.clip(region * 0.55, 0.0, 0.55)[..., None]
+        converted = np.rint(np.clip(converted.astype(np.float32) + nn_lift * nn_w * 0.42, 0.0, 255.0)).astype(np.uint8)
     out = working.copy()
     changed = stage2_active | ((limited_l < light) & (skin_mask > 0))
     out[changed] = converted[changed]
