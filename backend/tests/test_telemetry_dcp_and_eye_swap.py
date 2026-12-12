@@ -63,7 +63,13 @@ def test_dual_illuminant_dcp_matrices_2ev_highlight_recovery_and_expanded_lenses
 
     assert match_sensor_dcp_entry("SONY", "ILCE-7RM5") is not None
     assert match_sensor_dcp_entry("FUJIFILM", "GFX100 II") is not None
+    assert match_sensor_dcp_entry("FUJIFILM", "GFX100S") is not None
+    assert match_sensor_dcp_entry("NIKON", "NIKON Z 6III") is not None
     assert match_sensor_dcp_entry("Hasselblad", "X2D 100C") is not None
+    # Alphanumeric word-boundary guard: travel zooms & hypothetical suffixes must NOT false-match!
+    assert match_sensor_dcp_entry("Panasonic", "DMC-TZ80") is None
+    assert match_sensor_dcp_entry("Panasonic", "DC-TZ90") is None
+    assert match_sensor_dcp_entry("SONY", "ILCE-10") is None
 
     # +2 EV partially-clipped warm wedding dress / skin highlight recovery
     overexp = np.full((48, 48, 3), [0.72, 0.56, 0.44], dtype=np.float32)
@@ -82,13 +88,21 @@ def test_dual_illuminant_dcp_matrices_2ev_highlight_recovery_and_expanded_lenses
     neutral_hi = np.full((16, 16, 3), 0.96, dtype=np.float32)
     np.testing.assert_allclose(reconstruct_clipped_highlights_linear(neutral_hi), neutral_hi, atol=1e-6)
 
-    # Expanded commercial portrait lens database
+    # Expanded commercial portrait lens database (including non-shadowed GM II & strict f2 vs f2.8 boundary)
     plena = resolve_auto_lens_profile(PhotoExifSummary(lens_model="NIKKOR Z 135mm f/1.8 S Plena", aperture_f=1.8))
     assert plena.matched is True and "Plena" in plena.profile_name
     gf80 = resolve_auto_lens_profile(PhotoExifSummary(lens_model="GF 80mm F1.7 R WR", aperture_f=1.7))
     assert gf80.matched is True and "GF 80mm" in gf80.profile_name
     viltrox = resolve_auto_lens_profile(PhotoExifSummary(lens_model="Viltrox AF 75mm F1.2 Pro", aperture_f=1.2))
     assert viltrox.matched is True
+    gm70200_ii = resolve_auto_lens_profile(
+        PhotoExifSummary(lens_model="Sony FE 70-200mm F2.8 GM OSS II", aperture_f=2.8)
+    )
+    assert gm70200_ii.matched is True and "OSS II" in gm70200_ii.profile_name
+    rf2870_f28 = resolve_auto_lens_profile(
+        PhotoExifSummary(lens_model="Canon RF 28-70mm F2.8 IS STM", focal_length_mm=50.0, aperture_f=2.8)
+    )
+    assert "F2L" not in rf2870_f28.profile_name
 
 
 async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(tmp_path: Path) -> None:
@@ -165,15 +179,60 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
     assert b1 is not None and b2 is not None
     assert service.get_status().queued_bundles == 3
 
-    flush_res = await service.flush_queue()
-    assert flush_res["uploaded"] == 3
+    # Test 16-bit Display P3 TIFF export + cropped framing + export_max_edge alignment & concurrent flush_queue!
+    import asyncio as _asyncio
+
+    from portrait_craft.core.edit_settings import Framing
+    from portrait_craft.core.precision import WorkingImage, save_working_image
+
+    cropped_preset = resolve_preset(
+        "commercial_portrait",
+        adjustments=EditSettings(
+            framing=Framing(crop_box=(0.1, 0.1, 0.9, 0.9)),
+            repairs=[RepairStroke(kind="heal", size=0.04, points=[(0.50, 0.50)])],
+        ),
+        export_format="tiff",
+        export_bit_depth=16,
+        export_color_space="display_p3",
+        export_max_edge=400,
+    )
+    from portrait_craft.core.framing import Frame
+
+    fr = Frame.create((640, 640), cropped_preset.adjustments.framing)
+    tiff_work = WorkingImage(after_arr.astype(np.float32) / 255.0).framed(fr).resized(400)
+    out_tiff_16 = tmp_path / "exported_16bit_p3.tif"
+    save_working_image(
+        tiff_work,
+        out_tiff_16,
+        export_format="tiff",
+        bit_depth=16,
+        export_color_space="display_p3",
+    )
+    b_tiff = service.enqueue_export_sample(
+        source_path=src_photo,
+        output_export_path=out_tiff_16,
+        preset=cropped_preset,
+        face_regions=[{"x": 240, "y": 220, "width": 160, "height": 180}],
+    )
+    assert b_tiff is not None
+    tiff_meta = json.loads((tel_dir / "telemetry_queue" / b_tiff / "meta.json").read_text(encoding="utf-8"))
+    assert len(tiff_meta["roi_patches"]) >= 1
+
+    # Concurrent flush_queue calls MUST serialize claims so total uploaded across all workers == 4 (zero duplicates!)
+    concurrent_results = await _asyncio.gather(
+        service.flush_queue(max_bundles=10),
+        service.flush_queue(max_bundles=10),
+        service.flush_queue(max_bundles=10),
+    )
+    assert sum(int(r["uploaded"]) for r in concurrent_results) == 4
+    assert all(int(r["failed"]) == 0 for r in concurrent_results)
     assert service.get_status().queued_bundles == 0
 
-    # Verify Oracle Server deduplicated the two identical source photos into ONE .webp file!
+    # Verify Oracle Server deduplicated the three identical source photos into ONE .webp file!
     saved_sources = list((oracle_storage / "sources").glob("*.webp"))
     assert len(saved_sources) == 1
     manifest_lines = (oracle_storage / "dataset_manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    assert len(manifest_lines) == 3
+    assert len(manifest_lines) == 4
 
     # 5. Verify closed-loop fine-tuning loader reads Oracle Flywheel pairs into ready-to-train tensors!
     ft_path = Path(__file__).resolve().parents[2] / "scripts" / "finetune_from_oracle_flywheel.py"
@@ -400,11 +459,25 @@ def test_group_photo_open_eye_swap_rescues_only_blinking_person_with_identity_lo
     # Person 2 (around x=310) was already open in target and MUST remain bit-exact!
     np.testing.assert_array_equal(res.composite_rgb[:, 250:], target_rgb[:, 250:])
 
-    # Also verify REST API `/api/culling/swap-open-eyes` writes non-destructive `_openeyes.png`
+    # Also verify REST API `/api/culling/swap-open-eyes` two-phase streaming burst selector (>2 donors)
+    # writes non-destructive `_openeyes.png` while leaving original target untouched
+    donor_blink1_rgb, donor_blink1_faces = _build_two_person_group_frame(False, False, brightness_offset=-6)
+    donor_blink2_rgb, donor_blink2_faces = _build_two_person_group_frame(False, True, brightness_offset=14)
+    analyzer = _MapFaceAnalyzer({
+        int(target_rgb[0, 0, 0]): target_faces,
+        int(donor_rgb[0, 0, 0]): donor_faces,
+        int(donor_blink1_rgb[0, 0, 0]): donor_blink1_faces,
+        int(donor_blink2_rgb[0, 0, 0]): donor_blink2_faces,
+    })
+
     p_target = tmp_path / "group_main.png"
-    p_donor = tmp_path / "group_donor.png"
+    p_donor_b1 = tmp_path / "group_donor_blink1.png"
+    p_donor_win = tmp_path / "group_donor_open.png"
+    p_donor_b2 = tmp_path / "group_donor_blink2.png"
     Image.fromarray(target_rgb).save(p_target)
-    Image.fromarray(donor_rgb).save(p_donor)
+    Image.fromarray(donor_blink1_rgb).save(p_donor_b1)
+    Image.fromarray(donor_rgb).save(p_donor_win)
+    Image.fromarray(donor_blink2_rgb).save(p_donor_b2)
     orig_bytes = p_target.read_bytes()
 
     container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
@@ -415,13 +488,14 @@ def test_group_photo_open_eye_swap_rescues_only_blinking_person_with_identity_lo
             "/api/culling/swap-open-eyes",
             json={
                 "target_path": str(p_target),
-                "donor_paths": [str(p_donor)],
+                "donor_paths": [str(p_donor_b1), str(p_donor_win), str(p_donor_b2)],
                 "output_dir": str(tmp_path),
             },
         )
         assert resp.status_code == 200
         body = resp.json()
         assert body["rescued_count"] == 1
+        assert body["rescued_faces"][0]["donor_filename"] == "group_donor_open.png"
         assert body["output_path"] is not None
         out_file = Path(body["output_path"])
         assert out_file.is_file() and out_file != p_target

@@ -234,7 +234,7 @@ export class ApiHttpError extends Error {
 }
 
 async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
-  const response = await fetch(`${getApiBaseUrl()}${path}`, {
+  let response = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -242,6 +242,23 @@ async function requestResponse(path: string, init?: RequestInit): Promise<Respon
       ...(init?.headers || {}),
     },
   });
+  // Cold-start self-healing: if an early request raced before native session token sync completed,
+  // refresh native backend binding once and retry transparently.
+  if (response.status === 403 && isTauri()) {
+    const prevToken = nativeSessionToken;
+    const prevBase = nativeApiBase;
+    await getNativeBackendStatus();
+    if (nativeSessionToken !== prevToken || nativeApiBase !== prevBase) {
+      response = await fetch(`${getApiBaseUrl()}${path}`, {
+        ...init,
+        headers: {
+          "Content-Type": "application/json",
+          ...getSessionAuthHeaders(),
+          ...(init?.headers || {}),
+        },
+      });
+    }
+  }
   if (!response.ok) {
     let detail = `HTTP ${response.status}`;
     try {

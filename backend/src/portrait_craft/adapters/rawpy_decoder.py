@@ -80,13 +80,17 @@ def linear_prophoto_to_working_srgb(
 ) -> WorkingImage:
     """Convert linear ProPhoto RGB float data to display-referred sRGB WorkingImage."""
     work_lin = (
-        reconstruct_clipped_highlights_linear(lin_prophoto)
+        reconstruct_clipped_highlights_linear(
+            lin_prophoto,
+            luminance_weights=(0.28804, 0.71188, 0.00008),
+        )
         if reconstruct_highlights
         else np.maximum(np.asarray(lin_prophoto, dtype=np.float32), 0.0)
     )
-    rolled = soft_highlight_rolloff(work_lin, threshold=shoulder_threshold)
-    linear_srgb = np.tensordot(rolled, _PROPHOTO_TO_SRGB_MAT.T, axes=1)
     if camera_profile is not None:
+        # Single-pass filmic shoulder inside `apply_camera_color_profile_linear` avoids double-compressing
+        # recovered +2 EV highlight contrast while preserving hue & neutral gray invariance.
+        linear_srgb = np.tensordot(work_lin, _PROPHOTO_TO_SRGB_MAT.T, axes=1)
         linear_srgb = apply_camera_color_profile_linear(
             linear_srgb,
             camera_profile,
@@ -94,6 +98,8 @@ def linear_prophoto_to_working_srgb(
             wb_tungsten_weight=wb_tungsten_weight,
         )
     else:
+        rolled = soft_highlight_rolloff(work_lin, threshold=shoulder_threshold)
+        linear_srgb = np.tensordot(rolled, _PROPHOTO_TO_SRGB_MAT.T, axes=1)
         linear_srgb = np.clip(linear_srgb, 0.0, 1.0).astype(np.float32)
     srgb = np.clip(_linear_to_srgb(linear_srgb), 0.0, 1.0).astype(np.float32)
     return WorkingImage(np.ascontiguousarray(srgb))

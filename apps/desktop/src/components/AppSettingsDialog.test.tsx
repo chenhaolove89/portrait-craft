@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { __setNativeSessionBindingForTests } from "../services/client";
+import { initialCollaborationUrl } from "../services/collaboration";
 import { getProjectCoverUrl, getProjectCoverUrls, listProjects } from "../services/projects";
 import { fetchPublicReview, listReviewShares } from "../services/reviewShares";
 import { AppSettingsDialog } from "./AppSettingsDialog";
@@ -99,5 +100,8 @@ describe("AppSettingsDialog — Unified Settings Center & Opt-in Oracle Telemetr
     // Public client share (sameOrigin=true) MUST NOT attach photographer's admin session token!
     expect(seenCalls[2].url).toBe("/public/shares/pub_share_tok?client_id=client_demo_1");
     expect(seenCalls[2].headers["X-Review-Admin-Token"]).toBeUndefined();
+
+    // Collaboration local URL follows dynamically negotiated loopback port instead of stale :8765
+    expect(initialCollaborationUrl()).toBe("http://127.0.0.1:52199");
   });
 });

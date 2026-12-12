@@ -15,6 +15,7 @@ Every calibration matrix is strictly row-normalized to sum to 1.0000 so achromat
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -262,14 +263,14 @@ SENSOR_DCP_CATALOG: tuple[SensorDcpEntry, ...] = (
     SensorDcpEntry("sony_ilce_1", "Sony Alpha 1 / A9 III (DCP Dual)", "sony", ("ilce-1", "ilce-9m3"),
                    ((1.042, -0.050, 0.008), (-0.015, 1.010, 0.005), (-0.006, -0.020, 1.026)),
                    ((1.028, -0.038, 0.010), (-0.011, 1.006, 0.005), (-0.009, -0.025, 1.034))),
-    SensorDcpEntry("sony_ilce_6700", "Sony A6700 / ZV-E10 II (DCP Dual)", "sony", ("ilce-6700", "zv-e10"),
+    SensorDcpEntry("sony_ilce_6700", "Sony A6700 / ZV-E10 II (DCP Dual)", "sony", ("ilce-6700", "zv-e10m2", "zv-e10"),
                    ((1.046, -0.055, 0.009), (-0.018, 1.012, 0.006), (-0.008, -0.022, 1.030)),
                    ((1.032, -0.043, 0.011), (-0.014, 1.008, 0.006), (-0.011, -0.027, 1.038))),
     # Canon EOS R & 5D Series
-    SensorDcpEntry("canon_eos_r5", "Canon EOS R5 / R5 Mark II (DCP Dual)", "canon", ("eos r5",),
+    SensorDcpEntry("canon_eos_r5", "Canon EOS R5 / R5 Mark II (DCP Dual)", "canon", ("eos r5", "eos r5m2"),
                    ((1.040, -0.046, 0.006), (-0.013, 1.007, 0.006), (0.004, -0.021, 1.017)),
                    ((1.026, -0.034, 0.008), (-0.009, 1.004, 0.005), (0.002, -0.025, 1.023))),
-    SensorDcpEntry("canon_eos_r6", "Canon EOS R6 / R6 Mark II (DCP Dual)", "canon", ("eos r6",),
+    SensorDcpEntry("canon_eos_r6", "Canon EOS R6 / R6 Mark II (DCP Dual)", "canon", ("eos r6", "eos r6m2"),
                    ((1.038, -0.044, 0.006), (-0.012, 1.006, 0.006), (0.004, -0.020, 1.016)),
                    ((1.025, -0.033, 0.008), (-0.008, 1.003, 0.005), (0.002, -0.024, 1.022))),
     SensorDcpEntry("canon_eos_r8", "Canon EOS R8 / R3 / R1 (DCP Dual)", "canon", ("eos r8", "eos r3", "eos r1"),
@@ -282,14 +283,14 @@ SENSOR_DCP_CATALOG: tuple[SensorDcpEntry, ...] = (
     SensorDcpEntry("nikon_z8_z9", "Nikon Z 8 / Z 9 (DCP Dual)", "nikon", ("nikon z 8", "nikon z 9", "z8", "z9"),
                    ((1.036, -0.043, 0.007), (-0.014, 1.008, 0.006), (-0.006, -0.019, 1.025)),
                    ((1.024, -0.033, 0.009), (-0.010, 1.005, 0.005), (-0.009, -0.023, 1.032))),
-    SensorDcpEntry("nikon_z6_z7", "Nikon Z 6III / Z 6II / Z 7II / Zf (DCP Dual)", "nikon", ("nikon z 6", "nikon z 7", "nikon z f", "z6", "z7"),
+    SensorDcpEntry("nikon_z6_z7", "Nikon Z 6III / Z 6II / Z 7II / Zf (DCP Dual)", "nikon", ("nikon z 6", "nikon z 7", "nikon z f", "z 6iii", "z 6ii", "z 7ii", "z6iii", "z6ii", "z7ii", "z6", "z7", "zf"),
                    ((1.035, -0.042, 0.007), (-0.013, 1.008, 0.005), (-0.006, -0.018, 1.024)),
                    ((1.023, -0.032, 0.009), (-0.009, 1.005, 0.004), (-0.008, -0.022, 1.030))),
     SensorDcpEntry("nikon_d850", "Nikon D850 / D780 (DCP Dual)", "nikon", ("d850", "d780"),
                    ((1.038, -0.045, 0.007), (-0.015, 1.009, 0.006), (-0.007, -0.019, 1.026)),
                    ((1.025, -0.034, 0.009), (-0.011, 1.006, 0.005), (-0.009, -0.024, 1.033))),
     # Fujifilm GFX Medium Format & X-Trans V
-    SensorDcpEntry("fujifilm_gfx100", "Fujifilm GFX 100 II / 100S / 50S II (DCP Dual)", "fujifilm", ("gfx100", "gfx 100", "gfx 50s"),
+    SensorDcpEntry("fujifilm_gfx100", "Fujifilm GFX 100 II / 100S / 50S II (DCP Dual)", "fujifilm", ("gfx100", "gfx100s", "gfx 100", "gfx 100s", "gfx 50s", "gfx50s"),
                    ((1.031, -0.037, 0.006), (-0.009, 1.005, 0.004), (-0.011, 0.003, 1.008)),
                    ((1.020, -0.028, 0.008), (-0.006, 1.003, 0.003), (-0.014, 0.001, 1.013))),
     SensorDcpEntry("fujifilm_xtrans5", "Fujifilm X-T5 / X-H2 / X100VI (DCP Dual)", "fujifilm", ("x-t5", "x-h2", "x100vi", "x-s20"),
@@ -308,13 +309,17 @@ SENSOR_DCP_CATALOG: tuple[SensorDcpEntry, ...] = (
 )
 
 
+def _sensor_token_matches(tok: str, combined: str) -> bool:
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", combined))
+
+
 def match_sensor_dcp_entry(make: str | None = None, model: str | None = None) -> SensorDcpEntry | None:
     """Match an exact camera body from SENSOR_DCP_CATALOG using EXIF Make & Model."""
     combined = f"{make or ''} {model or ''}".strip().lower()
     if not combined:
         return None
     for entry in SENSOR_DCP_CATALOG:
-        if any(tok in combined for tok in entry.tokens):
+        if any(_sensor_token_matches(tok, combined) for tok in entry.tokens):
             return entry
     return None
 
@@ -337,6 +342,7 @@ def reconstruct_clipped_highlights_linear(
     linear_rgb: NDArray[np.float32],
     *,
     clip_threshold: float = 0.92,
+    luminance_weights: tuple[float, float, float] = (0.2126, 0.7152, 0.0722),
 ) -> NDArray[np.float32]:
     """2-EV linear highlight chromaticity & structure reconstruction for partially clipped RAW channels.
 
@@ -380,8 +386,9 @@ def reconstruct_clipped_highlights_linear(
         den_full = den[..., 0]
 
     # Estimate true unclipped luminance envelope from whichever channel(s) did NOT saturate
+    wr, wg, wb = luminance_weights
     ref_luma = np.maximum(
-        0.2126 * ref_local[..., 0] + 0.7152 * ref_local[..., 1] + 0.0722 * ref_local[..., 2],
+        wr * ref_local[..., 0] + wg * ref_local[..., 1] + wb * ref_local[..., 2],
         1e-4,
     )
     chroma_ratios = np.clip(ref_local / ref_luma[..., None], 0.35, 2.4)
@@ -391,7 +398,7 @@ def reconstruct_clipped_highlights_linear(
     rows_idx, cols_idx = np.indices((h, w))
     min_ref_ratio = np.maximum(chroma_ratios[rows_idx, cols_idx, min_idx], 0.25)
     inferred_luma = np.minimum(min_c / min_ref_ratio, 4.5)
-    cur_luma = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    cur_luma = wr * arr[..., 0] + wg * arr[..., 1] + wb * arr[..., 2]
     target_luma = np.maximum(cur_luma, inferred_luma)
     reconstructed = chroma_ratios * target_luma[..., None]
 

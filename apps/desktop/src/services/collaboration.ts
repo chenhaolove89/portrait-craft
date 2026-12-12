@@ -37,13 +37,25 @@ export function normalizeCollaborationUrl(value: string): string {
 }
 
 export function initialCollaborationUrl(): string {
+  const activeLocal = getApiBaseUrl();
   try {
     const saved = localStorage.getItem(SERVER_KEY);
-    if (saved) return normalizeCollaborationUrl(saved);
+    if (saved) {
+      const normalized = normalizeCollaborationUrl(saved);
+      // If stored URL was default loopback :8765 and Tauri negotiated a dynamic loopback port, follow activeLocal!
+      if (
+        (normalized === "http://127.0.0.1:8765" || normalized === "http://localhost:8765") &&
+        activeLocal !== "http://127.0.0.1:8765" &&
+        activeLocal !== "http://localhost:8765"
+      ) {
+        return activeLocal;
+      }
+      return normalized;
+    }
   } catch {
     // The default local endpoint remains available when storage is blocked.
   }
-  return getApiBaseUrl();
+  return activeLocal;
 }
 
 export function readCollaborationSession(): StoredCollaborationSession | null {

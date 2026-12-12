@@ -11,7 +11,7 @@ Strictly identity-locked & non-destructive:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -276,6 +276,113 @@ def _warp_and_poisson_blend_component(
     return True
 
 
+def select_best_donor_labels_streaming(
+    target_label: str,
+    target_preview_rgb: RGBImage,
+    donor_previews: Iterable[tuple[str, RGBImage]],
+    face_analyzer: FaceAnalyzer,
+    *,
+    vision_suite: Any = None,
+    target_face_indices: Sequence[int] | None = None,
+    allow_already_open: bool = False,
+) -> tuple[list[str], list[str], bool]:
+    """Phase-1 bounded-RAM streaming donor selector for 60MP+ multi-frame RAW bursts.
+
+    Streams donor previews one frame at a time (never holding 24 full-res frames in RAM) and returns
+    `(unique_winning_donor_labels, skipped_reasons, target_needs_any_rescue)`.
+    """
+    th, tw = target_preview_rgb.shape[:2]
+    target_faces = sorted(face_analyzer.analyze(target_preview_rgb), key=lambda f: (f.bounds[0] + f.bounds[2]) * 0.5)
+    if not target_faces:
+        return [], ["目标照片未检测到人脸。"], False
+
+    target_cull, _ = analyze_photo_array(
+        target_label, target_preview_rgb, _PrecomputedFaceAnalyzer(target_faces), vision_suite=vision_suite,
+    )
+    embedder = VisionSuiteFaceEmbedder(vision_suite) if vision_suite is not None else None
+    target_ids = extract_photo_identities(target_label, target_preview_rgb, target_faces, embedder=embedder)
+
+    requested_set = set(target_face_indices) if target_face_indices else None
+    active_targets: list[tuple[int, AnalyzedFace, FaceCullMetrics, Any]] = []
+    for f_idx, t_face in enumerate(target_faces):
+        if f_idx >= len(target_cull.faces) or f_idx >= len(target_ids.faces):
+            continue
+        if requested_set is not None and f_idx not in requested_set:
+            continue
+        t_metric = target_cull.faces[f_idx]
+        needs_rescue = (
+            t_metric.eye_status != "open"
+            or t_metric.awkward_mouth
+            or requested_set is not None
+            or allow_already_open
+        )
+        if needs_rescue:
+            active_targets.append((f_idx, t_face, t_metric, target_ids.faces[f_idx]))
+
+    if not active_targets:
+        return [], [], False
+
+    best_per_target: dict[int, tuple[float, str]] = {}
+    any_donor_had_faces = False
+
+    for d_label, d_rgb in donor_previews:
+        d_faces = sorted(face_analyzer.analyze(d_rgb), key=lambda f: (f.bounds[0] + f.bounds[2]) * 0.5)
+        if not d_faces:
+            continue
+        any_donor_had_faces = True
+        d_cull, _ = analyze_photo_array(
+            d_label, d_rgb, _PrecomputedFaceAnalyzer(d_faces), vision_suite=vision_suite,
+        )
+        d_ids = extract_photo_identities(d_label, d_rgb, d_faces, embedder=embedder)
+        dh, dw = d_rgb.shape[:2]
+
+        for f_idx, t_face, t_metric, t_id_feat in active_targets:
+            tx_norm = 0.5 * (t_face.bounds[0] + t_face.bounds[2]) / max(1.0, float(tw))
+            ty_norm = 0.5 * (t_face.bounds[1] + t_face.bounds[3]) / max(1.0, float(th))
+            for df_idx, d_face in enumerate(d_faces):
+                if df_idx >= len(d_cull.faces) or df_idx >= len(d_ids.faces):
+                    continue
+                d_met = d_cull.faces[df_idx]
+                if d_met.eye_status != "open":
+                    continue
+                if d_met.focus_status == "blurry" and d_met.eye_sharpness < max(16.0, t_metric.eye_sharpness * 0.72):
+                    continue
+                sim = _cosine_sim(t_id_feat.embedding, d_ids.faces[df_idx].embedding)
+                dx_norm = 0.5 * (d_face.bounds[0] + d_face.bounds[2]) / max(1.0, float(dw))
+                dy_norm = 0.5 * (d_face.bounds[1] + d_face.bounds[3]) / max(1.0, float(dh))
+                spatial_dist = float(np.hypot(tx_norm - dx_norm, ty_norm - dy_norm))
+                min_sim = 0.54 if len(target_faces) > 1 else 0.45
+                if sim < min_sim or (len(target_faces) > 1 and spatial_dist > 0.35 and sim < 0.78):
+                    continue
+                pose_diff = abs(t_metric.yaw_deg - d_met.yaw_deg) + abs(t_metric.pitch_deg - d_met.pitch_deg)
+                if pose_diff > 24.0:
+                    continue
+                rank_score = (
+                    d_met.face_score
+                    + d_met.eye_sharpness * 0.35
+                    + d_met.ear_effective * 40.0
+                    + sim * 22.0
+                    - pose_diff * 1.1
+                    - spatial_dist * 18.0
+                )
+                prev = best_per_target.get(f_idx)
+                if prev is None or rank_score > prev[0]:
+                    best_per_target[f_idx] = (rank_score, d_label)
+
+    if not any_donor_had_faces:
+        return [], ["同组参考照片中均未检测到可用人脸。"], True
+
+    skipped: list[str] = []
+    winners: list[str] = []
+    for f_idx, _, _, _ in active_targets:
+        hit = best_per_target.get(f_idx)
+        if hit is None:
+            skipped.append(f"人物 {f_idx + 1}：同组连拍中未找到同一人的清晰睁眼帧")
+        elif hit[1] not in winners:
+            winners.append(hit[1])
+    return winners, skipped, True
+
+
 def swap_open_eyes_from_donors(
     target_label: str,
     target_rgb: RGBImage,
@@ -393,12 +500,22 @@ def swap_open_eyes_from_donors(
         blended_any = False
 
         if effective_mode == "eyes_only" and len(t_face.landmarks) >= 468 and len(chosen_face.landmarks) >= 468:
+            # Surgical asymmetric wink check: if one eye blinked while the other eye is genuinely wide open,
+            # leave the already-open eye's native pixels 100% untouched!
+            bs = t_face.blendshapes or {}
+            blink_r = float(bs.get("eyeBlinkRight", 0.5))
+            blink_l = float(bs.get("eyeBlinkLeft", 0.5))
+            skip_right = (not allow_already_open) and bool(bs) and blink_r < 0.22 and blink_l >= 0.45
+            skip_left = (not allow_already_open) and bool(bs) and blink_l < 0.22 and blink_r >= 0.45
+
             # Independent per-orbit alignment & single-component Poisson clone:
             # eliminates 3D head-yaw inter-pupillary foreshortening drift and nose-bridge bleed!
-            for anchor_ids, poly_ids in (
-                (_RIGHT_ORBITAL_ANCHORS, _RIGHT_ORBIT_POLY),
-                (_LEFT_ORBITAL_ANCHORS, _LEFT_ORBIT_POLY),
+            for skip_orb, anchor_ids, poly_ids in (
+                (skip_right, _RIGHT_ORBITAL_ANCHORS, _RIGHT_ORBIT_POLY),
+                (skip_left, _LEFT_ORBITAL_ANCHORS, _LEFT_ORBIT_POLY),
             ):
+                if skip_orb:
+                    continue
                 s_pts = chosen_face.landmarks[list(anchor_ids)].astype(np.float32)
                 d_pts = t_face.landmarks[list(anchor_ids)].astype(np.float32)
                 orb_aff = _estimate_well_conditioned_affine(s_pts, d_pts, allow_full_affine=False)

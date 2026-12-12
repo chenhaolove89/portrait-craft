@@ -52,6 +52,8 @@ _PORTRAIT_LENS_CATALOG: tuple[_LensProfileEntry, ...] = (
     _LensProfileEntry("Sony FE 135mm F1.8 GM", ("135mm", "1.8", "gm"), -3.0, 20.0, 12.0, 6.0, 1.8),
     _LensProfileEntry("Sony FE 24-70mm F2.8 GM II", ("24-70", "2.8", "gm ii"), 4.0, 18.0, 14.0, 6.0, 2.8),
     _LensProfileEntry("Sony FE 24-70mm F2.8 GM", ("24-70", "2.8", "gm"), 6.0, 20.0, 18.0, 8.0, 2.8),
+    _LensProfileEntry("Sony FE 70-200mm F2.8 GM OSS II", ("70-200", "2.8", "gm oss ii"), -4.0, 14.0, 10.0, 5.0, 2.8),
+    _LensProfileEntry("Sony FE 70-200mm F2.8 GM OSS II", ("70-200", "2.8", "gm ii"), -4.0, 14.0, 10.0, 5.0, 2.8),
     _LensProfileEntry("Sony FE 70-200mm F2.8 GM", ("70-200", "2.8", "gm"), -5.0, 16.0, 12.0, 6.0, 2.8),
     # Canon RF / EF
     _LensProfileEntry("Canon RF 35mm F1.8 Macro IS", ("rf", "35mm", "1.8"), 10.0, 24.0, 20.0, 10.0, 1.8),
@@ -89,7 +91,6 @@ _PORTRAIT_LENS_CATALOG: tuple[_LensProfileEntry, ...] = (
     _LensProfileEntry("Sony FE 16-35mm F2.8 GM II", ("16-35", "2.8", "gm"), 14.0, 24.0, 16.0, 8.0, 2.8),
     _LensProfileEntry("Sony FE 20-70mm F4 G", ("20-70", "f4"), 11.0, 22.0, 16.0, 8.0, 4.0),
     _LensProfileEntry("Sony FE 24-50mm F2.8 G", ("24-50", "2.8"), 8.0, 22.0, 16.0, 8.0, 2.8),
-    _LensProfileEntry("Sony FE 70-200mm F2.8 GM OSS II", ("70-200", "2.8", "gm oss ii"), -4.0, 14.0, 10.0, 5.0, 2.8),
     _LensProfileEntry("Sony FE 100mm F2.8 STF GM", ("100mm", "2.8", "stf"), -2.0, 14.0, 10.0, 5.0, 2.8),
     # Expanded Canon RF L / VCM & EF L
     _LensProfileEntry("Canon RF 35mm F1.4L VCM", ("rf", "35mm", "1.4"), 8.0, 26.0, 16.0, 8.0, 1.4),
@@ -155,9 +156,17 @@ def _zoom_adjusted_distortion(entry: _LensProfileEntry, focal_mm: float | None) 
 
 
 def _token_matches_lens(tok: str, lens_norm: str) -> bool:
-    # Prevent "35mm" from matching "135mm" or "50mm" from matching "150mm"
-    if tok and tok[0].isdigit():
+    # Prevent "35mm" -> "135mm", "50" -> "500", "1.2" -> "1.25", and "f2" -> "f2.8" / "f22"
+    if not tok:
+        return False
+    starts_digit = tok[0].isdigit()
+    ends_digit = tok[-1].isdigit()
+    if starts_digit and ends_digit:
+        return bool(re.search(rf"(?<!\d){re.escape(tok)}(?![\d.])", lens_norm))
+    if starts_digit:
         return bool(re.search(rf"(?<!\d){re.escape(tok)}", lens_norm))
+    if ends_digit:
+        return bool(re.search(rf"{re.escape(tok)}(?![\d.])", lens_norm))
     return tok in lens_norm
 
 

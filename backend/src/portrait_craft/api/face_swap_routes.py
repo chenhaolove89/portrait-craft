@@ -14,7 +14,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from portrait_craft.core.color import SRGB_ICC, read_srgb
 from portrait_craft.core.inspect import SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.security import PathSecurityError
-from portrait_craft.retouch.face_swap import SwapRegionMode, swap_open_eyes_from_donors
+from portrait_craft.retouch.face_swap import (
+    SwapRegionMode,
+    select_best_donor_labels_streaming,
+    swap_open_eyes_from_donors,
+)
 
 if TYPE_CHECKING:
     from portrait_craft.runtime import AppContainer
@@ -51,12 +55,27 @@ class BurstEyeSwapResponse(BaseModel):
     message: str
 
 
-async def _decode_rgb_u8(deps: AppContainer, path: Path) -> np.ndarray:
+def _decode_rgb_u8_sync(deps: AppContainer, path: Path, *, screening_max_edge: int | None = None) -> np.ndarray:
     if path.suffix.lower() in SUPPORTED_RAW_EXTENSIONS:
-        working = await asyncio.to_thread(deps.raw_decoder.decode_to_working_srgb, path)
+        working = deps.raw_decoder.decode_to_working_srgb(
+            path,
+            half_size=(screening_max_edge is not None),
+        )
+        if screening_max_edge is not None:
+            working = working.resized(screening_max_edge)
         return np.asarray(working.to_image(), dtype=np.uint8)
-    img = await asyncio.to_thread(read_srgb, path)
-    return np.asarray(img.convert("RGB"), dtype=np.uint8)
+    img = read_srgb(path).convert("RGB")
+    if screening_max_edge is not None and max(img.size) > screening_max_edge:
+        scale = screening_max_edge / float(max(img.size))
+        img = img.resize(
+            (max(1, round(img.width * scale)), max(1, round(img.height * scale))),
+            Image.Resampling.BILINEAR,
+        )
+    return np.asarray(img, dtype=np.uint8)
+
+
+async def _decode_rgb_u8(deps: AppContainer, path: Path) -> np.ndarray:
+    return await asyncio.to_thread(_decode_rgb_u8_sync, deps, path)
 
 
 def _resolve_non_destructive_swap_output(
@@ -116,11 +135,6 @@ def register_face_swap_routes(
             if not donor_resolved:
                 raise ValueError("请提供至少 1 张不同于当前照片的同组连拍参考图。")
 
-            target_rgb = await _decode_rgb_u8(deps, target_res)
-            donor_arrays: list[tuple[str, np.ndarray]] = []
-            for raw_d, d_res in donor_resolved:
-                donor_arrays.append((raw_d, await _decode_rgb_u8(deps, d_res)))
-
             out_path = _resolve_non_destructive_swap_output(
                 deps, target_res, payload.output_dir, staging_dir,
             )
@@ -131,7 +145,38 @@ def register_face_swap_routes(
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-        def _execute_swap():
+        def _execute_two_phase_swap():
+            # Phase 1: Stream donor previews one frame at a time at <=2048px (half_size for RAWs) so a 24-frame
+            # 61MP RAW burst uses <150 MB RAM instead of 4.5 GB, and returns instantly if no rescue is needed!
+            donor_map = dict(donor_resolved)
+            if len(donor_resolved) > 2:
+                target_preview = _decode_rgb_u8_sync(deps, target_res, screening_max_edge=2048)
+
+                def _iter_donor_previews():
+                    for raw_d, d_res in donor_resolved:
+                        yield raw_d, _decode_rgb_u8_sync(deps, d_res, screening_max_edge=2048)
+
+                winning_labels, pre_skipped, needed_any = select_best_donor_labels_streaming(
+                    payload.target_path,
+                    target_preview,
+                    _iter_donor_previews(),
+                    deps.local_compute.engine.face_analyzer,
+                    vision_suite=deps.local_compute.vision_suite,
+                    target_face_indices=payload.target_face_indices,
+                    allow_already_open=payload.allow_already_open,
+                )
+                del target_preview
+                if not needed_any or not winning_labels:
+                    from portrait_craft.retouch.face_swap import BurstEyeSwapResult
+
+                    return BurstEyeSwapResult(np.empty((0, 0, 3), dtype=np.uint8), [], pre_skipped)
+                selected_donors = [(lbl, donor_map[lbl]) for lbl in winning_labels if lbl in donor_map]
+            else:
+                selected_donors = donor_resolved
+
+            # Phase 2: Decode ONLY target + the 1-2 winning donor frames at 1:1 full native resolution!
+            target_rgb = _decode_rgb_u8_sync(deps, target_res)
+            donor_arrays = [(raw_d, _decode_rgb_u8_sync(deps, d_res)) for raw_d, d_res in selected_donors]
             return swap_open_eyes_from_donors(
                 payload.target_path,
                 target_rgb,
@@ -143,7 +188,7 @@ def register_face_swap_routes(
                 allow_already_open=payload.allow_already_open,
             )
 
-        result = await asyncio.to_thread(_execute_swap)
+        result = await asyncio.to_thread(_execute_two_phase_swap)
         if not result.rescued_faces:
             msg = (
                 "；".join(result.skipped_reasons)

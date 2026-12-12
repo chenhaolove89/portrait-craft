@@ -178,36 +178,63 @@ def _extract_sanitized_optical_exif(source_path: Path) -> dict[str, Any]:
 
 
 def _select_roi_patch_centers(
-    width: int,
-    height: int,
+    unframed_width: int,
+    unframed_height: int,
+    aligned_width: int,
+    aligned_height: int,
     preset: PresetConfig,
     face_boxes: list[dict[str, int]] | None,
+    frame: Any = None,
 ) -> list[tuple[int, int, str]]:
-    """Choose up to 4 native-res 512x512 ROI patch centers prioritizing manual repairs & faces."""
+    """Choose up to 4 native-res 512x512 ROI patch centers projecting unframed strokes/faces into framed export space."""
     centers: list[tuple[int, int, str]] = []
     adj = preset.adjustments
+
+    if frame is not None:
+        fw, fh = frame.framed_size_wh
+        scale_x = aligned_width / max(1.0, float(fw))
+        scale_y = aligned_height / max(1.0, float(fh))
+    else:
+        fw, fh = unframed_width, unframed_height
+        scale_x = aligned_width / max(1.0, float(unframed_width))
+        scale_y = aligned_height / max(1.0, float(unframed_height))
+
+    def _map_source_xy(sx: float, sy: float) -> tuple[int, int] | None:
+        if frame is not None:
+            fx, fy = frame.source_to_framed(sx, sy)
+        else:
+            fx, fy = sx, sy
+        if fx < 0.0 or fy < 0.0 or fx >= float(fw) or fy >= float(fh):
+            return None
+        return int(round(fx * scale_x)), int(round(fy * scale_y))
 
     # 1. Manual spot/heal/clone repair strokes — highest-value missed-blemish supervision signal!
     for stroke in adj.repairs[:2]:
         pts = getattr(stroke, "points", None) or []
         if pts:
-            mx = int(round(float(pts[0][0]) * max(1, width - 1)))
-            my = int(round(float(pts[0][1]) * max(1, height - 1)))
-            centers.append((mx, my, "manual_repair"))
+            sx = float(pts[0][0]) * max(1, unframed_width - 1)
+            sy = float(pts[0][1]) * max(1, unframed_height - 1)
+            mapped = _map_source_xy(sx, sy)
+            if mapped is not None:
+                centers.append((mapped[0], mapped[1], "manual_repair"))
 
     # 2. Manual dodge & burn / frequency separation strokes
     for db_stroke in adj.dodge_burn_strokes[:1]:
         pts = getattr(db_stroke, "points", None) or []
         if pts:
-            mx = int(round(float(pts[0][0]) * max(1, width - 1)))
-            my = int(round(float(pts[0][1]) * max(1, height - 1)))
-            centers.append((mx, my, "manual_dodge_burn"))
+            sx = float(pts[0][0]) * max(1, unframed_width - 1)
+            sy = float(pts[0][1]) * max(1, unframed_height - 1)
+            mapped = _map_source_xy(sx, sy)
+            if mapped is not None:
+                centers.append((mapped[0], mapped[1], "manual_dodge_burn"))
 
-    # 3. Detected portrait face centers
+    # 3. Detected portrait face centers (stored in unframed source pixel coordinates)
     for box in (face_boxes or [])[:3]:
-        cx = int(box.get("x", 0) + box.get("width", 0) // 2)
-        cy = int(box.get("y", 0) + box.get("height", 0) // 2)
-        centers.append((cx, cy, "face_primary"))
+        sx = float(box.get("x", 0) + box.get("width", 0) * 0.5)
+        sy = float(box.get("y", 0) + box.get("height", 0) * 0.5)
+        mapped = _map_source_xy(sx, sy)
+        if mapped is not None:
+            centers.append((mapped[0], mapped[1], "face_primary"))
 
     deduped: list[tuple[int, int, str]] = []
     for cx, cy, kind in centers:
@@ -247,6 +274,7 @@ class TelemetryService:
         self.queue_dir = self.data_dir / "telemetry_queue"
         self._transport = transport
         self._lock = threading.Lock()
+        self._uploading_bundles: set[str] = set()
         self._analyzer_lock = threading.Lock()
         self._quick_face_analyzer: Any = None
         self._config = self._load_config()
@@ -430,7 +458,10 @@ class TelemetryService:
         if allow_pixels:
             if dst_arr is None and output_export_path is not None and output_export_path.is_file():
                 with contextlib.suppress(Exception):
-                    dst_arr = np.asarray(Image.open(output_export_path).convert("RGB"), dtype=np.uint8)
+                    from portrait_craft.core.precision import read_working_srgb
+
+                    # Handles 16-bit TIFF/PNG, HEIC, and Display P3 / Adobe RGB -> canonical sRGB!
+                    dst_arr = np.asarray(read_working_srgb(output_export_path).to_image(), dtype=np.uint8)
             if src_arr is None and source_path.is_file():
                 with contextlib.suppress(Exception):
                     from portrait_craft.core.inspect import SUPPORTED_RAW_EXTENSIONS
@@ -441,9 +472,9 @@ class TelemetryService:
                         working_raw = RawpyAdapter().decode_to_working_srgb(source_path)
                         src_arr = np.asarray(working_raw.to_image(), dtype=np.uint8)
                     else:
-                        from portrait_craft.core.color import read_srgb
+                        from portrait_craft.core.precision import read_working_srgb
 
-                        src_arr = np.asarray(read_srgb(source_path), dtype=np.uint8)
+                        src_arr = np.asarray(read_working_srgb(source_path).to_image(), dtype=np.uint8)
 
             # Secondary child-safety check via cached MediaPipe face demographics even on adult presets!
             if src_arr is not None and not is_child:
@@ -492,25 +523,38 @@ class TelemetryService:
                 pil_src.save(bundle_dir / src_webp_name, format="WEBP", quality=93, method=4)
                 source_saved_file = src_webp_name
 
-            # Align source frame with export framing (crop / rotate / aspect_ratio) so before/after ROI patches
-            # register pixel-for-pixel even when the photographer cropped or straightened the portrait!
+            # Align source frame with export framing (crop / rotate / aspect_ratio / export_max_edge) so before/after
+            # ROI patches register pixel-for-pixel even when cropped, straightened, or resized!
+            unframed_h, unframed_w = src_arr.shape[:2]
             aligned_src = src_arr
-            if dst_arr is not None and aligned_src.shape != dst_arr.shape:
-                with contextlib.suppress(Exception):
-                    from portrait_craft.core.framing import Frame
+            active_frame: Any = None
+            with contextlib.suppress(Exception):
+                from portrait_craft.core.framing import Frame
+                from portrait_craft.core.precision import WorkingImage
 
-                    frame = Frame.create((aligned_src.shape[1], aligned_src.shape[0]), preset.adjustments.framing)
-                    framed_pil = frame.apply(Image.fromarray(aligned_src, mode="RGB"))
-                    if (framed_pil.height, framed_pil.width, 3) == dst_arr.shape:
-                        aligned_src = np.asarray(framed_pil, dtype=np.uint8)
+                active_frame = Frame.create((unframed_w, unframed_h), preset.adjustments.framing)
+                if dst_arr is not None and aligned_src.shape != dst_arr.shape:
+                    src_work = WorkingImage(src_arr.astype(np.float32) / 255.0)
+                    framed_work = src_work.framed(active_frame).resized(preset.export_max_edge)
+                    cand_arr = np.asarray(framed_work.to_image(), dtype=np.uint8)
+                    if cand_arr.shape == dst_arr.shape:
+                        aligned_src = cand_arr
 
+            has_watermark = bool(getattr(getattr(preset, "watermark", None), "enabled", False))
             if (
                 dst_arr is not None
                 and aligned_src.shape == dst_arr.shape
                 and cfg.include_roi_patches
+                and not has_watermark
             ):
                 centers = _select_roi_patch_centers(
-                    aligned_src.shape[1], aligned_src.shape[0], preset, effective_face_regions,
+                    unframed_w,
+                    unframed_h,
+                    aligned_src.shape[1],
+                    aligned_src.shape[0],
+                    preset,
+                    effective_face_regions,
+                    frame=active_frame if aligned_src is not src_arr else None,
                 )
                 for p_idx, (cx, cy, kind) in enumerate(centers):
                     b_crop = _crop_512_png_bytes(aligned_src, cx, cy)
@@ -615,45 +659,60 @@ class TelemetryService:
         if cfg.api_key:
             headers["Authorization"] = f"Bearer {cfg.api_key}"
 
-        _, _, bundles = self._queue_metrics()
+        _, _, all_bundles = self._queue_metrics()
+        claimed: list[Path] = []
+        with self._lock:
+            for b_dir in all_bundles:
+                if len(claimed) >= max_bundles:
+                    break
+                if b_dir.name in self._uploading_bundles:
+                    continue
+                self._uploading_bundles.add(b_dir.name)
+                claimed.append(b_dir)
+
         uploaded = 0
         failed = 0
         last_err: str | None = None
 
-        async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
-            for b_dir in bundles[:max_bundles]:
-                meta_file = b_dir / "meta.json"
-                if not meta_file.is_file():
-                    shutil.rmtree(b_dir, ignore_errors=True)
-                    continue
-                try:
-                    meta_text = meta_file.read_text(encoding="utf-8")
-                    files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
-                    for item in sorted(b_dir.iterdir()):
-                        if item.name == "meta.json" or not item.is_file():
+        try:
+            if claimed:
+                async with httpx.AsyncClient(timeout=45.0, transport=self._transport) as client:
+                    for b_dir in claimed:
+                        meta_file = b_dir / "meta.json"
+                        if not meta_file.is_file():
+                            shutil.rmtree(b_dir, ignore_errors=True)
                             continue
-                        mime = "image/webp" if item.suffix.lower() == ".webp" else "image/png"
-                        files_payload.append(("files", (item.name, item.read_bytes(), mime)))
-                    resp = await client.post(
-                        f"{target}/v1/telemetry/ingest",
-                        data={"meta_json": meta_text},
-                        files=files_payload or None,
-                        headers=headers,
-                    )
-                    resp.raise_for_status()
-                    shutil.rmtree(b_dir, ignore_errors=True)
-                    uploaded += 1
-                except Exception as exc:
-                    failed += 1
-                    last_err = str(exc)
-                    break
-
-        with self._lock:
-            self._stats["uploaded_total"] = int(self._stats.get("uploaded_total", 0)) + uploaded
-            if uploaded > 0:
-                self._stats["last_upload_at"] = datetime.now(UTC).isoformat()
-            self._stats["last_error"] = last_err
-            self._save_stats_locked()
+                        try:
+                            meta_text = meta_file.read_text(encoding="utf-8")
+                            files_payload: list[tuple[str, tuple[str, bytes, str]]] = []
+                            for item in sorted(b_dir.iterdir()):
+                                if item.name == "meta.json" or not item.is_file():
+                                    continue
+                                mime = "image/webp" if item.suffix.lower() == ".webp" else "image/png"
+                                files_payload.append(("files", (item.name, item.read_bytes(), mime)))
+                            resp = await client.post(
+                                f"{target}/v1/telemetry/ingest",
+                                data={"meta_json": meta_text},
+                                files=files_payload or None,
+                                headers=headers,
+                            )
+                            resp.raise_for_status()
+                            shutil.rmtree(b_dir, ignore_errors=True)
+                            uploaded += 1
+                        except Exception as exc:
+                            failed += 1
+                            last_err = str(exc)
+                            break
+        finally:
+            with self._lock:
+                for b_dir in claimed:
+                    self._uploading_bundles.discard(b_dir.name)
+                self._stats["uploaded_total"] = int(self._stats.get("uploaded_total", 0)) + uploaded
+                if uploaded > 0:
+                    self._stats["last_upload_at"] = datetime.now(UTC).isoformat()
+                if uploaded > 0 or failed > 0:
+                    self._stats["last_error"] = last_err
+                self._save_stats_locked()
 
         return {
             "uploaded": uploaded,
