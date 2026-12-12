@@ -87,8 +87,8 @@ The lightweight ONNX micro-models below are trained from scratch by Portrait Cra
 Built and exported reproducibly by `scripts/train_tier2_nafnet_real_portraits.py`:
 
 - `pc_fivek_adaptive_3dlut_v1.onnx` (2,380,385 bytes, SHA-256 `bbd5c7dc6e909d5936475747108d1eae782d2458737c6a627498b332e464929e`) — Exported from official `HuiZeng/Image-Adaptive-3DLUT` (`pretrained_models/sRGB/classifier.pth` + `LUTs.pth`, pre-trained on 5,000 real MIT-Adobe FiveK Expert-C photographer retouched images). Upstream license: Apache License 2.0 (Copyright Hui Zeng et al., TPAMI 2020).
-- `pc_nafnet_face_sculpt_v1.onnx` (688,337 bytes, SHA-256 `4389a1b6cc09162e4696fbec235a355eeea317ceb48d47e4339fc69d14126d10`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License, Copyright 2022 Megvii Research) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`, MIT License) with 3D surface normals (`(RGB, Normal_XYZ, Skin_Mask) -> (neutral_gray_layer, fold_residual)`).
-- `pc_nafnet_dewrinkle_v1.onnx` (567,733 bytes, SHA-256 `11e3dbe71353abaee72e9fbbd8d64bf5816000fc119910d20d49aa856a3bce28`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License) trained on real 16-bit MIT-Adobe FiveK DSLR RAW garment crops (`(RGB, Cloth_Mask, Print_Guard) -> wrinkle_residual`).
+- `pc_nafnet_face_sculpt_v1.onnx` (688,337 bytes, SHA-256 `225ae7ff8b5ddb46653518dedffad26ae53b3d7c05dbea0a9e35bc57df00f4a9`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License, Copyright 2022 Megvii Research) trained on real 16-bit MIT-Adobe FiveK DSLR RAW human portraits (`NemanTeam/mit-adobe-5k`, MIT License) with 3D surface normals (`(RGB, Normal_XYZ, Skin_Mask) -> (neutral_gray_layer, fold_residual)`).
+- `pc_nafnet_dewrinkle_v1.onnx` (567,733 bytes, SHA-256 `28dd47e29671eda4fc7cbc04b9d390b75e576757d477c7eebb26ad84bdda666b`) — Megvii `NAFNet` (`megvii-research/NAFNet`, MIT License) trained on real 16-bit MIT-Adobe FiveK DSLR RAW garment crops (`(RGB, Cloth_Mask, Print_Guard) -> wrinkle_residual`).
 - `siglip2_iqa_head.npz` — Linear Ridge aesthetic/culling projection calibrated on real Google `SigLIP 2` (`Apache-2.0`) portrait embeddings.
 
 ---

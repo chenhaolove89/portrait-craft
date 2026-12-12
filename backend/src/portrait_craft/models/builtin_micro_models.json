@@ -44,15 +44,24 @@
   "pc_nafnet_face_sculpt_v1": {
     "filename": "pc_nafnet_face_sculpt_v1.onnx",
     "size_bytes": 688337,
-    "sha256": "4389a1b6cc09162e4696fbec235a355eeea317ceb48d47e4339fc69d14126d10",
+    "sha256": "225ae7ff8b5ddb46653518dedffad26ae53b3d7c05dbea0a9e35bc57df00f4a9",
     "license": "MIT",
-    "source": "Megvii NAFNet architecture trained on MIT-Adobe FiveK 16-bit DSLR RAW portraits"
+    "source": "Megvii NAFNet architecture trained on 36 MIT-Adobe FiveK 16-bit DSLR RAW portraits",
+    "metrics": {
+      "samples": 57,
+      "ng_mae": 0.00482,
+      "fold_mae": 0.00175
+    }
   },
   "pc_nafnet_dewrinkle_v1": {
     "filename": "pc_nafnet_dewrinkle_v1.onnx",
     "size_bytes": 567733,
-    "sha256": "11e3dbe71353abaee72e9fbbd8d64bf5816000fc119910d20d49aa856a3bce28",
+    "sha256": "28dd47e29671eda4fc7cbc04b9d390b75e576757d477c7eebb26ad84bdda666b",
     "license": "MIT",
-    "source": "Megvii NAFNet architecture trained on MIT-Adobe FiveK 16-bit DSLR RAW portrait garments"
+    "source": "Megvii NAFNet architecture trained on 36 MIT-Adobe FiveK 16-bit DSLR RAW portrait garments",
+    "metrics": {
+      "samples": 60,
+      "wrinkle_mae": 0.00216
+    }
   }
 }
