@@ -40,6 +40,7 @@ backend/src/portrait_craft/models/*
 *.pth
 *.onnx
 !backend/src/portrait_craft/models/pc_*.onnx
+!backend/src/portrait_craft/models/siglip2_iqa_head.npz
 *.safetensors
 .runtime/
 .portrait-craft/
