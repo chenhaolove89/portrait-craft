@@ -194,8 +194,7 @@ class LocalComputeProvider(ComputeProvider):
         self.engine = LocalRetouchEngine(
             face_analyzer=face_analyzer,
             body_analyzer=body_analyzer,
-            # Structural generation is restricted to the checked local-removal route.
-            inpainter=None,
+            inpainter=self.inpainter,
             vision_suite=self.vision_suite,
             beautygrpo_guide=beautygrpo_guide,
         )

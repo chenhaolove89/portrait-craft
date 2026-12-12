@@ -52,6 +52,7 @@ class BurstEyeSwapResponse(BaseModel):
     output_path: str | None = None
     rescued_faces: list[RescuedFaceItem] = Field(default_factory=list)
     skipped_reasons: list[str] = Field(default_factory=list)
+    models_used: list[str] = Field(default_factory=list)
     message: str
 
 
@@ -183,6 +184,7 @@ def register_face_swap_routes(
                 donor_arrays,
                 deps.local_compute.engine.face_analyzer,
                 vision_suite=deps.local_compute.vision_suite,
+                inpainter=deps.local_compute.engine.inpainter,
                 target_face_indices=payload.target_face_indices,
                 region_mode=payload.region_mode,
                 allow_already_open=payload.allow_already_open,
@@ -232,5 +234,6 @@ def register_face_swap_routes(
             output_path=str(out_path),
             rescued_faces=items,
             skipped_reasons=result.skipped_reasons,
+            models_used=list(result.models_used or []),
             message=f"已无损合成 {len(items)} 位人物睁眼表情：{summary_names} → {out_path.name}",
         )

@@ -500,3 +500,159 @@ def test_group_photo_open_eye_swap_rescues_only_blinking_person_with_identity_lo
         out_file = Path(body["output_path"])
         assert out_file.is_file() and out_file != p_target
         assert p_target.read_bytes() == orig_bytes
+
+
+def test_neural_model_routing_replaces_handwritten_cv_fallbacks(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify Cut-1 neural model hooks actually invoke ONNX models instead of hand-written CV operators."""
+    from types import SimpleNamespace
+
+    from portrait_craft.ai_runtime.heavy_perception import DemographicsPrediction
+    from portrait_craft.ai_runtime.vision import FaceParsingMaps
+    from portrait_craft.retouch.clothing_lint import apply_clothing_lint_removal
+    from portrait_craft.retouch.engine import _recover_three_channel_deadwhite_neural
+    from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
+
+    # 1. `inpaint_native_tiles`: 1:1 reflect-padded 512x512 native tile routing even on tiny 8px blemishes!
+    seen_tiles: list[tuple[int, int]] = []
+
+    def _mock_lama_inpaint(patch_rgb: np.ndarray, mask_u8: np.ndarray, *, engine_mode: str = "ai") -> tuple[np.ndarray, str]:
+        assert engine_mode == "ai"
+        seen_tiles.append((patch_rgb.shape[0], patch_rgb.shape[1]))
+        out = patch_rgb.copy()
+        # Fill masked pixels with clean surrounding median tone
+        unmasked = patch_rgb[mask_u8 == 0]
+        med_rgb = np.median(unmasked, axis=0).astype(np.uint8) if len(unmasked) else np.array([32, 32, 36], dtype=np.uint8)
+        out[mask_u8 > 0] = med_rgb
+        return out, "lama-inpaint-large"
+
+    fake_vs = SimpleNamespace(
+        inpaint_roi=_mock_lama_inpaint,
+        manager=SimpleNamespace(
+            resolve_slot_candidates=lambda slot: [("spec", "path")] if slot in ("inpaint", "face_parsing", "face_restore") else []
+        ),
+    )
+    nn_inpainter = OptionalOnnxLamaInpainter(vision_suite=fake_vs)
+    assert nn_inpainter.has_neural_inpainter is True
+
+    skin_canvas = np.full((240, 240, 3), (186, 150, 132), dtype=np.uint8)
+    skin_canvas[110:118, 110:118] = (232, 95, 92)  # 8x8 pimple (< 22px old threshold!)
+    tiny_mask = np.zeros((240, 240), dtype=np.uint8)
+    tiny_mask[109:119, 109:119] = 255
+    healed_skin = nn_inpainter.inpaint_native_tiles(skin_canvas, tiny_mask, 3.0)
+    # Must have reflect-padded 240x240 to exact 512x512 1:1 native pixels and invoked LaMa!
+    assert seen_tiles == [(512, 512)]
+    assert float(np.abs(healed_skin[114, 114].astype(np.float32) - np.array([186, 150, 132])).max()) <= 3.0
+    # Unmasked corner remains byte-exact
+    np.testing.assert_array_equal(healed_skin[:60, :60], skin_canvas[:60, :60])
+
+    # 2. Dark-suit dandruff/lint removal calls LaMa neural weave synthesis instead of np.roll
+    seen_tiles.clear()
+    suit_img = np.full((180, 180, 3), (26, 28, 34), dtype=np.uint8)
+    suit_img[88:91, 90:93] = (225, 225, 228)  # bright dandruff speck on dark suit
+    cloth_matte = np.ones((180, 180), dtype=np.float32)
+    cleaned_suit = apply_clothing_lint_removal(suit_img, cloth_matte, 0.9, inpainter=nn_inpainter)
+    assert len(seen_tiles) >= 1
+    assert int(cleaned_suit[89, 91].mean()) < 65
+
+    # 3. 3-channel dead-white highlight blowout (255,255,255) calls neural LaMa texture synthesis
+    seen_tiles.clear()
+    dress_img = np.full((200, 200, 3), (218, 214, 210), dtype=np.uint8)
+    dress_img[90:104, 90:104] = (255, 255, 255)  # 14x14 3-channel dead-white blowout
+    subj_matte = np.ones((200, 200), dtype=np.float32)
+    rec_dress = _recover_three_channel_deadwhite_neural(
+        dress_img, [], subject_matte=subj_matte, highlights_slider=-65.0, inpainter=nn_inpainter,
+    )
+    assert len(seen_tiles) == 1
+    assert float(rec_dress[97, 97].mean()) < 252.0
+
+    # 4. Open-eye swap Stage-First neural occlusion (SegFormer hair bangs / eyeglass frame) + CodeFormer
+    target_rgb, target_faces = _build_two_person_group_frame(False, True, brightness_offset=0)
+    donor_rgb, donor_faces = _build_two_person_group_frame(True, False, brightness_offset=8)
+    # Paint dark cyan "eyeglass frame bar" across Person 1's brow (y=104..108, x=98..124) on target ONLY
+    target_rgb[104:108, 98:124] = (12, 165, 195)
+
+    def _fake_parse_crop(crop_rgb: np.ndarray) -> FaceParsingMaps:
+        ch, cw = crop_rgb.shape[:2]
+        z = np.zeros((ch, cw), dtype=np.float32)
+        # Detect the cyan eyeglass frame bar as `eyeglass_frame = 1.0`
+        is_cyan_frame = ((crop_rgb[:, :, 2].astype(np.int16) - crop_rgb[:, :, 0].astype(np.int16)) > 100).astype(np.float32)
+        return FaceParsingMaps(
+            classes_19=np.zeros((ch, cw), dtype=np.uint8),
+            skin=np.ones((ch, cw), dtype=np.float32),
+            eyeglass_region=is_cyan_frame,
+            eyeglass_frame=is_cyan_frame,
+            hair=z,
+            makeup_protect=z,
+            lips_and_brows=z,
+            earrings=z,
+            neck=z,
+            neck_jewelry=z,
+            clothing=z,
+            hat=z,
+            model_id="segformer-b5-face-parsing-fp16",
+        )
+
+    swap_vs = SimpleNamespace(
+        manager=SimpleNamespace(
+            resolve_slot_candidates=lambda slot: [("spec", "p")] if slot in ("face_parsing", "inpaint") else []
+        ),
+        face_parsing_crop_bounds=lambda face, shape: (
+            max(0, face.bounds[0] - 12),
+            max(0, face.bounds[1] - 12),
+            min(shape[1], face.bounds[2] + 12),
+            min(shape[0], face.bounds[3] + 12),
+        ),
+        predict_face_parsing_for_crop=_fake_parse_crop,
+        predict_culling_embedding=lambda _img: None,
+        inpaint_roi=_mock_lama_inpaint,
+    )
+    analyzer = _MapFaceAnalyzer({
+        int(target_rgb[0, 0, 0]): target_faces,
+        int(donor_rgb[0, 0, 0]): donor_faces,
+    })
+    swap_res = swap_open_eyes_from_donors(
+        "t.png", target_rgb, [("d.png", donor_rgb)], analyzer, vision_suite=swap_vs, inpainter=nn_inpainter,
+    )
+    assert len(swap_res.rescued_faces) == 1
+    assert swap_res.models_used is not None and "segformer-b5-face-parsing-fp16" in swap_res.models_used
+    # Eyeglass frame bar on target brow (y=106, x=111) was protected by SegFormer occlusion mask while eye (y=120, x=111) opened!
+    assert int(swap_res.composite_rgb[106, 111, 2]) > 150
+    assert float(swap_res.composite_rgb[120, 111].mean()) < float(target_rgb[120, 111].mean()) - 20.0
+
+    # 5. Telemetry child-safety circuit breaker invokes FairFace ViT (`predict_face_demographics`) on adult presets!
+    fairface_calls: list[tuple[int, int]] = []
+
+    def _fake_fairface_demographics(crop_rgb: np.ndarray) -> DemographicsPrediction:
+        fairface_calls.append((crop_rgb.shape[0], crop_rgb.shape[1]))
+        return DemographicsPrediction(
+            age_years=6.5,
+            age_group="child",
+            gender_hint="neutral",
+            female_prob=0.5,
+            confidence=0.94,
+            model_id="fairface-age-vit-fp16",
+        )
+
+    tel_vs = SimpleNamespace(predict_face_demographics=_fake_fairface_demographics)
+    tel_service = TelemetryService(tmp_path / "nn_telemetry", vision_suite=tel_vs)
+    tel_service.update_config(TelemetryConfigUpdate(mode="training_flywheel", auto_upload=False))
+    # Mock quick face analyzer to return 1 face on adult preset export
+    tel_service._quick_face_analyzer = SimpleNamespace(analyze=lambda _arr: target_faces[:1])
+
+    src_p = tmp_path / "adult_preset_with_child.png"
+    Image.fromarray(target_rgb).save(src_p)
+    bid = tel_service.enqueue_export_sample(
+        source_path=src_p,
+        output_export_path=None,
+        preset=resolve_preset("commercial_portrait"),
+        before_rgb_u8=target_rgb,
+        after_rgb_u8=target_rgb,
+    )
+    assert bid is not None
+    assert len(fairface_calls) == 1
+    saved_meta = json.loads((tmp_path / "nn_telemetry" / "telemetry_queue" / bid / "meta.json").read_text(encoding="utf-8"))
+    assert saved_meta["mode"] == "anonymous_recipe"
+    assert saved_meta["source_file"] is None
+    assert saved_meta["roi_patches"] == []
+    assert tel_service.get_status().skipped_child_safe_total == 1
+    _ = monkeypatch

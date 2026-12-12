@@ -118,7 +118,7 @@ def create_container(
         preset_library=preset_library,
     )
     resolved_projects_root = Path(project_dir) if project_dir else default_base / "projects"
-    telemetry = TelemetryService(default_base / "telemetry")
+    telemetry = TelemetryService(default_base / "telemetry", vision_suite=local_provider.vision_suite)
     pipeline = RetouchPipeline(
         compute_registry=registry,
         photocraft=pc_adapter,

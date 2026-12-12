@@ -16,6 +16,8 @@ Designed for dark commercial suiting and formal dresses under strict 200% zoom i
 
 from __future__ import annotations
 
+from typing import Any
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
@@ -121,6 +123,7 @@ def apply_clothing_lint_removal(
     skin_mask: FloatMap | None = None,
     hair_mask: FloatMap | None = None,
     jewelry_mask: FloatMap | None = None,
+    inpainter: Any = None,
 ) -> RGBImage:
     """Remove isolated dandruff, lint fibers, and dust specks on dark suiting/formalwear.
 
@@ -393,22 +396,6 @@ def apply_clothing_lint_removal(
     if not np.any(infill_bin):
         return image.copy()
 
-    # Normalized weighted surround reconstruction (excludes lint pixels from estimating local dark fabric tone).
-    clean_weight = (infill_bin == 0).astype(np.float32) * (crop_matte > 0.35).astype(np.float32)
-    sigma_fill = max(2.2, lint_r * 1.35)
-    w_blur = cv2.GaussianBlur(clean_weight, (0, 0), sigma_fill) + 1e-5
-    l_fill = cv2.GaussianBlur(l_ch * clean_weight, (0, 0), sigma_fill) / w_blur
-    a_fill = cv2.GaussianBlur(a_ch * clean_weight, (0, 0), sigma_fill) / w_blur
-    b_fill = cv2.GaussianBlur(b_ch * clean_weight, (0, 0), sigma_fill) / w_blur
-
-    # Subtle native micro-grain match from shifted clean fabric high-frequency texture so fills never look waxy.
-    l_hf = l_ch - cv2.GaussianBlur(l_ch, (0, 0), max(1.2, lint_r * 0.6))
-    shift_px = max(4, lint_r * 2 + 1)
-    l_hf_clean = l_hf * clean_weight
-    l_hf_shifted = np.roll(l_hf_clean, shift=shift_px, axis=0)
-    w_shifted = np.roll(clean_weight, shift=shift_px, axis=0)
-    grain_reinject = np.where(w_shifted > 0.5, np.clip(l_hf_shifted, -2.5, 2.5), 0.0) * 0.65
-
     alpha = cv2.GaussianBlur(infill_bin.astype(np.float32) / 255.0, (0, 0), 0.75)
     alpha = np.clip(alpha * (0.72 + 0.28 * s) * (1.0 - periodic_exempt), 0.0, 1.0)
     if protect_sub is not None:
@@ -420,12 +407,42 @@ def apply_clothing_lint_removal(
     if not np.any(affected):
         return image.copy()
 
-    lab_out = lab.copy()
-    lab_out[:, :, 0] = np.clip(l_ch + (l_fill + grain_reinject - l_ch) * alpha, 0.0, 100.0)
-    lab_out[:, :, 1] = np.clip(a_ch + (a_fill - a_ch) * alpha, -128.0, 127.0)
-    lab_out[:, :, 2] = np.clip(b_ch + (b_fill - b_ch) * alpha, -128.0, 127.0)
+    # Prefer 1:1 native-resolution neural fabric weave synthesis (LaMa / MI-GAN) when installed!
+    inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None) if inpainter is not None else None
+    has_nn_inp = bool(getattr(inpainter, "has_neural_inpainter", False))
+    if has_nn_inp and callable(inpaint_tiles_fn):
+        nn_crop = inpaint_tiles_fn(
+            crop_rgb,
+            infill_bin,
+            float(max(2, lint_r)),
+            reference_mask=safe_cloth_u8,
+        )
+        blended_nn = (
+            crop_rgb.astype(np.float32) * (1.0 - alpha[..., None])
+            + nn_crop.astype(np.float32) * alpha[..., None]
+        )
+        converted = np.rint(np.clip(blended_nn, 0.0, 255.0)).astype(np.uint8)
+    else:
+        # T0 offline fallback when no neural inpaint model is installed
+        clean_weight = (infill_bin == 0).astype(np.float32) * (crop_matte > 0.35).astype(np.float32)
+        sigma_fill = max(2.2, lint_r * 1.35)
+        w_blur = cv2.GaussianBlur(clean_weight, (0, 0), sigma_fill) + 1e-5
+        l_fill = cv2.GaussianBlur(l_ch * clean_weight, (0, 0), sigma_fill) / w_blur
+        a_fill = cv2.GaussianBlur(a_ch * clean_weight, (0, 0), sigma_fill) / w_blur
+        b_fill = cv2.GaussianBlur(b_ch * clean_weight, (0, 0), sigma_fill) / w_blur
 
-    converted = lab_to_rgb(lab_out)
+        l_hf = l_ch - cv2.GaussianBlur(l_ch, (0, 0), max(1.2, lint_r * 0.6))
+        shift_px = max(4, lint_r * 2 + 1)
+        l_hf_clean = l_hf * clean_weight
+        l_hf_shifted = np.roll(l_hf_clean, shift=shift_px, axis=0)
+        w_shifted = np.roll(clean_weight, shift=shift_px, axis=0)
+        grain_reinject = np.where(w_shifted > 0.5, np.clip(l_hf_shifted, -2.5, 2.5), 0.0) * 0.65
+
+        lab_out = lab.copy()
+        lab_out[:, :, 0] = np.clip(l_ch + (l_fill + grain_reinject - l_ch) * alpha, 0.0, 100.0)
+        lab_out[:, :, 1] = np.clip(a_ch + (a_fill - a_ch) * alpha, -128.0, 127.0)
+        lab_out[:, :, 2] = np.clip(b_ch + (b_fill - b_ch) * alpha, -128.0, 127.0)
+        converted = lab_to_rgb(lab_out)
     out = image.copy()
     out_crop = out[y0:y1, x0:x1]
     out_crop[affected] = converted[affected]

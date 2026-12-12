@@ -151,11 +151,22 @@ class OptionalOnnxLamaInpainter:
 
     @property
     def active_model_id(self) -> str | None:
-        if self._vision_suite is not None:
+        if self._vision_suite is not None and hasattr(self._vision_suite, "manager"):
             candidates = self._vision_suite.manager.resolve_slot_candidates("inpaint")
             if candidates:
                 return candidates[0][0].id
         return "onnx-lama-hook" if self._available else None
+
+    @property
+    def has_neural_inpainter(self) -> bool:
+        """Return True when an actual ONNX neural inpainting model (LaMa / MI-GAN) is ready."""
+        if self._vision_suite is not None:
+            if hasattr(self._vision_suite, "manager"):
+                if self._vision_suite.manager.resolve_slot_candidates("inpaint"):
+                    return True
+            elif callable(getattr(self._vision_suite, "inpaint_roi", None)):
+                return True
+        return bool(self.available and self._session is not None)
 
     def inpaint(
         self,
@@ -208,3 +219,156 @@ class OptionalOnnxLamaInpainter:
         hole = mask > 0
         out[hole] = restored[hole]
         return out
+
+    def inpaint_native_tiles(
+        self,
+        image: RGBImage,
+        mask: Mask,
+        radius: float,
+        *,
+        reference_mask: Mask | None = None,
+        tile_size: int = 512,
+        max_tiles: int = 6,
+    ) -> RGBImage:
+        """Run 1:1 native-resolution tiled neural inpainting (LaMa / MI-GAN) without full-image downsampling.
+
+        Clusters mask components into compact `<= tile_size` context windows, reflect-pads sub-512 crops
+        to exact `tile_size x tile_size` so ZERO resize interpolation blurs surrounding pores/weave/hair,
+        and blends strictly inside the feathered mask boundary. Falls back cleanly when no ONNX model is installed.
+        """
+        binary = ((mask > 0).astype(np.uint8)) * 255
+        if not np.any(binary):
+            return image.copy()
+        if not self.has_neural_inpainter:
+            return texture_preserving_inpaint(image, binary, radius, reference_mask=reference_mask)
+
+        h, w = image.shape[:2]
+        num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats((binary > 0).astype(np.uint8), connectivity=8)
+        if num_lbl <= 1:
+            return image.copy()
+
+        # Build initial component bounding boxes (x0, y0, x1, y1, [label_ids])
+        max_cluster_span = max(96, tile_size - 96)
+        clusters: list[tuple[int, int, int, int, list[int]]] = []
+        for lbl in range(1, num_lbl):
+            bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+            by = int(stats[lbl, cv2.CC_STAT_TOP])
+            bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+            bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+            if bw <= 0 or bh <= 0:
+                continue
+            bx1, by1 = bx + bw, by + bh
+            merged = False
+            for idx, (cx0, cy0, cx1, cy1, ids) in enumerate(clusters):
+                nx0, ny0 = min(cx0, bx), min(cy0, by)
+                nx1, ny1 = max(cx1, bx1), max(cy1, by1)
+                if (nx1 - nx0) <= max_cluster_span and (ny1 - ny0) <= max_cluster_span:
+                    clusters[idx] = (nx0, ny0, nx1, ny1, [*ids, lbl])
+                    merged = True
+                    break
+            if not merged:
+                clusters.append((bx, by, bx1, by1, [lbl]))
+
+        # Cap total neural tiles per call by greedily merging nearest clusters if needed
+        while len(clusters) > max_tiles:
+            best_pair = (0, 1)
+            best_span = 10**9
+            for i in range(len(clusters)):
+                for j in range(i + 1, len(clusters)):
+                    nx0 = min(clusters[i][0], clusters[j][0])
+                    ny0 = min(clusters[i][1], clusters[j][1])
+                    nx1 = max(clusters[i][2], clusters[j][2])
+                    ny1 = max(clusters[i][3], clusters[j][3])
+                    sp = max(nx1 - nx0, ny1 - ny0)
+                    if sp < best_span:
+                        best_span = sp
+                        best_pair = (i, j)
+            i, j = best_pair
+            ci, cj = clusters[i], clusters[j]
+            clusters[i] = (
+                min(ci[0], cj[0]),
+                min(ci[1], cj[1]),
+                max(ci[2], cj[2]),
+                max(ci[3], cj[3]),
+                [*ci[4], *cj[4]],
+            )
+            clusters.pop(j)
+
+        work = image.copy()
+        any_succeeded = False
+
+        for cx0, cy0, cx1, cy1, lbl_ids in clusters:
+            c_span = max(cx1 - cx0, cy1 - cy0)
+            mid_x = (cx0 + cx1) // 2
+            mid_y = (cy0 + cy1) // 2
+
+            if c_span <= tile_size - 32:
+                win_w = min(w, tile_size)
+                win_h = min(h, tile_size)
+                wx0 = max(0, min(w - win_w, mid_x - win_w // 2))
+                wy0 = max(0, min(h - win_h, mid_y - win_h // 2))
+                wx1, wy1 = wx0 + win_w, wy0 + win_h
+            else:
+                pad_big = max(32, c_span // 5)
+                wx0 = max(0, cx0 - pad_big)
+                wy0 = max(0, cy0 - pad_big)
+                wx1 = min(w, cx1 + pad_big)
+                wy1 = min(h, cy1 + pad_big)
+                win_w, win_h = wx1 - wx0, wy1 - wy0
+
+            sub_lbl = labels[wy0:wy1, wx0:wx1]
+            sub_mask_bool = np.isin(sub_lbl, lbl_ids)
+            if not np.any(sub_mask_bool):
+                continue
+            sub_rgb = work[wy0:wy1, wx0:wx1]
+            sub_msk = sub_mask_bool.astype(np.uint8) * 255
+
+            # Reflect-pad smaller crops to exact `tile_size x tile_size` so 512px LaMa/MI-GAN runs at 1:1 native pixels!
+            pad_t = max(0, (tile_size - win_h) // 2) if win_h < tile_size and win_w <= tile_size else 0
+            pad_b = max(0, tile_size - win_h - pad_t) if win_h < tile_size and win_w <= tile_size else 0
+            pad_l = max(0, (tile_size - win_w) // 2) if win_w < tile_size and win_h <= tile_size else 0
+            pad_r = max(0, tile_size - win_w - pad_l) if win_w < tile_size and win_h <= tile_size else 0
+
+            if pad_t or pad_b or pad_l or pad_r:
+                run_rgb = cv2.copyMakeBorder(sub_rgb, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REFLECT_101)
+                run_msk = cv2.copyMakeBorder(sub_msk, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=0)
+            else:
+                run_rgb = sub_rgb
+                run_msk = sub_msk
+
+            pred_full: RGBImage | None = None
+            if self._vision_suite is not None:
+                try:
+                    res = self._vision_suite.inpaint_roi(run_rgb, run_msk, engine_mode="ai", local_only=True)
+                except TypeError:
+                    res = self._vision_suite.inpaint_roi(run_rgb, run_msk, engine_mode="ai")
+                if res is not None:
+                    pred_full = res[0]
+            if pred_full is None and self._session is not None:
+                pred_full = self.inpaint(run_rgb, run_msk, radius, engine_mode="ai")
+            if pred_full is None:
+                continue
+
+            pred_sub = pred_full[pad_t : pad_t + win_h, pad_l : pad_l + win_w]
+            if pred_sub.shape[:2] != (win_h, win_w):
+                pred_sub = cv2.resize(pred_sub, (win_w, win_h), interpolation=cv2.INTER_CUBIC)
+
+            soft = cv2.GaussianBlur(sub_msk.astype(np.float32) / 255.0, (0, 0), 1.0)
+            alpha = np.where(sub_msk > 0, np.maximum(soft, 0.90), soft * 0.45)
+            if reference_mask is not None and reference_mask.shape == (h, w):
+                ref_sub = reference_mask[wy0:wy1, wx0:wx1]
+                alpha = np.where(ref_sub > 0, alpha, 0.0)
+            active = alpha > 1e-3
+            if np.any(active):
+                blended = (
+                    sub_rgb.astype(np.float32) * (1.0 - alpha[..., None])
+                    + pred_sub.astype(np.float32) * alpha[..., None]
+                )
+                sub_out = sub_rgb.copy()
+                sub_out[active] = np.rint(np.clip(blended[active], 0.0, 255.0)).astype(np.uint8)
+                work[wy0:wy1, wx0:wx1] = sub_out
+                any_succeeded = True
+
+        if not any_succeeded:
+            return texture_preserving_inpaint(image, binary, radius, reference_mask=reference_mask)
+        return work

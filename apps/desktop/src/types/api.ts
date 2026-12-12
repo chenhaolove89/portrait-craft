@@ -2327,5 +2327,6 @@ export interface BurstEyeSwapResponse {
   output_path: string | null;
   rescued_faces: RescuedFaceItem[];
   skipped_reasons: string[];
+  models_used?: string[];
   message: string;
 }

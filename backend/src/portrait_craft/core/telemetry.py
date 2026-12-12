@@ -267,12 +267,14 @@ class TelemetryService:
         data_dir: Path,
         *,
         transport: httpx.BaseTransport | None = None,
+        vision_suite: Any = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.config_path = self.data_dir / "telemetry_config.json"
         self.stats_path = self.data_dir / "telemetry_stats.json"
         self.queue_dir = self.data_dir / "telemetry_queue"
         self._transport = transport
+        self._vision_suite = vision_suite
         self._lock = threading.Lock()
         self._uploading_bundles: set[str] = set()
         self._analyzer_lock = threading.Lock()
@@ -476,19 +478,32 @@ class TelemetryService:
 
                         src_arr = np.asarray(read_working_srgb(source_path).to_image(), dtype=np.uint8)
 
-            # Secondary child-safety check via cached MediaPipe face demographics even on adult presets!
+            # Secondary child-safety check via neural YuNet/SCRFD + FairFace ViT age classifier even on adult presets!
             if src_arr is not None and not is_child:
                 with contextlib.suppress(Exception):
-                    from portrait_craft.retouch.demographics import estimate_face_demographics
+                    from portrait_craft.retouch.demographics import (
+                        VisionSuiteFaceAttributeClassifier,
+                        estimate_face_demographics,
+                    )
                     from portrait_craft.retouch.face import MediaPipeFaceAnalyzer
 
                     with self._analyzer_lock:
                         if self._quick_face_analyzer is None:
                             self._quick_face_analyzer = MediaPipeFaceAnalyzer(
-                                max_faces=6, detection_max_side=960,
+                                max_faces=6,
+                                detection_max_side=960,
+                                vision_suite=self._vision_suite,
                             )
                         quick_faces = self._quick_face_analyzer.analyze(src_arr)
-                    if any(estimate_face_demographics(src_arr, qf).age_group == "child" for qf in quick_faces):
+                    nn_age_cls = (
+                        VisionSuiteFaceAttributeClassifier(self._vision_suite)
+                        if self._vision_suite is not None
+                        else None
+                    )
+                    if any(
+                        estimate_face_demographics(src_arr, qf, classifier=nn_age_cls).age_group == "child"
+                        for qf in quick_faces
+                    ):
                         is_child = True
                         allow_pixels = False
                         with self._lock:

@@ -142,10 +142,95 @@ def _load_pair_tensors(pair: FlywheelPatchPair, crop_size: int = 256) -> tuple[n
     return in_4ch, (blemish_target * mask)[None, ...], (residual.transpose(2, 0, 1) * mask[None, ...]).astype(np.float32)
 
 
+def distill_teacher_pairs_from_real_portraits(
+    portraits_dir: Path,
+    work_dir: Path,
+    *,
+    max_images: int = 200,
+) -> list[FlywheelPatchPair]:
+    """Use installed Heavy ONNX Teacher (`lama-inpaint-large` + `fairface-age-vit`) on REAL portraits
+    to produce authentic `(before, teacher_after)` 512x512 face patches (zero synthetic Gaussian fake data!).
+    """
+    import sys
+
+    backend_src = Path(__file__).resolve().parent.parent / "backend" / "src"
+    if str(backend_src) not in sys.path:
+        sys.path.insert(0, str(backend_src))
+
+    from portrait_craft.compute.local_provider import LocalComputeProvider
+    from portrait_craft.core.precision import read_working_srgb
+    from portrait_craft.retouch.demographics import (
+        VisionSuiteFaceAttributeClassifier,
+        estimate_face_demographics,
+    )
+    from portrait_craft.retouch.skin import remove_blemishes
+
+    provider = LocalComputeProvider()
+    engine = provider.engine
+    vs = provider.vision_suite
+    age_cls = VisionSuiteFaceAttributeClassifier(vs)
+
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+    files = sorted(
+        [p for p in Path(portraits_dir).rglob("*") if p.is_file() and p.suffix.lower() in exts]
+    )[:max_images]
+
+    work_dir = Path(work_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    generated: list[FlywheelPatchPair] = []
+
+    for idx, img_path in enumerate(files):
+        try:
+            rgb = np.asarray(read_working_srgb(img_path).to_image(), dtype=np.uint8)
+        except Exception:
+            continue
+        faces = engine.face_analyzer.analyze(rgb)
+        if not faces:
+            continue
+        # Hard child-safety guard via FairFace ViT
+        if any(estimate_face_demographics(rgb, f, classifier=age_cls).age_group == "child" for f in faces):
+            continue
+
+        for f_i, face in enumerate(faces[:2]):
+            blem = remove_blemishes(
+                rgb,
+                face.skin_mask,
+                strength=0.92,
+                child_safe=False,
+                freckle_reduction=0.35,
+                inpainter=engine.inpainter,
+            )
+            if blem.candidate_count <= 0:
+                continue
+            h, w = rgb.shape[:2]
+            sz = min(512, h, w)
+            if sz < 128:
+                continue
+            cx = (face.bounds[0] + face.bounds[2]) // 2
+            cy = (face.bounds[1] + face.bounds[3]) // 2
+            x0 = max(0, min(w - sz, cx - sz // 2))
+            y0 = max(0, min(h - sz, cy - sz // 2))
+            bp = work_dir / f"teacher_{idx}_{f_i}_before.png"
+            ap = work_dir / f"teacher_{idx}_{f_i}_after.png"
+            Image.fromarray(rgb[y0 : y0 + sz, x0 : x0 + sz]).save(bp)
+            Image.fromarray(blem.image[y0 : y0 + sz, x0 : x0 + sz]).save(ap)
+            generated.append(
+                FlywheelPatchPair(
+                    bundle_id=f"teacher_{idx}_{f_i}",
+                    kind="heavy_lama_teacher",
+                    has_manual_strokes=False,
+                    before_path=bp,
+                    after_path=ap,
+                )
+            )
+    return generated
+
+
 def run_finetune(
-    flywheel_dir: Path,
+    flywheel_dir: Path | None,
     output_dir: Path,
     *,
+    real_portraits_dir: Path | None = None,
     epochs: int = 12,
     batch_size: int = 8,
     lr: float = 3e-4,
@@ -158,20 +243,27 @@ def run_finetune(
     scripts_dir = Path(__file__).resolve().parent
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
-    from train_and_export_builtin_onnx import SkinDualHeadUNetV2, export_onnx_verified
+    from train_and_export_builtin_onnx import SkinUNetV2, export_single_file_onnx
 
-    pairs = discover_flywheel_patch_pairs(flywheel_dir)
-    if len(pairs) < 2:
-        raise ValueError(
-            f"Need at least 2 paired ROI samples in {flywheel_dir} to fine-tune (found {len(pairs)})."
-        )
+    pairs: list[FlywheelPatchPair] = []
+    if flywheel_dir is not None and Path(flywheel_dir).exists():
+        pairs.extend(discover_flywheel_patch_pairs(Path(flywheel_dir)))
 
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    if real_portraits_dir is not None and Path(real_portraits_dir).is_dir():
+        teacher_cache = output_dir / "_teacher_distill_cache"
+        pairs.extend(distill_teacher_pairs_from_real_portraits(Path(real_portraits_dir), teacher_cache))
+
+    if len(pairs) < 2:
+        raise ValueError(
+            f"Need at least 2 paired ROI samples (flywheel={flywheel_dir}, real_portraits={real_portraits_dir}); found {len(pairs)}."
+        )
+
     ckpt_pt = output_dir / "pc_skin_unet_v2.pt"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = SkinDualHeadUNetV2(width=20).to(device)
+    model = SkinUNetV2(width=20).to(device)
     if ckpt_pt.is_file():
         state = torch.load(ckpt_pt, map_location=device, weights_only=True)
         model.load_state_dict(state, strict=True)
@@ -227,7 +319,7 @@ def run_finetune(
     out_onnx = output_dir / "pc_skin_unet_v2.onnx"
     torch.save(model.cpu().state_dict(), ckpt_pt)
     dummy = torch.zeros((1, 4, 256, 256), dtype=torch.float32)
-    export_onnx_verified(
+    export_single_file_onnx(
         model.cpu(),
         (dummy,),
         out_onnx,
@@ -250,12 +342,24 @@ def run_finetune(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Fine-tune Portrait Craft micro-models from Oracle Flywheel data")
-    parser.add_argument("--flywheel-dir", required=True)
+    parser = argparse.ArgumentParser(
+        description="Fine-tune / distill Portrait Craft micro-models from Oracle Flywheel or Heavy LaMa Teacher on real portraits"
+    )
+    parser.add_argument("--flywheel-dir", default=None, help="Oracle telemetry receiver storage directory")
+    parser.add_argument(
+        "--real-portraits-dir",
+        default=None,
+        help="Optional local folder of real portraits for Heavy LaMa ONNX teacher-student distillation",
+    )
     parser.add_argument("--output-dir", default="backend/src/portrait_craft/models")
     parser.add_argument("--epochs", type=int, default=12)
     args = parser.parse_args()
-    report = run_finetune(Path(args.flywheel_dir), Path(args.output_dir), epochs=args.epochs)
+    report = run_finetune(
+        Path(args.flywheel_dir) if args.flywheel_dir else None,
+        Path(args.output_dir),
+        real_portraits_dir=Path(args.real_portraits_dir) if args.real_portraits_dir else None,
+        epochs=args.epochs,
+    )
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 

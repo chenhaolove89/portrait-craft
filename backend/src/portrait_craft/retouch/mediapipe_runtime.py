@@ -23,6 +23,8 @@ def task_resources() -> Iterator[None]:
     if os.name != "nt":
         yield
         return
+    site_packages = Path(mp.__file__).resolve().parent.parent
+    restore_dir = str(site_packages) if str(site_packages).isascii() else ""
     with _RESOURCE_LOCK:
         # The Tasks native loader otherwise prefixes an absolute model path with
         # the site-packages resource directory used by legacy MediaPipe graphs.
@@ -30,7 +32,7 @@ def task_resources() -> Iterator[None]:
         try:
             yield
         finally:
-            resource_util.set_resource_dir("")
+            resource_util.set_resource_dir(restore_dir)
 
 
 def load_solution(
@@ -42,13 +44,23 @@ def load_solution(
 ) -> SolutionBase:
     site_packages = Path(mp.__file__).resolve().parent.parent
     with _RESOURCE_LOCK:
-        if os.name != "nt" or str(site_packages).isascii():
+        if os.name != "nt":
             return SolutionBase(
                 binary_graph_path=graph_path,
                 side_inputs=side_inputs,
                 outputs=outputs,
                 calculator_params=calculator_params,
             )
+        if str(site_packages).isascii():
+            resource_util.set_resource_dir(str(site_packages))
+            graph = SolutionBase(
+                binary_graph_path=graph_path,
+                side_inputs=side_inputs,
+                outputs=outputs,
+                calculator_params=calculator_params,
+            )
+            graph.process(np.zeros((64, 64, 3), dtype=np.uint8))
+            return graph
 
         config = calculator_pb2.CalculatorGraphConfig()
         config.ParseFromString((site_packages / graph_path).read_bytes())

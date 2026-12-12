@@ -1159,6 +1159,7 @@ class LocalRetouchEngine:
                     hairline_fluff_fill_strength=eff_hairline_fluff,
                     face_parsing=hair_parsing,
                     protect_mask=n_protect,
+                    inpainter=self.inpainter,
                 )
             output[ny0:ny1, nx0:nx1] = n_crop
 
@@ -1242,6 +1243,7 @@ class LocalRetouchEngine:
                             skin_mask=lint_skin_excl,
                             hair_mask=lint_hair_excl,
                             jewelry_mask=lint_jewelry_excl,
+                            inpainter=self.inpainter,
                         )
                 if preset.strengths.clothing_lint_removal > 0:
                     unclaimed_lint = np.clip(1.0 - claimed_lint, 0.0, 1.0)
@@ -1256,6 +1258,7 @@ class LocalRetouchEngine:
                             skin_mask=lint_skin_excl,
                             hair_mask=lint_hair_excl,
                             jewelry_mask=lint_jewelry_excl,
+                            inpainter=self.inpainter,
                         )
             elif preset.strengths.clothing_lint_removal > 0:
                 output = apply_clothing_lint_removal(
@@ -1267,6 +1270,7 @@ class LocalRetouchEngine:
                     skin_mask=lint_skin_excl,
                     hair_mask=lint_hair_excl,
                     jewelry_mask=lint_jewelry_excl,
+                    inpainter=self.inpainter,
                 )
 
         if mask_preview is not None and mask_preview[0] == "protect" and corrections.protect:
@@ -1299,6 +1303,23 @@ class LocalRetouchEngine:
             outer_flyaway_candidates = outer_res.candidates
             if mask_preview is not None and mask_preview[0] == "hairline":
                 np.maximum(mask_preview[1], outer_res.mask, out=mask_preview[1])
+
+        # Neural 3-channel dead-white highlight texture recovery (LaMa / MI-GAN):
+        # When all 3 RGB channels clip to >=251 (e.g. blown wedding dress lace / veil / forehead hotspots)
+        # and the user pulls Highlights <= -20, mathematical channel ratios have zero texture left—delegate
+        # compact dead-white islands inside subject/foreground to 1:1 tiled neural inpainting!
+        if (
+            preset.adjustments.color.highlights <= -20.0
+            and self.inpainter is not None
+            and bool(getattr(self.inpainter, "has_neural_inpainter", False))
+        ):
+            output = _recover_three_channel_deadwhite_neural(
+                output,
+                faces,
+                subject_matte=subject_matte,
+                highlights_slider=float(preset.adjustments.color.highlights),
+                inpainter=self.inpainter,
+            )
 
         restore_protected_pixels(source, output, corrections.protect)
         if apply_geometry:
@@ -1963,3 +1984,85 @@ def warp_analyzed_faces(
             )
         )
     return warped_faces
+
+
+def _recover_three_channel_deadwhite_neural(
+    image: RGBImage,
+    faces: list[AnalyzedFace],
+    *,
+    subject_matte: NDArray[np.float32] | None,
+    highlights_slider: float,
+    inpainter: Any,
+) -> RGBImage:
+    """Synthesize missing lace/fabric/skin texture in 3-channel dead-white blowouts via 1:1 tiled LaMa/MI-GAN."""
+    inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
+    if not callable(inpaint_tiles_fn):
+        return image
+
+    h, w = image.shape[:2]
+    if h < 32 or w < 32:
+        return image
+
+    dead_white = np.min(image, axis=-1) >= 251
+    if subject_matte is not None and subject_matte.shape == (h, w):
+        dead_white = dead_white & (subject_matte >= 0.45)
+
+    total_dead = int(np.count_nonzero(dead_white))
+    # Skip if none, or if >3.5% of frame is pure white (e.g. intentional high-key white studio backdrop)
+    if total_dead < 12 or total_dead > int(h * w * 0.035):
+        return image
+
+    # Protect pinpoint eye catchlights on all detected faces
+    eye_guard = np.zeros((h, w), dtype=np.uint8)
+    for face in faces:
+        lm = face.landmarks
+        if len(lm) >= 468:
+            for e_ids in (
+                (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246),
+                (362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398),
+            ):
+                hull = cv2.convexHull(np.rint(lm[list(e_ids)]).astype(np.int32))
+                cv2.fillConvexPoly(eye_guard, hull, 255)
+    if np.any(eye_guard):
+        dead_white = dead_white & (eye_guard == 0)
+
+    cand_u8 = dead_white.astype(np.uint8)
+    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
+    if num_lbl <= 1:
+        return image
+
+    max_island = min(int(h * w * 0.015), 24_000)
+    ring_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    luma_u8 = np.mean(image, axis=-1).astype(np.float32)
+    approved = np.zeros((h, w), dtype=np.uint8)
+
+    for lbl in range(1, num_lbl):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 12 or area > max_island:
+            continue
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        sx0, sy0 = max(0, bx - 5), max(0, by - 5)
+        sx1, sy1 = min(w, bx + bw + 5), min(h, by + bh + 5)
+        comp = (labels[sy0:sy1, sx0:sx1] == lbl).astype(np.uint8)
+        ring = (cv2.dilate(comp, ring_k) - comp) > 0
+        if int(np.count_nonzero(ring)) < 8:
+            continue
+        ring_med = float(np.median(luma_u8[sy0:sy1, sx0:sx1][ring]))
+        if 155.0 <= ring_med <= 249.5:
+            approved[sy0:sy1, sx0:sx1] = np.maximum(approved[sy0:sy1, sx0:sx1], comp * 255)
+
+    if not np.any(approved):
+        return image
+
+    inpaint_mask = cv2.dilate(approved, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    if np.any(eye_guard):
+        inpaint_mask[eye_guard > 0] = 0
+
+    synthesized = inpaint_tiles_fn(image, inpaint_mask, 4.0)
+    strength = float(np.clip((abs(highlights_slider) - 15.0) / 75.0, 0.20, 0.88))
+    alpha = (cv2.GaussianBlur(inpaint_mask.astype(np.float32) / 255.0, (0, 0), 1.4) * strength)[..., None]
+    out_f = image.astype(np.float32) * (1.0 - alpha) + synthesized.astype(np.float32) * alpha
+    return np.rint(np.clip(out_f, 0.0, 255.0)).astype(np.uint8)

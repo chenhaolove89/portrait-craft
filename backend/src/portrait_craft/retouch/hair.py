@@ -7,7 +7,7 @@ so all warps compose in a single native float32 remap pass without double interp
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -680,6 +680,7 @@ def refine_hair(
     hairline_fluff_fill_strength: float = 0.0,
     face_parsing: FaceParsingMaps | None = None,
     protect_mask: FloatMap | None = None,
+    inpainter: Any = None,
 ) -> RGBImage:
     """Fill hair-part gaps, M-temple hairline micro-fluff, silver hairs, dyed roots, and silky shine."""
     s_part = float(np.clip(part_fill_strength, 0.0, 1.0))
@@ -837,32 +838,59 @@ def refine_hair(
                     p_sub = np.clip(protect_mask[y0:y1, x0:x1].astype(np.float32), 0.0, 1.0)
                     part_soft = part_soft * np.where(p_sub > 0.01, 0.0, 1.0 - p_sub).astype(np.float32)
                 if float(part_soft.max()) >= 0.05:
-                    # Sample clean surrounding dark hair base color (excluding the bright scalp gap itself).
-                    clean_hair_w = np.clip(
-                        (dark_solid_u8.astype(np.float32) / 255.0)
-                        * (1.0 - np.clip(part_soft * 2.5, 0.0, 1.0)),
-                        0.0,
-                        1.0,
-                    )
-                    if float(clean_hair_w.max()) > 0.08:
-                        ref_sig = max(4.0, face_width * 0.055)
-                        target_l = weighted_blur(light, clean_hair_w, ref_sig)
-                        target_a = weighted_blur(a_ch, clean_hair_w, ref_sig)
-                        target_b = weighted_blur(b_ch, clean_hair_w, ref_sig)
-                        # Blend scalp pixels smoothly toward natural hair roots while keeping fine strand texture.
-                        fine_sig = max(0.7, min(1.8, face_width * 0.0045))
-                        strand_detail = light - _fast_gaussian_blur(light, fine_sig)
-                        alpha_p = np.clip(part_soft * np.float32(s_part * 0.82), 0.0, 0.82)
-                        delta_l = np.minimum(np.float32(0.0), target_l - light) * alpha_p
-                        filled_l = np.clip(
-                            light + delta_l + strand_detail * (alpha_p * np.float32(0.35)),
+                    # Prefer 1:1 native neural LaMa / MI-GAN strand synthesis across enclosed scalp parting slits!
+                    inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None) if inpainter is not None else None
+                    has_nn_inp = bool(getattr(inpainter, "has_neural_inpainter", False))
+                    part_nn_mask = ((part_soft >= 0.16) & (enclosed > 0.30)).astype(np.uint8) * 255
+                    if has_nn_inp and callable(inpaint_tiles_fn) and int(np.count_nonzero(part_nn_mask)) >= 8:
+                        part_nn_dil = cv2.dilate(
+                            part_nn_mask,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+                        )
+                        part_nn_dil = np.where((sub_forehead_guard < 0.35) & (clip_guard < 0.25), part_nn_dil, 0).astype(np.uint8)
+                        nn_filled_rgb = inpaint_tiles_fn(
+                            sub_img,
+                            part_nn_dil,
+                            max(3.0, face_width * 0.015),
+                            reference_mask=None,
+                        )
+                        nn_lab = rgb_to_lab(nn_filled_rgb)
+                        alpha_p = np.clip(part_soft * np.float32(s_part * 0.90), 0.0, 0.90)
+                        # Only darken bright scalp gap toward synthesized hair strands (never brighten existing dark hair)
+                        new_l = np.clip(
+                            light + np.minimum(np.float32(0.0), nn_lab[:, :, 0] - light) * alpha_p,
                             0.0,
                             100.0,
                         )
-                        new_l = filled_l
-                        new_a = a_ch + (target_a - a_ch) * alpha_p
-                        new_b = b_ch + (target_b - b_ch) * alpha_p
+                        new_a = a_ch + (nn_lab[:, :, 1] - a_ch) * alpha_p
+                        new_b = b_ch + (nn_lab[:, :, 2] - b_ch) * alpha_p
                         changed_mask |= alpha_p > 0.005
+                    else:
+                        # T0 offline fallback when no neural inpaint model is installed
+                        clean_hair_w = np.clip(
+                            (dark_solid_u8.astype(np.float32) / 255.0)
+                            * (1.0 - np.clip(part_soft * 2.5, 0.0, 1.0)),
+                            0.0,
+                            1.0,
+                        )
+                        if float(clean_hair_w.max()) > 0.08:
+                            ref_sig = max(4.0, face_width * 0.055)
+                            target_l = weighted_blur(light, clean_hair_w, ref_sig)
+                            target_a = weighted_blur(a_ch, clean_hair_w, ref_sig)
+                            target_b = weighted_blur(b_ch, clean_hair_w, ref_sig)
+                            fine_sig = max(0.7, min(1.8, face_width * 0.0045))
+                            strand_detail = light - _fast_gaussian_blur(light, fine_sig)
+                            alpha_p = np.clip(part_soft * np.float32(s_part * 0.82), 0.0, 0.82)
+                            delta_l = np.minimum(np.float32(0.0), target_l - light) * alpha_p
+                            filled_l = np.clip(
+                                light + delta_l + strand_detail * (alpha_p * np.float32(0.35)),
+                                0.0,
+                                100.0,
+                            )
+                            new_l = filled_l
+                            new_a = a_ch + (target_a - a_ch) * alpha_p
+                            new_b = b_ch + (target_b - b_ch) * alpha_p
+                            changed_mask |= alpha_p > 0.005
 
     # 2) White/gray hair natural darkening (silver strands -> local healthy hair tone, keeping strand texture).
     if s_white > 0.0 and float(safe_hair.max()) >= 0.15:

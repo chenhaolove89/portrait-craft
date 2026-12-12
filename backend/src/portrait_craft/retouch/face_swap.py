@@ -57,6 +57,7 @@ class BurstEyeSwapResult:
     composite_rgb: RGBImage
     rescued_faces: list[RescuedFaceDetail]
     skipped_reasons: list[str]
+    models_used: list[str] | None = None
 
 
 def _cosine_sim(a: NDArray[np.float32], b: NDArray[np.float32]) -> float:
@@ -383,6 +384,179 @@ def select_best_donor_labels_streaming(
     return winners, skipped, True
 
 
+_RIGHT_EYE_CORE_IDS: tuple[int, ...] = (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246)
+_LEFT_EYE_CORE_IDS: tuple[int, ...] = (362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398)
+_FFHQ_5PT_512 = np.array(
+    [
+        [192.98138, 239.94708],
+        [318.90277, 240.19360],
+        [256.63416, 314.01935],
+        [201.26117, 371.41043],
+        [313.08905, 371.15118],
+    ],
+    dtype=np.float32,
+)
+
+
+def _compute_neural_occlusion_exclusion(
+    vision_suite: Any,
+    target_rgb: RGBImage,
+    t_face: AnalyzedFace,
+    models_used: list[str],
+) -> NDArray[np.uint8] | None:
+    """Use neural 19-class FaceParsing (SegFormer/BiSeNet) or MediaPipeHairSegmenter to exclude bangs & eyeglass rims."""
+    if vision_suite is None or not hasattr(vision_suite, "face_parsing_crop_bounds"):
+        return None
+    h, w = target_rgb.shape[:2]
+    px0, py0, px1, py1 = vision_suite.face_parsing_crop_bounds(t_face, target_rgb.shape)
+    if px1 <= px0 or py1 <= py0:
+        return None
+
+    crop = target_rgb[py0:py1, px0:px1]
+    parsed = None
+    if hasattr(vision_suite, "manager") and vision_suite.manager.resolve_slot_candidates("face_parsing"):
+        parsed = vision_suite.predict_face_parsing_for_crop(crop)
+    if parsed is None and hasattr(vision_suite, "synthesize_foundation_face_parsing"):
+        local_lm = t_face.landmarks - np.array([[float(px0), float(py0)]], dtype=np.float32)
+        local_skin = t_face.skin_mask[py0:py1, px0:px1]
+        parsed = vision_suite.synthesize_foundation_face_parsing(crop, local_lm, local_skin)
+    if parsed is None:
+        return None
+
+    if parsed.model_id and parsed.model_id not in models_used:
+        models_used.append(parsed.model_id)
+
+    occ_crop = ((parsed.hair >= 0.45) | (parsed.eyeglass_frame >= 0.35)).astype(np.uint8) * 255
+    if not np.any(occ_crop):
+        return None
+
+    full_occ = np.zeros((h, w), dtype=np.uint8)
+    full_occ[py0:py1, px0:px1] = occ_crop
+
+    # Always keep the tight palpebral eyeball aperture unblocked so open pupils are never clipped by halo
+    if len(t_face.landmarks) >= 468:
+        pts_i32 = np.rint(t_face.landmarks).astype(np.int32)
+        for core_ids in (_RIGHT_EYE_CORE_IDS, _LEFT_EYE_CORE_IDS):
+            cv2.fillPoly(full_occ, [pts_i32[list(core_ids)]], 0)
+    return full_occ
+
+
+def _enhance_soft_donor_face_neural(
+    vision_suite: Any,
+    donor_rgb: RGBImage,
+    d_face: AnalyzedFace,
+    models_used: list[str],
+) -> RGBImage:
+    """Enhance soft open-eye donor face crop via high-fidelity CodeFormer (`restore_face_crop`, w=0.84)."""
+    if (
+        vision_suite is None
+        or len(d_face.landmarks) < 468
+        or not hasattr(vision_suite, "manager")
+        or not vision_suite.manager.resolve_slot_candidates("face_restore")
+    ):
+        return donor_rgb
+
+    lm = d_face.landmarks
+    src_5pt = np.array(
+        [
+            np.mean(lm[[33, 133, 159, 145]], axis=0),
+            np.mean(lm[[362, 263, 386, 374]], axis=0),
+            lm[1],
+            lm[61],
+            lm[291],
+        ],
+        dtype=np.float32,
+    )
+    aff, _ = cv2.estimateAffinePartial2D(src_5pt, _FFHQ_5PT_512, method=cv2.LMEDS)
+    if aff is None:
+        return donor_rgb
+
+    aligned_512 = cv2.warpAffine(donor_rgb, aff, (512, 512), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT101)
+    restored = vision_suite.restore_face_crop(aligned_512, fidelity_w=0.84)
+    if restored is None:
+        return donor_rgb
+    restored_512, model_id = restored
+    if model_id and model_id not in models_used:
+        models_used.append(model_id)
+
+    inv_aff = cv2.invertAffineTransform(aff)
+    h, w = donor_rgb.shape[:2]
+    x0, y0, x1, y1 = d_face.bounds
+    pad = max(16, round(max(x1 - x0, y1 - y0) * 0.20))
+    rx0, ry0 = max(0, x0 - pad), max(0, y0 - pad)
+    rx1, ry1 = min(w, x1 + pad), min(h, y1 + pad)
+    local_inv = inv_aff.copy()
+    local_inv[0, 2] -= float(rx0)
+    local_inv[1, 2] -= float(ry0)
+
+    warped_back = cv2.warpAffine(
+        np.rint(np.clip(restored_512 * 255.0 if restored_512.max() <= 1.5 else restored_512, 0.0, 255.0)).astype(np.uint8),
+        local_inv,
+        (rx1 - rx0, ry1 - ry0),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_TRANSPARENT,
+    )
+    mask_512 = np.zeros((512, 512), dtype=np.float32)
+    cv2.circle(mask_512, (256, 260), 195, 1.0, -1)
+    mask_512 = cv2.GaussianBlur(mask_512, (0, 0), 18.0)
+    alpha = cv2.warpAffine(mask_512, local_inv, (rx1 - rx0, ry1 - ry0), flags=cv2.INTER_LINEAR)[..., None] * 0.65
+
+    out = donor_rgb.copy()
+    base_sub = out[ry0:ry1, rx0:rx1].astype(np.float32)
+    out[ry0:ry1, rx0:rx1] = np.rint(np.clip(base_sub * (1.0 - alpha) + warped_back.astype(np.float32) * alpha, 0.0, 255.0)).astype(np.uint8)
+    return out
+
+
+def _collect_high_residual_seam_ring(
+    before_rgb: RGBImage,
+    after_rgb: RGBImage,
+    applied_mask: NDArray[np.uint8],
+    target_faces: Sequence[AnalyzedFace] = (),
+) -> NDArray[np.uint8] | None:
+    """Detect any transition perimeter ring with residual lighting/crease gradient discontinuity for LaMa healing."""
+    ys, xs = np.nonzero(applied_mask > 0)
+    if ys.size < 24:
+        return None
+    h, w = after_rgb.shape[:2]
+    rx0, ry0 = max(0, int(xs.min()) - 8), max(0, int(ys.min()) - 8)
+    rx1, ry1 = min(w, int(xs.max()) + 9), min(h, int(ys.max()) + 9)
+    sub_m = applied_mask[ry0:ry1, rx0:rx1]
+    dil = cv2.dilate(sub_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    ero = cv2.erode(sub_m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    ring = ((dil > 128) & (ero == 0)).astype(np.uint8) * 255
+    if int(np.count_nonzero(ring)) < 16:
+        return None
+
+    sub_after_gray = cv2.cvtColor(after_rgb[ry0:ry1, rx0:rx1], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    sub_before_gray = cv2.cvtColor(before_rgb[ry0:ry1, rx0:rx1], cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx_a = cv2.Sobel(sub_after_gray, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy_a = cv2.Sobel(sub_after_gray, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    gx_b = cv2.Sobel(sub_before_gray, cv2.CV_32F, 1, 0, ksize=3) * 0.25
+    gy_b = cv2.Sobel(sub_before_gray, cv2.CV_32F, 0, 1, ksize=3) * 0.25
+    added_grad = np.hypot(gx_a - gx_b, gy_a - gy_b)
+    ring_p90 = float(np.percentile(added_grad[ring > 0], 90))
+    if ring_p90 < 12.5:
+        return None
+
+    hot_seam = ((ring > 0) & (added_grad >= 9.5)).astype(np.uint8) * 255
+    if int(np.count_nonzero(hot_seam)) < 8:
+        return None
+    hot_seam = cv2.dilate(hot_seam, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    full_seam = np.zeros((h, w), dtype=np.uint8)
+    full_seam[ry0:ry1, rx0:rx1] = hot_seam
+
+    # Hard-protect newly pasted crisp eyeballs/irises/lashes so LaMa ONLY heals outer skin transition seams!
+    for tf in target_faces:
+        if len(tf.landmarks) >= 468:
+            pts_i32 = np.rint(tf.landmarks).astype(np.int32)
+            eye_prot = np.zeros((h, w), dtype=np.uint8)
+            for core_ids in (_RIGHT_EYE_CORE_IDS, _LEFT_EYE_CORE_IDS):
+                cv2.fillPoly(eye_prot, [pts_i32[list(core_ids)]], 255)
+            eye_prot = cv2.dilate(eye_prot, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+            full_seam[eye_prot > 0] = 0
+    return full_seam if np.any(full_seam) else None
+
+
 def swap_open_eyes_from_donors(
     target_label: str,
     target_rgb: RGBImage,
@@ -390,6 +564,7 @@ def swap_open_eyes_from_donors(
     face_analyzer: FaceAnalyzer,
     *,
     vision_suite: Any = None,
+    inpainter: Any = None,
     target_face_indices: Sequence[int] | None = None,
     region_mode: SwapRegionMode = "eyes_only",
     allow_already_open: bool = False,
@@ -429,6 +604,15 @@ def swap_open_eyes_from_donors(
     composite = target_rgb.copy()
     rescued: list[RescuedFaceDetail] = []
     skipped: list[str] = []
+    models_used: list[str] = []
+    if embedder is not None and embedder.name != "vision-suite-face-embed":
+        models_used.append(embedder.name)
+
+    # Collect all matched face jobs first so heavy GPU models run in Stage-First (Model-Major) batches
+    # without VRAM eviction thrashing in serial_mode!
+    planned_jobs: list[
+        tuple[int, AnalyzedFace, FaceCullMetrics, SwapRegionMode, str, RGBImage, AnalyzedFace, FaceCullMetrics, float]
+    ] = []
 
     for f_idx, t_face in enumerate(target_faces):
         if f_idx >= len(target_cull.faces) or f_idx >= len(target_ids.faces):
@@ -497,19 +681,43 @@ def swap_open_eyes_from_donors(
             continue
 
         _score, chosen_label, chosen_rgb, chosen_face, chosen_met, chosen_sim = best_match
+        planned_jobs.append(
+            (f_idx, t_face, t_metric, effective_mode, chosen_label, chosen_rgb, chosen_face, chosen_met, chosen_sim)
+        )
+
+    if not planned_jobs:
+        return BurstEyeSwapResult(composite, rescued, skipped, models_used=models_used)
+
+    # --- Model Stage 1: Neural Occlusion Parsing (SegFormer-B5 / BiSeNet / MediaPipeHairSegmenter) ---
+    # Batched across all active target faces so bangs/forehead hair strands & eyeglass rims are never ghosted!
+    occlusion_by_face: dict[int, NDArray[np.uint8] | None] = {}
+    for f_idx, t_face, *_ in planned_jobs:
+        occlusion_by_face[f_idx] = _compute_neural_occlusion_exclusion(vision_suite, target_rgb, t_face, models_used)
+
+    # --- Model Stage 2: Neural Clarity Alignment (CodeFormer high-fidelity w=0.84) ---
+    # Batched across any donor face that is noticeably softer than target focus!
+    enhanced_donors: dict[int, RGBImage] = {}
+    for f_idx, _t_face, t_metric, _eff_mode, _c_lbl, chosen_rgb, chosen_face, chosen_met, _sim in planned_jobs:
+        if chosen_met.eye_sharpness < max(22.0, t_metric.eye_sharpness * 0.86):
+            enhanced_donors[f_idx] = _enhance_soft_donor_face_neural(vision_suite, chosen_rgb, chosen_face, models_used)
+        else:
+            enhanced_donors[f_idx] = chosen_rgb
+
+    # --- Stage 3A: Per-Orbit / Affine Geometric Registration + Poisson Fusion ---
+    combined_applied_masks = np.zeros((th, tw), dtype=np.uint8)
+
+    for f_idx, t_face, t_metric, effective_mode, chosen_label, _orig_d_rgb, chosen_face, chosen_met, chosen_sim in planned_jobs:
+        donor_work_rgb = enhanced_donors[f_idx]
+        occ_excl = occlusion_by_face.get(f_idx)
         blended_any = False
 
         if effective_mode == "eyes_only" and len(t_face.landmarks) >= 468 and len(chosen_face.landmarks) >= 468:
-            # Surgical asymmetric wink check: if one eye blinked while the other eye is genuinely wide open,
-            # leave the already-open eye's native pixels 100% untouched!
             bs = t_face.blendshapes or {}
             blink_r = float(bs.get("eyeBlinkRight", 0.5))
             blink_l = float(bs.get("eyeBlinkLeft", 0.5))
             skip_right = (not allow_already_open) and bool(bs) and blink_r < 0.22 and blink_l >= 0.45
             skip_left = (not allow_already_open) and bool(bs) and blink_l < 0.22 and blink_r >= 0.45
 
-            # Independent per-orbit alignment & single-component Poisson clone:
-            # eliminates 3D head-yaw inter-pupillary foreshortening drift and nose-bridge bleed!
             for skip_orb, anchor_ids, poly_ids in (
                 (skip_right, _RIGHT_ORBITAL_ANCHORS, _RIGHT_ORBIT_POLY),
                 (skip_left, _LEFT_ORBITAL_ANCHORS, _LEFT_ORBIT_POLY),
@@ -522,8 +730,13 @@ def swap_open_eyes_from_donors(
                 if orb_aff is None:
                     continue
                 orb_mask = _build_single_orbit_mask((th, tw), t_face.landmarks, t_face, poly_ids)
-                if _warp_and_poisson_blend_component(composite, chosen_rgb, orb_aff, orb_mask, t_face.bounds):
+                if occ_excl is not None:
+                    trimmed = np.where(occ_excl > 0, 0, orb_mask).astype(np.uint8)
+                    if int(np.count_nonzero(trimmed)) >= 24:
+                        orb_mask = trimmed
+                if _warp_and_poisson_blend_component(composite, donor_work_rgb, orb_aff, orb_mask, t_face.bounds):
                     blended_any = True
+                    combined_applied_masks = np.maximum(combined_applied_masks, orb_mask)
         else:
             src_pts = _extract_alignment_points(chosen_face.landmarks, chosen_face, effective_mode)
             dst_pts = _extract_alignment_points(t_face.landmarks, t_face, effective_mode)
@@ -532,9 +745,13 @@ def swap_open_eyes_from_donors(
             )
             if affine is not None:
                 swap_mask = _build_swap_region_mask((th, tw), t_face.landmarks, t_face, effective_mode)
-                blended_any = _warp_and_poisson_blend_component(
-                    composite, chosen_rgb, affine, swap_mask, t_face.bounds,
-                )
+                if occ_excl is not None:
+                    trimmed = np.where(occ_excl > 0, 0, swap_mask).astype(np.uint8)
+                    if int(np.count_nonzero(trimmed)) >= 32:
+                        swap_mask = trimmed
+                if _warp_and_poisson_blend_component(composite, donor_work_rgb, affine, swap_mask, t_face.bounds):
+                    blended_any = True
+                    combined_applied_masks = np.maximum(combined_applied_masks, swap_mask)
 
         if not blended_any:
             skipped.append(f"人物 {f_idx + 1}：姿态差异过大，放弃几何对齐")
@@ -553,7 +770,18 @@ def swap_open_eyes_from_donors(
             )
         )
 
-    return BurstEyeSwapResult(composite, rescued, skipped)
+    # --- Model Stage 3B: Neural Seam Healing (1:1 Tiled LaMa / MI-GAN) ---
+    # Batched in one pass across any residual lighting/crease seam rings!
+    if rescued and inpainter is not None and bool(getattr(inpainter, "has_neural_inpainter", False)):
+        seam_mask = _collect_high_residual_seam_ring(target_rgb, composite, combined_applied_masks, target_faces)
+        inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
+        if seam_mask is not None and callable(inpaint_tiles_fn):
+            composite = inpaint_tiles_fn(composite, seam_mask, 3.0)
+            inp_id = getattr(inpainter, "active_model_id", None)
+            if inp_id and inp_id not in models_used:
+                models_used.append(str(inp_id))
+
+    return BurstEyeSwapResult(composite, rescued, skipped, models_used=models_used)
 
 
 class _PrecomputedFaceAnalyzer(FaceAnalyzer):

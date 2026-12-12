@@ -276,14 +276,25 @@ def remove_eyeglass_glare(
             np.clip(converted.astype(np.float32) * (1.0 - nn_w) + nn_clean_rgb * nn_w, 0.0, 255.0)
         ).astype(np.uint8)
 
-    # For completely blown-out opaque specular cores (L* > 92, non-eye), recover structure via neural inpainter
+    # Neural 1:1 tiled LaMa / MI-GAN generative structure recovery on specular glare & heavy AR-coating cores
     if inpainter is not None:
-        blown_core = (light > 92.0) & (safe_lens > 0.50) & (eye_soft < 0.22) & (white_glare_raw > 0.65)
-        if 4 <= int(np.count_nonzero(blown_core)) <= max(32, int((face_width * 0.14) ** 2)):
-            inpaint_m = cv2.dilate(blown_core.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-            ref_m = ((non_glare_skin > 0.25) & (inpaint_m == 0)).astype(np.uint8) * 255
-            inp_rgb = inpainter.inpaint(converted, inpaint_m, max(2.0, min(6.0, face_width * 0.012)), reference_mask=ref_m)
-            inp_w = (cv2.GaussianBlur(inpaint_m.astype(np.float32) / 255.0, (0, 0), 1.0) * safe_lens * s * 0.72)[:, :, None]
+        glare_core = (
+            (safe_lens > 0.38)
+            & (eye_soft < 0.28)
+            & ((light > 90.0) | ((glare_soft >= 0.34) & ((white_glare_raw > 0.42) | (coating_raw > 0.55))))
+        )
+        max_glare_area = max(64, int((face_width * 0.24) ** 2))
+        if 4 <= int(np.count_nonzero(glare_core)) <= max_glare_area:
+            inpaint_m = cv2.dilate(glare_core.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+            inpaint_m = np.where(safe_lens > 0.25, inpaint_m, 0).astype(np.uint8)
+            ref_m = ((non_glare_skin > 0.22) & (inpaint_m == 0)).astype(np.uint8) * 255
+            inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
+            rad = max(2.0, min(6.0, face_width * 0.012))
+            if callable(inpaint_tiles_fn):
+                inp_rgb = inpaint_tiles_fn(converted, inpaint_m, rad, reference_mask=None)
+            else:
+                inp_rgb = inpainter.inpaint(converted, inpaint_m, rad, reference_mask=ref_m)
+            inp_w = (cv2.GaussianBlur(inpaint_m.astype(np.float32) / 255.0, (0, 0), 1.1) * safe_lens * s * 0.78)[:, :, None]
             converted = np.rint(
                 np.clip(converted.astype(np.float32) * (1.0 - inp_w) + inp_rgb.astype(np.float32) * inp_w, 0.0, 255.0)
             ).astype(np.uint8)

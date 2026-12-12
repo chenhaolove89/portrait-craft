@@ -273,7 +273,11 @@ def remove_blemishes(
         inpaint_mask = cv2.dilate(candidate_mask, inpaint_kernel)
         inpaint_mask[skin_mask == 0] = 0
         if inpainter is not None:
-            cleaned = inpainter.inpaint(work, inpaint_mask, inpaint_radius, reference_mask=skin_mask)
+            inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
+            if callable(inpaint_tiles_fn):
+                cleaned = inpaint_tiles_fn(work, inpaint_mask, inpaint_radius, reference_mask=skin_mask)
+            else:
+                cleaned = inpainter.inpaint(work, inpaint_mask, inpaint_radius, reference_mask=skin_mask)
         else:
             cleaned = texture_preserving_inpaint(
                 work, inpaint_mask, inpaint_radius, reference_mask=skin_mask,
