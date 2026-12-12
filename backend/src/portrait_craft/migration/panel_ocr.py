@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from functools import lru_cache
 from io import BytesIO
@@ -119,7 +120,26 @@ def _run_local_ocr_if_available(image_bytes: bytes) -> tuple[str, str, int, list
     bar_rows = int(np.sum(row_density > 0.12)) // max(1, int(rgb.shape[0] * 0.025))
     detected_bars = min(40, max(0, bar_rows))
 
-    # 1) Prefer RapidOCR ONNX Runtime (pure offline Chinese+English OCR) if present
+    # 0) Primary built-in ONNX Runtime (CUDA / CPU) Apache-2.0 PP-OCRv4 Chinese+English engine
+    try:
+        from portrait_craft.migration.ppocr_onnx import get_native_ppocr_engine
+
+        allow_dl = not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        pp_engine = get_native_ppocr_engine()
+        pp_out = pp_engine.recognize(rgb, allow_download=allow_dl)
+        if pp_out is not None:
+            pp_text, pp_spans = pp_out
+            if pp_text.strip():
+                return (
+                    pp_text.strip(),
+                    f"ppocr_v4_onnx({pp_engine.provider})",
+                    max(detected_bars, len(pp_spans) // 2),
+                    warnings,
+                )
+    except Exception as exc:
+        warnings.append(f"内置 PP-OCRv4 ONNX 推理降级：{exc}")
+
+    # 1) Secondary RapidOCR ONNX Runtime package if present
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
 

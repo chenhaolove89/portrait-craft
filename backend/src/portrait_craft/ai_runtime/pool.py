@@ -205,9 +205,23 @@ def _open_onnx_session(
             str(model_path), sess_options=opts, providers=configured_providers or None
         )
     except Exception:
-        return ort.InferenceSession(
-            str(model_path), sess_options=opts, providers=selected or None
-        )
+        try:
+            return ort.InferenceSession(
+                str(model_path), sess_options=opts, providers=selected or None
+            )
+        except Exception:
+            # Fallback for ONNX Runtime FP16 SimplifiedLayerNormFusion optimizer bug & Windows Unicode paths
+            basic_opts = ort.SessionOptions()
+            basic_opts.log_severity_level = 3
+            basic_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+            has_ext_data = (
+                Path(str(model_path) + ".data").is_file()
+                or Path(str(model_path) + "_data").is_file()
+            )
+            src_arg: Any = str(model_path) if has_ext_data else model_path.read_bytes()
+            return ort.InferenceSession(
+                src_arg, sess_options=basic_opts, providers=selected or None
+            )
 
 
 def session_active_provider(session: Any, requested: Sequence[str]) -> str:

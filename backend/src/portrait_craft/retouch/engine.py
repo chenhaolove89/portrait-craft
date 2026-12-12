@@ -806,6 +806,8 @@ class LocalRetouchEngine:
                     correct_mask, strokes=corrections.hairline,
                     size=source_size, origin=(cx0, cy0),
                 ) if corrections.hairline else None,
+                face_parsing=crop_parsing,
+                inpainter=self.inpainter,
             )
             if mask_preview is not None and in_roi:
                 target, destination = mask_preview
@@ -1010,6 +1012,8 @@ class LocalRetouchEngine:
                     local_landmarks,
                     teeth_neatness=eff_teeth_neat,
                     gummy_smile_reduce=eff_gummy,
+                    face_parsing=crop_parsing,
+                    inpainter=self.inpainter,
                 )
             crop = apply_manual_makeup(
                 crop,

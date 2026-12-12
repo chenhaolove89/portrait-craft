@@ -285,44 +285,51 @@ def _extend_studio_backdrop_edges(
     if float(fill_w.max()) < 0.005:
         return arr
 
-    # Preserve subtle organic paper grain anchored to a canonical 1440px grid so 4K/6K exports
-    # match the physical paper grain scale seen in preview.
-    grain_sig = max(1.0, min(2.4, ref_min * 0.0012))
-    interior_hf = light - cv2.GaussianBlur(light, (0, 0), grain_sig)
-    noise_std = float(np.clip(np.std(interior_hf[interior_bg]), 0.12, 1.2))
-    grain_seed = int(round(med_l * 100.0)) + 137
-    max_ref = max(ref_w, ref_h)
-    if max_ref > 1440:
-        g_scale = 1440.0 / float(max_ref)
-        gw = max(1, round(ref_w * g_scale))
-        gh = max(1, round(ref_h * g_scale))
-        base_g = np.random.default_rng(grain_seed).standard_normal((gh, gw), dtype=np.float32)
-        full_g = cv2.resize(base_g, (ref_w, ref_h), interpolation=cv2.INTER_LINEAR)
-        g_std = float(full_g.std())
-        if g_std > 1e-4:
-            full_g = full_g * (1.0 / g_std)
+    # Prefer 1:1 native-resolution neural backdrop paper synthesis (LaMa / MI-GAN) — zero random fake noise!
+    inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None) if inpainter is not None else None
+    has_nn_inp = bool(getattr(inpainter, "has_neural_inpainter", False))
+    ref_u8 = (interior_bg & (clutter_dil == 0)).astype(np.uint8) * 255
+    if has_nn_inp and callable(inpaint_tiles_fn) and np.any(ref_u8):
+        arr_u8 = np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
+        inp_u8 = inpaint_tiles_fn(arr_u8, clutter_dil, max(4.0, float(dil_r)), reference_mask=None)
+        inp_f = inp_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+        converted = np.clip(arr + (inp_f - arr) * fill_w[:, :, None], np.float32(0.0), np.float32(1.0))
     else:
-        full_g = np.random.default_rng(grain_seed).standard_normal((ref_h, ref_w), dtype=np.float32)
-    if reference_size is not None and (ref_w, ref_h) != (w, h):
-        subtle_grain = (full_g[oy : oy + h, ox : ox + w] * np.float32(noise_std * 0.45)).astype(np.float32)
-    else:
-        subtle_grain = (full_g * np.float32(noise_std * 0.45)).astype(np.float32)
+        # T0 offline fallback when no neural ONNX inpaint model is installed
+        grain_sig = max(1.0, min(2.4, ref_min * 0.0012))
+        interior_hf = light - cv2.GaussianBlur(light, (0, 0), grain_sig)
+        noise_std = float(np.clip(np.std(interior_hf[interior_bg]), 0.12, 1.2))
+        grain_seed = int(round(med_l * 100.0)) + 137
+        max_ref = max(ref_w, ref_h)
+        if max_ref > 1440:
+            g_scale = 1440.0 / float(max_ref)
+            gw = max(1, round(ref_w * g_scale))
+            gh = max(1, round(ref_h * g_scale))
+            base_g = np.random.default_rng(grain_seed).standard_normal((gh, gw), dtype=np.float32)
+            full_g = cv2.resize(base_g, (ref_w, ref_h), interpolation=cv2.INTER_LINEAR)
+            g_std = float(full_g.std())
+            if g_std > 1e-4:
+                full_g = full_g * (1.0 / g_std)
+        else:
+            full_g = np.random.default_rng(grain_seed).standard_normal((ref_h, ref_w), dtype=np.float32)
+        if reference_size is not None and (ref_w, ref_h) != (w, h):
+            subtle_grain = (full_g[oy : oy + h, ox : ox + w] * np.float32(noise_std * 0.45)).astype(np.float32)
+        else:
+            subtle_grain = (full_g * np.float32(noise_std * 0.45)).astype(np.float32)
 
-    lab_out = lab.copy()
-    lab_out[:, :, 0] = np.clip(
-        light + (ext_l + subtle_grain - light) * fill_w,
-        np.float32(0.0),
-        np.float32(100.0),
-    )
-    lab_out[:, :, 1] = a_ch + (ext_a - a_ch) * fill_w
-    lab_out[:, :, 2] = b_ch + (ext_b - b_ch) * fill_w
-    converted = lab_to_rgb_float(lab_out)
-    if inpainter is not None and bool(getattr(inpainter, "available", False)):
-        inpaint_fn = getattr(inpainter, "inpaint", None)
-        if callable(inpaint_fn):
-            arr_u8 = np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
-            ref_u8 = (interior_bg & (clutter_dil == 0)).astype(np.uint8) * 255
-            if np.any(ref_u8):
+        lab_out = lab.copy()
+        lab_out[:, :, 0] = np.clip(
+            light + (ext_l + subtle_grain - light) * fill_w,
+            np.float32(0.0),
+            np.float32(100.0),
+        )
+        lab_out[:, :, 1] = a_ch + (ext_a - a_ch) * fill_w
+        lab_out[:, :, 2] = b_ch + (ext_b - b_ch) * fill_w
+        converted = lab_to_rgb_float(lab_out)
+        if inpainter is not None and bool(getattr(inpainter, "available", False)):
+            inpaint_fn = getattr(inpainter, "inpaint", None)
+            if callable(inpaint_fn) and np.any(ref_u8):
+                arr_u8 = np.rint(np.clip(arr, 0.0, 1.0) * 255.0).astype(np.uint8)
                 inp_u8 = inpaint_fn(arr_u8, clutter_dil, max(4.0, float(dil_r)), reference_mask=ref_u8)
                 inp_f = inp_u8.astype(np.float32) * np.float32(1.0 / 255.0)
                 converted = np.clip(converted * np.float32(0.45) + inp_f * np.float32(0.55), 0.0, 1.0)

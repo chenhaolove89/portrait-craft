@@ -394,6 +394,45 @@ def _resize_rgb_max_edge(rgb: RGBImage, max_edge: int) -> RGBImage:
     )
 
 
+_SIGLIP2_IQA_CACHE: dict[int, tuple[NDArray[np.float32], NDArray[np.float32]]] | None = None
+
+
+def _predict_siglip2_iqa_head(embedding: NDArray[np.float32] | None) -> tuple[float, float, float] | None:
+    """Evaluate calibrated SigLIP 2 (sharpness_100, exposure_100, aesthetic_100) linear head in 0.01 ms."""
+    global _SIGLIP2_IQA_CACHE
+    if embedding is None or embedding.ndim != 1:
+        return None
+    if _SIGLIP2_IQA_CACHE is None:
+        npz_path = Path(__file__).resolve().parent.parent / "models" / "siglip2_iqa_head.npz"
+        loaded_map: dict[int, tuple[NDArray[np.float32], NDArray[np.float32]]] = {}
+        if npz_path.is_file():
+            try:
+                with np.load(npz_path) as data:
+                    for key in data.files:
+                        if key.startswith("w_"):
+                            dim_str = key[2:]
+                            b_key = f"b_{dim_str}"
+                            if dim_str.isdigit() and b_key in data.files:
+                                loaded_map[int(dim_str)] = (
+                                    np.asarray(data[key], dtype=np.float32),
+                                    np.asarray(data[b_key], dtype=np.float32),
+                                )
+            except Exception:
+                loaded_map = {}
+        _SIGLIP2_IQA_CACHE = loaded_map
+
+    head = _SIGLIP2_IQA_CACHE.get(int(embedding.shape[0]))
+    if head is None:
+        return None
+    w_lin, b_lin = head
+    scores_01 = np.clip(embedding @ w_lin + b_lin, 0.0, 1.0)
+    return (
+        round(float(scores_01[0]) * 100.0, 1),
+        round(float(scores_01[1]) * 100.0, 1),
+        round(float(scores_01[2]) * 100.0, 1),
+    )
+
+
 def analyze_photo_array(
     path: str,
     rgb: RGBImage,
@@ -684,13 +723,25 @@ def analyze_photo_array(
         expression_score = 68.0
         exposure_comp_score = _clamp100(92.0 - abs(luma - 128.0) * 0.35)
 
-    # Neural IQA / Aesthetics (`pc_portrait_iqa_v1.onnx`) & SigLIP 2 (`culling_iq`) visual embedding
+    # Neural IQA / Aesthetics: prefer Google SigLIP 2 calibrated IQA head (`siglip2_iqa_head.npz`)
+    # fused with built-in `pc_portrait_iqa_v1.onnx` when available!
     iqa_pred = resolved_micro.predict_portrait_iqa(det_img) if resolved_micro is not None else None
     cull_emb = vision_suite.predict_culling_embedding(det_img) if vision_suite is not None else None
     semantic_vec = cull_emb.embedding if cull_emb is not None else None
     emb_model_id = cull_emb.model_id if cull_emb is not None else None
+    siglip_iqa = _predict_siglip2_iqa_head(semantic_vec)
 
-    if iqa_pred is not None:
+    if siglip_iqa is not None:
+        sig_sharp, sig_expo, sig_aesth = siglip_iqa
+        aesthetic_score = (
+            _clamp100(0.72 * sig_aesth + 0.28 * iqa_pred.aesthetic_score)
+            if iqa_pred is not None
+            else _clamp100(sig_aesth)
+        )
+        if not face_metrics:
+            focus_score = _clamp100(0.45 * focus_score + 0.55 * sig_sharp)
+        exposure_comp_score = _clamp100(0.60 * exposure_comp_score + 0.40 * sig_expo)
+    elif iqa_pred is not None:
         aesthetic_score = iqa_pred.aesthetic_score
         if not face_metrics:
             focus_score = _clamp100(0.55 * focus_score + 0.45 * iqa_pred.sharpness_iq)

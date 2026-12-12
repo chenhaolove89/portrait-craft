@@ -732,7 +732,12 @@ def render_background_locked_warp(
             sub_u8 = np.rint(np.clip(sub_roi, 0.0, 1.0) * 255.0).astype(np.uint8)
             inpainted_u8: NDArray[np.uint8] | None = None
             if inpainter is not None and bool(getattr(inpainter, "available", False)):
-                inpaint_fn = getattr(inpainter, "inpaint", None)
+                inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
+                inpaint_fn = (
+                    inpaint_tiles_fn
+                    if (bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn))
+                    else getattr(inpainter, "inpaint", None)
+                )
                 if callable(inpaint_fn):
                     pure_bg_ref = (inpaint_mask == 0).astype(np.uint8) * 255
                     inpainted_u8 = inpaint_fn(sub_u8, inpaint_mask, 5.0, reference_mask=pure_bg_ref)

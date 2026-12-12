@@ -656,3 +656,159 @@ def test_neural_model_routing_replaces_handwritten_cv_fallbacks(tmp_path: Path, 
     assert saved_meta["roi_patches"] == []
     assert tel_service.get_status().skipped_child_safe_total == 1
     _ = monkeypatch
+
+
+def test_tier1_neural_flyaways_backdrop_ppocr_siglip2_iqa_and_commercial_vitpose_dinov2(tmp_path: Path) -> None:
+    """Verify Phase 1-4 Tier-1 replacements: neural inner flyaways & backdrop, PP-OCRv4, SigLIP2-IQA, and commercial ViTPose + DINOv2."""
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from portrait_craft.ai_runtime.manager import ModelManager
+    from portrait_craft.ai_runtime.manifest import (
+        load_builtin_manifest,
+        validate_commercial_compliance,
+    )
+    from portrait_craft.ai_runtime.pool import ModelPool
+    from portrait_craft.ai_runtime.vision import HeavyAIVisionSuite
+    from portrait_craft.core.edit_settings import BackdropSettings
+    from portrait_craft.culling.scoring import _predict_siglip2_iqa_head
+    from portrait_craft.migration.panel_ocr import parse_commercial_panel
+    from portrait_craft.migration.ppocr_onnx import ensure_ppocr_v4_weights
+    from portrait_craft.retouch.backdrop import apply_backdrop_refinement
+    from portrait_craft.retouch.facial_details import HAIRLINE, remove_flyaways
+    from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
+
+    # --- Phase 1A: Inner forehead flyaway hair removal calls 1:1 native LaMa/MI-GAN instead of TELEA ---
+    inpaint_calls: list[tuple[int, int]] = []
+
+    def _mock_lama(patch_rgb: np.ndarray, mask_u8: np.ndarray, *, engine_mode: str = "ai", local_only: bool = True) -> tuple[np.ndarray, str]:
+        assert engine_mode == "ai" and local_only is True
+        inpaint_calls.append((patch_rgb.shape[0], patch_rgb.shape[1]))
+        out = patch_rgb.copy()
+        unmasked = patch_rgb[mask_u8 == 0]
+        med = np.median(unmasked, axis=0).astype(np.uint8) if len(unmasked) else np.array([210, 175, 155], dtype=np.uint8)
+        out[mask_u8 > 0] = med
+        return out, "lama-inpaint-large"
+
+    nn_inpainter = OptionalOnnxLamaInpainter(
+        vision_suite=SimpleNamespace(
+            inpaint_roi=_mock_lama,
+            manager=SimpleNamespace(resolve_slot_candidates=lambda slot: [("s", "p")] if slot == "inpaint" else []),
+        )
+    )
+
+    _, faces = _build_two_person_group_frame(True, True)
+    face0 = faces[0]
+    forehead_img = np.full((260, 260, 3), (212, 176, 154), dtype=np.uint8)
+    # Place realistic hairline points inside forehead oval so a thin dark stray hair crosses it
+    lm = face0.landmarks.copy()
+    for idx_k, h_id in enumerate(HAIRLINE):
+        lm[h_id] = [92.0 + idx_k * 8.5, 84.0]
+    for b_id in (70, 63, 105, 66, 107, 336, 296, 334, 293, 300):
+        lm[b_id] = [130.0, 114.0]
+    cv2.line(forehead_img, (105, 82), (145, 86), (38, 28, 24), 1)
+
+    fly_res = remove_flyaways(forehead_img, lm, enabled=True, strength=0.95, inpainter=nn_inpainter)
+    assert fly_res.candidates >= 1
+    assert inpaint_calls == [(512, 512)]
+
+    # --- Phase 1B: Studio backdrop peripheral clutter calls 1:1 native LaMa/MI-GAN (zero random grain) ---
+    inpaint_calls.clear()
+    studio_img = np.full((240, 240, 3), 215, dtype=np.uint8)
+    # Dark light-stand leg intruding at top-left edge
+    studio_img[4:36, 4:24] = (32, 30, 35)
+    subj_matte = np.zeros((240, 240), dtype=np.float32)
+    subj_matte[70:210, 80:160] = 1.0
+    _ = apply_backdrop_refinement(
+        studio_img,
+        subj_matte,
+        BackdropSettings(edge_extend=0.95, cleanup_strength=0.5),
+        inpainter=nn_inpainter,
+    )
+    assert len(inpaint_calls) >= 1
+
+    # --- Phase 2: Native PP-OCRv4 ONNX Chinese+English screenshot parser ---
+    if ensure_ppocr_v4_weights(allow_download=False) is not None:
+        from PIL import ImageDraw, ImageFont
+
+        panel_im = Image.new("RGB", (380, 110), (30, 32, 36))
+        drw = ImageDraw.Draw(panel_im)
+        font_p = Path("C:/Windows/Fonts/msyh.ttc")
+        font = ImageFont.truetype(str(font_p), 22) if font_p.is_file() else ImageFont.load_default()
+        drw.text((20, 32), "中性灰磨皮", fill=(238, 238, 242), font=font)
+        drw.text((280, 32), "50", fill=(245, 200, 140), font=font)
+        buf = BytesIO()
+        panel_im.save(buf, format="PNG")
+        parsed_panel = parse_commercial_panel(screenshot_bytes=buf.getvalue(), software="pixcake")
+        if font_p.is_file():
+            assert parsed_panel.ocr_engine.startswith("ppocr_v4_onnx(")
+            assert any(r.target_field == "neutral_gray" for r in parsed_panel.mapped_rows)
+
+    # --- Phase 3: Calibrated SigLIP 2 IQA linear head (`siglip2_iqa_head.npz`) ---
+    npz_file = Path(__file__).resolve().parents[1] / "src" / "portrait_craft" / "models" / "siglip2_iqa_head.npz"
+    assert npz_file.is_file()
+    with np.load(npz_file) as npz_data:
+        w_1024 = npz_data["w_1024"]
+    # Positive alignment along learned aesthetic weight vector scores markedly higher than negative alignment
+    aesth_dir = w_1024[:, 2] / max(1e-6, float(np.linalg.norm(w_1024[:, 2])))
+    hi_scores = _predict_siglip2_iqa_head(aesth_dir * 0.35)
+    lo_scores = _predict_siglip2_iqa_head(-aesth_dir * 0.35)
+    assert hi_scores is not None and lo_scores is not None
+    assert hi_scores[2] > lo_scores[2] + 15.0
+
+    # --- Phase 4: Commercial-safe Apache-2.0 `vitpose-base-fp16` (`body_pose`) & `dinov2-small-fp16` (`face_embed`) ---
+    comm_cat = load_builtin_manifest(require_commercial=True)
+    assert validate_commercial_compliance(comm_cat) == []
+    vitpose_spec = comm_cat.get("vitpose-base-fp16")
+    dinov2_spec = comm_cat.get("dinov2-small-fp16")
+    assert vitpose_spec is not None and vitpose_spec.slot == "body_pose" and vitpose_spec.commercial_ok is True
+    assert dinov2_spec is not None and dinov2_spec.slot == "face_embed" and dinov2_spec.commercial_ok is True
+
+    # Verify ViTPose 2D heatmap sub-pixel decoder & DINOv2 384-D [CLS] face embedding in HeavyAIVisionSuite
+    class _FakePoseAndDinoSession:
+        def __init__(self, path_str: str) -> None:
+            self._is_pose = "vitpose" in path_str
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="pixel_values", type="tensor(float)", shape=[1, 3, 256, 192] if self._is_pose else [1, 3, 224, 224])]
+
+        def get_providers(self) -> list[str]:
+            return ["CPUExecutionProvider"]
+
+        def run(self, _out: Any, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            _ = feed
+            if self._is_pose:
+                hm = np.zeros((1, 17, 64, 48), dtype=np.float32)
+                hm[0, :, 32, 24] = 4.0  # Strong peak at center of 64x48 heatmap
+                return [hm]
+            # DINOv2 (1, 257, 384) token tensor with distinct [CLS] token 0
+            tokens = np.zeros((1, 257, 384), dtype=np.float32)
+            tokens[0, 0, :8] = np.array([1.0, 2.0, 0.5, -1.0, 0.8, -0.4, 1.2, 0.3], dtype=np.float32)
+            return [tokens]
+
+    m_dir = tmp_path / "comm_models"
+    pool = ModelPool(
+        vram_budget_mb=4096,
+        session_factory=lambda p, _provs: _FakePoseAndDinoSession(str(p)),
+    )
+    mgr = ModelManager(models_dir=m_dir, cache_dir=tmp_path / "c", pool=pool)
+    assert mgr.config.commercial_only is True
+    for sp, payload in ((vitpose_spec, b"fake_vitpose_onnx"), (dinov2_spec, b"fake_dinov2_onnx")):
+        dest = mgr.resolve_model_path(sp)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+    mgr.set_runtime_config(slot_overrides={"body_pose": "vitpose-base-fp16", "face_embed": "dinov2-small-fp16"})
+    suite = HeavyAIVisionSuite(mgr)
+
+    emb_out = suite.embed_face(forehead_img, face0)
+    assert emb_out is not None
+    emb_vec, emb_mid = emb_out
+    assert emb_mid == "dinov2-small-fp16" and emb_vec.shape == (384,)
+    assert abs(float(np.linalg.norm(emb_vec)) - 1.0) < 1e-4
+
+    base_pts = np.zeros((33, 3), dtype=np.float32)
+    base_pts[:, 2] = 0.8
+    refined_pts = suite.refine_body_pose_rtmpose(forehead_img, (20, 20, 220, 240), base_pts)
+    assert refined_pts.shape == (33, 3)
+    # Shoulder joint 11 moved from 0 toward center of bounding box (~120) via ViTPose heatmap peak!
+    assert float(refined_pts[11, 0]) > 60.0

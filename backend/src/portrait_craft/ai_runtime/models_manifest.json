@@ -988,6 +988,65 @@
         "pipeline_style": "vlm_openai_compat"
       },
       "description": "Gemma 4 31B 满血多模态摄影规划与审美诊断大模型（Apache-2.0 纯商用，T5/T6 云端主力）。"
+    },
+    {
+      "id": "vitpose-base-fp16",
+      "name": "ViTPose-Base 17 点高精全身骨骼 (FP16)",
+      "slot": "body_pose",
+      "tier": "standard",
+      "recommended_tiers": ["standard", "pro", "pro_max", "ultra"],
+      "min_vram_gb": 1.5,
+      "est_vram_mb": 480,
+      "size_mb": 164.1,
+      "size_bytes": 172069880,
+      "license": "Apache-2.0",
+      "license_tier": "commercial_safe",
+      "commercial_ok": true,
+      "license_url": "https://huggingface.co/usyd-community/vitpose-base-simple",
+      "upstream_repo": "usyd-community/vitpose-base-simple",
+      "attribution_notice": "ViTPose-Base (Apache-2.0 License, Yufei Xu et al., University of Sydney)",
+      "sha256": "4f8eb8a49cab006b6b74317360809f02c45832aa1098cad148d3a31112651865",
+      "url": "https://huggingface.co/onnx-community/vitpose-base-simple/resolve/main/onnx/model_fp16.onnx",
+      "filename": "vitpose_base_simple_fp16.onnx",
+      "runtime": "onnx",
+      "input_size": 256,
+      "precision": "fp16",
+      "preprocess": {
+        "pipeline_style": "vitpose_heatmap_17",
+        "input_hw": [256, 192],
+        "mean": [0.485, 0.456, 0.406],
+        "std": [0.229, 0.224, 0.225]
+      },
+      "description": "ViTPose-Base 亚像素热力图全身骨骼精修（Apache-2.0 纯商用安全，提升大角度侧身与多人全身美体关节点精度）。"
+    },
+    {
+      "id": "dinov2-small-fp16",
+      "name": "Meta DINOv2-Small 身份与局部视觉特征 (FP16)",
+      "slot": "face_embed",
+      "tier": "lite",
+      "recommended_tiers": ["lite", "standard"],
+      "min_vram_gb": 0.5,
+      "est_vram_mb": 220,
+      "size_mb": 42.4,
+      "size_bytes": 44420939,
+      "license": "Apache-2.0",
+      "license_tier": "commercial_safe",
+      "commercial_ok": true,
+      "license_url": "https://huggingface.co/facebook/dinov2-small",
+      "upstream_repo": "facebook/dinov2-small",
+      "attribution_notice": "DINOv2-Small (Apache-2.0 License, Copyright Meta Platforms, Inc.)",
+      "sha256": "16845e153bbaf3fd1ef8a2154c454940f901f6fe8a80dd4c6c319eaecdb4d2ee",
+      "url": "https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model_fp16.onnx",
+      "filename": "dinov2_small_fp16.onnx",
+      "runtime": "onnx",
+      "input_size": 224,
+      "precision": "fp16",
+      "preprocess": {
+        "pipeline_style": "dinov2_224",
+        "mean": [0.485, 0.456, 0.406],
+        "std": [0.229, 0.224, 0.225]
+      },
+      "description": "42 MB 极速 384 维自监督视觉特征编码器（Apache-2.0 纯商用安全，为跨照片同人聚类与合影睁眼换脸提供零非商用争议特征保底）。"
     }
   ]
 }

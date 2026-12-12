@@ -1813,16 +1813,39 @@ class HeavyAIVisionSuite:
                     and shape[3] == 3
                     and shape[1] != 3
                 )
-                if style == "sface_bgr_255":
+                if style == "dinov2_224":
+                    tensor = _prepare_imagenet_nchw(
+                        aligned_112,
+                        (224, 224),
+                        dtype,
+                        mean=spec.preprocess.get("mean", (0.485, 0.456, 0.406)),
+                        std=spec.preprocess.get("std", (0.229, 0.224, 0.225)),
+                    )
+                    outs = loaded.session.run(None, {in_meta.name: tensor})
+                    # Prefer explicit 2D pooler_output if present, else [CLS] token 0 from (1, N_tokens, D)
+                    raw_choice = None
+                    for item in outs:
+                        a = np.asarray(item, dtype=np.float32)
+                        if a.ndim == 2:
+                            raw_choice = a[0]
+                            break
+                    if raw_choice is None:
+                        a0 = np.asarray(outs[0], dtype=np.float32)
+                        raw_choice = a0[0, 0] if a0.ndim == 3 else a0.reshape(-1)
+                    vec = np.nan_to_num(raw_choice.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+                elif style == "sface_bgr_255":
                     # OpenCV SFace expects raw 0..255 BGR 112x112 float32
                     bgr = aligned_112[:, :, ::-1].astype(np.float32)
                     arr = bgr[None, ...] if is_nhwc else bgr.transpose(2, 0, 1)[None, ...]
+                    tensor = np.ascontiguousarray(arr.astype(dtype))
+                    out_raw = np.asarray(loaded.session.run(None, {in_meta.name: tensor})[0], dtype=np.float32)
+                    vec = np.nan_to_num(out_raw.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
                 else:
                     norm_rgb = (aligned_112.astype(np.float32) - 127.5) / 128.0
                     arr = norm_rgb[None, ...] if is_nhwc else norm_rgb.transpose(2, 0, 1)[None, ...]
-                tensor = np.ascontiguousarray(arr.astype(dtype))
-                out_raw = np.asarray(loaded.session.run(None, {in_meta.name: tensor})[0], dtype=np.float32)
-                vec = np.nan_to_num(out_raw.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+                    tensor = np.ascontiguousarray(arr.astype(dtype))
+                    out_raw = np.asarray(loaded.session.run(None, {in_meta.name: tensor})[0], dtype=np.float32)
+                    vec = np.nan_to_num(out_raw.reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
                 nrm = float(np.linalg.norm(vec))
                 if nrm > 1e-6:
                     vec = vec / nrm
@@ -1931,7 +1954,7 @@ class HeavyAIVisionSuite:
         bounds: tuple[int, int, int, int],
         base_points_33: NDArray[np.float32],
     ) -> NDArray[np.float32]:
-        """Refine MediaPipe 33-point BodyPose joints using SimCC 133-pt `body_pose` ONNX (`rtmpose-m-wholebody`) when installed."""
+        """Refine MediaPipe 33-point BodyPose joints via `body_pose` ONNX (`vitpose-base-fp16` / `rtmpose-m-wholebody`)."""
         candidates = self.manager.resolve_slot_candidates("body_pose")
         if not candidates or base_points_33.shape != (33, 3):
             return base_points_33
@@ -1940,24 +1963,26 @@ class HeavyAIVisionSuite:
         x0, y0, x1, y1 = bounds
         bw, bh = max(16, x1 - x0), max(16, y1 - y0)
         cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
-        # Aspect-matched 3:4 (288x384) bounding box with 25% context padding
-        in_w, in_h = 288, 384
-        box_h = max(bh * 1.25, bw * 1.25 * (in_h / in_w))
-        box_w = box_h * (in_w / in_h)
-        src_tri = np.array(
-            [
-                [cx - 0.5 * box_w, cy - 0.5 * box_h],
-                [cx + 0.5 * box_w, cy - 0.5 * box_h],
-                [cx - 0.5 * box_w, cy + 0.5 * box_h],
-            ],
-            dtype=np.float32,
-        )
-        dst_tri = np.array([[0.0, 0.0], [float(in_w), 0.0], [0.0, float(in_h)]], dtype=np.float32)
-        affine = cv2.getAffineTransform(src_tri, dst_tri)
-        inv_affine = cv2.getAffineTransform(dst_tri, src_tri)
-        crop = cv2.warpAffine(image, affine, (in_w, in_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
 
-        def _run_rtmpose(loaded: LoadedSession, _tile: int) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+        def _run_pose_model(loaded: LoadedSession, _tile: int) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+            spec = self.manager.catalog.get(loaded.model_id)
+            raw_hw = spec.preprocess.get("input_hw", [384, 288]) if spec is not None else [384, 288]
+            in_h, in_w = int(raw_hw[0]), int(raw_hw[1])
+            box_h = max(bh * 1.25, bw * 1.25 * (in_h / float(in_w)))
+            box_w = box_h * (in_w / float(in_h))
+            src_tri = np.array(
+                [
+                    [cx - 0.5 * box_w, cy - 0.5 * box_h],
+                    [cx + 0.5 * box_w, cy - 0.5 * box_h],
+                    [cx - 0.5 * box_w, cy + 0.5 * box_h],
+                ],
+                dtype=np.float32,
+            )
+            dst_tri = np.array([[0.0, 0.0], [float(in_w), 0.0], [0.0, float(in_h)]], dtype=np.float32)
+            affine = cv2.getAffineTransform(src_tri, dst_tri)
+            inv_affine = cv2.getAffineTransform(dst_tri, src_tri)
+            crop = cv2.warpAffine(image, affine, (in_w, in_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
             in_meta = loaded.session.get_inputs()[0]
             dtype = _input_numpy_dtype(in_meta)
             tensor = _prepare_imagenet_nchw(
@@ -1968,13 +1993,39 @@ class HeavyAIVisionSuite:
                 std=(0.229, 0.224, 0.225),
             )
             outs = loaded.session.run(None, {in_meta.name: tensor})
-            simcc_x = np.asarray(outs[0], dtype=np.float32)
+            out0 = np.asarray(outs[0], dtype=np.float32)
+
+            # Case A: ViTPose 2D spatial heatmaps `(1, K, Hm, Wm)` -> DarkPose quarter-pixel sub-pixel decode
+            if len(outs) == 1 or out0.ndim == 4:
+                hm = out0[0] if out0.ndim == 4 else out0
+                k_joints, hm_h, hm_w = hm.shape
+                flat = hm.reshape(k_joints, -1)
+                max_idx = np.argmax(flat, axis=-1)
+                conf = np.max(flat, axis=-1)
+                # Sigmoid normalize if raw unbounded logits
+                if float(conf.max()) > 1.5 or float(conf.min()) < -0.5:
+                    conf = 1.0 / (1.0 + np.exp(-np.clip(conf, -20.0, 20.0)))
+                hy = (max_idx // hm_w).astype(np.int32)
+                hx = (max_idx % hm_w).astype(np.int32)
+                px = hx.astype(np.float32)
+                py = hy.astype(np.float32)
+                for j in range(k_joints):
+                    ix, iy = int(hx[j]), int(hy[j])
+                    if 0 < ix < hm_w - 1:
+                        px[j] += 0.25 * float(np.sign(hm[j, iy, ix + 1] - hm[j, iy, ix - 1]))
+                    if 0 < iy < hm_h - 1:
+                        py[j] += 0.25 * float(np.sign(hm[j, iy + 1, ix] - hm[j, iy - 1, ix]))
+                px = (px + 0.5) * (float(in_w) / float(max(1, hm_w)))
+                py = (py + 0.5) * (float(in_h) / float(max(1, hm_h)))
+                pts_crop = np.stack([px, py, np.ones_like(px)], axis=-1)
+                pts_img = (pts_crop @ inv_affine.T).astype(np.float32)
+                return pts_img, conf.astype(np.float32)
+
+            # Case B: RTMPose SimCC 1D coordinate distributions `(1, K, W*2)` & `(1, K, H*2)`
+            simcc_x = out0[0] if out0.ndim == 3 else out0
             simcc_y = np.asarray(outs[1], dtype=np.float32)
-            if simcc_x.ndim == 3:
-                simcc_x = simcc_x[0]
             if simcc_y.ndim == 3:
                 simcc_y = simcc_y[0]
-            # SimCC split ratio is 2.0 (576 = 288*2, 768 = 384*2)
             split_x = max(1.0, float(simcc_x.shape[-1]) / float(in_w))
             split_y = max(1.0, float(simcc_y.shape[-1]) / float(in_h))
             px = np.argmax(simcc_x, axis=-1).astype(np.float32) / split_x
@@ -1986,7 +2037,7 @@ class HeavyAIVisionSuite:
 
         res = self.manager.pool.run_with_oom_guard(
             candidates,
-            _run_rtmpose,
+            _run_pose_model,
             providers=self._providers(),
             initial_tile_size=self.manager.snapshot.active_profile.tile_size,
         )

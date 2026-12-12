@@ -862,12 +862,16 @@ def _apply_adjustment_array(
             if analysis_view is None:
                 analysis_view = working if working.dtype == np.uint8 else np.rint(working * 255).astype(np.uint8)
             matte = subject_matte(analysis_view)
+        from portrait_craft.retouch.inpaint import OptionalOnnxLamaInpainter
+
+        bd_inpainter = OptionalOnnxLamaInpainter(vision_suite=vision_suite) if vision_suite is not None else None
         graded = apply_backdrop_refinement(
             graded,
             matte,
             settings.backdrop,
             reference_size=reference_size,
             origin=origin,
+            inpainter=bd_inpainter,
         )
     if settings.background_blur > 0:
         if matte is None:

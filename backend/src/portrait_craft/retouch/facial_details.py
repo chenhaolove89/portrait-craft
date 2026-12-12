@@ -152,6 +152,8 @@ def remove_flyaways(
     enabled: bool,
     strength: float,
     edit_mask: Callable[[Mask], Mask] | None = None,
+    face_parsing: object | None = None,
+    inpainter: object | None = None,
 ) -> FacialDetailResult:
     """Inpaint only thin dark ridges inside a narrow upper-hairline band."""
     if not enabled or strength <= 0 or len(landmarks) < max(FACE_OVAL) + 1:
@@ -198,8 +200,14 @@ def remove_flyaways(
         if roi_pixels.size >= 16
         else 185.0
     )
+    parsed_hair = getattr(face_parsing, "hair", None) if face_parsing is not None else None
+    has_nn_hair = isinstance(parsed_hair, np.ndarray) and parsed_hair.shape == (height, width)
+    nn_strand_boost = (parsed_hair >= 0.16) if has_nn_hair else np.zeros((height, width), dtype=np.bool_)
+
     candidates = np.where(
-        (roi > 0) & (response >= 12) & (dark_ridges >= 8) & (gray < skin_ceiling),
+        (roi > 0)
+        & (gray < skin_ceiling)
+        & (((response >= 12) & (dark_ridges >= 8)) | (nn_strand_boost & (response >= 7) & (dark_ridges >= 5))),
         255,
         0,
     ).astype(np.uint8)
@@ -222,12 +230,22 @@ def remove_flyaways(
     if not np.any(inpaint_mask):
         return _empty_result(image)
 
-    repaired = texture_preserving_inpaint(
-        image,
-        inpaint_mask,
-        max(2.0, face_height * 0.006),
-        reference_mask=protected_interior,
-    )
+    rad_f = max(2.0, face_height * 0.006)
+    inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None) if inpainter is not None else None
+    if bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn):
+        repaired = inpaint_tiles_fn(
+            image,
+            inpaint_mask,
+            rad_f,
+            reference_mask=protected_interior,
+        )
+    else:
+        repaired = texture_preserving_inpaint(
+            image,
+            inpaint_mask,
+            rad_f,
+            reference_mask=protected_interior,
+        )
     # Never let inpainting drag adjacent dark bangs/hair onto bright skin.
     repaired = np.maximum(image, repaired)
     alpha = (soft_mask.astype(np.float32) / 255.0 * min(1.0, strength))[:, :, None]
@@ -542,7 +560,8 @@ def remove_outer_flyaways(
 
         repaired: RGBImage | None = None
         if inpainter is not None and bool(getattr(inpainter, "available", False)) and np.any(pure_bg):
-            inpaint_fn = getattr(inpainter, "inpaint", None)
+            inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None)
+            inpaint_fn = inpaint_tiles_fn if (bool(getattr(inpainter, "has_neural_inpainter", False)) and callable(inpaint_tiles_fn)) else getattr(inpainter, "inpaint", None)
             if callable(inpaint_fn):
                 repaired = inpaint_fn(
                     crop,

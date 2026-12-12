@@ -205,6 +205,8 @@ def refine_oral_details(
     *,
     teeth_neatness: float = 0.0,
     gummy_smile_reduce: float = 0.0,
+    face_parsing: object | None = None,
+    inpainter: object | None = None,
 ) -> RGBImage:
     """Refine visible tooth gaps/edges and soften gummy smiles while keeping closed mouths untouched."""
     s_neat = float(np.clip(teeth_neatness, 0.0, 1.0))
@@ -217,6 +219,12 @@ def refine_oral_details(
     hull = cv2.convexHull(inner_pts)
     inner_mouth = np.zeros((h, w), dtype=np.uint8)
     cv2.fillConvexPoly(inner_mouth, hull, 255)
+    # Refine oral cavity with neural 19-class FaceParsing (`mouth` class id == 10) when available
+    classes_19 = getattr(face_parsing, "classes_19", None) if face_parsing is not None else None
+    if isinstance(classes_19, np.ndarray) and classes_19.shape == (h, w):
+        nn_mouth_cavity = (classes_19 == 10).astype(np.uint8) * 255
+        if int(cv2.countNonZero(nn_mouth_cavity)) >= 16:
+            inner_mouth = cv2.bitwise_or(inner_mouth, cv2.bitwise_and(nn_mouth_cavity, cv2.dilate(inner_mouth, np.ones((5, 5), np.uint8))))
     mx, my, mw_box, mh_box = cv2.boundingRect(hull)
     mouth_w = max(float(mw_box), float(np.linalg.norm(landmarks[61] - landmarks[291])))
     mouth_h = float(mh_box)
@@ -337,20 +345,30 @@ def refine_oral_details(
             sig_y = max(1.2, min(4.0, mouth_w * 0.008))
             feather_t = max(0.7, min(2.4, mouth_w * 0.005))
             if np.any(valid_gaps):
-                # Normalized horizontal convolution from neighbor tooth enamel pixels
-                t_w = (tooth_u8 > 0).astype(np.float32)
-                sig_x = max(2.0, gap_k * 0.48)
-                den = cv2.GaussianBlur(t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y)
-                fill_l = cv2.GaussianBlur(light * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
-                fill_a = cv2.GaussianBlur(a_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
-                fill_b = cv2.GaussianBlur(b_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                inpaint_tiles_fn = getattr(inpainter, "inpaint_native_tiles", None) if inpainter is not None else None
+                has_nn_inp = bool(getattr(inpainter, "has_neural_inpainter", False))
                 gap_soft = cv2.GaussianBlur(valid_gaps, (0, 0), feather_t).astype(np.float32) / 255.0
-                # Cap blend at 0.78 so natural inter-dental definition stays realistic
-                alpha_gap = gap_soft * (0.78 * s_neat) * (den > 0.08)
-                light = light + (fill_l - light) * alpha_gap
-                a_ch = a_ch + (fill_a - a_ch) * alpha_gap
-                b_ch = b_ch + (fill_b - b_ch) * alpha_gap
-                changed_oral |= alpha_gap > 0.01
+                if has_nn_inp and callable(inpaint_tiles_fn) and int(np.count_nonzero(valid_gaps)) >= 4:
+                    nn_oral = inpaint_tiles_fn(work, valid_gaps, max(2.0, gap_k * 0.35), reference_mask=inner_mouth)
+                    nn_lab = rgb_to_lab(nn_oral)
+                    alpha_gap = gap_soft * (0.78 * s_neat)
+                    light = light + np.maximum(0.0, nn_lab[:, :, 0] - light) * alpha_gap
+                    a_ch = a_ch + (nn_lab[:, :, 1] - a_ch) * alpha_gap
+                    b_ch = b_ch + (nn_lab[:, :, 2] - b_ch) * alpha_gap
+                    changed_oral |= alpha_gap > 0.01
+                else:
+                    # Normalized horizontal convolution fallback when no neural inpaint model is installed
+                    t_w = (tooth_u8 > 0).astype(np.float32)
+                    sig_x = max(2.0, gap_k * 0.48)
+                    den = cv2.GaussianBlur(t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y)
+                    fill_l = cv2.GaussianBlur(light * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                    fill_a = cv2.GaussianBlur(a_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                    fill_b = cv2.GaussianBlur(b_ch * t_w, (0, 0), sigmaX=sig_x, sigmaY=sig_y) / np.maximum(den, 1e-4)
+                    alpha_gap = gap_soft * (0.78 * s_neat) * (den > 0.08)
+                    light = light + (fill_l - light) * alpha_gap
+                    a_ch = a_ch + (fill_a - a_ch) * alpha_gap
+                    b_ch = b_ch + (fill_b - b_ch) * alpha_gap
+                    changed_oral |= alpha_gap > 0.01
 
             # Gentle horizontal smoothing along teeth surface to even uneven micro-shadows/edges
             t_soft = cv2.GaussianBlur(tooth_u8, (0, 0), feather_t).astype(np.float32) / 255.0
