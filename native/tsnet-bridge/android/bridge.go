@@ -11,7 +11,7 @@ import (
 	"github.com/chenhaolove89/portrait-craft/native/tsnet-bridge/internal/client"
 )
 
-const bridgeVersion = "0.3.0"
+const bridgeVersion = "0.4.0"
 
 var (
 	globalMu   sync.Mutex

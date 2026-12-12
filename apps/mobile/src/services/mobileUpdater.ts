@@ -9,7 +9,7 @@ import {
   type NativeApkUpdateStatus,
 } from "./sonyUsbCamera";
 
-export const MOBILE_APP_VERSION = "0.3.0";
+export const MOBILE_APP_VERSION = "0.4.0";
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
 export const PERMANENT_APK_DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
