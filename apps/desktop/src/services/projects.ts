@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from "./client";
+import { appendSessionTokenQuery, getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type {
   ProjectCreateRequest,
   ProjectImportRequest,
@@ -35,7 +35,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     response = await fetch(`${getApiBaseUrl()}${path}`, {
       ...init,
-      headers: { "Content-Type": "application/json", ...init?.headers },
+      headers: {
+        "Content-Type": "application/json",
+        ...getSessionAuthHeaders(),
+        ...init?.headers,
+      },
     });
   } catch {
     throw new ProjectRequestError("无法连接项目库服务，请检查本地引擎是否运行。", 0);
@@ -94,7 +98,9 @@ export function deleteProject(
 export function getProjectCoverUrl(project: Pick<ProjectSummary, "project_id" | "has_cover_thumb" | "updated_at">): string | null {
   if (!project.has_cover_thumb) return null;
   const v = encodeURIComponent(project.updated_at || "");
-  return `${getApiBaseUrl()}/projects/${encodeURIComponent(project.project_id)}/cover?v=${v}`;
+  return appendSessionTokenQuery(
+    `${getApiBaseUrl()}/projects/${encodeURIComponent(project.project_id)}/cover?v=${v}`,
+  );
 }
 
 export function getProjectCoverUrls(
@@ -105,7 +111,7 @@ export function getProjectCoverUrls(
   if (Array.isArray(project.cover_urls) && project.cover_urls.length > 0) {
     return project.cover_urls.slice(0, 3).map((raw) => {
       const full = /^https?:\/\//i.test(raw) ? raw : `${base}${raw}`;
-      return `${full}${full.includes("?") ? "&" : "?"}v=${v}`;
+      return appendSessionTokenQuery(`${full}${full.includes("?") ? "&" : "?"}v=${v}`);
     });
   }
   const single = getProjectCoverUrl(project);

@@ -1,4 +1,4 @@
-import { getApiBaseUrl } from "./client";
+import { getApiBaseUrl, getSessionAuthHeaders } from "./client";
 import type { DeliveryItem } from "../types/api";
 import type {
   ReviewAdminGallery,
@@ -21,7 +21,11 @@ async function request<T>(path: string, init?: RequestInit, sameOrigin = false):
   try {
     response = await fetch(sameOrigin ? path : `${getApiBaseUrl()}${path}`, {
       ...init,
-      headers: { "Content-Type": "application/json", ...init?.headers },
+      headers: {
+        "Content-Type": "application/json",
+        ...(sameOrigin ? {} : getSessionAuthHeaders()),
+        ...init?.headers,
+      },
     });
   } catch {
     throw new ReviewRequestError("无法连接选片服务，请检查摄影师的电脑是否在线。", 0);

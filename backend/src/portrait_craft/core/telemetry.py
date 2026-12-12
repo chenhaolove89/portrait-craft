@@ -46,8 +46,27 @@ MAX_ROI_PATCHES_PER_EXPORT = 4
 ROI_PATCH_SIZE = 512
 
 
+def _is_trusted_private_or_tailscale_host(host: str) -> bool:
+    """Permit HTTP only on loopback, RFC1918 private LAN, or WireGuard-encrypted Tailscale CGNAT (`100.64.0.0/10`, `*.ts.net`), blocking cloud IMDS `169.254.0.0/16` and public plaintext HTTP."""
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return True
+    if host.endswith(".ts.net"):
+        return True
+    import ipaddress
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_link_local:
+        return False
+    if ip.is_loopback or ip.is_private:
+        return True
+    return bool(isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"))
+
+
 def validate_telemetry_endpoint_url(raw_url: str) -> str:
-    """Validate telemetry receiver URL (HTTPS required for remote servers; HTTP allowed on loopback)."""
+    """Validate telemetry receiver URL (HTTPS required for public Internet; HTTP allowed on loopback/Tailscale/private LAN)."""
     cleaned = raw_url.strip().rstrip("/")
     if not cleaned:
         return ""
@@ -55,10 +74,11 @@ def validate_telemetry_endpoint_url(raw_url: str) -> str:
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").lower()
     if scheme not in {"https", "http"} or not host:
-        raise ValueError("Telemetry endpoint must be a valid https:// URL (or http://127.0.0.1 for local testing).")
-    is_loopback = host in {"127.0.0.1", "localhost", "::1"}
-    if scheme != "https" and not is_loopback:
-        raise ValueError("Remote Oracle telemetry server URL must use https:// for transport encryption.")
+        raise ValueError("Telemetry endpoint must be a valid https:// URL (or http:// on loopback / Tailscale / LAN).")
+    if host == "169.254.169.254":
+        raise ValueError("Cloud metadata link-local addresses are prohibited.")
+    if scheme != "https" and not _is_trusted_private_or_tailscale_host(host):
+        raise ValueError("Public remote Oracle telemetry server URL must use https:// (or Tailscale 100.x / .ts.net).")
     return cleaned
 
 
@@ -227,6 +247,8 @@ class TelemetryService:
         self.queue_dir = self.data_dir / "telemetry_queue"
         self._transport = transport
         self._lock = threading.Lock()
+        self._analyzer_lock = threading.Lock()
+        self._quick_face_analyzer: Any = None
         self._config = self._load_config()
         self._stats = self._load_stats()
 
@@ -400,11 +422,12 @@ class TelemetryService:
 
         patch_entries: list[dict[str, Any]] = []
         source_saved_file: str | None = None
+        src_arr: np.ndarray | None = before_rgb_u8
+        dst_arr: np.ndarray | None = after_rgb_u8
+        effective_face_regions: list[dict[str, int]] = list(face_regions or [])
 
         allow_pixels = (cfg.mode == "training_flywheel") and (not is_child)
         if allow_pixels:
-            src_arr = before_rgb_u8
-            dst_arr = after_rgb_u8
             if dst_arr is None and output_export_path is not None and output_export_path.is_file():
                 with contextlib.suppress(Exception):
                     dst_arr = np.asarray(Image.open(output_export_path).convert("RGB"), dtype=np.uint8)
@@ -422,13 +445,18 @@ class TelemetryService:
 
                         src_arr = np.asarray(read_srgb(source_path), dtype=np.uint8)
 
-            # Secondary child-safety check via face demographics even if user selected an adult preset!
+            # Secondary child-safety check via cached MediaPipe face demographics even on adult presets!
             if src_arr is not None and not is_child:
                 with contextlib.suppress(Exception):
                     from portrait_craft.retouch.demographics import estimate_face_demographics
                     from portrait_craft.retouch.face import MediaPipeFaceAnalyzer
 
-                    quick_faces = MediaPipeFaceAnalyzer(max_faces=6, detection_max_side=960).analyze(src_arr)
+                    with self._analyzer_lock:
+                        if self._quick_face_analyzer is None:
+                            self._quick_face_analyzer = MediaPipeFaceAnalyzer(
+                                max_faces=6, detection_max_side=960,
+                            )
+                        quick_faces = self._quick_face_analyzer.analyze(src_arr)
                     if any(estimate_face_demographics(src_arr, qf).age_group == "child" for qf in quick_faces):
                         is_child = True
                         allow_pixels = False
@@ -437,6 +465,16 @@ class TelemetryService:
                                 int(self._stats.get("skipped_child_safe_total", 0)) + 1
                             )
                             self._save_stats_locked()
+                    elif not effective_face_regions and quick_faces:
+                        effective_face_regions = [
+                            {
+                                "x": int(qf.bounds[0]),
+                                "y": int(qf.bounds[1]),
+                                "width": max(1, int(qf.bounds[2] - qf.bounds[0])),
+                                "height": max(1, int(qf.bounds[3] - qf.bounds[1])),
+                            }
+                            for qf in quick_faces
+                        ]
 
         if allow_pixels and src_arr is not None:
             if cfg.include_downsampled_source:
@@ -471,7 +509,9 @@ class TelemetryService:
                 and aligned_src.shape == dst_arr.shape
                 and cfg.include_roi_patches
             ):
-                centers = _select_roi_patch_centers(aligned_src.shape[1], aligned_src.shape[0], preset, face_regions)
+                centers = _select_roi_patch_centers(
+                    aligned_src.shape[1], aligned_src.shape[0], preset, effective_face_regions,
+                )
                 for p_idx, (cx, cy, kind) in enumerate(centers):
                     b_crop = _crop_512_png_bytes(aligned_src, cx, cy)
                     a_crop = _crop_512_png_bytes(dst_arr, cx, cy)
@@ -500,7 +540,7 @@ class TelemetryService:
             "source_sha256": src_sha256,
             "optical_exif": _extract_sanitized_optical_exif(source_path),
             "has_manual_strokes": has_manual_strokes,
-            "faces_count": len(face_regions or []),
+            "faces_count": len(effective_face_regions),
             "duration_ms": duration_ms,
             "recipe": recipe_dump,
             "source_file": source_saved_file,

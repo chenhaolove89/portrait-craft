@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 
 @dataclass(slots=True)
@@ -57,7 +57,7 @@ def discover_flywheel_patch_pairs(flywheel_dir: Path) -> list[FlywheelPatchPair]
                 row = json.loads(line)
                 rel = str(row.get("bundle_rel_dir") or "")
                 cand = (flywheel_dir / rel).resolve()
-                if cand.is_dir() and cand not in seen_dirs:
+                if cand.is_relative_to(bundles_root) and cand.is_dir() and cand not in seen_dirs:
                     seen_dirs.add(cand)
                     ordered_dirs.append(cand)
             except Exception:
@@ -98,6 +98,22 @@ def discover_flywheel_patch_pairs(flywheel_dir: Path) -> list[FlywheelPatchPair]
     return pairs
 
 
+def _neutralize_global_grade_lowfreq(b_01: np.ndarray, a_01: np.ndarray) -> np.ndarray:
+    """Match low-frequency global exposure/WB/LUT tone of `b_01` to `a_01` so `a_01 - b_graded`
+    isolates pure local blemish removal, manual heal strokes, and micro dodge-and-burn residuals!
+    """
+    radius = max(12.0, min(b_01.shape[:2]) * 0.14)
+    b_low_pil = Image.fromarray(np.rint(np.clip(b_01, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB").filter(
+        ImageFilter.GaussianBlur(radius=radius)
+    )
+    a_low_pil = Image.fromarray(np.rint(np.clip(a_01, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB").filter(
+        ImageFilter.GaussianBlur(radius=radius)
+    )
+    b_low = np.asarray(b_low_pil, dtype=np.float32) / 255.0
+    a_low = np.asarray(a_low_pil, dtype=np.float32) / 255.0
+    return np.clip(b_01 + (a_low - b_low), 0.0, 1.0).astype(np.float32)
+
+
 def _load_pair_tensors(pair: FlywheelPatchPair, crop_size: int = 256) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Load `(input_4ch [4, H, W], target_prob [1, H, W], target_residual [3, H, W])` numpy float32 arrays."""
     b_img = Image.open(pair.before_path).convert("RGB")
@@ -109,7 +125,8 @@ def _load_pair_tensors(pair: FlywheelPatchPair, crop_size: int = 256) -> tuple[n
 
     b_01 = np.asarray(b_img, dtype=np.float32) / 255.0
     a_01 = np.asarray(a_img, dtype=np.float32) / 255.0
-    residual = np.clip(a_01 - b_01, -0.22, 0.22)
+    b_graded = _neutralize_global_grade_lowfreq(b_01, a_01)
+    residual = np.clip(a_01 - b_graded, -0.22, 0.22)
 
     # Derive supervision blemish probability from localized pixel edits (diff magnitude > 2.5/255)
     diff_mag = np.linalg.norm(residual, axis=-1)
@@ -120,7 +137,8 @@ def _load_pair_tensors(pair: FlywheelPatchPair, crop_size: int = 256) -> tuple[n
     r2 = ((xx - crop_size * 0.5) / (crop_size * 0.46)) ** 2 + ((yy - crop_size * 0.5) / (crop_size * 0.46)) ** 2
     mask = np.clip(1.15 - r2, 0.0, 1.0).astype(np.float32)
 
-    in_4ch = np.concatenate([(b_01 - 0.5).transpose(2, 0, 1), mask[None, ...]], axis=0).astype(np.float32)
+    # Feed tone-matched `b_graded` so input exposure distribution matches inference working sRGB
+    in_4ch = np.concatenate([(b_graded - 0.5).transpose(2, 0, 1), mask[None, ...]], axis=0).astype(np.float32)
     return in_4ch, (blemish_target * mask)[None, ...], (residual.transpose(2, 0, 1) * mask[None, ...]).astype(np.float32)
 
 
@@ -148,8 +166,15 @@ def run_finetune(
             f"Need at least 2 paired ROI samples in {flywheel_dir} to fine-tune (found {len(pairs)})."
         )
 
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_pt = output_dir / "pc_skin_unet_v2.pt"
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = SkinDualHeadUNetV2(width=20).to(device)
+    if ckpt_pt.is_file():
+        state = torch.load(ckpt_pt, map_location=device, weights_only=True)
+        model.load_state_dict(state, strict=True)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
     xs_list, probs_list, res_list, weights_list = [], [], [], []
@@ -199,9 +224,8 @@ def run_finetune(
         _, final_res = model(x_va)
         final_val_mae = float(F.l1_loss(final_res, r_va).item())
 
-    output_dir = Path(output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
     out_onnx = output_dir / "pc_skin_unet_v2.onnx"
+    torch.save(model.cpu().state_dict(), ckpt_pt)
     dummy = torch.zeros((1, 4, 256, 256), dtype=torch.float32)
     export_onnx_verified(
         model.cpu(),

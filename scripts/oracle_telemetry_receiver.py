@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 from datetime import UTC, datetime
@@ -102,9 +103,9 @@ def create_oracle_receiver_app(
 
         if not isinstance(meta, dict):
             raise HTTPException(status_code=422, detail="meta_json must be an object.")
-        # Defense-in-depth: refuse any child_safe pixel files even on the server side
+        # Defense-in-depth: refuse any child_safe or anonymous_recipe pixel files even on the server side
         recipe = meta.get("recipe") if isinstance(meta.get("recipe"), dict) else {}
-        is_child_safe = bool(recipe.get("child_safe"))
+        is_child_safe = bool(recipe.get("child_safe")) or str(meta.get("mode") or "") == "anonymous_recipe"
 
         raw_id = str(meta.get("bundle_id") or "")
         safe_id = "".join(ch for ch in raw_id if ch.isalnum() or ch in {"_", "-"})[:64]
@@ -118,6 +119,7 @@ def create_oracle_receiver_app(
         b_dir = bundles_dir / safe_id
         b_dir.mkdir(parents=True, exist_ok=True)
 
+        patch_name_re = re.compile(r"^patch_[0-7]_(before|after)\.png$")
         source_rel_path: str | None = None
         saved_patches = 0
         if files and not is_child_safe:
@@ -134,7 +136,7 @@ def create_oracle_receiver_app(
                     if not dedup_file.is_file():
                         dedup_file.write_bytes(payload)
                     source_rel_path = f"sources/{src_sha}.webp"
-                elif fname.endswith(".png"):
+                elif patch_name_re.fullmatch(fname):
                     (b_dir / fname).write_bytes(payload)
                     if fname.endswith("_after.png"):
                         saved_patches += 1
@@ -146,6 +148,9 @@ def create_oracle_receiver_app(
 
         exif = meta.get("optical_exif") if isinstance(meta.get("optical_exif"), dict) else {}
         with sqlite3.connect(db_path) as conn:
+            already_existed = (
+                conn.execute("SELECT 1 FROM samples WHERE bundle_id = ?", (safe_id,)).fetchone() is not None
+            )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO samples (
@@ -171,18 +176,19 @@ def create_oracle_receiver_app(
             )
             conn.commit()
 
-        manifest_row = {
-            "bundle_id": safe_id,
-            "source_sha256": src_sha,
-            "source_rel_path": source_rel_path,
-            "bundle_rel_dir": f"bundles/{safe_id}",
-            "has_manual_strokes": bool(meta.get("has_manual_strokes")),
-            "patch_count": saved_patches,
-            "preset": recipe.get("preset"),
-            "camera_model": exif.get("camera_model"),
-        }
-        with manifest_jsonl.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
+        if not already_existed:
+            manifest_row = {
+                "bundle_id": safe_id,
+                "source_sha256": src_sha,
+                "source_rel_path": source_rel_path,
+                "bundle_rel_dir": f"bundles/{safe_id}",
+                "has_manual_strokes": bool(meta.get("has_manual_strokes")),
+                "patch_count": saved_patches,
+                "preset": recipe.get("preset"),
+                "camera_model": exif.get("camera_model"),
+            }
+            with manifest_jsonl.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(manifest_row, ensure_ascii=False) + "\n")
 
         return {
             "accepted": True,

@@ -413,7 +413,8 @@ fn stop_existing_local_backend_processes() {
         // Step 2: If port 8765 is still occupied by a Portrait Craft backend (e.g. uv/python dev
         // server), verify via /health signature before terminating its process tree so unrelated
         // local services are never touched.
-        if is_local_backend_reachable() && is_portrait_craft_backend_on_local_port() {
+        let had_pc_on_port = is_local_backend_reachable() && is_portrait_craft_backend_on_local_port();
+        if had_pc_on_port {
             let mut netstat = Command::new("netstat");
             netstat
                 .args(["-ano", "-p", "tcp"])
@@ -434,9 +435,8 @@ fn stop_existing_local_backend_processes() {
                     let _ = kill.status();
                 }
             }
+            wait_for_local_port_release(Duration::from_secs(5));
         }
-
-        wait_for_local_port_release(Duration::from_secs(5));
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -450,7 +450,8 @@ fn stop_existing_local_backend_processes() {
                 .status();
         }
 
-        if is_local_backend_reachable() && is_portrait_craft_backend_on_local_port() {
+        let had_pc_on_port = is_local_backend_reachable() && is_portrait_craft_backend_on_local_port();
+        if had_pc_on_port {
             let port_arg = format!("tcp:{LOCAL_BACKEND_PORT}");
             if let Ok(out) = Command::new("lsof")
                 .args(["-ti", &port_arg, "-sTCP:LISTEN"])
@@ -485,9 +486,8 @@ fn stop_existing_local_backend_processes() {
                     }
                 }
             }
+            wait_for_local_port_release(Duration::from_secs(5));
         }
-
-        wait_for_local_port_release(Duration::from_secs(5));
     }
 }
 
@@ -1057,8 +1057,14 @@ pub fn run() {
             if let Ok(cfg_path) = p2p_host_config_path(app.handle()) {
                 if p2p_host::should_autostart_from_disk(&cfg_path) {
                     let handle = app.handle().clone();
-                    let backend_addr = p2p_host::resolve_local_backend_addr();
                     tauri::async_runtime::spawn(async move {
+                        for _ in 0..120 {
+                            if !handle.state::<ManagedBackend>().is_starting() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let backend_addr = p2p_host::resolve_local_backend_addr();
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
                         let _ = p2p_state.start(&cfg_path, backend_addr, None).await;
                     });
@@ -1071,9 +1077,15 @@ pub fn run() {
                 let tsnet_cfg = state_dir.join("portrait-tsnet-host.json");
                 if tsnet_host::should_autostart_tsnet_from_disk(&tsnet_cfg) {
                     let handle = app.handle().clone();
-                    let backend_addr = p2p_host::resolve_local_backend_addr();
                     let res_dir = app.path().resource_dir().ok();
                     tauri::async_runtime::spawn(async move {
+                        for _ in 0..120 {
+                            if !handle.state::<ManagedBackend>().is_starting() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let backend_addr = p2p_host::resolve_local_backend_addr();
                         let tsnet_state = handle.state::<DesktopTsnetHostManager>();
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
                         let iroh_status = p2p_state.status(&p2p_cfg_path, backend_addr).await.ok();

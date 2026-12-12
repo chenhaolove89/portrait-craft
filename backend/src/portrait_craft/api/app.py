@@ -499,7 +499,77 @@ def create_app(
         "/api/culling/eye-crop",
         "/culling/eye-crop",
         "/api/presets/v2/migration/hald-clut",
+        "/presets/v2/migration/hald-clut",
     })
+    _PROJECT_COVER_MEDIA_RE = re.compile(r"^/projects/[A-Za-z0-9_-]{1,64}/cover$")
+    _SAFE_MOBILE_SEG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+    _mobile_gw_cache: dict[str, Any] = {"mtime_ns": -1, "token": ""}
+
+    def _is_readonly_loopback_media_path(path: str) -> bool:
+        return path in _READONLY_LOOPBACK_MEDIA_PATHS or bool(_PROJECT_COVER_MEDIA_RE.fullmatch(path))
+
+    def _load_mobile_gateway_token() -> str:
+        base_dir = deps.data_dir or (
+            Path(os.getenv("PORTRAIT_CRAFT_DATA_DIR", "").strip())
+            if os.getenv("PORTRAIT_CRAFT_DATA_DIR", "").strip()
+            else None
+        )
+        if base_dir is None:
+            return ""
+        cfg_file = Path(base_dir) / "mobile-p2p-host.json"
+        try:
+            st = cfg_file.stat()
+        except OSError:
+            return ""
+        if st.st_mtime_ns == _mobile_gw_cache["mtime_ns"]:
+            return str(_mobile_gw_cache["token"])
+        try:
+            import json as _json
+
+            doc = _json.loads(cfg_file.read_text(encoding="utf-8"))
+            tok = str(doc.get("accessToken") or "").strip() if isinstance(doc, dict) else ""
+        except Exception:
+            tok = ""
+        _mobile_gw_cache["mtime_ns"] = st.st_mtime_ns
+        _mobile_gw_cache["token"] = tok if 8 <= len(tok) <= 512 else ""
+        return str(_mobile_gw_cache["token"])
+
+    def _is_mobile_gateway_allowed_target(request: Request | WebSocket) -> bool:
+        path = request.url.path
+        if isinstance(request, WebSocket):
+            return path.startswith("/ws/tether/") and bool(_SAFE_MOBILE_SEG_RE.fullmatch(path[len("/ws/tether/") :]))
+        method = request.method.upper()
+        if method == "GET":
+            return path in {"/health", "/api/remote/node-info", "/api/remote/presets/v2"}
+        if method == "POST":
+            if path in {
+                "/inspect",
+                "/api/remote/upload",
+                "/api/remote/upload/init",
+                "/api/remote/preview-webp",
+                "/api/remote/render-download",
+                "/api/remote/tether/start",
+                "/api/remote/projects/sync",
+            }:
+                return True
+            if path.startswith("/api/remote/upload/") and path.endswith("/complete"):
+                mid = path[len("/api/remote/upload/") : -len("/complete")]
+                return bool(_SAFE_MOBILE_SEG_RE.fullmatch(mid))
+            if path.startswith("/api/remote/projects/") and path.endswith("/ingest"):
+                mid = path[len("/api/remote/projects/") : -len("/ingest")]
+                return bool(_SAFE_MOBILE_SEG_RE.fullmatch(mid))
+            return False
+        if method == "PUT":
+            if path.startswith("/api/remote/upload/") and path.endswith("/chunk"):
+                mid = path[len("/api/remote/upload/") : -len("/chunk")]
+                return bool(_SAFE_MOBILE_SEG_RE.fullmatch(mid))
+            return False
+        if method == "DELETE":
+            if path.startswith("/api/remote/tether/sessions/"):
+                mid = path[len("/api/remote/tether/sessions/") :]
+                return bool(_SAFE_MOBILE_SEG_RE.fullmatch(mid))
+            return False
+        return False
 
     def _has_valid_admin_token(request: Request | WebSocket) -> bool:
         supplied = request.headers.get("X-Review-Admin-Token", "").strip()
@@ -513,12 +583,27 @@ def create_app(
             not supplied
             and isinstance(request, Request)
             and request.method == "GET"
-            and request.url.path in _READONLY_LOOPBACK_MEDIA_PATHS
+            and _is_readonly_loopback_media_path(request.url.path)
             and request.client is not None
             and is_loopback_host(request.client.host)
         ):
             supplied = request.query_params.get("admin_token", "").strip()
-        return bool(admin_token and supplied and secrets.compare_digest(supplied, admin_token))
+        if admin_token and supplied and secrets.compare_digest(supplied, admin_token):
+            return True
+        # Embedded Tailscale (`portrait-craft-tsnet`) sidecar gateway compatibility:
+        # Permits the persisted/rotated mobile pairing token ONLY from loopback, ONLY when
+        # stamped `X-Portrait-Craft-Client: mobile-p2p`, and ONLY on mobile-scoped routes.
+        if (
+            supplied
+            and request.client is not None
+            and is_loopback_host(request.client.host)
+            and request.headers.get("X-Portrait-Craft-Client", "").strip().lower() == "mobile-p2p"
+            and _is_mobile_gateway_allowed_target(request)
+        ):
+            mobile_tok = _load_mobile_gateway_token()
+            if mobile_tok and secrets.compare_digest(supplied, mobile_tok):
+                return True
+        return False
 
     def authorize_review_admin(request: Request | WebSocket) -> None:
         host = request.client.host if request.client else ""

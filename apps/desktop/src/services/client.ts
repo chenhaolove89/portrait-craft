@@ -134,14 +134,20 @@ export function getNativeSessionInfo(): { baseUrl: string; port: number; tokenPr
   };
 }
 
-function getSessionAuthHeaders(): Record<string, string> {
+export function getSessionAuthHeaders(): Record<string, string> {
   return nativeSessionToken ? { "X-Review-Admin-Token": nativeSessionToken } : {};
 }
 
-function appendSessionTokenQuery(url: string): string {
+export function appendSessionTokenQuery(url: string): string {
   if (!nativeSessionToken) return url;
   const sep = url.includes("?") ? "&" : "?";
   return `${url}${sep}admin_token=${encodeURIComponent(nativeSessionToken)}`;
+}
+
+/** Test-only / diagnostic hook to configure or reset native session token in unit tests. */
+export function __setNativeSessionBindingForTests(baseUrl?: string, sessionToken?: string): void {
+  nativeApiBase = baseUrl;
+  nativeSessionToken = sessionToken;
 }
 
 function syncNativeBindingFromStatus(status: NativeBackendStatus | null): void {
@@ -1616,7 +1622,9 @@ export function getHaldClutDownloadUrl(level: 6 | 8 = 6, markers = true): string
 }
 
 export async function downloadHaldClutBlob(level: 6 | 8 = 6, markers = true): Promise<Blob> {
-  const response = await fetch(getHaldClutDownloadUrl(level, markers));
+  const response = await fetch(getHaldClutDownloadUrl(level, markers), {
+    headers: getSessionAuthHeaders(),
+  });
   if (!response.ok) {
     await throwFormApiError(response, "生成标准色卡失败");
   }

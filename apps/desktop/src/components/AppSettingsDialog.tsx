@@ -21,6 +21,8 @@ import {
 import {
   checkAppUpdate,
   clearTelemetryQueue,
+  fetchAccelerationStatus,
+  fetchHealth,
   fetchTelemetrySettings,
   flushTelemetryQueue,
   getNativeSessionInfo,
@@ -28,7 +30,14 @@ import {
   testTelemetryServer,
   updateTelemetrySettings,
 } from "../services/client";
-import { GLASS_MATERIAL_OPTIONS } from "../services/glassMaterial";
+import {
+  GLASS_MATERIAL_OPTIONS,
+  applyGlassMaterialToDocument,
+  loadGlassMaterial,
+  prefersReducedTransparency,
+  resolveEffectiveGlassMaterial,
+  storeGlassMaterial,
+} from "../services/glassMaterial";
 import type { GlassMaterialMode } from "../services/glassMaterial";
 import {
   loadProjectHubPreferences,
@@ -144,6 +153,9 @@ export function AppSettingsDialog({
   const [dismissedVer, setDismissedVer] = useState<string | null>(() => loadUpdatePreferences().dismissedVersion);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [localHealth, setLocalHealth] = useState<HealthReport | null>(null);
+  const [localAccel, setLocalAccel] = useState<AccelerationStatus | null>(null);
+  const [localGlass, setLocalGlass] = useState<GlassMaterialMode>(() => loadGlassMaterial());
 
   useEffect(() => {
     if (open) setTab(initialTab);
@@ -177,13 +189,36 @@ export function AppSettingsDialog({
         setTelError(err instanceof Error ? err.message : "读取遥测配置失败");
       })
       .finally(() => setTelLoading(false));
-  }, [open]);
+    if (!health) {
+      void fetchHealth().then(setLocalHealth).catch(() => {});
+    }
+    if (!acceleration) {
+      void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
+    }
+  }, [open, health, acceleration]);
 
   if (!open) return null;
 
+  const resolvedHealth = health ?? localHealth;
+  const resolvedAccel = acceleration ?? localAccel;
+  const resolvedReducedTransp = onChangeGlassMaterial ? reducedTransparency : prefersReducedTransparency();
+  const resolvedGlassPref = onChangeGlassMaterial ? glassMaterial : localGlass;
+  const resolvedEffectiveGlass = onChangeGlassMaterial
+    ? effectiveGlassMaterial
+    : resolveEffectiveGlassMaterial(localGlass, resolvedReducedTransp);
+  const handleSelectGlass = (mode: GlassMaterialMode) => {
+    if (onChangeGlassMaterial) {
+      onChangeGlassMaterial(mode);
+      return;
+    }
+    setLocalGlass(mode);
+    storeGlassMaterial(mode);
+    applyGlassMaterialToDocument(resolveEffectiveGlassMaterial(mode, resolvedReducedTransp), resolvedReducedTransp);
+  };
+
   const sessionInfo = getNativeSessionInfo();
-  const gpuInfo = acceleration?.hardware.gpu;
-  const activeProvider = acceleration?.hardware.selected_provider || "CPUExecutionProvider";
+  const gpuInfo = resolvedAccel?.hardware.gpu;
+  const activeProvider = resolvedAccel?.hardware.selected_provider || "CPUExecutionProvider";
 
   async function applyTelemetryPatch(patch: Parameters<typeof updateTelemetrySettings>[0], noticeText?: string) {
     setTelError(null);
@@ -352,31 +387,29 @@ export function AppSettingsDialog({
 
         {tab === "general" && (
           <div className="health-grid">
-            {onChangeGlassMaterial && (
-              <div className="health-model-box">
-                <strong>界面液态玻璃材质</strong>
-                <p className="empty-muted" style={{ margin: "4px 0 10px" }}>
-                  切换暗房毛玻璃透光层级{reducedTransparency ? "（当前系统已开启降低透明度辅助功能）" : ""}。
-                </p>
-                <div className="settings-material-pills" role="group" aria-label="界面材质偏好">
-                  {GLASS_MATERIAL_OPTIONS.map((opt) => {
-                    const selected = glassMaterial === opt.mode;
-                    const active = effectiveGlassMaterial === opt.mode;
-                    return (
-                      <button
-                        key={opt.mode}
-                        type="button"
-                        className={`settings-material-pill ${active ? "is-active" : ""}`}
-                        onClick={() => onChangeGlassMaterial(opt.mode)}
-                      >
-                        {selected && <Check size={11} aria-hidden="true" />}
-                        <span>{opt.shortLabel}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+            <div className="health-model-box">
+              <strong>界面液态玻璃材质</strong>
+              <p className="empty-muted" style={{ margin: "4px 0 10px" }}>
+                切换暗房毛玻璃透光层级{resolvedReducedTransp ? "（当前系统已开启降低透明度辅助功能）" : ""}。
+              </p>
+              <div className="settings-material-pills" role="group" aria-label="界面材质偏好">
+                {GLASS_MATERIAL_OPTIONS.map((opt) => {
+                  const selected = resolvedGlassPref === opt.mode;
+                  const active = resolvedEffectiveGlass === opt.mode;
+                  return (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      className={`settings-material-pill ${active ? "is-active" : ""}`}
+                      onClick={() => handleSelectGlass(opt.mode)}
+                    >
+                      {selected && <Check size={11} aria-hidden="true" />}
+                      <span>{opt.shortLabel}</span>
+                    </button>
+                  );
+                })}
               </div>
-            )}
+            </div>
 
             <div className="health-model-box">
               <strong>启动与项目工作流偏好</strong>
@@ -437,9 +470,9 @@ export function AppSettingsDialog({
                 <span className="health-badge">
                   Provider: <strong>{activeProvider}</strong>
                 </span>
-                {acceleration && (
+                {resolvedAccel && (
                   <span className="health-badge">
-                    档位: {acceleration.hardware.active_profile.tier_code} · 显存 {gpuInfo?.vram_total_mb ?? 0} MB
+                    档位: {resolvedAccel.hardware.active_profile.tier_code} · 显存 {gpuInfo?.vram_total_mb ?? 0} MB
                   </span>
                 )}
                 <span className="health-badge is-ok">WebGL2 60fps 全算子暗房已启用</span>
@@ -717,14 +750,14 @@ export function AppSettingsDialog({
                   <p>{healthError}</p>
                 </div>
               </div>
-            ) : health ? (
+            ) : resolvedHealth ? (
               <>
                 <div className="health-tool-list">
                   {[
-                    ...(health.tools.rawpy ? [health.tools.rawpy] : []),
-                    health.tools.photocraft,
-                    health.tools.darktable,
-                    health.tools.lightcraft,
+                    ...(resolvedHealth.tools.rawpy ? [resolvedHealth.tools.rawpy] : []),
+                    resolvedHealth.tools.photocraft,
+                    resolvedHealth.tools.darktable,
+                    resolvedHealth.tools.lightcraft,
                   ].map((tool) => (
                     <div key={tool.tool} className="health-tool-row">
                       <span>{tool.tool}</span>
@@ -736,7 +769,7 @@ export function AppSettingsDialog({
                 </div>
 
                 <UpdateCheckSection
-                  currentVersion={health.version}
+                  currentVersion={resolvedHealth.version}
                   updateResult={updateResult}
                   checking={updateChecking}
                   autoCheckEnabled={autoUpdate}

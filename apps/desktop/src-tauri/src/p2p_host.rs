@@ -865,7 +865,12 @@ async fn handle_host_bi_stream(
         .fetch_add(1, Ordering::Relaxed);
     let _guard = ActiveStreamGuard::enter(metrics);
 
-    let backend_stream = match TcpStream::connect(backend_addr).await {
+    let live_addr = if backend_addr.ip().is_loopback() && backend_addr.port() == 8765 {
+        resolve_local_backend_addr()
+    } else {
+        backend_addr
+    };
+    let backend_stream = match TcpStream::connect(live_addr).await {
         Ok(s) => s,
         Err(_) => {
             let _ = quic_send.write_all(BAD_GATEWAY_HTTP_RESPONSE).await;

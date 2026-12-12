@@ -70,8 +70,11 @@ def _resolve_non_destructive_swap_output(
     elif not deps.path_guard.write_roots:
         out_dir = target_resolved.parent
     else:
-        staging_fallback_dir.mkdir(parents=True, exist_ok=True)
-        out_dir = staging_fallback_dir
+        try:
+            out_dir = deps.path_guard.validate_write_path(target_resolved.parent)
+        except PathSecurityError:
+            staging_fallback_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = staging_fallback_dir
 
     base_stem = f"{target_resolved.stem}_openeyes"
     candidate = out_dir / f"{base_stem}.png"

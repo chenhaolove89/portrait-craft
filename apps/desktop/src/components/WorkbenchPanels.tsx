@@ -1049,7 +1049,7 @@ export function GalleryInspector({
   onDismissAi,
   onRestoreAi,
   onSplitFromGroup,
-  outputDir,
+  outputDir: _outputDir,
   onEyeSwapCreated,
   onInspect,
   onNotice,
@@ -1073,7 +1073,7 @@ export function GalleryInspector({
       const res = await swapBurstOpenEyes({
         target_path: photo.path,
         donor_paths: donorPaths,
-        output_dir: outputDir?.trim() || null,
+        output_dir: null,
         region_mode: swapRegion,
         allow_already_open: !analysis?.has_closed_eye && !analysis?.has_awkward_mouth,
       });

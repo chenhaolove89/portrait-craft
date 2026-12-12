@@ -58,10 +58,12 @@ class AppContainer:
     telemetry: TelemetryService | None = None
     collaboration: CollaborationStore | None = None
     raw_decoder: RawpyAdapter = field(default_factory=RawpyAdapter)
+    data_dir: Path | None = None
 
 
 def create_container(
     *,
+    data_dir: str | Path | None = None,
     read_roots: Iterable[str | Path] | None = None,
     write_roots: Iterable[str | Path] | None = None,
     photocraft: PhotoCraftAdapter | None = None,
@@ -99,7 +101,11 @@ def create_container(
     raw_adapter = raw_decoder or RawpyAdapter()
 
     env_data_dir = os.getenv("PORTRAIT_CRAFT_DATA_DIR", "").strip()
-    default_base = Path(env_data_dir) if env_data_dir else (Path.cwd() / ".portrait-craft")
+    default_base = (
+        Path(data_dir)
+        if data_dir is not None
+        else (Path(env_data_dir) if env_data_dir else (Path.cwd() / ".portrait-craft"))
+    )
     lut_library = LutLibrary(Path(asset_dir) if asset_dir else default_base / "luts")
     resolved_preset_dir = (
         Path(preset_dir)
@@ -204,4 +210,5 @@ def create_container(
             original_store=original_store, max_original_bytes=max_original_bytes,
         ) if collaboration_db else None,
         raw_decoder=raw_adapter,
+        data_dir=default_base,
     )

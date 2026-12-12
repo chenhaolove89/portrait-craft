@@ -27,7 +27,11 @@ from portrait_craft.api.app import create_app
 from portrait_craft.core.edit_settings import EditSettings, RepairStroke
 from portrait_craft.core.exif_meta import PhotoExifSummary
 from portrait_craft.core.presets import resolve_preset
-from portrait_craft.core.telemetry import TelemetryConfigUpdate, TelemetryService
+from portrait_craft.core.telemetry import (
+    TelemetryConfigUpdate,
+    TelemetryService,
+    validate_telemetry_endpoint_url,
+)
 from portrait_craft.retouch.face import FACE_OVAL, AnalyzedFace, FaceAnalyzer
 from portrait_craft.retouch.face_swap import swap_open_eyes_from_donors
 from portrait_craft.retouch.lens_profiles import resolve_auto_lens_profile
@@ -186,14 +190,45 @@ async def test_opt_in_telemetry_privacy_child_breaker_and_oracle_receiver_dedup(
     assert in_4ch.shape == (4, 256, 256)
     assert tgt_prob.shape == (1, 256, 256)
     assert tgt_res.shape == (3, 256, 256)
+    # Pure global +12/255 exposure offset in `after_arr` must be neutralized to near-zero local residual!
+    assert float(np.abs(tgt_res).mean()) < 0.008
+
+    # Verify localized blemish removal IS preserved after low-frequency global grade neutralization
+    b_spot = np.full((256, 256, 3), 0.45, dtype=np.float32)
+    a_spot = np.full((256, 256, 3), 0.62, dtype=np.float32)  # +0.17 global exposure lift
+    b_spot[124:132, 124:132, 0] = 0.68  # red pimple on before
+    b_graded = ft_mod._neutralize_global_grade_lowfreq(b_spot, a_spot)
+    local_diff = np.abs(a_spot - b_graded)
+    assert float(local_diff[30, 30].mean()) < 0.01
+    assert float(local_diff[128, 128, 0]) > 0.14
+
+    # Verify URL validator allows HTTPS + Tailscale / LAN HTTP while blocking IMDS & public HTTP
+    assert validate_telemetry_endpoint_url("https://flywheel.oracle.example.com/") == "https://flywheel.oracle.example.com"
+    assert validate_telemetry_endpoint_url("http://100.88.12.34:8900") == "http://100.88.12.34:8900"
+    assert validate_telemetry_endpoint_url("http://oracle-node.tail123.ts.net:8900") == "http://oracle-node.tail123.ts.net:8900"
+    assert validate_telemetry_endpoint_url("http://192.168.1.66:8900") == "http://192.168.1.66:8900"
+    import pytest
+
+    with pytest.raises(ValueError):
+        validate_telemetry_endpoint_url("http://8.8.8.8:8900")
+    with pytest.raises(ValueError):
+        validate_telemetry_endpoint_url("http://169.254.169.254/latest/meta-data")
 
 
 def test_ephemeral_loopback_session_token_protects_api_and_permits_img_media(tmp_path: Path) -> None:
     photo = tmp_path / "thumb.jpg"
     Image.fromarray(np.full((64, 64, 3), 128, dtype=np.uint8)).save(photo)
     token = "ephemeral_desktop_256bit_session_token_0123456789abcdef"
+    mobile_pairing_tok = "persisted_mobile_tsnet_pairing_token_48chars_012345"
 
-    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    data_dir = tmp_path / "pc_data"
+    data_dir.mkdir(parents=True)
+    (data_dir / "mobile-p2p-host.json").write_text(
+        json.dumps({"secretKeyHex": "0" * 64, "accessToken": mobile_pairing_tok, "autoStart": False}),
+        encoding="utf-8",
+    )
+
+    container = create_container(data_dir=data_dir, read_roots=[tmp_path], write_roots=[tmp_path])
     app = create_app(container, review_admin_token=token, require_admin_token=True)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
         # Readiness /health works on loopback for Rust process probe
@@ -202,9 +237,48 @@ def test_ephemeral_loopback_session_token_protects_api_and_permits_img_media(tmp
         assert client.get("/presets").status_code == 403
         assert client.get(f"/presets?admin_token={token}").status_code == 403
         assert client.get("/presets", headers={"X-Review-Admin-Token": token}).status_code == 200
-        # Read-only <img src> preview endpoint accepts loopback query token
+        # Read-only <img src> preview & project cover endpoints accept loopback query token
         assert client.get(f"/files/preview?path={photo}").status_code == 403
         assert client.get(f"/files/preview?path={photo}&admin_token={token}").status_code == 200
+        assert client.get("/projects/proj_demo_1/cover").status_code == 403
+        # Authenticated with query token -> reaches project cover handler (404 for nonexistent project, not 403!)
+        assert client.get(f"/projects/proj_demo_1/cover?admin_token={token}").status_code == 404
+
+        # Embedded Tailscale (`portrait-craft-tsnet`) mobile gateway compatibility:
+        # Allowed on mobile-scoped routes ONLY when stamped `X-Portrait-Craft-Client: mobile-p2p`
+        assert (
+            client.get(
+                "/api/remote/node-info",
+                headers={
+                    "X-Review-Admin-Token": mobile_pairing_tok,
+                    "X-Portrait-Craft-Client": "mobile-p2p",
+                },
+            ).status_code
+            == 200
+        )
+        # Missing mobile-p2p scope header -> denied
+        assert client.get("/api/remote/node-info", headers={"X-Review-Admin-Token": mobile_pairing_tok}).status_code == 403
+        # Desktop admin routes (/projects, /api/settings/telemetry) -> strictly denied even with mobile token!
+        assert (
+            client.get(
+                "/projects",
+                headers={
+                    "X-Review-Admin-Token": mobile_pairing_tok,
+                    "X-Portrait-Craft-Client": "mobile-p2p",
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                "/api/settings/telemetry",
+                headers={
+                    "X-Review-Admin-Token": mobile_pairing_tok,
+                    "X-Portrait-Craft-Client": "mobile-p2p",
+                },
+            ).status_code
+            == 403
+        )
 
 
 def _build_two_person_group_frame(

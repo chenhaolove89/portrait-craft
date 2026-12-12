@@ -28,6 +28,8 @@ from portrait_craft.retouch.tonal_math import lab_to_rgb, rgb_to_lab
 SwapRegionMode = Literal["eyes_only", "full_face"]
 
 # Rigid outer orbital + nasal bridge + brow anchor indices in 468/478 FaceMesh topology
+_RIGHT_ORBITAL_ANCHORS: tuple[int, ...] = (33, 133, 159, 145, 46, 52, 65, 55, 70, 168, 6, 197, 195)
+_LEFT_ORBITAL_ANCHORS: tuple[int, ...] = (362, 263, 386, 374, 276, 282, 295, 285, 300, 168, 6, 197, 195)
 _ORBITAL_ANCHOR_INDICES: tuple[int, ...] = (
     33, 133, 159, 145, 46, 52, 65, 55, 70,
     362, 263, 386, 374, 276, 282, 295, 285, 300,
@@ -161,6 +163,119 @@ def _harmonize_donor_lab_to_target(
     return lab_to_rgb(out_lab)
 
 
+def _estimate_well_conditioned_affine(
+    src_pts: NDArray[np.float32],
+    dst_pts: NDArray[np.float32],
+    *,
+    allow_full_affine: bool,
+) -> NDArray[np.float64] | None:
+    """Estimate affine alignment while rejecting degenerate shears/scales."""
+    if allow_full_affine and len(src_pts) >= 6:
+        aff6, _ = cv2.estimateAffine2D(src_pts, dst_pts, method=cv2.LMEDS)
+        if aff6 is not None:
+            s_vals = np.linalg.svd(aff6[:, :2], compute_uv=False)
+            det = float(np.linalg.det(aff6[:, :2]))
+            if (
+                det > 0.0
+                and float(s_vals.min()) >= 0.65
+                and float(s_vals.max()) <= 1.55
+                and (float(s_vals.max()) / max(1e-6, float(s_vals.min()))) <= 1.45
+            ):
+                return aff6
+    aff4, _ = cv2.estimateAffinePartial2D(src_pts, dst_pts, method=cv2.LMEDS)
+    if aff4 is None:
+        return None
+    scale = float(np.hypot(aff4[0, 0], aff4[1, 0]))
+    if not (0.60 <= scale <= 1.65):
+        return None
+    return aff4
+
+
+def _build_single_orbit_mask(
+    shape_hw: tuple[int, int],
+    landmarks: NDArray[np.float32],
+    face: AnalyzedFace,
+    poly_ids: tuple[int, ...],
+) -> NDArray[np.uint8]:
+    h, w = shape_hw
+    mask = np.zeros((h, w), dtype=np.uint8)
+    fw = max(16.0, float(face.bounds[2] - face.bounds[0]))
+    pts_i32 = np.rint(landmarks).astype(np.int32)
+    hull = cv2.convexHull(pts_i32[list(poly_ids)])
+    cv2.fillConvexPoly(mask, hull, 255, lineType=cv2.LINE_AA)
+    dil_r = max(3, round(fw * 0.045))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_r * 2 + 1, dil_r * 2 + 1))
+    return cv2.dilate(mask, k)
+
+
+def _warp_and_poisson_blend_component(
+    composite: RGBImage,
+    chosen_rgb: RGBImage,
+    affine: NDArray[np.float64],
+    component_mask: NDArray[np.uint8],
+    face_bounds: tuple[int, int, int, int],
+) -> bool:
+    """Warp donor into padded ROI and seamlessClone a single connected mask component with 0px offset."""
+    th, tw = composite.shape[:2]
+    ys, xs = np.nonzero(component_mask > 0)
+    if ys.size < 16:
+        return False
+
+    pad = max(24, round(max(face_bounds[2] - face_bounds[0], face_bounds[3] - face_bounds[1]) * 0.25))
+    rx0 = max(0, int(xs.min()) - pad)
+    ry0 = max(0, int(ys.min()) - pad)
+    rx1 = min(tw, int(xs.max()) + 1 + pad)
+    ry1 = min(th, int(ys.max()) + 1 + pad)
+    rw, rh = rx1 - rx0, ry1 - ry0
+
+    local_affine = affine.copy()
+    local_affine[0, 2] -= float(rx0)
+    local_affine[1, 2] -= float(ry0)
+    warped_roi = cv2.warpAffine(
+        chosen_rgb,
+        local_affine,
+        (rw, rh),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_REFLECT101,
+    )
+    target_roi = composite[ry0:ry1, rx0:rx1].copy()
+    mask_roi = component_mask[ry0:ry1, rx0:rx1].copy()
+
+    # Keep 3px margin inside ROI border so cv2.seamlessClone never raises boundary errors
+    mask_roi[:3, :] = 0
+    mask_roi[-3:, :] = 0
+    mask_roi[:, :3] = 0
+    mask_roi[:, -3:] = 0
+    if int(np.count_nonzero(mask_roi)) < 16:
+        return False
+
+    harmonized_roi = _harmonize_donor_lab_to_target(warped_roi, target_roi, mask_roi)
+    # Match OpenCV seamlessClone's exact internal boundingRect integer-division center `(bx + bw // 2, by + bh // 2)`!
+    bx, by, bw, bh = cv2.boundingRect(mask_roi)
+    if bw < 4 or bh < 4:
+        return False
+    cx_roi = bx + bw // 2
+    cy_roi = by + bh // 2
+
+    try:
+        cloned_roi = cv2.seamlessClone(
+            cv2.cvtColor(harmonized_roi, cv2.COLOR_RGB2BGR),
+            cv2.cvtColor(target_roi, cv2.COLOR_RGB2BGR),
+            mask_roi,
+            (cx_roi, cy_roi),
+            cv2.NORMAL_CLONE,
+        )
+        blended_roi = cv2.cvtColor(cloned_roi, cv2.COLOR_BGR2RGB)
+    except cv2.error:
+        feather = cv2.GaussianBlur(mask_roi.astype(np.float32) / 255.0, (0, 0), max(2.0, rw * 0.025))[..., None]
+        blended_roi = np.rint(
+            target_roi.astype(np.float32) * (1.0 - feather) + harmonized_roi.astype(np.float32) * feather
+        ).astype(np.uint8)
+
+    composite[ry0:ry1, rx0:rx1] = blended_roi
+    return True
+
+
 def swap_open_eyes_from_donors(
     target_label: str,
     target_rgb: RGBImage,
@@ -275,68 +390,39 @@ def swap_open_eyes_from_donors(
             continue
 
         _score, chosen_label, chosen_rgb, chosen_face, chosen_met, chosen_sim = best_match
-        src_pts = _extract_alignment_points(chosen_face.landmarks, chosen_face, effective_mode)
-        dst_pts = _extract_alignment_points(t_face.landmarks, t_face, effective_mode)
-        affine, _ = cv2.estimateAffinePartial2D(src_pts, dst_pts, method=cv2.LMEDS)
-        if affine is None:
+        blended_any = False
+
+        if effective_mode == "eyes_only" and len(t_face.landmarks) >= 468 and len(chosen_face.landmarks) >= 468:
+            # Independent per-orbit alignment & single-component Poisson clone:
+            # eliminates 3D head-yaw inter-pupillary foreshortening drift and nose-bridge bleed!
+            for anchor_ids, poly_ids in (
+                (_RIGHT_ORBITAL_ANCHORS, _RIGHT_ORBIT_POLY),
+                (_LEFT_ORBITAL_ANCHORS, _LEFT_ORBIT_POLY),
+            ):
+                s_pts = chosen_face.landmarks[list(anchor_ids)].astype(np.float32)
+                d_pts = t_face.landmarks[list(anchor_ids)].astype(np.float32)
+                orb_aff = _estimate_well_conditioned_affine(s_pts, d_pts, allow_full_affine=False)
+                if orb_aff is None:
+                    continue
+                orb_mask = _build_single_orbit_mask((th, tw), t_face.landmarks, t_face, poly_ids)
+                if _warp_and_poisson_blend_component(composite, chosen_rgb, orb_aff, orb_mask, t_face.bounds):
+                    blended_any = True
+        else:
+            src_pts = _extract_alignment_points(chosen_face.landmarks, chosen_face, effective_mode)
+            dst_pts = _extract_alignment_points(t_face.landmarks, t_face, effective_mode)
+            affine = _estimate_well_conditioned_affine(
+                src_pts, dst_pts, allow_full_affine=(effective_mode == "full_face"),
+            )
+            if affine is not None:
+                swap_mask = _build_swap_region_mask((th, tw), t_face.landmarks, t_face, effective_mode)
+                blended_any = _warp_and_poisson_blend_component(
+                    composite, chosen_rgb, affine, swap_mask, t_face.bounds,
+                )
+
+        if not blended_any:
             skipped.append(f"人物 {f_idx + 1}：姿态差异过大，放弃几何对齐")
             continue
 
-        swap_mask = _build_swap_region_mask((th, tw), t_face.landmarks, t_face, effective_mode)
-        ys, xs = np.nonzero(swap_mask > 0)
-        if ys.size < 16:
-            continue
-
-        # Localize warp & seamless clone to a padded ROI box for instant sub-30ms speed even at 60MP!
-        pad = max(24, round(max(t_face.bounds[2] - t_face.bounds[0], t_face.bounds[3] - t_face.bounds[1]) * 0.25))
-        rx0 = max(0, int(xs.min()) - pad)
-        ry0 = max(0, int(ys.min()) - pad)
-        rx1 = min(tw, int(xs.max()) + 1 + pad)
-        ry1 = min(th, int(ys.max()) + 1 + pad)
-        rw, rh = rx1 - rx0, ry1 - ry0
-
-        local_affine = affine.copy()
-        local_affine[0, 2] -= float(rx0)
-        local_affine[1, 2] -= float(ry0)
-        warped_roi = cv2.warpAffine(
-            chosen_rgb,
-            local_affine,
-            (rw, rh),
-            flags=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_REFLECT101,
-        )
-        target_roi = composite[ry0:ry1, rx0:rx1].copy()
-        mask_roi = swap_mask[ry0:ry1, rx0:rx1].copy()
-
-        # Keep 3px margin inside ROI border so cv2.seamlessClone never raises boundary errors
-        mask_roi[:3, :] = 0
-        mask_roi[-3:, :] = 0
-        mask_roi[:, :3] = 0
-        mask_roi[:, -3:] = 0
-        mys, mxs = np.nonzero(mask_roi > 0)
-        if mys.size < 16:
-            continue
-
-        harmonized_roi = _harmonize_donor_lab_to_target(warped_roi, target_roi, mask_roi)
-        cx_roi = int(round(0.5 * (float(mxs.min()) + float(mxs.max()))))
-        cy_roi = int(round(0.5 * (float(mys.min()) + float(mys.max()))))
-
-        try:
-            cloned_roi = cv2.seamlessClone(
-                cv2.cvtColor(harmonized_roi, cv2.COLOR_RGB2BGR),
-                cv2.cvtColor(target_roi, cv2.COLOR_RGB2BGR),
-                mask_roi,
-                (cx_roi, cy_roi),
-                cv2.NORMAL_CLONE,
-            )
-            blended_roi = cv2.cvtColor(cloned_roi, cv2.COLOR_BGR2RGB)
-        except cv2.error:
-            feather = cv2.GaussianBlur(mask_roi.astype(np.float32) / 255.0, (0, 0), max(2.0, rw * 0.025))[..., None]
-            blended_roi = np.rint(
-                target_roi.astype(np.float32) * (1.0 - feather) + harmonized_roi.astype(np.float32) * feather
-            ).astype(np.uint8)
-
-        composite[ry0:ry1, rx0:rx1] = blended_roi
         rescued.append(
             RescuedFaceDetail(
                 target_face_index=f_idx,

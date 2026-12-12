@@ -1738,12 +1738,27 @@ export function App({
               onSplitFromGroup={previewSource ? () => handleSplitFromBurst(previewSource) : undefined}
               outputDir={outputDir}
               onEyeSwapCreated={(newPath) => {
-                if (importScope === "folder" && inputDir) {
-                  void handleInspect(inputDir, recursive).then(() => focusPhoto(newPath));
-                } else {
-                  const nextPaths = Array.from(new Set([...(images ?? []).map((im) => im.path), newPath]));
-                  void handleInspectPaths(nextPaths).then(() => focusPhoto(newPath));
-                }
+                void inspectPaths([newPath], false)
+                  .then((res) => {
+                    if (!res.images.length) return;
+                    const added = res.images[0];
+                    setInspection((prev) => {
+                      if (!prev) return res;
+                      if (prev.images.some((im) => im.path === added.path)) return prev;
+                      const nextImages = [...prev.images, added];
+                      return {
+                        ...prev,
+                        images: nextImages,
+                        image_count: nextImages.length,
+                      };
+                    });
+                    if (importScope === "paths") {
+                      setImportedPaths((prev) => (prev.includes(added.path) ? prev : [...prev, added.path]));
+                    }
+                    setCulling((current) => batchFlagPhotos(current, [added.path], "keep"));
+                    focusPhoto(added.path);
+                  })
+                  .catch(() => {});
               }}
               onInspect={(path, subfolders) => void handleInspect(path, subfolders)}
               onNotice={setEditorFeedback}

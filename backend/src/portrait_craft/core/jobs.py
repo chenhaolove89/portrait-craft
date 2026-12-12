@@ -1199,7 +1199,8 @@ class JobManager:
                     face_regions=face_regs,
                     duration_ms=result.duration_ms,
                 )
-                if getattr(cfg, "auto_upload", False) and getattr(cfg, "endpoint_url", ""):
+                live_cfg = getattr(tel, "config", cfg)
+                if getattr(live_cfg, "auto_upload", False) and getattr(live_cfg, "endpoint_url", ""):
                     await tel.flush_queue(max_bundles=3)  # type: ignore[attr-defined]
 
         task = asyncio.create_task(_capture())
