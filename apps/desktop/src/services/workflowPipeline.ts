@@ -1,6 +1,22 @@
 import { getCulling, updateCulling } from "./culling";
 import type { CullingState } from "./culling";
+import { normalizeFraming } from "./framing";
+import { withoutManualEdits } from "./manualRepair";
 import type { ImageEditHistory } from "./workspace";
+import type { WorkbenchRecipe } from "../types/api";
+
+/** Keep shared grading and export settings, never another composition's coordinates or face IDs. */
+export function recipeForNewPhoto(source: WorkbenchRecipe): WorkbenchRecipe {
+  return {
+    ...source,
+    face_edits: [],
+    adjustments: withoutManualEdits({
+      ...source.adjustments,
+      framing: normalizeFraming(null),
+      local_adjustments: [],
+    }),
+  };
+}
 
 export interface WorkflowStageCounts {
   total: number;
@@ -13,14 +29,20 @@ export interface WorkflowStageCounts {
 }
 
 export function isPhotoEdited(histories: Record<string, ImageEditHistory>, path: string): boolean {
-  const history = histories[path];
-  if (!history || history.index <= 0) return false;
+  return isHistoryEdited(histories[path]);
+}
+
+export function isHistoryEdited(history?: ImageEditHistory): boolean {
+  if (!history?.entries[history.index]) return false;
+  if (history.initial_edited) return true;
+  if (history.index <= 0) return false;
   const initial = history.entries[0]?.recipe;
   const current = history.entries[history.index]?.recipe;
   if (!initial || !current) return true;
   // Pure export-panel changes (format/quality/watermark/frame) should not falsely mark an untouched raw as retouched.
   if (
     initial.preset === current.preset &&
+    JSON.stringify(initial.color_match ?? null) === JSON.stringify(current.color_match ?? null) &&
     JSON.stringify(initial.strength_overrides) === JSON.stringify(current.strength_overrides) &&
     JSON.stringify(initial.adjustments) === JSON.stringify(current.adjustments) &&
     JSON.stringify(initial.face_edits) === JSON.stringify(current.face_edits)

@@ -3,6 +3,7 @@
 import type { CullRating, CullingState, ImageCulling } from "./culling";
 import { FALLBACK_PRESETS } from "./fallbackPresets";
 import { fromPreset, normalizeRecipe } from "./recipes";
+import { isHistoryEdited } from "./workflowPipeline";
 import type { ImageEditHistory, PersistedWorkspace } from "./workspace";
 import type { ComputeMode, FolderInspection, WorkbenchRecipe } from "../types/api";
 import type {
@@ -82,11 +83,11 @@ export function projectWorkspaceToAppInitialState(
   const histories: Record<string, ImageEditHistory> = {};
   const culling: CullingState = {};
   const photoEntries = Object.values(ws.photos ?? {});
-  const importedPaths: string[] = [];
+  const photoPaths: string[] = [];
 
   for (const photo of photoEntries) {
     if (!photo?.source_path) continue;
-    importedPaths.push(photo.source_path);
+    photoPaths.push(photo.source_path);
 
     const coercedRecipe = coercePhotoRecipe(photo.recipe, fallback);
     if (
@@ -102,6 +103,7 @@ export function projectWorkspaceToAppInitialState(
       Object.keys(photo.recipe ?? {}).length > 0
     ) {
       histories[photo.source_path] = {
+        initial_edited: photo.edited === true,
         index: 0,
         updated_at: photo.updated_at || ws.updated_at,
         entries: [
@@ -120,6 +122,8 @@ export function projectWorkspaceToAppInitialState(
     if (c) culling[photo.source_path] = c;
   }
 
+  // Photos outside a restored version can still have history without belonging to its delivery list.
+  const importedPaths = ws.imported_paths?.length ? ws.imported_paths : photoPaths;
   const useExplicitPaths =
     importedPaths.length > 0 &&
     (ws.import_scope === "files" || ws.import_scope === "mixed" || !ws.input_dir);
@@ -173,6 +177,7 @@ export function buildProjectWorkspaceUpdatePayload(params: {
   for (const p of Object.keys(params.histories)) {
     if (p && p !== "__workspace__") knownPaths.add(p);
   }
+  const activePaths = new Set(knownPaths);
   if (params.existingPhotos) {
     for (const p of Object.keys(params.existingPhotos)) knownPaths.add(p);
   }
@@ -186,8 +191,9 @@ export function buildProjectWorkspaceUpdatePayload(params: {
       (sourcePath === params.previewPath ? params.activeRecipe : undefined) ??
       prev?.recipe ??
       {};
-    const presetStack = activeEntry?.preset_stack ?? prev?.preset_stack ?? null;
-    const cull = params.culling[sourcePath] ?? prev?.culling ?? {};
+    const presetStack = (activeEntry ? activeEntry.preset_stack : prev?.preset_stack) ?? null;
+    // Removing the last flag deletes its culling entry. Do not revive it on save.
+    const cull = params.culling[sourcePath] ?? (activePaths.has(sourcePath) ? {} : prev?.culling ?? {});
     const filename =
       prev?.filename ||
       params.images.find((i) => i.path === sourcePath)?.filename ||
@@ -201,6 +207,7 @@ export function buildProjectWorkspaceUpdatePayload(params: {
       mobile_photo_id: prev?.mobile_photo_id ?? null,
       source_sha256: prev?.source_sha256 ?? null,
       recipe: recipe as unknown as Record<string, unknown>,
+      edited: hist ? isHistoryEdited(hist) : prev?.edited ?? false,
       preset_stack: presetStack,
       culling: cull as unknown as Record<string, unknown>,
       history: (hist as unknown as Record<string, unknown>) ?? prev?.history ?? null,
@@ -223,6 +230,7 @@ export function buildProjectWorkspaceUpdatePayload(params: {
     selected_path: params.previewPath,
     import_scope:
       dirs.size > 1 ? "mixed" : params.importScope === "paths" ? "files" : "folder",
+    imported_paths: params.importScope === "paths" ? params.importedPaths : null,
     active_recipe: params.activeRecipe as unknown as Record<string, unknown>,
     photos,
   };

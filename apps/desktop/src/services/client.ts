@@ -173,7 +173,7 @@ export class ApiHttpError extends Error {
   }
 }
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestResponse(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(`${getApiBaseUrl()}${path}`, {
     ...init,
     headers: {
@@ -214,6 +214,11 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiHttpError(response.status, detail);
   }
+  return response;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await requestResponse(path, init);
   return (await response.json()) as T;
 }
 
@@ -1086,6 +1091,14 @@ export function cancelPersonalGenerativeEdit(): Promise<PersonalGenerativeCancel
   return requestJson<PersonalGenerativeCancelResult>("/api/models/personal/generative/cancel", {
     method: "POST",
   });
+}
+
+export async function downloadPersonalGenerativePng(sourcePath: string, resultId: string): Promise<Blob> {
+  const response = await requestResponse("/api/models/personal/generative/download-png", {
+    method: "POST",
+    body: JSON.stringify({ source_path: sourcePath, result_id: resultId }),
+  });
+  return response.blob();
 }
 
 export function savePersonalGenerativeLayer(

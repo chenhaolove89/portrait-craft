@@ -1,6 +1,6 @@
 /** Encapsulates either per-project backend workspace autosave or legacy standalone workbench save. */
 
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { MutableRefObject } from "react";
 import type { CullingState } from "./culling";
 import type { ImportScope } from "./delivery";
@@ -56,6 +56,10 @@ export function useWorkbenchPersistence(params: {
     setEditorFeedback,
   } = params;
 
+  // Refresh metadata after a successful write without scheduling another identical save.
+  const savedPhotos = useRef(existingProjectPhotos);
+  useEffect(() => { savedPhotos.current = existingProjectPhotos; }, [existingProjectPhotos]);
+
   useEffect(() => {
     if (workspaceError) return;
     if (activeProject && onPersistProjectWorkspace) {
@@ -72,7 +76,7 @@ export function useWorkbenchPersistence(params: {
           activeRecipe: recipe,
           histories,
           culling,
-          existingPhotos: existingProjectPhotos,
+          existingPhotos: savedPhotos.current,
         }),
       );
       return;
@@ -94,7 +98,7 @@ export function useWorkbenchPersistence(params: {
       .then((saved) => {
         if (active && saved.trimmed && !persistenceTrimShown.current) {
           persistenceTrimShown.current = true;
-          setEditorFeedback("本地存储空间不足。部分较旧的修图记录已从保存范围中移除。");
+          setEditorFeedback("已精简较早的撤销记录，每张照片的当前效果均已保存。");
         }
       })
       .catch((error) => {
@@ -112,7 +116,6 @@ export function useWorkbenchPersistence(params: {
     activeProject,
     computeMode,
     culling,
-    existingProjectPhotos,
     histories,
     images,
     importScope,

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Plus, Sparkles, Star, UserMinus, X } from "lucide-react";
 import { getCulling } from "../services/culling";
+import { isPhotoEdited } from "../services/workflowPipeline";
 import type { CullingState } from "../services/culling";
 import type { SelectionModifiers } from "../services/photoSelection";
 import type { ImageEditHistory } from "../services/workspace";
@@ -170,8 +171,7 @@ export function Filmstrip({
             const current = photo.path === currentPath;
             const selected = selectedPaths.has(photo.path);
             const { flag, rating } = getCulling(culling, photo.path);
-            const history = histories[photo.path];
-            const isEdited = Boolean(history && history.index > 0);
+            const isEdited = isPhotoEdited(histories, photo.path);
             return (
               <button
                 type="button"

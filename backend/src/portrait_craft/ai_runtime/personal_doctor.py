@@ -30,6 +30,7 @@ from portrait_craft.ai_runtime.sdcpp_runner import (
 )
 
 ARCFACE_CANDIDATE_PATHS: tuple[str, ...] = (
+    "insightface-antelopev2-glintr100/glintr100.onnx",
     "glintr100.onnx",
     "antelopev2/glintr100.onnx",
     "personal/glintr100.onnx",

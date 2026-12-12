@@ -789,6 +789,40 @@ def test_fullres_result_id_preserves_native_resolution_and_blocks_cross_photo_mi
         )
         assert mismatch.status_code == 422
 
+        endpoint = "/api/models/personal/generative/"
+        native = {"source_path": str(photo_a), "result_id": result_id}
+        downloaded = client.post(endpoint + "download-png", json=native)
+        assert downloaded.status_code == 200
+        assert downloaded.headers["content-type"] == "image/png"
+        with Image.open(io.BytesIO(downloaded.content)) as img, Image.open(saved["path"]) as written:
+            assert img.size == (2400, 1600)
+            assert img.tobytes() == written.tobytes()
+            assert img.info["icc_profile"] == written.info["icc_profile"]
+
+        files_before = set(out_dir.iterdir())
+        for action in ("save-layer", "export-psd"):
+            legacy = {"source_path": str(photo_a), "image_data_url": body["evaluated"], "output_dir": str(out_dir)}
+            assert client.post(endpoint + action, json=legacy).status_code == 422
+            wrong = {**legacy, "source_path": str(photo_b), "result_id": result_id}
+            assert client.post(endpoint + action, json=wrong).status_code == 422
+
+        # Replacing a file at the same path must not merge the old layer with a new base.
+        Image.new("RGB", (2400, 1600), (10, 50, 110)).save(photo_a)
+        assert client.post(endpoint + "download-png", json=native).status_code == 422
+        for _ in range(2):
+            new_result = client.post(endpoint + "run", json={
+                "input_path": str(photo_b), "backend": "cloud", "slot": "generative_relight",
+                "enforce_identity_gate": False,
+            })
+            assert new_result.json()["applied"]
+        for action in ("save-layer", "export-psd"):
+            expired = client.post(endpoint + action, json={
+                **native, "image_data_url": body["evaluated"], "output_dir": str(out_dir),
+            })
+            assert expired.status_code == 422
+            assert "过期" in expired.json()["detail"]
+        assert set(out_dir.iterdir()) == files_before
+
 
 def test_raw_camera_files_supported_in_generative_run_and_export_psd(tmp_path: Path) -> None:
     from portrait_craft.core.precision import WorkingImage
@@ -1864,12 +1898,12 @@ def test_cloud_slot_bridge_fast_failover_on_host_outage_and_corrupted_headers() 
 
 
 def test_sdcpp_runner_ascii_temp_fallback_and_diagnostic_error_summary(tmp_path: Path) -> None:
+    import shutil
+
     from portrait_craft.ai_runtime.sdcpp_runner import (
         _select_ascii_safe_temp_parent,
         _summarize_sdcpp_failure,
     )
-
-    import shutil
 
     ascii_base = (
         tmp_path

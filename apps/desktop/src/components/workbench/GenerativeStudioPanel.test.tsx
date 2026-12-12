@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GenerativeStudioPanel } from "./GenerativeStudioPanel";
 import {
   cancelPersonalGenerativeEdit,
+  downloadPersonalGenerativePng,
   exportPersonalGenerativePsd,
   fetchPersonalDoctor,
   runPersonalGenerativeEdit,
@@ -96,6 +97,7 @@ function buildSdCppStatus(): SdCppEngineStatus {
 describe("GenerativeStudioPanel", () => {
   it("renders Cloud T6 + local sd-cli status, multiband_skin, local mask, split curtain, lightbox, ArcFace gate, RGBA and PSD export", () => {
     const rgbaResult: PersonalGenerativeRunResult = {
+      result_id: "fullres-cache-token-001",
       applied: true,
       backend_used: "sdcpp",
       slot: "generative_edit",
@@ -146,12 +148,14 @@ describe("GenerativeStudioPanel", () => {
     expect(html).toContain("0.914");
     expect(html).toContain("写入透明 RGBA 图层文件");
     expect(html).toContain("导出多层 PSD");
+    expect(html).toContain("下载原尺寸 PNG");
+    expect(html).not.toContain('href="data:image/png');
     expect(html).toContain("已落盘图层：/exports/portrait-qwen-image-2.1-7b-q4-s42-layer.png");
   });
 
   it("renders ArcFace face-drift interception alert cleanly when blocked", () => {
     const blockedResult: PersonalGenerativeRunResult = {
-      applied: true,
+      applied: false,
       backend_used: "cloud",
       slot: "generative_edit",
       model_id: "minimax-h3-image-33b-cloud",
@@ -182,6 +186,20 @@ describe("GenerativeStudioPanel", () => {
 
     expect(html).toContain("已拦截换脸漂移");
     expect(html).toContain("0.610");
+    expect(html).not.toContain("导出多层 PSD");
+    expect(html).not.toContain("下载原尺寸 PNG");
+  });
+
+  it("downloads only the source-bound native result and reports expired results", async () => {
+    const mock = vi.fn()
+      .mockResolvedValueOnce(new Response(new Uint8Array([137, 80, 78, 71]), { headers: { "Content-Type": "image/png" } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "原尺寸结果已过期" }), { status: 422 }));
+    globalThis.fetch = mock;
+    const png = await downloadPersonalGenerativePng("a.jpg", "native-result");
+    expect(png.type).toBe("image/png");
+    expect(String(mock.mock.calls[0][0])).toMatch(/generative\/download-png$/);
+    expect(JSON.parse(mock.mock.calls[0][1].body)).toEqual({ source_path: "a.jpg", result_id: "native-result" });
+    await expect(downloadPersonalGenerativePng("a.jpg", "expired-id")).rejects.toThrow("原尺寸结果已过期");
   });
 
   it("calls generative run, cancel, save-layer, export-psd, and doctor client endpoints", async () => {

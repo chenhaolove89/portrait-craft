@@ -180,7 +180,7 @@ def _compute_stats(photos: dict[str, ProjectWorkspacePhoto]) -> ProjectStats:
             and (item.preset_stack.get("portrait") or item.preset_stack.get("scene")),
         )
         has_recipe = bool(item.recipe and (item.recipe.get("strength_overrides") or item.recipe.get("adjustments")))
-        if has_history or has_stack or has_recipe:
+        if item.edited is True or (item.edited is None and (has_history or has_stack or has_recipe)):
             edited += 1
     return ProjectStats(
         total_images=len(photos),
@@ -547,9 +547,11 @@ class ProjectStore:
         if ws_path.is_file():
             try:
                 ws = ProjectWorkspaceState.model_validate_json(ws_path.read_text(encoding="utf-8"))
+                if ws.project_id != record.project_id:
+                    raise ValueError("Workspace belongs to another project.")
                 return ws
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
+            except (OSError, ValueError) as exc:
+                raise ValueError("无法读取当前项目工作区，已保留原存档。请检查 workspace.json。") from exc
         # Seed from latest immutable snapshot if this was an older v1 project.
         photos: dict[str, ProjectWorkspacePhoto] = {}
         selected_path = ""
@@ -568,6 +570,7 @@ class ProjectStore:
                         origin="local_folder",
                         source_sha256=img.source_sha256,
                         recipe=img.recipe.model_dump(mode="json"),
+                        edited=img.edited,
                         culling={
                             "rating": img.rating,
                             "flag": img.flag,
@@ -585,6 +588,8 @@ class ProjectStore:
             output_dir=output_dir,
             compute_mode=compute_mode,
             selected_path=selected_path,
+            import_scope="files" if photos else "folder",
+            imported_paths=list(photos) or None,
             photos=photos,
             updated_at=record.updated_at,
         )
@@ -771,6 +776,7 @@ class ProjectStore:
                 compute_mode=payload.compute_mode,
                 selected_path=payload.selected_path.strip(),
                 import_scope=payload.import_scope,
+                imported_paths=payload.imported_paths,
                 active_recipe=payload.active_recipe,
                 photos=payload.photos,
                 last_sync=payload.last_sync,
@@ -872,6 +878,8 @@ class ProjectStore:
                 ws.import_scope = "files"
             if not ws.selected_path and added_paths:
                 ws.selected_path = added_paths[0]
+            if ws.imported_paths is not None:
+                ws.imported_paths = list(dict.fromkeys([*ws.imported_paths, *added_paths]))
             ws.updated_at = now
             self._save_workspace_unlocked(ws)
 
@@ -941,6 +949,11 @@ class ProjectStore:
                     new_photos[key_path] = item
 
             ws.photos = new_photos
+            if ws.imported_paths is not None:
+                ws.imported_paths = [
+                    mapped if (mapped := remap_path(path)) and mapped in new_photos else path
+                    for path in ws.imported_paths
+                ]
             if ws.input_dir:
                 mapped_in = remap_path(ws.input_dir)
                 if mapped_in:
@@ -1139,6 +1152,8 @@ class ProjectStore:
                 ws.input_dir = staged_dir
             if not ws.selected_path:
                 ws.selected_path = staged_str
+            if ws.imported_paths is not None and existing_photo is None:
+                ws.imported_paths.append(staged_str)
             ws.updated_at = now
             self._save_workspace_unlocked(ws)
 
@@ -1225,6 +1240,7 @@ class ProjectStore:
             images.append(ProjectImage(
                 source_path=str(source),
                 recipe=recipe,
+                edited=item.edited,
                 rating=item.rating,
                 flag=item.flag,
                 color_label=item.color_label,

@@ -9,7 +9,10 @@ import {
   projectForFolder,
   snapshotRestoreScope,
 } from "./projectSnapshots";
-import { createHistory } from "./useEditHistory";
+import { appendHistory, createHistory, jumpHistory } from "./useEditHistory";
+import { buildDeliveryPlan } from "./delivery";
+import { isPhotoEdited, recipeForNewPhoto } from "./workflowPipeline";
+import { createLocalLayer } from "./local";
 import { makeRecipe } from "./testFixtures";
 
 function image(recipe = makeRecipe(0.7)): ProjectImageSnapshot {
@@ -32,6 +35,61 @@ function snapshot(images = [image()]): ProjectVersionSnapshot {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("project version snapshots", () => {
+  it("isolates masks, repairs, face IDs and framing across switch, snapshot, restore and delivery", () => {
+    const a = image().source_path;
+    const b = "D:/Photos/two.jpg";
+    const photos = [a, b].map(path => ({ path, filename: path, is_raw: false }));
+    const edited = makeRecipe(0.38);
+    const layer = createLocalLayer("A-only", 0);
+    layer.strokes = [{ mode: "paint", size: 0.1, feather: 0.5, flow: 0.8, points: [[0.2, 0.4]] }];
+    edited.adjustments.local_adjustments = [layer];
+    edited.adjustments.repairs = [{ kind: "heal", size: 0.02, feather: 0.4, flow: 1, points: [[0.3, 0.5]] }];
+    edited.adjustments.mask_corrections.skin = layer.strokes;
+    edited.adjustments.framing.rotation = 90;
+    edited.face_edits = [{ face_index: 0, overrides: { dodge_burn: 0.5 } }];
+    const histories = { [a]: appendHistory(createHistory(makeRecipe()), edited, "brush") };
+    const saved = collectProjectImages({
+      images: photos, previewPath: a, histories, fallbackRecipe: edited, culling: {},
+    });
+    expect(saved[1].recipe).toEqual(recipeForNewPhoto(edited));
+    expect(saved.map(item => item.edited)).toEqual([true, false]);
+    const restored = mergeProjectHistories({}, snapshot(saved.map(item => ({ ...image(), ...item }))));
+    for (const state of [histories, restored]) {
+      const plan = buildDeliveryPlan(photos, {}, state, edited, "all");
+      const [own, other] = plan.items.map(item => item.recipe);
+      expect(own.adjustments.local_adjustments[0].strokes).toEqual(layer.strokes);
+      expect(own.adjustments.repairs).toHaveLength(1);
+      expect(own.face_edits).toEqual(edited.face_edits);
+      expect(own.adjustments.framing.rotation).toBe(90);
+      expect(other.adjustments.local_adjustments).toEqual([]);
+      expect(other.adjustments.repairs).toEqual([]);
+      expect(other.adjustments.mask_corrections.skin).toEqual([]);
+      expect(other.face_edits).toEqual([]);
+      expect(other.adjustments.framing.rotation).toBe(0);
+      expect(buildDeliveryPlan(photos, {}, state, edited, "edited").items.map(item => item.input_path)).toEqual([a]);
+    }
+  });
+
+  it("keeps neural LUT and edited status through undo, version restore and export-only edits", () => {
+    const path = image().source_path;
+    const base = makeRecipe();
+    const matched = makeRecipe();
+    matched.color_match = {
+      method: "neural_lut", reference_path: "D:/ref.jpg", strength: 0.75, histogram_match: false, protect_skin: true,
+    };
+    const history = appendHistory(createHistory(base), matched, "追色");
+    expect(isPhotoEdited({ [path]: history }, path)).toBe(true);
+    expect(isPhotoEdited({ [path]: jumpHistory(history, 0) }, path)).toBe(false);
+    const [item] = collectProjectImages({
+      images: [{ path }], previewPath: path, histories: { [path]: history }, fallbackRecipe: base, culling: {},
+    });
+    const restored = mergeProjectHistories({}, snapshot([{ ...image(), ...item }]));
+    expect(restored[path].entries[0].recipe.color_match).toEqual(matched.color_match);
+    expect(isPhotoEdited(restored, path)).toBe(true);
+    const changed = appendHistory(restored[path], { ...matched, export_quality: 92 }, "导出");
+    expect(isPhotoEdited({ [path]: jumpHistory(changed, 0) }, path)).toBe(true);
+  });
+
   it("captures each inspected image's recipe and culling without unrelated histories", () => {
     const edited = makeRecipe(0.8);
     edited.adjustments.local_adjustments = [{

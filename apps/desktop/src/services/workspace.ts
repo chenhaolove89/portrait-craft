@@ -3,9 +3,10 @@ import type { ImportScope } from "./delivery";
 import { normalizeRecipe } from "./recipes";
 import { parseRecipeSyncBatch } from "./recipeSync";
 import type { RecipeSyncBatch } from "./recipeSync";
+import { isHistoryEdited } from "./workflowPipeline";
 
 const STORAGE_KEY = "portrait-craft.workspace.v1";
-const MAX_STORED_IMAGES = 24;
+const MAX_FULL_HISTORIES = 24;
 const MAX_STORED_ENTRIES = 50;
 // Stay below the common 5 MiB localStorage quota; culling and presets have separate keys.
 const MAX_WORKSPACE_CHARACTERS = 4_500_000;
@@ -19,6 +20,8 @@ export interface EditHistoryEntry {
 }
 
 export interface ImageEditHistory {
+  /** A version restore or undo compaction can leave a retouched first entry. */
+  initial_edited?: boolean;
   entries: EditHistoryEntry[];
   index: number;
   updated_at: string;
@@ -121,6 +124,10 @@ function sanitizePresetStack(raw: unknown): PresetStackState | undefined {
   return { portrait, scene };
 }
 
+function historyWindowStart(length: number, index: number): number {
+  return Math.max(0, Math.min(index, length - MAX_STORED_ENTRIES));
+}
+
 function parseHistories(value: unknown): Record<string, ImageEditHistory> {
   if (!value || typeof value !== "object") return {};
   const histories: Record<string, ImageEditHistory> = {};
@@ -132,7 +139,9 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
       !!entry && typeof entry.id === "string" && typeof entry.label === "string" &&
       typeof entry.created_at === "string" && isRecipe(entry.recipe),
     );
-    const entries = allEntries.slice(-MAX_STORED_ENTRIES).map((entry) => {
+    const selected = Math.trunc(Number(history.index) || 0);
+    const dropped = historyWindowStart(allEntries.length, selected);
+    const entries = allEntries.slice(dropped, dropped + MAX_STORED_ENTRIES).map((entry) => {
       const cleanedStack = sanitizePresetStack(entry.preset_stack);
       const { preset_stack: _raw, ...rest } = entry;
       return {
@@ -142,10 +151,12 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
       };
     });
     if (!entries.length) continue;
-    const dropped = allEntries.length - entries.length;
     histories[path] = {
       entries,
-      index: Math.max(0, Math.min((Number(history.index) || 0) - dropped, entries.length - 1)),
+      initial_edited: history.initial_edited === true || (dropped > 0 && isHistoryEdited({
+        entries: allEntries, index: dropped, updated_at: "",
+      })),
+      index: Math.max(0, Math.min(selected - dropped, entries.length - 1)),
       updated_at: typeof history.updated_at === "string"
         ? history.updated_at
         : entries[entries.length - 1].created_at,
@@ -421,24 +432,27 @@ export function storeWorkspace(
 ): WorkspaceStorageResult {
   const budget = Math.max(1, Math.floor(characterBudget));
   const recentImages = Object.entries(workspace.histories)
-    .sort(([, left], [, right]) => right.updated_at.localeCompare(left.updated_at))
-    .slice(0, MAX_STORED_IMAGES);
-  const histories: Record<string, ImageEditHistory> = Object.fromEntries(recentImages.map(([path, history]) => {
-    const entries = history.entries.slice(-MAX_STORED_ENTRIES).map((entry) => ({
+    .sort(([, left], [, right]) => right.updated_at.localeCompare(left.updated_at));
+  let trimmed = false;
+  const histories: Record<string, ImageEditHistory> = Object.fromEntries(recentImages.map(([path, history], i) => {
+    const keepUndo = i < MAX_FULL_HISTORIES;
+    const dropped = keepUndo ? historyWindowStart(history.entries.length, history.index) : history.index;
+    const count = keepUndo ? MAX_STORED_ENTRIES : 1;
+    const entries = history.entries.slice(dropped, dropped + count).map((entry) => ({
       ...entry,
       recipe: compactRecipeForStorage(entry.recipe),
     }));
-    const dropped = history.entries.length - entries.length;
+    if (entries.length < history.entries.length) trimmed = true;
     return [path, {
       ...history,
       entries,
+      initial_edited: isHistoryEdited({ ...history, index: dropped }),
       index: Math.max(0, Math.min(history.index - dropped, entries.length - 1)),
     }];
   }));
   const activeRecipe = compactRecipeForStorage(workspace.active_recipe);
   const serialize = () => JSON.stringify({ ...workspace, active_recipe: activeRecipe, histories });
   let serialized = serialize();
-  let trimmed = Object.keys(workspace.histories).length > recentImages.length;
   if (serialized.length > budget) {
     // Remove oldest undo snapshots first, never the selected snapshot for an image.
     const removable = Object.entries(histories).flatMap(([path, history]) =>
@@ -455,27 +469,15 @@ export function storeWorkspace(
     }
     for (const history of Object.values(histories)) {
       const selected = history.entries[history.index];
+      const first = history.entries.findIndex((entry) => !discarded.has(entry));
+      if (first > 0) history.initial_edited = isHistoryEdited({ ...history, index: first });
       history.entries = history.entries.filter((entry) => !discarded.has(entry));
       history.index = history.entries.indexOf(selected);
     }
     serialized = serialize();
-    // If necessary, retain only the current snapshot of other, least-recent images.
-    for (const [path, history] of Object.entries(histories)
-      .sort(([, left], [, right]) => left.updated_at.localeCompare(right.updated_at))) {
-      if (serialized.length <= MAX_WORKSPACE_CHARACTERS) break;
-      if (path === (workspace.preview_path || "__workspace__")) continue;
-      if (history.entries.length > 1) {
-        history.entries = [history.entries[history.index]];
-        history.index = 0;
-      } else {
-        delete histories[path];
-      }
-      trimmed = true;
-      serialized = serialize();
-    }
   }
   if (serialized.length > budget) {
-    throw new Error("Current local masks exceed the browser storage budget. Undo some strokes or shorten long paths before closing this window.");
+    throw new Error("浏览器空间不足，之前的存档已保留。请先导出当前成片再关闭窗口。");
   }
   localStorage.setItem(STORAGE_KEY, serialized);
   return { trimmed, characters: serialized.length };

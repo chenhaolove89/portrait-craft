@@ -4,6 +4,7 @@ import { appendHistory, createHistory } from "./useEditHistory";
 import { loadWorkspace, resolveWorkspaceRestoreAction, selectInspectedPreview, storeWorkspace } from "./workspace";
 import type { PersistedWorkspace } from "./workspace";
 import { createLocalLayer } from "./local";
+import { draftWriter, saveWorkbench } from "./desktopWorkspace";
 import type { BrushStroke } from "../types/api";
 
 const values = new Map<string, string>();
@@ -39,6 +40,18 @@ describe("workspace persistence", () => {
   });
 
   afterEach(() => vi.unstubAllGlobals());
+
+  it("keeps an unsaved draft when the browser runs out of storage and retries on exit", async () => {
+    const storage = localStorage;
+    vi.stubGlobal("localStorage", { setItem: () => { throw new Error("quota"); } });
+    const draft = workspace();
+    await expect(saveWorkbench(draft)).rejects.toThrow("quota");
+    expect(draftWriter.dirty).toBe(true);
+    vi.stubGlobal("localStorage", storage);
+    await draftWriter.flush();
+    expect(draftWriter.dirty).toBe(false);
+    expect(loadWorkspace()?.preview_path).toEqual(draft.preview_path);
+  });
 
   it("restores the workspace and the selected history entry", () => {
     storeWorkspace(workspace());
@@ -104,13 +117,13 @@ describe("workspace persistence", () => {
     expect(result.trimmed).toBe(true);
     expect(result.characters).toBeLessThanOrEqual(2_000_000);
     expect(history.entries.at(-1)).toBe(selectedEntry);
-    expect(() => storeWorkspace(stored, 1000)).toThrow(/Current local masks exceed/);
+    expect(() => storeWorkspace(stored, 1000)).toThrow(/之前的存档已保留/);
     const restored = loadWorkspace()?.histories[stored.preview_path];
     expect(restored?.entries[restored.index].recipe.adjustments.local_adjustments[0].strokes)
       .toEqual(history.entries.at(-1)?.recipe.adjustments.local_adjustments[0].strokes);
   });
 
-  it("limits storage to 24 recent images and 50 entries with corrected indices", () => {
+  it("keeps the selected edits on every image and limits full undo histories to 24", () => {
     const stored = workspace();
     stored.histories = Object.fromEntries(Array.from({ length: 26 }, (_, image) => {
       const entries = Array.from({ length: 55 }, (__, step) => ({
@@ -121,19 +134,20 @@ describe("workspace persistence", () => {
       }));
       return [`D:\\Photos\\Shoot\\${image}.jpg`, {
         entries,
-        index: 54,
+        index: image === 0 || image === 25 ? 2 : 54,
         updated_at: new Date(start + image * 100_000).toISOString(),
       }];
     }));
     storeWorkspace(stored);
     const restored = loadWorkspace();
     const histories = Object.entries(restored?.histories ?? {});
-    expect(histories).toHaveLength(24);
-    expect(histories.some(([path]) => path.endsWith("\\0.jpg") || path.endsWith("\\1.jpg"))).toBe(false);
-    for (const [, history] of histories) {
-      expect(history.entries).toHaveLength(50);
-      expect(history.index).toBe(49);
-      expect(history.entries[history.index].label).toBe("Step 54");
+    expect(histories).toHaveLength(26);
+    for (const [path, history] of histories) {
+      const older = path.endsWith("\\0.jpg") || path.endsWith("\\1.jpg");
+      const undone = path.endsWith("\\0.jpg") || path.endsWith("\\25.jpg");
+      expect(history.entries).toHaveLength(older ? 1 : 50);
+      if (older) expect(history.initial_edited).toBe(true);
+      expect(history.entries[history.index].label).toBe(undone ? "Step 2" : "Step 54");
     }
   });
 

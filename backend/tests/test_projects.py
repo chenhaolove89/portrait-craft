@@ -88,7 +88,10 @@ def test_project_snapshots_are_immutable_and_survive_a_restart(tmp_path: Path) -
     client, originals, first, second = _client(tmp_path)
     original_bytes = {path: path.read_bytes() for path in (first, second)}
     with client:
-        created = client.post("/projects/snapshots", json=_payload(first, second))
+        initial = _payload(first, second)
+        initial["images"][0]["edited"] = True
+        initial["images"][1]["edited"] = False
+        created = client.post("/projects/snapshots", json=initial)
         assert created.status_code == 201, created.text
         first_result = created.json()
         project_id = first_result["project"]["project_id"]
@@ -141,6 +144,7 @@ def test_project_snapshots_are_immutable_and_survive_a_restart(tmp_path: Path) -
         response = restarted.post(f"/projects/{project_id}/versions/{version_id}/restore")
         assert response.status_code == 200
         assert response.json()["snapshot"]["note"] == "Initial grade"
+        assert [img["edited"] for img in response.json()["snapshot"]["images"]] == [True, False]
         assert response.json()["can_restore"] is True
         assert response.json()["snapshot"]["images"][0]["color_label"] == "red"
         assert response.json()["snapshot"]["images"][1]["color_label"] == "purple"

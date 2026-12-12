@@ -43,6 +43,7 @@ class ProjectImageRequest(BaseModel):
     """The current recipe and culling decision supplied by the desktop."""
 
     source_path: str = Field(min_length=1, max_length=4096)
+    edited: bool | None = None
     recipe: ExportRecipe = Field(default_factory=ExportRecipe)
     rating: int = Field(default=0, ge=0, le=5)
     flag: CullFlag = "none"
@@ -195,6 +196,7 @@ class ProjectWorkspacePhoto(BaseModel):
     mobile_photo_id: str | None = Field(default=None, max_length=128)
     source_sha256: str | None = Field(default=None, max_length=64)
     recipe: dict[str, Any] = Field(default_factory=dict)
+    edited: bool | None = None
     preset_stack: dict[str, Any] | None = None
     culling: dict[str, Any] = Field(default_factory=dict)
     history: dict[str, Any] | None = None
@@ -213,6 +215,7 @@ class ProjectWorkspaceState(BaseModel):
     compute_mode: ComputeMode = ComputeMode.LOCAL
     selected_path: str = Field(default="", max_length=4096)
     import_scope: Literal["folder", "files", "mixed"] = "folder"
+    imported_paths: list[str] | None = None
     active_recipe: dict[str, Any] | None = None
     photos: dict[str, ProjectWorkspacePhoto] = Field(default_factory=dict)
     last_sync: dict[str, Any] | None = None
@@ -231,6 +234,7 @@ class ProjectWorkspaceUpdateRequest(BaseModel):
     compute_mode: ComputeMode = ComputeMode.LOCAL
     selected_path: str = Field(default="", max_length=4096)
     import_scope: Literal["folder", "files", "mixed"] = "folder"
+    imported_paths: list[str] | None = None
     active_recipe: dict[str, Any] | None = None
     photos: dict[str, ProjectWorkspacePhoto] = Field(default_factory=dict)
     last_sync: dict[str, Any] | None = None

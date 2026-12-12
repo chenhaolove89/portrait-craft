@@ -23,7 +23,8 @@ import {
   resolveChunkedDeliverySessionContext,
 } from "./delivery";
 import type { ImportScope } from "./delivery";
-import { hasManualEdits, withoutManualEdits } from "./manualRepair";
+import { hasManualEdits } from "./manualRepair";
+import { recipeForNewPhoto } from "./workflowPipeline";
 import { fromPreset, localizePresetName } from "./recipes";
 import type { ImageEditHistory } from "./workspace";
 import type {
@@ -129,10 +130,7 @@ export function useTetherAndDeliveryJobs({
   presetsRef.current = presets;
 
   const sanitizeLiveRecipe = useCallback((source: WorkbenchRecipe): WorkbenchRecipe => {
-    const cloned = structuredClone(source);
-    cloned.adjustments = withoutManualEdits({ ...cloned.adjustments, local_adjustments: [] });
-    cloned.face_edits = [];
-    return cloned;
+    return structuredClone(recipeForNewPhoto(source));
   }, []);
 
   const resolveLiveGradeRecipe = useCallback((config: TetherLiveConfig): WorkbenchRecipe => {
@@ -238,6 +236,7 @@ export function useTetherAndDeliveryJobs({
               recipe: structuredClone(seeded),
             }],
             index: 0,
+            initial_edited: true,
             updated_at: now,
           },
         }));
@@ -481,9 +480,11 @@ export function useTetherAndDeliveryJobs({
       export_quality, webp_lossless, export_max_edge, create_psd, create_proof, watermark,
       filename_template, art_frame, export_before_after, before_after_layout,
     } = recipe;
+    let submitted = 0;
     try {
-      const preparedItems = items.map((item) => ({
+      const preparedItems = items.map((item, index) => ({
         ...item,
+        seq_offset: item.seq_offset ?? index,
         recipe: {
           ...item.recipe, export_format, export_bit_depth, export_color_space, preserve_exif,
           tiff_compression, export_quality, webp_lossless, export_max_edge, create_psd,
@@ -517,10 +518,12 @@ export function useTetherAndDeliveryJobs({
           session_source_paths: sessionSourcePaths,
           session_whitening_strength: sessionWhiteningStrength,
         });
+        submitted += batches[i].length;
         trackSubmittedJob(job, i === 0);
       }
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Selection delivery submission failed");
+      const reason = err instanceof Error ? err.message : "交付提交失败";
+      setEditorFeedback(submitted ? `已提交 ${submitted} / ${items.length} 张，后续批次提交失败。${reason}` : reason);
     } finally {
       setIsSubmitting(false);
     }

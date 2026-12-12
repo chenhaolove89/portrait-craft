@@ -39,6 +39,7 @@ backend/src/portrait_craft/models/*
 *.pt
 *.pth
 *.onnx
+!backend/src/portrait_craft/models/pc_*.onnx
 *.safetensors
 .runtime/
 .portrait-craft/

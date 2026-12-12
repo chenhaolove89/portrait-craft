@@ -20,6 +20,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelPersonalGenerativeEdit,
+  downloadPersonalGenerativePng,
   exportPersonalGenerativePsd,
   fetchPersonalCloudStatus,
   fetchPersonalSdCppStatus,
@@ -175,7 +176,8 @@ export function GenerativeStudioPanel({
 
   const [refPaths, setRefPaths] = useState<string[]>(initialRefPaths);
   const [refDraft, setRefDraft] = useState<string>("");
-  const [busy, setBusy] = useState<"run" | "save" | "psd" | null>(null);
+  const [busy, setBusy] = useState<"run" | "save" | "psd" | "download" | null>(null);
+  const [resultSeed, setResultSeed] = useState(seed);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
@@ -339,6 +341,7 @@ export function GenerativeStudioPanel({
     setError(null);
     const reader = new FileReader();
     reader.onload = () => {
+      if (prevInputPathRef.current !== inputPath) return;
       if (typeof reader.result === "string") {
         setUploadedMaskUrl(reader.result);
         setUploadedMaskName(file.name);
@@ -394,8 +397,9 @@ export function GenerativeStudioPanel({
         return;
       }
       setResult(next);
+      setResultSeed(Math.min(2_147_483_647, Math.max(0, Math.floor(seed))));
       setSavedPath(next.saved_layer_path);
-      if (!next.applied && next.message) {
+      if (!next.applied && next.message && next.identity_gate?.status !== "blocked") {
         setError(next.message);
       } else if (next.saved_layer_path) {
         onNotice?.(`已自动写入图层文件：${next.saved_layer_path}`);
@@ -419,48 +423,69 @@ export function GenerativeStudioPanel({
     }
   };
 
+  const resultTag = result ? `${result.model_id || result.slot}-s${resultSeed}` : "";
+  const handleDownload = async () => {
+    if (!inputPath || !result?.result_id || busy !== null) return;
+    setError(null);
+    setBusy("download");
+    try {
+      const png = await downloadPersonalGenerativePng(inputPath, result.result_id);
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(png);
+      link.download = `${(photoName || "portrait").replace(/\.[^.]+$/, "")}-${resultTag}.png`;
+      try {
+        link.click();
+      } finally {
+        window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }
+    } catch (err) {
+      if (prevInputPathRef.current === inputPath) setError(err instanceof Error ? err.message : "下载原尺寸 PNG 失败");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleSaveLayer = async () => {
-    if (!inputPath || !result?.evaluated || busy !== null) return;
+    if (!inputPath || !result?.result_id || busy !== null) return;
     setError(null);
     setBusy("save");
     try {
-      const suffix = `${result.model_id || result.slot}-s${seed}${result.has_alpha ? "-rgba" : "-ai"}`;
+      const suffix = `${resultTag}${result.has_alpha ? "-rgba" : "-ai"}`;
       const saved = await persistLayer({
         source_path: inputPath,
-        image_data_url: result.evaluated,
-        result_id: result.result_id ?? undefined,
+        result_id: result.result_id,
         output_dir: outputDir || undefined,
         suffix,
       });
+      if (prevInputPathRef.current !== inputPath) return;
       setSavedPath(saved.path);
       onNotice?.(
         `已写入${saved.has_alpha ? "透明 RGBA" : ""} PNG 图层：${saved.path}（${saved.width}×${saved.height}）`,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "保存图层到磁盘失败");
+      if (prevInputPathRef.current === inputPath) setError(err instanceof Error ? err.message : "保存图层到磁盘失败");
     } finally {
       setBusy(null);
     }
   };
 
   const handleExportPsd = async () => {
-    if (!inputPath || !result?.evaluated || busy !== null) return;
+    if (!inputPath || !result?.result_id || busy !== null) return;
     setError(null);
     setBusy("psd");
     try {
-      const suffix = `${result.model_id || result.slot}-s${seed}`;
       const res = await runExportPsd({
         source_path: inputPath,
-        image_data_url: result.evaluated,
-        result_id: result.result_id ?? undefined,
+        result_id: result.result_id,
         output_dir: outputDir || undefined,
-        layer_name: `AI ${result.model_id || result.slot} (seed ${seed})`,
-        suffix,
+        layer_name: `AI ${result.model_id || result.slot} (seed ${resultSeed})`,
+        suffix: resultTag,
       });
+      if (prevInputPathRef.current !== inputPath) return;
       setPsdResult(res);
       onNotice?.(res.message ?? `已导出：${res.path}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "导出多层 PSD 失败");
+      if (prevInputPathRef.current === inputPath) setError(err instanceof Error ? err.message : "导出多层 PSD 失败");
     } finally {
       setBusy(null);
     }
@@ -822,7 +847,8 @@ export function GenerativeStudioPanel({
       )}
 
       {/* Result Preview, Curtain Comparison, Lightbox, ArcFace Telemetry, RGBA & PSD Export */}
-      {result?.applied && result.baseline && result.evaluated && (
+      {result?.identity_gate?.status === "blocked" && renderIdentityGateBadge(result.identity_gate)}
+      {result?.applied && result.identity_gate?.status !== "blocked" && result.baseline && result.evaluated && (
         <div className="ai-v42-box" data-testid="generative-result-card">
           <div className="ai-v42-head">
             <span>
@@ -929,7 +955,7 @@ export function GenerativeStudioPanel({
             <button
               type="button"
               className="btn btn-accent btn-xs"
-              disabled={busy !== null}
+              disabled={busy !== null || !result.result_id}
               onClick={() => void handleSaveLayer()}
             >
               <Save size={12} aria-hidden="true" />
@@ -942,20 +968,22 @@ export function GenerativeStudioPanel({
             <button
               type="button"
               className="btn btn-glass btn-xs"
-              disabled={busy !== null}
+              disabled={busy !== null || !result.result_id}
               onClick={() => void handleExportPsd()}
             >
               <FileStack size={12} aria-hidden="true" />
               {busy === "psd" ? "导出 PSD 中…" : "导出多层 PSD"}
             </button>
-            <a
+            <button
+              type="button"
               className="btn btn-glass btn-xs"
-              href={result.evaluated}
-              download={`${(photoName || "portrait").replace(/\.[^.]+$/, "")}-${result.model_id || result.slot}-s${seed}.png`}
+              disabled={busy !== null || !result.result_id}
+              onClick={() => void handleDownload()}
             >
-              <Download size={12} aria-hidden="true" /> 下载 PNG
-            </a>
+              <Download size={12} aria-hidden="true" /> {busy === "download" ? "下载中…" : "下载原尺寸 PNG"}
+            </button>
           </div>
+          {!result.result_id && <p role="alert">原尺寸结果不可用，请重新生成。</p>}
 
           {savedPath && (
             <p className="ai-verified-ok" role="status">

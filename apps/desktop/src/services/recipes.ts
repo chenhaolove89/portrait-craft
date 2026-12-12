@@ -930,7 +930,9 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)
         ? {
             ...recipe.color_match,
-            method: recipe.color_match.method === "lut_3d" ? "lut_3d" : "reinhard",
+            method: recipe.color_match.method === "lut_3d" || recipe.color_match.method === "neural_lut"
+              ? recipe.color_match.method
+              : "reinhard",
           }
         : null,
     watermark: normalizeWatermark(recipe.watermark),

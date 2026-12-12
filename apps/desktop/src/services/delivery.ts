@@ -8,8 +8,7 @@ import type {
 import { getCulling } from "./culling";
 import type { CullingState } from "./culling";
 import type { ImageEditHistory } from "./workspace";
-import { withoutManualEdits } from "./manualRepair";
-import { isPhotoEdited } from "./workflowPipeline";
+import { isPhotoEdited, recipeForNewPhoto } from "./workflowPipeline";
 
 export const MAX_DELIVERY_ITEMS = 500;
 export type DeliveryRule = "selected" | "keep" | "edited" | "fourPlus" | "five" | "all";
@@ -26,10 +25,7 @@ export function buildBatchItemsFromImages(
   culling: CullingState,
   recipe: WorkbenchRecipe,
 ): DeliveryItem[] {
-  const sharedRecipe: WorkbenchRecipe = structuredClone({
-    ...recipe,
-    adjustments: withoutManualEdits(recipe.adjustments),
-  });
+  const sharedRecipe = structuredClone(recipeForNewPhoto(recipe));
   return images.map((image) => {
     const entry = getCulling(culling, image.path);
     return {
@@ -71,17 +67,14 @@ export function buildDeliveryPlan(
   selectedPaths?: ReadonlySet<string>,
 ): DeliveryPlan {
   const selected = selectDeliveryImages(images, culling, rule, selectedPaths, histories);
+  const sharedRecipe = recipeForNewPhoto(fallback);
   let savedRecipes = 0;
   const items = selected.map((image) => {
     const entry = getCulling(culling, image.path);
     const history = histories[image.path];
     const saved = history?.entries[history.index]?.recipe;
     if (saved) savedRecipes += 1;
-    const recipe = structuredClone(saved ?? fallback);
-    if (!saved) {
-      // Never leak a mask from another composition into an unedited photo.
-      recipe.adjustments = withoutManualEdits({ ...recipe.adjustments, local_adjustments: [] });
-    }
+    const recipe = structuredClone(saved ?? sharedRecipe);
     recipe.export_format = fallback.export_format;
     recipe.export_bit_depth = fallback.export_bit_depth;
     recipe.export_color_space = fallback.export_color_space;
@@ -212,10 +205,7 @@ export function buildBatchPayload(params: {
     sessionToneConsistency, sessionToneStrength,
     sessionExposureWbSync, sessionExposureWbStrength,
   } = params;
-  const sanitizedRecipe: WorkbenchRecipe = {
-    ...recipe,
-    adjustments: withoutManualEdits(recipe.adjustments),
-  };
+  const sanitizedRecipe = recipeForNewPhoto(recipe);
   const extra = {
     ...(sessionToneConsistency !== undefined ? {
       session_tone_consistency: sessionToneConsistency,

@@ -130,6 +130,21 @@ describe("Three-stage curated funnel workflow (Library -> Edit Pool -> Delivery)
     expect(computeFilmstripWheelDelta({ deltaX: -80, deltaY: 10, deltaMode: 0 }, 600)).toBe(-80);
   });
 
+  it("keeps the export button enabled for deliveries that span multiple backend batches", () => {
+    const images = Array.from({ length: 501 }, (_, i) => ({
+      ...PHOTOS[0], path: `D:/shoot/${i}.jpg`, filename: `${i}.jpg`,
+    }));
+    const html = renderToStaticMarkup(
+      <DeliveryPanel images={images} culling={{}} histories={{}} fallbackRecipe={makeRecipe()}
+        selectedPaths={new Set(images.map((img) => img.path))} rule="selected" onRule={vi.fn()}
+        isSubmitting={false} canExport job={null} verification={null}
+        onExport={vi.fn()} onVerify={vi.fn()} onApplyReview={vi.fn()} onNotice={vi.fn()} />,
+    );
+    const button = html.match(/<button\b[^>]*>(?:(?!<\/button>)[\s\S])*?导出 501 张<\/button>/)?.[0];
+    expect(button).toBeDefined();
+    expect(button).not.toContain("disabled");
+  });
+
   it("renders DeliveryPanel with three-stage funnel progress and visual delivery queue thumbnails", () => {
     const baseRecipe = makeRecipe();
     const editedRecipe = makeRecipe(0.25);

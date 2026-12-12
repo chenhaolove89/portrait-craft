@@ -66,6 +66,7 @@ export function DeliveryPanel({
   }, [images]);
 
   const deliveryJob = job?.kind === "selection" ? job : null;
+  const editedCount = plan.items.filter((item) => isPhotoEdited(histories, item.input_path)).length;
   const displayedItems = showAllQueue ? plan.items : plan.items.slice(0, PREVIEW_LIMIT);
 
   return (
@@ -127,7 +128,7 @@ export function DeliveryPanel({
         <button
           type="button"
           className="btn btn-primary"
-          disabled={!canExport || isSubmitting || plan.items.length === 0 || plan.items.length > 500}
+          disabled={!canExport || isSubmitting || plan.items.length === 0}
           onClick={() => onExport(plan.items)}
         >
           <PackageCheck size={14} /> 导出 {plan.items.length} 张
@@ -146,7 +147,7 @@ export function DeliveryPanel({
           <div className="delivery-queue-head">
             <span>待交付清单（点击缩略图可直达精修微调）</span>
             <span className="tnum">
-              已精修 {plan.savedRecipes} / {plan.items.length}
+              已精修 {editedCount} / {plan.items.length}
             </span>
           </div>
           <div className="delivery-queue-grid">
@@ -223,7 +224,6 @@ export function DeliveryPanel({
           />
         </label>
       )}
-      {plan.items.length > 500 && <p className="delivery-error">单次最多导出 500 张，请缩小范围。</p>}
       {deliveryJob && (
         <div className="delivery-status">
           <button type="button" className="btn btn-secondary" disabled={!deliveryJob.delivery_manifest_path}

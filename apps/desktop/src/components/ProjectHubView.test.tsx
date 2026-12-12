@@ -187,5 +187,26 @@ describe("Desktop Project Hub & isolated project workspace workflow", () => {
     expect(serialized.photos[p].origin).toBe("mobile_upload");
     expect(serialized.photos[p].mobile_photo_id).toBe("mphoto_1");
     expect(serialized.photos[p].culling.flag).toBe("keep");
+    delete hydrated.workspace.histories[p].entries[0].preset_stack;
+    const cleared = buildProjectWorkspaceUpdatePayload({
+      inputDir: hydrated.workspace.input_dir, outputDir: hydrated.workspace.output_dir,
+      computeMode: "local", previewPath: p, importScope: "paths", importedPaths: [p],
+      images: [], activeRecipe: hydrated.workspace.active_recipe, histories: hydrated.workspace.histories,
+      culling: {}, existingPhotos: serialized.photos,
+    });
+    expect(cleared.photos[p].culling).toEqual({});
+    expect(cleared.photos[p].preset_stack).toBeNull();
+
+    const other = "D:/Workspace/other.jpg";
+    const subset = buildProjectWorkspaceUpdatePayload({
+      inputDir: hydrated.workspace.input_dir, outputDir: hydrated.workspace.output_dir,
+      computeMode: "local", previewPath: other, importScope: "paths", importedPaths: [other],
+      images: [], activeRecipe: fromPreset(FALLBACK_PRESETS[0]), histories: hydrated.workspace.histories,
+      culling: hydrated.culling, existingPhotos: cleared.photos,
+    });
+    const reopened = projectWorkspaceToAppInitialState(SAMPLE_PROJECTS[0], { ...ws, ...subset });
+    expect(reopened.workspace.imported_paths).toEqual([other]);
+    expect(reopened.workspace.histories[p].entries[0].recipe.adjustments.color.exposure).toBe(0.6);
+    expect(reopened.workspace.preview_path).toBe(other);
   });
 });

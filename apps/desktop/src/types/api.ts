@@ -933,6 +933,7 @@ export type JobState =
 
 export interface DeliveryItem {
   input_path: string;
+  seq_offset?: number;
   recipe: WorkbenchRecipe;
   rating: number;
   flag: "none" | "keep" | "reject";

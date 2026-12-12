@@ -27,6 +27,9 @@ import {
   updateProject,
 } from "../services/projects";
 import { projectWorkspaceToAppInitialState } from "../services/projectWorkspaceAdapter";
+import { draftWriter } from "../services/desktopWorkspace";
+import { recipeForNewPhoto } from "../services/workflowPipeline";
+import { WorkspaceWriter } from "../services/workspaceWriter";
 import type { CullingState } from "../services/culling";
 import type { PersistedWorkspace } from "../services/workspace";
 import type { PresetV2 } from "../types/api";
@@ -51,6 +54,7 @@ export interface DesktopProjectShellProps {
 }
 
 interface ActiveSession {
+  sessionId: number;
   project: ProjectSummary;
   workspaceState: ProjectWorkspaceState;
   initialAppWorkspace: PersistedWorkspace;
@@ -85,8 +89,19 @@ export function DesktopProjectShell({
   const dropInProgress = useRef(false);
 
   const saveTimerRef = useRef<number | null>(null);
-  const pendingSaveRef = useRef<{ projectId: string; payload: ProjectWorkspaceUpdateRequest } | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [writer] = useState(() => new WorkspaceWriter<{
+    projectId: string; payload: ProjectWorkspaceUpdateRequest;
+  }>(async ({ projectId, payload }) => {
+    const saved = await saveProjectWorkspace(projectId, payload);
+    setActiveSession((cur) =>
+      cur?.project.project_id === projectId
+        ? { ...cur, workspaceState: saved, offlinePaths: saved.offline_paths }
+        : cur,
+    );
+  }));
   const initializedRef = useRef(false);
+  const sessionCounter = useRef(0);
   const presetsLoadedRef = useRef(false);
 
   const loadPresetsV2 = useCallback(() => {
@@ -155,15 +170,48 @@ export function DesktopProjectShell({
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const pending = pendingSaveRef.current;
-    pendingSaveRef.current = null;
-    if (!pending) return;
     try {
-      await saveProjectWorkspace(pending.projectId, pending.payload);
-    } catch {
-      // Ignore transient flush failure on exit; next save will retry.
+      await Promise.all([writer.flush(), draftWriter.flush()]);
+      setSaveError(null);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
+      throw error;
     }
-  }, []);
+  }, [writer]);
+
+  useEffect(() => {
+    const hasChanges = () => writer.dirty || draftWriter.dirty;
+    if (!isTauri()) {
+      const warnOnExit = (event: BeforeUnloadEvent) => {
+        if (!hasChanges()) return;
+        event.preventDefault();
+        event.returnValue = true;
+      };
+      window.addEventListener("beforeunload", warnOnExit);
+      return () => window.removeEventListener("beforeunload", warnOnExit);
+    }
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void import("@tauri-apps/api/window").then(async ({ getCurrentWindow }) => {
+      if (disposed) return;
+      const stop = await getCurrentWindow().onCloseRequested(async (event) => {
+        if (!hasChanges()) return;
+        try {
+          await flushPendingWorkspaceSave();
+        } catch {
+          const discard = await import("@tauri-apps/plugin-dialog")
+            .then(({ confirm }) => confirm("最新修改尚未保存，仍要退出并放弃这些修改吗？", {
+              kind: "warning", okLabel: "放弃修改并退出", cancelLabel: "返回编辑",
+            }))
+            .catch(() => false);
+          if (!discard) event.preventDefault();
+        }
+      });
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error) => setHubError(String(error)));
+    return () => { disposed = true; unlisten?.(); };
+  }, [flushPendingWorkspaceSave, writer]);
 
   const openProjectByRecord = useCallback(
     async (
@@ -187,6 +235,7 @@ export function DesktopProjectShell({
         ]);
         setQuickDraftMode({ open: false });
         setActiveSession({
+          sessionId: ++sessionCounter.current,
           project: updatedProj,
           workspaceState: ws,
           initialAppWorkspace: hydrated.workspace,
@@ -260,7 +309,8 @@ export function DesktopProjectShell({
               source_path: p,
               filename: p.split(/[/\\]/).pop() || "photo",
               origin: "local_folder",
-              recipe: (active?.recipe ?? legacyWorkspace.active_recipe) as unknown as Record<string, unknown>,
+              recipe: (active?.recipe ?? (p === legacyWorkspace.preview_path
+                ? legacyWorkspace.active_recipe : recipeForNewPhoto(legacyWorkspace.active_recipe))) as unknown as Record<string, unknown>,
               preset_stack: active?.preset_stack ?? null,
               culling: {},
               history: (hist as unknown as Record<string, unknown>) ?? null,
@@ -273,16 +323,18 @@ export function DesktopProjectShell({
             compute_mode: legacyWorkspace.compute_mode || "local",
             selected_path: legacyWorkspace.preview_path || "",
             import_scope: legacyWorkspace.import_scope === "paths" ? "files" : "folder",
+            imported_paths: legacyWorkspace.imported_paths,
             active_recipe: legacyWorkspace.active_recipe as unknown as Record<string, unknown>,
             photos,
           });
           saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
           const refreshed = await refreshProjects(true);
           if (refreshed) effectiveList = refreshed;
-        } catch {
-          saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
+        } catch (error) {
+          setHubError(`历史工作区未完成迁移，原存档已保留。${error instanceof Error ? error.message : String(error)}`);
+          return;
         }
-      } else if (!currentPrefs.legacyWorkspaceMigrated) {
+      } else if (!currentPrefs.legacyWorkspaceMigrated && !legacyWorkspaceError) {
         saveProjectHubPreferences({ legacyWorkspaceMigrated: true });
       }
 
@@ -294,7 +346,7 @@ export function DesktopProjectShell({
         }
       }
     })();
-  }, [legacyWorkspace, loadMobileP2pStatus, loadPresetsV2, openProjectByRecord, refreshProjects]);
+  }, [legacyWorkspace, legacyWorkspaceError, loadMobileP2pStatus, loadPresetsV2, openProjectByRecord, refreshProjects]);
 
   // Periodically refresh hub every 6s while visible so newly created mobile projects appear live.
   useEffect(() => {
@@ -373,33 +425,27 @@ export function DesktopProjectShell({
     };
   }, [activeSession, quickDraftMode.open, createOpen, settingsProject, handleQuickDropImport]);
 
+  const projectId = activeSession?.project.project_id;
   const handleScheduleWorkspaceSave = useCallback(
-    (projectId: string, payload: ProjectWorkspaceUpdateRequest) => {
-      pendingSaveRef.current = { projectId, payload };
+    (payload: ProjectWorkspaceUpdateRequest) => {
+      if (!projectId) return;
+      writer.stage({ projectId, payload });
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
       saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        const job = pendingSaveRef.current;
-        pendingSaveRef.current = null;
-        if (!job) return;
-        void saveProjectWorkspace(job.projectId, job.payload)
-          .then((savedWs) => {
-            setActiveSession((cur) =>
-              cur && cur.project.project_id === job.projectId
-                ? { ...cur, workspaceState: savedWs, offlinePaths: savedWs.offline_paths }
-                : cur,
-            );
-          })
-          .catch(() => {});
+        void flushPendingWorkspaceSave().catch(() => {});
       }, 650);
     },
-    [],
+    [flushPendingWorkspaceSave, projectId, writer],
   );
 
   const handleBackToHub = useCallback(async () => {
-    await flushPendingWorkspaceSave();
+    try {
+      await flushPendingWorkspaceSave();
+    } catch {
+      return;
+    }
     setActiveSession(null);
     setQuickDraftMode({ open: false });
     void refreshProjects(true);
@@ -444,13 +490,14 @@ export function DesktopProjectShell({
 
   const handleRelink = useCallback(
     async (projectId: string, payload: ProjectRelinkRequest) => {
+      await flushPendingWorkspaceSave();
       const res = await relinkProjectDirectory(projectId, payload);
       setProjects((prev) => prev.map((p) => (p.project_id === projectId ? res.project : p)));
       if (activeSession?.project.project_id === projectId) {
         await openProjectByRecord(res.project);
       }
     },
-    [activeSession, openProjectByRecord],
+    [activeSession, flushPendingWorkspaceSave, openProjectByRecord],
   );
 
   const handleChangeStatus = useCallback(async (projectId: string, status: ProjectStatus) => {
@@ -472,14 +519,25 @@ export function DesktopProjectShell({
     [prefs.lastProjectId],
   );
 
+  const saveAlert = saveError && (
+    <div className="workbench-notice" role="alert">
+      <span>最新修改未保存。{saveError}</span>
+      <button type="button" className="btn btn-glass btn-xs"
+        onClick={() => void flushPendingWorkspaceSave().catch(() => {})}>重试</button>
+    </div>
+  );
+
   if (quickDraftMode.open) {
     return (
-      <App
-        initialWorkspace={legacyWorkspace}
-        workspaceError={legacyWorkspaceError}
-        initialAssistantOpen={quickDraftMode.assistant}
-        onBackToProjectHub={() => void handleBackToHub()}
-      />
+      <>
+        <App
+          initialWorkspace={legacyWorkspace}
+          workspaceError={legacyWorkspaceError}
+          initialAssistantOpen={quickDraftMode.assistant}
+          onBackToProjectHub={() => void handleBackToHub()}
+        />
+        {saveAlert}
+      </>
     );
   }
 
@@ -487,7 +545,7 @@ export function DesktopProjectShell({
     return (
       <>
         <App
-          key={activeSession.project.project_id}
+          key={activeSession.sessionId}
           initialWorkspace={activeSession.initialAppWorkspace}
           workspaceError={null}
           activeProject={activeSession.project}
@@ -495,15 +553,14 @@ export function DesktopProjectShell({
           projectOfflinePaths={activeSession.offlinePaths}
           existingProjectPhotos={activeSession.workspaceState.photos}
           initialAssistantOpen={activeSession.initialAssistantOpen}
-          onPersistProjectWorkspace={(payload) =>
-            handleScheduleWorkspaceSave(activeSession.project.project_id, payload)
-          }
+          onPersistProjectWorkspace={handleScheduleWorkspaceSave}
           onBackToProjectHub={() => void handleBackToHub()}
           onOpenProjectSettings={() => setSettingsProject(activeSession.project)}
           onChangeProjectStatus={(st) =>
             void handleChangeStatus(activeSession.project.project_id, st)
           }
         />
+        {saveAlert}
         <ProjectSettingsDialog
           open={Boolean(settingsProject)}
           project={settingsProject}

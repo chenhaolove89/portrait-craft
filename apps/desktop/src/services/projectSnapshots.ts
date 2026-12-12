@@ -9,6 +9,7 @@ import type { CullingState } from "./culling";
 import type { ImportScope } from "./delivery";
 import { normalizeRecipe } from "./recipes";
 import { createHistory } from "./useEditHistory";
+import { isPhotoEdited, recipeForNewPhoto } from "./workflowPipeline";
 import type { ImageEditHistory } from "./workspace";
 
 const RAW_EXTENSIONS = new Set([".arw", ".cr2", ".cr3", ".nef", ".dng", ".raf", ".orf", ".rw2"]);
@@ -35,12 +36,14 @@ export function collectProjectImages(params: {
   for (const path of [...images.map((image) => image.path), ...(previewPath ? [previewPath] : [])]) {
     if (!paths.has(projectPathKey(path))) paths.set(projectPathKey(path), path);
   }
+  const sharedRecipe = recipeForNewPhoto(fallbackRecipe);
   return [...paths.values()].map((path) => {
     const history = histories[path];
     const selection = culling[path];
     return {
       source_path: path,
-      recipe: structuredClone(history?.entries[history.index]?.recipe ?? fallbackRecipe),
+      recipe: structuredClone(history?.entries[history.index]?.recipe ?? sharedRecipe),
+      edited: isPhotoEdited(histories, path),
       rating: selection?.rating ?? 0,
       flag: selection?.flag ?? "none",
       color_label: selection?.color_label ?? "none",
@@ -55,7 +58,10 @@ export function mergeProjectHistories(
 ): Record<string, ImageEditHistory> {
   const restored = { ...current };
   for (const image of snapshot.images) {
-    restored[image.source_path] = createHistory(normalizeRecipe(image.recipe), snapshot.created_at);
+    restored[image.source_path] = {
+      ...createHistory(normalizeRecipe(image.recipe), snapshot.created_at),
+      initial_edited: image.edited === true,
+    };
   }
   return restored;
 }

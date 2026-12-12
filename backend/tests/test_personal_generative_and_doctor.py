@@ -6,6 +6,8 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from base64 import b64encode
+from io import BytesIO
 from pathlib import Path
 
 import httpx
@@ -30,6 +32,7 @@ from portrait_craft.ai_runtime.hardware import GPUDeviceInfo, HardwareProfiler  
 from portrait_craft.ai_runtime.manager import ModelManager  # noqa: E402
 from portrait_craft.ai_runtime.personal_catalog import load_personal_catalog  # noqa: E402
 from portrait_craft.ai_runtime.personal_doctor import (  # noqa: E402
+    find_arcface_onnx_path,
     format_doctor_report,
     run_personal_doctor,
 )
@@ -122,6 +125,17 @@ def _build_test_app(
     )
 
 
+def test_personal_gate_finds_model_center_arcface_path(tmp_path: Path) -> None:
+    manager = ModelManager(models_dir=tmp_path / "models")
+    manager.set_runtime_config(commercial_only=False)
+    spec = manager.catalog.get("insightface-antelopev2-glintr100")
+    assert spec is not None
+    installed_path = manager.resolve_model_path(spec)
+    installed_path.parent.mkdir(exist_ok=True)
+    installed_path.touch()
+    assert find_arcface_onnx_path(manager.models_dir) == installed_path
+
+
 def test_generative_run_cloud_multi_ref_and_arcface_identity_gate(tmp_path: Path) -> None:
     """POST /api/models/personal/generative/run forwards multi-refs to Cloud GPU & enforces ArcFace gate."""
     captured_refs: list[int] = []
@@ -191,12 +205,27 @@ def test_generative_run_cloud_multi_ref_and_arcface_identity_gate(tmp_path: Path
                 "slot": "generative_edit",
                 "ref_paths": ref_paths[:1],
                 "enforce_identity_gate": True,
+                "save_rgba_layer": True,
             },
         )
         assert res_block.status_code == 200
         body_block = res_block.json()
         assert body_block["identity_gate"]["status"] == "blocked"
         assert body_block["identity_gate"]["blend_weight"] == 0.0
+        assert not body_block["applied"]
+        assert body_block["result_id"] is None and body_block["saved_layer_path"] is None
+        assert not list(tmp_path.glob("*-layer.png"))
+
+        incompatible = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(src_path), "backend": "cloud", "fusion_mode": "rgba_layer",
+                "strength": 0, "enforce_identity_gate": True, "save_rgba_layer": True,
+            },
+        )
+        assert incompatible.status_code == 422
+        assert "透明通道" in incompatible.json()["detail"]
+        assert not list(tmp_path.glob("*-layer.png"))
 
 
 def test_generative_run_local_qwen21_rgba_layer_writeback_and_save_layer(
@@ -295,6 +324,39 @@ def test_generative_run_local_qwen21_rgba_layer_writeback_and_save_layer(
         assert save_body["saved"] is True
         assert save_body["has_alpha"] is True
         assert Path(save_body["path"]).is_file()
+
+        zero = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo), "backend": "sdcpp", "slot": "generative_edit",
+                "model_id": "qwen-image-2.1-7b-q4", "size": 512, "strength": 0,
+                "save_rgba_layer": True, "output_dir": str(out_dir),
+            },
+        )
+        assert zero.status_code == 200
+        with Image.open(zero.json()["saved_layer_path"]) as transparent:
+            assert transparent.getchannel("A").getextrema() == (0, 0)
+
+        mask = Image.new("L", (64, 48), 0)
+        mask.paste(128, (20, 0, 40, 48))
+        mask.paste(255, (40, 0, 64, 48))
+        buf = BytesIO()
+        mask.save(buf, format="PNG")
+        masked = client.post(
+            "/api/models/personal/generative/run",
+            json={
+                "input_path": str(photo), "backend": "sdcpp", "slot": "generative_edit",
+                "model_id": "qwen-image-2.1-7b-q4", "size": 512, "strength": 1,
+                "fusion_mode": "none", "save_rgba_layer": True, "output_dir": str(out_dir),
+                "mask_data_url": "data:image/png;base64," + b64encode(buf.getvalue()).decode("ascii"),
+            },
+        )
+        assert masked.status_code == 200
+        with Image.open(masked.json()["saved_layer_path"]) as layer, Image.open(photo) as original:
+            visible = Image.alpha_composite(original.convert("RGBA"), layer)
+            assert visible.getpixel((10, 10)) == (150, 130, 120, 255)
+            assert visible.getpixel((30, 10))[0] == 163
+            assert visible.getpixel((50, 10))[0] == 176
 
 
 def test_personal_doctor_reports_rtx2080_turing_guard_weights_and_arcface(tmp_path: Path) -> None:

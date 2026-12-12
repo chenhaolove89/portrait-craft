@@ -20,7 +20,7 @@ from typing import Annotated, Any, Literal
 
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
-from PIL import Image
+from PIL import Image, ImageChops
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from portrait_craft.adapters.photocraft import AdapterExecutionError, PsdLayerArtifact
@@ -48,6 +48,7 @@ from portrait_craft.compute.cloud_provider import (
     CloudProviderError,
 )
 from portrait_craft.core.color import SRGB_ICC, read_srgb
+from portrait_craft.core.delivery import file_fingerprint
 from portrait_craft.core.inspect import SUPPORTED_RAW_EXTENSIONS
 from portrait_craft.core.models import EditRecipe
 from portrait_craft.core.precision import WorkingImage
@@ -225,6 +226,12 @@ class PersonalGenerativeRunResult(BaseModel):
 class PersonalGenerativeCancelResult(BaseModel):
     cancelled: bool
     message: str
+
+
+class PersonalDownloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_path: str = Field(min_length=1, max_length=4096)
+    result_id: str = Field(min_length=8, max_length=64)
 
 
 class PersonalSaveLayerRequest(BaseModel):
@@ -408,11 +415,11 @@ def register_personal_model_routes(
     catalog = load_personal_catalog()
 
     _MAX_FULLRES_CACHE = 2
-    fullres_result_cache: OrderedDict[str, tuple[Path, Image.Image]] = OrderedDict()
+    fullres_result_cache: OrderedDict[str, tuple[Path, tuple[int, str], Image.Image]] = OrderedDict()
 
-    def _cache_fullres_result(source_path: Path, img: Image.Image) -> str:
+    def _cache_fullres_result(source_path: Path, fingerprint: tuple[int, str], img: Image.Image) -> str:
         result_id = uuid.uuid4().hex
-        fullres_result_cache[result_id] = (source_path.resolve(), img)
+        fullres_result_cache[result_id] = (source_path.resolve(), fingerprint, img)
         fullres_result_cache.move_to_end(result_id)
         while len(fullres_result_cache) > _MAX_FULLRES_CACHE:
             fullres_result_cache.popitem(last=False)
@@ -426,14 +433,22 @@ def register_personal_model_routes(
     ) -> Image.Image:
         if result_id:
             cached = fullres_result_cache.get(result_id)
-            if cached is not None:
-                cached_src, cached_img = cached
-                if cached_src == source_path.resolve():
-                    fullres_result_cache.move_to_end(result_id)
-                    return cached_img
+            if cached is None:
+                raise ValueError("原尺寸结果已过期，请重新生成后再导出。")
+            cached_src, fingerprint, cached_img = cached
+            if cached_src != source_path.resolve():
+                raise ValueError("生成结果与当前照片不匹配，请重新选择照片。")
+            fullres_result_cache.move_to_end(result_id)
+            if await file_fingerprint(source_path) != fingerprint:
+                raise ValueError("原片已变更，请重新生成后再导出。")
+            return cached_img
         if image_data_url:
-            return await asyncio.to_thread(_decode_data_url_png, image_data_url)
-        raise ValueError("图层缓存已过期且未提供图像数据，请重新生成后再保存或导出。")
+            # Legacy standalone layer uploads must already be at native resolution.
+            layer = await asyncio.to_thread(_decode_data_url_png, image_data_url)
+            if layer.size != (await _load_srgb_image(source_path)).size:
+                raise ValueError("图层尺寸与原片不一致，无法用预览图代替原尺寸结果。")
+            return layer
+        raise ValueError("缺少原尺寸结果，请重新生成。")
 
     async def _load_srgb_image(path: Path) -> Image.Image:
         """Load either a camera RAW file (via pipeline RAW decoder) or standard sRGB raster image."""
@@ -1227,6 +1242,7 @@ def register_personal_model_routes(
                 deps.path_guard.validate_read_path(ref_p, must_exist=True)
                 for ref_p in payload.ref_paths
             ]
+            source_fingerprint = await file_fingerprint(photo_path)
             src_img = await _load_srgb_image(photo_path)
             ref_imgs = [await _load_srgb_image(rp) for rp in validated_refs]
             mask_img = (
@@ -1335,7 +1351,7 @@ def register_personal_model_routes(
                     elapsed_ms=slot_res.elapsed_ms,
                     message="云端未返回图像结果。",
                 )
-            if slot_res.output_kind == "rgba" or "A" in slot_res.image.getbands():
+            if "A" in slot_res.image.getbands():
                 rgba_img = slot_res.image.convert("RGBA")
                 rgba_arr = np.asarray(rgba_img, dtype=np.uint8)
                 raw_rgb = rgba_arr[..., :3].copy()
@@ -1469,6 +1485,8 @@ def register_personal_model_routes(
                 strength=payload.strength,
             )
         elif eff_fusion == "rgba_layer":
+            if not has_alpha:
+                raise HTTPException(422, "模型未返回透明通道，请选择自动融合或支持 RGBA 的模型。")
             fused_rgb = await asyncio.to_thread(_align_and_blend_rgb, raw_rgb, blend_strength=1.0)
         else:
             # Honor full source resolution AND strength slider for `none` / `identity_gated_restore`
@@ -1479,7 +1497,8 @@ def register_personal_model_routes(
         # Apply localized mask BEFORE ArcFace gate so masking dress/background locks the face
         # byte-exact from `src_arr` (zero false-positive face-drift blocks), while masked face
         # edits are still strictly verified & attenuated by ArcFace.
-        if mask_img is not None and eff_fusion != "rgba_layer":
+        # With transparency the mask belongs in alpha only. Applying it twice darkens soft edges.
+        if mask_img is not None and not has_alpha:
             mask_u8 = np.asarray(mask_img, dtype=np.uint8)
             fused_rgb = await asyncio.to_thread(
                 apply_localized_mask_composite,
@@ -1488,32 +1507,43 @@ def register_personal_model_routes(
                 mask_u8,
             )
 
-        identity_gate: IdentityGatePayload | None = None
-        if payload.enforce_identity_gate and eff_fusion != "rgba_layer":
-            fused_rgb, identity_gate = await asyncio.to_thread(
-                _apply_identity_gate_sync,
-                src_arr,
-                fused_rgb,
-            )
-
-        if has_alpha and raw_alpha is not None:
+        alpha_img = None
+        if raw_alpha is not None:
             alpha_img = Image.fromarray(raw_alpha, mode="L")
             if alpha_img.size != (src_w, src_h):
                 alpha_img = alpha_img.resize((src_w, src_h), Image.Resampling.LANCZOS)
             if mask_img is not None:
                 m_resized = mask_img.resize((src_w, src_h), Image.Resampling.BILINEAR)
-                a_f = np.asarray(alpha_img, dtype=np.float32) * (np.asarray(m_resized, dtype=np.float32) / 255.0)
-                alpha_img = Image.fromarray(np.clip(np.rint(a_f), 0, 255).astype(np.uint8), mode="L")
-            rgb_img = Image.fromarray(fused_rgb, mode="RGB")
-            if rgb_img.size != (src_w, src_h):
-                rgb_img = rgb_img.resize((src_w, src_h), Image.Resampling.LANCZOS)
-            eval_img = Image.merge("RGBA", (*rgb_img.split(), alpha_img))
-        else:
-            eval_img = Image.fromarray(fused_rgb, mode="RGB")
+                alpha_img = ImageChops.multiply(alpha_img, m_resized)
+            if eff_fusion == "rgba_layer" and "strength" in payload.model_fields_set:
+                alpha_img = alpha_img.point(lambda a: a * payload.strength)
+
+        identity_gate: IdentityGatePayload | None = None
+        if payload.enforce_identity_gate:
+            # Evaluate the visible composite. Hidden RGB under transparent pixels is arbitrary.
+            visible = fused_rgb
+            if alpha_img is not None:
+                visible = np.asarray(Image.composite(Image.fromarray(fused_rgb), src_img, alpha_img))
+            gated, identity_gate = await asyncio.to_thread(_apply_identity_gate_sync, src_arr, visible)
+            if identity_gate.status == "blocked":
+                return PersonalGenerativeRunResult(
+                    applied=False, backend_used=backend_used, slot=payload.slot,
+                    model_id=resolved_model_id, fusion_mode=eff_fusion, has_alpha=has_alpha,
+                    ref_count=len(ref_imgs), elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+                    identity_gate=identity_gate, message=identity_gate.message,
+                )
+            if alpha_img is None:
+                fused_rgb = gated
+            elif identity_gate.blend_weight < 1.0:
+                alpha_img = alpha_img.point(lambda a: a * identity_gate.blend_weight)
+
+        eval_img = Image.fromarray(fused_rgb, mode="RGB")
+        if alpha_img is not None:
+            eval_img.putalpha(alpha_img)
 
         # Keep native full-resolution output in a bounded LRU cache so save-layer & export-psd
         # write exact 4K/8K camera resolution instead of upscaling the 1920px UI preview.
-        result_id = _cache_fullres_result(photo_path, eval_img)
+        result_id = _cache_fullres_result(photo_path, source_fingerprint, eval_img)
 
         saved_layer_path: str | None = None
         run_notice: str | None = None
@@ -1562,6 +1592,31 @@ def register_personal_model_routes(
             evaluated=evaluated_b64,
             message=run_notice,
         )
+
+    @api.post(
+        "/api/models/personal/generative/download-png",
+        response_class=Response,
+        dependencies=[Depends(require_local_desktop)],
+    )
+    async def download_personal_png(payload: PersonalDownloadRequest) -> Response:
+        try:
+            source = deps.path_guard.validate_read_path(payload.source_path, must_exist=True)
+            img = await _resolve_layer_image(source, result_id=payload.result_id, image_data_url=None)
+
+            def encode() -> bytes:
+                buffer = BytesIO()
+                img.save(buffer, format="PNG", icc_profile=SRGB_ICC)
+                return buffer.getvalue()
+
+            return Response(
+                content=await asyncio.to_thread(encode),
+                media_type="image/png",
+                headers={"Cache-Control": "no-store", "Content-Disposition": "attachment"},
+            )
+        except PathSecurityError as exc:
+            raise HTTPException(403, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     @api.post(
         "/api/models/personal/generative/save-layer",
@@ -1639,9 +1694,7 @@ def register_personal_model_routes(
             raise HTTPException(422, str(exc)) from exc
 
         if layer_img.size != base_img.size:
-            layer_img = await asyncio.to_thread(
-                lambda: layer_img.resize(base_img.size, Image.Resampling.LANCZOS)
-            )
+            raise HTTPException(422, "图层与原片尺寸不一致，请重新生成后再导出 PSD。")
 
         cli_path = deps.photocraft.discover_cli()
         psd_error: str | None = None

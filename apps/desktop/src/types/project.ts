@@ -42,6 +42,7 @@ export interface ProjectStats {
 
 export interface ProjectImageInput {
   source_path: string;
+  edited?: boolean | null;
   recipe: WorkbenchRecipe;
   rating: number;
   flag: ProjectCullFlag;
@@ -135,6 +136,7 @@ export interface ProjectUpdateRequest {
 }
 
 export interface ProjectWorkspacePhoto {
+  edited?: boolean | null;
   source_path: string;
   filename: string;
   origin: ProjectPhotoOrigin;
@@ -157,6 +159,7 @@ export interface ProjectWorkspaceState {
   compute_mode: ComputeMode;
   selected_path: string;
   import_scope: "folder" | "files" | "mixed";
+  imported_paths?: string[] | null;
   active_recipe?: Record<string, unknown> | null;
   photos: Record<string, ProjectWorkspacePhoto>;
   last_sync?: Record<string, unknown> | null;
@@ -171,6 +174,7 @@ export interface ProjectWorkspaceUpdateRequest {
   compute_mode: ComputeMode;
   selected_path: string;
   import_scope: "folder" | "files" | "mixed";
+  imported_paths?: string[] | null;
   active_recipe?: Record<string, unknown> | null;
   photos: Record<string, ProjectWorkspacePhoto>;
   last_sync?: Record<string, unknown> | null;

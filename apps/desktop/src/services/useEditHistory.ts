@@ -4,6 +4,7 @@ import { createEmptyPresetStack, reconcileManualEdit } from "./presetStack";
 import { syncRecipeFields, undoSelectiveRecipeSync } from "./recipeSync";
 import type { RecipeSyncBatch, SyncField } from "./recipeSync";
 import type { EditHistoryEntry, ImageEditHistory } from "./workspace";
+import { isHistoryEdited } from "./workflowPipeline";
 
 const MAX_HISTORY_ENTRIES = 50;
 const COLLAPSE_WINDOW_MS = 700;
@@ -49,7 +50,11 @@ export function appendHistory(
   if (collapse) entries[entries.length - 1] = next;
   else entries.push(next);
   const trimmed = entries.slice(-MAX_HISTORY_ENTRIES);
-  return { entries: trimmed, index: trimmed.length - 1, updated_at: createdAt };
+  const initialEdited = isHistoryEdited({ ...history, entries, index: entries.length - trimmed.length });
+  return {
+    ...(initialEdited ? { initial_edited: true } : {}),
+    entries: trimmed, index: trimmed.length - 1, updated_at: createdAt,
+  };
 }
 
 export function jumpHistory(

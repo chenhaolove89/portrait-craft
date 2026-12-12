@@ -1,21 +1,17 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { loadWorkspace, parseWorkspace, storeWorkspace } from "./workspace";
 import type { PersistedWorkspace } from "./workspace";
+import { WorkspaceWriter } from "./workspaceWriter";
 
-let pendingWorkspace: PersistedWorkspace | null = null;
-let writing: Promise<void> | null = null;
-
-async function flushWrites(): Promise<void> {
-  try {
-    while (pendingWorkspace) {
-      const workspace = pendingWorkspace;
-      pendingWorkspace = null;
-      await invoke<void>("save_editor_workspace", { workspace });
-    }
-  } finally {
-    writing = null;
+let draftTrimmed = false;
+export const draftWriter = new WorkspaceWriter<PersistedWorkspace>(async (workspace) => {
+  if (isTauri()) {
+    await invoke<void>("save_editor_workspace", { workspace });
+    draftTrimmed = false;
+  } else {
+    draftTrimmed = storeWorkspace(workspace).trimmed;
   }
-}
+});
 
 export async function openWorkbench(): Promise<{ workspace: PersistedWorkspace | null; error: string | null }> {
   if (!isTauri()) return { workspace: loadWorkspace(), error: null };
@@ -32,9 +28,7 @@ export async function openWorkbench(): Promise<{ workspace: PersistedWorkspace |
 }
 
 export async function saveWorkbench(workspace: PersistedWorkspace): Promise<{ trimmed: boolean }> {
-  if (!isTauri()) return storeWorkspace(workspace);
-  pendingWorkspace = workspace;
-  writing ??= flushWrites();
-  await writing;
-  return { trimmed: false };
+  draftWriter.stage(workspace);
+  await draftWriter.flush();
+  return { trimmed: draftTrimmed };
 }

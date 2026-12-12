@@ -44,7 +44,7 @@ import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
 import { filterLibrary, getCulling, updateCulling } from "./services/culling";
-import { batchFlagPhotos, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
+import { batchFlagPhotos, recipeForNewPhoto, resolveWorkflowCounts, selectEditPoolImages } from "./services/workflowPipeline";
 import type { AgentEditProposal } from "./services/agentEdits";
 import type { CullFilter, CullingState } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
@@ -77,7 +77,7 @@ import {
   storeGlassMaterial,
 } from "./services/glassMaterial";
 import type { GlassMaterialMode } from "./services/glassMaterial";
-import { hasManualEdits, maskForTool, withoutManualEdits } from "./services/manualRepair";
+import { maskForTool } from "./services/manualRepair";
 import { useManualCanvasTools } from "./services/useManualCanvasTools";
 import { useSmartCullingWorkflow } from "./services/useSmartCullingWorkflow";
 import { useTetherAndDeliveryJobs } from "./services/useTetherAndDeliveryJobs";
@@ -334,13 +334,20 @@ export function App({
     const picked = new Set(selection?.paths ?? [previewSource]);
     return new Set(visiblePaths.filter((path) => picked.has(path)));
   }, [previewSource, selection, visiblePaths]);
-  const fallbackRecipeRef = useRef(initialRecipe);
+  const [deliverySelection, setDeliverySelection] = useState<ReadonlySet<string>>(new Set());
+  const enterDelivery = (paths: ReadonlySet<string> = selectedPaths) => {
+    setDeliverySelection(paths);
+    setMode("delivery");
+  };
+  const fallbackRecipeRef = useRef({ path: previewSource, recipe: initialRecipe });
+  const fallback = fallbackRecipeRef.current;
   const {
     recipe, presetStack, committedRecipe, committedPresetStack, isTrialActive, setTrialPreview, clearTrialPreview,
     histories, historyEntries, historyIndex, canUndo, canRedo, commit, undo, redo, jump, replaceHistories,
     lastSync, syncNotice, syncSelected, undoLastSync,
-  } = useEditHistory(previewSource, fallbackRecipeRef.current, initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync);
-  fallbackRecipeRef.current = recipe;
+  } = useEditHistory(previewSource, fallback.path === previewSource ? fallback.recipe : recipeForNewPhoto(fallback.recipe),
+    initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync);
+  fallbackRecipeRef.current = { path: previewSource, recipe: committedRecipe };
 
   const {
     brushFocusRequest,
@@ -460,7 +467,7 @@ export function App({
     importScope,
     recursive,
     images,
-    recipe,
+    recipe: committedRecipe,
     presets,
     computeMode,
     sessionToneConsistency,
@@ -832,19 +839,12 @@ export function App({
     if (previousPreviewSource.current === previewSource) return;
     previousPreviewSource.current = previewSource;
     resetCanvasToolsOnPhotoChange();
-    if (!histories[previewSource || "__workspace__"] &&
-      (recipe.adjustments.local_adjustments.length > 0 || hasManualEdits(recipe.adjustments))) {
-      commit({
-        ...recipe,
-        adjustments: withoutManualEdits({ ...recipe.adjustments, local_adjustments: [] }),
-      }, "Start image with clean local edits");
-    }
-  }, [commit, histories, previewSource, recipe, resetCanvasToolsOnPhotoChange]);
+  }, [previewSource, resetCanvasToolsOnPhotoChange]);
 
   useWorkbenchPersistence({
     workspaceError, activeProject, existingProjectPhotos, onPersistProjectWorkspace,
     inputDir, outputDir, computeMode, previewSource, importScope, importedPaths,
-    images, recipe, histories, culling, lastSync, persistenceTrimShown, persistenceErrorShown, setEditorFeedback,
+    images, recipe: committedRecipe, histories, culling, lastSync, persistenceTrimShown, persistenceErrorShown, setEditorFeedback,
   });
 
   useEffect(() => {
@@ -1220,29 +1220,6 @@ export function App({
     ...fromPreset(presets.find((preset) => preset.name === recipe.preset) ?? FALLBACK_PRESETS[0]),
     face_edits: [],
   }), [presets, recipe.preset]);
-  const deliveryFallbackRecipe = useMemo(
-    () => (deliveryRule === "selected"
-      ? {
-          ...defaultPhotoRecipe,
-          export_format: recipe.export_format,
-          export_bit_depth: recipe.export_bit_depth,
-          export_color_space: recipe.export_color_space,
-          preserve_exif: recipe.preserve_exif,
-          tiff_compression: recipe.tiff_compression,
-          export_quality: recipe.export_quality,
-          webp_lossless: recipe.webp_lossless,
-          export_max_edge: recipe.export_max_edge,
-          create_psd: recipe.create_psd,
-          create_proof: recipe.create_proof,
-          watermark: recipe.watermark,
-          filename_template: recipe.filename_template,
-          art_frame: recipe.art_frame,
-          export_before_after: recipe.export_before_after,
-          before_after_layout: recipe.before_after_layout,
-        }
-      : recipe),
-    [defaultPhotoRecipe, deliveryRule, recipe],
-  );
   const activePresetDefaults = useMemo(
     () => computeSlotBaselineRecipe(defaultPhotoRecipe, presetStack),
     [defaultPhotoRecipe, presetStack],
@@ -1294,7 +1271,7 @@ export function App({
     if (enqueueDelivery) {
       const allPaths = [sourcePath, ...targets];
       setDeliveryRule("selected");
-      setMode("delivery");
+      enterDelivery(new Set(allPaths));
       if (canExport) {
         const sourceFaces = identityByPath?.[sourcePath];
         const items: DeliveryItem[] = allPaths.map((path) => {
@@ -1419,7 +1396,7 @@ export function App({
         <Undo2 size={13} aria-hidden="true" /> 撤销上次同步
       </button>}
       <button type="button" className="btn btn-glass btn-xs" disabled={!selectedPaths.size}
-        onClick={() => { setDeliveryRule("selected"); setMode("delivery"); }}>
+        onClick={() => { setDeliveryRule("selected"); enterDelivery(); }}>
         <Upload size={13} aria-hidden="true" /> 导出选中
       </button>
     </div>
@@ -1434,7 +1411,7 @@ export function App({
     >
       <WorkbenchHeader
         mode={mode}
-        onMode={setMode}
+        onMode={(next) => next === "delivery" && mode !== next ? enterDelivery() : setMode(next)}
         assistantOpen={assistantOpen}
         onToggleAssistant={() => setAssistantOpen((open) => !open)}
         pendingJobs={pendingJobs}
@@ -1490,7 +1467,7 @@ export function App({
         ) : mode === "delivery" ? (
           <button type="button" className="btn btn-glass btn-xs" disabled={!previewSource || !canExport || isSubmitting}
             onClick={() => void handleDelivery([{
-              input_path: previewSource, recipe, rating: selectedCulling.rating, flag: selectedCulling.flag,
+              input_path: previewSource, recipe: committedRecipe, rating: selectedCulling.rating, flag: selectedCulling.flag,
             }])}><Upload size={13} aria-hidden="true" /> 导出当前</button>
         ) : undefined}
       />
@@ -1698,8 +1675,8 @@ export function App({
               {previewSource && <span title={previewSource}>当前照片 · {previewSource.split(/[\\/]/).pop()}</span>}
             </header>
             <DeliveryPanel images={images ?? []} culling={culling} histories={histories}
-              fallbackRecipe={deliveryFallbackRecipe}
-              selectedPaths={selectedPaths} rule={deliveryRule} onRule={setDeliveryRule}
+              fallbackRecipe={committedRecipe}
+              selectedPaths={deliverySelection} rule={deliveryRule} onRule={setDeliveryRule}
               isTrialActive={isTrialActive}
               onDiscardTrial={clearTrialPreview}
               sessionToneConsistency={sessionToneConsistency}
@@ -1769,7 +1746,7 @@ export function App({
               />
               <ProjectVersionPanel activeProjectId={activeProject?.project_id} activeProjectName={activeProject?.project_name}
                 inputDir={inputDir} outputDir={outputDir} computeMode={computeMode}
-                images={images ?? []} culling={culling} histories={histories} fallbackRecipe={recipe}
+                images={images ?? []} culling={culling} histories={histories} fallbackRecipe={committedRecipe}
                 previewPath={previewSource} onRestore={handleRestoreProject} onNotice={setEditorFeedback} />
               <CollaborationPanel workspace={collaboration} />
             </GalleryInspector>
@@ -1853,7 +1830,7 @@ export function App({
               onOpenSync={() => syncTargets.length && setSyncScope({ sourcePath: previewSource, targets: syncTargets })}
               onGoDelivery={() => {
                 if (selectedPaths.size > 1) setDeliveryRule("selected");
-                setMode("delivery");
+                enterDelivery();
               }}
               brushFocusRequest={brushFocusRequest}
               wbEyedropperActive={wbEyedropperActive}

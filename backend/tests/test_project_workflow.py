@@ -143,6 +143,20 @@ def test_empty_project_create_multi_folder_import_isolation_and_safe_delete(tmp_
         assert client.get(f"/projects/{pid_a}", headers=headers).status_code == 404
 
 
+def test_broken_workspace_is_preserved_instead_of_reopening_an_empty_editor(tmp_path: Path) -> None:
+    client, _, _, headers = _setup(tmp_path)
+    with client:
+        created = client.post("/projects", headers=headers, json={"project_name": "损坏存档测试"})
+        pid = created.json()["project_id"]
+        path = tmp_path / "project-store" / pid / "workspace.json"
+        assert path.is_file()
+        path.write_bytes(b'{"photos":')
+        result = client.get(f"/projects/{pid}/workspace", headers=headers)
+        assert result.status_code == 422
+        assert "workspace.json" in result.json()["detail"]
+        assert path.read_bytes() == b'{"photos":'
+
+
 def test_project_relink_recovers_moved_folder(tmp_path: Path) -> None:
     client, workspace, _exports, headers = _setup(tmp_path)
     old_dir = workspace / "sd_card_old"
@@ -158,6 +172,10 @@ def test_project_relink_recovers_moved_folder(tmp_path: Path) -> None:
             json={"project_name": "迁移测试项目", "input_dir": str(old_dir)},
         ).json()["project_id"]
 
+        url = f"/projects/{pid}/workspace"
+        ws = client.get(url, headers=headers).json()
+        ws.update(import_scope="files", imported_paths=[str(orig_file.resolve())])
+        assert client.put(url, headers=headers, json=ws).status_code == 200
         # Simulate moving the folder on disk
         old_dir.rename(new_dir)
         ws_offline = client.get(f"/projects/{pid}/workspace", headers=headers).json()
@@ -175,6 +193,7 @@ def test_project_relink_recovers_moved_folder(tmp_path: Path) -> None:
         ws_fixed = client.get(f"/projects/{pid}/workspace", headers=headers).json()
         assert ws_fixed["offline_paths"] == []
         assert str((new_dir / "DSC0100.jpg").resolve()) in ws_fixed["photos"]
+        assert ws_fixed["imported_paths"] == [str((new_dir / "DSC0100.jpg").resolve())]
 
 
 def test_mobile_sync_creates_idempotent_project_ingests_edits_and_blocks_escape(tmp_path: Path) -> None:
