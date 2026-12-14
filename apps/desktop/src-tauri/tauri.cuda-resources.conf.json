@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/cuda-runtime.zip": "cuda-runtime.zip"
+    },
+    "windows": {
+      "nsis": {
+        "compression": "zlib"
+      }
+    }
+  }
+}

@@ -13,6 +13,10 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $BackendDir = Join-Path $RepoRoot "backend"
 $DesktopDir = Join-Path $RepoRoot "apps\desktop"
 $TauriBinariesDir = Join-Path $DesktopDir "src-tauri\binaries"
+$TauriResourcesDir = Join-Path $DesktopDir "src-tauri\resources"
+$TauriNvidiaResourcesDir = Join-Path $TauriResourcesDir "nvidia"
+$TauriCudaArchivePath = Join-Path $TauriResourcesDir "cuda-runtime.zip"
+$TauriCudaManifestPath = Join-Path $TauriResourcesDir "cuda-runtime.zip.manifest.json"
 $SpecPath = Join-Path $BackendDir "portrait_craft_sidecar.spec"
 
 if (-not $TargetTriple) {
@@ -94,16 +98,17 @@ Write-Host "==> Building standalone Python sidecar binary via PyInstaller..." -F
 
 New-Item -ItemType Directory -Force -Path $TauriBinariesDir | Out-Null
 
+$ResolvedGpu = $GpuBackend
+if ($ResolvedGpu -eq "auto") {
+    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+        $ResolvedGpu = "cuda"
+    } else {
+        $ResolvedGpu = "cuda"
+    }
+}
+
 Push-Location $BackendDir
 try {
-    $ResolvedGpu = $GpuBackend
-    if ($ResolvedGpu -eq "auto") {
-        if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-            $ResolvedGpu = "cuda"
-        } else {
-            $ResolvedGpu = "cuda"
-        }
-    }
     Write-Host "==> Configuring sidecar GPU runtime backend: $ResolvedGpu" -ForegroundColor Cyan
     if ($ResolvedGpu -eq "directml") {
         & uv pip install --reinstall onnxruntime-directml
@@ -111,6 +116,9 @@ try {
         & uv sync --extra cuda
     }
     $env:PORTRAIT_CRAFT_SIDECAR_NAME = $BinaryBaseName
+    if ($ResolvedGpu -eq "cuda") {
+        $env:PORTRAIT_CRAFT_EXTERNAL_CUDA = "1"
+    }
     & uv run --with pyinstaller pyinstaller `
         --noconfirm `
         --clean `
@@ -122,23 +130,135 @@ try {
 }
 finally {
     Remove-Item Env:PORTRAIT_CRAFT_SIDECAR_NAME -ErrorAction SilentlyContinue
+    Remove-Item Env:PORTRAIT_CRAFT_EXTERNAL_CUDA -ErrorAction SilentlyContinue
     Pop-Location
+}
+
+if (Test-Path $TauriNvidiaResourcesDir) {
+    Remove-Item -Recurse -Force $TauriNvidiaResourcesDir
+}
+
+if ($ResolvedGpu -eq "cuda") {
+    Write-Host "==> Packaging external NVIDIA CUDA 12 / cuDNN 9 runtime archive for Tauri resources..." -ForegroundColor Cyan
+    New-Item -ItemType Directory -Force -Path $TauriResourcesDir | Out-Null
+    Push-Location $BackendDir
+    try {
+        $PackScript = @'
+import concurrent.futures
+import json
+import lzma
+import os
+import pathlib
+import sys
+import time
+import zipfile
+
+venv_nvidia = pathlib.Path(".venv/Lib/site-packages/nvidia").resolve()
+archive_path = pathlib.Path(sys.argv[1]).resolve()
+manifest_path = pathlib.Path(sys.argv[2]).resolve()
+
+stage_map = {
+    "cublas": ["cublas64_12.dll", "cublasLt64_12.dll"],
+    "cuda_runtime": ["cudart64_12.dll"],
+    "cudnn": ["*.dll"],
+    "cufft": ["cufft64_11.dll"],
+}
+
+files: list[tuple[pathlib.Path, str]] = []
+for pkg, patterns in stage_map.items():
+    src_bin = venv_nvidia / pkg / "bin"
+    if not src_bin.is_dir():
+        raise SystemExit(f"Expected CUDA wheel runtime directory missing: {src_bin}")
+    matched: list[pathlib.Path] = []
+    for pat in patterns:
+        matched.extend(sorted(src_bin.glob(pat)))
+    seen = set()
+    for f in matched:
+        if f.is_file() and f not in seen:
+            seen.add(f)
+            rel = f.relative_to(venv_nvidia).as_posix()
+            files.append((f, rel))
+
+if not files:
+    raise SystemExit(f"No CUDA runtime DLLs found under {venv_nvidia}")
+
+expected_manifest = [
+    {"rel": rel, "size": f.stat().st_size, "mtime_ns": f.stat().st_mtime_ns}
+    for f, rel in files
+]
+
+if archive_path.is_file() and manifest_path.is_file():
+    try:
+        if json.loads(manifest_path.read_text(encoding="utf-8")) == expected_manifest:
+            size_mb = archive_path.stat().st_size / 1048576
+            print(f"    [OK] Reusing cached CUDA runtime archive: {archive_path} ({size_mb:.1f} MiB)")
+            raise SystemExit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+
+raw_bytes = sum(f.stat().st_size for f, _ in files)
+print(f"    Compressing {len(files)} CUDA/cuDNN DLLs ({raw_bytes / 1048576:.1f} MiB) with parallel LZMA...")
+t0 = time.perf_counter()
+
+def compress_one(item: tuple[pathlib.Path, str]) -> tuple[str, bytes]:
+    src, rel = item
+    return f"{rel}.xz", lzma.compress(src.read_bytes(), format=lzma.FORMAT_XZ, preset=3)
+
+workers = min(max(os.cpu_count() or 4, 2), 8, len(files))
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+    compressed = list(ex.map(compress_one, files))
+
+tmp_archive = archive_path.with_suffix(".zip.tmp")
+with zipfile.ZipFile(tmp_archive, "w", compression=zipfile.ZIP_STORED) as zf:
+    for member_name, payload in compressed:
+        zf.writestr(member_name, payload)
+os.replace(tmp_archive, archive_path)
+manifest_path.write_text(json.dumps(expected_manifest, indent=2), encoding="utf-8")
+dt = time.perf_counter() - t0
+out_mb = archive_path.stat().st_size / 1048576
+print(f"    [OK] Built CUDA runtime archive: {archive_path} ({out_mb:.1f} MiB in {dt:.1f}s)")
+'@
+        $PackScript | & uv run python - $TauriCudaArchivePath $TauriCudaManifestPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to build CUDA runtime archive."
+        }
+    }
+    finally {
+        Pop-Location
+    }
+}
+else {
+    Remove-Item -Force $TauriCudaArchivePath -ErrorAction SilentlyContinue
+    Remove-Item -Force $TauriCudaManifestPath -ErrorAction SilentlyContinue
 }
 
 if (-not (Test-Path $TargetBinaryPath)) {
     throw "Expected sidecar binary not found at: $TargetBinaryPath"
 }
 
-Write-Host "==> Sidecar built: $TargetBinaryPath" -ForegroundColor Green
+$SidecarSizeMB = [math]::Round((Get-Item $TargetBinaryPath).Length / 1MB, 1)
+Write-Host "==> Sidecar built: $TargetBinaryPath ($SidecarSizeMB MiB)" -ForegroundColor Green
 
 if (-not $SkipSelfTest) {
     Write-Host "==> Running sidecar --self-test smoke verification..." -ForegroundColor Cyan
     $TempDataDir = Join-Path ([System.IO.Path]::GetTempPath()) "portrait-craft-sidecar-selftest"
-    & $TargetBinaryPath --self-test --data-dir $TempDataDir
-    if ($LASTEXITCODE -ne 0) {
-        throw "Sidecar --self-test failed with exit code $LASTEXITCODE."
+    try {
+        if ($ResolvedGpu -eq "cuda") {
+            $env:PORTRAIT_CRAFT_CUDA_ARCHIVE = $TauriCudaArchivePath
+            $env:PORTRAIT_CRAFT_DATA_DIR = $TempDataDir
+        }
+        & $TargetBinaryPath --self-test --data-dir $TempDataDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "Sidecar --self-test failed with exit code $LASTEXITCODE."
+        }
     }
-    Remove-Item -Recurse -Force $TempDataDir -ErrorAction SilentlyContinue
+    finally {
+        Remove-Item Env:PORTRAIT_CRAFT_CUDA_ARCHIVE -ErrorAction SilentlyContinue
+        Remove-Item Env:PORTRAIT_CRAFT_DATA_DIR -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $TempDataDir -ErrorAction SilentlyContinue
+    }
     Write-Host "==> Sidecar --self-test passed." -ForegroundColor Green
 }
 
@@ -180,7 +300,11 @@ if ($SidecarOnly) {
 Write-Host "==> Building Tauri offline desktop installer with bundled externalBin sidecar..." -ForegroundColor Cyan
 Push-Location $DesktopDir
 try {
-    & npx tauri build --config src-tauri/tauri.sidecar.conf.json
+    $TauriArgs = @("tauri", "build", "--config", "src-tauri/tauri.sidecar.conf.json")
+    if ($ResolvedGpu -eq "cuda") {
+        $TauriArgs += @("--config", "src-tauri/tauri.cuda-resources.conf.json")
+    }
+    & npx @TauriArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Tauri installer build failed with exit code $LASTEXITCODE."
     }

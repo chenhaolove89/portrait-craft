@@ -497,7 +497,7 @@ export function AIModelCenterDialog({
           if (booting) {
             setError(null);
             setWaitingForEngine(true);
-            const ready = await waitForNativeBackendReady({ timeoutMs: 45000 });
+            const ready = await waitForNativeBackendReady({ timeoutMs: 90000 });
             if (!openRef.current || refreshSeqRef.current !== seq) return;
             setWaitingForEngine(false);
             if (!ready) {
@@ -528,7 +528,7 @@ export function AIModelCenterDialog({
           if (stillBooting) {
             setError(null);
             setWaitingForEngine(true);
-            const ready = await waitForNativeBackendReady({ timeoutMs: 45000 });
+            const ready = await waitForNativeBackendReady({ timeoutMs: 90000 });
             if (!openRef.current || refreshSeqRef.current !== seq) return;
             setWaitingForEngine(false);
             if (ready) {

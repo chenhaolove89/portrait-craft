@@ -688,28 +688,10 @@ def create_app(
         lifespan=lifespan,
     )
 
-    api.add_middleware(
-        CORSMiddleware,
-        allow_origins=[
-            "http://localhost:1420",
-            "http://127.0.0.1:1420",
-            "http://localhost:1430",
-            "http://127.0.0.1:1430",
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "tauri://localhost",
-            "http://tauri.localhost",
-            "https://tauri.localhost",
-        ],
-        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["X-Exported-Filename", "X-Compute-Provider", "Content-Disposition"],
-    )
-
     @api.middleware("http")
     async def protect_private_api(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
         path = request.url.path
         public_asset = request.method == "GET" and path.startswith("/assets/") and Path(
             path,
@@ -732,6 +714,30 @@ def create_app(
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
         return await call_next(request)
+
+    # Register CORSMiddleware LAST so Starlette runs it as the outermost middleware (LIFO):
+    # - Browser/Tauri WebView2 OPTIONS preflights for X-Review-Admin-Token are answered with 200 + CORS headers
+    #   before reaching protect_private_api.
+    # - Any 403/500 responses from inner middleware still receive proper Access-Control-Allow-Origin headers.
+    api.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:1420",
+            "http://127.0.0.1:1420",
+            "http://localhost:1430",
+            "http://127.0.0.1:1430",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ],
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=["X-Exported-Filename", "X-Compute-Provider", "Content-Disposition"],
+    )
 
     api.state.container = deps
     api.state.web_dist = frontend

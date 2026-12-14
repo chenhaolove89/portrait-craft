@@ -270,7 +270,7 @@ export function DesktopProjectShell({
           setEngineStarting(true);
           setLoading(true);
           setHubError(null);
-          await waitForNativeBackendReady({ timeoutMs: 45000 });
+          await waitForNativeBackendReady({ timeoutMs: 90000 });
           setEngineStarting(false);
         }
         loadPresetsV2();

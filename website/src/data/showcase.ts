@@ -92,6 +92,12 @@ export const HIGHLIGHTS: HighlightItem[] = [
 
 export const RELEASES_STATIC: ReleaseNote[] = [
   {
+    version: "v0.4.0",
+    date: "2026-12-12",
+    zh: "全面神经网络算子化升级（内置 13 款 Apache-2.0/MIT 真实 MIT-Adobe FiveK 摄影师与 16-bit DSLR RAW 训练 ONNX 模型：3D LUT 智能调色、3D 骨相感知 NAFNet 中性灰与除皱、5 类皮肤病灶分割、可微双图反推、抗白纱发灰去雾、AI 自动水平透视扶正、双语口语意图路由）、原生零配置 CUDA + 60fps WebGL2 暗房、60MP 连拍睁眼换眼、18+ 双光源相机 DCP 与 75+ 镜头配置，以及本地 GGUF 视觉模型自动托管。",
+    en: "Full commercial-safe neural operator suite (13 bundled Apache-2.0/MIT ONNX models trained on MIT-Adobe FiveK photographer & 16-bit DSLR RAW portraits: Adaptive 3D LUT, 3D-bone-aware NAFNet neutral gray & dewrinkle, 5-class skin lesion seg, differentiable pair inference, white-gown-safe dehaze, AI Auto-Upright, bilingual intent router), zero-config native CUDA + 60fps WebGL2 darkroom, 60MP burst open-eye swap, 18+ dual-illuminant camera DCPs & 75+ lens profiles, and managed local GGUF VLM runtime.",
+  },
+  {
     version: "v0.3.0",
     date: "2026-12-11",
     zh: "严格串行 8GB 显存调度与 11 槽位全量最高画质 AI 默认解锁、BeautyGRPO 多频段融合精修、物理机顶闪/棚拍 3D 重打光引擎，以及可选自备 Google Cloud GPU 算力。",

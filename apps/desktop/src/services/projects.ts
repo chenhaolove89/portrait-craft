@@ -1,4 +1,10 @@
-import { appendSessionTokenQuery, getApiBaseUrl, getSessionAuthHeaders } from "./client";
+import { isTauri } from "@tauri-apps/api/core";
+import {
+  appendSessionTokenQuery,
+  getApiBaseUrl,
+  getNativeBackendStatus,
+  getSessionAuthHeaders,
+} from "./client";
 import type {
   ProjectCreateRequest,
   ProjectImportRequest,
@@ -41,6 +47,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         ...init?.headers,
       },
     });
+    if (response.status === 403 && isTauri()) {
+      await getNativeBackendStatus();
+      response = await fetch(`${getApiBaseUrl()}${path}`, {
+        ...init,
+        headers: {
+          "Content-Type": "application/json",
+          ...getSessionAuthHeaders(),
+          ...init?.headers,
+        },
+      });
+    }
   } catch {
     throw new ProjectRequestError("无法连接项目库服务，请检查本地引擎是否运行。", 0);
   }

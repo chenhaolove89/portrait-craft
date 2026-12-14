@@ -12,6 +12,9 @@ target/
 apps/desktop/src-tauri/binaries/*.exe
 apps/desktop/src-tauri/binaries/portrait-craft-backend*
 apps/desktop/src-tauri/binaries/portrait-craft-tsnet*
+apps/desktop/src-tauri/resources/nvidia/
+apps/desktop/src-tauri/resources/cuda-runtime.zip
+apps/desktop/src-tauri/resources/cuda-runtime.zip.manifest.json
 apps/mobile/android-bridge/libs/*.aar
 apps/mobile/src-tauri/gen/android/
 *.apk
