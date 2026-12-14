@@ -42,22 +42,31 @@ for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "onnxrunt
         datas.extend(collect_data_files(pkg))
         binaries.extend(collect_dynamic_libs(pkg))
 
-# Bundle NVIDIA CUDA 12 / cuDNN 9 runtime DLLs when building a native CUDA sidecar
-for nv_pkg in (
-    "nvidia.cuda_runtime",
-    "nvidia.cublas",
-    "nvidia.cudnn",
-    "nvidia.cufft",
-    "nvidia.curand",
-    "nvidia.cuda_nvrtc",
-):
-    try:
-        nv_datas, nv_bins, nv_hidden = collect_all(nv_pkg)
-        datas.extend(nv_datas)
-        binaries.extend(nv_bins)
-        hiddenimports.extend(nv_hidden)
-    except Exception:
-        pass
+EXTERNAL_CUDA = os.environ.get("PORTRAIT_CRAFT_EXTERNAL_CUDA", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+# Bundle NVIDIA CUDA 12 / cuDNN 9 runtime DLLs inside --onefile only when external staging is not used.
+# When staged externally via Tauri bundle.resources (PORTRAIT_CRAFT_EXTERNAL_CUDA=1), the sidecar stays
+# well below Windows MSI/NSIS 2 GiB single-file limits and avoids unpacking >2 GiB into %TEMP% on launch.
+if not EXTERNAL_CUDA:
+    for nv_pkg in (
+        "nvidia.cuda_runtime",
+        "nvidia.cublas",
+        "nvidia.cudnn",
+        "nvidia.cufft",
+        "nvidia.curand",
+        "nvidia.cuda_nvrtc",
+    ):
+        try:
+            nv_datas, nv_bins, nv_hidden = collect_all(nv_pkg)
+            datas.extend(nv_datas)
+            binaries.extend(nv_bins)
+            hiddenimports.extend(nv_hidden)
+        except Exception:
+            pass
 
 a = Analysis(
     [str(ENTRY_SCRIPT)],
@@ -68,10 +77,31 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["pytest", "ruff", "tkinter", "IPython", "jupyter"],
+    excludes=(
+        ["pytest", "ruff", "tkinter", "IPython", "jupyter", "nvidia"]
+        if EXTERNAL_CUDA
+        else ["pytest", "ruff", "tkinter", "IPython", "jupyter"]
+    ),
     noarchive=False,
     optimize=0,
 )
+
+if EXTERNAL_CUDA:
+    _cuda_dll_prefixes = (
+        "cublas",
+        "cudnn",
+        "cufft",
+        "cudart",
+        "curand",
+        "nvrtc",
+        "nvjitlink",
+        "nvblas",
+    )
+    a.binaries = [
+        entry
+        for entry in a.binaries
+        if not os.path.basename(entry[0]).lower().startswith(_cuda_dll_prefixes)
+    ]
 
 pyz = PYZ(a.pure)
 

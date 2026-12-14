@@ -442,3 +442,45 @@ def test_ws_agent_plain_text_does_not_crash_or_leak_previous_context(tmp_path: P
     assert captured_calls[0][1] is None
     assert captured_calls[1][1] is not None
     assert captured_calls[2][1] is None
+
+
+def test_cors_preflight_and_403_headers_survive_admin_token_middleware(tmp_path: Path) -> None:
+    """Tauri Windows WebView2 (http://tauri.localhost) sends OPTIONS preflights without custom auth headers.
+
+    CORSMiddleware must wrap protect_private_api so preflights succeed with 200 and 403 responses still
+    carry Access-Control-Allow-Origin rather than collapsing into browser 'Failed to fetch'.
+    """
+    token = "a" * 64
+    container = create_container(read_roots=[tmp_path], write_roots=[tmp_path])
+    app = create_app(
+        container=container,
+        review_admin_token=token,
+        require_admin_token=True,
+    )
+    client = TestClient(app, client=("127.0.0.1", 50000))
+    tauri_origin = "http://tauri.localhost"
+
+    for path in ("/health", "/projects", "/api/models"):
+        preflight = client.options(
+            path,
+            headers={
+                "Origin": tauri_origin,
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "content-type, x-review-admin-token",
+            },
+        )
+        assert preflight.status_code == 200, f"OPTIONS {path} failed: {preflight.status_code} {preflight.text}"
+        assert preflight.headers.get("access-control-allow-origin") == tauri_origin
+        allow_headers = (preflight.headers.get("access-control-allow-headers") or "").lower()
+        assert "x-review-admin-token" in allow_headers
+
+    denied = client.get("/api/models", headers={"Origin": tauri_origin})
+    assert denied.status_code == 403
+    assert denied.headers.get("access-control-allow-origin") == tauri_origin
+
+    allowed = client.get(
+        "/api/models",
+        headers={"Origin": tauri_origin, "X-Review-Admin-Token": token},
+    )
+    assert allowed.status_code == 200
+    assert allowed.headers.get("access-control-allow-origin") == tauri_origin
