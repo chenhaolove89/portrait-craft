@@ -150,11 +150,12 @@ def _sha256_file(path: Path) -> str:
 def get_foundation_models_status(
     *,
     models_dir: Path | None = None,
+    specs: tuple[FoundationModelSpec, ...] = FOUNDATION_MODELS,
 ) -> dict[str, Any]:
     """Return installation status for all Apache-2.0 foundation portrait models."""
     items: list[dict[str, Any]] = []
     all_installed = True
-    for spec in FOUNDATION_MODELS:
+    for spec in specs:
         resolved = resolve_foundation_model_path(spec.filename, models_dir=models_dir)
         installed = resolved.is_file()
         if not installed:
@@ -170,7 +171,7 @@ def get_foundation_models_status(
     return {
         "all_installed": all_installed,
         "target_dir": str(target_dir),
-        "total_size_bytes": sum(spec.size_bytes for spec in FOUNDATION_MODELS),
+        "total_size_bytes": sum(spec.size_bytes for spec in specs),
         "models": items,
     }
 
@@ -248,6 +249,6 @@ async def install_foundation_models(
                 }
             )
 
-    status = get_foundation_models_status(models_dir=dest_dir)
+    status = get_foundation_models_status(models_dir=dest_dir, specs=specs)
     status["results"] = installed_results
     return status

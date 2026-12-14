@@ -847,6 +847,11 @@ def test_four_heavy_ai_slots_inference_and_fallback(tmp_path: Path) -> None:
 
 
 def test_api_acceleration_and_model_center_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from portrait_craft.retouch.foundation_vision import unload_global_builtin_micro_suite
+
+    # Clear process-wide builtin micro-suite sessions that earlier tests may have loaded
+    # so the idle-unload assertion below tests this endpoint in isolation.
+    unload_global_builtin_micro_suite()
     monkeypatch.setenv("PORTRAIT_CRAFT_MODELS_DIR", str(tmp_path / "user_models"))
     out_dir = tmp_path / "exports"
     container = create_container(read_roots=[tmp_path], write_roots=[out_dir])
