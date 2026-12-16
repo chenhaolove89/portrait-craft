@@ -346,16 +346,30 @@ class ModelManager:
         map_cache: AssetMapCache | None = None,
         http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         allow_custom_url_hosts: set[str] | None = None,
+        strict_commercial_edition: bool | None = None,
     ) -> None:
+        from portrait_craft.core.edition import get_edition_policy
+
+        self._strict_commercial_edition = (
+            get_edition_policy().commercial_only_locked
+            if strict_commercial_edition is None
+            else bool(strict_commercial_edition)
+        )
         self.models_dir = (models_dir or default_models_root()).resolve()
         self.models_dir.mkdir(parents=True, exist_ok=True)
         resolved_cache = (cache_dir or (self.models_dir.parent / "cache")).resolve()
         self.profiler = profiler or HardwareProfiler()
         self._base_catalog = catalog if catalog is not None else load_builtin_manifest(require_commercial=True)
+        if self._strict_commercial_edition and extra_catalog is not None:
+            non_comm = validate_commercial_compliance(extra_catalog)
+            if non_comm:
+                raise ModelSecurityError(
+                    "Commercial edition forbids registering non-commercial extra_catalog models."
+                )
         self._explicit_extra_catalog = extra_catalog
         self._extended_overlay_catalog = (
             load_extended_onnx_manifest()
-            if (catalog is None and extra_catalog is None)
+            if (not self._strict_commercial_edition and catalog is None and extra_catalog is None)
             else None
         )
         self.catalog = (
@@ -395,12 +409,36 @@ class ModelManager:
         self._slow_switch_min_bps = _SLOW_SWITCH_MIN_BPS_DEFAULT
         self._preferred_auto_host: str | None = None
 
+    def enforce_commercial_edition_lock(self) -> None:
+        """Irreversibly lock this ModelManager instance to strict commercial-only mode."""
+        self._strict_commercial_edition = True
+        self._extended_overlay_catalog = None
+        if not self._config.commercial_only:
+            self._config = self._config.model_copy(
+                update={
+                    "commercial_only": True,
+                    "slot_overrides": self._commercial_overrides(self._config.slot_overrides),
+                }
+            )
+        self._rebuild_active_catalog(commercial_only=True)
+        for loaded_item in self.pool.status().loaded_models:
+            lid = str(loaded_item.get("model_id", ""))
+            spec = self.catalog.get(lid)
+            if spec is None or not spec.is_commercial_safe:
+                self.pool.unload(lid)
+
+    @property
+    def strict_commercial_edition(self) -> bool:
+        return self._strict_commercial_edition
+
     def _rebuild_active_catalog(self, *, commercial_only: bool | None = None) -> None:
         """Overlay optional extended ONNX weights whenever user disables commercial_only."""
         if self._explicit_extra_catalog is not None:
             self.catalog = self._base_catalog.merged(self._explicit_extra_catalog)
             return
-        strict = self._config.commercial_only if commercial_only is None else commercial_only
+        strict = True if self._strict_commercial_edition else (
+            self._config.commercial_only if commercial_only is None else commercial_only
+        )
         if not strict and self._extended_overlay_catalog is not None:
             self.catalog = self._base_catalog.merged(self._extended_overlay_catalog)
         else:
@@ -430,12 +468,14 @@ class ModelManager:
             try:
                 raw = json.loads(self._config_path.read_text(encoding="utf-8"))
                 config = RuntimeConfig.model_validate(raw)
+                if self._strict_commercial_edition:
+                    config = config.model_copy(update={"commercial_only": True})
                 if config.commercial_only:
                     config.slot_overrides = self._commercial_overrides(config.slot_overrides)
                 return config
             except (OSError, ValueError):
                 pass
-        return RuntimeConfig()
+        return RuntimeConfig(commercial_only=True)
 
     def _save_config(self) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -570,7 +610,11 @@ class ModelManager:
             "cloud_flagship",
         ):
             chosen_tier = "standard"
-        enforce_commercial = self._config.commercial_only if commercial_only is None else commercial_only
+        enforce_commercial = (
+            True
+            if self._strict_commercial_edition
+            else (self._config.commercial_only if commercial_only is None else commercial_only)
+        )
         raw_map = dict(snap.profiles[chosen_tier].recommended_models)
         if not enforce_commercial:
             # Fill slots left empty in commercial-only tier profiles (e.g. face_parsing, face_restore)
@@ -636,8 +680,14 @@ class ModelManager:
         commercial_only: bool | None = None,
     ) -> HardwareSnapshot:
         update_data: dict[str, Any] = {}
+        if self._strict_commercial_edition and commercial_only is False:
+            raise ModelSecurityError(
+                "Commercial edition locks commercial_only=True; non-commercial research weights cannot be unlocked."
+            )
         next_commercial_only = (
-            self._config.commercial_only if commercial_only is None else bool(commercial_only)
+            True
+            if self._strict_commercial_edition
+            else (self._config.commercial_only if commercial_only is None else bool(commercial_only))
         )
         if commercial_only is not None:
             update_data["commercial_only"] = next_commercial_only
@@ -804,7 +854,9 @@ class ModelManager:
         )
         active_violations = validate_commercial_compliance(active_catalog)
         return {
+            "edition": "commercial" if self._strict_commercial_edition else "personal",
             "commercial_only": self._config.commercial_only,
+            "commercial_only_locked": self._strict_commercial_edition,
             "catalog_commercial_compliant": len(violations) == 0,
             "active_policy_compliant": len(active_violations) == 0,
             "catalog_model_count": len(self.catalog.models),
@@ -1562,6 +1614,10 @@ class ModelManager:
         on_installed: Callable[[], None] | None = None,
     ) -> list[DownloadProgress]:
         """Queue downloads for all uninstalled models recommended for the target tier."""
+        if self._strict_commercial_edition and commercial_only is False:
+            raise ModelSecurityError(
+                "Commercial edition locks commercial_only=True; cannot install non-commercial pack."
+            )
         snap = self.snapshot
         chosen_tier: HardwareTier = tier or snap.effective_tier
         recommended_map = self.recommended_models_for_tier(

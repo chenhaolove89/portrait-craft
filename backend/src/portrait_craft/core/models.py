@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from portrait_craft.core.asset_gateway import AssetRef
 from portrait_craft.core.edit_settings import (
     EditSettings,
     Framing,
@@ -458,7 +459,8 @@ class InteractiveMaskResponse(BaseModel):
 
 
 class EditPreviewRequest(EditRecipe):
-    input_path: str
+    input_path: str = ""
+    asset: AssetRef | None = None
     export_max_edge: int | None = Field(default=None, ge=160, le=12000)
     portrait_mask: PortraitMask | None = None
     local_mask_layer_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
@@ -467,6 +469,12 @@ class EditPreviewRequest(EditRecipe):
     full_resolution_roi: bool = False
     untrimmed_framing: bool = False
     freq_sep_view: FreqSepSoloView = "composite"
+
+    @model_validator(mode="after")
+    def _ensure_source_specified(self) -> EditPreviewRequest:
+        if self.asset is None and not self.input_path.strip():
+            raise ValueError("EditPreviewRequest requires either `input_path` or `asset`.")
+        return self
 
 
 class SampleWhiteBalanceRequest(EditRecipe):

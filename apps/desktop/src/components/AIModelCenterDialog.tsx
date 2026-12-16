@@ -52,6 +52,7 @@ import type {
 } from "../types/api";
 import { CloudGpuCard } from "./CloudGpuCard";
 import { PersonalMaxQualityPanel } from "./PersonalMaxQualityPanel";
+import { allowPersonalUiFeatures, isCommercialEditionActive } from "../services/edition";
 
 export interface AIModelCenterLoaders {
   fetchModels?: typeof fetchAIModels;
@@ -666,7 +667,10 @@ export function AIModelCenterDialog({
 
   const modelPreference = activeAccel?.runtime_config.model_preference ?? "quality";
   const executionMode = activeAccel?.runtime_config.execution_mode ?? "serial";
-  const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
+  const commercialOnlyLocked =
+    isCommercialEditionActive() || Boolean(activeAccel?.compliance?.commercial_only_locked);
+  const commercialOnly = commercialOnlyLocked || (activeAccel?.runtime_config.commercial_only ?? true);
+  const showPersonalTracks = allowPersonalUiFeatures() && !commercialOnlyLocked;
   const downloadMirror = activeAccel?.runtime_config.download_mirror ?? "auto";
 
   const handleTierChange = async (tierOverride: TierMode) => {
@@ -1958,24 +1962,28 @@ export function AIModelCenterDialog({
                   type="button"
                   className={`ai-tier-pill ${commercialOnly ? "selected" : ""}`}
                   aria-pressed={commercialOnly}
-                  disabled={busyAction !== null}
+                  disabled={busyAction !== null || commercialOnlyLocked}
                   onClick={() => void handleLicensePolicyChange(true)}
                 >
-                  <span className="ai-tier-pill-code">COMMERCIAL</span>
+                  <span className="ai-tier-pill-code">
+                    {commercialOnlyLocked ? "COMMERCIAL · LOCKED" : "COMMERCIAL"}
+                  </span>
                   <span className="ai-tier-pill-name">仅商用合规权重</span>
                   <span className="ai-tier-pill-hint">严格仅用 MIT / Apache-2.0 / BSD-2-Clause 权重（发际线由 SCHP ATR-18 驱动）</span>
                 </button>
-                <button
-                  type="button"
-                  className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
-                  aria-pressed={!commercialOnly}
-                  disabled={busyAction !== null}
-                  onClick={() => void handleLicensePolicyChange(false)}
-                >
-                  <span className="ai-tier-pill-code">ALL · 扩展模式</span>
-                  <span className="ai-tier-pill-name">完整扩展 / 个人叠加权重</span>
-                  <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、Sapiens 等扩展模型</span>
-                </button>
+                {showPersonalTracks && (
+                  <button
+                    type="button"
+                    className={`ai-tier-pill ${!commercialOnly ? "selected" : ""}`}
+                    aria-pressed={!commercialOnly}
+                    disabled={busyAction !== null}
+                    onClick={() => void handleLicensePolicyChange(false)}
+                  >
+                    <span className="ai-tier-pill-code">ALL · 扩展模式</span>
+                    <span className="ai-tier-pill-name">完整扩展 / 个人叠加权重</span>
+                    <span className="ai-tier-pill-hint">额外解锁 SegFormer-B5 19 类五官发际线、Sapiens 等扩展模型</span>
+                  </button>
+                )}
               </div>
             </section>
 
@@ -2019,7 +2027,7 @@ export function AIModelCenterDialog({
               局部消除使用本机 LaMa 或 MI-GAN。
             </p>
 
-            {personalBeautyGRPO && (
+            {showPersonalTracks && personalBeautyGRPO && (
               <>
                 <PersonalMaxQualityPanel
                   photoPath={photoPath}

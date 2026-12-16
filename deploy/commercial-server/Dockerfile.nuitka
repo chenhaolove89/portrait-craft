@@ -1,0 +1,123 @@
+# Closed-Source Commercial Delivery Image (Nuitka Native Binary Compilation)
+# Compiles proprietary retouching, pipeline & licensing Python modules into Linux x86_64 `.so`
+# binaries and strips core `.py` source files before publishing to on-prem RTX 5090 customers.
+
+FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-dev \
+    python3.12-venv \
+    gcc \
+    g++ \
+    patchelf \
+    ccache \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+COPY backend/src/portrait_craft /build/portrait_craft
+
+# Purge personal / non-commercial / FiveK artifacts and freeze commercial lock
+RUN rm -f \
+    /build/portrait_craft/api/personal_models.py \
+    /build/portrait_craft/ai_runtime/extended_onnx_manifest.json \
+    /build/portrait_craft/ai_runtime/personal_models_manifest.json \
+    /build/portrait_craft/ai_runtime/personal_catalog.py \
+    /build/portrait_craft/ai_runtime/personal_doctor.py \
+    /build/portrait_craft/ai_runtime/sdcpp_runner.py \
+    /build/portrait_craft/retouch/beautygrpo.py \
+    /build/portrait_craft/retouch/beautygrpo_runtime.py \
+    /build/portrait_craft/compute/beautygrpo_preview.py \
+    /build/portrait_craft/models/pc_fivek_adaptive_3dlut_v1.onnx \
+    /build/portrait_craft/models/pc_nafnet_face_sculpt_v1.onnx \
+    /build/portrait_craft/models/pc_nafnet_dewrinkle_v1.onnx \
+    /build/portrait_craft/models/pc_skin_lesion_seg_v1.onnx \
+    /build/portrait_craft/models/pc_pair_param_regressor_v1.onnx \
+    /build/portrait_craft/models/pc_neural_dehaze_v1.onnx \
+    /build/portrait_craft/models/pc_horizon_upright_v1.onnx \
+    && printf 'LOCKED_EDITION = "commercial"\n' > /build/portrait_craft/_build_edition.py
+
+RUN python3.12 -m venv /opt/nuitka \
+    && /opt/nuitka/bin/pip install --upgrade pip nuitka ordered-set zstandard
+
+# Compile proprietary packages into native `.so` modules and remove compiled `.py` sources
+RUN mkdir -p /compiled/portrait_craft \
+    && cp -r /build/portrait_craft/* /compiled/portrait_craft/ \
+    && cd /compiled \
+    && /opt/nuitka/bin/python -m nuitka --module portrait_craft/retouch --include-package=portrait_craft.retouch --output-dir=/compiled/portrait_craft --remove-output \
+    && /opt/nuitka/bin/python -m nuitka --module portrait_craft/core/licensing.py --output-dir=/compiled/portrait_craft/core --remove-output \
+    && /opt/nuitka/bin/python -m nuitka --module portrait_craft/core/pipeline.py --output-dir=/compiled/portrait_craft/core --remove-output \
+    && /opt/nuitka/bin/python -m nuitka --module portrait_craft/core/pipeline_roi.py --output-dir=/compiled/portrait_craft/core --remove-output \
+    && /opt/nuitka/bin/python -m nuitka --module portrait_craft/core/edition.py --output-dir=/compiled/portrait_craft/core --remove-output \
+    && /opt/nuitka/bin/python -m nuitka --module portrait_craft/_build_edition.py --output-dir=/compiled/portrait_craft --remove-output \
+    && find /compiled/portrait_craft/retouch -name "*.py" -delete \
+    && rm -f \
+        /compiled/portrait_craft/core/licensing.py \
+        /compiled/portrait_craft/core/pipeline.py \
+        /compiled/portrait_craft/core/pipeline_roi.py \
+        /compiled/portrait_craft/core/edition.py \
+        /compiled/portrait_craft/_build_edition.py
+
+# ---- Final Minimal Runtime Image (Zero Proprietary Core .py Source) ----
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app \
+    PORTRAIT_CRAFT_EDITION=commercial \
+    PORTRAIT_CRAFT_SERVER_MODE=all-in-one \
+    PORTRAIT_CRAFT_LICENSE_REQUIRED=1 \
+    PORTRAIT_CRAFT_DATA_DIR=/data/portrait-craft \
+    PORTRAIT_CRAFT_HOST=0.0.0.0 \
+    PORTRAIT_CRAFT_PORT=8765
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-venv \
+    libgl1 \
+    libglib2.0-0 \
+    libgomp1 \
+    libraw23 \
+    libheif1 \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY THIRD_PARTY_LICENSES.md /app/THIRD_PARTY_LICENSES.md
+COPY --from=builder /compiled/portrait_craft /app/portrait_craft
+
+RUN python3.12 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --upgrade pip \
+    && /opt/venv/bin/pip install \
+        "boto3>=1.35,<2" \
+        "cryptography>=44.0" \
+        "fastapi>=0.115.0" \
+        "httpx>=0.27.2" \
+        "imagecodecs>=2024.9" \
+        "mcp>=1.2.0,<2.0.0" \
+        "mediapipe==0.10.21" \
+        "numpy>=1.26,<2" \
+        "onnxruntime-gpu>=1.22" \
+        "opencv-python-headless>=4.10,<4.12" \
+        "pillow>=11.0.0" \
+        "pillow-heif>=1.9,<2" \
+        "pydantic>=2.9.0" \
+        "rawpy>=0.24,<1" \
+        "tifffile>=2024.9" \
+        "typer>=0.12.5" \
+        "uvicorn[standard]>=0.32.0" \
+        "websockets>=13.1"
+
+ENV PATH="/opt/venv/bin:$PATH"
+EXPOSE 8765
+VOLUME ["/data/portrait-craft"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:${PORTRAIT_CRAFT_PORT}/health || exit 1
+
+ENTRYPOINT ["python", "-m", "portrait_craft.server_main"]

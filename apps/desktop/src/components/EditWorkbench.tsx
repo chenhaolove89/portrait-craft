@@ -22,6 +22,7 @@ import type { DarkroomColorScope } from "./workbench/DarkroomTonePanel";
 import { ExportSettings } from "./workbench/ExportSettings";
 import { AiAdjustmentPanel } from "./workbench/AiAdjustmentPanel";
 import { GenerativeStudioPanel } from "./workbench/GenerativeStudioPanel";
+import { allowExperimentalGenerativeUi } from "../services/edition";
 import {
   computeCategoryDirtyMap,
   INSPECTOR_CATEGORIES,
@@ -754,7 +755,7 @@ export function EditWorkbench({
               key={JSON.stringify([inputPath, settings.cleanup_id])}
               inputPath={inputPath} recipe={recipe} disabled={cleanupDisabled} onChange={onChange}
             />}
-            {activeCategory === "generative" && <GenerativeStudioPanel
+            {activeCategory === "generative" && allowExperimentalGenerativeUi() && <GenerativeStudioPanel
               key={JSON.stringify([inputPath, settings.cleanup_id])}
               inputPath={inputPath}
               cleanupId={settings.cleanup_id}

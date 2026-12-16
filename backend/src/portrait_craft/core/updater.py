@@ -136,8 +136,10 @@ def is_newer_version(latest: str, current: str) -> bool:
 def _select_recommended_asset(
     assets: list[dict[str, Any]],
     platform_sys: str | None = None,
+    edition: str | None = None,
 ) -> tuple[str | None, str | None, int | None]:
     plat = (platform_sys or sys.platform).lower()
+    target_edition = (edition or "").strip().lower()
     scored: list[tuple[int, str, str, int | None]] = []
 
     for item in assets:
@@ -148,6 +150,12 @@ def _select_recommended_asset(
         if not name or not url.startswith("https://"):
             continue
         lower = name.lower()
+        is_commercial_asset = "commercial" in lower
+        is_personal_asset = "personal" in lower
+        if target_edition == "commercial" and is_personal_asset and not is_commercial_asset:
+            continue
+        if target_edition == "personal" and is_commercial_asset and not is_personal_asset:
+            continue
         size_raw = item.get("size")
         size_bytes = int(size_raw) if isinstance(size_raw, int) and size_raw >= 0 else None
 
@@ -175,6 +183,10 @@ def _select_recommended_asset(
                 score = 70
 
         if score > 0:
+            if (target_edition == "commercial" and is_commercial_asset) or (
+                target_edition == "personal" and is_personal_asset
+            ):
+                score += 50
             scored.append((score, name, url, size_bytes))
 
     if not scored:
@@ -203,12 +215,16 @@ class UpdateChecker:
         ttl_seconds: float = 900.0,
         timeout_seconds: float = 5.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        edition: str | None = None,
     ) -> None:
+        from portrait_craft.core.edition import resolve_edition
+
         resolved_repo = (
             repo or os.getenv("PORTRAIT_CRAFT_GITHUB_REPO") or DEFAULT_GITHUB_REPO
         ).strip().strip("/")
         self.repo = resolved_repo or DEFAULT_GITHUB_REPO
         self.current_version = normalize_version_tag(current_version)
+        self.edition = edition.strip().lower() if edition else resolve_edition()[0]
         self.releases_page_url = f"https://github.com/{self.repo}/releases"
         explicit_url = (api_url or os.getenv("PORTRAIT_CRAFT_UPDATE_API_URL") or "").strip()
         self._explicit_api_url = bool(explicit_url)
@@ -379,7 +395,11 @@ class UpdateChecker:
             and is_newer_version(latest_version, self.current_version)
         )
         assets = payload.get("assets") if isinstance(payload.get("assets"), list) else []
-        asset_name, asset_url, asset_size = _select_recommended_asset(assets, platform_sys=platform_sys)
+        asset_name, asset_url, asset_size = _select_recommended_asset(
+            assets,
+            platform_sys=platform_sys,
+            edition=self.edition,
+        )
 
         result = UpdateCheckResult(
             current_version=self.current_version,

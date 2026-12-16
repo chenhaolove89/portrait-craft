@@ -58,6 +58,8 @@ import type {
   UpdateCheckResult,
 } from "../types/api";
 import { UpdateCheckSection } from "./UpdateCheckSection";
+import { BackendServerCard } from "./BackendServerCard";
+import { isRemoteOnlyBuild } from "../services/edition";
 
 export type AppSettingsTab = "general" | "ai_engine" | "telemetry" | "security";
 
@@ -461,6 +463,16 @@ export function AppSettingsDialog({
 
         {tab === "ai_engine" && (
           <div className="health-grid">
+            {isRemoteOnlyBuild() && (
+              <BackendServerCard
+                onConnected={() => {
+                  onRefreshHealth?.();
+                  void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
+                }}
+                onNotice={onNotice}
+              />
+            )}
+
             <div className="health-model-box">
               <strong>GPU 硬件加速与推理引擎</strong>
               <div className="health-summary-row" style={{ marginTop: "8px", gap: "8px", flexWrap: "wrap" }}>

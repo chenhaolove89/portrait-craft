@@ -107,6 +107,7 @@ LOCAL_PRO_MIN_MB = 7168
 LOCAL_PRO_MAX_MIN_MB = 10752
 LOCAL_ULTRA_MIN_MB = 14848
 ULTRA_24GB_PLUS_MIN_MB = 21504
+WORKSTATION_32GB_MIN_MB = 28672
 CLOUD_ULTRA_24G_MIN_MB = 20480
 CLOUD_STUDIO_MIN_MB = 36864
 CLOUD_FLAGSHIP_MIN_MB = 77824
@@ -147,6 +148,14 @@ def is_turing_or_older(gpu: GPUDeviceInfo) -> bool:
     if cc is not None:
         return cc < (8, 0)
     return not gpu.bf16_supported
+
+
+def is_blackwell_or_newer(gpu: GPUDeviceInfo) -> bool:
+    """Return True for NVIDIA Blackwell (sm_100/sm_120, e.g. RTX 5090 / RTX PRO 6000) requiring CUDA 12.8+."""
+    if gpu.vendor != "nvidia":
+        return False
+    cc = parse_compute_capability(gpu.compute_capability)
+    return cc is not None and cc >= (10, 0)
 
 
 class TierProfile(BaseModel):
@@ -568,9 +577,13 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
     # T3 (12 GB, e.g. RTX 3060 12G / 4070): <= 9728 MB.
     pro_max_budget = min(9728, max(8192, int(vram * 0.80))) if vram >= LOCAL_PRO_MAX_MIN_MB else 9728
 
-    # T4 (16 GB vs 24 GB+): distinguish ultra_memory_class cleanly.
+    # T4 (16 GB vs 24 GB vs 32 GB Workstation such as RTX 5090):
     ultra_class: UltraMemoryClass = "24gb_plus" if vram >= ULTRA_24GB_PLUS_MIN_MB else "16gb"
-    if ultra_class == "24gb_plus":
+    if vram >= WORKSTATION_32GB_MIN_MB:
+        # 32 GB workstation GPUs (e.g. RTX 5090 32GB): keep full commercial perception stack hot-resident.
+        ultra_budget = min(29696, max(24576, int(vram * 0.88)))
+        ultra_max_models = 9
+    elif ultra_class == "24gb_plus":
         ultra_budget = min(21504, max(18432, int(vram * 0.88)))
         ultra_max_models = 6
     else:
@@ -675,8 +688,8 @@ def build_tier_profiles(gpu: GPUDeviceInfo) -> dict[HardwareTier, TierProfile]:
         "ultra": TierProfile(
             tier="ultra",
             tier_code="T4",
-            label="T4 · 旗舰满血档 (Ultra · 16/24GB)",
-            summary="16～24 GB 独显或云端 L4 24G，多模型常驻并解锁 2K 抠图与商用生成编辑。",
+            label="T4 · 旗舰满血档 (Ultra · 16–32GB)",
+            summary="16～32 GB 独显（含 RTX 5090 32GB）或云端 L4 24G，多模型热驻留并解锁 2K 抠图与商用引擎。",
             vram_budget_mb=ultra_budget,
             max_loaded_models=ultra_max_models,
             keep_resident=True,

@@ -87,10 +87,12 @@ class CloudSlotBridge:
         *,
         enabled: bool = True,
         failure_cooldown_seconds: float = 30.0,
+        require_commercial_only: bool = False,
     ) -> None:
         self.cloud = cloud_provider
         self.enabled = enabled
         self.failure_cooldown_seconds = failure_cooldown_seconds
+        self.require_commercial_only = require_commercial_only
         self._lock = threading.Lock()
         self._last_failure_at: float = 0.0
         self._slot_failures: dict[str, float] = {}
@@ -137,11 +139,18 @@ class CloudSlotBridge:
         caps = self._get_capabilities()
         if caps is None:
             return None
+        enforce_commercial = bool(commercial_only or self.require_commercial_only)
+        if self.require_commercial_only and not caps.commercial_only:
+            _LOG.warning(
+                "Blocked cloud worker offload for slot '%s': remote worker does not enforce commercial_only.",
+                slot,
+            )
+            return None
         candidates = [
             item
             for item in caps.slots
             if item.slot == slot
-            and (not commercial_only or (item.commercial_ok and item.license_tier == "commercial_safe"))
+            and (not enforce_commercial or (item.commercial_ok and item.license_tier == "commercial_safe"))
         ]
         if not candidates:
             return None
