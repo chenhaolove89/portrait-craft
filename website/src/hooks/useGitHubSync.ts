@@ -35,6 +35,7 @@ interface GhAsset {
 interface GhRelease {
   tag_name?: string;
   draft?: boolean;
+  prerelease?: boolean;
   html_url?: string;
   assets?: GhAsset[];
 }
@@ -59,7 +60,7 @@ export function useGitHubSync(): GitHubSyncState {
     const controller = new AbortController();
     const headers = { Accept: "application/vnd.github+json" };
 
-    fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=8`, {
+    fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`, {
       headers,
       signal: controller.signal,
     })
@@ -70,7 +71,9 @@ export function useGitHubSync(): GitHubSyncState {
           (sum, rel) => sum + (rel.assets?.reduce((s, a) => s + (a.download_count || 0), 0) ?? 0),
           0
         );
-        const latest = releases.find((r) => !r.draft) || releases[0];
+        const stableReleases = releases.filter((r) => !r.draft && !r.prerelease);
+        const latest = stableReleases[0];
+        if (!latest) return;
         const tag = latest.tag_name || "v0.4.0";
         const assets = latest.assets || [];
 
@@ -79,7 +82,7 @@ export function useGitHubSync(): GitHubSyncState {
         const shaAsset = assets.find((a) => /sha256/i.test(a.name));
 
         const apkRelease =
-          releases.find((r) => !r.draft && r.assets?.some((a) => /\.apk$/i.test(a.name))) || latest;
+          stableReleases.find((r) => r.assets?.some((a) => /\.apk$/i.test(a.name))) || latest;
         const apkCandidates = (apkRelease.assets || []).filter((a) => /\.apk$/i.test(a.name));
         const apkAsset = apkCandidates.find((a) => /_\d+\.\d+/i.test(a.name)) || apkCandidates[0];
 

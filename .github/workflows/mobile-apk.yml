@@ -294,5 +294,9 @@ jobs:
           cat "$SHA_FILE"
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "$VER_APK" "$ALIAS_APK" "$SHA_FILE" --clobber
 
-          echo "Verifying public permanent download redirect..."
-          curl -fsSLI "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk" | grep -iE '^(HTTP/|content-length:|content-type:)'
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            echo "Verifying public permanent download redirect..."
+            curl -fsSLI "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk" | grep -iE '^(HTTP/|content-length:|content-type:)'
+          else
+            echo "Pre-release tag ($RELEASE_TAG) uploaded; skipping stable latest redirect check."
+          fi

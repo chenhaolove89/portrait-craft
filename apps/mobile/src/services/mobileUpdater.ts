@@ -12,6 +12,7 @@ import {
 export const MOBILE_APP_VERSION = "0.4.0";
 export const GITHUB_REPO = "chenhaolove89/portrait-craft";
 export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+export const GITHUB_RELEASES_LIST_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=15`;
 export const PERMANENT_APK_DOWNLOAD_URL = `https://github.com/${GITHUB_REPO}/releases/latest/download/Portrait-Craft-Mobile-android-arm64.apk`;
 export const GITHUB_RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases`;
 
@@ -42,7 +43,25 @@ export interface MobileUpdateCheckResult {
 }
 
 const SEMVER_RE =
-  /^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+  /^[vV]?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+)|\.?(dev|alpha|beta|rc|a|b)(\d+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+const PEP_STAGE_MAP: Record<string, string> = {
+  dev: "dev",
+  a: "alpha",
+  alpha: "alpha",
+  b: "beta",
+  beta: "beta",
+  rc: "rc",
+};
+
+const PRE_TOKEN_RANK: Record<string, number> = {
+  dev: -4,
+  a: -3,
+  alpha: -3,
+  b: -2,
+  beta: -2,
+  rc: -1,
+};
 
 export function normalizeVersionTag(tag: string): string {
   return tag.trim().replace(/^[vV]/, "");
@@ -54,20 +73,61 @@ export function parseSemverTuple(tag: string): [number, number, number, number, 
   const major = Number(m[1] ?? 0);
   const minor = Number(m[2] ?? 0);
   const patch = Number(m[3] ?? 0);
-  const pre = m[4] ?? "";
+  let pre = m[4] ?? "";
+  if (!pre && m[5]) {
+    const kind = PEP_STAGE_MAP[m[5].toLowerCase()] ?? m[5].toLowerCase();
+    pre = `${kind}.${Number(m[6] ?? 0)}`;
+  }
   const stage = pre ? 0 : 1; // Stable > prerelease
   return [major, minor, patch, stage, pre];
 }
 
-export function isNewerMobileVersion(latest: string, current: string): boolean {
-  const a = parseSemverTuple(latest);
-  const b = parseSemverTuple(current);
-  if (!a || !b) return false;
+export function isPrereleaseMobileVersion(tag: string): boolean {
+  const parsed = parseSemverTuple(tag);
+  return parsed !== null && parsed[3] === 0;
+}
+
+type PreToken = [number, number, string];
+
+function tokenizePrerelease(pre: string): PreToken[] {
+  if (!pre) return [];
+  return pre
+    .split(/[.-]+/)
+    .filter(Boolean)
+    .map((tok): PreToken => {
+      if (/^\d+$/.test(tok)) return [0, Number(tok), ""];
+      const lower = tok.toLowerCase();
+      if (lower in PRE_TOKEN_RANK) return [1, PRE_TOKEN_RANK[lower], ""];
+      return [2, 0, lower];
+    });
+}
+
+function compareMobileVersions(aTag: string, bTag: string): number | null {
+  const a = parseSemverTuple(aTag);
+  const b = parseSemverTuple(bTag);
+  if (!a || !b) return null;
   for (let i = 0; i < 4; i++) {
-    if (a[i] !== b[i]) return a[i] > b[i];
+    if (a[i] !== b[i]) return (a[i] as number) - (b[i] as number);
   }
-  if (a[4] !== b[4]) return a[4] > b[4];
-  return false;
+  const ta = tokenizePrerelease(a[4]);
+  const tb = tokenizePrerelease(b[4]);
+  const len = Math.max(ta.length, tb.length);
+  for (let i = 0; i < len; i++) {
+    const pa = ta[i];
+    const pb = tb[i];
+    if (!pa && !pb) return 0;
+    if (!pa) return -1;
+    if (!pb) return 1;
+    if (pa[0] !== pb[0]) return pa[0] - pb[0];
+    if (pa[1] !== pb[1]) return pa[1] - pb[1];
+    if (pa[2] !== pb[2]) return pa[2] < pb[2] ? -1 : 1;
+  }
+  return 0;
+}
+
+export function isNewerMobileVersion(latest: string, current: string): boolean {
+  const cmp = compareMobileVersions(latest, current);
+  return cmp !== null && cmp > 0;
 }
 
 export function getCurrentMobileVersion(): string {
@@ -153,6 +213,8 @@ interface GitHubReleaseAsset {
 interface GitHubLatestReleasePayload {
   tag_name?: string;
   name?: string;
+  draft?: boolean;
+  prerelease?: boolean;
   html_url?: string;
   published_at?: string;
   body?: string;
@@ -191,22 +253,77 @@ function summarizeReleaseBody(body: string | undefined): string {
   return text.length > 600 ? `${text.slice(0, 599).trimEnd()}…` : text;
 }
 
+function pickReleaseFromResponse(
+  raw: unknown,
+  allowPrerelease: boolean,
+): GitHubLatestReleasePayload | null {
+  if (Array.isArray(raw)) {
+    let best: GitHubLatestReleasePayload | null = null;
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const rel = item as GitHubLatestReleasePayload;
+      if (rel.draft) continue;
+      const rawTag = (rel.tag_name ?? "").trim();
+      if (!rawTag || !parseSemverTuple(rawTag)) continue;
+      const isPre = Boolean(rel.prerelease) || isPrereleaseMobileVersion(rawTag);
+      if (!allowPrerelease && isPre) continue;
+      if (!best) {
+        best = rel;
+        continue;
+      }
+      const bestTag = (best.tag_name ?? "").trim();
+      const cmp = compareMobileVersions(rawTag, bestTag);
+      if (cmp !== null && cmp > 0) {
+        best = rel;
+      }
+    }
+    return best;
+  }
+  if (raw && typeof raw === "object") {
+    return raw as GitHubLatestReleasePayload;
+  }
+  return null;
+}
+
 export async function checkMobileAppUpdate(
   currentVersion = getCurrentMobileVersion(),
   fetchImpl: typeof fetch = fetch,
+  options?: { includePrerelease?: boolean },
 ): Promise<MobileUpdateCheckResult> {
   const normalizedCur = normalizeVersionTag(currentVersion);
+  const allowPrerelease =
+    options?.includePrerelease ?? isPrereleaseMobileVersion(normalizedCur);
+  const apiUrl = allowPrerelease ? GITHUB_RELEASES_LIST_API : GITHUB_LATEST_RELEASE_API;
   try {
-    const res = await fetchImpl(GITHUB_LATEST_RELEASE_API, {
+    const res = await fetchImpl(apiUrl, {
       headers: { Accept: "application/vnd.github+json" },
     });
     if (!res.ok) {
       throw new Error(`检查更新失败（GitHub HTTP ${res.status}）`);
     }
-    const payload = (await res.json()) as GitHubLatestReleasePayload;
+    const rawJson = (await res.json()) as unknown;
+    const payload = pickReleaseFromResponse(rawJson, allowPrerelease);
+    if (!payload) {
+      return {
+        currentVersion: normalizedCur,
+        latestVersion: normalizedCur,
+        updateAvailable: false,
+        checked: true,
+        releaseName: null,
+        releaseUrl: GITHUB_RELEASES_PAGE_URL,
+        publishedAt: null,
+        releaseNotes: "",
+        apkName: null,
+        apkUrl: PERMANENT_APK_DOWNLOAD_URL,
+        apkSizeBytes: null,
+        error: null,
+      };
+    }
     const rawTag = (payload.tag_name ?? "").trim();
     const latestVer = rawTag ? normalizeVersionTag(rawTag) : normalizedCur;
-    const updateAvailable = isNewerMobileVersion(latestVer, normalizedCur);
+    const isPre = Boolean(payload.prerelease) || isPrereleaseMobileVersion(latestVer);
+    const updateAvailable =
+      (allowPrerelease || !isPre) && isNewerMobileVersion(latestVer, normalizedCur);
     const asset = selectRecommendedApkAsset(payload.assets);
 
     return {

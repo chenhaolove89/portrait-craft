@@ -118,17 +118,96 @@ export function patchAndroidManifestXml(xmlText) {
 }
 
 /**
+ * Compute a strictly monotonic Android integer versionCode for SemVer stable and prerelease versions
+ * so devices can upgrade in-place across v0.4.0 -> v0.5.0-beta.1 -> v0.5.0-beta.2 -> v0.5.0-rc.1 -> v0.5.0.
+ *
+ * Layout: major * 1_000_000 + minor * 10_000 + patch * 100 + stageOffset
+ *   - alpha.N ->  1..20
+ *   - beta.N  -> 21..70
+ *   - rc.N    -> 71..98
+ *   - stable  -> 99
+ */
+export function computeAndroidVersionCode(versionStr) {
+  const cleaned = String(versionStr || "").trim().replace(/^[vV]/, "");
+  const m =
+    /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc|dev)(?:\.(\d+))?|\.?([ab]|rc|dev)(\d+))?$/i.exec(
+      cleaned,
+    );
+  if (!m) {
+    throw new Error(`无法解析 Android 版本号：${versionStr}`);
+  }
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  const rawKind = (m[4] || m[6] || "").toLowerCase();
+  const rawNum = Number(m[5] ?? m[7] ?? 1);
+
+  let stageOffset = 99;
+  if (rawKind === "dev") {
+    stageOffset = 0;
+  } else if (rawKind === "a" || rawKind === "alpha") {
+    stageOffset = Math.min(20, Math.max(1, rawNum));
+  } else if (rawKind === "b" || rawKind === "beta") {
+    stageOffset = 20 + Math.min(50, Math.max(1, rawNum));
+  } else if (rawKind === "rc") {
+    stageOffset = 70 + Math.min(28, Math.max(1, rawNum));
+  }
+
+  return major * 1_000_000 + minor * 10_000 + patch * 100 + stageOffset;
+}
+
+/**
+ * Idempotently synchronize `tauri.android.versionCode` and `tauri.android.versionName`
+ * inside `src-tauri/gen/android/app/tauri.properties`.
+ */
+export function patchTauriProperties(propsText, versionStr) {
+  const versionName = String(versionStr || "").trim().replace(/^[vV]/, "");
+  const versionCode = computeAndroidVersionCode(versionName);
+  const lines = String(propsText || "")
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0);
+  let hasCode = false;
+  let hasName = false;
+  const next = lines.map((line) => {
+    if (/^\s*tauri\.android\.versionCode\s*=/.test(line)) {
+      hasCode = true;
+      return `tauri.android.versionCode=${versionCode}`;
+    }
+    if (/^\s*tauri\.android\.versionName\s*=/.test(line)) {
+      hasName = true;
+      return `tauri.android.versionName=${versionName}`;
+    }
+    return line;
+  });
+  if (!hasCode) next.push(`tauri.android.versionCode=${versionCode}`);
+  if (!hasName) next.push(`tauri.android.versionName=${versionName}`);
+  return `${next.join("\n")}\n`;
+}
+
+/**
  * Idempotently ensure Tauri's generated app/build.gradle.kts does not flip
- * usesCleartextTraffic back to "false" in release builds, and when `portrait_tsnet.aar`
- * is present, wires `implementation(files("libs/portrait_tsnet.aar"))` into dependencies.
+ * usesCleartextTraffic back to "false" in release builds, pins monotonic `versionCode`
+ * (surviving `tauri android build` regenerating `tauri.properties`), and when
+ * `portrait_tsnet.aar` is present, wires `implementation(files("libs/portrait_tsnet.aar"))`.
  * @param {string} ktsText
- * @param {{ includeTsnetAar?: boolean }} [options]
+ * @param {{ includeTsnetAar?: boolean, versionCode?: number, versionName?: string }} [options]
  */
 export function patchAppBuildGradleKts(ktsText, options = {}) {
   let out = String(ktsText).replace(
     /manifestPlaceholders\s*\[\s*"usesCleartextTraffic"\s*\]\s*=\s*"false"/g,
     'manifestPlaceholders["usesCleartextTraffic"] = "true"',
   );
+  if (typeof options?.versionCode === "number" && Number.isInteger(options.versionCode) && options.versionCode > 0) {
+    if (/^\s*versionCode\s*=\s*.+$/m.test(out)) {
+      out = out.replace(/^(\s*)versionCode\s*=\s*.+$/m, `$1versionCode = ${options.versionCode}`);
+    }
+  }
+  if (typeof options?.versionName === "string" && options.versionName.trim()) {
+    const cleanName = options.versionName.trim().replace(/^[vV]/, "");
+    if (/^\s*versionName\s*=\s*.+$/m.test(out)) {
+      out = out.replace(/^(\s*)versionName\s*=\s*.+$/m, `$1versionName = "${cleanName}"`);
+    }
+  }
   if (options?.includeTsnetAar && !out.includes('files("libs/portrait_tsnet.aar")')) {
     const depIdx = out.indexOf("dependencies {");
     if (depIdx !== -1) {
@@ -287,7 +366,18 @@ function runCli() {
   fs.writeFileSync(manifestPath, nextManifest, "utf8");
   console.log(`[prepare_android_project] 已修补权限、USB 过滤与本地回环策略：${manifestPath}`);
 
-  // 2. Copy optional gomobile portrait_tsnet.aar & patch app/build.gradle.kts
+  // 2. Copy optional gomobile portrait_tsnet.aar & patch app/build.gradle.kts + app/tauri.properties
+  const mobilePkgPath = path.resolve(scriptDir, "../package.json");
+  let mobileVersionName = "";
+  let mobileVersionCode;
+  if (fs.existsSync(mobilePkgPath)) {
+    const mobilePkg = JSON.parse(fs.readFileSync(mobilePkgPath, "utf8"));
+    if (mobilePkg?.version) {
+      mobileVersionName = String(mobilePkg.version).trim();
+      mobileVersionCode = computeAndroidVersionCode(mobileVersionName);
+    }
+  }
+
   const tsnetAarSrc = path.join(bridgeSrcDir, "libs/portrait_tsnet.aar");
   const hasTsnetAar = fs.existsSync(tsnetAarSrc);
   if (hasTsnetAar) {
@@ -299,13 +389,29 @@ function runCli() {
   }
   if (fs.existsSync(gradlePath)) {
     const origGradle = fs.readFileSync(gradlePath, "utf8");
-    const nextGradle = patchAppBuildGradleKts(origGradle, { includeTsnetAar: hasTsnetAar });
+    const nextGradle = patchAppBuildGradleKts(origGradle, {
+      includeTsnetAar: hasTsnetAar,
+      versionCode: mobileVersionCode,
+      versionName: mobileVersionName || undefined,
+    });
     if (nextGradle !== origGradle) {
       fs.writeFileSync(gradlePath, nextGradle, "utf8");
       console.log(
-        `[prepare_android_project] 已更新 app/build.gradle.kts（cleartext=${true}, tsnetAar=${hasTsnetAar}）：${gradlePath}`,
+        `[prepare_android_project] 已更新 app/build.gradle.kts（cleartext=${true}, tsnetAar=${hasTsnetAar}, versionCode=${mobileVersionCode ?? "default"}）：${gradlePath}`,
       );
     }
+  }
+
+  const tauriPropsPath = path.join(androidRoot, "app/tauri.properties");
+  if (mobileVersionName) {
+    const origProps = fs.existsSync(tauriPropsPath)
+      ? fs.readFileSync(tauriPropsPath, "utf8")
+      : "";
+    const nextProps = patchTauriProperties(origProps, mobileVersionName);
+    fs.writeFileSync(tauriPropsPath, nextProps, "utf8");
+    console.log(
+      `[prepare_android_project] 已同步 Android 版本号：versionName=${mobileVersionName}, versionCode=${mobileVersionCode}`,
+    );
   }
 
   // 3. Install res/xml/usb_device_filter.xml & ensure res/xml/file_paths.xml

@@ -10,6 +10,7 @@ from portrait_craft.api.app import create_app
 from portrait_craft.core.updater import (
     UpdateChecker,
     is_newer_version,
+    is_prerelease_version,
     parse_semver,
 )
 from portrait_craft.runtime import create_container
@@ -149,3 +150,128 @@ def test_api_system_update_check_endpoint(tmp_path) -> None:
     assert data["latest_version"] == "0.1.5"
     assert data["update_available"] is True
     assert data["checked"] is True
+
+
+def test_pep440_and_numeric_prerelease_semver_comparison() -> None:
+    assert parse_semver("0.5.0b1") == (0, 5, 0, 0, "beta.1")
+    assert parse_semver("0.5.0rc2") == (0, 5, 0, 0, "rc.2")
+    assert parse_semver("0.5.0a3") == (0, 5, 0, 0, "alpha.3")
+    assert is_prerelease_version("0.5.0b1") is True
+    assert is_prerelease_version("0.5.0-beta.1") is True
+    assert is_prerelease_version("0.5.0") is False
+
+    # PEP 440 beta1 equals SemVer beta.1 (never self-prompts)
+    assert is_newer_version("v0.5.0-beta.1", "0.5.0b1") is False
+    assert is_newer_version("v0.5.0-beta.2", "0.5.0b1") is True
+    # Numeric prerelease comparison: beta.10 > beta.2, rc.1 > beta.10, stable > rc.1
+    assert is_newer_version("v0.5.0-beta.10", "0.5.0-beta.2") is True
+    assert is_newer_version("v0.5.0-rc.1", "0.5.0-beta.10") is True
+    assert is_newer_version("v0.5.0", "0.5.0-rc.1") is True
+    # Beta never downgrades to older stable
+    assert is_newer_version("v0.4.0", "0.5.0b1") is False
+
+
+@pytest.mark.asyncio
+async def test_update_checker_auto_routes_stable_and_beta_channels() -> None:
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path.endswith("/releases/latest"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v0.4.0",
+                    "name": "v0.4.0",
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.0",
+                    "prerelease": False,
+                    "assets": [],
+                },
+            )
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "tag_name": "v0.5.0-beta.99",
+                    "draft": True,
+                    "prerelease": True,
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.5.0-beta.99",
+                    "assets": [],
+                },
+                {
+                    "tag_name": "v0.5.0-beta.10",
+                    "name": "v0.5.0-beta.10",
+                    "draft": False,
+                    "prerelease": True,
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.5.0-beta.10",
+                    "assets": [
+                        {
+                            "name": "Portrait.Craft_0.5.0-beta.10_x64-setup.exe",
+                            "size": 1_500_000_000,
+                            "browser_download_url": "https://github.com/chenhaolove89/portrait-craft/releases/download/v0.5.0-beta.10/Portrait.Craft_0.5.0-beta.10_x64-setup.exe",
+                        }
+                    ],
+                },
+                {
+                    "tag_name": "v0.5.0-beta.2",
+                    "draft": False,
+                    "prerelease": True,
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.5.0-beta.2",
+                    "assets": [],
+                },
+                {
+                    "tag_name": "v0.4.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.4.0",
+                    "assets": [],
+                },
+            ],
+        )
+
+    # 1) Stable build only queries /releases/latest and ignores beta prereleases
+    stable_checker = UpdateChecker(current_version="0.4.0", transport=httpx.MockTransport(handler))
+    stable_res = await stable_checker.check(platform_sys="win32")
+    assert stable_res.checked is True
+    assert stable_res.update_available is False
+    assert stable_res.latest_version == "0.4.0"
+    assert requested_paths[-1].endswith("/releases/latest")
+
+    # 2) Beta build (PEP 440 0.5.0b2) automatically queries /releases list and finds beta.10 (skipping draft beta.99)
+    beta_checker = UpdateChecker(current_version="0.5.0b2", transport=httpx.MockTransport(handler))
+    beta_res = await beta_checker.check(platform_sys="win32")
+    assert beta_res.checked is True
+    assert beta_res.update_available is True
+    assert beta_res.latest_version == "0.5.0-beta.10"
+    assert beta_res.recommended_asset_name == "Portrait.Craft_0.5.0-beta.10_x64-setup.exe"
+    assert requested_paths[-1].endswith("/releases")
+
+    # 3) Beta build promotes automatically to stable v0.5.0 once released
+    def stable_graduated_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "tag_name": "v0.5.0",
+                    "draft": False,
+                    "prerelease": False,
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.5.0",
+                    "assets": [],
+                },
+                {
+                    "tag_name": "v0.5.0-beta.10",
+                    "draft": False,
+                    "prerelease": True,
+                    "html_url": "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.5.0-beta.10",
+                    "assets": [],
+                },
+            ],
+        )
+
+    grad_checker = UpdateChecker(
+        current_version="0.5.0b10",
+        transport=httpx.MockTransport(stable_graduated_handler),
+    )
+    grad_res = await grad_checker.check(platform_sys="win32")
+    assert grad_res.update_available is True
+    assert grad_res.latest_version == "0.5.0"
