@@ -4,15 +4,20 @@ import { describe, expect, it, vi } from "vitest";
 import App from "../App";
 import {
   buildPatchedMainActivityKt,
+  computeAndroidVersionCode,
   listNativeBridgeKotlinFiles,
   patchAndroidManifestXml,
   patchAppBuildGradleKts,
   patchFilePathsXml,
+  patchTauriProperties,
   rewriteKotlinPackage,
 } from "../../scripts/prepare_android_project.mjs";
 import {
+  GITHUB_LATEST_RELEASE_API,
+  GITHUB_RELEASES_LIST_API,
   checkMobileAppUpdate,
   isNewerMobileVersion,
+  isPrereleaseMobileVersion,
   selectRecommendedApkAsset,
 } from "./mobileUpdater";
 import {
@@ -1018,6 +1023,86 @@ describe("Android project manifest & gradle patcher", () => {
       "http://127.0.0.1:45123/sony/capture/abc123",
     );
     expect(getSonyUsbStatus().state).toBe("idle");
+  });
+
+  it("isolates stable vs beta mobile update channels and computes monotonic Android versionCodes", async () => {
+    // 1) Monotonic Android versionCode across v0.4.0 -> beta -> rc -> stable
+    const seq = [
+      computeAndroidVersionCode("0.4.1-beta.1"),
+      computeAndroidVersionCode("0.5.0-alpha.1"),
+      computeAndroidVersionCode("0.5.0-beta.1"),
+      computeAndroidVersionCode("0.5.0-beta.2"),
+      computeAndroidVersionCode("0.5.0-beta.10"),
+      computeAndroidVersionCode("0.5.0-rc.1"),
+      computeAndroidVersionCode("0.5.0"),
+      computeAndroidVersionCode("1.0.0-beta.1"),
+      computeAndroidVersionCode("1.0.0"),
+    ];
+    expect(seq[0]).toBeGreaterThan(4000); // Strictly newer than legacy v0.4.0 versionCode
+    for (let i = 1; i < seq.length; i++) {
+      expect(seq[i]).toBeGreaterThan(seq[i - 1]);
+    }
+
+    const props = patchTauriProperties("tauri.android.versionCode=4000\ntauri.android.versionName=0.4.0\n", "0.5.0-beta.2");
+    expect(props).toContain(`tauri.android.versionCode=${computeAndroidVersionCode("0.5.0-beta.2")}`);
+    expect(props).toContain("tauri.android.versionName=0.5.0-beta.2");
+
+    const sampleGradle = `android {\n  defaultConfig {\n    versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()\n    versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")\n  }\n}\n`;
+    const pinnedGradle = patchAppBuildGradleKts(sampleGradle, {
+      versionCode: computeAndroidVersionCode("0.5.0-beta.2"),
+      versionName: "0.5.0-beta.2",
+    });
+    expect(pinnedGradle).toContain(`versionCode = ${computeAndroidVersionCode("0.5.0-beta.2")}`);
+    expect(pinnedGradle).toContain('versionName = "0.5.0-beta.2"');
+
+    // 2) SemVer prerelease numeric comparison
+    expect(isPrereleaseMobileVersion("0.5.0-beta.2")).toBe(true);
+    expect(isPrereleaseMobileVersion("0.5.0")).toBe(false);
+    expect(isNewerMobileVersion("v0.5.0-beta.10", "0.5.0-beta.2")).toBe(true);
+    expect(isNewerMobileVersion("v0.5.0-rc.1", "0.5.0-beta.10")).toBe(true);
+    expect(isNewerMobileVersion("v0.5.0", "0.5.0-rc.1")).toBe(true);
+
+    // 3) Stable build only hits /releases/latest; beta build hits /releases list and follows beta -> stable
+    const seenUrls: string[] = [];
+    const channelFetch = vi.fn(async (url: string) => {
+      seenUrls.push(String(url));
+      if (String(url) === GITHUB_LATEST_RELEASE_API) {
+        return {
+          ok: true,
+          json: async () => ({ tag_name: "v0.4.0", prerelease: false, assets: [] }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => [
+          { tag_name: "v0.5.0-beta.99", draft: true, prerelease: true, assets: [] },
+          {
+            tag_name: "v0.5.0-beta.10",
+            draft: false,
+            prerelease: true,
+            html_url: "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.5.0-beta.10",
+            assets: [
+              {
+                name: "Portrait-Craft-Mobile_0.5.0-beta.10_arm64-v8a.apk",
+                browser_download_url: "https://github.com/chenhaolove89/portrait-craft/releases/download/v0.5.0-beta.10/Portrait-Craft-Mobile_0.5.0-beta.10_arm64-v8a.apk",
+                size: 54_000_000,
+              },
+            ],
+          },
+          { tag_name: "v0.4.0", draft: false, prerelease: false, assets: [] },
+        ],
+      };
+    }) as unknown as typeof fetch;
+
+    const stableRes = await checkMobileAppUpdate("0.4.0", channelFetch);
+    expect(seenUrls[0]).toBe(GITHUB_LATEST_RELEASE_API);
+    expect(stableRes.updateAvailable).toBe(false);
+
+    const betaRes = await checkMobileAppUpdate("0.5.0-beta.2", channelFetch);
+    expect(seenUrls[1]).toBe(GITHUB_RELEASES_LIST_API);
+    expect(betaRes.updateAvailable).toBe(true);
+    expect(betaRes.latestVersion).toBe("0.5.0-beta.10");
+    expect(betaRes.apkName).toBe("Portrait-Craft-Mobile_0.5.0-beta.10_arm64-v8a.apk");
   });
 
   it("drains OTG burst captures strictly in order, skips filtered formats before HTTP fetch, and only acks after ingest", async () => {
