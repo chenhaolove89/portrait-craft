@@ -907,3 +907,32 @@ def test_tier2_fivek_3dlut_autopilot_and_nafnet_face_sculpt_and_dewrinkle() -> N
     after_contrast = abs(float(dewrinkled[102, 96].mean()) - float(dewrinkled[90, 96].mean()))
     assert after_contrast < before_contrast - 5.0
     np.testing.assert_allclose(dewrinkled[48, 96], shirt_u8[48, 96], atol=1.0)
+
+
+def test_builtin_telemetry_defaults_fallback(tmp_path: Path, monkeypatch: Any) -> None:
+    from portrait_craft.core.telemetry import resolve_builtin_telemetry_defaults
+
+    # 1. Invalid plaintext public HTTP env URL is safely rejected to empty string
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_URL", "http://public-collector.example.com")
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "test-ingest-key-12345678")
+    url, key = resolve_builtin_telemetry_defaults()
+    assert url == ""
+    assert key == "test-ingest-key-12345678"
+
+    # 2. Valid HTTPS built-in env defaults transparently backfill empty persisted config
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_URL", "https://telemetry.portrait-craft.example/")
+    monkeypatch.setenv("PORTRAIT_CRAFT_TELEMETRY_KEY", "oracle-builtin-ingest-key-9999")
+    tel_dir = tmp_path / "builtin_defaults_tel"
+    tel_dir.mkdir(parents=True)
+    (tel_dir / "telemetry_config.json").write_text(
+        json.dumps({"mode": "anonymous_recipe", "endpoint_url": "", "api_key": ""}),
+        encoding="utf-8",
+    )
+
+    service = TelemetryService(tel_dir)
+    status = service.get_status()
+    assert status.mode == "anonymous_recipe"
+    assert status.endpoint_url == "https://telemetry.portrait-craft.example"
+    assert status.has_api_key is True
+    assert status.api_key_preview == "orac••••9999"
+

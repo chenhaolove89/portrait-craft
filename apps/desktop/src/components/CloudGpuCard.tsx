@@ -151,8 +151,8 @@ export function CloudGpuCard({
         <span id="ai-cloud-gpu-title" className="ai-section-title">
           {status?.enabled ? <Cloud size={13} aria-hidden="true" /> : <CloudOff size={13} aria-hidden="true" />}{" "}
           {sharedWithPersonal
-            ? "高级云节点选项（Google Cloud Run / GCE SSH 隧道 · 与上方共享配置）"
-            : "可选：自带云算力（Google Cloud GPU / 私有节点）"}
+            ? "私有云节点（Cloud Run / SSH 隧道）"
+            : "自带云算力（Google Cloud GPU / 私有节点）"}
         </span>
         <button
           type="button"
@@ -160,23 +160,23 @@ export function CloudGpuCard({
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
         >
-          {expanded ? "收起配置" : status?.enabled ? "已连接 · 编辑" : "默认关闭（纯本地） · 配置"}
+          {expanded ? "收起" : status?.enabled ? "已连接 · 编辑" : "纯本地 · 配置"}
         </button>
       </div>
 
       {!expanded && (
         <p className="ai-personal-message">
           {status?.enabled
-            ? `当前已接入云节点 (${status.base_url})${sharedWithPersonal ? "，与上方个人 Colab 卡片实时同步" : ""}；异常时无缝回退本机 GPU，随时可关闭切回纯本地。`
+            ? `当前已接入云节点 (${status.base_url})${sharedWithPersonal ? "，与上方 Colab 节点同步" : ""}；异常时自动回退本机显卡。`
             : sharedWithPersonal
-              ? "与上方 Google AI Ultra Colab 节点共用同一份云端配置（cloud_compute_config.json）；如改用 Cloud Run L4 或 SSH 隧道可展开切换。"
-              : "本机 GPU（如 RTX 2080 8GB）在严格串行模式下即可独立完成全部 AI 精修，无需任何云端服务器。如需接入自己的 Google Cloud L4 / GCE GPU，可展开配置。"}
+              ? "与上方 Colab 节点共用云端配置，如需切换为 Cloud Run L4 或 SSH 隧道可展开配置。"
+              : "本机显卡在严格串行模式下即可独立完成全部 AI 精修；如需接入自有 Google Cloud L4 / GCE GPU 可展开配置。"}
         </p>
       )}
 
       {expanded && (
         <div className="ai-model-row ai-personal-model">
-          <div className="ai-tier-pills" role="group" aria-label="云 GPU 节点类型">
+          <div className="ai-tier-pills ai-pills-3" role="group" aria-label="云 GPU 节点类型">
             {PROVIDER_OPTIONS.map((opt) => (
               <button
                 key={opt.value}

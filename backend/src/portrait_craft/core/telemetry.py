@@ -45,6 +45,36 @@ MAX_QUEUE_BUNDLES = 100
 MAX_ROI_PATCHES_PER_EXPORT = 4
 ROI_PATCH_SIZE = 512
 
+# Official collector defaults baked into release builds (can be overridden via env or telemetry_defaults.json).
+DEFAULT_TELEMETRY_ENDPOINT_URL = ""
+DEFAULT_TELEMETRY_API_KEY = ""
+
+
+def resolve_builtin_telemetry_defaults() -> tuple[str, str]:
+    """Resolve built-in official collector endpoint and ingest key from env, bundled JSON, or module defaults."""
+    url = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_URL", "").strip()
+    key = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_KEY", "").strip()
+    if not url or not key:
+        defaults_file = Path(__file__).resolve().parent / "telemetry_defaults.json"
+        if defaults_file.is_file():
+            with contextlib.suppress(Exception):
+                data = json.loads(defaults_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    if not url:
+                        url = str(data.get("endpoint_url") or "").strip()
+                    if not key:
+                        key = str(data.get("api_key") or "").strip()
+    if not url:
+        url = DEFAULT_TELEMETRY_ENDPOINT_URL.strip()
+    if not key:
+        key = DEFAULT_TELEMETRY_API_KEY.strip()
+    if url:
+        try:
+            url = validate_telemetry_endpoint_url(url)
+        except ValueError:
+            url = ""
+    return url, key
+
 
 def _is_trusted_private_or_tailscale_host(host: str) -> bool:
     """Permit HTTP only on loopback, RFC1918 private LAN, or WireGuard-encrypted Tailscale CGNAT (`100.64.0.0/10`, `*.ts.net`), blocking cloud IMDS `169.254.0.0/16` and public plaintext HTTP."""
@@ -283,15 +313,21 @@ class TelemetryService:
         self._stats = self._load_stats()
 
     def _load_config(self) -> TelemetryConfig:
+        default_url, default_key = resolve_builtin_telemetry_defaults()
         if self.config_path.is_file():
             with contextlib.suppress(Exception):
                 raw = json.loads(self.config_path.read_text(encoding="utf-8"))
                 cfg = TelemetryConfig.model_validate(raw)
-                # Enforce hard privacy invariants regardless of disk edits
-                return cfg.model_copy(update={"strip_sensitive_exif": True, "exclude_children": True})
-        env_url = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_URL", "").strip()
-        env_key = os.environ.get("PORTRAIT_CRAFT_TELEMETRY_KEY", "").strip()
-        return TelemetryConfig(endpoint_url=env_url, api_key=env_key)
+                updates: dict[str, Any] = {
+                    "strip_sensitive_exif": True,
+                    "exclude_children": True,
+                }
+                if not cfg.endpoint_url and default_url:
+                    updates["endpoint_url"] = default_url
+                if not cfg.api_key and default_key:
+                    updates["api_key"] = default_key
+                return cfg.model_copy(update=updates)
+        return TelemetryConfig(endpoint_url=default_url, api_key=default_key)
 
     def _save_config_locked(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

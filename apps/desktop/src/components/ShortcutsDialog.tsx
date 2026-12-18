@@ -30,7 +30,7 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <Keyboard size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="shortcuts-title">修图师快捷键速查</h1>
+            <h1 id="shortcuts-title">快捷键</h1>
           </div>
           <button
             type="button"

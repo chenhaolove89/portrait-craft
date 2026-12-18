@@ -111,7 +111,17 @@ interface WorkbenchHeaderProps {
   onOpenModelCenter?: () => void;
   mobileP2pActive?: boolean;
   onOpenMobileP2p?: () => void;
-  onOpenAppSettings?: (tab?: "general" | "ai_engine" | "telemetry" | "security") => void;
+  onOpenAppSettings?: (
+    tab?:
+      | "general"
+      | "performance"
+      | "experience"
+      | "engine"
+      | "updates"
+      | "ai_engine"
+      | "telemetry"
+      | "security",
+  ) => void;
   activeProjectName?: string;
   onBackToProjectHub?: () => void;
   onOpenProjectSettings?: () => void;
@@ -567,7 +577,7 @@ export function WorkbenchHeader({
               aria-haspopup="menu"
               aria-expanded={settingsMenuOpen}
               aria-label="工作台设置与系统工具"
-              title="设置（材质、手机互联、AI 模型中心、快捷键与引擎状态）"
+              title="设置"
               onClick={() => setSettingsMenuOpen((open) => !open)}
             >
               <Settings size={15} aria-hidden="true" />
@@ -613,59 +623,48 @@ export function WorkbenchHeader({
 
               <div className="settings-menu-divider" />
 
-              {onOpenAppSettings && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="settings-menu-row"
-                    onClick={() => {
-                      setSettingsMenuOpen(false);
-                      onOpenAppSettings("general");
-                    }}
-                  >
-                    <Settings size={14} aria-hidden="true" />
-                    <span className="settings-menu-row-text">系统设置中心</span>
-                    <span className="settings-menu-row-meta">全局偏好</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="settings-menu-row"
-                    onClick={() => {
-                      setSettingsMenuOpen(false);
-                      onOpenAppSettings("telemetry");
-                    }}
-                  >
-                    <Cloud size={14} aria-hidden="true" />
-                    <span className="settings-menu-row-text">数据遥测与训练飞轮</span>
-                    <span className="settings-menu-row-meta">Oracle</span>
-                  </button>
-                  <div className="settings-menu-divider" />
-                </>
-              )}
-
-              {onOpenMobileP2p && (
+              {onOpenAppSettings ? (
                 <button
                   type="button"
                   role="menuitem"
                   className="settings-menu-row"
                   onClick={() => {
                     setSettingsMenuOpen(false);
-                    onOpenMobileP2p();
+                    if (showHeaderUpdateBadge && updateResult?.latest_version) {
+                      onOpenAppSettings("updates");
+                    } else if (offline) {
+                      onOpenAppSettings("engine");
+                    } else {
+                      onOpenAppSettings("general");
+                    }
                   }}
                 >
-                  <Smartphone size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">手机互联</span>
+                  <Settings size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">偏好设置</span>
                   <span className="settings-menu-row-meta">
-                    {mobileP2pActive ? (
-                      <>
-                        <span className="mobile-p2p-live-dot" aria-hidden="true" />
-                        <span>在线</span>
-                      </>
-                    ) : (
-                      <span>配对</span>
-                    )}
+                    {showHeaderUpdateBadge && updateResult?.latest_version ? (
+                      <span className="settings-update-tag">
+                        <ArrowUpCircle size={11} aria-hidden="true" /> v{updateResult.latest_version}
+                      </span>
+                    ) : offline ? (
+                      <span className="settings-offline-tag">引擎离线</span>
+                    ) : null}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="settings-menu-row"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    setHealthDialogOpen(true);
+                  }}
+                >
+                  <Activity size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">引擎诊断</span>
+                  <span className="settings-menu-row-meta">
+                    {offline ? <span className="settings-offline-tag">离线</span> : "正常"}
                   </span>
                 </button>
               )}
@@ -686,17 +685,42 @@ export function WorkbenchHeader({
                 ) : (
                   <Cpu size={14} aria-hidden="true" />
                 )}
-                <span className="settings-menu-row-text">AI 模型中心</span>
+                <span className="settings-menu-row-text">模型管理</span>
                 <span className="settings-menu-row-meta tnum">
                   {isAiDownloading
-                    ? `AI 下载中 ${aiDownloadPct}%`
+                    ? `下载中 ${aiDownloadPct}%`
                     : hasAiFailed
                       ? "下载异常"
                       : acceleration
                         ? `AI ${tierCode}${aiAppliedCount > 0 ? ` · ${aiAppliedCount}/${aiTotalTarget}` : ""}`
-                        : "管理模型"}
+                        : "管理"}
                 </span>
               </button>
+
+              {onOpenMobileP2p && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="settings-menu-row"
+                  onClick={() => {
+                    setSettingsMenuOpen(false);
+                    onOpenMobileP2p();
+                  }}
+                >
+                  <Smartphone size={14} aria-hidden="true" />
+                  <span className="settings-menu-row-text">手机互联</span>
+                  <span className="settings-menu-row-meta">
+                    {mobileP2pActive ? (
+                      <>
+                        <span className="mobile-p2p-live-dot" aria-hidden="true" />
+                        <span>已连接</span>
+                      </>
+                    ) : (
+                      <span>配对</span>
+                    )}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -708,48 +732,27 @@ export function WorkbenchHeader({
                 }}
               >
                 <Keyboard size={14} aria-hidden="true" />
-                <span className="settings-menu-row-text">快捷键速查</span>
+                <span className="settings-menu-row-text">快捷键</span>
                 <span className="settings-menu-row-meta">?</span>
               </button>
 
-              <button
-                type="button"
-                role="menuitem"
-                className="settings-menu-row"
-                onClick={() => {
-                  setSettingsMenuOpen(false);
-                  setHealthDialogOpen(true);
-                }}
-              >
-                <Activity size={14} aria-hidden="true" />
-                <span className="settings-menu-row-text">引擎状态与更新</span>
-                <span className="settings-menu-row-meta">
-                  {showHeaderUpdateBadge && updateResult?.latest_version ? (
-                    <span className="settings-update-tag">
-                      <ArrowUpCircle size={11} aria-hidden="true" /> v{updateResult.latest_version}
-                    </span>
-                  ) : offline ? (
-                    <span className="settings-offline-tag">离线</span>
-                  ) : (
-                    "正常"
-                  )}
-                </span>
-              </button>
-
               {activeProjectName && onOpenProjectSettings && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="settings-menu-row"
-                  onClick={() => {
-                    setSettingsMenuOpen(false);
-                    onOpenProjectSettings();
-                  }}
-                >
-                  <Settings2 size={14} aria-hidden="true" />
-                  <span className="settings-menu-row-text">当前项目设置</span>
-                  <span className="settings-menu-row-meta">{activeProjectName}</span>
-                </button>
+                <>
+                  <div className="settings-menu-divider" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="settings-menu-row"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      onOpenProjectSettings();
+                    }}
+                  >
+                    <Settings2 size={14} aria-hidden="true" />
+                    <span className="settings-menu-row-text">项目设置</span>
+                    <span className="settings-menu-row-meta">{activeProjectName}</span>
+                  </button>
+                </>
               )}
 
               {currentFileLabel && (
@@ -794,7 +797,7 @@ export function WorkbenchHeader({
             <header className="health-dialog-header">
               <div className="health-dialog-title">
                 <Activity size={17} className="accent-icon" aria-hidden="true" />
-                <h1 id="health-dialog-title">本地引擎与模型状态</h1>
+                <h1 id="health-dialog-title">引擎诊断</h1>
               </div>
               <button
                 type="button"

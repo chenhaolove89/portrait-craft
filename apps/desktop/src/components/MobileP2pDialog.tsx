@@ -388,16 +388,16 @@ export function MobileP2pDialog({
         <header className="shortcuts-header">
           <div className="shortcuts-title-wrap">
             <Smartphone size={18} className="accent-icon" aria-hidden="true" />
-            <h1 id="mobile-p2p-title">手机异地互联 (内嵌 Tailscale · 多通道)</h1>
+            <h1 id="mobile-p2p-title">手机互联</h1>
             <span className={`mobile-p2p-pill ${anyOnline ? "is-online" : "is-idle"}`}>
               {tsOnline
-                ? "Tailscale 在线"
+                ? "已连接"
                 : tsnetStatus?.needsLogin
-                  ? "等待扫码授权登录"
+                  ? "等待授权"
                   : irohOnline
-                    ? "在线监听中 (备用 iroh)"
+                    ? "备用在线"
                     : sysTsOnline
-                      ? "系统 Tailscale 可用"
+                      ? "系统在线"
                       : "未开启"}
             </span>
           </div>
@@ -514,7 +514,7 @@ export function MobileP2pDialog({
                         }
                       >
                         {copiedKey === "pcm3" ? <Check size={13} /> : <Copy size={13} />}
-                        <span>{copiedKey === "pcm3" ? "已复制 PCM3" : "复制 PCM3 配对码"}</span>
+                        <span>{copiedKey === "pcm3" ? "已复制" : "复制配对码"}</span>
                       </button>
                       <button
                         type="button"
@@ -528,7 +528,7 @@ export function MobileP2pDialog({
                         onClick={() => void handleRotateSharedToken()}
                       >
                         <KeyRound size={13} />
-                        <span>轮换全局密钥</span>
+                        <span>轮换密钥</span>
                       </button>
                       {tsOnline && (
                         <>

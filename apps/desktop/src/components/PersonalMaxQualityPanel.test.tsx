@@ -206,7 +206,7 @@ describe("PersonalMaxQualityPanel", () => {
     expect(html).toContain("T6 · NVIDIA RTX PRO 6000 Blackwell · 96GB · 热驻留");
     expect(html).toContain("剩余显存 88.0 GB");
     expect(html).toContain("释放云端显存");
-    expect(html).toContain("一键本机 RTX 2080 体检");
+    expect(html).toContain("开始环境体检");
     expect(html).toContain("深度校验 SHA-256");
     expect(html).toContain("云端预览");
     expect(html).not.toMatch(/sd-cli|GGUF|SeedVR2|生成式|LBM Relighting/);

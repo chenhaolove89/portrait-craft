@@ -478,7 +478,7 @@ export function ProjectHubView({
               style={{ marginBottom: "8px", width: "100%" }}
             >
               <Settings2 size={15} aria-hidden="true" />
-              <span>系统设置与遥测</span>
+              <span>设置</span>
             </button>
           )}
           <label className="hub-pref-toggle">
@@ -920,7 +920,7 @@ export function ProjectHubView({
                                   }}
                                 >
                                   <Settings2 size={13} aria-hidden="true" />
-                                  <span>项目设置与重定位</span>
+                                  <span>项目设置</span>
                                 </button>
 
                                 <div className="hub-popover-divider" />
