@@ -71,7 +71,12 @@ export function DarkroomAiEnhancePanels({
     patch: Partial<RelightSettings>,
     label: string,
     confirmCropDraft = false,
-  ) =>
+  ) => {
+    const nextRelight: RelightSettings = { ...relight, ...patch };
+    if (nextRelight.preset !== "custom") {
+      if (nextRelight.key_light == null) delete nextRelight.key_light;
+      if (nextRelight.rim_light == null) delete nextRelight.rim_light;
+    }
     onChange(
       {
         ...recipe,
@@ -80,11 +85,12 @@ export function DarkroomAiEnhancePanels({
           ...(confirmCropDraft && cropMode && draftFraming
             ? { framing: normalizeFraming(draftFraming) }
             : {}),
-          relight: { ...relight, ...patch },
+          relight: nextRelight,
         },
       },
       label,
     );
+  };
 
   const updateLight = (
     slot: "key" | "rim",

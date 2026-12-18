@@ -4934,6 +4934,7 @@
   width: 100%;
   aspect-ratio: 1 / 1;
   display: block;
+  overflow: visible;
   touch-action: none;
   user-select: none;
   cursor: crosshair;
@@ -7507,6 +7508,7 @@
 }
 
 .cg-wheel-card {
+  min-width: 0;
   display: grid;
   justify-items: center;
   gap: 6px;
@@ -7680,6 +7682,29 @@
 .cg-wheel-card:not(.is-expanded) .cg-wheel-luma .pc-optical-range output {
   min-width: 24px;
   font-size: 10px;
+}
+
+.cg-wheel-card:not(.is-expanded) .cg-wheel-luma .pc-optical-range input.pc-slider-num-input {
+  width: 38px;
+  min-height: 20px;
+  height: 20px;
+  padding: 0 4px;
+  font-size: 10px;
+}
+
+@media (max-width: 1380px) {
+  .cg-wheels-trio {
+    gap: 4px;
+  }
+
+  .cg-wheel-card:not(.is-expanded) {
+    padding: 6px 3px 7px;
+  }
+}
+
+.studio-workbench .local-gradient-overlay.is-suspended .gradient-handle-pin,
+.relight-gizmo-overlay.is-suspended .relight-light-handle {
+  pointer-events: none;
 }
 
 .cg-wheel-fine-sliders,

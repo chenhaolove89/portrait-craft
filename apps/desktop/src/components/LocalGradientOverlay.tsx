@@ -25,8 +25,8 @@ interface LocalGradientOverlayProps {
 }
 
 type DragTarget =
-  | { kind: "linear_start"; pointerId: number; origLayer: LocalAdjustment; draft: LinearGradientMask }
-  | { kind: "linear_end"; pointerId: number; origLayer: LocalAdjustment; draft: LinearGradientMask }
+  | { kind: "linear_start"; pointerId: number; origLayer: LocalAdjustment; draft: LinearGradientMask; moved: boolean }
+  | { kind: "linear_end"; pointerId: number; origLayer: LocalAdjustment; draft: LinearGradientMask; moved: boolean }
   | {
       kind: "linear_move";
       pointerId: number;
@@ -34,11 +34,12 @@ type DragTarget =
       startClient: [number, number];
       orig: LinearGradientMask;
       draft: LinearGradientMask;
+      moved: boolean;
     }
-  | { kind: "radial_center"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask }
-  | { kind: "radial_rx"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask }
-  | { kind: "radial_ry"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask }
-  | { kind: "radial_rotate"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask };
+  | { kind: "radial_center"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask; moved: boolean }
+  | { kind: "radial_rx"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask; moved: boolean }
+  | { kind: "radial_ry"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask; moved: boolean }
+  | { kind: "radial_rotate"; pointerId: number; origLayer: LocalAdjustment; draft: RadialGradientMask; moved: boolean };
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 const round4 = (v: number) => Math.round(v * 10000) / 10000;
@@ -135,7 +136,13 @@ export function LocalGradientOverlay({
       } catch {
         // Ignore already-released capture.
       }
-      onUpdateLayerRef.current(activeDrag.origLayer, false, "取消渐变蒙版拖拽");
+      if (activeDrag.moved) {
+        onUpdateLayerRef.current(
+          activeDrag.origLayer,
+          false,
+          "start" in activeDrag.draft ? "调整线性渐变蒙版" : "调整径向渐变蒙版",
+        );
+      }
     };
     window.addEventListener("blur", onWindowBlur);
     return () => {
@@ -187,7 +194,7 @@ export function LocalGradientOverlay({
     if (suspended || event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
-    const withOrig: DragTarget = { ...target, pointerId: event.pointerId, origLayer: layer };
+    const withOrig: DragTarget = { ...target, pointerId: event.pointerId, origLayer: layer, moved: false };
     dragRef.current = withOrig;
     setDrag(withOrig);
     try {
@@ -204,7 +211,7 @@ export function LocalGradientOverlay({
     if (activeDrag.kind === "linear_start") {
       const src = toSourcePoint(pt, preview.source_size, framing);
       const next: LinearGradientMask = { start: src, end: activeDrag.draft.end };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyLinearDraft(next, false);
@@ -213,7 +220,7 @@ export function LocalGradientOverlay({
     if (activeDrag.kind === "linear_end") {
       const src = toSourcePoint(pt, preview.source_size, framing);
       const next: LinearGradientMask = { start: activeDrag.draft.start, end: src };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyLinearDraft(next, false);
@@ -230,7 +237,7 @@ export function LocalGradientOverlay({
         start: toSourcePoint(nextStart, preview.source_size, framing),
         end: toSourcePoint(nextEnd, preview.source_size, framing),
       };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyLinearDraft(next, false);
@@ -239,7 +246,7 @@ export function LocalGradientOverlay({
     if (activeDrag.kind === "radial_center") {
       const src = toSourcePoint(pt, preview.source_size, framing);
       const next: RadialGradientMask = { ...activeDrag.draft, center: src };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyRadialDraft(next, false);
@@ -258,7 +265,7 @@ export function LocalGradientOverlay({
         ...activeDrag.draft,
         radii: [Math.max(0.03, Math.min(1.5, round4(dist))), activeDrag.draft.radii[1]],
       };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyRadialDraft(next, false);
@@ -270,7 +277,7 @@ export function LocalGradientOverlay({
         ...activeDrag.draft,
         radii: [activeDrag.draft.radii[0], Math.max(0.03, Math.min(1.5, round4(dist)))],
       };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyRadialDraft(next, false);
@@ -282,7 +289,7 @@ export function LocalGradientOverlay({
         ...activeDrag.draft,
         angle: Math.round(Math.max(-180, Math.min(180, deg)) * 10) / 10,
       };
-      const updated: DragTarget = { ...activeDrag, draft: next };
+      const updated: DragTarget = { ...activeDrag, draft: next, moved: true };
       dragRef.current = updated;
       setDrag(updated);
       applyRadialDraft(next, false);
@@ -301,8 +308,9 @@ export function LocalGradientOverlay({
     } catch {
       // Ignore already-released capture.
     }
-    if ("start" in activeDrag.draft) applyLinearDraft(activeDrag.draft, true);
-    else applyRadialDraft(activeDrag.draft, true);
+    if (!activeDrag.moved) return;
+    if ("start" in activeDrag.draft) applyLinearDraft(activeDrag.draft, false);
+    else applyRadialDraft(activeDrag.draft, false);
   }
 
   function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
@@ -317,7 +325,13 @@ export function LocalGradientOverlay({
     } catch {
       // Ignore already-released capture.
     }
-    onUpdateLayer(activeDrag.origLayer, false, "取消渐变蒙版拖拽");
+    if (activeDrag.moved) {
+      onUpdateLayer(
+        activeDrag.origLayer,
+        false,
+        "start" in activeDrag.draft ? "调整线性渐变蒙版" : "调整径向渐变蒙版",
+      );
+    }
   }
 
   const maskHotColor = "rgba(214, 184, 141, 0.36)";

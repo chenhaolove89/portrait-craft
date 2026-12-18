@@ -86,11 +86,38 @@ export function projectWorkspaceToAppInitialState(
   const photoEntries = Object.values(ws.photos ?? {});
   const photoPaths: string[] = [];
 
+  const ensureChildSafeIfStacked = (
+    recipe: WorkbenchRecipe,
+    stack?: { portrait?: { childSafe?: boolean } | null } | null,
+  ): WorkbenchRecipe => {
+    if (stack?.portrait?.childSafe && recipe.preset !== "child_safe") {
+      return {
+        ...recipe,
+        preset: "child_safe",
+        strength_overrides: {
+          ...recipe.strength_overrides,
+          allow_liquify: false,
+          allow_face_reshape: false,
+          allow_body_reshape: false,
+          smooth_face_contour: 0,
+          skin_smoothing: Math.min(recipe.strength_overrides.skin_smoothing, 0.35),
+          fine_wrinkle_removal: Math.min(recipe.strength_overrides.fine_wrinkle_removal, 0.45),
+          smile_line_sculpt: Math.min(recipe.strength_overrides.smile_line_sculpt, 0.45),
+          skin_whitening: Math.min(recipe.strength_overrides.skin_whitening, 0.25),
+        },
+      };
+    }
+    return recipe;
+  };
+
   for (const photo of photoEntries) {
     if (!photo?.source_path) continue;
     photoPaths.push(photo.source_path);
 
-    const coercedRecipe = coercePhotoRecipe(photo.recipe, fallback);
+    const coercedRecipe = ensureChildSafeIfStacked(
+      coercePhotoRecipe(photo.recipe, fallback),
+      photo.preset_stack,
+    );
     const rawHistory = photo.history && typeof photo.history === "object"
       ? (photo.history as { entries?: unknown; index?: unknown; initial_edited?: unknown; updated_at?: unknown })
       : null;
@@ -105,19 +132,22 @@ export function projectWorkspaceToAppInitialState(
           const createdAt = typeof rec.created_at === "string" && rec.created_at
             ? rec.created_at
             : (photo.updated_at || ws.updated_at);
-          const entryRecipe = coercePhotoRecipe(
-            rec.recipe && typeof rec.recipe === "object" && !Array.isArray(rec.recipe)
-              ? (rec.recipe as Record<string, unknown>)
-              : undefined,
-            fallback,
-          );
-          const virtualCopyId = typeof rec.virtual_copy_id === "string" && rec.virtual_copy_id.trim()
-            ? rec.virtual_copy_id.slice(0, 64)
-            : undefined;
           const presetStack =
             rec.preset_stack && typeof rec.preset_stack === "object" && !Array.isArray(rec.preset_stack)
               ? (rec.preset_stack as ImageEditHistory["entries"][number]["preset_stack"])
               : undefined;
+          const entryRecipe = ensureChildSafeIfStacked(
+            coercePhotoRecipe(
+              rec.recipe && typeof rec.recipe === "object" && !Array.isArray(rec.recipe)
+                ? (rec.recipe as Record<string, unknown>)
+                : undefined,
+              fallback,
+            ),
+            presetStack,
+          );
+          const virtualCopyId = typeof rec.virtual_copy_id === "string" && rec.virtual_copy_id.trim()
+            ? rec.virtual_copy_id.slice(0, 64)
+            : undefined;
           return [{
             id,
             label,
@@ -182,17 +212,18 @@ export function projectWorkspaceToAppInitialState(
       return pk.startsWith(`${baseDirKey}/`) && pk.slice(baseDirKey.length + 1).includes("/");
     });
   const selectedPath = ws.selected_path || importedPaths[0] || "";
+  const selectedEntry = selectedPath && histories[selectedPath]
+    ? histories[selectedPath].entries[histories[selectedPath].index]
+    : undefined;
   const activeRecipe = ws.active_recipe
-    ? coercePhotoRecipe(ws.active_recipe, fallback)
-    : selectedPath && histories[selectedPath]
-      ? histories[selectedPath].entries[histories[selectedPath].index]?.recipe ?? fallback
-      : fallback;
+    ? ensureChildSafeIfStacked(coercePhotoRecipe(ws.active_recipe, fallback), selectedEntry?.preset_stack)
+    : selectedEntry?.recipe ?? fallback;
 
   return {
     workspace: {
       version: 1,
       input_dir: inputDir,
-      output_dir: ws.output_dir || project.output_dir || "",
+      output_dir: typeof project.output_dir === "string" ? project.output_dir : (ws.output_dir || ""),
       compute_mode: ws.compute_mode || "local",
       preview_path: selectedPath,
       ...(hasNestedSubdirPhotos ? { recursive: true } : {}),

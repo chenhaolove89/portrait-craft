@@ -267,7 +267,7 @@ export function DeliveryWatermarkNamingCard({
                       style={{
                         color: watermark.kind === "text" ? watermark.color : "#E4E7EC",
                         opacity: watermark.opacity,
-                        transform: `rotate(${watermark.rotation}deg)`,
+                        transform: `rotate(${-watermark.rotation}deg)`,
                       }}
                     >
                       {[0, 1, 2, 3].map((idx) => (
@@ -284,7 +284,7 @@ export function DeliveryWatermarkNamingCard({
                         fontSize: `${Math.max(8, Math.min(18, Math.round(watermark.font_scale * 260)))}px`,
                       }}
                     >
-                      <span style={{ display: "inline-block", transform: `rotate(${watermark.rotation}deg)` }}>
+                      <span style={{ display: "inline-block", transform: `rotate(${-watermark.rotation}deg)` }}>
                         {previewLabel}
                       </span>
                     </span>

@@ -487,13 +487,14 @@ export function useManualCanvasTools({
       commit({ ...recipe, adjustments: { ...adjustments, mask_corrections } }, label, false);
     } else if (tool === "heal" || tool === "clone") {
       if (adjustments.repairs.length >= 64 || (tool === "clone" && !cloneSource)) return;
-      const { size, feather, flow, points } = stroke;
+      const { size, feather, flow, points, pressures } = stroke;
       const repairs: typeof adjustments.repairs = [...adjustments.repairs, {
         kind: tool,
         size,
         feather,
         flow,
         points,
+        ...(pressures ? { pressures } : {}),
         source: tool === "clone" ? cloneSource : null,
         engine: tool === "heal" ? "cv" : undefined,
       }];

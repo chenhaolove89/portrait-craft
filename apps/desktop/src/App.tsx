@@ -1198,26 +1198,32 @@ export function App({
     roiAbortRef.current = null;
     const requestId = ++previewVersion.current;
     setCulling((current) => batchFlagPhotos(current, [proposal.sourcePath], "keep"));
+    setCropMode(false);
+    setDraftFraming(null);
     setMode("edit");
     setPreviewBusy(true);
     setAgentPreview(null);
     setShowClothingMask(false);
     setEditorFeedback(null);
+    const freqViewForRequest = freqSepState.soloView;
     try {
       const preview = await previewEdits(proposal.sourcePath, proposal.recipe, {
         portraitMask: maskTarget,
         localMaskLayerId: localMaskTargetId,
-        freqSepView: activeFreqSepView,
+        freqSepView: freqViewForRequest,
         delivery: "url",
         signal: controller.signal,
       });
       if (requestId !== previewVersion.current) {
         throw new Error("This AI preview was superseded by a newer workspace change.");
       }
-      const nextRenderKey = recipeRenderKey(proposal.recipe);
+      const nextRenderKey = freqViewForRequest !== "composite"
+        ? JSON.stringify([recipeRenderKey(proposal.recipe), `fs_${freqViewForRequest}`])
+        : recipeRenderKey(proposal.recipe);
+      const nextManualKey = JSON.stringify([manualRenderKey(proposal.recipe), freqViewForRequest]);
       renderedPreview.current = {
         path: proposal.sourcePath, key: nextRenderKey, modelKey,
-        manualKey: manualRenderKey(proposal.recipe), framing: proposal.recipe.adjustments.framing,
+        manualKey: nextManualKey, framing: proposal.recipe.adjustments.framing,
       };
       requestedPreview.current = JSON.stringify([
         proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId,
@@ -1249,7 +1255,7 @@ export function App({
         setPreviewBusy(false);
       }
     }
-  }, [activeFreqSepView, localMaskTargetId, maskTarget, modelKey, previewSource, recipe, setCulling]);
+  }, [freqSepState.soloView, localMaskTargetId, maskTarget, modelKey, previewSource, recipe, setCropMode, setCulling, setDraftFraming]);
 
   const autoPilotAbortRef = useRef<AbortController | null>(null);
   const autoPilotLatestRef = useRef({
@@ -1345,7 +1351,9 @@ export function App({
       setEditorFeedback("The AI preview is stale. Select its source photo and request the edit again.");
       return false;
     }
-    const nextRenderKey = recipeRenderKey(proposal.recipe);
+    const nextRenderKey = activeFreqSepView !== "composite"
+      ? JSON.stringify([recipeRenderKey(proposal.recipe), `fs_${activeFreqSepView}`])
+      : recipeRenderKey(proposal.recipe);
     const hasMissingMask =
       Boolean(maskTarget && !stagedPreview.preview.portrait_mask) ||
       Boolean(localMaskTargetId && stagedPreview.preview.local_mask_layer_id !== localMaskTargetId);
@@ -1361,7 +1369,7 @@ export function App({
         : "AI proposal added to undo history. Camera originals were not changed.",
     );
     return true;
-  }, [commitOrTrial, isTrialActive, localMaskTargetId, maskTarget, modelKey, previewSource, stagedPreview]);
+  }, [activeFreqSepView, commitOrTrial, isTrialActive, localMaskTargetId, maskTarget, modelKey, previewSource, stagedPreview]);
 
   const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
     if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
@@ -2128,7 +2136,7 @@ export function App({
               bodyToneAvailable={health?.compute.local.body_pose_model !== false &&
                 health?.compute.local.clothing_segmentation !== false}
               selectedFace={selectedFace}
-              geometryAvailable={presets.find((preset) => preset.name === recipe.preset)?.child_safe === false}
+              geometryAvailable={!presetStack.portrait?.childSafe && presets.find((preset) => preset.name === recipe.preset)?.child_safe === false}
               onSelectFace={setSelectedFace}
               localEditorState={localEditorState}
               onLocalEditorState={updateLocalEditorState}

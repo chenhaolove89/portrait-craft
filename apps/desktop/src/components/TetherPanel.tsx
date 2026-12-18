@@ -58,9 +58,11 @@ export function TetherPanel({
   onStart,
   onStop,
 }: TetherPanelProps) {
-  const [panelOpen, setPanelOpen] = useState(defaultOpen);
-  const [watchDir, setWatchDir] = useState(inputDir);
-  const [sessionDir, setSessionDir] = useState(() => buildDefaultCapturesDir(outputDir));
+  const [panelOpen, setPanelOpen] = useState(() => defaultOpen || session?.status === "watching");
+  const [watchDir, setWatchDir] = useState(() => (session?.status === "watching" && session.watch_dir) ? session.watch_dir : inputDir);
+  const [sessionDir, setSessionDir] = useState(() =>
+    (session?.status === "watching" && session.session_dir) ? session.session_dir : buildDefaultCapturesDir(outputDir),
+  );
   const [recursive, setRecursive] = useState(false);
   const [ftpStatus, setFtpStatus] = useState<FtpTetherStatus | null>(null);
   const [ftpBusy, setFtpBusy] = useState(false);
@@ -69,12 +71,19 @@ export function TetherPanel({
   const watchSyncGuardRef = useRef({ watching, sessionDir, activeSessionDir: session?.session_dir ?? "" });
   watchSyncGuardRef.current = { watching, sessionDir, activeSessionDir: session?.session_dir ?? "" };
   useEffect(() => {
+    if (watching && session?.watch_dir) setWatchDir(session.watch_dir);
+    if (watching && session?.session_dir) setSessionDir(session.session_dir);
+  }, [watching, session?.watch_dir, session?.session_dir]);
+  useEffect(() => {
     const { watching: isWatching, sessionDir: curSessionDir, activeSessionDir } = watchSyncGuardRef.current;
     if (isWatching) return;
     if (inputDir && (inputDir === curSessionDir || inputDir === activeSessionDir)) return;
     setWatchDir(inputDir);
   }, [inputDir]);
-  useEffect(() => setSessionDir(buildDefaultCapturesDir(outputDir)), [outputDir]);
+  useEffect(() => {
+    if (watchSyncGuardRef.current.watching) return;
+    setSessionDir(buildDefaultCapturesDir(outputDir));
+  }, [outputDir]);
 
   const ftpPollSeqRef = useRef(0);
   const ftpToggleSeqRef = useRef(0);
@@ -135,8 +144,9 @@ export function TetherPanel({
         ftpPollSeqRef.current += 1;
         setFtpStatus(stopped);
       } else {
+        const effectiveWatchDir = (watching && session?.watch_dir ? session.watch_dir : watchDir).trim();
         const started = await startFtpTether({
-          targetDir: watchDir.trim() || undefined,
+          targetDir: effectiveWatchDir || undefined,
           projectId: activeProjectId ?? null,
         });
         if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;

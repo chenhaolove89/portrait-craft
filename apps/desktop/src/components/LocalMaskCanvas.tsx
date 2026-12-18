@@ -24,6 +24,7 @@ interface LocalMaskCanvasProps {
   pressureSensitivity?: number;
   active: boolean;
   showMask: boolean;
+  hasExternalMask?: boolean;
   onStroke: (stroke: BrushStroke) => void;
   cloneSource?: SourcePoint | null;
   onPickSource?: (source: SourcePoint) => void;
@@ -104,7 +105,7 @@ function paintStroke(
 
 export function LocalMaskCanvas({
   preview, framing, strokes, opacity = 1, maskColor = "#f0a15c", brush,
-  pressureSensitivity = 0.85, active, showMask, onStroke,
+  pressureSensitivity = 0.85, active, showMask, hasExternalMask = false, onStroke,
   cloneSource, onPickSource, label = "Local mask painting canvas",
 }: LocalMaskCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -125,11 +126,14 @@ export function LocalMaskCanvas({
       canvas.height = image.naturalHeight;
       const context = canvas.getContext("2d");
       if (!context || (!showMask && !draft)) return;
+      const hasClientPaint = Boolean(strokes?.some((s) => s.mode !== "erase"));
+      const eraseDraftAsOverlay = !showMask || (hasExternalMask && !hasClientPaint);
       const visibleStrokes = showMask
         ? [...(strokes ?? []), ...(draft ? [draft] : [])]
         : (draft ? [draft] : []);
       visibleStrokes.forEach((stroke) => paintStroke(
-        context, stroke, preview.source_size, framing, opacity, maskColor, !showMask,
+        context, stroke, preview.source_size, framing, opacity, maskColor,
+        stroke === draft ? eraseDraftAsOverlay : false,
       ));
       context.filter = "none";
       context.globalAlpha = 1;
@@ -138,7 +142,7 @@ export function LocalMaskCanvas({
     draw();
     image.addEventListener("load", draw);
     return () => image.removeEventListener("load", draw);
-  }, [draft, framing, maskColor, opacity, preview.source_size, showMask, strokes]);
+  }, [draft, framing, hasExternalMask, maskColor, opacity, preview.source_size, showMask, strokes]);
 
   const locate = (event: PointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();

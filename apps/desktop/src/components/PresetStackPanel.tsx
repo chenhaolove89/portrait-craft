@@ -997,13 +997,16 @@ export function PresetStackPanel({
     setError("");
     setStatus("");
     try {
-      // Prefer safety confirmation preview dialog for PC2- / portraitcraft:// / PC1- when available
+      // Prefer safety confirmation preview dialog for PC2- / portraitcraft:// / PC1- / https:// when available
+      const isDeepLink = isPortraitCraftDeepLink(raw);
+      const hasShareCode = raw.includes("PC2-") || raw.includes("PC1-");
+      const isHttpsUrl = /^https:\/\//i.test(raw);
       if (
         community?.onOpenInstallPreview &&
-        (isPortraitCraftDeepLink(raw) || raw.includes("PC2-") || raw.includes("PC1-"))
+        (isDeepLink || hasShareCode || isHttpsUrl)
       ) {
         const opened = await community.onOpenInstallPreview(
-          isPortraitCraftDeepLink(raw) ? { deep_link: raw } : { code: raw },
+          isDeepLink ? { deep_link: raw } : hasShareCode ? { code: raw } : { url: raw },
         );
         if (opened === false) {
           setError("无法解析该分享码或安装链接，请核对内容是否完整。");

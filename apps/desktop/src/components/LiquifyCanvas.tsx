@@ -422,22 +422,42 @@ export function LiquifyCanvas({
       // Ignore synthetic events where pointer capture is unavailable.
     }
 
-    if (isFreezeTool) {
-      const ctx = event.currentTarget.getContext("2d");
-      if (ctx) {
+    const paintLiveFreeze = (canvas: HTMLCanvasElement, pts: SourcePoint[], flow: number) => {
+      if (!state.showFreezeMask) return;
+      let off = freezeOverlayRef.current;
+      if (!off || off.width !== canvas.width || off.height !== canvas.height) {
+        off = document.createElement("canvas");
+        off.width = canvas.width;
+        off.height = canvas.height;
+        freezeOverlayRef.current = off;
+      }
+      const octx = off.getContext("2d");
+      if (octx) {
         drawFreezeStroke(
-          ctx,
+          octx,
           {
             mode: state.mode === "freeze_erase" ? "erase" : "paint",
             size: state.radius,
             feather: 0.4,
-            flow: Math.max(0.05, 0.85 * dyn.effectivePressure),
-            points: [srcPt],
+            flow,
+            points: pts,
           },
           framing,
           preview,
         );
       }
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (hasUncommittedWarpRef.current && workBufferRef.current) {
+          ctx.putImageData(workBufferRef.current, 0, 0);
+        }
+        ctx.drawImage(off, 0, 0);
+      }
+    };
+
+    if (isFreezeTool) {
+      paintLiveFreeze(event.currentTarget, [srcPt], Math.max(0.05, 0.85 * dyn.effectivePressure));
     }
   }
 
@@ -463,10 +483,19 @@ export function LiquifyCanvas({
     activePressuresRef.current = appended.pressures;
 
     if (isFreezeTool) {
-      const ctx = event.currentTarget.getContext("2d");
-      if (ctx) {
+      if (!state.showFreezeMask) return;
+      const canvas = event.currentTarget;
+      let off = freezeOverlayRef.current;
+      if (!off || off.width !== canvas.width || off.height !== canvas.height) {
+        off = document.createElement("canvas");
+        off.width = canvas.width;
+        off.height = canvas.height;
+        freezeOverlayRef.current = off;
+      }
+      const octx = off.getContext("2d");
+      if (octx) {
         drawFreezeStroke(
-          ctx,
+          octx,
           {
             mode: state.mode === "freeze_erase" ? "erase" : "paint",
             size: state.radius,
@@ -477,6 +506,14 @@ export function LiquifyCanvas({
           framing,
           preview,
         );
+      }
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (hasUncommittedWarpRef.current && workBufferRef.current) {
+          ctx.putImageData(workBufferRef.current, 0, 0);
+        }
+        ctx.drawImage(off, 0, 0);
       }
     } else {
       const prevNorm = toFramedPointUnclamped(prevSrc, preview.source_size, framing);

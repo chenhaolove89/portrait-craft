@@ -332,6 +332,7 @@ export function AppSettingsDialog({
       setTelSaving(false);
       setFlushBusy(false);
       setClearBusy(false);
+      setFoundationBusy(false);
       return;
     }
     let cancelled = false;
@@ -346,6 +347,7 @@ export function AppSettingsDialog({
     setTelSaving(false);
     setFlushBusy(false);
     setClearBusy(false);
+    setFoundationBusy(false);
     setTelError(null);
     setFoundationFeedback(null);
     void fetchTelemetrySettings()

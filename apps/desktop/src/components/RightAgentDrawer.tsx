@@ -185,7 +185,10 @@ export function RightAgentDrawer({
     ]);
 
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ message: prompt, context: contextRef.current }));
+      const payload = contextRef.current.input_path.trim()
+        ? { message: prompt, context: contextRef.current }
+        : { message: prompt };
+      wsRef.current.send(JSON.stringify(payload));
     } else {
       setEntries((prev) => [
         ...prev,

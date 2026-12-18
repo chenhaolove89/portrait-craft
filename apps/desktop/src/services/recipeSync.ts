@@ -32,6 +32,7 @@ const CHILD_SAFE_FACE_OVERRIDE_KEYS = [
   "fine_wrinkle_removal",
   "smile_line_sculpt",
   "skin_whitening",
+  "smooth_face_contour",
 ] as const satisfies readonly (keyof FaceRetouchOverrides)[];
 const DEFAULT_CHILD_SAFE_PRESETS = new Set(["child_safe"]);
 
@@ -132,6 +133,10 @@ function enforceChildSafeConstraints(
       nextOverrides.skin_whitening = CHILD_SAFE_MAX_WHITENING;
       changed = true;
     }
+    if (o.smooth_face_contour !== undefined && o.smooth_face_contour > 0) {
+      nextOverrides.smooth_face_contour = 0;
+      changed = true;
+    }
     if (!changed) return edit;
     faceEditsChanged = true;
     return { ...edit, overrides: nextOverrides };
@@ -190,10 +195,29 @@ const ALL_COLOR_KEYS = ["exposure", ...TONE_KEYS, ...COLOR_KEYS] as const satisf
 function equalValue(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (typeof left !== "object" || typeof right !== "object" || left === null || right === null) return false;
-  const entries = Object.entries(left);
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((item, idx) => equalValue(item, right[idx]));
+  }
+  const leftEntries = Object.entries(left).filter(([, value]) => value !== undefined);
   const other = right as Record<string, unknown>;
-  return entries.length === Object.keys(other).length &&
-    entries.every(([key, value]) => Object.hasOwn(other, key) && equalValue(value, other[key]));
+  const rightCount = Object.values(other).filter((value) => value !== undefined).length;
+  return leftEntries.length === rightCount &&
+    leftEntries.every(([key, value]) => equalValue(value, other[key]));
+}
+
+function canonicalOptionalBlockValue(key: string, value: unknown): unknown {
+  if (key === "relight" && value && typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    if (rec.preset !== "custom" && (rec.key_light == null || rec.rim_light == null)) {
+      const cleaned: Record<string, unknown> = { ...rec };
+      if (cleaned.key_light == null) delete cleaned.key_light;
+      if (cleaned.rim_light == null) delete cleaned.rim_light;
+      return cleaned;
+    }
+  }
+  return value;
 }
 
 function copyValues<T extends object>(
@@ -226,7 +250,13 @@ export function syncRecipeFields(
   const patches: Partial<typeof before> = {};
   const deletions = new Set<keyof typeof before>();
   const syncOptionalBlock = <K extends "color_grading" | "camera_calibration" | "defringe" | "relight" | "restore" | "backdrop">(key: K) => {
-    if (!expectedAdjustments || equalValue(before[key], expectedAdjustments[key])) {
+    if (
+      !expectedAdjustments ||
+      equalValue(
+        canonicalOptionalBlockValue(key, before[key]),
+        canonicalOptionalBlockValue(key, expectedAdjustments[key]),
+      )
+    ) {
       if (from[key] !== undefined) {
         patches[key] = structuredClone(from[key]);
       } else if (key in before) {

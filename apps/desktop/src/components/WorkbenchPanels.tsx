@@ -1126,8 +1126,17 @@ export function GalleryInspector({
     };
   }, [inputDir, photo?.path]);
 
+  const MAX_EYE_SWAP_DONORS = 24;
   const donorPaths = burstGroup && photo
-    ? burstGroup.photo_paths.filter((p) => p !== photo.path)
+    ? Array.from(
+        new Set([
+          ...(burstGroup.best_path ? [burstGroup.best_path] : []),
+          ...(burstGroup.backup_paths ?? []),
+          ...burstGroup.photo_paths,
+        ]),
+      )
+        .filter((p) => p !== photo.path)
+        .slice(0, MAX_EYE_SWAP_DONORS)
     : [];
 
   async function handleRunBurstEyeSwap() {

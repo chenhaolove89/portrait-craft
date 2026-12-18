@@ -127,6 +127,9 @@ export function RelightGizmoOverlay({
     return [round3(clamp(src[0], -0.22, 1.22)), round3(clamp(src[1], -0.22, 1.22))];
   }
 
+  const slotDragLabel = (slot: LightSlot) =>
+    slot === "key" ? "调整 3D 主光位置" : "调整 3D 轮廓/辅光位置";
+
   function handleHandlePointerDown(slot: LightSlot, event: ReactPointerEvent<HTMLButtonElement>) {
     if (suspended || event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
@@ -142,7 +145,7 @@ export function RelightGizmoOverlay({
     } catch {
       // Ignore synthetic events where pointer capture is unavailable.
     }
-    onUpdateRelight(next, false, slot === "key" ? "拖拽 3D 主光位置" : "拖拽 3D 轮廓/辅光位置");
+    onUpdateRelight(next, false, slotDragLabel(slot));
   }
 
   function handleStagePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -154,7 +157,7 @@ export function RelightGizmoOverlay({
     const updated: DragState = { ...activeDrag, draft: next };
     dragRef.current = updated;
     setDrag(updated);
-    onUpdateRelight(next, false, activeDrag.slot === "key" ? "拖拽 3D 主光位置" : "拖拽 3D 轮廓/辅光位置");
+    onUpdateRelight(next, false, slotDragLabel(activeDrag.slot));
   }
 
   function handleStagePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
@@ -170,11 +173,7 @@ export function RelightGizmoOverlay({
     } catch {
       // Ignore already-released capture.
     }
-    onUpdateRelight(
-      activeDrag.draft,
-      true,
-      activeDrag.slot === "key" ? "调整 3D 主光位置" : "调整 3D 轮廓/辅光位置",
-    );
+    onUpdateRelight(activeDrag.draft, false, slotDragLabel(activeDrag.slot));
   }
 
   const onUpdateRelightRef = useRef(onUpdateRelight);
@@ -193,7 +192,7 @@ export function RelightGizmoOverlay({
       } catch {
         // Ignore already-released capture.
       }
-      onUpdateRelightRef.current(activeDrag.origSettings, false, "取消 3D 光源拖拽");
+      onUpdateRelightRef.current(activeDrag.origSettings, false, slotDragLabel(activeDrag.slot));
     };
     window.addEventListener("blur", onWindowBlur);
     return () => {
@@ -214,7 +213,7 @@ export function RelightGizmoOverlay({
     } catch {
       // Ignore already-released capture.
     }
-    onUpdateRelight(activeDrag.origSettings, false, "取消 3D 光源拖拽");
+    onUpdateRelight(activeDrag.origSettings, false, slotDragLabel(activeDrag.slot));
   }
 
   const wheelHandlerRef = useRef<(slot: LightSlot, event: WheelEvent) => void>(() => {});

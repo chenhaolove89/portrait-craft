@@ -497,9 +497,7 @@ function finiteOr(value: unknown, fallback: number): number {
 
 export function normalizeRetouchStrengths(raw?: Partial<RetouchStrengths> | null): RetouchStrengths {
   const input = raw ?? {};
-  const merged = { ...BASE_ZERO_STRENGTHS, ...input };
   return {
-    ...merged,
     skin_smoothing: finiteOr(input.skin_smoothing, BASE_ZERO_STRENGTHS.skin_smoothing),
     blemish_removal: finiteOr(input.blemish_removal, BASE_ZERO_STRENGTHS.blemish_removal),
     under_eye_cleanup: finiteOr(input.under_eye_cleanup, BASE_ZERO_STRENGTHS.under_eye_cleanup),

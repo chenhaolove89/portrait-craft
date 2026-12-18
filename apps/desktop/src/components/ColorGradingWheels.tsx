@@ -363,7 +363,7 @@ export function ColorGradingWheels({
               label={item.shortLabel}
               value={value[item.key]}
               defaultValue={defaultValue[item.key]}
-              size={84}
+              size={76}
               onChange={(next) => updateWheel(item.key, next, `颜色分级·${item.label}`)}
               onReset={() => updateWheel(item.key, { ...defaultValue[item.key] }, `复位颜色分级·${item.label}`)}
             />

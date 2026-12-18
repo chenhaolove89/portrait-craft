@@ -242,6 +242,7 @@ export function CenterViewport({
   const [pixelReadout, setPixelReadout] = useState<PixelReadout | null>(null);
   const [clippingStats, setClippingStats] = useState<ClippingStats | null>(null);
   const [softProofStats, setSoftProofStats] = useState<SoftProofStats | null>(null);
+  const [roiSoftProofReady, setRoiSoftProofReady] = useState(false);
   const [sampleVersion, setSampleVersion] = useState(0);
   const [gpuLiveActive, setGpuLiveActive] = useState(false);
 
@@ -251,6 +252,7 @@ export function CenterViewport({
   const beforeSampleImageDataRef = useRef<ImageData | null>(null);
   const clippingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const softProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const roiSoftProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [paneElement, setPaneElement] = useState<HTMLDivElement | null>(null);
   const primaryPaneRef = useRef<HTMLDivElement | null>(null);
@@ -355,11 +357,11 @@ export function CenterViewport({
     (mask !== "hairline" || (hairline.enabled && hairline.strength > 0));
 
   useEffect(() => {
-    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive) {
+    if (localActive || tool || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive) {
       setView((current) => (current === "reference" ? current : "after"));
       setPanToolLocked(false);
     }
-  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, freqSepActive, liquifyActive, localActive, tool]);
+  }, [colorRangePickerActive, cropActive, dodgeBurnActive, eyedropperActive, freqSepActive, liquifyActive, localActive, relightGizmoActive, tool]);
 
   const fitScale = useMemo(() => computeFitScale(framedSize, paneSize), [framedSize, paneSize]);
   const effectiveScale = useMemo(
@@ -542,7 +544,7 @@ export function CenterViewport({
   );
   const roiSoftProofSrc = useRoiSoftProof ? (editPreview?.after ?? null) : null;
 
-  // Paint ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
+  // Paint full-frame ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
   useEffect(() => {
     const overlay = softProofCanvasRef.current;
     if (!softProofActive || !overlay) {
@@ -552,50 +554,6 @@ export function CenterViewport({
       }
       if (!softProofActive) setSoftProofStats(null);
       return;
-    }
-
-    if (roiSoftProofSrc && typeof document !== "undefined") {
-      let cancelled = false;
-      const img = new Image();
-      img.crossOrigin = "anonymous";
-      img.onload = () => {
-        if (cancelled) return;
-        const target = softProofCanvasRef.current;
-        if (!target) return;
-        const nw = img.naturalWidth;
-        const nh = img.naturalHeight;
-        if (nw <= 0 || nh <= 0) return;
-        const maxDim = 1600;
-        const scale = Math.min(1, maxDim / Math.max(nw, nh));
-        const sw = Math.max(1, Math.round(nw * scale));
-        const sh = Math.max(1, Math.round(nh * scale));
-        const scratch = document.createElement("canvas");
-        scratch.width = sw;
-        scratch.height = sh;
-        const sctx = scratch.getContext("2d", { willReadFrequently: true });
-        if (!sctx) return;
-        sctx.drawImage(img, 0, 0, sw, sh);
-        try {
-          const roiData = sctx.getImageData(0, 0, sw, sh);
-          target.width = sw;
-          target.height = sh;
-          const tctx = target.getContext("2d");
-          if (!tctx) return;
-          const out = tctx.createImageData(sw, sh);
-          const stats = renderSoftProofPixels(roiData.data, out.data, {
-            mode: softProofMode,
-            gamutWarning,
-          });
-          tctx.putImageData(out, 0, 0);
-          setSoftProofStats(stats);
-        } catch {
-          // Ignore tainted canvas read errors.
-        }
-      };
-      img.src = roiSoftProofSrc;
-      return () => {
-        cancelled = true;
-      };
     }
 
     const srcData = sampleImageDataRef.current;
@@ -615,8 +573,66 @@ export function CenterViewport({
     });
     ctx.putImageData(out, 0, 0);
     setSoftProofStats(stats);
-    return undefined;
-  }, [effectiveView, gamutWarning, roiSoftProofSrc, sampleVersion, softProofActive, softProofMode, splitting]);
+  }, [effectiveView, gamutWarning, sampleVersion, softProofActive, softProofMode, splitting, useRoiSoftProof]);
+
+  // Paint optional high-resolution ROI ICC Soft Proofing overlay on top of the full-frame canvas.
+  useEffect(() => {
+    setRoiSoftProofReady(false);
+    const target = roiSoftProofCanvasRef.current;
+    if (target) {
+      const tctx = target.getContext("2d");
+      tctx?.clearRect(0, 0, target.width, target.height);
+    }
+    if (!roiSoftProofSrc || typeof document === "undefined") {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled) return;
+      const canvas = roiSoftProofCanvasRef.current;
+      if (!canvas) return;
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) return;
+      const maxDim = 1600;
+      const scale = Math.min(1, maxDim / Math.max(nw, nh));
+      const sw = Math.max(1, Math.round(nw * scale));
+      const sh = Math.max(1, Math.round(nh * scale));
+      const scratch = document.createElement("canvas");
+      scratch.width = sw;
+      scratch.height = sh;
+      const sctx = scratch.getContext("2d", { willReadFrequently: true });
+      if (!sctx) return;
+      sctx.drawImage(img, 0, 0, sw, sh);
+      try {
+        const roiData = sctx.getImageData(0, 0, sw, sh);
+        canvas.width = sw;
+        canvas.height = sh;
+        const cctx = canvas.getContext("2d");
+        if (!cctx) return;
+        const out = cctx.createImageData(sw, sh);
+        const stats = renderSoftProofPixels(roiData.data, out.data, {
+          mode: softProofMode,
+          gamutWarning,
+        });
+        cctx.putImageData(out, 0, 0);
+        setRoiSoftProofReady(true);
+        setSoftProofStats(stats);
+      } catch {
+        setRoiSoftProofReady(false);
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) setRoiSoftProofReady(false);
+    };
+    img.src = roiSoftProofSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveView, gamutWarning, roiSoftProofSrc, softProofMode, splitting]);
 
   const samplePixelAtNormalized = useCallback((nx: number, ny: number, useBefore = false): PixelReadout | null => {
     const imgData = useBefore ? (beforeSampleImageDataRef.current ?? sampleImageDataRef.current) : sampleImageDataRef.current;
@@ -997,7 +1013,7 @@ export function CenterViewport({
   }, [comparing, sourcePath]);
 
   const effectivePanActive = panKeyActive || panToolLocked;
-  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive);
+  const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive && !colorRangePickerActive);
 
   const endPanDrag = useCallback((pointerId?: number) => {
     const drag = panDragRef.current;
@@ -1049,8 +1065,8 @@ export function CenterViewport({
     if (event.button !== 0 && event.button !== 1) return;
     if (panDragRef.current || (event.pointerType === "touch" && !event.isPrimary)) return;
     const target = event.target as HTMLElement;
-    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar, .local-gradient-overlay")) return;
-    if (!effectivePanActive && event.button !== 1 && target.closest(".crop-overlay-stage")) return;
+    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar")) return;
+    if (!effectivePanActive && event.button !== 1 && target.closest(".crop-overlay-stage, .local-gradient-overlay")) return;
     if (!canDragPan && event.button !== 1) return;
     if (splitting && !effectivePanActive && event.button === 0) return;
     event.preventDefault();
@@ -1439,15 +1455,26 @@ export function CenterViewport({
                     }}
                   >
                     {softProofActive && (
-                      <canvas
-                        ref={softProofCanvasRef}
-                        className="viewer-softproof-canvas"
-                        aria-label="ICC 软打样与超色域警告层"
-                        style={{
-                          ...(useRoiSoftProof && roiOverlayStyle ? { inset: "auto", ...roiOverlayStyle } : {}),
-                          ...(gpuLiveActive && gpuDelta !== null ? { opacity: 0 } : {}),
-                        }}
-                      />
+                      <>
+                        <canvas
+                          ref={softProofCanvasRef}
+                          className="viewer-softproof-canvas"
+                          aria-label="ICC 软打样与超色域警告层"
+                          style={gpuLiveActive && gpuDelta !== null ? { opacity: 0 } : undefined}
+                        />
+                        {useRoiSoftProof && roiOverlayStyle && (
+                          <canvas
+                            ref={roiSoftProofCanvasRef}
+                            className="viewer-softproof-canvas"
+                            aria-hidden="true"
+                            style={{
+                              inset: "auto",
+                              ...roiOverlayStyle,
+                              ...(!roiSoftProofReady || (gpuLiveActive && gpuDelta !== null) ? { opacity: 0 } : {}),
+                            }}
+                          />
+                        )}
+                      </>
                     )}
                     {clippingWarning && (
                       <canvas
@@ -1537,15 +1564,26 @@ export function CenterViewport({
                 {holdingBefore && <span className="viewer-image-label">原图对比 · 松开恢复精修</span>}
                 {renderLayerStack(showingBefore ? "before" : "after")}
                 {softProofActive && (
-                  <canvas
-                    ref={softProofCanvasRef}
-                    className="viewer-softproof-canvas"
-                    aria-label="ICC 软打样与超色域警告层"
-                    style={{
-                      ...(useRoiSoftProof && roiOverlayStyle ? { inset: "auto", ...roiOverlayStyle } : {}),
-                      ...(gpuLiveActive && gpuDelta !== null && !showingBefore ? { opacity: 0 } : {}),
-                    }}
-                  />
+                  <>
+                    <canvas
+                      ref={softProofCanvasRef}
+                      className="viewer-softproof-canvas"
+                      aria-label="ICC 软打样与超色域警告层"
+                      style={gpuLiveActive && gpuDelta !== null && !showingBefore ? { opacity: 0 } : undefined}
+                    />
+                    {useRoiSoftProof && roiOverlayStyle && (
+                      <canvas
+                        ref={roiSoftProofCanvasRef}
+                        className="viewer-softproof-canvas"
+                        aria-hidden="true"
+                        style={{
+                          inset: "auto",
+                          ...roiOverlayStyle,
+                          ...(!roiSoftProofReady || (gpuLiveActive && gpuDelta !== null && !showingBefore) ? { opacity: 0 } : {}),
+                        }}
+                      />
+                    )}
+                  </>
                 )}
                 {clippingWarning && (
                   <canvas
@@ -1712,6 +1750,11 @@ export function CenterViewport({
                           repairActive
                             ? repairEditor.showMask
                             : (localEditorState.showMask && !showBackendLocalMask)
+                        }
+                        hasExternalMask={
+                          tool === "skin" ||
+                          tool === "hairline" ||
+                          (!repairActive && localMaskType !== "brush")
                         }
                         cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                         onPickSource={tool === "clone" ? onPickCloneSource : undefined}
@@ -2070,7 +2113,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "split" ? "active" : ""}`}
                 aria-pressed={view === "split"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive}
                 title={
                   !basePreview
                     ? (backendState === "connecting" ? "正在启动本地引擎，就绪后即可开启卷帘对比" : "等待预览加载完成后即可开启卷帘对比")
@@ -2089,7 +2132,7 @@ export function CenterViewport({
                 type="button"
                 className={`pill-btn ${view === "compare" ? "active" : ""}`}
                 aria-pressed={view === "compare"}
-                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive}
+                disabled={!sourcePath || !basePreview || localActive || repairActive || cropActive || liquifyActive || dodgeBurnActive || freqSepActive || eyedropperActive || colorRangePickerActive || relightGizmoActive}
                 title="左右双屏联动对比"
                 onClick={() => setView((v) => (v === "compare" ? "after" : "compare"))}
               >

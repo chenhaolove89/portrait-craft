@@ -1182,7 +1182,7 @@ export function applyPresetV2ToRecipe(
     };
   }
 
-  // kind === "modifier": patch only declared scopes without discarding other active slot parameters
+  // kind === "modifier": patch only keys explicitly present in preset.payload without resetting omitted keys in the same scope
   const effectiveChildSafe = Boolean(
     preset.child_safe || stack.portrait?.childSafe || recipe.preset === "child_safe",
   );
@@ -1198,7 +1198,113 @@ export function applyPresetV2ToRecipe(
     manualDelta: {},
     modified: false,
   };
-  const patched = materializeSlotIntoRecipe(recipe, tempSlot);
+  const candidate = materializeSlotIntoRecipe(recipe, tempSlot);
+
+  const mergedStrengths: RetouchStrengths = { ...recipe.strength_overrides };
+  const payloadStrengths = preset.payload.strengths ?? {};
+  for (const key of Object.keys(payloadStrengths) as Array<keyof RetouchStrengths>) {
+    if (payloadStrengths[key] !== undefined) {
+      (mergedStrengths as unknown as Record<string, unknown>)[key] =
+        (candidate.strength_overrides as unknown as Record<string, unknown>)[key];
+    }
+  }
+
+  const mergedAdj: EditSettings = structuredClone(recipe.adjustments);
+  const pa = (preset.payload.adjustments ?? {}) as Record<string, unknown>;
+  const candAdj = candidate.adjustments as unknown as Record<string, unknown>;
+  const mergedAdjRec = mergedAdj as unknown as Record<string, unknown>;
+
+  const isPlain = (v: unknown): v is Record<string, unknown> =>
+    Boolean(v && typeof v === "object" && !Array.isArray(v));
+
+  for (const colorBlock of ["color", "subject", "background", "clothing"] as const) {
+    const patchBlock = pa[colorBlock];
+    if (!isPlain(patchBlock)) continue;
+    const targetBlock = (mergedAdj[colorBlock] ? { ...mergedAdj[colorBlock] } : {}) as unknown as Record<string, unknown>;
+    const candBlock = candAdj[colorBlock] as Record<string, unknown> | undefined;
+    if (!candBlock) continue;
+    for (const k of Object.keys(patchBlock)) {
+      if (patchBlock[k] === undefined) continue;
+      if (k === "hsl" && isPlain(patchBlock.hsl)) {
+        const nextHsl = { ...(mergedAdj[colorBlock].hsl ?? {}) } as Record<string, unknown>;
+        const candHsl = (candBlock.hsl ?? {}) as Record<string, unknown>;
+        for (const hueKey of Object.keys(patchBlock.hsl)) {
+          if (patchBlock.hsl[hueKey] !== undefined) {
+            if (candHsl[hueKey] !== undefined) nextHsl[hueKey] = structuredClone(candHsl[hueKey]);
+            else delete nextHsl[hueKey];
+          }
+        }
+        targetBlock.hsl = nextHsl;
+      } else if (candBlock[k] !== undefined) {
+        targetBlock[k] = structuredClone(candBlock[k]);
+      }
+    }
+    mergedAdjRec[colorBlock] = targetBlock;
+  }
+
+  for (const nestedBlock of [
+    "color_grading",
+    "camera_calibration",
+    "defringe",
+    "relight",
+    "backdrop",
+    "detail",
+    "restore",
+    "facial_details",
+  ] as const) {
+    const patchBlock = pa[nestedBlock];
+    if (!isPlain(patchBlock)) continue;
+    const candBlock = candAdj[nestedBlock];
+    if (!isPlain(candBlock)) continue;
+    const targetBlock = isPlain(mergedAdjRec[nestedBlock])
+      ? { ...(mergedAdjRec[nestedBlock] as Record<string, unknown>) }
+      : {};
+    for (const k of Object.keys(patchBlock)) {
+      if (patchBlock[k] === undefined) continue;
+      if (nestedBlock === "color_grading" && (k === "shadows" || k === "midtones" || k === "highlights") && isPlain(patchBlock[k]) && isPlain(candBlock[k])) {
+        const targetWheel = isPlain(targetBlock[k]) ? { ...(targetBlock[k] as Record<string, unknown>) } : {};
+        for (const wk of Object.keys(patchBlock[k] as Record<string, unknown>)) {
+          if ((patchBlock[k] as Record<string, unknown>)[wk] !== undefined) {
+            targetWheel[wk] = (candBlock[k] as Record<string, unknown>)[wk];
+          }
+        }
+        targetBlock[k] = targetWheel;
+      } else if (candBlock[k] !== undefined) {
+        targetBlock[k] = structuredClone(candBlock[k]);
+      }
+    }
+    mergedAdjRec[nestedBlock] = targetBlock;
+  }
+
+  for (const scalarKey of [
+    "background_blur",
+    "background_blur_mode",
+    "depth_focal_plane",
+    "depth_auto_focus",
+    "depth_aperture",
+    "dehaze",
+    "vignette_amount",
+    "vignette_midpoint",
+    "vignette_feather",
+  ] as const) {
+    if (scalarKey in pa && pa[scalarKey] !== undefined && candAdj[scalarKey] !== undefined) {
+      mergedAdjRec[scalarKey] = candAdj[scalarKey];
+    }
+  }
+
+  if (("lut" in pa && pa.lut !== undefined) || preset.payload.lut_bundle !== undefined) {
+    mergedAdj.lut = candidate.adjustments.lut ? structuredClone(candidate.adjustments.lut) : null;
+  }
+
+  const patched = enforceChildSafeOnRecipe(
+    normalizeRecipe({
+      ...recipe,
+      preset: effectiveChildSafe ? "child_safe" : recipe.preset,
+      strength_overrides: mergedStrengths,
+      adjustments: mergedAdj,
+    }),
+    effectiveChildSafe,
+  );
   const reconciledStack = reconcileManualEdit(recipe, patched, stack);
   const finalStack =
     effectiveChildSafe && reconciledStack.portrait && !reconciledStack.portrait.childSafe

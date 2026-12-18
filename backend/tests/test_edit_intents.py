@@ -151,3 +151,13 @@ async def test_remote_llm_cannot_override_trusted_edit_context(tmp_path: Path) -
     assert result.tool_result["input_path"] == str(source)
     assert result.tool_result["recipe"]["preset"] == "natural_family"
     assert result.tool_result["recipe"]["adjustments"]["color"]["exposure"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_offline_agent_runner_matches_chinese_preset_query(tmp_path: Path) -> None:
+    container = create_container(read_roots=[tmp_path])
+    runner = AgentRunner(container.tools, base_url="", api_key="")
+    events = [event async for event in runner.run("查看全部预设")]
+    tool_names = [e.tool_name for e in events if e.event_type == "tool_call"]
+    assert "list_presets" in tool_names
+

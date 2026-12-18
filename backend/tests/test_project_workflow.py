@@ -410,3 +410,74 @@ def test_project_retains_cached_cover_when_replacement_cannot_render(tmp_path: P
         after = client.get(url, headers=headers)
         assert after.status_code == 200
         assert after.content == before.content
+
+
+def test_hub_project_first_snapshot_output_dir_sync_and_child_safe_default(tmp_path: Path) -> None:
+    client, workspace, exports, headers = _setup(tmp_path)
+    shoot = workspace / "hub_shoot"
+    shoot.mkdir()
+    photo = shoot / "kid.jpg"
+    photo.write_bytes(_make_jpeg_bytes((210, 175, 160)))
+    alt_exports = exports / "client_final"
+    alt_exports.mkdir()
+
+    with client:
+        # 1. Create a Hub project (versions=[]) with a child_safe V2 preset
+        presets_resp = client.get("/presets/v2", headers=headers)
+        assert presets_resp.status_code == 200
+        child_v2 = next(
+            (item for item in presets_resp.json().get("presets", []) if item.get("child_safe") is True and item.get("kind") == "portrait"),
+            None,
+        )
+        create_body: dict[str, object] = {
+            "project_name": "Hub首次快照测试",
+            "input_dir": str(shoot),
+            "output_dir": str(exports),
+        }
+        if child_v2 is not None:
+            create_body["default_presets"] = {
+                "portrait_preset_id": child_v2["id"],
+                "portrait_strength": 1.0,
+            }
+        created = client.post("/projects", headers=headers, json=create_body)
+        assert created.status_code == 201, created.text
+        proj = created.json()
+        pid = proj["project_id"]
+        assert proj["versions"] == []
+
+        # 2. Verify child_safe V2 default preset emits recipe.preset == "child_safe"
+        ws_before = client.get(f"/projects/{pid}/workspace", headers=headers)
+        assert ws_before.status_code == 200
+        if child_v2 is not None:
+            first_photo = next(iter(ws_before.json()["photos"].values()))
+            assert first_photo["recipe"]["preset"] == "child_safe"
+
+        # 3. PATCH output_dir must sync into workspace.json
+        patched = client.patch(
+            f"/projects/{pid}",
+            headers=headers,
+            json={"output_dir": str(alt_exports)},
+        )
+        assert patched.status_code == 200, patched.text
+        ws_after_patch = client.get(f"/projects/{pid}/workspace", headers=headers)
+        assert ws_after_patch.status_code == 200
+        assert ws_after_patch.json()["output_dir"] == str(alt_exports)
+
+        # 4. Creating the very first snapshot on a Hub-created project (existing.versions == []) must succeed with version == 1
+        snap = client.post(
+            "/projects/snapshots",
+            headers=headers,
+            json={
+                "project_id": pid,
+                "project_name": "Hub首次快照测试",
+                "note": "首版快照",
+                "input_dir": str(shoot),
+                "output_dir": str(alt_exports),
+                "compute_mode": "hybrid",
+                "selected_path": str(photo),
+                "images": [{"source_path": str(photo), "recipe": {}}],
+            },
+        )
+        assert snap.status_code == 201, snap.text
+        assert snap.json()["snapshot"]["version"] == 1
+

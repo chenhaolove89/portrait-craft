@@ -336,7 +336,12 @@ export function BrushFramingPanel({
               type="button"
               className="btn btn-glass btn-xs"
               onClick={() => {
-                const resetFraming = normalizeFraming(defaultSettings.framing);
+                const resetFraming = {
+                  ...normalizeFraming(defaultSettings.framing),
+                  ...(activeFraming.lens_distortion !== undefined
+                    ? { lens_distortion: activeFraming.lens_distortion }
+                    : {}),
+                };
                 if (cropMode && onDraftFramingChange) {
                   onDraftFramingChange(resetFraming);
                   return;

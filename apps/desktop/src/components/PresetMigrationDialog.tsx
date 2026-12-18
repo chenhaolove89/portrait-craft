@@ -196,7 +196,9 @@ export function PresetMigrationDialog({
       .then((assets) => {
         if (!alive) return;
         setLutAssets(assets);
-        setSelectedLutId((prev) => prev || assets[0]?.id || "");
+        setSelectedLutId((prev) =>
+          prev && assets.some((a) => a.id === prev) ? prev : assets[0]?.id || "",
+        );
       })
       .catch(() => {});
     fetchCommercialParamMap()
@@ -313,7 +315,17 @@ export function PresetMigrationDialog({
       setHaldResult(res);
       if (res.lut_asset_id) {
         notifyLutLibraryChanged();
-        listLutAssets().then(setLutAssets).catch(() => {});
+        listLutAssets()
+          .then((assets) => {
+            if (!openRef.current) return;
+            setLutAssets(assets);
+            setSelectedLutId((prev) =>
+              prev && assets.some((a) => a.id === prev)
+                ? prev
+                : res.lut_asset_id || assets[0]?.id || "",
+            );
+          })
+          .catch(() => {});
       }
       if (res.preset) {
         onPresetsImported([res.preset], openRef.current);
@@ -343,6 +355,15 @@ export function PresetMigrationDialog({
       setLutDecomposeResult(res);
       if (res.residual_lut_asset_id) {
         notifyLutLibraryChanged();
+        listLutAssets()
+          .then((assets) => {
+            if (!openRef.current) return;
+            setLutAssets(assets);
+            setSelectedLutId((prev) =>
+              prev && assets.some((a) => a.id === prev) ? prev : assets[0]?.id || "",
+            );
+          })
+          .catch(() => {});
       }
       if (res.preset) {
         onPresetsImported([res.preset], openRef.current);

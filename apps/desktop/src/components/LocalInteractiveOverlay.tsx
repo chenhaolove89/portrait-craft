@@ -96,7 +96,7 @@ export function LocalInteractiveOverlay({
   }, [framing, layer.feather, layer.invert, prompt.box, prompt.labels, prompt.points, promptKey, showMask, sourcePath]);
 
   const activePointerIdRef = useRef<number | null>(null);
-  const dragBoxRef = useRef<{ start: SourcePoint; current: SourcePoint } | null>(null);
+  const dragBoxRef = useRef<{ start: SourcePoint; current: SourcePoint; canBoxDrag: boolean; isNegative: boolean } | null>(null);
 
   useEffect(() => {
     const onWindowBlur = () => {
@@ -157,15 +157,18 @@ export function LocalInteractiveOverlay({
     event.preventDefault();
     event.stopPropagation();
     const norm = clientToNorm(event.clientX, event.clientY);
+    const isNegative = event.button === 2 || event.altKey || pointLabelMode === 0;
+    const canBoxDrag = event.button === 0 && !event.altKey && pointLabelMode === 1;
     activePointerIdRef.current = event.pointerId;
-    const nextBox = { start: norm, current: norm };
-    dragBoxRef.current = nextBox;
+    dragBoxRef.current = { start: norm, current: norm, canBoxDrag, isNegative };
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
       // Ignore synthetic events where pointer capture is unavailable.
     }
-    setDragBox(nextBox);
+    if (canBoxDrag) {
+      setDragBox({ start: norm, current: norm });
+    }
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
@@ -175,7 +178,9 @@ export function LocalInteractiveOverlay({
     const norm = clientToNorm(event.clientX, event.clientY);
     const nextBox = { ...currentDrag, current: norm };
     dragBoxRef.current = nextBox;
-    setDragBox(nextBox);
+    if (currentDrag.canBoxDrag) {
+      setDragBox({ start: nextBox.start, current: norm });
+    }
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
@@ -197,7 +202,7 @@ export function LocalInteractiveOverlay({
     const dx = Math.abs(endNorm[0] - currentDrag.start[0]);
     const dy = Math.abs(endNorm[1] - currentDrag.start[1]);
 
-    if (dx >= 0.02 && dy >= 0.02) {
+    if (currentDrag.canBoxDrag && dx >= 0.02 && dy >= 0.02) {
       const fx0 = Math.min(currentDrag.start[0], endNorm[0]);
       const fy0 = Math.min(currentDrag.start[1], endNorm[1]);
       const fx1 = Math.max(currentDrag.start[0], endNorm[0]);
@@ -237,8 +242,7 @@ export function LocalInteractiveOverlay({
     if (prompt.points.length >= 64) return;
     const srcPt = toSourcePoint(endNorm, preview.source_size, framing);
     const quantized: SourcePoint = [round4(clamp01(srcPt[0])), round4(clamp01(srcPt[1]))];
-    const isNegative = event.button === 2 || event.altKey || pointLabelMode === 0;
-    const nextLabel: 0 | 1 = isNegative ? 0 : 1;
+    const nextLabel: 0 | 1 = currentDrag.isNegative ? 0 : 1;
     onUpdateLayer(
       {
         ...layer,

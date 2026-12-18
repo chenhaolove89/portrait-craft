@@ -92,6 +92,7 @@ describe("Strict Audit Round 1 regression tests", () => {
     expect(rematerialized.adjustments.facial_details.flyaway_removal.enabled).toBe(false);
 
     // 2) lut_bundle baseline fallback and restore detail/face_restore reconciliation
+    const lutId = "a".repeat(64);
     const scenePreset: PresetV2 = {
       ...parsed,
       id: "test:scene:lut_res",
@@ -102,14 +103,14 @@ describe("Strict Audit Round 1 regression tests", () => {
         adjustments: {
           restore: { ...defaultRestoreSettings(), mode: "denoise", strength: 40, detail_preserve: 70, face_restore_enabled: false },
         },
-        lut_bundle: { asset_id: "lut-film-1", name: "Film 1", strength: 0.8 },
+        lut_bundle: { asset_id: lutId, name: "Film 1", strength: 0.8 },
       },
     };
     const appliedScene = applyPresetV2ToRecipe(baseRecipe, createEmptyPresetStack(), scenePreset, {});
-    expect(appliedScene.recipe.adjustments.lut).toEqual({ asset_id: "lut-film-1", strength: 0.8 });
+    expect(appliedScene.recipe.adjustments.lut).toEqual({ asset_id: lutId, strength: 0.8 });
 
     const editedScene = structuredClone(appliedScene.recipe);
-    editedScene.adjustments.lut = { asset_id: "lut-film-1", strength: 0.5 };
+    editedScene.adjustments.lut = { asset_id: lutId, strength: 0.5 };
     editedScene.adjustments.restore = {
       ...editedScene.adjustments.restore!,
       detail_preserve: 90,

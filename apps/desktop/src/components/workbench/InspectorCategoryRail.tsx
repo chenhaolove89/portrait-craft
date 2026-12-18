@@ -360,7 +360,6 @@ export function computeCategoryDirtyMap(
       Math.abs((settings.framing.straighten_angle ?? 0) - (defaultSettings.framing.straighten_angle ?? 0)) > 0.05 ||
       Math.abs((settings.framing.perspective_horizontal ?? 0) - (defaultSettings.framing.perspective_horizontal ?? 0)) > 0.05 ||
       Math.abs((settings.framing.perspective_vertical ?? 0) - (defaultSettings.framing.perspective_vertical ?? 0)) > 0.05 ||
-      lensDistortionDirty ||
       cropBoxDirty,
     generative: Boolean(
       settings.cleanup_id ||

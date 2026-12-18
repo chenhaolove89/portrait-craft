@@ -488,6 +488,14 @@ export function usePresetV2Thumbnails({
     };
   }, [classicByPath, enabled, health, healthError, mode, previewBusy, previewCurrent, previewSource]);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (!enabled || mode !== "edit" || !previewSource || !health || healthError) return;
     if (!previewCurrent || previewBusy) return;
@@ -500,21 +508,30 @@ export function usePresetV2Thumbnails({
       .map((item) => item.id)
       .slice(0, 16);
     if (!targetIds.length) return;
-    let cancelled = false;
     const targetPath = previewSource;
     const targetStamp = new Map(presetsV2.map((p) => [p.id, p.updated_at]));
     const timer = window.setTimeout(() => {
+      if (!mountedRef.current) return;
       if (attemptedKeysRef.current.size > 1024) attemptedKeysRef.current.clear();
-      for (const id of targetIds) {
-        attemptedKeysRef.current.add(`${targetPath}::${id}@${targetStamp.get(id) ?? ""}`);
+      const batchKeys = targetIds.map((id) => `${targetPath}::${id}@${targetStamp.get(id) ?? ""}`);
+      for (const key of batchKeys) {
+        attemptedKeysRef.current.add(key);
       }
       void fetchPresetV2Thumbnails(targetPath, targetIds, 160)
         .then((res) => {
-          if (cancelled) return;
+          if (!mountedRef.current) return;
           setThumbsByPath((prev) => {
             const merged = { ...(prev[targetPath] ?? {}), ...res.thumbnails };
-            const entries = Object.entries(prev).slice(-12);
-            return { ...Object.fromEntries(entries), [targetPath]: merged };
+            const restEntries = Object.entries(prev).filter(([path]) => path !== targetPath);
+            const evicted = restEntries.slice(0, Math.max(0, restEntries.length - 11));
+            for (const [evictedPath] of evicted) {
+              const prefix = `${evictedPath}::`;
+              for (const k of Array.from(attemptedKeysRef.current)) {
+                if (k.startsWith(prefix)) attemptedKeysRef.current.delete(k);
+              }
+            }
+            const keptEntries = restEntries.slice(-11);
+            return { ...Object.fromEntries(keptEntries), [targetPath]: merged };
           });
         })
         .catch(() => {
@@ -522,7 +539,6 @@ export function usePresetV2Thumbnails({
         });
     }, 120);
     return () => {
-      cancelled = true;
       window.clearTimeout(timer);
     };
   }, [activeTab, enabled, health, healthError, mode, presetsV2, previewBusy, previewCurrent, previewSource, thumbsByPath]);
