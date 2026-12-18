@@ -112,6 +112,9 @@ export function planSharedImage(
     next.base = image;
     return { state: next, apply: false };
   }
+  if (local && current.base && current.base.revision >= image.revision && current.pending?.reason !== "missing_original") {
+    return { state: next, apply: false };
+  }
   const newOrRecoveredSource = !current.server || current.pending?.reason === "missing_original";
   if (local && current.base && sameImageContent(local, sharedImageContent(current.base))) {
     next.base = image;

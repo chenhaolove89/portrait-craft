@@ -280,6 +280,7 @@ export function MobileP2pDialog({
   }, [open, supported, tsnetStatus?.running, tsnetStatus?.needsLogin, irohStatus?.running, refreshAll]);
 
   const handleStartTsnet = async (overrideAutoStart?: boolean) => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -310,6 +311,7 @@ export function MobileP2pDialog({
   };
 
   const handleStopTsnet = async () => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -328,6 +330,7 @@ export function MobileP2pDialog({
   };
 
   const handleLogoutTsnet = async () => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -346,6 +349,7 @@ export function MobileP2pDialog({
   };
 
   const handleRotateSharedToken = async () => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -366,7 +370,7 @@ export function MobileP2pDialog({
   };
 
   const handleToggleTsnetAutoStart = async (checked: boolean) => {
-    if (!tsnetStatus) return;
+    if (!tsnetStatus || busyRef.current) return;
     if (tsnetStatus.running) {
       await handleStartTsnet(checked);
       return;
@@ -394,6 +398,7 @@ export function MobileP2pDialog({
 
   // Backup iroh handlers
   const handleStartIroh = async (overrideAutoStart?: boolean) => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -418,6 +423,7 @@ export function MobileP2pDialog({
   };
 
   const handleStopIroh = async () => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -438,6 +444,7 @@ export function MobileP2pDialog({
   };
 
   const handleRotateIrohOnly = async () => {
+    if (busyRef.current) return;
     statusSeqRef.current += 1;
     busyRef.current = true;
     setErrorText(null);
@@ -446,6 +453,8 @@ export function MobileP2pDialog({
       const next = await doRotateIrohToken();
       statusSeqRef.current += 1;
       applyIrohStatus(next);
+      const nextTs = await doFetchTsnetStatus().catch(() => null);
+      if (nextTs) applyTsnetStatus(nextTs);
       emitNotice("配对密钥已重置，旧设备配对码已立即失效。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
@@ -456,7 +465,7 @@ export function MobileP2pDialog({
   };
 
   const handleToggleIrohAutoStart = async (checked: boolean) => {
-    if (!irohStatus) return;
+    if (!irohStatus || busyRef.current) return;
     if (irohStatus.running) {
       await handleStartIroh(checked);
       return;
@@ -900,7 +909,14 @@ export function MobileP2pDialog({
                               type="button"
                               className="btn btn-glass btn-xs"
                               disabled={Boolean(busyLabel) || irohStatus.usingEnvToken}
-                              onClick={() => void handleRotateIrohOnly()}
+                              onClick={() =>
+                                void (
+                                  tsnetStatus?.sidecarAvailable !== false &&
+                                  (tsOnline || tsnetStatus?.running || sysTsOnline)
+                                    ? handleRotateSharedToken()
+                                    : handleRotateIrohOnly()
+                                )
+                              }
                             >
                               <KeyRound size={13} />
                               <span>重置配对密钥</span>

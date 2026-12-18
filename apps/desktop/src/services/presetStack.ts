@@ -424,7 +424,26 @@ function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boolean): 
     smile_line_sculpt: Math.min(s.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT),
     skin_whitening: Math.min(s.skin_whitening, CHILD_SAFE_MAX_WHITENING),
   };
-  return { ...recipe, strength_overrides: clamped };
+  const clampedFaceEdits = recipe.face_edits.map((edit) => {
+    const nextOverrides = { ...edit.overrides };
+    if (typeof nextOverrides.skin_smoothing === "number") {
+      nextOverrides.skin_smoothing = Math.min(nextOverrides.skin_smoothing, CHILD_SAFE_MAX_SKIN_SMOOTHING);
+    }
+    if (typeof nextOverrides.fine_wrinkle_removal === "number") {
+      nextOverrides.fine_wrinkle_removal = Math.min(nextOverrides.fine_wrinkle_removal, CHILD_SAFE_MAX_WRINKLE_SCULPT);
+    }
+    if (typeof nextOverrides.smile_line_sculpt === "number") {
+      nextOverrides.smile_line_sculpt = Math.min(nextOverrides.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT);
+    }
+    if (typeof nextOverrides.skin_whitening === "number") {
+      nextOverrides.skin_whitening = Math.min(nextOverrides.skin_whitening, CHILD_SAFE_MAX_WHITENING);
+    }
+    if (typeof nextOverrides.smooth_face_contour === "number") {
+      nextOverrides.smooth_face_contour = 0;
+    }
+    return { ...edit, overrides: nextOverrides };
+  });
+  return { ...recipe, strength_overrides: clamped, face_edits: clampedFaceEdits };
 }
 
 /** Reset only the fields owned by `scopes` to neutral values (leaving all other scopes untouched). */
@@ -1181,9 +1200,13 @@ export function applyPresetV2ToRecipe(
   };
   const patched = materializeSlotIntoRecipe(recipe, tempSlot);
   const reconciledStack = reconcileManualEdit(recipe, patched, stack);
+  const finalStack =
+    effectiveChildSafe && reconciledStack.portrait && !reconciledStack.portrait.childSafe
+      ? { ...reconciledStack, portrait: { ...reconciledStack.portrait, childSafe: true } }
+      : reconciledStack;
   return {
     recipe: patched,
-    stack: reconciledStack,
+    stack: finalStack,
     label: `专项微调：${preset.name}`,
   };
 }

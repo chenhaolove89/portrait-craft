@@ -17,7 +17,10 @@ body:has(.public-review, .review-state-page),
   min-height: 100%;
   overflow-x: clip;
 }
-body:has(.public-review), body:has(.review-state-page) {
+body:has(.public-review),
+body:has(.review-state-page),
+#root:has(.public-review),
+#root:has(.review-state-page) {
   background: var(--review-ground);
   color: var(--review-ink);
   font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;

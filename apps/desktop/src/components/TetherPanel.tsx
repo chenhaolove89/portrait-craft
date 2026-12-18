@@ -4,6 +4,7 @@ import { getFtpTetherStatus, startFtpTether, stopFtpTether } from "../services/c
 import { localizePresetName } from "../services/recipes";
 import type { TetherLiveConfig } from "../services/useTetherAndDeliveryJobs";
 import type { FtpTetherStatus, PresetConfig, TetherCapture, TetherSession } from "../types/api";
+import { CollapsibleDetails } from "./workbench/CollapsibleDetails";
 
 export interface TetherPanelProps {
   inputDir: string;
@@ -175,19 +176,21 @@ export function TetherPanel({
   const activePresetLabel = localizePresetName(currentPresetName, currentPresetName);
 
   return (
-    <details
+    <CollapsibleDetails
       className="delivery-panel tether-panel"
-      open={panelOpen || watching || Boolean(ftpStatus?.running)}
-      onToggle={(event) => setPanelOpen(event.currentTarget.open)}
+      autoOpen={defaultOpen || watching || Boolean(ftpStatus?.running)}
+      onOpenChange={setPanelOpen}
+      summary={
+        <>
+          <Camera size={14} aria-hidden="true" /> 联机即拍即修
+          {session && (
+            <span className={`tether-summary-badge ${watching ? "is-live" : ""}`}>
+              {watching ? "Live · " : ""}已导入 {session.captured_count} 张
+            </span>
+          )}
+        </>
+      }
     >
-      <summary>
-        <Camera size={14} aria-hidden="true" /> 联机即拍即修
-        {session && (
-          <span className={`tether-summary-badge ${watching ? "is-live" : ""}`}>
-            {watching ? "Live · " : ""}已导入 {session.captured_count} 张
-          </span>
-        )}
-      </summary>
 
       <label className="field">
         <span>相机监视文件夹</span>
@@ -349,6 +352,6 @@ export function TetherPanel({
           <span className="delivery-error">{ftpNotice || ftpStatus?.last_error}</span>
         )}
       </div>
-    </details>
+    </CollapsibleDetails>
   );
 }

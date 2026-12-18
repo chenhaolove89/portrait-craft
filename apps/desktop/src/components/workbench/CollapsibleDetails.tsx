@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 interface CollapsibleDetailsProps {
   className?: string;
   autoOpen: boolean;
+  onOpenChange?: (open: boolean) => void;
   summary: ReactNode;
   children: ReactNode;
 }
@@ -17,15 +18,19 @@ interface CollapsibleDetailsProps {
 export function CollapsibleDetails({
   className,
   autoOpen,
+  onOpenChange,
   summary,
   children,
 }: CollapsibleDetailsProps) {
   const [open, setOpen] = useState(autoOpen);
   const prevAutoOpenRef = useRef(autoOpen);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   useEffect(() => {
     if (autoOpen && !prevAutoOpenRef.current) {
       setOpen(true);
+      onOpenChangeRef.current?.(true);
     }
     prevAutoOpenRef.current = autoOpen;
   }, [autoOpen]);
@@ -35,7 +40,9 @@ export function CollapsibleDetails({
       className={className}
       open={open}
       onToggle={(event) => {
-        setOpen(event.currentTarget.open);
+        const nextOpen = event.currentTarget.open;
+        setOpen(nextOpen);
+        onOpenChangeRef.current?.(nextOpen);
       }}
     >
       <summary>{summary}</summary>

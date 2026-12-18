@@ -988,15 +988,23 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
     preserve_exif: recipe.preserve_exif ?? true,
     tiff_compression: recipe.tiff_compression ?? "none",
     webp_lossless: recipe.webp_lossless === true,
-    color_match:
-      recipe.color_match && !isNetworkOrDevicePath(recipe.color_match.reference_path)
-        ? {
-            ...recipe.color_match,
-            method: recipe.color_match.method === "lut_3d" || recipe.color_match.method === "neural_lut"
-              ? recipe.color_match.method
-              : "reinhard",
-          }
-        : null,
+    color_match: (() => {
+      const cm = record(recipe.color_match);
+      if (!cm || typeof cm.reference_path !== "string") return null;
+      const refPath = cm.reference_path.trim();
+      if (!refPath || isNetworkOrDevicePath(refPath)) return null;
+      return {
+        reference_path: refPath,
+        strength: Math.max(0, Math.min(1, finiteNumber(cm.strength, 0.75))),
+        histogram_match: cm.histogram_match === true,
+        protect_skin: cm.protect_skin !== false,
+        ...(typeof cm.region_match === "boolean" ? { region_match: cm.region_match } : {}),
+        method:
+          cm.method === "lut_3d" || cm.method === "neural_lut"
+            ? cm.method
+            : "reinhard",
+      };
+    })(),
     watermark: normalizeWatermark(recipe.watermark),
     filename_template: normalizeFilenameTemplate(recipe.filename_template),
     art_frame: normalizeArtFrame(recipe.art_frame),

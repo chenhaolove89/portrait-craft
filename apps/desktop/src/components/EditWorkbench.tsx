@@ -342,18 +342,30 @@ export function EditWorkbench({
     }
   };
 
-  useEffect(() => {
-    if (brushFocusRequest <= 0) return;
-    setActiveCategory("local");
-    if (relightGizmoVisible) onToggleRelightGizmo?.(false);
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
-  }, [brushFocusRequest, onToggleRelightGizmo, relightGizmoVisible]);
+  const relightControlRef = useRef({ relightGizmoVisible, onToggleRelightGizmo });
+  relightControlRef.current = { relightGizmoVisible, onToggleRelightGizmo };
+  const lastBrushFocusRequestRef = useRef(0);
+  const prevCropModeRef = useRef(false);
 
   useEffect(() => {
-    if (!cropMode) return;
+    if (brushFocusRequest <= lastBrushFocusRequestRef.current) return;
+    lastBrushFocusRequestRef.current = brushFocusRequest;
+    setActiveCategory("local");
+    if (relightControlRef.current.relightGizmoVisible) {
+      relightControlRef.current.onToggleRelightGizmo?.(false);
+    }
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [brushFocusRequest]);
+
+  useEffect(() => {
+    const enteringCrop = cropMode && !prevCropModeRef.current;
+    prevCropModeRef.current = cropMode;
+    if (!enteringCrop) return;
     setActiveCategory("crop");
-    if (relightGizmoVisible) onToggleRelightGizmo?.(false);
-  }, [cropMode, onToggleRelightGizmo, relightGizmoVisible]);
+    if (relightControlRef.current.relightGizmoVisible) {
+      relightControlRef.current.onToggleRelightGizmo?.(false);
+    }
+  }, [cropMode]);
 
   const prevLocalSyncRef = useRef<LocalBrushSyncState>({
     inBrushTab: activeCategory === "local",

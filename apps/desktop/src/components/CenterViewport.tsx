@@ -86,6 +86,7 @@ interface CenterViewportProps {
   previewBusy: boolean;
   previewCurrent: boolean;
   previewReady: boolean;
+  stagedPreviewActive?: boolean;
   backendState?: "connecting" | "ready" | "offline";
   previewError?: string | null;
   onRetryBackend?: () => void;
@@ -162,6 +163,7 @@ export function CenterViewport({
   previewBusy,
   previewCurrent,
   previewReady,
+  stagedPreviewActive,
   backendState = "ready",
   previewError = null,
   onRetryBackend,
@@ -1099,7 +1101,45 @@ export function CenterViewport({
   }
 
   const zoomPercent = Math.round(effectiveScale * 100);
-  const showOverlayControls = previewReady && !comparing && !showingBefore && !!basePreview;
+  const hasStagedPreview = stagedPreviewActive ?? (previewCurrent && !previewBusy && !previewReady);
+  const showOverlayControls = !comparing && !showingBefore && !!basePreview && !hasStagedPreview;
+  const hasBackendLocalMask = Boolean(
+    basePreview?.local_mask && localLayer && basePreview.local_mask_layer_id === localLayer.id,
+  );
+  const renderedLocalLayer = renderedRecipe?.adjustments.local_adjustments.find(
+    (item) => item.id === localLayer?.id,
+  );
+  const localMaskSig = (item: LocalAdjustment) => JSON.stringify([
+    item.mask_type ?? "brush",
+    item.invert === true,
+    item.feather ?? 0,
+    item.opacity,
+    item.strokes,
+    item.linear_gradient ?? null,
+    item.radial_gradient ?? null,
+    item.interactive_prompt ?? null,
+    item.range_mask ?? null,
+    item.modifiers ?? null,
+  ]);
+  const localMaskMatchesRendered = Boolean(
+    hasBackendLocalMask && localLayer && (
+      renderedRecipe == null
+        ? previewCurrent
+        : Boolean(renderedLocalLayer && localMaskSig(renderedLocalLayer) === localMaskSig(localLayer))
+    ),
+  );
+  const isPureBrushLayer = Boolean(
+    localLayer &&
+    localMaskType === "brush" &&
+    !localLayer.invert &&
+    (!localLayer.range_mask || localLayer.range_mask.mode === "none") &&
+    !(localLayer.modifiers && localLayer.modifiers.length > 0),
+  );
+  const canLiveReplaceLocalMask =
+    isPureBrushLayer ||
+    (!localBrushRefine &&
+      (localMaskType === "interactive_ai" || localMaskType === "linear_gradient" || localMaskType === "radial_gradient"));
+  const showBackendLocalMask = hasBackendLocalMask && (!canLiveReplaceLocalMask || localMaskMatchesRendered);
   const liquifyModeLabel: Record<string, string> = {
     push: "推拉刷",
     reconstruct: "重建刷",
@@ -1578,7 +1618,7 @@ export function CenterViewport({
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
                     {!repairActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && localActive && localLayer && localEditorState.showMask &&
-                      basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id && (
+                      showBackendLocalMask && basePreview.local_mask && (
                         <img src={basePreview.local_mask} alt="复合局部蒙版预览" className="clothing-mask-overlay" />
                       )}
                     {liquifyActive && liquifyState && onLiquifyStroke && onFreezeStroke ? (
@@ -1625,7 +1665,7 @@ export function CenterViewport({
                         framing={renderedFraming}
                         layer={localLayer}
                         pointLabelMode={localEditorState.interactivePointLabel ?? 1}
-                        showMask={localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id)}
+                        showMask={localEditorState.showMask && !showBackendLocalMask}
                         suspended={effectivePanActive || isPanning}
                         onUpdateLayer={onLocalUpdateLayer}
                       />
@@ -1635,7 +1675,7 @@ export function CenterViewport({
                         preview={basePreview}
                         framing={renderedFraming}
                         layer={localLayer}
-                        showMask={localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer.id)}
+                        showMask={localEditorState.showMask && !showBackendLocalMask}
                         suspended={effectivePanActive || isPanning}
                         onUpdateLayer={onLocalUpdateLayer}
                       />
@@ -1671,7 +1711,7 @@ export function CenterViewport({
                         showMask={
                           repairActive
                             ? repairEditor.showMask
-                            : (localEditorState.showMask && !(basePreview.local_mask && basePreview.local_mask_layer_id === localLayer?.id))
+                            : (localEditorState.showMask && !showBackendLocalMask)
                         }
                         cloneSource={tool === "clone" ? repairEditor.cloneSource : undefined}
                         onPickSource={tool === "clone" ? onPickCloneSource : undefined}
@@ -1956,7 +1996,6 @@ export function CenterViewport({
             aria-label="画布悬浮工具栏"
             {...({ focusgroup: "toolbar wrap" } as Record<string, unknown>)}
             onKeyDown={(event) => {
-              if (typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype) return;
               if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)) return;
               const buttons = Array.from(
                 event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
@@ -1964,6 +2003,8 @@ export function CenterViewport({
               if (!buttons.length) return;
               const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
               if (currentIndex < 0) return;
+              event.stopPropagation();
+              if (typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype) return;
               event.preventDefault();
               const nextIndex =
                 event.key === "Home"

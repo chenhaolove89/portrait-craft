@@ -49,7 +49,7 @@ export function RightAgentDrawer({
   ]);
   const wsRef = useRef<WebSocket | null>(null);
   const [renderingId, setRenderingId] = useState<string | null>(null);
-  const [appliedId, setAppliedId] = useState<string | null>(null);
+  const [appliedIds, setAppliedIds] = useState<Set<string>>(() => new Set());
   const contextRef = useRef({ input_path: inputPath, recipe });
   contextRef.current = { input_path: inputPath, recipe };
   const prepareRef = useRef(onPrepareEdit);
@@ -288,14 +288,17 @@ export function RightAgentDrawer({
                 <div className="tool-card-title"><Wrench size={12} /><span>{entry.text}</span></div>
                 <ul>{entry.proposal.changes.map((change) => <li key={change}>{change}</li>)}</ul>
                 <button type="button" className="btn btn-secondary" aria-label="应用 AI 调节"
-                  disabled={entry.previewState !== "ready" || appliedId === entry.proposal.id}
+                  disabled={entry.previewState !== "ready" || appliedIds.has(entry.proposal.id)}
                   onClick={() => {
-                    if (onApplyEdit(entry.proposal!)) setAppliedId(entry.proposal!.id);
-                    else setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
-                      ...candidate, actionError: "该预览已过期，请选回对应照片后重新生成。",
-                    } : candidate));
+                    if (onApplyEdit(entry.proposal!)) {
+                      setAppliedIds((prev) => new Set(prev).add(entry.proposal!.id));
+                    } else {
+                      setEntries((prev) => prev.map((candidate) => candidate.id === entry.id ? {
+                        ...candidate, actionError: "该预览已过期，请选回对应照片后重新生成。",
+                      } : candidate));
+                    }
                   }}>
-                  {appliedId === entry.proposal.id ? "已应用" : "应用调节"}
+                  {appliedIds.has(entry.proposal.id) ? "已应用" : "应用调节"}
                 </button>
                 {entry.actionError && <div className="text-warn" role="alert">{entry.actionError}</div>}
               </div>

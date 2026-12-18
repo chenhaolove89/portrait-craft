@@ -262,6 +262,7 @@ export function AppSettingsDialog({
   const [clearBusy, setClearBusy] = useState(false);
   const [telError, setTelError] = useState<string | null>(null);
   const telSeqRef = useRef(0);
+  const foundationSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
   // Foundation & Updates state
@@ -296,6 +297,7 @@ export function AppSettingsDialog({
     return () => {
       mountedRef.current = false;
       telSeqRef.current += 1;
+      foundationSeqRef.current += 1;
       if (inlineNoticeTimerRef.current !== null) window.clearTimeout(inlineNoticeTimerRef.current);
     };
   }, []);
@@ -325,6 +327,7 @@ export function AppSettingsDialog({
   useEffect(() => {
     if (!open) {
       telSeqRef.current += 1;
+      foundationSeqRef.current += 1;
       setTelLoading(false);
       setTelSaving(false);
       setFlushBusy(false);
@@ -333,6 +336,7 @@ export function AppSettingsDialog({
     }
     let cancelled = false;
     const seq = ++telSeqRef.current;
+    const foundationSeq = ++foundationSeqRef.current;
     setAutoOpenLast(loadProjectHubPreferences().autoOpenLastProject);
     const updatePrefs = loadUpdatePreferences();
     setAutoUpdate(updatePrefs.autoCheckEnabled);
@@ -362,7 +366,9 @@ export function AppSettingsDialog({
       });
     void fetchFoundationModels()
       .then((res) => {
-        if (!cancelled) setFoundationStatus(res);
+        if (!cancelled && mountedRef.current && foundationSeqRef.current === foundationSeq) {
+          setFoundationStatus(res);
+        }
       })
       .catch(() => {});
     return () => {
@@ -522,10 +528,13 @@ export function AppSettingsDialog({
   }
 
   async function handleInstallFoundation() {
+    if (foundationBusy) return;
+    const seq = ++foundationSeqRef.current;
     setFoundationBusy(true);
     setFoundationFeedback(null);
     try {
       const res = await installFoundationModels(false);
+      if (!mountedRef.current || foundationSeqRef.current !== seq) return;
       setFoundationStatus(res);
       onRefreshHealth?.();
       const total = res.models.length || 5;
@@ -544,24 +553,32 @@ export function AppSettingsDialog({
         onNotice?.(msg);
       }
     } catch (err) {
+      if (!mountedRef.current || foundationSeqRef.current !== seq) return;
       const msg = err instanceof Error ? err.message : "基础组件补全失败";
       setFoundationFeedback({ kind: "error", text: msg });
       onNotice?.(msg);
     } finally {
-      setFoundationBusy(false);
+      if (mountedRef.current && foundationSeqRef.current === seq) {
+        setFoundationBusy(false);
+      }
     }
   }
 
   async function handleCheckUpdate() {
+    if (updateChecking) return;
     setUpdateChecking(true);
     try {
       const res = await checkAppUpdate(true);
+      if (!mountedRef.current) return;
       setUpdateResult(res);
       if (res.checked) markStartupUpdateChecked();
     } catch (err) {
+      if (!mountedRef.current) return;
       emitNotice(err instanceof Error ? err.message : "检查更新失败", "error");
     } finally {
-      setUpdateChecking(false);
+      if (mountedRef.current) {
+        setUpdateChecking(false);
+      }
     }
   }
 

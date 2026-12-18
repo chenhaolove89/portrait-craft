@@ -45,6 +45,7 @@ function paintStroke(
   framing: Framing,
   opacity: number,
   maskColor = "#f0a15c",
+  standaloneDraft = false,
 ) {
   const size: [number, number] = [context.canvas.width, context.canvas.height];
   const diameter = brushDisplaySize(stroke.size, sourceSize, framing, size);
@@ -53,9 +54,11 @@ function paintStroke(
     return [framed[0] * size[0], framed[1] * size[1]];
   });
   const baseAlpha = stroke.flow * opacity * 0.55;
-  context.globalCompositeOperation = stroke.mode === "erase" ? "destination-out" : "source-over";
-  context.strokeStyle = maskColor;
-  context.fillStyle = maskColor;
+  const eraseAsOverlay = standaloneDraft && stroke.mode === "erase";
+  const drawColor = eraseAsOverlay ? "#6eb9ff" : maskColor;
+  context.globalCompositeOperation = stroke.mode === "erase" && !eraseAsOverlay ? "destination-out" : "source-over";
+  context.strokeStyle = drawColor;
+  context.fillStyle = drawColor;
   context.lineWidth = diameter;
   context.lineCap = "round";
   context.lineJoin = "round";
@@ -121,11 +124,12 @@ export function LocalMaskCanvas({
       canvas.width = image.naturalWidth;
       canvas.height = image.naturalHeight;
       const context = canvas.getContext("2d");
-      if (!context || !showMask) return;
-      const visibleStrokes = [...(strokes ?? [])];
-      if (draft) visibleStrokes.push(draft);
+      if (!context || (!showMask && !draft)) return;
+      const visibleStrokes = showMask
+        ? [...(strokes ?? []), ...(draft ? [draft] : [])]
+        : (draft ? [draft] : []);
       visibleStrokes.forEach((stroke) => paintStroke(
-        context, stroke, preview.source_size, framing, opacity, maskColor,
+        context, stroke, preview.source_size, framing, opacity, maskColor, !showMask,
       ));
       context.filter = "none";
       context.globalAlpha = 1;

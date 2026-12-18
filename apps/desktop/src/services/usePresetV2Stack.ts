@@ -447,7 +447,12 @@ export function usePresetV2Thumbnails({
       setClassicLoading(false);
       return;
     }
-    if (!previewCurrent || previewBusy) return;
+    if (!previewCurrent || previewBusy) {
+      classicAbortRef.current?.abort();
+      classicAbortRef.current = null;
+      setClassicLoading(false);
+      return;
+    }
 
     classicAbortRef.current?.abort();
     const controller = new AbortController();
@@ -476,6 +481,10 @@ export function usePresetV2Thumbnails({
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      if (classicAbortRef.current === controller) {
+        classicAbortRef.current = null;
+        setClassicLoading(false);
+      }
     };
   }, [classicByPath, enabled, health, healthError, mode, previewBusy, previewCurrent, previewSource]);
 

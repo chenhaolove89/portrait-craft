@@ -164,8 +164,13 @@ export function computeCategoryDirtyMap(
     Math.abs((settings.detail.noise_reduction ?? 0) - (defaultSettings.detail.noise_reduction ?? 0)) > 0.005 ||
     Math.abs((settings.detail.grain ?? 0) - (defaultSettings.detail.grain ?? 0)) > 0.005;
 
+  const hueDelta = (h1: number, h2: number) => {
+    const d = Math.abs((((h1 - h2) % 360) + 360) % 360);
+    return Math.min(d, 360 - d);
+  };
+
   const wheelDiffers = (a: ColorWheelSettings, b: ColorWheelSettings) =>
-    ((a.saturation > 0 || b.saturation > 0) && Math.abs(a.hue - b.hue) > 0.5) ||
+    ((a.saturation > 0 || b.saturation > 0) && hueDelta(a.hue, b.hue) > 0.5) ||
     Math.abs(a.saturation - b.saturation) > 0.5 ||
     Math.abs(a.luminance - b.luminance) > 0.5;
 

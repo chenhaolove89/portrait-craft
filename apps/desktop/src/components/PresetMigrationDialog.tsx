@@ -297,6 +297,7 @@ export function PresetMigrationDialog({
 
   async function handleExtractHald() {
     if (!haldFile || isSavingRef.current) return;
+    isSavingRef.current = true;
     setHaldBusy(true);
     setHaldError("");
     setToast("");
@@ -321,12 +322,14 @@ export function PresetMigrationDialog({
     } catch (problem) {
       setHaldError(problem instanceof Error ? problem.message : "色卡提取失败，请确认未裁剪且导出为 PNG。");
     } finally {
+      isSavingRef.current = false;
       setHaldBusy(false);
     }
   }
 
   async function handleDecomposeExistingLut() {
     if (!selectedLutId || isSavingRef.current) return;
+    isSavingRef.current = true;
     setLutDecomposeBusy(true);
     setHaldError("");
     setToast("");
@@ -348,6 +351,7 @@ export function PresetMigrationDialog({
     } catch (problem) {
       setHaldError(problem instanceof Error ? problem.message : "LUT 白盒拆解失败。");
     } finally {
+      isSavingRef.current = false;
       setLutDecomposeBusy(false);
     }
   }
@@ -391,6 +395,7 @@ export function PresetMigrationDialog({
       (item): item is PresetV2CreatePayload => Boolean(item),
     );
     if (!drafts.length) return;
+    isSavingRef.current = true;
     setPairSaving(true);
     setPairError("");
     const created: PresetV2[] = [];
@@ -416,6 +421,7 @@ export function PresetMigrationDialog({
           : "保存反推预设失败。",
       );
     } finally {
+      isSavingRef.current = false;
       setPairSaving(false);
     }
   }
@@ -450,6 +456,7 @@ export function PresetMigrationDialog({
 
   async function handleSavePanelDraft(applyImmediately: boolean) {
     if (!panelResult?.draft_preset || isSavingRef.current) return;
+    isSavingRef.current = true;
     setPanelSaving(true);
     setPanelError("");
     try {
@@ -460,6 +467,7 @@ export function PresetMigrationDialog({
     } catch (problem) {
       setPanelError(problem instanceof Error ? problem.message : "入库参数映射预设失败。");
     } finally {
+      isSavingRef.current = false;
       setPanelSaving(false);
     }
   }
@@ -655,7 +663,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={!haldFile || haldBusy}
+                      disabled={!haldFile || isSaving}
                       onClick={() => void handleExtractHald()}
                     >
                       <Sparkles size={12} aria-hidden="true" />
@@ -723,7 +731,7 @@ export function PresetMigrationDialog({
                         <button
                           type="button"
                           className="btn btn-secondary btn-xs"
-                          disabled={!selectedLutId || lutDecomposeBusy}
+                          disabled={!selectedLutId || isSaving}
                           onClick={() => void handleDecomposeExistingLut()}
                         >
                           {lutDecomposeBusy ? "拆解中…" : "拆解为白盒预设"}
@@ -972,7 +980,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      disabled={pairSaving}
+                      disabled={isSaving}
                       onClick={() => void handleSavePairDrafts(true)}
                     >
                       <Check size={12} aria-hidden="true" />
@@ -981,7 +989,7 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="btn btn-glass btn-xs"
-                      disabled={pairSaving}
+                      disabled={isSaving}
                       onClick={() => void handleSavePairDrafts(false)}
                     >
                       仅保存到预设库
@@ -1019,7 +1027,12 @@ export function PresetMigrationDialog({
                       <select
                         aria-label="源软件参数体系"
                         value={panelSoftware}
-                        onChange={(event) => setPanelSoftware(event.target.value as CommercialSoftwareProfile)}
+                        disabled={panelBusy}
+                        onChange={(event) => {
+                          panelSeqRef.current += 1;
+                          setPanelSoftware(event.target.value as CommercialSoftwareProfile);
+                          setPanelResult(null);
+                        }}
                       >
                         <option value="pixcake">像素蛋糕 (PixCake)</option>
                         <option value="meitu">美图云修</option>
@@ -1033,7 +1046,12 @@ export function PresetMigrationDialog({
                         aria-label="参数映射预设名称"
                         value={panelPresetName}
                         maxLength={60}
-                        onChange={(event) => setPanelPresetName(event.target.value)}
+                        disabled={panelBusy}
+                        onChange={(event) => {
+                          panelSeqRef.current += 1;
+                          setPanelPresetName(event.target.value);
+                          setPanelResult(null);
+                        }}
                       />
                     </label>
                   </div>
@@ -1043,9 +1061,12 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="link-btn"
+                      disabled={panelBusy}
                       onClick={() => {
+                        panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_PORTRAIT_TEMPLATE);
                         setPanelPresetName("像素蛋糕商业底妆");
+                        setPanelResult(null);
                       }}
                     >
                       填入像素蛋糕人像底妆配方
@@ -1053,9 +1074,12 @@ export function PresetMigrationDialog({
                     <button
                       type="button"
                       className="link-btn"
+                      disabled={panelBusy}
                       onClick={() => {
+                        panelSeqRef.current += 1;
                         setPanelRecipeText(PIXCAKE_SCENE_TEMPLATE);
                         setPanelPresetName("像素蛋糕日系通透色彩");
+                        setPanelResult(null);
                       }}
                     >
                       填入清透日系调色配方
@@ -1220,7 +1244,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="btn btn-primary btn-xs"
-                        disabled={panelSaving}
+                        disabled={isSaving}
                         onClick={() => void handleSavePanelDraft(true)}
                       >
                         <Check size={12} aria-hidden="true" />
@@ -1229,7 +1253,7 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="btn btn-glass btn-xs"
-                        disabled={panelSaving}
+                        disabled={isSaving}
                         onClick={() => void handleSavePanelDraft(false)}
                       >
                         仅保存到预设库

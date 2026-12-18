@@ -70,6 +70,20 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
 
   const save = async () => {
     if (busy) return;
+    if (!inputDir.trim()) {
+      setError("请先载入照片文件夹后再保存项目版本快照。");
+      setNotice(null);
+      setBlocked(null);
+      setPendingRestore(null);
+      return;
+    }
+    if (!outputDir.trim()) {
+      setError("请先在「交付」或「项目设置」中设置导出目录后再保存项目版本快照。");
+      setNotice(null);
+      setBlocked(null);
+      setPendingRestore(null);
+      return;
+    }
     setBusy("create");
     setError(null);
     setNotice(null);

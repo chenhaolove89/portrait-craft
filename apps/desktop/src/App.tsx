@@ -268,6 +268,13 @@ export function App({
   const requestedPreview = useRef<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const roiAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    previewVersion.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    roiAbortRef.current?.abort();
+    roiAbortRef.current = null;
+  }, []);
   const inspectionVersion = useRef(0);
   const activeInspection = useRef<number | null>(null);
   const copiedRecipeRef = useRef<WorkbenchRecipe | null>(null);
@@ -1806,6 +1813,7 @@ export function App({
               previewBusy={previewBusy}
               previewCurrent={previewCurrent || !!stagedPreview}
               previewReady={previewReady}
+              stagedPreviewActive={Boolean(stagedPreview)}
               backendState={healthError ? "offline" : health ? "ready" : "connecting"}
               previewError={previewError ?? healthError}
               onRetryBackend={() => void refreshHealth()}

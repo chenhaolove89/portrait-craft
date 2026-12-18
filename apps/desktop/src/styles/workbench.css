@@ -1767,9 +1767,11 @@
   position: absolute;
   top: -10px;
   left: -10px;
+  width: auto;
   min-width: 20px;
   height: 20px;
   padding: 0 5px;
+  transform: none;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.24);
   background: rgba(16, 17, 20, 0.78);
@@ -1797,6 +1799,12 @@
   background: rgba(214, 184, 141, 0.28);
   border-color: var(--pc-accent-bright);
   color: var(--pc-accent-bright);
+  outline: none;
+}
+
+.studio-workbench .face-marker:focus-visible {
+  outline: 2px solid var(--pc-accent-bright);
+  outline-offset: 2px;
 }
 
 .canvas-drop-overlay {

@@ -590,7 +590,11 @@ fn spawn_backend_process(
 
 fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
     if let Ok(url) = std::env::var("PORTRAIT_CRAFT_API_URL") {
-        if !url.is_empty() && !url.contains("127.0.0.1:8765") && !url.contains("localhost:8765") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty()
+            && !trimmed.contains("127.0.0.1:8765")
+            && !trimmed.contains("localhost:8765")
+        {
             state.set_launch_mode("external");
             return;
         }
@@ -684,10 +688,13 @@ fn try_autostart_backend(app: &tauri::AppHandle, state: &ManagedBackend) {
 
 #[tauri::command]
 fn get_backend_url(state: tauri::State<'_, ManagedBackend>) -> Option<String> {
-    if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_API_URL") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    let launch_mode = state.launch_mode.lock().map(|v| *v).unwrap_or("none");
+    if launch_mode == "external" || launch_mode == "none" {
+        if let Ok(explicit) = std::env::var("PORTRAIT_CRAFT_API_URL") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
         }
     }
     Some(format!("http://127.0.0.1:{}", state.active_port()))
@@ -710,9 +717,13 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    let url = explicit_url
-        .clone()
-        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let url = if launch_mode == "external" || launch_mode == "none" {
+        explicit_url
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{port}"))
+    } else {
+        format!("http://127.0.0.1:{port}")
+    };
     let reachable = if explicit_url.is_some() && launch_mode == "external" {
         !starting
     } else {
