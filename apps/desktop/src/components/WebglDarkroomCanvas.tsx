@@ -228,12 +228,23 @@ export function WebglDarkroomCanvas({
     localMaskSatisfied,
   );
 
+  const wasActiveRef = useRef(false);
+  const lastDrawnKeyRef = useRef<string | null>(null);
+  const activeKey = active ? `${contextGeneration}:${readySrc ?? ""}` : null;
+
   useEffect(() => {
     onActiveChange?.(active);
   }, [active, onActiveChange]);
 
+  useEffect(() => () => {
+    onActiveChange?.(false);
+  }, [onActiveChange]);
+
   useEffect(() => {
-    if (!active || !delta || !rendererRef.current) return;
+    if (!active || !delta || !rendererRef.current) {
+      wasActiveRef.current = false;
+      return;
+    }
     let rafId = 0;
     const draw = () => {
       rendererRef.current?.render(
@@ -241,15 +252,19 @@ export function WebglDarkroomCanvas({
         [uv0, uv1, uv2, uv3],
         refW && refH ? [refW, refH] : undefined,
       );
+      lastDrawnKeyRef.current = activeKey;
     };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      rafId = window.requestAnimationFrame(draw);
-      return () => window.cancelAnimationFrame(rafId);
+    const needsSyncDraw = !wasActiveRef.current || lastDrawnKeyRef.current !== activeKey;
+    wasActiveRef.current = true;
+    if (needsSyncDraw || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") {
+      draw();
+      return undefined;
     }
-    draw();
-    return undefined;
+    rafId = window.requestAnimationFrame(draw);
+    return () => window.cancelAnimationFrame(rafId);
   }, [
     active,
+    activeKey,
     colorMatchLut3dB64,
     contextGeneration,
     creativeLut3dB64,

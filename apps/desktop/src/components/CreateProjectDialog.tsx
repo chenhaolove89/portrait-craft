@@ -132,13 +132,22 @@ export function CreateProjectDialog({
       ref={dialogRef}
       className="project-modal-dialog pc-glass-dialog"
       aria-labelledby="create-project-title"
-      {...({ closedby: "any" } as Record<string, unknown>)}
+      {...({ closedby: busy ? "none" : "any" } as Record<string, unknown>)}
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onClose();
       }}
-      onClose={() => {
+      onClose={(event) => {
+        if (open && busy) {
+          const node = event.currentTarget;
+          try {
+            node.showModal?.();
+          } catch {
+            node.setAttribute("open", "true");
+          }
+          return;
+        }
         if (open && !busy) onClose();
       }}
     >

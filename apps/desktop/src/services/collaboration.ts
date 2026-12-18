@@ -26,7 +26,7 @@ export function normalizeCollaborationUrl(value: string): string {
   } catch {
     throw new Error("请输入完整的协作服务地址，例如 https://craft.example.com。");
   }
-  const local = ["localhost", "127.0.0.1", "::1"].includes(url.hostname);
+  const local = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   if (!["http:", "https:"].includes(url.protocol) || (url.protocol === "http:" && !local)) {
     throw new Error("非本机协作服务必须使用 HTTPS。");
   }

@@ -154,7 +154,11 @@ export function __setNativeSessionBindingForTests(baseUrl?: string, sessionToken
 function syncNativeBindingFromStatus(status: NativeBackendStatus | null): void {
   if (!status) return;
   if (status.url && /^https?:\/\//i.test(status.url)) {
-    nativeApiBase = status.url.trim();
+    const trimmed = status.url.trim();
+    const isDefaultLoopback = trimmed === `http://127.0.0.1:${status.port}`;
+    if (!(status.launch_mode === "external" && nativeApiBase && nativeApiBase !== trimmed && isDefaultLoopback)) {
+      nativeApiBase = trimmed;
+    }
   }
   if (status.session_token && status.session_token.length >= 32) {
     nativeSessionToken = status.session_token;

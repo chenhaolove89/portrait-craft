@@ -21,6 +21,7 @@ import {
 import type { PortraitField, PortraitRangeSpec } from "../../services/parameterRegistry";
 import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../../services/recipes";
 import { OpticalSlider } from "../OpticalSlider";
+import { CollapsibleDetails } from "./CollapsibleDetails";
 import type {
   BlushShade,
   CatchlightStyle,
@@ -278,14 +279,61 @@ export function PortraitRetouchSections({
     return modified;
   };
 
+  const defaultLipstickShade: LipstickShade =
+    (selectedFace !== null ? recipe.strength_overrides.lipstick_shade : presetDefaults.strength_overrides.lipstick_shade)
+    ?? "bean_paste";
+  const defaultLipstickFinish: LipstickFinish =
+    (selectedFace !== null ? recipe.strength_overrides.lipstick_finish : presetDefaults.strength_overrides.lipstick_finish)
+    ?? "satin";
+  const defaultBlushShade: BlushShade =
+    (selectedFace !== null ? recipe.strength_overrides.blush_shade : presetDefaults.strength_overrides.blush_shade)
+    ?? "peach";
+  const defaultContactLensShade: ContactLensShade =
+    (selectedFace !== null ? recipe.strength_overrides.contact_lens_shade : presetDefaults.strength_overrides.contact_lens_shade)
+    ?? "natural";
+
+  const facialDetailModCount = selectedFace === null
+    ? FACIAL_DETAILS.reduce((acc, { field }) => {
+        const curMod = settings.facial_details[field];
+        const defMod = defaultSettings.facial_details[field];
+        const changed =
+          curMod.enabled !== defMod.enabled ||
+          (curMod.enabled && Math.abs(curMod.strength - defMod.strength) > 0.0045);
+        return acc + (changed ? 1 : 0);
+      }, 0) +
+      (settings.facial_details.catchlight.enabled &&
+      (settings.facial_details.catchlight_style ?? "natural") !==
+        (defaultSettings.facial_details.catchlight_style ?? "natural")
+        ? 1
+        : 0)
+    : 0;
+
+  const makeupShadeModCount =
+    (currentLipstickShade !== defaultLipstickShade ? 1 : 0) +
+    (currentLipstickFinish !== defaultLipstickFinish ? 1 : 0) +
+    (currentBlushShade !== defaultBlushShade ? 1 : 0) +
+    (currentContactLensShade !== defaultContactLensShade ? 1 : 0);
+
   const skinModCount =
     countModified(SKIN_WHITENING_SPECS) +
     (selectedFace === null ? countModified(SKIN_GLOBAL_TONE_SPECS) : 0);
-  const detailModCount = countModified(WRINKLE_MAKEUP_SPECS);
-  const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS);
+  const detailModCount = countModified(WRINKLE_MAKEUP_SPECS) + facialDetailModCount;
+  const makeupModCount = countModified(MAKEUP_STRENGTH_SPECS) + makeupShadeModCount;
   const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
-  const faceReshapeModCount = countModified(FACE_RESHAPE_SPECS);
-  const bodyReshapeModCount = countModified(BODY_RESHAPE_SPECS);
+  const faceReshapeModCount =
+    countModified(FACE_RESHAPE_SPECS) +
+    (selectedFace === null &&
+    Boolean(recipe.strength_overrides.allow_face_reshape) !==
+      Boolean(presetDefaults.strength_overrides.allow_face_reshape)
+      ? 1
+      : 0);
+  const bodyReshapeModCount =
+    countModified(BODY_RESHAPE_SPECS) +
+    (selectedFace === null &&
+    Boolean(recipe.strength_overrides.allow_body_reshape) !==
+      Boolean(presetDefaults.strength_overrides.allow_body_reshape)
+      ? 1
+      : 0);
 
   const diagMap = useMemo(() => {
     const map = new Map<number, FaceDiagnostic>();
@@ -365,14 +413,16 @@ export function PortraitRetouchSections({
       {/* ================= 大类：人像美化（分人 + 肤质 / 祛瑕 / 面部 / 美型） ================= */}
       <div className="inspector-category-pane" hidden={!showPortraitPane}>
         {/* 人脸识别与分人精修 */}
-        <details
+        <CollapsibleDetails
           className="edit-details panel-section face-switcher-card"
-          open={faceRegions.length > 0 || selectedFace !== null}
+          autoOpen={faceRegions.length > 0 || selectedFace !== null}
+          summary={
+            <>
+              <span className="summary-title-text">人像对象与智能识别</span>
+              <small className="tnum">{faceSummaryText}</small>
+            </>
+          }
         >
-          <summary>
-            <span className="summary-title-text">人像对象与智能识别</span>
-            <small className="tnum">{faceSummaryText}</small>
-          </summary>
 
           {renderFaceQuickBar()}
 
@@ -451,7 +501,7 @@ export function PortraitRetouchSections({
               </button>
             </div>
           )}
-        </details>
+        </CollapsibleDetails>
 
         {/* 人像美化 4 项清晰子分类标签 */}
         <div className="atelier-subtabs" role="tablist" aria-label="人像精修子分类">

@@ -42,11 +42,14 @@ export function PresetLibrary({
   const [shareCodeOpen, setShareCodeOpen] = useState(false);
   const [shareCodeText, setShareCodeText] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
   const busy = importing || saving;
 
   function commit(entries: SavedRecipe[]): boolean {
     try {
       storeRecipes(entries);
+      savedRef.current = entries;
       setSaved(entries);
       return true;
     } catch (problem) {
@@ -68,8 +71,8 @@ export function PresetLibrary({
     if (busy) return;
     const title = name.trim();
     if (!title || editorId === null) return;
-    const existing = saved.find((item) => item.id === editorId);
-    if (saved.some((item) => item.id !== editorId && item.name.toLocaleLowerCase() === title.toLocaleLowerCase())) {
+    const existing = savedRef.current.find((item) => item.id === editorId);
+    if (savedRef.current.some((item) => item.id !== editorId && item.name.toLocaleLowerCase() === title.toLocaleLowerCase())) {
       setError("已存在同名预设，请更换名称。");
       return;
     }
@@ -85,14 +88,16 @@ export function PresetLibrary({
           thumbnailFailed = true;
         }
       }
-      const item = existing ? {
-        ...existing, name: title, category: category.trim() || "未分类",
+      const latest = savedRef.current;
+      const latestExisting = existing ? latest.find((item) => item.id === existing.id) : undefined;
+      const item = latestExisting ? {
+        ...latestExisting, name: title, category: category.trim() || "未分类",
         updated_at: new Date().toISOString(),
       } : createSavedRecipe(title, recipe, { category, thumbnail });
-      if (!commit(existing ? saved.map((entry) => entry.id === item.id ? item : entry) : [...saved, item])) return;
+      if (!commit(latestExisting ? latest.map((entry) => entry.id === item.id ? item : entry) : [...latest, item])) return;
       setSelected(item.id);
       setEditorId(null);
-      setStatus((existing ? `已重命名为“${item.name}”。` : `已保存预设“${item.name}”。`) +
+      setStatus((latestExisting ? `已重命名为“${item.name}”。` : `已保存预设“${item.name}”。`) +
         (thumbnailFailed ? " 缩略图暂不可用，完整参数已保存。" : ""));
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "无法保存该预设。");
@@ -145,14 +150,14 @@ export function PresetLibrary({
             clearedNonPortableRefs += 1;
           }
           additions.push(createSavedRecipe(
-            uniquePresetName(entry.name, [...saved, ...additions]), imported, entry,
+            uniquePresetName(entry.name, [...savedRef.current, ...additions]), imported, entry,
           ));
         } catch (problem) {
           problems.push(`${entry.name}: ${problem instanceof Error ? problem.message : "预设参数校验失败"}`);
         }
       }
       if (additions.length) {
-        if (!commit([...saved, ...additions])) return;
+        if (!commit([...savedRef.current, ...additions])) return;
         setSelected(additions[0].id);
         setStatus(
           `已成功导入 ${additions.length} 个预设。` +
@@ -195,8 +200,9 @@ export function PresetLibrary({
   function duplicate(item: SavedRecipe) {
     if (busy) return;
     try {
-      const copy = createSavedRecipe(uniquePresetName(`${item.name} 副本`, saved), item.recipe, item);
-      if (!commit([...saved, copy])) return;
+      const latest = savedRef.current;
+      const copy = createSavedRecipe(uniquePresetName(`${item.name} 副本`, latest), item.recipe, item);
+      if (!commit([...latest, copy])) return;
       setSelected(copy.id);
       setStatus(`已复制预设“${item.name}”。`);
     } catch (problem) {
@@ -214,8 +220,9 @@ export function PresetLibrary({
     try {
       const entry = parsePresetShareCode(raw);
       const imported = await validateRecipe(entry.recipe);
-      const savedEntry = createSavedRecipe(uniquePresetName(entry.name, saved), imported, entry);
-      if (!commit([...saved, savedEntry])) return;
+      const latest = savedRef.current;
+      const savedEntry = createSavedRecipe(uniquePresetName(entry.name, latest), imported, entry);
+      if (!commit([...latest, savedEntry])) return;
       setSelected(savedEntry.id);
       setShareCodeText("");
       setShareCodeOpen(false);
@@ -352,28 +359,33 @@ export function PresetLibrary({
                     <span><strong>{item.name}</strong><small>{item.category} · {item.recipe.preset}</small></span>
                   </button>
                   <button type="button" className={`preset-favorite ${item.favorite ? "active" : ""}`}
+                    disabled={busy}
                     aria-label={`${item.favorite ? "取消收藏" : "收藏"} ${item.name}`}
-                    aria-pressed={item.favorite} onClick={() => commit(saved.map((entry) => entry.id === item.id
-                      ? { ...entry, favorite: !entry.favorite, updated_at: new Date().toISOString() } : entry))}>
+                    aria-pressed={item.favorite} onClick={() => {
+                      if (busy) return;
+                      commit(savedRef.current.map((entry) => entry.id === item.id
+                        ? { ...entry, favorite: !entry.favorite, updated_at: new Date().toISOString() } : entry));
+                    }}>
                     <Star size={15} fill={item.favorite ? "currentColor" : "none"} />
                   </button>
                 </div>
                 {deleteId === item.id ? (
                   <div className="preset-item-actions"><span>确认删除该预设？</span>
-                    <button type="button" className="link-btn text-warn" onClick={() => {
-                      if (!commit(saved.filter((entry) => entry.id !== item.id))) return;
+                    <button type="button" className="link-btn text-warn" disabled={busy} onClick={() => {
+                      if (busy) return;
+                      if (!commit(savedRef.current.filter((entry) => entry.id !== item.id))) return;
                       if (selected === item.id) setSelected("");
                       setDeleteId("");
                       setStatus(`已删除预设“${item.name}”，原图不受影响。`);
                     }}>确认删除</button>
-                    <button type="button" className="link-btn" onClick={() => setDeleteId("")}>取消</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => setDeleteId("")}>取消</button>
                   </div>
                 ) : (
                   <div className="preset-item-actions">
-                    <button type="button" className="link-btn" onClick={() => void copyShareCode(item)}>分享码</button>
-                    <button type="button" className="link-btn" onClick={() => openEditor(item)}>重命名</button>
-                    <button type="button" className="link-btn" onClick={() => duplicate(item)}>复制</button>
-                    <button type="button" className="link-btn" onClick={() => setDeleteId(item.id)}>删除</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => void copyShareCode(item)}>分享码</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => openEditor(item)}>重命名</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => duplicate(item)}>复制</button>
+                    <button type="button" className="link-btn" disabled={busy} onClick={() => { if (!busy) setDeleteId(item.id); }}>删除</button>
                   </div>
                 )}
               </article>

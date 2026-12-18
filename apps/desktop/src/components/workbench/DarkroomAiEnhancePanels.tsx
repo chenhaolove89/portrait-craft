@@ -8,10 +8,12 @@ import {
   RESTORE_MODES,
 } from "../../services/parameterRegistry";
 import { defaultRelightSettings, defaultRestoreSettings } from "../../services/recipes";
+import { normalizeFraming } from "../../services/framing";
 import { OpticalSlider } from "../OpticalSlider";
 import { CollapsibleDetails } from "./CollapsibleDetails";
 import type {
   AccelerationStatus,
+  Framing,
   RelightSettings,
   RestoreSettings,
   VirtualLightSource,
@@ -21,6 +23,8 @@ import type {
 export interface DarkroomAiEnhancePanelsProps {
   recipe: WorkbenchRecipe;
   acceleration: AccelerationStatus | null;
+  cropMode?: boolean;
+  draftFraming?: Framing | null;
   relightGizmoVisible?: boolean;
   onToggleRelightGizmo?: (visible: boolean) => void;
   onOpenModelCenter?: () => void;
@@ -30,6 +34,8 @@ export interface DarkroomAiEnhancePanelsProps {
 export function DarkroomAiEnhancePanels({
   recipe,
   acceleration,
+  cropMode = false,
+  draftFraming = null,
   relightGizmoVisible = false,
   onToggleRelightGizmo,
   onOpenModelCenter,
@@ -51,11 +57,21 @@ export function DarkroomAiEnhancePanels({
   const currentLightDefault: VirtualLightSource =
     activeLightTab === "key" ? presetLights.key : presetLights.rim;
 
-  const updateRelight = (patch: Partial<RelightSettings>, label: string) =>
+  const updateRelight = (
+    patch: Partial<RelightSettings>,
+    label: string,
+    confirmCropDraft = false,
+  ) =>
     onChange(
       {
         ...recipe,
-        adjustments: { ...settings, relight: { ...relight, ...patch } },
+        adjustments: {
+          ...settings,
+          ...(confirmCropDraft && cropMode && draftFraming
+            ? { framing: normalizeFraming(draftFraming) }
+            : {}),
+          relight: { ...relight, ...patch },
+        },
       },
       label,
     );
@@ -153,6 +169,7 @@ export function DarkroomAiEnhancePanels({
                           rim_light: relight.rim_light ?? initLights.rim,
                         },
                         "开启 3D 自由双光源追光",
+                        true,
                       );
                     } else {
                       updateRelight(
@@ -196,6 +213,7 @@ export function DarkroomAiEnhancePanels({
                         rim_light: initLights.rim,
                       },
                       "画布显示 3D 双光源追光手柄",
+                      true,
                     );
                   }
                 }}

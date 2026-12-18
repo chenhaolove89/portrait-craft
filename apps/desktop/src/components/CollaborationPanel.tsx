@@ -150,7 +150,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
           onClick={() => workspace.createProject(projectName.trim())}>创建</button>
       </div>
       {workspace.projects.length > 0 && <select aria-label="共享项目" className="collaboration-project-select"
-        value={active?.project_id ?? selectedId} disabled={disabled}
+        value={active?.project_id ?? (workspace.busy === "open" ? selectedId : "")} disabled={disabled}
         onChange={(event) => {
           setSelectedId(event.target.value);
           if (event.target.value) workspace.openProject(event.target.value);

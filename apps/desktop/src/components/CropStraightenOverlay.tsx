@@ -81,17 +81,19 @@ export function CropStraightenOverlay({
 
   const dragStateRef = useRef<{
     kind: HandleKind;
+    pointerId: number;
     startClientX: number;
     startClientY: number;
     origBox: [number, number, number, number];
   } | null>(null);
 
   function startDrag(kind: HandleKind, event: ReactPointerEvent<HTMLElement>) {
-    if (suspended || event.button !== 0 || !event.isPrimary) return;
+    if (suspended || event.button !== 0 || !event.isPrimary || dragStateRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     dragStateRef.current = {
       kind,
+      pointerId: event.pointerId,
       startClientX: event.clientX,
       startClientY: event.clientY,
       origBox: [...cropBox] as [number, number, number, number],
@@ -107,7 +109,8 @@ export function CropStraightenOverlay({
   function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
     const drag = dragStateRef.current;
     const rect = containerRef.current?.getBoundingClientRect();
-    if (!drag || !rect || rect.width <= 0 || rect.height <= 0) return;
+    if (!drag || event.pointerId !== drag.pointerId || !rect || rect.width <= 0 || rect.height <= 0) return;
+    event.stopPropagation();
 
     const dx = (event.clientX - drag.startClientX) / rect.width;
     const dy = (event.clientY - drag.startClientY) / rect.height;
@@ -171,7 +174,9 @@ export function CropStraightenOverlay({
   }
 
   function endDrag(event: ReactPointerEvent<HTMLElement>) {
-    if (!dragStateRef.current) return;
+    const drag = dragStateRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    event.stopPropagation();
     dragStateRef.current = null;
     setDraggingHandle(null);
     try {
@@ -242,6 +247,7 @@ export function CropFloatingBar({
   const [rulerDragging, setRulerDragging] = useState(false);
 
   const rulerDragRef = useRef<{
+    pointerId: number;
     startClientX: number;
     startAngle: number;
   } | null>(null);
@@ -273,10 +279,11 @@ export function CropFloatingBar({
   }
 
   function handleRulerPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.button !== 0 || !event.isPrimary) return;
+    if (event.button !== 0 || !event.isPrimary || rulerDragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     rulerDragRef.current = {
+      pointerId: event.pointerId,
       startClientX: event.clientX,
       startAngle: normalized.straighten_angle ?? 0,
     };
@@ -290,14 +297,15 @@ export function CropFloatingBar({
 
   function handleRulerPointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const drag = rulerDragRef.current;
-    if (!drag) return;
+    if (!drag || event.pointerId !== drag.pointerId) return;
     const deltaDeg = -(event.clientX - drag.startClientX) * 0.16;
     const nextAngle = Math.round(Math.max(-45, Math.min(45, drag.startAngle + deltaDeg)) * 10) / 10;
     onDraftChange({ ...normalized, straighten_angle: nextAngle });
   }
 
   function handleRulerPointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!rulerDragRef.current) return;
+    const drag = rulerDragRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) return;
     rulerDragRef.current = null;
     setRulerDragging(false);
     try {

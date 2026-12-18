@@ -203,9 +203,15 @@ export function useTetherAndDeliveryJobs({
     };
   }, [resolveLiveGradeRecipe]);
 
-  useEffect(() => () => {
-    Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
-    jobSocketsRef.current = {};
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
+      jobSocketsRef.current = {};
+    };
   }, []);
 
   useEffect(() => () => {
@@ -220,6 +226,7 @@ export function useTetherAndDeliveryJobs({
   }, []);
 
   const upsertJob = useCallback((updated: BatchJobStatus) => {
+    if (unmountedRef.current) return;
     setJobs((prev) => {
       const idx = prev.findIndex((j) => j.job_id === updated.job_id);
       if (idx === -1) return [updated, ...prev];
@@ -230,6 +237,7 @@ export function useTetherAndDeliveryJobs({
   }, []);
 
   const trackSubmittedJob = useCallback((job: BatchJobStatus, setActive = true) => {
+    if (unmountedRef.current) return;
     upsertJob(job);
     if (setActive) setActiveJobId(job.job_id);
     const prev = jobSocketsRef.current[job.job_id];
@@ -247,6 +255,7 @@ export function useTetherAndDeliveryJobs({
   }, [upsertJob]);
 
   const hydrateLoadedJobs = useCallback((loadedJobs: BatchJobStatus[]) => {
+    if (unmountedRef.current) return;
     setJobs(loadedJobs);
     if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
     for (const job of loadedJobs) {
@@ -257,13 +266,48 @@ export function useTetherAndDeliveryJobs({
   }, [trackSubmittedJob]);
 
   const handleTetherCapture = useCallback(async (capture: TetherCapture, sessionSnapshot: TetherSession) => {
+    if (unmountedRef.current) return;
     const directory = sessionSnapshot.session_dir;
     const requestId = ++inspectionVersionRef.current;
     cullAbortRef.current?.abort();
     setLastTetherCapture(capture);
+
+    const initialCb = callbacksRef.current;
+    const liveConfig = tetherLiveConfigRef.current;
+    const autoGradeEnabled = liveConfig.autoGrade || Boolean(capture.auto_graded);
+    const autoAdvanceEnabled = liveConfig.autoAdvance;
+
+    // Persist per-capture recipe and prefetch warm state immediately so burst frames are never lost
+    // if a subsequent capture supersedes the folder inspection request.
+    if (autoGradeEnabled && initialCb.replaceHistories) {
+      const seeded = resolveLiveGradeRecipe(liveConfig);
+      const presetLabel = localizePresetName(
+        capture.grade_preset ?? seeded.preset,
+        capture.grade_preset ?? seeded.preset,
+      );
+      const now = new Date().toISOString();
+      initialCb.replaceHistories((current) => ({
+        ...current,
+        [capture.imported_path]: {
+          entries: [{
+            id: `tether-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            label: `联机即拍即修 · ${presetLabel}`,
+            created_at: now,
+            recipe: structuredClone(seeded),
+          }],
+          index: 0,
+          initial_edited: true,
+          updated_at: now,
+        },
+      }));
+    }
+    if (capture.preview_warmed) {
+      initialCb.onCapturePrefetchWarmed?.(capture.imported_path);
+    }
+
     try {
       const result = await inspectFolder(directory);
-      if (requestId !== inspectionVersionRef.current) return;
+      if (unmountedRef.current || requestId !== inspectionVersionRef.current) return;
       const cb = callbacksRef.current;
       const switchedFolder = activeInspectionFolderRef.current !== result.folder;
       cb.setImportScope("folder");
@@ -275,36 +319,6 @@ export function useTetherAndDeliveryJobs({
         cb.onResetAiCullForSwitch();
       }
       cb.setInspection(result);
-
-      const liveConfig = tetherLiveConfigRef.current;
-      const autoGradeEnabled = liveConfig.autoGrade || Boolean(capture.auto_graded);
-      const autoAdvanceEnabled = liveConfig.autoAdvance;
-
-      if (autoGradeEnabled && cb.replaceHistories) {
-        const seeded = resolveLiveGradeRecipe(liveConfig);
-        const presetLabel = localizePresetName(
-          capture.grade_preset ?? seeded.preset,
-          capture.grade_preset ?? seeded.preset,
-        );
-        const now = new Date().toISOString();
-        cb.replaceHistories((current) => ({
-          ...current,
-          [capture.imported_path]: {
-            entries: [{
-              id: `tether-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              label: `联机即拍即修 · ${presetLabel}`,
-              created_at: now,
-              recipe: structuredClone(seeded),
-            }],
-            index: 0,
-            initial_edited: true,
-            updated_at: now,
-          },
-        }));
-      }
-      if (capture.preview_warmed) {
-        cb.onCapturePrefetchWarmed?.(capture.imported_path);
-      }
 
       if (autoAdvanceEnabled) {
         if (cb.onAutoAdvanceCapture) {
@@ -326,6 +340,7 @@ export function useTetherAndDeliveryJobs({
         );
       }
     } catch (err) {
+      if (unmountedRef.current) return;
       callbacksRef.current.setEditorFeedback(
         err instanceof Error ? err.message : "Unable to load the imported capture",
       );
@@ -339,6 +354,7 @@ export function useTetherAndDeliveryJobs({
   ]);
 
   const attachTether = useCallback((session: TetherSession) => {
+    if (unmountedRef.current) return;
     setTetherSession(session);
     const prevWs = tetherSocketRef.current;
     tetherSocketRef.current = null;
@@ -352,7 +368,7 @@ export function useTetherAndDeliveryJobs({
       const requestId = ++inspectionVersionRef.current;
       cullAbortRef.current?.abort();
       void inspectFolder(session.session_dir).then((result) => {
-        if (requestId === inspectionVersionRef.current) {
+        if (!unmountedRef.current && requestId === inspectionVersionRef.current) {
           const cb = callbacksRef.current;
           const switchedFolder = activeInspectionFolderRef.current !== result.folder;
           cb.setImportScope("folder");
@@ -370,7 +386,7 @@ export function useTetherAndDeliveryJobs({
       });
     }
     const ws = connectTetherWebSocket(session.session_id, (update) => {
-      if (tetherSocketRef.current !== ws) return;
+      if (unmountedRef.current || tetherSocketRef.current !== ws) return;
       setTetherSession(update.session);
       if (update.capture && !seenTetherCapturesRef.current.has(update.capture.capture_id)) {
         seenTetherCapturesRef.current.add(update.capture.capture_id);
@@ -379,7 +395,7 @@ export function useTetherAndDeliveryJobs({
         callbacksRef.current.setEditorFeedback(update.message);
       }
     }, () => {
-      if (tetherSocketRef.current !== ws) return;
+      if (unmountedRef.current || tetherSocketRef.current !== ws) return;
       tetherSocketRef.current = null;
       setTetherSession((current) => current?.status === "watching" ? {
         ...current,

@@ -54,15 +54,13 @@ function round4(value: number): number {
 }
 
 function decodeXmlEntities(text: string): string {
+  const toCodePoint = (cp: number): string =>
+    Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff)
+      ? String.fromCodePoint(cp)
+      : "";
   return text
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => {
-      const cp = Number.parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
-    })
-    .replace(/&#([0-9]+);/g, (_m, dec: string) => {
-      const cp = Number.parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : "";
-    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) => toCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#([0-9]+);/g, (_m, dec: string) => toCodePoint(Number.parseInt(dec, 10)))
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')

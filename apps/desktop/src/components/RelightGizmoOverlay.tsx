@@ -1,5 +1,5 @@
-import { useId, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import { presetVirtualLights } from "../services/parameterRegistry";
 import { toFramedPointUnclamped, toSourcePointUnclamped } from "../services/framing";
 import type {
@@ -21,6 +21,7 @@ type LightSlot = "key" | "rim";
 
 interface DragState {
   slot: LightSlot;
+  pointerId: number;
   origSettings: RelightSettings;
   draft: RelightSettings;
 }
@@ -127,13 +128,13 @@ export function RelightGizmoOverlay({
   }
 
   function handleHandlePointerDown(slot: LightSlot, event: ReactPointerEvent<HTMLButtonElement>) {
-    if (suspended || event.button !== 0 || !event.isPrimary) return;
+    if (suspended || event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     setSelectedSlot(slot);
     const [sx, sy] = clientToSourceCoords(event.clientX, event.clientY);
     const next = buildUpdatedSettings(relight, slot, { x: sx, y: sy, enabled: true });
-    const nextDrag: DragState = { slot, origSettings: relight, draft: next };
+    const nextDrag: DragState = { slot, pointerId: event.pointerId, origSettings: relight, draft: next };
     dragRef.current = nextDrag;
     setDrag(nextDrag);
     try {
@@ -146,7 +147,7 @@ export function RelightGizmoOverlay({
 
   function handleStagePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const activeDrag = dragRef.current;
-    if (!activeDrag) return;
+    if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     event.preventDefault();
     const [sx, sy] = clientToSourceCoords(event.clientX, event.clientY);
     const next = buildUpdatedSettings(activeDrag.draft, activeDrag.slot, { x: sx, y: sy });
@@ -158,7 +159,7 @@ export function RelightGizmoOverlay({
 
   function handleStagePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
     const activeDrag = dragRef.current;
-    if (!activeDrag) return;
+    if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     event.preventDefault();
     dragRef.current = null;
     setDrag(null);
@@ -178,7 +179,7 @@ export function RelightGizmoOverlay({
 
   function handleStageCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
     const activeDrag = dragRef.current;
-    if (!activeDrag) return;
+    if (!activeDrag || event.pointerId !== activeDrag.pointerId) return;
     dragRef.current = null;
     setDrag(null);
     try {
@@ -191,7 +192,8 @@ export function RelightGizmoOverlay({
     onUpdateRelight(activeDrag.origSettings, false, "取消 3D 光源拖拽");
   }
 
-  function handleHandleWheel(slot: LightSlot, event: ReactWheelEvent<HTMLButtonElement>) {
+  const wheelHandlerRef = useRef<(slot: LightSlot, event: WheelEvent) => void>(() => {});
+  wheelHandlerRef.current = (slot: LightSlot, event: WheelEvent) => {
     if (suspended) return;
     event.preventDefault();
     event.stopPropagation();
@@ -200,7 +202,21 @@ export function RelightGizmoOverlay({
     const nextZ = round3(clamp(light.z + step, 0.05, 1.5));
     const next = buildUpdatedSettings(relight, slot, { z: nextZ, enabled: true });
     onUpdateRelight(next, true, slot === "key" ? "调整 3D 主光深度 Z" : "调整 3D 轮廓光深度 Z");
-  }
+  };
+
+  useEffect(() => {
+    const node = stageRef.current;
+    if (!node) return;
+    const onNativeWheel = (event: WheelEvent) => {
+      const handle = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>(".relight-light-handle");
+      const slot = handle?.dataset.lightSlot;
+      if (slot === "key" || slot === "rim") {
+        wheelHandlerRef.current(slot, event);
+      }
+    };
+    node.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onNativeWheel);
+  }, []);
 
   const lights: Array<{
     slot: LightSlot;
@@ -297,6 +313,7 @@ export function RelightGizmoOverlay({
           <button
             key={slot}
             type="button"
+            data-light-slot={slot}
             className={`relight-light-handle handle-${slot} ${selectedSlot === slot ? "is-selected" : ""} ${!light.enabled ? "is-disabled" : ""}`}
             aria-label={`拖拽调整 3D ${label}位置（当前 X=${Math.round(light.x * 100)}% Y=${Math.round(light.y * 100)}% Z=${light.z.toFixed(2)}）`}
             title={`拖拽定位 ${label} · 滚轮调节 3D 深度 Z（当前 ${light.z.toFixed(2)}）`}
@@ -309,7 +326,6 @@ export function RelightGizmoOverlay({
               boxShadow: `0 0 ${Math.round(14 + light.intensity * 0.18)}px rgba(0, 0, 0, 0.45), 0 0 ${Math.round(16 + light.intensity * 0.2)}px ${color}${Math.round(glowOpacity * 255).toString(16).padStart(2, "0")}`,
             }}
             onPointerDown={(event) => handleHandlePointerDown(slot, event)}
-            onWheel={(event) => handleHandleWheel(slot, event)}
           >
             <span className="relight-handle-core" style={{ backgroundColor: color }}>
               {shortTag}

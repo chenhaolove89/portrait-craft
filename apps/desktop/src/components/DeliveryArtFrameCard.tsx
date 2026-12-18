@@ -92,16 +92,24 @@ export function DeliveryArtFrameCard({
     const seq = ++reqSeqRef.current;
     setPreviewBusy(true);
     try {
+      const safeFilenameTemplate = recipe.filename_template
+        ? {
+            ...recipe.filename_template,
+            pattern: (typeof recipe.filename_template.pattern === "string" ? recipe.filename_template.pattern.trim() : "") || "{orig}",
+            seq_start: Math.max(0, Math.min(999999, Math.floor(Number(recipe.filename_template.seq_start) || 0))),
+          }
+        : recipe.filename_template;
       const effectiveRecipe: WorkbenchRecipe = mode === "art_frame"
         ? {
             ...recipe,
+            ...(safeFilenameTemplate ? { filename_template: safeFilenameTemplate } : {}),
             art_frame: {
               ...frame,
               enabled: true,
               style: frame.style === "none" ? "gallery_white" : frame.style,
             },
           }
-        : recipe;
+        : (safeFilenameTemplate ? { ...recipe, filename_template: safeFilenameTemplate } : recipe);
       const res = await exportSocialCard({
         input_path: currentPhotoPath,
         recipe: effectiveRecipe,

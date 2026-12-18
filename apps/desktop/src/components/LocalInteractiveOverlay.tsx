@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { predictInteractiveMask } from "../services/client";
-import { toFramedPoint, toSourcePoint } from "../services/framing";
+import { toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import type {
   EditPreview,
   Framing,
@@ -95,19 +95,22 @@ export function LocalInteractiveOverlay({
     return () => ctrl.abort();
   }, [framing, layer.feather, layer.invert, prompt.box, prompt.labels, prompt.points, promptKey, showMask, sourcePath]);
 
+  const activePointerIdRef = useRef<number | null>(null);
+
   const framedPoints = useMemo(
     () =>
       prompt.points.map((pt, idx) => ({
-        framed: toFramedPoint(pt, preview.source_size, framing),
+        framed: toFramedPointUnclamped(pt, preview.source_size, framing),
         label: prompt.labels[idx] ?? 1,
+        origIdx: idx,
       })),
     [framing, preview.source_size, prompt.labels, prompt.points],
   );
 
   const framedBox = useMemo(() => {
     if (!prompt.box) return null;
-    const p0 = toFramedPoint([prompt.box[0], prompt.box[1]], preview.source_size, framing);
-    const p1 = toFramedPoint([prompt.box[2], prompt.box[3]], preview.source_size, framing);
+    const p0 = toFramedPointUnclamped([prompt.box[0], prompt.box[1]], preview.source_size, framing);
+    const p1 = toFramedPointUnclamped([prompt.box[2], prompt.box[3]], preview.source_size, framing);
     return [
       Math.min(p0[0], p1[0]),
       Math.min(p0[1], p1[1]),
@@ -126,10 +129,11 @@ export function LocalInteractiveOverlay({
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (suspended || !event.isPrimary || (event.button !== 0 && event.button !== 2)) return;
+    if (suspended || !event.isPrimary || (event.button !== 0 && event.button !== 2) || activePointerIdRef.current !== null) return;
     event.preventDefault();
     event.stopPropagation();
     const norm = clientToNorm(event.clientX, event.clientY);
+    activePointerIdRef.current = event.pointerId;
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -140,12 +144,15 @@ export function LocalInteractiveOverlay({
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     if (!dragBox || suspended) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const norm = clientToNorm(event.clientX, event.clientY);
     setDragBox({ ...dragBox, current: norm });
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
     if (!dragBox) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    activePointerIdRef.current = null;
     const endNorm = clientToNorm(event.clientX, event.clientY);
     const dx = Math.abs(endNorm[0] - dragBox.start[0]);
     const dy = Math.abs(endNorm[1] - dragBox.start[1]);
@@ -157,6 +164,7 @@ export function LocalInteractiveOverlay({
     } catch {
       // Ignore already-released capture.
     }
+    if (suspended) return;
 
     if (dx >= 0.02 && dy >= 0.02) {
       const s0 = toSourcePoint(dragBox.start, preview.source_size, framing);
@@ -205,6 +213,12 @@ export function LocalInteractiveOverlay({
     );
   }
 
+  function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    activePointerIdRef.current = null;
+    setDragBox(null);
+  }
+
   const draftRect = dragBox
     ? ([
         Math.min(dragBox.start[0], dragBox.current[0]),
@@ -230,8 +244,8 @@ export function LocalInteractiveOverlay({
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={() => setDragBox(null)}
-      onLostPointerCapture={() => setDragBox(null)}
+      onPointerCancel={handleCancelDrag}
+      onLostPointerCapture={handleCancelDrag}
     >
       {activeFastMask && (
         <img
@@ -269,32 +283,34 @@ export function LocalInteractiveOverlay({
           />
         )}
       </svg>
-      {framedPoints.map((item, idx) => (
-        <span
-          key={`${idx}_${item.framed[0]}_${item.framed[1]}`}
-          title={item.label === 1 ? `正向锚点 #${idx + 1}` : `排除锚点 #${idx + 1}`}
-          style={{
-            position: "absolute",
-            left: `${item.framed[0] * 100}%`,
-            top: `${item.framed[1] * 100}%`,
-            transform: "translate(-50%, -50%)",
-            width: "14px",
-            height: "14px",
-            borderRadius: "999px",
-            background: item.label === 1 ? "#2fc47c" : "#ee5c5c",
-            border: "2px solid #ffffff",
-            boxShadow: "0 1px 4px rgba(0,0,0,0.45)",
-            color: "#ffffff",
-            fontSize: "10px",
-            fontWeight: 700,
-            lineHeight: "10px",
-            textAlign: "center",
-            pointerEvents: "none",
-          }}
-        >
-          {item.label === 1 ? "+" : "−"}
-        </span>
-      ))}
+      {framedPoints
+        .filter((item) => item.framed[0] >= 0 && item.framed[0] <= 1 && item.framed[1] >= 0 && item.framed[1] <= 1)
+        .map((item) => (
+          <span
+            key={`${item.origIdx}_${item.framed[0]}_${item.framed[1]}`}
+            title={item.label === 1 ? `正向锚点 #${item.origIdx + 1}` : `排除锚点 #${item.origIdx + 1}`}
+            style={{
+              position: "absolute",
+              left: `${item.framed[0] * 100}%`,
+              top: `${item.framed[1] * 100}%`,
+              transform: "translate(-50%, -50%)",
+              width: "14px",
+              height: "14px",
+              borderRadius: "999px",
+              background: item.label === 1 ? "#2fc47c" : "#ee5c5c",
+              border: "2px solid #ffffff",
+              boxShadow: "0 1px 4px rgba(0,0,0,0.45)",
+              color: "#ffffff",
+              fontSize: "10px",
+              fontWeight: 700,
+              lineHeight: "10px",
+              textAlign: "center",
+              pointerEvents: "none",
+            }}
+          >
+            {item.label === 1 ? "+" : "−"}
+          </span>
+        ))}
     </div>
   );
 }

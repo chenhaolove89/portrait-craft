@@ -323,19 +323,23 @@ function strengthBounds(key: keyof RetouchStrengths): { min: number; max: number
 }
 
 function scaleScalar(neutral: number, baseline: number, s: number, delta: number, min: number, max: number): number {
-  return round4(clamp(neutral + (baseline - neutral) * s + delta, min, max));
+  const safeNeutral = typeof neutral === "number" && Number.isFinite(neutral) ? neutral : 0;
+  const safeBase = typeof baseline === "number" && Number.isFinite(baseline) ? baseline : safeNeutral;
+  const safeS = typeof s === "number" && Number.isFinite(s) ? s : 0;
+  const safeDelta = typeof delta === "number" && Number.isFinite(delta) ? delta : 0;
+  return round4(clamp(safeNeutral + (safeBase - safeNeutral) * safeS + safeDelta, min, max));
 }
 
 function scaleCurve(baseline: ToneCurve | undefined, s: number, delta: number[] | undefined): ToneCurve {
-  const b = baseline ?? IDENTITY_CURVE;
-  const d = delta ?? [0, 0, 0, 0, 0];
-  return [
-    round4(clamp(IDENTITY_CURVE[0] + (b[0] - IDENTITY_CURVE[0]) * s + (d[0] ?? 0), 0, 1)),
-    round4(clamp(IDENTITY_CURVE[1] + (b[1] - IDENTITY_CURVE[1]) * s + (d[1] ?? 0), 0, 1)),
-    round4(clamp(IDENTITY_CURVE[2] + (b[2] - IDENTITY_CURVE[2]) * s + (d[2] ?? 0), 0, 1)),
-    round4(clamp(IDENTITY_CURVE[3] + (b[3] - IDENTITY_CURVE[3]) * s + (d[3] ?? 0), 0, 1)),
-    round4(clamp(IDENTITY_CURVE[4] + (b[4] - IDENTITY_CURVE[4]) * s + (d[4] ?? 0), 0, 1)),
-  ];
+  const b = Array.isArray(baseline) && baseline.length >= 5 ? baseline : IDENTITY_CURVE;
+  const d = Array.isArray(delta) ? delta : [0, 0, 0, 0, 0];
+  const safeS = typeof s === "number" && Number.isFinite(s) ? s : 0;
+  const pt = (i: number): number => {
+    const bi = typeof b[i] === "number" && Number.isFinite(b[i]) ? b[i] : IDENTITY_CURVE[i];
+    const di = typeof d[i] === "number" && Number.isFinite(d[i]) ? d[i] : 0;
+    return round4(clamp(IDENTITY_CURVE[i] + (bi - IDENTITY_CURVE[i]) * safeS + di, 0, 1));
+  };
+  return [pt(0), pt(1), pt(2), pt(3), pt(4)];
 }
 
 function applyHslBlock(
@@ -646,6 +650,22 @@ export function materializeSlotIntoRecipe(
         0,
         100,
       ),
+      purple_hue_low: scaleScalar(
+        defDef.purple_hue_low,
+        baseDef.purple_hue_low ?? defDef.purple_hue_low,
+        s,
+        typeof deltas["a.defringe.purple_hue_low"] === "number" ? (deltas["a.defringe.purple_hue_low"] as number) : 0,
+        0,
+        360,
+      ),
+      purple_hue_high: scaleScalar(
+        defDef.purple_hue_high,
+        baseDef.purple_hue_high ?? defDef.purple_hue_high,
+        s,
+        typeof deltas["a.defringe.purple_hue_high"] === "number" ? (deltas["a.defringe.purple_hue_high"] as number) : 0,
+        0,
+        360,
+      ),
       green_amount: scaleScalar(
         0,
         baseDef.green_amount ?? 0,
@@ -653,6 +673,22 @@ export function materializeSlotIntoRecipe(
         typeof deltas["a.defringe.green_amount"] === "number" ? (deltas["a.defringe.green_amount"] as number) : 0,
         0,
         100,
+      ),
+      green_hue_low: scaleScalar(
+        defDef.green_hue_low,
+        baseDef.green_hue_low ?? defDef.green_hue_low,
+        s,
+        typeof deltas["a.defringe.green_hue_low"] === "number" ? (deltas["a.defringe.green_hue_low"] as number) : 0,
+        0,
+        360,
+      ),
+      green_hue_high: scaleScalar(
+        defDef.green_hue_high,
+        baseDef.green_hue_high ?? defDef.green_hue_high,
+        s,
+        typeof deltas["a.defringe.green_hue_high"] === "number" ? (deltas["a.defringe.green_hue_high"] as number) : 0,
+        0,
+        360,
       ),
     };
   }
@@ -688,9 +724,28 @@ export function materializeSlotIntoRecipe(
     const presetMode = typeof dPreset === "string"
       ? (dPreset as typeof defRelight.preset)
       : (s > 0 || effRelightStrength > EPSILON ? (baseRelight.preset ?? "none") : "none");
+    const resolveLight = (lightKey: "key_light" | "rim_light"): VirtualLightSource | undefined => {
+      const deltaKey = `a.relight.${lightKey}`;
+      if (deltaKey in deltas) {
+        const dLight = deltas[deltaKey];
+        if (dLight === null) return undefined;
+        if (dLight && typeof dLight === "object" && !Array.isArray(dLight)) {
+          return structuredClone(dLight as VirtualLightSource);
+        }
+      }
+      if (s > 0 && baseRelight[lightKey]) {
+        return structuredClone(baseRelight[lightKey]!);
+      }
+      return undefined;
+    };
+    const resolvedKeyLight = resolveLight("key_light");
+    const resolvedRimLight = resolveLight("rim_light");
+    const hasAmbientDim =
+      typeof baseRelight.ambient_dim === "number" || typeof deltas["a.relight.ambient_dim"] === "number";
+    const hasShadowContrast =
+      typeof baseRelight.shadow_contrast === "number" || typeof deltas["a.relight.shadow_contrast"] === "number";
     nextAdj.relight = {
       ...defRelight,
-      ...baseRelight,
       preset: presetMode,
       strength: effRelightStrength,
       warmth: scaleScalar(
@@ -719,12 +774,36 @@ export function materializeSlotIntoRecipe(
         0,
         100,
       ),
-      ...(deltas["a.relight.key_light"] && typeof deltas["a.relight.key_light"] === "object" && !Array.isArray(deltas["a.relight.key_light"])
-        ? { key_light: structuredClone(deltas["a.relight.key_light"] as VirtualLightSource) }
+      ...(hasAmbientDim
+        ? {
+            ambient_dim: scaleScalar(
+              0,
+              baseRelight.ambient_dim ?? 0,
+              s,
+              typeof deltas["a.relight.ambient_dim"] === "number"
+                ? (deltas["a.relight.ambient_dim"] as number)
+                : 0,
+              0,
+              100,
+            ),
+          }
         : {}),
-      ...(deltas["a.relight.rim_light"] && typeof deltas["a.relight.rim_light"] === "object" && !Array.isArray(deltas["a.relight.rim_light"])
-        ? { rim_light: structuredClone(deltas["a.relight.rim_light"] as VirtualLightSource) }
+      ...(hasShadowContrast
+        ? {
+            shadow_contrast: scaleScalar(
+              35,
+              baseRelight.shadow_contrast ?? 35,
+              s,
+              typeof deltas["a.relight.shadow_contrast"] === "number"
+                ? (deltas["a.relight.shadow_contrast"] as number)
+                : 0,
+              0,
+              100,
+            ),
+          }
         : {}),
+      ...(resolvedKeyLight ? { key_light: resolvedKeyLight } : {}),
+      ...(resolvedRimLight ? { rim_light: resolvedRimLight } : {}),
     };
 
     const defBd = defaultBackdropSettings();
@@ -958,7 +1037,7 @@ export function materializeSlotIntoRecipe(
 
   const nextPresetName = slot.kind === "portrait"
     ? (slot.childSafe ? "child_safe" : (recipe.preset === "child_safe" ? "natural_portrait" : recipe.preset))
-    : recipe.preset;
+    : (slot.childSafe ? "child_safe" : recipe.preset);
 
   const normalized = normalizeRecipe({
     ...recipe,
@@ -967,7 +1046,10 @@ export function materializeSlotIntoRecipe(
     adjustments: nextAdj,
   });
 
-  return enforceChildSafeOnRecipe(normalized, slot.kind === "portrait" ? slot.childSafe : recipe.preset === "child_safe");
+  return enforceChildSafeOnRecipe(
+    normalized,
+    slot.childSafe || (slot.kind !== "portrait" && recipe.preset === "child_safe"),
+  );
 }
 
 function buildSlot(preset: PresetV2, slotKind: "portrait" | "scene", strengthOverride?: number): ActivePresetSlot {
@@ -1081,6 +1163,9 @@ export function applyPresetV2ToRecipe(
   }
 
   // kind === "modifier": patch only declared scopes without discarding other active slot parameters
+  const effectiveChildSafe = Boolean(
+    preset.child_safe || stack.portrait?.childSafe || recipe.preset === "child_safe",
+  );
   const tempSlot: ActivePresetSlot = {
     presetId: preset.id,
     name: preset.name,
@@ -1088,7 +1173,7 @@ export function applyPresetV2ToRecipe(
     scopes: preset.scopes,
     strength: clamp(preset.default_strength ?? 1.0, 0, 1.5),
     enabled: true,
-    childSafe: preset.child_safe,
+    childSafe: effectiveChildSafe,
     baseline: structuredClone(preset.payload),
     manualDelta: {},
     modified: false,
@@ -1373,11 +1458,16 @@ function reconcileSlotManualEdit(
       }
     }
 
-    const pDef = prevRecipe.adjustments.defringe ?? defaultDefringe();
-    const nDef = nextRecipe.adjustments.defringe ?? defaultDefringe();
-    const bDef = { ...defaultDefringe(), ...(baseAdj.defringe ?? {}) };
+    const defDef = defaultDefringe();
+    const pDef = prevRecipe.adjustments.defringe ?? defDef;
+    const nDef = nextRecipe.adjustments.defringe ?? defDef;
+    const bDef = { ...defDef, ...(baseAdj.defringe ?? {}) };
     if (updateScalarDelta(deltas, "a.defringe.purple_amount", pDef.purple_amount, nDef.purple_amount, 0, bDef.purple_amount, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.defringe.purple_hue_low", pDef.purple_hue_low, nDef.purple_hue_low, defDef.purple_hue_low, bDef.purple_hue_low, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.defringe.purple_hue_high", pDef.purple_hue_high, nDef.purple_hue_high, defDef.purple_hue_high, bDef.purple_hue_high, s)) changed = true;
     if (updateScalarDelta(deltas, "a.defringe.green_amount", pDef.green_amount, nDef.green_amount, 0, bDef.green_amount, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.defringe.green_hue_low", pDef.green_hue_low, nDef.green_hue_low, defDef.green_hue_low, bDef.green_hue_low, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.defringe.green_hue_high", pDef.green_hue_high, nDef.green_hue_high, defDef.green_hue_high, bDef.green_hue_high, s)) changed = true;
   }
 
   if (scopeSet.has("scene.regions")) {
@@ -1413,13 +1503,18 @@ function reconcileSlotManualEdit(
     if (updateScalarDelta(deltas, "a.relight.warmth", pRel.warmth, nRel.warmth, 0, bRel.warmth, s)) changed = true;
     if (updateScalarDelta(deltas, "a.relight.shadow_lift", pRel.shadow_lift, nRel.shadow_lift, 0, bRel.shadow_lift, s)) changed = true;
     if (updateScalarDelta(deltas, "a.relight.preserve_background", pRel.preserve_background, nRel.preserve_background, 85, bRel.preserve_background, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.relight.ambient_dim", pRel.ambient_dim ?? 0, nRel.ambient_dim ?? 0, 0, bRel.ambient_dim ?? 0, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.relight.shadow_contrast", pRel.shadow_contrast ?? 35, nRel.shadow_contrast ?? 35, 35, bRel.shadow_contrast ?? 35, s)) changed = true;
     for (const lightKey of ["key_light", "rim_light"] as const) {
-      if (JSON.stringify(pRel[lightKey] ?? null) !== JSON.stringify(nRel[lightKey] ?? null)) {
+      const prevLight = pRel[lightKey] ?? null;
+      const nextLight = nRel[lightKey] ?? null;
+      const effBaseLight = s > 0 ? (bRel[lightKey] ?? null) : null;
+      if (JSON.stringify(prevLight) !== JSON.stringify(nextLight)) {
         changed = true;
-        if (JSON.stringify(nRel[lightKey] ?? null) === JSON.stringify(bRel[lightKey] ?? null)) {
+        if (JSON.stringify(nextLight) === JSON.stringify(effBaseLight)) {
           delete deltas[`a.relight.${lightKey}`];
-        } else if (nRel[lightKey]) {
-          deltas[`a.relight.${lightKey}`] = structuredClone(nRel[lightKey]!);
+        } else {
+          deltas[`a.relight.${lightKey}`] = nextLight ? structuredClone(nextLight) : null;
         }
       }
     }

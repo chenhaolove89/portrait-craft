@@ -8,6 +8,7 @@ interface ShortcutsDialogProps {
 
 export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const backdropPointerDownRef = useRef(false);
 
   useEffect(() => {
     const node = dialogRef.current;
@@ -29,6 +30,19 @@ export function ShortcutsDialog({ onClose }: ShortcutsDialogProps) {
       onCancel={(event) => {
         event.preventDefault();
         onClose();
+      }}
+      onClose={onClose}
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
+      onPointerUp={(event) => {
+        if (backdropPointerDownRef.current && event.target === event.currentTarget) {
+          onClose();
+        }
+        backdropPointerDownRef.current = false;
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
       }}
     >
       <div className="shortcuts-shell">

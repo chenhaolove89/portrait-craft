@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import {
   appendInterpolatedStrokePoint,
   compactStrokePressures,
@@ -63,8 +63,8 @@ function drawFreezeStroke(
     ? Math.max(0.05, Math.min(1, stroke.flow))
     : Math.max(0.18, Math.min(0.6, stroke.flow * 0.55));
   for (let i = 0; i < stroke.points.length; i += 1) {
-    const a = toFramedPoint(stroke.points[i], preview.source_size, framing);
-    const b = toFramedPoint(stroke.points[Math.min(i + 1, stroke.points.length - 1)], preview.source_size, framing);
+    const a = toFramedPointUnclamped(stroke.points[i], preview.source_size, framing);
+    const b = toFramedPointUnclamped(stroke.points[Math.min(i + 1, stroke.points.length - 1)], preview.source_size, framing);
     const ax = a[0] * width;
     const ay = a[1] * height;
     const bx = b[0] * width;
@@ -95,6 +95,17 @@ function drawFreezeStroke(
   ctx.restore();
 }
 
+const MAX_LIQUIFY_BACKING_EDGE = 1600;
+
+function capBackingDimensions(cssW: number, cssH: number, maxEdge: number): [number, number] {
+  const w = Math.max(1, Math.round(cssW));
+  const h = Math.max(1, Math.round(cssH));
+  const longest = Math.max(w, h);
+  if (longest <= maxEdge) return [w, h];
+  const scale = maxEdge / longest;
+  return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
+}
+
 export function LiquifyCanvas({
   preview,
   framing,
@@ -112,6 +123,7 @@ export function LiquifyCanvas({
   const freezeOverlayRef = useRef<HTMLCanvasElement | null>(null);
   const activePointsRef = useRef<SourcePoint[] | null>(null);
   const activePressuresRef = useRef<number[]>([]);
+  const activePointerIdRef = useRef<number | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
   const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
 
@@ -137,13 +149,14 @@ export function LiquifyCanvas({
     return () => observer.disconnect();
   }, []);
 
-  // Keep canvas resolution aligned with container and snapshot after-preview pixels for live warp feedback.
+  // Keep canvas resolution capped for safe memory footprint while aligned with container aspect.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(canvasSize[0] || rect.width || canvas.width || 600));
-    const h = Math.max(1, Math.round(canvasSize[1] || rect.height || canvas.height || 600));
+    const rawW = canvasSize[0] || rect.width || canvas.width || 600;
+    const rawH = canvasSize[1] || rect.height || canvas.height || 600;
+    const [w, h] = capBackingDimensions(rawW, rawH, MAX_LIQUIFY_BACKING_EDGE);
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -301,7 +314,19 @@ export function LiquifyCanvas({
     const maxX = Math.min(w - 1, Math.ceil(Math.max(x0, x1) + r + 2));
     const minY = Math.max(0, Math.floor(Math.min(y0, y1) - r - 2));
     const maxY = Math.min(h - 1, Math.ceil(Math.max(y0, y1) + r + 2));
-    const snapshot = new Uint8ClampedArray(work.data);
+    const padX = Math.ceil(Math.abs(dx) * scale) + 2;
+    const padY = Math.ceil(Math.abs(dy) * scale) + 2;
+    const tileX0 = Math.max(0, minX - padX);
+    const tileY0 = Math.max(0, minY - padY);
+    const tileX1 = Math.min(w - 1, maxX + padX);
+    const tileY1 = Math.min(h - 1, maxY + padY);
+    const tileW = tileX1 - tileX0 + 1;
+    const tileH = tileY1 - tileY0 + 1;
+    const tile = new Uint8ClampedArray(tileW * tileH * 4);
+    for (let ty = 0; ty < tileH; ty += 1) {
+      const srcRowStart = ((tileY0 + ty) * w + tileX0) * 4;
+      tile.set(work.data.subarray(srcRowStart, srcRowStart + tileW * 4), ty * tileW * 4);
+    }
     for (let py = minY; py <= maxY; py += 1) {
       for (let px = minX; px <= maxX; px += 1) {
         const dist2 = (px - x1) * (px - x1) + (py - y1) * (py - y1);
@@ -310,22 +335,22 @@ export function LiquifyCanvas({
         if (allow <= 0.01) continue;
         const k = 1 - dist2 / r2;
         const wgt = k * k * scale * allow;
-        const sx = Math.max(0, Math.min(w - 1, px - dx * wgt));
-        const sy = Math.max(0, Math.min(h - 1, py - dy * wgt));
-        const ix0 = Math.floor(sx);
-        const iy0 = Math.floor(sy);
-        const ix1 = Math.min(w - 1, ix0 + 1);
-        const iy1 = Math.min(h - 1, iy0 + 1);
-        const fx = sx - ix0;
-        const fy = sy - iy0;
-        const idx00 = (iy0 * w + ix0) * 4;
-        const idx10 = (iy0 * w + ix1) * 4;
-        const idx01 = (iy1 * w + ix0) * 4;
-        const idx11 = (iy1 * w + ix1) * 4;
+        const sx = Math.max(tileX0, Math.min(tileX1, px - dx * wgt));
+        const sy = Math.max(tileY0, Math.min(tileY1, py - dy * wgt));
+        const ix0 = Math.floor(sx) - tileX0;
+        const iy0 = Math.floor(sy) - tileY0;
+        const ix1 = Math.min(tileW - 1, ix0 + 1);
+        const iy1 = Math.min(tileH - 1, iy0 + 1);
+        const fx = sx - (tileX0 + ix0);
+        const fy = sy - (tileY0 + iy0);
+        const idx00 = (iy0 * tileW + ix0) * 4;
+        const idx10 = (iy0 * tileW + ix1) * 4;
+        const idx01 = (iy1 * tileW + ix0) * 4;
+        const idx11 = (iy1 * tileW + ix1) * 4;
         const dst = (py * w + px) * 4;
         for (let c = 0; c < 3; c += 1) {
-          const top = snapshot[idx00 + c] * (1 - fx) + snapshot[idx10 + c] * fx;
-          const bot = snapshot[idx01 + c] * (1 - fx) + snapshot[idx11 + c] * fx;
+          const top = tile[idx00 + c] * (1 - fx) + tile[idx10 + c] * fx;
+          const bot = tile[idx01 + c] * (1 - fx) + tile[idx11 + c] * fx;
           work.data[dst + c] = Math.round(top * (1 - fy) + bot * fy);
         }
         work.data[dst + 3] = 255;
@@ -335,7 +360,7 @@ export function LiquifyCanvas({
   };
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!effectiveActive || event.button !== 0 || !event.isPrimary || isDisabled) return;
+    if (!effectiveActive || event.button !== 0 || !event.isPrimary || isDisabled || activePointsRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     const normPt = pointerToNormalized(event);
@@ -344,6 +369,7 @@ export function LiquifyCanvas({
     const dyn = resolvePointerDynamics(event, 0.85);
     activePointsRef.current = [srcPt];
     activePressuresRef.current = [dyn.effectivePressure];
+    activePointerIdRef.current = event.pointerId;
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -370,9 +396,10 @@ export function LiquifyCanvas({
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const points = activePointsRef.current;
+    if (points && activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const normPt = pointerToNormalized(event);
     setCursor(normPt);
-    const points = activePointsRef.current;
     if (!points || !effectiveActive) return;
 
     const prevSrc = points[points.length - 1];
@@ -406,7 +433,7 @@ export function LiquifyCanvas({
         );
       }
     } else {
-      const prevNorm = toFramedPoint(prevSrc, preview.source_size, framing);
+      const prevNorm = toFramedPointUnclamped(prevSrc, preview.source_size, framing);
       const canvas = event.currentTarget;
       const radiusPx = Math.max(
         6,
@@ -419,9 +446,11 @@ export function LiquifyCanvas({
   function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     const points = activePointsRef.current;
     if (!points) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const savedPressures = activePressuresRef.current;
     activePointsRef.current = null;
     activePressuresRef.current = [];
+    activePointerIdRef.current = null;
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
@@ -459,10 +488,12 @@ export function LiquifyCanvas({
     }
   }
 
-  function cancelStroke() {
+  function cancelStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (!activePointsRef.current) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     activePointsRef.current = null;
     activePressuresRef.current = [];
+    activePointerIdRef.current = null;
     const canvas = canvasRef.current;
     const base = baseBufferRef.current;
     if (canvas) {

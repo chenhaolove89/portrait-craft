@@ -354,12 +354,13 @@ export function App({
   };
   const fallbackRecipeRef = useRef({ path: previewSource, recipe: initialRecipe });
   const fallback = fallbackRecipeRef.current;
+  const activeVirtualCopyIdRef = useRef<string | undefined>(undefined);
   const {
     recipe, presetStack, committedRecipe, committedPresetStack, isTrialActive, setTrialPreview, clearTrialPreview,
     histories, historyEntries, historyIndex, canUndo, canRedo, commit, undo, redo, jump, replaceHistories,
     lastSync, syncNotice, syncSelected, undoLastSync,
   } = useEditHistory(previewSource, fallback.path === previewSource ? fallback.recipe : recipeForNewPhoto(fallback.recipe),
-    initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync);
+    initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync, activeVirtualCopyIdRef);
   fallbackRecipeRef.current = { path: previewSource, recipe: committedRecipe };
 
   const {
@@ -447,10 +448,11 @@ export function App({
 
   const handleAutoAdvanceCapture = useCallback((path: string) => {
     prefetchSchedulerRef.current?.cancelAll();
+    setCulling((current) => batchFlagPhotos(current, [path], "keep"));
     setPreviewPath(path);
     discardPreview();
     setMode("edit");
-  }, [discardPreview]);
+  }, [discardPreview, setCulling]);
 
   const {
     jobs,
@@ -649,6 +651,12 @@ export function App({
     const nextStack = presetV2.computeReconciledStack(recipe, updated);
     commit(updated, label, true, nextStack);
   }, [commit, presetV2.computeReconciledStack, recipe]);
+
+  const changeCommittedRecipe = useCallback((updated: WorkbenchRecipe, label = "导出设置") => {
+    prefetchSchedulerRef.current?.cancelAll();
+    const nextStack = presetV2.computeReconciledStack(committedRecipe, updated);
+    commit(updated, label, true, nextStack);
+  }, [commit, committedRecipe, presetV2.computeReconciledStack]);
 
   const changeLocalSettings = useCallback((settings: EditSettings, label = "Local adjustment") => {
     prefetchSchedulerRef.current?.cancelAll();
@@ -868,12 +876,13 @@ export function App({
 
   useWorkbenchShortcuts({
     mode,
+    editPoolEmptyGate,
     syncScopeOpen: Boolean(syncScope),
     shortcutsOpen,
     setShortcutsOpen,
     visiblePaths,
     previewSource,
-    recipe,
+    recipe: committedRecipe,
     presets,
     culling,
     copiedRecipeRef,
@@ -907,6 +916,8 @@ export function App({
     repairTool: repairEditor.tool,
     setRepairEditor,
     localToolActive: localEditorState.toolActive,
+    localColorRangePicker: localEditorState.colorRangePicker,
+    localBrushRefine: localEditorState.brushRefine,
     setLocalEditorState,
     wbEyedropperActive,
     setWbEyedropperActive,
@@ -1077,6 +1088,14 @@ export function App({
   }, [activeFreqSepView, cropMode, health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
+    if (previewCurrent && previewAbortRef.current && requestedPreview.current !== requestKey) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
+      previewVersion.current += 1;
+      requestedPreview.current = requestKey;
+      if (!roiAbortRef.current) setPreviewBusy(false);
+      return;
+    }
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
     if (mode !== "edit" || editPoolEmptyGate || !health || healthError || !previewSource || stagedPreview ||
       previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
@@ -1108,14 +1127,25 @@ export function App({
     if (proposal.sourcePath !== previewSource) {
       throw new Error("The selected photo changed before the AI preview started. Request the edit again.");
     }
+    prefetchSchedulerRef.current?.cancelAll();
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    roiAbortRef.current?.abort();
+    roiAbortRef.current = null;
     const requestId = ++previewVersion.current;
+    setCulling((current) => batchFlagPhotos(current, [proposal.sourcePath], "keep"));
     setMode("edit");
     setPreviewBusy(true);
     setAgentPreview(null);
     setShowClothingMask(false);
     setEditorFeedback(null);
     try {
-      const preview = await previewEdits(proposal.sourcePath, proposal.recipe);
+      const preview = await previewEdits(proposal.sourcePath, proposal.recipe, {
+        portraitMask: maskTarget,
+        localMaskLayerId: localMaskTargetId,
+        freqSepView: activeFreqSepView,
+        delivery: "url",
+      });
       if (requestId !== previewVersion.current) {
         throw new Error("This AI preview was superseded by a newer workspace change.");
       }
@@ -1142,7 +1172,7 @@ export function App({
     } finally {
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [localMaskTargetId, maskTarget, modelKey, previewSource, recipe]);
+  }, [activeFreqSepView, localMaskTargetId, maskTarget, modelKey, previewSource, recipe, setCulling]);
 
   const autoPilotAbortRef = useRef<AbortController | null>(null);
   const autoPilotLatestRef = useRef({ previewSource, recipe, commit });
@@ -1217,9 +1247,12 @@ export function App({
       return false;
     }
     const nextRenderKey = recipeRenderKey(proposal.recipe);
-    requestedPreview.current = JSON.stringify([
-      proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId,
-    ]);
+    const hasMissingMask =
+      Boolean(maskTarget && !stagedPreview.preview.portrait_mask) ||
+      Boolean(localMaskTargetId && stagedPreview.preview.local_mask_layer_id !== localMaskTargetId);
+    requestedPreview.current = hasMissingMask
+      ? null
+      : JSON.stringify([proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId]);
     commit(proposal.recipe, `AI: ${proposal.changes.join("; ").slice(0, 100)}`);
     setEditPreview(stagedPreview.preview);
     setAgentPreview(null);
@@ -1364,10 +1397,11 @@ export function App({
     if (!previewSource) return null;
     return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, committedRecipe);
   }, [previewSource, committedRecipe, virtualCopiesStore]);
+  activeVirtualCopyIdRef.current = activePhotoCopies?.activeId;
 
-  const activeHistoryEntryId = historyEntries[historyIndex]?.id;
-  const entryCopyMapRef = useRef<Map<string, string>>(new Map());
-  const pendingSwitchCopyIdRef = useRef<string | null>(null);
+  const activeHistoryEntry = historyEntries[historyIndex];
+  const activeHistoryEntryId = activeHistoryEntry?.id;
+  const activeHistoryCopyId = activeHistoryEntry?.virtual_copy_id;
 
   useEffect(() => {
     saveVirtualCopies(virtualCopiesStore);
@@ -1377,42 +1411,30 @@ export function App({
     if (!previewSource) return;
     setVirtualCopiesStore((current) => {
       const ensured = ensurePhotoVirtualCopies(current, previewSource, committedRecipe);
-      const pendingCopyId = pendingSwitchCopyIdRef.current;
-      if (pendingCopyId) {
-        pendingSwitchCopyIdRef.current = null;
-        if (activeHistoryEntryId) {
-          entryCopyMapRef.current.set(activeHistoryEntryId, pendingCopyId);
+      if (activeHistoryCopyId) {
+        const targetExists = ensured.copies.some((c) => c.id === activeHistoryCopyId);
+        if (!targetExists) {
+          return current;
         }
-        return current;
-      }
-      if (activeHistoryEntryId) {
-        const recordedCopyId = entryCopyMapRef.current.get(activeHistoryEntryId);
-        if (recordedCopyId) {
-          const targetExists = ensured.copies.some((c) => c.id === recordedCopyId);
-          if (targetExists && recordedCopyId !== ensured.activeId) {
-            const nextCopies = ensured.copies.map((copy) =>
-              copy.id === recordedCopyId
-                ? { ...copy, recipe: structuredClone(committedRecipe), updatedAt: new Date().toISOString() }
-                : copy,
-            );
-            return {
-              ...current,
-              [previewSource]: { activeId: recordedCopyId, copies: nextCopies },
-            };
-          }
-          if (!targetExists) {
-            return current;
-          }
-        } else {
-          entryCopyMapRef.current.set(activeHistoryEntryId, ensured.activeId);
+        if (activeHistoryCopyId !== ensured.activeId) {
+          const nextCopies = ensured.copies.map((copy) =>
+            copy.id === activeHistoryCopyId
+              ? { ...copy, recipe: structuredClone(committedRecipe), updatedAt: new Date().toISOString() }
+              : copy,
+          );
+          return {
+            ...current,
+            [previewSource]: { activeId: activeHistoryCopyId, copies: nextCopies },
+          };
         }
       }
       return syncActiveVirtualCopyRecipe(current, previewSource, committedRecipe);
     });
-  }, [activeHistoryEntryId, previewSource, committedRecipe]);
+  }, [activeHistoryCopyId, activeHistoryEntryId, previewSource, committedRecipe]);
 
   const handleCreateVirtualCopy = useCallback(() => {
     if (!previewSource) return;
+    const prevActiveId = activePhotoCopies?.activeId ?? "master";
     const prevCount = virtualCopiesStore[previewSource]?.copies.length ?? 1;
     const { store, created } = createVirtualCopy(virtualCopiesStore, previewSource, committedRecipe);
     const nextCount = store[previewSource]?.copies.length ?? prevCount;
@@ -1420,12 +1442,18 @@ export function App({
     if (nextCount === prevCount) {
       setEditorFeedback("每张照片最多保留 12 个虚拟副本，请先删除不需要的副本后再新建。");
     } else {
+      activeVirtualCopyIdRef.current = created.id;
+      commit(committedRecipe, `新建虚拟副本 · ${created.name}`, false, committedPresetStack, {
+        activeCopyId: created.id,
+        prevCopyId: prevActiveId,
+      });
       setEditorFeedback(`已创建虚拟副本「${created.name}」（轻量配方快照，不复制原片）。`);
     }
-  }, [committedRecipe, previewSource, virtualCopiesStore]);
+  }, [activePhotoCopies?.activeId, commit, committedPresetStack, committedRecipe, previewSource, virtualCopiesStore]);
 
   const handleSelectVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
+    const prevActiveId = activePhotoCopies?.activeId ?? "master";
     const { store, recipe: targetRecipe, target } = switchVirtualCopy(
       virtualCopiesStore,
       previewSource,
@@ -1433,10 +1461,13 @@ export function App({
       copyId,
     );
     if (!targetRecipe || !target) return;
-    pendingSwitchCopyIdRef.current = target.id;
+    activeVirtualCopyIdRef.current = target.id;
     setVirtualCopiesStore(store);
-    commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, createEmptyPresetStack());
-  }, [commit, committedRecipe, previewSource, virtualCopiesStore]);
+    commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, createEmptyPresetStack(), {
+      activeCopyId: target.id,
+      prevCopyId: prevActiveId,
+    });
+  }, [activePhotoCopies?.activeId, commit, committedRecipe, previewSource, virtualCopiesStore]);
 
   const handleRenameVirtualCopy = useCallback((copyId: string, name: string) => {
     if (!previewSource) return;
@@ -1446,13 +1477,14 @@ export function App({
   const handleDeleteVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
     const { store, nextRecipe } = deleteVirtualCopy(virtualCopiesStore, previewSource, copyId);
-    const nextActiveId = store[previewSource]?.activeId ?? null;
-    if (nextRecipe && nextActiveId) {
-      pendingSwitchCopyIdRef.current = nextActiveId;
-    }
+    const nextActiveId = store[previewSource]?.activeId ?? "master";
     setVirtualCopiesStore(store);
     if (nextRecipe) {
-      commit(nextRecipe, "删除虚拟副本并切回保留方案", false, createEmptyPresetStack());
+      activeVirtualCopyIdRef.current = nextActiveId;
+      commit(nextRecipe, "删除虚拟副本并切回保留方案", false, createEmptyPresetStack(), {
+        activeCopyId: nextActiveId,
+        prevCopyId: copyId,
+      });
     }
   }, [commit, previewSource, virtualCopiesStore]);
 
@@ -2002,7 +2034,7 @@ export function App({
                   setDodgeBurnState((current) => ({ ...current, active: false }));
                   setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
-                  setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
                 }
                 updateLiquifyState(patch);
               }}
@@ -2019,7 +2051,7 @@ export function App({
                   setLiquifyState((current) => ({ ...current, active: false }));
                   setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
-                  setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
                 }
                 updateDodgeBurnState(patch);
               }}
@@ -2034,7 +2066,7 @@ export function App({
                   setLiquifyState((current) => ({ ...current, active: false }));
                   setDodgeBurnState((current) => ({ ...current, active: false }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
-                  setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
                 }
                 updateFreqSepState(patch);
               }}
@@ -2067,13 +2099,13 @@ export function App({
               onOutputDir={setOutputDir}
               computeMode={computeMode}
               onComputeMode={setComputeMode}
-              recipe={recipe}
-              onRecipe={changeRecipe}
+              recipe={committedRecipe}
+              onRecipe={changeCommittedRecipe}
               currentPhotoPath={previewSource}
               previewItems={(images ?? []).slice(0, 6).map((img) => {
                 const entry = getCulling(culling, img.path);
                 const hist = histories[img.path];
-                const itemPreset = hist?.entries[hist.index]?.recipe.preset ?? recipe.preset;
+                const itemPreset = hist?.entries[hist.index]?.recipe.preset ?? committedRecipe.preset;
                 return { path: img.path, presetName: itemPreset, rating: entry.rating };
               })}
               sessionToneConsistency={sessionToneConsistency}

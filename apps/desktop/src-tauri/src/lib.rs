@@ -696,7 +696,18 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         .ok()
         .and_then(|mut g| g.as_mut().map(|c| c.try_wait().ok().flatten().is_none()))
         .unwrap_or(false);
-    let reachable = !starting && is_port_reachable(port);
+    let explicit_url = std::env::var("PORTRAIT_CRAFT_API_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let url = explicit_url
+        .clone()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+    let reachable = if explicit_url.is_some() && launch_mode == "external" {
+        !starting
+    } else {
+        !starting && is_port_reachable(port)
+    };
     serde_json::json!({
         "auto_started": auto_started,
         "managed_running": running_child,
@@ -704,7 +715,7 @@ fn get_backend_status(state: tauri::State<'_, ManagedBackend>) -> serde_json::Va
         "reachable": reachable,
         "launch_mode": launch_mode,
         "port": port,
-        "url": format!("http://127.0.0.1:{port}"),
+        "url": url,
         "session_token": token,
         "token_protected": token.is_some(),
     })

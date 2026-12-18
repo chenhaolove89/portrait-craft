@@ -436,6 +436,7 @@ export function EditWorkbench({
     onChange,
     updateFraming,
     inputPath,
+    activeVirtualCopyId,
     outputDir,
     onNotice,
   };
@@ -688,6 +689,10 @@ export function EditWorkbench({
                   onRunAutoPilot={onRunAutoPilot}
                   autoLensProfile={autoLensProfile}
                   inputPath={inputPath}
+                  activeVirtualCopyId={activeVirtualCopyId}
+                  cropMode={cropMode}
+                  draftFraming={draftFraming}
+                  onDraftFramingChange={onDraftFramingChange}
                   onNotice={onNotice}
                   acceleration={acceleration}
                   relightGizmoVisible={relightGizmoVisible}
@@ -756,6 +761,7 @@ export function EditWorkbench({
                   <LutLibrary
                     settings={settings.lut}
                     inputPath={inputPath}
+                    activeVirtualCopyId={activeVirtualCopyId}
                     onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
                   />
                   <div className="edit-subdivider">AI 追色</div>

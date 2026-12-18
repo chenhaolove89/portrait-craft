@@ -166,10 +166,16 @@ export function PresetMigrationDialog({
   const [beforePreviewUrl, setBeforePreviewUrl] = useState("");
   const [afterPreviewUrl, setAfterPreviewUrl] = useState("");
   const backdropPointerDownRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const isSaving = haldBusy || lutDecomposeBusy || pairSaving || panelSaving;
+  const isSavingRef = useRef(isSaving);
+  isSavingRef.current = isSaving;
   const callbacksRef = useRef({ onClose, onCancelTrial });
   callbacksRef.current = { onClose, onCancelTrial };
 
   const handleClose = () => {
+    if (isSavingRef.current) return;
     callbacksRef.current.onCancelTrial?.();
     callbacksRef.current.onClose();
   };
@@ -192,6 +198,7 @@ export function PresetMigrationDialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
+        if (isSavingRef.current) return;
         callbacksRef.current.onCancelTrial?.();
         callbacksRef.current.onClose();
       }
@@ -250,7 +257,7 @@ export function PresetMigrationDialog({
   }
 
   async function handleExtractHald() {
-    if (!haldFile) return;
+    if (!haldFile || isSavingRef.current) return;
     setHaldBusy(true);
     setHaldError("");
     setToast("");
@@ -269,7 +276,7 @@ export function PresetMigrationDialog({
         listLutAssets().then(setLutAssets).catch(() => {});
       }
       if (res.preset) {
-        onPresetsImported([res.preset], true);
+        onPresetsImported([res.preset], openRef.current);
         setToast(`已克隆并入库场景预设「${res.preset.name}」，已自动叠入场景槽位且滑块均可微调。`);
       }
     } catch (problem) {
@@ -280,7 +287,7 @@ export function PresetMigrationDialog({
   }
 
   async function handleDecomposeExistingLut() {
-    if (!selectedLutId) return;
+    if (!selectedLutId || isSavingRef.current) return;
     setLutDecomposeBusy(true);
     setHaldError("");
     setToast("");
@@ -296,7 +303,7 @@ export function PresetMigrationDialog({
         notifyLutLibraryChanged();
       }
       if (res.preset) {
-        onPresetsImported([res.preset], true);
+        onPresetsImported([res.preset], openRef.current);
         setToast(`已将 LUT 白盒拆解为可调场景预设「${res.preset.name}」，右侧滑块可直接二次微调。`);
       }
     } catch (problem) {
@@ -337,26 +344,35 @@ export function PresetMigrationDialog({
   }
 
   async function handleSavePairDrafts(applyImmediately: boolean) {
-    if (!pairResult) return;
+    if (!pairResult || isSavingRef.current) return;
     const drafts = [pairResult.portrait_draft, pairResult.scene_draft].filter(
       (item): item is PresetV2CreatePayload => Boolean(item),
     );
     if (!drafts.length) return;
     setPairSaving(true);
     setPairError("");
+    const created: PresetV2[] = [];
     try {
-      const created: PresetV2[] = [];
       for (const draft of drafts) {
         const saved = await createPresetV2(draft);
         created.push(saved);
       }
       onCancelTrial?.();
-      onPresetsImported(created, applyImmediately);
+      onPresetsImported(created, applyImmediately && openRef.current);
       setToast(
         `已入库 ${created.length} 个白盒预设（${created.map((p) => p.name).join(" + ")}）${applyImmediately ? "并立即叠加套用" : ""}。`,
       );
     } catch (problem) {
-      setPairError(problem instanceof Error ? problem.message : "保存反推预设失败。");
+      if (created.length > 0) {
+        onPresetsImported(created, false);
+      }
+      setPairError(
+        problem instanceof Error
+          ? (created.length > 0
+              ? `已入库「${created.map((p) => p.name).join("、")}」，但后续预设保存失败：${problem.message}`
+              : problem.message)
+          : "保存反推预设失败。",
+      );
     } finally {
       setPairSaving(false);
     }
@@ -388,13 +404,13 @@ export function PresetMigrationDialog({
   }
 
   async function handleSavePanelDraft(applyImmediately: boolean) {
-    if (!panelResult?.draft_preset) return;
+    if (!panelResult?.draft_preset || isSavingRef.current) return;
     setPanelSaving(true);
     setPanelError("");
     try {
       const created = await createPresetV2(panelResult.draft_preset);
       onCancelTrial?.();
-      onPresetsImported([created], applyImmediately);
+      onPresetsImported([created], applyImmediately && openRef.current);
       setToast(`已将「${created.name}」入库${applyImmediately ? "并叠加套用" : ""}，所有滑块均为真实可微调数值。`);
     } catch (problem) {
       setPanelError(problem instanceof Error ? problem.message : "入库参数映射预设失败。");
@@ -465,6 +481,7 @@ export function PresetMigrationDialog({
             type="button"
             className="preset-slot-icon-btn"
             aria-label="关闭迁移向导"
+            disabled={isSaving}
             onClick={handleClose}
           >
             <X size={15} />

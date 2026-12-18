@@ -142,7 +142,7 @@ export function RightAgentDrawer({
                 ...entry, text: "预览生成未完成。", previewState: "error",
                 actionError: problem instanceof Error ? problem.message : "预览生成失败",
               } : entry));
-            }).finally(() => setRenderingId(null));
+            }).finally(() => setRenderingId((current) => (current === proposal.id ? null : current)));
           }
         },
       });

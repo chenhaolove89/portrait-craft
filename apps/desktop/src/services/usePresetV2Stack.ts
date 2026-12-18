@@ -175,12 +175,19 @@ export function usePresetV2Stack({
   const setSlotStrength = useCallback(
     (slotKind: "portrait" | "scene", strength: number) => {
       onCancelPrefetch();
-      clearTrialIfActive();
-      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
-      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      if (isTrialActive && onSetTrialPreview) {
+        const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
+          recipe,
+          activeStack,
+          slotKind,
+          strength,
+        );
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
-        baseRecipe,
-        baseStack,
+        recipe,
+        activeStack,
         slotKind,
         strength,
       );
@@ -192,18 +199,25 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName],
   );
 
   const toggleSlotEnabled = useCallback(
     (slotKind: "portrait" | "scene", enabled: boolean) => {
       onCancelPrefetch();
-      clearTrialIfActive();
-      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
-      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      if (isTrialActive && onSetTrialPreview) {
+        const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
+          recipe,
+          activeStack,
+          slotKind,
+          enabled,
+        );
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
-        baseRecipe,
-        baseStack,
+        recipe,
+        activeStack,
         slotKind,
         enabled,
       );
@@ -214,18 +228,24 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName],
   );
 
   const resetSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
       onCancelPrefetch();
-      clearTrialIfActive();
-      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
-      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      if (isTrialActive && onSetTrialPreview) {
+        const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
+          recipe,
+          activeStack,
+          slotKind,
+        );
+        onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
-        baseRecipe,
-        baseStack,
+        recipe,
+        activeStack,
         slotKind,
       );
       onCommitRecipe(
@@ -235,17 +255,14 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName],
   );
 
   const resetAllActiveSlots = useCallback((): boolean => {
-    const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
-    const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
-    if (!baseStack.portrait && !baseStack.scene) return false;
+    if (!activeStack.portrait && !activeStack.scene) return false;
     onCancelPrefetch();
-    clearTrialIfActive();
-    let nextRecipe = baseRecipe;
-    let nextStack = baseStack;
+    let nextRecipe = recipe;
+    let nextStack = activeStack;
     if (nextStack.portrait) {
       const res = resetPresetSlotToBaseline(nextRecipe, nextStack, "portrait");
       nextRecipe = res.recipe;
@@ -256,19 +273,24 @@ export function usePresetV2Stack({
       nextRecipe = res.recipe;
       nextStack = res.stack;
     }
+    if (isTrialActive && onSetTrialPreview) {
+      onSetTrialPreview(nextRecipe, nextStack, trialEntryName ? `试看：${trialEntryName}` : "社区试看");
+      return true;
+    }
     onCommitRecipe(nextRecipe, "复位叠加预设至基准", false, nextStack);
     return true;
-  }, [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe]);
+  }, [activeStack, isTrialActive, onCancelPrefetch, onCommitRecipe, onSetTrialPreview, recipe, trialEntryName]);
 
   const clearSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
       onCancelPrefetch();
-      clearTrialIfActive();
-      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
-      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      if (isTrialActive) {
+        clearTrialIfActive();
+        return;
+      }
       const { recipe: nextRecipe, stack: nextStack } = clearPresetSlot(
-        baseRecipe,
-        baseStack,
+        recipe,
+        activeStack,
         slotKind,
       );
       onCommitRecipe(
@@ -278,7 +300,7 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, clearTrialIfActive, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
   );
 
   const updatePresetsV2 = useCallback((next: PresetV2[], root?: string) => {

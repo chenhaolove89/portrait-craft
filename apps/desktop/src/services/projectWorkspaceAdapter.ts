@@ -90,13 +90,56 @@ export function projectWorkspaceToAppInitialState(
     photoPaths.push(photo.source_path);
 
     const coercedRecipe = coercePhotoRecipe(photo.recipe, fallback);
-    if (
-      photo.history &&
-      typeof photo.history === "object" &&
-      Array.isArray((photo.history as { entries?: unknown }).entries) &&
-      ((photo.history as { entries: unknown[] }).entries.length > 0)
-    ) {
-      histories[photo.source_path] = photo.history as unknown as ImageEditHistory;
+    const rawHistory = photo.history && typeof photo.history === "object"
+      ? (photo.history as { entries?: unknown; index?: unknown; initial_edited?: unknown; updated_at?: unknown })
+      : null;
+    const sanitizedEntries = Array.isArray(rawHistory?.entries)
+      ? rawHistory.entries.flatMap((rawEntry, idx): ImageEditHistory["entries"] => {
+          if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) return [];
+          const rec = rawEntry as Record<string, unknown>;
+          const id = typeof rec.id === "string" && rec.id.trim()
+            ? rec.id
+            : `proj_${photo.filename || "hist"}_${idx}`;
+          const label = typeof rec.label === "string" && rec.label.trim() ? rec.label : "历史记录";
+          const createdAt = typeof rec.created_at === "string" && rec.created_at
+            ? rec.created_at
+            : (photo.updated_at || ws.updated_at);
+          const entryRecipe = coercePhotoRecipe(
+            rec.recipe && typeof rec.recipe === "object" && !Array.isArray(rec.recipe)
+              ? (rec.recipe as Record<string, unknown>)
+              : undefined,
+            fallback,
+          );
+          const virtualCopyId = typeof rec.virtual_copy_id === "string" && rec.virtual_copy_id.trim()
+            ? rec.virtual_copy_id.slice(0, 64)
+            : undefined;
+          const presetStack =
+            rec.preset_stack && typeof rec.preset_stack === "object" && !Array.isArray(rec.preset_stack)
+              ? (rec.preset_stack as ImageEditHistory["entries"][number]["preset_stack"])
+              : undefined;
+          return [{
+            id,
+            label,
+            created_at: createdAt,
+            recipe: entryRecipe,
+            ...(presetStack ? { preset_stack: presetStack } : {}),
+            ...(virtualCopyId ? { virtual_copy_id: virtualCopyId } : {}),
+          }];
+        })
+      : [];
+    if (sanitizedEntries.length > 0) {
+      const rawIdx = typeof rawHistory?.index === "number" && Number.isFinite(rawHistory.index)
+        ? Math.trunc(rawHistory.index)
+        : sanitizedEntries.length - 1;
+      const clampedIndex = Math.max(0, Math.min(rawIdx, sanitizedEntries.length - 1));
+      histories[photo.source_path] = {
+        ...(rawHistory?.initial_edited === true ? { initial_edited: true } : {}),
+        entries: sanitizedEntries,
+        index: clampedIndex,
+        updated_at: typeof rawHistory?.updated_at === "string" && rawHistory.updated_at
+          ? rawHistory.updated_at
+          : (sanitizedEntries[sanitizedEntries.length - 1]?.created_at || photo.updated_at || ws.updated_at),
+      };
     } else if (
       photo.origin === "mobile_upload" ||
       photo.preset_stack ||

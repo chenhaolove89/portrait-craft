@@ -13,12 +13,33 @@ import {
   BODY_RESHAPE_SPECS,
   CLOTHING_RETOUCH_SPECS,
   FACE_RESHAPE_SPECS,
+  FACIAL_DETAILS,
   MAKEUP_STRENGTH_SPECS,
   SKIN_GLOBAL_TONE_SPECS,
   SKIN_WHITENING_SPECS,
   WRINKLE_MAKEUP_SPECS,
 } from "../../services/parameterRegistry";
-import type { WorkbenchRecipe } from "../../types/api";
+import {
+  defaultBackdropSettings,
+  defaultCameraCalibration,
+  defaultColorGrading,
+  defaultDefringe,
+  defaultRelightSettings,
+  defaultRestoreSettings,
+} from "../../services/recipes";
+import type { ColorWheelSettings, WorkbenchRecipe } from "../../types/api";
+
+const MAKEUP_FACE_OVERRIDE_FIELDS = new Set<string>([
+  ...MAKEUP_STRENGTH_SPECS.map((spec) => spec.field),
+  "lipstick_shade",
+  "lipstick_finish",
+  "blush_shade",
+  "contact_lens_shade",
+]);
+
+const CLOTHING_FACE_OVERRIDE_FIELDS = new Set<string>(
+  CLOTHING_RETOUCH_SPECS.map((spec) => spec.field),
+);
 
 export type InspectorCategoryKey =
   | "presets"
@@ -143,51 +164,145 @@ export function computeCategoryDirtyMap(
     Math.abs((settings.detail.noise_reduction ?? 0) - (defaultSettings.detail.noise_reduction ?? 0)) > 0.005 ||
     Math.abs((settings.detail.grain ?? 0) - (defaultSettings.detail.grain ?? 0)) > 0.005;
 
-  const gradingDirty = Boolean(
-    settings.color_grading && (
-      settings.color_grading.shadows.saturation > 0 ||
-      Math.abs(settings.color_grading.shadows.luminance) > 0 ||
-      settings.color_grading.midtones.saturation > 0 ||
-      Math.abs(settings.color_grading.midtones.luminance) > 0 ||
-      settings.color_grading.highlights.saturation > 0 ||
-      Math.abs(settings.color_grading.highlights.luminance) > 0 ||
-      settings.color_grading.blending !== (defaultSettings.color_grading?.blending ?? 50) ||
-      settings.color_grading.balance !== (defaultSettings.color_grading?.balance ?? 0)
-    ),
+  const wheelDiffers = (a: ColorWheelSettings, b: ColorWheelSettings) =>
+    ((a.saturation > 0 || b.saturation > 0) && Math.abs(a.hue - b.hue) > 0.5) ||
+    Math.abs(a.saturation - b.saturation) > 0.5 ||
+    Math.abs(a.luminance - b.luminance) > 0.5;
+
+  const curGrading = settings.color_grading ?? defaultColorGrading();
+  const defGrading = defaultSettings.color_grading ?? defaultColorGrading();
+  const gradingDirty =
+    wheelDiffers(curGrading.shadows, defGrading.shadows) ||
+    wheelDiffers(curGrading.midtones, defGrading.midtones) ||
+    wheelDiffers(curGrading.highlights, defGrading.highlights) ||
+    Math.abs(curGrading.blending - defGrading.blending) > 0.5 ||
+    Math.abs(curGrading.balance - defGrading.balance) > 0.5;
+
+  const curCal = settings.camera_calibration ?? defaultCameraCalibration();
+  const defCal = defaultSettings.camera_calibration ?? defaultCameraCalibration();
+  const calibrationDirty = (Object.keys(defCal) as Array<keyof typeof defCal>).some(
+    (k) => Math.abs((curCal[k] ?? 0) - (defCal[k] ?? 0)) > 0.5,
   );
 
-  const calibrationDirty = Boolean(
-    settings.camera_calibration &&
-      Object.values(settings.camera_calibration).some((v) => Math.abs(v) > 0),
-  );
+  const curDefringe = { ...defaultDefringe(), ...(settings.defringe ?? {}) };
+  const defDefringe = { ...defaultDefringe(), ...(defaultSettings.defringe ?? {}) };
+  const defringeDirty =
+    Math.abs(curDefringe.purple_amount - defDefringe.purple_amount) > 0.5 ||
+    Math.abs(curDefringe.green_amount - defDefringe.green_amount) > 0.5 ||
+    (curDefringe.purple_amount > 0 && (
+      Math.abs(curDefringe.purple_hue_low - defDefringe.purple_hue_low) > 0.5 ||
+      Math.abs(curDefringe.purple_hue_high - defDefringe.purple_hue_high) > 0.5
+    )) ||
+    (curDefringe.green_amount > 0 && (
+      Math.abs(curDefringe.green_hue_low - defDefringe.green_hue_low) > 0.5 ||
+      Math.abs(curDefringe.green_hue_high - defDefringe.green_hue_high) > 0.5
+    ));
 
-  const defringeDirty = Boolean(
-    settings.defringe && (settings.defringe.purple_amount > 0 || settings.defringe.green_amount > 0),
-  );
+  const curRelight = { ...defaultRelightSettings(), ...(settings.relight ?? {}) };
+  const defRelight = { ...defaultRelightSettings(), ...(defaultSettings.relight ?? {}) };
+  const relightDirty =
+    curRelight.preset !== defRelight.preset ||
+    Math.abs(curRelight.strength - defRelight.strength) > 0.5 ||
+    Math.abs(curRelight.warmth - defRelight.warmth) > 0.5 ||
+    Math.abs(curRelight.shadow_lift - defRelight.shadow_lift) > 0.5 ||
+    Math.abs(curRelight.preserve_background - defRelight.preserve_background) > 0.5 ||
+    Math.abs((curRelight.ambient_dim ?? 0) - (defRelight.ambient_dim ?? 0)) > 0.5 ||
+    Math.abs((curRelight.shadow_contrast ?? 0) - (defRelight.shadow_contrast ?? 0)) > 0.5 ||
+    JSON.stringify(curRelight.key_light ?? null) !== JSON.stringify(defRelight.key_light ?? null) ||
+    JSON.stringify(curRelight.rim_light ?? null) !== JSON.stringify(defRelight.rim_light ?? null);
 
-  const relightDirty = Boolean(
-    settings.relight && (
-      settings.relight.preset !== "none" ||
-      settings.relight.strength > 0 ||
-      (settings.relight.ambient_dim ?? 0) > 0
-    ),
-  );
+  const curBackdrop = { ...defaultBackdropSettings(), ...(settings.backdrop ?? {}) };
+  const defBackdrop = { ...defaultBackdropSettings(), ...(defaultSettings.backdrop ?? {}) };
+  const backdropDirty =
+    Math.abs(curBackdrop.cleanup_strength - defBackdrop.cleanup_strength) > 0.005 ||
+    Math.abs((curBackdrop.edge_extend ?? 0) - (defBackdrop.edge_extend ?? 0)) > 0.005 ||
+    curBackdrop.replace_mode !== defBackdrop.replace_mode ||
+    (curBackdrop.replace_mode !== "none" && (
+      curBackdrop.replace_color.toUpperCase() !== defBackdrop.replace_color.toUpperCase() ||
+      Math.abs(curBackdrop.gradient_edge_darken - defBackdrop.gradient_edge_darken) > 0.005 ||
+      Math.abs(curBackdrop.decontaminate_edges - defBackdrop.decontaminate_edges) > 0.005 ||
+      Math.abs(curBackdrop.edge_match_strength - defBackdrop.edge_match_strength) > 0.005
+    ));
 
-  const backdropDirty = Boolean(
-    settings.backdrop && (
-      settings.backdrop.cleanup_strength > 0 ||
-      (settings.backdrop.edge_extend ?? 0) > 0 ||
-      settings.backdrop.replace_mode !== "none"
-    ),
-  );
+  const curRestore = { ...defaultRestoreSettings(), ...(settings.restore ?? {}) };
+  const defRestore = { ...defaultRestoreSettings(), ...(defaultSettings.restore ?? {}) };
+  const restoreDirty =
+    curRestore.mode !== defRestore.mode ||
+    curRestore.face_restore_enabled !== defRestore.face_restore_enabled ||
+    (curRestore.mode !== "off" && (
+      Math.abs(curRestore.strength - defRestore.strength) > 0.5 ||
+      Math.abs(curRestore.detail_preserve - defRestore.detail_preserve) > 0.5
+    )) ||
+    (curRestore.face_restore_enabled && (
+      Math.abs(curRestore.face_restore_strength - defRestore.face_restore_strength) > 0.5 ||
+      Math.abs(curRestore.face_restore_fidelity - defRestore.face_restore_fidelity) > 0.5
+    ));
 
-  const restoreDirty = Boolean(
-    settings.restore && (settings.restore.mode !== "off" || settings.restore.face_restore_enabled),
-  );
+  const curLutId = settings.lut?.asset_id ?? "";
+  const defLutId = defaultSettings.lut?.asset_id ?? "";
+  const curLutStrength = settings.lut?.strength ?? 0;
+  const defLutStrength = defaultSettings.lut?.strength ?? 0;
+  const lutDirty =
+    curLutId !== defLutId ||
+    (Boolean(curLutId) && Math.abs(curLutStrength - defLutStrength) > 0.005);
+
+  const depthBlurDirty =
+    (settings.background_blur_mode ?? "depth_3d") !== (defaultSettings.background_blur_mode ?? "depth_3d") ||
+    (settings.depth_auto_focus ?? true) !== (defaultSettings.depth_auto_focus ?? true) ||
+    Math.abs((settings.depth_focal_plane ?? 0.78) - (defaultSettings.depth_focal_plane ?? 0.78)) > 0.005 ||
+    Math.abs((settings.depth_aperture ?? 0.65) - (defaultSettings.depth_aperture ?? 0.65)) > 0.005;
+
+  const vignetteDirty =
+    Math.abs((settings.vignette_amount ?? 0) - (defaultSettings.vignette_amount ?? 0)) > 0.5 ||
+    Math.abs((settings.vignette_midpoint ?? 50) - (defaultSettings.vignette_midpoint ?? 50)) > 0.5 ||
+    Math.abs((settings.vignette_feather ?? 50) - (defaultSettings.vignette_feather ?? 50)) > 0.5;
+
+  const facialDetailsDirty =
+    FACIAL_DETAILS.some(({ field }) => {
+      const curMod = settings.facial_details[field];
+      const defMod = defaultSettings.facial_details[field];
+      return (
+        curMod.enabled !== defMod.enabled ||
+        (curMod.enabled && Math.abs(curMod.strength - defMod.strength) > 0.0045)
+      );
+    }) ||
+    (settings.facial_details.catchlight.enabled &&
+      (settings.facial_details.catchlight_style ?? "natural") !==
+        (defaultSettings.facial_details.catchlight_style ?? "natural"));
+
+  const portraitTogglesDirty =
+    Boolean(s.allow_liquify) !== Boolean(ds.allow_liquify) ||
+    Boolean(s.allow_face_reshape) !== Boolean(ds.allow_face_reshape) ||
+    Boolean(s.allow_body_reshape) !== Boolean(ds.allow_body_reshape) ||
+    Boolean(s.auto_subject_adaptation) !== Boolean(ds.auto_subject_adaptation);
+
+  const makeupShadesDirty =
+    (s.lipstick_shade ?? "bean_paste") !== (ds.lipstick_shade ?? "bean_paste") ||
+    (s.lipstick_finish ?? "satin") !== (ds.lipstick_finish ?? "satin") ||
+    (s.blush_shade ?? "peach") !== (ds.blush_shade ?? "peach") ||
+    (s.contact_lens_shade ?? "natural") !== (ds.contact_lens_shade ?? "natural");
+
+  let faceEditPortraitDirty = false;
+  let faceEditMakeupDirty = false;
+  let faceEditClothingDirty = false;
+  for (const edit of recipe.face_edits) {
+    for (const [field, val] of Object.entries(edit.overrides)) {
+      if (val === undefined) continue;
+      if (MAKEUP_FACE_OVERRIDE_FIELDS.has(field)) {
+        faceEditMakeupDirty = true;
+      } else if (CLOTHING_FACE_OVERRIDE_FIELDS.has(field)) {
+        faceEditClothingDirty = true;
+      } else {
+        faceEditPortraitDirty = true;
+      }
+    }
+  }
 
   const curCrop = settings.framing.crop_box ?? [0, 0, 1, 1];
   const defCrop = defaultSettings.framing.crop_box ?? [0, 0, 1, 1];
   const cropBoxDirty = curCrop.some((v, idx) => Math.abs(v - (defCrop[idx] ?? 0)) > 0.002);
+  const lensDistortionDirty =
+    Math.abs((settings.framing.lens_distortion ?? 0) - (defaultSettings.framing.lens_distortion ?? 0)) > 0.05;
 
   return {
     presets: Boolean(opts.activeSlotSummary),
@@ -197,9 +312,11 @@ export function computeCategoryDirtyMap(
       diffAny(WRINKLE_MAKEUP_SPECS) ||
       diffAny(FACE_RESHAPE_SPECS) ||
       diffAny(BODY_RESHAPE_SPECS) ||
-      recipe.face_edits.length > 0,
-    makeup: diffAny(MAKEUP_STRENGTH_SPECS),
-    clothing: diffAny(CLOTHING_RETOUCH_SPECS) || Boolean(opts.showClothingMask),
+      facialDetailsDirty ||
+      portraitTogglesDirty ||
+      faceEditPortraitDirty,
+    makeup: diffAny(MAKEUP_STRENGTH_SPECS) || makeupShadesDirty || faceEditMakeupDirty,
+    clothing: diffAny(CLOTHING_RETOUCH_SPECS) || faceEditClothingDirty || Boolean(opts.showClothingMask),
     color:
       colorScopeDirty("color") ||
       colorScopeDirty("subject") ||
@@ -212,10 +329,12 @@ export function computeCategoryDirtyMap(
       relightDirty ||
       backdropDirty ||
       restoreDirty ||
+      depthBlurDirty ||
+      vignetteDirty ||
+      lensDistortionDirty ||
       Math.abs((settings.background_blur ?? 0) - (defaultSettings.background_blur ?? 0)) > 0.005 ||
       Math.abs((settings.dehaze ?? 0) - (defaultSettings.dehaze ?? 0)) > 0.5 ||
-      Math.abs((settings.vignette_amount ?? 0) - (defaultSettings.vignette_amount ?? 0)) > 0.5 ||
-      Boolean(settings.lut && settings.lut.strength > 0) ||
+      lutDirty ||
       Boolean(recipe.color_match?.reference_path?.trim()),
     local:
       settings.local_adjustments.length > 0 ||
@@ -234,7 +353,7 @@ export function computeCategoryDirtyMap(
       Math.abs((settings.framing.straighten_angle ?? 0) - (defaultSettings.framing.straighten_angle ?? 0)) > 0.05 ||
       Math.abs((settings.framing.perspective_horizontal ?? 0) - (defaultSettings.framing.perspective_horizontal ?? 0)) > 0.05 ||
       Math.abs((settings.framing.perspective_vertical ?? 0) - (defaultSettings.framing.perspective_vertical ?? 0)) > 0.05 ||
-      Math.abs((settings.framing.lens_distortion ?? 0) - (defaultSettings.framing.lens_distortion ?? 0)) > 0.05 ||
+      lensDistortionDirty ||
       cropBoxDirty,
     generative: Boolean(settings.cleanup_id || opts.generativeActive || settings.ai_color?.strength
       || settings.ai_skin || (settings.restore?.mode === "denoise" && settings.restore.strength)),

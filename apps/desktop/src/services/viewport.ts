@@ -29,6 +29,13 @@ export function computeFitScale(
   return Math.min(availW / fw, availH / fh, 1);
 }
 
+export function computeMinCustomScale(
+  framedSize: readonly [number, number],
+  stageSize: ViewportSize,
+): number {
+  return Math.max(0.01, Math.min(0.08, computeFitScale(framedSize, stageSize) * 0.5));
+}
+
 export function resolveEffectiveScale(
   zoomMode: ZoomMode,
   customScale: number,
@@ -37,7 +44,10 @@ export function resolveEffectiveScale(
 ): number {
   if (zoomMode === "100") return 1;
   if (zoomMode === "200") return 2;
-  if (zoomMode === "custom") return Math.max(0.08, Math.min(4, customScale));
+  if (zoomMode === "custom") {
+    const minScale = computeMinCustomScale(framedSize, stageSize);
+    return Math.max(minScale, Math.min(4, customScale));
+  }
   return computeFitScale(framedSize, stageSize);
 }
 

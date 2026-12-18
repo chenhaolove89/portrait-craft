@@ -94,10 +94,13 @@ export function MobileP2pDialog({
   const tsControlUrlDirtyRef = useRef(false);
   const tsHostnameDirtyRef = useRef(false);
   const customRelayUrlDirtyRef = useRef(false);
+  const statusSeqRef = useRef(0);
+  const busyRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
 
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  busyRef.current = Boolean(busyLabel);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<"pcm3" | "pcm2" | "id" | "auth" | null>(null);
@@ -171,11 +174,13 @@ export function MobileP2pDialog({
   );
 
   const refreshAll = useCallback(async () => {
+    if (busyRef.current) return;
+    const seq = ++statusSeqRef.current;
     const [tsRes, irohRes] = await Promise.allSettled([
       doFetchTsnetStatus(),
       doFetchIrohStatus(),
     ]);
-    if (!openRef.current) return;
+    if (!openRef.current || statusSeqRef.current !== seq || busyRef.current) return;
     let nextTs = tsnetStatusRef.current;
     let nextIroh = irohStatusRef.current;
     let anyFulfilled = false;
@@ -252,7 +257,7 @@ export function MobileP2pDialog({
     );
     if (!shouldPoll) return;
     const timer = window.setInterval(() => {
-      void refreshAll();
+      if (!busyRef.current) void refreshAll();
     }, 2500);
     return () => {
       window.clearInterval(timer);
@@ -260,6 +265,8 @@ export function MobileP2pDialog({
   }, [open, supported, tsnetStatus?.running, tsnetStatus?.needsLogin, irohStatus?.running, refreshAll]);
 
   const handleStartTsnet = async (overrideAutoStart?: boolean) => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在启动内嵌 Tailscale (tsnet) 联机节点…");
     try {
@@ -269,6 +276,7 @@ export function MobileP2pDialog({
         authKey: tsAuthKey.trim() || undefined,
         autoStart: overrideAutoStart ?? tsnetStatus?.autoStart ?? false,
       });
+      statusSeqRef.current += 1;
       tsControlUrlDirtyRef.current = false;
       tsHostnameDirtyRef.current = false;
       applyTsnetStatus(next);
@@ -281,43 +289,55 @@ export function MobileP2pDialog({
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
 
   const handleStopTsnet = async () => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在停止内嵌 Tailscale 节点…");
     try {
       const next = await doStopTsnetHost(false);
+      statusSeqRef.current += 1;
       applyTsnetStatus(next);
       emitNotice("已停止内嵌 Tailscale 联机节点。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
 
   const handleLogoutTsnet = async () => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在退出 Tailscale 账号并清理节点凭证…");
     try {
       const next = await doLogoutTsnetHost();
+      statusSeqRef.current += 1;
       applyTsnetStatus(next);
       emitNotice("已退出内嵌 Tailscale 账号，可重新绑定 Tailscale 或 Headscale。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
 
   const handleRotateSharedToken = async () => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在轮换全局共享密钥并刷新 PCM3/PCM2 二维码…");
     try {
       const nextTs = await doRotateTsnetToken();
+      statusSeqRef.current += 1;
       applyTsnetStatus(nextTs);
       const nextIroh = await doFetchIrohStatus().catch(() => null);
       if (nextIroh) applyIrohStatus(nextIroh);
@@ -325,6 +345,7 @@ export function MobileP2pDialog({
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
@@ -336,25 +357,30 @@ export function MobileP2pDialog({
       return;
     }
     if (checked) {
-      setTsnetStatus({ ...tsnetStatus, autoStart: true });
       await handleStartTsnet(true);
       return;
     }
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在保存 Tailscale 自启动设置…");
     try {
       const next = await doStopTsnetHost(true);
+      statusSeqRef.current += 1;
       applyTsnetStatus(next);
       emitNotice("已关闭开机自动上线内嵌 Tailscale。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
 
   // Backup iroh handlers
   const handleStartIroh = async (overrideAutoStart?: boolean) => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在开启备用 QUIC P2P (iroh) 隧道…");
     try {
@@ -362,6 +388,7 @@ export function MobileP2pDialog({
         customRelayUrl: customRelayUrl.trim(),
         autoStart: overrideAutoStart ?? irohStatus?.autoStart ?? false,
       });
+      statusSeqRef.current += 1;
       customRelayUrlDirtyRef.current = false;
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
@@ -370,15 +397,19 @@ export function MobileP2pDialog({
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
 
   const handleStopIroh = async () => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在停止备用 iroh 隧道…");
     try {
       const next = await doStopIrohHost(false);
+      statusSeqRef.current += 1;
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
@@ -386,20 +417,25 @@ export function MobileP2pDialog({
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
 
   const handleRotateIrohOnly = async () => {
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在重置配对密钥并刷新二维码…");
     try {
       const next = await doRotateIrohToken();
+      statusSeqRef.current += 1;
       applyIrohStatus(next);
       emitNotice("配对密钥已重置，旧设备配对码已立即失效。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };
@@ -411,19 +447,22 @@ export function MobileP2pDialog({
       return;
     }
     if (checked) {
-      setIrohStatus({ ...irohStatus, autoStart: true });
       await handleStartIroh(true);
       return;
     }
+    statusSeqRef.current += 1;
+    busyRef.current = true;
     setErrorText(null);
     setBusyLabel("正在保存备用 iroh 自启动设置…");
     try {
       const next = await doStopIrohHost(true);
+      statusSeqRef.current += 1;
       applyIrohStatus(next);
       emitNotice("已关闭备用 iroh 通道开机自启动。");
     } catch (err) {
       setErrorText(err instanceof Error ? err.message : String(err));
     } finally {
+      busyRef.current = false;
       setBusyLabel(null);
     }
   };

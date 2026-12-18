@@ -17,6 +17,7 @@ import type { Framing, FreqSepSoloView, PresetConfig, WorkbenchRecipe } from "..
 
 export interface UseWorkbenchShortcutsParams {
   mode: WorkbenchMode;
+  editPoolEmptyGate?: boolean;
   syncScopeOpen: boolean;
   shortcutsOpen: boolean;
   setShortcutsOpen: Dispatch<SetStateAction<boolean>>;
@@ -56,6 +57,8 @@ export interface UseWorkbenchShortcutsParams {
   repairTool: RepairEditorState["tool"];
   setRepairEditor: Dispatch<SetStateAction<RepairEditorState>>;
   localToolActive: boolean;
+  localColorRangePicker?: boolean;
+  localBrushRefine?: boolean;
   setLocalEditorState: Dispatch<SetStateAction<LocalEditorState>>;
   wbEyedropperActive: boolean;
   setWbEyedropperActive: Dispatch<SetStateAction<boolean>>;
@@ -64,6 +67,7 @@ export interface UseWorkbenchShortcutsParams {
 
 export function useWorkbenchShortcuts({
   mode,
+  editPoolEmptyGate = false,
   syncScopeOpen,
   shortcutsOpen,
   setShortcutsOpen,
@@ -103,6 +107,8 @@ export function useWorkbenchShortcuts({
   repairTool,
   setRepairEditor,
   localToolActive,
+  localColorRangePicker = false,
+  localBrushRefine = false,
   setLocalEditorState,
   wbEyedropperActive,
   setWbEyedropperActive,
@@ -130,8 +136,9 @@ export function useWorkbenchShortcuts({
       const inAssistant = target instanceof HTMLElement && !!target.closest("#workbench-assistant");
       const modalOpen = hasAnyOpenModal();
       const key = event.key.toLowerCase();
+      const editGateBlocked = mode === "edit" && editPoolEmptyGate;
 
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !modalOpen) {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !modalOpen && !editGateBlocked) {
         if (target instanceof HTMLElement && isTextEntryTarget(target)) return;
         if (inAssistant) return;
         if (key === "a" && !event.shiftKey && mode !== "delivery" && visiblePaths.length) {
@@ -236,6 +243,7 @@ export function useWorkbenchShortcuts({
 
       const action = resolveEditorKeyDown(event, ctx);
       if (!action) return;
+      if (editGateBlocked && action.type !== "toggle_shortcuts_help") return;
       switch (action.type) {
         case "toggle_shortcuts_help":
           if (otherModalOpen) return;
@@ -270,7 +278,7 @@ export function useWorkbenchShortcuts({
             setDodgeBurnState((current) => ({ ...current, active: false }));
             setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
             setLiquifyState((current) => ({ ...current, active: !current.active }));
           } else if (action.tool === "frequency_separation") {
             setCropMode(false);
@@ -279,7 +287,7 @@ export function useWorkbenchShortcuts({
             setLiquifyState((current) => ({ ...current, active: false }));
             setDodgeBurnState((current) => ({ ...current, active: false }));
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
             setFreqSepState((current) => ({
               ...current,
               active: !current.active,
@@ -293,7 +301,7 @@ export function useWorkbenchShortcuts({
             setDodgeBurnState((current) => ({ ...current, active: false }));
             setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
             setRepairEditor((current) => ({ ...current, tool: null }));
-            setLocalEditorState((current) => ({ ...current, toolActive: false }));
+            setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
             setWbEyedropperActive((active) => !active);
           }
           break;
@@ -352,7 +360,7 @@ export function useWorkbenchShortcuts({
           } else if (wbEyedropperActive) {
             event.preventDefault();
             setWbEyedropperActive(false);
-          } else if (repairTool || localToolActive) {
+          } else if (repairTool || localToolActive || localColorRangePicker || localBrushRefine) {
             event.preventDefault();
             setRepairEditor((current) => ({ ...current, tool: null }));
             setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
@@ -411,11 +419,14 @@ export function useWorkbenchShortcuts({
     culling,
     discardPreview,
     dodgeBurnActive,
+    editPoolEmptyGate,
     enterCropMode,
     freqSepActive,
     freqSepSoloView,
     handleCull,
     liquifyActive,
+    localBrushRefine,
+    localColorRangePicker,
     localToolActive,
     mode,
     presets,

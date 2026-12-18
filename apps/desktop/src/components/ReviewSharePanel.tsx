@@ -55,7 +55,7 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
     try {
       const created = await createReviewShare(title.trim(), hours, items);
       rememberReviewLink(created.review.review_id, created.share_url);
-      setLinks(loadReviewLinks());
+      setLinks((current) => ({ ...current, [created.review.review_id]: created.share_url }));
       setReviews((current) => [created.review, ...current]);
       const message = `已为 ${created.review.images.length} 张照片创建真实修图预览和独立选片链接。`;
       setNotice(message);
@@ -91,7 +91,11 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
     try {
       const updated = await revokeReviewShare(review.review_id);
       rememberReviewLink(review.review_id, null);
-      setLinks(loadReviewLinks());
+      setLinks((current) => {
+        const next = { ...current };
+        delete next[review.review_id];
+        return next;
+      });
       setReviews((current) => current.map((item) => item.review_id === review.review_id ? updated : item));
       setNotice("选片链接已撤销；已提交的意见仍保留在摄影师的管理列表中。");
     } catch (reason) {

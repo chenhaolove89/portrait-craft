@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import {
   appendInterpolatedStrokePoint,
   compactStrokePressures,
@@ -100,8 +100,8 @@ function drawFreqSepStroke(
   ctx.globalCompositeOperation = "source-over";
   for (let i = 0; i < points.length; i += 1) {
     const nextIdx = Math.min(i + 1, points.length - 1);
-    const a = toFramedPoint(points[i], preview.source_size, framing);
-    const b = toFramedPoint(points[nextIdx], preview.source_size, framing);
+    const a = toFramedPointUnclamped(points[i], preview.source_size, framing);
+    const b = toFramedPointUnclamped(points[nextIdx], preview.source_size, framing);
     const p0 = hasPressure ? pressures[i] : 1;
     const p1 = hasPressure ? pressures[nextIdx] : 1;
     const ax = a[0] * width;
@@ -128,6 +128,17 @@ function drawFreqSepStroke(
   ctx.restore();
 }
 
+const MAX_FS_BACKING_EDGE = 2048;
+
+function capBackingSize(cssW: number, cssH: number, maxEdge: number): [number, number] {
+  const w = Math.max(1, Math.round(cssW));
+  const h = Math.max(1, Math.round(cssH));
+  const longest = Math.max(w, h);
+  if (longest <= maxEdge) return [w, h];
+  const scale = maxEdge / longest;
+  return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
+}
+
 export function FrequencySeparationCanvas({
   preview,
   framing,
@@ -143,6 +154,7 @@ export function FrequencySeparationCanvas({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draftRef = useRef<DraftStroke | null>(null);
   const draftPressuresRef = useRef<number[]>([]);
+  const activePointerIdRef = useRef<number | null>(null);
   const [draft, setDraft] = useState<DraftStroke | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
   const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
@@ -174,8 +186,9 @@ export function FrequencySeparationCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(canvasSize[0] || rect.width || canvas.width || 600));
-    const h = Math.max(1, Math.round(canvasSize[1] || rect.height || canvas.height || 600));
+    const rawW = canvasSize[0] || rect.width || canvas.width || 600;
+    const rawH = canvasSize[1] || rect.height || canvas.height || 600;
+    const [w, h] = capBackingSize(rawW, rawH, MAX_FS_BACKING_EDGE);
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -213,7 +226,7 @@ export function FrequencySeparationCanvas({
   }, [canvasSize, draft, framing, highStrokes, lowStrokes, preview, state.showOverlay]);
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!effectiveActive || event.button !== 0 || !event.isPrimary) return;
+    if (!effectiveActive || event.button !== 0 || !event.isPrimary || draftRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     const normPt = pointerToNormalized(event);
@@ -249,6 +262,7 @@ export function FrequencySeparationCanvas({
       const next: DraftStroke = { kind: "high", stroke };
       draftRef.current = next;
       draftPressuresRef.current = pressures;
+      activePointerIdRef.current = event.pointerId;
       setDraft(next);
     } else {
       const stroke: FreqSepLowStroke = {
@@ -263,6 +277,7 @@ export function FrequencySeparationCanvas({
       const next: DraftStroke = { kind: "low", stroke };
       draftRef.current = next;
       draftPressuresRef.current = pressures;
+      activePointerIdRef.current = event.pointerId;
       setDraft(next);
     }
     try {
@@ -273,9 +288,10 @@ export function FrequencySeparationCanvas({
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLCanvasElement>) {
+    const current = draftRef.current;
+    if (current && activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const normPt = pointerToNormalized(event);
     setCursor(normPt);
-    const current = draftRef.current;
     if (!current || !effectiveActive) return;
     event.preventDefault();
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
@@ -307,9 +323,11 @@ export function FrequencySeparationCanvas({
   function finishStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     const current = draftRef.current;
     if (!current) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const savedPressures = draftPressuresRef.current;
     draftRef.current = null;
     draftPressuresRef.current = [];
+    activePointerIdRef.current = null;
     setDraft(null);
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
@@ -343,10 +361,12 @@ export function FrequencySeparationCanvas({
     }
   }
 
-  function cancelStroke() {
+  function cancelStroke(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (!draftRef.current) return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     draftRef.current = null;
     draftPressuresRef.current = [];
+    activePointerIdRef.current = null;
     setDraft(null);
   }
 
@@ -355,10 +375,10 @@ export function FrequencySeparationCanvas({
     : Math.max(16, state.radius * 420);
 
   const cloneSourceFramed = state.tool === "high_clone" && state.cloneSource
-    ? toFramedPoint(state.cloneSource, preview.source_size, framing)
+    ? toFramedPointUnclamped(state.cloneSource, preview.source_size, framing)
     : null;
   const lowSampleFramed = state.tool === "low_sample_paint" && state.lowSamplePoint
-    ? toFramedPoint(state.lowSamplePoint, preview.source_size, framing)
+    ? toFramedPointUnclamped(state.lowSamplePoint, preview.source_size, framing)
     : null;
 
   const cursorBadge = state.tool === "high_clone"

@@ -17,6 +17,7 @@ export interface EditHistoryEntry {
   created_at: string;
   recipe: WorkbenchRecipe;
   preset_stack?: PresetStackState;
+  virtual_copy_id?: string;
 }
 
 export interface ImageEditHistory {
@@ -143,11 +144,15 @@ function parseHistories(value: unknown): Record<string, ImageEditHistory> {
     const dropped = historyWindowStart(allEntries.length, selected);
     const entries = allEntries.slice(dropped, dropped + MAX_STORED_ENTRIES).map((entry) => {
       const cleanedStack = sanitizePresetStack(entry.preset_stack);
-      const { preset_stack: _raw, ...rest } = entry;
+      const { preset_stack: _raw, virtual_copy_id: rawCopyId, ...rest } = entry;
+      const cleanedCopyId = typeof rawCopyId === "string" && rawCopyId.trim()
+        ? rawCopyId.trim().slice(0, 64)
+        : undefined;
       return {
         ...rest,
         recipe: normalizeRecipe(entry.recipe),
         ...(cleanedStack ? { preset_stack: cleanedStack } : {}),
+        ...(cleanedCopyId ? { virtual_copy_id: cleanedCopyId } : {}),
       };
     });
     if (!entries.length) continue;

@@ -247,13 +247,50 @@ function orientedToUndistortedPoint(
   const dySrc = (oy - cy) / rNorm;
   const rSrc = Math.hypot(dxSrc, dySrc);
   if (rSrc < 1e-8) return [ox, oy];
-  let r = rSrc;
-  for (let i = 0; i < 7; i += 1) {
-    const r2 = r * r;
-    const f = r * (1 + k1 * r2 + k2 * r2 * r2) - rSrc;
-    const df = 1 + 3 * k1 * r2 + 5 * k2 * r2 * r2;
-    if (Math.abs(df) < 1e-6) break;
-    r = Math.max(0, r - f / df);
+
+  const evalG = (rv: number) => {
+    const r2 = rv * rv;
+    return rv * (1 + k1 * r2 + k2 * r2 * r2);
+  };
+  const evalDG = (rv: number) => {
+    const r2 = rv * rv;
+    return 1 + 3 * k1 * r2 + 5 * k2 * r2 * r2;
+  };
+
+  let lo = 0;
+  let hi = rSrc;
+  if (k1 < 0) {
+    // g'(r) = 1 + 3*k1*u + 5*k2*u^2 = 0 has a unique positive root uMax = rMax^2
+    let rMax: number;
+    if (Math.abs(k2) > 1e-12) {
+      const disc = Math.max(0, 9 * k1 * k1 - 20 * k2);
+      const uMax = (-3 * k1 - Math.sqrt(disc)) / (10 * k2);
+      rMax = uMax > 0 ? Math.sqrt(uMax) : 1 / Math.sqrt(-3 * k1);
+    } else {
+      rMax = 1 / Math.sqrt(-3 * k1);
+    }
+    const gMax = evalG(rMax);
+    if (rSrc >= gMax) {
+      const rOut = rMax + (rSrc - gMax);
+      const ratioOut = rOut / rSrc;
+      return [cx + (ox - cx) * ratioOut, cy + (oy - cy) * ratioOut];
+    }
+    hi = rMax;
+  }
+
+  let r = Math.min(hi, Math.max(lo, rSrc));
+  for (let i = 0; i < 16; i += 1) {
+    const f = evalG(r) - rSrc;
+    if (Math.abs(f) < 1e-7) break;
+    if (f < 0) lo = r;
+    else hi = r;
+    const df = evalDG(r);
+    const newton = Math.abs(df) > 1e-6 ? r - f / df : Number.NaN;
+    if (Number.isFinite(newton) && newton > lo && newton < hi) {
+      r = newton;
+    } else {
+      r = 0.5 * (lo + hi);
+    }
   }
   const ratio = r / rSrc;
   return [cx + (ox - cx) * ratio, cy + (oy - cy) * ratio];

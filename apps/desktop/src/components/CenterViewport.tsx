@@ -43,6 +43,7 @@ import { isNetworkOrDevicePath } from "../services/recipes";
 import {
   clampPan,
   computeFitScale,
+  computeMinCustomScale,
   computeVisibleCropRect,
   isCropContainedInRoi,
   resolveEffectiveScale,
@@ -527,17 +528,76 @@ export function CenterViewport({
   }, [clippingWarning, effectiveView, sampleVersion, splitting]);
 
   const softProofActive = softProofMode !== "off" || gamutWarning;
+  const useRoiSoftProof = Boolean(
+    softProofActive &&
+    softProofMode !== "off" &&
+    highResActive &&
+    activeRoiBox &&
+    editPreview?.after &&
+    !showingBefore,
+  );
+  const roiSoftProofSrc = useRoiSoftProof ? (editPreview?.after ?? null) : null;
 
   // Paint ICC Soft Proofing simulation and/or Out-of-Gamut fluorescent warning canvas.
   useEffect(() => {
     const overlay = softProofCanvasRef.current;
-    const srcData = sampleImageDataRef.current;
-    if (!softProofActive || !overlay || !srcData) {
+    if (!softProofActive || !overlay) {
       if (overlay) {
         const ctx = overlay.getContext("2d");
         ctx?.clearRect(0, 0, overlay.width, overlay.height);
       }
       if (!softProofActive) setSoftProofStats(null);
+      return;
+    }
+
+    if (roiSoftProofSrc && typeof document !== "undefined") {
+      let cancelled = false;
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        if (cancelled) return;
+        const target = softProofCanvasRef.current;
+        if (!target) return;
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        if (nw <= 0 || nh <= 0) return;
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(nw, nh));
+        const sw = Math.max(1, Math.round(nw * scale));
+        const sh = Math.max(1, Math.round(nh * scale));
+        const scratch = document.createElement("canvas");
+        scratch.width = sw;
+        scratch.height = sh;
+        const sctx = scratch.getContext("2d", { willReadFrequently: true });
+        if (!sctx) return;
+        sctx.drawImage(img, 0, 0, sw, sh);
+        try {
+          const roiData = sctx.getImageData(0, 0, sw, sh);
+          target.width = sw;
+          target.height = sh;
+          const tctx = target.getContext("2d");
+          if (!tctx) return;
+          const out = tctx.createImageData(sw, sh);
+          const stats = renderSoftProofPixels(roiData.data, out.data, {
+            mode: softProofMode,
+            gamutWarning,
+          });
+          tctx.putImageData(out, 0, 0);
+          setSoftProofStats(stats);
+        } catch {
+          // Ignore tainted canvas read errors.
+        }
+      };
+      img.src = roiSoftProofSrc;
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const srcData = sampleImageDataRef.current;
+    if (!srcData) {
+      const ctx = overlay.getContext("2d");
+      ctx?.clearRect(0, 0, overlay.width, overlay.height);
       return;
     }
     overlay.width = srcData.width;
@@ -551,7 +611,8 @@ export function CenterViewport({
     });
     ctx.putImageData(out, 0, 0);
     setSoftProofStats(stats);
-  }, [effectiveView, gamutWarning, sampleVersion, softProofActive, softProofMode, splitting]);
+    return undefined;
+  }, [effectiveView, gamutWarning, roiSoftProofSrc, sampleVersion, softProofActive, softProofMode, splitting]);
 
   const samplePixelAtNormalized = useCallback((nx: number, ny: number, useBefore = false): PixelReadout | null => {
     const imgData = useBefore ? (beforeSampleImageDataRef.current ?? sampleImageDataRef.current) : sampleImageDataRef.current;
@@ -889,13 +950,15 @@ export function CenterViewport({
   const handlePaneWheelLatestRef = useRef<(event: WheelEvent, paneNode: HTMLDivElement) => void>(() => {});
   handlePaneWheelLatestRef.current = (event: WheelEvent, paneNode: HTMLDivElement) => {
     if (!sourcePath || !basePreview) return;
+    if ((event.target as HTMLElement | null)?.closest(".relight-light-handle")) return;
     event.preventDefault();
     const boundsNode = paneNode.querySelector<HTMLElement>(".viewer-safe-bounds") ?? paneNode;
     const rect = boundsNode.getBoundingClientRect();
     const pointerX = event.clientX - (rect.left + rect.width * 0.5);
     const pointerY = event.clientY - (rect.top + rect.height * 0.5);
     const factor = Math.exp(-event.deltaY * 0.0014);
-    const nextScale = Math.max(Math.min(fitScale * 0.5, 0.25), Math.min(4, effectiveScale * factor));
+    const minScale = computeMinCustomScale(framedSize, paneSize);
+    const nextScale = Math.max(minScale, Math.min(4, effectiveScale * factor));
     const ratio = nextScale / effectiveScale;
     const nextPanX = pointerX - (pointerX - clampedPan.panX) * ratio;
     const nextPanY = pointerY - (pointerY - clampedPan.panY) * ratio;
@@ -933,6 +996,7 @@ export function CenterViewport({
 
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
+    if (panDragRef.current || (event.pointerType === "touch" && !event.isPrimary)) return;
     const target = event.target as HTMLElement;
     if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar, .local-gradient-overlay")) return;
     if (!effectivePanActive && event.button !== 1 && target.closest(".crop-overlay-stage")) return;
@@ -1281,19 +1345,36 @@ export function CenterViewport({
                 onPointerLeave={() => setPixelReadout(null)}
               >
                 {renderLayerStack("after")}
-                {softProofActive && (
-                  <canvas
-                    ref={softProofCanvasRef}
-                    className="viewer-softproof-canvas"
-                    aria-label="ICC 软打样与超色域警告层"
-                  />
-                )}
-                {clippingWarning && (
-                  <canvas
-                    ref={clippingCanvasRef}
-                    className="viewer-clipping-canvas"
-                    aria-label="高光阴影剪裁警示层"
-                  />
+                {(softProofActive || clippingWarning) && (
+                  <div
+                    className="split-after-overlays"
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      clipPath: `inset(0 0 0 ${wipePctCss})`,
+                      pointerEvents: "none",
+                      zIndex: 4,
+                    }}
+                  >
+                    {softProofActive && (
+                      <canvas
+                        ref={softProofCanvasRef}
+                        className="viewer-softproof-canvas"
+                        aria-label="ICC 软打样与超色域警告层"
+                        style={{
+                          ...(useRoiSoftProof && roiOverlayStyle ? { inset: "auto", ...roiOverlayStyle } : {}),
+                          ...(gpuLiveActive && gpuDelta !== null ? { opacity: 0 } : {}),
+                        }}
+                      />
+                    )}
+                    {clippingWarning && (
+                      <canvas
+                        ref={clippingCanvasRef}
+                        className="viewer-clipping-canvas"
+                        aria-label="高光阴影剪裁警示层"
+                      />
+                    )}
+                  </div>
                 )}
                 <div
                   className="split-before-clip"
@@ -1378,6 +1459,10 @@ export function CenterViewport({
                     ref={softProofCanvasRef}
                     className="viewer-softproof-canvas"
                     aria-label="ICC 软打样与超色域警告层"
+                    style={{
+                      ...(useRoiSoftProof && roiOverlayStyle ? { inset: "auto", ...roiOverlayStyle } : {}),
+                      ...(gpuLiveActive && gpuDelta !== null && !showingBefore ? { opacity: 0 } : {}),
+                    }}
                   />
                 )}
                 {clippingWarning && (
@@ -1938,7 +2023,10 @@ export function CenterViewport({
                   className={`pill-btn hold-orig-btn ${holdingBefore ? "accent-active" : ""}`}
                   title="按住快速查看原图 (快捷键 \ )"
                   aria-label="按住看原图"
-                  onPointerDown={() => onHoldingBefore(true)}
+                  onPointerDown={(event) => {
+                    if (event.button !== 0) return;
+                    onHoldingBefore(true);
+                  }}
                   onPointerUp={() => onHoldingBefore(false)}
                   onPointerLeave={() => onHoldingBefore(false)}
                   onPointerCancel={() => onHoldingBefore(false)}

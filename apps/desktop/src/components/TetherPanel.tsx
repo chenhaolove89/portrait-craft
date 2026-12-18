@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Camera, Copy, Lock, MonitorPlay, Sparkles, Square, Wifi } from "lucide-react";
 import { getFtpTetherStatus, startFtpTether, stopFtpTether } from "../services/client";
 import { localizePresetName } from "../services/recipes";
@@ -64,7 +64,15 @@ export function TetherPanel({
   const [ftpStatus, setFtpStatus] = useState<FtpTetherStatus | null>(null);
   const [ftpBusy, setFtpBusy] = useState(false);
   const [ftpNotice, setFtpNotice] = useState<string | null>(null);
-  useEffect(() => setWatchDir(inputDir), [inputDir]);
+  const watching = session?.status === "watching";
+  const watchSyncGuardRef = useRef({ watching, sessionDir, activeSessionDir: session?.session_dir ?? "" });
+  watchSyncGuardRef.current = { watching, sessionDir, activeSessionDir: session?.session_dir ?? "" };
+  useEffect(() => {
+    const { watching: isWatching, sessionDir: curSessionDir, activeSessionDir } = watchSyncGuardRef.current;
+    if (isWatching) return;
+    if (inputDir && (inputDir === curSessionDir || inputDir === activeSessionDir)) return;
+    setWatchDir(inputDir);
+  }, [inputDir]);
   useEffect(() => setSessionDir(buildDefaultCapturesDir(outputDir)), [outputDir]);
 
   useEffect(() => {
@@ -119,7 +127,6 @@ export function TetherPanel({
     }
   };
 
-  const watching = session?.status === "watching";
   const statusLabel = session?.status === "watching"
     ? "监视中"
     : session?.status === "stopped"

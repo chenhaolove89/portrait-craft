@@ -61,10 +61,21 @@ export function RecipeSyncDialog({
       ref={dialog}
       className="recipe-sync-dialog pc-glass-dialog"
       aria-labelledby="sync-title"
-      {...({ closedby: "any" } as Record<string, unknown>)}
+      {...({ closedby: busy ? "none" : "any" } as Record<string, unknown>)}
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
-      onClose={() => { if (!busy) onClose(); }}
+      onClose={(event) => {
+        if (busy) {
+          const node = event.currentTarget;
+          try {
+            node.showModal?.();
+          } catch {
+            node.setAttribute("open", "true");
+          }
+          return;
+        }
+        onClose();
+      }}
     >
       <form onSubmit={(event) => { event.preventDefault(); if (canSubmit) onSync(fields, false, runOptions); }}>
         <div className="sync-dialog-header">

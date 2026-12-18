@@ -7,10 +7,12 @@ import { OpticalSlider } from "./OpticalSlider";
 export function LutLibrary({
   settings,
   inputPath,
+  activeVirtualCopyId,
   onChange,
 }: {
   settings: LutSettings | null;
   inputPath?: string;
+  activeVirtualCopyId?: string;
   onChange: (settings: LutSettings | null, label?: string) => void;
 }) {
   const [assets, setAssets] = useState<Awaited<ReturnType<typeof listLutAssets>>>([]);
@@ -20,8 +22,9 @@ export function LutLibrary({
   const [status, setStatus] = useState("");
   const [deleteId, setDeleteId] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
-  const latestRef = useRef({ settings, onChange });
-  latestRef.current = { settings, onChange };
+  const isMountedRef = useRef(true);
+  const latestRef = useRef({ settings, inputPath, activeVirtualCopyId, onChange });
+  latestRef.current = { settings, inputPath, activeVirtualCopyId, onChange };
   const selection = resolveLutSelection(assets, settings);
   const selectedMissing = loaded && selection.missing;
   const pendingDeleteAsset = deleteId
@@ -29,8 +32,20 @@ export function LutLibrary({
     : null;
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     setDeleteId("");
   }, [settings?.asset_id, inputPath]);
+
+  useEffect(() => {
+    setStatus("");
+    setError("");
+  }, [inputPath]);
 
   useEffect(() => {
     let active = true;
@@ -53,6 +68,8 @@ export function LutLibrary({
   }, []);
 
   async function importFile(file: File) {
+    const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
     setBusy(true);
     setError("");
     setStatus("");
@@ -60,19 +77,31 @@ export function LutLibrary({
       const source = await readCubeFile(file);
       const imported = await importLutAsset(source.content, source.name);
       const items = await listLutAssets();
+      if (!isMountedRef.current) return;
       setAssets(items);
       setLoaded(true);
       const latest = latestRef.current;
-      latest.onChange({
-        asset_id: imported.id,
-        strength: latest.settings?.asset_id === imported.id ? latest.settings.strength : 1,
-      }, `LUT: ${imported.name}`);
-      setStatus(`已导入 “${imported.name}” (${imported.size}³)。`);
+      const sameTarget =
+        latest.inputPath === reqPath && latest.activeVirtualCopyId === reqCopyId;
+      if (sameTarget) {
+        latest.onChange({
+          asset_id: imported.id,
+          strength: latest.settings?.asset_id === imported.id ? latest.settings.strength : 1,
+        }, `LUT: ${imported.name}`);
+        setStatus(`已导入 “${imported.name}” (${imported.size}³)。`);
+      } else {
+        setStatus(`已导入 “${imported.name}” (${imported.size}³) 至本地 LUT 库（因已切换照片/副本，未自动套用）。`);
+      }
     } catch (problem) {
-      setError(problem instanceof Error ? problem.message : "无法导入此 3D LUT 文件。");
+      if (!isMountedRef.current) return;
+      if (latestRef.current.inputPath === reqPath) {
+        setError(problem instanceof Error ? problem.message : "无法导入此 3D LUT 文件。");
+      }
     } finally {
-      setBusy(false);
-      if (fileInput.current) fileInput.current.value = "";
+      if (isMountedRef.current) {
+        setBusy(false);
+        if (fileInput.current) fileInput.current.value = "";
+      }
     }
   }
 

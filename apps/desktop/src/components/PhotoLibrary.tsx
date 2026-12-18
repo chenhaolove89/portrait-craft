@@ -210,6 +210,11 @@ export function PhotoLibrary({
 }: PhotoLibraryProps) {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [matrixGroupId, setMatrixGroupId] = useState<string | null>(null);
+  const firstImagePath = images[0]?.path ?? "";
+  useEffect(() => {
+    setMatrixGroupId(null);
+    setCollapsedGroups({});
+  }, [cullReport, firstImagePath]);
   const groupsToUse = effectiveGroups ?? cullReport?.groups ?? [];
   const hasGroupStructure = groupsToUse.length > 0;
   const hasAiResults = Boolean(cullReport && cullReport.photos.length > 0);
@@ -570,7 +575,10 @@ export function PhotoLibrary({
               type="button"
               className={effectiveViewMode === "eye_matrix" ? "active" : ""}
               aria-pressed={effectiveViewMode === "eye_matrix"}
-              onClick={() => onViewMode?.("eye_matrix")}
+              onClick={() => {
+                setMatrixGroupId(null);
+                onViewMode?.("eye_matrix");
+              }}
               title="连拍组多人 100% 眼部与表情对齐同屏矩阵对比"
             >
               <Grid2x2 size={13} /> 眼部矩阵

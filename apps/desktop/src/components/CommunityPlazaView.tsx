@@ -101,7 +101,8 @@ export function CommunityPlazaView({
   const [feedName, setFeedName] = useState("");
   const [subscribing, setSubscribing] = useState(false);
   const [removingFeedId, setRemovingFeedId] = useState<string | null>(null);
-  const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+  const [trialBusyEntryId, setTrialBusyEntryId] = useState<string | null>(null);
+  const [installingEntryId, setInstallingEntryId] = useState<string | null>(null);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const mountedRef = useRef(true);
@@ -191,15 +192,17 @@ export function CommunityPlazaView({
   }
 
   async function handleToggleTrial(entry: CommunityFeedEntry) {
+    if (installingEntryId !== null) return;
     setError("");
     if (activeTrialId === entry.id) {
       trialSeqRef.current += 1;
+      setTrialBusyEntryId(null);
       onCancelTrial();
       setStatus("已退出试看并完整还原原照片参数。");
       return;
     }
     const seq = ++trialSeqRef.current;
-    setBusyEntryId(entry.id);
+    setTrialBusyEntryId(entry.id);
     try {
       const trialPreset = await resolveEntryForTrial(entry);
       if (!mountedRef.current || trialSeqRef.current !== seq) return;
@@ -210,16 +213,17 @@ export function CommunityPlazaView({
       setError(problem instanceof Error ? problem.message : "无法加载该预设进行试看。");
     } finally {
       if (mountedRef.current && trialSeqRef.current === seq) {
-        setBusyEntryId(null);
+        setTrialBusyEntryId(null);
       }
     }
   }
 
   async function handleInstall(entry: CommunityFeedEntry) {
-    if (busyEntryId) return;
+    if (installingEntryId !== null) return;
     trialSeqRef.current += 1;
+    setTrialBusyEntryId(null);
     setError("");
-    setBusyEntryId(entry.id);
+    setInstallingEntryId(entry.id);
     try {
       let installed: PresetV2;
       if (entry.share_code || entry.preset_url) {
@@ -241,7 +245,7 @@ export function CommunityPlazaView({
       if (!mountedRef.current) return;
       setError(problem instanceof Error ? problem.message : "安装社区预设失败。");
     } finally {
-      if (mountedRef.current) setBusyEntryId(null);
+      if (mountedRef.current) setInstallingEntryId(null);
     }
   }
 
@@ -338,7 +342,9 @@ export function CommunityPlazaView({
       <div className="community-card-list" role="list">
         {visibleEntries.map((entry) => {
           const isTrial = activeTrialId === entry.id;
-          const isBusy = busyEntryId === entry.id;
+          const isTrialLoading = trialBusyEntryId === entry.id;
+          const isInstalling = installingEntryId === entry.id;
+          const anyInstalling = installingEntryId !== null;
           return (
             <article
               key={`${entry.feed_id || "feed"}-${entry.id}`}
@@ -381,19 +387,19 @@ export function CommunityPlazaView({
                 <button
                   type="button"
                   className={`btn btn-xs ${isTrial ? "btn-secondary" : "btn-glass"}`}
-                  disabled={isBusy}
+                  disabled={isTrialLoading || anyInstalling}
                   onClick={() => void handleToggleTrial(entry)}
                 >
                   {isTrial ? <EyeOff size={11} aria-hidden="true" /> : <Eye size={11} aria-hidden="true" />}
-                  {isTrial ? "退出试看" : "免安装试看"}
+                  {isTrial ? "退出试看" : isTrialLoading ? "加载中…" : "免安装试看"}
                 </button>
                 <button
                   type="button"
                   className="btn btn-primary btn-xs"
-                  disabled={isBusy}
+                  disabled={anyInstalling}
                   onClick={() => void handleInstall(entry)}
                 >
-                  <Download size={11} aria-hidden="true" /> {isBusy ? "处理中…" : "安装"}
+                  <Download size={11} aria-hidden="true" /> {isInstalling ? "处理中…" : "安装"}
                 </button>
               </div>
             </article>

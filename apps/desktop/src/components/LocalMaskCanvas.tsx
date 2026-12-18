@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PointerEvent } from "react";
-import { brushDisplaySize, toFramedPoint, toSourcePoint } from "../services/framing";
+import { brushDisplaySize, toFramedPointUnclamped, toSourcePoint } from "../services/framing";
 import {
   appendInterpolatedStrokePoint,
   compactStrokePressures,
@@ -49,7 +49,7 @@ function paintStroke(
   const size: [number, number] = [context.canvas.width, context.canvas.height];
   const diameter = brushDisplaySize(stroke.size, sourceSize, framing, size);
   const points = stroke.points.map((point) => {
-    const framed = toFramedPoint(point, sourceSize, framing);
+    const framed = toFramedPointUnclamped(point, sourceSize, framing);
     return [framed[0] * size[0], framed[1] * size[1]];
   });
   const baseAlpha = stroke.flow * opacity * 0.55;
@@ -110,7 +110,7 @@ export function LocalMaskCanvas({
   const activePointerIdRef = useRef<number | null>(null);
   const [draft, setDraft] = useState<BrushStroke | null>(null);
   const [cursor, setCursor] = useState<Cursor | null>(null);
-  const samplePosition = cloneSource ? toFramedPoint(cloneSource, preview.source_size, framing) : null;
+  const samplePosition = cloneSource ? toFramedPointUnclamped(cloneSource, preview.source_size, framing) : null;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -154,7 +154,7 @@ export function LocalMaskCanvas({
   };
 
   const pointerDown = (event: PointerEvent<HTMLCanvasElement>) => {
-    if (!active || event.button !== 0 || !event.isPrimary) return;
+    if (!active || event.button !== 0 || !event.isPrimary || draftRef.current) return;
     event.preventDefault();
     const located = locate(event);
     if (!located) return;
@@ -184,15 +184,15 @@ export function LocalMaskCanvas({
   };
 
   const pointerMove = (event: PointerEvent<HTMLCanvasElement>) => {
+    const current = draftRef.current;
+    if (current && activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     const located = locate(event);
     if (!located) return;
     const { source, cursor: nextCursor } = located;
     const prevP = draftPressuresRef.current.at(-1);
     const dyn = resolvePointerDynamics(event, pressureSensitivity, prevP);
     setCursor({ ...nextCursor, isPen: dyn.isPen, pressure: dyn.effectivePressure });
-    const current = draftRef.current;
     if (!current) return;
-    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     event.preventDefault();
     const appended = appendInterpolatedStrokePoint(
       current.points,
@@ -248,15 +248,17 @@ export function LocalMaskCanvas({
     if (active) onStroke(stroke);
   };
 
-  const cancelDraftOnly = () => {
+  const cancelDraftOnly = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     draftRef.current = null;
     draftPressuresRef.current = [];
     activePointerIdRef.current = null;
     setDraft(null);
   };
 
-  const cancelPointer = () => {
-    cancelDraftOnly();
+  const cancelPointer = (event: PointerEvent<HTMLCanvasElement>) => {
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
+    cancelDraftOnly(event);
     setCursor(null);
   };
 

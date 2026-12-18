@@ -71,6 +71,7 @@ export function useDeepLinkInstall({
       void listen<string>(DEEP_LINK_EVENT, (event) => {
         if (!active) return;
         if (typeof event.payload === "string" && isPortraitCraftDeepLink(event.payload)) {
+          void invoke("take_pending_deep_links").catch(() => {});
           void openInstallPreview({ deep_link: event.payload });
         }
       })

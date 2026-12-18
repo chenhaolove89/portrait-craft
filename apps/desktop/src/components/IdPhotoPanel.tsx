@@ -6,6 +6,7 @@ import { autoFrameIdPhoto, exportIdPhotoSheet, fetchIdPhotoSpecs } from "../serv
 import { normalizeFraming } from "../services/framing";
 import type {
   BackdropSettings,
+  Framing,
   IdBackdropPreset,
   IdPhotoExportFormat,
   IdPhotoExportResult,
@@ -209,8 +210,11 @@ export function estimateSheetLayout(spec: IdPhotoSpec, sheet: PrintSheetSpec): {
 export interface IdPhotoPanelProps {
   recipe: WorkbenchRecipe;
   inputPath?: string;
+  activeVirtualCopyId?: string;
   outputDir?: string;
   previewReady: boolean;
+  cropMode?: boolean;
+  onDraftFramingChange?: (framing: Framing) => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   onNotice?: (message: string) => void;
 }
@@ -218,8 +222,11 @@ export interface IdPhotoPanelProps {
 export function IdPhotoPanel({
   recipe,
   inputPath,
+  activeVirtualCopyId,
   outputDir,
   previewReady,
+  cropMode = false,
+  onDraftFramingChange,
   onChange,
   onNotice,
 }: IdPhotoPanelProps) {
@@ -321,8 +328,24 @@ export function IdPhotoPanel({
   }
 
   const frameAbortRef = useRef<AbortController | null>(null);
-  const latestIdPhotoRef = useRef({ inputPath, recipe, onChange, onNotice });
-  latestIdPhotoRef.current = { inputPath, recipe, onChange, onNotice };
+  const latestIdPhotoRef = useRef({
+    inputPath,
+    activeVirtualCopyId,
+    recipe,
+    cropMode,
+    onDraftFramingChange,
+    onChange,
+    onNotice,
+  });
+  latestIdPhotoRef.current = {
+    inputPath,
+    activeVirtualCopyId,
+    recipe,
+    cropMode,
+    onDraftFramingChange,
+    onChange,
+    onNotice,
+  };
 
   useEffect(() => {
     setExportResult(null);
@@ -332,7 +355,7 @@ export function IdPhotoPanel({
       frameAbortRef.current = null;
       setFramingBusy(false);
     };
-  }, [inputPath]);
+  }, [inputPath, activeVirtualCopyId]);
 
   async function handleSmartAutoFrame() {
     if (!inputPath) {
@@ -342,6 +365,7 @@ export function IdPhotoPanel({
       return;
     }
     const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
     frameAbortRef.current?.abort();
     const controller = new AbortController();
     frameAbortRef.current = controller;
@@ -358,18 +382,41 @@ export function IdPhotoPanel({
         controller.signal,
       );
       const current = latestIdPhotoRef.current;
-      if (controller.signal.aborted || current.inputPath !== reqPath) return;
-      current.onChange(
-        {
-          ...current.recipe,
-          adjustments: {
-            ...current.recipe.adjustments,
-            framing: normalizeFraming(res.framing),
-            ...(res.backdrop ? { backdrop: res.backdrop } : {}),
+      if (
+        controller.signal.aborted ||
+        current.inputPath !== reqPath ||
+        current.activeVirtualCopyId !== reqCopyId
+      ) {
+        return;
+      }
+      const nextFraming = normalizeFraming(res.framing);
+      if (current.cropMode && current.onDraftFramingChange) {
+        current.onDraftFramingChange(nextFraming);
+        if (res.backdrop) {
+          current.onChange(
+            {
+              ...current.recipe,
+              adjustments: {
+                ...current.recipe.adjustments,
+                backdrop: res.backdrop,
+              },
+            },
+            `证件照背景：${res.spec.name}`,
+          );
+        }
+      } else {
+        current.onChange(
+          {
+            ...current.recipe,
+            adjustments: {
+              ...current.recipe.adjustments,
+              framing: nextFraming,
+              ...(res.backdrop ? { backdrop: res.backdrop } : {}),
+            },
           },
-        },
-        `证件照构图：${res.spec.name}`,
-      );
+          `证件照构图：${res.spec.name}`,
+        );
+      }
       current.onNotice?.(res.notes);
     } catch (err) {
       if (controller.signal.aborted) return;

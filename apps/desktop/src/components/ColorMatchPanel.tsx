@@ -98,8 +98,11 @@ export function ColorMatchPanel({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "导出 3D LUT 失败，请重试。";
-      setPathError(msg);
-      latestRef.current.onNotice?.(msg);
+      const latest = latestRef.current;
+      const sameContext =
+        latest.inputPath === reqPath && latest.match?.reference_path === reqRefPath;
+      if (sameContext) setPathError(msg);
+      latest.onNotice?.(msg);
     } finally {
       setExportBusy(false);
     }
@@ -127,6 +130,7 @@ export function ColorMatchPanel({
   };
 
   async function pickReferenceFile() {
+    const reqPath = inputPath;
     setPicking(true);
     try {
       const picked = await open({
@@ -141,10 +145,11 @@ export function ColorMatchPanel({
           ],
         }],
       });
+      if (latestRef.current.inputPath !== reqPath) return;
       if (typeof picked === "string" && picked) applyPath(picked);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "无法打开参考样片选择窗口。";
-      setPathError(msg);
+      if (latestRef.current.inputPath === reqPath) setPathError(msg);
       latestRef.current.onNotice?.(msg);
     } finally {
       setPicking(false);

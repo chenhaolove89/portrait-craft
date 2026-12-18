@@ -370,6 +370,11 @@ export function DeliveryWatermarkNamingCard({
                 value={template.pattern}
                 placeholder="{date}_{preset}_{seq:03}_{orig}"
                 onChange={(event) => updateTemplate({ enabled: true, pattern: event.target.value })}
+                onBlur={(event) => {
+                  if (!event.target.value.trim()) {
+                    updateTemplate({ pattern: "{orig}" }, "恢复默认命名模板");
+                  }
+                }}
               />
             </label>
             <label className="field naming-seq-field">
@@ -379,9 +384,10 @@ export function DeliveryWatermarkNamingCard({
                 aria-label="起始序号"
                 min={0}
                 max={999999}
+                step={1}
                 value={template.seq_start}
                 onChange={(event) => updateTemplate({
-                  seq_start: Math.max(0, Math.min(999999, Number(event.target.value) || 0)),
+                  seq_start: Math.max(0, Math.min(999999, Math.floor(Number(event.target.value) || 0))),
                 })}
               />
             </label>

@@ -14,6 +14,7 @@ function snapshot(
   label: string,
   createdAt: string,
   presetStack?: PresetStackState,
+  virtualCopyId?: string,
 ): EditHistoryEntry {
   return {
     id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`,
@@ -23,6 +24,7 @@ function snapshot(
     ...(presetStack && (presetStack.portrait || presetStack.scene)
       ? { preset_stack: structuredClone(presetStack) }
       : {}),
+    ...(virtualCopyId ? { virtual_copy_id: virtualCopyId } : {}),
   };
 }
 
@@ -30,8 +32,9 @@ export function createHistory(
   recipe: WorkbenchRecipe,
   createdAt = new Date().toISOString(),
   presetStack?: PresetStackState,
+  virtualCopyId?: string,
 ): ImageEditHistory {
-  return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack)], index: 0, updated_at: createdAt };
+  return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack, virtualCopyId)], index: 0, updated_at: createdAt };
 }
 
 export function appendHistory(
@@ -41,12 +44,19 @@ export function appendHistory(
   createdAt = new Date().toISOString(),
   coalesce = true,
   presetStack?: PresetStackState,
+  virtualCopyId?: string,
 ): ImageEditHistory {
   const entries = history.entries.slice(0, history.index + 1);
   const previous = entries[entries.length - 1];
-  const next = snapshot(recipe, label, createdAt, presetStack);
+  const next = snapshot(recipe, label, createdAt, presetStack, virtualCopyId ?? previous?.virtual_copy_id);
   const elapsed = previous ? Date.parse(createdAt) - Date.parse(previous.created_at) : Infinity;
-  const collapse = coalesce && previous && previous.label === label && elapsed >= 0 && elapsed <= COLLAPSE_WINDOW_MS;
+  const collapse =
+    coalesce &&
+    previous &&
+    previous.label === label &&
+    previous.virtual_copy_id === next.virtual_copy_id &&
+    elapsed >= 0 &&
+    elapsed <= COLLAPSE_WINDOW_MS;
   if (collapse) entries[entries.length - 1] = next;
   else entries.push(next);
   const trimmed = entries.slice(-MAX_HISTORY_ENTRIES);
@@ -177,6 +187,7 @@ export function useEditHistory(
   fallbackRecipe: WorkbenchRecipe,
   initialHistories: Histories,
   initialBatch: RecipeSyncBatch | null = null,
+  activeVirtualCopyIdRef?: { readonly current: string | undefined },
 ) {
   const [state, setState] = useState({
     histories: initialHistories,
@@ -227,20 +238,27 @@ export function useEditHistory(
     label = "Adjustments",
     coalesce = true,
     nextStack?: PresetStackState,
+    copyMeta?: { activeCopyId?: string; prevCopyId?: string },
   ) => {
     setTrial(null);
     replaceHistories((current) => {
       const createdAt = new Date().toISOString();
-      const history = current[key] ?? createHistory(fallbackRecipe, createdAt);
+      const initialCopyId = copyMeta?.prevCopyId ?? activeVirtualCopyIdRef?.current ?? "master";
+      const history = current[key] ?? createHistory(fallbackRecipe, createdAt, undefined, initialCopyId);
       const prevEntry = history.entries[history.index];
       const effectiveStack = nextStack !== undefined
         ? nextStack
         : (prevEntry?.preset_stack
           ? reconcileManualEdit(prevEntry.recipe, updated, prevEntry.preset_stack)
           : undefined);
-      return { ...current, [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack) };
+      const effectiveCopyId =
+        copyMeta?.activeCopyId ?? activeVirtualCopyIdRef?.current ?? prevEntry?.virtual_copy_id ?? "master";
+      return {
+        ...current,
+        [key]: appendHistory(history, updated, label, createdAt, coalesce, effectiveStack, effectiveCopyId),
+      };
     });
-  }, [fallbackRecipe, key, replaceHistories]);
+  }, [activeVirtualCopyIdRef, fallbackRecipe, key, replaceHistories]);
 
   const jump = useCallback((index: number) => {
     setTrial(null);

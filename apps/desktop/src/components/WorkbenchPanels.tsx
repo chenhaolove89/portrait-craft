@@ -43,6 +43,7 @@ import {
   getGlassMaterialOption,
 } from "../services/glassMaterial";
 import type { GlassMaterialMode } from "../services/glassMaterial";
+import { CollapsibleDetails } from "./workbench/CollapsibleDetails";
 import {
   dismissUpdateVersion,
   loadUpdatePreferences,
@@ -220,15 +221,16 @@ export function WorkbenchHeader({
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         setSettingsMenuOpen(false);
       }
     };
     window.addEventListener("mousedown", handlePointerDown);
-    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", handlePointerDown);
-      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [settingsMenuOpen]);
 
@@ -1219,17 +1221,25 @@ export function GalleryInspector({
         </div>
       )}
       {photo && (
-        <details className="panel-section inspector-details gallery-selection" open={!analysis}>
-          <summary>
-            <span>当前照片预览</span>
-            <span className="gallery-selection-summary-name">{photo.filename}</span>
-          </summary>
+        <CollapsibleDetails
+          className="panel-section inspector-details gallery-selection"
+          autoOpen={!analysis}
+          summary={
+            <>
+              <span>当前照片预览</span>
+              <span className="gallery-selection-summary-name">{photo.filename}</span>
+            </>
+          }
+        >
           <div className="gallery-selection-photo"><PhotoThumbnail path={photo.path} edge={640} /></div>
           <div className="gallery-selection-name" title={photo.path}>{photo.filename}</div>
-        </details>
+        </CollapsibleDetails>
       )}
-      <details className="panel-section inspector-details" open={!photo}>
-        <summary>导入照片</summary>
+      <CollapsibleDetails
+        className="panel-section inspector-details"
+        autoOpen={!photo}
+        summary="导入照片"
+      >
         <form className="folder-form" onSubmit={(event) => {
           event.preventDefault();
           onInspect(path, subfolders);
@@ -1246,7 +1256,7 @@ export function GalleryInspector({
             </button>
           </div>
         </form>
-      </details>
+      </CollapsibleDetails>
       <div className="panel-section inspector-details">{children}</div>
     </div>
   );

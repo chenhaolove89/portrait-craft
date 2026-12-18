@@ -70,6 +70,7 @@ export interface BrushFramingPanelProps {
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   updateFraming: (partial: Partial<Framing>, label?: string) => void;
   inputPath?: string;
+  activeVirtualCopyId?: string;
   outputDir?: string;
   onNotice?: (message: string) => void;
 }
@@ -108,6 +109,7 @@ export function BrushFramingPanel({
   onChange,
   updateFraming,
   inputPath,
+  activeVirtualCopyId,
   outputDir,
   onNotice,
 }: BrushFramingPanelProps) {
@@ -116,8 +118,20 @@ export function BrushFramingPanel({
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
   const activeFraming = cropMode && draftFraming ? draftFraming : settings.framing;
-  const latestRef = useRef({ inputPath, cleanupId: settings.cleanup_id, updateFraming, onNotice });
-  latestRef.current = { inputPath, cleanupId: settings.cleanup_id, updateFraming, onNotice };
+  const latestRef = useRef({
+    inputPath,
+    cleanupId: settings.cleanup_id,
+    activeVirtualCopyId,
+    updateFraming,
+    onNotice,
+  });
+  latestRef.current = {
+    inputPath,
+    cleanupId: settings.cleanup_id,
+    activeVirtualCopyId,
+    updateFraming,
+    onNotice,
+  };
   const showLocal = section === "all" || section === "local";
   const showCrop = section === "all" || section === "crop";
 
@@ -127,7 +141,7 @@ export function BrushFramingPanel({
       uprightAbortRef.current = null;
       setUprightBusy(false);
     };
-  }, [inputPath, settings.cleanup_id]);
+  }, [inputPath, settings.cleanup_id, activeVirtualCopyId]);
 
   return (
     <div className="slider-stack">
@@ -215,7 +229,16 @@ export function BrushFramingPanel({
               <select
                 aria-label="裁剪比例"
                 value={activeFraming.aspect_ratio}
-                onChange={(event) => updateFraming({ aspect_ratio: event.target.value as Framing["aspect_ratio"] }, "调整裁剪比例")}
+                onChange={(event) => {
+                  const nextRatio = event.target.value as Framing["aspect_ratio"];
+                  updateFraming(
+                    {
+                      aspect_ratio: nextRatio,
+                      ...(nextRatio !== "free" ? { crop_box: null } : {}),
+                    },
+                    "调整裁剪比例",
+                  );
+                }}
               >
                 {ASPECT_RATIOS.map((ratio) => (
                   <option key={ratio} value={ratio}>
@@ -229,7 +252,16 @@ export function BrushFramingPanel({
               <select
                 aria-label="旋转"
                 value={activeFraming.rotation}
-                onChange={(event) => updateFraming({ rotation: Number(event.target.value) as Framing["rotation"] }, "旋转画面")}
+                onChange={(event) => {
+                  const nextRot = Number(event.target.value) as Framing["rotation"];
+                  updateFraming(
+                    {
+                      rotation: nextRot,
+                      ...(activeFraming.aspect_ratio !== "free" ? { crop_box: null } : {}),
+                    },
+                    "旋转画面",
+                  );
+                }}
               >
                 {[0, 90, 180, 270].map((angle) => <option key={angle} value={angle}>{angle}°</option>)}
               </select>
@@ -260,6 +292,7 @@ export function BrushFramingPanel({
                 if (!inputPath || uprightBusy) return;
                 const reqPath = inputPath;
                 const reqCleanupId = settings.cleanup_id;
+                const reqCopyId = activeVirtualCopyId;
                 uprightAbortRef.current?.abort();
                 const controller = new AbortController();
                 uprightAbortRef.current = controller;
@@ -270,7 +303,8 @@ export function BrushFramingPanel({
                   if (
                     controller.signal.aborted ||
                     current.inputPath !== reqPath ||
-                    current.cleanupId !== reqCleanupId
+                    current.cleanupId !== reqCleanupId ||
+                    current.activeVirtualCopyId !== reqCopyId
                   ) {
                     return;
                   }
@@ -350,8 +384,11 @@ export function BrushFramingPanel({
           <IdPhotoPanel
             recipe={recipe}
             inputPath={inputPath}
+            activeVirtualCopyId={activeVirtualCopyId}
             outputDir={outputDir}
             previewReady={previewReady}
+            cropMode={cropMode}
+            onDraftFramingChange={onDraftFramingChange}
             onChange={onChange}
             onNotice={onNotice}
           />

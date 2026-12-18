@@ -424,7 +424,16 @@ export function DesktopProjectShell({
 
   // Native Tauri window drag-drop while on the Project Hub screen
   useEffect(() => {
-    if (!isTauri() || activeSession || quickDraftMode.open || createOpen || Boolean(settingsProject)) {
+    if (
+      !isTauri() ||
+      activeSession ||
+      quickDraftMode.open ||
+      createOpen ||
+      Boolean(settingsProject) ||
+      mobileP2pOpen ||
+      aiToolboxOpen ||
+      hubSettingsOpen
+    ) {
       return;
     }
     let active = true;
@@ -446,7 +455,16 @@ export function DesktopProjectShell({
       active = false;
       unlisten?.();
     };
-  }, [activeSession, quickDraftMode.open, createOpen, settingsProject, handleQuickDropImport]);
+  }, [
+    activeSession,
+    quickDraftMode.open,
+    createOpen,
+    settingsProject,
+    mobileP2pOpen,
+    aiToolboxOpen,
+    hubSettingsOpen,
+    handleQuickDropImport,
+  ]);
 
   const projectId = activeSession?.project.project_id;
   const handleScheduleWorkspaceSave = useCallback(

@@ -101,6 +101,7 @@ export function useManualCanvasTools({
       ...current,
       layerId: null,
       toolActive: false,
+      brushRefine: false,
       colorRangePicker: false,
     }));
     setRepairEditor((current) => ({ ...current, cloneSource: null }));
@@ -124,7 +125,7 @@ export function useManualCanvasTools({
       ...(options?.resetFreqSolo ? { soloView: "composite" } : {}),
     }));
     setRepairEditor((current) => ({ ...current, tool: null }));
-    setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
+    setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
   }, []);
 
   const handleLocalStroke = useCallback((layerId: string, stroke: BrushStroke) => {
@@ -467,7 +468,7 @@ export function useManualCanvasTools({
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
       setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
-      setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
+      setLocalEditorState((current) => ({ ...current, toolActive: false, brushRefine: false, colorRangePicker: false }));
       setWbEyedropperActive(false);
     }
     setRepairEditor((current) => ({ ...current, ...patch }));

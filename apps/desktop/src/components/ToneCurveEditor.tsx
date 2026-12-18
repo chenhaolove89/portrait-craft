@@ -95,6 +95,13 @@ export function ToneCurveEditor({
   const [draftCurve, setDraftCurve] = useState<ToneCurve | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const capturedElRef = useRef<SVGCircleElement | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    index: number;
+    startY: number;
+    didDrag: boolean;
+    draft: ToneCurve;
+  } | null>(null);
 
   const channelMeta = CHANNELS.find((item) => item.key === channel) ?? CHANNELS[0];
   const savedCurve = (color[channelMeta.field] ?? DEFAULT_CURVE) as ToneCurve;
@@ -134,12 +141,20 @@ export function ToneCurveEditor({
   }
 
   function handleKnotPointerDown(index: number, event: ReactPointerEvent<SVGCircleElement>) {
-    if (event.button !== 0 || !event.isPrimary) return;
+    if (event.button !== 0 || !event.isPrimary || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     event.currentTarget.focus?.();
+    const initial = [...savedCurve] as ToneCurve;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      index,
+      startY: event.clientY,
+      didDrag: false,
+      draft: initial,
+    };
     setActiveKnot(index);
-    setDraftCurve([...savedCurve] as ToneCurve);
+    setDraftCurve(initial);
     try {
       event.currentTarget.setPointerCapture?.(event.pointerId);
       capturedElRef.current = event.currentTarget;
@@ -149,13 +164,15 @@ export function ToneCurveEditor({
   }
 
   function handleSvgPointerMove(event: ReactPointerEvent<SVGSVGElement>) {
-    if (activeKnot === null) return;
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.didDrag && Math.abs(event.clientY - drag.startY) < 2) return;
+    drag.didDrag = true;
     const val = clientYToValue(event.clientY);
-    setDraftCurve((prev) => {
-      const next = [...(prev ?? savedCurve)] as ToneCurve;
-      next[activeKnot] = val;
-      return next;
-    });
+    const next = [...drag.draft] as ToneCurve;
+    next[drag.index] = val;
+    drag.draft = next;
+    setDraftCurve(next);
   }
 
   function releaseKnotCapture(pointerId?: number) {
@@ -172,25 +189,32 @@ export function ToneCurveEditor({
   }
 
   function handleSvgPointerUp(event: ReactPointerEvent<SVGSVGElement>) {
-    if (activeKnot === null) return;
-    const finalVal = clientYToValue(event.clientY);
-    const next = [...(draftCurve ?? savedCurve)] as ToneCurve;
-    next[activeKnot] = finalVal;
-    const label = `${channelMeta.label}曲线 · ${KNOT_LABELS[activeKnot]}`;
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
     setActiveKnot(null);
     setDraftCurve(null);
-    onChange({ [channelMeta.field]: next }, label);
     releaseKnotCapture(event.pointerId);
+    if (!drag.didDrag) return;
+    const finalVal = clientYToValue(event.clientY);
+    const next = [...drag.draft] as ToneCurve;
+    next[drag.index] = finalVal;
+    if (Math.abs(next[drag.index] - savedCurve[drag.index]) <= 1e-4) return;
+    const label = `${channelMeta.label}曲线 · ${KNOT_LABELS[drag.index]}`;
+    onChange({ [channelMeta.field]: next }, label);
   }
 
   function handleSvgPointerCancel(event: ReactPointerEvent<SVGSVGElement>) {
-    if (activeKnot === null) return;
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    dragRef.current = null;
     setActiveKnot(null);
     setDraftCurve(null);
     releaseKnotCapture(event.pointerId);
   }
 
   function resetCurrentChannel() {
+    dragRef.current = null;
     setDraftCurve(null);
     setActiveKnot(null);
     onChange({ [channelMeta.field]: [...defaultChannelCurve] as ToneCurve }, `重置${channelMeta.label}曲线`);
@@ -209,6 +233,7 @@ export function ToneCurveEditor({
               className={`curve-channel-btn ${channel === item.key ? "active" : ""} ${isDirty(item) ? "is-dirty" : ""}`}
               style={{ "--channel-color": item.stroke } as React.CSSProperties}
               onClick={() => {
+                dragRef.current = null;
                 setActiveKnot(null);
                 setDraftCurve(null);
                 setChannel(item.key);
@@ -283,6 +308,7 @@ export function ToneCurveEditor({
                 onPointerDown={(event) => handleKnotPointerDown(index, event)}
                 onDoubleClick={(event) => {
                   event.stopPropagation();
+                  if (Math.abs(savedCurve[index] - defaultChannelCurve[index]) <= 1e-4) return;
                   const next = [...savedCurve] as ToneCurve;
                   next[index] = defaultChannelCurve[index];
                   onChange({ [channelMeta.field]: next }, `重置 ${channelMeta.label} ${KNOT_LABELS[index]}`);
@@ -291,8 +317,10 @@ export function ToneCurveEditor({
                   const delta = event.key === "ArrowUp" ? 0.02 : event.key === "ArrowDown" ? -0.02 : 0;
                   if (!delta) return;
                   event.preventDefault();
+                  const clamped = Math.round(Math.max(0, Math.min(1, savedCurve[index] + delta)) * 1000) / 1000;
+                  if (Math.abs(clamped - savedCurve[index]) <= 1e-4) return;
                   const next = [...savedCurve] as ToneCurve;
-                  next[index] = Math.round(Math.max(0, Math.min(1, next[index] + delta)) * 1000) / 1000;
+                  next[index] = clamped;
                   onChange({ [channelMeta.field]: next }, `${channelMeta.label}曲线 · ${KNOT_LABELS[index]}`);
                 }}
               />

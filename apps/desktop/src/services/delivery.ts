@@ -88,7 +88,7 @@ export function buildDeliveryPlan(
       recipe.watermark = structuredClone(fallback.watermark);
     }
     if (fallback.filename_template) {
-      recipe.filename_template = structuredClone(fallback.filename_template);
+      recipe.filename_template = sanitizeFilenameTemplate(fallback.filename_template);
     }
     if (fallback.art_frame) {
       recipe.art_frame = structuredClone(fallback.art_frame);
@@ -105,6 +105,16 @@ export function buildDeliveryPlan(
     return { input_path: image.path, recipe, rating: entry.rating, flag: entry.flag };
   });
   return { items, savedRecipes, defaultRecipes: items.length - savedRecipes };
+}
+
+export function sanitizeFilenameTemplate(
+  tpl: NonNullable<WorkbenchRecipe["filename_template"]>,
+): NonNullable<WorkbenchRecipe["filename_template"]> {
+  return {
+    ...structuredClone(tpl),
+    pattern: (typeof tpl.pattern === "string" ? tpl.pattern.trim() : "") || "{orig}",
+    seq_start: Math.max(0, Math.min(999999, Math.floor(Number(tpl.seq_start) || 0))),
+  };
 }
 
 function fileStem(path: string): string {
@@ -206,6 +216,9 @@ export function buildBatchPayload(params: {
     sessionExposureWbSync, sessionExposureWbStrength,
   } = params;
   const sanitizedRecipe = recipeForNewPhoto(recipe);
+  if (sanitizedRecipe.filename_template) {
+    sanitizedRecipe.filename_template = sanitizeFilenameTemplate(sanitizedRecipe.filename_template);
+  }
   const extra = {
     ...(sessionToneConsistency !== undefined ? {
       session_tone_consistency: sessionToneConsistency,

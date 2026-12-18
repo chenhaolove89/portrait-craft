@@ -552,7 +552,8 @@ function localLayerGeometryEqual(a: LocalAdjustment, b: LocalAdjustment): boolea
     JSON.stringify(a.linear_gradient ?? null) === JSON.stringify(b.linear_gradient ?? null) &&
     JSON.stringify(a.radial_gradient ?? null) === JSON.stringify(b.radial_gradient ?? null) &&
     JSON.stringify(a.modifiers ?? []) === JSON.stringify(b.modifiers ?? []) &&
-    JSON.stringify(a.range_mask ?? null) === JSON.stringify(b.range_mask ?? null)
+    JSON.stringify(a.range_mask ?? null) === JSON.stringify(b.range_mask ?? null) &&
+    JSON.stringify(a.interactive_prompt ?? null) === JSON.stringify(b.interactive_prompt ?? null)
   );
 }
 
@@ -587,18 +588,38 @@ function resolveSingleLocalLayerGpuDelta(
     ) {
       return { ok: false, delta: null };
     }
+    const dClarity = (ca.clarity ?? 0) - (ra.clarity ?? 0);
+    const dSharpness = (ca.sharpness ?? 0) - (ra.sharpness ?? 0);
+    const dDehaze = (ca.dehaze ?? 0) - (ra.dehaze ?? 0);
+    const dHueShift = (ca.hue_shift ?? 0) - (ra.hue_shift ?? 0);
+    const dExposure = ca.exposure - ra.exposure;
+    const dContrast = ca.contrast - ra.contrast;
+    const dTemp = ca.temperature - ra.temperature;
+    const dTint = ca.tint - ra.tint;
+    const dSaturation = ca.saturation - ra.saturation;
+    const hasAnyGpuDelta =
+      Math.abs(dClarity) > FLOAT_EPS ||
+      Math.abs(dSharpness) > FLOAT_EPS ||
+      Math.abs(dDehaze) > FLOAT_EPS ||
+      Math.abs(dHueShift) > FLOAT_EPS ||
+      Math.abs(dExposure) > FLOAT_EPS ||
+      Math.abs(dContrast) > FLOAT_EPS ||
+      Math.abs(dTemp) > FLOAT_EPS ||
+      Math.abs(dTint) > FLOAT_EPS ||
+      Math.abs(dSaturation) > FLOAT_EPS;
+    if (!hasAnyGpuDelta) continue;
     targetDelta = {
       layerId: c.id,
       opacity: c.opacity,
-      dClarity: (ca.clarity ?? 0) - (ra.clarity ?? 0),
-      dSharpness: (ca.sharpness ?? 0) - (ra.sharpness ?? 0),
-      dDehaze: (ca.dehaze ?? 0) - (ra.dehaze ?? 0),
-      dHueShift: (ca.hue_shift ?? 0) - (ra.hue_shift ?? 0),
-      dExposure: ca.exposure - ra.exposure,
-      dContrast: ca.contrast - ra.contrast,
-      dTemp: ca.temperature - ra.temperature,
-      dTint: ca.tint - ra.tint,
-      dSaturation: ca.saturation - ra.saturation,
+      dClarity,
+      dSharpness,
+      dDehaze,
+      dHueShift,
+      dExposure,
+      dContrast,
+      dTemp,
+      dTint,
+      dSaturation,
     };
   }
   return { ok: true, delta: targetDelta };
