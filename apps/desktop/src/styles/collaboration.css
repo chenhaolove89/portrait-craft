@@ -47,6 +47,7 @@
 .collaboration-overwrite { color: var(--warn); }
 .collaboration-members { max-height: 350px; overflow-y: auto; }
 .collaboration-member { display: grid; grid-template-columns: minmax(0, 1fr) 73px auto; align-items: center; gap: 5px; margin-top: 7px; }
+.collaboration-member-confirm { display: inline-flex; align-items: center; gap: 5px; }
 .collaboration-member > div { display: grid; min-width: 0; gap: 2px; }
 .collaboration-member strong { overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .collaboration-member span { overflow: hidden; color: var(--text-muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }

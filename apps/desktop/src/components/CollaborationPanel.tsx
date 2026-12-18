@@ -272,7 +272,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
           </select>
           {active.role === "owner" && member.role !== "owner" && (
             confirmRemoveMemberId === member.user_id ? (
-              <>
+              <span className="collaboration-member-confirm">
                 <button
                   type="button"
                   className="collaboration-remove"
@@ -292,7 +292,7 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
                 >
                   取消
                 </button>
-              </>
+              </span>
             ) : (
               <button
                 type="button"

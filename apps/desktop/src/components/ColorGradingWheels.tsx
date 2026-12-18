@@ -50,13 +50,17 @@ export function pointerToWheelHueSat(
     return { hue: 0, saturation: 0 };
   }
   const rawDeg = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
-  const hue = Math.round(((rawDeg % 360) + 360) % 360);
+  const hue = Math.round(((rawDeg % 360) + 360) % 360) % 360;
   return { hue, saturation };
+}
+
+function normalizeWheelHue(hue: number): number {
+  return ((Math.round(hue) % 360) + 360) % 360;
 }
 
 function wheelValuesDiffer(a: ColorWheelSettings, b: ColorWheelSettings): boolean {
   return (
-    ((a.saturation > 0 || b.saturation > 0) && Math.round(a.hue) !== Math.round(b.hue)) ||
+    ((a.saturation > 0 || b.saturation > 0) && normalizeWheelHue(a.hue) !== normalizeWheelHue(b.hue)) ||
     Math.round(a.saturation) !== Math.round(b.saturation) ||
     Math.round(a.luminance) !== Math.round(b.luminance)
   );
@@ -85,7 +89,7 @@ function SingleColorWheel({
   const displayValue = draftValue ?? value;
   const activeRadius = size * 0.5 - 4;
   const dot = wheelDotPosition(displayValue.hue, displayValue.saturation, activeRadius);
-  const modified = displayValue.saturation > 0 || Math.abs(displayValue.luminance) > 0;
+  const modified = wheelValuesDiffer(displayValue, defaultValue);
   const swatchColor = displayValue.saturation > 0
     ? `hsl(${Math.round(displayValue.hue)}, ${Math.min(88, Math.max(24, Math.round(displayValue.saturation * 0.85)))}%, 62%)`
     : "#eceef2";
@@ -288,15 +292,10 @@ export function ColorGradingWheels({
 }: ColorGradingWheelsProps) {
   const [viewMode, setViewMode] = useState<WheelViewMode>("all");
 
-  const wheelDiffers = (a: ColorWheelSettings, b: ColorWheelSettings) =>
-    ((a.saturation > 0 || b.saturation > 0) && Math.round(a.hue) !== Math.round(b.hue)) ||
-    Math.round(a.saturation) !== Math.round(b.saturation) ||
-    Math.round(a.luminance) !== Math.round(b.luminance);
-
   const hasAnyChange =
-    wheelDiffers(value.shadows, defaultValue.shadows) ||
-    wheelDiffers(value.midtones, defaultValue.midtones) ||
-    wheelDiffers(value.highlights, defaultValue.highlights) ||
+    wheelValuesDiffer(value.shadows, defaultValue.shadows) ||
+    wheelValuesDiffer(value.midtones, defaultValue.midtones) ||
+    wheelValuesDiffer(value.highlights, defaultValue.highlights) ||
     value.blending !== defaultValue.blending ||
     value.balance !== defaultValue.balance;
 
@@ -318,7 +317,7 @@ export function ColorGradingWheels({
             三轮
           </button>
           {WHEEL_META.map((item) => {
-            const activeWheel = value[item.key].saturation > 0 || Math.abs(value[item.key].luminance) > 0;
+            const activeWheel = wheelValuesDiffer(value[item.key], defaultValue[item.key]);
             return (
               <button
                 key={item.key}

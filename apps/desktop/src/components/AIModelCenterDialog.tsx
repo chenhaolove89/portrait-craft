@@ -399,6 +399,7 @@ export function AIModelCenterDialog({
   const prevFailedIdsRef = useRef<Set<string>>(new Set());
   const refreshSeqRef = useRef(0);
   const manualRefreshSeqRef = useRef(0);
+  const actionSeqRef = useRef(0);
   const pressedOutsideRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
@@ -577,8 +578,10 @@ export function AIModelCenterDialog({
     if (!open) {
       refreshSeqRef.current += 1;
       manualRefreshSeqRef.current += 1;
+      actionSeqRef.current += 1;
       setLoading(false);
       setWaitingForEngine(false);
+      setBusyAction(null);
       const node = dialogRef.current;
       if (node?.open) node.close();
       return;
@@ -716,241 +719,265 @@ export function AIModelCenterDialog({
   const commercialOnly = activeAccel?.runtime_config.commercial_only ?? true;
   const downloadMirror = activeAccel?.runtime_config.download_mirror ?? "auto";
 
-  const handleTierChange = async (tierOverride: TierMode) => {
-    setBusyAction(`tier:${tierOverride}`);
+  const runBusyAction = async (
+    actionKey: string,
+    task: (isCurrent: () => boolean) => Promise<void>,
+    fallbackError: string,
+  ) => {
+    const seq = ++actionSeqRef.current;
+    const isCurrent = () => openRef.current && actionSeqRef.current === seq;
+    setBusyAction(actionKey);
     setError(null);
     try {
-      const next = await api.updateConfig({ tier_override: tierOverride });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      emitNotice(
-        "success",
-        tierOverride === "auto"
-          ? `已切换为自动档位（${TIER_BADGE_LABELS[next.hardware.effective_tier]}）`
-          : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
-      );
+      await task(isCurrent);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "切换硬件档位失败");
+      if (isCurrent()) {
+        setError(err instanceof Error ? err.message : fallbackError);
+      }
     } finally {
-      setBusyAction(null);
+      if (actionSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
+  };
+
+  const handleTierChange = async (tierOverride: TierMode) => {
+    await runBusyAction(
+      `tier:${tierOverride}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ tier_override: tierOverride });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "success",
+          tierOverride === "auto"
+            ? `已切换为自动档位（${TIER_BADGE_LABELS[next.hardware.effective_tier]}）`
+            : `已切换为 ${TIER_BADGE_LABELS[next.hardware.effective_tier]} 运行档位`,
+        );
+      },
+      "切换硬件档位失败",
+    );
   };
 
   const handleModelPreferenceChange = async (preference: ModelPreference) => {
     if (modelPreference === preference) return;
-    setBusyAction(`preference:${preference}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ model_preference: preference });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      emitNotice("success", `已切换为「${preference === "quality" ? "质量优先" : "效率优先"}」`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换模型偏好失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `preference:${preference}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ model_preference: preference });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice("success", `已切换为「${preference === "quality" ? "质量优先" : "效率优先"}」`);
+      },
+      "切换模型偏好失败",
+    );
   };
 
   const handleExecutionModeChange = async (mode: ExecutionMode) => {
     if (executionMode === mode) return;
-    setBusyAction(`exec:${mode}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ execution_mode: mode });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
-      emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换显存调度模式失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `exec:${mode}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ execution_mode: mode });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        const picked = EXECUTION_MODE_OPTIONS.find((item) => item.value === mode);
+        emitNotice("success", `显存调度已切换为：${picked?.label ?? mode}`);
+      },
+      "切换显存调度模式失败",
+    );
   };
 
   const handleLicensePolicyChange = async (nextCommercialOnly: boolean) => {
-    setBusyAction(`license:${nextCommercialOnly ? "commercial" : "all"}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({ commercial_only: nextCommercialOnly });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      emitNotice(
-        "info",
-        nextCommercialOnly
-          ? "已开启仅商用安全权重模式（MIT / Apache-2.0 / BSD-2-Clause）"
-          : "已开放扩展协议权重（个人/非商测试用，已标注协议等级）",
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换模型授权策略失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `license:${nextCommercialOnly ? "commercial" : "all"}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ commercial_only: nextCommercialOnly });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "info",
+          nextCommercialOnly
+            ? "已开启仅商用安全权重模式（MIT / Apache-2.0 / BSD-2-Clause）"
+            : "已开放扩展协议权重（个人/非商测试用，已标注协议等级）",
+        );
+      },
+      "切换模型授权策略失败",
+    );
   };
 
   const handleMirrorChange = async (mirrorMode: DownloadMirrorMode) => {
-    setBusyAction(`mirror:${mirrorMode}`);
-    setError(null);
-    const seq = ++refreshSeqRef.current;
-    try {
-      const next = await api.updateConfig({ download_mirror: mirrorMode });
-      if (!openRef.current || refreshSeqRef.current !== seq) return;
-      refreshSeqRef.current += 1;
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      const picked = MIRROR_OPTIONS.find((item) => item.value === mirrorMode);
-      emitNotice(
-        "success",
-        hasActiveDownloads
-          ? `模型下载源已切换为：${picked?.label ?? mirrorMode}（进行中的任务会自动切源续传）`
-          : `模型下载源已切换为：${picked?.label ?? mirrorMode}`,
-      );
-    } catch (err) {
-      if (!openRef.current) return;
-      setError(err instanceof Error ? err.message : "切换模型下载源失败");
-    } finally {
-      if (openRef.current) setBusyAction(null);
-    }
+    await runBusyAction(
+      `mirror:${mirrorMode}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({ download_mirror: mirrorMode });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        const picked = MIRROR_OPTIONS.find((item) => item.value === mirrorMode);
+        emitNotice(
+          "success",
+          hasActiveDownloads
+            ? `模型下载源已切换为：${picked?.label ?? mirrorMode}（进行中的任务会自动切源续传）`
+            : `模型下载源已切换为：${picked?.label ?? mirrorMode}`,
+        );
+      },
+      "切换模型下载源失败",
+    );
   };
 
   const handleSlotOverride = async (slot: CapabilitySlot, modelId: string | null) => {
-    setBusyAction(`slot:${slot}`);
-    setError(null);
-    try {
-      const next = await api.updateConfig({
-        slot_overrides: { [slot]: modelId },
-      });
-      setAcceleration(next);
-      onAccelerationChange?.(next);
-      await refresh(true);
-      const slotName = SLOT_META[slot]?.title ?? slot;
-      const pickedModel = modelId ? modelsById.get(modelId)?.name ?? modelId : "随档位自动推荐";
-      emitNotice("success", `「${slotName}」已切换为：${pickedModel}`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "切换槽位模型失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `slot:${slot}`,
+      async (isCurrent) => {
+        const next = await api.updateConfig({
+          slot_overrides: { [slot]: modelId },
+        });
+        if (!isCurrent()) return;
+        refreshSeqRef.current += 1;
+        setAcceleration(next);
+        onAccelerationChange?.(next);
+        await refresh(true);
+        if (!isCurrent()) return;
+        const slotName = SLOT_META[slot]?.title ?? slot;
+        const pickedModel = modelId ? modelsById.get(modelId)?.name ?? modelId : "随档位自动推荐";
+        emitNotice("success", `「${slotName}」已切换为：${pickedModel}`);
+      },
+      "切换槽位模型失败",
+    );
   };
 
   const handleUnloadAll = async () => {
-    setBusyAction("unload");
-    setError(null);
-    try {
-      const res = await api.unloadVram();
-      await refresh(true);
-      emitNotice(
-        "info",
-        res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "释放显存失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      "unload",
+      async (isCurrent) => {
+        const res = await api.unloadVram();
+        if (!isCurrent()) return;
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "info",
+          res.unloaded > 0 ? `已释放 ${res.unloaded} 个驻留显存会话` : "当前无驻留显存会话",
+        );
+      },
+      "释放显存失败",
+    );
   };
 
   const handleInstallRecommended = async () => {
-    setBusyAction("pack");
-    setError(null);
-    try {
-      const res = await api.installRecommended(hw?.effective_tier);
-      const startedCount = res.tasks.filter((t) => t.status !== "completed").length;
-      await refresh(true);
-      if (startedCount > 0) {
-        emitNotice(
-          "info",
-          `已加入后台下载队列（共 ${startedCount} 项，多线程分片加速完成，完成后自动应用）`,
-        );
-      } else {
-        emitNotice("success", "当前档位推荐模型均已安装并生效");
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "一键下载推荐包失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      "pack",
+      async (isCurrent) => {
+        const res = await api.installRecommended(hw?.effective_tier);
+        if (!isCurrent()) return;
+        const startedCount = res.tasks.filter((t) => t.status !== "completed").length;
+        await refresh(true);
+        if (!isCurrent()) return;
+        if (startedCount > 0) {
+          emitNotice(
+            "info",
+            `已加入后台下载队列（共 ${startedCount} 项，多线程分片加速完成，完成后自动应用）`,
+          );
+        } else {
+          emitNotice("success", "当前档位推荐模型均已安装并生效");
+        }
+      },
+      "一键下载推荐包失败",
+    );
   };
 
   const handleDownloadModel = async (model: AIModelSpec) => {
-    setBusyAction(`dl:${model.id}`);
-    setError(null);
-    try {
-      await api.downloadModel(model.id);
-      await refresh(true);
-      emitNotice("info", `已开始后台下载「${model.name}」，完成后将自动生效`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : `下载 ${model.name} 失败`);
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `dl:${model.id}`,
+      async (isCurrent) => {
+        await api.downloadModel(model.id);
+        if (!isCurrent()) return;
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice("info", `已开始后台下载「${model.name}」，完成后将自动生效`);
+      },
+      `下载 ${model.name} 失败`,
+    );
   };
 
   const handleRetryFailed = async (switchToCnMirror: boolean) => {
     const targets = downloadSummary.failedModels;
     if (targets.length === 0) return;
-    setBusyAction(switchToCnMirror ? "retry_mirror" : "retry_failed");
-    setError(null);
-    try {
-      if (switchToCnMirror && downloadMirror !== "hf_mirror") {
-        const next = await api.updateConfig({ download_mirror: "hf_mirror" });
-        setAcceleration(next);
-        onAccelerationChange?.(next);
-      }
-      await Promise.allSettled(targets.map((m) => api.downloadModel(m.id)));
-      await refresh(true);
-      emitNotice(
-        "info",
-        switchToCnMirror
-          ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${targets.length} 个失败模型`
-          : `已重新开始下载 ${targets.length} 个失败模型`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "重试下载失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      switchToCnMirror ? "retry_mirror" : "retry_failed",
+      async (isCurrent) => {
+        if (switchToCnMirror && downloadMirror !== "hf_mirror") {
+          const next = await api.updateConfig({ download_mirror: "hf_mirror" });
+          if (!isCurrent()) return;
+          refreshSeqRef.current += 1;
+          setAcceleration(next);
+          onAccelerationChange?.(next);
+        }
+        await Promise.allSettled(targets.map((m) => api.downloadModel(m.id)));
+        if (!isCurrent()) return;
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice(
+          "info",
+          switchToCnMirror
+            ? `已切换国内镜像 (hf-mirror.com) 并重新下载 ${targets.length} 个失败模型`
+            : `已重新开始下载 ${targets.length} 个失败模型`,
+        );
+      },
+      "重试下载失败",
+    );
   };
 
   const handleVerifyModel = async (model: AIModelSpec) => {
-    setBusyAction(`verify:${model.id}`);
-    setError(null);
-    try {
-      const res = await api.verifyModel(model.id);
-      setVerifiedMap((prev) => ({ ...prev, [model.id]: res.verified }));
-      emitNotice(
-        res.verified ? "success" : "warn",
-        res.verified ? `${model.name} SHA-256 完整性校验通过` : `${model.name} SHA-256 校验不匹配，建议删除后重下`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "校验模型失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `verify:${model.id}`,
+      async (isCurrent) => {
+        const res = await api.verifyModel(model.id);
+        if (!isCurrent()) return;
+        setVerifiedMap((prev) => ({ ...prev, [model.id]: res.verified }));
+        emitNotice(
+          res.verified ? "success" : "warn",
+          res.verified ? `${model.name} SHA-256 完整性校验通过` : `${model.name} SHA-256 校验不匹配，建议删除后重下`,
+        );
+      },
+      "校验模型失败",
+    );
   };
 
   const handleDeleteModel = async (model: AIModelSpec) => {
-    setBusyAction(`del:${model.id}`);
-    setError(null);
-    try {
-      await api.deleteModel(model.id);
-      setVerifiedMap((prev) => {
-        const next = { ...prev };
-        delete next[model.id];
-        return next;
-      });
-      await refresh(true);
-      emitNotice("info", `已移除本地模型「${model.name}」`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "删除模型失败");
-    } finally {
-      setBusyAction(null);
-    }
+    await runBusyAction(
+      `del:${model.id}`,
+      async (isCurrent) => {
+        await api.deleteModel(model.id);
+        if (!isCurrent()) return;
+        setVerifiedMap((prev) => {
+          const next = { ...prev };
+          delete next[model.id];
+          return next;
+        });
+        await refresh(true);
+        if (!isCurrent()) return;
+        emitNotice("info", `已移除本地模型「${model.name}」`);
+      },
+      "删除模型失败",
+    );
   };
 
   const vramRatio =

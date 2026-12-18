@@ -1251,6 +1251,7 @@ export function CenterViewport({
               onPointerCancel={handlePanePointerUp}
               onLostPointerCapture={handlePanePointerUp}
             >
+              <div className="viewer-safe-bounds" aria-hidden="true" />
               <span className="viewer-image-label">原图 · {zoomPercent}%</span>
               <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
                 {renderLayerStack("before")}

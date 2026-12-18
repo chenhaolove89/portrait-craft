@@ -323,7 +323,14 @@ export function AppSettingsDialog({
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      telSeqRef.current += 1;
+      setTelLoading(false);
+      setTelSaving(false);
+      setFlushBusy(false);
+      setClearBusy(false);
+      return;
+    }
     let cancelled = false;
     const seq = ++telSeqRef.current;
     setAutoOpenLast(loadProjectHubPreferences().autoOpenLastProject);
@@ -332,6 +339,9 @@ export function AppSettingsDialog({
     setDismissedVer(updatePrefs.dismissedVersion);
     setLocalGlass(loadGlassMaterial());
     setTelLoading(true);
+    setTelSaving(false);
+    setFlushBusy(false);
+    setClearBusy(false);
     setTelError(null);
     setFoundationFeedback(null);
     void fetchTelemetrySettings()

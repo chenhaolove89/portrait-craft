@@ -564,6 +564,7 @@ export function DesktopProjectShell({
     }
     setActiveSession(null);
     setQuickDraftMode({ open: false });
+    setPrefs(loadProjectHubPreferences());
     void refreshProjects(true);
   }, [flushPendingWorkspaceSave, refreshProjects]);
 
@@ -704,7 +705,7 @@ export function DesktopProjectShell({
   }, [flushPendingWorkspaceSave]);
 
   const saveAlert = saveError && (
-    <div className="workbench-notice" role="alert">
+    <div className="hub-save-alert" role="alert">
       <span>最新修改未保存。{saveError}</span>
       <button type="button" className="btn btn-glass btn-xs"
         onClick={() => void flushPendingWorkspaceSave().catch(() => {})}>重试</button>
@@ -823,7 +824,10 @@ export function DesktopProjectShell({
 
       <AppSettingsDialog
         open={hubSettingsOpen}
-        onClose={() => setHubSettingsOpen(false)}
+        onClose={() => {
+          setHubSettingsOpen(false);
+          setPrefs(loadProjectHubPreferences());
+        }}
         onOpenModelCenter={() => setAiToolboxOpen(true)}
         mobileP2pActive={mobileP2pActive}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}

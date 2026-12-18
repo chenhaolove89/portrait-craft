@@ -59,12 +59,11 @@ export function DarkroomAiEnhancePanels({
   const keyLight: VirtualLightSource = relight.key_light ?? presetLights.key;
   const rimLight: VirtualLightSource = relight.rim_light ?? presetLights.rim;
   const currentLight: VirtualLightSource = activeLightTab === "key" ? keyLight : rimLight;
-  const defaultKeyLight: VirtualLightSource =
-    (relight.preset === defaultRelight.preset ? defaultRelight.key_light : undefined) ??
-    presetLights.key;
-  const defaultRimLight: VirtualLightSource =
-    (relight.preset === defaultRelight.preset ? defaultRelight.rim_light : undefined) ??
-    presetLights.rim;
+  const defaultLights = presetVirtualLights(
+    defaultRelight.preset !== "none" ? defaultRelight.preset : relight.preset,
+  );
+  const defaultKeyLight: VirtualLightSource = defaultRelight.key_light ?? defaultLights.key;
+  const defaultRimLight: VirtualLightSource = defaultRelight.rim_light ?? defaultLights.rim;
   const currentLightDefault: VirtualLightSource =
     activeLightTab === "key" ? defaultKeyLight : defaultRimLight;
 

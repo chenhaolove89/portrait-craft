@@ -109,7 +109,8 @@
 /* ── Global Glass & Champagne Buttons ─────────────────────────────────────── */
 
 .studio-workbench .btn,
-.pc-glass-dialog .btn {
+.pc-glass-dialog .btn,
+.modal-card .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -132,12 +133,14 @@
 }
 
 .studio-workbench .btn:active:not(:disabled),
-.pc-glass-dialog .btn:active:not(:disabled) {
+.pc-glass-dialog .btn:active:not(:disabled),
+.modal-card .btn:active:not(:disabled) {
   transform: scale(0.975);
 }
 
 .studio-workbench .btn:disabled,
-.pc-glass-dialog .btn:disabled {
+.pc-glass-dialog .btn:disabled,
+.modal-card .btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
 }
@@ -145,7 +148,9 @@
 .studio-workbench .btn-glass,
 .studio-workbench .btn-secondary,
 .pc-glass-dialog .btn-glass,
-.pc-glass-dialog .btn-secondary {
+.pc-glass-dialog .btn-secondary,
+.modal-card .btn-glass,
+.modal-card .btn-secondary {
   background: rgba(255, 255, 255, 0.055);
   border-color: rgba(255, 255, 255, 0.1);
   color: var(--pc-text-primary);
@@ -155,15 +160,19 @@
 .studio-workbench .btn-glass:hover:not(:disabled),
 .studio-workbench .btn-secondary:hover:not(:disabled),
 .pc-glass-dialog .btn-glass:hover:not(:disabled),
-.pc-glass-dialog .btn-secondary:hover:not(:disabled) {
+.pc-glass-dialog .btn-secondary:hover:not(:disabled),
+.modal-card .btn-glass:hover:not(:disabled),
+.modal-card .btn-secondary:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.105);
   border-color: rgba(255, 255, 255, 0.18);
 }
 
 .studio-workbench .btn-glass-accent,
 .pc-glass-dialog .btn-glass-accent,
+.modal-card .btn-glass-accent,
 .studio-workbench .btn-platinum,
-.pc-glass-dialog .btn-platinum {
+.pc-glass-dialog .btn-platinum,
+.modal-card .btn-platinum {
   background: rgba(214, 184, 141, 0.11);
   border-color: rgba(214, 184, 141, 0.32);
   color: var(--pc-accent-bright);
@@ -173,14 +182,17 @@
 
 .studio-workbench .btn-glass-accent:hover:not(:disabled),
 .pc-glass-dialog .btn-glass-accent:hover:not(:disabled),
+.modal-card .btn-glass-accent:hover:not(:disabled),
 .studio-workbench .btn-platinum:hover:not(:disabled),
-.pc-glass-dialog .btn-platinum:hover:not(:disabled) {
+.pc-glass-dialog .btn-platinum:hover:not(:disabled),
+.modal-card .btn-platinum:hover:not(:disabled) {
   background: rgba(214, 184, 141, 0.19);
   border-color: rgba(214, 184, 141, 0.48);
 }
 
 .studio-workbench .btn-primary,
-.pc-glass-dialog .btn-primary {
+.pc-glass-dialog .btn-primary,
+.modal-card .btn-primary {
   background: linear-gradient(180deg, var(--pc-accent-bright) 0%, #cfae7e 100%);
   border-color: rgba(255, 238, 212, 0.42);
   color: var(--pc-accent-ink);
@@ -191,7 +203,8 @@
 }
 
 .studio-workbench .btn-primary:hover:not(:disabled),
-.pc-glass-dialog .btn-primary:hover:not(:disabled) {
+.pc-glass-dialog .btn-primary:hover:not(:disabled),
+.modal-card .btn-primary:hover:not(:disabled) {
   filter: brightness(1.05);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.62),
@@ -199,19 +212,31 @@
 }
 
 .studio-workbench .btn-accent,
-.pc-glass-dialog .btn-accent {
+.pc-glass-dialog .btn-accent,
+.modal-card .btn-accent {
   background: var(--pc-accent-soft);
   border-color: var(--pc-accent-border);
   color: var(--pc-accent-bright);
 }
 
 .studio-workbench .btn-accent:hover:not(:disabled),
-.pc-glass-dialog .btn-accent:hover:not(:disabled) {
+.pc-glass-dialog .btn-accent:hover:not(:disabled),
+.modal-card .btn-accent:hover:not(:disabled) {
   background: rgba(214, 184, 141, 0.22);
 }
 
+.studio-workbench .btn-sm,
+.pc-glass-dialog .btn-sm,
+.modal-card .btn-sm {
+  min-height: 30px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
 .studio-workbench .btn-xs,
-.pc-glass-dialog .btn-xs {
+.pc-glass-dialog .btn-xs,
+.modal-card .btn-xs {
   min-height: 28px;
   padding: 4px 10px;
   border-radius: 7px;
@@ -219,7 +244,8 @@
 }
 
 .studio-workbench .btn-icon,
-.pc-glass-dialog .btn-icon {
+.pc-glass-dialog .btn-icon,
+.modal-card .btn-icon {
   width: 30px;
   min-width: 30px;
   min-height: 28px;
@@ -227,7 +253,8 @@
 }
 
 .studio-workbench .link-btn,
-.pc-glass-dialog .link-btn {
+.pc-glass-dialog .link-btn,
+.modal-card .link-btn {
   background: transparent;
   border: 0;
   padding: 0;
@@ -239,7 +266,8 @@
 }
 
 .studio-workbench .link-btn:hover:not(:disabled),
-.pc-glass-dialog .link-btn:hover:not(:disabled) {
+.pc-glass-dialog .link-btn:hover:not(:disabled),
+.modal-card .link-btn:hover:not(:disabled) {
   color: var(--pc-accent-bright);
 }
 
@@ -4641,7 +4669,7 @@
     height: auto;
     min-height: 100dvh;
     overflow: auto;
-    padding-top: 64px;
+    padding-top: 104px;
   }
   .workbench-header {
     grid-template-columns: minmax(110px, 1fr) auto;
@@ -4682,11 +4710,13 @@
     inset: 16px;
   }
   .floating-canvas-pill,
+  .studio-workbench[data-filmstrip-collapsed="true"] .floating-canvas-pill,
   .workbench-filmstrip,
   .workbench-filmstrip.is-collapsed,
   .viewer-brush-pill,
+  .studio-workbench[data-filmstrip-collapsed="true"] .viewer-brush-pill,
   .viewer-split-pill,
-  .studio-workbench .crop-floating-bar {
+  .studio-workbench[data-filmstrip-collapsed="true"] .viewer-split-pill {
     position: relative;
     left: auto;
     right: auto;
@@ -5166,6 +5196,21 @@
 
 .studio-workbench[data-filmstrip-collapsed="true"] .crop-floating-bar {
   bottom: calc(var(--pc-filmstrip-collapsed-h) + 70px);
+}
+
+@media (max-width: 900px) {
+  .studio-workbench .crop-floating-bar,
+  .studio-workbench[data-filmstrip-collapsed="true"] .crop-floating-bar {
+    position: relative;
+    left: auto;
+    right: auto;
+    bottom: auto;
+    transform: none;
+    margin: 10px auto;
+    width: calc(100% - 24px);
+    max-width: none;
+    grid-column: 1 / -1;
+  }
 }
 
 .studio-workbench .crop-ruler-row {

@@ -357,8 +357,14 @@ export function computeCategoryDirtyMap(
       Math.abs((settings.framing.perspective_vertical ?? 0) - (defaultSettings.framing.perspective_vertical ?? 0)) > 0.05 ||
       lensDistortionDirty ||
       cropBoxDirty,
-    generative: Boolean(settings.cleanup_id || opts.generativeActive || settings.ai_color?.strength
-      || settings.ai_skin || (settings.restore?.mode === "denoise" && settings.restore.strength)),
+    generative: Boolean(
+      settings.cleanup_id ||
+      opts.generativeActive ||
+      settings.ai_color?.strength ||
+      settings.ai_skin ||
+      (curRestore.mode === "denoise") !== (defRestore.mode === "denoise") ||
+      (curRestore.mode === "denoise" && Math.abs(curRestore.strength - defRestore.strength) > 0.5),
+    ),
   };
 }
 

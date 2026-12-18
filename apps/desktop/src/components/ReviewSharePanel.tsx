@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, ExternalLink, Link2, RefreshCw, Send, Users, X } from "lucide-react";
 import {
   applyReviewShare,
@@ -32,28 +32,51 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   const [notice, setNotice] = useState<string | null>(null);
   const [clients, setClients] = useState<Record<string, string>>({});
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const refreshSeqRef = useRef(0);
+  const actionBusyRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshSeqRef.current += 1;
+      actionBusyRef.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
+    if (actionBusyRef.current) return;
+    const seq = ++refreshSeqRef.current;
     setPending("refresh");
     setError(null);
     try {
-      setReviews(await listReviewShares());
+      const list = await listReviewShares();
+      if (!mountedRef.current || refreshSeqRef.current !== seq) return;
+      setReviews(list);
     } catch (reason) {
+      if (!mountedRef.current || refreshSeqRef.current !== seq) return;
       setError(errorMessage(reason));
     } finally {
-      setPending(null);
+      if (mountedRef.current && refreshSeqRef.current === seq) {
+        setPending((cur) => (cur === "refresh" ? null : cur));
+      }
     }
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
 
   const create = async () => {
-    if (!title.trim() || items.length === 0 || pending) return;
+    if (!title.trim() || items.length === 0 || actionBusyRef.current || (pending && pending !== "refresh")) return;
+    actionBusyRef.current = true;
+    refreshSeqRef.current += 1;
     setPending("create");
     setError(null);
     setNotice(null);
     try {
       const created = await createReviewShare(title.trim(), hours, items);
+      if (!mountedRef.current) return;
+      refreshSeqRef.current += 1;
       rememberReviewLink(created.review.review_id, created.share_url);
       setLinks((current) => ({ ...current, [created.review.review_id]: created.share_url }));
       setReviews((current) => [created.review, ...current]);
@@ -61,9 +84,11 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
       setNotice(message);
       onNotice(message);
     } catch (reason) {
+      if (!mountedRef.current) return;
       setError(errorMessage(reason));
     } finally {
-      setPending(null);
+      actionBusyRef.current = false;
+      if (mountedRef.current) setPending(null);
     }
   };
 
@@ -83,13 +108,17 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   };
 
   const revoke = async (review: ReviewAdminGallery) => {
-    if (pending) return;
+    if (actionBusyRef.current || (pending && pending !== "refresh")) return;
+    actionBusyRef.current = true;
+    refreshSeqRef.current += 1;
     setConfirmRevokeId(null);
     setPending(review.review_id);
     setError(null);
     setNotice(null);
     try {
       const updated = await revokeReviewShare(review.review_id);
+      if (!mountedRef.current) return;
+      refreshSeqRef.current += 1;
       rememberReviewLink(review.review_id, null);
       setLinks((current) => {
         const next = { ...current };
@@ -99,27 +128,34 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
       setReviews((current) => current.map((item) => item.review_id === review.review_id ? updated : item));
       setNotice("选片链接已撤销；已提交的意见仍保留在摄影师的管理列表中。");
     } catch (reason) {
+      if (!mountedRef.current) return;
       setError(errorMessage(reason));
     } finally {
-      setPending(null);
+      actionBusyRef.current = false;
+      if (mountedRef.current) setPending(null);
     }
   };
 
   const apply = async (review: ReviewAdminGallery) => {
-    if (pending) return;
+    if (actionBusyRef.current || (pending && pending !== "refresh")) return;
+    actionBusyRef.current = true;
+    refreshSeqRef.current += 1;
     setPending(review.review_id);
     setError(null);
     setNotice(null);
     try {
       const result = await applyReviewShare(review.review_id, clients[review.review_id] || undefined);
+      if (!mountedRef.current) return;
       onApply(result.items);
       const message = `已收回 ${result.client_name} 的第 ${result.version} 版选片：${result.items.filter((item) => item.flag === "keep").length} 张保留，评分和逐张意见已写入图库。`;
       setNotice(message);
       onNotice(message);
     } catch (reason) {
+      if (!mountedRef.current) return;
       setError(errorMessage(reason));
     } finally {
-      setPending(null);
+      actionBusyRef.current = false;
+      if (mountedRef.current) setPending(null);
     }
   };
 

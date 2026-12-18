@@ -606,6 +606,7 @@ export function App({
   useEffect(() => {
     if (aiModelCenterOpen || (aiDownloadSummary?.activeCount ?? 0) === 0) return undefined;
     let cancelled = false;
+    let timer: number | null = null;
     const poll = async () => {
       try {
         const res = await fetchAIModels();
@@ -626,14 +627,20 @@ export function App({
         }
       } catch {
         // ignore transient poll errors
+      } finally {
+        if (!cancelled) {
+          timer = window.setTimeout(() => {
+            void poll();
+          }, 1500);
+        }
       }
     };
-    const timer = window.setInterval(() => {
+    timer = window.setTimeout(() => {
       void poll();
     }, 1500);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [aiModelCenterOpen, aiDownloadSummary?.activeCount]);
 

@@ -1084,10 +1084,16 @@ pub fn run() {
                     let handle = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
                         for _ in 0..120 {
+                            if handle.state::<ManagedBackend>().is_exiting() {
+                                return;
+                            }
                             if !handle.state::<ManagedBackend>().is_starting() {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        if handle.state::<ManagedBackend>().is_exiting() {
+                            return;
                         }
                         let backend_addr = p2p_host::resolve_local_backend_addr();
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
@@ -1105,15 +1111,24 @@ pub fn run() {
                     let res_dir = app.path().resource_dir().ok();
                     tauri::async_runtime::spawn(async move {
                         for _ in 0..120 {
+                            if handle.state::<ManagedBackend>().is_exiting() {
+                                return;
+                            }
                             if !handle.state::<ManagedBackend>().is_starting() {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
+                        if handle.state::<ManagedBackend>().is_exiting() {
+                            return;
+                        }
                         let backend_addr = p2p_host::resolve_local_backend_addr();
                         let tsnet_state = handle.state::<DesktopTsnetHostManager>();
                         let p2p_state = handle.state::<DesktopP2pHostManager>();
                         let iroh_status = p2p_state.status(&p2p_cfg_path, backend_addr).await.ok();
+                        if handle.state::<ManagedBackend>().is_exiting() {
+                            return;
+                        }
                         let _ = tsnet_state
                             .start(
                                 res_dir.as_deref(),
@@ -1152,12 +1167,12 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
+            let state = app_handle.state::<ManagedBackend>();
+            state.shutdown();
             let tsnet_state = app_handle.state::<DesktopTsnetHostManager>();
             tauri::async_runtime::block_on(tsnet_state.shutdown());
             let p2p_state = app_handle.state::<DesktopP2pHostManager>();
             tauri::async_runtime::block_on(p2p_state.shutdown());
-            let state = app_handle.state::<ManagedBackend>();
-            state.shutdown();
         }
     });
 }

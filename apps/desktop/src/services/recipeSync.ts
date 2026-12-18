@@ -359,11 +359,13 @@ export function syncRecipeFields(
         syncOptionalBlock("relight");
         syncOptionalBlock("restore");
         syncOptionalBlock("backdrop");
-        if (
-          from.framing?.lens_distortion !== undefined &&
-          (!expectedAdjustments || before.framing?.lens_distortion === expectedAdjustments.framing?.lens_distortion)
-        ) {
-          patches.framing = { ...before.framing, lens_distortion: from.framing.lens_distortion };
+        if (!expectedAdjustments || before.framing?.lens_distortion === expectedAdjustments.framing?.lens_distortion) {
+          if (from.framing?.lens_distortion !== undefined) {
+            patches.framing = { ...before.framing, lens_distortion: from.framing.lens_distortion };
+          } else if (before.framing && "lens_distortion" in before.framing) {
+            const { lens_distortion: _removedLensDistortion, ...restFraming } = before.framing;
+            patches.framing = restFraming;
+          }
         }
         if (!expected || equalValue(target.color_match, expected.color_match)) {
           colorMatch = source.color_match ? { ...source.color_match } : null;

@@ -119,6 +119,31 @@ export function LocalGradientOverlay({
     };
   }, [activeRadial, framing, preview.source_size]);
 
+  const onUpdateLayerRef = useRef(onUpdateLayer);
+  onUpdateLayerRef.current = onUpdateLayer;
+
+  useEffect(() => {
+    const onWindowBlur = () => {
+      const activeDrag = dragRef.current;
+      if (!activeDrag) return;
+      dragRef.current = null;
+      setDrag(null);
+      try {
+        if (stageRef.current?.hasPointerCapture?.(activeDrag.pointerId)) {
+          stageRef.current.releasePointerCapture(activeDrag.pointerId);
+        }
+      } catch {
+        // Ignore already-released capture.
+      }
+      onUpdateLayerRef.current(activeDrag.origLayer, false, "取消渐变蒙版拖拽");
+    };
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+      dragRef.current = null;
+    };
+  }, []);
+
   if (maskType !== "linear_gradient" && maskType !== "radial_gradient") {
     return null;
   }
@@ -279,31 +304,6 @@ export function LocalGradientOverlay({
     if ("start" in activeDrag.draft) applyLinearDraft(activeDrag.draft, true);
     else applyRadialDraft(activeDrag.draft, true);
   }
-
-  const onUpdateLayerRef = useRef(onUpdateLayer);
-  onUpdateLayerRef.current = onUpdateLayer;
-
-  useEffect(() => {
-    const onWindowBlur = () => {
-      const activeDrag = dragRef.current;
-      if (!activeDrag) return;
-      dragRef.current = null;
-      setDrag(null);
-      try {
-        if (stageRef.current?.hasPointerCapture?.(activeDrag.pointerId)) {
-          stageRef.current.releasePointerCapture(activeDrag.pointerId);
-        }
-      } catch {
-        // Ignore already-released capture.
-      }
-      onUpdateLayerRef.current(activeDrag.origLayer, false, "取消渐变蒙版拖拽");
-    };
-    window.addEventListener("blur", onWindowBlur);
-    return () => {
-      window.removeEventListener("blur", onWindowBlur);
-      dragRef.current = null;
-    };
-  }, []);
 
   function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
     const activeDrag = dragRef.current;

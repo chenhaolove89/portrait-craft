@@ -7,6 +7,70 @@ import type { CommunityInstallPreview, PresetV2 } from "../types/api";
 
 const DEEP_LINK_EVENT = "portrait-craft://deep-link";
 
+type ColdStartDeepLinkRequest = { deep_link?: string; code?: string };
+
+let pendingColdStartRequest: ColdStartDeepLinkRequest | null = null;
+let tauriColdStartPromise: Promise<void> | null = null;
+let browserColdStartChecked = false;
+let browserColdStartUrlCleaned = false;
+
+function loadTauriColdStartOnce(): Promise<void> {
+  if (!tauriColdStartPromise) {
+    tauriColdStartPromise = invoke<string[]>("take_pending_deep_links")
+      .then((urls) => {
+        if (Array.isArray(urls) && urls.length > 0 && !pendingColdStartRequest) {
+          const first = urls.find((u) => isPortraitCraftDeepLink(u));
+          if (first) pendingColdStartRequest = { deep_link: first };
+        }
+      })
+      .catch(() => {});
+  }
+  return tauriColdStartPromise;
+}
+
+function peekBrowserColdStart(): ColdStartDeepLinkRequest | null {
+  if (typeof window === "undefined") return pendingColdStartRequest;
+  if (!browserColdStartChecked) {
+    browserColdStartChecked = true;
+    try {
+      const currentUrl = new URL(window.location.href);
+      const dl = currentUrl.searchParams.get("install_deeplink");
+      const codeParam = currentUrl.searchParams.get("preset");
+      if (dl && isPortraitCraftDeepLink(dl)) {
+        pendingColdStartRequest = { deep_link: dl };
+      } else if (codeParam && (codeParam.startsWith("PC2-") || codeParam.startsWith("PC1-"))) {
+        pendingColdStartRequest = { code: codeParam };
+      }
+    } catch {
+      // ignore invalid window search
+    }
+  }
+  return pendingColdStartRequest;
+}
+
+function cleanBrowserColdStartUrl() {
+  if (browserColdStartUrlCleaned || typeof window === "undefined") return;
+  browserColdStartUrlCleaned = true;
+  try {
+    const currentUrl = new URL(window.location.href);
+    if (currentUrl.searchParams.has("install_deeplink") || currentUrl.searchParams.has("preset")) {
+      currentUrl.searchParams.delete("install_deeplink");
+      currentUrl.searchParams.delete("preset");
+      const cleaned = `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`;
+      window.history.replaceState(window.history.state, "", cleaned);
+    }
+  } catch {
+    // ignore invalid window search
+  }
+}
+
+export function resetDeepLinkColdStartCacheForTests() {
+  pendingColdStartRequest = null;
+  tauriColdStartPromise = null;
+  browserColdStartChecked = false;
+  browserColdStartUrlCleaned = false;
+}
+
 export function useDeepLinkInstall({
   onInstalled,
   onNotice,
@@ -25,6 +89,7 @@ export function useDeepLinkInstall({
   const mountedRef = useRef(true);
   const enabledRef = useRef(enabled);
   const installingRef = useRef(installing);
+  const activeColdStartRef = useRef<ColdStartDeepLinkRequest | null>(null);
   enabledRef.current = enabled;
   installingRef.current = installing;
 
@@ -33,12 +98,20 @@ export function useDeepLinkInstall({
     return () => {
       mountedRef.current = false;
       previewSeqRef.current += 1;
+      if (activeColdStartRef.current && !pendingColdStartRequest) {
+        pendingColdStartRequest = activeColdStartRef.current;
+        activeColdStartRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
     if (!enabled && !installingRef.current) {
       previewSeqRef.current += 1;
+      if (activeColdStartRef.current && !pendingColdStartRequest) {
+        pendingColdStartRequest = activeColdStartRef.current;
+        activeColdStartRef.current = null;
+      }
       setPreview(null);
       setPendingDeepLink(null);
       setPendingExpectedSha256(undefined);
@@ -47,7 +120,10 @@ export function useDeepLinkInstall({
   }, [enabled]);
 
   const openInstallPreview = useCallback(
-    async (request: { deep_link?: string; code?: string; url?: string; expected_sha256?: string }): Promise<boolean> => {
+    async (
+      request: { deep_link?: string; code?: string; url?: string; expected_sha256?: string },
+      options?: { coldStart?: ColdStartDeepLinkRequest },
+    ): Promise<boolean> => {
       if (!enabledRef.current || installingRef.current) return false;
       const seq = ++previewSeqRef.current;
       setError("");
@@ -55,6 +131,15 @@ export function useDeepLinkInstall({
         const res = await previewCommunityInstallV2(request);
         if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
           return false;
+        }
+        if (options?.coldStart) {
+          if (pendingColdStartRequest === options.coldStart) {
+            pendingColdStartRequest = null;
+          }
+          activeColdStartRef.current = options.coldStart;
+          cleanBrowserColdStartUrl();
+        } else {
+          activeColdStartRef.current = null;
         }
         setPendingDeepLink(request.deep_link || request.code || request.url || null);
         setPendingExpectedSha256(request.expected_sha256);
@@ -72,6 +157,15 @@ export function useDeepLinkInstall({
             if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
               return false;
             }
+            if (options?.coldStart) {
+              if (pendingColdStartRequest === options.coldStart) {
+                pendingColdStartRequest = null;
+              }
+              activeColdStartRef.current = options.coldStart;
+              cleanBrowserColdStartUrl();
+            } else {
+              activeColdStartRef.current = null;
+            }
             setPendingDeepLink(candidate);
             setPendingExpectedSha256(request.expected_sha256);
             setPreview({
@@ -88,6 +182,13 @@ export function useDeepLinkInstall({
           }
         }
         if (!mountedRef.current || !enabledRef.current || previewSeqRef.current !== seq) return false;
+        if (options?.coldStart) {
+          if (pendingColdStartRequest === options.coldStart) {
+            pendingColdStartRequest = null;
+          }
+          activeColdStartRef.current = null;
+          cleanBrowserColdStartUrl();
+        }
         onNotice(err instanceof Error ? `无法解析社区安装链接：${err.message}` : "无法解析社区安装链接。");
         return false;
       }
@@ -102,13 +203,11 @@ export function useDeepLinkInstall({
 
     // 1) Tauri native cold-start queue + warm-launch deep-link event
     if (isTauri()) {
-      void invoke<string[]>("take_pending_deep_links")
-        .then((urls) => {
-          if (!active || !Array.isArray(urls) || urls.length === 0) return;
-          const first = urls.find((u) => isPortraitCraftDeepLink(u));
-          if (first) void openInstallPreview({ deep_link: first });
-        })
-        .catch(() => {});
+      void loadTauriColdStartOnce().then(() => {
+        if (!active || !pendingColdStartRequest) return;
+        const req = pendingColdStartRequest;
+        void openInstallPreview(req, { coldStart: req });
+      });
 
       void listen<string>(DEEP_LINK_EVENT, (event) => {
         if (!active) return;
@@ -125,28 +224,9 @@ export function useDeepLinkInstall({
     }
 
     // 2) Browser fallback (?install_deeplink=portraitcraft://... or ?preset=PC2-...)
-    if (typeof window !== "undefined") {
-      try {
-        const currentUrl = new URL(window.location.href);
-        const dl = currentUrl.searchParams.get("install_deeplink");
-        const codeParam = currentUrl.searchParams.get("preset");
-        let consumed = false;
-        if (dl && isPortraitCraftDeepLink(dl)) {
-          consumed = true;
-          void openInstallPreview({ deep_link: dl });
-        } else if (codeParam && (codeParam.startsWith("PC2-") || codeParam.startsWith("PC1-"))) {
-          consumed = true;
-          void openInstallPreview({ code: codeParam });
-        }
-        if (consumed) {
-          currentUrl.searchParams.delete("install_deeplink");
-          currentUrl.searchParams.delete("preset");
-          const cleaned = `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`;
-          window.history.replaceState(window.history.state, "", cleaned);
-        }
-      } catch {
-        // ignore invalid window search
-      }
+    const browserColdStart = peekBrowserColdStart();
+    if (browserColdStart) {
+      void openInstallPreview(browserColdStart, { coldStart: browserColdStart });
     }
 
     return () => {
@@ -158,6 +238,7 @@ export function useDeepLinkInstall({
   const confirmInstall = useCallback(async () => {
     if (!preview || installingRef.current) return;
     previewSeqRef.current += 1;
+    activeColdStartRef.current = null;
     installingRef.current = true;
     setInstalling(true);
     setError("");
@@ -236,6 +317,7 @@ export function useDeepLinkInstall({
   const dismiss = useCallback(() => {
     if (installingRef.current) return;
     previewSeqRef.current += 1;
+    activeColdStartRef.current = null;
     setPreview(null);
     setPendingDeepLink(null);
     setPendingExpectedSha256(undefined);

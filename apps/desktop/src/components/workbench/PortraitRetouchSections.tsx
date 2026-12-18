@@ -292,21 +292,20 @@ export function PortraitRetouchSections({
     (selectedFace !== null ? recipe.strength_overrides.contact_lens_shade : presetDefaults.strength_overrides.contact_lens_shade)
     ?? "natural";
 
-  const facialDetailModCount = selectedFace === null
-    ? FACIAL_DETAILS.reduce((acc, { field }) => {
-        const curMod = settings.facial_details[field];
-        const defMod = defaultSettings.facial_details[field];
-        const changed =
-          curMod.enabled !== defMod.enabled ||
-          (curMod.enabled && Math.abs(curMod.strength - defMod.strength) > 0.0045);
-        return acc + (changed ? 1 : 0);
-      }, 0) +
-      (settings.facial_details.catchlight.enabled &&
-      (settings.facial_details.catchlight_style ?? "natural") !==
-        (defaultSettings.facial_details.catchlight_style ?? "natural")
-        ? 1
-        : 0)
-    : 0;
+  const facialDetailModCount =
+    FACIAL_DETAILS.reduce((acc, { field }) => {
+      const curMod = settings.facial_details[field];
+      const defMod = defaultSettings.facial_details[field];
+      const changed =
+        curMod.enabled !== defMod.enabled ||
+        (curMod.enabled && Math.abs(curMod.strength - defMod.strength) > 0.0045);
+      return acc + (changed ? 1 : 0);
+    }, 0) +
+    (settings.facial_details.catchlight.enabled &&
+    (settings.facial_details.catchlight_style ?? "natural") !==
+      (defaultSettings.facial_details.catchlight_style ?? "natural")
+      ? 1
+      : 0);
 
   const makeupShadeModCount =
     (currentLipstickShade !== defaultLipstickShade ? 1 : 0) +
@@ -322,15 +321,13 @@ export function PortraitRetouchSections({
   const clothingModCount = countModified(CLOTHING_RETOUCH_SPECS);
   const faceReshapeModCount =
     countModified(FACE_RESHAPE_SPECS) +
-    (selectedFace === null &&
-    Boolean(recipe.strength_overrides.allow_face_reshape) !==
+    (Boolean(recipe.strength_overrides.allow_face_reshape) !==
       Boolean(presetDefaults.strength_overrides.allow_face_reshape)
       ? 1
       : 0);
   const bodyReshapeModCount =
     countModified(BODY_RESHAPE_SPECS) +
-    (selectedFace === null &&
-    Boolean(recipe.strength_overrides.allow_body_reshape) !==
+    (Boolean(recipe.strength_overrides.allow_body_reshape) !==
       Boolean(presetDefaults.strength_overrides.allow_body_reshape)
       ? 1
       : 0);

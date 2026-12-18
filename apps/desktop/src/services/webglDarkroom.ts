@@ -1091,6 +1091,20 @@ export function computeDarkroomGpuDelta(
 
   const hasAnyGlobal = scopeHasAnyDelta(globalScope);
   if (
+    Math.abs(dBackgroundBlur) > FLOAT_EPS &&
+    (hasAnyGlobal ||
+      hasBackgroundDelta ||
+      hasColorGradingDelta ||
+      hasCalibrationDelta ||
+      hasDefringeDelta ||
+      needsLocalMask ||
+      Boolean(creativeLutStrengths) ||
+      Boolean(colorMatchLutParams) ||
+      Boolean(retouchDelta))
+  ) {
+    return null;
+  }
+  if (
     !hasAnyGlobal &&
     !hasColorGradingDelta &&
     !hasVignetteDelta &&
@@ -1626,14 +1640,15 @@ vec3 applyLocalLayerDelta(vec3 rgb, vec2 uv, vec2 fullUv) {
   if (abs(u_localTexParams.x) > 1e-4 || abs(u_localTexParams.y) > 1e-4) {
     vec3 lab = srgbToLab(adj);
     float light = lab.x;
+    float baseL = srgbToLab(texture(u_baseTex, uv).rgb).x;
     if (abs(u_localTexParams.x) > 1e-4) {
       float localL = sampleBlurLuma9(uv, u_localSigmas.x);
       float guard = smoothstep(3.0, 14.0, light) * (1.0 - 0.35 * smoothstep(86.0, 99.0, light));
-      light = clamp(light + u_localTexParams.x * 0.55 * clamp(light - localL, -15.0, 15.0) * guard, 0.0, 100.0);
+      light = clamp(light + u_localTexParams.x * 0.55 * clamp(baseL - localL, -15.0, 15.0) * guard, 0.0, 100.0);
     }
     if (abs(u_localTexParams.y) > 1e-4) {
       float softL = sampleBlurLuma9(uv, u_localSigmas.y);
-      float fine = clamp(light - softL, -7.0, 7.0);
+      float fine = clamp(baseL - softL, -7.0, 7.0);
       float gate = smoothstep(0.35, 2.0, abs(fine));
       light = clamp(light + u_localTexParams.y * fine * gate, 0.0, 100.0);
     }
@@ -1868,6 +1883,7 @@ vec3 applyGlobalDehazeGpu(vec3 rgb, vec2 uv, float amt) {
 vec3 applyGlobalDetailGpu(vec3 rgb, vec2 uv, vec2 fullUv, bool hasSem) {
   vec3 lab = srgbToLab(rgb);
   float light = lab.x;
+  float baseL = srgbToLab(texture(u_baseTex, uv).rgb).x;
   float skinW = estimateSkinProbability(rgb, lab, fullUv, hasSem);
 
   // 1) Bilateral luminance noise reduction delta
@@ -1882,14 +1898,14 @@ vec3 applyGlobalDetailGpu(vec3 rgb, vec2 uv, vec2 fullUv, bool hasSem) {
       for (int i = 0; i < 5; i++) {
         float ox = G5_OFFSETS[i] * stepNr.x;
         float sL = srgbToLab(texture(u_baseTex, clamp(uv + vec2(ox, oy), 0.0, 1.0)).rgb).x;
-        float dL = (sL - light) / 6.0;
+        float dL = (sL - baseL) / 6.0;
         float w = (G5_WEIGHTS[i] * wy) * exp(-0.5 * dL * dL);
         accL += sL * w;
         accW += w;
       }
     }
     if (accW > 1e-5) {
-      light = clamp(light + u_globalDetail.z * ((accL / accW) - light), 0.0, 100.0);
+      light = clamp(light + u_globalDetail.z * ((accL / accW) - baseL), 0.0, 100.0);
     }
   }
 
@@ -1897,13 +1913,13 @@ vec3 applyGlobalDetailGpu(vec3 rgb, vec2 uv, vec2 fullUv, bool hasSem) {
   if (abs(u_globalDetail.x) > 1e-4) {
     float localL = sampleBlurLuma9(uv, u_localSigmas.x);
     float skinDamp = (u_globalDetail.x > 0.0) ? (1.0 - 0.60 * skinW) : 1.0;
-    light = clamp(light + u_globalDetail.x * 0.55 * clamp(light - localL, -15.0, 15.0) * skinDamp, 0.0, 100.0);
+    light = clamp(light + u_globalDetail.x * 0.55 * clamp(baseL - localL, -15.0, 15.0) * skinDamp, 0.0, 100.0);
   }
 
   // 3) Global edge-gated sharpening delta
   if (abs(u_globalDetail.y) > 1e-4) {
     float softL = sampleBlurLuma9(uv, u_localSigmas.y);
-    float fine = clamp(light - softL, -7.0, 7.0);
+    float fine = clamp(baseL - softL, -7.0, 7.0);
     float edgeGate = smoothstep(0.35, 2.0, abs(fine));
     float macroEdge = smoothstep(3.2, 6.2, abs(fine));
     edgeGate *= max(1.0 - 0.78 * skinW, macroEdge * 0.65);

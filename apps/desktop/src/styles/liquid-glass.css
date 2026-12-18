@@ -170,7 +170,8 @@ a,
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  :root {
+  :root,
+  :root[data-glass-material] {
     --pc-glass-l1-bg: var(--pc-glass-thick-l1);
     --pc-glass-l1-blur: none;
     --pc-glass-l2-bg: var(--pc-glass-thick-l2);
@@ -179,7 +180,8 @@ a,
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root {
+  :root,
+  :root[data-glass-material] {
     --pc-glass-l1-bg: var(--pc-glass-thick-l1);
     --pc-glass-l1-blur: none;
     --pc-glass-l2-bg: var(--pc-glass-thick-l2);

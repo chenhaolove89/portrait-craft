@@ -22,7 +22,12 @@
 }
 .cleanup-dialog header span { color: #c4c1be; font-size: 12px; }
 .cleanup-dialog :is(header, footer) > :last-child { margin-left: auto; }
-.cleanup-dialog .btn[aria-pressed="true"] { background: #524435; color: #ffe3ba; }
+.studio-workbench .cleanup-dialog .btn[aria-pressed="true"],
+.studio-workbench .cleanup-dialog .btn[aria-pressed="true"]:hover:not(:disabled),
+.cleanup-dialog .btn[aria-pressed="true"] {
+  background: #524435;
+  color: #ffe3ba;
+}
 .cleanup-dialog [role="alert"] { color: #ffbd99; }
 .cleanup-dialog :is(select, input) { width: auto; max-width: 160px; }
 .cleanup-stage {

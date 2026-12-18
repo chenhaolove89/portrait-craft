@@ -14,7 +14,9 @@ type Props = {
   onOpenModelCenter?: () => void;
 };
 
-export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdits = [], onApply, onOpenModelCenter }: Props) {
+const EMPTY_FACE_EDITS: FaceEdit[] = [];
+
+export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdits = EMPTY_FACE_EDITS, onApply, onOpenModelCenter }: Props) {
   const [open, setOpen] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState("");
@@ -114,7 +116,7 @@ function drawStroke(canvas: HTMLCanvasElement, stroke: BrushStroke, expand = 0) 
   ctx.stroke();
 }
 
-function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose }: Props & { inputPath: string; onClose: () => void }) {
+function CleanupDialog({ inputPath, cleanupId, faceEdits = EMPTY_FACE_EDITS, onApply, onClose }: Props & { inputPath: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const drawing = useRef<BrushStroke | null>(null);

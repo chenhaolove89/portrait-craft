@@ -187,6 +187,8 @@ export function PresetMigrationDialog({
     if (!open) {
       pairSeqRef.current += 1;
       panelSeqRef.current += 1;
+      setPairBusy(false);
+      setPanelBusy(false);
       return;
     }
     let alive = true;

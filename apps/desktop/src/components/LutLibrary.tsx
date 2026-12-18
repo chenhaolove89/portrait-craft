@@ -53,22 +53,28 @@ export function LutLibrary({
     setError("");
   }, [inputPath]);
 
+  const loadSeqRef = useRef(0);
+
   useEffect(() => {
     let active = true;
     const reload = () => {
+      const seq = ++loadSeqRef.current;
       listLutAssets().then((items) => {
-        if (!active) return;
+        if (!active || !isMountedRef.current || loadSeqRef.current !== seq) return;
         setAssets(items);
         setLoaded(true);
         setError("");
       }).catch((problem: unknown) => {
-        if (active) setError(problem instanceof Error ? problem.message : "无法加载 3D LUT 资产库。");
+        if (active && isMountedRef.current && loadSeqRef.current === seq) {
+          setError(problem instanceof Error ? problem.message : "无法加载 3D LUT 资产库。");
+        }
       });
     };
     reload();
     window.addEventListener("portrait-craft:luts-changed", reload);
     return () => {
       active = false;
+      loadSeqRef.current += 1;
       window.removeEventListener("portrait-craft:luts-changed", reload);
     };
   }, []);
@@ -82,10 +88,13 @@ export function LutLibrary({
     try {
       const source = await readCubeFile(file);
       const imported = await importLutAsset(source.content, source.name);
+      const seq = ++loadSeqRef.current;
       const items = await listLutAssets();
       if (!isMountedRef.current) return;
-      setAssets(items);
-      setLoaded(true);
+      if (loadSeqRef.current === seq) {
+        setAssets(items);
+        setLoaded(true);
+      }
       const latest = latestRef.current;
       const sameTarget =
         latest.inputPath === reqPath && latest.activeVirtualCopyId === reqCopyId;
@@ -120,6 +129,7 @@ export function LutLibrary({
     try {
       await deleteLutAsset(item.id);
       if (!isMountedRef.current) return;
+      loadSeqRef.current += 1;
       setAssets((prev) => prev.filter((candidate) => candidate.id !== item.id));
       setDeleteId("");
       if (latestRef.current.inputPath === reqPath) {

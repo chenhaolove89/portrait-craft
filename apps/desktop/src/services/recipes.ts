@@ -110,17 +110,33 @@ function normalizeCurve(curve?: unknown): ToneCurve {
   return [...DEFAULT_CURVE];
 }
 
+function finiteNumber(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
 function normalizeColor(color?: Partial<ColorAdjustments> | null): ColorAdjustments {
   const base = neutralColor();
-  if (!color) return base;
+  const rec = record(color);
+  if (!rec) return base;
   return {
-    ...base,
-    ...color,
-    curve: normalizeCurve(color.curve),
-    curve_red: normalizeCurve(color.curve_red),
-    curve_green: normalizeCurve(color.curve_green),
-    curve_blue: normalizeCurve(color.curve_blue),
-    hsl: color.hsl ?? {},
+    exposure: finiteNumber(rec.exposure, base.exposure),
+    contrast: finiteNumber(rec.contrast, base.contrast),
+    highlights: finiteNumber(rec.highlights, base.highlights),
+    shadows: finiteNumber(rec.shadows, base.shadows),
+    whites: finiteNumber(rec.whites, base.whites),
+    blacks: finiteNumber(rec.blacks, base.blacks),
+    temperature: finiteNumber(rec.temperature, base.temperature),
+    tint: finiteNumber(rec.tint, base.tint),
+    vibrance: finiteNumber(rec.vibrance, base.vibrance),
+    saturation: finiteNumber(rec.saturation, base.saturation),
+    black_point: finiteNumber(rec.black_point, base.black_point),
+    white_point: finiteNumber(rec.white_point, base.white_point),
+    gamma: finiteNumber(rec.gamma, base.gamma),
+    curve: normalizeCurve(rec.curve),
+    curve_red: normalizeCurve(rec.curve_red),
+    curve_green: normalizeCurve(rec.curve_green),
+    curve_blue: normalizeCurve(rec.curve_blue),
+    hsl: (record(rec.hsl) ? rec.hsl : {}) as ColorAdjustments["hsl"],
   };
 }
 
@@ -843,7 +859,53 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
   });
 }
 
+function normalizeDetail(value: unknown): EditSettings["detail"] {
+  const rec = record(value);
+  const clamp = (v: unknown, fallback: number, min: number, max: number) =>
+    typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  return {
+    clarity: clamp(rec?.clarity, 0, -1, 1),
+    sharpening: clamp(rec?.sharpening, 0, 0, 1),
+    noise_reduction: clamp(rec?.noise_reduction, 0, 0, 1),
+    grain: clamp(rec?.grain, 0, 0, 1),
+  };
+}
+
+function normalizeFacialDetailModule(
+  value: unknown,
+  fallback: { enabled: boolean; strength: number },
+): { enabled: boolean; strength: number } {
+  const rec = record(value);
+  if (!rec) return { ...fallback };
+  const strength =
+    typeof rec.strength === "number" && Number.isFinite(rec.strength)
+      ? Math.max(0, Math.min(1, rec.strength))
+      : fallback.strength;
+  return {
+    enabled: rec.enabled === true,
+    strength,
+  };
+}
+
+function normalizeFacialDetails(value: unknown): FacialDetailSettings {
+  const base = neutralFacialDetails();
+  const rec = record(value);
+  if (!rec) return base;
+  return {
+    flyaway_removal: normalizeFacialDetailModule(rec.flyaway_removal, base.flyaway_removal),
+    outer_flyaway_removal: normalizeFacialDetailModule(rec.outer_flyaway_removal, base.outer_flyaway_removal),
+    teeth_whitening: normalizeFacialDetailModule(rec.teeth_whitening, base.teeth_whitening),
+    catchlight: normalizeFacialDetailModule(rec.catchlight, base.catchlight),
+    catchlight_style: (VALID_CATCHLIGHT_STYLES as readonly string[]).includes(
+      String(rec.catchlight_style ?? ""),
+    )
+      ? (rec.catchlight_style as CatchlightStyle)
+      : base.catchlight_style,
+  };
+}
+
 export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
+  const rawAdj = (record(recipe.adjustments) ? recipe.adjustments : neutralEdits()) as Partial<EditSettings>;
   const exportFormat: ExportFormat = (VALID_EXPORT_FORMATS as readonly string[]).includes(
     String(recipe.export_format ?? ""),
   )
@@ -852,70 +914,64 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
   return {
     ...recipe,
     strength_overrides: normalizeRetouchStrengths(recipe.strength_overrides),
-    face_edits: recipe.face_edits ?? [],
+    face_edits: Array.isArray(recipe.face_edits) ? recipe.face_edits : [],
     adjustments: {
-      ...recipe.adjustments,
-      color: normalizeColor(recipe.adjustments.color),
-      color_grading: normalizeColorGrading(recipe.adjustments.color_grading),
-      camera_calibration: normalizeCameraCalibration(recipe.adjustments.camera_calibration),
-      defringe: normalizeDefringe(recipe.adjustments.defringe),
-      subject: normalizeColor(recipe.adjustments.subject),
-      background: normalizeColor(recipe.adjustments.background),
-      backdrop: normalizeBackdrop(recipe.adjustments.backdrop),
-      background_blur: recipe.adjustments.background_blur ?? 0,
+      ...neutralEdits(),
+      ...rawAdj,
+      color: normalizeColor(rawAdj.color),
+      color_grading: normalizeColorGrading(rawAdj.color_grading),
+      camera_calibration: normalizeCameraCalibration(rawAdj.camera_calibration),
+      defringe: normalizeDefringe(rawAdj.defringe),
+      subject: normalizeColor(rawAdj.subject),
+      background: normalizeColor(rawAdj.background),
+      backdrop: normalizeBackdrop(rawAdj.backdrop),
+      background_blur: finiteNumber(rawAdj.background_blur, 0),
       background_blur_mode:
-        recipe.adjustments.background_blur_mode === "gaussian_2d" ? "gaussian_2d" : "depth_3d",
+        rawAdj.background_blur_mode === "gaussian_2d" ? "gaussian_2d" : "depth_3d",
       depth_focal_plane:
-        typeof recipe.adjustments.depth_focal_plane === "number"
-        && Number.isFinite(recipe.adjustments.depth_focal_plane)
-          ? Math.max(0, Math.min(1, recipe.adjustments.depth_focal_plane))
+        typeof rawAdj.depth_focal_plane === "number"
+        && Number.isFinite(rawAdj.depth_focal_plane)
+          ? Math.max(0, Math.min(1, rawAdj.depth_focal_plane))
           : 0.78,
       depth_auto_focus:
-        typeof recipe.adjustments.depth_auto_focus === "boolean"
-          ? recipe.adjustments.depth_auto_focus
+        typeof rawAdj.depth_auto_focus === "boolean"
+          ? rawAdj.depth_auto_focus
           : true,
       depth_aperture:
-        typeof recipe.adjustments.depth_aperture === "number"
-        && Number.isFinite(recipe.adjustments.depth_aperture)
-          ? Math.max(0, Math.min(1, recipe.adjustments.depth_aperture))
+        typeof rawAdj.depth_aperture === "number"
+        && Number.isFinite(rawAdj.depth_aperture)
+          ? Math.max(0, Math.min(1, rawAdj.depth_aperture))
           : 0.65,
-      clothing: normalizeColor(recipe.adjustments.clothing),
-      lut: recipe.adjustments.lut ?? null,
-      relight: normalizeRelight(recipe.adjustments.relight),
-      restore: normalizeRestore(recipe.adjustments.restore),
-      dehaze: typeof recipe.adjustments.dehaze === "number" && Number.isFinite(recipe.adjustments.dehaze)
-        ? Math.max(-100, Math.min(100, recipe.adjustments.dehaze))
+      clothing: normalizeColor(rawAdj.clothing),
+      lut: rawAdj.lut ?? null,
+      detail: normalizeDetail(rawAdj.detail),
+      relight: normalizeRelight(rawAdj.relight),
+      restore: normalizeRestore(rawAdj.restore),
+      dehaze: typeof rawAdj.dehaze === "number" && Number.isFinite(rawAdj.dehaze)
+        ? Math.max(-100, Math.min(100, rawAdj.dehaze))
         : 0,
-      vignette_amount: typeof recipe.adjustments.vignette_amount === "number" && Number.isFinite(recipe.adjustments.vignette_amount)
-        ? Math.max(-100, Math.min(100, recipe.adjustments.vignette_amount))
+      vignette_amount: typeof rawAdj.vignette_amount === "number" && Number.isFinite(rawAdj.vignette_amount)
+        ? Math.max(-100, Math.min(100, rawAdj.vignette_amount))
         : 0,
-      vignette_midpoint: typeof recipe.adjustments.vignette_midpoint === "number" && Number.isFinite(recipe.adjustments.vignette_midpoint)
-        ? Math.max(0, Math.min(100, recipe.adjustments.vignette_midpoint))
+      vignette_midpoint: typeof rawAdj.vignette_midpoint === "number" && Number.isFinite(rawAdj.vignette_midpoint)
+        ? Math.max(0, Math.min(100, rawAdj.vignette_midpoint))
         : 50,
-      vignette_feather: typeof recipe.adjustments.vignette_feather === "number" && Number.isFinite(recipe.adjustments.vignette_feather)
-        ? Math.max(0, Math.min(100, recipe.adjustments.vignette_feather))
+      vignette_feather: typeof rawAdj.vignette_feather === "number" && Number.isFinite(rawAdj.vignette_feather)
+        ? Math.max(0, Math.min(100, rawAdj.vignette_feather))
         : 50,
-      facial_details: {
-        ...neutralFacialDetails(),
-        ...recipe.adjustments.facial_details,
-        catchlight_style: (VALID_CATCHLIGHT_STYLES as readonly string[]).includes(
-          String(recipe.adjustments.facial_details?.catchlight_style ?? ""),
-        )
-          ? (recipe.adjustments.facial_details!.catchlight_style as CatchlightStyle)
-          : "natural",
-      },
-      framing: normalizeFraming(recipe.adjustments.framing),
-      local_adjustments: normalizeLocalLayers(recipe.adjustments.local_adjustments),
-      repairs: recipe.adjustments.repairs ?? [],
+      facial_details: normalizeFacialDetails(rawAdj.facial_details),
+      framing: normalizeFraming(rawAdj.framing),
+      local_adjustments: normalizeLocalLayers(rawAdj.local_adjustments),
+      repairs: Array.isArray(rawAdj.repairs) ? rawAdj.repairs : [],
       mask_corrections: {
-        skin: recipe.adjustments.mask_corrections?.skin ?? [],
-        hairline: recipe.adjustments.mask_corrections?.hairline ?? [],
-        protect: normalizeFreezeStrokes(recipe.adjustments.mask_corrections?.protect),
+        skin: Array.isArray(rawAdj.mask_corrections?.skin) ? rawAdj.mask_corrections.skin : [],
+        hairline: Array.isArray(rawAdj.mask_corrections?.hairline) ? rawAdj.mask_corrections.hairline : [],
+        protect: normalizeFreezeStrokes(rawAdj.mask_corrections?.protect),
       },
-      dodge_burn_strokes: normalizeDodgeBurnStrokes(recipe.adjustments.dodge_burn_strokes),
-      frequency_separation: normalizeFrequencySeparation(recipe.adjustments.frequency_separation),
-      liquify_strokes: normalizeManualLiquifyStrokes(recipe.adjustments.liquify_strokes),
-      liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
+      dodge_burn_strokes: normalizeDodgeBurnStrokes(rawAdj.dodge_burn_strokes),
+      frequency_separation: normalizeFrequencySeparation(rawAdj.frequency_separation),
+      liquify_strokes: normalizeManualLiquifyStrokes(rawAdj.liquify_strokes),
+      liquify_freeze_strokes: normalizeFreezeStrokes(rawAdj.liquify_freeze_strokes),
     },
     export_format: exportFormat,
     export_bit_depth:

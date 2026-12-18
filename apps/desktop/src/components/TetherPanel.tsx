@@ -75,14 +75,18 @@ export function TetherPanel({
   }, [inputDir]);
   useEffect(() => setSessionDir(buildDefaultCapturesDir(outputDir)), [outputDir]);
 
-  const ftpSeqRef = useRef(0);
+  const ftpPollSeqRef = useRef(0);
+  const ftpToggleSeqRef = useRef(0);
+  const ftpToggleInFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      ftpSeqRef.current += 1;
+      ftpPollSeqRef.current += 1;
+      ftpToggleSeqRef.current += 1;
+      ftpToggleInFlightRef.current = false;
     };
   }, []);
 
@@ -91,52 +95,61 @@ export function TetherPanel({
     let cancelled = false;
     let timer: number | undefined;
     const runPoll = async () => {
-      const seq = ++ftpSeqRef.current;
-      try {
-        const st = await getFtpTetherStatus();
-        if (!cancelled && mountedRef.current && ftpSeqRef.current === seq) {
-          setFtpStatus(st);
+      if (!ftpToggleInFlightRef.current) {
+        const seq = ++ftpPollSeqRef.current;
+        try {
+          const st = await getFtpTetherStatus();
+          if (!cancelled && mountedRef.current && !ftpToggleInFlightRef.current && ftpPollSeqRef.current === seq) {
+            setFtpStatus(st);
+          }
+        } catch {
+          // Ignore transient offline FTP probe failures.
         }
-      } catch {
-        // Ignore transient offline FTP probe failures.
-      } finally {
-        if (!cancelled && mountedRef.current && ftpStatus?.running) {
-          timer = window.setTimeout(() => {
-            void runPoll();
-          }, 2500);
-        }
+      }
+      if (!cancelled && mountedRef.current && ftpStatus?.running) {
+        timer = window.setTimeout(() => {
+          void runPoll();
+        }, 2500);
       }
     };
     void runPoll();
     return () => {
       cancelled = true;
-      ftpSeqRef.current += 1;
+      ftpPollSeqRef.current += 1;
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [panelOpen, ftpStatus?.running]);
 
   const handleToggleFtp = async () => {
-    const seq = ++ftpSeqRef.current;
+    if (ftpToggleInFlightRef.current) return;
+    const seq = ++ftpToggleSeqRef.current;
+    ftpPollSeqRef.current += 1;
+    ftpToggleInFlightRef.current = true;
     setFtpBusy(true);
     setFtpNotice(null);
     try {
       if (ftpStatus?.running) {
         const stopped = await stopFtpTether();
-        if (!mountedRef.current || ftpSeqRef.current !== seq) return;
+        if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
+        ftpPollSeqRef.current += 1;
         setFtpStatus(stopped);
       } else {
         const started = await startFtpTether({
           targetDir: watchDir.trim() || undefined,
           projectId: activeProjectId ?? null,
         });
-        if (!mountedRef.current || ftpSeqRef.current !== seq) return;
+        if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
+        ftpPollSeqRef.current += 1;
         setFtpStatus(started);
       }
     } catch (err) {
-      if (!mountedRef.current || ftpSeqRef.current !== seq) return;
+      if (!mountedRef.current || ftpToggleSeqRef.current !== seq) return;
       setFtpNotice(err instanceof Error ? err.message : "无线 FTP 操作失败");
     } finally {
-      if (mountedRef.current && ftpSeqRef.current === seq) setFtpBusy(false);
+      if (ftpToggleSeqRef.current === seq) {
+        ftpToggleInFlightRef.current = false;
+        if (mountedRef.current) setFtpBusy(false);
+      }
     }
   };
 

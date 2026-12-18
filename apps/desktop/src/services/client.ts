@@ -836,18 +836,19 @@ export function connectJobWebSocket(
     if (closedByCaller || reachedTerminal) return;
     const ws = new WebSocket(wsUrl);
     activeWs = ws;
-    ws.onopen = () => {
-      reconnectAttempts = 0;
-    };
     ws.onmessage = (event) => {
       if (closedByCaller) return;
       try {
         const data = JSON.parse(event.data as string) as BatchJobStatus & { error?: string };
         if (data && data.job_id) {
+          reconnectAttempts = 0;
           if (TERMINAL_JOB_STATES.has(data.status)) {
             reachedTerminal = true;
           }
           onUpdate(data);
+        } else if (data && typeof data.error === "string" && data.error) {
+          reachedTerminal = true;
+          ws.close();
         }
       } catch {
         // ignore malformed frames

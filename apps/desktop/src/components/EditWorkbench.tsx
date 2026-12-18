@@ -309,6 +309,9 @@ export function EditWorkbench({
 
   const selectCategory = (next: InspectorCategoryKey) => {
     setActiveCategory(next);
+    if (next !== "crop" && cropMode) {
+      onToggleCropMode?.();
+    }
     if (next !== "color") {
       if (wbEyedropperActive) {
         onToggleWbEyedropper?.();
@@ -342,12 +345,15 @@ export function EditWorkbench({
   useEffect(() => {
     if (brushFocusRequest <= 0) return;
     setActiveCategory("local");
+    if (relightGizmoVisible) onToggleRelightGizmo?.(false);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
-  }, [brushFocusRequest]);
+  }, [brushFocusRequest, onToggleRelightGizmo, relightGizmoVisible]);
 
   useEffect(() => {
-    if (cropMode) setActiveCategory("crop");
-  }, [cropMode]);
+    if (!cropMode) return;
+    setActiveCategory("crop");
+    if (relightGizmoVisible) onToggleRelightGizmo?.(false);
+  }, [cropMode, onToggleRelightGizmo, relightGizmoVisible]);
 
   const prevLocalSyncRef = useRef<LocalBrushSyncState>({
     inBrushTab: activeCategory === "local",
