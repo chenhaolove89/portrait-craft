@@ -238,11 +238,24 @@ export function IdPhotoPanel({
   const [exportResult, setExportResult] = useState<IdPhotoExportResult | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
 
+  const prevOutputDirRef = useRef(outputDir ?? "");
   useEffect(() => {
-    if (outputDir && !localOutputDir) {
-      setLocalOutputDir(outputDir);
+    const nextProp = outputDir ?? "";
+    if (nextProp !== prevOutputDirRef.current) {
+      if (nextProp && (!localOutputDir || localOutputDir === prevOutputDirRef.current)) {
+        setLocalOutputDir(nextProp);
+      }
+      prevOutputDirRef.current = nextProp;
     }
   }, [localOutputDir, outputDir]);
+
+  const recipeBackdropHex =
+    recipe.adjustments.backdrop?.replace_mode === "solid"
+      ? (recipe.adjustments.backdrop.replace_color ?? "").toUpperCase()
+      : "";
+  useEffect(() => {
+    setBackdropHex(recipeBackdropHex);
+  }, [recipeBackdropHex]);
 
   useEffect(() => {
     let active = true;
@@ -277,7 +290,7 @@ export function IdPhotoPanel({
   const effectiveOutputDir = (localOutputDir.trim() || (outputDir ?? "").trim());
 
   function handleSelectBackdrop(hex: string, label: string) {
-    setBackdropHex(hex);
+    setBackdropHex(hex.toUpperCase());
     const currentBackdrop: BackdropSettings = {
       ...DEFAULT_BACKDROP,
       ...(recipe.adjustments.backdrop ?? {}),
@@ -312,6 +325,8 @@ export function IdPhotoPanel({
   latestIdPhotoRef.current = { inputPath, recipe, onChange, onNotice };
 
   useEffect(() => {
+    setExportResult(null);
+    setPanelError(null);
     return () => {
       frameAbortRef.current?.abort();
       frameAbortRef.current = null;
@@ -382,6 +397,7 @@ export function IdPhotoPanel({
   }
 
   async function handleExportSheet() {
+    if (exportBusy) return;
     if (!inputPath) {
       const msg = "请先打开待导出的人像照片。";
       setPanelError(msg);
@@ -394,11 +410,12 @@ export function IdPhotoPanel({
       onNotice?.(msg);
       return;
     }
+    const reqPath = inputPath;
     setExportBusy(true);
     setPanelError(null);
     try {
       const res = await exportIdPhotoSheet({
-        input_path: inputPath,
+        input_path: reqPath,
         output_dir: effectiveOutputDir,
         recipe,
         spec_id: specId,
@@ -406,14 +423,18 @@ export function IdPhotoPanel({
         cut_guides: cutGuides,
         export_format: exportFormat,
       });
-      setExportResult(res);
-      onNotice?.(
+      if (latestIdPhotoRef.current.inputPath === reqPath) {
+        setExportResult(res);
+      }
+      latestIdPhotoRef.current.onNotice?.(
         `已导出 300DPI「${res.spec.name}」单张与${res.layout.sheet_name}（${res.layout.columns}×${res.layout.rows} 共 ${res.layout.photo_count} 张）`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "证件照冲印排版导出失败";
-      setPanelError(msg);
-      onNotice?.(msg);
+      if (latestIdPhotoRef.current.inputPath === reqPath) {
+        setPanelError(msg);
+      }
+      latestIdPhotoRef.current.onNotice?.(msg);
     } finally {
       setExportBusy(false);
     }
@@ -473,8 +494,8 @@ export function IdPhotoPanel({
           <button
             key={item.id}
             type="button"
-            className={`btn btn-xs id-backdrop-chip ${backdropHex === item.hex ? "btn-accent" : "btn-glass"}`}
-            aria-pressed={backdropHex === item.hex}
+            className={`btn btn-xs id-backdrop-chip ${backdropHex.toUpperCase() === item.hex.toUpperCase() ? "btn-accent" : "btn-glass"}`}
+            aria-pressed={backdropHex.toUpperCase() === item.hex.toUpperCase()}
             title={`${item.name} (${item.hex})`}
             onClick={() => handleSelectBackdrop(item.hex, item.name)}
           >

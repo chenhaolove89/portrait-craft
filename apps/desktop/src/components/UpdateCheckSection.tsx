@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { Download, ExternalLink, RefreshCw } from "lucide-react";
 import { formatAssetSize, openExternalReleaseUrl } from "../services/updater";
 import type { UpdateCheckResult } from "../types/api";
@@ -25,6 +26,7 @@ export function UpdateCheckSection({
   onDismissVersion,
   onNotice,
 }: UpdateCheckSectionProps) {
+  const [openUrlError, setOpenUrlError] = useState<string | null>(null);
   const displayVersion = updateResult?.current_version || currentVersion || "0.1.0";
   const assetSize = formatAssetSize(updateResult?.recommended_asset_size_bytes);
   const downloadUrl = updateResult?.recommended_asset_url || updateResult?.release_url || "";
@@ -34,10 +36,17 @@ export function UpdateCheckSection({
     dismissedVersion === updateResult.latest_version,
   );
 
+  useEffect(() => {
+    setOpenUrlError(null);
+  }, [updateResult?.checked_at, updateResult?.latest_version]);
+
   async function handleOpenUrl(url: string, label: string) {
+    setOpenUrlError(null);
     const ok = await openExternalReleaseUrl(url);
     if (!ok) {
-      onNotice?.(`无法自动打开${label}，请手动访问：${url}`);
+      const msg = `无法自动打开${label}，请手动访问：${url}`;
+      setOpenUrlError(msg);
+      onNotice?.(msg);
     }
   }
 
@@ -108,6 +117,9 @@ export function UpdateCheckSection({
               </button>
             )}
           </div>
+          {openUrlError && (
+            <p className="health-hint-warn" role="alert">{openUrlError}</p>
+          )}
         </div>
       ) : updateResult?.error ? (
         <p className="health-hint-warn">{updateResult.error}</p>

@@ -273,11 +273,14 @@ export function connectCollaborationSocket(options: {
   const connect = () => {
     if (stopped) return;
     options.onStatus(attempt ? "reconnecting" : "connecting");
-    socket = new WebSocket(`${base}/collaboration/ws/projects/${encodeURIComponent(options.projectId)}`);
-    socket.onopen = () => {
-      socket?.send(JSON.stringify({ type: "authenticate", token: options.token, after: revision }));
+    const ws = new WebSocket(`${base}/collaboration/ws/projects/${encodeURIComponent(options.projectId)}`);
+    socket = ws;
+    ws.onopen = () => {
+      if (stopped || socket !== ws) return;
+      ws.send(JSON.stringify({ type: "authenticate", token: options.token, after: revision }));
     };
-    socket.onmessage = (message) => {
+    ws.onmessage = (message) => {
+      if (stopped || socket !== ws) return;
       try {
         const data = JSON.parse(String(message.data)) as {
           type?: string;
@@ -300,8 +303,8 @@ export function connectCollaborationSocket(options: {
         // Ignore malformed events; the next reconnect replays the durable stream.
       }
     };
-    socket.onclose = (event) => {
-      if (stopped) return;
+    ws.onclose = (event) => {
+      if (stopped || socket !== ws) return;
       if (event.code === 1008) {
         options.onStatus("offline");
         options.onFatal("协作登录已失效或项目权限已变化，请重新登录。");
@@ -311,15 +314,25 @@ export function connectCollaborationSocket(options: {
       options.onStatus("reconnecting");
       retry = setTimeout(connect, Math.min(10_000, 500 * 2 ** Math.min(attempt, 5)));
     };
-    socket.onerror = () => options.onStatus("reconnecting");
+    ws.onerror = () => {
+      if (stopped || socket !== ws) return;
+      options.onStatus("reconnecting");
+    };
   };
   connect();
   return () => {
     stopped = true;
-    if (retry) clearTimeout(retry);
+    if (retry) {
+      clearTimeout(retry);
+      retry = null;
+    }
     if (socket) {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
       socket.onclose = null;
       socket.close();
+      socket = null;
     }
   };
 }

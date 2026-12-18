@@ -257,7 +257,9 @@ export function AppSettingsDialog({
   // Telemetry / Experience Improvement state
   const [telemetry, setTelemetry] = useState<TelemetryStatusResponse | null>(null);
   const [telLoading, setTelLoading] = useState(false);
+  const [telSaving, setTelSaving] = useState(false);
   const [flushBusy, setFlushBusy] = useState(false);
+  const [clearBusy, setClearBusy] = useState(false);
   const [telError, setTelError] = useState<string | null>(null);
 
   // Foundation & Updates state
@@ -317,29 +319,62 @@ export function AppSettingsDialog({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
+    setAutoOpenLast(loadProjectHubPreferences().autoOpenLastProject);
+    const updatePrefs = loadUpdatePreferences();
+    setAutoUpdate(updatePrefs.autoCheckEnabled);
+    setDismissedVer(updatePrefs.dismissedVersion);
+    setLocalGlass(loadGlassMaterial());
     setTelLoading(true);
     setTelError(null);
     setFoundationFeedback(null);
     void fetchTelemetrySettings()
       .then((res) => {
-        setTelemetry(res);
+        if (!cancelled) setTelemetry(res);
       })
       .catch((err) => {
-        setTelError(err instanceof Error ? err.message : "读取体验改善配置失败");
+        if (!cancelled) {
+          setTelError(err instanceof Error ? err.message : "读取体验改善配置失败");
+        }
       })
-      .finally(() => setTelLoading(false));
+      .finally(() => {
+        if (!cancelled) setTelLoading(false);
+      });
     void fetchFoundationModels()
       .then((res) => {
-        setFoundationStatus(res);
+        if (!cancelled) setFoundationStatus(res);
       })
       .catch(() => {});
-    if (!health) {
-      void fetchHealth().then(setLocalHealth).catch(() => {});
-    }
-    if (!acceleration) {
-      void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
-    }
-  }, [open, health, acceleration]);
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || health) return;
+    let cancelled = false;
+    void fetchHealth()
+      .then((res) => {
+        if (!cancelled) setLocalHealth(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, health]);
+
+  useEffect(() => {
+    if (!open || acceleration) return;
+    let cancelled = false;
+    void fetchAccelerationStatus()
+      .then((res) => {
+        if (!cancelled) setLocalAccel(res);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, acceleration]);
 
   if (!open) return null;
 
@@ -390,6 +425,8 @@ export function AppSettingsDialog({
     patch: Parameters<typeof updateTelemetrySettings>[0],
     noticeText?: string,
   ) {
+    if (telSaving) return;
+    setTelSaving(true);
     setTelError(null);
     try {
       const updated = await updateTelemetrySettings(patch);
@@ -398,11 +435,14 @@ export function AppSettingsDialog({
     } catch (err) {
       const msg = err instanceof Error ? err.message : "保存体验改善设置失败";
       setTelError(msg);
-      onNotice?.(msg);
+      emitNotice(msg, "error");
+    } finally {
+      setTelSaving(false);
     }
   }
 
   async function handleFlushQueue() {
+    if (flushBusy || clearBusy) return;
     setFlushBusy(true);
     setTelError(null);
     try {
@@ -437,6 +477,8 @@ export function AppSettingsDialog({
   }
 
   async function handleClearQueue() {
+    if (clearBusy || flushBusy) return;
+    setClearBusy(true);
     setTelError(null);
     try {
       const next = await clearTelemetryQueue();
@@ -444,6 +486,8 @@ export function AppSettingsDialog({
       emitNotice("已清空本地待传缓冲队列。", "info");
     } catch (err) {
       setTelError(err instanceof Error ? err.message : "清空缓冲失败");
+    } finally {
+      setClearBusy(false);
     }
   }
 
@@ -512,9 +556,13 @@ export function AppSettingsDialog({
       className="pc-settings-dialog pc-glass-dialog"
       aria-labelledby="app-settings-dialog-title"
       {...({ closedby: "any" } as Record<string, unknown>)}
+      onKeyDown={(e) => e.stopPropagation()}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
+      }}
+      onClose={() => {
+        if (open) onClose();
       }}
       onPointerDown={(e) => {
         pressedOutsideRef.current = isPointerOutside(e);
@@ -913,7 +961,7 @@ export function AppSettingsDialog({
                             type="radio"
                             name="telemetry-mode"
                             checked={selected}
-                            disabled={telLoading}
+                            disabled={telLoading || telSaving}
                             onChange={() =>
                               void applyTelemetryPatch(
                                 { mode: item.mode },
@@ -948,6 +996,7 @@ export function AppSettingsDialog({
                           className="pc-switch"
                           {...({ switch: "" } as Record<string, unknown>)}
                           checked={telemetry.auto_upload}
+                          disabled={telLoading || telSaving}
                           onChange={(e) =>
                             void applyTelemetryPatch({ auto_upload: e.target.checked })
                           }
@@ -963,6 +1012,7 @@ export function AppSettingsDialog({
                           className="pc-switch"
                           {...({ switch: "" } as Record<string, unknown>)}
                           checked={telemetry.include_downsampled_source}
+                          disabled={telLoading || telSaving}
                           onChange={(e) =>
                             void applyTelemetryPatch({
                               include_downsampled_source: e.target.checked,
@@ -980,6 +1030,7 @@ export function AppSettingsDialog({
                           className="pc-switch"
                           {...({ switch: "" } as Record<string, unknown>)}
                           checked={telemetry.include_roi_patches}
+                          disabled={telLoading || telSaving}
                           onChange={(e) =>
                             void applyTelemetryPatch({ include_roi_patches: e.target.checked })
                           }
@@ -1019,7 +1070,10 @@ export function AppSettingsDialog({
                           type="button"
                           className="btn btn-glass btn-xs"
                           disabled={
-                            flushBusy || !telemetry?.queued_bundles || !telemetry?.endpoint_url
+                            flushBusy ||
+                            clearBusy ||
+                            !telemetry?.queued_bundles ||
+                            !telemetry?.endpoint_url
                           }
                           onClick={() => void handleFlushQueue()}
                         >
@@ -1033,11 +1087,11 @@ export function AppSettingsDialog({
                         <button
                           type="button"
                           className="btn btn-glass btn-xs"
-                          disabled={!telemetry?.queued_bundles}
+                          disabled={clearBusy || flushBusy || !telemetry?.queued_bundles}
                           onClick={() => void handleClearQueue()}
                         >
                           <Trash2 size={12} aria-hidden="true" />
-                          <span>清空缓存</span>
+                          <span>{clearBusy ? "清空中…" : "清空缓存"}</span>
                         </button>
                       </div>
                     </div>

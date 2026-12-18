@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, Eye, Frame, Columns2, SplitSquareHorizontal } from "lucide-react";
 import { exportSocialCard } from "../services/client";
 import { defaultArtFrameSettings } from "../services/recipes";
@@ -58,6 +58,20 @@ export function DeliveryArtFrameCard({
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewCaption, setPreviewCaption] = useState<string>("");
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setPreviewUrl(null);
+    setPreviewCaption("");
+    setPreviewBusy(false);
+  }, [currentPhotoPath]);
+
+  useEffect(() => {
+    return () => {
+      reqSeqRef.current += 1;
+    };
+  }, []);
 
   const updateFrame = (patch: Partial<ArtFrameSettings>, label = "大师 EXIF 艺术画框") => {
     onRecipe({
@@ -75,6 +89,7 @@ export function DeliveryArtFrameCard({
       onNotice?.("请先设置导出文件夹路径后再一键直出宣传图。");
       return;
     }
+    const seq = ++reqSeqRef.current;
     setPreviewBusy(true);
     try {
       const effectiveRecipe: WorkbenchRecipe = mode === "art_frame"
@@ -95,6 +110,7 @@ export function DeliveryArtFrameCard({
         preview_only: !exportToDisk,
         preview_max_edge: 1080,
       });
+      if (reqSeqRef.current !== seq) return;
       setPreviewUrl(res.preview_data_url);
       const modeName = mode === "before_after" ? "前后对比宣传图" : "大师 EXIF 艺术画框";
       setPreviewCaption(`${modeName} · ${res.width}×${res.height} · ${res.format.toUpperCase()} (${res.color_space})`);
@@ -102,9 +118,12 @@ export function DeliveryArtFrameCard({
         onNotice?.(`已直出${modeName}（ICC 已嵌入）：${res.output_path}`);
       }
     } catch (error) {
+      if (reqSeqRef.current !== seq) return;
       onNotice?.(error instanceof Error ? error.message : "生成社交画框卡片失败，请重试。");
     } finally {
-      setPreviewBusy(false);
+      if (reqSeqRef.current === seq) {
+        setPreviewBusy(false);
+      }
     }
   }
 

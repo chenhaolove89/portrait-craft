@@ -71,6 +71,10 @@ export function MobileP2pDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [irohStatus, setIrohStatus] = useState<DesktopP2pHostStatus | null>(initialStatus);
   const [tsnetStatus, setTsnetStatus] = useState<DesktopTsnetHostStatus | null>(initialTsnetStatus);
+  const irohStatusRef = useRef<DesktopP2pHostStatus | null>(initialStatus);
+  const tsnetStatusRef = useRef<DesktopTsnetHostStatus | null>(initialTsnetStatus);
+  irohStatusRef.current = irohStatus;
+  tsnetStatusRef.current = tsnetStatus;
 
   // Tailscale (embedded tsnet / custom Headscale) controls
   const [tsControlUrl, setTsControlUrl] = useState(initialTsnetStatus?.controlUrl ?? "");
@@ -86,6 +90,12 @@ export function MobileP2pDialog({
   );
   const [customRelayUrl, setCustomRelayUrl] = useState(initialStatus?.customRelayUrl ?? "");
   const [showRelayConfig, setShowRelayConfig] = useState(Boolean(initialStatus?.customRelayUrl));
+
+  const tsControlUrlDirtyRef = useRef(false);
+  const tsHostnameDirtyRef = useRef(false);
+  const customRelayUrlDirtyRef = useRef(false);
+  const openRef = useRef(open);
+  openRef.current = open;
 
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -143,19 +153,21 @@ export function MobileP2pDialog({
 
   const applyIrohStatus = useCallback(
     (next: DesktopP2pHostStatus) => {
+      irohStatusRef.current = next;
       setIrohStatus(next);
       onStatusChange?.(next);
-      notifyOnline(tsnetStatus, next);
+      notifyOnline(tsnetStatusRef.current, next);
     },
-    [onStatusChange, notifyOnline, tsnetStatus],
+    [onStatusChange, notifyOnline],
   );
 
   const applyTsnetStatus = useCallback(
     (next: DesktopTsnetHostStatus) => {
+      tsnetStatusRef.current = next;
       setTsnetStatus(next);
-      notifyOnline(next, irohStatus);
+      notifyOnline(next, irohStatusRef.current);
     },
-    [notifyOnline, irohStatus],
+    [notifyOnline],
   );
 
   const refreshAll = useCallback(async () => {
@@ -163,23 +175,34 @@ export function MobileP2pDialog({
       doFetchTsnetStatus(),
       doFetchIrohStatus(),
     ]);
-    let nextTs: DesktopTsnetHostStatus | null = null;
-    let nextIroh: DesktopP2pHostStatus | null = null;
+    if (!openRef.current) return;
+    let nextTs = tsnetStatusRef.current;
+    let nextIroh = irohStatusRef.current;
+    let anyFulfilled = false;
     if (tsRes.status === "fulfilled") {
+      anyFulfilled = true;
       nextTs = tsRes.value;
+      tsnetStatusRef.current = nextTs;
       setTsnetStatus(nextTs);
-      if (nextTs.controlUrl) setTsControlUrl((prev) => prev || nextTs?.controlUrl || "");
-      if (nextTs.hostname) setTsHostname((prev) => prev || nextTs?.hostname || "");
-    }
-    if (irohRes.status === "fulfilled") {
-      nextIroh = irohRes.value;
-      setIrohStatus(nextIroh);
-      onStatusChange?.(nextIroh);
-      if (nextIroh.customRelayUrl) {
-        setCustomRelayUrl((prev) => prev || nextIroh?.customRelayUrl || "");
+      if (!tsControlUrlDirtyRef.current && nextTs.controlUrl !== undefined) {
+        setTsControlUrl(nextTs.controlUrl ?? "");
+      }
+      if (!tsHostnameDirtyRef.current && nextTs.hostname) {
+        setTsHostname(nextTs.hostname);
       }
     }
-    if (nextTs || nextIroh) {
+    if (irohRes.status === "fulfilled") {
+      anyFulfilled = true;
+      nextIroh = irohRes.value;
+      irohStatusRef.current = nextIroh;
+      setIrohStatus(nextIroh);
+      onStatusChange?.(nextIroh);
+      if (!customRelayUrlDirtyRef.current && nextIroh.customRelayUrl !== undefined) {
+        setCustomRelayUrl(nextIroh.customRelayUrl ?? "");
+      }
+    }
+    if (anyFulfilled) {
+      setErrorText(null);
       notifyOnline(nextTs, nextIroh);
     } else if (tsRes.status === "rejected" && irohRes.status === "rejected") {
       const err = tsRes.reason ?? irohRes.reason;
@@ -196,7 +219,11 @@ export function MobileP2pDialog({
     const node = dialogRef.current;
     if (!node) return;
     if (open && !node.open) {
-      node.showModal?.();
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
     } else if (!open && node.open) {
       node.close?.();
     }
@@ -205,6 +232,9 @@ export function MobileP2pDialog({
   useEffect(() => {
     if (!open || !supported) return;
     let cancelled = false;
+    tsControlUrlDirtyRef.current = false;
+    tsHostnameDirtyRef.current = false;
+    customRelayUrlDirtyRef.current = false;
     setErrorText(null);
     setInlineNotice(null);
     void refreshAll().catch((err) => {
@@ -239,6 +269,8 @@ export function MobileP2pDialog({
         authKey: tsAuthKey.trim() || undefined,
         autoStart: overrideAutoStart ?? tsnetStatus?.autoStart ?? false,
       });
+      tsControlUrlDirtyRef.current = false;
+      tsHostnameDirtyRef.current = false;
       applyTsnetStatus(next);
       setTsAuthKey("");
       if (next.needsLogin && next.authUrl) {
@@ -303,9 +335,21 @@ export function MobileP2pDialog({
       await handleStartTsnet(checked);
       return;
     }
-    setTsnetStatus({ ...tsnetStatus, autoStart: checked });
     if (checked) {
+      setTsnetStatus({ ...tsnetStatus, autoStart: true });
       await handleStartTsnet(true);
+      return;
+    }
+    setErrorText(null);
+    setBusyLabel("正在保存 Tailscale 自启动设置…");
+    try {
+      const next = await doStopTsnetHost(true);
+      applyTsnetStatus(next);
+      emitNotice("已关闭开机自动上线内嵌 Tailscale。");
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
     }
   };
 
@@ -318,6 +362,7 @@ export function MobileP2pDialog({
         customRelayUrl: customRelayUrl.trim(),
         autoStart: overrideAutoStart ?? irohStatus?.autoStart ?? false,
       });
+      customRelayUrlDirtyRef.current = false;
       applyIrohStatus(next);
       const nextTs = await doFetchTsnetStatus().catch(() => null);
       if (nextTs) applyTsnetStatus(nextTs);
@@ -365,15 +410,31 @@ export function MobileP2pDialog({
       await handleStartIroh(checked);
       return;
     }
-    setIrohStatus({ ...irohStatus, autoStart: checked });
     if (checked) {
+      setIrohStatus({ ...irohStatus, autoStart: true });
       await handleStartIroh(true);
+      return;
+    }
+    setErrorText(null);
+    setBusyLabel("正在保存备用 iroh 自启动设置…");
+    try {
+      const next = await doStopIrohHost(true);
+      applyIrohStatus(next);
+      emitNotice("已关闭备用 iroh 通道开机自启动。");
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyLabel(null);
     }
   };
 
   const handleCopy = async (text: string, which: "pcm3" | "pcm2" | "id" | "auth") => {
+    if (!navigator.clipboard?.writeText) {
+      setErrorText("当前环境不支持一键复制，请手动选中文本框复制。");
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(text);
+      await navigator.clipboard.writeText(text);
       setCopiedKey(which);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
@@ -407,9 +468,13 @@ export function MobileP2pDialog({
       className="mobile-p2p-dialog pc-glass-dialog"
       aria-labelledby="mobile-p2p-title"
       {...({ closedby: "any" } as Record<string, unknown>)}
+      onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
+      }}
+      onClose={() => {
+        if (open) onClose();
       }}
     >
       <div className="mobile-p2p-shell">
@@ -467,7 +532,15 @@ export function MobileP2pDialog({
                     <button
                       type="button"
                       className="btn btn-glass-accent btn-xs"
-                      onClick={() => void doOpenExternal(tsnetStatus.authUrl!)}
+                      onClick={() =>
+                        void doOpenExternal(tsnetStatus.authUrl!).catch((err) => {
+                          setErrorText(
+                            err instanceof Error
+                              ? err.message
+                              : "无法打开外部浏览器，请点击右侧「复制授权链接」后手动打开。",
+                          );
+                        })
+                      }
                     >
                       <ExternalLink size={13} />
                       <span>前往浏览器授权登录 Tailscale</span>
@@ -677,7 +750,10 @@ export function MobileP2pDialog({
                       type="url"
                       placeholder="控制面 URL（留空使用 Tailscale 官方云；自建填 https://hs.example.com）"
                       value={tsControlUrl}
-                      onChange={(e) => setTsControlUrl(e.target.value)}
+                      onChange={(e) => {
+                        tsControlUrlDirtyRef.current = true;
+                        setTsControlUrl(e.target.value);
+                      }}
                     />
                   </div>
                   <div className="mobile-p2p-relay-row">
@@ -691,7 +767,10 @@ export function MobileP2pDialog({
                       type="text"
                       placeholder="节点名（可选）"
                       value={tsHostname}
-                      onChange={(e) => setTsHostname(e.target.value)}
+                      onChange={(e) => {
+                        tsHostnameDirtyRef.current = true;
+                        setTsHostname(e.target.value);
+                      }}
                       style={{ maxWidth: 150 }}
                     />
                     <button
@@ -863,7 +942,10 @@ export function MobileP2pDialog({
                           type="url"
                           placeholder="https://relay.yourdomain.com（留空使用内置默认中继）"
                           value={customRelayUrl}
-                          onChange={(e) => setCustomRelayUrl(e.target.value)}
+                          onChange={(e) => {
+                            customRelayUrlDirtyRef.current = true;
+                            setCustomRelayUrl(e.target.value);
+                          }}
                         />
                         <button
                           type="button"

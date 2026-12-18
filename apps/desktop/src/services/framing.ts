@@ -437,8 +437,8 @@ export function frameGeometry(
   return { width, height, left, top, cropWidth, cropHeight };
 }
 
-/** Convert a displayed, framed point into normalized original-image coordinates. */
-export function toSourcePoint(
+/** Convert a displayed, framed point into normalized original-image coordinates without clamping to [0, 1]. */
+export function toSourcePointUnclamped(
   point: SourcePoint,
   sourceSize: [number, number],
   settings: Framing,
@@ -446,8 +446,8 @@ export function toSourcePoint(
   const [width, height] = sourceSize;
   const f = normalizeFraming(settings);
   const frame = frameTransform(sourceSize, f);
-  const fx = clamp(point[0]) * Math.max(1, frame.cropWidth - 1);
-  const fy = clamp(point[1]) * Math.max(1, frame.cropHeight - 1);
+  const fx = point[0] * Math.max(1, frame.cropWidth - 1);
+  const fy = point[1] * Math.max(1, frame.cropHeight - 1);
   let [x, y] = frame.hasWarp
     ? projectPoint(frame.invHomography, fx, fy)
     : [frame.left + fx, frame.top + fy];
@@ -461,11 +461,21 @@ export function toSourcePoint(
     case 180: [x, y] = [width - 1 - x, height - 1 - y]; break;
     case 270: [x, y] = [width - 1 - y, x]; break;
   }
-  return [clamp(x / Math.max(1, width - 1)), clamp(y / Math.max(1, height - 1))];
+  return [x / Math.max(1, width - 1), y / Math.max(1, height - 1)];
 }
 
-/** Convert a saved source-space point into the displayed, framed canvas. */
-export function toFramedPoint(
+/** Convert a displayed, framed point into normalized original-image coordinates. */
+export function toSourcePoint(
+  point: SourcePoint,
+  sourceSize: [number, number],
+  settings: Framing,
+): SourcePoint {
+  const [sx, sy] = toSourcePointUnclamped([clamp(point[0]), clamp(point[1])], sourceSize, settings);
+  return [clamp(sx), clamp(sy)];
+}
+
+/** Convert a saved source-space point into the displayed, framed canvas without clamping to [0, 1]. */
+export function toFramedPointUnclamped(
   point: SourcePoint,
   sourceSize: [number, number],
   settings: Framing,
@@ -473,8 +483,8 @@ export function toFramedPoint(
   const [width, height] = sourceSize;
   const f = normalizeFraming(settings);
   const frame = frameTransform(sourceSize, f);
-  let x = clamp(point[0]) * Math.max(1, width - 1);
-  let y = clamp(point[1]) * Math.max(1, height - 1);
+  let x = point[0] * Math.max(1, width - 1);
+  let y = point[1] * Math.max(1, height - 1);
   switch (f.rotation) {
     case 90: [x, y] = [height - 1 - y, x]; break;
     case 180: [x, y] = [width - 1 - x, height - 1 - y]; break;
@@ -484,8 +494,8 @@ export function toFramedPoint(
   if (f.flip_vertical) y = frame.height - 1 - y;
   if (!frame.hasWarp) {
     return [
-      clamp((x - frame.left) / Math.max(1, frame.cropWidth - 1)),
-      clamp((y - frame.top) / Math.max(1, frame.cropHeight - 1)),
+      (x - frame.left) / Math.max(1, frame.cropWidth - 1),
+      (y - frame.top) / Math.max(1, frame.cropHeight - 1),
     ];
   }
   if (frame.hasDistortion) {
@@ -493,9 +503,19 @@ export function toFramedPoint(
   }
   const [fx, fy] = projectPoint(frame.homography, x, y);
   return [
-    clamp(fx / Math.max(1, frame.cropWidth - 1)),
-    clamp(fy / Math.max(1, frame.cropHeight - 1)),
+    fx / Math.max(1, frame.cropWidth - 1),
+    fy / Math.max(1, frame.cropHeight - 1),
   ];
+}
+
+/** Convert a saved source-space point into the displayed, framed canvas. */
+export function toFramedPoint(
+  point: SourcePoint,
+  sourceSize: [number, number],
+  settings: Framing,
+): SourcePoint {
+  const [fx, fy] = toFramedPointUnclamped([clamp(point[0]), clamp(point[1])], sourceSize, settings);
+  return [clamp(fx), clamp(fy)];
 }
 
 /** Return the active crop_box inside the untrimmed safe_box normalized to [0..1]. */

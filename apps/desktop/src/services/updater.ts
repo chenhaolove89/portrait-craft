@@ -78,10 +78,13 @@ export function markStartupUpdateChecked(now = Date.now()): void {
 
 export function isValidExternalHttpsUrl(url: string): boolean {
   const cleaned = url.trim();
-  if (!/^https:\/\/[^\s"'`<>|&;\\]+$/i.test(cleaned)) return false;
+  if (!/^https:\/\/[^\s"'`<>|;\\]+$/i.test(cleaned)) return false;
   try {
     const parsed = new URL(cleaned);
-    return parsed.protocol === "https:" && parsed.hostname.includes(".");
+    if (parsed.protocol !== "https:" || !parsed.hostname.includes(".")) return false;
+    // Allow & in query/hash params (e.g. GitHub issues / signed URLs), never in host/pathname
+    if (parsed.hostname.includes("&") || parsed.pathname.includes("&")) return false;
+    return true;
   } catch {
     return false;
   }

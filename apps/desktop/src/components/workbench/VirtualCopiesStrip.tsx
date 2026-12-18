@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Layers, Pencil, Plus, Trash2, X } from "lucide-react";
 import type { VirtualCopy } from "../../services/virtualCopies";
 
 interface VirtualCopiesStripProps {
+  inputPath?: string;
   virtualCopies: VirtualCopy[];
   activeVirtualCopyId?: string;
   onCreateVirtualCopy: () => void;
@@ -12,6 +13,7 @@ interface VirtualCopiesStripProps {
 }
 
 export function VirtualCopiesStrip({
+  inputPath,
   virtualCopies,
   activeVirtualCopyId,
   onCreateVirtualCopy,
@@ -21,6 +23,18 @@ export function VirtualCopiesStrip({
 }: VirtualCopiesStripProps) {
   const [editingCopyId, setEditingCopyId] = useState<string | null>(null);
   const [editingCopyName, setEditingCopyName] = useState("");
+
+  useEffect(() => {
+    setEditingCopyId(null);
+  }, [inputPath]);
+
+  const commitRename = (copyId: string) => {
+    const trimmed = editingCopyName.trim();
+    if (trimmed) {
+      onRenameVirtualCopy?.(copyId, trimmed);
+    }
+    setEditingCopyId(null);
+  };
 
   if (virtualCopies.length === 0) return null;
 
@@ -43,10 +57,7 @@ export function VirtualCopiesStrip({
                 className="vc-rename-form"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (editingCopyName.trim()) {
-                    onRenameVirtualCopy?.(copy.id, editingCopyName.trim());
-                  }
-                  setEditingCopyId(null);
+                  commitRename(copy.id);
                 }}
               >
                 <input
@@ -56,17 +67,27 @@ export function VirtualCopiesStrip({
                   maxLength={48}
                   autoFocus
                   onChange={(event) => setEditingCopyName(event.target.value)}
+                  onBlur={() => commitRename(copy.id)}
                   onKeyDown={(event) => {
-                    if (event.key === "Escape") setEditingCopyId(null);
+                    if (event.key === "Escape") {
+                      event.stopPropagation();
+                      setEditingCopyId(null);
+                    }
                   }}
                 />
-                <button type="submit" className="vc-mini-action" aria-label="确认重命名">
+                <button
+                  type="submit"
+                  className="vc-mini-action"
+                  aria-label="确认重命名"
+                  onMouseDown={(event) => event.preventDefault()}
+                >
                   <Check size={11} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
                   className="vc-mini-action"
                   aria-label="取消重命名"
+                  onMouseDown={(event) => event.preventDefault()}
                   onClick={() => setEditingCopyId(null)}
                 >
                   <X size={11} aria-hidden="true" />
@@ -86,7 +107,9 @@ export function VirtualCopiesStrip({
                 type="button"
                 className="vc-pill-label"
                 title={`切换到「${copy.name}」· 双击重命名`}
-                onClick={() => onSelectVirtualCopy(copy.id)}
+                onClick={() => {
+                  if (!isActive) onSelectVirtualCopy(copy.id);
+                }}
                 onDoubleClick={() => {
                   setEditingCopyId(copy.id);
                   setEditingCopyName(copy.name);

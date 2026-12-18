@@ -109,16 +109,33 @@ export function useWorkbenchShortcuts({
   setBrushFocusRequest,
 }: UseWorkbenchShortcutsParams) {
   useEffect(() => {
+    const isTextEntryTarget = (el: HTMLElement): boolean => {
+      if (el.isContentEditable) return true;
+      if (el.tagName === "TEXTAREA" || el.tagName === "SELECT") return true;
+      if (el.tagName === "INPUT") {
+        const type = (el as HTMLInputElement).type?.toLowerCase() || "text";
+        return !["range", "checkbox", "radio", "button", "submit", "reset", "color"].includes(type);
+      }
+      return false;
+    };
+
+    const hasAnyOpenModal = (): boolean => {
+      if (syncScopeOpen || shortcutsOpen) return true;
+      if (typeof document === "undefined") return false;
+      return Boolean(document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]'));
+    };
+
     const handleKeyDown = (event: KeyboardEvent) => {
       const target = event.target;
       const inAssistant = target instanceof HTMLElement && !!target.closest("#workbench-assistant");
+      const modalOpen = hasAnyOpenModal();
       const key = event.key.toLowerCase();
 
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !syncScopeOpen && !shortcutsOpen) {
-        if (target instanceof HTMLElement && (target.isContentEditable ||
-          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !modalOpen) {
+        if (target instanceof HTMLElement && isTextEntryTarget(target)) return;
         if (inAssistant) return;
         if (key === "a" && !event.shiftKey && mode !== "delivery" && visiblePaths.length) {
+          if (target instanceof HTMLElement && target.tagName === "INPUT") return;
           event.preventDefault();
           setSelection({ paths: visiblePaths, anchor: previewSource || visiblePaths[0] });
           return;
@@ -161,12 +178,14 @@ export function useWorkbenchShortcuts({
       }
 
       if (inAssistant) return;
-      const ctx = extractShortcutContext(target, Boolean(syncScopeOpen || shortcutsOpen), mode);
+      const otherModalOpen = modalOpen && !shortcutsOpen;
+      const ctx = extractShortcutContext(target, modalOpen, mode);
       if (mode === "library") {
         const libAction = resolveLibraryKeyDown(event, ctx);
         if (!libAction) return;
         switch (libAction.type) {
           case "toggle_shortcuts_help":
+            if (otherModalOpen) return;
             event.preventDefault();
             setShortcutsOpen((open) => !open);
             break;
@@ -219,6 +238,7 @@ export function useWorkbenchShortcuts({
       if (!action) return;
       switch (action.type) {
         case "toggle_shortcuts_help":
+          if (otherModalOpen) return;
           event.preventDefault();
           setShortcutsOpen((open) => !open);
           break;
@@ -248,7 +268,7 @@ export function useWorkbenchShortcuts({
             setDraftFraming(null);
             setWbEyedropperActive(false);
             setDodgeBurnState((current) => ({ ...current, active: false }));
-            setFreqSepState((current) => ({ ...current, active: false }));
+            setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
             setRepairEditor((current) => ({ ...current, tool: null }));
             setLocalEditorState((current) => ({ ...current, toolActive: false }));
             setLiquifyState((current) => ({ ...current, active: !current.active }));
@@ -271,7 +291,7 @@ export function useWorkbenchShortcuts({
             setDraftFraming(null);
             setLiquifyState((current) => ({ ...current, active: false }));
             setDodgeBurnState((current) => ({ ...current, active: false }));
-            setFreqSepState((current) => ({ ...current, active: false }));
+            setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
             setRepairEditor((current) => ({ ...current, tool: null }));
             setLocalEditorState((current) => ({ ...current, toolActive: false }));
             setWbEyedropperActive((active) => !active);

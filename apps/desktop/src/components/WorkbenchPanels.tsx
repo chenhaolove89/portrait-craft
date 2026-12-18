@@ -187,6 +187,8 @@ export function WorkbenchHeader({
     () => loadUpdatePreferences().dismissedVersion,
   );
   const startupUpdateCheckedRef = useRef(false);
+  const startupTimerRef = useRef<number | null>(null);
+  const updateCheckSeqRef = useRef(0);
   const healthDialogRef = useRef<HTMLDialogElement>(null);
   const quickDialogRef = useRef<HTMLDialogElement>(null);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
@@ -217,7 +219,10 @@ export function WorkbenchHeader({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSettingsMenuOpen(false);
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setSettingsMenuOpen(false);
+      }
     };
     window.addEventListener("mousedown", handlePointerDown);
     window.addEventListener("keydown", handleKeyDown);
@@ -272,13 +277,16 @@ export function WorkbenchHeader({
   useEffect(() => {
     if (offline || !health?.version || startupUpdateCheckedRef.current) return;
     if (!autoUpdateEnabled || !shouldRunStartupUpdateCheck()) return;
-    startupUpdateCheckedRef.current = true;
     let cancelled = false;
     const timer = window.setTimeout(() => {
+      startupTimerRef.current = null;
+      if (cancelled || startupUpdateCheckedRef.current) return;
+      startupUpdateCheckedRef.current = true;
+      const seq = ++updateCheckSeqRef.current;
       setUpdateChecking(true);
       void checkAppUpdate(false)
         .then((res) => {
-          if (cancelled) return;
+          if (cancelled || updateCheckSeqRef.current !== seq) return;
           setUpdateResult(res);
           if (res.checked) markStartupUpdateChecked();
         })
@@ -286,19 +294,30 @@ export function WorkbenchHeader({
           // Silent failure during automatic background check
         })
         .finally(() => {
-          if (!cancelled) setUpdateChecking(false);
+          if (updateCheckSeqRef.current === seq) setUpdateChecking(false);
         });
     }, 1800);
+    startupTimerRef.current = timer;
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      if (startupTimerRef.current === timer) {
+        window.clearTimeout(timer);
+        startupTimerRef.current = null;
+      }
     };
   }, [autoUpdateEnabled, health?.version, offline]);
 
   async function handleManualUpdateCheck() {
+    if (startupTimerRef.current !== null) {
+      window.clearTimeout(startupTimerRef.current);
+      startupTimerRef.current = null;
+    }
+    startupUpdateCheckedRef.current = true;
+    const seq = ++updateCheckSeqRef.current;
     setUpdateChecking(true);
     try {
       const res = await checkAppUpdate(true);
+      if (updateCheckSeqRef.current !== seq) return;
       setUpdateResult(res);
       if (res.checked) {
         markStartupUpdateChecked();
@@ -308,6 +327,7 @@ export function WorkbenchHeader({
         }
       }
     } catch (error) {
+      if (updateCheckSeqRef.current !== seq) return;
       setUpdateResult({
         current_version: health?.version || "0.1.0",
         latest_version: null,
@@ -324,7 +344,7 @@ export function WorkbenchHeader({
         error: error instanceof Error ? error.message : "检查更新失败，请检查网络连接",
       });
     } finally {
-      setUpdateChecking(false);
+      if (updateCheckSeqRef.current === seq) setUpdateChecking(false);
     }
   }
 
@@ -812,6 +832,8 @@ export function WorkbenchHeader({
           className="health-dialog pc-glass-dialog"
           aria-labelledby="health-dialog-title"
           {...({ closedby: "any" } as Record<string, unknown>)}
+          onKeyDown={(event) => event.stopPropagation()}
+          onClose={() => setHealthDialogOpen(false)}
           onCancel={(event) => { event.preventDefault(); setHealthDialogOpen(false); }}
         >
           <div className="health-dialog-shell">
@@ -933,6 +955,8 @@ export function WorkbenchHeader({
           className="quick-open-dialog pc-glass-dialog"
           aria-labelledby="quick-open-title"
           {...({ closedby: "any" } as Record<string, unknown>)}
+          onKeyDown={(event) => event.stopPropagation()}
+          onClose={() => setQuickOpenKind(null)}
           onCancel={(event) => { event.preventDefault(); setQuickOpenKind(null); }}
         >
           <form
@@ -1086,8 +1110,19 @@ export function GalleryInspector({
   const [subfolders, setSubfolders] = useState(recursive);
   const [swapBusy, setSwapBusy] = useState(false);
   const [swapRegion, setSwapRegion] = useState<"eyes_only" | "full_face">("eyes_only");
+  const swapAbortRef = useRef<AbortController | null>(null);
+  const latestSwapRef = useRef({ inputDir, photoPath: photo?.path, onNotice, onEyeSwapCreated });
+  latestSwapRef.current = { inputDir, photoPath: photo?.path, onNotice, onEyeSwapCreated };
   useEffect(() => setPath(inputDir), [inputDir]);
   useEffect(() => setSubfolders(recursive), [recursive]);
+
+  useEffect(() => {
+    return () => {
+      swapAbortRef.current?.abort();
+      swapAbortRef.current = null;
+      setSwapBusy(false);
+    };
+  }, [inputDir, photo?.path]);
 
   const donorPaths = burstGroup && photo
     ? burstGroup.photo_paths.filter((p) => p !== photo.path)
@@ -1095,23 +1130,34 @@ export function GalleryInspector({
 
   async function handleRunBurstEyeSwap() {
     if (!photo || donorPaths.length === 0 || swapBusy) return;
+    const reqDir = inputDir;
+    const reqPhotoPath = photo.path;
+    swapAbortRef.current?.abort();
+    const controller = new AbortController();
+    swapAbortRef.current = controller;
     setSwapBusy(true);
     try {
       const res = await swapBurstOpenEyes({
-        target_path: photo.path,
+        target_path: reqPhotoPath,
         donor_paths: donorPaths,
         output_dir: null,
         region_mode: swapRegion,
         allow_already_open: !analysis?.has_closed_eye && !analysis?.has_awkward_mouth,
       });
-      onNotice(res.message);
+      const latest = latestSwapRef.current;
+      if (controller.signal.aborted || latest.inputDir !== reqDir) return;
+      latest.onNotice(res.message);
       if (res.output_path) {
-        onEyeSwapCreated?.(res.output_path);
+        latest.onEyeSwapCreated?.(res.output_path);
       }
     } catch (err) {
-      onNotice(err instanceof Error ? err.message : "睁眼换脸合成失败，请重试。");
+      if (controller.signal.aborted) return;
+      latestSwapRef.current.onNotice(err instanceof Error ? err.message : "睁眼换脸合成失败，请重试。");
     } finally {
-      setSwapBusy(false);
+      if (swapAbortRef.current === controller) {
+        swapAbortRef.current = null;
+        setSwapBusy(false);
+      }
     }
   }
 

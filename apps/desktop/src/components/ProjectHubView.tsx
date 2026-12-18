@@ -335,6 +335,8 @@ export function ProjectHubView({
       await onDeleteProject(project);
       setConfirmDeleteId(null);
       setMenuProjectId(null);
+    } catch {
+      // Error banner is managed by DesktopProjectShell; keep confirmation open so user sees context.
     } finally {
       setBusyActionId(null);
     }
@@ -345,6 +347,8 @@ export function ProjectHubView({
     try {
       await onChangeStatus(projectId, nextStatus);
       setMenuProjectId(null);
+    } catch {
+      // Error banner is managed by DesktopProjectShell.
     } finally {
       setBusyActionId(null);
     }
@@ -579,7 +583,12 @@ export function ProjectHubView({
               <div className="project-hub-alert" role="alert">
                 <span>{error}</span>
                 {onOpenQuickDraft && (
-                  <button type="button" className="btn btn-glass btn-xs" onClick={onOpenQuickDraft}>
+                  <button
+                    type="button"
+                    className="btn btn-glass btn-xs"
+                    disabled={Boolean(openingProjectId)}
+                    onClick={onOpenQuickDraft}
+                  >
                     进入离线临时工作台
                   </button>
                 )}
@@ -656,6 +665,7 @@ export function ProjectHubView({
                     <button
                       type="button"
                       className="hub-hero-card"
+                      disabled={Boolean(openingProjectId)}
                       onClick={() => (onOpenAiAssistant ? onOpenAiAssistant() : onOpenCreate())}
                     >
                       <span className="hub-hero-icon-box">
@@ -770,7 +780,12 @@ export function ProjectHubView({
                       <span>新建第一个修图项目</span>
                     </button>
                     {onOpenQuickDraft && (
-                      <button type="button" className="btn btn-glass" onClick={onOpenQuickDraft}>
+                      <button
+                        type="button"
+                        className="btn btn-glass"
+                        disabled={Boolean(openingProjectId)}
+                        onClick={onOpenQuickDraft}
+                      >
                         临时快速修单张
                       </button>
                     )}
@@ -901,6 +916,7 @@ export function ProjectHubView({
                                   type="button"
                                   className="hub-popover-item"
                                   role="menuitem"
+                                  disabled={Boolean(openingProjectId)}
                                   onClick={() => {
                                     setMenuProjectId(null);
                                     onOpenProject(project);

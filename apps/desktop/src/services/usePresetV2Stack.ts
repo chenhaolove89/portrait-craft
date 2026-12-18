@@ -115,31 +115,72 @@ export function usePresetV2Stack({
 
   const computeReconciledStack = useCallback(
     (prevRecipe: WorkbenchRecipe, nextRecipe: WorkbenchRecipe): PresetStackState => {
-      return reconcileManualEdit(prevRecipe, nextRecipe, activeStack);
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      return reconcileManualEdit(prevRecipe, nextRecipe, baseStack);
     },
-    [activeStack],
+    [activeStack, committedStack, isTrialActive],
   );
+
+  const clearTrialIfActive = useCallback(() => {
+    if (!isTrialActive) return;
+    setTrialEntryId(null);
+    setTrialEntryName("");
+    onClearTrialPreview?.();
+  }, [isTrialActive, onClearTrialPreview]);
 
   const applyPresetV2 = useCallback(
     (preset: PresetV2) => {
       onCancelPrefetch();
+      clearTrialIfActive();
+      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+      const lookup = new Map(presetsById);
+      lookup.set(preset.id, preset);
       const { recipe: nextRecipe, stack: nextStack, label } = applyPresetV2ToRecipe(
-        recipe,
-        activeStack,
+        baseRecipe,
+        baseStack,
         preset,
-        presetsById,
+        lookup,
       );
       onCommitRecipe(nextRecipe, label, false, nextStack);
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
+  );
+
+  const applyPresetsV2Batch = useCallback(
+    (presets: PresetV2[]) => {
+      if (!presets.length) return;
+      onCancelPrefetch();
+      clearTrialIfActive();
+      let nextRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      let nextStack = isTrialActive && committedStack ? committedStack : activeStack;
+      const lookup = new Map(presetsById);
+      for (const preset of presets) lookup.set(preset.id, preset);
+      let lastLabel = "";
+      for (const preset of presets) {
+        const res = applyPresetV2ToRecipe(nextRecipe, nextStack, preset, lookup);
+        nextRecipe = res.recipe;
+        nextStack = res.stack;
+        lastLabel = res.label;
+      }
+      const label =
+        presets.length > 1
+          ? `叠加预设：${presets.map((item) => item.name).join(" + ")}`
+          : lastLabel;
+      onCommitRecipe(nextRecipe, label, false, nextStack);
+    },
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, presetsById, recipe],
   );
 
   const setSlotStrength = useCallback(
     (slotKind: "portrait" | "scene", strength: number) => {
       onCancelPrefetch();
+      clearTrialIfActive();
+      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
       const { recipe: nextRecipe, stack: nextStack } = setPresetSlotStrength(
-        recipe,
-        activeStack,
+        baseRecipe,
+        baseStack,
         slotKind,
         strength,
       );
@@ -151,15 +192,18 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
   );
 
   const toggleSlotEnabled = useCallback(
     (slotKind: "portrait" | "scene", enabled: boolean) => {
       onCancelPrefetch();
+      clearTrialIfActive();
+      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
       const { recipe: nextRecipe, stack: nextStack } = togglePresetSlotEnabled(
-        recipe,
-        activeStack,
+        baseRecipe,
+        baseStack,
         slotKind,
         enabled,
       );
@@ -170,15 +214,18 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
   );
 
   const resetSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
       onCancelPrefetch();
+      clearTrialIfActive();
+      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
       const { recipe: nextRecipe, stack: nextStack } = resetPresetSlotToBaseline(
-        recipe,
-        activeStack,
+        baseRecipe,
+        baseStack,
         slotKind,
       );
       onCommitRecipe(
@@ -188,14 +235,17 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
   );
 
   const resetAllActiveSlots = useCallback((): boolean => {
-    if (!activeStack.portrait && !activeStack.scene) return false;
+    const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+    const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
+    if (!baseStack.portrait && !baseStack.scene) return false;
     onCancelPrefetch();
-    let nextRecipe = recipe;
-    let nextStack = activeStack;
+    clearTrialIfActive();
+    let nextRecipe = baseRecipe;
+    let nextStack = baseStack;
     if (nextStack.portrait) {
       const res = resetPresetSlotToBaseline(nextRecipe, nextStack, "portrait");
       nextRecipe = res.recipe;
@@ -208,14 +258,17 @@ export function usePresetV2Stack({
     }
     onCommitRecipe(nextRecipe, "复位叠加预设至基准", false, nextStack);
     return true;
-  }, [activeStack, onCancelPrefetch, onCommitRecipe, recipe]);
+  }, [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe]);
 
   const clearSlot = useCallback(
     (slotKind: "portrait" | "scene") => {
       onCancelPrefetch();
+      clearTrialIfActive();
+      const baseRecipe = isTrialActive && committedRecipe ? committedRecipe : recipe;
+      const baseStack = isTrialActive && committedStack ? committedStack : activeStack;
       const { recipe: nextRecipe, stack: nextStack } = clearPresetSlot(
-        recipe,
-        activeStack,
+        baseRecipe,
+        baseStack,
         slotKind,
       );
       onCommitRecipe(
@@ -225,7 +278,7 @@ export function usePresetV2Stack({
         nextStack,
       );
     },
-    [activeStack, onCancelPrefetch, onCommitRecipe, recipe],
+    [activeStack, clearTrialIfActive, committedRecipe, committedStack, isTrialActive, onCancelPrefetch, onCommitRecipe, recipe],
   );
 
   const updatePresetsV2 = useCallback((next: PresetV2[], root?: string) => {
@@ -319,6 +372,7 @@ export function usePresetV2Stack({
     hydratePresetsV2,
     computeReconciledStack,
     applyPresetV2,
+    applyPresetsV2Batch,
     setSlotStrength,
     toggleSlotEnabled,
     resetSlot,

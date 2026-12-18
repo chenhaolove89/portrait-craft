@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Cloud, CloudOff, PlugZap } from "lucide-react";
 import {
   fetchCloudComputeConfig,
@@ -66,24 +66,30 @@ export function CloudGpuCard({
   const [busy, setBusy] = useState<"load" | "save" | "test" | null>(null);
   const [testResult, setTestResult] = useState<CloudComputeTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const formDirtyRef = useRef(false);
 
   useEffect(() => {
-    if (initialStatus) return;
+    if (initialStatus) {
+      setBusy((prev) => (prev === "load" ? null : prev));
+      return;
+    }
     let active = true;
     setBusy("load");
     void fetchCloudComputeConfig()
       .then((next) => {
         if (!active) return;
         setStatus(next);
-        setProviderKind(next.provider_kind);
-        setBaseUrl(next.base_url);
+        if (!formDirtyRef.current) {
+          setProviderKind(next.provider_kind);
+          setBaseUrl(next.base_url);
+        }
         if (next.enabled && !defaultCollapsed) setExpanded(true);
       })
       .catch(() => {
         // Optional feature; ignore errors when running against remote/non-local host
       })
       .finally(() => {
-        if (active) setBusy(null);
+        if (active) setBusy((prev) => (prev === "load" ? null : prev));
       });
     return () => {
       active = false;
@@ -96,6 +102,7 @@ export function CloudGpuCard({
   const handleSave = async (enable: boolean) => {
     setBusy("save");
     setError(null);
+    setTestResult(null);
     try {
       const next = await updateCloudComputeConfig({
         enabled: enable,
@@ -104,7 +111,9 @@ export function CloudGpuCard({
         ...(tokenDraft.trim() ? { token: tokenDraft.trim() } : {}),
         fallback_to_local: true,
       });
+      formDirtyRef.current = false;
       setStatus(next);
+      setBaseUrl(next.base_url);
       setTokenDraft("");
       onCloudChanged?.();
       onNotice?.(
@@ -184,7 +193,10 @@ export function CloudGpuCard({
                 className={`ai-tier-pill ${providerKind === opt.value ? "selected" : ""}`}
                 aria-pressed={providerKind === opt.value}
                 disabled={busy !== null}
-                onClick={() => setProviderKind(opt.value)}
+                onClick={() => {
+                  formDirtyRef.current = true;
+                  setProviderKind(opt.value);
+                }}
               >
                 <span className="ai-tier-pill-code">{opt.code}</span>
                 <span className="ai-tier-pill-name">{opt.label}</span>
@@ -199,7 +211,10 @@ export function CloudGpuCard({
               placeholder={activeProvider.placeholder}
               value={baseUrl}
               disabled={busy !== null}
-              onChange={(event) => setBaseUrl(event.currentTarget.value)}
+              onChange={(event) => {
+                formDirtyRef.current = true;
+                setBaseUrl(event.currentTarget.value);
+              }}
             />
           </div>
 

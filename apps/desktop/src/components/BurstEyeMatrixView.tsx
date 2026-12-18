@@ -71,6 +71,11 @@ export function BurstEyeMatrixView({
 
   const multiGroups = matrix.availableGroups.filter((g) => g.photo_paths.length > 1);
   const activeGroup = matrix.activeGroup;
+  const selectableGroups = multiGroups.length > 0
+    ? (activeGroup && !multiGroups.some((g) => g.group_id === activeGroup.group_id)
+      ? [activeGroup, ...multiGroups]
+      : multiGroups)
+    : matrix.availableGroups;
   const colStyle = {
     gridTemplateColumns: `128px repeat(${Math.max(1, matrix.columns.length)}, minmax(220px, 290px))`,
   };
@@ -82,14 +87,14 @@ export function BurstEyeMatrixView({
           <strong className="eye-matrix-title">
             <Eye size={14} aria-hidden="true" /> 连拍 100% 眼部/表情同屏矩阵
           </strong>
-          {matrix.availableGroups.length > 0 && (
+          {selectableGroups.length > 0 && (
             <select
               aria-label="切换连拍组"
               className="eye-matrix-group-select"
               value={activeGroup?.group_id ?? ""}
               onChange={(event) => onSelectGroupId?.(event.target.value || null)}
             >
-              {(multiGroups.length > 0 ? multiGroups : matrix.availableGroups).map((group) => (
+              {selectableGroups.map((group) => (
                 <option key={group.group_id} value={group.group_id}>
                   {group.label}（{group.photo_paths.length} 张{group.avg_score > 0 ? ` · 均分 ${group.avg_score}` : ""}）
                 </option>

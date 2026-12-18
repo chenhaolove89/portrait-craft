@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { RotateCcw } from "lucide-react";
-import { defaultColorGrading, defaultColorWheel } from "../services/recipes";
+import { defaultColorGrading } from "../services/recipes";
 import type { ColorGradingSettings, ColorWheelSettings } from "../types/api";
 import { OpticalSlider } from "./OpticalSlider";
 
@@ -85,6 +85,7 @@ function SingleColorWheel({
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
+    event.currentTarget.focus?.();
     setDragging(true);
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -141,6 +142,7 @@ function SingleColorWheel({
         onKeyDown={(event) => {
           if (event.key === "Backspace" || event.key === "Delete" || event.key === "0") {
             event.preventDefault();
+            event.stopPropagation();
             onReset();
           }
         }}
@@ -234,13 +236,15 @@ export function ColorGradingWheels({
 }: ColorGradingWheelsProps) {
   const [viewMode, setViewMode] = useState<WheelViewMode>("all");
 
+  const wheelDiffers = (a: ColorWheelSettings, b: ColorWheelSettings) =>
+    ((a.saturation > 0 || b.saturation > 0) && Math.round(a.hue) !== Math.round(b.hue)) ||
+    Math.round(a.saturation) !== Math.round(b.saturation) ||
+    Math.round(a.luminance) !== Math.round(b.luminance);
+
   const hasAnyChange =
-    value.shadows.saturation > 0 ||
-    Math.abs(value.shadows.luminance) > 0 ||
-    value.midtones.saturation > 0 ||
-    Math.abs(value.midtones.luminance) > 0 ||
-    value.highlights.saturation > 0 ||
-    Math.abs(value.highlights.luminance) > 0 ||
+    wheelDiffers(value.shadows, defaultValue.shadows) ||
+    wheelDiffers(value.midtones, defaultValue.midtones) ||
+    wheelDiffers(value.highlights, defaultValue.highlights) ||
     value.blending !== defaultValue.blending ||
     value.balance !== defaultValue.balance;
 
@@ -282,7 +286,18 @@ export function ColorGradingWheels({
           className="link-btn cg-reset-all"
           disabled={!hasAnyChange}
           title="复位颜色分级三色轮全部参数"
-          onClick={() => onChange(defaultColorGrading(), "复位颜色分级三色轮")}
+          onClick={() =>
+            onChange(
+              {
+                shadows: { ...defaultValue.shadows },
+                midtones: { ...defaultValue.midtones },
+                highlights: { ...defaultValue.highlights },
+                blending: defaultValue.blending,
+                balance: defaultValue.balance,
+              },
+              "复位颜色分级三色轮",
+            )
+          }
         >
           <RotateCcw size={11} aria-hidden="true" /> 复位
         </button>
@@ -299,7 +314,7 @@ export function ColorGradingWheels({
               defaultValue={defaultValue[item.key]}
               size={84}
               onChange={(next) => updateWheel(item.key, next, `颜色分级·${item.label}`)}
-              onReset={() => updateWheel(item.key, defaultColorWheel(), `复位颜色分级·${item.label}`)}
+              onReset={() => updateWheel(item.key, { ...defaultValue[item.key] }, `复位颜色分级·${item.label}`)}
             />
           ))}
         </div>
@@ -317,7 +332,7 @@ export function ColorGradingWheels({
                 size={156}
                 expanded
                 onChange={(next) => updateWheel(meta.key, next, `颜色分级·${meta.label}`)}
-                onReset={() => updateWheel(meta.key, defaultColorWheel(), `复位颜色分级·${meta.label}`)}
+                onReset={() => updateWheel(meta.key, { ...defaultValue[meta.key] }, `复位颜色分级·${meta.label}`)}
               />
             );
           })()}

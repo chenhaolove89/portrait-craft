@@ -94,8 +94,22 @@ export function useManualCanvasTools({
   }, []);
 
   const resetCanvasToolsOnPhotoChange = useCallback(() => {
-    setLocalEditorState((current) => ({ ...current, layerId: null, toolActive: false }));
+    setCropMode(false);
+    setDraftFraming(null);
+    setWbEyedropperActive(false);
+    setLocalEditorState((current) => ({
+      ...current,
+      layerId: null,
+      toolActive: false,
+      colorRangePicker: false,
+    }));
     setRepairEditor((current) => ({ ...current, cloneSource: null }));
+    setFreqSepState((current) => ({
+      ...current,
+      soloView: "composite",
+      cloneSource: null,
+      lowSamplePoint: null,
+    }));
   }, []);
 
   const deactivateInteractiveTools = useCallback((options?: { resetFreqSolo?: boolean }) => {
@@ -110,7 +124,7 @@ export function useManualCanvasTools({
       ...(options?.resetFreqSolo ? { soloView: "composite" } : {}),
     }));
     setRepairEditor((current) => ({ ...current, tool: null }));
-    setLocalEditorState((current) => ({ ...current, toolActive: false }));
+    setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
   }, []);
 
   const handleLocalStroke = useCallback((layerId: string, stroke: BrushStroke) => {
@@ -160,6 +174,15 @@ export function useManualCanvasTools({
   }, [commit, localEditorState.layerId, recipe]);
 
   const updateLocalEditorState = useCallback((patch: Partial<LocalEditorState>) => {
+    if (patch.toolActive) {
+      setCropMode(false);
+      setDraftFraming(null);
+      setWbEyedropperActive(false);
+      setLiquifyState((current) => ({ ...current, active: false }));
+      setDodgeBurnState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
+      setRepairEditor((current) => ({ ...current, tool: null }));
+    }
     setLocalEditorState((current) => ({ ...current, ...patch }));
   }, []);
 
@@ -439,9 +462,12 @@ export function useManualCanvasTools({
 
   const updateRepairEditor = useCallback((patch: Partial<RepairEditorState>) => {
     if (patch.tool) {
+      setCropMode(false);
+      setDraftFraming(null);
       setLiquifyState((current) => ({ ...current, active: false }));
       setDodgeBurnState((current) => ({ ...current, active: false }));
-      setFreqSepState((current) => ({ ...current, active: false }));
+      setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
+      setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
       setWbEyedropperActive(false);
     }
     setRepairEditor((current) => ({ ...current, ...patch }));
@@ -514,11 +540,11 @@ export function useManualCanvasTools({
     }
     if (kind === "eyedropper") {
       const next = !wbEyedropperActive;
-      deactivateInteractiveTools();
+      deactivateInteractiveTools({ resetFreqSolo: true });
       setWbEyedropperActive(next);
       return;
     }
-    deactivateInteractiveTools();
+    deactivateInteractiveTools({ resetFreqSolo: kind !== "frequency_separation" });
     if (kind === "liquify") {
       setLiquifyState((current) => ({ ...current, active: true }));
     } else if (kind === "dodge_burn") {

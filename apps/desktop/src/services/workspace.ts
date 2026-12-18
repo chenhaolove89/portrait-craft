@@ -234,7 +234,11 @@ function isDefaultRelight(value: WorkbenchRecipe["adjustments"]["relight"]): boo
     value.strength === 0 &&
     value.warmth === 0 &&
     value.shadow_lift === 0 &&
-    value.preserve_background === 85
+    value.preserve_background === 85 &&
+    (value.ambient_dim === undefined || value.ambient_dim === 0) &&
+    (value.shadow_contrast === undefined || value.shadow_contrast === 0) &&
+    !value.key_light &&
+    !value.rim_light
   );
 }
 
@@ -299,7 +303,8 @@ function isDefaultBackdrop(value: WorkbenchRecipe["adjustments"]["backdrop"]): b
     value.replace_color === "#E6E9EE" &&
     value.gradient_edge_darken === 0.25 &&
     value.decontaminate_edges === 0.65 &&
-    value.edge_match_strength === 0.3
+    value.edge_match_strength === 0.3 &&
+    (value.edge_extend === undefined || value.edge_extend === 0)
   );
 }
 

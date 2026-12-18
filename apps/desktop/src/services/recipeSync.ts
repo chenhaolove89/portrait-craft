@@ -224,6 +224,34 @@ export function syncRecipeFields(
   let color = before.color;
   let strength_overrides = target.strength_overrides;
   const patches: Partial<typeof before> = {};
+  const deletions = new Set<keyof typeof before>();
+  const syncOptionalBlock = <K extends "color_grading" | "camera_calibration" | "defringe" | "relight" | "restore" | "backdrop">(key: K) => {
+    if (!expectedAdjustments || equalValue(before[key], expectedAdjustments[key])) {
+      if (from[key] !== undefined) {
+        patches[key] = structuredClone(from[key]);
+      } else if (key in before) {
+        deletions.add(key);
+      }
+    }
+  };
+  const syncDepthFields = () => {
+    const depthKeys = [
+      "background_blur",
+      "background_blur_mode",
+      "depth_focal_plane",
+      "depth_auto_focus",
+      "depth_aperture",
+    ] as const;
+    for (const key of depthKeys) {
+      if (!expectedAdjustments || before[key] === expectedAdjustments[key]) {
+        if (from[key] !== undefined) {
+          (patches as Record<string, unknown>)[key] = from[key];
+        } else if (key in before) {
+          deletions.add(key);
+        }
+      }
+    }
+  };
 
   for (const field of fields) {
     switch (field) {
@@ -257,6 +285,16 @@ export function syncRecipeFields(
           facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
             ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
         }
+        if (
+          !expectedAdjustments ||
+          before.facial_details.catchlight_style === expectedAdjustments.facial_details.catchlight_style
+        ) {
+          if (from.facial_details.catchlight_style !== undefined) {
+            facial_details.catchlight_style = from.facial_details.catchlight_style;
+          } else {
+            delete facial_details.catchlight_style;
+          }
+        }
         patches.facial_details = facial_details;
         break;
       }
@@ -269,6 +307,16 @@ export function syncRecipeFields(
           facial_details[key] = copyValues(facial_details[key], from.facial_details[key],
             ["enabled", "strength"], expectedAdjustments?.facial_details[key]);
         }
+        if (
+          !expectedAdjustments ||
+          before.facial_details.catchlight_style === expectedAdjustments.facial_details.catchlight_style
+        ) {
+          if (from.facial_details.catchlight_style !== undefined) {
+            facial_details.catchlight_style = from.facial_details.catchlight_style;
+          } else {
+            delete facial_details.catchlight_style;
+          }
+        }
         patches.facial_details = facial_details;
         break;
       }
@@ -276,15 +324,9 @@ export function syncRecipeFields(
       case "background":
       case "clothing":
         patches[field] = copyValues(before[field], from[field], ALL_COLOR_KEYS, expectedAdjustments?.[field]);
-        if (field === "background" && (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur)) {
-          patches.background_blur = from.background_blur;
-          patches.background_blur_mode = from.background_blur_mode;
-          patches.depth_focal_plane = from.depth_focal_plane;
-          patches.depth_auto_focus = from.depth_auto_focus;
-          patches.depth_aperture = from.depth_aperture;
-        }
-        if (field === "background" && (!expectedAdjustments || equalValue(before.backdrop, expectedAdjustments.backdrop))) {
-          if (from.backdrop) patches.backdrop = structuredClone(from.backdrop);
+        if (field === "background") {
+          syncDepthFields();
+          syncOptionalBlock("backdrop");
         }
         break;
       case "detail":
@@ -296,13 +338,7 @@ export function syncRecipeFields(
         for (const scope of ["subject", "background", "clothing"] as const) {
           patches[scope] = copyValues(before[scope], from[scope], ALL_COLOR_KEYS, expectedAdjustments?.[scope]);
         }
-        if (!expectedAdjustments || before.background_blur === expectedAdjustments.background_blur) {
-          patches.background_blur = from.background_blur;
-          patches.background_blur_mode = from.background_blur_mode;
-          patches.depth_focal_plane = from.depth_focal_plane;
-          patches.depth_auto_focus = from.depth_auto_focus;
-          patches.depth_aperture = from.depth_aperture;
-        }
+        syncDepthFields();
         if (!expectedAdjustments || equalValue(before.lut, expectedAdjustments.lut)) {
           patches.lut = from.lut ? { ...from.lut } : null;
         }
@@ -310,27 +346,19 @@ export function syncRecipeFields(
           expectedAdjustments?.detail);
         for (const extraKey of ["dehaze", "vignette_amount", "vignette_midpoint", "vignette_feather"] as const) {
           if (!expectedAdjustments || before[extraKey] === expectedAdjustments[extraKey]) {
-            if (from[extraKey] !== undefined) patches[extraKey] = from[extraKey];
+            if (from[extraKey] !== undefined) {
+              patches[extraKey] = from[extraKey];
+            } else if (extraKey in before) {
+              deletions.add(extraKey);
+            }
           }
         }
-        if (!expectedAdjustments || equalValue(before.color_grading, expectedAdjustments.color_grading)) {
-          if (from.color_grading) patches.color_grading = structuredClone(from.color_grading);
-        }
-        if (!expectedAdjustments || equalValue(before.camera_calibration, expectedAdjustments.camera_calibration)) {
-          if (from.camera_calibration) patches.camera_calibration = structuredClone(from.camera_calibration);
-        }
-        if (!expectedAdjustments || equalValue(before.defringe, expectedAdjustments.defringe)) {
-          if (from.defringe) patches.defringe = structuredClone(from.defringe);
-        }
-        if (!expectedAdjustments || equalValue(before.relight, expectedAdjustments.relight)) {
-          if (from.relight) patches.relight = structuredClone(from.relight);
-        }
-        if (!expectedAdjustments || equalValue(before.restore, expectedAdjustments.restore)) {
-          if (from.restore) patches.restore = structuredClone(from.restore);
-        }
-        if (!expectedAdjustments || equalValue(before.backdrop, expectedAdjustments.backdrop)) {
-          if (from.backdrop) patches.backdrop = structuredClone(from.backdrop);
-        }
+        syncOptionalBlock("color_grading");
+        syncOptionalBlock("camera_calibration");
+        syncOptionalBlock("defringe");
+        syncOptionalBlock("relight");
+        syncOptionalBlock("restore");
+        syncOptionalBlock("backdrop");
         if (
           from.framing?.lens_distortion !== undefined &&
           (!expectedAdjustments || before.framing?.lens_distortion === expectedAdjustments.framing?.lens_distortion)
@@ -378,6 +406,9 @@ export function syncRecipeFields(
   const face_edits = reconciled.faceEdits;
 
   const adjustments = { ...before, ...patches, color };
+  for (const key of deletions) {
+    delete (adjustments as Record<string, unknown>)[key];
+  }
   return (
     presetName === target.preset &&
     equalValue(colorMatch, target.color_match) &&
@@ -476,8 +507,15 @@ export function undoSelectiveRecipeSync(
 export function parseRecipeSyncBatch(value: unknown): RecipeSyncBatch | null {
   if (!value || typeof value !== "object") return null;
   const batch = value as Partial<RecipeSyncBatch>;
-  if (typeof batch.sourcePath !== "string" || !Array.isArray(batch.fields) ||
-    !Array.isArray(batch.entries) || !batch.fields.length || !batch.entries.length) return null;
+  if (
+    typeof batch.sourcePath !== "string" ||
+    !Array.isArray(batch.fields) ||
+    !Array.isArray(batch.entries) ||
+    (!batch.fields.length && !batch.matchFaceByIdentity) ||
+    !batch.entries.length
+  ) {
+    return null;
+  }
   if (!batch.fields.every((field) => SYNC_FIELDS.some(([key]) => field === key))) return null;
   if (!batch.entries.every((entry) => entry && typeof entry.path === "string" &&
     typeof entry.beforeId === "string" && typeof entry.afterId === "string")) return null;

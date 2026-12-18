@@ -111,9 +111,29 @@ export function createVirtualCopy(
       ? { ...copy, recipe: structuredClone(currentRecipe), updatedAt: now }
       : copy,
   );
-  const nextIndex = syncedCopies.length;
-  const letter = String.fromCharCode(64 + Math.min(26, nextIndex)); // A, B, C...
-  const name = customName?.trim().slice(0, 48) || `副本 ${letter}`;
+  if (syncedCopies.length >= MAX_COPIES_PER_PHOTO) {
+    const activeCopy = syncedCopies.find((copy) => copy.id === base.activeId) ?? syncedCopies[0];
+    return {
+      store: {
+        ...store,
+        [photoPath]: {
+          activeId: activeCopy.id,
+          copies: syncedCopies,
+        },
+      },
+      created: activeCopy,
+    };
+  }
+  const existingNames = new Set(syncedCopies.map((copy) => copy.name));
+  let defaultName = `副本 ${String.fromCharCode(64 + Math.min(26, syncedCopies.length))}`;
+  for (let i = 1; i <= 26; i += 1) {
+    const candidate = `副本 ${String.fromCharCode(64 + i)}`;
+    if (!existingNames.has(candidate)) {
+      defaultName = candidate;
+      break;
+    }
+  }
+  const name = customName?.trim().slice(0, 48) || defaultName;
   const created: VirtualCopy = {
     id: `vc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
     name,
@@ -122,7 +142,7 @@ export function createVirtualCopy(
     updatedAt: now,
     recipe: structuredClone(currentRecipe),
   };
-  const nextCopies = [...syncedCopies, created].slice(0, MAX_COPIES_PER_PHOTO);
+  const nextCopies = [...syncedCopies, created];
   return {
     store: {
       ...store,

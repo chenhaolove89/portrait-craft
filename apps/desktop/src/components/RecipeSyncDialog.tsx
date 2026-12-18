@@ -41,7 +41,11 @@ export function RecipeSyncDialog({
     const node = dialog.current;
     if (!node) return;
     if (!node.open) {
-      node.showModal?.();
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
     }
     return () => {
       if (node.open) node.close?.();
@@ -58,7 +62,9 @@ export function RecipeSyncDialog({
       className="recipe-sync-dialog pc-glass-dialog"
       aria-labelledby="sync-title"
       {...({ closedby: "any" } as Record<string, unknown>)}
+      onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}
+      onClose={() => { if (!busy) onClose(); }}
     >
       <form onSubmit={(event) => { event.preventDefault(); if (canSubmit) onSync(fields, false, runOptions); }}>
         <div className="sync-dialog-header">

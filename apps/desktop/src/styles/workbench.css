@@ -4964,6 +4964,14 @@
   pointer-events: none;
 }
 
+.studio-workbench .local-interactive-overlay {
+  pointer-events: auto;
+}
+
+.studio-workbench .local-interactive-overlay.is-suspended {
+  pointer-events: none;
+}
+
 .studio-workbench .local-gradient-svg {
   position: absolute;
   inset: 0;
@@ -10184,6 +10192,28 @@
 .community-feed-info small {
   color: var(--pc-text-muted);
   flex-shrink: 0;
+}
+
+/* Shared centered modal overlay for DeepLinkInstallDialog & PresetMigrationDialog */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(6, 7, 10, 0.72);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  z-index: 88;
+}
+
+.modal-card {
+  position: relative;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(180deg, rgba(28, 30, 36, 0.97) 0%, rgba(20, 22, 27, 0.98) 100%);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+  color: var(--pc-text-primary);
 }
 
 /* Deep-Link Safe Install Confirmation Modal */

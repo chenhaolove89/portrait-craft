@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
+import type { CSSProperties, DragEvent, PointerEvent as ReactPointerEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -244,6 +244,8 @@ export function CenterViewport({
 
   const sampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sampleImageDataRef = useRef<ImageData | null>(null);
+  const beforeSampleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const beforeSampleImageDataRef = useRef<ImageData | null>(null);
   const clippingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const softProofCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -253,11 +255,19 @@ export function CenterViewport({
     primaryPaneRef.current = node;
     setPaneElement((current) => (current === node ? current : node));
   }, []);
+  const primaryWheelPaneRef = useRef<HTMLDivElement | null>(null);
+  const compareWheelPaneRef = useRef<HTMLDivElement | null>(null);
   const splitWrapRef = useRef<HTMLDivElement>(null);
   const draggingSplit = useRef(false);
   const splitDragPointerIdRef = useRef<number | null>(null);
   const splitDragCaptureTargetRef = useRef<HTMLElement | null>(null);
-  const panDragRef = useRef<{ startX: number; startY: number; origPanX: number; origPanY: number } | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+  } | null>(null);
   const lastRoiRequestKey = useRef("");
   const onRequestRoiRef = useRef(onRequestRoi);
   onRequestRoiRef.current = onRequestRoi;
@@ -413,8 +423,8 @@ export function CenterViewport({
 
   // Decode currently inspected preview into a lightweight offscreen buffer for Lab readout & clipping warning.
   useEffect(() => {
+    sampleImageDataRef.current = null;
     if (!inspectedSrc || typeof document === "undefined") {
-      sampleImageDataRef.current = null;
       setClippingStats(null);
       return;
     }
@@ -444,13 +454,57 @@ export function CenterViewport({
         sampleImageDataRef.current = null;
       }
     };
+    img.onerror = () => {
+      if (!cancelled) {
+        sampleImageDataRef.current = null;
+        setClippingStats(null);
+      }
+    };
     img.src = inspectedSrc;
     return () => {
       cancelled = true;
     };
   }, [inspectedSrc]);
 
-  // Paint highlight/shadow clipping overlay canvas whenever clippingWarning or sampled image updates.
+  // Keep a lightweight offscreen sample of the before image while split-curtain is active so hover RGB/Lab matches each side.
+  useEffect(() => {
+    beforeSampleImageDataRef.current = null;
+    if (!splitting || !baseBeforeSrc || typeof document === "undefined") return;
+    let cancelled = false;
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      if (cancelled) return;
+      const nw = img.naturalWidth;
+      const nh = img.naturalHeight;
+      if (nw <= 0 || nh <= 0) return;
+      const maxDim = 960;
+      const scale = Math.min(1, maxDim / Math.max(nw, nh));
+      const sw = Math.max(1, Math.round(nw * scale));
+      const sh = Math.max(1, Math.round(nh * scale));
+      const canvas = beforeSampleCanvasRef.current ?? document.createElement("canvas");
+      beforeSampleCanvasRef.current = canvas;
+      canvas.width = sw;
+      canvas.height = sh;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, sw, sh);
+      try {
+        beforeSampleImageDataRef.current = ctx.getImageData(0, 0, sw, sh);
+      } catch {
+        beforeSampleImageDataRef.current = null;
+      }
+    };
+    img.onerror = () => {
+      if (!cancelled) beforeSampleImageDataRef.current = null;
+    };
+    img.src = baseBeforeSrc;
+    return () => {
+      cancelled = true;
+    };
+  }, [baseBeforeSrc, splitting]);
+
+  // Paint highlight/shadow clipping overlay canvas whenever clippingWarning, view mode, or sampled image updates.
   useEffect(() => {
     const overlay = clippingCanvasRef.current;
     const srcData = sampleImageDataRef.current;
@@ -470,7 +524,7 @@ export function CenterViewport({
     const stats = analyzeClippingPixels(srcData.data, out.data);
     ctx.putImageData(out, 0, 0);
     setClippingStats(stats);
-  }, [clippingWarning, sampleVersion]);
+  }, [clippingWarning, effectiveView, sampleVersion, splitting]);
 
   const softProofActive = softProofMode !== "off" || gamutWarning;
 
@@ -497,10 +551,10 @@ export function CenterViewport({
     });
     ctx.putImageData(out, 0, 0);
     setSoftProofStats(stats);
-  }, [gamutWarning, sampleVersion, softProofActive, softProofMode]);
+  }, [effectiveView, gamutWarning, sampleVersion, softProofActive, softProofMode, splitting]);
 
-  const samplePixelAtNormalized = useCallback((nx: number, ny: number): PixelReadout | null => {
-    const imgData = sampleImageDataRef.current;
+  const samplePixelAtNormalized = useCallback((nx: number, ny: number, useBefore = false): PixelReadout | null => {
+    const imgData = useBefore ? (beforeSampleImageDataRef.current ?? sampleImageDataRef.current) : sampleImageDataRef.current;
     if (!imgData || imgData.width <= 0 || imgData.height <= 0) return null;
     const px = Math.max(0, Math.min(imgData.width - 1, Math.round(nx * (imgData.width - 1))));
     const py = Math.max(0, Math.min(imgData.height - 1, Math.round(ny * (imgData.height - 1))));
@@ -527,8 +581,9 @@ export function CenterViewport({
       setPixelReadout(null);
       return;
     }
-    setPixelReadout(samplePixelAtNormalized(nx, ny));
-  }, [samplePixelAtNormalized]);
+    const useBeforeSide = splitting && nx * 100 < wipePercent;
+    setPixelReadout(samplePixelAtNormalized(nx, ny, useBeforeSide));
+  }, [samplePixelAtNormalized, splitting, wipePercent]);
 
   const assignReferencePath = useCallback((rawPath: string) => {
     const cleaned = rawPath.trim().replace(/^"(.*)"$/, "$1");
@@ -831,10 +886,11 @@ export function CenterViewport({
     endSplitDrag(event.pointerId);
   }
 
-  function handlePaneWheel(event: ReactWheelEvent<HTMLDivElement>) {
+  const handlePaneWheelLatestRef = useRef<(event: WheelEvent, paneNode: HTMLDivElement) => void>(() => {});
+  handlePaneWheelLatestRef.current = (event: WheelEvent, paneNode: HTMLDivElement) => {
     if (!sourcePath || !basePreview) return;
     event.preventDefault();
-    const boundsNode = primaryPaneRef.current ?? event.currentTarget;
+    const boundsNode = paneNode.querySelector<HTMLElement>(".viewer-safe-bounds") ?? paneNode;
     const rect = boundsNode.getBoundingClientRect();
     const pointerX = event.clientX - (rect.left + rect.width * 0.5);
     const pointerY = event.clientY - (rect.top + rect.height * 0.5);
@@ -853,7 +909,24 @@ export function CenterViewport({
       const bounded = clampPan(nextPanX, nextPanY, framedSize, nextScale, paneSize);
       setPan({ x: bounded.panX, y: bounded.panY });
     }
-  }
+  };
+
+  useEffect(() => {
+    const nodes = [primaryWheelPaneRef.current, compareWheelPaneRef.current].filter(
+      (node): node is HTMLDivElement => Boolean(node),
+    );
+    if (!nodes.length) return;
+    const cleanups = nodes.map((node) => {
+      const listener = (event: WheelEvent) => {
+        handlePaneWheelLatestRef.current(event, node);
+      };
+      node.addEventListener("wheel", listener, { passive: false });
+      return () => node.removeEventListener("wheel", listener);
+    });
+    return () => {
+      cleanups.forEach((fn) => fn());
+    };
+  }, [comparing, sourcePath]);
 
   const effectivePanActive = panKeyActive || panToolLocked;
   const canDragPan = effectivePanActive || (zoomMode !== "fit" && !localActive && !repairActive && !cropActive && !liquifyActive && !dodgeBurnActive && !freqSepActive && !eyedropperActive);
@@ -861,11 +934,13 @@ export function CenterViewport({
   function handlePanePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
     if (event.button !== 0 && event.button !== 1) return;
     const target = event.target as HTMLElement;
-    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar, .crop-overlay-stage, .local-gradient-overlay")) return;
+    if (target.closest("button, .split-divider, .floating-canvas-pill, .crop-floating-bar, .local-gradient-overlay")) return;
+    if (!effectivePanActive && event.button !== 1 && target.closest(".crop-overlay-stage")) return;
     if (!canDragPan && event.button !== 1) return;
     if (splitting && !effectivePanActive && event.button === 0) return;
     event.preventDefault();
     panDragRef.current = {
+      pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       origPanX: clampedPan.panX,
@@ -881,7 +956,7 @@ export function CenterViewport({
 
   function handlePanePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
     const drag = panDragRef.current;
-    if (!drag) return;
+    if (!drag || drag.pointerId !== event.pointerId) return;
     const nextX = drag.origPanX + (event.clientX - drag.startX);
     const nextY = drag.origPanY + (event.clientY - drag.startY);
     const bounded = clampPan(nextX, nextY, framedSize, effectiveScale, paneSize);
@@ -889,7 +964,8 @@ export function CenterViewport({
   }
 
   function handlePanePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!panDragRef.current) return;
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
     panDragRef.current = null;
     setIsPanning(false);
     try {
@@ -1062,12 +1138,13 @@ export function CenterViewport({
         >
           {comparing && basePreview && (
             <div
+              ref={compareWheelPaneRef}
               className="viewer-pane viewer-pane-linked"
-              onWheel={handlePaneWheel}
               onPointerDown={handlePanePointerDown}
               onPointerMove={handlePanePointerMove}
               onPointerUp={handlePanePointerUp}
               onPointerCancel={handlePanePointerUp}
+              onLostPointerCapture={handlePanePointerUp}
             >
               <span className="viewer-image-label">原图 · {zoomPercent}%</span>
               <div className="preview-image-wrap viewport-canvas-stage" style={stageTransformStyle}>
@@ -1177,8 +1254,8 @@ export function CenterViewport({
           )}
 
           <div
+            ref={primaryWheelPaneRef}
             className="viewer-pane viewer-pane-linked"
-            onWheel={handlePaneWheel}
             onPointerDown={handlePanePointerDown}
             onPointerMove={handlePanePointerMove}
             onPointerUp={handlePanePointerUp}
@@ -1314,6 +1391,7 @@ export function CenterViewport({
                   <CropStraightenOverlay
                     sourceSize={basePreview.source_size}
                     draftFraming={draftFraming}
+                    suspended={effectivePanActive || isPanning}
                     onDraftChange={onDraftFramingChange}
                   />
                 )}
@@ -1323,7 +1401,9 @@ export function CenterViewport({
                     role="button"
                     tabIndex={0}
                     aria-label="颜色范围蒙版吸管取色区域"
+                    style={effectivePanActive || isPanning ? { pointerEvents: "none" } : undefined}
                     onPointerDown={(event) => {
+                      if (effectivePanActive || event.button !== 0) return;
                       event.preventDefault();
                       event.stopPropagation();
                       const rect = event.currentTarget.getBoundingClientRect();
@@ -1347,7 +1427,9 @@ export function CenterViewport({
                     role="button"
                     tabIndex={0}
                     aria-label="白平衡吸管取点区域"
+                    style={effectivePanActive || isPanning ? { pointerEvents: "none" } : undefined}
                     onPointerDown={(event) => {
+                      if (effectivePanActive || event.button !== 0) return;
                       event.preventDefault();
                       event.stopPropagation();
                       const rect = event.currentTarget.getBoundingClientRect();

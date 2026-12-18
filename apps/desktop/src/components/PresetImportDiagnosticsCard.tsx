@@ -37,7 +37,7 @@ function ReportItemRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const fmtLabel = FORMAT_LABELS[report.detected_format] || report.detected_format;
-  const hasDetails = report.diagnostics.length > 0 || report.warnings.length > 0;
+  const hasDetails = report.diagnostics.length > 0;
 
   return (
     <div className="preset-import-diag-row">

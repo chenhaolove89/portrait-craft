@@ -27,7 +27,7 @@ import {
   updateProject,
 } from "../services/projects";
 import { projectWorkspaceToAppInitialState } from "../services/projectWorkspaceAdapter";
-import { draftWriter } from "../services/desktopWorkspace";
+import { draftWriter, openWorkbench } from "../services/desktopWorkspace";
 import { recipeForNewPhoto } from "../services/workflowPipeline";
 import { WorkspaceWriter } from "../services/workspaceWriter";
 import type { CullingState } from "../services/culling";
@@ -76,7 +76,13 @@ export function DesktopProjectShell({
   const [openingProjectId, setOpeningProjectId] = useState<string | null>(null);
   const [importingDrop, setImportingDrop] = useState(false);
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
-  const [quickDraftMode, setQuickDraftMode] = useState<{ open: boolean; assistant?: boolean }>({
+  const [quickDraftMode, setQuickDraftMode] = useState<{
+    open: boolean;
+    assistant?: boolean;
+    sessionId?: number;
+    workspace?: PersistedWorkspace | null;
+    error?: string | null;
+  }>({
     open: false,
   });
 
@@ -98,12 +104,21 @@ export function DesktopProjectShell({
     const saved = await saveProjectWorkspace(projectId, payload);
     setActiveSession((cur) =>
       cur?.project.project_id === projectId
-        ? { ...cur, workspaceState: saved, offlinePaths: saved.offline_paths }
+        ? {
+            ...cur,
+            project:
+              typeof saved.output_dir === "string" && saved.output_dir !== cur.project.output_dir
+                ? { ...cur.project, output_dir: saved.output_dir }
+                : cur.project,
+            workspaceState: saved,
+            offlinePaths: saved.offline_paths,
+          }
         : cur,
     );
   }));
   const initializedRef = useRef(false);
   const sessionCounter = useRef(0);
+  const openProjectSeqRef = useRef(0);
   const presetsLoadedRef = useRef(false);
 
   const loadPresetsV2 = useCallback(() => {
@@ -220,6 +235,7 @@ export function DesktopProjectShell({
       project: ProjectSummary,
       options?: { initialAssistantOpen?: boolean },
     ) => {
+      const seq = ++openProjectSeqRef.current;
       setOpeningProjectId(project.project_id);
       setHubError(null);
       try {
@@ -228,6 +244,7 @@ export function DesktopProjectShell({
           fetchProjectWorkspace(project.project_id),
           updateProject(project.project_id, { mark_opened: true }).catch(() => project),
         ]);
+        if (openProjectSeqRef.current !== seq) return;
         const hydrated = projectWorkspaceToAppInitialState(updatedProj, ws);
         const nextPrefs = saveProjectHubPreferences({ lastProjectId: updatedProj.project_id });
         setPrefs(nextPrefs);
@@ -246,9 +263,13 @@ export function DesktopProjectShell({
           initialAssistantOpen: options?.initialAssistantOpen,
         });
       } catch (err) {
-        setHubError(err instanceof Error ? err.message : String(err));
+        if (openProjectSeqRef.current === seq) {
+          setHubError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setOpeningProjectId(null);
+        if (openProjectSeqRef.current === seq) {
+          setOpeningProjectId(null);
+        }
       }
     },
     [flushPendingWorkspaceSave],
@@ -458,6 +479,31 @@ export function DesktopProjectShell({
     setCreateOpen(true);
   }, []);
 
+  const handleOpenQuickDraft = useCallback(
+    async (options?: { assistant?: boolean }) => {
+      const seq = ++openProjectSeqRef.current;
+      setHubError(null);
+      try {
+        await flushPendingWorkspaceSave();
+        const loaded = await openWorkbench();
+        if (openProjectSeqRef.current !== seq) return;
+        setActiveSession(null);
+        setQuickDraftMode({
+          open: true,
+          assistant: options?.assistant,
+          sessionId: ++sessionCounter.current,
+          workspace: loaded.workspace,
+          error: loaded.error,
+        });
+      } catch (err) {
+        if (openProjectSeqRef.current === seq) {
+          setHubError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    },
+    [flushPendingWorkspaceSave],
+  );
+
   const handleOpenAiAssistant = useCallback(() => {
     const target =
       (prefs.lastProjectId ? projects.find((p) => p.project_id === prefs.lastProjectId) : null) ??
@@ -466,9 +512,9 @@ export function DesktopProjectShell({
     if (target) {
       void openProjectByRecord(target, { initialAssistantOpen: true });
     } else {
-      setQuickDraftMode({ open: true, assistant: true });
+      void handleOpenQuickDraft({ assistant: true });
     }
-  }, [prefs.lastProjectId, projects, openProjectByRecord]);
+  }, [prefs.lastProjectId, projects, openProjectByRecord, handleOpenQuickDraft]);
 
   const handleCreateProject = useCallback(
     async (payload: ProjectCreateRequest) => {
@@ -503,19 +549,31 @@ export function DesktopProjectShell({
   );
 
   const handleChangeStatus = useCallback(async (projectId: string, status: ProjectStatus) => {
-    const updated = await updateProject(projectId, { status });
-    setProjects((prev) => prev.map((p) => (p.project_id === projectId ? updated : p)));
-    setActiveSession((cur) =>
-      cur && cur.project.project_id === projectId ? { ...cur, project: updated } : cur,
-    );
+    try {
+      const updated = await updateProject(projectId, { status });
+      setProjects((prev) => prev.map((p) => (p.project_id === projectId ? updated : p)));
+      setActiveSession((cur) =>
+        cur && cur.project.project_id === projectId ? { ...cur, project: updated } : cur,
+      );
+      setHubError(null);
+    } catch (err) {
+      setHubError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
   }, []);
 
   const handleDeleteProject = useCallback(
     async (project: ProjectSummary) => {
-      await deleteProject(project.project_id);
-      setProjects((prev) => prev.filter((p) => p.project_id !== project.project_id));
-      if (prefs.lastProjectId === project.project_id) {
-        setPrefs(saveProjectHubPreferences({ lastProjectId: null }));
+      try {
+        await deleteProject(project.project_id);
+        setProjects((prev) => prev.filter((p) => p.project_id !== project.project_id));
+        if (prefs.lastProjectId === project.project_id) {
+          setPrefs(saveProjectHubPreferences({ lastProjectId: null }));
+        }
+        setHubError(null);
+      } catch (err) {
+        setHubError(err instanceof Error ? err.message : String(err));
+        throw err;
       }
     },
     [prefs.lastProjectId],
@@ -533,8 +591,9 @@ export function DesktopProjectShell({
     return (
       <>
         <App
-          initialWorkspace={legacyWorkspace}
-          workspaceError={legacyWorkspaceError}
+          key={quickDraftMode.sessionId ?? "quick-draft"}
+          initialWorkspace={quickDraftMode.workspace !== undefined ? quickDraftMode.workspace : legacyWorkspace}
+          workspaceError={quickDraftMode.error !== undefined ? quickDraftMode.error : legacyWorkspaceError}
           initialAssistantOpen={quickDraftMode.assistant}
           onBackToProjectHub={() => void handleBackToHub()}
         />
@@ -559,7 +618,7 @@ export function DesktopProjectShell({
           onBackToProjectHub={() => void handleBackToHub()}
           onOpenProjectSettings={() => setSettingsProject(activeSession.project)}
           onChangeProjectStatus={(st) =>
-            void handleChangeStatus(activeSession.project.project_id, st)
+            void handleChangeStatus(activeSession.project.project_id, st).catch(() => {})
           }
         />
         {saveAlert}
@@ -602,7 +661,7 @@ export function DesktopProjectShell({
         onOpenAppSettings={() => setHubSettingsOpen(true)}
         onOpenAiAssistant={handleOpenAiAssistant}
         onQuickDropImport={handleQuickDropImport}
-        onOpenQuickDraft={() => setQuickDraftMode({ open: true })}
+        onOpenQuickDraft={() => void handleOpenQuickDraft()}
       />
 
       <CreateProjectDialog

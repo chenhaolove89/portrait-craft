@@ -91,6 +91,104 @@ export function computeCategoryDirtyMap(
       return Math.abs(a - b) > (step ?? 0.01) * 0.45;
     });
 
+  const colorScopeDirty = (key: "color" | "subject" | "background" | "clothing"): boolean => {
+    const cur = settings[key];
+    const def = defaultSettings[key];
+    const numFields = [
+      "exposure",
+      "contrast",
+      "highlights",
+      "shadows",
+      "whites",
+      "blacks",
+      "temperature",
+      "tint",
+      "vibrance",
+      "saturation",
+      "black_point",
+      "white_point",
+      "gamma",
+    ] as const;
+    if (numFields.some((f) => Math.abs((cur[f] ?? 0) - (def[f] ?? 0)) > 0.005)) {
+      return true;
+    }
+    const curveFields = ["curve", "curve_red", "curve_green", "curve_blue"] as const;
+    const defaultCurve = [0, 0.25, 0.5, 0.75, 1];
+    for (const cf of curveFields) {
+      const a = cur[cf] ?? defaultCurve;
+      const b = def[cf] ?? defaultCurve;
+      if (a.some((v, idx) => Math.abs(v - (b[idx] ?? defaultCurve[idx])) > 0.002)) {
+        return true;
+      }
+    }
+    const hues = new Set([...Object.keys(cur.hsl ?? {}), ...Object.keys(def.hsl ?? {})]);
+    for (const h of hues) {
+      const a = cur.hsl?.[h as keyof typeof cur.hsl];
+      const b = def.hsl?.[h as keyof typeof def.hsl];
+      if (
+        Math.abs((a?.hue ?? 0) - (b?.hue ?? 0)) > 0.01 ||
+        Math.abs((a?.saturation ?? 0) - (b?.saturation ?? 0)) > 0.005 ||
+        Math.abs((a?.lightness ?? 0) - (b?.lightness ?? 0)) > 0.005 ||
+        Math.abs((a?.saturation_limit ?? 1) - (b?.saturation_limit ?? 1)) > 0.005
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const detailDirty =
+    Math.abs((settings.detail.clarity ?? 0) - (defaultSettings.detail.clarity ?? 0)) > 0.005 ||
+    Math.abs((settings.detail.sharpening ?? 0) - (defaultSettings.detail.sharpening ?? 0)) > 0.005 ||
+    Math.abs((settings.detail.noise_reduction ?? 0) - (defaultSettings.detail.noise_reduction ?? 0)) > 0.005 ||
+    Math.abs((settings.detail.grain ?? 0) - (defaultSettings.detail.grain ?? 0)) > 0.005;
+
+  const gradingDirty = Boolean(
+    settings.color_grading && (
+      settings.color_grading.shadows.saturation > 0 ||
+      Math.abs(settings.color_grading.shadows.luminance) > 0 ||
+      settings.color_grading.midtones.saturation > 0 ||
+      Math.abs(settings.color_grading.midtones.luminance) > 0 ||
+      settings.color_grading.highlights.saturation > 0 ||
+      Math.abs(settings.color_grading.highlights.luminance) > 0 ||
+      settings.color_grading.blending !== (defaultSettings.color_grading?.blending ?? 50) ||
+      settings.color_grading.balance !== (defaultSettings.color_grading?.balance ?? 0)
+    ),
+  );
+
+  const calibrationDirty = Boolean(
+    settings.camera_calibration &&
+      Object.values(settings.camera_calibration).some((v) => Math.abs(v) > 0),
+  );
+
+  const defringeDirty = Boolean(
+    settings.defringe && (settings.defringe.purple_amount > 0 || settings.defringe.green_amount > 0),
+  );
+
+  const relightDirty = Boolean(
+    settings.relight && (
+      settings.relight.preset !== "none" ||
+      settings.relight.strength > 0 ||
+      (settings.relight.ambient_dim ?? 0) > 0
+    ),
+  );
+
+  const backdropDirty = Boolean(
+    settings.backdrop && (
+      settings.backdrop.cleanup_strength > 0 ||
+      (settings.backdrop.edge_extend ?? 0) > 0 ||
+      settings.backdrop.replace_mode !== "none"
+    ),
+  );
+
+  const restoreDirty = Boolean(
+    settings.restore && (settings.restore.mode !== "off" || settings.restore.face_restore_enabled),
+  );
+
+  const curCrop = settings.framing.crop_box ?? [0, 0, 1, 1];
+  const defCrop = defaultSettings.framing.crop_box ?? [0, 0, 1, 1];
+  const cropBoxDirty = curCrop.some((v, idx) => Math.abs(v - (defCrop[idx] ?? 0)) > 0.002);
+
   return {
     presets: Boolean(opts.activeSlotSummary),
     portrait:
@@ -103,19 +201,41 @@ export function computeCategoryDirtyMap(
     makeup: diffAny(MAKEUP_STRENGTH_SPECS),
     clothing: diffAny(CLOTHING_RETOUCH_SPECS) || Boolean(opts.showClothingMask),
     color:
-      Math.abs((settings.color.exposure ?? 0) - (defaultSettings.color.exposure ?? 0)) > 0.01 ||
-      Math.abs((settings.color.contrast ?? 0) - (defaultSettings.color.contrast ?? 0)) > 0.01 ||
-      Math.abs((settings.color.temperature ?? 0) - (defaultSettings.color.temperature ?? 0)) > 0.01 ||
-      Boolean(settings.lut && settings.lut.strength > 0),
+      colorScopeDirty("color") ||
+      colorScopeDirty("subject") ||
+      colorScopeDirty("background") ||
+      colorScopeDirty("clothing") ||
+      detailDirty ||
+      gradingDirty ||
+      calibrationDirty ||
+      defringeDirty ||
+      relightDirty ||
+      backdropDirty ||
+      restoreDirty ||
+      Math.abs((settings.background_blur ?? 0) - (defaultSettings.background_blur ?? 0)) > 0.005 ||
+      Math.abs((settings.dehaze ?? 0) - (defaultSettings.dehaze ?? 0)) > 0.5 ||
+      Math.abs((settings.vignette_amount ?? 0) - (defaultSettings.vignette_amount ?? 0)) > 0.5 ||
+      Boolean(settings.lut && settings.lut.strength > 0) ||
+      Boolean(recipe.color_match?.reference_path?.trim()),
     local:
       settings.local_adjustments.length > 0 ||
       settings.repairs.length > 0 ||
+      Object.values(settings.mask_corrections ?? {}).some((strokes) => strokes.length > 0) ||
       (settings.liquify_strokes?.length ?? 0) > 0 ||
-      (settings.dodge_burn_strokes?.length ?? 0) > 0,
+      (settings.liquify_freeze_strokes?.length ?? 0) > 0 ||
+      (settings.dodge_burn_strokes?.length ?? 0) > 0 ||
+      (settings.frequency_separation?.low_strokes?.length ?? 0) > 0 ||
+      (settings.frequency_separation?.high_strokes?.length ?? 0) > 0,
     crop:
       settings.framing.aspect_ratio !== defaultSettings.framing.aspect_ratio ||
       settings.framing.rotation !== defaultSettings.framing.rotation ||
-      Math.abs((settings.framing.straighten_angle ?? 0) - (defaultSettings.framing.straighten_angle ?? 0)) > 0.05,
+      Boolean(settings.framing.flip_horizontal) !== Boolean(defaultSettings.framing.flip_horizontal) ||
+      Boolean(settings.framing.flip_vertical) !== Boolean(defaultSettings.framing.flip_vertical) ||
+      Math.abs((settings.framing.straighten_angle ?? 0) - (defaultSettings.framing.straighten_angle ?? 0)) > 0.05 ||
+      Math.abs((settings.framing.perspective_horizontal ?? 0) - (defaultSettings.framing.perspective_horizontal ?? 0)) > 0.05 ||
+      Math.abs((settings.framing.perspective_vertical ?? 0) - (defaultSettings.framing.perspective_vertical ?? 0)) > 0.05 ||
+      Math.abs((settings.framing.lens_distortion ?? 0) - (defaultSettings.framing.lens_distortion ?? 0)) > 0.05 ||
+      cropBoxDirty,
     generative: Boolean(settings.cleanup_id || opts.generativeActive || settings.ai_color?.strength
       || settings.ai_skin || (settings.restore?.mode === "denoise" && settings.restore.strength)),
   };

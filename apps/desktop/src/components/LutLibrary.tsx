@@ -6,9 +6,11 @@ import { OpticalSlider } from "./OpticalSlider";
 
 export function LutLibrary({
   settings,
+  inputPath,
   onChange,
 }: {
   settings: LutSettings | null;
+  inputPath?: string;
   onChange: (settings: LutSettings | null, label?: string) => void;
 }) {
   const [assets, setAssets] = useState<Awaited<ReturnType<typeof listLutAssets>>>([]);
@@ -18,8 +20,17 @@ export function LutLibrary({
   const [status, setStatus] = useState("");
   const [deleteId, setDeleteId] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+  const latestRef = useRef({ settings, onChange });
+  latestRef.current = { settings, onChange };
   const selection = resolveLutSelection(assets, settings);
   const selectedMissing = loaded && selection.missing;
+  const pendingDeleteAsset = deleteId
+    ? assets.find((candidate) => candidate.id === deleteId) ?? null
+    : null;
+
+  useEffect(() => {
+    setDeleteId("");
+  }, [settings?.asset_id, inputPath]);
 
   useEffect(() => {
     let active = true;
@@ -28,6 +39,7 @@ export function LutLibrary({
         if (!active) return;
         setAssets(items);
         setLoaded(true);
+        setError("");
       }).catch((problem: unknown) => {
         if (active) setError(problem instanceof Error ? problem.message : "无法加载 3D LUT 资产库。");
       });
@@ -50,9 +62,10 @@ export function LutLibrary({
       const items = await listLutAssets();
       setAssets(items);
       setLoaded(true);
-      onChange({
+      const latest = latestRef.current;
+      latest.onChange({
         asset_id: imported.id,
-        strength: settings?.asset_id === imported.id ? settings.strength : 1,
+        strength: latest.settings?.asset_id === imported.id ? latest.settings.strength : 1,
       }, `LUT: ${imported.name}`);
       setStatus(`已导入 “${imported.name}” (${imported.size}³)。`);
     } catch (problem) {
@@ -70,7 +83,7 @@ export function LutLibrary({
     setError("");
     try {
       await deleteLutAsset(item.id);
-      setAssets(assets.filter((candidate) => candidate.id !== item.id));
+      setAssets((prev) => prev.filter((candidate) => candidate.id !== item.id));
       setDeleteId("");
       setStatus(`已从本地库移除 “${item.name}”。已有配方保留原哈希引用，可重新导入或切换为“不使用 LUT”。`);
     } catch (problem) {
@@ -105,6 +118,7 @@ export function LutLibrary({
             onChange={(event) => {
               setStatus("");
               setError("");
+              setDeleteId("");
               const asset = assets.find((candidate) => candidate.id === event.target.value);
               onChange(asset ? { asset_id: asset.id, strength: settings?.strength ?? 1 } : null,
                 asset ? `LUT: ${asset.name}` : "清除 LUT");
@@ -133,9 +147,9 @@ export function LutLibrary({
             当前配方引用的 .cube 风格文件未安装。请重新导入原 .cube 文件以恢复哈希匹配，或选择“不使用 LUT”。预览与导出不会静默替换为其他风格。
           </div>
         )}
-        {deleteId && (
+        {pendingDeleteAsset && (
           <div className="lut-delete-confirm" role="group" aria-label="确认删除 LUT">
-            <span>确认从所有配方中移除此 LUT 资产？</span>
+            <span>确认从所有配方中移除 “{pendingDeleteAsset.name}”？</span>
             <button type="button" className="link-btn text-warn" disabled={busy} onClick={() => void removeAsset()}>
               确认删除
             </button>

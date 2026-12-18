@@ -141,6 +141,7 @@ export interface DarkroomGpuDelta {
   hasWbDelta: boolean;
   hasSatDelta: boolean;
   hasVignetteDelta: boolean;
+  hasGlobalHslDelta: boolean;
   hasHslDelta: boolean;
   hasColorGradingDelta: boolean;
   hasSubjectDelta: boolean;
@@ -1022,6 +1023,7 @@ export function computeDarkroomGpuDelta(
     hasSubjectDelta ||
     hasBackgroundDelta ||
     hasClothingDelta ||
+    Boolean(retouchDelta?.useSemanticMask) ||
     Math.abs(dBackgroundBlur) > FLOAT_EPS;
 
   if (needsSemanticMask && !options?.hasSemanticMask) {
@@ -1160,6 +1162,7 @@ export function computeDarkroomGpuDelta(
     hasWbDelta: globalScope.hasWbDelta,
     hasSatDelta: globalScope.hasSatDelta,
     hasVignetteDelta,
+    hasGlobalHslDelta: globalScope.hasHslDelta,
     hasHslDelta: globalScope.hasHslDelta || scopeHslChannel > 0,
     hasColorGradingDelta,
     hasSubjectDelta,
@@ -1768,7 +1771,7 @@ vec3 applyDefringeGpu(vec3 rgb, vec2 uv) {
   }
   float pW = hueBandMembership(hueDeg, u_defringeHues.x, u_defringeHues.y) * u_defringeAmts.x;
   float gW = hueBandMembership(hueDeg, u_defringeHues.z, u_defringeHues.w) * u_defringeAmts.y;
-  float fAmt = clamp(max(pW, gW), -0.95, 0.95) * edgeGate * satGate;
+  float fAmt = clamp(pW + gW, -0.95, 0.95) * edgeGate * satGate;
   if (abs(fAmt) <= 1e-4) return rgb;
 
   vec3 lab = srgbToLab(rgb);
@@ -2435,7 +2438,7 @@ export function createWebglDarkroomRenderer(canvas: HTMLCanvasElement): WebglDar
       );
       gl.uniform4f(
         uniforms.flags2,
-        delta.hasHslDelta && delta.scopeHslChannel === 0 ? 1 : 0,
+        delta.hasGlobalHslDelta ? 1 : 0,
         delta.hasColorGradingDelta ? 1 : 0,
         delta.hasSubjectDelta || delta.hasBackgroundDelta ? 1 : 0,
         delta.hasClothingDelta ? 1 : 0,

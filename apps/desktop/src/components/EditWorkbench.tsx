@@ -61,8 +61,9 @@ function getPresetTitle(preset?: PresetConfig | null, fallbackName?: string): st
 export function buildGenerativePanelKeys(
   inputPath?: string,
   cleanupId?: string | null,
+  virtualCopyId?: string,
 ): { quick: string; cleanup: string } {
-  const scope = JSON.stringify([inputPath ?? null, cleanupId ?? null]);
+  const scope = JSON.stringify([inputPath ?? null, cleanupId ?? null, virtualCopyId ?? null]);
   return {
     quick: `ai-quick:${scope}`,
     cleanup: `cleanup:${scope}`,
@@ -177,6 +178,8 @@ export interface EditWorkbenchProps {
   autoPilotBusy?: boolean;
   onRunAutoPilot?: () => void;
   cropMode?: boolean;
+  draftFraming?: Framing | null;
+  onDraftFramingChange?: (framing: Framing) => void;
   onToggleCropMode?: () => void;
   liquifyState?: LiquifyEditorState;
   onLiquifyState?: (patch: Partial<LiquifyEditorState>) => void;
@@ -257,6 +260,8 @@ export function EditWorkbench({
   autoPilotBusy = false,
   onRunAutoPilot,
   cropMode = false,
+  draftFraming = null,
+  onDraftFramingChange,
   onToggleCropMode,
   liquifyState = DEFAULT_LIQUIFY_STATE,
   onLiquifyState,
@@ -388,8 +393,13 @@ export function EditWorkbench({
 
   const updateColor = (partial: Partial<ColorAdjustments>, label = "Color") =>
     onChange({ ...recipe, adjustments: { ...settings, [scope]: { ...color, ...partial } } }, label);
-  const updateFraming = (partial: Partial<Framing>, label = "Framing") =>
+  const updateFraming = (partial: Partial<Framing>, label = "Framing") => {
+    if (cropMode && onDraftFramingChange) {
+      onDraftFramingChange({ ...(draftFraming ?? settings.framing), ...partial });
+      return;
+    }
     onChange({ ...recipe, adjustments: { ...settings, framing: { ...settings.framing, ...partial } } }, label);
+  };
   const updateBand = (key: keyof typeof band, value: number) =>
     updateColor({ hsl: { ...color.hsl, [hue]: { ...band, [key]: value } } }, `HSL ${hue} ${key}`);
 
@@ -403,6 +413,8 @@ export function EditWorkbench({
     onLocalSettings,
     manualRepair,
     cropMode,
+    draftFraming,
+    onDraftFramingChange,
     onToggleCropMode,
     liquifyState,
     onLiquifyState,
@@ -550,6 +562,7 @@ export function EditWorkbench({
 
           {virtualCopies && virtualCopies.length > 0 && onCreateVirtualCopy && onSelectVirtualCopy && (
             <VirtualCopiesStrip
+              inputPath={inputPath}
               virtualCopies={virtualCopies}
               activeVirtualCopyId={activeVirtualCopyId}
               onCreateVirtualCopy={onCreateVirtualCopy}
@@ -742,6 +755,7 @@ export function EditWorkbench({
                 <div className="slider-stack">
                   <LutLibrary
                     settings={settings.lut}
+                    inputPath={inputPath}
                     onChange={(lut, label) => onLocalSettings({ ...settings, lut }, label)}
                   />
                   <div className="edit-subdivider">AI 追色</div>
@@ -763,7 +777,7 @@ export function EditWorkbench({
 
           <div className="inspector-category-pane" hidden={activeCategory !== "generative"}>
             {activeCategory === "generative" && (() => {
-              const keys = buildGenerativePanelKeys(inputPath, settings.cleanup_id);
+              const keys = buildGenerativePanelKeys(inputPath, settings.cleanup_id, activeVirtualCopyId);
               return (
                 <>
                   <AiAdjustmentPanel

@@ -836,6 +836,7 @@ export function connectJobWebSocket(
       reconnectAttempts = 0;
     };
     ws.onmessage = (event) => {
+      if (closedByCaller) return;
       try {
         const data = JSON.parse(event.data as string) as BatchJobStatus & { error?: string };
         if (data && data.job_id) {
@@ -849,7 +850,8 @@ export function connectJobWebSocket(
       }
     };
     ws.onclose = () => {
-      if (closedByCaller || reachedTerminal) {
+      if (closedByCaller) return;
+      if (reachedTerminal) {
         onClose?.();
         return;
       }
@@ -861,12 +863,13 @@ export function connectJobWebSocket(
       }
       listJobs()
         .then((jobs) => {
+          if (closedByCaller) return;
           const found = jobs.find((item) => item.job_id === jobId);
           if (found) onUpdate(found);
         })
         .catch(() => {})
         .finally(() => {
-          onClose?.();
+          if (!closedByCaller) onClose?.();
         });
     };
   };
@@ -1559,14 +1562,14 @@ export async function importCommercialPresetsV2(files: File[]): Promise<PresetBa
   });
   if (!response.ok) {
     let detail = `导入商业预设失败 (HTTP ${response.status})`;
-    try {
-      const payload = (await response.json()) as { detail?: string };
-      if (typeof payload.detail === "string" && payload.detail) {
-        detail = payload.detail;
+    const raw = await response.text().catch(() => "");
+    if (raw) {
+      try {
+        const payload = JSON.parse(raw) as { detail?: string };
+        detail = typeof payload.detail === "string" && payload.detail ? payload.detail : raw;
+      } catch {
+        detail = raw;
       }
-    } catch {
-      const text = await response.text().catch(() => "");
-      if (text) detail = text;
     }
     throw new ApiHttpError(response.status, detail);
   }
@@ -1658,14 +1661,14 @@ export function fetchPresetV2Thumbnails(
 
 async function throwFormApiError(response: Response, fallbackPrefix: string): Promise<never> {
   let detail = `${fallbackPrefix} (HTTP ${response.status})`;
-  try {
-    const payload = (await response.json()) as { detail?: string };
-    if (typeof payload.detail === "string" && payload.detail) {
-      detail = payload.detail;
+  const raw = await response.text().catch(() => "");
+  if (raw) {
+    try {
+      const payload = JSON.parse(raw) as { detail?: string };
+      detail = typeof payload.detail === "string" && payload.detail ? payload.detail : raw;
+    } catch {
+      detail = raw;
     }
-  } catch {
-    const text = await response.text().catch(() => "");
-    if (text) detail = text;
   }
   throw new ApiHttpError(response.status, detail);
 }

@@ -52,6 +52,18 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     }
   }, []);
 
+  useEffect(() => {
+    setSelectedId(activeProjectId ?? null);
+    setPendingRestore(null);
+    setBlocked(null);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    if (activeProjectName) {
+      setName(activeProjectName);
+    }
+  }, [activeProjectName]);
+
   useEffect(() => { void refresh(); }, [refresh]);
 
   const save = async () => {
@@ -60,6 +72,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     setError(null);
     setNotice(null);
     setBlocked(null);
+    setPendingRestore(null);
     try {
       const created = await createProjectSnapshot({
         ...(activeProjectId ? { project_id: activeProjectId } : {}),
@@ -128,7 +141,11 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
     <summary><History size={14} /> 项目版本 <span>{selected?.versions.length ?? 0} 个快照</span></summary>
     <div className="project-version-toolbar">
       {projects.length > 0 && <select aria-label="已保存项目" value={selected?.project_id ?? ""}
-        onChange={(event) => { setSelectedId(event.target.value || null); setBlocked(null); }}>
+        onChange={(event) => {
+          setSelectedId(event.target.value || null);
+          setBlocked(null);
+          setPendingRestore(null);
+        }}>
         <option value="">选择已保存项目</option>
         {projects.map((project) => <option value={project.project_id} key={project.project_id}>
           {project.project_name} · {project.versions.length} 版

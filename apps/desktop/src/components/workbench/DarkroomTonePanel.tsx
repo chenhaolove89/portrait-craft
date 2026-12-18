@@ -13,6 +13,7 @@ import {
 import { ColorGradingWheels } from "../ColorGradingWheels";
 import { OpticalSlider } from "../OpticalSlider";
 import { ToneCurveEditor } from "../ToneCurveEditor";
+import { CollapsibleDetails } from "./CollapsibleDetails";
 import { DarkroomAiEnhancePanels } from "./DarkroomAiEnhancePanels";
 import type {
   AccelerationStatus,
@@ -357,8 +358,11 @@ export function DarkroomTonePanel({
               </>
             )}
           </div>
-          <details className="edit-subdetails" open={hasBackdrop}>
-            <summary>纯净背景与智能换底</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasBackdrop}
+            summary="纯净背景与智能换底"
+          >
             <div className="slider-stack">
               <OpticalSlider
                 label="背景祛瑕疵匀净"
@@ -458,7 +462,7 @@ export function DarkroomTonePanel({
                 </>
               )}
             </div>
-          </details>
+          </CollapsibleDetails>
         </>
       )}
       {colorSliders(TONE)}
@@ -509,8 +513,11 @@ export function DarkroomTonePanel({
       </details>
       {scope === "color" && (
         <>
-          <details className="edit-subdetails" open={hasGrading}>
-            <summary>颜色分级三色轮（Color Grading）</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasGrading}
+            summary="颜色分级三色轮（Color Grading）"
+          >
             <ColorGradingWheels
               value={colorGrading}
               defaultValue={defaultGrading}
@@ -518,10 +525,13 @@ export function DarkroomTonePanel({
                 onChange({ ...recipe, adjustments: { ...settings, color_grading: next } }, label)
               }
             />
-          </details>
+          </CollapsibleDetails>
 
-          <details className="edit-subdetails" open={hasCal}>
-            <summary>相机三原色校准（Camera Calibration）</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasCal}
+            summary="相机三原色校准（Camera Calibration）"
+          >
             <div className="slider-stack">
               <div className="pro-panel-subhead">
                 <span>线性三原色矩阵 · 保持白点中性</span>
@@ -612,10 +622,13 @@ export function DarkroomTonePanel({
                 onChange={(v) => updateCalibration({ blue_saturation: Math.round(v) }, "相机校准·蓝原色饱和度")}
               />
             </div>
-          </details>
+          </CollapsibleDetails>
 
-          <details className="edit-subdetails" open={hasLens}>
-            <summary>镜头光学与去紫边 / 绿边（Lens）</summary>
+          <CollapsibleDetails
+            className="edit-subdetails"
+            autoOpen={hasLens}
+            summary="镜头光学与去紫边 / 绿边（Lens）"
+          >
             <div className="slider-stack">
               <div className="pro-panel-subhead">
                 <span>
@@ -743,7 +756,7 @@ export function DarkroomTonePanel({
                 </div>
               )}
             </div>
-          </details>
+          </CollapsibleDetails>
 
           <details className="edit-subdetails">
             <summary>去雾与暗角（Vignette & Dehaze）</summary>

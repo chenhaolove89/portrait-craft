@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { AlertTriangle, Check, Layers, Palette, ShieldCheck, Sparkles, User, X } from "lucide-react";
 import { PRESET_SCOPE_META } from "../services/presetStack";
 import type { CommunityInstallPreview, PresetKind } from "../types/api";
@@ -26,6 +27,23 @@ export function DeepLinkInstallDialog({
   onConfirm,
   onCancel,
 }: DeepLinkInstallDialogProps) {
+  const pressedBackdropRef = useRef(false);
+  const cancelRef = useRef(onCancel);
+  cancelRef.current = onCancel;
+
+  useEffect(() => {
+    if (!preview) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!installing) cancelRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [installing, preview]);
+
   if (!preview) return null;
 
   const { preset } = preview;
@@ -38,6 +56,16 @@ export function DeepLinkInstallDialog({
       role="dialog"
       aria-modal="true"
       aria-label="安全确认安装社区开放预设"
+      onKeyDown={(event) => event.stopPropagation()}
+      onPointerDown={(event) => {
+        pressedBackdropRef.current = event.target === event.currentTarget;
+      }}
+      onPointerUp={(event) => {
+        if (pressedBackdropRef.current && event.target === event.currentTarget && !installing) {
+          onCancel();
+        }
+        pressedBackdropRef.current = false;
+      }}
     >
       <div className="modal-card deep-link-install-dialog">
         <div className="deep-link-install-head">

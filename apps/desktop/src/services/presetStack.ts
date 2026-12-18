@@ -907,6 +907,7 @@ export function materializeSlotIntoRecipe(
     );
     const defRes = defaultRestoreSettings();
     const baseRes = baseAdj.restore ?? defRes;
+    const dFaceEn = deltas["a.restore.face_restore_enabled"];
     nextAdj.restore = {
       ...defRes,
       ...baseRes,
@@ -918,6 +919,37 @@ export function materializeSlotIntoRecipe(
         baseRes.strength ?? 0,
         s,
         typeof deltas["a.restore.strength"] === "number" ? (deltas["a.restore.strength"] as number) : 0,
+        0,
+        100,
+      ),
+      detail_preserve: scaleScalar(
+        defRes.detail_preserve,
+        baseRes.detail_preserve ?? defRes.detail_preserve,
+        s,
+        typeof deltas["a.restore.detail_preserve"] === "number" ? (deltas["a.restore.detail_preserve"] as number) : 0,
+        0,
+        100,
+      ),
+      face_restore_enabled: typeof dFaceEn === "boolean"
+        ? dFaceEn
+        : (s > 0 ? Boolean(baseRes.face_restore_enabled) : false),
+      face_restore_fidelity: scaleScalar(
+        defRes.face_restore_fidelity,
+        baseRes.face_restore_fidelity ?? defRes.face_restore_fidelity,
+        s,
+        typeof deltas["a.restore.face_restore_fidelity"] === "number"
+          ? (deltas["a.restore.face_restore_fidelity"] as number)
+          : 0,
+        0.65,
+        0.95,
+      ),
+      face_restore_strength: scaleScalar(
+        defRes.face_restore_strength,
+        baseRes.face_restore_strength ?? defRes.face_restore_strength,
+        s,
+        typeof deltas["a.restore.face_restore_strength"] === "number"
+          ? (deltas["a.restore.face_restore_strength"] as number)
+          : 0,
         0,
         100,
       ),
@@ -1265,14 +1297,17 @@ function reconcileSlotManualEdit(
     for (const key of ["flyaway_removal", "outer_flyaway_removal", "teeth_whitening", "catchlight"] as const) {
       const bMod = bFd[key] ?? { enabled: false, strength: 0 };
       const bStr = bMod.enabled ? bMod.strength : 0;
-      if (pFd[key].enabled !== nFd[key].enabled) {
-        changed = true;
-        const effEn = bMod.enabled && s > 0;
-        if (nFd[key].enabled === effEn) delete deltas[`a.facial_details.${key}.enabled`];
-        else deltas[`a.facial_details.${key}.enabled`] = nFd[key].enabled;
-      }
-      if (updateScalarDelta(deltas, `a.facial_details.${key}.strength`, pFd[key].strength, nFd[key].strength, 0, bStr, s)) {
-        changed = true;
+      const strKey = `a.facial_details.${key}.strength`;
+      const enKey = `a.facial_details.${key}.enabled`;
+      const strChanged = updateScalarDelta(deltas, strKey, pFd[key].strength, nFd[key].strength, 0, bStr, s);
+      if (strChanged) changed = true;
+      if (pFd[key].enabled !== nFd[key].enabled || (strChanged && enKey in deltas)) {
+        if (pFd[key].enabled !== nFd[key].enabled) changed = true;
+        const nextDStr = typeof deltas[strKey] === "number" ? (deltas[strKey] as number) : 0;
+        const nextEffStr = scaleScalar(0, bStr, s, nextDStr, 0, 1);
+        const autoEn = (bMod.enabled && s > 0) || nextEffStr > EPSILON;
+        if (nFd[key].enabled === autoEn) delete deltas[enKey];
+        else deltas[enKey] = nFd[key].enabled;
       }
     }
     if (pFd.catchlight_style !== nFd.catchlight_style) {
@@ -1429,7 +1464,9 @@ function reconcileSlotManualEdit(
   if (scopeSet.has("scene.lut")) {
     const pLut = prevRecipe.adjustments.lut;
     const nLut = nextRecipe.adjustments.lut;
-    const bLut = baseAdj.lut ?? null;
+    const bLut = baseAdj.lut ?? (slot.baseline.lut_bundle
+      ? { asset_id: slot.baseline.lut_bundle.asset_id, strength: slot.baseline.lut_bundle.strength }
+      : null);
     if (pLut?.asset_id !== nLut?.asset_id) {
       changed = true;
       if ((nLut?.asset_id ?? null) === (bLut?.asset_id ?? null)) delete deltas["a.lut.asset_id"];
@@ -1452,9 +1489,10 @@ function reconcileSlotManualEdit(
     if (updateScalarDelta(deltas, "a.vignette_amount", prevRecipe.adjustments.vignette_amount ?? 0, nextRecipe.adjustments.vignette_amount ?? 0, 0, baseAdj.vignette_amount ?? 0, s)) changed = true;
     if (updateScalarDelta(deltas, "a.vignette_midpoint", prevRecipe.adjustments.vignette_midpoint ?? 50, nextRecipe.adjustments.vignette_midpoint ?? 50, 50, baseAdj.vignette_midpoint ?? 50, s)) changed = true;
     if (updateScalarDelta(deltas, "a.vignette_feather", prevRecipe.adjustments.vignette_feather ?? 50, nextRecipe.adjustments.vignette_feather ?? 50, 50, baseAdj.vignette_feather ?? 50, s)) changed = true;
-    const pRes = prevRecipe.adjustments.restore ?? defaultRestoreSettings();
-    const nRes = nextRecipe.adjustments.restore ?? defaultRestoreSettings();
-    const bRes = { ...defaultRestoreSettings(), ...(baseAdj.restore ?? {}) };
+    const defRes = defaultRestoreSettings();
+    const pRes = prevRecipe.adjustments.restore ?? defRes;
+    const nRes = nextRecipe.adjustments.restore ?? defRes;
+    const bRes = { ...defRes, ...(baseAdj.restore ?? {}) };
     if (pRes.mode !== nRes.mode) {
       changed = true;
       const effMode = s > 0 ? bRes.mode : "off";
@@ -1462,6 +1500,15 @@ function reconcileSlotManualEdit(
       else deltas["a.restore.mode"] = nRes.mode;
     }
     if (updateScalarDelta(deltas, "a.restore.strength", pRes.strength, nRes.strength, 0, bRes.strength, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.restore.detail_preserve", pRes.detail_preserve, nRes.detail_preserve, defRes.detail_preserve, bRes.detail_preserve, s)) changed = true;
+    if (pRes.face_restore_enabled !== nRes.face_restore_enabled) {
+      changed = true;
+      const effFaceEn = s > 0 ? Boolean(bRes.face_restore_enabled) : false;
+      if (nRes.face_restore_enabled === effFaceEn) delete deltas["a.restore.face_restore_enabled"];
+      else deltas["a.restore.face_restore_enabled"] = nRes.face_restore_enabled;
+    }
+    if (updateScalarDelta(deltas, "a.restore.face_restore_fidelity", pRes.face_restore_fidelity, nRes.face_restore_fidelity, defRes.face_restore_fidelity, bRes.face_restore_fidelity, s)) changed = true;
+    if (updateScalarDelta(deltas, "a.restore.face_restore_strength", pRes.face_restore_strength, nRes.face_restore_strength, defRes.face_restore_strength, bRes.face_restore_strength, s)) changed = true;
   }
 
   if (!changed) return slot;
@@ -1616,7 +1663,8 @@ export function detectChangedScopes(recipe: WorkbenchRecipe): PresetScope[] {
     det.grain > EPSILON ||
     Math.abs(adj.dehaze ?? 0) > EPSILON ||
     Math.abs(adj.vignette_amount ?? 0) > EPSILON ||
-    (res.mode !== "off" && res.strength > EPSILON)
+    (res.mode !== "off" && res.strength > EPSILON) ||
+    Boolean(res.face_restore_enabled)
   ) {
     scopes.push("scene.detail_effects");
   }
@@ -1719,17 +1767,105 @@ export function isLikelyPresetV2File(text: string, filename = ""): boolean {
   return trimmed.includes('"portrait-craft.preset"');
 }
 
+const VALID_PRESET_KINDS = new Set<PresetKind>(["portrait", "scene", "combo", "modifier"]);
+const VALID_PRESET_SCOPES = new Set<PresetScope>([...PORTRAIT_SCOPES, ...SCENE_SCOPES]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
 export function parsePresetV2Json(text: string): PresetV2 {
-  const parsed = JSON.parse(text) as Partial<PresetV2>;
+  const raw = JSON.parse(text) as unknown;
+  if (!isPlainRecord(raw)) {
+    throw new Error("无效的 Portrait Craft v2 (.pcpreset) 预设文件。");
+  }
+  const parsed = raw as Partial<PresetV2>;
   if (
-    !parsed ||
     parsed.schema !== "portrait-craft.preset" ||
     parsed.version !== 2 ||
     typeof parsed.name !== "string" ||
-    !Array.isArray(parsed.scopes) ||
-    parsed.scopes.length === 0
+    !parsed.name.trim() ||
+    !Array.isArray(parsed.scopes)
   ) {
     throw new Error("无效的 Portrait Craft v2 (.pcpreset) 预设文件。");
   }
-  return parsed as PresetV2;
+
+  const validScopes = Array.from(
+    new Set(
+      parsed.scopes.filter(
+        (sc): sc is PresetScope =>
+          typeof sc === "string" && VALID_PRESET_SCOPES.has(sc as PresetScope),
+      ),
+    ),
+  );
+  if (validScopes.length === 0) {
+    throw new Error("预设文件缺少有效的参数作用域 (scopes)。");
+  }
+
+  if (parsed.kind !== undefined && (typeof parsed.kind !== "string" || !VALID_PRESET_KINDS.has(parsed.kind as PresetKind))) {
+    throw new Error("预设文件包含不支持的类型 (kind)。");
+  }
+  const kind: PresetKind =
+    parsed.kind && VALID_PRESET_KINDS.has(parsed.kind)
+      ? parsed.kind
+      : inferPresetKindFromScopes(validScopes);
+
+  if (!isPlainRecord(parsed.payload)) {
+    throw new Error("预设文件缺少有效的参数载荷 (payload)。");
+  }
+  const rawStrengths = parsed.payload.strengths;
+  const rawAdjustments = parsed.payload.adjustments;
+  if (
+    (rawStrengths !== undefined && !isPlainRecord(rawStrengths)) ||
+    (rawAdjustments !== undefined && !isPlainRecord(rawAdjustments))
+  ) {
+    throw new Error("预设文件的参数结构格式损坏。");
+  }
+
+  const now = new Date().toISOString();
+  const originRecord = isPlainRecord(parsed.origin) ? parsed.origin : null;
+  const authorRecord = isPlainRecord(parsed.author) ? parsed.author : null;
+  const defaultStrength =
+    typeof parsed.default_strength === "number" && Number.isFinite(parsed.default_strength)
+      ? clamp(parsed.default_strength, 0, 1.5)
+      : 1.0;
+
+  return {
+    ...(parsed as PresetV2),
+    schema: "portrait-craft.preset",
+    version: 2,
+    id: typeof parsed.id === "string" && parsed.id.trim() ? parsed.id.trim() : `imported:${Date.now()}`,
+    kind,
+    name: parsed.name.trim(),
+    category: typeof parsed.category === "string" && parsed.category.trim() ? parsed.category.trim() : "导入预设",
+    tags: Array.isArray(parsed.tags)
+      ? parsed.tags.filter((tag): tag is string => typeof tag === "string" && tag.trim().length > 0)
+      : [],
+    description: typeof parsed.description === "string" ? parsed.description : "",
+    builtin: Boolean(parsed.builtin),
+    favorite: Boolean(parsed.favorite),
+    author: {
+      name: typeof authorRecord?.name === "string" && authorRecord.name.trim() ? authorRecord.name.trim() : "Unknown",
+      ...(typeof authorRecord?.url === "string" ? { url: authorRecord.url } : {}),
+      ...(typeof authorRecord?.license === "string" ? { license: authorRecord.license } : {}),
+    },
+    origin: {
+      source: typeof originRecord?.source === "string" ? (originRecord.source as PresetV2["origin"]["source"]) : "native",
+      ...(typeof originRecord?.imported_at === "string" ? { imported_at: originRecord.imported_at } : {}),
+      ...(typeof originRecord?.fidelity_note === "string" ? { fidelity_note: originRecord.fidelity_note } : {}),
+      ...(typeof originRecord?.source_filename === "string" ? { source_filename: originRecord.source_filename } : {}),
+    },
+    scopes: validScopes,
+    default_strength: defaultStrength,
+    child_safe: Boolean(parsed.child_safe),
+    payload: {
+      strengths: isPlainRecord(rawStrengths) ? (rawStrengths as PresetPayload["strengths"]) : {},
+      adjustments: isPlainRecord(rawAdjustments) ? (rawAdjustments as PresetPayload["adjustments"]) : {},
+      ...(isPlainRecord(parsed.payload.lut_bundle)
+        ? { lut_bundle: parsed.payload.lut_bundle as PresetPayload["lut_bundle"] }
+        : {}),
+    },
+    created_at: typeof parsed.created_at === "string" ? parsed.created_at : now,
+    updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : now,
+  };
 }

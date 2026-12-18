@@ -61,6 +61,7 @@ function roundPressure(v: number): number {
 export function resolvePointerDynamics(
   event: PointerEventLike,
   sensitivity = 0.85,
+  previousPressure?: number,
 ): PointerDynamics {
   const ptrType = (event.pointerType ?? "").toLowerCase();
   const isPen = ptrType === "pen" || ptrType === "stylus";
@@ -69,6 +70,20 @@ export function resolvePointerDynamics(
     : 0;
 
   if (!isPen || raw <= 0) {
+    if (
+      isPen &&
+      typeof previousPressure === "number" &&
+      Number.isFinite(previousPressure) &&
+      previousPressure > 0
+    ) {
+      return {
+        isPen: true,
+        rawPressure: 0,
+        effectivePressure: roundPressure(clamp(previousPressure, 0.08, 1)),
+        tiltMagnitude: 0,
+        tiltFactor: 1,
+      };
+    }
     return {
       isPen: false,
       rawPressure: 1,

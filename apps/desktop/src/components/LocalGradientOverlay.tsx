@@ -1,6 +1,11 @@
 import { useId, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import { toFramedPoint, toSourcePoint } from "../services/framing";
+import {
+  toFramedPoint,
+  toFramedPointUnclamped,
+  toSourcePoint,
+  toSourcePointUnclamped,
+} from "../services/framing";
 import { DEFAULT_LINEAR_GRADIENT, DEFAULT_RADIAL_GRADIENT } from "../services/local";
 import type {
   EditPreview,
@@ -21,18 +26,19 @@ interface LocalGradientOverlayProps {
 }
 
 type DragTarget =
-  | { kind: "linear_start"; draft: LinearGradientMask }
-  | { kind: "linear_end"; draft: LinearGradientMask }
+  | { kind: "linear_start"; origLayer: LocalAdjustment; draft: LinearGradientMask }
+  | { kind: "linear_end"; origLayer: LocalAdjustment; draft: LinearGradientMask }
   | {
       kind: "linear_move";
+      origLayer: LocalAdjustment;
       startClient: [number, number];
       orig: LinearGradientMask;
       draft: LinearGradientMask;
     }
-  | { kind: "radial_center"; draft: RadialGradientMask }
-  | { kind: "radial_rx"; draft: RadialGradientMask }
-  | { kind: "radial_ry"; draft: RadialGradientMask }
-  | { kind: "radial_rotate"; draft: RadialGradientMask };
+  | { kind: "radial_center"; origLayer: LocalAdjustment; draft: RadialGradientMask }
+  | { kind: "radial_rx"; origLayer: LocalAdjustment; draft: RadialGradientMask }
+  | { kind: "radial_ry"; origLayer: LocalAdjustment; draft: RadialGradientMask }
+  | { kind: "radial_rotate"; origLayer: LocalAdjustment; draft: RadialGradientMask };
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 const round4 = (v: number) => Math.round(v * 10000) / 10000;
@@ -47,6 +53,7 @@ export function LocalGradientOverlay({
 }: LocalGradientOverlayProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const gradId = useId();
+  const dragRef = useRef<DragTarget | null>(null);
   const [drag, setDrag] = useState<DragTarget | null>(null);
 
   const maskType = layer.mask_type ?? "brush";
@@ -69,17 +76,32 @@ export function LocalGradientOverlay({
   }, [activeLinear, framing, preview.source_size]);
 
   const radialFramed = useMemo(() => {
-    const c = toFramedPoint(activeRadial.center, preview.source_size, framing);
+    const cSrc = activeRadial.center;
     const angleRad = (activeRadial.angle * Math.PI) / 180;
     const rx = activeRadial.radii[0];
     const ry = activeRadial.radii[1];
-    const rxPt: SourcePoint = [clamp01(c[0] + Math.cos(angleRad) * rx), clamp01(c[1] + Math.sin(angleRad) * rx)];
-    const ryPt: SourcePoint = [clamp01(c[0] - Math.sin(angleRad) * ry), clamp01(c[1] + Math.cos(angleRad) * ry)];
-    const rotPt: SourcePoint = [
-      clamp01(c[0] + Math.sin(angleRad) * Math.min(0.45, ry + 0.05)),
-      clamp01(c[1] - Math.cos(angleRad) * Math.min(0.45, ry + 0.05)),
-    ];
-    return { center: c, rx, ry, angle: activeRadial.angle, rxPt, ryPt, rotPt };
+    const rxSrc: SourcePoint = [cSrc[0] + Math.cos(angleRad) * rx, cSrc[1] + Math.sin(angleRad) * rx];
+    const rySrc: SourcePoint = [cSrc[0] - Math.sin(angleRad) * ry, cSrc[1] + Math.cos(angleRad) * ry];
+    const rotLen = Math.min(0.45, ry + 0.05);
+    const rotSrc: SourcePoint = [cSrc[0] + Math.sin(angleRad) * rotLen, cSrc[1] - Math.cos(angleRad) * rotLen];
+    const c = toFramedPointUnclamped(cSrc, preview.source_size, framing);
+    const rxTip = toFramedPointUnclamped(rxSrc, preview.source_size, framing);
+    const ryTip = toFramedPointUnclamped(rySrc, preview.source_size, framing);
+    const rotTip = toFramedPointUnclamped(rotSrc, preview.source_size, framing);
+    const vx: [number, number] = [rxTip[0] - c[0], rxTip[1] - c[1]];
+    const vy: [number, number] = [ryTip[0] - c[0], ryTip[1] - c[1]];
+    return {
+      center: [clamp01(c[0]), clamp01(c[1])] as SourcePoint,
+      rawCenter: c,
+      vx,
+      vy,
+      rx,
+      ry,
+      angle: activeRadial.angle,
+      rxPt: [clamp01(rxTip[0]), clamp01(rxTip[1])] as SourcePoint,
+      ryPt: [clamp01(ryTip[0]), clamp01(ryTip[1])] as SourcePoint,
+      rotPt: [clamp01(rotTip[0]), clamp01(rotTip[1])] as SourcePoint,
+    };
   }, [activeRadial, framing, preview.source_size]);
 
   if (maskType !== "linear_gradient" && maskType !== "radial_gradient") {
@@ -111,94 +133,122 @@ export function LocalGradientOverlay({
     );
   }
 
-  function startTargetDrag(target: DragTarget, event: ReactPointerEvent<HTMLElement>) {
+  function startTargetDrag(
+    target:
+      | { kind: "linear_start"; draft: LinearGradientMask }
+      | { kind: "linear_end"; draft: LinearGradientMask }
+      | { kind: "linear_move"; startClient: [number, number]; orig: LinearGradientMask; draft: LinearGradientMask }
+      | { kind: "radial_center"; draft: RadialGradientMask }
+      | { kind: "radial_rx"; draft: RadialGradientMask }
+      | { kind: "radial_ry"; draft: RadialGradientMask }
+      | { kind: "radial_rotate"; draft: RadialGradientMask },
+    event: ReactPointerEvent<HTMLElement>,
+  ) {
     if (suspended || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
+    const withOrig: DragTarget = { ...target, origLayer: layer };
+    dragRef.current = withOrig;
+    setDrag(withOrig);
     try {
       stageRef.current?.setPointerCapture(event.pointerId);
     } catch {
       // Ignore synthetic events where pointer capture is unavailable.
     }
-    setDrag(target);
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!drag) return;
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
     const pt = clientToNorm(event.clientX, event.clientY);
-    if (drag.kind === "linear_start") {
+    if (activeDrag.kind === "linear_start") {
       const src = toSourcePoint(pt, preview.source_size, framing);
-      const next: LinearGradientMask = { start: src, end: drag.draft.end };
-      setDrag({ ...drag, draft: next });
+      const next: LinearGradientMask = { start: src, end: activeDrag.draft.end };
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyLinearDraft(next, false);
       return;
     }
-    if (drag.kind === "linear_end") {
+    if (activeDrag.kind === "linear_end") {
       const src = toSourcePoint(pt, preview.source_size, framing);
-      const next: LinearGradientMask = { start: drag.draft.start, end: src };
-      setDrag({ ...drag, draft: next });
+      const next: LinearGradientMask = { start: activeDrag.draft.start, end: src };
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyLinearDraft(next, false);
       return;
     }
-    if (drag.kind === "linear_move") {
-      const startFramed = toFramedPoint(drag.orig.start, preview.source_size, framing);
-      const dx = pt[0] - drag.startClient[0];
-      const dy = pt[1] - drag.startClient[1];
-      const endFramed = toFramedPoint(drag.orig.end, preview.source_size, framing);
+    if (activeDrag.kind === "linear_move") {
+      const startFramed = toFramedPoint(activeDrag.orig.start, preview.source_size, framing);
+      const dx = pt[0] - activeDrag.startClient[0];
+      const dy = pt[1] - activeDrag.startClient[1];
+      const endFramed = toFramedPoint(activeDrag.orig.end, preview.source_size, framing);
       const nextStart: SourcePoint = [clamp01(startFramed[0] + dx), clamp01(startFramed[1] + dy)];
       const nextEnd: SourcePoint = [clamp01(endFramed[0] + dx), clamp01(endFramed[1] + dy)];
       const next: LinearGradientMask = {
         start: toSourcePoint(nextStart, preview.source_size, framing),
         end: toSourcePoint(nextEnd, preview.source_size, framing),
       };
-      setDrag({ ...drag, draft: next });
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyLinearDraft(next, false);
       return;
     }
-    if (drag.kind === "radial_center") {
+    if (activeDrag.kind === "radial_center") {
       const src = toSourcePoint(pt, preview.source_size, framing);
-      const next: RadialGradientMask = { ...drag.draft, center: src };
-      setDrag({ ...drag, draft: next });
+      const next: RadialGradientMask = { ...activeDrag.draft, center: src };
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyRadialDraft(next, false);
       return;
     }
-    const c = toFramedPoint(drag.draft.center, preview.source_size, framing);
-    const angleRad = (drag.draft.angle * Math.PI) / 180;
-    if (drag.kind === "radial_rx") {
-      const dist = Math.abs((pt[0] - c[0]) * Math.cos(angleRad) + (pt[1] - c[1]) * Math.sin(angleRad));
+    const srcPt = toSourcePointUnclamped(pt, preview.source_size, framing);
+    const cSrc = activeDrag.draft.center;
+    const angleRad = (activeDrag.draft.angle * Math.PI) / 180;
+    if (activeDrag.kind === "radial_rx") {
+      const dist = Math.abs((srcPt[0] - cSrc[0]) * Math.cos(angleRad) + (srcPt[1] - cSrc[1]) * Math.sin(angleRad));
       const next: RadialGradientMask = {
-        ...drag.draft,
-        radii: [Math.max(0.03, Math.min(1.5, round4(dist))), drag.draft.radii[1]],
+        ...activeDrag.draft,
+        radii: [Math.max(0.03, Math.min(1.5, round4(dist))), activeDrag.draft.radii[1]],
       };
-      setDrag({ ...drag, draft: next });
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyRadialDraft(next, false);
       return;
     }
-    if (drag.kind === "radial_ry") {
-      const dist = Math.abs(-(pt[0] - c[0]) * Math.sin(angleRad) + (pt[1] - c[1]) * Math.cos(angleRad));
+    if (activeDrag.kind === "radial_ry") {
+      const dist = Math.abs(-(srcPt[0] - cSrc[0]) * Math.sin(angleRad) + (srcPt[1] - cSrc[1]) * Math.cos(angleRad));
       const next: RadialGradientMask = {
-        ...drag.draft,
-        radii: [drag.draft.radii[0], Math.max(0.03, Math.min(1.5, round4(dist)))],
+        ...activeDrag.draft,
+        radii: [activeDrag.draft.radii[0], Math.max(0.03, Math.min(1.5, round4(dist)))],
       };
-      setDrag({ ...drag, draft: next });
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyRadialDraft(next, false);
       return;
     }
-    if (drag.kind === "radial_rotate") {
-      const deg = (Math.atan2(pt[0] - c[0], -(pt[1] - c[1])) * 180) / Math.PI;
+    if (activeDrag.kind === "radial_rotate") {
+      const deg = (Math.atan2(srcPt[0] - cSrc[0], -(srcPt[1] - cSrc[1])) * 180) / Math.PI;
       const next: RadialGradientMask = {
-        ...drag.draft,
+        ...activeDrag.draft,
         angle: Math.round(Math.max(-180, Math.min(180, deg)) * 10) / 10,
       };
-      setDrag({ ...drag, draft: next });
+      const updated: DragTarget = { ...activeDrag, draft: next };
+      dragRef.current = updated;
+      setDrag(updated);
       applyRadialDraft(next, false);
     }
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!drag) return;
-    if ("start" in drag.draft) applyLinearDraft(drag.draft, true);
-    else applyRadialDraft(drag.draft, true);
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
+    dragRef.current = null;
     setDrag(null);
     try {
       if (stageRef.current?.hasPointerCapture?.(event.pointerId)) {
@@ -207,12 +257,41 @@ export function LocalGradientOverlay({
     } catch {
       // Ignore already-released capture.
     }
+    if ("start" in activeDrag.draft) applyLinearDraft(activeDrag.draft, true);
+    else applyRadialDraft(activeDrag.draft, true);
+  }
+
+  function handleCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
+    dragRef.current = null;
+    setDrag(null);
+    try {
+      if (stageRef.current?.hasPointerCapture?.(event.pointerId)) {
+        stageRef.current.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
+    onUpdateLayer(activeDrag.origLayer, false, "取消渐变蒙版拖拽");
   }
 
   const maskHotColor = "rgba(214, 184, 141, 0.36)";
   const maskCoolColor = "rgba(214, 184, 141, 0)";
   const stop0 = invert ? maskCoolColor : maskHotColor;
   const stop1 = invert ? maskHotColor : maskCoolColor;
+
+  const hasFramingTransform =
+    framing.rotation !== 0 ||
+    Boolean(framing.flip_horizontal) ||
+    Boolean(framing.flip_vertical) ||
+    framing.aspect_ratio !== "original" ||
+    Boolean(framing.crop_box) ||
+    Math.abs(framing.straighten_angle ?? 0) > 0.01;
+  const radialMatrixTransform = `matrix(${radialFramed.vx[0] * 100} ${radialFramed.vx[1] * 100} ${radialFramed.vy[0] * 100} ${radialFramed.vy[1] * 100} ${radialFramed.rawCenter[0] * 100} ${radialFramed.rawCenter[1] * 100})`;
+  const radialGradientTransform = hasFramingTransform
+    ? radialMatrixTransform
+    : `translate(${radialFramed.rawCenter[0] * 100} ${radialFramed.rawCenter[1] * 100}) rotate(${radialFramed.angle}) scale(${radialFramed.rx * 100} ${radialFramed.ry * 100})`;
 
   return (
     <div
@@ -221,8 +300,8 @@ export function LocalGradientOverlay({
       aria-label={maskType === "linear_gradient" ? "线性渐变手柄与蒙版预览" : "径向渐变手柄与蒙版预览"}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-      onLostPointerCapture={handlePointerUp}
+      onPointerCancel={handleCancelDrag}
+      onLostPointerCapture={handleCancelDrag}
     >
       <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="local-gradient-svg" aria-hidden="true">
         <defs>
@@ -247,7 +326,7 @@ export function LocalGradientOverlay({
               cx={0}
               cy={0}
               r={1}
-              gradientTransform={`translate(${radialFramed.center[0] * 100} ${radialFramed.center[1] * 100}) rotate(${radialFramed.angle}) scale(${Math.max(0.5, radialFramed.rx * 100)} ${Math.max(0.5, radialFramed.ry * 100)})`}
+              gradientTransform={radialGradientTransform}
             >
               <stop offset={`${Math.round((1 - activeRadial.feather) * 55)}%`} stopColor={stop0} />
               <stop offset="100%" stopColor={stop1} />
@@ -275,24 +354,49 @@ export function LocalGradientOverlay({
 
         {maskType === "radial_gradient" && (
           <>
-            <ellipse
-              cx={radialFramed.center[0] * 100}
-              cy={radialFramed.center[1] * 100}
-              rx={radialFramed.rx * 100}
-              ry={radialFramed.ry * 100}
-              transform={`rotate(${radialFramed.angle} ${radialFramed.center[0] * 100} ${radialFramed.center[1] * 100})`}
-              className="gradient-ellipse-outer"
-              vectorEffect="non-scaling-stroke"
-            />
-            <ellipse
-              cx={radialFramed.center[0] * 100}
-              cy={radialFramed.center[1] * 100}
-              rx={radialFramed.rx * (1 - activeRadial.feather * 0.75) * 100}
-              ry={radialFramed.ry * (1 - activeRadial.feather * 0.75) * 100}
-              transform={`rotate(${radialFramed.angle} ${radialFramed.center[0] * 100} ${radialFramed.center[1] * 100})`}
-              className="gradient-ellipse-inner"
-              vectorEffect="non-scaling-stroke"
-            />
+            {hasFramingTransform ? (
+              <>
+                <ellipse
+                  cx={0}
+                  cy={0}
+                  rx={1}
+                  ry={1}
+                  transform={radialMatrixTransform}
+                  className="gradient-ellipse-outer"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <ellipse
+                  cx={0}
+                  cy={0}
+                  rx={1 - activeRadial.feather * 0.75}
+                  ry={1 - activeRadial.feather * 0.75}
+                  transform={radialMatrixTransform}
+                  className="gradient-ellipse-inner"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </>
+            ) : (
+              <>
+                <ellipse
+                  cx={radialFramed.center[0] * 100}
+                  cy={radialFramed.center[1] * 100}
+                  rx={radialFramed.rx * 100}
+                  ry={radialFramed.ry * 100}
+                  transform={`rotate(${radialFramed.angle} ${radialFramed.center[0] * 100} ${radialFramed.center[1] * 100})`}
+                  className="gradient-ellipse-outer"
+                  vectorEffect="non-scaling-stroke"
+                />
+                <ellipse
+                  cx={radialFramed.center[0] * 100}
+                  cy={radialFramed.center[1] * 100}
+                  rx={radialFramed.rx * (1 - activeRadial.feather * 0.75) * 100}
+                  ry={radialFramed.ry * (1 - activeRadial.feather * 0.75) * 100}
+                  transform={`rotate(${radialFramed.angle} ${radialFramed.center[0] * 100} ${radialFramed.center[1] * 100})`}
+                  className="gradient-ellipse-inner"
+                  vectorEffect="non-scaling-stroke"
+                />
+              </>
+            )}
             <line
               x1={radialFramed.center[0] * 100}
               y1={radialFramed.center[1] * 100}

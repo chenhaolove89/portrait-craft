@@ -632,21 +632,27 @@ export function buildEffectiveCullView(
 
   const effectiveGroups: BurstGroup[] = sourceGroups.map((group) => {
     const forced = overrides.forcedBestByGroup[group.group_id];
-    const originalBestVisible = group.photo_paths.includes(group.best_path);
-    const bestPath = forced && group.photo_paths.includes(forced)
-      ? forced
-      : (originalBestVisible
-        ? group.best_path
-        : pickBestPhotoPath(group.photo_paths, nextAiByPath, dismissedPaths));
     const isManualBest = Boolean(forced && group.photo_paths.includes(forced));
-    const needsChampionReconcile = Boolean(overrides.customGroups || !originalBestVisible);
-    if (isManualBest) {
+    const originalBestVisible =
+      group.photo_paths.includes(group.best_path) && !dismissedPaths.has(group.best_path);
+    const nonDismissedPaths = group.photo_paths.filter((p) => !dismissedPaths.has(p));
+    const bestPath = isManualBest
+      ? forced!
+      : originalBestVisible
+        ? group.best_path
+        : nonDismissedPaths.length > 0
+          ? pickBestPhotoPath(nonDismissedPaths, nextAiByPath, dismissedPaths)
+          : "";
+    const needsChampionReconcile = Boolean(
+      overrides.customGroups || !group.photo_paths.includes(group.best_path) || !originalBestVisible,
+    );
+    if (isManualBest && bestPath) {
       manualBestPaths.add(bestPath);
     }
 
     const others = group.photo_paths.filter((p) => p !== bestPath);
     others.sort((a, b) => (nextAiByPath[b]?.overall_score ?? 0) - (nextAiByPath[a]?.overall_score ?? 0));
-    const orderedPaths = [bestPath, ...others];
+    const orderedPaths = bestPath ? [bestPath, ...others] : others;
 
     const backupPaths: string[] = [];
     const rejectPaths: string[] = [];

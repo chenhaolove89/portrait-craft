@@ -377,7 +377,7 @@ export function LocalBrushControls({
                 className={`btn btn-xs ${(state.interactivePointLabel ?? 1) === 1 && !brushRefineActive ? "btn-accent" : "btn-glass"}`}
                 aria-pressed={(state.interactivePointLabel ?? 1) === 1 && !brushRefineActive}
                 disabled={!previewReady}
-                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, interactivePointLabel: 1 })}
+                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, colorRangePicker: false, interactivePointLabel: 1 })}
               >
                 ＋ 正向点选
               </button>
@@ -386,7 +386,7 @@ export function LocalBrushControls({
                 className={`btn btn-xs ${state.interactivePointLabel === 0 && !brushRefineActive ? "btn-accent" : "btn-glass"}`}
                 aria-pressed={state.interactivePointLabel === 0 && !brushRefineActive}
                 disabled={!previewReady}
-                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, interactivePointLabel: 0 })}
+                onClick={() => onState({ toolActive: true, showMask: true, brushRefine: false, colorRangePicker: false, interactivePointLabel: 0 })}
               >
                 − 排除点选
               </button>

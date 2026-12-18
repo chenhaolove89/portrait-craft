@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle, Check, Cloud, Download, FolderInput, LogIn, LogOut, RefreshCw,
   Save, Upload, UserPlus, Users,
@@ -12,6 +12,10 @@ const ROLE_NAMES: Record<ProjectRole, string> = { owner: "所有者", editor: "�
 const CONNECTION_NAMES = {
   connecting: "正在连接", online: "实时在线", reconnecting: "正在重连", offline: "未连接",
 };
+
+function normalizeServerInput(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
 
 export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceController }) {
   const [serverInput, setServerInput] = useState(workspace.serverUrl);
@@ -28,8 +32,15 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
   const active = workspace.project;
   const canEdit = active?.role === "owner" || active?.role === "editor";
 
+  useEffect(() => {
+    setServerInput(workspace.serverUrl);
+  }, [workspace.serverUrl]);
+
   const signIn = (bootstrap: boolean) => {
-    if (!account.username.trim() || !account.password || disabled) return;
+    const canBootstrap = Boolean(workspace.status?.needs_bootstrap);
+    const canLogin = Boolean(workspace.status?.enabled);
+    if (bootstrap ? !canBootstrap : !canLogin) return;
+    if (!account.username.trim() || account.password.length < 12 || disabled) return;
     workspace.login({
       username: account.username.trim(),
       display_name: account.display_name.trim() || account.username.trim(),
@@ -49,9 +60,16 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
       <input value={serverInput} spellCheck={false} disabled={disabled}
         placeholder="http://127.0.0.1:8765"
         onChange={(event) => setServerInput(event.target.value)}
-        onBlur={() => { if (serverInput.trim() !== workspace.serverUrl) workspace.changeServer(serverInput); }}
+        onBlur={() => {
+          if (normalizeServerInput(serverInput) !== normalizeServerInput(workspace.serverUrl)) {
+            workspace.changeServer(serverInput);
+          }
+        }}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && serverInput.trim() !== workspace.serverUrl) {
+          if (
+            event.key === "Enter" &&
+            normalizeServerInput(serverInput) !== normalizeServerInput(workspace.serverUrl)
+          ) {
             workspace.changeServer(serverInput);
           }
         }} />
@@ -70,7 +88,9 @@ export function CollaborationPanel({ workspace }: { workspace: SharedWorkspaceCo
         <input aria-label="协作密码" type="password" autoComplete="current-password" value={account.password}
           maxLength={128} disabled={disabled} placeholder="至少 12 个字符"
           onChange={(event) => setAccount({ ...account, password: event.target.value })}
-          onKeyDown={(event) => { if (event.key === "Enter") signIn(false); }} />
+          onKeyDown={(event) => {
+            if (event.key === "Enter") signIn(Boolean(workspace.status?.needs_bootstrap));
+          }} />
       </label>
       <button type="button" className="btn btn-secondary collaboration-main-action"
         disabled={disabled || !account.username.trim() || account.password.length < 12 || !workspace.status?.enabled}

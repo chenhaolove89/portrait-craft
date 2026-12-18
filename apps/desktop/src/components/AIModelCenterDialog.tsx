@@ -397,8 +397,20 @@ export function AIModelCenterDialog({
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const prevFailedIdsRef = useRef<Set<string>>(new Set());
   const refreshSeqRef = useRef(0);
+  const manualRefreshSeqRef = useRef(0);
+  const pressedOutsideRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  const callbacksRef = useRef({
+    onModelsSync,
+    onAccelerationChange,
+    onNotice,
+  });
+  callbacksRef.current = {
+    onModelsSync,
+    onAccelerationChange,
+    onNotice,
+  };
 
   const api = useMemo(
     () => ({
@@ -413,13 +425,10 @@ export function AIModelCenterDialog({
     [loaders],
   );
 
-  const emitNotice = useCallback(
-    (tone: InlineNotice["tone"], text: string) => {
-      setInlineNotice({ tone, text });
-      onNotice?.(text);
-    },
-    [onNotice],
-  );
+  const emitNotice = useCallback((tone: InlineNotice["tone"], text: string) => {
+    setInlineNotice({ tone, text });
+    callbacksRef.current.onNotice?.(text);
+  }, []);
 
   useEffect(() => {
     if (externalAcceleration && !acceleration) {
@@ -459,7 +468,7 @@ export function AIModelCenterDialog({
       prevFailedIdsRef.current = nextFailed;
 
       setModels(nextModels);
-      onModelsSync?.(allModels);
+      callbacksRef.current.onModelsSync?.(allModels);
 
       if (newlyCompleted.length > 0) {
         setRecentlyCompleted((prev) => {
@@ -478,12 +487,13 @@ export function AIModelCenterDialog({
         );
       }
     },
-    [emitNotice, onModelsSync],
+    [emitNotice],
   );
 
   const refresh = useCallback(
     async (silent = false) => {
       const seq = ++refreshSeqRef.current;
+      const manualSeq = silent ? manualRefreshSeqRef.current : ++manualRefreshSeqRef.current;
       if (!silent) setLoading(true);
       try {
         if (!silent && !loaders?.fetchModels && isTauri()) {
@@ -512,7 +522,7 @@ export function AIModelCenterDialog({
         applyModelsUpdate(data.models);
         setPersonalBeautyGRPO(data.personal_beautygrpo);
         setAcceleration(data.acceleration);
-        onAccelerationChange?.(data.acceleration);
+        callbacksRef.current.onAccelerationChange?.(data.acceleration);
         setWaitingForEngine(false);
         setError(null);
       } catch (err) {
@@ -538,7 +548,7 @@ export function AIModelCenterDialog({
                 applyModelsUpdate(retryData.models);
                 setPersonalBeautyGRPO(retryData.personal_beautygrpo);
                 setAcceleration(retryData.acceleration);
-                onAccelerationChange?.(retryData.acceleration);
+                callbacksRef.current.onAccelerationChange?.(retryData.acceleration);
                 setError(null);
                 return;
               } catch (retryErr) {
@@ -551,24 +561,33 @@ export function AIModelCenterDialog({
         setWaitingForEngine(false);
         setError(formatEngineConnectionError(err));
       } finally {
-        if (!silent && refreshSeqRef.current === seq) {
+        if (!silent && manualRefreshSeqRef.current === manualSeq) {
           setLoading(false);
         }
       }
     },
-    [api, applyModelsUpdate, loaders?.fetchModels, onAccelerationChange],
+    [api, applyModelsUpdate, loaders?.fetchModels],
   );
 
   useEffect(() => {
+    if (!open) {
+      refreshSeqRef.current += 1;
+      manualRefreshSeqRef.current += 1;
+      setLoading(false);
+      setWaitingForEngine(false);
+      const node = dialogRef.current;
+      if (node?.open) node.close();
+      return;
+    }
     const node = dialogRef.current;
     if (!node) return;
-    if (open && !node.open) {
-      node.showModal();
+    if (!node.open) {
+      try {
+        node.showModal();
+      } catch {
+        node.setAttribute("open", "true");
+      }
       void refresh();
-    } else if (!open && node.open) {
-      refreshSeqRef.current += 1;
-      setWaitingForEngine(false);
-      node.close();
     }
   }, [open, refresh]);
 
@@ -630,14 +649,20 @@ export function AIModelCenterDialog({
   );
 
   const missingTotalBytes = useMemo(
-    () => missingRecommendedModels.reduce((sum, m) => sum + modelTotalBytes(m), 0),
-    [missingRecommendedModels],
+    () => missingNotDownloadingModels.reduce((sum, m) => sum + modelTotalBytes(m), 0),
+    [missingNotDownloadingModels],
   );
 
   const readiness = useMemo(
     () => summarizeSlotReadiness(SLOT_ORDER, slots, models, effectiveTier),
     [slots, models, effectiveTier],
   );
+
+  useEffect(() => {
+    if (capFilter === "downloading" && readiness.downloadingCoreCount === 0) {
+      setCapFilter("all");
+    }
+  }, [capFilter, readiness.downloadingCoreCount]);
 
   const modelsById = useMemo(() => {
     const map = new Map<string, AIModelSpec>();
@@ -919,17 +944,41 @@ export function AIModelCenterDialog({
     ? formatTierProfileLabel(hw.active_profile.tier_code, hw.active_profile.label)
     : "";
 
+  if (!open) return null;
+
+  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const node = dialogRef.current;
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
+
   return (
     <dialog
       ref={dialogRef}
       className="pc-glass-dialog ai-model-center-dialog"
       aria-labelledby="ai-center-title"
+      onKeyDown={(e) => e.stopPropagation()}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
-      onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+      onClose={() => {
+        if (open) onClose();
+      }}
+      onPointerDown={(e) => {
+        pressedOutsideRef.current = isPointerOutside(e);
+      }}
+      onPointerUp={(e) => {
+        if (pressedOutsideRef.current && isPointerOutside(e)) {
+          onClose();
+        }
+        pressedOutsideRef.current = false;
       }}
     >
       <div className="ai-center-shell">

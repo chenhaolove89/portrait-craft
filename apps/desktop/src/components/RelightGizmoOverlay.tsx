@@ -1,7 +1,7 @@
 import { useId, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from "react";
 import { presetVirtualLights } from "../services/parameterRegistry";
-import { toFramedPoint, toSourcePoint } from "../services/framing";
+import { toFramedPointUnclamped, toSourcePointUnclamped } from "../services/framing";
 import type {
   EditPreview,
   Framing,
@@ -21,6 +21,7 @@ type LightSlot = "key" | "rim";
 
 interface DragState {
   slot: LightSlot;
+  origSettings: RelightSettings;
   draft: RelightSettings;
 }
 
@@ -66,6 +67,7 @@ export function RelightGizmoOverlay({
 }: RelightGizmoOverlayProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const uid = useId();
+  const dragRef = useRef<DragState | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [selectedSlot, setSelectedSlot] = useState<LightSlot>("key");
 
@@ -86,12 +88,8 @@ export function RelightGizmoOverlay({
   }, [preview.face_regions]);
 
   const mapLightToFramed = (light: VirtualLightSource): [number, number] => {
-    const clampedSrc: [number, number] = [clamp(light.x, 0, 1), clamp(light.y, 0, 1)];
-    const mapped = toFramedPoint(clampedSrc, preview.source_size, framing);
-    // Preserve slight outside-edge offset cleanly
-    const ox = light.x - clampedSrc[0];
-    const oy = light.y - clampedSrc[1];
-    return [clamp(mapped[0] + ox, 0.02, 0.98), clamp(mapped[1] + oy, 0.02, 0.98)];
+    const mapped = toFramedPointUnclamped([light.x, light.y], preview.source_size, framing);
+    return [clamp(mapped[0], 0.02, 0.98), clamp(mapped[1], 0.02, 0.98)];
   };
 
   const keyFramed = mapLightToFramed(keyLight);
@@ -122,13 +120,10 @@ export function RelightGizmoOverlay({
   function clientToSourceCoords(clientX: number, clientY: number): [number, number] {
     const rect = stageRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return [0.5, 0.35];
-    const rawX = (clientX - rect.left) / rect.width;
-    const rawY = (clientY - rect.top) / rect.height;
-    const clampedFramed: [number, number] = [clamp(rawX, 0, 1), clamp(rawY, 0, 1)];
-    const src = toSourcePoint(clampedFramed, preview.source_size, framing);
-    const extraX = clamp(rawX - clampedFramed[0], -0.22, 0.22);
-    const extraY = clamp(rawY - clampedFramed[1], -0.22, 0.22);
-    return [round3(clamp(src[0] + extraX, -0.22, 1.22)), round3(clamp(src[1] + extraY, -0.22, 1.22))];
+    const rawX = clamp((clientX - rect.left) / rect.width, -0.22, 1.22);
+    const rawY = clamp((clientY - rect.top) / rect.height, -0.22, 1.22);
+    const src = toSourcePointUnclamped([rawX, rawY], preview.source_size, framing);
+    return [round3(clamp(src[0], -0.22, 1.22)), round3(clamp(src[1], -0.22, 1.22))];
   }
 
   function handleHandlePointerDown(slot: LightSlot, event: ReactPointerEvent<HTMLButtonElement>) {
@@ -136,29 +131,37 @@ export function RelightGizmoOverlay({
     event.preventDefault();
     event.stopPropagation();
     setSelectedSlot(slot);
+    const [sx, sy] = clientToSourceCoords(event.clientX, event.clientY);
+    const next = buildUpdatedSettings(relight, slot, { x: sx, y: sy, enabled: true });
+    const nextDrag: DragState = { slot, origSettings: relight, draft: next };
+    dragRef.current = nextDrag;
+    setDrag(nextDrag);
     try {
       stageRef.current?.setPointerCapture(event.pointerId);
     } catch {
       // Ignore synthetic events where pointer capture is unavailable.
     }
-    const [sx, sy] = clientToSourceCoords(event.clientX, event.clientY);
-    const next = buildUpdatedSettings(relight, slot, { x: sx, y: sy, enabled: true });
-    setDrag({ slot, draft: next });
     onUpdateRelight(next, false, slot === "key" ? "拖拽 3D 主光位置" : "拖拽 3D 轮廓/辅光位置");
   }
 
   function handleStagePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!drag) return;
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
     event.preventDefault();
     const [sx, sy] = clientToSourceCoords(event.clientX, event.clientY);
-    const next = buildUpdatedSettings(drag.draft, drag.slot, { x: sx, y: sy });
-    setDrag({ ...drag, draft: next });
-    onUpdateRelight(next, false, drag.slot === "key" ? "拖拽 3D 主光位置" : "拖拽 3D 轮廓/辅光位置");
+    const next = buildUpdatedSettings(activeDrag.draft, activeDrag.slot, { x: sx, y: sy });
+    const updated: DragState = { ...activeDrag, draft: next };
+    dragRef.current = updated;
+    setDrag(updated);
+    onUpdateRelight(next, false, activeDrag.slot === "key" ? "拖拽 3D 主光位置" : "拖拽 3D 轮廓/辅光位置");
   }
 
   function handleStagePointerUp(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!drag) return;
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
     event.preventDefault();
+    dragRef.current = null;
+    setDrag(null);
     try {
       if (stageRef.current?.hasPointerCapture?.(event.pointerId)) {
         stageRef.current.releasePointerCapture(event.pointerId);
@@ -166,10 +169,26 @@ export function RelightGizmoOverlay({
     } catch {
       // Ignore already-released capture.
     }
-    const finalSettings = drag.draft;
-    const slot = drag.slot;
+    onUpdateRelight(
+      activeDrag.draft,
+      true,
+      activeDrag.slot === "key" ? "调整 3D 主光位置" : "调整 3D 轮廓/辅光位置",
+    );
+  }
+
+  function handleStageCancelDrag(event: ReactPointerEvent<HTMLDivElement>) {
+    const activeDrag = dragRef.current;
+    if (!activeDrag) return;
+    dragRef.current = null;
     setDrag(null);
-    onUpdateRelight(finalSettings, true, slot === "key" ? "调整 3D 主光位置" : "调整 3D 轮廓/辅光位置");
+    try {
+      if (stageRef.current?.hasPointerCapture?.(event.pointerId)) {
+        stageRef.current.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore already-released capture.
+    }
+    onUpdateRelight(activeDrag.origSettings, false, "取消 3D 光源拖拽");
   }
 
   function handleHandleWheel(slot: LightSlot, event: ReactWheelEvent<HTMLButtonElement>) {
@@ -204,8 +223,8 @@ export function RelightGizmoOverlay({
       data-relight-gizmo="active"
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
-      onPointerCancel={handleStagePointerUp}
-      onLostPointerCapture={handleStagePointerUp}
+      onPointerCancel={handleStageCancelDrag}
+      onLostPointerCapture={handleStageCancelDrag}
     >
       <svg className="relight-gizmo-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
         <defs>

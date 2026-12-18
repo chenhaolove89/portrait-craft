@@ -220,8 +220,11 @@ export function LocalInteractiveOverlay({
   return (
     <div
       ref={stageRef}
-      className={`local-gradient-overlay ${suspended ? "is-suspended" : ""}`}
-      style={{ cursor: suspended ? "grab" : "crosshair" }}
+      className={`local-gradient-overlay local-interactive-overlay ${suspended ? "is-suspended" : ""}`}
+      style={{
+        cursor: suspended ? "grab" : "crosshair",
+        pointerEvents: suspended ? "none" : "auto",
+      }}
       aria-label="SAM 2.1 AI 点选与框选交互画布"
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={handlePointerDown}

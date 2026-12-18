@@ -9,6 +9,7 @@ import {
 } from "../../services/parameterRegistry";
 import { defaultRelightSettings, defaultRestoreSettings } from "../../services/recipes";
 import { OpticalSlider } from "../OpticalSlider";
+import { CollapsibleDetails } from "./CollapsibleDetails";
 import type {
   AccelerationStatus,
   RelightSettings,
@@ -97,11 +98,11 @@ export function DarkroomAiEnhancePanels({
 
   return (
     <>
-      <details
+      <CollapsibleDetails
         className="edit-subdetails ai-v42-panel"
-        open={relight.preset !== "none"}
+        autoOpen={relight.preset !== "none"}
+        summary="3D 立体补光（保留原生肤质）"
       >
-        <summary>3D 立体补光（保留原生肤质）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
             <span>物理棚拍 / 闪光灯 3D 虚拟布光</span>
@@ -158,7 +159,10 @@ export function DarkroomAiEnhancePanels({
                         {
                           preset: item.id,
                           strength: relight.strength > 0 ? relight.strength : 62,
-                          ambient_dim: item.id === "direct_flash" ? (relight.ambient_dim ?? 35) : relight.ambient_dim,
+                          ambient_dim:
+                            item.id === "direct_flash"
+                              ? (relight.ambient_dim && relight.ambient_dim > 0 ? relight.ambient_dim : 35)
+                              : 0,
                           key_light: null,
                           rim_light: null,
                         },
@@ -536,13 +540,13 @@ export function DarkroomAiEnhancePanels({
             </div>
           )}
         </div>
-      </details>
+      </CollapsibleDetails>
 
-      <details
+      <CollapsibleDetails
         className="edit-subdetails ai-v42-panel"
-        open={restore.mode !== "off" || restore.face_restore_enabled}
+        autoOpen={restore.mode !== "off" || restore.face_restore_enabled}
+        summary="AI 画质修复（降噪 / 清晰化）"
       >
-        <summary>AI 画质修复（降噪 / 清晰化）</summary>
         <div className="ai-v42-box">
           <div className="ai-v42-head">
             <span>智能降噪 / 去模糊</span>
@@ -675,7 +679,7 @@ export function DarkroomAiEnhancePanels({
             />
           </div>
         </div>
-      </details>
+      </CollapsibleDetails>
     </>
   );
 }

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Star } from "lucide-react";
 import { validateRecipe } from "../services/client";
 import {
@@ -56,6 +56,7 @@ export function PresetLibrary({
   }
 
   function openEditor(item?: SavedRecipe) {
+    if (busy) return;
     setEditorId(item?.id ?? "");
     setName(item?.name ?? "");
     setCategory(item?.category ?? "未分类");
@@ -64,6 +65,7 @@ export function PresetLibrary({
   }
 
   async function save() {
+    if (busy) return;
     const title = name.trim();
     if (!title || editorId === null) return;
     const existing = saved.find((item) => item.id === editorId);
@@ -100,6 +102,7 @@ export function PresetLibrary({
   }
 
   async function importFiles(files: File[]) {
+    if (busy) return;
     setImporting(true);
     setError("");
     setStatus("");
@@ -190,9 +193,10 @@ export function PresetLibrary({
   }
 
   function duplicate(item: SavedRecipe) {
+    if (busy) return;
     try {
       const copy = createSavedRecipe(uniquePresetName(`${item.name} 副本`, saved), item.recipe, item);
-      commit([...saved, copy]);
+      if (!commit([...saved, copy])) return;
       setSelected(copy.id);
       setStatus(`已复制预设“${item.name}”。`);
     } catch (problem) {
@@ -201,6 +205,7 @@ export function PresetLibrary({
   }
 
   async function importShareCode() {
+    if (busy) return;
     const raw = shareCodeText.trim();
     if (!raw) return;
     setImporting(true);
@@ -226,12 +231,14 @@ export function PresetLibrary({
   async function copyShareCode(target?: SavedRecipe) {
     setError("");
     try {
+      if (!navigator.clipboard?.writeText) {
+        setError("当前环境不支持自动写入剪贴板，请使用导出 JSON 分享。");
+        return;
+      }
       const code = target
         ? encodePresetShareCode({ name: target.name, category: target.category, recipe: target.recipe })
         : encodePresetShareCode({ name: recipe.preset, category: "商业精修", recipe });
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(code);
-      }
+      await navigator.clipboard.writeText(code);
       setStatus(`已复制“${target ? target.name : recipe.preset}”的 PC1 分享码（${code.length} 字符）。`);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "无法复制分享码。");
@@ -239,6 +246,12 @@ export function PresetLibrary({
   }
 
   const categories = [...new Set(saved.map((item) => item.category))].sort();
+  useEffect(() => {
+    if (categoryFilter !== "all" && !categories.includes(categoryFilter)) {
+      setCategoryFilter("all");
+    }
+  }, [categories, categoryFilter]);
+
   const visible = saved.filter((item) =>
     (!favoritesOnly || item.favorite) && (categoryFilter === "all" || item.category === categoryFilter) &&
     `${item.name} ${item.category}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),

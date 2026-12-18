@@ -227,9 +227,15 @@ export function PortraitRetouchSections({
 
   const resetPortraitField = (field: PortraitField, label: string) => {
     if (selectedFace !== null && !isGlobalOnlyPortraitField(field)) {
+      const currentFace = recipe.face_edits.find((item) => item.face_index === selectedFace);
+      if (!currentFace || currentFace.overrides[field] === undefined) return;
       onChange(clearFaceStrengthField(recipe, selectedFace, field), `恢复人物 ${selectedFace + 1} ${label}`);
     } else {
       const def = presetDefaults.strength_overrides[field];
+      const cur = recipe.strength_overrides[field];
+      if (cur === def || (typeof cur === "number" && typeof def === "number" && Math.abs(cur - def) <= 1e-6)) {
+        return;
+      }
       onChange({ ...recipe, strength_overrides: { ...recipe.strength_overrides, [field]: def } }, `恢复默认 ${label}`);
     }
   };

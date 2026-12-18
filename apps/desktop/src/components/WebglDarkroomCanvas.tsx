@@ -35,6 +35,8 @@ export function WebglDarkroomCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebglDarkroomRenderer | null>(null);
   const [supported, setSupported] = useState<boolean>(true);
+  const [contextLost, setContextLost] = useState<boolean>(false);
+  const [contextGeneration, setContextGeneration] = useState<number>(0);
   const [readySrc, setReadySrc] = useState<string | null>(null);
   const [readyBeforeSrc, setReadyBeforeSrc] = useState<string | null>(null);
   const [readyMaskSrc, setReadyMaskSrc] = useState<string | null>(null);
@@ -50,29 +52,51 @@ export function WebglDarkroomCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const renderer = createWebglDarkroomRenderer(canvas);
-    if (!renderer) {
-      setSupported(false);
-      return;
-    }
-    rendererRef.current = renderer;
-    setSupported(true);
+    const initRenderer = () => {
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
+      const renderer = createWebglDarkroomRenderer(canvas);
+      if (!renderer) {
+        setSupported(false);
+        return false;
+      }
+      rendererRef.current = renderer;
+      setSupported(true);
+      return true;
+    };
+
+    if (!initRenderer()) return;
 
     const handleContextLost = (event: Event) => {
       event.preventDefault();
-      setSupported(false);
+      rendererRef.current = null;
+      setContextLost(true);
+      setReadySrc(null);
+      setReadyBeforeSrc(null);
+      setReadyMaskSrc(null);
+      setReadyLocalMaskSrc(null);
+    };
+    const handleContextRestored = () => {
+      if (initRenderer()) {
+        setContextLost(false);
+        setContextGeneration((g) => g + 1);
+      }
     };
     canvas.addEventListener("webglcontextlost", handleContextLost);
+    canvas.addEventListener("webglcontextrestored", handleContextRestored);
 
     return () => {
       canvas.removeEventListener("webglcontextlost", handleContextLost);
-      renderer.dispose();
+      canvas.removeEventListener("webglcontextrestored", handleContextRestored);
+      rendererRef.current?.dispose();
       rendererRef.current = null;
     };
   }, []);
 
+  const glReady = supported && !contextLost;
+
   useEffect(() => {
-    if (!supported || !baseSrc) {
+    if (!glReady || !baseSrc) {
       setReadySrc(null);
       return;
     }
@@ -95,10 +119,10 @@ export function WebglDarkroomCanvas({
     return () => {
       cancelled = true;
     };
-  }, [baseSrc, supported]);
+  }, [baseSrc, contextGeneration, glReady]);
 
   useEffect(() => {
-    if (!supported || !beforeSrc) {
+    if (!glReady || !beforeSrc) {
       rendererRef.current?.uploadBeforeImage(null);
       setReadyBeforeSrc(null);
       return;
@@ -123,10 +147,10 @@ export function WebglDarkroomCanvas({
     return () => {
       cancelled = true;
     };
-  }, [beforeSrc, supported]);
+  }, [beforeSrc, contextGeneration, glReady]);
 
   useEffect(() => {
-    if (!supported || !semanticMaskSrc) {
+    if (!glReady || !semanticMaskSrc) {
       rendererRef.current?.uploadSemanticMask(null);
       setReadyMaskSrc(null);
       return;
@@ -151,10 +175,10 @@ export function WebglDarkroomCanvas({
     return () => {
       cancelled = true;
     };
-  }, [semanticMaskSrc, supported]);
+  }, [contextGeneration, glReady, semanticMaskSrc]);
 
   useEffect(() => {
-    if (!supported || !localMaskSrc) {
+    if (!glReady || !localMaskSrc) {
       rendererRef.current?.uploadLocalMask(null);
       setReadyLocalMaskSrc(null);
       return;
@@ -179,23 +203,23 @@ export function WebglDarkroomCanvas({
     return () => {
       cancelled = true;
     };
-  }, [localMaskSrc, supported]);
+  }, [contextGeneration, glReady, localMaskSrc]);
 
   useEffect(() => {
-    if (!supported || !rendererRef.current?.uploadCreativeLut3D) return;
+    if (!glReady || !rendererRef.current?.uploadCreativeLut3D) return;
     rendererRef.current.uploadCreativeLut3D(decodeLut3dRgba17B64(creativeLut3dB64));
-  }, [creativeLut3dB64, supported]);
+  }, [contextGeneration, creativeLut3dB64, glReady]);
 
   useEffect(() => {
-    if (!supported || !rendererRef.current?.uploadColorMatchLut3D) return;
+    if (!glReady || !rendererRef.current?.uploadColorMatchLut3D) return;
     rendererRef.current.uploadColorMatchLut3D(decodeLut3dRgba17B64(colorMatchLut3dB64));
-  }, [colorMatchLut3dB64, supported]);
+  }, [colorMatchLut3dB64, contextGeneration, glReady]);
 
   const beforeSatisfied = !delta?.needsBeforeImage || Boolean(beforeSrc && readyBeforeSrc === beforeSrc);
   const maskSatisfied = !delta?.needsSemanticMask || Boolean(semanticMaskSrc && readyMaskSrc === semanticMaskSrc);
   const localMaskSatisfied = !delta?.needsLocalMask || Boolean(localMaskSrc && readyLocalMaskSrc === localMaskSrc);
   const active = Boolean(
-    supported &&
+    glReady &&
     delta !== null &&
     baseSrc &&
     readySrc === baseSrc &&
@@ -224,7 +248,23 @@ export function WebglDarkroomCanvas({
     }
     draw();
     return undefined;
-  }, [active, delta, refH, refW, uv0, uv1, uv2, uv3]);
+  }, [
+    active,
+    colorMatchLut3dB64,
+    contextGeneration,
+    creativeLut3dB64,
+    delta,
+    readyBeforeSrc,
+    readyLocalMaskSrc,
+    readyMaskSrc,
+    readySrc,
+    refH,
+    refW,
+    uv0,
+    uv1,
+    uv2,
+    uv3,
+  ]);
 
   if (!supported) return null;
 

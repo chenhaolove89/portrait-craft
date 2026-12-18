@@ -68,6 +68,12 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   };
 
   const copy = async (url: string) => {
+    setError(null);
+    setNotice(null);
+    if (!navigator.clipboard?.writeText) {
+      setError("浏览器未允许自动复制，请选中链接后手动复制。");
+      return;
+    }
     try {
       await navigator.clipboard.writeText(url);
       setNotice("选片链接已复制。请只把链接发送给需要选片的客户。");
@@ -77,9 +83,11 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   };
 
   const revoke = async (review: ReviewAdminGallery) => {
+    if (pending) return;
     setConfirmRevokeId(null);
     setPending(review.review_id);
     setError(null);
+    setNotice(null);
     try {
       const updated = await revokeReviewShare(review.review_id);
       rememberReviewLink(review.review_id, null);
@@ -94,8 +102,10 @@ export function ReviewSharePanel({ items, onApply, onNotice }: ReviewSharePanelP
   };
 
   const apply = async (review: ReviewAdminGallery) => {
+    if (pending) return;
     setPending(review.review_id);
     setError(null);
+    setNotice(null);
     try {
       const result = await applyReviewShare(review.review_id, clients[review.review_id] || undefined);
       onApply(result.items);

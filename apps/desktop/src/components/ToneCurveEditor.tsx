@@ -94,6 +94,7 @@ export function ToneCurveEditor({
   const [activeKnot, setActiveKnot] = useState<number | null>(null);
   const [draftCurve, setDraftCurve] = useState<ToneCurve | null>(null);
   const svgRef = useRef<SVGSVGElement>(null);
+  const capturedElRef = useRef<SVGCircleElement | null>(null);
 
   const channelMeta = CHANNELS.find((item) => item.key === channel) ?? CHANNELS[0];
   const savedCurve = (color[channelMeta.field] ?? DEFAULT_CURVE) as ToneCurve;
@@ -136,12 +137,14 @@ export function ToneCurveEditor({
     if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
+    event.currentTarget.focus?.();
     setActiveKnot(index);
     setDraftCurve([...savedCurve] as ToneCurve);
     try {
-      svgRef.current?.setPointerCapture(event.pointerId);
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      capturedElRef.current = event.currentTarget;
     } catch {
-      // Synthetic events in tests or detached targets may not support pointer capture.
+      capturedElRef.current = null;
     }
   }
 
@@ -155,12 +158,13 @@ export function ToneCurveEditor({
     });
   }
 
-  function releaseSvgCapture(pointerId?: number) {
-    if (pointerId === undefined) return;
-    const svg = svgRef.current;
+  function releaseKnotCapture(pointerId?: number) {
+    const capturedEl = capturedElRef.current;
+    capturedElRef.current = null;
+    if (pointerId === undefined || !capturedEl) return;
     try {
-      if (svg?.hasPointerCapture?.(pointerId)) {
-        svg.releasePointerCapture(pointerId);
+      if (capturedEl.hasPointerCapture?.(pointerId)) {
+        capturedEl.releasePointerCapture(pointerId);
       }
     } catch {
       // Ignore already-released capture.
@@ -176,14 +180,14 @@ export function ToneCurveEditor({
     setActiveKnot(null);
     setDraftCurve(null);
     onChange({ [channelMeta.field]: next }, label);
-    releaseSvgCapture(event.pointerId);
+    releaseKnotCapture(event.pointerId);
   }
 
   function handleSvgPointerCancel(event: ReactPointerEvent<SVGSVGElement>) {
     if (activeKnot === null) return;
     setActiveKnot(null);
     setDraftCurve(null);
-    releaseSvgCapture(event.pointerId);
+    releaseKnotCapture(event.pointerId);
   }
 
   function resetCurrentChannel() {

@@ -56,6 +56,14 @@ export function OpticalSlider({
   }, []);
 
   useEffect(() => {
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+    setEditing(false);
+  }, [disabled, label, value]);
+
+  useEffect(() => {
     if (editing && inputRef.current) {
       inputRef.current.focus();
       inputRef.current.select();
@@ -113,6 +121,7 @@ export function OpticalSlider({
 
   const commitDraft = () => {
     setEditing(false);
+    if (disabled) return;
     const cleaned = draftText.trim().replace(/[%°+]/g, "");
     if (!cleaned) return;
     const parsed = Number.parseFloat(cleaned);
@@ -166,6 +175,7 @@ export function OpticalSlider({
           inputMode="decimal"
           className="pc-slider-num-input tnum"
           aria-label={`直接输入 ${label} 数值`}
+          disabled={disabled}
           value={draftText}
           onChange={(event) => setDraftText(event.target.value)}
           onBlur={commitDraft}
@@ -175,6 +185,7 @@ export function OpticalSlider({
               commitDraft();
             } else if (event.key === "Escape") {
               event.preventDefault();
+              event.stopPropagation();
               setEditing(false);
             }
           }}

@@ -168,6 +168,16 @@ export function App({
   });
   const [inputDir, setInputDir] = useState(initialWorkspace?.input_dir ?? "");
   const [outputDir, setOutputDir] = useState(initialWorkspace?.output_dir ?? "");
+  const prevProjectOutputDirRef = useRef(activeProject?.output_dir);
+  useEffect(() => {
+    const nextOutput = activeProject?.output_dir;
+    if (nextOutput !== prevProjectOutputDirRef.current) {
+      prevProjectOutputDirRef.current = nextOutput;
+      if (typeof nextOutput === "string") {
+        setOutputDir(nextOutput);
+      }
+    }
+  }, [activeProject?.output_dir]);
   const [mode, setMode] = useState<WorkbenchMode>("library");
   const [assistantOpen, setAssistantOpen] = useState(Boolean(initialAssistantOpen));
   const [appSettingsOpen, setAppSettingsOpen] = useState(false);
@@ -793,7 +803,7 @@ export function App({
     void import("@tauri-apps/api/webview")
       .then(async ({ getCurrentWebview }) => {
         if (!active) return;
-        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+        const stop = await getCurrentWebview().onDragDropEvent((event) => {
           if (!active) return;
           if (event.payload.type === "enter" || event.payload.type === "over") {
             setDraggingWindow(true);
@@ -806,6 +816,8 @@ export function App({
             }
           }
         });
+        if (active) unlisten = stop;
+        else stop();
       })
       .catch(() => {
         // Ignore in non-Tauri web runtime
@@ -1041,7 +1053,7 @@ export function App({
       signal: controller.signal,
     })
       .then((roiPreview) => {
-        if (expectedVersion === previewVersion.current) {
+        if (roiAbortRef.current === controller && expectedVersion === previewVersion.current) {
           setEditPreview((current) => mergeRoiPreviewMetadata(current, roiPreview));
           setFaceRegions(roiPreview.face_regions);
           setFaceDiagnostics(roiPreview.face_diagnostics ?? []);
@@ -1050,13 +1062,17 @@ export function App({
       })
       .catch((err) => {
         if (err instanceof Error && err.name === "AbortError") return;
-        if (expectedVersion === previewVersion.current) {
+        if (roiAbortRef.current === controller && expectedVersion === previewVersion.current) {
           setPreviewError(err instanceof Error ? err.message : "无法生成 1:1 高清局部预览。");
         }
       })
       .finally(() => {
-        if (roiAbortRef.current === controller) roiAbortRef.current = null;
-        if (expectedVersion === previewVersion.current) setPreviewBusy(false);
+        if (roiAbortRef.current === controller) {
+          roiAbortRef.current = null;
+          if (expectedVersion === previewVersion.current && !previewAbortRef.current) {
+            setPreviewBusy(false);
+          }
+        }
       });
   }, [activeFreqSepView, cropMode, health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
@@ -1103,10 +1119,15 @@ export function App({
       if (requestId !== previewVersion.current) {
         throw new Error("This AI preview was superseded by a newer workspace change.");
       }
+      const nextRenderKey = recipeRenderKey(proposal.recipe);
       renderedPreview.current = {
-        path: proposal.sourcePath, key: recipeRenderKey(proposal.recipe), modelKey,
+        path: proposal.sourcePath, key: nextRenderKey, modelKey,
         manualKey: manualRenderKey(proposal.recipe), framing: proposal.recipe.adjustments.framing,
       };
+      requestedPreview.current = JSON.stringify([
+        proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId,
+      ]);
+      setRenderedRecipeState({ path: proposal.sourcePath, recipe: proposal.recipe });
       setEditPreview(preview);
       setFitPreview(preview);
       setAgentPreview({ id: proposal.id, baseRecipe: recipe, preview });
@@ -1121,7 +1142,7 @@ export function App({
     } finally {
       if (requestId === previewVersion.current) setPreviewBusy(false);
     }
-  }, [modelKey, previewSource, recipe]);
+  }, [localMaskTargetId, maskTarget, modelKey, previewSource, recipe]);
 
   const autoPilotAbortRef = useRef<AbortController | null>(null);
   const autoPilotLatestRef = useRef({ previewSource, recipe, commit });
@@ -1129,8 +1150,11 @@ export function App({
 
   useEffect(() => {
     return () => {
-      autoPilotAbortRef.current?.abort();
-      autoPilotAbortRef.current = null;
+      if (autoPilotAbortRef.current) {
+        autoPilotAbortRef.current.abort();
+        autoPilotAbortRef.current = null;
+        setAutoPilotBusy(false);
+      }
     };
   }, [previewSource, recipe.adjustments.cleanup_id]);
 
@@ -1192,12 +1216,16 @@ export function App({
       setEditorFeedback("The AI preview is stale. Select its source photo and request the edit again.");
       return false;
     }
+    const nextRenderKey = recipeRenderKey(proposal.recipe);
+    requestedPreview.current = JSON.stringify([
+      proposal.sourcePath, nextRenderKey, modelKey, maskTarget, localMaskTargetId,
+    ]);
     commit(proposal.recipe, `AI: ${proposal.changes.join("; ").slice(0, 100)}`);
     setEditPreview(stagedPreview.preview);
     setAgentPreview(null);
     setEditorFeedback("AI proposal added to undo history. Camera originals were not changed.");
     return true;
-  }, [commit, previewSource, stagedPreview]);
+  }, [commit, localMaskTargetId, maskTarget, modelKey, previewSource, stagedPreview]);
 
   const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
     if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
@@ -1271,7 +1299,8 @@ export function App({
       setEditorFeedback("当前照片或选区已变化，请重新选择要同步的照片。");
       return;
     }
-    const wantIdentity = Boolean(options?.matchFaceByIdentity && recipe.face_edits.length > 0);
+    const sourceCommittedRecipe = committedRecipe;
+    const wantIdentity = Boolean(options?.matchFaceByIdentity && sourceCommittedRecipe.face_edits.length > 0);
     let identityByPath: Record<string, SessionFaceIdentity[]> | undefined;
     if (wantIdentity) {
       setSyncBusy(true);
@@ -1294,7 +1323,7 @@ export function App({
     const childSafePresets = new Set(presets.filter((preset) => preset.child_safe).map((preset) => preset.name));
     syncSelected({
       sourcePath,
-      sourceRecipe: recipe,
+      sourceRecipe: sourceCommittedRecipe,
       targets,
       fields,
       defaultRecipe: defaultPhotoRecipe,
@@ -1312,8 +1341,8 @@ export function App({
           const hist = histories[path];
           const existing = hist?.entries[hist.index]?.recipe ?? defaultPhotoRecipe;
           const nextRecipe = path === sourcePath
-            ? recipe
-            : syncRecipeFields(existing, recipe, fields, undefined, {
+            ? sourceCommittedRecipe
+            : syncRecipeFields(existing, sourceCommittedRecipe, fields, undefined, {
                 childSafePresets,
                 ...(wantIdentity ? {
                   matchFaceByIdentity: true,
@@ -1333,8 +1362,12 @@ export function App({
 
   const activePhotoCopies = useMemo(() => {
     if (!previewSource) return null;
-    return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, recipe);
-  }, [previewSource, recipe, virtualCopiesStore]);
+    return ensurePhotoVirtualCopies(virtualCopiesStore, previewSource, committedRecipe);
+  }, [previewSource, committedRecipe, virtualCopiesStore]);
+
+  const activeHistoryEntryId = historyEntries[historyIndex]?.id;
+  const entryCopyMapRef = useRef<Map<string, string>>(new Map());
+  const pendingSwitchCopyIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     saveVirtualCopies(virtualCopiesStore);
@@ -1342,28 +1375,68 @@ export function App({
 
   useEffect(() => {
     if (!previewSource) return;
-    setVirtualCopiesStore((current) => syncActiveVirtualCopyRecipe(current, previewSource, recipe));
-  }, [previewSource, recipe]);
+    setVirtualCopiesStore((current) => {
+      const ensured = ensurePhotoVirtualCopies(current, previewSource, committedRecipe);
+      const pendingCopyId = pendingSwitchCopyIdRef.current;
+      if (pendingCopyId) {
+        pendingSwitchCopyIdRef.current = null;
+        if (activeHistoryEntryId) {
+          entryCopyMapRef.current.set(activeHistoryEntryId, pendingCopyId);
+        }
+        return current;
+      }
+      if (activeHistoryEntryId) {
+        const recordedCopyId = entryCopyMapRef.current.get(activeHistoryEntryId);
+        if (recordedCopyId) {
+          const targetExists = ensured.copies.some((c) => c.id === recordedCopyId);
+          if (targetExists && recordedCopyId !== ensured.activeId) {
+            const nextCopies = ensured.copies.map((copy) =>
+              copy.id === recordedCopyId
+                ? { ...copy, recipe: structuredClone(committedRecipe), updatedAt: new Date().toISOString() }
+                : copy,
+            );
+            return {
+              ...current,
+              [previewSource]: { activeId: recordedCopyId, copies: nextCopies },
+            };
+          }
+          if (!targetExists) {
+            return current;
+          }
+        } else {
+          entryCopyMapRef.current.set(activeHistoryEntryId, ensured.activeId);
+        }
+      }
+      return syncActiveVirtualCopyRecipe(current, previewSource, committedRecipe);
+    });
+  }, [activeHistoryEntryId, previewSource, committedRecipe]);
 
   const handleCreateVirtualCopy = useCallback(() => {
     if (!previewSource) return;
-    const { store, created } = createVirtualCopy(virtualCopiesStore, previewSource, recipe);
+    const prevCount = virtualCopiesStore[previewSource]?.copies.length ?? 1;
+    const { store, created } = createVirtualCopy(virtualCopiesStore, previewSource, committedRecipe);
+    const nextCount = store[previewSource]?.copies.length ?? prevCount;
     setVirtualCopiesStore(store);
-    setEditorFeedback(`已创建虚拟副本「${created.name}」（轻量配方快照，不复制原片）。`);
-  }, [previewSource, recipe, virtualCopiesStore]);
+    if (nextCount === prevCount) {
+      setEditorFeedback("每张照片最多保留 12 个虚拟副本，请先删除不需要的副本后再新建。");
+    } else {
+      setEditorFeedback(`已创建虚拟副本「${created.name}」（轻量配方快照，不复制原片）。`);
+    }
+  }, [committedRecipe, previewSource, virtualCopiesStore]);
 
   const handleSelectVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
     const { store, recipe: targetRecipe, target } = switchVirtualCopy(
       virtualCopiesStore,
       previewSource,
-      recipe,
+      committedRecipe,
       copyId,
     );
     if (!targetRecipe || !target) return;
+    pendingSwitchCopyIdRef.current = target.id;
     setVirtualCopiesStore(store);
     commit(targetRecipe, `切换虚拟副本 · ${target.name}`, false, createEmptyPresetStack());
-  }, [commit, previewSource, recipe, virtualCopiesStore]);
+  }, [commit, committedRecipe, previewSource, virtualCopiesStore]);
 
   const handleRenameVirtualCopy = useCallback((copyId: string, name: string) => {
     if (!previewSource) return;
@@ -1373,11 +1446,21 @@ export function App({
   const handleDeleteVirtualCopy = useCallback((copyId: string) => {
     if (!previewSource) return;
     const { store, nextRecipe } = deleteVirtualCopy(virtualCopiesStore, previewSource, copyId);
+    const nextActiveId = store[previewSource]?.activeId ?? null;
+    if (nextRecipe && nextActiveId) {
+      pendingSwitchCopyIdRef.current = nextActiveId;
+    }
     setVirtualCopiesStore(store);
     if (nextRecipe) {
       commit(nextRecipe, "删除虚拟副本并切回保留方案", false, createEmptyPresetStack());
     }
   }, [commit, previewSource, virtualCopiesStore]);
+
+  const handleModelsSync = useCallback((syncedModels: Parameters<typeof summarizeModelDownloads>[0]) => {
+    const summary = summarizeModelDownloads(syncedModels);
+    prevBgActiveDownloadsRef.current = summary.activeCount;
+    setAiDownloadSummary(summary);
+  }, []);
 
   const headerFileLabel = previewSource ? (previewSource.split(/[\\/]/).pop() || previewSource) : undefined;
   const headerResolutionLabel = activePreview?.source_size
@@ -1769,9 +1852,10 @@ export function App({
               onSplitFromGroup={previewSource ? () => handleSplitFromBurst(previewSource) : undefined}
               outputDir={outputDir}
               onEyeSwapCreated={(newPath) => {
+                const version = inspectionVersion.current;
                 void inspectPaths([newPath], false)
                   .then((res) => {
-                    if (!res.images.length) return;
+                    if (version !== inspectionVersion.current || !res.images.length) return;
                     const added = res.images[0];
                     setInspection((prev) => {
                       if (!prev) return res;
@@ -1780,7 +1864,8 @@ export function App({
                       return {
                         ...prev,
                         images: nextImages,
-                        image_count: nextImages.length,
+                        supported_images: nextImages.length,
+                        total_files: Math.max(prev.total_files, nextImages.length),
                       };
                     });
                     if (importScope === "paths") {
@@ -1831,7 +1916,7 @@ export function App({
               onReset={() => {
                 prefetchSchedulerRef.current?.cancelAll();
                 commit(
-                  createNeutralRecipe(recipe),
+                  createNeutralRecipe(committedRecipe),
                   "重置全部修图",
                   false,
                   createEmptyPresetStack(),
@@ -1849,7 +1934,9 @@ export function App({
                   classicPresets={presets} activeClassicPreset={recipe.preset} onSelectClassicPreset={selectPreset}
                   libraryRoot={presetV2.libraryRoot || undefined} presetThumbnails={presetThumbs.v2Thumbs}
                   previewImage={activeFitPreview?.after ?? activePreview?.after}
-                  onApplyPresetV2={presetV2.applyPresetV2} onSetSlotStrength={presetV2.setSlotStrength}
+                  onApplyPresetV2={presetV2.applyPresetV2}
+                  onApplyPresetsV2Batch={presetV2.applyPresetsV2Batch}
+                  onSetSlotStrength={presetV2.setSlotStrength}
                   onToggleSlotEnabled={presetV2.toggleSlotEnabled} onResetSlot={presetV2.resetSlot}
                   onClearSlot={presetV2.clearSlot} onPresetsChanged={presetV2.updatePresetsV2}
                   onApplyLegacyRecipe={(r, l) => commit(withPhotoCleanup(r, committedRecipe), l || "导入预设", false, createEmptyPresetStack())}
@@ -1903,6 +1990,8 @@ export function App({
               autoPilotBusy={autoPilotBusy}
               onRunAutoPilot={previewSource ? () => void handleRunAutoPilot() : undefined}
               cropMode={cropMode}
+              draftFraming={draftFraming}
+              onDraftFramingChange={setDraftFraming}
               onToggleCropMode={() => handleQuickToolAction("crop")}
               liquifyState={liquifyState}
               onLiquifyState={(patch) => {
@@ -1911,9 +2000,9 @@ export function App({
                   setDraftFraming(null);
                   setWbEyedropperActive(false);
                   setDodgeBurnState((current) => ({ ...current, active: false }));
-                  setFreqSepState((current) => ({ ...current, active: false }));
+                  setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
-                  setLocalEditorState((current) => ({ ...current, toolActive: false }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
                 }
                 updateLiquifyState(patch);
               }}
@@ -1928,9 +2017,9 @@ export function App({
                   setDraftFraming(null);
                   setWbEyedropperActive(false);
                   setLiquifyState((current) => ({ ...current, active: false }));
-                  setFreqSepState((current) => ({ ...current, active: false }));
+                  setFreqSepState((current) => ({ ...current, active: false, soloView: "composite" }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
-                  setLocalEditorState((current) => ({ ...current, toolActive: false }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
                 }
                 updateDodgeBurnState(patch);
               }}
@@ -1945,7 +2034,7 @@ export function App({
                   setLiquifyState((current) => ({ ...current, active: false }));
                   setDodgeBurnState((current) => ({ ...current, active: false }));
                   setRepairEditor((current) => ({ ...current, tool: null }));
-                  setLocalEditorState((current) => ({ ...current, toolActive: false }));
+                  setLocalEditorState((current) => ({ ...current, toolActive: false, colorRangePicker: false }));
                 }
                 updateFreqSepState(patch);
               }}
@@ -2003,7 +2092,7 @@ export function App({
       {syncScope && <RecipeSyncDialog
         sourceName={syncScope.sourcePath.split(/[\\/]/).pop() || syncScope.sourcePath}
         targetCount={syncScope.targets.length}
-        hasFaceEdits={recipe.face_edits.length > 0}
+        hasFaceEdits={committedRecipe.face_edits.length > 0}
         defaultSessionConsistency={sessionToneConsistency}
         busy={syncBusy}
         onClose={() => { if (!syncBusy) setSyncScope(null); }}
@@ -2015,11 +2104,7 @@ export function App({
         onClose={() => setAiModelCenterOpen(false)}
         acceleration={acceleration}
         onAccelerationChange={setAcceleration}
-        onModelsSync={(syncedModels) => {
-          const summary = summarizeModelDownloads(syncedModels);
-          prevBgActiveDownloadsRef.current = summary.activeCount;
-          setAiDownloadSummary(summary);
-        }}
+        onModelsSync={handleModelsSync}
         onNotice={setEditorFeedback}
         photoPath={previewSource}
         recipe={recipe}

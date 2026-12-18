@@ -15,6 +15,7 @@ import { OpticalSlider } from "./OpticalSlider";
 export interface CropStraightenOverlayProps {
   sourceSize: [number, number];
   draftFraming: Framing;
+  suspended?: boolean;
   onDraftChange: (framing: Framing) => void;
 }
 
@@ -50,6 +51,7 @@ const MIN_SIZE = 0.04;
 export function CropStraightenOverlay({
   sourceSize,
   draftFraming,
+  suspended = false,
   onDraftChange,
 }: CropStraightenOverlayProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -85,7 +87,7 @@ export function CropStraightenOverlay({
   } | null>(null);
 
   function startDrag(kind: HandleKind, event: ReactPointerEvent<HTMLElement>) {
-    if (event.button !== 0 || !event.isPrimary) return;
+    if (suspended || event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopPropagation();
     dragStateRef.current = {
@@ -191,7 +193,8 @@ export function CropStraightenOverlay({
   return (
     <div
       ref={containerRef}
-      className={`crop-overlay-stage ${draggingHandle ? "is-dragging" : ""}`}
+      className={`crop-overlay-stage ${draggingHandle ? "is-dragging" : ""} ${suspended ? "is-suspended" : ""}`}
+      style={suspended ? { pointerEvents: "none" } : undefined}
       aria-label="九宫格裁切框"
     >
       <div
@@ -254,6 +257,17 @@ export function CropFloatingBar({
       return;
     }
     const base = { ...normalized, aspect_ratio: nextRatio, crop_box: null as [number, number, number, number] | null };
+    const newBox = resolveNormalizedCropBox(sourceSize, base);
+    onDraftChange({ ...base, crop_box: newBox });
+  }
+
+  function applyQuarterRotation(deltaDeg: 90 | 270) {
+    const nextRotation = ((normalized.rotation + deltaDeg) % 360) as Framing["rotation"];
+    if (normalized.aspect_ratio === "free") {
+      onDraftChange({ ...normalized, rotation: nextRotation });
+      return;
+    }
+    const base: Framing = { ...normalized, rotation: nextRotation, crop_box: null };
     const newBox = resolveNormalizedCropBox(sourceSize, base);
     onDraftChange({ ...base, crop_box: newBox });
   }
@@ -366,10 +380,7 @@ export function CropFloatingBar({
             className="pill-btn pill-icon-btn"
             title="逆时针旋转 90°"
             aria-label="逆时针旋转 90 度"
-            onClick={() => onDraftChange({
-              ...normalized,
-              rotation: ((normalized.rotation + 270) % 360) as Framing["rotation"],
-            })}
+            onClick={() => applyQuarterRotation(270)}
           >
             <RotateCcw size={13} aria-hidden="true" />
           </button>
@@ -378,10 +389,7 @@ export function CropFloatingBar({
             className="pill-btn pill-icon-btn"
             title="顺时针旋转 90°"
             aria-label="顺时针旋转 90 度"
-            onClick={() => onDraftChange({
-              ...normalized,
-              rotation: ((normalized.rotation + 90) % 360) as Framing["rotation"],
-            })}
+            onClick={() => applyQuarterRotation(90)}
           >
             <RotateCw size={13} aria-hidden="true" />
           </button>

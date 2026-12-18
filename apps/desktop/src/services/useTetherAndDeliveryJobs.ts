@@ -128,6 +128,34 @@ export function useTetherAndDeliveryJobs({
   recipeRef.current = recipe;
   const presetsRef = useRef(presets);
   presetsRef.current = presets;
+  const callbacksRef = useRef({
+    onResetAiCullForSwitch,
+    setImportScope,
+    setImportedPaths,
+    setInputDir,
+    setRecursive,
+    setInspection,
+    setPreviewPath,
+    discardPreview,
+    replaceHistories,
+    onAutoAdvanceCapture,
+    onCapturePrefetchWarmed,
+    setEditorFeedback,
+  });
+  callbacksRef.current = {
+    onResetAiCullForSwitch,
+    setImportScope,
+    setImportedPaths,
+    setInputDir,
+    setRecursive,
+    setInspection,
+    setPreviewPath,
+    discardPreview,
+    replaceHistories,
+    onAutoAdvanceCapture,
+    onCapturePrefetchWarmed,
+    setEditorFeedback,
+  };
 
   const sanitizeLiveRecipe = useCallback((source: WorkbenchRecipe): WorkbenchRecipe => {
     return structuredClone(recipeForNewPhoto(source));
@@ -177,13 +205,18 @@ export function useTetherAndDeliveryJobs({
 
   useEffect(() => () => {
     Object.values(jobSocketsRef.current).forEach((ws) => ws.close());
+    jobSocketsRef.current = {};
   }, []);
 
-  useEffect(() => () => tetherSocketRef.current?.close(), []);
-
-  const hydrateLoadedJobs = useCallback((loadedJobs: BatchJobStatus[]) => {
-    setJobs(loadedJobs);
-    if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
+  useEffect(() => () => {
+    const ws = tetherSocketRef.current;
+    tetherSocketRef.current = null;
+    if (ws) {
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.close();
+    }
   }, []);
 
   const upsertJob = useCallback((updated: BatchJobStatus) => {
@@ -196,6 +229,33 @@ export function useTetherAndDeliveryJobs({
     });
   }, []);
 
+  const trackSubmittedJob = useCallback((job: BatchJobStatus, setActive = true) => {
+    upsertJob(job);
+    if (setActive) setActiveJobId(job.job_id);
+    const prev = jobSocketsRef.current[job.job_id];
+    const ws = connectJobWebSocket(
+      job.job_id,
+      (snapshot) => upsertJob(snapshot),
+      () => {
+        if (jobSocketsRef.current[job.job_id] === ws) {
+          delete jobSocketsRef.current[job.job_id];
+        }
+      },
+    );
+    jobSocketsRef.current[job.job_id] = ws;
+    prev?.close();
+  }, [upsertJob]);
+
+  const hydrateLoadedJobs = useCallback((loadedJobs: BatchJobStatus[]) => {
+    setJobs(loadedJobs);
+    if (loadedJobs.length > 0) setActiveJobId((current) => current ?? loadedJobs[0].job_id);
+    for (const job of loadedJobs) {
+      if ((job.status === "queued" || job.status === "running") && !jobSocketsRef.current[job.job_id]) {
+        trackSubmittedJob(job, false);
+      }
+    }
+  }, [trackSubmittedJob]);
+
   const handleTetherCapture = useCallback(async (capture: TetherCapture, sessionSnapshot: TetherSession) => {
     const directory = sessionSnapshot.session_dir;
     const requestId = ++inspectionVersionRef.current;
@@ -204,29 +264,30 @@ export function useTetherAndDeliveryJobs({
     try {
       const result = await inspectFolder(directory);
       if (requestId !== inspectionVersionRef.current) return;
+      const cb = callbacksRef.current;
       const switchedFolder = activeInspectionFolderRef.current !== result.folder;
-      setImportScope("folder");
-      setImportedPaths([]);
+      cb.setImportScope("folder");
+      cb.setImportedPaths([]);
       restoredSnapshotScopeRef.current = false;
-      setInputDir(result.folder);
-      setRecursive(false);
+      cb.setInputDir(result.folder);
+      cb.setRecursive(false);
       if (switchedFolder) {
-        onResetAiCullForSwitch();
+        cb.onResetAiCullForSwitch();
       }
-      setInspection(result);
+      cb.setInspection(result);
 
       const liveConfig = tetherLiveConfigRef.current;
       const autoGradeEnabled = liveConfig.autoGrade || Boolean(capture.auto_graded);
       const autoAdvanceEnabled = liveConfig.autoAdvance;
 
-      if (autoGradeEnabled && replaceHistories) {
+      if (autoGradeEnabled && cb.replaceHistories) {
         const seeded = resolveLiveGradeRecipe(liveConfig);
         const presetLabel = localizePresetName(
           capture.grade_preset ?? seeded.preset,
           capture.grade_preset ?? seeded.preset,
         );
         const now = new Date().toISOString();
-        replaceHistories((current) => ({
+        cb.replaceHistories((current) => ({
           ...current,
           [capture.imported_path]: {
             entries: [{
@@ -242,111 +303,111 @@ export function useTetherAndDeliveryJobs({
         }));
       }
       if (capture.preview_warmed) {
-        onCapturePrefetchWarmed?.(capture.imported_path);
+        cb.onCapturePrefetchWarmed?.(capture.imported_path);
       }
 
       if (autoAdvanceEnabled) {
-        if (onAutoAdvanceCapture) {
-          onAutoAdvanceCapture(capture.imported_path);
+        if (cb.onAutoAdvanceCapture) {
+          cb.onAutoAdvanceCapture(capture.imported_path);
         } else {
-          setPreviewPath(capture.imported_path);
-          discardPreview();
+          cb.setPreviewPath(capture.imported_path);
+          cb.discardPreview();
         }
-        setEditorFeedback(
+        cb.setEditorFeedback(
           autoGradeEnabled
             ? `联机新片已入库并自动精修上屏：${capture.filename}（相机原片只读保护）。`
             : `联机新片已校验入库并自动上屏：${capture.filename}（相机原片未修改）。`,
         );
       } else {
-        setEditorFeedback(
+        cb.setEditorFeedback(
           autoGradeEnabled
             ? `联机新片已静默入库并套用精修配方：${capture.filename}（未打断当前画布）。`
             : `联机新片已静默入库：${capture.filename}（自动上屏已关闭，未打断当前精修）。`,
         );
       }
     } catch (err) {
-      setEditorFeedback(err instanceof Error ? err.message : "Unable to load the imported capture");
+      callbacksRef.current.setEditorFeedback(
+        err instanceof Error ? err.message : "Unable to load the imported capture",
+      );
     }
   }, [
     activeInspectionFolderRef,
     cullAbortRef,
-    discardPreview,
     inspectionVersionRef,
-    onAutoAdvanceCapture,
-    onCapturePrefetchWarmed,
-    onResetAiCullForSwitch,
-    replaceHistories,
     resolveLiveGradeRecipe,
     restoredSnapshotScopeRef,
-    setEditorFeedback,
-    setImportScope,
-    setImportedPaths,
-    setInputDir,
-    setInspection,
-    setPreviewPath,
-    setRecursive,
   ]);
 
   const attachTether = useCallback((session: TetherSession) => {
     setTetherSession(session);
-    tetherSocketRef.current?.close();
+    const prevWs = tetherSocketRef.current;
+    tetherSocketRef.current = null;
+    if (prevWs) {
+      prevWs.onclose = null;
+      prevWs.onmessage = null;
+      prevWs.onerror = null;
+      prevWs.close();
+    }
     if (session.captured_count > 0) {
       const requestId = ++inspectionVersionRef.current;
       cullAbortRef.current?.abort();
       void inspectFolder(session.session_dir).then((result) => {
         if (requestId === inspectionVersionRef.current) {
+          const cb = callbacksRef.current;
           const switchedFolder = activeInspectionFolderRef.current !== result.folder;
-          setImportScope("folder");
-          setImportedPaths([]);
+          cb.setImportScope("folder");
+          cb.setImportedPaths([]);
           restoredSnapshotScopeRef.current = false;
-          setInputDir(result.folder);
-          setRecursive(false);
+          cb.setInputDir(result.folder);
+          cb.setRecursive(false);
           if (switchedFolder) {
-            onResetAiCullForSwitch();
+            cb.onResetAiCullForSwitch();
           }
-          setInspection(result);
+          cb.setInspection(result);
         }
       }).catch(() => {
         // A capture directory may have been moved; the session state remains visible.
       });
     }
-    tetherSocketRef.current = connectTetherWebSocket(session.session_id, (update) => {
+    const ws = connectTetherWebSocket(session.session_id, (update) => {
+      if (tetherSocketRef.current !== ws) return;
       setTetherSession(update.session);
       if (update.capture && !seenTetherCapturesRef.current.has(update.capture.capture_id)) {
         seenTetherCapturesRef.current.add(update.capture.capture_id);
         void handleTetherCapture(update.capture, update.session);
       } else if (update.event_type === "error") {
-        setEditorFeedback(update.message);
+        callbacksRef.current.setEditorFeedback(update.message);
       }
     }, () => {
+      if (tetherSocketRef.current !== ws) return;
+      tetherSocketRef.current = null;
       setTetherSession((current) => current?.status === "watching" ? {
         ...current,
         status: "error",
         last_error: "Connection closed. Reconnect to confirm the capture session state.",
       } : current);
     });
+    tetherSocketRef.current = ws;
   }, [
     activeInspectionFolderRef,
     cullAbortRef,
     handleTetherCapture,
     inspectionVersionRef,
-    onResetAiCullForSwitch,
     restoredSnapshotScopeRef,
-    setEditorFeedback,
-    setImportScope,
-    setImportedPaths,
-    setInputDir,
-    setInspection,
-    setRecursive,
   ]);
 
   useEffect(() => {
+    let cancelled = false;
     void listTetherSessions().then((sessions) => {
+      if (cancelled) return;
       const watching = sessions.find((session) => session.status === "watching");
       if (watching) attachTether(watching);
     }).catch(() => {
       // The ordinary offline backend state is already shown in the agent drawer.
     });
+    return () => {
+      cancelled = true;
+    };
   }, [attachTether]);
 
   const handleStartTether = async (
@@ -364,7 +425,9 @@ export function useTetherAndDeliveryJobs({
     try {
       if (tetherSession?.status === "error") {
         const sessions = await listTetherSessions();
-        const existing = sessions.find((session) => session.session_id === tetherSession.session_id);
+        const existing = sessions.find(
+          (session) => session.session_id === tetherSession.session_id && session.status === "watching",
+        );
         if (existing) {
           attachTether(existing);
           return;
@@ -420,20 +483,6 @@ export function useTetherAndDeliveryJobs({
     } finally {
       setTetherStarting(false);
     }
-  };
-
-  const trackSubmittedJob = (job: BatchJobStatus, setActive = true) => {
-    upsertJob(job);
-    if (setActive) setActiveJobId(job.job_id);
-    const ws = connectJobWebSocket(
-      job.job_id,
-      (snapshot) => upsertJob(snapshot),
-      () => {
-        delete jobSocketsRef.current[job.job_id];
-      },
-    );
-    jobSocketsRef.current[job.job_id]?.close();
-    jobSocketsRef.current[job.job_id] = ws;
   };
 
   const handleRunBatch = async () => {

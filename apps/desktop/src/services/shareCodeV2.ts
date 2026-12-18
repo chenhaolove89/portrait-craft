@@ -3,7 +3,14 @@
  * Byte-compatible with Python `portrait_craft.core.community` and website `shareCodeV2.ts`.
  */
 
+import { PORTRAIT_SCOPES, SCENE_SCOPES } from "./presetStack";
 import type { PresetKind, PresetScope, PresetV2, PresetV2CreatePayload } from "../types/api";
+
+const VALID_SCOPES = new Set<string>([...PORTRAIT_SCOPES, ...SCENE_SCOPES]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
 
 export const PC2_PREFIX = "PC2-";
 export const DEEP_LINK_SCHEME = "portraitcraft";
@@ -153,16 +160,24 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
   if (token.length > MAX_CODE_LENGTH) throw new Error("分享码长度超过上限。");
 
   const inflated = await zlibDecompress(base64UrlToBytes(token.slice(PC2_PREFIX.length)));
-  const data = JSON.parse(new TextDecoder().decode(inflated)) as Record<string, unknown>;
-  if (!data || data.v !== 2 || !Array.isArray(data.sc) || data.sc.length === 0) {
+  const rawParsed: unknown = JSON.parse(new TextDecoder().decode(inflated));
+  if (!isPlainObject(rawParsed) || rawParsed.v !== 2 || !Array.isArray(rawParsed.sc) || rawParsed.sc.length === 0) {
     throw new Error("PC2 分享码结构无效。");
+  }
+  const data = rawParsed;
+  const rawScopes: unknown[] = rawParsed.sc;
+  const validatedScopes = rawScopes
+    .map(String)
+    .filter((sc: string): sc is PresetScope => VALID_SCOPES.has(sc));
+  if (validatedScopes.length === 0) {
+    throw new Error("PC2 分享码缺少有效的参数板块声明。");
   }
   const kindRaw = String(data.k || "scene");
   const kind: PresetKind =
     kindRaw === "portrait" || kindRaw === "scene" || kindRaw === "combo" || kindRaw === "modifier"
       ? kindRaw
       : "scene";
-  const rawAuthor = (data.a && typeof data.a === "object" ? data.a : {}) as Record<string, unknown>;
+  const rawAuthor = isPlainObject(data.a) ? data.a : {};
   return {
     kind,
     name: String(data.n || "社区预设").slice(0, 60),
@@ -179,19 +194,18 @@ export async function decodePc2ShareCodeOffline(rawInput: string): Promise<Prese
       imported_at: new Date().toISOString(),
       fidelity_note: "PC2 开放协议离线解码（已剥离单图路径）",
     },
-    scopes: data.sc.map(String) as PresetScope[],
-    default_strength: typeof data.ds === "number" ? data.ds : 1.0,
+    scopes: validatedScopes,
+    default_strength: typeof data.ds === "number" && Number.isFinite(data.ds) ? data.ds : 1.0,
     child_safe: Boolean(data.cs),
-    role_profiles: data.rp && typeof data.rp === "object" && !Array.isArray(data.rp)
-      ? data.rp as PresetV2["role_profiles"] : null,
+    role_profiles: isPlainObject(data.rp) ? (data.rp as unknown as PresetV2["role_profiles"]) : null,
     payload: {
-      strengths: (data.ps && typeof data.ps === "object" ? data.ps : {}) as PresetV2["payload"]["strengths"],
+      strengths: (isPlainObject(data.ps) ? data.ps : {}) as PresetV2["payload"]["strengths"],
       adjustments: stripNonPortable(
-        data.pa && typeof data.pa === "object" ? (data.pa as Record<string, unknown>) : {},
+        isPlainObject(data.pa) ? data.pa : {},
       ) as PresetV2["payload"]["adjustments"],
-      lut_bundle: (data.lb && typeof data.lb === "object" ? data.lb : null) as PresetV2["payload"]["lut_bundle"],
+      lut_bundle: (isPlainObject(data.lb) ? data.lb : null) as unknown as PresetV2["payload"]["lut_bundle"],
     },
-    combo_refs: (data.cr && typeof data.cr === "object" ? data.cr : null) as PresetV2["combo_refs"],
+    combo_refs: (isPlainObject(data.cr) ? data.cr : null) as unknown as PresetV2["combo_refs"],
   };
 }
 

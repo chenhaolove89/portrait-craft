@@ -208,9 +208,10 @@ export function summarizeSlotReadiness(
 
     if (state.installed) {
       appliedCount += 1;
-    } else if (slotDownloading) {
+    }
+    if (slotDownloading) {
       downloadingCoreCount += 1;
-    } else if (hasDownloadableTarget || hasLocalVariant) {
+    } else if (!state.installed && (hasDownloadableTarget || hasLocalVariant)) {
       missingCoreCount += 1;
     }
   }

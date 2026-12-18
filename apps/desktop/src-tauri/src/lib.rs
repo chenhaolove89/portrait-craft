@@ -774,12 +774,16 @@ fn validate_external_https_url(raw: &str) -> Result<String, String> {
     if trimmed.chars().any(|c| {
         c.is_whitespace()
             || c.is_control()
-            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | '&' | ';' | '\\')
+            || matches!(c, '"' | '\'' | '`' | '<' | '>' | '|' | ';' | '\\')
     }) {
         return Err("URL contains forbidden characters.".to_string());
     }
     let after_scheme = &trimmed["https://".len()..];
-    let host = after_scheme.split('/').next().unwrap_or("");
+    let before_query = after_scheme.split(['?', '#']).next().unwrap_or("");
+    if before_query.contains('&') {
+        return Err("URL contains forbidden characters.".to_string());
+    }
+    let host = before_query.split('/').next().unwrap_or("");
     if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
         return Err("URL host is invalid.".to_string());
     }
@@ -1205,9 +1209,14 @@ mod tests {
             "https://github.com/chenhaolove89/portrait-craft/releases/tag/v0.2.0"
         )
         .is_ok());
+        assert!(validate_external_https_url(
+            "https://github.com/chenhaolove89/portrait-craft/issues/new?title=bug&body=details"
+        )
+        .is_ok());
         assert!(validate_external_https_url("http://github.com/chenhaolove89/portrait-craft").is_err());
         assert!(validate_external_https_url("file:///C:/Windows/System32/calc.exe").is_err());
         assert!(validate_external_https_url("https://github.com/a & calc.exe").is_err());
+        assert!(validate_external_https_url("https://github.com/a&b").is_err());
         assert!(validate_external_https_url("https://github.com/a;calc").is_err());
         assert!(validate_external_https_url("https://localhost/test").is_err());
     }

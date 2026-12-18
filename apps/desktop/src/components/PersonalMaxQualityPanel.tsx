@@ -120,6 +120,7 @@ export function PersonalMaxQualityPanel({
   const [cloudPreview, setCloudPreview] = useState<PersonalCloudPreviewResult | null>(null);
   const [doctorReport, setDoctorReport] = useState<PersonalDoctorReport | null>(null);
   const [doctorVerifySha, setDoctorVerifySha] = useState<boolean>(false);
+  const cloudUrlDirtyRef = useRef(false);
 
   const refreshAll = useCallback(
     async (probeCloud = false) => {
@@ -132,7 +133,9 @@ export function PersonalMaxQualityPanel({
       }
       if (cloudRes.status === "fulfilled") {
         setCloud(cloudRes.value);
-        setCloudUrlDraft(cloudRes.value.base_url || "");
+        if (!cloudUrlDirtyRef.current) {
+          setCloudUrlDraft(cloudRes.value.base_url || "");
+        }
       }
     },
     [commercialOnly, loadCatalog, loadCloud],
@@ -157,14 +160,16 @@ export function PersonalMaxQualityPanel({
       const next = disconnect
         ? await saveCloud("", "")
         : await saveCloud(cloudUrlDraft.trim(), cloudTokenDraft.trim() || undefined);
+      cloudUrlDirtyRef.current = false;
       setCloud(next);
+      setCloudTokenDraft("");
       onCloudChanged?.();
       if (disconnect) {
         setCloudUrlDraft("");
-        setCloudTokenDraft("");
         setCloudPreview(null);
         onNotice?.("已断开云端 GPU 算力，所有重型槽位回落本机显卡。");
       } else if (next.status === "ready" && next.capabilities) {
+        setCloudUrlDraft(next.base_url || cloudUrlDraft.trim());
         onNotice?.(
           `已连接云端 ${next.capabilities.tier_code} · ${next.capabilities.gpu_name}（${Math.round(next.capabilities.vram_total_mb / 1024)} GB）`,
         );
@@ -369,7 +374,10 @@ export function PersonalMaxQualityPanel({
               placeholder="https://xxxx.trycloudflare.com"
               value={cloudUrlDraft}
               disabled={busyAction !== null}
-              onChange={(e) => setCloudUrlDraft(e.currentTarget.value)}
+              onChange={(e) => {
+                cloudUrlDirtyRef.current = true;
+                setCloudUrlDraft(e.currentTarget.value);
+              }}
             />
             <input
               type="password"

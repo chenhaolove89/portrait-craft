@@ -113,18 +113,37 @@ export function LiquifyCanvas({
   const activePointsRef = useRef<SourcePoint[] | null>(null);
   const activePressuresRef = useRef<number[]>([]);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
+  const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
 
   const effectiveActive = state.active && !suspended;
   const isFreezeTool = state.mode === "freeze_paint" || state.mode === "freeze_erase";
   const isDisabled = isFreezeTool ? freezeStrokes.length >= 64 : liquifyStrokes.length >= 128;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const syncSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nw = Math.round(rect.width);
+      const nh = Math.round(rect.height);
+      if (nw > 0 && nh > 0) {
+        setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
 
   // Keep canvas resolution aligned with container and snapshot after-preview pixels for live warp feedback.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width || canvas.width || 600));
-    const h = Math.max(1, Math.round(rect.height || canvas.height || 600));
+    const w = Math.max(1, Math.round(canvasSize[0] || rect.width || canvas.width || 600));
+    const h = Math.max(1, Math.round(canvasSize[1] || rect.height || canvas.height || 600));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -213,7 +232,7 @@ export function LiquifyCanvas({
     return () => {
       cancelled = true;
     };
-  }, [framing, freezeStrokes, preview, state.showFreezeMask]);
+  }, [canvasSize, framing, freezeStrokes, liquifyStrokes, preview, state.showFreezeMask]);
 
   const applyIncrementalWarpSegment = (
     p0Norm: SourcePoint,
@@ -358,7 +377,7 @@ export function LiquifyCanvas({
 
     const prevSrc = points[points.length - 1];
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const dyn = resolvePointerDynamics(event, 0.85);
+    const dyn = resolvePointerDynamics(event, 0.85, activePressuresRef.current.at(-1));
     const appended = appendInterpolatedStrokePoint(
       points,
       activePressuresRef.current,
@@ -410,7 +429,7 @@ export function LiquifyCanvas({
     } catch {
       // Ignore already-released capture.
     }
-    const dyn = resolvePointerDynamics(event, 0.85);
+    const dyn = resolvePointerDynamics(event, 0.85, savedPressures.at(-1));
     const appended = appendInterpolatedStrokePoint(
       points,
       savedPressures,
@@ -444,15 +463,28 @@ export function LiquifyCanvas({
     if (!activePointsRef.current) return;
     activePointsRef.current = null;
     activePressuresRef.current = [];
+    const canvas = canvasRef.current;
+    const base = baseBufferRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        if (base) {
+          workBufferRef.current = new ImageData(new Uint8ClampedArray(base.data), base.width, base.height);
+        }
+        if (state.showFreezeMask && freezeOverlayRef.current) {
+          ctx.drawImage(freezeOverlayRef.current, 0, 0);
+        }
+      }
+    }
   }
 
-  const canvasRect = canvasRef.current?.getBoundingClientRect();
-  const displayDiameter = canvasRect && canvasRect.width > 0
+  const displayDiameter = canvasSize[0] > 0 && canvasSize[1] > 0
     ? brushDisplaySize(
         state.radius * (isFreezeTool ? 1 : 2),
         preview.source_size,
         framing,
-        [canvasRect.width, canvasRect.height],
+        canvasSize,
       )
     : Math.max(20, state.radius * 420);
 

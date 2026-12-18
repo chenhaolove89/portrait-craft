@@ -47,9 +47,11 @@ import {
   parsePresetV2Json,
 } from "../services/presetStack";
 import {
+  createNeutralRecipe,
   createPresetThumbnail,
   encodePresetShareCode,
   localizePresetName,
+  normalizeRecipe,
   parsePresetShareCode,
   parseRecipeBundle,
 } from "../services/recipes";
@@ -78,6 +80,29 @@ import type {
 
 type PresetPanelTab = "classic" | PresetKind | "community";
 
+function normalizeOfflineLegacyRecipe(raw: unknown, baseRecipe: WorkbenchRecipe): WorkbenchRecipe {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("无效的旧版配方结构。");
+  }
+  const neutral = createNeutralRecipe(baseRecipe);
+  const obj = raw as Partial<WorkbenchRecipe>;
+  return normalizeRecipe({
+    ...neutral,
+    ...obj,
+    preset: typeof obj.preset === "string" && obj.preset.trim() ? obj.preset : neutral.preset,
+    strength_overrides: {
+      ...neutral.strength_overrides,
+      ...(obj.strength_overrides && typeof obj.strength_overrides === "object"
+        ? obj.strength_overrides
+        : {}),
+    },
+    adjustments: {
+      ...neutral.adjustments,
+      ...(obj.adjustments && typeof obj.adjustments === "object" ? obj.adjustments : {}),
+    },
+  });
+}
+
 const CLASSIC_TIER_ORDER = [
   "商业婚纱",
   "影棚韩系",
@@ -102,7 +127,7 @@ interface CommunityPanelBridge {
     code?: string;
     url?: string;
     expected_sha256?: string;
-  }) => Promise<void>;
+  }) => Promise<boolean | void>;
 }
 
 interface PresetStackPanelProps {
@@ -116,6 +141,7 @@ interface PresetStackPanelProps {
   presetThumbnails?: Record<string, string>;
   previewImage?: string;
   onApplyPresetV2: (preset: PresetV2) => void;
+  onApplyPresetsV2Batch?: (presets: PresetV2[]) => void;
   onSetSlotStrength: (slotKind: "portrait" | "scene", strength: number) => void;
   onToggleSlotEnabled: (slotKind: "portrait" | "scene", enabled: boolean) => void;
   onResetSlot: (slotKind: "portrait" | "scene") => void;
@@ -251,6 +277,7 @@ export function PresetStackPanel({
   libraryRoot,
   previewImage,
   onApplyPresetV2,
+  onApplyPresetsV2Batch,
   onSetSlotStrength,
   onToggleSlotEnabled,
   onResetSlot,
@@ -277,6 +304,7 @@ export function PresetStackPanel({
   const [saving, setSaving] = useState(false);
 
   const [importing, setImporting] = useState(false);
+  const [mutating, setMutating] = useState(false);
   const [draggingOver, setDraggingOver] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [shareCodeOpen, setShareCodeOpen] = useState(false);
@@ -291,7 +319,7 @@ export function PresetStackPanel({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
-  const busy = saving || importing || rescanning;
+  const busy = saving || importing || rescanning || mutating;
 
   const countsByKind = useMemo(() => {
     const counts: Record<PresetKind, number> = { portrait: 0, scene: 0, combo: 0, modifier: 0 };
@@ -664,7 +692,7 @@ export function PresetStackPanel({
               } else {
                 const legacyEntries = parseRecipeBundle(rawText);
                 for (const entry of legacyEntries) {
-                  const validated = await validateRecipe(entry.recipe);
+                  const validated = normalizeOfflineLegacyRecipe(entry.recipe, recipe);
                   const scopes = detectChangedScopes(validated);
                   const finalScopes = scopes.length ? scopes : (["portrait.skin", "scene.tone_color"] as PresetScope[]);
                   const now = new Date().toISOString();
@@ -801,7 +829,8 @@ export function PresetStackPanel({
   }
 
   async function downloadPack(ids: string[], packTitle: string) {
-    if (!ids.length) return;
+    if (!ids.length || mutating) return;
+    setMutating(true);
     setError("");
     try {
       const blob = await exportPresetPackV2(ids, packTitle);
@@ -814,22 +843,28 @@ export function PresetStackPanel({
       setStatus(`已导出便携预设包（共 ${ids.length} 个预设，含伴生 LUT）。`);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "打包导出失败。");
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleToggleFavorite(item: PresetV2) {
-    if (item.builtin) return;
+    if (item.builtin || mutating) return;
+    setMutating(true);
     try {
       const updated = await updatePresetV2(item.id, { favorite: !item.favorite });
       onPresetsChanged(presetsV2.map((entry) => (entry.id === item.id ? updated : entry)));
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "更新收藏状态失败。");
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleRename(item: PresetV2) {
     const nextName = renameText.trim();
-    if (!nextName || item.builtin) return;
+    if (!nextName || item.builtin || mutating) return;
+    setMutating(true);
     setError("");
     try {
       const updated = await updatePresetV2(item.id, { name: nextName });
@@ -839,10 +874,14 @@ export function PresetStackPanel({
       setStatus(`已重命名为「${updated.name}」。`);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "重命名失败。");
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleDuplicate(item: PresetV2) {
+    if (mutating) return;
+    setMutating(true);
     setError("");
     setStatus("");
     try {
@@ -869,10 +908,14 @@ export function PresetStackPanel({
       setStatus(`已复制预设为可编辑副本「${created.name}」。`);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "复制预设失败。");
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleDelete(item: PresetV2) {
+    if (mutating) return;
+    setMutating(true);
     try {
       await deletePresetV2(item.id);
       onPresetsChanged(presetsV2.filter((entry) => entry.id !== item.id));
@@ -880,10 +923,14 @@ export function PresetStackPanel({
       setStatus(`已删除本地预设「${item.name}」，原图不受影响。`);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "删除预设失败。");
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleShareToCommunity(item: PresetV2) {
+    if (mutating) return;
+    setMutating(true);
     setError("");
     setStatus("");
     try {
@@ -897,8 +944,9 @@ export function PresetStackPanel({
         code = await encodePc2ShareCode(item);
         submitUrl = buildGitHubSubmitUrl(item, code);
       }
+      let copied = false;
       if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(code).catch(() => {});
+        copied = await navigator.clipboard.writeText(code).then(() => true).catch(() => false);
       }
       if (isTauri()) {
         await invoke("open_external_url", { url: submitUrl }).catch(() => {
@@ -908,16 +956,18 @@ export function PresetStackPanel({
         window.open(submitUrl, "_blank", "noopener,noreferrer");
       }
       setStatus(
-        `已脱敏生成「${item.name}」的 PC2 分享码（${code.length} 字符，已剥离本机路径与画笔），已复制并打开社区投稿页。`,
+        `已脱敏生成「${item.name}」的 PC2 分享码（${code.length} 字符，已剥离本机路径与画笔），${copied ? "已复制并打开社区投稿页" : "已打开社区投稿页（剪贴板不可用，请从投稿页复制）"}。`,
       );
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "生成社区脱敏分享码失败。");
+    } finally {
+      setMutating(false);
     }
   }
 
   async function handleImportShareCode() {
     const raw = shareCodeText.trim();
-    if (!raw) return;
+    if (!raw || importing) return;
     setImporting(true);
     setError("");
     setStatus("");
@@ -927,9 +977,13 @@ export function PresetStackPanel({
         community?.onOpenInstallPreview &&
         (isPortraitCraftDeepLink(raw) || raw.includes("PC2-") || raw.includes("PC1-"))
       ) {
-        await community.onOpenInstallPreview(
+        const opened = await community.onOpenInstallPreview(
           isPortraitCraftDeepLink(raw) ? { deep_link: raw } : { code: raw },
         );
+        if (opened === false) {
+          setError("无法解析该分享码或安装链接，请核对内容是否完整。");
+          return;
+        }
         setShareCodeText("");
         setShareCodeOpen(false);
         setStatus("已打开安全安装预览确认框，请核对将改动的板块后确认入库。");
@@ -967,14 +1021,18 @@ export function PresetStackPanel({
       setShareCodeOpen(false);
       setStatus(`已解析分享码并叠加应用「${created.name}」。`);
     } catch (problem) {
-      // Fallback: apply directly if offline
+      // Fallback: apply directly when local backend is offline
+      if (problem instanceof ApiHttpError) {
+        setError(problem.message);
+        return;
+      }
       try {
         const entry = parsePresetShareCode(raw);
-        const validated = await validateRecipe(entry.recipe);
+        const validated = normalizeOfflineLegacyRecipe(entry.recipe, recipe);
         onApplyLegacyRecipe(validated, `分享码：${entry.name}`);
         setShareCodeText("");
         setShareCodeOpen(false);
-        setStatus(`已应用分享码「${entry.name}」。`);
+        setStatus(`当前离线，已直接应用分享码「${entry.name}」。`);
       } catch {
         setError(problem instanceof Error ? problem.message : "分享码无效或校验失败。");
       }
@@ -986,6 +1044,10 @@ export function PresetStackPanel({
   async function handleCopyShareCode() {
     setError("");
     try {
+      if (!navigator.clipboard?.writeText) {
+        setError("当前环境不支持自动写入剪贴板，请导出 .pcpreset 文件分享。");
+        return;
+      }
       const activeName = [stack.portrait?.name, stack.scene?.name].filter(Boolean).join(" + ") || recipe.preset;
       const detectedScopes = detectChangedScopes(recipe);
       const finalScopes = detectedScopes.length
@@ -1011,9 +1073,7 @@ export function PresetStackPanel({
       } catch {
         code = encodePresetShareCode({ name: activeName, category: "商业精修", recipe });
       }
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(code);
-      }
+      await navigator.clipboard.writeText(code);
       setStatus(`已复制当前叠层配方「${activeName}」的 ${code.slice(0, 3)} 压缩分享码（${code.length} 字符）。`);
     } catch (problem) {
       setError(problem instanceof Error ? problem.message : "无法复制分享码。");
@@ -1247,8 +1307,13 @@ export function PresetStackPanel({
                         (item.kind === "portrait" && stack.portrait?.presetId === item.id) ||
                         (item.kind === "scene" && stack.scene?.presetId === item.id) ||
                         (item.kind === "combo" &&
-                          item.combo_refs?.portrait_id === stack.portrait?.presetId &&
-                          item.combo_refs?.scene_id === stack.scene?.presetId);
+                          (item.combo_refs && (item.combo_refs.portrait_id || item.combo_refs.scene_id)
+                            ? (!item.combo_refs.portrait_id ||
+                                item.combo_refs.portrait_id === stack.portrait?.presetId) &&
+                              (!item.combo_refs.scene_id ||
+                                item.combo_refs.scene_id === stack.scene?.presetId)
+                            : stack.portrait?.presetId === item.id ||
+                              stack.scene?.presetId === item.id));
                       const originBadge = ORIGIN_BADGES[item.origin.source];
                       const isInlineEditing = !item.builtin && (deleteId === item.id || renameId === item.id);
 
@@ -1624,8 +1689,12 @@ export function PresetStackPanel({
             switchTab(last.kind);
           }
           if (applyImmediately) {
-            for (const preset of created) {
-              onApplyPresetV2(preset);
+            if (onApplyPresetsV2Batch) {
+              onApplyPresetsV2Batch(created);
+            } else {
+              for (const preset of created) {
+                onApplyPresetV2(preset);
+              }
             }
           }
           setStatus(

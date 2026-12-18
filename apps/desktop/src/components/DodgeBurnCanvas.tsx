@@ -108,6 +108,7 @@ export function DodgeBurnCanvas({
   const draftPressuresRef = useRef<number[]>([]);
   const [draft, setDraft] = useState<DodgeBurnStroke | null>(null);
   const [cursor, setCursor] = useState<[number, number] | null>(null);
+  const [canvasSize, setCanvasSize] = useState<[number, number]>([0, 0]);
   const sensitivity = state.pressureSensitivity ?? 0.85;
 
   const effectiveActive = state.active && !suspended;
@@ -116,9 +117,27 @@ export function DodgeBurnCanvas({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const syncSize = () => {
+      const rect = canvas.getBoundingClientRect();
+      const nw = Math.round(rect.width);
+      const nh = Math.round(rect.height);
+      if (nw > 0 && nh > 0) {
+        setCanvasSize((prev) => (prev[0] === nw && prev[1] === nh ? prev : [nw, nh]));
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round(rect.width || canvas.width || 600));
-    const h = Math.max(1, Math.round(rect.height || canvas.height || 600));
+    const w = Math.max(1, Math.round(canvasSize[0] || rect.width || canvas.width || 600));
+    const h = Math.max(1, Math.round(canvasSize[1] || rect.height || canvas.height || 600));
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
       canvas.height = h;
@@ -131,7 +150,7 @@ export function DodgeBurnCanvas({
     for (const item of list) {
       drawDodgeBurnStroke(ctx, item, framing, preview);
     }
-  }, [draft, framing, preview, state.showOverlay, strokes]);
+  }, [canvasSize, draft, framing, preview, state.showOverlay, strokes]);
 
   function handlePointerDown(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (!effectiveActive || event.button !== 0 || !event.isPrimary || atLimit) return;
@@ -169,7 +188,7 @@ export function DodgeBurnCanvas({
     if (!current || !effectiveActive) return;
     event.preventDefault();
     const srcPt = toSourcePoint(normPt, preview.source_size, framing);
-    const dyn = resolvePointerDynamics(event, sensitivity);
+    const dyn = resolvePointerDynamics(event, sensitivity, draftPressuresRef.current.at(-1));
     const appended = appendInterpolatedStrokePoint(
       current.points,
       draftPressuresRef.current,
@@ -203,7 +222,7 @@ export function DodgeBurnCanvas({
     } catch {
       // Ignore already-released capture.
     }
-    const dyn = resolvePointerDynamics(event, sensitivity);
+    const dyn = resolvePointerDynamics(event, sensitivity, savedPressures.at(-1));
     const appended = appendInterpolatedStrokePoint(
       current.points,
       savedPressures,
@@ -228,9 +247,8 @@ export function DodgeBurnCanvas({
     setDraft(null);
   }
 
-  const canvasRect = canvasRef.current?.getBoundingClientRect();
-  const displayDiameter = canvasRect && canvasRect.width > 0
-    ? brushDisplaySize(state.radius * 2, preview.source_size, framing, [canvasRect.width, canvasRect.height])
+  const displayDiameter = canvasSize[0] > 0 && canvasSize[1] > 0
+    ? brushDisplaySize(state.radius * 2, preview.source_size, framing, canvasSize)
     : Math.max(18, state.radius * 420);
 
   return (

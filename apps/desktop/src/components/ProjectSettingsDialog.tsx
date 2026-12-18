@@ -48,30 +48,39 @@ export function ProjectSettingsDialog({
   const portraitPresets = presetsV2.filter((p) => p.kind === "portrait");
   const scenePresets = presetsV2.filter((p) => p.kind === "scene");
 
+  const projectId = project?.project_id ?? null;
+  const projectRef = useRef(project);
+  projectRef.current = project;
+
   useEffect(() => {
     const node = dialogRef.current;
     if (!node) return;
     if (open && !node.open) {
-      node.showModal?.();
+      try {
+        node.showModal?.();
+      } catch {
+        node.setAttribute("open", "true");
+      }
     } else if (!open && node.open) {
       node.close?.();
     }
   }, [open]);
 
   useEffect(() => {
-    if (!open || !project) return;
-    setProjectName(project.project_name);
-    setClientName(project.client_name ?? "");
-    setNotes(project.notes ?? "");
-    setStatus(project.status ?? "culling");
-    setOutputDir(project.output_dir ?? "");
-    setPortraitPresetId(project.default_presets?.portrait_preset_id ?? "");
-    setScenePresetId(project.default_presets?.scene_preset_id ?? "");
-    setOldPrefix(project.input_dir || project.source_dirs?.[0] || "");
+    const current = projectRef.current;
+    if (!open || !current) return;
+    setProjectName(current.project_name);
+    setClientName(current.client_name ?? "");
+    setNotes(current.notes ?? "");
+    setStatus(current.status ?? "culling");
+    setOutputDir(current.output_dir ?? "");
+    setPortraitPresetId(current.default_presets?.portrait_preset_id ?? "");
+    setScenePresetId(current.default_presets?.scene_preset_id ?? "");
+    setOldPrefix(current.input_dir || current.source_dirs?.[0] || "");
     setNewDir("");
     setErrorText(null);
     setRelinkNotice(null);
-  }, [open, project]);
+  }, [open, projectId]);
 
   const pickDirectory = async (setter: (val: string) => void, title: string) => {
     if (!isTauri()) return;
@@ -88,6 +97,8 @@ export function ProjectSettingsDialog({
     if (!project || !projectName.trim() || busy) return;
     setBusy(true);
     setErrorText(null);
+    const prevPortraitId = project.default_presets?.portrait_preset_id ?? "";
+    const prevSceneId = project.default_presets?.scene_preset_id ?? "";
     try {
       await onSave(project.project_id, {
         project_name: projectName.trim(),
@@ -97,9 +108,15 @@ export function ProjectSettingsDialog({
         output_dir: outputDir.trim(),
         default_presets: {
           portrait_preset_id: portraitPresetId || null,
-          portrait_strength: project.default_presets?.portrait_strength ?? 1.0,
+          portrait_strength:
+            portraitPresetId === prevPortraitId
+              ? (project.default_presets?.portrait_strength ?? 1.0)
+              : 1.0,
           scene_preset_id: scenePresetId || null,
-          scene_strength: project.default_presets?.scene_strength ?? 1.0,
+          scene_strength:
+            scenePresetId === prevSceneId
+              ? (project.default_presets?.scene_strength ?? 1.0)
+              : 1.0,
           legacy_preset: project.default_presets?.legacy_preset ?? null,
         },
       });
@@ -137,9 +154,13 @@ export function ProjectSettingsDialog({
       className="project-modal-dialog pc-glass-dialog"
       aria-labelledby="project-settings-title"
       {...({ closedby: "any" } as Record<string, unknown>)}
+      onKeyDown={(event) => event.stopPropagation()}
       onCancel={(event) => {
         event.preventDefault();
         if (!busy) onClose();
+      }}
+      onClose={() => {
+        if (open && !busy) onClose();
       }}
     >
       <form className="project-modal-shell" onSubmit={(e) => void handleSubmit(e)}>

@@ -35,6 +35,13 @@ const DEFAULT_LIVE_CONFIG: TetherLiveConfig = {
   gradeSource: "current_recipe",
 };
 
+export function buildDefaultCapturesDir(outputDir: string): string {
+  const trimmed = outputDir.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const sep = trimmed.includes("\\") && !trimmed.includes("/") ? "\\" : "/";
+  return `${trimmed}${sep}captures`;
+}
+
 export function TetherPanel({
   inputDir,
   outputDir,
@@ -52,13 +59,13 @@ export function TetherPanel({
 }: TetherPanelProps) {
   const [panelOpen, setPanelOpen] = useState(defaultOpen);
   const [watchDir, setWatchDir] = useState(inputDir);
-  const [sessionDir, setSessionDir] = useState(`${outputDir}\\captures`);
+  const [sessionDir, setSessionDir] = useState(() => buildDefaultCapturesDir(outputDir));
   const [recursive, setRecursive] = useState(false);
   const [ftpStatus, setFtpStatus] = useState<FtpTetherStatus | null>(null);
   const [ftpBusy, setFtpBusy] = useState(false);
   const [ftpNotice, setFtpNotice] = useState<string | null>(null);
   useEffect(() => setWatchDir(inputDir), [inputDir]);
-  useEffect(() => setSessionDir(`${outputDir}\\captures`), [outputDir]);
+  useEffect(() => setSessionDir(buildDefaultCapturesDir(outputDir)), [outputDir]);
 
   useEffect(() => {
     if (!panelOpen && !ftpStatus?.running) return;

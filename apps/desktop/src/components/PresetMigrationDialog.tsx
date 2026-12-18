@@ -163,6 +163,16 @@ export function PresetMigrationDialog({
   const panelInputRef = useRef<HTMLInputElement>(null);
 
   const [toast, setToast] = useState("");
+  const [beforePreviewUrl, setBeforePreviewUrl] = useState("");
+  const [afterPreviewUrl, setAfterPreviewUrl] = useState("");
+  const backdropPointerDownRef = useRef(false);
+  const callbacksRef = useRef({ onClose, onCancelTrial });
+  callbacksRef.current = { onClose, onCancelTrial };
+
+  const handleClose = () => {
+    callbacksRef.current.onCancelTrial?.();
+    callbacksRef.current.onClose();
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -180,35 +190,38 @@ export function PresetMigrationDialog({
       })
       .catch(() => {});
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        callbacksRef.current.onCancelTrial?.();
+        callbacksRef.current.onClose();
+      }
     };
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       alive = false;
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, onClose]);
-
-  const beforePreviewUrl = useMemo(
-    () => (beforeFile ? URL.createObjectURL(beforeFile) : ""),
-    [beforeFile],
-  );
-  const afterPreviewUrl = useMemo(
-    () => (afterFile ? URL.createObjectURL(afterFile) : ""),
-    [afterFile],
-  );
+  }, [open]);
 
   useEffect(() => {
-    return () => {
-      if (beforePreviewUrl) URL.revokeObjectURL(beforePreviewUrl);
-    };
-  }, [beforePreviewUrl]);
+    if (!beforeFile) {
+      setBeforePreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(beforeFile);
+    setBeforePreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [beforeFile]);
 
   useEffect(() => {
-    return () => {
-      if (afterPreviewUrl) URL.revokeObjectURL(afterPreviewUrl);
-    };
-  }, [afterPreviewUrl]);
+    if (!afterFile) {
+      setAfterPreviewUrl("");
+      return;
+    }
+    const url = URL.createObjectURL(afterFile);
+    setAfterPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [afterFile]);
 
   if (!open) return null;
 
@@ -225,7 +238,7 @@ export function PresetMigrationDialog({
       document.body.appendChild(link);
       link.click();
       link.remove();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setToast(
         `已下载标准 Hald CLUT L${haldLevel} 色卡 PNG。请拖入像素蛋糕/达芬奇/PS 套用调色后以无损 PNG 导出再传回。`,
       );
@@ -424,8 +437,17 @@ export function PresetMigrationDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
+      onPointerUp={(event) => {
+        if (backdropPointerDownRef.current && event.target === event.currentTarget) {
+          handleClose();
+        }
+        backdropPointerDownRef.current = false;
+      }}
+      onPointerCancel={() => {
+        backdropPointerDownRef.current = false;
       }}
     >
       <div className="modal-card preset-migration-dialog">
@@ -443,7 +465,7 @@ export function PresetMigrationDialog({
             type="button"
             className="preset-slot-icon-btn"
             aria-label="关闭迁移向导"
-            onClick={onClose}
+            onClick={handleClose}
           >
             <X size={15} />
           </button>
@@ -558,6 +580,7 @@ export function PresetMigrationDialog({
                       hidden
                       onChange={(event) => {
                         const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
                         setHaldFile(file);
                         setHaldResult(null);
                         setHaldError("");
@@ -718,7 +741,9 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
-                        setBeforeFile(event.target.files?.[0] || null);
+                        const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
+                        setBeforeFile(file);
                         setPairResult(null);
                         setPairError("");
                       }}
@@ -744,7 +769,9 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
-                        setAfterFile(event.target.files?.[0] || null);
+                        const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
+                        setAfterFile(file);
                         setPairResult(null);
                         setPairError("");
                       }}
@@ -1004,7 +1031,9 @@ export function PresetMigrationDialog({
                       accept="image/png,image/jpeg,image/webp"
                       hidden
                       onChange={(event) => {
-                        setPanelScreenshot(event.target.files?.[0] || null);
+                        const file = event.target.files?.[0] || null;
+                        event.currentTarget.value = "";
+                        setPanelScreenshot(file);
                         setPanelError("");
                       }}
                     />
@@ -1020,7 +1049,10 @@ export function PresetMigrationDialog({
                       <button
                         type="button"
                         className="link-btn"
-                        onClick={() => setPanelScreenshot(null)}
+                        onClick={() => {
+                          if (panelInputRef.current) panelInputRef.current.value = "";
+                          setPanelScreenshot(null);
+                        }}
                       >
                         清除截图
                       </button>

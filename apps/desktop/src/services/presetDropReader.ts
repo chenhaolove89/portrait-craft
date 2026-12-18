@@ -98,6 +98,7 @@ export async function extractDroppedFiles(
   dataTransfer: DataTransfer,
   maxFiles = MAX_DROPPED_PRESET_FILES,
 ): Promise<File[]> {
+  const fallbackFiles = Array.from(dataTransfer.files || []);
   const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
   const entries: EntryLike[] = [];
   for (const item of items) {
@@ -117,5 +118,5 @@ export async function extractDroppedFiles(
     if (collected.length > 0) return collected;
   }
 
-  return Array.from(dataTransfer.files || []).slice(0, maxFiles);
+  return fallbackFiles.slice(0, maxFiles);
 }

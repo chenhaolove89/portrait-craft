@@ -44,6 +44,8 @@ export interface BrushFramingPanelProps {
   onLocalSettings: (settings: EditSettings, label?: string) => void;
   manualRepair: ManualRepairActions;
   cropMode: boolean;
+  draftFraming?: Framing | null;
+  onDraftFramingChange?: (framing: Framing) => void;
   onToggleCropMode?: () => void;
   liquifyState: LiquifyEditorState;
   onLiquifyState?: (patch: Partial<LiquifyEditorState>) => void;
@@ -83,6 +85,8 @@ export function BrushFramingPanel({
   onLocalSettings,
   manualRepair,
   cropMode,
+  draftFraming = null,
+  onDraftFramingChange,
   onToggleCropMode,
   liquifyState,
   onLiquifyState,
@@ -111,6 +115,7 @@ export function BrushFramingPanel({
   const uprightAbortRef = useRef<AbortController | null>(null);
   const settings = recipe.adjustments;
   const defaultSettings = presetDefaults.adjustments;
+  const activeFraming = cropMode && draftFraming ? draftFraming : settings.framing;
   const latestRef = useRef({ inputPath, cleanupId: settings.cleanup_id, updateFraming, onNotice });
   latestRef.current = { inputPath, cleanupId: settings.cleanup_id, updateFraming, onNotice };
   const showLocal = section === "all" || section === "local";
@@ -209,7 +214,7 @@ export function BrushFramingPanel({
               <span>裁剪比例</span>
               <select
                 aria-label="裁剪比例"
-                value={settings.framing.aspect_ratio}
+                value={activeFraming.aspect_ratio}
                 onChange={(event) => updateFraming({ aspect_ratio: event.target.value as Framing["aspect_ratio"] }, "调整裁剪比例")}
               >
                 {ASPECT_RATIOS.map((ratio) => (
@@ -223,7 +228,7 @@ export function BrushFramingPanel({
               <span>旋转</span>
               <select
                 aria-label="旋转"
-                value={settings.framing.rotation}
+                value={activeFraming.rotation}
                 onChange={(event) => updateFraming({ rotation: Number(event.target.value) as Framing["rotation"] }, "旋转画面")}
               >
                 {[0, 90, 180, 270].map((angle) => <option key={angle} value={angle}>{angle}°</option>)}
@@ -235,7 +240,7 @@ export function BrushFramingPanel({
               <span>水平镜像</span>
               <input
                 type="checkbox"
-                checked={settings.framing.flip_horizontal}
+                checked={activeFraming.flip_horizontal}
                 onChange={(event) => updateFraming({ flip_horizontal: event.target.checked }, "水平镜像翻转")}
               />
             </label>
@@ -243,7 +248,7 @@ export function BrushFramingPanel({
               <span>垂直镜像</span>
               <input
                 type="checkbox"
-                checked={settings.framing.flip_vertical === true}
+                checked={activeFraming.flip_vertical === true}
                 onChange={(event) => updateFraming({ flip_vertical: event.target.checked }, "垂直镜像翻转")}
               />
             </label>
@@ -296,10 +301,17 @@ export function BrushFramingPanel({
             <button
               type="button"
               className="btn btn-glass btn-xs"
-              onClick={() => onChange({
-                ...recipe,
-                adjustments: { ...settings, framing: normalizeFraming(defaultSettings.framing) },
-              }, "重置构图裁切")}
+              onClick={() => {
+                const resetFraming = normalizeFraming(defaultSettings.framing);
+                if (cropMode && onDraftFramingChange) {
+                  onDraftFramingChange(resetFraming);
+                  return;
+                }
+                onChange({
+                  ...recipe,
+                  adjustments: { ...settings, framing: resetFraming },
+                }, "重置构图裁切");
+              }}
             >
               重置构图
             </button>
@@ -311,7 +323,7 @@ export function BrushFramingPanel({
             step={0.1}
             scale={1}
             defaultValue={defaultSettings.framing.straighten_angle ?? 0}
-            value={settings.framing.straighten_angle ?? 0}
+            value={activeFraming.straighten_angle ?? 0}
             onChange={(value) => updateFraming({ straighten_angle: Math.round(value * 10) / 10 }, "精细拉直")}
           />
           <OpticalSlider
@@ -321,7 +333,7 @@ export function BrushFramingPanel({
             step={1}
             scale={1}
             defaultValue={defaultSettings.framing.perspective_horizontal ?? 0}
-            value={settings.framing.perspective_horizontal ?? 0}
+            value={activeFraming.perspective_horizontal ?? 0}
             onChange={(value) => updateFraming({ perspective_horizontal: Math.round(value) }, "水平透视校正")}
           />
           <OpticalSlider
@@ -331,7 +343,7 @@ export function BrushFramingPanel({
             step={1}
             scale={1}
             defaultValue={defaultSettings.framing.perspective_vertical ?? 0}
-            value={settings.framing.perspective_vertical ?? 0}
+            value={activeFraming.perspective_vertical ?? 0}
             onChange={(value) => updateFraming({ perspective_vertical: Math.round(value) }, "垂直透视校正")}
           />
           <div className="edit-subdivider">专业证件照 / 形象照智能构图与 300DPI 冲印排版</div>

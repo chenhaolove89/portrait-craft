@@ -19,21 +19,31 @@ export function GenerativeStudioPanel({ inputPath, cleanupId, disabled, faceEdit
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => pending.current?.abort(), [inputPath, cleanupId, faceEdits]);
+  const onApplyRef = useRef(onApply);
+  onApplyRef.current = onApply;
+  useEffect(() => () => {
+    pending.current?.abort();
+    pending.current = null;
+    setRemoving(false);
+  }, [inputPath, cleanupId, faceEdits, disabled]);
 
   async function clearLayer() {
-    if (!inputPath || removing) return;
+    if (!inputPath || disabled || removing) return;
+    pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     setRemoving(true);
     setError("");
     try {
       const edits = await remapCleanupFaces({ input_path: inputPath, cleanup_id: cleanupId }, null, faceEdits, controller.signal);
-      if (!controller.signal.aborted) onApply(null, edits);
+      if (!controller.signal.aborted) onApplyRef.current(null, edits);
     } catch (err) {
       if (!controller.signal.aborted) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRemoving(false);
+      if (pending.current === controller) {
+        pending.current = null;
+        setRemoving(false);
+      }
     }
   }
   return (
@@ -268,6 +278,9 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
     }
   }
 
+  const latestOnApplyRef = useRef(onApply);
+  latestOnApplyRef.current = onApply;
+
   async function run() {
     if (busy || !base || drawing.current) return;
     const controller = new AbortController();
@@ -279,7 +292,7 @@ function CleanupDialog({ inputPath, cleanupId, faceEdits = [], onApply, onClose 
       if (result) {
         const saved = await applyCleanup(source, result.result_id, controller.signal);
         const edits = await remapCleanupFaces(source, saved.cleanup_id, faceEdits, controller.signal);
-        if (!controller.signal.aborted) onApply(saved.cleanup_id, edits);
+        if (!controller.signal.aborted) latestOnApplyRef.current(saved.cleanup_id, edits);
       } else {
         const candidate = await runPersonalGenerativeEdit({
           ...source, source_sha256: base.source_sha256, strokes, target,
