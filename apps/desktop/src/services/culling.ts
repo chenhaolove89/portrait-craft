@@ -452,10 +452,14 @@ export function buildBurstEyeMatrix<T extends { path: string; filename: string }
       ? faces.reduce((sum, f) => sum + normalizeSmilePercent(f.smile_score), 0) / faces.length
       : 0;
     const isManualBest = Boolean(options?.manualBestPaths?.has(image.path));
+    const isPreAiGroupBest = Boolean(
+      !analysis &&
+        activeGroup &&
+        activeGroup.photo_paths.length > 1 &&
+        activeGroup.best_path === image.path,
+    );
     const isBest = Boolean(
-      (activeGroup && activeGroup.best_path === image.path)
-      || analysis?.burst_role === "recommended_best"
-      || isManualBest,
+      isManualBest || analysis?.burst_role === "recommended_best" || isPreAiGroupBest,
     );
     return {
       image,

@@ -534,6 +534,46 @@ pub fn should_autostart_tsnet_from_disk(tsnet_config_path: &Path) -> bool {
     load_persisted_tsnet_config(tsnet_config_path).auto_start
 }
 
+fn is_chunked_transfer_encoding(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+fn decode_chunked_body(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0;
+    let mut out = Vec::with_capacity(bytes.len());
+    loop {
+        let rest = &bytes[pos..];
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            return Err("tsnet 控制面 chunked 响应缺少块长度行结尾".to_string());
+        };
+        let size_line = std::str::from_utf8(&rest[..crlf])
+            .map_err(|_| "tsnet 控制面 chunked 长度行不是有效 UTF-8".to_string())?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex, 16)
+            .map_err(|_| format!("无法解析 tsnet 控制面 chunked 块长度：{hex}"))?;
+        pos += crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len + 2 > bytes.len() {
+            return Err("tsnet 控制面 chunked 响应体被截断".to_string());
+        }
+        out.extend_from_slice(&bytes[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if &bytes[pos..pos + 2] != b"\r\n" {
+            return Err("tsnet 控制面 chunked 块结尾格式损坏".to_string());
+        }
+        pos += 2;
+    }
+    String::from_utf8(out).map_err(|_| "tsnet 控制面解码后响应不是有效 UTF-8".to_string())
+}
+
 async fn local_control_request(
     addr: SocketAddr,
     secret: &str,
@@ -584,7 +624,13 @@ async fn local_control_request(
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| format!("无法解析 tsnet 控制面状态行：{status_line}"))?;
 
-    Ok((code, body.to_string()))
+    let decoded_body = if is_chunked_transfer_encoding(head) {
+        decode_chunked_body(body)?
+    } else {
+        body.to_string()
+    };
+
+    Ok((code, decoded_body))
 }
 
 fn build_unified_pairing(
@@ -1279,10 +1325,13 @@ mod tests {
         let p2p_cfg = temp_dir.join("p2p.json");
         let tsnet_cfg = temp_dir.join("portrait-tsnet-host.json");
         let backend_addr: SocketAddr = "127.0.0.1:8765".parse().unwrap();
+        let p2p_state = load_or_create_config(&p2p_cfg).expect("create test p2p config");
+        let (shared_token, _) = effective_token_for(&p2p_state);
+        sync_shared_token_to_tsnet_config(&tsnet_cfg, &shared_token);
 
         let mgr = DesktopTsnetHostManager::default();
         let (ctrl_addr, ctrl_secret) = mgr
-            .ensure_sidecar_spawned(&bin, &temp_dir, &tsnet_cfg, backend_addr)
+            .ensure_sidecar_spawned(&bin, &temp_dir, &tsnet_cfg, backend_addr, &shared_token)
             .await
             .expect("spawn real tsnet sidecar");
         assert!(ctrl_addr.ip().is_loopback());
@@ -1305,5 +1354,13 @@ mod tests {
 
         mgr.shutdown().await;
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn decodes_http_chunked_control_response_body() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked";
+        assert!(is_chunked_transfer_encoding(head));
+        let body = "b\r\n{\"running\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked_body(body).unwrap(), "{\"running\":true}");
     }
 }

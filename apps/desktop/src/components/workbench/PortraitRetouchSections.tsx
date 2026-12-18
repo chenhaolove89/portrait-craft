@@ -591,7 +591,11 @@ export function PortraitRetouchSections({
                       label={`${label}强度`}
                       min={0}
                       max={1}
-                      defaultValue={fallbackStrength}
+                      defaultValue={
+                        settings.facial_details[field].enabled
+                          ? fallbackStrength
+                          : settings.facial_details[field].strength
+                      }
                       value={settings.facial_details[field].strength}
                       disabled={!settings.facial_details[field].enabled}
                       onChange={(value) => updateFacial(field, { strength: value })}

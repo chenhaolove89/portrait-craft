@@ -610,6 +610,7 @@ def register_personal_model_routes(
                 capabilities=caps,
             )
         except CloudProviderError as exc:
+            cloud.clear_cached_capabilities()
             deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
                 configured=True,
@@ -667,6 +668,7 @@ def register_personal_model_routes(
                 capabilities=caps,
             )
         except CloudProviderError as exc:
+            cloud.clear_cached_capabilities()
             deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
                 configured=True,

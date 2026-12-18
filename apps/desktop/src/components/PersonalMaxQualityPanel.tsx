@@ -39,6 +39,7 @@ export interface PersonalMaxQualityPanelProps {
   onNotice?: (message: string) => void;
   syncVersion?: number;
   onCloudChanged?: () => void;
+  onCloudProbed?: () => void;
   initialCatalog?: PersonalCatalogResponse | null;
   initialCloud?: PersonalCloudStatus | null;
   loaders?: PersonalMaxQualityLoaders;
@@ -97,6 +98,7 @@ export function PersonalMaxQualityPanel({
   onNotice,
   syncVersion = 0,
   onCloudChanged,
+  onCloudProbed,
   initialCatalog = null,
   initialCloud = null,
   loaders,
@@ -124,6 +126,8 @@ export function PersonalMaxQualityPanel({
   const mountedRef = useRef(true);
   const dataSeqRef = useRef(0);
   const actionSeqRef = useRef(0);
+  const onCloudProbedRef = useRef(onCloudProbed);
+  onCloudProbedRef.current = onCloudProbed;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -135,9 +139,26 @@ export function PersonalMaxQualityPanel({
   const refreshAll = useCallback(
     async (probeCloud = false) => {
       const dataSeq = ++dataSeqRef.current;
+      if (probeCloud) {
+        const [cloudRes] = await Promise.allSettled([loadCloud(true)]);
+        if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+        if (cloudRes.status === "fulfilled") {
+          setCloud(cloudRes.value);
+          if (!cloudUrlDirtyRef.current) {
+            setCloudUrlDraft(cloudRes.value.base_url || "");
+          }
+        }
+        onCloudProbedRef.current?.();
+        const [catRes] = await Promise.allSettled([loadCatalog({ commercialOnly })]);
+        if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+        if (catRes.status === "fulfilled") {
+          setCatalog(catRes.value);
+        }
+        return;
+      }
       const [catRes, cloudRes] = await Promise.allSettled([
         loadCatalog({ commercialOnly }),
-        loadCloud(probeCloud),
+        loadCloud(false),
       ]);
       if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
       if (catRes.status === "fulfilled") {
@@ -217,11 +238,10 @@ export function PersonalMaxQualityPanel({
       onCloudChanged?.();
       if (next.status === "unreachable" && next.error) {
         setError(`云端探测失败：${next.error}`);
-      } else if (next.status === "ready") {
-        const nextCat = await loadCatalog({ commercialOnly });
-        if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
-        setCatalog(nextCat);
       }
+      const nextCat = await loadCatalog({ commercialOnly });
+      if (!mountedRef.current || dataSeqRef.current !== dataSeq) return;
+      setCatalog(nextCat);
     } catch (err) {
       if (!mountedRef.current || actionSeqRef.current !== actionSeq) return;
       setError(err instanceof Error ? err.message : "云端探测失败");

@@ -268,6 +268,7 @@ export function isRecipeUnretouched(recipe: WorkbenchRecipe): boolean {
       Math.abs(fr.perspective_horizontal ?? 0) > EPSILON ||
       Math.abs(fr.perspective_vertical ?? 0) > EPSILON ||
       Math.abs(fr.lens_distortion ?? 0) > EPSILON ||
+      (Boolean(fr.aspect_ratio) && fr.aspect_ratio !== "original" && fr.aspect_ratio !== "free") ||
       Boolean(fr.crop_box))
   ) {
     return false;
@@ -419,7 +420,7 @@ function applyColorBlock(
   return next;
 }
 
-function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boolean): WorkbenchRecipe {
+export function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boolean): WorkbenchRecipe {
   if (!childSafe && recipe.preset !== "child_safe") return recipe;
   const s = recipe.strength_overrides;
   const clamped: RetouchStrengths = {
@@ -433,6 +434,13 @@ function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boolean): 
     smile_line_sculpt: Math.min(s.smile_line_sculpt, CHILD_SAFE_MAX_WRINKLE_SCULPT),
     skin_whitening: Math.min(s.skin_whitening, CHILD_SAFE_MAX_WHITENING),
   };
+  const clampedRec = clamped as unknown as Record<string, unknown>;
+  for (const field of FACE_GEOMETRY_FIELDS) {
+    clampedRec[field] = 0;
+  }
+  for (const field of BODY_GEOMETRY_FIELDS) {
+    clampedRec[field] = 0;
+  }
   const clampedFaceEdits = recipe.face_edits.map((edit) => {
     const nextOverrides = { ...edit.overrides };
     if (typeof nextOverrides.skin_smoothing === "number") {
@@ -449,6 +457,16 @@ function enforceChildSafeOnRecipe(recipe: WorkbenchRecipe, childSafe: boolean): 
     }
     if (typeof nextOverrides.smooth_face_contour === "number") {
       nextOverrides.smooth_face_contour = 0;
+    }
+    for (const field of FACE_GEOMETRY_FIELDS) {
+      if (field in nextOverrides) {
+        (nextOverrides as unknown as Record<string, unknown>)[field] = 0;
+      }
+    }
+    for (const field of BODY_GEOMETRY_FIELDS) {
+      if (field in nextOverrides) {
+        (nextOverrides as unknown as Record<string, unknown>)[field] = 0;
+      }
     }
     return { ...edit, overrides: nextOverrides };
   });
@@ -1546,16 +1564,23 @@ function reconcileSlotManualEdit(
       const bStr = bMod.enabled ? bMod.strength : 0;
       const strKey = `a.facial_details.${key}.strength`;
       const enKey = `a.facial_details.${key}.enabled`;
-      const strChanged = updateScalarDelta(deltas, strKey, pFd[key].strength, nFd[key].strength, 0, bStr, s);
-      if (strChanged) changed = true;
-      if (pFd[key].enabled !== nFd[key].enabled || (strChanged && enKey in deltas)) {
-        if (pFd[key].enabled !== nFd[key].enabled) changed = true;
-        const nextDStr = typeof deltas[strKey] === "number" ? (deltas[strKey] as number) : 0;
-        const nextEffStr = scaleScalar(0, bStr, s, nextDStr, 0, 1);
-        const autoEn = (bMod.enabled && s > 0) || nextEffStr > EPSILON;
-        if (nFd[key].enabled === autoEn) delete deltas[enKey];
-        else deltas[enKey] = nFd[key].enabled;
+      const enChanged = pFd[key].enabled !== nFd[key].enabled;
+      const strDiff = Math.abs(pFd[key].strength - nFd[key].strength) > EPSILON;
+      if (!enChanged && !strDiff) continue;
+      changed = true;
+      if (!nFd[key].enabled && !(bMod.enabled && s > 0)) {
+        delete deltas[strKey];
+        delete deltas[enKey];
+        continue;
       }
+      const nextDeltaStr = round4(nFd[key].strength - bStr * s);
+      if (Math.abs(nextDeltaStr) <= EPSILON) delete deltas[strKey];
+      else deltas[strKey] = nextDeltaStr;
+      const nextDStr = typeof deltas[strKey] === "number" ? (deltas[strKey] as number) : 0;
+      const nextEffStr = scaleScalar(0, bStr, s, nextDStr, 0, 1);
+      const autoEn = (bMod.enabled && s > 0) || nextEffStr > EPSILON;
+      if (nFd[key].enabled === autoEn) delete deltas[enKey];
+      else deltas[enKey] = nFd[key].enabled;
     }
     if (pFd.catchlight_style !== nFd.catchlight_style) {
       changed = true;

@@ -41,7 +41,7 @@ import {
   listJobs,
   previewEdits,
 } from "./services/client";
-import { summarizeModelDownloads } from "./services/aiModelStatus";
+import { isModelAvailableInEditor, summarizeModelDownloads } from "./services/aiModelStatus";
 import type { AIDownloadSummary } from "./services/aiModelStatus";
 import { useNeighborPrefetch } from "./services/useNeighborPrefetch";
 import { usePreviewSemanticMask } from "./services/usePreviewSemanticMask";
@@ -599,9 +599,10 @@ export function App({
       });
     void fetchAIModels()
       .then((res) => {
+        const visibleModels = res.models.filter(isModelAvailableInEditor);
         setAcceleration(res.acceleration);
-        setAiModels(res.models);
-        const summary = summarizeModelDownloads(res.models);
+        setAiModels(visibleModels);
+        const summary = summarizeModelDownloads(visibleModels);
         prevBgActiveDownloadsRef.current = summary.activeCount;
         setAiDownloadSummary(summary);
       })
@@ -622,9 +623,10 @@ export function App({
       try {
         const res = await fetchAIModels();
         if (cancelled) return;
+        const visibleModels = res.models.filter(isModelAvailableInEditor);
         setAcceleration(res.acceleration);
-        setAiModels(res.models);
-        const summary = summarizeModelDownloads(res.models);
+        setAiModels(visibleModels);
+        const summary = summarizeModelDownloads(visibleModels);
         const prevCount = prevBgActiveDownloadsRef.current;
         prevBgActiveDownloadsRef.current = summary.activeCount;
         setAiDownloadSummary(summary);
@@ -1620,8 +1622,9 @@ export function App({
   }, [commit, previewSource, virtualCopiesStore]);
 
   const handleModelsSync = useCallback((syncedModels: Parameters<typeof summarizeModelDownloads>[0]) => {
-    setAiModels([...syncedModels]);
-    const summary = summarizeModelDownloads(syncedModels);
+    const visibleModels = syncedModels.filter(isModelAvailableInEditor);
+    setAiModels(visibleModels);
+    const summary = summarizeModelDownloads(visibleModels);
     prevBgActiveDownloadsRef.current = summary.activeCount;
     setAiDownloadSummary(summary);
   }, []);

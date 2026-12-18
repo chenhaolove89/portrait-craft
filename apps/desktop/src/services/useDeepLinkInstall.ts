@@ -2,8 +2,22 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiHttpError, confirmCommunityInstallV2, previewCommunityInstallV2 } from "./client";
+import { FALLBACK_PRESETS } from "./fallbackPresets";
+import {
+  detectChangedScopes,
+  enforceChildSafeOnRecipe,
+  extractPresetPayloadFromRecipe,
+  inferPresetKindFromScopes,
+} from "./presetStack";
+import { createNeutralRecipe, fromPreset, normalizeRecipe, parsePresetShareCode } from "./recipes";
 import { decodePc2ShareCodeOffline, isPortraitCraftDeepLink } from "./shareCodeV2";
-import type { CommunityInstallPreview, PresetV2 } from "../types/api";
+import type {
+  CommunityInstallPreview,
+  PresetScope,
+  PresetV2,
+  PresetV2CreatePayload,
+  WorkbenchRecipe,
+} from "../types/api";
 
 const DEEP_LINK_EVENT = "portrait-craft://deep-link";
 
@@ -149,7 +163,7 @@ export function useDeepLinkInstall({
         if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
           return false;
         }
-        // Offline PC2 fallback when backend is unreachable
+        // Offline PC2 / PC1 fallback strictly when backend is unreachable (never bypass backend HTTP validation errors)
         const candidate = request.deep_link || request.code || "";
         if (!(err instanceof ApiHttpError) && candidate.includes("PC2-")) {
           try {
@@ -174,6 +188,76 @@ export function useDeepLinkInstall({
               has_external_lut: Boolean(offlineReq.payload.lut_bundle || offlineReq.payload.adjustments.lut),
               warnings: ["当前本地引擎离线，确认后将先暂存于内存并直接叠加。"],
               preset: offlineReq,
+              share_code: candidate,
+            });
+            return true;
+          } catch {
+            // surface original error below
+          }
+        }
+        if (!(err instanceof ApiHttpError) && candidate.includes("PC1-")) {
+          try {
+            const entry = parsePresetShareCode(candidate);
+            const neutral = createNeutralRecipe(fromPreset(FALLBACK_PRESETS[0]));
+            const rawObj = (
+              entry.recipe && typeof entry.recipe === "object" ? entry.recipe : {}
+            ) as Partial<WorkbenchRecipe>;
+            const normalized = normalizeRecipe({
+              ...neutral,
+              ...rawObj,
+              preset:
+                typeof rawObj.preset === "string" && rawObj.preset.trim()
+                  ? rawObj.preset
+                  : neutral.preset,
+              strength_overrides: {
+                ...neutral.strength_overrides,
+                ...(rawObj.strength_overrides && typeof rawObj.strength_overrides === "object"
+                  ? rawObj.strength_overrides
+                  : {}),
+              },
+              adjustments: {
+                ...neutral.adjustments,
+                ...(rawObj.adjustments && typeof rawObj.adjustments === "object"
+                  ? rawObj.adjustments
+                  : {}),
+              },
+            });
+            const isChildSafe = normalized.preset === "child_safe";
+            const safeRecipe = enforceChildSafeOnRecipe(normalized, isChildSafe);
+            const detectedScopes = detectChangedScopes(safeRecipe);
+            const finalScopes: PresetScope[] = detectedScopes.length
+              ? detectedScopes
+              : ["portrait.skin", "scene.tone_color"];
+            const offlinePc1Req: PresetV2CreatePayload = {
+              kind: inferPresetKindFromScopes(finalScopes),
+              name: entry.name,
+              category: entry.category || "社区分享",
+              tags: ["分享码", "PC1"],
+              origin: { source: "community", imported_at: new Date().toISOString() },
+              scopes: finalScopes,
+              child_safe: isChildSafe,
+              payload: extractPresetPayloadFromRecipe(safeRecipe, finalScopes),
+            };
+            if (!mountedRef.current || !enabledRef.current || installingRef.current || previewSeqRef.current !== seq) {
+              return false;
+            }
+            if (options?.coldStart) {
+              if (pendingColdStartRequest === options.coldStart) {
+                pendingColdStartRequest = null;
+              }
+              activeColdStartRef.current = options.coldStart;
+              cleanBrowserColdStartUrl();
+            } else {
+              activeColdStartRef.current = null;
+            }
+            setPendingDeepLink(candidate);
+            setPendingExpectedSha256(request.expected_sha256);
+            setPreview({
+              source_type: "pc1",
+              source_label: "PC1 分享码 (离线解析)",
+              has_external_lut: Boolean(offlinePc1Req.payload.adjustments.lut),
+              warnings: ["当前本地引擎离线，确认后将先暂存于内存并直接叠加。"],
+              preset: offlinePc1Req,
               share_code: candidate,
             });
             return true;

@@ -1584,7 +1584,7 @@ class ModelManager:
             spec = self.catalog.get(model_id)
             if spec is None:
                 continue
-            if spec.runtime == "cloud_slot" and not allow_cloud_runtime:
+            if spec.runtime != "onnx" and not allow_cloud_runtime:
                 continue
             if self.is_installed(model_id):
                 queued.append(

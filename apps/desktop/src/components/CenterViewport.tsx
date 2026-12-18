@@ -1156,6 +1156,17 @@ export function CenterViewport({
     (!localBrushRefine &&
       (localMaskType === "interactive_ai" || localMaskType === "linear_gradient" || localMaskType === "radial_gradient"));
   const showBackendLocalMask = hasBackendLocalMask && (!canLiveReplaceLocalMask || localMaskMatchesRendered);
+  const hasBackendProtectMask = Boolean(
+    mask === "protect" && basePreview?.portrait_mask_target === "protect" && basePreview.portrait_mask,
+  );
+  const protectMaskMatchesRendered = Boolean(
+    hasBackendProtectMask &&
+      (renderedRecipe == null
+        ? previewCurrent
+        : JSON.stringify(renderedRecipe.adjustments.mask_corrections.protect ?? []) ===
+          JSON.stringify(recipe.adjustments.mask_corrections.protect ?? [])),
+  );
+  const showBackendProtectMask = hasBackendProtectMask && protectMaskMatchesRendered;
   const liquifyModeLabel: Record<string, string> = {
     push: "推拉刷",
     reconstruct: "重建刷",
@@ -1652,6 +1663,7 @@ export function CenterViewport({
                       <img src={basePreview.clothing_mask} alt="衣物蒙版" className="clothing-mask-overlay" />
                     )}
                     {mask && repairEditor.showMask && !liquifyActive && !dodgeBurnActive && !freqSepActive &&
+                      (mask !== "protect" || showBackendProtectMask) &&
                       basePreview.portrait_mask_target === mask && basePreview.portrait_mask && (
                         <img src={basePreview.portrait_mask} alt="人像修正蒙版" className="clothing-mask-overlay" />
                       )}
@@ -1748,7 +1760,7 @@ export function CenterViewport({
                         })}
                         showMask={
                           repairActive
-                            ? repairEditor.showMask
+                            ? (repairEditor.showMask && !(tool === "protect" && showBackendProtectMask))
                             : (localEditorState.showMask && !showBackendLocalMask)
                         }
                         hasExternalMask={

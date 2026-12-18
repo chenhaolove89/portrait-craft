@@ -452,7 +452,7 @@ export function AIModelCenterDialog({
       prevFailedIdsRef.current = nextFailed;
 
       setModels(nextModels);
-      callbacksRef.current.onModelsSync?.(allModels);
+      callbacksRef.current.onModelsSync?.(nextModels);
 
       if (newlyCompleted.length > 0) {
         setRecentlyCompleted((prev) => {
@@ -2113,6 +2113,10 @@ export function AIModelCenterDialog({
                   syncVersion={personalCloudSyncVersion}
                   onCloudChanged={() => {
                     setCloudCardSyncVersion((v) => v + 1);
+                    onPersonalEngineChanged?.();
+                    void refresh(true);
+                  }}
+                  onCloudProbed={() => {
                     onPersonalEngineChanged?.();
                     void refresh(true);
                   }}

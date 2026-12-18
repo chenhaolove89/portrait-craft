@@ -40,6 +40,7 @@ import {
   PRESET_SCOPE_META,
   SCENE_SCOPES,
   detectChangedScopes,
+  enforceChildSafeOnRecipe,
   extractPresetPayloadFromRecipe,
   inferPresetKindFromScopes,
   isLikelyPresetV2File,
@@ -86,7 +87,7 @@ function normalizeOfflineLegacyRecipe(raw: unknown, baseRecipe: WorkbenchRecipe)
   }
   const neutral = createNeutralRecipe(baseRecipe);
   const obj = raw as Partial<WorkbenchRecipe>;
-  return normalizeRecipe({
+  const normalized = normalizeRecipe({
     ...neutral,
     ...obj,
     preset: typeof obj.preset === "string" && obj.preset.trim() ? obj.preset : neutral.preset,
@@ -101,6 +102,7 @@ function normalizeOfflineLegacyRecipe(raw: unknown, baseRecipe: WorkbenchRecipe)
       ...(obj.adjustments && typeof obj.adjustments === "object" ? obj.adjustments : {}),
     },
   });
+  return enforceChildSafeOnRecipe(normalized, normalized.preset === "child_safe");
 }
 
 const CLASSIC_TIER_ORDER = [
@@ -1009,19 +1011,6 @@ export function PresetStackPanel({
           isDeepLink ? { deep_link: raw } : hasShareCode ? { code: raw } : { url: raw },
         );
         if (opened === false) {
-          if (raw.includes("PC1-") && !isDeepLink) {
-            try {
-              const entry = parsePresetShareCode(raw);
-              const validated = normalizeOfflineLegacyRecipe(entry.recipe, recipe);
-              onApplyLegacyRecipe(validated, `分享码：${entry.name}`);
-              setShareCodeText("");
-              setShareCodeOpen(false);
-              setStatus(`当前离线，已直接应用分享码「${entry.name}」。`);
-              return;
-            } catch {
-              // fall through to error below
-            }
-          }
           setError("无法解析该分享码或安装链接，请核对内容是否完整。");
           return;
         }

@@ -644,9 +644,19 @@ def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot
         assert len(queued_ids) > 0
         for mid in queued_ids:
             spec = mgr.catalog.get(mid)
-            assert spec is not None and spec.runtime != "cloud_slot"
+            assert spec is not None and spec.runtime == "onnx"
 
-        # 4. Unreachable probe resets model_manager back to local tier (pro / T2)
+        # 3b. Round 10: T4 (ultra) pack must also exclude hidden sdcpp_gguf (qwen-image-edit-2511-q4km)
+        queued_ids.clear()
+        pack_t4 = client.post("/api/models/install-recommended", json={"tier": "ultra"})
+        assert pack_t4.status_code == 202, pack_t4.text
+        assert len(queued_ids) > 0
+        assert "qwen-image-edit-2511-q4km" not in queued_ids
+        for mid in queued_ids:
+            spec = mgr.catalog.get(mid)
+            assert spec is not None and spec.runtime == "onnx"
+
+        # 4. Unreachable probe resets model_manager back to local tier (pro / T2) AND clears cached capabilities
         async def _fail_caps(*, force: bool = False):  # noqa: ARG001
             raise CloudProviderError("tunnel offline")
 
@@ -654,6 +664,15 @@ def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot
         fail_res = client.get("/api/models/personal/cloud?probe=true")
         assert fail_res.status_code == 200
         assert fail_res.json()["status"] == "unreachable"
+        assert cloud.cached_capabilities is None
+        # Reopening dialog (probe=false) must NOT resurrect the dead cloud GPU as ready
+        reopen_res = client.get("/api/models/personal/cloud?probe=false")
+        assert reopen_res.status_code == 200
+        assert reopen_res.json()["status"] == "unconfigured"
+        assert reopen_res.json()["capabilities"] is None
+        cat_after_fail = client.get("/api/models/personal/catalog")
+        assert cat_after_fail.status_code == 200
+        assert cat_after_fail.json()["cloud_tier"] is None
         models_after_fail = client.get("/api/models")
         assert models_after_fail.status_code == 200
         assert models_after_fail.json()["acceleration"]["hardware"]["effective_tier"] == "pro"

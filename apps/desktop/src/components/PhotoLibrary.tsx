@@ -325,12 +325,14 @@ export function PhotoLibrary({
     const isDismissed = Boolean(dismissedAiPaths?.has(image.path));
     const rawGroupForPhoto = groupContext ?? groupsToUse.find((g) => g.photo_paths.includes(image.path));
     const groupForPhoto = rawGroupForPhoto && rawGroupForPhoto.group_id !== "ungrouped" ? rawGroupForPhoto : undefined;
-    const canSetBestHere = Boolean(groupForPhoto && groupForPhoto.photo_paths.length > 1 && groupForPhoto.best_path !== image.path && onSetManualBest);
     const canSplitHere = Boolean(groupForPhoto && groupForPhoto.photo_paths.length > 1 && onSplitFromBurst);
     const isPreAiGroupBest = Boolean(
       !ai && groupForPhoto && groupForPhoto.photo_paths.length > 1 && groupForPhoto.best_path === image.path,
     );
     const isChampion = isManualBest || ai?.burst_role === "recommended_best" || isPreAiGroupBest;
+    const canSetBestHere = Boolean(
+      groupForPhoto && groupForPhoto.photo_paths.length > 1 && !isChampion && onSetManualBest,
+    );
 
     return (
       <article
@@ -861,7 +863,11 @@ export function PhotoLibrary({
                   >
                     <X size={12} aria-hidden="true" /> 弃片
                   </button>
-                  {groupForCandidate && groupForCandidate.best_path !== candidate.path && onSetManualBest && (
+                  {groupForCandidate &&
+                    groupForCandidate.group_id !== "ungrouped" &&
+                    groupForCandidate.photo_paths.length > 1 &&
+                    !isBest &&
+                    onSetManualBest && (
                     <button
                       type="button"
                       className="btn btn-xs btn-secondary"
