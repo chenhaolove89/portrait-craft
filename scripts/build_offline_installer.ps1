@@ -349,9 +349,18 @@ if ($SidecarOnly) {
 Write-Host "==> Building Tauri offline desktop installer with bundled externalBin sidecar..." -ForegroundColor Cyan
 Push-Location $DesktopDir
 try {
+    $TauriConfPath = Join-Path $DesktopDir "src-tauri\tauri.conf.json"
+    $TauriConf = Get-Content -Raw -Encoding UTF8 $TauriConfPath | ConvertFrom-Json
+    $AppVersion = [string]$TauriConf.version
+    $HasNonNumericPreRelease = ($AppVersion -match '-(.+)$') -and ($Matches[1] -notmatch '^\d+$')
+
     $TauriArgs = @("tauri", "build", "--config", "src-tauri/tauri.sidecar.conf.json")
     if ($ResolvedGpu -eq "cuda") {
         $TauriArgs += @("--config", "src-tauri/tauri.cuda-resources.conf.json")
+    }
+    if ($HasNonNumericPreRelease) {
+        Write-Host "==> Pre-release version ($AppVersion) detected; using NSIS (-setup.exe) bundle (WiX MSI requires numeric-only prerelease)." -ForegroundColor Yellow
+        $TauriArgs += @("--bundles", "nsis")
     }
     & npx @TauriArgs
     if ($LASTEXITCODE -ne 0) {
