@@ -1285,14 +1285,33 @@ export function fetchPersonalDoctor(options?: {
   return requestJson<PersonalDoctorReport>(`/api/models/personal/doctor${suffix}`);
 }
 
-export function installFoundationModels(force = false): Promise<{
+export interface FoundationModelsStatus {
   all_installed: boolean;
   target_dir: string;
   total_size_bytes: number;
-  models: Array<{ id: string; filename: string; name: string; installed: boolean; local_path: string | null }>;
-}> {
+  models: Array<{
+    id: string;
+    filename: string;
+    name: string;
+    installed: boolean;
+    local_path: string | null;
+  }>;
+  results?: Array<{
+    id: string;
+    filename: string;
+    status: "already_installed" | "downloaded";
+    local_path: string;
+    sha256: string;
+  }>;
+}
+
+export function fetchFoundationModels(): Promise<FoundationModelsStatus> {
+  return requestJson<FoundationModelsStatus>("/api/models/foundation");
+}
+
+export function installFoundationModels(force = false): Promise<FoundationModelsStatus> {
   const query = force ? "?force=true" : "";
-  return requestJson(`/api/models/install-foundation${query}`, {
+  return requestJson<FoundationModelsStatus>(`/api/models/install-foundation${query}`, {
     method: "POST",
   });
 }

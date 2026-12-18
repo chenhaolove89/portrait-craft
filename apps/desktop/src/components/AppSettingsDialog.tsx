@@ -24,6 +24,7 @@ import {
   checkAppUpdate,
   clearTelemetryQueue,
   fetchAccelerationStatus,
+  fetchFoundationModels,
   fetchHealth,
   fetchTelemetrySettings,
   flushTelemetryQueue,
@@ -31,6 +32,7 @@ import {
   installFoundationModels,
   updateTelemetrySettings,
 } from "../services/client";
+import type { FoundationModelsStatus } from "../services/client";
 import {
   GLASS_MATERIAL_OPTIONS,
   applyGlassMaterialToDocument,
@@ -260,6 +262,11 @@ export function AppSettingsDialog({
 
   // Foundation & Updates state
   const [foundationBusy, setFoundationBusy] = useState(false);
+  const [foundationStatus, setFoundationStatus] = useState<FoundationModelsStatus | null>(null);
+  const [foundationFeedback, setFoundationFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [autoUpdate, setAutoUpdate] = useState<boolean>(() => loadUpdatePreferences().autoCheckEnabled);
   const [dismissedVer, setDismissedVer] = useState<string | null>(() => loadUpdatePreferences().dismissedVersion);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -290,6 +297,7 @@ export function AppSettingsDialog({
     if (!open) return;
     setTelLoading(true);
     setTelError(null);
+    setFoundationFeedback(null);
     void fetchTelemetrySettings()
       .then((res) => {
         setTelemetry(res);
@@ -298,6 +306,11 @@ export function AppSettingsDialog({
         setTelError(err instanceof Error ? err.message : "读取体验改善配置失败");
       })
       .finally(() => setTelLoading(false));
+    void fetchFoundationModels()
+      .then((res) => {
+        setFoundationStatus(res);
+      })
+      .catch(() => {});
     if (!health) {
       void fetchHealth().then(setLocalHealth).catch(() => {});
     }
@@ -411,14 +424,30 @@ export function AppSettingsDialog({
 
   async function handleInstallFoundation() {
     setFoundationBusy(true);
+    setFoundationFeedback(null);
     try {
       const res = await installFoundationModels(false);
+      setFoundationStatus(res);
       onRefreshHealth?.();
+      const total = res.models.length || 5;
+      const downloadedCount = (res.results ?? []).filter((r) => r.status === "downloaded").length;
       if (res.all_installed) {
-        onNotice?.("5 项基础人像组件已全部校验就绪。");
+        const msg =
+          downloadedCount > 0
+            ? `已自动补全 ${downloadedCount} 项基础组件，全部 ${total}/${total} 项 SHA-256 校验通过。`
+            : `全部 ${total}/${total} 项基础组件已内置就绪，SHA-256 完整性校验通过。`;
+        setFoundationFeedback({ kind: "ok", text: msg });
+        onNotice?.(msg);
+      } else {
+        const installedCount = res.models.filter((m) => m.installed).length;
+        const msg = `当前已就绪 ${installedCount}/${total} 项，仍有缺失组件未能补全。`;
+        setFoundationFeedback({ kind: "error", text: msg });
+        onNotice?.(msg);
       }
     } catch (err) {
-      onNotice?.(err instanceof Error ? err.message : "基础组件补全失败");
+      const msg = err instanceof Error ? err.message : "基础组件补全失败";
+      setFoundationFeedback({ kind: "error", text: msg });
+      onNotice?.(msg);
     } finally {
       setFoundationBusy(false);
     }
@@ -772,21 +801,55 @@ export function AppSettingsDialog({
                           52 维面部表情、3D 头姿、21 点美手、发丝分割及 33 点全身姿态（Apache-2.0）
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-glass btn-xs"
-                        disabled={foundationBusy}
-                        onClick={() => void handleInstallFoundation()}
-                      >
-                        {foundationBusy ? (
-                          <Loader2 size={12} className="ai-spin" aria-hidden="true" />
-                        ) : (
-                          <CheckCircle2 size={12} aria-hidden="true" />
+                      <div className="pc-btn-row">
+                        {foundationStatus && (
+                          <span
+                            className={`pc-status-pill tnum ${
+                              foundationStatus.all_installed ? "is-ok" : "is-warn"
+                            }`}
+                          >
+                            {foundationStatus.all_installed
+                              ? `${foundationStatus.models.length}/${foundationStatus.models.length} 已就绪`
+                              : `缺少 ${
+                                  foundationStatus.models.filter((m) => !m.installed).length
+                                } 项`}
+                          </span>
                         )}
-                        <span>{foundationBusy ? "校验中…" : "校验补全"}</span>
-                      </button>
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={foundationBusy}
+                          onClick={() => void handleInstallFoundation()}
+                        >
+                          {foundationBusy ? (
+                            <Loader2 size={12} className="ai-spin" aria-hidden="true" />
+                          ) : (
+                            <CheckCircle2 size={12} aria-hidden="true" />
+                          )}
+                          <span>
+                            {foundationBusy
+                              ? "校验中…"
+                              : foundationStatus?.all_installed
+                                ? "重新校验"
+                                : foundationStatus
+                                  ? "立即补全"
+                                  : "校验补全"}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   </div>
+                  {foundationFeedback &&
+                    (foundationFeedback.kind === "ok" ? (
+                      <div className="pc-privacy-banner" role="status">
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                        <p>{foundationFeedback.text}</p>
+                      </div>
+                    ) : (
+                      <p className="health-hint-warn" role="alert" style={{ margin: 0 }}>
+                        {foundationFeedback.text}
+                      </p>
+                    ))}
                 </section>
               </>
             )}

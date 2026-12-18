@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -13,6 +14,12 @@ import numpy as np
 import tifffile
 
 from portrait_craft.adapters.photocraft import AdapterExecutionError
+
+
+def _windows_no_window_kwargs() -> dict[str, int]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
 
 
 class DarktableAdapter:
@@ -42,7 +49,6 @@ class DarktableAdapter:
                 Path(local_appdata) / "Programs" / "darktable" / "bin" / "darktable-cli.exe"
             )
         candidates.append(Path(r"C:\Program Files\darktable\bin\darktable-cli.exe"))
-
         for candidate in candidates:
             if candidate.exists():
                 return candidate
@@ -65,6 +71,7 @@ class DarktableAdapter:
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **_windows_no_window_kwargs(),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
             output = stdout.decode("utf-8", errors="replace").strip()
@@ -177,6 +184,7 @@ class DarktableAdapter:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **_windows_no_window_kwargs(),
             )
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)

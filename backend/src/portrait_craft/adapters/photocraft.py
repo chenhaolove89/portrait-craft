@@ -22,6 +22,12 @@ def _default_windows_install_dir() -> Path:
     return Path.home() / "AppData" / "Local" / "Programs" / "PhotoCraft"
 
 
+def _windows_no_window_kwargs() -> dict[str, int]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 DEFAULT_WINDOWS_CLI = _default_windows_install_dir() / "photocraft-cli.exe"
 DEFAULT_WINDOWS_GUI = _default_windows_install_dir() / "photocraft.exe"
 
@@ -137,6 +143,7 @@ class PhotoCraftAdapter:
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **_windows_no_window_kwargs(),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
             output = stdout.decode("utf-8", errors="replace").strip()
@@ -221,6 +228,7 @@ class PhotoCraftAdapter:
             *args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_windows_no_window_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
         out_text = stdout.decode("utf-8", errors="replace")
@@ -248,6 +256,7 @@ class PhotoCraftAdapter:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **_windows_no_window_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(input=payload.encode("utf-8")),
