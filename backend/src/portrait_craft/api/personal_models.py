@@ -598,6 +598,10 @@ def register_personal_model_routes(
             )
         try:
             caps = await cloud.fetch_slot_capabilities(force=True)
+            if caps.vram_total_mb > 0:
+                deps.local_compute.model_manager.refresh_hardware(
+                    cloud_vram_total_mb=caps.vram_total_mb
+                )
             return PersonalCloudStatus(
                 configured=True,
                 base_url=cloud.base_url,
@@ -606,6 +610,7 @@ def register_personal_model_routes(
                 capabilities=caps,
             )
         except CloudProviderError as exc:
+            deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
                 configured=True,
                 base_url=cloud.base_url,
@@ -662,6 +667,7 @@ def register_personal_model_routes(
                 capabilities=caps,
             )
         except CloudProviderError as exc:
+            deps.local_compute.model_manager.refresh_hardware(cloud_vram_total_mb=0)
             return PersonalCloudStatus(
                 configured=True,
                 base_url=cloud.base_url,

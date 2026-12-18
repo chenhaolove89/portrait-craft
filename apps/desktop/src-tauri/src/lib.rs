@@ -576,6 +576,10 @@ fn spawn_backend_process(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(app_data_dir) = data_dir {
+            let _ = fs::create_dir_all(app_data_dir);
+            command.env("PORTRAIT_CRAFT_DATA_DIR", app_data_dir);
+        }
         #[cfg(target_os = "windows")]
         {
             command.creation_flags(CREATE_NO_WINDOW);
@@ -1033,10 +1037,13 @@ async fn mobile_p2p_stop(
 async fn mobile_p2p_rotate_token(
     app: tauri::AppHandle,
     manager: tauri::State<'_, DesktopP2pHostManager>,
+    tsnet_manager: tauri::State<'_, DesktopTsnetHostManager>,
 ) -> Result<DesktopP2pHostStatus, String> {
     let cfg_path = p2p_host_config_path(&app)?;
     let backend_addr = p2p_host::resolve_local_backend_addr();
-    manager.rotate_token(&cfg_path, backend_addr).await
+    let status = manager.rotate_token(&cfg_path, backend_addr).await?;
+    tsnet_manager.shutdown().await;
+    Ok(status)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

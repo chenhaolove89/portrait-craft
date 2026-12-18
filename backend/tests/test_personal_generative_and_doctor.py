@@ -566,3 +566,109 @@ async def test_cloud_worker_self_check_local_loopback_passes_for_colab_g4() -> N
     assert all(m["license_tier"] == "commercial_safe" for m in comm_report["unlocked_models"])
     # Ensure JSON-serializable for --json CLI output
     assert json.loads(json.dumps(comm_report))["ok"] is True
+
+
+def test_round9_cloud_probe_syncs_model_manager_tier_and_blocks_local_cloud_slot_pack(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 9: GET ?probe=true syncs cloud VRAM tier, unreachable resets to local, and T6 never queues cloud_slot locally."""
+    from portrait_craft.compute.cloud_provider import CloudCapabilities, CloudProviderError
+
+    cloud = CloudComputeProvider(base_url="https://gpu.example.com", token="secret")
+    profiler = HardwareProfiler(
+        ram_probe=lambda: (32768, 22000),
+        ort_probe=lambda: (True, "1.32.0", ["CUDAExecutionProvider", "CPUExecutionProvider"]),
+        gpu_probe=lambda _r, _p: _rtx2080_gpu(),
+    )
+    mgr = ModelManager(models_dir=tmp_path / "models", profiler=profiler)
+    local = LocalComputeProvider(model_manager=mgr)
+    app = create_app(
+        create_container(
+            local_compute=local,
+            cloud_compute=cloud,
+            asset_dir=tmp_path / "luts",
+            review_dir=tmp_path / "reviews",
+            project_dir=tmp_path / "projects",
+            jobs_db=tmp_path / "jobs.sqlite3",
+            collaboration_db=tmp_path / "collaboration.sqlite3",
+        ),
+        require_admin_token=False,
+    )
+
+    fake_caps = CloudCapabilities(
+        ok=True,
+        gpu_name="NVIDIA RTX PRO 6000 Blackwell",
+        vram_total_mb=98304,
+        vram_free_mb=90000,
+        cloud_tier="cloud_flagship",
+        tier_code="T6",
+        resident_mode=True,
+        commercial_only=False,
+        slots=[],
+    )
+
+    async def _ok_caps(*, force: bool = False):  # noqa: ARG001
+        cloud._cached_capabilities = fake_caps
+        return fake_caps
+
+    monkeypatch.setattr(cloud, "fetch_slot_capabilities", _ok_caps)
+
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 44009)) as client:
+        # 1. GET ?probe=true updates model_manager effective_tier to cloud_flagship (T6)
+        probe_res = client.get("/api/models/personal/cloud?probe=true")
+        assert probe_res.status_code == 200
+        assert probe_res.json()["status"] == "ready"
+        models_res = client.get("/api/models")
+        assert models_res.status_code == 200
+        assert models_res.json()["acceleration"]["hardware"]["effective_tier"] == "cloud_flagship"
+
+        # 2. Direct local download of cloud_slot model is still blocked even on T6
+        dl_res = client.post("/api/models/download", json={"model_id": "gemma-4-31b-q8"})
+        assert dl_res.status_code == 422, dl_res.text
+
+        # 3. install_recommended_pack on T6 must exclude all cloud_slot models
+        queued_ids: list[str] = []
+        from portrait_craft.ai_runtime.manager import DownloadProgress
+
+        def _fake_start(model_id: str, *, force: bool = False, on_installed=None, _allow_cloud_slot: bool = False):  # noqa: ARG001
+            spec = mgr.catalog.get(model_id)
+            assert spec is not None
+            assert spec.runtime != "cloud_slot", f"cloud_slot model {model_id} must not be queued locally"
+            queued_ids.append(model_id)
+            return DownloadProgress(model_id=model_id, status="queued", total_bytes=spec.size_bytes)
+
+        monkeypatch.setattr(mgr, "start_download_task", _fake_start)
+        pack_res = client.post("/api/models/install-recommended", json={"tier": "cloud_flagship"})
+        assert pack_res.status_code == 202, pack_res.text
+        assert len(queued_ids) > 0
+        for mid in queued_ids:
+            spec = mgr.catalog.get(mid)
+            assert spec is not None and spec.runtime != "cloud_slot"
+
+        # 4. Unreachable probe resets model_manager back to local tier (pro / T2)
+        async def _fail_caps(*, force: bool = False):  # noqa: ARG001
+            raise CloudProviderError("tunnel offline")
+
+        monkeypatch.setattr(cloud, "fetch_slot_capabilities", _fail_caps)
+        fail_res = client.get("/api/models/personal/cloud?probe=true")
+        assert fail_res.status_code == 200
+        assert fail_res.json()["status"] == "unreachable"
+        models_after_fail = client.get("/api/models")
+        assert models_after_fail.status_code == 200
+        assert models_after_fail.json()["acceleration"]["hardware"]["effective_tier"] == "pro"
+
+        # 5. Re-upgrade then fail PUT /api/models/personal/cloud -> also resets back to local tier
+        monkeypatch.setattr(cloud, "fetch_slot_capabilities", _ok_caps)
+        assert client.get("/api/models/personal/cloud?probe=true").json()["status"] == "ready"
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "cloud_flagship"
+
+        monkeypatch.setattr(cloud, "fetch_slot_capabilities", _fail_caps)
+        put_fail = client.put(
+            "/api/models/personal/cloud",
+            json={"base_url": "https://dead.example.com", "token": "bad"},
+        )
+        assert put_fail.status_code == 200
+        assert put_fail.json()["status"] == "unreachable"
+        assert client.get("/api/models").json()["acceleration"]["hardware"]["effective_tier"] == "pro"
+

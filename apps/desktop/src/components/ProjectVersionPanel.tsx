@@ -64,8 +64,17 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   useEffect(() => {
     if (activeProjectName) {
       setName(activeProjectName);
+      if (activeProjectId) {
+        setProjects((current) =>
+          current.map((project) =>
+            project.project_id === activeProjectId && project.project_name !== activeProjectName
+              ? { ...project, project_name: activeProjectName }
+              : project,
+          ),
+        );
+      }
     }
-  }, [activeProjectName]);
+  }, [activeProjectId, activeProjectName]);
 
   useEffect(() => { void refresh(); }, [refresh]);
 

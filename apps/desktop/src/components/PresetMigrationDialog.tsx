@@ -164,11 +164,14 @@ export function PresetMigrationDialog({
   const panelInputRef = useRef<HTMLInputElement>(null);
 
   const [toast, setToast] = useState("");
+  const [peekingTrial, setPeekingTrial] = useState<{ name: string } | null>(null);
   const [beforePreviewUrl, setBeforePreviewUrl] = useState("");
   const [afterPreviewUrl, setAfterPreviewUrl] = useState("");
   const backdropPointerDownRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  const peekingTrialRef = useRef(peekingTrial);
+  peekingTrialRef.current = peekingTrial;
   const pairSeqRef = useRef(0);
   const panelSeqRef = useRef(0);
   const isSaving = haldBusy || lutDecomposeBusy || pairSaving || panelSaving;
@@ -179,6 +182,7 @@ export function PresetMigrationDialog({
 
   const handleClose = () => {
     if (isSavingRef.current) return;
+    setPeekingTrial(null);
     callbacksRef.current.onCancelTrial?.();
     callbacksRef.current.onClose();
   };
@@ -189,6 +193,7 @@ export function PresetMigrationDialog({
       panelSeqRef.current += 1;
       setPairBusy(false);
       setPanelBusy(false);
+      setPeekingTrial(null);
       return;
     }
     let alive = true;
@@ -209,6 +214,10 @@ export function PresetMigrationDialog({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
+        if (peekingTrialRef.current) {
+          setPeekingTrial(null);
+          return;
+        }
         if (isSavingRef.current) return;
         callbacksRef.current.onCancelTrial?.();
         callbacksRef.current.onClose();
@@ -270,6 +279,28 @@ export function PresetMigrationDialog({
     }
     return rows;
   }, [pairResult]);
+
+  const { resolvedPortraitDraft, resolvedSceneDraft } = useMemo(() => {
+    if (!pairResult) {
+      return { resolvedPortraitDraft: null, resolvedSceneDraft: null };
+    }
+    const cleaned = pairNamePrefix.trim() || "像素蛋糕反推";
+    const bothPresent = Boolean(pairResult.portrait_draft && pairResult.scene_draft);
+    const applyName = (
+      draft: PresetV2CreatePayload | null,
+      role: "portrait" | "scene",
+    ): PresetV2CreatePayload | null => {
+      if (!draft) return null;
+      const nextName = bothPresent
+        ? `${cleaned.slice(0, 48)} · ${role === "portrait" ? "人物" : "色彩"}`
+        : cleaned.slice(0, 60);
+      return draft.name === nextName ? draft : { ...draft, name: nextName };
+    };
+    return {
+      resolvedPortraitDraft: applyName(pairResult.portrait_draft, "portrait"),
+      resolvedSceneDraft: applyName(pairResult.scene_draft, "scene"),
+    };
+  }, [pairResult, pairNamePrefix]);
 
   if (!open) return null;
 
@@ -407,12 +438,13 @@ export function PresetMigrationDialog({
     if (!onTrialPreset) return;
     const previewPreset = buildPreviewPresetFromDraft(draft, `migration_${key}`);
     onTrialPreset(previewPreset.id, previewPreset);
+    setPeekingTrial({ name: draft.name });
     setToast(`已在当前画布免安装试看「${draft.name}」，退出试看不会污染原有配方。`);
   }
 
   async function handleSavePairDrafts(applyImmediately: boolean) {
     if (!pairResult || isSavingRef.current) return;
-    const drafts = [pairResult.portrait_draft, pairResult.scene_draft].filter(
+    const drafts = [resolvedPortraitDraft, resolvedSceneDraft].filter(
       (item): item is PresetV2CreatePayload => Boolean(item),
     );
     if (!drafts.length) return;
@@ -425,6 +457,7 @@ export function PresetMigrationDialog({
         const saved = await createPresetV2(draft);
         created.push(saved);
       }
+      setPeekingTrial(null);
       onCancelTrial?.();
       onPresetsImported(created, applyImmediately && openRef.current);
       setToast(
@@ -482,6 +515,7 @@ export function PresetMigrationDialog({
     setPanelError("");
     try {
       const created = await createPresetV2(panelResult.draft_preset);
+      setPeekingTrial(null);
       onCancelTrial?.();
       onPresetsImported([created], applyImmediately && openRef.current);
       setToast(`已将「${created.name}」入库${applyImmediately ? "并叠加套用" : ""}，所有滑块均为真实可微调数值。`);
@@ -491,6 +525,37 @@ export function PresetMigrationDialog({
       isSavingRef.current = false;
       setPanelSaving(false);
     }
+  }
+
+  if (peekingTrial) {
+    const peekNode = (
+      <div className="preset-migration-peek-bar" role="region" aria-label="画布试看控制条">
+        <span className="preset-migration-peek-label">
+          <Eye size={14} aria-hidden="true" />
+          <span>画布试看中：{peekingTrial.name}</span>
+        </span>
+        <div className="preset-migration-peek-actions">
+          <button
+            type="button"
+            className="btn btn-primary btn-xs"
+            onClick={() => setPeekingTrial(null)}
+          >
+            返回迁移向导
+          </button>
+          <button
+            type="button"
+            className="btn btn-glass btn-xs"
+            onClick={() => {
+              callbacksRef.current.onCancelTrial?.();
+              setPeekingTrial(null);
+            }}
+          >
+            退出试看
+          </button>
+        </div>
+      </div>
+    );
+    return typeof document !== "undefined" ? createPortal(peekNode, document.body) : peekNode;
   }
 
   const modalNode = (
@@ -940,17 +1005,17 @@ export function PresetMigrationDialog({
                   )}
 
                   <div className="migration-draft-cards">
-                    {pairResult.portrait_draft && (
+                    {resolvedPortraitDraft && (
                       <div className="migration-draft-card">
                         <div>
-                          <strong>人物预设：{pairResult.portrait_draft.name}</strong>
+                          <strong>人物预设：{resolvedPortraitDraft.name}</strong>
                           <div className="deep-link-scopes-chips">
-                            {pairResult.portrait_draft.scopes.map((scope) => (
+                            {resolvedPortraitDraft.scopes.map((scope) => (
                               <span key={scope} className="deep-link-scope-chip">
                                 {SCOPE_LABELS.get(scope) || scope}
                               </span>
                             ))}
-                            {pairResult.portrait_draft.child_safe && (
+                            {resolvedPortraitDraft.child_safe && (
                               <span className="deep-link-scope-chip is-safe">护童锁</span>
                             )}
                           </div>
@@ -959,19 +1024,19 @@ export function PresetMigrationDialog({
                           <button
                             type="button"
                             className="btn btn-glass btn-xs"
-                            onClick={() => handleTrialPairDraft(pairResult.portrait_draft!, "portrait")}
+                            onClick={() => handleTrialPairDraft(resolvedPortraitDraft, "portrait")}
                           >
                             <Eye size={11} aria-hidden="true" /> 画布试看
                           </button>
                         )}
                       </div>
                     )}
-                    {pairResult.scene_draft && (
+                    {resolvedSceneDraft && (
                       <div className="migration-draft-card">
                         <div>
-                          <strong>场景色彩：{pairResult.scene_draft.name}</strong>
+                          <strong>场景色彩：{resolvedSceneDraft.name}</strong>
                           <div className="deep-link-scopes-chips">
-                            {pairResult.scene_draft.scopes.map((scope) => (
+                            {resolvedSceneDraft.scopes.map((scope) => (
                               <span key={scope} className="deep-link-scope-chip">
                                 {SCOPE_LABELS.get(scope) || scope}
                               </span>
@@ -982,7 +1047,7 @@ export function PresetMigrationDialog({
                           <button
                             type="button"
                             className="btn btn-glass btn-xs"
-                            onClick={() => handleTrialPairDraft(pairResult.scene_draft!, "scene")}
+                            onClick={() => handleTrialPairDraft(resolvedSceneDraft, "scene")}
                           >
                             <Eye size={11} aria-hidden="true" /> 画布试看
                           </button>

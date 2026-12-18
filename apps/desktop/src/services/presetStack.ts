@@ -24,6 +24,7 @@ import {
   defaultDefringe,
   defaultRelightSettings,
   defaultRestoreSettings,
+  neutralFacialDetails,
   normalizeRecipe,
 } from "./recipes";
 import type {
@@ -469,7 +470,7 @@ export function resetScopesToNeutral(
     }
     switch (scope) {
       case "portrait.wrinkle_detail":
-        nextAdj.facial_details = neutralFacialDetailsBlock();
+        nextAdj.facial_details = neutralFacialDetails();
         break;
       case "scene.tone_color":
         nextAdj.color = {
@@ -739,18 +740,22 @@ export function materializeSlotIntoRecipe(
   if (scopeSet.has("scene.lighting_backdrop")) {
     const defRelight = defaultRelightSettings();
     const baseRelight = baseAdj.relight ?? defRelight;
+    const baseRelightPreset = baseRelight.preset ?? "none";
     const dPreset = deltas["a.relight.preset"];
+    const dRelightStr = typeof deltas["a.relight.strength"] === "number" ? (deltas["a.relight.strength"] as number) : 0;
+    const presetMode = typeof dPreset === "string"
+      ? (dPreset as typeof defRelight.preset)
+      : (s > 0 || dRelightStr > EPSILON ? baseRelightPreset : "none");
+    const sameRelightPreset = presetMode === baseRelightPreset;
+    const effBaseRelight = sameRelightPreset ? baseRelight : defRelight;
     const effRelightStrength = scaleScalar(
       0,
-      baseRelight.strength ?? 0,
+      effBaseRelight.strength ?? 0,
       s,
-      typeof deltas["a.relight.strength"] === "number" ? (deltas["a.relight.strength"] as number) : 0,
+      dRelightStr,
       0,
       100,
     );
-    const presetMode = typeof dPreset === "string"
-      ? (dPreset as typeof defRelight.preset)
-      : (s > 0 || effRelightStrength > EPSILON ? (baseRelight.preset ?? "none") : "none");
     const resolveLight = (lightKey: "key_light" | "rim_light"): VirtualLightSource | undefined => {
       const deltaKey = `a.relight.${lightKey}`;
       if (deltaKey in deltas) {
@@ -760,7 +765,7 @@ export function materializeSlotIntoRecipe(
           return structuredClone(dLight as VirtualLightSource);
         }
       }
-      if (s > 0 && baseRelight[lightKey]) {
+      if (sameRelightPreset && s > 0 && baseRelight[lightKey]) {
         return structuredClone(baseRelight[lightKey]!);
       }
       return undefined;
@@ -768,16 +773,18 @@ export function materializeSlotIntoRecipe(
     const resolvedKeyLight = resolveLight("key_light");
     const resolvedRimLight = resolveLight("rim_light");
     const hasAmbientDim =
-      typeof baseRelight.ambient_dim === "number" || typeof deltas["a.relight.ambient_dim"] === "number";
+      (sameRelightPreset && typeof baseRelight.ambient_dim === "number") ||
+      typeof deltas["a.relight.ambient_dim"] === "number";
     const hasShadowContrast =
-      typeof baseRelight.shadow_contrast === "number" || typeof deltas["a.relight.shadow_contrast"] === "number";
+      (sameRelightPreset && typeof baseRelight.shadow_contrast === "number") ||
+      typeof deltas["a.relight.shadow_contrast"] === "number";
     nextAdj.relight = {
       ...defRelight,
       preset: presetMode,
       strength: effRelightStrength,
       warmth: scaleScalar(
         0,
-        baseRelight.warmth ?? 0,
+        effBaseRelight.warmth ?? 0,
         s,
         typeof deltas["a.relight.warmth"] === "number" ? (deltas["a.relight.warmth"] as number) : 0,
         -100,
@@ -785,7 +792,7 @@ export function materializeSlotIntoRecipe(
       ),
       shadow_lift: scaleScalar(
         0,
-        baseRelight.shadow_lift ?? 0,
+        effBaseRelight.shadow_lift ?? 0,
         s,
         typeof deltas["a.relight.shadow_lift"] === "number" ? (deltas["a.relight.shadow_lift"] as number) : 0,
         0,
@@ -793,7 +800,7 @@ export function materializeSlotIntoRecipe(
       ),
       preserve_background: scaleScalar(
         85,
-        baseRelight.preserve_background ?? 85,
+        effBaseRelight.preserve_background ?? 85,
         s,
         typeof deltas["a.relight.preserve_background"] === "number"
           ? (deltas["a.relight.preserve_background"] as number)
@@ -805,7 +812,7 @@ export function materializeSlotIntoRecipe(
         ? {
             ambient_dim: scaleScalar(
               0,
-              baseRelight.ambient_dim ?? 0,
+              effBaseRelight.ambient_dim ?? 0,
               s,
               typeof deltas["a.relight.ambient_dim"] === "number"
                 ? (deltas["a.relight.ambient_dim"] as number)
@@ -819,7 +826,7 @@ export function materializeSlotIntoRecipe(
         ? {
             shadow_contrast: scaleScalar(
               35,
-              baseRelight.shadow_contrast ?? 35,
+              effBaseRelight.shadow_contrast ?? 35,
               s,
               typeof deltas["a.relight.shadow_contrast"] === "number"
                 ? (deltas["a.relight.shadow_contrast"] as number)
@@ -935,7 +942,8 @@ export function materializeSlotIntoRecipe(
       ? null
       : (typeof dLutId === "string" ? dLutId : baseLut?.asset_id ?? null);
     if (effId) {
-      const effStr = scaleScalar(0, baseLut?.strength ?? 0, s, dLutStr, 0, 1);
+      const effBaseStr = effId === (baseLut?.asset_id ?? null) ? (baseLut?.strength ?? 0) : 0;
+      const effStr = scaleScalar(0, effBaseStr, s, dLutStr, 0, 1);
       nextAdj.lut = effStr > EPSILON ? { asset_id: effId, strength: effStr } : null;
     } else {
       nextAdj.lut = null;
@@ -1013,16 +1021,20 @@ export function materializeSlotIntoRecipe(
     );
     const defRes = defaultRestoreSettings();
     const baseRes = baseAdj.restore ?? defRes;
+    const baseRestoreMode = baseRes.mode ?? "off";
+    const restoreMode = typeof deltas["a.restore.mode"] === "string"
+      ? (deltas["a.restore.mode"] as typeof defRes.mode)
+      : (s > 0 ? baseRestoreMode : "off");
+    const sameRestoreMode = restoreMode === baseRestoreMode;
+    const effBaseRes = sameRestoreMode ? baseRes : defRes;
     const dFaceEn = deltas["a.restore.face_restore_enabled"];
     nextAdj.restore = {
       ...defRes,
       ...baseRes,
-      mode: typeof deltas["a.restore.mode"] === "string"
-        ? (deltas["a.restore.mode"] as typeof defRes.mode)
-        : (s > 0 ? (baseRes.mode ?? "off") : "off"),
+      mode: restoreMode,
       strength: scaleScalar(
         0,
-        baseRes.strength ?? 0,
+        effBaseRes.strength ?? 0,
         s,
         typeof deltas["a.restore.strength"] === "number" ? (deltas["a.restore.strength"] as number) : 0,
         0,
@@ -1030,7 +1042,7 @@ export function materializeSlotIntoRecipe(
       ),
       detail_preserve: scaleScalar(
         defRes.detail_preserve,
-        baseRes.detail_preserve ?? defRes.detail_preserve,
+        effBaseRes.detail_preserve ?? defRes.detail_preserve,
         s,
         typeof deltas["a.restore.detail_preserve"] === "number" ? (deltas["a.restore.detail_preserve"] as number) : 0,
         0,
@@ -1279,6 +1291,18 @@ export function applyPresetV2ToRecipe(
         targetBlock[k] = targetWheel;
       } else if (candBlock[k] !== undefined) {
         targetBlock[k] = structuredClone(candBlock[k]);
+      }
+    }
+    if (
+      nestedBlock === "relight" &&
+      "preset" in patchBlock &&
+      patchBlock.preset !== "custom"
+    ) {
+      if (!("key_light" in patchBlock)) {
+        delete targetBlock.key_light;
+      }
+      if (!("rim_light" in patchBlock)) {
+        delete targetBlock.rim_light;
       }
     }
     mergedAdjRec[nestedBlock] = targetBlock;
@@ -1627,27 +1651,50 @@ function reconcileSlotManualEdit(
     }
   }
 
+  const syncScalarWithReset = (
+    key: string,
+    prevVal: number,
+    nextVal: number,
+    neutralVal: number,
+    baseVal: number,
+    forceRecompute: boolean,
+  ): boolean => {
+    if (!forceRecompute) {
+      return updateScalarDelta(deltas, key, prevVal, nextVal, neutralVal, baseVal, s);
+    }
+    const expected = neutralVal + (baseVal - neutralVal) * s;
+    const delta = round4(nextVal - expected);
+    if (Math.abs(delta) <= EPSILON) delete deltas[key];
+    else deltas[key] = delta;
+    return true;
+  };
+
   if (scopeSet.has("scene.lighting_backdrop")) {
-    const pRel = prevRecipe.adjustments.relight ?? defaultRelightSettings();
-    const nRel = nextRecipe.adjustments.relight ?? defaultRelightSettings();
-    const bRel = { ...defaultRelightSettings(), ...(baseAdj.relight ?? {}) };
-    if (pRel.preset !== nRel.preset) {
+    const defRel = defaultRelightSettings();
+    const pRel = prevRecipe.adjustments.relight ?? defRel;
+    const nRel = nextRecipe.adjustments.relight ?? defRel;
+    const bRel = { ...defRel, ...(baseAdj.relight ?? {}) };
+    const baseRelPreset = bRel.preset ?? "none";
+    const presetChanged = pRel.preset !== nRel.preset;
+    if (presetChanged) {
       changed = true;
-      const effPreset = s > 0 ? (bRel.preset ?? "none") : "none";
+      const effPreset = s > 0 ? baseRelPreset : "none";
       if (nRel.preset === effPreset) delete deltas["a.relight.preset"];
       else deltas["a.relight.preset"] = nRel.preset;
     }
-    if (updateScalarDelta(deltas, "a.relight.strength", pRel.strength, nRel.strength, 0, bRel.strength, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.relight.warmth", pRel.warmth, nRel.warmth, 0, bRel.warmth, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.relight.shadow_lift", pRel.shadow_lift, nRel.shadow_lift, 0, bRel.shadow_lift, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.relight.preserve_background", pRel.preserve_background, nRel.preserve_background, 85, bRel.preserve_background, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.relight.ambient_dim", pRel.ambient_dim ?? 0, nRel.ambient_dim ?? 0, 0, bRel.ambient_dim ?? 0, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.relight.shadow_contrast", pRel.shadow_contrast ?? 35, nRel.shadow_contrast ?? 35, 35, bRel.shadow_contrast ?? 35, s)) changed = true;
+    const sameRelPreset = nRel.preset === baseRelPreset;
+    const effBaseRel = sameRelPreset ? bRel : defRel;
+    if (syncScalarWithReset("a.relight.strength", pRel.strength, nRel.strength, 0, effBaseRel.strength, presetChanged)) changed = true;
+    if (syncScalarWithReset("a.relight.warmth", pRel.warmth, nRel.warmth, 0, effBaseRel.warmth, presetChanged)) changed = true;
+    if (syncScalarWithReset("a.relight.shadow_lift", pRel.shadow_lift, nRel.shadow_lift, 0, effBaseRel.shadow_lift, presetChanged)) changed = true;
+    if (syncScalarWithReset("a.relight.preserve_background", pRel.preserve_background, nRel.preserve_background, 85, effBaseRel.preserve_background, presetChanged)) changed = true;
+    if (syncScalarWithReset("a.relight.ambient_dim", pRel.ambient_dim ?? 0, nRel.ambient_dim ?? 0, 0, effBaseRel.ambient_dim ?? 0, presetChanged)) changed = true;
+    if (syncScalarWithReset("a.relight.shadow_contrast", pRel.shadow_contrast ?? 35, nRel.shadow_contrast ?? 35, 35, effBaseRel.shadow_contrast ?? 35, presetChanged)) changed = true;
     for (const lightKey of ["key_light", "rim_light"] as const) {
       const prevLight = pRel[lightKey] ?? null;
       const nextLight = nRel[lightKey] ?? null;
-      const effBaseLight = s > 0 ? (bRel[lightKey] ?? null) : null;
-      if (JSON.stringify(prevLight) !== JSON.stringify(nextLight)) {
+      const effBaseLight = sameRelPreset && s > 0 ? (bRel[lightKey] ?? null) : null;
+      if (presetChanged || JSON.stringify(prevLight) !== JSON.stringify(nextLight)) {
         changed = true;
         if (JSON.stringify(nextLight) === JSON.stringify(effBaseLight)) {
           delete deltas[`a.relight.${lightKey}`];
@@ -1700,12 +1747,17 @@ function reconcileSlotManualEdit(
     const bLut = baseAdj.lut ?? (slot.baseline.lut_bundle
       ? { asset_id: slot.baseline.lut_bundle.asset_id, strength: slot.baseline.lut_bundle.strength }
       : null);
-    if (pLut?.asset_id !== nLut?.asset_id) {
+    const baseLutId = bLut?.asset_id ?? null;
+    const prevLutId = pLut?.asset_id ?? null;
+    const nextLutId = nLut?.asset_id ?? null;
+    const lutIdChanged = prevLutId !== nextLutId;
+    if (lutIdChanged) {
       changed = true;
-      if ((nLut?.asset_id ?? null) === (bLut?.asset_id ?? null)) delete deltas["a.lut.asset_id"];
-      else deltas["a.lut.asset_id"] = nLut?.asset_id ?? null;
+      if (nextLutId === baseLutId) delete deltas["a.lut.asset_id"];
+      else deltas["a.lut.asset_id"] = nextLutId;
     }
-    if (updateScalarDelta(deltas, "a.lut.strength", pLut?.strength ?? 0, nLut?.strength ?? 0, 0, bLut?.strength ?? 0, s)) {
+    const effBaseLutStr = nextLutId && nextLutId === baseLutId ? (bLut?.strength ?? 0) : 0;
+    if (syncScalarWithReset("a.lut.strength", pLut?.strength ?? 0, nLut?.strength ?? 0, 0, effBaseLutStr, lutIdChanged)) {
       changed = true;
     }
   }
@@ -1726,14 +1778,18 @@ function reconcileSlotManualEdit(
     const pRes = prevRecipe.adjustments.restore ?? defRes;
     const nRes = nextRecipe.adjustments.restore ?? defRes;
     const bRes = { ...defRes, ...(baseAdj.restore ?? {}) };
-    if (pRes.mode !== nRes.mode) {
+    const baseRestoreMode = bRes.mode ?? "off";
+    const restoreModeChanged = pRes.mode !== nRes.mode;
+    if (restoreModeChanged) {
       changed = true;
-      const effMode = s > 0 ? bRes.mode : "off";
+      const effMode = s > 0 ? baseRestoreMode : "off";
       if (nRes.mode === effMode) delete deltas["a.restore.mode"];
       else deltas["a.restore.mode"] = nRes.mode;
     }
-    if (updateScalarDelta(deltas, "a.restore.strength", pRes.strength, nRes.strength, 0, bRes.strength, s)) changed = true;
-    if (updateScalarDelta(deltas, "a.restore.detail_preserve", pRes.detail_preserve, nRes.detail_preserve, defRes.detail_preserve, bRes.detail_preserve, s)) changed = true;
+    const sameRestoreMode = nRes.mode === baseRestoreMode;
+    const effBaseRes = sameRestoreMode ? bRes : defRes;
+    if (syncScalarWithReset("a.restore.strength", pRes.strength, nRes.strength, 0, effBaseRes.strength, restoreModeChanged)) changed = true;
+    if (syncScalarWithReset("a.restore.detail_preserve", pRes.detail_preserve, nRes.detail_preserve, defRes.detail_preserve, effBaseRes.detail_preserve, restoreModeChanged)) changed = true;
     if (pRes.face_restore_enabled !== nRes.face_restore_enabled) {
       changed = true;
       const effFaceEn = s > 0 ? Boolean(bRes.face_restore_enabled) : false;
@@ -2068,6 +2124,12 @@ export function parsePresetV2Json(text: string): PresetV2 {
     parsed.kind && VALID_PRESET_KINDS.has(parsed.kind)
       ? parsed.kind
       : inferPresetKindFromScopes(validScopes);
+  if (kind === "portrait" && validScopes.some((sc) => !sc.startsWith("portrait."))) {
+    throw new Error("人物预设 (portrait) 仅允许声明 portrait.* 作用域。");
+  }
+  if (kind === "scene" && validScopes.some((sc) => !sc.startsWith("scene."))) {
+    throw new Error("场景预设 (scene) 仅允许声明 scene.* 作用域。");
+  }
 
   if (!isPlainRecord(parsed.payload)) {
     throw new Error("预设文件缺少有效的参数载荷 (payload)。");

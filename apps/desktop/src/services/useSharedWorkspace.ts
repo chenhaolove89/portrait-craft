@@ -28,7 +28,7 @@ import {
 } from "./collaboration";
 import { fingerprintImages } from "./client";
 import { saveOriginalFile } from "./originalTransfer";
-import { withoutManualEdits } from "./manualRepair";
+import { recipeForNewPhoto } from "./workflowPipeline";
 import {
   appendRemoteHistory,
   applyRemoteCulling,
@@ -121,7 +121,11 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
   const localContent = useCallback((path: string, fallback = false): LocalImageContent | undefined => {
     const view = viewRef.current;
     const history = view.histories[path];
-    const recipe = history?.entries[history.index]?.recipe ?? (fallback ? view.fallbackRecipe : undefined);
+    const recipe =
+      history?.entries[history.index]?.recipe ??
+      (fallback
+        ? (path === view.previewPath ? view.fallbackRecipe : recipeForNewPhoto(view.fallbackRecipe))
+        : undefined);
     return recipe ? localImageContent(recipe, view.culling, path) : undefined;
   }, []);
 
@@ -375,10 +379,9 @@ export function useSharedWorkspace(options: SharedWorkspaceOptions) {
       const named = matches.filter((source) => source.filename.toLocaleLowerCase() === file.name.toLocaleLowerCase());
       const source = matches.length === 1 ? matches[0] : named.length === 1 ? named[0] : undefined;
       const { fallbackRecipe } = viewRef.current;
-      const local = source ? localContent(source.source_path, true)! : localImageContent({
-        ...fallbackRecipe, face_edits: [],
-        adjustments: withoutManualEdits({ ...fallbackRecipe.adjustments, local_adjustments: [] }),
-      }, {}, "");
+      const local = source
+        ? localContent(source.source_path, true)!
+        : localImageContent(recipeForNewPhoto(fallbackRecipe), {}, "");
       const update = createSharedImageUpdate({
         imageId: receipt.image_id, originalUploadId: receipt.upload_id,
         fingerprint: {

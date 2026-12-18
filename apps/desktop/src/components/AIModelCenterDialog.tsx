@@ -20,7 +20,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  EDITOR_CAPABILITY_SLOTS,
   getDownloadableRecommendedModels,
+  isModelAvailableInEditor,
   isModelDownloadActive,
   isModelDownloadableForTier,
   modelTotalBytes,
@@ -135,28 +137,8 @@ const MIRROR_OPTIONS: ReadonlyArray<{
   { value: "official", code: "HF", label: "HuggingFace 官方", hint: "仅官方源直连" },
 ];
 
-const SLOT_ORDER: readonly CapabilitySlot[] = [
-  "matte",
-  "human_parsing",
-  "face_detector",
-  "demographics",
-  "scene_parsing",
-  "depth",
-  "inpaint",
-  "relight",
-  "restore",
-  "interactive_seg",
-  "culling_iq",
-  "vlm_agent",
-  "face_parsing",
-  "face_embed",
-  "body_pose",
-  "neural_color_match",
-];
-
-function availableInEditor(model: AIModelSpec) {
-  return SLOT_ORDER.includes(model.slot) && (!["restore", "inpaint"].includes(model.slot) || model.runtime === "onnx");
-}
+const SLOT_ORDER = EDITOR_CAPABILITY_SLOTS;
+const availableInEditor = isModelAvailableInEditor;
 
 const SLOT_META: Record<CapabilitySlot, { title: string; subtitle: string; fallback: string }> = {
   matte: {

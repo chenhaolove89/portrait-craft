@@ -205,7 +205,12 @@ export function projectWorkspaceToAppInitialState(
       Object.keys(photo.recipe ?? {}).length > 0
     ) {
       histories[photo.source_path] = {
-        initial_edited: photo.edited === true,
+        initial_edited:
+          photo.edited === true ||
+          (photo.edited == null &&
+            (photo.origin === "mobile_upload" ||
+              Boolean(photo.preset_stack?.portrait || photo.preset_stack?.scene) ||
+              Object.keys(photo.recipe ?? {}).length > 0)),
         index: 0,
         updated_at: photo.updated_at || ws.updated_at,
         entries: [

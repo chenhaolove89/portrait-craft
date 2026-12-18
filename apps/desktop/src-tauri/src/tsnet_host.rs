@@ -197,6 +197,8 @@ struct SidecarProcess {
     control_addr: SocketAddr,
     control_secret: String,
     binary_path: PathBuf,
+    access_token: String,
+    backend_addr: SocketAddr,
 }
 
 #[derive(Default)]
@@ -483,15 +485,53 @@ fn sync_shared_token_to_tsnet_config(tsnet_config_path: &Path, shared_token: &st
     }
 }
 
-pub fn should_autostart_tsnet_from_disk(tsnet_config_path: &Path) -> bool {
+#[derive(Debug, Default)]
+struct PersistedTsnetConfig {
+    hostname: Option<String>,
+    control_url: Option<String>,
+    listen_port: Option<u16>,
+    auto_start: bool,
+}
+
+fn load_persisted_tsnet_config(tsnet_config_path: &Path) -> PersistedTsnetConfig {
     if !tsnet_config_path.is_file() {
-        return false;
+        return PersistedTsnetConfig::default();
     }
-    std::fs::read_to_string(tsnet_config_path)
+    let Some(val) = std::fs::read_to_string(tsnet_config_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|v| v.get("autoStart").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
+    else {
+        return PersistedTsnetConfig::default();
+    };
+    let hostname = val
+        .get("hostname")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let control_url = val
+        .get("controlUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let listen_port = val
+        .get("listenPort")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p > 0);
+    let auto_start = val
+        .get("autoStart")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    PersistedTsnetConfig {
+        hostname,
+        control_url,
+        listen_port,
+        auto_start,
+    }
+}
+
+pub fn should_autostart_tsnet_from_disk(tsnet_config_path: &Path) -> bool {
+    load_persisted_tsnet_config(tsnet_config_path).auto_start
 }
 
 async fn local_control_request(
@@ -549,6 +589,7 @@ async fn local_control_request(
 
 fn build_unified_pairing(
     token: &str,
+    backend_port: u16,
     lan_urls: &[String],
     tsnet_status: Option<&SidecarHostStatus>,
     sys_ts: &SystemTailscaleInfo,
@@ -577,7 +618,7 @@ fn build_unified_pairing(
                     .unwrap_or_else(|| "portrait-craft-pc".to_string()),
                 dns_name: sys_ts.dns_name.clone(),
                 ips: sys_ts.ips.clone(),
-                port: DEFAULT_TSNET_LISTEN_PORT,
+                port: backend_port,
                 control_url: None,
                 embedded_tsnet: false,
             })
@@ -593,7 +634,7 @@ fn build_unified_pairing(
                 .unwrap_or_else(|| "portrait-craft-pc".to_string()),
             dns_name: sys_ts.dns_name.clone(),
             ips: sys_ts.ips.clone(),
-            port: DEFAULT_TSNET_LISTEN_PORT,
+            port: backend_port,
             control_url: None,
             embedded_tsnet: false,
         })
@@ -646,11 +687,20 @@ impl DesktopTsnetHostManager {
         state_dir: &Path,
         tsnet_config_path: &Path,
         backend_addr: SocketAddr,
+        shared_token: &str,
     ) -> Result<(SocketAddr, String), String> {
         let mut guard = self.inner.lock().await;
         if let Some(proc_ref) = guard.as_mut() {
-            if proc_ref.child.try_wait().ok().flatten().is_none() {
+            let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
+            if still_alive
+                && proc_ref.access_token == shared_token
+                && proc_ref.backend_addr == backend_addr
+            {
                 return Ok((proc_ref.control_addr, proc_ref.control_secret.clone()));
+            }
+            if still_alive {
+                let _ = proc_ref.child.kill();
+                let _ = proc_ref.child.wait();
             }
             *guard = None;
         }
@@ -728,6 +778,8 @@ impl DesktopTsnetHostManager {
             control_addr,
             control_secret: secret.clone(),
             binary_path: binary_path.to_path_buf(),
+            access_token: shared_token.to_string(),
+            backend_addr,
         });
 
         Ok((control_addr, secret))
@@ -754,13 +806,21 @@ impl DesktopTsnetHostManager {
         let active_ctrl = {
             let mut guard = self.inner.lock().await;
             if let Some(proc_ref) = guard.as_mut() {
-                if proc_ref.child.try_wait().ok().flatten().is_none() {
+                let still_alive = proc_ref.child.try_wait().ok().flatten().is_none();
+                if still_alive
+                    && proc_ref.access_token == shared_token
+                    && proc_ref.backend_addr == backend_addr
+                {
                     Some((
                         proc_ref.control_addr,
                         proc_ref.control_secret.clone(),
                         proc_ref.binary_path.clone(),
                     ))
                 } else {
+                    if still_alive {
+                        let _ = proc_ref.child.kill();
+                        let _ = proc_ref.child.wait();
+                    }
                     *guard = None;
                     None
                 }
@@ -781,6 +841,7 @@ impl DesktopTsnetHostManager {
                         .unwrap_or(&shared_token);
                     let (unified_code, unified_qr) = build_unified_pairing(
                         effective_tok,
+                        backend_addr.port(),
                         &lan_urls,
                         Some(&sidecar),
                         &sys_ts,
@@ -816,9 +877,15 @@ impl DesktopTsnetHostManager {
             }
         }
 
-        let auto_start = should_autostart_tsnet_from_disk(&tsnet_cfg_path);
-        let (unified_code, unified_qr) =
-            build_unified_pairing(&shared_token, &lan_urls, None, &sys_ts, iroh_status);
+        let persisted = load_persisted_tsnet_config(&tsnet_cfg_path);
+        let (unified_code, unified_qr) = build_unified_pairing(
+            &shared_token,
+            backend_addr.port(),
+            &lan_urls,
+            None,
+            &sys_ts,
+            iroh_status,
+        );
 
         Ok(DesktopTsnetHostStatus {
             sidecar_available: binary_opt.is_some(),
@@ -827,16 +894,18 @@ impl DesktopTsnetHostManager {
             backend_state: "Stopped".to_string(),
             needs_login: false,
             auth_url: None,
-            hostname: current_hostname()
-                .map(|h| format!("portrait-{}", h.to_ascii_lowercase()))
-                .unwrap_or_else(|| "portrait-craft-pc".to_string()),
+            hostname: persisted.hostname.unwrap_or_else(|| {
+                current_hostname()
+                    .map(|h| format!("portrait-{}", h.to_ascii_lowercase()))
+                    .unwrap_or_else(|| "portrait-craft-pc".to_string())
+            }),
             dns_name: None,
             tailscale_ips: Vec::new(),
-            listen_port: DEFAULT_TSNET_LISTEN_PORT,
-            control_url: None,
+            listen_port: persisted.listen_port.unwrap_or(DEFAULT_TSNET_LISTEN_PORT),
+            control_url: persisted.control_url,
             backend_addr: backend_addr.to_string(),
             backend_reachable: check_backend_reachable(backend_addr),
-            auto_start,
+            auto_start: persisted.auto_start,
             using_env_token,
             active_streams: 0,
             authenticated_requests: 0,
@@ -869,16 +938,43 @@ impl DesktopTsnetHostManager {
         sync_shared_token_to_tsnet_config(&tsnet_cfg_path, &shared_token);
 
         let (ctrl_addr, ctrl_secret) = self
-            .ensure_sidecar_spawned(&binary_path, state_dir, &tsnet_cfg_path, backend_addr)
+            .ensure_sidecar_spawned(
+                &binary_path,
+                state_dir,
+                &tsnet_cfg_path,
+                backend_addr,
+                &shared_token,
+            )
             .await?;
 
-        let opts = options.unwrap_or_default();
+        let persisted = load_persisted_tsnet_config(&tsnet_cfg_path);
+        let listen_port = persisted.listen_port.unwrap_or(DEFAULT_TSNET_LISTEN_PORT);
+        let (hostname, control_url, auth_key, auto_start) = match options {
+            Some(opts) => (
+                opts.hostname
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or(persisted.hostname)
+                    .unwrap_or_default(),
+                opts.control_url
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+                opts.auth_key.unwrap_or_default(),
+                opts.auto_start,
+            ),
+            None => (
+                persisted.hostname.unwrap_or_default(),
+                persisted.control_url.unwrap_or_default(),
+                String::new(),
+                Some(persisted.auto_start),
+            ),
+        };
         let req_json = serde_json::json!({
-            "hostname": opts.hostname.unwrap_or_default(),
-            "controlUrl": opts.control_url.unwrap_or_default(),
-            "authKey": opts.auth_key.unwrap_or_default(),
-            "listenPort": DEFAULT_TSNET_LISTEN_PORT,
-            "autoStart": opts.auto_start,
+            "hostname": hostname,
+            "controlUrl": control_url,
+            "authKey": auth_key,
+            "listenPort": listen_port,
+            "autoStart": auto_start,
         })
         .to_string();
 

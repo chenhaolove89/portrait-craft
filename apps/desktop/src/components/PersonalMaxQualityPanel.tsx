@@ -161,8 +161,11 @@ export function PersonalMaxQualityPanel({
     }
   }, [photoPath]);
 
+  const prevSyncVersionRef = useRef<number>(syncVersion);
   useEffect(() => {
-    void refreshAll(false);
+    const syncBumped = prevSyncVersionRef.current !== syncVersion;
+    prevSyncVersionRef.current = syncVersion;
+    void refreshAll(syncBumped);
   }, [refreshAll, syncVersion]);
 
   const handleSaveCloud = async (disconnect = false) => {
@@ -344,6 +347,8 @@ export function PersonalMaxQualityPanel({
                 </>
               ) : cloud?.status === "unreachable" ? (
                 <span className="ai-dl-error">云端连接不可达</span>
+              ) : cloud?.configured ? (
+                <span className="ai-model-tag">已配置 · 待探测算力</span>
               ) : (
                 <span className="ai-model-tag">未连接 · 仅使用本机显卡</span>
               )}

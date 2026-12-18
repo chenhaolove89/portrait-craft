@@ -36,6 +36,34 @@ export interface AISlotReadinessSummary {
   missingCoreCount: number;
 }
 
+export const EDITOR_CAPABILITY_SLOTS: readonly CapabilitySlot[] = [
+  "matte",
+  "human_parsing",
+  "face_detector",
+  "demographics",
+  "scene_parsing",
+  "depth",
+  "inpaint",
+  "relight",
+  "restore",
+  "interactive_seg",
+  "culling_iq",
+  "vlm_agent",
+  "face_parsing",
+  "face_embed",
+  "body_pose",
+  "neural_color_match",
+];
+
+const CLOUD_ONLY_FALLBACK_SLOTS = new Set<CapabilitySlot>(["vlm_agent"]);
+
+export function isModelAvailableInEditor(model: AIModelSpec): boolean {
+  return (
+    EDITOR_CAPABILITY_SLOTS.includes(model.slot) &&
+    (!["restore", "inpaint"].includes(model.slot) || model.runtime === "onnx")
+  );
+}
+
 export function isCloudHardwareTier(tier?: HardwareTier | null): boolean {
   return tier === "cloud_studio" || tier === "cloud_flagship";
 }
@@ -50,9 +78,10 @@ export function modelTotalBytes(model: AIModelSpec): number {
 
 export function isModelDownloadableForTier(
   model: AIModelSpec,
-  tier?: HardwareTier | null,
+  _tier?: HardwareTier | null,
 ): boolean {
-  if (model.runtime === "cloud_slot" && !isCloudHardwareTier(tier)) {
+  // Remote cloud_slot weights run exclusively on Cloud GPU workers and must never be queued onto local SSD.
+  if (model.runtime === "cloud_slot") {
     return false;
   }
   return true;
@@ -228,15 +257,27 @@ export function summarizeSlotReadiness(
 
 export function countAppliedAccelerationSlots(
   acceleration?: AccelerationStatus | null,
+  models?: readonly AIModelSpec[] | null,
 ): { applied: number; totalTarget: number } {
   if (!acceleration?.slots) return { applied: 0, totalTarget: 0 };
+  if (models && models.length > 0) {
+    const summary = summarizeSlotReadiness(
+      EDITOR_CAPABILITY_SLOTS,
+      acceleration.slots,
+      models.filter(isModelAvailableInEditor),
+      acceleration.hardware.effective_tier,
+    );
+    return { applied: summary.appliedCount, totalTarget: summary.totalCoreCount };
+  }
   let applied = 0;
   let totalTarget = 0;
-  for (const state of Object.values(acceleration.slots)) {
+  for (const slot of EDITOR_CAPABILITY_SLOTS) {
+    const state = acceleration.slots[slot];
+    if (!state) continue;
     if (state.installed) {
       applied += 1;
       totalTarget += 1;
-    } else if (state.target_model_id) {
+    } else if (state.target_model_id && !CLOUD_ONLY_FALLBACK_SLOTS.has(slot)) {
       totalTarget += 1;
     }
   }

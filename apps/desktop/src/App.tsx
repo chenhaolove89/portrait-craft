@@ -102,6 +102,7 @@ import {
 import type { ProjectRestoreResult, ProjectStatus, ProjectSummary, ProjectWorkspacePhoto, ProjectWorkspaceUpdateRequest } from "./types/project";
 import type {
   AccelerationStatus,
+  AIModelSpec,
   ComputeMode,
   DeliveryItem,
   EditPreview,
@@ -248,6 +249,7 @@ export function App({
     };
   }, []);
   const [acceleration, setAcceleration] = useState<AccelerationStatus | null>(null);
+  const [aiModels, setAiModels] = useState<AIModelSpec[]>([]);
   const [aiDownloadSummary, setAiDownloadSummary] = useState<AIDownloadSummary | null>(null);
   const prevBgActiveDownloadsRef = useRef(0);
   const [glassMaterial, setGlassMaterial] = useState<GlassMaterialMode>(() => loadGlassMaterial());
@@ -598,6 +600,7 @@ export function App({
     void fetchAIModels()
       .then((res) => {
         setAcceleration(res.acceleration);
+        setAiModels(res.models);
         const summary = summarizeModelDownloads(res.models);
         prevBgActiveDownloadsRef.current = summary.activeCount;
         setAiDownloadSummary(summary);
@@ -620,6 +623,7 @@ export function App({
         const res = await fetchAIModels();
         if (cancelled) return;
         setAcceleration(res.acceleration);
+        setAiModels(res.models);
         const summary = summarizeModelDownloads(res.models);
         const prevCount = prevBgActiveDownloadsRef.current;
         prevBgActiveDownloadsRef.current = summary.activeCount;
@@ -1616,6 +1620,7 @@ export function App({
   }, [commit, previewSource, virtualCopiesStore]);
 
   const handleModelsSync = useCallback((syncedModels: Parameters<typeof summarizeModelDownloads>[0]) => {
+    setAiModels([...syncedModels]);
     const summary = summarizeModelDownloads(syncedModels);
     prevBgActiveDownloadsRef.current = summary.activeCount;
     setAiDownloadSummary(summary);
@@ -1716,6 +1721,7 @@ export function App({
         reducedTransparency={reducedTransparency}
         onChangeGlassMaterial={handleChangeGlassMaterial}
         acceleration={acceleration}
+        aiModels={aiModels}
         aiDownloadSummary={aiDownloadSummary}
         onOpenModelCenter={() => setAiModelCenterOpen(true)}
         mobileP2pActive={mobileP2pActive}

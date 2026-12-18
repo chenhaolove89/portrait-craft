@@ -60,6 +60,7 @@ import { PhotoThumbnail } from "./PhotoLibrary";
 import { UpdateCheckSection } from "./UpdateCheckSection";
 import type {
   AccelerationStatus,
+  AIModelSpec,
   BurstGroup,
   ComputeMode,
   FolderInspection,
@@ -108,6 +109,7 @@ interface WorkbenchHeaderProps {
   reducedTransparency: boolean;
   onChangeGlassMaterial: (mode: GlassMaterialMode) => void;
   acceleration?: AccelerationStatus | null;
+  aiModels?: readonly AIModelSpec[] | null;
   aiDownloadSummary?: AIDownloadSummary | null;
   onOpenModelCenter?: () => void;
   mobileP2pActive?: boolean;
@@ -161,6 +163,7 @@ export function WorkbenchHeader({
   reducedTransparency,
   onChangeGlassMaterial,
   acceleration = null,
+  aiModels = null,
   aiDownloadSummary = null,
   onOpenModelCenter,
   mobileP2pActive = false,
@@ -400,7 +403,10 @@ export function WorkbenchHeader({
   const aiDownloadPct = isAiDownloading && aiDownloadSummary
     ? Math.round(aiDownloadSummary.overallProgress * 100)
     : 0;
-  const { applied: aiAppliedCount, totalTarget: aiTotalTarget } = countAppliedAccelerationSlots(acceleration);
+  const { applied: aiAppliedCount, totalTarget: aiTotalTarget } = countAppliedAccelerationSlots(
+    acceleration,
+    aiModels,
+  );
   const aiEngineTitleText = isAiDownloading && aiDownloadSummary
     ? `正在后台下载 ${aiDownloadSummary.activeCount} 个 AI 模型（总进度 ${aiDownloadPct}%），点击查看详情`
     : hasAiFailed && aiDownloadSummary

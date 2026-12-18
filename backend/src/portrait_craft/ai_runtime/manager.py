@@ -1510,12 +1510,13 @@ class ModelManager:
         *,
         force: bool = False,
         on_installed: Callable[[], None] | None = None,
+        _allow_cloud_slot: bool = False,
     ) -> DownloadProgress:
         """Schedule an asynchronous download task if not already running."""
         spec = self._validate_model_id(model_id, enforce_commercial=self._config.commercial_only)
-        if spec.runtime == "cloud_slot" and self.snapshot.effective_tier not in ("cloud_studio", "cloud_flagship"):
+        if spec.runtime == "cloud_slot" and not _allow_cloud_slot:
             raise ModelSecurityError(
-                f"Model {model_id!r} runs only on Cloud GPU tiers (cloud_studio/cloud_flagship) and cannot be downloaded locally."
+                f"Model {model_id!r} runs only on remote Cloud GPU workers (cloud_slot) and cannot be downloaded locally."
             )
         total_expected = spec.size_bytes + sum(aux.size_bytes for aux in spec.auxiliary_files)
         target = self.resolve_model_path(spec)
@@ -1572,7 +1573,7 @@ class ModelManager:
             chosen_tier,
             commercial_only=commercial_only,
         )
-        allow_cloud_runtime = include_cloud_slots or is_cloud_tier(chosen_tier)
+        allow_cloud_runtime = include_cloud_slots
         queued: list[DownloadProgress] = []
         pending_specs: list[ModelSpec] = []
         seen_ids: set[str] = set()
@@ -1603,7 +1604,13 @@ class ModelManager:
             key=lambda s: s.size_bytes + sum(aux.size_bytes for aux in s.auxiliary_files)
         )
         for spec in pending_specs:
-            queued.append(self.start_download_task(spec.id, on_installed=on_installed))
+            queued.append(
+                self.start_download_task(
+                    spec.id,
+                    on_installed=on_installed,
+                    _allow_cloud_slot=allow_cloud_runtime,
+                )
+            )
         return queued
 
     def list_models_status(self) -> list[dict[str, Any]]:

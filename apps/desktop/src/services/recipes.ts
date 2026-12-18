@@ -617,12 +617,19 @@ function neutralColor(): ColorAdjustments {
   };
 }
 
-function neutralFacialDetails(): FacialDetailSettings {
+export const DEFAULT_FACIAL_DETAIL_STRENGTHS = {
+  flyaway_removal: 0.15,
+  outer_flyaway_removal: 0.16,
+  teeth_whitening: 0.16,
+  catchlight: 0.12,
+} as const;
+
+export function neutralFacialDetails(): FacialDetailSettings {
   return {
-    flyaway_removal: { enabled: false, strength: 0.15 },
-    outer_flyaway_removal: { enabled: false, strength: 0.16 },
-    teeth_whitening: { enabled: false, strength: 0.16 },
-    catchlight: { enabled: false, strength: 0.12 },
+    flyaway_removal: { enabled: false, strength: DEFAULT_FACIAL_DETAIL_STRENGTHS.flyaway_removal },
+    outer_flyaway_removal: { enabled: false, strength: DEFAULT_FACIAL_DETAIL_STRENGTHS.outer_flyaway_removal },
+    teeth_whitening: { enabled: false, strength: DEFAULT_FACIAL_DETAIL_STRENGTHS.teeth_whitening },
+    catchlight: { enabled: false, strength: DEFAULT_FACIAL_DETAIL_STRENGTHS.catchlight },
     catchlight_style: "natural",
   };
 }

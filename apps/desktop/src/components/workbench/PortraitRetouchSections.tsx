@@ -19,7 +19,12 @@ import {
   WRINKLE_MAKEUP_SPECS,
 } from "../../services/parameterRegistry";
 import type { PortraitField, PortraitRangeSpec } from "../../services/parameterRegistry";
-import { clearFaceStrengthField, clearFaceStrengths, setFaceStrength } from "../../services/recipes";
+import {
+  clearFaceStrengthField,
+  clearFaceStrengths,
+  DEFAULT_FACIAL_DETAIL_STRENGTHS,
+  setFaceStrength,
+} from "../../services/recipes";
 import { OpticalSlider } from "../OpticalSlider";
 import { CollapsibleDetails } from "./CollapsibleDetails";
 import type {
@@ -557,25 +562,40 @@ export function PortraitRetouchSections({
             {renderPortraitSpecs(WRINKLE_MAKEUP_SPECS)}
             <div className="edit-subdivider">五官精修与眼神光开关</div>
             <div className="facial-detail-pack">
-              {FACIAL_DETAILS.map(({ field, label }) => (
-                <div className="facial-detail-control" key={field}>
-                  <label className="detail-toggle atelier-switch-row">
-                    <span>{label}</span>
-                    <input
-                      type="checkbox"
-                      checked={settings.facial_details[field].enabled}
-                      onChange={(event) => updateFacial(field, { enabled: event.target.checked })}
+              {FACIAL_DETAILS.map(({ field, label }) => {
+                const fallbackStrength =
+                  defaultSettings.facial_details[field].strength > 1e-4
+                    ? defaultSettings.facial_details[field].strength
+                    : DEFAULT_FACIAL_DETAIL_STRENGTHS[field];
+                return (
+                  <div className="facial-detail-control" key={field}>
+                    <label className="detail-toggle atelier-switch-row">
+                      <span>{label}</span>
+                      <input
+                        type="checkbox"
+                        checked={settings.facial_details[field].enabled}
+                        onChange={(event) => {
+                          const enabled = event.target.checked;
+                          const needsStrengthSeed =
+                            enabled && settings.facial_details[field].strength <= 1e-4;
+                          updateFacial(
+                            field,
+                            needsStrengthSeed
+                              ? { enabled: true, strength: fallbackStrength }
+                              : { enabled },
+                          );
+                        }}
+                      />
+                    </label>
+                    <OpticalSlider
+                      label={`${label}强度`}
+                      min={0}
+                      max={1}
+                      defaultValue={fallbackStrength}
+                      value={settings.facial_details[field].strength}
+                      disabled={!settings.facial_details[field].enabled}
+                      onChange={(value) => updateFacial(field, { strength: value })}
                     />
-                  </label>
-                  <OpticalSlider
-                    label={`${label}强度`}
-                    min={0}
-                    max={1}
-                    defaultValue={defaultSettings.facial_details[field].strength}
-                    value={settings.facial_details[field].strength}
-                    disabled={!settings.facial_details[field].enabled}
-                    onChange={(value) => updateFacial(field, { strength: value })}
-                  />
                   {field === "catchlight" && settings.facial_details.catchlight.enabled && (
                     <div className="makeup-shade-row" role="group" aria-label="眼神光形态">
                       <span className="makeup-shade-label">眼神光形态</span>
@@ -595,7 +615,8 @@ export function PortraitRetouchSections({
                     </div>
                   )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
