@@ -2285,6 +2285,7 @@ export interface TelemetryStatusResponse {
   skipped_child_safe_total: number;
   last_upload_at: string | null;
   last_error: string | null;
+  backoff_remaining_seconds?: number;
 }
 
 export interface TelemetryConfigUpdate {

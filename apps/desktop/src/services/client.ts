@@ -1790,6 +1790,10 @@ export function flushTelemetryQueue(): Promise<{
   uploaded: number;
   failed: number;
   error: string | null;
+  deferred?: boolean;
+  throttled?: boolean;
+  retry_after_seconds?: number;
+  dropped_oversized?: number;
   status: TelemetryStatusResponse;
 }> {
   return requestJson("/api/settings/telemetry/flush", {

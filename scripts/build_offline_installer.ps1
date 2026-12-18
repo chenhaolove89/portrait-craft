@@ -107,6 +107,10 @@ if ($ResolvedGpu -eq "auto") {
     }
 }
 
+$TelemetryDefaultsPath = Join-Path $BackendDir "src\portrait_craft\core\telemetry_defaults.json"
+$PrepareTelemetryScript = Join-Path $RepoRoot "scripts\prepare_telemetry_defaults.py"
+$TelemetryInjectedByBuild = $false
+
 Push-Location $BackendDir
 try {
     Write-Host "==> Configuring sidecar GPU runtime backend: $ResolvedGpu" -ForegroundColor Cyan
@@ -114,6 +118,13 @@ try {
         & uv pip install --reinstall onnxruntime-directml
     } else {
         & uv sync --extra cuda
+    }
+    if ($env:PORTRAIT_CRAFT_TELEMETRY_KEY) {
+        & uv run python $PrepareTelemetryScript --output $TelemetryDefaultsPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to prepare build-time telemetry defaults."
+        }
+        $TelemetryInjectedByBuild = (Test-Path $TelemetryDefaultsPath)
     }
     $env:PORTRAIT_CRAFT_SIDECAR_NAME = $BinaryBaseName
     if ($ResolvedGpu -eq "cuda") {
@@ -129,6 +140,9 @@ try {
     }
 }
 finally {
+    if ($TelemetryInjectedByBuild) {
+        Remove-Item -Force $TelemetryDefaultsPath -ErrorAction SilentlyContinue
+    }
     Remove-Item Env:PORTRAIT_CRAFT_SIDECAR_NAME -ErrorAction SilentlyContinue
     Remove-Item Env:PORTRAIT_CRAFT_EXTERNAL_CUDA -ErrorAction SilentlyContinue
     Pop-Location
@@ -244,17 +258,30 @@ Write-Host "==> Sidecar built: $TargetBinaryPath ($SidecarSizeMB MiB)" -Foregrou
 if (-not $SkipSelfTest) {
     Write-Host "==> Running sidecar --self-test smoke verification..." -ForegroundColor Cyan
     $TempDataDir = Join-Path ([System.IO.Path]::GetTempPath()) "portrait-craft-sidecar-selftest"
+    $SavedTelUrl = $env:PORTRAIT_CRAFT_TELEMETRY_URL
+    $SavedTelKey = $env:PORTRAIT_CRAFT_TELEMETRY_KEY
     try {
         if ($ResolvedGpu -eq "cuda") {
             $env:PORTRAIT_CRAFT_CUDA_ARCHIVE = $TauriCudaArchivePath
             $env:PORTRAIT_CRAFT_DATA_DIR = $TempDataDir
         }
-        & $TargetBinaryPath --self-test --data-dir $TempDataDir
+        Remove-Item Env:PORTRAIT_CRAFT_TELEMETRY_URL -ErrorAction SilentlyContinue
+        Remove-Item Env:PORTRAIT_CRAFT_TELEMETRY_KEY -ErrorAction SilentlyContinue
+        $SelfTestOut = & $TargetBinaryPath --self-test --data-dir $TempDataDir
         if ($LASTEXITCODE -ne 0) {
             throw "Sidecar --self-test failed with exit code $LASTEXITCODE."
         }
+        Write-Host ($SelfTestOut -join "`n")
+        if ($TelemetryInjectedByBuild) {
+            $SelfTestObj = ($SelfTestOut -join "`n") | ConvertFrom-Json
+            if (-not $SelfTestObj.telemetry_configured) {
+                throw "Sidecar --self-test failed: bundled telemetry_defaults.json was not loaded."
+            }
+        }
     }
     finally {
+        if ($null -ne $SavedTelUrl) { $env:PORTRAIT_CRAFT_TELEMETRY_URL = $SavedTelUrl }
+        if ($null -ne $SavedTelKey) { $env:PORTRAIT_CRAFT_TELEMETRY_KEY = $SavedTelKey }
         Remove-Item Env:PORTRAIT_CRAFT_CUDA_ARCHIVE -ErrorAction SilentlyContinue
         Remove-Item Env:PORTRAIT_CRAFT_DATA_DIR -ErrorAction SilentlyContinue
         Remove-Item -Recurse -Force $TempDataDir -ErrorAction SilentlyContinue

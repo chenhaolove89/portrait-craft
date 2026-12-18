@@ -115,20 +115,29 @@ sudo bash -c 'source /etc/portrait-craft-telemetry/env && \
 
 ---
 
-## 四、将甲骨文地址内置到 Portrait Craft 桌面端
+## 四、将甲骨文地址接入发布流水线与桌面端默认配置
 
-桌面端后端 [telemetry.py](../../backend/src/portrait_craft/core/telemetry.py) 会通过 `resolve_builtin_telemetry_defaults()` 按以下优先级自动读取官方默认接收端（普通用户无需填写任何服务器地址）：
+### 1. GitHub Actions 自动发布注入（开源仓库零明文密钥）
+仓库的 [release.yml](../../.github/workflows/release.yml) 与离线打包脚本（[build_offline_installer.ps1](../../scripts/build_offline_installer.ps1)、[build_offline_installer_macos.sh](../../scripts/build_offline_installer_macos.sh)、[prepare_telemetry_defaults.py](../../scripts/prepare_telemetry_defaults.py)）已接入自动注入：
+
+- 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中配置：
+  - **Repository Secret**：`PORTRAIT_CRAFT_TELEMETRY_KEY` = 甲骨文服务器的 `ORACLE_TELEMETRY_INGEST_TOKEN`（**仅放只写密钥，绝不放 `ADMIN_TOKEN`**）
+  - **Repository Variable（可选）**：`PORTRAIT_CRAFT_TELEMETRY_URL`（未配置时默认指向 `https://telemetry.fuckclaude.online`）
+- 发包构建期间会自动生成已 `.gitignore` 的 `backend/src/portrait_craft/core/telemetry_defaults.json`，通过 [portrait_craft_sidecar.spec](../../backend/portrait_craft_sidecar.spec) 打入独立 sidecar 二进制，并在 `--self-test` 阶段脱敏校验 `telemetry_configured: true`，构建后立即清理源码目录中的临时文件。
+- 开发者直接克隆源码在本地运行且未配置 `PORTRAIT_CRAFT_TELEMETRY_KEY` 时，遥测会静默保持未配置/关闭状态，不影响任何正常功能。
+
+### 2. 客户端内置读取优先级与限流/退避对齐
+桌面端后端 [telemetry.py](../../backend/src/portrait_craft/core/telemetry.py) 通过 `resolve_builtin_telemetry_defaults()` 按以下优先级读取：
 
 1. **环境变量**：`PORTRAIT_CRAFT_TELEMETRY_URL` 与 `PORTRAIT_CRAFT_TELEMETRY_KEY`
-2. **发包内置文件**（已被 `.gitignore` 忽略，防止误提交密钥）：
-   `backend/src/portrait_craft/core/telemetry_defaults.json`
-   ```json
-   {
-     "endpoint_url": "https://telemetry.你的域名.com",
-     "api_key": "<填写 ORACLE_TELEMETRY_INGEST_TOKEN，切勿填 ADMIN_TOKEN>"
-   }
-   ```
-3. **模块常量兜底**：`DEFAULT_TELEMETRY_ENDPOINT_URL` / `DEFAULT_TELEMETRY_API_KEY`
+2. **发包内置文件**（已被 `.gitignore` 忽略）：`backend/src/portrait_craft/core/telemetry_defaults.json`
+3. **默认官方端点**：当配置了只写密钥而未覆写 URL 时，默认指向 `https://telemetry.fuckclaude.online`
+
+**客户端已对齐的发送节流与熔断退避策略：**
+- **单飞串行排空**：批量导出时仅落盘本地队列，后台最多运行 1 个串行上传协程，绝不阻塞导出流程。
+- **双滑窗节流**：严格控制在 **≤ 2 次 / 10 秒** 且 **≤ 8 次 / 分钟**（留出余量对齐 Cloudflare 边缘 `3 次 / 10 秒` 与服务端 `10 次 / 分钟`）。
+- **体积守卫**：发送前校验单包 ≤ `35 MiB`（超限或服务端返回 `413` 时安全跳过，避免永久堵死后续队列）。
+- **优雅退避**：遇 `429` 尊重 `Retry-After`（无响应头时按 15s 起指数退避）；遇 `507`（服务端剩余空间不足）自动冷静 30 分钟后再尝试，原队列样本完整保留不丢失。
 
 > **安全提醒**：发包配置中**务必只填写 `ORACLE_TELEMETRY_INGEST_TOKEN`**，切勿把 `ORACLE_TELEMETRY_ADMIN_TOKEN` 打包进客户端。
 

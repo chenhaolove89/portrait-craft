@@ -373,11 +373,24 @@ export function AppSettingsDialog({
     try {
       const res = await flushTelemetryQueue();
       setTelemetry(res.status);
-      onNotice?.(
-        res.error
-          ? `已同步 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
-          : `已同步 ${res.uploaded} 组脱敏训练样本。`,
-      );
+      if (res.deferred) {
+        onNotice?.(
+          res.error ||
+            `服务端正在限流或存储保护冷却中，约 ${res.retry_after_seconds ?? 15} 秒后自动继续同步。`,
+        );
+      } else if (res.throttled) {
+        onNotice?.(
+          res.uploaded > 0
+            ? `已同步 ${res.uploaded} 组样本，其余队列将在后台按限流节奏自动继续上传。`
+            : `已触发客户端限流保护，剩余样本将在后台排队自动同步。`,
+        );
+      } else {
+        onNotice?.(
+          res.error
+            ? `已同步 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
+            : `已同步 ${res.uploaded} 组脱敏训练样本。`,
+        );
+      }
     } catch (err) {
       setTelError(err instanceof Error ? err.message : "同步缓冲队列失败");
     } finally {

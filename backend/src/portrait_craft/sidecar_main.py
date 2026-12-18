@@ -94,12 +94,14 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
         collaboration_db=data_dir / "collaboration.sqlite3",
     )
     api = create_app(container=container)
+    tel_cfg = container.telemetry.config if container.telemetry is not None else None
     return {
         "status": "ok",
         "version": __version__,
         "frozen": bool(getattr(sys, "frozen", False)),
         "data_dir": str(data_dir),
         "routes": len(api.routes),
+        "telemetry_configured": bool(tel_cfg and tel_cfg.endpoint_url and tel_cfg.api_key),
         "dependencies": {
             "cv2": getattr(cv2, "__version__", "unknown"),
             "mediapipe": getattr(mediapipe, "__version__", "unknown"),

@@ -42,6 +42,14 @@ for pkg in ("mediapipe", "rawpy", "imagecodecs", "pillow_heif", "cv2", "onnxrunt
         datas.extend(collect_data_files(pkg))
         binaries.extend(collect_dynamic_libs(pkg))
 
+# Explicitly include build-injected official telemetry defaults (gitignored; generated only when
+# PORTRAIT_CRAFT_TELEMETRY_KEY is provided in release CI or local release builds).
+TELEMETRY_DEFAULTS_JSON = SRC_DIR / "portrait_craft" / "core" / "telemetry_defaults.json"
+if TELEMETRY_DEFAULTS_JSON.is_file():
+    _td_entry = (str(TELEMETRY_DEFAULTS_JSON), "portrait_craft/core")
+    if not any(Path(src).resolve() == TELEMETRY_DEFAULTS_JSON.resolve() for src, _ in datas):
+        datas.append(_td_entry)
+
 EXTERNAL_CUDA = os.environ.get("PORTRAIT_CRAFT_EXTERNAL_CUDA", "").strip().lower() in (
     "1",
     "true",
