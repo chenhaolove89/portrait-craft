@@ -1201,7 +1201,11 @@ class JobManager:
                 )
                 live_cfg = getattr(tel, "config", cfg)
                 if getattr(live_cfg, "auto_upload", False) and getattr(live_cfg, "endpoint_url", ""):
-                    await tel.flush_queue(max_bundles=3)  # type: ignore[attr-defined]
+                    drain = getattr(tel, "trigger_background_drain", None)
+                    if callable(drain):
+                        drain()
+                    else:
+                        await tel.flush_queue(max_bundles=3)  # type: ignore[attr-defined]
 
         task = asyncio.create_task(_capture())
         self._bg_telemetry_tasks = getattr(self, "_bg_telemetry_tasks", set())

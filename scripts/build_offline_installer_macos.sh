@@ -202,11 +202,34 @@ echo "==> Building standalone Python sidecar binary via PyInstaller..."
 mkdir -p "${TAURI_BINARIES_DIR}"
 
 cleanup_edition_lock() {
-  rm -f "${BUILD_EDITION_LOCK_PATH}"
+  if [[ "${EDITION}" == "commercial" ]]; then
+    rm -f "${BUILD_EDITION_LOCK_PATH}"
+  fi
 }
 if [[ "${EDITION}" == "commercial" ]]; then
   printf 'LOCKED_EDITION = "commercial"\n' > "${BUILD_EDITION_LOCK_PATH}"
-  trap cleanup_edition_lock EXIT
+fi
+
+TELEMETRY_DEFAULTS_PATH="${BACKEND_DIR}/src/portrait_craft/core/telemetry_defaults.json"
+PREPARE_TELEMETRY_SCRIPT="${REPO_ROOT}/scripts/prepare_telemetry_defaults.py"
+TELEMETRY_INJECTED_BY_BUILD=0
+
+cleanup_telemetry_defaults() {
+  if [[ "${TELEMETRY_INJECTED_BY_BUILD}" -eq 1 ]]; then
+    rm -f "${TELEMETRY_DEFAULTS_PATH}"
+    TELEMETRY_INJECTED_BY_BUILD=0
+  fi
+}
+trap 'cleanup_edition_lock; cleanup_telemetry_defaults' EXIT
+
+if [[ -n "${PORTRAIT_CRAFT_TELEMETRY_KEY:-}" ]]; then
+  (
+    cd "${BACKEND_DIR}"
+    uv run python "${PREPARE_TELEMETRY_SCRIPT}" --output "${TELEMETRY_DEFAULTS_PATH}"
+  )
+  if [[ -f "${TELEMETRY_DEFAULTS_PATH}" ]]; then
+    TELEMETRY_INJECTED_BY_BUILD=1
+  fi
 fi
 
 (
@@ -219,7 +242,9 @@ fi
       --distpath "${TAURI_BINARIES_DIR}" \
       "${SPEC_PATH}"
 )
+EXPECT_TELEMETRY_CONFIGURED="${TELEMETRY_INJECTED_BY_BUILD}"
 cleanup_edition_lock
+cleanup_telemetry_defaults
 trap - EXIT
 
 if [[ ! -f "${TARGET_BINARY_PATH}" ]]; then
@@ -233,10 +258,17 @@ echo "==> Sidecar built: ${TARGET_BINARY_PATH}"
 if [[ "${SKIP_SELF_TEST}" -eq 0 ]]; then
   echo "==> Running sidecar --self-test smoke verification..."
   TMP_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/portrait-craft-sidecar-selftest.XXXXXX")"
-  trap 'rm -rf "${TMP_DATA_DIR}"' EXIT
-  "${TARGET_BINARY_PATH}" --self-test --data-dir "${TMP_DATA_DIR}"
+  trap 'cleanup_telemetry_defaults; rm -rf "${TMP_DATA_DIR}"' EXIT
+  SELF_TEST_JSON="$(env -u PORTRAIT_CRAFT_TELEMETRY_URL -u PORTRAIT_CRAFT_TELEMETRY_KEY "${TARGET_BINARY_PATH}" --self-test --data-dir "${TMP_DATA_DIR}")"
+  echo "${SELF_TEST_JSON}"
+  if [[ "${EXPECT_TELEMETRY_CONFIGURED}" -eq 1 ]]; then
+    if ! printf '%s' "${SELF_TEST_JSON}" | grep -q '"telemetry_configured": true'; then
+      echo "Sidecar self-test failed: bundled telemetry_defaults.json was not loaded." >&2
+      exit 1
+    fi
+  fi
   rm -rf "${TMP_DATA_DIR}"
-  trap - EXIT
+  trap cleanup_telemetry_defaults EXIT
   echo "==> Sidecar --self-test passed."
 fi
 

@@ -242,7 +242,7 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     );
 
     expect(html).toContain("pc-glass-dialog");
-    expect(html).toContain("AI 模型与硬件加速中心");
+    expect(html).toContain("模型管理");
     expect(html).toMatch(/aria-pressed="true"[^>]*>质量优先<\/button>/);
     expect(html).toMatch(/aria-pressed="false"[^>]*>效率优先<\/button>/);
     expect(html).toContain("NVIDIA GeForce RTX 2080");
@@ -252,8 +252,8 @@ describe("Heavy AI v4.1 UI, recipes and API client", () => {
     expect(html).toContain("严格串行");
     expect(html).toContain("仅商用合规权重");
     expect(html).toContain("完整扩展 / 个人叠加权重");
-    expect(html).toContain("可选：自带云算力");
-    expect(html).toContain("默认关闭（纯本地）");
+    expect(html).toContain("自带云算力");
+    expect(html).toContain("纯本地 · 配置");
     expect(html).toContain("T0");
     expect(html).toContain("T1");
     expect(html).toContain("T2");

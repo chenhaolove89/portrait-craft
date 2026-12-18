@@ -188,6 +188,10 @@ if ($ResolvedGpu -eq "auto") {
     }
 }
 
+$TelemetryDefaultsPath = Join-Path $BackendDir "src\portrait_craft\core\telemetry_defaults.json"
+$PrepareTelemetryScript = Join-Path $RepoRoot "scripts\prepare_telemetry_defaults.py"
+$TelemetryInjectedByBuild = $false
+
 Push-Location $BackendDir
 try {
     Write-Host "==> Configuring sidecar GPU runtime backend: $ResolvedGpu" -ForegroundColor Cyan
@@ -195,6 +199,13 @@ try {
         & uv pip install --reinstall onnxruntime-directml
     } else {
         & uv sync --extra cuda
+    }
+    if ($env:PORTRAIT_CRAFT_TELEMETRY_KEY) {
+        & uv run python $PrepareTelemetryScript --output $TelemetryDefaultsPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to prepare build-time telemetry defaults."
+        }
+        $TelemetryInjectedByBuild = (Test-Path $TelemetryDefaultsPath)
     }
     $env:PORTRAIT_CRAFT_SIDECAR_NAME = $BinaryBaseName
     $env:PORTRAIT_CRAFT_EDITION = $Edition
@@ -214,6 +225,9 @@ try {
     }
 }
 finally {
+    if ($TelemetryInjectedByBuild) {
+        Remove-Item -Force $TelemetryDefaultsPath -ErrorAction SilentlyContinue
+    }
     Remove-Item Env:PORTRAIT_CRAFT_SIDECAR_NAME -ErrorAction SilentlyContinue
     Remove-Item Env:PORTRAIT_CRAFT_EXTERNAL_CUDA -ErrorAction SilentlyContinue
     Remove-Item Env:PORTRAIT_CRAFT_EDITION -ErrorAction SilentlyContinue
@@ -331,17 +345,52 @@ Write-Host "==> Sidecar built: $TargetBinaryPath ($SidecarSizeMB MiB)" -Foregrou
 if (-not $SkipSelfTest) {
     Write-Host "==> Running sidecar --self-test smoke verification..." -ForegroundColor Cyan
     $TempDataDir = Join-Path ([System.IO.Path]::GetTempPath()) "portrait-craft-sidecar-selftest"
+    $SelfTestReportPath = Join-Path $TempDataDir "self-test-report.json"
+    $SavedTelUrl = $env:PORTRAIT_CRAFT_TELEMETRY_URL
+    $SavedTelKey = $env:PORTRAIT_CRAFT_TELEMETRY_KEY
     try {
+        New-Item -ItemType Directory -Force -Path $TempDataDir | Out-Null
         if ($ResolvedGpu -eq "cuda") {
             $env:PORTRAIT_CRAFT_CUDA_ARCHIVE = $TauriCudaArchivePath
             $env:PORTRAIT_CRAFT_DATA_DIR = $TempDataDir
         }
-        & $TargetBinaryPath --self-test --data-dir $TempDataDir
-        if ($LASTEXITCODE -ne 0) {
-            throw "Sidecar --self-test failed with exit code $LASTEXITCODE."
+        Remove-Item Env:PORTRAIT_CRAFT_TELEMETRY_URL -ErrorAction SilentlyContinue
+        Remove-Item Env:PORTRAIT_CRAFT_TELEMETRY_KEY -ErrorAction SilentlyContinue
+        # Sidecar is built with console=False (Windows GUI subsystem), so PowerShell `&` returns
+        # immediately without waiting or capturing stdout. Use Start-Process -Wait + --self-test-out.
+        $SelfTestArgs = @(
+            "--self-test",
+            "--data-dir", "`"$TempDataDir`"",
+            "--self-test-out", "`"$SelfTestReportPath`""
+        )
+        $SelfTestProc = Start-Process -FilePath $TargetBinaryPath -ArgumentList $SelfTestArgs -Wait -PassThru -NoNewWindow
+        if ($SelfTestProc.ExitCode -ne 0) {
+            $SidecarLogPath = Join-Path $TempDataDir "sidecar.log"
+            if (Test-Path $SidecarLogPath) {
+                Write-Host (Get-Content -Raw -Encoding UTF8 $SidecarLogPath) -ForegroundColor Yellow
+            }
+            throw "Sidecar --self-test failed with exit code $($SelfTestProc.ExitCode)."
+        }
+        if (-not (Test-Path $SelfTestReportPath)) {
+            $SidecarLogPath = Join-Path $TempDataDir "sidecar.log"
+            if (Test-Path $SidecarLogPath) {
+                Write-Host (Get-Content -Raw -Encoding UTF8 $SidecarLogPath) -ForegroundColor Yellow
+            }
+            throw "Sidecar --self-test did not write expected report file: $SelfTestReportPath"
+        }
+        $SelfTestJson = Get-Content -Raw -Encoding UTF8 $SelfTestReportPath
+        Write-Host $SelfTestJson
+        $SelfTestObj = $SelfTestJson | ConvertFrom-Json
+        if ($SelfTestObj.status -ne "ok") {
+            throw "Sidecar --self-test returned non-ok status: $($SelfTestObj.status)"
+        }
+        if ($TelemetryInjectedByBuild -and (-not $SelfTestObj.telemetry_configured)) {
+            throw "Sidecar --self-test failed: bundled telemetry_defaults.json was not loaded."
         }
     }
     finally {
+        if ($null -ne $SavedTelUrl) { $env:PORTRAIT_CRAFT_TELEMETRY_URL = $SavedTelUrl }
+        if ($null -ne $SavedTelKey) { $env:PORTRAIT_CRAFT_TELEMETRY_KEY = $SavedTelKey }
         Remove-Item Env:PORTRAIT_CRAFT_CUDA_ARCHIVE -ErrorAction SilentlyContinue
         Remove-Item Env:PORTRAIT_CRAFT_DATA_DIR -ErrorAction SilentlyContinue
         Remove-Item -Recurse -Force $TempDataDir -ErrorAction SilentlyContinue
@@ -389,9 +438,18 @@ Push-Location $DesktopDir
 try {
     $env:VITE_EDITION = $Edition
     $env:VITE_BACKEND_MODE = "local_sidecar"
+    $TauriConfPath = Join-Path $DesktopDir "src-tauri\tauri.conf.json"
+    $TauriConf = Get-Content -Raw -Encoding UTF8 $TauriConfPath | ConvertFrom-Json
+    $AppVersion = [string]$TauriConf.version
+    $HasNonNumericPreRelease = ($AppVersion -match '-(.+)$') -and ($Matches[1] -notmatch '^\d+$')
+
     $TauriArgs = @("tauri", "build", "--config", $EditionConfigFile, "--config", "src-tauri/tauri.sidecar.conf.json")
     if ($ResolvedGpu -eq "cuda") {
         $TauriArgs += @("--config", "src-tauri/tauri.cuda-resources.conf.json")
+    }
+    if ($HasNonNumericPreRelease) {
+        Write-Host "==> Pre-release version ($AppVersion) detected; using NSIS (-setup.exe) bundle (WiX MSI requires numeric-only prerelease)." -ForegroundColor Yellow
+        $TauriArgs += @("--bundles", "nsis")
     }
     & npx @TauriArgs
     if ($LASTEXITCODE -ne 0) {

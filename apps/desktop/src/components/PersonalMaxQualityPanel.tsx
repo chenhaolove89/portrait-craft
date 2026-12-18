@@ -277,7 +277,7 @@ export function PersonalMaxQualityPanel({
     >
       <div className="ai-section-head">
         <h3 id="ai-personal-max-quality-title" className="ai-section-title">
-          <Sparkles size={13} aria-hidden="true" /> 云端分析与本机诊断
+          <Sparkles size={13} aria-hidden="true" /> 云端直连
         </h3>
       </div>
 
@@ -459,7 +459,7 @@ export function PersonalMaxQualityPanel({
           <div className="ai-personal-model-line">
             <div className="ai-model-title-row">
               <Stethoscope size={14} aria-hidden="true" />
-              <strong>一键本机 RTX 2080 / 个人画质环境体检</strong>
+              <strong>本机环境体检</strong>
               {doctorReport && (
                 <span className="ai-verified-ok">
                   {doctorReport.gpu_name} · {doctorReport.local_tier_code}
@@ -484,7 +484,7 @@ export function PersonalMaxQualityPanel({
                 onClick={() => void handleRunDoctor()}
               >
                 <Stethoscope size={12} aria-hidden="true" />{" "}
-                {busyAction === "doctor" ? "体检扫描中…" : "一键本机 RTX 2080 体检"}
+                {busyAction === "doctor" ? "扫描中…" : "开始环境体检"}
               </button>
             </div>
           </div>

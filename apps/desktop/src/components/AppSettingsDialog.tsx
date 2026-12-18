@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowUpCircle,
   Check,
   CheckCircle2,
+  ChevronRight,
   CloudUpload,
   Cpu,
-  Database,
-  Droplets,
+  Download,
+  ExternalLink,
+  FolderCog,
   Keyboard,
   Loader2,
-  Lock,
   RefreshCw,
-  Server,
-  Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Smartphone,
+  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
@@ -22,14 +24,15 @@ import {
   checkAppUpdate,
   clearTelemetryQueue,
   fetchAccelerationStatus,
+  fetchFoundationModels,
   fetchHealth,
   fetchTelemetrySettings,
   flushTelemetryQueue,
   getNativeSessionInfo,
   installFoundationModels,
-  testTelemetryServer,
   updateTelemetrySettings,
 } from "../services/client";
+import type { FoundationModelsStatus } from "../services/client";
 import {
   GLASS_MATERIAL_OPTIONS,
   applyGlassMaterialToDocument,
@@ -45,23 +48,34 @@ import {
 } from "../services/projects";
 import {
   dismissUpdateVersion,
+  formatAssetSize,
   loadUpdatePreferences,
   markStartupUpdateChecked,
+  openExternalReleaseUrl,
   setAutoUpdateEnabled,
 } from "../services/updater";
+import { BackendServerCard } from "./BackendServerCard";
+import { isRemoteOnlyBuild } from "../services/edition";
 import type {
   AccelerationStatus,
   HealthReport,
-  TelemetryConnectionTestResponse,
   TelemetryMode,
   TelemetryStatusResponse,
   UpdateCheckResult,
 } from "../types/api";
-import { UpdateCheckSection } from "./UpdateCheckSection";
-import { BackendServerCard } from "./BackendServerCard";
-import { isRemoteOnlyBuild } from "../services/edition";
 
-export type AppSettingsTab = "general" | "ai_engine" | "telemetry" | "security";
+export type CanonicalSettingsSection =
+  | "general"
+  | "performance"
+  | "experience"
+  | "engine"
+  | "updates";
+
+export type AppSettingsTab =
+  | CanonicalSettingsSection
+  | "ai_engine"
+  | "telemetry"
+  | "security";
 
 export interface AppSettingsDialogProps {
   open: boolean;
@@ -84,6 +98,25 @@ export interface AppSettingsDialogProps {
   onNotice?: (message: string) => void;
 }
 
+function normalizeSection(tab: AppSettingsTab | undefined): CanonicalSettingsSection {
+  switch (tab) {
+    case "performance":
+    case "ai_engine":
+      return "performance";
+    case "experience":
+    case "telemetry":
+      return "experience";
+    case "engine":
+    case "security":
+      return "engine";
+    case "updates":
+      return "updates";
+    case "general":
+    default:
+      return "general";
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -91,27 +124,107 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-const TELEMETRY_MODES: ReadonlyArray<{
+function formatGpuSummary(
+  name: string | undefined,
+  vramMb: number | undefined,
+): { title: string; subtitle: string; hasDedicatedGpu: boolean } {
+  const cleanName = (name ?? "").trim();
+  const vram = vramMb ?? 0;
+  const isCpuArch = !cleanName || /^(x86_64|amd64|arm64|aarch64|cpu)$/i.test(cleanName);
+  if (isCpuArch && vram <= 0) {
+    return {
+      title: "CPU 推理模式",
+      subtitle: "未检测到独立显卡，已自动启用轻量兼容档位",
+      hasDedicatedGpu: false,
+    };
+  }
+  const vramText =
+    vram >= 1024
+      ? `${(vram / 1024).toFixed(1)} GB 显存`
+      : vram > 0
+        ? `${vram} MB 显存`
+        : "共享内存";
+  return {
+    title: cleanName || "独立显卡加速",
+    subtitle: vramText,
+    hasDedicatedGpu: vram > 0,
+  };
+}
+
+const EXPERIENCE_MODES: ReadonlyArray<{
   mode: TelemetryMode;
   title: string;
   subtitle: string;
+  tag?: string;
 }> = [
   {
     mode: "off",
-    title: "关闭（纯离线默认）",
+    title: "关闭（纯离线）",
     subtitle: "零网络外联，不记录也不上传任何调色参数或图像数据。",
+    tag: "默认",
   },
   {
     mode: "anonymous_recipe",
-    title: "仅匿名配方与性能遥测",
-    subtitle: "仅记录导出的滑杆/预设 JSON 与耗时统计（约 5 KB/张，绝对不含任何图像像素），用于改进智能调色 Auto-Pilot。",
+    title: "匿名配方改进",
+    subtitle: "仅记录导出的滑杆配方与耗时统计（约 5 KB/张，绝对不含像素），用于优化智能调色。",
   },
   {
     mode: "training_flywheel",
-    title: "模型进化共建（甲骨文训练飞轮）",
-    subtitle: "上传脱敏参考原图（SHA-256 自动去重）+ 完整精修配方/手工修复笔触 + 局部 512×512 无损精修切片对，用于迭代微调皮肤/去反光/追色神经网络。",
+    title: "模型训练共建",
+    subtitle: "上传脱敏参考原图（SHA-256 去重）、精修配方及 512×512 局部切片对，用于持续迭代修图模型。",
   },
 ];
+
+const NAV_GROUPS: ReadonlyArray<{
+  groupLabel: string;
+  items: ReadonlyArray<{
+    id: CanonicalSettingsSection;
+    label: string;
+    icon: typeof SlidersHorizontal;
+  }>;
+}> = [
+  {
+    groupLabel: "精修偏好",
+    items: [
+      { id: "general", label: "通用", icon: SlidersHorizontal },
+      { id: "performance", label: "性能", icon: Cpu },
+      { id: "experience", label: "体验改善", icon: Sparkles },
+    ],
+  },
+  {
+    groupLabel: "系统",
+    items: [
+      { id: "engine", label: "引擎状态", icon: Activity },
+      { id: "updates", label: "软件更新", icon: ArrowUpCircle },
+    ],
+  },
+];
+
+const SECTION_META: Record<
+  CanonicalSettingsSection,
+  { title: string; subtitle: string }
+> = {
+  general: {
+    title: "通用",
+    subtitle: "界面外观、启动行为与常用工作区入口",
+  },
+  performance: {
+    title: "性能",
+    subtitle: "图形加速、AI 能力模型与多端协同",
+  },
+  experience: {
+    title: "体验改善",
+    subtitle: "帮助优化智能调色与人像精修质量，默认纯离线关闭",
+  },
+  engine: {
+    title: "引擎状态",
+    subtitle: "本地解码管线、处理引擎与安全隔离状态",
+  },
+  updates: {
+    title: "软件更新",
+    subtitle: "检查并获取 Portrait Craft 最新离线安装包",
+  },
+};
 
 export function AppSettingsDialog({
   open,
@@ -134,23 +247,28 @@ export function AppSettingsDialog({
   onNotice,
 }: AppSettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<AppSettingsTab>(initialTab);
+  const pressedOutsideRef = useRef(false);
+
+  const [section, setSection] = useState<CanonicalSettingsSection>(() =>
+    normalizeSection(initialTab),
+  );
   const [autoOpenLast, setAutoOpenLast] = useState<boolean>(
     () => loadProjectHubPreferences().autoOpenLastProject,
   );
 
-  // Telemetry state
+  // Telemetry / Experience Improvement state
   const [telemetry, setTelemetry] = useState<TelemetryStatusResponse | null>(null);
   const [telLoading, setTelLoading] = useState(false);
-  const [endpointDraft, setEndpointDraft] = useState("");
-  const [apiKeyDraft, setApiKeyDraft] = useState("");
-  const [testBusy, setTestBusy] = useState(false);
-  const [testResult, setTestResult] = useState<TelemetryConnectionTestResponse | null>(null);
   const [flushBusy, setFlushBusy] = useState(false);
   const [telError, setTelError] = useState<string | null>(null);
 
   // Foundation & Updates state
   const [foundationBusy, setFoundationBusy] = useState(false);
+  const [foundationStatus, setFoundationStatus] = useState<FoundationModelsStatus | null>(null);
+  const [foundationFeedback, setFoundationFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [autoUpdate, setAutoUpdate] = useState<boolean>(() => loadUpdatePreferences().autoCheckEnabled);
   const [dismissedVer, setDismissedVer] = useState<string | null>(() => loadUpdatePreferences().dismissedVersion);
   const [updateChecking, setUpdateChecking] = useState(false);
@@ -160,7 +278,7 @@ export function AppSettingsDialog({
   const [localGlass, setLocalGlass] = useState<GlassMaterialMode>(() => loadGlassMaterial());
 
   useEffect(() => {
-    if (open) setTab(initialTab);
+    if (open) setSection(normalizeSection(initialTab));
   }, [initialTab, open]);
 
   useEffect(() => {
@@ -181,16 +299,20 @@ export function AppSettingsDialog({
     if (!open) return;
     setTelLoading(true);
     setTelError(null);
+    setFoundationFeedback(null);
     void fetchTelemetrySettings()
       .then((res) => {
         setTelemetry(res);
-        setEndpointDraft(res.endpoint_url || "");
-        setApiKeyDraft("");
       })
       .catch((err) => {
-        setTelError(err instanceof Error ? err.message : "读取遥测配置失败");
+        setTelError(err instanceof Error ? err.message : "读取体验改善配置失败");
       })
       .finally(() => setTelLoading(false));
+    void fetchFoundationModels()
+      .then((res) => {
+        setFoundationStatus(res);
+      })
+      .catch(() => {});
     if (!health) {
       void fetchHealth().then(setLocalHealth).catch(() => {});
     }
@@ -203,11 +325,14 @@ export function AppSettingsDialog({
 
   const resolvedHealth = health ?? localHealth;
   const resolvedAccel = acceleration ?? localAccel;
-  const resolvedReducedTransp = onChangeGlassMaterial ? reducedTransparency : prefersReducedTransparency();
+  const resolvedReducedTransp = onChangeGlassMaterial
+    ? reducedTransparency
+    : prefersReducedTransparency();
   const resolvedGlassPref = onChangeGlassMaterial ? glassMaterial : localGlass;
   const resolvedEffectiveGlass = onChangeGlassMaterial
     ? effectiveGlassMaterial
     : resolveEffectiveGlassMaterial(localGlass, resolvedReducedTransp);
+
   const handleSelectGlass = (mode: GlassMaterialMode) => {
     if (onChangeGlassMaterial) {
       onChangeGlassMaterial(mode);
@@ -215,52 +340,45 @@ export function AppSettingsDialog({
     }
     setLocalGlass(mode);
     storeGlassMaterial(mode);
-    applyGlassMaterialToDocument(resolveEffectiveGlassMaterial(mode, resolvedReducedTransp), resolvedReducedTransp);
+    applyGlassMaterialToDocument(
+      resolveEffectiveGlassMaterial(mode, resolvedReducedTransp),
+      resolvedReducedTransp,
+    );
   };
 
   const sessionInfo = getNativeSessionInfo();
   const gpuInfo = resolvedAccel?.hardware.gpu;
+  const gpuSummary = formatGpuSummary(gpuInfo?.name, gpuInfo?.vram_total_mb);
   const activeProvider = resolvedAccel?.hardware.selected_provider || "CPUExecutionProvider";
+  const tierCode = resolvedAccel?.hardware.active_profile.tier_code;
+  const currentVersion = updateResult?.current_version || resolvedHealth?.version || "0.4.0";
+  const currentMeta = SECTION_META[section];
 
-  async function applyTelemetryPatch(patch: Parameters<typeof updateTelemetrySettings>[0], noticeText?: string) {
+  const isPointerOutside = (e: React.PointerEvent<HTMLDialogElement>) => {
+    const node = dialogRef.current;
+    if (!node) return false;
+    const rect = node.getBoundingClientRect();
+    return (
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    );
+  };
+
+  async function applyTelemetryPatch(
+    patch: Parameters<typeof updateTelemetrySettings>[0],
+    noticeText?: string,
+  ) {
     setTelError(null);
     try {
       const updated = await updateTelemetrySettings(patch);
       setTelemetry(updated);
-      setEndpointDraft(updated.endpoint_url);
-      if (patch.api_key || patch.clear_api_key) setApiKeyDraft("");
       if (noticeText) onNotice?.(noticeText);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "保存遥测设置失败";
+      const msg = err instanceof Error ? err.message : "保存体验改善设置失败";
       setTelError(msg);
       onNotice?.(msg);
-    }
-  }
-
-  async function handleSaveServerCredentials() {
-    await applyTelemetryPatch(
-      {
-        endpoint_url: endpointDraft.trim(),
-        ...(apiKeyDraft.trim() ? { api_key: apiKeyDraft.trim() } : {}),
-      },
-      "已保存甲骨文遥测服务器配置。",
-    );
-  }
-
-  async function handleTestServer() {
-    setTestBusy(true);
-    setTestResult(null);
-    setTelError(null);
-    try {
-      const res = await testTelemetryServer({
-        endpoint_url: endpointDraft.trim(),
-        ...(apiKeyDraft.trim() ? { api_key: apiKeyDraft.trim() } : {}),
-      });
-      setTestResult(res);
-    } catch (err) {
-      setTelError(err instanceof Error ? err.message : "连接测试失败");
-    } finally {
-      setTestBusy(false);
     }
   }
 
@@ -270,13 +388,26 @@ export function AppSettingsDialog({
     try {
       const res = await flushTelemetryQueue();
       setTelemetry(res.status);
-      onNotice?.(
-        res.error
-          ? `已上传 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
-          : `已成功同步 ${res.uploaded} 组脱敏训练样本到甲骨文服务器。`,
-      );
+      if (res.deferred) {
+        onNotice?.(
+          res.error ||
+            `服务端正在限流或存储保护冷却中，约 ${res.retry_after_seconds ?? 15} 秒后自动继续同步。`,
+        );
+      } else if (res.throttled) {
+        onNotice?.(
+          res.uploaded > 0
+            ? `已同步 ${res.uploaded} 组样本，其余队列将在后台按限流节奏自动继续上传。`
+            : `已触发客户端限流保护，剩余样本将在后台排队自动同步。`,
+        );
+      } else {
+        onNotice?.(
+          res.error
+            ? `已同步 ${res.uploaded} 组，失败 ${res.failed} 组：${res.error}`
+            : `已同步 ${res.uploaded} 组脱敏训练样本。`,
+        );
+      }
     } catch (err) {
-      setTelError(err instanceof Error ? err.message : "上传队列失败");
+      setTelError(err instanceof Error ? err.message : "同步缓冲队列失败");
     } finally {
       setFlushBusy(false);
     }
@@ -287,22 +418,38 @@ export function AppSettingsDialog({
     try {
       const next = await clearTelemetryQueue();
       setTelemetry(next);
-      onNotice?.("已清空本地待传遥测缓存队列。");
+      onNotice?.("已清空本地待传缓冲队列。");
     } catch (err) {
-      setTelError(err instanceof Error ? err.message : "清空缓存失败");
+      setTelError(err instanceof Error ? err.message : "清空缓冲失败");
     }
   }
 
   async function handleInstallFoundation() {
     setFoundationBusy(true);
+    setFoundationFeedback(null);
     try {
       const res = await installFoundationModels(false);
+      setFoundationStatus(res);
       onRefreshHealth?.();
+      const total = res.models.length || 5;
+      const downloadedCount = (res.results ?? []).filter((r) => r.status === "downloaded").length;
       if (res.all_installed) {
-        onNotice?.("5 项 Apache-2.0 基座模型已全部校验就绪。");
+        const msg =
+          downloadedCount > 0
+            ? `已自动补全 ${downloadedCount} 项基础组件，全部 ${total}/${total} 项 SHA-256 校验通过。`
+            : `全部 ${total}/${total} 项基础组件已内置就绪，SHA-256 完整性校验通过。`;
+        setFoundationFeedback({ kind: "ok", text: msg });
+        onNotice?.(msg);
+      } else {
+        const installedCount = res.models.filter((m) => m.installed).length;
+        const msg = `当前已就绪 ${installedCount}/${total} 项，仍有缺失组件未能补全。`;
+        setFoundationFeedback({ kind: "error", text: msg });
+        onNotice?.(msg);
       }
     } catch (err) {
-      onNotice?.(err instanceof Error ? err.message : "基础模型安装失败");
+      const msg = err instanceof Error ? err.message : "基础组件补全失败";
+      setFoundationFeedback({ kind: "error", text: msg });
+      onNotice?.(msg);
     } finally {
       setFoundationBusy(false);
     }
@@ -321,496 +468,765 @@ export function AppSettingsDialog({
     }
   }
 
+  async function handleOpenExternalUrl(url: string, label: string) {
+    const ok = await openExternalReleaseUrl(url);
+    if (!ok) {
+      onNotice?.(`无法自动打开${label}，请手动访问：${url}`);
+    }
+  }
+
+  const assetSize = formatAssetSize(updateResult?.recommended_asset_size_bytes);
+  const downloadUrl = updateResult?.recommended_asset_url || updateResult?.release_url || "";
+  const isUpdateDismissed = Boolean(
+    updateResult?.update_available &&
+      updateResult.latest_version &&
+      dismissedVer === updateResult.latest_version,
+  );
+
   return (
     <dialog
       ref={dialogRef}
-      className="health-dialog pc-glass-dialog"
-      style={{ maxWidth: "760px", width: "92vw" }}
+      className="pc-settings-dialog pc-glass-dialog"
       aria-labelledby="app-settings-dialog-title"
+      {...({ closedby: "any" } as Record<string, unknown>)}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
+      onPointerDown={(e) => {
+        pressedOutsideRef.current = isPointerOutside(e);
+      }}
+      onPointerUp={(e) => {
+        if (pressedOutsideRef.current && isPointerOutside(e)) {
+          onClose();
+        }
+        pressedOutsideRef.current = false;
+      }}
     >
-      <div className="health-dialog-shell">
-        <header className="health-dialog-header">
-          <div className="health-dialog-title">
-            <Settings size={17} className="accent-icon" aria-hidden="true" />
-            <h1 id="app-settings-dialog-title">系统设置与数据飞轮中心</h1>
+      <div className="pc-settings-layout">
+        {/* Left Navigation Sidebar (PixCake style) */}
+        <aside className="pc-settings-sidebar">
+          <div className="pc-settings-brand">
+            <h1 id="app-settings-dialog-title">设置</h1>
           </div>
-          <button
-            type="button"
-            className="btn btn-glass btn-icon"
-            onClick={onClose}
-            aria-label="关闭系统设置"
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
-        </header>
 
-        <div className="edit-tabs" role="tablist" aria-label="系统设置分类" style={{ marginBottom: "14px" }}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "general"}
-            aria-pressed={tab === "general"}
-            onClick={() => setTab("general")}
+          <nav
+            className="pc-settings-nav"
+            role="tablist"
+            aria-orientation="vertical"
+            aria-label="设置分类"
           >
-            <Droplets size={13} aria-hidden="true" /> 外观与工作流
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "ai_engine"}
-            aria-pressed={tab === "ai_engine"}
-            onClick={() => setTab("ai_engine")}
-          >
-            <Cpu size={13} aria-hidden="true" /> AI 算力与互联
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "telemetry"}
-            aria-pressed={tab === "telemetry"}
-            onClick={() => setTab("telemetry")}
-          >
-            <Database size={13} aria-hidden="true" /> 数据遥测与飞轮
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "security"}
-            aria-pressed={tab === "security"}
-            onClick={() => setTab("security")}
-          >
-            <ShieldCheck size={13} aria-hidden="true" /> 安全、端口与更新
-          </button>
-        </div>
-
-        {tab === "general" && (
-          <div className="health-grid">
-            <div className="health-model-box">
-              <strong>界面液态玻璃材质</strong>
-              <p className="empty-muted" style={{ margin: "4px 0 10px" }}>
-                切换暗房毛玻璃透光层级{resolvedReducedTransp ? "（当前系统已开启降低透明度辅助功能）" : ""}。
-              </p>
-              <div className="settings-material-pills" role="group" aria-label="界面材质偏好">
-                {GLASS_MATERIAL_OPTIONS.map((opt) => {
-                  const selected = resolvedGlassPref === opt.mode;
-                  const active = resolvedEffectiveGlass === opt.mode;
+            {NAV_GROUPS.map((group) => (
+              <div key={group.groupLabel} className="pc-settings-nav-group">
+                <div className="pc-settings-nav-label">{group.groupLabel}</div>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = section === item.id;
                   return (
                     <button
-                      key={opt.mode}
+                      key={item.id}
                       type="button"
-                      className={`settings-material-pill ${active ? "is-active" : ""}`}
-                      onClick={() => handleSelectGlass(opt.mode)}
+                      role="tab"
+                      id={`pc-settings-tab-${item.id}`}
+                      aria-selected={active}
+                      aria-controls={`pc-settings-panel-${item.id}`}
+                      className={`pc-settings-nav-item ${active ? "is-active" : ""}`}
+                      onClick={() => setSection(item.id)}
                     >
-                      {selected && <Check size={11} aria-hidden="true" />}
-                      <span>{opt.shortLabel}</span>
+                      <Icon size={15} aria-hidden="true" />
+                      <span>{item.label}</span>
+                      {item.id === "updates" && updateResult?.update_available && (
+                        <span className="pc-settings-nav-dot" aria-label="发现新版本" />
+                      )}
                     </button>
                   );
                 })}
               </div>
-            </div>
+            ))}
+          </nav>
 
-            <div className="health-model-box">
-              <strong>启动与项目工作流偏好</strong>
-              <label className="inline-check" style={{ marginTop: "8px", display: "flex", gap: "8px" }}>
-                <input
-                  type="checkbox"
-                  checked={autoOpenLast}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setAutoOpenLast(next);
-                    saveProjectHubPreferences({ autoOpenLastProject: next });
-                  }}
-                />
-                <span>启动软件时自动恢复上次打开的项目工作区</span>
-              </label>
-              <p className="empty-muted" style={{ marginTop: "8px" }}>
-                内置 RAW 解码器已默认启用 18+ 款主流机身双光源（D65 / StdA 2856K）DCP 色彩矩阵与 2-EV 线性高光色度重建 + AgX 胶片感滚降。
-              </p>
-            </div>
-
-            <div className="health-summary-row" style={{ gap: "8px", flexWrap: "wrap" }}>
-              {onOpenShortcuts && (
-                <button
-                  type="button"
-                  className="btn btn-glass btn-xs"
-                  onClick={() => {
-                    onClose();
-                    onOpenShortcuts();
-                  }}
-                >
-                  <Keyboard size={13} aria-hidden="true" /> 查看键盘快捷键速查 (?)
-                </button>
-              )}
-              {activeProjectName && onOpenProjectSettings && (
-                <button
-                  type="button"
-                  className="btn btn-glass btn-xs"
-                  onClick={() => {
-                    onClose();
-                    onOpenProjectSettings();
-                  }}
-                >
-                  当前项目设置（{activeProjectName}）
-                </button>
-              )}
-            </div>
+          <div className="pc-settings-sidebar-footer">
+            <span className="tnum">Portrait Craft v{currentVersion}</span>
           </div>
-        )}
+        </aside>
 
-        {tab === "ai_engine" && (
-          <div className="health-grid">
-            {isRemoteOnlyBuild() && (
-              <BackendServerCard
-                onConnected={() => {
-                  onRefreshHealth?.();
-                  void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
-                }}
-                onNotice={onNotice}
-              />
-            )}
-
-            <div className="health-model-box">
-              <strong>GPU 硬件加速与推理引擎</strong>
-              <div className="health-summary-row" style={{ marginTop: "8px", gap: "8px", flexWrap: "wrap" }}>
-                <span className="health-badge is-ok">
-                  <Cpu size={13} aria-hidden="true" /> {gpuInfo?.name || "正在检测 GPU"}
-                </span>
-                <span className="health-badge">
-                  Provider: <strong>{activeProvider}</strong>
-                </span>
-                {resolvedAccel && (
-                  <span className="health-badge">
-                    档位: {resolvedAccel.hardware.active_profile.tier_code} · 显存 {gpuInfo?.vram_total_mb ?? 0} MB
-                  </span>
-                )}
-                <span className="health-badge is-ok">WebGL2 60fps 全算子暗房已启用</span>
-              </div>
-              <div style={{ display: "flex", gap: "8px", marginTop: "12px", flexWrap: "wrap" }}>
-                {onOpenModelCenter && (
-                  <button
-                    type="button"
-                    className="btn btn-accent btn-xs"
-                    onClick={() => {
-                      onClose();
-                      onOpenModelCenter();
-                    }}
-                  >
-                    <Cpu size={13} aria-hidden="true" /> 打开 AI 模型中心（20 槽位与云端 GPU）
-                  </button>
-                )}
-                {onOpenMobileP2p && (
-                  <button
-                    type="button"
-                    className="btn btn-glass btn-xs"
-                    onClick={() => {
-                      onClose();
-                      onOpenMobileP2p();
-                    }}
-                  >
-                    <Smartphone size={13} aria-hidden="true" /> 手机 P2P / Tailscale 互联（{mobileP2pActive ? "在线" : "未开启"}）
-                  </button>
-                )}
-              </div>
+        {/* Right Content Pane (Fixed Frame, Independent Scroll) */}
+        <div className="pc-settings-main">
+          <header className="pc-settings-header">
+            <div className="pc-settings-header-copy">
+              <h2>{currentMeta.title}</h2>
+              <p>{currentMeta.subtitle}</p>
             </div>
-
-            <div className="health-model-box">
-              <strong>Apache-2.0 基座与自研微模型</strong>
-              <p className="empty-muted" style={{ margin: "4px 0 10px" }}>
-                包含 52 维面部表情 + 3D 头姿、21 点精细美手、专用发丝分割、33 点全身骨骼与 5 个内置原生 CUDA/GPU 微模型。
-              </p>
+            <div className="pc-settings-header-actions">
+              {(section === "engine" || section === "performance") && onRefreshHealth && (
+                <button
+                  type="button"
+                  className="btn btn-glass btn-xs"
+                  onClick={onRefreshHealth}
+                  title="重新探测硬件与本地服务"
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  <span>刷新</span>
+                </button>
+              )}
               <button
                 type="button"
-                className="btn btn-glass btn-xs"
-                disabled={foundationBusy}
-                onClick={() => void handleInstallFoundation()}
+                className="btn btn-glass btn-icon"
+                onClick={onClose}
+                aria-label="关闭设置"
               >
-                {foundationBusy ? <Loader2 size={13} className="ai-spin" /> : <CheckCircle2 size={13} />}
-                <span>{foundationBusy ? "正在校验与补全基座模型…" : "校验 / 一键补全 5 项 MediaPipe 基座模型"}</span>
+                <X size={15} aria-hidden="true" />
               </button>
             </div>
-          </div>
-        )}
+          </header>
 
-        {tab === "telemetry" && (
-          <div className="health-grid">
-            <div className="health-model-box">
-              <strong>数据采集级别（默认关闭 · 显式授权 Opt-in）</strong>
-              <div style={{ display: "grid", gap: "8px", marginTop: "10px" }}>
-                {TELEMETRY_MODES.map((item) => {
-                  const selected = (telemetry?.mode ?? "off") === item.mode;
-                  return (
-                    <label
-                      key={item.mode}
-                      style={{
-                        display: "flex",
-                        alignItems: "flex-start",
-                        gap: "10px",
-                        padding: "10px 12px",
-                        borderRadius: "10px",
-                        border: selected
-                          ? "1px solid rgba(214, 184, 141, 0.65)"
-                          : "1px solid rgba(255, 255, 255, 0.08)",
-                        background: selected ? "rgba(214, 184, 141, 0.10)" : "rgba(255, 255, 255, 0.02)",
-                        cursor: "pointer",
-                      }}
-                    >
-                      <input
-                        type="radio"
-                        name="telemetry-mode"
-                        checked={selected}
-                        disabled={telLoading}
-                        onChange={() =>
-                          void applyTelemetryPatch(
-                            { mode: item.mode },
-                            `数据遥测模式已切换为：${item.title}`,
-                          )
-                        }
-                        style={{ marginTop: "3px" }}
-                      />
-                      <div>
-                        <div style={{ fontWeight: 600, fontSize: "13px" }}>{item.title}</div>
-                        <div className="empty-muted" style={{ fontSize: "12px", marginTop: "2px" }}>
-                          {item.subtitle}
-                        </div>
-                      </div>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="health-model-box">
-              <strong>
-                <Server size={13} style={{ verticalAlign: "-2px", marginRight: "5px" }} />
-                甲骨文服务器（Oracle Cloud）接收网关配置
-              </strong>
-              <div style={{ display: "grid", gap: "8px", marginTop: "10px" }}>
-                <label className="field">
-                  <span>服务器 HTTPS 地址（运行 `scripts/oracle_telemetry_receiver.py`）</span>
-                  <input
-                    type="text"
-                    aria-label="甲骨文遥测服务器地址"
-                    value={endpointDraft}
-                    onChange={(e) => setEndpointDraft(e.target.value)}
-                    placeholder="https://flywheel.your-oracle-server.com"
-                  />
-                </label>
-                <label className="field">
-                  <span>
-                    Bearer 鉴权密钥{" "}
-                    {telemetry?.has_api_key ? `（已保存：${telemetry.api_key_preview}）` : "（未设置）"}
-                  </span>
-                  <input
-                    type="password"
-                    aria-label="遥测服务器鉴权密钥"
-                    value={apiKeyDraft}
-                    onChange={(e) => setApiKeyDraft(e.target.value)}
-                    placeholder={telemetry?.has_api_key ? "留空保持原密钥，输入新值覆盖…" : "输入 ORACLE_TELEMETRY_TOKEN…"}
-                  />
-                </label>
-
-                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
-                  <button
-                    type="button"
-                    className="btn btn-accent btn-xs"
-                    onClick={() => void handleSaveServerCredentials()}
-                  >
-                    保存服务器配置
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-glass btn-xs"
-                    disabled={testBusy || !endpointDraft.trim()}
-                    onClick={() => void handleTestServer()}
-                  >
-                    {testBusy ? <Loader2 size={12} className="ai-spin" /> : <Activity size={12} />}
-                    <span>测试连通性</span>
-                  </button>
-                  {telemetry?.has_api_key && (
-                    <button
-                      type="button"
-                      className="link-btn"
-                      onClick={() => void applyTelemetryPatch({ clear_api_key: true }, "已清除遥测密钥")}
-                    >
-                      清除密钥
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-glass btn-xs"
-                    title="复制在甲骨文服务器上启动接收网关的一行命令"
-                    onClick={() => {
-                      const cmd =
-                        'ORACLE_TELEMETRY_TOKEN="<你的32位密钥>" ORACLE_TELEMETRY_STORAGE_DIR="/data/pc-flywheel" uv run --with fastapi --with uvicorn --with python-multipart python scripts/oracle_telemetry_receiver.py --port 8900';
-                      void navigator.clipboard?.writeText(cmd);
-                      onNotice?.("已复制甲骨文服务端启动命令到剪贴板。");
-                    }}
-                  >
-                    复制甲骨文部署命令
-                  </button>
-                </div>
-
-                {testResult && (
-                  <p className={testResult.ok ? "health-hint-ok" : "health-hint-warn"} style={{ margin: 0 }}>
-                    {testResult.message}
-                    {typeof testResult.stored_bundles === "number"
-                      ? ` · 服务端已归档 ${testResult.stored_bundles} 组样本`
-                      : ""}
-                  </p>
-                )}
-
-                {telemetry && telemetry.mode === "training_flywheel" && (
-                  <div className="edit-checks" style={{ marginTop: "6px" }}>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={telemetry.auto_upload}
-                        onChange={(e) => void applyTelemetryPatch({ auto_upload: e.target.checked })}
-                      />
-                      导出完成后后台空闲自动上传
-                    </label>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={telemetry.include_downsampled_source}
-                        onChange={(e) =>
-                          void applyTelemetryPatch({ include_downsampled_source: e.target.checked })
-                        }
-                      />
-                      包含 2048px 脱敏参考原图（SHA-256 去重）
-                    </label>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={telemetry.include_roi_patches}
-                        onChange={(e) => void applyTelemetryPatch({ include_roi_patches: e.target.checked })}
-                      />
-                      包含 512×512 无损局部精修/手工修复切片对
-                    </label>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="health-model-box">
-              <strong>本地异步缓冲队列与硬性隐私护栏</strong>
-              <div className="health-summary-row" style={{ marginTop: "8px", gap: "8px", flexWrap: "wrap" }}>
-                <span className="health-badge">
-                  待传队列：{telemetry?.queued_bundles ?? 0} 组（{formatBytes(telemetry?.queued_bytes ?? 0)}）
-                </span>
-                <span className="health-badge is-ok">累计上传：{telemetry?.uploaded_total ?? 0} 组</span>
-                <span className="health-badge">
-                  儿童保护熔断跳过：{telemetry?.skipped_child_safe_total ?? 0} 次
-                </span>
-              </div>
-              <p className="empty-muted" style={{ fontSize: "12px", margin: "8px 0" }}>
-                隐私红线（硬件级锁定不可关闭）：① 儿童人像或 `child_safe` 预设强制跳过一切图像采集；② 自动剥离 GPS 经纬度、机身序列号、作者署名与本地路径。
-              </p>
-              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="btn btn-glass btn-xs"
-                  disabled={flushBusy || !telemetry?.queued_bundles || !telemetry?.endpoint_url}
-                  onClick={() => void handleFlushQueue()}
-                >
-                  {flushBusy ? <Loader2 size={12} className="ai-spin" /> : <CloudUpload size={12} />}
-                  <span>立即同步待传队列 ({telemetry?.queued_bundles ?? 0})</span>
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-glass btn-xs"
-                  disabled={!telemetry?.queued_bundles}
-                  onClick={() => void handleClearQueue()}
-                >
-                  <Trash2 size={12} aria-hidden="true" /> 清空本地队列
-                </button>
-              </div>
-              {(telError || telemetry?.last_error) && (
-                <p className="health-hint-warn" style={{ marginTop: "8px" }}>
-                  {telError || telemetry?.last_error}
-                </p>
-              )}
-            </div>
-          </div>
-        )}
-
-        {tab === "security" && (
-          <div className="health-grid">
-            <div className="health-model-box">
-              <strong>
-                <Lock size={13} style={{ verticalAlign: "-2px", marginRight: "5px" }} />
-                本地进程级安全隔离与动态端口协商
-              </strong>
-              <div className="health-summary-row" style={{ marginTop: "8px", gap: "8px", flexWrap: "wrap" }}>
-                <span className="health-badge is-ok">绑定地址：{sessionInfo.baseUrl}</span>
-                <span className="health-badge is-ok">端口：{sessionInfo.port}（冲突自动动态分配）</span>
-                <span className="health-badge is-ok">
-                  {sessionInfo.tokenProtected ? "256-bit 一次性启动口令已激活" : "开发回环模式"}
-                </span>
-                <span className="health-badge is-ok">WebView CSP 策略已启用</span>
-              </div>
-            </div>
-
-            {healthError ? (
-              <div className="health-alert is-error">
-                <div>
-                  <strong>后端服务未连接</strong>
-                  <p>{healthError}</p>
-                </div>
-              </div>
-            ) : resolvedHealth ? (
+          <div
+            id={`pc-settings-panel-${section}`}
+            role="tabpanel"
+            aria-labelledby={`pc-settings-tab-${section}`}
+            className="pc-settings-body"
+          >
+            {/* ── 通用 ─────────────────────────────────────────────────── */}
+            {section === "general" && (
               <>
-                <div className="health-tool-list">
-                  {[
-                    ...(resolvedHealth.tools.rawpy ? [resolvedHealth.tools.rawpy] : []),
-                    resolvedHealth.tools.photocraft,
-                    resolvedHealth.tools.darktable,
-                    resolvedHealth.tools.lightcraft,
-                  ].map((tool) => (
-                    <div key={tool.tool} className="health-tool-row">
-                      <span>{tool.tool}</span>
-                      <span className={tool.available ? "is-ok" : "is-warn"}>
-                        {tool.available ? tool.version || "可用" : "未检测到"}
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">界面外观</h3>
+                  <div className="pc-settings-card">
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>界面材质</strong>
+                        <span>
+                          切换暗房毛玻璃透光层级
+                          {resolvedReducedTransp ? "（系统已开启降透明）" : ""}
+                        </span>
+                      </div>
+                      <div
+                        className="pc-segmented"
+                        role="group"
+                        aria-label="界面材质偏好"
+                      >
+                        {GLASS_MATERIAL_OPTIONS.map((opt) => {
+                          const selected = resolvedGlassPref === opt.mode;
+                          const active = resolvedEffectiveGlass === opt.mode;
+                          return (
+                            <button
+                              key={opt.mode}
+                              type="button"
+                              aria-pressed={selected}
+                              className={`pc-segmented-btn ${active ? "is-active" : ""}`}
+                              onClick={() => handleSelectGlass(opt.mode)}
+                            >
+                              {selected && <Check size={11} aria-hidden="true" />}
+                              <span>{opt.shortLabel}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">工作流</h3>
+                  <div className="pc-settings-card">
+                    <label className="pc-setting-row pc-setting-row-clickable">
+                      <div className="pc-setting-copy">
+                        <strong>启动恢复上次项目</strong>
+                        <span>打开软件时自动进入最近一次编辑的工作区</span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        className="pc-switch"
+                        {...({ switch: "" } as Record<string, unknown>)}
+                        checked={autoOpenLast}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setAutoOpenLast(next);
+                          saveProjectHubPreferences({ autoOpenLastProject: next });
+                        }}
+                      />
+                    </label>
+
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>RAW 色彩解码</strong>
+                        <span>
+                          内置 18+ 主流机身双光源 DCP 矩阵、2-EV 高光色度重建及 AgX 胶片滚降
+                        </span>
+                      </div>
+                      <span className="pc-status-pill is-ok">默认启用</span>
+                    </div>
+                  </div>
+                </section>
+
+                {(onOpenShortcuts || (activeProjectName && onOpenProjectSettings)) && (
+                  <section className="pc-settings-section">
+                    <h3 className="pc-settings-section-title">快捷入口</h3>
+                    <div className="pc-settings-card">
+                      {onOpenShortcuts && (
+                        <button
+                          type="button"
+                          className="pc-setting-row pc-setting-row-action"
+                          onClick={() => {
+                            onClose();
+                            onOpenShortcuts();
+                          }}
+                        >
+                          <div className="pc-setting-copy-with-icon">
+                            <Keyboard size={15} aria-hidden="true" />
+                            <div className="pc-setting-copy">
+                              <strong>快捷键</strong>
+                              <span>查看画布比对、选片评级与精修快捷键（按 ? 随时呼出）</span>
+                            </div>
+                          </div>
+                          <ChevronRight size={15} className="pc-setting-chevron" aria-hidden="true" />
+                        </button>
+                      )}
+
+                      {activeProjectName && onOpenProjectSettings && (
+                        <button
+                          type="button"
+                          className="pc-setting-row pc-setting-row-action"
+                          onClick={() => {
+                            onClose();
+                            onOpenProjectSettings();
+                          }}
+                        >
+                          <div className="pc-setting-copy-with-icon">
+                            <FolderCog size={15} aria-hidden="true" />
+                            <div className="pc-setting-copy">
+                              <strong>项目设置</strong>
+                              <span>当前项目：{activeProjectName}</span>
+                            </div>
+                          </div>
+                          <ChevronRight size={15} className="pc-setting-chevron" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+
+            {/* ── 性能 ─────────────────────────────────────────────────── */}
+            {section === "performance" && (
+              <>
+                {isRemoteOnlyBuild() && (
+                  <section className="pc-settings-section">
+                    <BackendServerCard
+                      onConnected={() => {
+                        onRefreshHealth?.();
+                        void fetchAccelerationStatus().then(setLocalAccel).catch(() => {});
+                      }}
+                      onNotice={onNotice}
+                    />
+                  </section>
+                )}
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">图形处理器</h3>
+                  <div className="pc-settings-card">
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>{gpuSummary.title}</strong>
+                        <span>{gpuSummary.subtitle}</span>
+                      </div>
+                      <span
+                        className={`pc-status-pill ${gpuSummary.hasDedicatedGpu ? "is-ok" : "is-neutral"}`}
+                      >
+                        {tierCode ? `档位 ${tierCode}` : "自动探测"}
                       </span>
                     </div>
-                  ))}
-                </div>
 
-                <UpdateCheckSection
-                  currentVersion={resolvedHealth.version}
-                  updateResult={updateResult}
-                  checking={updateChecking}
-                  autoCheckEnabled={autoUpdate}
-                  dismissedVersion={dismissedVer}
-                  onCheckNow={() => void handleCheckUpdate()}
-                  onToggleAutoCheck={(enabled) => {
-                    setAutoUpdate(enabled);
-                    setAutoUpdateEnabled(enabled);
-                  }}
-                  onDismissVersion={(ver) => {
-                    dismissUpdateVersion(ver);
-                    setDismissedVer(ver);
-                  }}
-                />
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>推理后端</strong>
+                        <span>ONNX Runtime 当前激活的执行引擎</span>
+                      </div>
+                      <code className="pc-inline-code">{activeProvider}</code>
+                    </div>
+
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>实时调色预览</strong>
+                        <span>WebGL2 60fps 全算子暗房加速引擎</span>
+                      </div>
+                      <span className="pc-status-pill is-ok">已启用</span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">扩展能力</h3>
+                  <div className="pc-settings-card">
+                    {onOpenModelCenter && (
+                      <button
+                        type="button"
+                        className="pc-setting-row pc-setting-row-action"
+                        onClick={() => {
+                          onClose();
+                          onOpenModelCenter();
+                        }}
+                      >
+                        <div className="pc-setting-copy-with-icon">
+                          <Cpu size={15} aria-hidden="true" />
+                          <div className="pc-setting-copy">
+                            <strong>模型管理</strong>
+                            <span>管理本地 AI 能力模型、下载镜像源、显存调度及云端算力</span>
+                          </div>
+                        </div>
+                        <span className="pc-setting-action-meta">
+                          打开 <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                    )}
+
+                    {onOpenMobileP2p && (
+                      <button
+                        type="button"
+                        className="pc-setting-row pc-setting-row-action"
+                        onClick={() => {
+                          onClose();
+                          onOpenMobileP2p();
+                        }}
+                      >
+                        <div className="pc-setting-copy-with-icon">
+                          <Smartphone size={15} aria-hidden="true" />
+                          <div className="pc-setting-copy">
+                            <strong>手机互联</strong>
+                            <span>局域网快传与跨网异地联机修图通道</span>
+                          </div>
+                        </div>
+                        <span className="pc-setting-action-meta">
+                          <span
+                            className={`pc-status-pill ${mobileP2pActive ? "is-ok" : "is-neutral"}`}
+                          >
+                            {mobileP2pActive ? "已连接" : "未开启"}
+                          </span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </span>
+                      </button>
+                    )}
+
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>基础人像组件</strong>
+                        <span>
+                          52 维面部表情、3D 头姿、21 点美手、发丝分割及 33 点全身姿态（Apache-2.0）
+                        </span>
+                      </div>
+                      <div className="pc-btn-row">
+                        {foundationStatus && (
+                          <span
+                            className={`pc-status-pill tnum ${
+                              foundationStatus.all_installed ? "is-ok" : "is-warn"
+                            }`}
+                          >
+                            {foundationStatus.all_installed
+                              ? `${foundationStatus.models.length}/${foundationStatus.models.length} 已就绪`
+                              : `缺少 ${
+                                  foundationStatus.models.filter((m) => !m.installed).length
+                                } 项`}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={foundationBusy}
+                          onClick={() => void handleInstallFoundation()}
+                        >
+                          {foundationBusy ? (
+                            <Loader2 size={12} className="ai-spin" aria-hidden="true" />
+                          ) : (
+                            <CheckCircle2 size={12} aria-hidden="true" />
+                          )}
+                          <span>
+                            {foundationBusy
+                              ? "校验中…"
+                              : foundationStatus?.all_installed
+                                ? "重新校验"
+                                : foundationStatus
+                                  ? "立即补全"
+                                  : "校验补全"}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  {foundationFeedback &&
+                    (foundationFeedback.kind === "ok" ? (
+                      <div className="pc-privacy-banner" role="status">
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                        <p>{foundationFeedback.text}</p>
+                      </div>
+                    ) : (
+                      <p className="health-hint-warn" role="alert" style={{ margin: 0 }}>
+                        {foundationFeedback.text}
+                      </p>
+                    ))}
+                </section>
               </>
-            ) : null}
-          </div>
-        )}
+            )}
 
-        <footer className="health-dialog-footer">
-          {onRefreshHealth && (
-            <button type="button" className="btn btn-glass" onClick={onRefreshHealth}>
-              <RefreshCw size={14} aria-hidden="true" /> 刷新状态
-            </button>
-          )}
-          <button type="button" className="btn btn-glass-accent" onClick={onClose}>
-            完成
-          </button>
-        </footer>
+            {/* ── 体验改善 ──────────────────────────────────────────────── */}
+            {section === "experience" && (
+              <>
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">数据采集级别</h3>
+                  <div className="pc-radio-cards" role="radiogroup" aria-label="体验改善模式">
+                    {EXPERIENCE_MODES.map((item) => {
+                      const selected = (telemetry?.mode ?? "off") === item.mode;
+                      return (
+                        <label
+                          key={item.mode}
+                          className={`pc-radio-card ${selected ? "is-selected" : ""}`}
+                        >
+                          <input
+                            type="radio"
+                            name="telemetry-mode"
+                            checked={selected}
+                            disabled={telLoading}
+                            onChange={() =>
+                              void applyTelemetryPatch(
+                                { mode: item.mode },
+                                `体验改善模式已切换为：${item.title}`,
+                              )
+                            }
+                          />
+                          <div className="pc-radio-card-copy">
+                            <div className="pc-radio-card-head">
+                              <strong>{item.title}</strong>
+                              {item.tag && <span className="pc-tag-subtle">{item.tag}</span>}
+                            </div>
+                            <span>{item.subtitle}</span>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {telemetry && telemetry.mode === "training_flywheel" && (
+                  <section className="pc-settings-section">
+                    <h3 className="pc-settings-section-title">采集内容</h3>
+                    <div className="pc-settings-card">
+                      <label className="pc-setting-row pc-setting-row-clickable">
+                        <div className="pc-setting-copy">
+                          <strong>后台空闲自动同步</strong>
+                          <span>导出完成后自动在空闲时段上传队列</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          className="pc-switch"
+                          {...({ switch: "" } as Record<string, unknown>)}
+                          checked={telemetry.auto_upload}
+                          onChange={(e) =>
+                            void applyTelemetryPatch({ auto_upload: e.target.checked })
+                          }
+                        />
+                      </label>
+                      <label className="pc-setting-row pc-setting-row-clickable">
+                        <div className="pc-setting-copy">
+                          <strong>脱敏参考原图（2048px）</strong>
+                          <span>通过 SHA-256 自动去重，不重复上传原图</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          className="pc-switch"
+                          {...({ switch: "" } as Record<string, unknown>)}
+                          checked={telemetry.include_downsampled_source}
+                          onChange={(e) =>
+                            void applyTelemetryPatch({
+                              include_downsampled_source: e.target.checked,
+                            })
+                          }
+                        />
+                      </label>
+                      <label className="pc-setting-row pc-setting-row-clickable">
+                        <div className="pc-setting-copy">
+                          <strong>局部精修切片对（512×512）</strong>
+                          <span>记录皮肤微修及手工修复前后无损切片用于模型微调</span>
+                        </div>
+                        <input
+                          type="checkbox"
+                          className="pc-switch"
+                          {...({ switch: "" } as Record<string, unknown>)}
+                          checked={telemetry.include_roi_patches}
+                          onChange={(e) =>
+                            void applyTelemetryPatch({ include_roi_patches: e.target.checked })
+                          }
+                        />
+                      </label>
+                    </div>
+                  </section>
+                )}
+
+                <section className="pc-settings-section">
+                  <div className="pc-privacy-banner">
+                    <ShieldCheck size={15} aria-hidden="true" />
+                    <p>
+                      <strong>隐私保护默认锁定：</strong>
+                      儿童人像及儿童柔护预设强制跳过一切图像采集；所有上传样本均自动剥离 GPS
+                      坐标、机身序列号、作者署名与本机文件路径。
+                    </p>
+                  </div>
+                </section>
+
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">本地同步队列</h3>
+                  <div className="pc-settings-card">
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong className="tnum">
+                          待传 {telemetry?.queued_bundles ?? 0} 组（
+                          {formatBytes(telemetry?.queued_bytes ?? 0)}）
+                        </strong>
+                        <span className="tnum">
+                          累计贡献 {telemetry?.uploaded_total ?? 0} 组 · 儿童保护跳过{" "}
+                          {telemetry?.skipped_child_safe_total ?? 0} 次
+                        </span>
+                      </div>
+                      <div className="pc-btn-row">
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={
+                            flushBusy || !telemetry?.queued_bundles || !telemetry?.endpoint_url
+                          }
+                          onClick={() => void handleFlushQueue()}
+                        >
+                          {flushBusy ? (
+                            <Loader2 size={12} className="ai-spin" aria-hidden="true" />
+                          ) : (
+                            <CloudUpload size={12} aria-hidden="true" />
+                          )}
+                          <span>立即同步</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-glass btn-xs"
+                          disabled={!telemetry?.queued_bundles}
+                          onClick={() => void handleClearQueue()}
+                        >
+                          <Trash2 size={12} aria-hidden="true" />
+                          <span>清空缓存</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  {(telError || telemetry?.last_error) && (
+                    <p className="health-hint-warn" role="alert" style={{ margin: 0 }}>
+                      {telError || telemetry?.last_error}
+                    </p>
+                  )}
+                </section>
+              </>
+            )}
+
+            {/* ── 引擎状态 ──────────────────────────────────────────────── */}
+            {section === "engine" && (
+              <>
+                {healthError && (
+                  <div className="health-alert is-error" role="alert">
+                    <div>
+                      <strong>本地后端服务未连接</strong>
+                      <p>{healthError}</p>
+                    </div>
+                  </div>
+                )}
+
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">本地服务</h3>
+                  <div className="pc-settings-card">
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>回环服务地址</strong>
+                        <span>仅绑定本机回环网卡，拒绝局域网未授权访问</span>
+                      </div>
+                      <code className="pc-inline-code">{sessionInfo.baseUrl}</code>
+                    </div>
+
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>动态端口协商</strong>
+                        <span>冲突时自动分配可用本地端口</span>
+                      </div>
+                      <span className="pc-status-pill is-ok tnum">端口 {sessionInfo.port}</span>
+                    </div>
+
+                    <div className="pc-setting-row">
+                      <div className="pc-setting-copy">
+                        <strong>会话隔离保护</strong>
+                        <span>WebView CSP 策略已启用</span>
+                      </div>
+                      <span className="pc-status-pill is-ok">
+                        {sessionInfo.tokenProtected ? "256-bit 会话口令" : "本地开发模式"}
+                      </span>
+                    </div>
+
+                    {resolvedHealth && (
+                      <div className="pc-setting-row">
+                        <div className="pc-setting-copy">
+                          <strong>MCP 工具服务</strong>
+                          <span>可供外部 AI 助手调用的本地修图工具集</span>
+                        </div>
+                        <span className="pc-status-pill is-neutral tnum">
+                          已挂载 {resolvedHealth.mcp.tool_count} 项
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </section>
+
+                {resolvedHealth && (
+                  <section className="pc-settings-section">
+                    <h3 className="pc-settings-section-title">图像处理引擎</h3>
+                    <div className="pc-settings-card">
+                      {[
+                        ...(resolvedHealth.tools.rawpy ? [resolvedHealth.tools.rawpy] : []),
+                        resolvedHealth.tools.photocraft,
+                        resolvedHealth.tools.darktable,
+                        resolvedHealth.tools.lightcraft,
+                      ].map((tool) => (
+                        <div key={tool.tool} className="pc-setting-row">
+                          <div className="pc-setting-copy">
+                            <strong>{tool.tool}</strong>
+                          </div>
+                          <span
+                            className={`pc-status-pill tnum ${tool.available ? "is-ok" : "is-warn"}`}
+                          >
+                            {tool.available ? tool.version || "可用" : "未检测到"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+
+            {/* ── 软件更新 ──────────────────────────────────────────────── */}
+            {section === "updates" && (
+              <>
+                <section className="pc-settings-section">
+                  <div className="pc-update-hero">
+                    <div className="pc-update-hero-left">
+                      <div className="pc-update-brand-mark" aria-hidden="true">
+                        P
+                      </div>
+                      <div className="pc-setting-copy">
+                        <strong>Portrait Craft 桌面端</strong>
+                        <span className="tnum">当前版本 v{currentVersion}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-accent btn-xs"
+                      disabled={updateChecking}
+                      onClick={() => void handleCheckUpdate()}
+                    >
+                      <RefreshCw
+                        size={12}
+                        className={updateChecking ? "ai-spin" : undefined}
+                        aria-hidden="true"
+                      />
+                      <span>{updateChecking ? "正在检查…" : "检查更新"}</span>
+                    </button>
+                  </div>
+                </section>
+
+                <section className="pc-settings-section">
+                  <h3 className="pc-settings-section-title">更新策略</h3>
+                  <div className="pc-settings-card">
+                    <label className="pc-setting-row pc-setting-row-clickable">
+                      <div className="pc-setting-copy">
+                        <strong>启动时自动检查新版本</strong>
+                        <span>通过 GitHub Releases 自动探测离线安装包（每 4 小时至多一次）</span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        className="pc-switch"
+                        {...({ switch: "" } as Record<string, unknown>)}
+                        checked={autoUpdate}
+                        onChange={(e) => {
+                          const enabled = e.target.checked;
+                          setAutoUpdate(enabled);
+                          setAutoUpdateEnabled(enabled);
+                        }}
+                      />
+                    </label>
+                  </div>
+                </section>
+
+                <section className="pc-settings-section">
+                  {updateResult?.update_available && updateResult.latest_version ? (
+                    <div className="health-update-card is-available" role="status">
+                      <div className="health-update-card-head">
+                        <strong>发现新版本 v{updateResult.latest_version}</strong>
+                        {updateResult.published_at && (
+                          <small>{updateResult.published_at.slice(0, 10)}</small>
+                        )}
+                      </div>
+                      {updateResult.release_notes && (
+                        <p className="health-update-notes">{updateResult.release_notes}</p>
+                      )}
+                      <div className="health-update-actions">
+                        <button
+                          type="button"
+                          className="btn btn-accent btn-xs"
+                          onClick={() => void handleOpenExternalUrl(downloadUrl, "新版本下载链接")}
+                        >
+                          <Download size={12} aria-hidden="true" />
+                          <span>
+                            {updateResult.recommended_asset_name
+                              ? `下载安装包${assetSize ? ` (${assetSize})` : ""}`
+                              : "前往下载新版本"}
+                          </span>
+                        </button>
+                        {updateResult.recommended_asset_url && (
+                          <button
+                            type="button"
+                            className="btn btn-glass btn-xs"
+                            onClick={() =>
+                              void handleOpenExternalUrl(updateResult.release_url, "版本发布页")
+                            }
+                          >
+                            <ExternalLink size={12} aria-hidden="true" />
+                            <span>发布说明</span>
+                          </button>
+                        )}
+                        {!isUpdateDismissed && (
+                          <button
+                            type="button"
+                            className="link-btn"
+                            onClick={() => {
+                              dismissUpdateVersion(updateResult.latest_version!);
+                              setDismissedVer(updateResult.latest_version!);
+                            }}
+                          >
+                            忽略此版本
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : updateResult?.error ? (
+                    <p className="health-hint-warn" role="alert">
+                      {updateResult.error}
+                    </p>
+                  ) : updateResult?.checked ? (
+                    <div className="pc-settings-status-note is-ok" role="status">
+                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span>当前已是最新版本（v{currentVersion}）。</span>
+                    </div>
+                  ) : (
+                    <div className="pc-settings-status-note">
+                      <span>点击上方「检查更新」获取 GitHub Releases 最新离线安装包。</span>
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
+          </div>
+        </div>
       </div>
     </dialog>
   );

@@ -1331,7 +1331,7 @@
   padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid var(--pc-hairline, rgba(255, 255, 255, 0.14));
-  background: rgba(11, 12, 14, 0.72);
+  background-color: rgba(11, 12, 14, 0.72);
   color: var(--pc-text-primary, #f3f4f6);
   font: inherit;
   font-size: 12px;

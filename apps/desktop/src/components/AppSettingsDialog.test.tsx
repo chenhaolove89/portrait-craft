@@ -12,7 +12,7 @@ describe("AppSettingsDialog — Unified Settings Center & Opt-in Oracle Telemetr
     vi.restoreAllMocks();
   });
 
-  it("renders all 4 unified settings tabs (including standalone Project Hub glass switcher) and opt-in telemetry / security controls", () => {
+  it("renders all 5 PixCake-style sidebar sections (including standalone Project Hub glass switcher) and opt-in experience/engine/update controls", () => {
     // Project Hub omits onChangeGlassMaterial — dialog must still render Liquid Glass pills via fallback!
     const htmlGeneral = renderToStaticMarkup(
       <AppSettingsDialog
@@ -22,13 +22,15 @@ describe("AppSettingsDialog — Unified Settings Center & Opt-in Oracle Telemetr
         onOpenShortcuts={vi.fn()}
       />,
     );
-    expect(htmlGeneral).toContain("系统设置与数据飞轮中心");
-    expect(htmlGeneral).toContain("外观与工作流");
-    expect(htmlGeneral).toContain("AI 算力与互联");
-    expect(htmlGeneral).toContain("数据遥测与飞轮");
-    expect(htmlGeneral).toContain("安全、端口与更新");
-    expect(htmlGeneral).toContain("界面液态玻璃材质");
+    expect(htmlGeneral).toContain(">设置<");
+    expect(htmlGeneral).toContain("通用");
+    expect(htmlGeneral).toContain("性能");
+    expect(htmlGeneral).toContain("体验改善");
+    expect(htmlGeneral).toContain("引擎状态");
+    expect(htmlGeneral).toContain("软件更新");
+    expect(htmlGeneral).toContain("界面材质");
 
+    // Legacy tab alias 'telemetry' resolves cleanly to 'experience'
     const htmlTelemetry = renderToStaticMarkup(
       <AppSettingsDialog
         open={true}
@@ -36,21 +38,24 @@ describe("AppSettingsDialog — Unified Settings Center & Opt-in Oracle Telemetr
         onClose={vi.fn()}
       />,
     );
-    expect(htmlTelemetry).toContain("关闭（纯离线默认）");
-    expect(htmlTelemetry).toContain("仅匿名配方与性能遥测");
-    expect(htmlTelemetry).toContain("模型进化共建（甲骨文训练飞轮）");
-    expect(htmlTelemetry).toContain("甲骨文服务器（Oracle Cloud）接收网关配置");
-    expect(htmlTelemetry).toContain("儿童人像或 `child_safe` 预设强制跳过一切图像采集");
+    expect(htmlTelemetry).toContain("关闭（纯离线）");
+    expect(htmlTelemetry).toContain("匿名配方改进");
+    expect(htmlTelemetry).toContain("模型训练共建");
+    expect(htmlTelemetry).toContain("本地同步队列");
+    expect(htmlTelemetry).toContain("儿童人像及儿童柔护预设强制跳过一切图像采集");
+    expect(htmlTelemetry).not.toContain("ORACLE_TELEMETRY_TOKEN");
+    expect(htmlTelemetry).not.toContain("服务器 HTTPS 地址");
 
-    const htmlSecurity = renderToStaticMarkup(
+    // Legacy tab alias 'security' resolves cleanly to 'engine'
+    const htmlEngine = renderToStaticMarkup(
       <AppSettingsDialog
         open={true}
         initialTab="security"
         onClose={vi.fn()}
       />,
     );
-    expect(htmlSecurity).toContain("本地进程级安全隔离与动态端口协商");
-    expect(htmlSecurity).toContain("WebView CSP 策略已启用");
+    expect(htmlEngine).toContain("回环服务地址");
+    expect(htmlEngine).toContain("WebView CSP 策略已启用");
   });
 
   it("propagates dynamic loopback port & 256-bit session token to projects.ts & reviewShares.ts without leaking to public shares", async () => {

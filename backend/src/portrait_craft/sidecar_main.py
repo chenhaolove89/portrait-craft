@@ -65,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify bundled imaging dependencies and FastAPI wiring, then exit 0",
     )
+    parser.add_argument(
+        "--self-test-out",
+        default=None,
+        help="Optional UTF-8 JSON file path to write the --self-test report (useful for console=False Windows builds)",
+    )
     return parser
 
 
@@ -94,12 +99,14 @@ def _run_self_test(data_dir: Path) -> dict[str, Any]:
         collaboration_db=data_dir / "collaboration.sqlite3",
     )
     api = create_app(container=container)
+    tel_cfg = container.telemetry.config if container.telemetry is not None else None
     return {
         "status": "ok",
         "version": __version__,
         "frozen": bool(getattr(sys, "frozen", False)),
         "data_dir": str(data_dir),
         "routes": len(api.routes),
+        "telemetry_configured": bool(tel_cfg and tel_cfg.endpoint_url and tel_cfg.api_key),
         "dependencies": {
             "cv2": getattr(cv2, "__version__", "unknown"),
             "mediapipe": getattr(mediapipe, "__version__", "unknown"),
@@ -118,7 +125,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.self_test:
         report = _run_self_test(data_dir)
-        print(json.dumps(report, ensure_ascii=False))
+        payload = json.dumps(report, ensure_ascii=False)
+        if args.self_test_out:
+            out_path = Path(args.self_test_out).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(payload + "\n", encoding="utf-8")
+        print(payload)
         return 0
 
     data_dir.mkdir(parents=True, exist_ok=True)

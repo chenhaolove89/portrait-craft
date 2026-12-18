@@ -1,0 +1,40 @@
+[Unit]
+Description=Portrait Craft Oracle Telemetry & Dataset Flywheel Receiver
+Documentation=https://github.com/chenhaolove89/portrait-craft
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pctelemetry
+Group=pctelemetry
+WorkingDirectory=/opt/portrait-craft-telemetry
+EnvironmentFile=/etc/portrait-craft-telemetry/env
+ExecStart=/opt/portrait-craft-telemetry/.venv/bin/python /opt/portrait-craft-telemetry/oracle_telemetry_receiver.py
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# Process & filesystem hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/data/portrait-craft-flywheel
+
+# Resource guardrails suitable for Oracle Cloud Always Free instances
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=4096
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=portrait-craft-telemetry
+
+[Install]
+WantedBy=multi-user.target

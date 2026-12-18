@@ -269,6 +269,13 @@ def _parse_compute_cap(raw: str | None) -> tuple[bool, bool]:
     return fp16, bf16
 
 
+def _windows_no_window_kwargs() -> dict[str, int]:
+    """Prevent Windows console window flashes when console=False sidecar spawns CLI probes."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def _probe_nvidia_smi() -> GPUDeviceInfo | None:
     exe = shutil.which("nvidia-smi")
     if not exe:
@@ -284,6 +291,7 @@ def _probe_nvidia_smi() -> GPUDeviceInfo | None:
             text=True,
             timeout=3,
             check=False,
+            **_windows_no_window_kwargs(),
         )
     except Exception:
         return None
@@ -328,11 +336,12 @@ def _probe_windows_adapter() -> GPUDeviceInfo | None:
             "Select-Object Name,AdapterRAM | ConvertTo-Json -Compress"
         )
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", cmd],
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", cmd],
             capture_output=True,
             text=True,
             timeout=4,
             check=False,
+            **_windows_no_window_kwargs(),
         )
         if res.returncode != 0 or not res.stdout.strip():
             return None

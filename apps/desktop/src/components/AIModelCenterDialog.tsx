@@ -941,7 +941,7 @@ export function AIModelCenterDialog({
           <div className="ai-center-title-wrap">
             <Cpu size={17} aria-hidden="true" />
             <div>
-              <h2 id="ai-center-title">AI 模型与硬件加速中心</h2>
+              <h2 id="ai-center-title">模型管理</h2>
               <p className="ai-center-subtitle">
                 {hw
                   ? `${hw.gpu.name} · ${hw.active_profile.label} · 下载完成后自动生效，无需重启`
@@ -1282,7 +1282,7 @@ export function AIModelCenterDialog({
           </section>
         )}
 
-        <nav className="ai-center-tabs" role="tablist" aria-label="AI 模型中心分区">
+        <nav className="ai-center-tabs" role="tablist" aria-label="模型管理分区">
           <button
             type="button"
             role="tab"
@@ -1293,7 +1293,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("capabilities")}
           >
             <Layers size={13} aria-hidden="true" />
-            <span>核心能力与模型</span>
+            <span>能力模型</span>
             {readiness.totalCoreCount > 0 && (
               <span className="ai-tab-pill tnum">
                 {readiness.appliedCount}/{readiness.totalCoreCount}
@@ -1310,7 +1310,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("settings")}
           >
             <SlidersHorizontal size={13} aria-hidden="true" />
-            <span>性能与高级设置</span>
+            <span>性能设置</span>
             <span className="ai-tab-pill">
               {hw?.active_profile.tier_code ?? "AUTO"} · {MIRROR_SHORT_LABELS[downloadMirror]}
             </span>
@@ -1325,7 +1325,7 @@ export function AIModelCenterDialog({
             onClick={() => setActiveTab("generative")}
           >
             <Cloud size={13} aria-hidden="true" />
-            <span>模型与云端</span>
+            <span>云端算力</span>
           </button>
         </nav>
 
@@ -1647,8 +1647,8 @@ export function AIModelCenterDialog({
             <details className="ai-disclosure">
               <summary className="ai-disclosure-summary">
                 <span>
-                  <HardDrive size={13} aria-hidden="true" /> 完整模型仓库与文件管理（{models.length} 项 ·
-                  手动选版本 / SHA-256 校验 / 删除）
+                  <HardDrive size={13} aria-hidden="true" /> 模型文件仓库（{models.length} 项 ·
+                  选版本 / SHA-256 校验 / 删除）
                 </span>
               </summary>
               <section className="ai-catalog-section" aria-label="开源 ONNX 模型清单">
@@ -1988,9 +1988,9 @@ export function AIModelCenterDialog({
             </section>
 
             {hw && pool && (
-              <section className="ai-tier-section" aria-label="硬件与目录详情">
+              <section className="ai-tier-section" aria-label="本机硬件信息">
                 <div className="ai-section-head">
-                  <span className="ai-section-title">本机显存与目录信息</span>
+                  <span className="ai-section-title">本机硬件信息</span>
                 </div>
                 <div className="ai-settings-meta-box tnum">
                   <span>
