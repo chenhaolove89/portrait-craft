@@ -498,6 +498,26 @@ export function PresetStackPanel({
         .filter(Boolean)
         .slice(0, 10);
       const payloadData = extractPresetPayloadFromRecipe(recipe, saveScopes);
+      const scopesMatchExact = (a: readonly PresetScope[], b: readonly PresetScope[]) =>
+        a.length === b.length && a.every((sc) => b.includes(sc));
+      const savedPortraitScopes = saveScopes.filter((sc) => sc.startsWith("portrait."));
+      const savedSceneScopes = saveScopes.filter((sc) => sc.startsWith("scene."));
+      const canRefPortrait = Boolean(
+        saveKind === "combo" &&
+          stack.portrait &&
+          stack.portrait.enabled &&
+          !stack.portrait.modified &&
+          savedPortraitScopes.length > 0 &&
+          scopesMatchExact(savedPortraitScopes, stack.portrait.scopes),
+      );
+      const canRefScene = Boolean(
+        saveKind === "combo" &&
+          stack.scene &&
+          stack.scene.enabled &&
+          !stack.scene.modified &&
+          savedSceneScopes.length > 0 &&
+          scopesMatchExact(savedSceneScopes, stack.scene.scopes),
+      );
       const requestBody: PresetV2CreatePayload = {
         kind: saveKind,
         name: title,
@@ -511,13 +531,13 @@ export function PresetStackPanel({
         scopes: saveScopes,
         child_safe: saveScopes.some((sc) => sc.startsWith("portrait.")) && recipe.preset === "child_safe",
         payload: payloadData,
-        ...(saveKind === "combo" && (stack.portrait || stack.scene)
+        ...(canRefPortrait || canRefScene
           ? {
               combo_refs: {
-                portrait_id: stack.portrait?.presetId ?? null,
-                portrait_strength: stack.portrait?.strength ?? 1.0,
-                scene_id: stack.scene?.presetId ?? null,
-                scene_strength: stack.scene?.strength ?? 1.0,
+                portrait_id: canRefPortrait ? stack.portrait!.presetId : null,
+                portrait_strength: canRefPortrait ? stack.portrait!.strength : 1.0,
+                scene_id: canRefScene ? stack.scene!.presetId : null,
+                scene_strength: canRefScene ? stack.scene!.strength : 1.0,
               },
             }
           : {}),

@@ -10,9 +10,11 @@ const DEEP_LINK_EVENT = "portrait-craft://deep-link";
 export function useDeepLinkInstall({
   onInstalled,
   onNotice,
+  enabled = true,
 }: {
   onInstalled: (preset: PresetV2) => void;
   onNotice: (message: string) => void;
+  enabled?: boolean;
 }) {
   const [pendingDeepLink, setPendingDeepLink] = useState<string | null>(null);
   const [preview, setPreview] = useState<CommunityInstallPreview | null>(null);
@@ -55,6 +57,7 @@ export function useDeepLinkInstall({
   );
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let unlistenFn: (() => void) | null = null;
 
@@ -111,7 +114,7 @@ export function useDeepLinkInstall({
       active = false;
       unlistenFn?.();
     };
-  }, [openInstallPreview]);
+  }, [enabled, openInstallPreview]);
 
   const confirmInstall = useCallback(async () => {
     if (!preview || installing) return;

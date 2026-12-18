@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -230,6 +231,34 @@ export function PresetMigrationDialog({
     return () => URL.revokeObjectURL(url);
   }, [afterFile]);
 
+  const pairMetricItems = useMemo(() => {
+    if (!pairResult) return [];
+    const m = pairResult.metrics;
+    const rows: Array<{ label: string; value: string }> = [];
+    if (typeof m.skin_hf_attenuation === "number") {
+      rows.push({ label: "皮肤高频平滑比", value: `${Math.round(m.skin_hf_attenuation * 100)}%` });
+    }
+    if (typeof m.skin_delta_l === "number") {
+      rows.push({ label: "肤色明度 ΔL*", value: `${m.skin_delta_l >= 0 ? "+" : ""}${m.skin_delta_l}` });
+    }
+    if (typeof m.skin_delta_ita_deg === "number") {
+      rows.push({ label: "肤色通透 ΔITA°", value: `${m.skin_delta_ita_deg >= 0 ? "+" : ""}${m.skin_delta_ita_deg}°` });
+    }
+    if (typeof m.jaw_shrink_ratio === "number") {
+      rows.push({ label: "下颌宽度变化", value: `${(m.jaw_shrink_ratio * 100).toFixed(1)}%` });
+    }
+    if (typeof m.eye_height_gain === "number") {
+      rows.push({ label: "眼裂高度变化", value: `${(m.eye_height_gain * 100).toFixed(1)}%` });
+    }
+    if (typeof m.scene_delta_l === "number") {
+      rows.push({ label: "画面明度 ΔL*", value: `${m.scene_delta_l >= 0 ? "+" : ""}${m.scene_delta_l}` });
+    }
+    if (typeof m.scene_delta_b === "number") {
+      rows.push({ label: "全局色温倾向 Δb*", value: `${m.scene_delta_b >= 0 ? "+" : ""}${m.scene_delta_b}` });
+    }
+    return rows;
+  }, [pairResult]);
+
   if (!open) return null;
 
   async function handleDownloadHaldCard() {
@@ -419,35 +448,7 @@ export function PresetMigrationDialog({
     }
   }
 
-  const pairMetricItems = useMemo(() => {
-    if (!pairResult) return [];
-    const m = pairResult.metrics;
-    const rows: Array<{ label: string; value: string }> = [];
-    if (typeof m.skin_hf_attenuation === "number") {
-      rows.push({ label: "皮肤高频平滑比", value: `${Math.round(m.skin_hf_attenuation * 100)}%` });
-    }
-    if (typeof m.skin_delta_l === "number") {
-      rows.push({ label: "肤色明度 ΔL*", value: `${m.skin_delta_l >= 0 ? "+" : ""}${m.skin_delta_l}` });
-    }
-    if (typeof m.skin_delta_ita_deg === "number") {
-      rows.push({ label: "肤色通透 ΔITA°", value: `${m.skin_delta_ita_deg >= 0 ? "+" : ""}${m.skin_delta_ita_deg}°` });
-    }
-    if (typeof m.jaw_shrink_ratio === "number") {
-      rows.push({ label: "下颌宽度变化", value: `${(m.jaw_shrink_ratio * 100).toFixed(1)}%` });
-    }
-    if (typeof m.eye_height_gain === "number") {
-      rows.push({ label: "眼裂高度变化", value: `${(m.eye_height_gain * 100).toFixed(1)}%` });
-    }
-    if (typeof m.scene_delta_l === "number") {
-      rows.push({ label: "画面明度 ΔL*", value: `${m.scene_delta_l >= 0 ? "+" : ""}${m.scene_delta_l}` });
-    }
-    if (typeof m.scene_delta_b === "number") {
-      rows.push({ label: "全局色温倾向 Δb*", value: `${m.scene_delta_b >= 0 ? "+" : ""}${m.scene_delta_b}` });
-    }
-    return rows;
-  }, [pairResult]);
-
-  return (
+  const modalNode = (
     <div
       className="modal-backdrop preset-migration-backdrop"
       role="dialog"
@@ -1226,4 +1227,6 @@ export function PresetMigrationDialog({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
 }

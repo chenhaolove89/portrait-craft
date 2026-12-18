@@ -149,6 +149,9 @@ export function LiquifyCanvas({
     return () => observer.disconnect();
   }, []);
 
+  const hasUncommittedWarpRef = useRef(false);
+  const prevLiquifyLenRef = useRef(liquifyStrokes.length);
+
   // Keep canvas resolution capped for safe memory footprint while aligned with container aspect.
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -164,56 +167,11 @@ export function LiquifyCanvas({
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-
-    const rebuildFreezeMask = () => {
-      if (!freezeStrokes.length) {
-        freezeAlphaRef.current = null;
-        freezeOverlayRef.current = null;
-        return;
-      }
-      const alphaCanvas = document.createElement("canvas");
-      alphaCanvas.width = w;
-      alphaCanvas.height = h;
-      const actx = alphaCanvas.getContext("2d");
-      if (actx) {
-        for (const stroke of freezeStrokes) {
-          drawFreezeStroke(actx, stroke, framing, preview, true);
-        }
-        try {
-          const alphaData = actx.getImageData(0, 0, w, h).data;
-          const field = new Float32Array(w * h);
-          for (let i = 0; i < field.length; i += 1) {
-            field[i] = alphaData[i * 4 + 3] / 255;
-          }
-          freezeAlphaRef.current = field;
-        } catch {
-          freezeAlphaRef.current = null;
-        }
-      } else {
-        freezeAlphaRef.current = null;
-      }
-
-      if (!state.showFreezeMask) {
-        freezeOverlayRef.current = null;
-        return;
-      }
-      const off = document.createElement("canvas");
-      off.width = w;
-      off.height = h;
-      const octx = off.getContext("2d");
-      if (!octx) {
-        freezeOverlayRef.current = null;
-        return;
-      }
-      for (const stroke of freezeStrokes) {
-        drawFreezeStroke(octx, stroke, framing, preview, false);
-      }
-      freezeOverlayRef.current = off;
-      ctx.drawImage(off, 0, 0);
-    };
-
+    hasUncommittedWarpRef.current = false;
     ctx.clearRect(0, 0, w, h);
-    rebuildFreezeMask();
+    if (freezeOverlayRef.current) {
+      ctx.drawImage(freezeOverlayRef.current, 0, 0, w, h);
+    }
 
     if (!preview.after) {
       baseBufferRef.current = null;
@@ -245,7 +203,89 @@ export function LiquifyCanvas({
     return () => {
       cancelled = true;
     };
-  }, [canvasSize, framing, freezeStrokes, liquifyStrokes, preview, state.showFreezeMask]);
+  }, [canvasSize, framing, preview]);
+
+  // Rebuild freeze mask overlay independently without wiping live in-flight warp pixels.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const w = canvas.width || 1;
+    const h = canvas.height || 1;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    if (!freezeStrokes.length) {
+      freezeAlphaRef.current = null;
+      freezeOverlayRef.current = null;
+    } else {
+      const alphaCanvas = document.createElement("canvas");
+      alphaCanvas.width = w;
+      alphaCanvas.height = h;
+      const actx = alphaCanvas.getContext("2d");
+      if (actx) {
+        for (const stroke of freezeStrokes) {
+          drawFreezeStroke(actx, stroke, framing, preview, true);
+        }
+        try {
+          const alphaData = actx.getImageData(0, 0, w, h).data;
+          const field = new Float32Array(w * h);
+          for (let i = 0; i < field.length; i += 1) {
+            field[i] = alphaData[i * 4 + 3] / 255;
+          }
+          freezeAlphaRef.current = field;
+        } catch {
+          freezeAlphaRef.current = null;
+        }
+      } else {
+        freezeAlphaRef.current = null;
+      }
+
+      if (!state.showFreezeMask) {
+        freezeOverlayRef.current = null;
+      } else {
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const octx = off.getContext("2d");
+        if (octx) {
+          for (const stroke of freezeStrokes) {
+            drawFreezeStroke(octx, stroke, framing, preview, false);
+          }
+          freezeOverlayRef.current = off;
+        } else {
+          freezeOverlayRef.current = null;
+        }
+      }
+    }
+
+    ctx.clearRect(0, 0, w, h);
+    if (hasUncommittedWarpRef.current && workBufferRef.current) {
+      ctx.putImageData(workBufferRef.current, 0, 0);
+    }
+    if (freezeOverlayRef.current) {
+      ctx.drawImage(freezeOverlayRef.current, 0, 0);
+    }
+  }, [canvasSize, framing, freezeStrokes, preview, state.showFreezeMask]);
+
+  // Clear live warp overlay immediately on Undo/Clear (when stroke count decreases), while preserving it across new strokes.
+  useEffect(() => {
+    const prevLen = prevLiquifyLenRef.current;
+    prevLiquifyLenRef.current = liquifyStrokes.length;
+    if (liquifyStrokes.length >= prevLen) return;
+    hasUncommittedWarpRef.current = false;
+    const canvas = canvasRef.current;
+    const base = baseBufferRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (base) {
+      workBufferRef.current = new ImageData(new Uint8ClampedArray(base.data), base.width, base.height);
+    }
+    if (freezeOverlayRef.current) {
+      ctx.drawImage(freezeOverlayRef.current, 0, 0);
+    }
+  }, [liquifyStrokes.length]);
 
   const applyIncrementalWarpSegment = (
     p0Norm: SourcePoint,
@@ -276,6 +316,7 @@ export function LiquifyCanvas({
       : null;
 
     const redrawOverlay = () => {
+      hasUncommittedWarpRef.current = true;
       ctx.putImageData(work, 0, 0);
       if (state.showFreezeMask && freezeOverlayRef.current) {
         ctx.drawImage(freezeOverlayRef.current, 0, 0);
@@ -457,6 +498,24 @@ export function LiquifyCanvas({
       }
     } catch {
       // Ignore already-released capture.
+    }
+    if (!effectiveActive) {
+      hasUncommittedWarpRef.current = false;
+      const canvas = canvasRef.current;
+      const base = baseBufferRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          if (base) {
+            workBufferRef.current = new ImageData(new Uint8ClampedArray(base.data), base.width, base.height);
+          }
+          if (freezeOverlayRef.current) {
+            ctx.drawImage(freezeOverlayRef.current, 0, 0);
+          }
+        }
+      }
+      return;
     }
     const dyn = resolvePointerDynamics(event, 0.85, savedPressures.at(-1));
     const appended = appendInterpolatedStrokePoint(

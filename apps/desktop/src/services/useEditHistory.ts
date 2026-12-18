@@ -32,7 +32,7 @@ export function createHistory(
   recipe: WorkbenchRecipe,
   createdAt = new Date().toISOString(),
   presetStack?: PresetStackState,
-  virtualCopyId?: string,
+  virtualCopyId = "master",
 ): ImageEditHistory {
   return { entries: [snapshot(recipe, "Initial state", createdAt, presetStack, virtualCopyId)], index: 0, updated_at: createdAt };
 }
@@ -244,8 +244,19 @@ export function useEditHistory(
     replaceHistories((current) => {
       const createdAt = new Date().toISOString();
       const initialCopyId = copyMeta?.prevCopyId ?? activeVirtualCopyIdRef?.current ?? "master";
-      const history = current[key] ?? createHistory(fallbackRecipe, createdAt, undefined, initialCopyId);
-      const prevEntry = history.entries[history.index];
+      const baseHistory = current[key] ?? createHistory(fallbackRecipe, createdAt, undefined, initialCopyId);
+      const prevEntry = baseHistory.entries[baseHistory.index];
+      const history =
+        copyMeta?.prevCopyId && prevEntry && !prevEntry.virtual_copy_id
+          ? {
+              ...baseHistory,
+              entries: baseHistory.entries.map((entry, idx) =>
+                idx === baseHistory.index
+                  ? { ...entry, virtual_copy_id: copyMeta.prevCopyId }
+                  : entry,
+              ),
+            }
+          : baseHistory;
       const effectiveStack = nextStack !== undefined
         ? nextStack
         : (prevEntry?.preset_stack

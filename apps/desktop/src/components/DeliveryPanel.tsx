@@ -64,6 +64,10 @@ export function DeliveryPanel({
     for (const img of images) map.set(img.path, img);
     return map;
   }, [images]);
+  const selectedInFolderCount = useMemo(
+    () => images.reduce((acc, img) => acc + (selectedPaths.has(img.path) ? 1 : 0), 0),
+    [images, selectedPaths],
+  );
 
   const deliveryJob = job?.kind === "selection" ? job : null;
   const editedCount = plan.items.filter((item) => isPhotoEdited(histories, item.input_path)).length;
@@ -119,7 +123,7 @@ export function DeliveryPanel({
           <select aria-label="导出范围" value={rule} onChange={(event) => onRule(event.target.value as DeliveryRule)}>
             <option value="keep">已保留 · 精修池 ({counts.kept} 张)</option>
             <option value="edited">仅已精修成片 ({counts.editedTotal} 张)</option>
-            <option value="selected">当前选中 ({selectedPaths.size} 张)</option>
+            <option value="selected">当前选中 ({selectedInFolderCount} 张)</option>
             <option value="fourPlus">四星及以上</option>
             <option value="five">五星</option>
             <option value="all">全部（排除淘汰 {counts.nonRejected} 张）</option>

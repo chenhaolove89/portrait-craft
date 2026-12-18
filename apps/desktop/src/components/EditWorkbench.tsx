@@ -309,8 +309,22 @@ export function EditWorkbench({
 
   const selectCategory = (next: InspectorCategoryKey) => {
     setActiveCategory(next);
-    if (next !== "local" && manualRepair.state.tool) {
-      manualRepair.onState({ tool: null });
+    if (next !== "local") {
+      if (manualRepair.state.tool) {
+        manualRepair.onState({ tool: null });
+      }
+      if (localEditorState.colorRangePicker || localEditorState.brushRefine) {
+        onLocalEditorState({ toolActive: false, brushRefine: false, colorRangePicker: false });
+      }
+      if (liquifyState.active) {
+        onLiquifyState?.({ active: false });
+      }
+      if (dodgeBurnState.active) {
+        onDodgeBurnState?.({ active: false });
+      }
+      if (freqSepState.active || freqSepState.soloView !== "composite") {
+        onFreqSepState?.({ active: false, soloView: "composite" });
+      }
     }
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;

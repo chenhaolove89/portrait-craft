@@ -52,7 +52,7 @@ import type { CullFilter, CullingState } from "./services/culling";
 import type { DeliveryRule, ImportScope } from "./services/delivery";
 import { useWorkbenchPersistence } from "./services/useWorkbenchPersistence";
 import { FALLBACK_PRESETS } from "./services/fallbackPresets";
-import { computeSlotBaselineRecipe, createEmptyPresetStack } from "./services/presetStack";
+import { computeSlotBaselineRecipe, createEmptyPresetStack, reconcileManualEdit } from "./services/presetStack";
 import { usePresetV2Stack, usePresetV2Thumbnails } from "./services/usePresetV2Stack";
 import { changePhotoSelection } from "./services/photoSelection";
 import type { PhotoSelection, SelectionModifiers } from "./services/photoSelection";
@@ -95,6 +95,7 @@ import {
   inspectionFromSnapshot,
   mergeProjectCulling,
   mergeProjectHistories,
+  projectPathKey,
   snapshotRestoreScope,
 } from "./services/projectSnapshots";
 import type { ProjectRestoreResult, ProjectStatus, ProjectSummary, ProjectWorkspacePhoto, ProjectWorkspaceUpdateRequest } from "./types/project";
@@ -111,6 +112,7 @@ import type {
   Framing,
   HealthReport,
   PresetConfig,
+  PresetStackState,
   PreviewCropRect,
   RelightSettings,
   SessionFaceIdentity,
@@ -363,6 +365,20 @@ export function App({
     initialWorkspace?.histories ?? {}, initialWorkspace?.last_sync, activeVirtualCopyIdRef);
   fallbackRecipeRef.current = { path: previewSource, recipe: committedRecipe };
 
+  const commitOrTrial = useCallback((
+    updated: WorkbenchRecipe,
+    label = "Adjustments",
+    coalesce = true,
+    nextStack?: PresetStackState,
+  ) => {
+    if (isTrialActive) {
+      const trialNextStack = nextStack ?? reconcileManualEdit(recipe, updated, presetStack);
+      setTrialPreview(updated, trialNextStack, label);
+      return;
+    }
+    commit(updated, label, coalesce, nextStack);
+  }, [commit, isTrialActive, presetStack, recipe, setTrialPreview]);
+
   const {
     brushFocusRequest,
     setBrushFocusRequest,
@@ -419,18 +435,22 @@ export function App({
   } = useManualCanvasTools({
     recipe,
     previewSource,
-    commit,
+    commit: commitOrTrial,
     setZoomMode,
     setEditorFeedback,
   });
 
   const prefetchSchedulerRef = useRef<{ cancelAll: () => void; markWarmed: (path: string) => void; clearCache: () => void } | null>(null);
+  const agentPreviewInFlightRef = useRef(false);
+  const [agentPreviewInFlight, setAgentPreviewInFlight] = useState(false);
 
   const discardPreview = useCallback(() => {
     prefetchSchedulerRef.current?.cancelAll();
     previewVersion.current += 1;
     previewAbortRef.current?.abort();
     previewAbortRef.current = null;
+    agentPreviewInFlightRef.current = false;
+    setAgentPreviewInFlight(false);
     roiAbortRef.current?.abort();
     roiAbortRef.current = null;
     renderedPreview.current = null;
@@ -453,6 +473,15 @@ export function App({
     discardPreview();
     setMode("edit");
   }, [discardPreview, setCulling]);
+
+  const activeProjectDirs = useMemo(() => {
+    if (!activeProject) return null;
+    return [
+      activeProject.input_dir,
+      activeProject.output_dir,
+      ...(activeProject.source_dirs ?? []),
+    ].filter((dir): dir is string => Boolean(dir && dir.trim()));
+  }, [activeProject]);
 
   const {
     jobs,
@@ -479,6 +508,7 @@ export function App({
   } = useTetherAndDeliveryJobs({
     inputDir,
     outputDir,
+    activeProjectDirs,
     importScope,
     recursive,
     images,
@@ -648,9 +678,13 @@ export function App({
 
   const changeRecipe = useCallback((updated: WorkbenchRecipe, label = "调节") => {
     prefetchSchedulerRef.current?.cancelAll();
+    if (isTrialActive) {
+      setTrialPreview(updated, reconcileManualEdit(recipe, updated, presetStack), label);
+      return;
+    }
     const nextStack = presetV2.computeReconciledStack(recipe, updated);
     commit(updated, label, true, nextStack);
-  }, [commit, presetV2.computeReconciledStack, recipe]);
+  }, [commit, isTrialActive, presetStack, presetV2.computeReconciledStack, recipe, setTrialPreview]);
 
   const changeCommittedRecipe = useCallback((updated: WorkbenchRecipe, label = "导出设置") => {
     prefetchSchedulerRef.current?.cancelAll();
@@ -661,9 +695,13 @@ export function App({
   const changeLocalSettings = useCallback((settings: EditSettings, label = "Local adjustment") => {
     prefetchSchedulerRef.current?.cancelAll();
     const updated = { ...recipe, adjustments: settings };
+    if (isTrialActive) {
+      setTrialPreview(updated, reconcileManualEdit(recipe, updated, presetStack), label);
+      return;
+    }
     const nextStack = presetV2.computeReconciledStack(recipe, updated);
     commit(updated, label, true, nextStack);
-  }, [commit, presetV2.computeReconciledStack, recipe]);
+  }, [commit, isTrialActive, presetStack, presetV2.computeReconciledStack, recipe, setTrialPreview]);
 
   const effectiveGlassMaterial = resolveEffectiveGlassMaterial(glassMaterial, reducedTransparency);
 
@@ -1003,6 +1041,8 @@ export function App({
     if (!previewSource) return;
     prefetchSchedulerRef.current?.cancelAll();
     previewAbortRef.current?.abort();
+    agentPreviewInFlightRef.current = false;
+    setAgentPreviewInFlight(false);
     roiAbortRef.current?.abort();
     const controller = new AbortController();
     previewAbortRef.current = controller;
@@ -1088,7 +1128,8 @@ export function App({
   }, [activeFreqSepView, cropMode, health, healthError, maskTarget, mode, previewSource, recipe, stagedPreview]);
 
   useEffect(() => {
-    if (previewCurrent && previewAbortRef.current && requestedPreview.current !== requestKey) {
+    const agentBusy = agentPreviewInFlightRef.current || agentPreviewInFlight;
+    if (!agentBusy && previewCurrent && previewAbortRef.current && requestedPreview.current !== requestKey) {
       previewAbortRef.current.abort();
       previewAbortRef.current = null;
       previewVersion.current += 1;
@@ -1098,12 +1139,12 @@ export function App({
     }
     const forceFramingRefresh = cropMode || !!rendered?.key?.includes('"untrimmed"');
     if (mode !== "edit" || editPoolEmptyGate || !health || healthError || !previewSource || stagedPreview ||
-      previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
+      agentBusy || previewCurrent || (!livePreview && !brushPending && !forceFramingRefresh)) return;
     const timer = window.setTimeout(() => {
-      if (requestedPreview.current !== requestKey) void handlePreview();
+      if (!agentPreviewInFlightRef.current && requestedPreview.current !== requestKey) void handlePreview();
     }, cropMode ? 110 : brushPending ? 70 : 160);
     return () => window.clearTimeout(timer);
-  }, [brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
+  }, [agentPreviewInFlight, brushPending, cropMode, editPoolEmptyGate, handlePreview, health, healthError, livePreview, mode,
     previewCurrent, previewSource, rendered, requestKey, stagedPreview]);
 
   prefetchSchedulerRef.current = useNeighborPrefetch({
@@ -1129,7 +1170,10 @@ export function App({
     }
     prefetchSchedulerRef.current?.cancelAll();
     previewAbortRef.current?.abort();
-    previewAbortRef.current = null;
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    agentPreviewInFlightRef.current = true;
+    setAgentPreviewInFlight(true);
     roiAbortRef.current?.abort();
     roiAbortRef.current = null;
     const requestId = ++previewVersion.current;
@@ -1145,6 +1189,7 @@ export function App({
         localMaskLayerId: localMaskTargetId,
         freqSepView: activeFreqSepView,
         delivery: "url",
+        signal: controller.signal,
       });
       if (requestId !== previewVersion.current) {
         throw new Error("This AI preview was superseded by a newer workspace change.");
@@ -1167,16 +1212,42 @@ export function App({
       setSelectedFace(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : "AI preview render failed";
-      if (requestId === previewVersion.current) setEditorFeedback(message);
+      if (requestId === previewVersion.current) {
+        requestedPreview.current = null;
+        setEditorFeedback(message);
+      }
       throw err;
     } finally {
-      if (requestId === previewVersion.current) setPreviewBusy(false);
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+        agentPreviewInFlightRef.current = false;
+        setAgentPreviewInFlight(false);
+      }
+      if (requestId === previewVersion.current) {
+        agentPreviewInFlightRef.current = false;
+        setAgentPreviewInFlight(false);
+        setPreviewBusy(false);
+      }
     }
   }, [activeFreqSepView, localMaskTargetId, maskTarget, modelKey, previewSource, recipe, setCulling]);
 
   const autoPilotAbortRef = useRef<AbortController | null>(null);
-  const autoPilotLatestRef = useRef({ previewSource, recipe, commit });
-  autoPilotLatestRef.current = { previewSource, recipe, commit };
+  const autoPilotLatestRef = useRef({
+    previewSource,
+    recipe,
+    commit,
+    isTrialActive,
+    presetStack,
+    setTrialPreview,
+  });
+  autoPilotLatestRef.current = {
+    previewSource,
+    recipe,
+    commit,
+    isTrialActive,
+    presetStack,
+    setTrialPreview,
+  };
 
   useEffect(() => {
     return () => {
@@ -1228,7 +1299,15 @@ export function App({
           },
         },
       };
-      current.commit(nextRecipe, "AI 智能初修");
+      if (current.isTrialActive) {
+        current.setTrialPreview(
+          nextRecipe,
+          reconcileManualEdit(current.recipe, nextRecipe, current.presetStack),
+          "AI 智能初修",
+        );
+      } else {
+        current.commit(nextRecipe, "AI 智能初修");
+      }
       setEditorFeedback(res.scene_diagnosis);
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -1262,6 +1341,9 @@ export function App({
 
   const handleRestoreProject = useCallback(async (result: ProjectRestoreResult) => {
     if (!result.can_restore) throw new Error("项目依赖检查未通过，当前工作台没有被替换。");
+    if (activeProject && result.project.project_id !== activeProject.project_id) {
+      throw new Error("仅可恢复当前项目的版本快照，请先返回项目中心切换至目标项目。");
+    }
     const { snapshot } = result;
     const requestId = ++inspectionVersion.current;
     const scope = snapshotRestoreScope(snapshot);
@@ -1304,7 +1386,7 @@ export function App({
         setEditorFeedback(`版本已恢复，但图库刷新失败：${error instanceof Error ? error.message : "请重新检查目录"}`);
       }
     }
-  }, [discardPreview, recursive, replaceHistories, resetAiCullState, resetCanvasToolsOnPhotoChange, setCulling, setDeliveryVerification]);
+  }, [activeProject, discardPreview, recursive, replaceHistories, resetAiCullState, resetCanvasToolsOnPhotoChange, setCulling, setDeliveryVerification]);
 
   const selectedPhoto = images?.find((image) => image.path === previewSource);
   const selectedCulling = getCulling(culling, previewSource);
@@ -1401,7 +1483,7 @@ export function App({
 
   const activeHistoryEntry = historyEntries[historyIndex];
   const activeHistoryEntryId = activeHistoryEntry?.id;
-  const activeHistoryCopyId = activeHistoryEntry?.virtual_copy_id;
+  const activeHistoryCopyId = activeHistoryEntry ? (activeHistoryEntry.virtual_copy_id ?? "master") : undefined;
 
   useEffect(() => {
     saveVirtualCopies(virtualCopiesStore);
@@ -1791,7 +1873,7 @@ export function App({
                 setRelightGizmoVisible(visible);
               }}
               onUpdateRelight={(nextRelight: RelightSettings, doCommit: boolean, label: string) => {
-                commit(
+                commitOrTrial(
                   {
                     ...recipe,
                     adjustments: { ...recipe.adjustments, relight: nextRelight },
@@ -1885,10 +1967,16 @@ export function App({
               outputDir={outputDir}
               onEyeSwapCreated={(newPath) => {
                 const version = inspectionVersion.current;
+                const existingPaths = (images ?? []).map((im) => im.path);
+                const dirKey = projectPathKey(inputDir);
                 void inspectPaths([newPath], false)
                   .then((res) => {
                     if (version !== inspectionVersion.current || !res.images.length) return;
                     const added = res.images[0];
+                    const fileKey = projectPathKey(added.path);
+                    const insideInputDir = Boolean(
+                      dirKey && (fileKey === dirKey || fileKey.startsWith(`${dirKey}/`)),
+                    );
                     setInspection((prev) => {
                       if (!prev) return res;
                       if (prev.images.some((im) => im.path === added.path)) return prev;
@@ -1902,6 +1990,12 @@ export function App({
                     });
                     if (importScope === "paths") {
                       setImportedPaths((prev) => (prev.includes(added.path) ? prev : [...prev, added.path]));
+                    } else if (!insideInputDir) {
+                      setImportScope("paths");
+                      setImportedPaths((prev) => {
+                        const base = prev.length > 0 ? prev : existingPaths;
+                        return base.includes(added.path) ? base : [...base, added.path];
+                      });
                     }
                     setCulling((current) => batchFlagPhotos(current, [added.path], "keep"));
                     focusPhoto(added.path);
@@ -1980,6 +2074,7 @@ export function App({
                   recipe={recipe}
                   onChange={changeRecipe}
                   inputPath={previewSource}
+                  activeVirtualCopyId={activePhotoCopies?.activeId}
                   onNotice={setEditorFeedback}
                 />
               }

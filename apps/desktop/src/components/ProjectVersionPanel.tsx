@@ -38,7 +38,9 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [blocked, setBlocked] = useState<ProjectRestoreResult | null>(null);
   const [pendingRestore, setPendingRestore] = useState<ProjectRestoreResult | null>(null);
-  const selected = projects.find((project) => project.project_id === selectedId) ?? projectForFolder(projects, inputDir);
+  const selected = activeProjectId
+    ? (projects.find((project) => project.project_id === activeProjectId) ?? null)
+    : (projects.find((project) => project.project_id === selectedId) ?? projectForFolder(projects, inputDir));
 
   const refresh = useCallback(async () => {
     setBusy("refresh");
@@ -101,6 +103,10 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
 
   const restore = async (projectId: string, versionId: string) => {
     if (busy) return;
+    if (activeProjectId && projectId !== activeProjectId) {
+      setError("仅可恢复当前项目的版本快照，请先返回项目中心切换至目标项目。");
+      return;
+    }
     setBusy(versionId);
     setError(null);
     setNotice(null);
@@ -140,7 +146,7 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
   return <details className="project-versions">
     <summary><History size={14} /> 项目版本 <span>{selected?.versions.length ?? 0} 个快照</span></summary>
     <div className="project-version-toolbar">
-      {projects.length > 0 && <select aria-label="已保存项目" value={selected?.project_id ?? ""}
+      {!activeProjectId && projects.length > 0 && <select aria-label="已保存项目" value={selected?.project_id ?? ""}
         onChange={(event) => {
           setSelectedId(event.target.value || null);
           setBlocked(null);
@@ -151,6 +157,11 @@ export function ProjectVersionPanel(props: ProjectVersionPanelProps) {
           {project.project_name} · {project.versions.length} 版
         </option>)}
       </select>}
+      {activeProjectId && (
+        <span className="project-version-active-label">
+          当前项目：{activeProjectName || selected?.project_name || "当前项目"}
+        </span>
+      )}
       <button type="button" className="project-version-refresh" aria-label="刷新项目版本"
         title="重新读取项目版本" disabled={!!busy} onClick={() => void refresh()}><RefreshCw size={13} /></button>
     </div>

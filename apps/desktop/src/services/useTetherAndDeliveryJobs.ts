@@ -26,6 +26,7 @@ import type { ImportScope } from "./delivery";
 import { hasManualEdits } from "./manualRepair";
 import { recipeForNewPhoto } from "./workflowPipeline";
 import { fromPreset, localizePresetName } from "./recipes";
+import { projectPathKey } from "./projectSnapshots";
 import type { ImageEditHistory } from "./workspace";
 import type {
   BatchJobStatus,
@@ -43,9 +44,25 @@ function cleanFolderPath(path: string): string {
   return path.trim().replace(/^"(.*)"$/, "$1");
 }
 
+function isTetherSessionOwnedByProject(
+  session: TetherSession,
+  projectDirs: readonly string[] | null | undefined,
+  localIds: ReadonlySet<string>,
+): boolean {
+  if (!projectDirs) return true;
+  if (localIds.has(session.session_id)) return true;
+  const sessionKey = projectPathKey(session.session_dir);
+  if (!sessionKey) return false;
+  return projectDirs.some((dir) => {
+    const dirKey = projectPathKey(dir);
+    return Boolean(dirKey && (sessionKey === dirKey || sessionKey.startsWith(`${dirKey}/`)));
+  });
+}
+
 export interface UseTetherAndDeliveryJobsParams {
   inputDir: string;
   outputDir: string;
+  activeProjectDirs?: readonly string[] | null;
   importScope: ImportScope;
   recursive: boolean;
   images: FolderInspection["images"] | undefined;
@@ -81,6 +98,7 @@ export interface TetherLiveConfig {
 export function useTetherAndDeliveryJobs({
   inputDir,
   outputDir,
+  activeProjectDirs = null,
   importScope,
   recursive,
   images,
@@ -294,6 +312,7 @@ export function useTetherAndDeliveryJobs({
             label: `联机即拍即修 · ${presetLabel}`,
             created_at: now,
             recipe: structuredClone(seeded),
+            virtual_copy_id: "master",
           }],
           index: 0,
           initial_edited: true,
@@ -412,12 +431,24 @@ export function useTetherAndDeliveryJobs({
     restoredSnapshotScopeRef,
   ]);
 
+  const activeProjectDirsRef = useRef(activeProjectDirs);
+  activeProjectDirsRef.current = activeProjectDirs;
+  const localSessionIdsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     let cancelled = false;
     void listTetherSessions().then((sessions) => {
       if (cancelled) return;
       const watching = sessions.find((session) => session.status === "watching");
-      if (watching) attachTether(watching);
+      if (!watching) return;
+      if (isTetherSessionOwnedByProject(watching, activeProjectDirsRef.current, localSessionIdsRef.current)) {
+        attachTether(watching);
+      } else {
+        setTetherSession(watching);
+        callbacksRef.current.setEditorFeedback(
+          "检测到其他项目的联机拍摄仍在后台运行，已自动隔离以保护当前项目目录；如需在当前项目开启，请先停止旧会话。",
+        );
+      }
     }).catch(() => {
       // The ordinary offline backend state is already shown in the agent drawer.
     });
@@ -445,6 +476,7 @@ export function useTetherAndDeliveryJobs({
           (session) => session.session_id === tetherSession.session_id && session.status === "watching",
         );
         if (existing) {
+          localSessionIdsRef.current.add(existing.session_id);
           attachTether(existing);
           return;
         }
@@ -455,6 +487,7 @@ export function useTetherAndDeliveryJobs({
         recursiveWatch,
         toTetherStartOptions(nextConfig),
       );
+      localSessionIdsRef.current.add(session.session_id);
       attachTether(session);
     } catch (err) {
       setEditorFeedback(err instanceof Error ? err.message : "Unable to start tethered capture");

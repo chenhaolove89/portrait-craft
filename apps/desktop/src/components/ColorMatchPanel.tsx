@@ -11,6 +11,7 @@ interface ColorMatchPanelProps {
   recipe: WorkbenchRecipe;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   inputPath?: string;
+  activeVirtualCopyId?: string;
   onNotice?: (message: string) => void;
   onLutSaved?: (asset: LutAsset) => void;
 }
@@ -19,6 +20,7 @@ export function ColorMatchPanel({
   recipe,
   onChange,
   inputPath,
+  activeVirtualCopyId,
   onNotice,
   onLutSaved,
 }: ColorMatchPanelProps) {
@@ -28,14 +30,30 @@ export function ColorMatchPanel({
   const [exportBusy, setExportBusy] = useState(false);
   const [pathError, setPathError] = useState<string | null>(null);
   const [exportFeedback, setExportFeedback] = useState<string | null>(null);
-  const latestRef = useRef({ recipe, match, onChange, onNotice, onLutSaved, inputPath });
-  latestRef.current = { recipe, match, onChange, onNotice, onLutSaved, inputPath };
+  const latestRef = useRef({
+    recipe,
+    match,
+    onChange,
+    onNotice,
+    onLutSaved,
+    inputPath,
+    activeVirtualCopyId,
+  });
+  latestRef.current = {
+    recipe,
+    match,
+    onChange,
+    onNotice,
+    onLutSaved,
+    inputPath,
+    activeVirtualCopyId,
+  };
 
   useEffect(() => {
     setDraftPath(match?.reference_path ?? "");
     setPathError(null);
     setExportFeedback(null);
-  }, [inputPath, match?.reference_path]);
+  }, [inputPath, activeVirtualCopyId, match?.reference_path]);
 
   const update = (patch: Partial<ColorMatchSettings>, label = "AI 追色") => {
     const latest = latestRef.current;
@@ -60,6 +78,7 @@ export function ColorMatchPanel({
   async function handleExportLut(saveToLibrary: boolean) {
     if (!match || !match.reference_path.trim() || exportBusy) return;
     const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
     const reqRefPath = match.reference_path;
     setExportBusy(true);
     setPathError(null);
@@ -75,7 +94,9 @@ export function ColorMatchPanel({
       });
       const latest = latestRef.current;
       const sameContext =
-        latest.inputPath === reqPath && latest.match?.reference_path === reqRefPath;
+        latest.inputPath === reqPath &&
+        latest.activeVirtualCopyId === reqCopyId &&
+        latest.match?.reference_path === reqRefPath;
       if (saveToLibrary && res.asset) {
         window.dispatchEvent(new CustomEvent("portrait-craft:luts-changed"));
         latest.onLutSaved?.(res.asset);
@@ -100,7 +121,9 @@ export function ColorMatchPanel({
       const msg = err instanceof Error ? err.message : "导出 3D LUT 失败，请重试。";
       const latest = latestRef.current;
       const sameContext =
-        latest.inputPath === reqPath && latest.match?.reference_path === reqRefPath;
+        latest.inputPath === reqPath &&
+        latest.activeVirtualCopyId === reqCopyId &&
+        latest.match?.reference_path === reqRefPath;
       if (sameContext) setPathError(msg);
       latest.onNotice?.(msg);
     } finally {
@@ -131,6 +154,7 @@ export function ColorMatchPanel({
 
   async function pickReferenceFile() {
     const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
     setPicking(true);
     try {
       const picked = await open({
@@ -145,11 +169,21 @@ export function ColorMatchPanel({
           ],
         }],
       });
-      if (latestRef.current.inputPath !== reqPath) return;
+      if (
+        latestRef.current.inputPath !== reqPath ||
+        latestRef.current.activeVirtualCopyId !== reqCopyId
+      ) {
+        return;
+      }
       if (typeof picked === "string" && picked) applyPath(picked);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "无法打开参考样片选择窗口。";
-      if (latestRef.current.inputPath === reqPath) setPathError(msg);
+      if (
+        latestRef.current.inputPath === reqPath &&
+        latestRef.current.activeVirtualCopyId === reqCopyId
+      ) {
+        setPathError(msg);
+      }
       latestRef.current.onNotice?.(msg);
     } finally {
       setPicking(false);

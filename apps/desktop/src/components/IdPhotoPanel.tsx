@@ -214,6 +214,7 @@ export interface IdPhotoPanelProps {
   outputDir?: string;
   previewReady: boolean;
   cropMode?: boolean;
+  draftFraming?: Framing | null;
   onDraftFramingChange?: (framing: Framing) => void;
   onChange: (recipe: WorkbenchRecipe, label?: string) => void;
   onNotice?: (message: string) => void;
@@ -226,6 +227,7 @@ export function IdPhotoPanel({
   outputDir,
   previewReady,
   cropMode = false,
+  draftFraming = null,
   onDraftFramingChange,
   onChange,
   onNotice,
@@ -244,6 +246,7 @@ export function IdPhotoPanel({
   const [exportBusy, setExportBusy] = useState<boolean>(false);
   const [exportResult, setExportResult] = useState<IdPhotoExportResult | null>(null);
   const [panelError, setPanelError] = useState<string | null>(null);
+  const preBackdropCleanupRef = useRef<number | null>(null);
 
   const prevOutputDirRef = useRef(outputDir ?? "");
   useEffect(() => {
@@ -302,6 +305,13 @@ export function IdPhotoPanel({
       ...DEFAULT_BACKDROP,
       ...(recipe.adjustments.backdrop ?? {}),
     };
+    if (hex && currentBackdrop.replace_mode !== "solid" && preBackdropCleanupRef.current === null) {
+      preBackdropCleanupRef.current = currentBackdrop.cleanup_strength;
+    }
+    const restoredCleanup = preBackdropCleanupRef.current ?? currentBackdrop.cleanup_strength;
+    if (!hex) {
+      preBackdropCleanupRef.current = null;
+    }
     const nextBackdrop: BackdropSettings = hex
       ? {
           ...currentBackdrop,
@@ -313,6 +323,7 @@ export function IdPhotoPanel({
         }
       : {
           ...currentBackdrop,
+          cleanup_strength: restoredCleanup,
           replace_mode: "none",
         };
     onChange(
@@ -350,6 +361,7 @@ export function IdPhotoPanel({
   useEffect(() => {
     setExportResult(null);
     setPanelError(null);
+    preBackdropCleanupRef.current = null;
     return () => {
       frameAbortRef.current?.abort();
       frameAbortRef.current = null;
@@ -458,19 +470,33 @@ export function IdPhotoPanel({
       return;
     }
     const reqPath = inputPath;
+    const reqCopyId = activeVirtualCopyId;
+    const exportRecipe: WorkbenchRecipe =
+      cropMode && draftFraming
+        ? {
+            ...recipe,
+            adjustments: {
+              ...recipe.adjustments,
+              framing: normalizeFraming(draftFraming),
+            },
+          }
+        : recipe;
     setExportBusy(true);
     setPanelError(null);
     try {
       const res = await exportIdPhotoSheet({
         input_path: reqPath,
         output_dir: effectiveOutputDir,
-        recipe,
+        recipe: exportRecipe,
         spec_id: specId,
         sheet_id: sheetId,
         cut_guides: cutGuides,
         export_format: exportFormat,
       });
-      if (latestIdPhotoRef.current.inputPath === reqPath) {
+      if (
+        latestIdPhotoRef.current.inputPath === reqPath &&
+        latestIdPhotoRef.current.activeVirtualCopyId === reqCopyId
+      ) {
         setExportResult(res);
       }
       latestIdPhotoRef.current.onNotice?.(
@@ -478,7 +504,10 @@ export function IdPhotoPanel({
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "证件照冲印排版导出失败";
-      if (latestIdPhotoRef.current.inputPath === reqPath) {
+      if (
+        latestIdPhotoRef.current.inputPath === reqPath &&
+        latestIdPhotoRef.current.activeVirtualCopyId === reqCopyId
+      ) {
         setPanelError(msg);
       }
       latestIdPhotoRef.current.onNotice?.(msg);

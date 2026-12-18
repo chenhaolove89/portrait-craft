@@ -388,6 +388,7 @@ export function BrushFramingPanel({
             outputDir={outputDir}
             previewReady={previewReady}
             cropMode={cropMode}
+            draftFraming={draftFraming}
             onDraftFramingChange={onDraftFramingChange}
             onChange={onChange}
             onNotice={onNotice}

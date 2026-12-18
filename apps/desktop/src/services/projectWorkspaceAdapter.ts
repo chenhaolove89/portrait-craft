@@ -155,6 +155,7 @@ export function projectWorkspaceToAppInitialState(
             label: photo.origin === "mobile_upload" ? "手机同步初始配方" : "项目配方",
             created_at: photo.updated_at || ws.updated_at,
             recipe: coercedRecipe,
+            virtual_copy_id: "master",
             ...(photo.preset_stack ? { preset_stack: photo.preset_stack } : {}),
           },
         ],

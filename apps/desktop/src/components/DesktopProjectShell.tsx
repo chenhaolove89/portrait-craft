@@ -28,6 +28,7 @@ import {
 } from "../services/projects";
 import { projectWorkspaceToAppInitialState } from "../services/projectWorkspaceAdapter";
 import { draftWriter, openWorkbench } from "../services/desktopWorkspace";
+import { useDeepLinkInstall } from "../services/useDeepLinkInstall";
 import { recipeForNewPhoto } from "../services/workflowPipeline";
 import { WorkspaceWriter } from "../services/workspaceWriter";
 import type { CullingState } from "../services/culling";
@@ -45,6 +46,7 @@ import type {
 import { AIModelCenterDialog } from "./AIModelCenterDialog";
 import { AppSettingsDialog } from "./AppSettingsDialog";
 import { CreateProjectDialog, type CreateProjectSeed } from "./CreateProjectDialog";
+import { DeepLinkInstallDialog } from "./DeepLinkInstallDialog";
 import { MobileP2pDialog } from "./MobileP2pDialog";
 import { ProjectHubView } from "./ProjectHubView";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
@@ -97,17 +99,22 @@ export function DesktopProjectShell({
   const dropInProgress = useRef(false);
 
   const saveTimerRef = useRef<number | null>(null);
+  const saveSeqRef = useRef(0);
+  const [hubNotice, setHubNotice] = useState<string | null>(null);
+  const hubNoticeTimerRef = useRef<number | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [writer] = useState(() => new WorkspaceWriter<{
-    projectId: string; payload: ProjectWorkspaceUpdateRequest;
-  }>(async ({ projectId, payload }) => {
+    projectId: string; payload: ProjectWorkspaceUpdateRequest; seq: number;
+  }>(async ({ projectId, payload, seq }) => {
     const saved = await saveProjectWorkspace(projectId, payload);
     setActiveSession((cur) =>
       cur?.project.project_id === projectId
         ? {
             ...cur,
             project:
-              typeof saved.output_dir === "string" && saved.output_dir !== cur.project.output_dir
+              saveSeqRef.current === seq &&
+              typeof saved.output_dir === "string" &&
+              saved.output_dir !== cur.project.output_dir
                 ? { ...cur.project, output_dir: saved.output_dir }
                 : cur.project,
             workspaceState: saved,
@@ -116,6 +123,31 @@ export function DesktopProjectShell({
         : cur,
     );
   }));
+  const showHubNotice = useCallback((message: string) => {
+    setHubNotice(message);
+    if (hubNoticeTimerRef.current !== null) {
+      window.clearTimeout(hubNoticeTimerRef.current);
+    }
+    hubNoticeTimerRef.current = window.setTimeout(() => {
+      hubNoticeTimerRef.current = null;
+      setHubNotice(null);
+    }, 4500);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (hubNoticeTimerRef.current !== null) {
+        window.clearTimeout(hubNoticeTimerRef.current);
+      }
+    };
+  }, []);
+  const hubDeepLink = useDeepLinkInstall({
+    enabled: !activeSession && !quickDraftMode.open,
+    onInstalled: (preset) => {
+      setPresetsV2((prev) => [preset, ...prev.filter((item) => item.id !== preset.id)]);
+      showHubNotice(`已安装社区预设「${preset.name}」，进入任意项目即可在「风格预设」中套用。`);
+    },
+    onNotice: showHubNotice,
+  });
   const initializedRef = useRef(false);
   const sessionCounter = useRef(0);
   const openProjectSeqRef = useRef(0);
@@ -470,11 +502,13 @@ export function DesktopProjectShell({
   const handleScheduleWorkspaceSave = useCallback(
     (payload: ProjectWorkspaceUpdateRequest) => {
       if (!projectId) return;
-      writer.stage({ projectId, payload });
+      const seq = ++saveSeqRef.current;
+      writer.stage({ projectId, payload, seq });
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current);
       }
       saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
         void flushPendingWorkspaceSave().catch(() => {});
       }, 650);
     },
@@ -722,6 +756,20 @@ export function DesktopProjectShell({
         mobileP2pActive={mobileP2pActive}
         onOpenMobileP2p={() => setMobileP2pOpen(true)}
       />
+
+      <DeepLinkInstallDialog
+        preview={hubDeepLink.preview}
+        installing={hubDeepLink.installing}
+        error={hubDeepLink.error}
+        onConfirm={() => void hubDeepLink.confirmInstall()}
+        onCancel={hubDeepLink.dismiss}
+      />
+
+      {hubNotice && (
+        <div className="workbench-toast" role="status" aria-live="polite">
+          {hubNotice}
+        </div>
+      )}
     </>
   );
 }

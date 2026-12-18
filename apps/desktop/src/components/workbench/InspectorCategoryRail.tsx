@@ -202,14 +202,16 @@ export function computeCategoryDirtyMap(
   const defRelight = { ...defaultRelightSettings(), ...(defaultSettings.relight ?? {}) };
   const relightDirty =
     curRelight.preset !== defRelight.preset ||
-    Math.abs(curRelight.strength - defRelight.strength) > 0.5 ||
-    Math.abs(curRelight.warmth - defRelight.warmth) > 0.5 ||
-    Math.abs(curRelight.shadow_lift - defRelight.shadow_lift) > 0.5 ||
-    Math.abs(curRelight.preserve_background - defRelight.preserve_background) > 0.5 ||
-    Math.abs((curRelight.ambient_dim ?? 0) - (defRelight.ambient_dim ?? 0)) > 0.5 ||
-    Math.abs((curRelight.shadow_contrast ?? 0) - (defRelight.shadow_contrast ?? 0)) > 0.5 ||
-    JSON.stringify(curRelight.key_light ?? null) !== JSON.stringify(defRelight.key_light ?? null) ||
-    JSON.stringify(curRelight.rim_light ?? null) !== JSON.stringify(defRelight.rim_light ?? null);
+    (curRelight.preset !== "none" && (
+      Math.abs(curRelight.strength - defRelight.strength) > 0.5 ||
+      Math.abs(curRelight.warmth - defRelight.warmth) > 0.5 ||
+      Math.abs(curRelight.shadow_lift - defRelight.shadow_lift) > 0.5 ||
+      Math.abs(curRelight.preserve_background - defRelight.preserve_background) > 0.5 ||
+      Math.abs((curRelight.ambient_dim ?? 0) - (defRelight.ambient_dim ?? 0)) > 0.5 ||
+      Math.abs((curRelight.shadow_contrast ?? 35) - (defRelight.shadow_contrast ?? 35)) > 0.5 ||
+      JSON.stringify(curRelight.key_light ?? null) !== JSON.stringify(defRelight.key_light ?? null) ||
+      JSON.stringify(curRelight.rim_light ?? null) !== JSON.stringify(defRelight.rim_light ?? null)
+    ));
 
   const curBackdrop = { ...defaultBackdropSettings(), ...(settings.backdrop ?? {}) };
   const defBackdrop = { ...defaultBackdropSettings(), ...(defaultSettings.backdrop ?? {}) };
@@ -235,7 +237,7 @@ export function computeCategoryDirtyMap(
     )) ||
     (curRestore.face_restore_enabled && (
       Math.abs(curRestore.face_restore_strength - defRestore.face_restore_strength) > 0.5 ||
-      Math.abs(curRestore.face_restore_fidelity - defRestore.face_restore_fidelity) > 0.5
+      Math.abs(curRestore.face_restore_fidelity - defRestore.face_restore_fidelity) > 0.005
     ));
 
   const curLutId = settings.lut?.asset_id ?? "";

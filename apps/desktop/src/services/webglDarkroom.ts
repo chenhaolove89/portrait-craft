@@ -1092,6 +1092,14 @@ export function computeDarkroomGpuDelta(
   writeLutRow(lutRgba256x4, 2, backgroundScope);
   writeLutRow(lutRgba256x4, 3, clothingScope);
 
+  const activeScopeHslCount =
+    Number(subjectScope.hasHslDelta) +
+    Number(backgroundScope.hasHslDelta) +
+    Number(clothingScope.hasHslDelta);
+  if (activeScopeHslCount > 1) {
+    return null;
+  }
+
   let scopeHslChannel = 0;
   let scopeHslDelta: Float32Array = new Float32Array(HUE_ORDER.length * 4);
   if (subjectScope.hasHslDelta) {

@@ -250,17 +250,32 @@ export function MobileP2pDialog({
     };
   }, [open, supported, refreshAll]);
 
-  // Poll live status every 2.5s while waiting for Tailscale OAuth login or while any tunnel is active.
+  // Poll live status every 2.5s after each check settles while waiting for Tailscale OAuth or while active.
   useEffect(() => {
     const shouldPoll = Boolean(
       open && supported && (tsnetStatus?.running || tsnetStatus?.needsLogin || irohStatus?.running),
     );
     if (!shouldPoll) return;
-    const timer = window.setInterval(() => {
-      if (!busyRef.current) void refreshAll();
-    }, 2500);
+    let cancelled = false;
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        if (!busyRef.current) {
+          try {
+            await refreshAll();
+          } catch {
+            // Keep polling loop alive across transient errors.
+          }
+        }
+        schedule();
+      }, 2500);
+    };
+    schedule();
     return () => {
-      window.clearInterval(timer);
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
     };
   }, [open, supported, tsnetStatus?.running, tsnetStatus?.needsLogin, irohStatus?.running, refreshAll]);
 

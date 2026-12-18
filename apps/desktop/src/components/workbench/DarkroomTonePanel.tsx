@@ -244,7 +244,10 @@ export function DarkroomTonePanel({
     ...defaultBackdropSettings(),
     ...(settings.backdrop ?? {}),
   };
-  const defaultBackdrop = defaultBackdropSettings();
+  const defaultBackdrop: BackdropSettings = {
+    ...defaultBackdropSettings(),
+    ...(defaultSettings.backdrop ?? {}),
+  };
   const updateBackdrop = (patch: Partial<BackdropSettings>, label: string) =>
     onChange(
       {
@@ -377,7 +380,7 @@ export function DarkroomTonePanel({
                   min={0}
                   max={1}
                   step={0.01}
-                  defaultValue={0.78}
+                  defaultValue={defaultSettings.depth_focal_plane ?? 0.78}
                   disabled={settings.depth_auto_focus ?? true}
                   value={settings.depth_focal_plane ?? 0.78}
                   onChange={(value) =>
@@ -392,7 +395,7 @@ export function DarkroomTonePanel({
                   min={0}
                   max={1}
                   step={0.01}
-                  defaultValue={0.65}
+                  defaultValue={defaultSettings.depth_aperture ?? 0.65}
                   value={settings.depth_aperture ?? 0.65}
                   onChange={(value) =>
                     onChange(
@@ -894,6 +897,7 @@ export function DarkroomTonePanel({
 
           <DarkroomAiEnhancePanels
             recipe={recipe}
+            presetDefaults={presetDefaults}
             acceleration={acceleration}
             cropMode={cropMode}
             draftFraming={draftFraming}

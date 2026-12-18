@@ -316,7 +316,8 @@ export function PhotoLibrary({
     const colorLabel = entry.color_label && entry.color_label !== "none" ? entry.color_label : "none";
     const isManualBest = Boolean(manualBestPaths?.has(image.path));
     const isDismissed = Boolean(dismissedAiPaths?.has(image.path));
-    const groupForPhoto = groupContext ?? groupsToUse.find((g) => g.photo_paths.includes(image.path));
+    const rawGroupForPhoto = groupContext ?? groupsToUse.find((g) => g.photo_paths.includes(image.path));
+    const groupForPhoto = rawGroupForPhoto && rawGroupForPhoto.group_id !== "ungrouped" ? rawGroupForPhoto : undefined;
     const canSetBestHere = Boolean(groupForPhoto && groupForPhoto.photo_paths.length > 1 && groupForPhoto.best_path !== image.path && onSetManualBest);
     const canSplitHere = Boolean(groupForPhoto && groupForPhoto.photo_paths.length > 1 && onSplitFromBurst);
 
@@ -885,7 +886,7 @@ export function PhotoLibrary({
                   <span className="cull-burst-reason" title={group.reason}>
                     {group.reason}
                   </span>
-                  {items.length > 1 && (
+                  {items.length > 1 && group.group_id !== "ungrouped" && (
                     <div className="cull-burst-header-actions">
                       <button
                         type="button"
@@ -932,7 +933,11 @@ export function PhotoLibrary({
                   )}
                 </header>
                 {!collapsed && (
-                  <div className="library-grid">{items.map((img) => renderCard(img, group))}</div>
+                  <div className="library-grid">
+                    {items.map((img) =>
+                      renderCard(img, group.group_id === "ungrouped" ? undefined : group),
+                    )}
+                  </div>
                 )}
               </section>
             );

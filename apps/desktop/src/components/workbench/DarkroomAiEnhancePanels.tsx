@@ -22,6 +22,7 @@ import type {
 
 export interface DarkroomAiEnhancePanelsProps {
   recipe: WorkbenchRecipe;
+  presetDefaults?: WorkbenchRecipe;
   acceleration: AccelerationStatus | null;
   cropMode?: boolean;
   draftFraming?: Framing | null;
@@ -33,6 +34,7 @@ export interface DarkroomAiEnhancePanelsProps {
 
 export function DarkroomAiEnhancePanels({
   recipe,
+  presetDefaults,
   acceleration,
   cropMode = false,
   draftFraming = null,
@@ -48,7 +50,10 @@ export function DarkroomAiEnhancePanels({
     ...defaultRelightSettings(),
     ...(settings.relight ?? {}),
   };
-  const defaultRelight = defaultRelightSettings();
+  const defaultRelight: RelightSettings = {
+    ...defaultRelightSettings(),
+    ...(presetDefaults?.adjustments.relight ?? {}),
+  };
   const relightSlot = acceleration?.slots?.relight;
   const presetLights = presetVirtualLights(relight.preset);
   const keyLight: VirtualLightSource = relight.key_light ?? presetLights.key;
@@ -98,7 +103,10 @@ export function DarkroomAiEnhancePanels({
     ...defaultRestoreSettings(),
     ...(settings.restore ?? {}),
   };
-  const defaultRestore = defaultRestoreSettings();
+  const defaultRestore: RestoreSettings = {
+    ...defaultRestoreSettings(),
+    ...(presetDefaults?.adjustments.restore ?? {}),
+  };
   const restoreSlot = acceleration?.slots?.restore;
   const updateRestore = (patch: Partial<RestoreSettings>, label: string) =>
     onChange(
@@ -288,7 +296,7 @@ export function DarkroomAiEnhancePanels({
               max={100}
               step={1}
               scale={1}
-              defaultValue={0}
+              defaultValue={defaultRelight.ambient_dim ?? 0}
               disabled={relight.preset === "none"}
               value={relight.ambient_dim ?? 0}
               hint="模拟机顶闪光灯高速快门压暗远景环境光，突出主体立体感"
@@ -305,7 +313,7 @@ export function DarkroomAiEnhancePanels({
               max={100}
               step={1}
               scale={1}
-              defaultValue={35}
+              defaultValue={defaultRelight.shadow_contrast ?? 35}
               disabled={relight.preset === "none"}
               value={relight.shadow_contrast ?? 35}
               hint="基于 3D 深度射线步进计算面颊与背景方向性微阴影，硬光更锐利、柔光箱更柔和"

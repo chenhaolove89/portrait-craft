@@ -390,7 +390,8 @@ export function AIModelCenterDialog({
   const [slotFilter, setSlotFilter] = useState<"all" | CapabilitySlot>("all");
   const [expandedSlot, setExpandedSlot] = useState<CapabilitySlot | null>(null);
   const [verifiedMap, setVerifiedMap] = useState<Record<string, boolean>>({});
-  const [cloudSyncVersion, setCloudSyncVersion] = useState(0);
+  const [personalCloudSyncVersion, setPersonalCloudSyncVersion] = useState(0);
+  const [cloudCardSyncVersion, setCloudCardSyncVersion] = useState(0);
   const [recentlyCompleted, setRecentlyCompleted] = useState<CompletedItem[]>([]);
   const [downloadDetailsOpen, setDownloadDetailsOpen] = useState<boolean | null>(null);
 
@@ -604,16 +605,23 @@ export function AIModelCenterDialog({
   // Gentle background auto-retry if the dialog opened before the backend finished binding port 8765.
   useEffect(() => {
     if (!open || !error || waitingForEngine || models.length > 0) return undefined;
+    let cancelled = false;
     let attempts = 0;
-    const timer = window.setInterval(() => {
-      attempts += 1;
-      if (attempts > 15) {
-        window.clearInterval(timer);
-        return;
-      }
-      void refresh(true);
-    }, 1500);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled || attempts >= 15) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        attempts += 1;
+        await refresh(true);
+        schedule();
+      }, 1500);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [open, error, waitingForEngine, models.length, refresh]);
 
   const downloadSummary = useMemo(() => summarizeModelDownloads(models), [models]);
@@ -621,10 +629,21 @@ export function AIModelCenterDialog({
 
   useEffect(() => {
     if (!open || !hasActiveDownloads) return undefined;
-    const timer = window.setInterval(() => {
-      void refresh(true);
-    }, 700);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | null = null;
+    const schedule = () => {
+      if (cancelled) return;
+      timer = window.setTimeout(async () => {
+        if (cancelled) return;
+        await refresh(true);
+        schedule();
+      }, 700);
+    };
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
   }, [open, hasActiveDownloads, refresh]);
 
   const activeAccel = acceleration ?? externalAcceleration;
@@ -2074,9 +2093,9 @@ export function AIModelCenterDialog({
                   photoPath={photoPath}
                   commercialOnly={commercialOnly}
                   onNotice={(msg) => emitNotice("info", msg)}
-                  syncVersion={cloudSyncVersion}
+                  syncVersion={personalCloudSyncVersion}
                   onCloudChanged={() => {
-                    setCloudSyncVersion((v) => v + 1);
+                    setCloudCardSyncVersion((v) => v + 1);
                     onPersonalEngineChanged?.();
                   }}
                 />
@@ -2085,9 +2104,9 @@ export function AIModelCenterDialog({
 
             <CloudGpuCard
               onNotice={(msg) => emitNotice("info", msg)}
-              syncVersion={cloudSyncVersion}
+              syncVersion={cloudCardSyncVersion}
               onCloudChanged={() => {
-                setCloudSyncVersion((v) => v + 1);
+                setPersonalCloudSyncVersion((v) => v + 1);
                 onPersonalEngineChanged?.();
               }}
               defaultCollapsed={Boolean(personalBeautyGRPO)}

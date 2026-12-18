@@ -10,7 +10,13 @@
   --review-gold: oklch(0.84 0.13 83);
 }
 
-html, body, #root { height: auto; min-height: 100%; overflow-x: hidden; }
+html:has(.public-review, .review-state-page),
+body:has(.public-review, .review-state-page),
+#root:has(.public-review, .review-state-page) {
+  height: auto;
+  min-height: 100%;
+  overflow-x: clip;
+}
 body:has(.public-review), body:has(.review-state-page) {
   background: var(--review-ground);
   color: var(--review-ink);

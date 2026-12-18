@@ -844,6 +844,11 @@ export function fromPreset(preset: PresetConfig): WorkbenchRecipe {
 }
 
 export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
+  const exportFormat: ExportFormat = (VALID_EXPORT_FORMATS as readonly string[]).includes(
+    String(recipe.export_format ?? ""),
+  )
+    ? recipe.export_format
+    : "jpg";
   return {
     ...recipe,
     strength_overrides: normalizeRetouchStrengths(recipe.strength_overrides),
@@ -912,12 +917,13 @@ export function normalizeRecipe(recipe: WorkbenchRecipe): WorkbenchRecipe {
       liquify_strokes: normalizeManualLiquifyStrokes(recipe.adjustments.liquify_strokes),
       liquify_freeze_strokes: normalizeFreezeStrokes(recipe.adjustments.liquify_freeze_strokes),
     },
-    export_format: (VALID_EXPORT_FORMATS as readonly string[]).includes(String(recipe.export_format ?? ""))
-      ? recipe.export_format
-      : "jpg",
-    export_bit_depth: recipe.export_format === "jpg" || recipe.export_format === "webp"
-      ? 8
-      : (recipe.export_bit_depth ?? 8),
+    export_format: exportFormat,
+    export_bit_depth:
+      exportFormat === "jpg" || exportFormat === "webp"
+        ? 8
+        : recipe.export_bit_depth === 16
+          ? 16
+          : 8,
     export_color_space: (VALID_EXPORT_COLOR_SPACES as readonly string[]).includes(
       String(recipe.export_color_space ?? ""),
     )

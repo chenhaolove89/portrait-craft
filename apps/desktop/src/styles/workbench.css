@@ -4635,7 +4635,7 @@
     padding: 6px 10px;
     row-gap: 6px;
   }
-  .workbench-nav {
+  .workbench-header-center {
     grid-row: 2;
     grid-column: 1 / -1;
     justify-self: center;
@@ -7643,14 +7643,14 @@
   min-width: 0;
 }
 
-.local-add-group-5 {
+.studio-workbench .local-add-group.local-add-group-5 {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   width: 100%;
 }
 
-.local-add-group-5 .btn {
+.studio-workbench .local-add-group.local-add-group-5 .btn {
   justify-content: center;
   padding: 4px 3px;
   font-size: 10.5px;
